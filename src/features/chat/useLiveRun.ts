@@ -1,10 +1,10 @@
 import { useCallback, useEffect } from 'react';
 import { toast } from 'sonner';
-import { runApi, terminalStates, type RunState, type SessionRef } from '@/api/chat';
+import { runApi, terminalStates, type RunState } from '@/api/chat';
 import { dropRun, isTrackingRun, liveRunOf, observeRun, submitting, trackRun } from './liveRuns';
 import { useChatCache } from './queries';
 import { emptyReply } from './reply';
-import { resumeRun, submitMessage, type ApprovalDecision, type ChatInput } from './submit';
+import { resolveInterrupt, submitMessage, type ApprovalDecision, type ChatInput } from './submit';
 
 const TERMINAL_TOASTS: Partial<Record<RunState, string>> = {
   timed_out: '审批已超时，本轮已结束',
@@ -14,15 +14,10 @@ const TERMINAL_TOASTS: Partial<Record<RunState, string>> = {
 };
 
 /**
- * 当前会话的运行操作：提交、审批与停止。实时回复由正在输出的气泡与实时运行状态订阅。
- * 页面打开时若最后一轮尚未结束（含等待审批）且未在跟踪，先从快照完整恢复至最新状态再跟随；
- * 运行结束后刷新公开历史并清空实时状态。
- * 返回的操作引用稳定（读取最新状态而不是闭包），便于下发给消息气泡。
+ * 当前对话的运行操作：V2 原生提交、中断审批与停止。
  */
-export function useLiveRun(session: SessionRef | undefined, activeRunId?: string) {
+export function useLiveRun(sessionId: string | undefined, activeRunId?: string) {
   const cache = useChatCache();
-  const agentId = session?.agent_id;
-  const sessionId = session?.id;
 
   const finish = useCallback(
     () =>
@@ -39,30 +34,26 @@ export function useLiveRun(session: SessionRef | undefined, activeRunId?: string
 
   const send = useCallback(
     (input: ChatInput) => {
-      if (!agentId || !sessionId) return Promise.resolve();
+      if (!sessionId) return Promise.resolve();
       return submitting(sessionId, async () => {
-        const stream = await submitMessage({ agent_id: agentId, id: sessionId }, input, {
-          known: cache.thread(sessionId),
+        const stream = await submitMessage(sessionId, input, {
+          expectedVersion: cache.sessionVersion(sessionId),
         });
-        // 在解除“提交中”之前开始跟随，会话始终处于忙碌状态
         void trackRun(sessionId, emptyReply(stream.runId), stream, finish);
-        // 新提问已保存：刷新历史以显示这一轮，刷新会话列表以更新版本与排序。
-        // 提交已被接受，不必等刷新完成（输入框据此立即清空）
         void Promise.all([cache.refreshSession(sessionId), cache.refreshConversations()]);
       });
     },
-    [agentId, sessionId, cache, finish],
+    [sessionId, cache, finish],
   );
 
   const decide = useCallback(
     async (decision: ApprovalDecision) => {
-      if (!agentId || !sessionId) return;
+      if (!sessionId) return;
       const current = liveRunOf(sessionId);
       if (!current?.approval) return;
-      const ref = { agent_id: agentId, id: sessionId };
       try {
-        const stream = await resumeRun(ref, current.approval.id, decision);
-        void trackRun(sessionId, current, stream, finish);
+        await resolveInterrupt(current.runId, current.approval.id, decision);
+        void observeRun(sessionId, current.runId, finish);
       } catch (error) {
         const latest = await runApi.get(current.runId).catch(() => null);
         if (latest && terminalStates.has(latest.state)) {
@@ -79,7 +70,7 @@ export function useLiveRun(session: SessionRef | undefined, activeRunId?: string
         toast.error(error instanceof Error ? error.message : '审批提交失败，请重试');
       }
     },
-    [agentId, sessionId, finish],
+    [sessionId, finish],
   );
 
   const cancel = useCallback(async () => {

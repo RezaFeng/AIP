@@ -1,5 +1,5 @@
 import { AssistantRuntimeProvider } from '@assistant-ui/react';
-import { AlertTriangle, MessageSquareOff } from 'lucide-react';
+import { MessageSquareOff } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { toast } from 'sonner';
@@ -22,9 +22,9 @@ import { downloadFile } from './download';
 import { isBusy, trackRun, useLiveRuns, useRunning } from './liveRuns';
 import type { ModelOption } from './ModelPicker';
 import {
-  useAvailableModels,
   useChatAgents,
   useChatCache,
+  useDefaultAgent,
   useSession,
   useSessionModels,
   useTurns,
@@ -37,16 +37,9 @@ import { useLiveRun } from './useLiveRun';
 import { useWorkspaceTabs, Workspace } from './Workspace';
 import { useYPointRuntime } from './yPointRuntime';
 
-/** 新会话默认标题截取长度。 */
 const TITLE_LENGTH = 30;
-
-/** 历史尚未加载时的空轮次，保持引用不变。 */
 const NO_TURNS: Turn[] = [];
-
-/** 离底部小于该距离时，提问导航高亮最新一轮。 */
 const BOTTOM_THRESHOLD = 80;
-
-/** 提问顶部越过视口顶部下方这段距离，即视为进入该轮（跳转后提问停在顶部，正好落在线内）。 */
 const CURRENT_OFFSET = 96;
 
 interface ViewState {
@@ -63,14 +56,20 @@ interface PendingDraft {
 }
 
 /**
- * 对话主视图：统一承载新对话与已有对话，首条消息发起后保持同一实例与 DOM 树，
- * 使输入框从居中位置平滑下沉到底部，无整页重构或骨架屏闪烁。
+ * 统一对话主视图：所有新对话挂在系统默认主控助手下，支持单轮 @AI员工 协作，
+ * 首条消息发起后保持同一实例，输入框平滑下沉到底部。
  */
 export function ChatWorkspace() {
   const navigate = useNavigate();
   const { agentId, sessionId } = useParams<{ agentId?: string; sessionId?: string }>();
-  const agents = useChatAgents();
-  const sessionQuery = useSession(agentId ? Number(agentId) : undefined, sessionId);
+  const sessionQuery = useSession(sessionId);
+
+  // 兼容旧版 /chat/:agentId/:sessionId 书签链接，静默规范化为 /chat/:sessionId
+  useEffect(() => {
+    if (agentId && sessionId) {
+      void navigate(`/chat/${sessionId}`, { replace: true });
+    }
+  }, [agentId, sessionId, navigate]);
 
   const [viewState, setViewState] = useState<ViewState>(() => ({
     lastSessionId: sessionId,
@@ -124,25 +123,12 @@ export function ChatWorkspace() {
       );
     }
     if (!sessionQuery.data) return <SessionLoadingSkeleton />;
-  } else {
-    if (agents.error) {
-      return (
-        <div className="grid h-full place-items-center p-4">
-          <EmptyState
-            icon={<AlertTriangle className="size-6 text-[var(--nw-warning)]" />}
-            title={agents.error.message}
-          />
-        </div>
-      );
-    }
-    if (!agents.data) return null;
   }
 
   return (
     <ChatConversation
       key={viewState.key}
       session={sessionQuery.data}
-      agents={agents.data}
       onClaimSession={claimSession}
     />
   );
@@ -150,11 +136,9 @@ export function ChatWorkspace() {
 
 function ChatConversation({
   session,
-  agents,
   onClaimSession,
 }: {
   session?: Session;
-  agents?: NonNullable<ReturnType<typeof useChatAgents>['data']>;
   onClaimSession: (sessionId: string) => void;
 }) {
   const navigate = useNavigate();
@@ -164,16 +148,23 @@ function ChatConversation({
   const isTablet = useMinWidth(breakpoints.tablet);
   const workspaceWidth = useUiStore((s) => s.chatPanels.workspace);
   const resizeChatPanel = useUiStore((s) => s.resizeChatPanel);
-  // 文件栏默认收起，由用户主动打开（或点击文件预览时打开）
   const tabs = useWorkspaceTabs();
+
+  const { data: defaultAgent } = useDefaultAgent();
+  const { data: employees = [] } = useChatAgents();
+  const sessionModels = useSessionModels();
+  const menuFor = useConversationMenu();
+
+  const initialMention = Number(searchParams.get('mention') || searchParams.get('agent'));
+  const [mentionedAgentIds, setMentionedAgentIds] = useState<number[]>(() =>
+    Number.isInteger(initialMention) && initialMention > 0 ? [initialMention] : [],
+  );
   const [pendingDraft, setPendingDraft] = useState<PendingDraft | null>(null);
   const [draftModelId, setDraftModelId] = useState<number>();
 
   const effectiveSession = session ?? pendingDraft?.session ?? undefined;
-  const turns = useTurns(effectiveSession);
-  const sessionModels = useSessionModels(effectiveSession);
-  const availableModels = useAvailableModels();
-  const menuFor = useConversationMenu();
+  const effectiveSessionId = effectiveSession?.id;
+  const turns = useTurns(effectiveSessionId);
   const workspaceWidthRef = useRef(workspaceWidth);
   const viewportRef = useRef<HTMLDivElement>(null);
   const [atBottom, setAtBottom] = useState(true);
@@ -190,33 +181,20 @@ function ChatConversation({
   const hasLoadedTurns = Boolean(turns.data && turns.data.length > 0);
   const activeDraft = hasLoadedTurns ? null : pendingDraft;
 
-  const requestedAgentId = Number(searchParams.get('agent'));
-  const agent = effectiveSession
-    ? agents?.all.find((a) => a.id === effectiveSession.agent_id)
-    : (agents?.all.find((a) => a.id === requestedAgentId) ?? agents?.assistant);
-
-  const usableAvailable = availableModels.data?.filter((m) => m.selectable);
+  const usableModels = sessionModels.data?.filter((m) => m.selectable);
   const draftSelectedModel =
     draftModelId ??
-    (usableAvailable?.some((m) => m.id === agent?.default_model_id)
-      ? agent?.default_model_id
-      : usableAvailable?.[0]?.id);
+    (usableModels?.some((m) => m.id === defaultAgent?.default_model_id)
+      ? (defaultAgent?.default_model_id ?? undefined)
+      : usableModels?.[0]?.id);
 
-  const agentRef = useRef(agent);
-  useEffect(() => {
-    agentRef.current = agent;
-  }, [agent]);
-
-  // 历史轮次引用稳定（见 useTurns）：流式输出与刷新历史时，已完成的回答跳过重渲染
   const history = hasLoadedTurns ? turns.data! : activeDraft ? [activeDraft.turn] : NO_TURNS;
   const last = history.at(-1)?.reply;
   const { send, decide, cancel } = useLiveRun(
-    effectiveSession,
+    effectiveSessionId,
     last && !terminalStates.has(last.state) ? last.runId : undefined,
   );
 
-  const effectiveSessionId = effectiveSession?.id;
-  // 只订阅“是否在运行”、实时运行 ID 与当前待审批中断：实时回复由对应回答按轮次更新
   const liveRunning = useRunning(effectiveSessionId);
   const liveRunId = useLiveRuns((s) =>
     effectiveSessionId ? s.runs[effectiveSessionId]?.runId : undefined,
@@ -229,6 +207,12 @@ function ChatConversation({
   const isNewChat = !effectiveSession && !activeDraft;
   const uploads = uniqueFiles(history.flatMap((t) => t.question.attachments));
   const generated = uniqueFiles(history.flatMap((t) => t.reply.artifacts));
+
+  const toggleMention = useCallback((agentId: number) => {
+    setMentionedAgentIds((prev) =>
+      prev.includes(agentId) ? prev.filter((id) => id !== agentId) : [...prev, agentId],
+    );
+  }, []);
 
   const changeModel = useCallback(
     async (modelId: number) => {
@@ -247,40 +231,37 @@ function ChatConversation({
 
   const sendFirst = useCallback(
     async (input: ChatInput, files: FileRef[]) => {
-      const currentAgent = agentRef.current;
-      if (!currentAgent) return;
-
       const title = input.text.slice(0, TITLE_LENGTH);
       const questionId = randomUuid();
       const draftRunId = randomUuid();
+      const mentioned = employees
+        .filter((e) => (input.mentionedAgentIds ?? []).includes(e.id))
+        .map((e) => ({ id: e.id, name: e.name }));
       const optimisticTurn: Turn = {
         runId: draftRunId,
         question: {
           id: questionId,
           content: input.text,
           attachments: files,
+          mentionedAgents: mentioned,
           createTime: new Date().toISOString(),
         },
         reply: emptyReply(draftRunId),
       };
 
-      // 先落入一条乐观轮次，让同一个 Thread 立刻把输入框从居中过渡到底部
       setPendingDraft({ session: null, title, turn: optimisticTurn });
 
       try {
-        let created = await sessionApi.create(currentAgent.id, title);
-        if (input.modelId && input.modelId !== created.model_id) {
-          created = await sessionApi.update(created, { model_id: input.modelId });
-        }
-        const stream = await submitMessage(created, input, {
-          known: { messages: [], version: created.version },
-          messageId: questionId,
+        const created = await sessionApi.create(title, input.modelId ?? null);
+        const stream = await submitMessage(created.id, input, {
+          expectedVersion: created.version,
         });
         void trackRun(created.id, emptyReply(stream.runId), stream, () =>
           Promise.all([cache.refreshSession(created.id), cache.refreshConversations()]),
         );
         cache.putSession(created);
         if (!unmountedRef.current) {
+          setMentionedAgentIds([]);
           setPendingDraft((prev) =>
             prev
               ? {
@@ -296,7 +277,7 @@ function ChatConversation({
               : prev,
           );
           onClaimSession(created.id);
-          navigate(`/chat/${currentAgent.id}/${created.id}`);
+          void navigate(`/chat/${created.id}`);
         }
         void Promise.all([cache.refreshSession(created.id), cache.refreshConversations()]);
       } catch (error) {
@@ -304,13 +285,14 @@ function ChatConversation({
         throw error;
       }
     },
-    [cache, navigate, onClaimSession],
+    [cache, employees, navigate, onClaimSession],
   );
 
   const handleNewMessage = useCallback(
     async (input: ChatInput, files: FileRef[]) => {
       if (effectiveSession) {
         await send(input);
+        if (!unmountedRef.current) setMentionedAgentIds([]);
       } else {
         await sendFirst(input, files);
       }
@@ -337,15 +319,14 @@ function ChatConversation({
     turns: history,
     isLoading: Boolean(effectiveSession) && turns.isPending && !activeDraft,
     running,
-    sendDisabled: !agent,
     modelId: effectiveSession ? effectiveSession.model_id : (draftSelectedModel ?? null),
+    mentionedAgentIds,
     onNew: handleNewMessage,
     onEdit: resend,
     onReload: (turn) => resend(turn),
     onCancel: cancel,
   });
 
-  /** 提问锚点高亮视口顶部所在的那一轮；停在底部时为最新一轮。 */
   const trackCurrent = useCallback(() => {
     const el = viewportRef.current;
     if (!el) return;
@@ -376,44 +357,40 @@ function ChatConversation({
       (node) => node.dataset.turnId === turn.runId,
     );
     if (!target) return;
-    // 仅滚动消息视口自身，防止 scrollIntoView 连带滚动外层分栏容器导致页头移出视口
     const top =
       target.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop - 24;
     el.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
   }, []);
 
-  // 气泡内的操作经 context 下发，保持引用稳定（不随运行开始、结束而变化）
   const actions = useMemo<ChatActions>(
     () => ({
       sessionId: effectiveSessionId ?? '',
-      agentName: agent?.name ?? 'AI员工',
+      agentName: defaultAgent?.name || '南枢助手',
       decide,
       previewFile: tabs.openPreview,
       downloadFile: (file: FileRef) =>
         downloadFile(file).catch((error: Error) => toast.error(error.message)),
     }),
-    [effectiveSessionId, agent?.name, decide, tabs.openPreview],
+    [effectiveSessionId, defaultAgent?.name, decide, tabs.openPreview],
   );
 
-  const modelOptions = useMemo<ModelOption[]>(() => {
-    if (effectiveSession && sessionModels.data) {
-      return sessionModels.data.map((m) => ({
+  const modelOptions = useMemo<ModelOption[]>(
+    () =>
+      (sessionModels.data ?? []).map((m) => ({
         id: m.id,
         label: m.display_name,
-        provider: m.provider_name,
+        provider: m.provider_name || undefined,
         disabled: !m.selectable,
-      }));
-    }
-    return (availableModels.data ?? []).map((m) => ({
-      id: m.id,
-      label: m.display_name,
-      disabled: !m.selectable,
-    }));
-  }, [effectiveSession, sessionModels.data, availableModels.data]);
+      })),
+    [sessionModels.data],
+  );
 
   const composerState = useMemo<ChatComposerState>(
     () => ({
-      agent,
+      defaultAgent,
+      employees,
+      mentionedAgentIds,
+      onToggleMention: toggleMention,
       models: modelOptions,
       modelId: effectiveSession ? (effectiveSession.model_id ?? undefined) : draftSelectedModel,
       onModelChange: changeModel,
@@ -422,7 +399,10 @@ function ChatConversation({
       pendingApproval,
     }),
     [
-      agent,
+      defaultAgent,
+      employees,
+      mentionedAgentIds,
+      toggleMention,
       modelOptions,
       effectiveSession,
       draftSelectedModel,
@@ -448,8 +428,8 @@ function ChatConversation({
           autoFocus={isNewChat}
           placeholder={
             isNewChat
-              ? '描述你想完成的任务，可通过 + 添加附件或切换 AI员工'
-              : '继续提问，可通过 + 添加附件'
+              ? '描述你想完成的任务，可通过 @AI员工 指定协作专家或 + 添加附件'
+              : '继续提问，可通过 @AI员工 指定协作专家或 + 添加附件'
           }
           components={THREAD_COMPONENTS}
           viewportRef={viewportRef}
@@ -522,7 +502,6 @@ function ChatConversation({
           ) : (
             <>
               {main}
-              {/* 平板上占右侧大半屏，手机上全屏 */}
               {effectiveSession && (
                 <Sheet open={tabs.open} onOpenChange={(next) => !next && tabs.collapse()}>
                   <SheetContent
@@ -571,7 +550,6 @@ const uniqueFiles = (files: FileRef[]) => [
   ...new Map(files.map((f) => [f.artifact_id, f])).values(),
 ];
 
-/** 重新生成或编辑后重发：以原提问（或编辑后的文字）与原附件发起新一轮运行。 */
 function resendInput(
   { question }: Turn,
   modelId: number | null,
@@ -583,5 +561,6 @@ function resendInput(
     files: question.attachments
       .filter((f) => f.available)
       .map((f) => ({ id: f.artifact_id, inContext: Boolean(f.included_in_context) })),
+    mentionedAgentIds: question.mentionedAgents.map((a) => a.id),
   };
 }

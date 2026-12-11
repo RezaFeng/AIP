@@ -13,6 +13,7 @@ import { toast } from 'sonner';
 import { terminalStates } from '@/api/chat';
 import { CopyActionButton } from '@/components/CopyActionButton';
 import { Alert, AlertTitle } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { formatTime } from '@/utils/format';
@@ -37,6 +38,19 @@ export const YPointUserMessage = memo(function YPointUserMessage() {
       data-turn-index={Math.floor(index / 2)}
       className="group flex scroll-mt-6 flex-col items-end gap-2"
     >
+      {turn && turn.question.mentionedAgents.length > 0 && (
+        <div className="flex max-w-[88%] flex-wrap justify-end gap-1.5 md:max-w-[80%]">
+          {turn.question.mentionedAgents.map((agent) => (
+            <Badge
+              key={agent.id}
+              variant="outline"
+              className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-primary"
+            >
+              @{agent.name}
+            </Badge>
+          ))}
+        </div>
+      )}
       {turn && turn.question.attachments.length > 0 && (
         <div className="flex max-w-[88%] justify-end md:max-w-[80%]">
           <FileChips files={turn.question.attachments} />

@@ -3,7 +3,7 @@ import type { CallKind, RunState } from '@/api/chat';
 export const runStateLabels: Record<RunState, string> = {
   queued: '等待回复',
   running: '思考中',
-  waiting_for_approval: '等待你的确认',
+  interrupted: '等待你的确认',
   cancel_requested: '正在停止',
   completed: '已完成',
   failed: '运行失败',
@@ -30,7 +30,6 @@ const failureLabels: Record<string, string> = {
   mcp_session_lost: '与连接器的连接已中断，请重新发送',
   tool_error: '工具执行失败，请展开查看失败的调用',
   summary_error: '上下文摘要失败',
-  // 上一轮执行过写操作后中断时，后端拒绝继续这段对话（y-point issue #7），刷新无效
   checkpoint_mismatch: '上一轮中断后，这段对话暂时无法继续，请新建对话',
   attachment_unavailable: '附件不可用',
   artifact_required: '需要文件',
@@ -42,7 +41,7 @@ export const failureLabel = (code: string | null) => (code && failureLabels[code
 export const callKindLabels: Record<CallKind, string> = {
   skill: '技能',
   tool: '工具',
-  knowledge: '知识库',
+  plan: '任务规划',
   mcp: '连接器',
 };
 
@@ -54,6 +53,12 @@ const builtinToolLabels: Record<string, string> = {
   create_text_artifact: '生成文本文件',
   create_document_artifact: '生成 Word 文档',
   create_spreadsheet_artifact: '生成 Excel 表格',
+  delegate_to_agent: '委派AI员工',
+  read_delivery: '读取交付结果',
+  load_skill: '加载技能',
+  search_skills: '检索技能',
+  read_tool_result: '读取工具结果',
+  tool_search: '检索工具',
 };
 
 /** 内置工具的中文名称；连接器工具的名称由连接目录提供（见 useCallLabel）。 */

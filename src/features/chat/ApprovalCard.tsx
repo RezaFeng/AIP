@@ -1,8 +1,12 @@
-import { ShieldAlert } from 'lucide-react';
+import { HelpCircle, ShieldAlert } from 'lucide-react';
 import { useId, useState } from 'react';
 import { toast } from 'sonner';
+import type { ApprovalScope } from '@/api/chat';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import { Input } from '@/components/ui/input';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
+import { cn } from '@/lib/utils';
 import { toggled } from '@/utils/set';
 import { useChatActions } from './chatContext';
 import { useCallLabel } from './queries';
@@ -11,7 +15,12 @@ import type { ApprovalDecision } from './submit';
 
 type Pending = 'stop' | 'reject' | 'confirm';
 
-/** 预览中的值：只展示简短的标量，数组与对象显示数量。 */
+const SCOPE_LABELS: Record<ApprovalScope, string> = {
+  once: '仅本次',
+  tool: '本对话允许该工具',
+  all: '本对话全部允许',
+};
+
 const previewValue = (value: unknown) =>
   Array.isArray(value)
     ? `${value.length} 项`
@@ -57,16 +66,21 @@ function confirmLabel(allowed: number, total: number) {
 }
 
 /**
- * 工具调用审批卡（对齐 assistant-ui ApprovalCard 布局与平台语义 token）：
- * 停靠于对话输入框上方；单调用或无动作 ID 的旧数据展示摘要与胶囊决策按钮，
- * 多调用支持逐项勾选后提交。
+ * 人工中断处置卡片：支持工具调用审批（含逐项勾选与会话放行范围）及用户提问作答。
  */
 export function ApprovalCard({ approval }: { approval: Approval }) {
+  if (approval.kind === 'user_question' && approval.question) {
+    return <QuestionCard approval={approval} />;
+  }
+  return <ToolApprovalCard approval={approval} />;
+}
+
+function ToolApprovalCard({ approval }: { approval: Approval }) {
   const titleId = useId();
   const { decide } = useChatActions();
   const callLabel = useCallLabel();
   const [pending, setPending] = useState<Pending>();
-  // 旧数据没有动作 ID，只能整体决定
+  const [scope, setScope] = useState<ApprovalScope>(approval.allowedScopes[0] ?? 'once');
   const itemized = approval.actions.length > 1 && approval.actions.every((a) => a.action_id);
   const [allowed, setAllowed] = useState(() => new Set(approval.actions.map((_, i) => i)));
 
@@ -82,10 +96,16 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
   };
 
   const confirmItemized = () => {
-    if (allowed.size === approval.actions.length) return submit('confirm', { decision: 'approve' });
-    if (allowed.size === 0) return submit('confirm', { decision: 'reject_continue' });
+    if (allowed.size === approval.actions.length) {
+      return submit('confirm', { kind: 'tool_approval', decision: 'approve', scope });
+    }
+    if (allowed.size === 0) {
+      return submit('confirm', { kind: 'tool_approval', decision: 'reject_continue' });
+    }
     return submit('confirm', {
+      kind: 'tool_approval',
       decision: 'resolve',
+      scope,
       decisions: approval.actions.map((action, i) => ({
         action_id: action.action_id!,
         decision: allowed.has(i) ? 'approve' : 'reject',
@@ -103,6 +123,7 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
       : '需全部允许、拒绝并继续或停止本轮';
 
   const details = itemized ? [] : buildSingleDetails(approval.actions, callLabel);
+  const showScopes = approval.allowedScopes.length > 1;
 
   return (
     <div
@@ -171,6 +192,27 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
         )
       )}
 
+      {showScopes && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {approval.allowedScopes.map((item) => (
+            <button
+              key={item}
+              type="button"
+              disabled={Boolean(pending)}
+              onClick={() => setScope(item)}
+              className={cn(
+                'cursor-pointer rounded-full border px-2.5 py-1 text-xs transition-colors',
+                scope === item
+                  ? 'border-primary bg-[var(--nw-primary-subtle)] font-medium text-primary'
+                  : 'border-border bg-background text-muted-foreground hover:text-foreground',
+              )}
+            >
+              {SCOPE_LABELS[item]}
+            </button>
+          ))}
+        </div>
+      )}
+
       <div className="flex min-h-8 flex-wrap items-center justify-end gap-2">
         <Button
           type="button"
@@ -179,7 +221,7 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
           className="rounded-full text-muted-foreground hover:text-foreground"
           disabled={Boolean(pending)}
           loading={pending === 'stop'}
-          onClick={() => void submit('stop', { decision: 'stop' })}
+          onClick={() => void submit('stop', { kind: 'tool_approval', decision: 'stop' })}
         >
           停止本轮
         </Button>
@@ -193,7 +235,9 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
               className="rounded-full text-muted-foreground hover:text-foreground"
               disabled={Boolean(pending)}
               loading={pending === 'reject'}
-              onClick={() => void submit('reject', { decision: 'reject_continue' })}
+              onClick={() =>
+                void submit('reject', { kind: 'tool_approval', decision: 'reject_continue' })
+              }
             >
               拒绝并继续
             </Button>
@@ -204,7 +248,9 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
               className="rounded-full px-4"
               disabled={Boolean(pending)}
               loading={pending === 'confirm'}
-              onClick={() => void submit('confirm', { decision: 'approve' })}
+              onClick={() =>
+                void submit('confirm', { kind: 'tool_approval', decision: 'approve', scope })
+              }
             >
               允许执行
             </Button>
@@ -219,7 +265,9 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
                 className="rounded-full text-muted-foreground hover:text-foreground"
                 disabled={Boolean(pending)}
                 loading={pending === 'reject'}
-                onClick={() => void submit('reject', { decision: 'reject_continue' })}
+                onClick={() =>
+                  void submit('reject', { kind: 'tool_approval', decision: 'reject_continue' })
+                }
               >
                 全部拒绝
               </Button>
@@ -237,6 +285,142 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
             </Button>
           </>
         )}
+      </div>
+    </div>
+  );
+}
+
+function QuestionCard({ approval }: { approval: Approval }) {
+  const titleId = useId();
+  const { decide } = useChatActions();
+  const question = approval.question!;
+  const [pending, setPending] = useState<Pending>();
+  const [selected, setSelected] = useState<string[]>([]);
+  const [customText, setCustomText] = useState('');
+
+  const submit = async (kind: Pending, decision: ApprovalDecision) => {
+    setPending(kind);
+    try {
+      await decide(decision);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '操作失败，请重试');
+    } finally {
+      setPending(undefined);
+    }
+  };
+
+  const canAnswer = selected.length > 0 || customText.trim().length > 0;
+
+  return (
+    <div
+      role="group"
+      data-slot="approval-card"
+      aria-labelledby={titleId}
+      className="flex w-full flex-col gap-3 rounded-2xl border border-border bg-card p-4 shadow-[var(--nw-composer-shadow)]"
+    >
+      <div className="flex items-center gap-3">
+        <span
+          aria-hidden
+          className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-[var(--nw-primary-subtle)] text-primary"
+        >
+          <HelpCircle className="size-4" />
+        </span>
+        <p id={titleId} className="text-sm font-medium text-foreground">
+          {question.question}
+        </p>
+      </div>
+
+      {question.options.length > 0 &&
+        (question.allow_multiple ? (
+          <div className="flex flex-col gap-1.5 rounded-xl bg-muted/60 p-2">
+            {question.options.map((option) => (
+              <label
+                key={option.label}
+                className="flex cursor-pointer items-start gap-2.5 rounded-lg px-2 py-1.5 transition-colors hover:bg-background/80"
+              >
+                <Checkbox
+                  checked={selected.includes(option.label)}
+                  disabled={Boolean(pending)}
+                  onCheckedChange={(checked) =>
+                    setSelected((prev) =>
+                      checked === true
+                        ? [...prev, option.label]
+                        : prev.filter((item) => item !== option.label),
+                    )
+                  }
+                  className="mt-0.5"
+                />
+                <div className="flex flex-col">
+                  <span className="text-xs font-medium text-foreground">{option.label}</span>
+                  {option.description && (
+                    <span className="text-xs text-muted-foreground">{option.description}</span>
+                  )}
+                </div>
+              </label>
+            ))}
+          </div>
+        ) : (
+          <RadioGroup
+            value={selected[0] ?? ''}
+            disabled={Boolean(pending)}
+            onValueChange={(value) => setSelected(value ? [value] : [])}
+            className="flex flex-col gap-1.5 rounded-xl bg-muted/60 p-2"
+          >
+            {question.options.map((option) => (
+              <label
+                key={option.label}
+                className="flex cursor-pointer items-start gap-2.5 rounded-lg px-2 py-1.5 transition-colors hover:bg-background/80"
+              >
+                <RadioGroupItem value={option.label} className="mt-0.5" />
+                <div className="flex flex-col">
+                  <span className="text-xs font-medium text-foreground">{option.label}</span>
+                  {option.description && (
+                    <span className="text-xs text-muted-foreground">{option.description}</span>
+                  )}
+                </div>
+              </label>
+            ))}
+          </RadioGroup>
+        ))}
+
+      {question.allow_custom !== false && (
+        <Input
+          value={customText}
+          disabled={Boolean(pending)}
+          placeholder={question.custom_placeholder || '输入补充说明（可选）'}
+          onChange={(e) => setCustomText(e.target.value)}
+        />
+      )}
+
+      <div className="flex min-h-8 flex-wrap items-center justify-end gap-2">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="rounded-full text-muted-foreground hover:text-foreground"
+          disabled={Boolean(pending)}
+          loading={pending === 'stop'}
+          onClick={() => void submit('stop', { kind: 'user_question', decision: 'stop' })}
+        >
+          停止本轮
+        </Button>
+        <Button
+          type="button"
+          variant="default"
+          size="sm"
+          className="rounded-full px-4"
+          disabled={Boolean(pending) || !canAnswer}
+          loading={pending === 'confirm'}
+          onClick={() =>
+            void submit('confirm', {
+              kind: 'user_question',
+              decision: 'answer',
+              answer: { selected, custom_text: customText.trim() || null },
+            })
+          }
+        >
+          提交回答
+        </Button>
       </div>
     </div>
   );

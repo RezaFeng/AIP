@@ -1,13 +1,19 @@
-import { EventType, type ActivityMessage, type Message as AguiMessage } from '@ag-ui/core';
-import {
-  type CallKind,
-  type CallStatus,
-  type FileRef,
-  type MessageDetail,
-  type RunFrame,
-  type RunState,
-  type RunSummary,
-  type Thread,
+import { EventType, type AGUIEvent } from '@ag-ui/core';
+import type {
+  ApprovalScope,
+  CallKind,
+  CallStatus,
+  FileRef,
+  InterruptKind,
+  MentionedAgent,
+  RunCall,
+  RunFrame,
+  RunInterrupt,
+  RunState,
+  RunSummary,
+  SessionMessage,
+  SubagentRunSummary,
+  TaskListSnapshot,
 } from '@/api/chat';
 
 /** y-point 以 ACTIVITY_SNAPSHOT(y-point.call) 下发的能力调用状态。 */
@@ -28,7 +34,7 @@ export type Step =
   | { kind: 'text'; id: string; text: string }
   | { kind: 'call'; id: string; call: CallActivity };
 
-/** 待审批的一次调用：动作 ID 用于逐项决定；预览为脱敏后的目标与数量（不含敏感及自由文本参数）。 */
+/** 待审批的一次调用：动作 ID 用于逐项决定；预览为脱敏后的目标与数量。 */
 export interface ApprovalAction {
   name: string;
   action_id?: string | null;
@@ -36,22 +42,55 @@ export interface ApprovalAction {
   resource_name?: string | null;
 }
 
-/** 等待审批时的中断：回答审批需带上中断 ID。 */
-export interface Approval {
-  id: string;
-  actions: ApprovalAction[];
+export interface AskUserOption {
+  label: string;
+  description?: string | null;
 }
 
-/** 一轮对话中 AI 回复的展示数据，来自公开历史或实时事件。 */
+export interface AskUserQuestion {
+  question: string;
+  options: AskUserOption[];
+  allow_multiple?: boolean;
+  allow_custom?: boolean;
+  custom_placeholder?: string | null;
+}
+
+/** 等待人工处置的中断（工具审批或用户提问）。 */
+export interface Approval {
+  id: string;
+  kind: 'tool_approval' | 'user_question';
+  actions: ApprovalAction[];
+  allowedScopes: ApprovalScope[];
+  question?: AskUserQuestion;
+}
+
+/** 委派子代理执行摘要（来自历史消息或实时多路复用流）。 */
+export interface SubagentReply {
+  id: string;
+  agentId: number | null;
+  name: string;
+  state: RunState;
+  failureCode: string | null;
+  interruptKind?: InterruptKind | null;
+  answer: string;
+  reasoning: string;
+  calls: CallActivity[];
+  elapsedMs?: number;
+}
+
+/** 一轮对话中 AI 回复的展示数据，来自 V2 会话消息历史或实时事件。 */
 export interface Reply {
   runId: string;
   state: RunState;
   failureCode: string | null;
+  interruptKind?: InterruptKind | null;
   steps: Step[];
   /** 作为回答展示的文本消息；其余文本消息属于过程中的说明。 */
   answerId: string | null;
   artifacts: FileRef[];
   approval?: Approval;
+  subagents: SubagentReply[];
+  taskList?: TaskListSnapshot;
   /** 整轮耗时（毫秒），来自历史；运行中由界面从 startedAt 起计时。 */
   elapsedMs?: number;
   /** 运行开始时间（RUN_STARTED 的时间戳），审批恢复后保持不变。 */
@@ -68,6 +107,7 @@ export interface Question {
   id: string;
   content: string;
   attachments: FileRef[];
+  mentionedAgents: MentionedAgent[];
   createTime: string;
 }
 
@@ -84,6 +124,7 @@ export const emptyReply = (runId: string): Reply => ({
   steps: [],
   answerId: null,
   artifacts: [],
+  subagents: [],
   cursor: 0,
 });
 
@@ -96,66 +137,172 @@ export const answerOf = (reply: Reply) => {
 export const processSteps = (reply: Reply) =>
   reply.steps.filter((s) => s.id !== reply.answerId && !(s.kind === 'text' && !s.text));
 
-/**
- * 公开历史按用户消息切分为轮次：用户消息之后、下一条用户消息之前的消息都属于这一轮。
- * 补充信息按 run_id 合并（旧数据的助手消息补充信息无法按消息 ID 对应）。
- */
-export function buildTurns({ messages, messageDetails }: Thread): Turn[] {
-  const details = Object.values(messageDetails);
+function callFromHistory(call: RunCall): CallActivity {
+  return {
+    toolCallId: call.call_id,
+    name: call.name,
+    kind: call.kind,
+    status: call.status,
+    startedAt: call.started_at ? Date.parse(call.started_at) : 0,
+    finishedAt: call.finished_at ? Date.parse(call.finished_at) : undefined,
+    failureReason: call.failure_reason ?? undefined,
+  };
+}
+
+function subagentFromHistory(item: SubagentRunSummary): SubagentReply {
+  return {
+    id: item.id,
+    agentId: item.agent_id ?? null,
+    name: item.display_name || item.agent_name || 'AI员工',
+    state: item.state,
+    failureCode: item.failure_code ?? null,
+    interruptKind: item.interrupt_kind ?? null,
+    answer: item.answer || item.partial_content || '',
+    reasoning: item.reasoning_content || '',
+    calls: (item.calls ?? []).map(callFromHistory),
+    elapsedMs: item.metrics?.elapsed_ms ?? undefined,
+  };
+}
+
+function fileRefOf(item: {
+  artifact_id: string;
+  filename: string;
+  media_type?: string;
+  byte_size?: number;
+  available?: boolean;
+  included_in_context?: boolean;
+}): FileRef {
+  return {
+    artifact_id: item.artifact_id,
+    filename: item.filename,
+    media_type: item.media_type ?? 'application/octet-stream',
+    byte_size: item.byte_size ?? 0,
+    available: item.available !== false,
+    included_in_context: item.included_in_context,
+  };
+}
+
+function populateReplyFromMessage(
+  reply: Reply,
+  msg: SessionMessage,
+  isAssistantMsg: boolean,
+): Reply {
+  const steps: Step[] = [...reply.steps];
+  if (msg.reasoning_content && !steps.some((s) => s.kind === 'reasoning')) {
+    steps.push({ kind: 'reasoning', id: `r-${msg.id}`, text: msg.reasoning_content });
+  }
+  for (const call of msg.calls ?? []) {
+    if (!steps.some((s) => s.id === call.call_id)) {
+      steps.push({ kind: 'call', id: call.call_id, call: callFromHistory(call) });
+    }
+  }
+  let answerId = reply.answerId;
+  const bodyText = isAssistantMsg
+    ? msg.content || msg.partial_content || ''
+    : msg.partial_content || '';
+  if (bodyText) {
+    const id = `t-${msg.id}`;
+    if (!steps.some((s) => s.id === id)) {
+      steps.push({ kind: 'text', id, text: bodyText });
+    }
+    answerId = id;
+  }
+  const artifacts = [...reply.artifacts, ...(msg.artifacts ?? []).map(fileRefOf)];
+  const uniqueArtifacts = [...new Map(artifacts.map((a) => [a.artifact_id, a])).values()];
+  return {
+    ...reply,
+    state: msg.run_state ?? reply.state,
+    failureCode: msg.failure_code ?? reply.failureCode,
+    steps,
+    answerId,
+    artifacts: uniqueArtifacts,
+    subagents:
+      msg.subagents && msg.subagents.length > 0
+        ? msg.subagents.map(subagentFromHistory)
+        : reply.subagents,
+    taskList: msg.task_list ?? reply.taskList,
+    elapsedMs: msg.metrics?.elapsed_ms ?? reply.elapsedMs,
+    totalTokens: msg.metrics?.total_tokens ?? reply.totalTokens,
+    finishedAt: isAssistantMsg ? (msg.created_at ?? reply.finishedAt) : reply.finishedAt,
+  };
+}
+
+/** 将 V2 原生 /sessions/{id}/messages 的消息列表按用户提问切分为轮次。 */
+export function buildTurnsFromMessages(items: SessionMessage[]): Turn[] {
   const turns: Turn[] = [];
-  for (const message of messages) {
-    if (message.role === 'user') {
-      const detail = messageDetails[message.id] as MessageDetail | undefined;
-      const runId = detail?.run_id ?? message.id;
-      const answer = details.find((d) => d.run_id === runId && d !== detail);
+  for (const msg of items) {
+    if (msg.role === 'user') {
+      const runId = msg.run_id ?? msg.id;
+      const baseReply = populateReplyFromMessage(
+        {
+          ...emptyReply(runId),
+          state: msg.run_state ?? 'completed',
+          failureCode: msg.failure_code ?? null,
+        },
+        msg,
+        false,
+      );
       turns.push({
         runId,
         question: {
-          id: message.id,
-          content: typeof message.content === 'string' ? message.content : '',
-          attachments: detail?.attachments ?? [],
-          createTime: detail?.create_time ?? '',
+          id: msg.id,
+          content: msg.content,
+          attachments: (msg.attachments ?? []).map(fileRefOf),
+          mentionedAgents: msg.mentioned_agents ?? [],
+          createTime: msg.created_at ?? '',
         },
-        reply: {
-          ...emptyReply(runId),
-          state: detail?.run_state ?? 'completed',
-          failureCode: detail?.failure_code ?? null,
-          artifacts: details.filter((d) => d.run_id === runId).flatMap((d) => d.artifacts),
-          elapsedMs: detail?.metrics?.elapsed_ms ?? undefined,
-          totalTokens: detail?.metrics?.total_tokens ?? undefined,
-          finishedAt: answer?.create_time,
-        },
+        reply: baseReply,
       });
     } else {
-      const turn = turns.at(-1);
-      if (turn) turn.reply = applyMessage(turn.reply, message);
+      const target =
+        (msg.run_id ? turns.findLast((t) => t.runId === msg.run_id) : undefined) ?? turns.at(-1);
+      if (target) {
+        target.reply = populateReplyFromMessage(target.reply, msg, true);
+      }
     }
   }
   return turns;
 }
 
-function applyMessage(reply: Reply, message: AguiMessage): Reply {
-  switch (message.role) {
-    case 'reasoning':
-      return {
-        ...reply,
-        steps: [...reply.steps, { kind: 'reasoning', id: message.id, text: message.content }],
-      };
-    case 'assistant': {
-      if (!message.content) return reply;
-      // 历史中最后一段助手文本即回答（失败时为未完成的回答）
-      const step: Step = { kind: 'text', id: message.id, text: message.content };
-      return { ...reply, steps: [...reply.steps, step], answerId: message.id };
-    }
-    case 'activity':
-      return isCallActivity(message) ? upsertCall(reply, message.id, message.content) : reply;
-    default:
-      return reply;
+/** 判断 RUN_FINISHED 中断是否为子代理委派中断（后端自动唤醒，不向用户弹审批卡片）。 */
+export function isDelegationInterruptEvent(event: AGUIEvent): boolean {
+  if (event.type !== EventType.RUN_FINISHED) return false;
+  const outcome = event.outcome as
+    { type?: string; interrupts?: Array<{ reason?: string }> } | undefined;
+  if (
+    !outcome ||
+    outcome.type !== 'interrupt' ||
+    !Array.isArray(outcome.interrupts) ||
+    !outcome.interrupts.length
+  ) {
+    return false;
   }
+  return outcome.interrupts.every((item) => item?.reason === 'delegation');
 }
 
-const isCallActivity = (message: Pick<ActivityMessage, 'activityType' | 'content'>) =>
-  message.activityType === 'y-point.call';
+/** 将后端 GET /runs/{id}/interrupts 的待处理中断转换为前端 Approval 结构。 */
+export function approvalFromInterrupt(interrupt: RunInterrupt): Approval | undefined {
+  if (interrupt.kind === 'delegation') return undefined;
+  const payload = interrupt.payload as {
+    actions?: ApprovalAction[];
+    question?: AskUserQuestion;
+  };
+  if (interrupt.kind === 'user_question' && payload.question) {
+    return {
+      id: interrupt.id,
+      kind: 'user_question',
+      actions: [],
+      allowedScopes: ['once'],
+      question: payload.question,
+    };
+  }
+  return {
+    id: interrupt.id,
+    kind: 'tool_approval',
+    actions: payload.actions ?? [],
+    allowedScopes: interrupt.allowed_scopes?.length ? interrupt.allowed_scopes : ['once'],
+  };
+}
 
 function upsertCall(reply: Reply, id: string, content: Record<string, unknown>): Reply {
   const step: Step = { kind: 'call', id, call: content as unknown as CallActivity };
@@ -180,13 +327,72 @@ const TIMEOUT_CODES = new Set([
   'approval_expired',
 ]);
 
-/** 用服务端权威运行状态同步内存状态；脱离等待审批后清空旧审批卡片。 */
+/** 用服务端权威运行状态同步内存状态；脱离中断态后清空旧审批卡片。 */
 export function applyRunState(reply: Reply, run: RunSummary): Reply {
+  const keepApproval = run.state === 'interrupted' && run.interrupt_kind !== 'delegation';
   return {
     ...reply,
     state: run.state,
+    interruptKind: run.interrupt_kind ?? null,
     failureCode: run.failure_code ?? reply.failureCode,
-    approval: run.state === 'waiting_for_approval' ? reply.approval : undefined,
+    taskList: run.task_list ?? reply.taskList,
+    approval: keepApproval ? reply.approval : undefined,
+  };
+}
+
+/** 同步委派子代理状态更新。 */
+export function applySubagentState(reply: Reply, run: RunSummary): Reply {
+  const existing = reply.subagents.find((s) => s.id === run.id);
+  const nextItem: SubagentReply = existing
+    ? {
+        ...existing,
+        state: run.state,
+        failureCode: run.failure_code ?? existing.failureCode,
+        interruptKind: run.interrupt_kind ?? null,
+        name: run.display_name || existing.name,
+      }
+    : {
+        id: run.id,
+        agentId: run.agent_id ?? null,
+        name: run.display_name || 'AI员工',
+        state: run.state,
+        failureCode: run.failure_code ?? null,
+        interruptKind: run.interrupt_kind ?? null,
+        answer: '',
+        reasoning: '',
+        calls: [],
+      };
+  return {
+    ...reply,
+    subagents: existing
+      ? reply.subagents.map((s) => (s.id === run.id ? nextItem : s))
+      : [...reply.subagents, nextItem],
+  };
+}
+
+/** 合并子代理的实时协议帧（思考、正文、工具调用）。 */
+export function applySubagentFrame(reply: Reply, childRunId: string, { event }: RunFrame): Reply {
+  const existing = reply.subagents.find((s) => s.id === childRunId);
+  if (!existing) return reply;
+  let updated = existing;
+  if (event.type === EventType.TEXT_MESSAGE_CONTENT) {
+    updated = { ...existing, answer: existing.answer + event.delta };
+  } else if (event.type === EventType.REASONING_MESSAGE_CONTENT) {
+    updated = { ...existing, reasoning: existing.reasoning + event.delta };
+  } else if (event.type === EventType.ACTIVITY_SNAPSHOT && event.activityType === 'y-point.call') {
+    const call = event.content as unknown as CallActivity;
+    const has = existing.calls.some((c) => c.toolCallId === call.toolCallId);
+    updated = {
+      ...existing,
+      calls: has
+        ? existing.calls.map((c) => (c.toolCallId === call.toolCallId ? call : c))
+        : [...existing.calls, call],
+    };
+  }
+  if (updated === existing) return reply;
+  return {
+    ...reply,
+    subagents: reply.subagents.map((s) => (s.id === childRunId ? updated : s)),
   };
 }
 
@@ -196,10 +402,10 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
   const next = { ...reply, cursor: sequence };
   switch (event.type) {
     case EventType.RUN_STARTED:
-      // 审批恢复会开启新的协议运行，之前的中断随之失效
       return {
         ...next,
         state: 'running',
+        interruptKind: null,
         approval: undefined,
         startedAt: next.startedAt ?? event.timestamp,
       };
@@ -209,10 +415,16 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
         return {
           ...next,
           state,
-          approval: state === 'waiting_for_approval' ? next.approval : undefined,
+          approval: state === 'interrupted' ? next.approval : undefined,
         };
       }
-      return isCallActivity(event) ? upsertCall(next, event.messageId, event.content) : next;
+      if (event.activityType === 'y-point.tasks') {
+        return { ...next, taskList: event.content as unknown as TaskListSnapshot };
+      }
+      if (event.activityType === 'y-point.call') {
+        return upsertCall(next, event.messageId, event.content);
+      }
+      return next;
     case EventType.REASONING_MESSAGE_START:
       if (next.steps.some((s) => s.id === event.messageId)) return next;
       return {
@@ -230,7 +442,6 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
         ),
       };
     case EventType.TEXT_MESSAGE_START:
-      // 新的文本先当作回答预览；若随后发起工具调用，则它只是过程中的说明
       if (next.steps.some((s) => s.id === event.messageId)) {
         return { ...next, answerId: event.messageId };
       }
@@ -258,13 +469,34 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
     case EventType.RUN_FINISHED: {
       const outcome = event.outcome;
       if (outcome?.type === 'interrupt') {
+        if (isDelegationInterruptEvent(event)) {
+          // 子代理委派挂起由系统自动唤醒，保持运行中展示，不弹审批卡片
+          return { ...next, state: 'running', interruptKind: 'delegation', approval: undefined };
+        }
         const [interrupt] = outcome.interrupts;
-        const { actions } = interrupt.metadata as { actions: Approval['actions'] };
-        return { ...next, state: 'waiting_for_approval', approval: { id: interrupt.id, actions } };
+        const meta = (interrupt.metadata ?? {}) as {
+          actions?: ApprovalAction[];
+          allowed_scopes?: ApprovalScope[];
+          question?: AskUserQuestion;
+        };
+        const isQuestion = interrupt.reason === 'user_question' || Boolean(meta.question);
+        return {
+          ...next,
+          state: 'interrupted',
+          interruptKind: isQuestion ? 'user_question' : 'tool_approval',
+          approval: {
+            id: interrupt.id,
+            kind: isQuestion ? 'user_question' : 'tool_approval',
+            actions: meta.actions ?? [],
+            allowedScopes: meta.allowed_scopes?.length ? meta.allowed_scopes : ['once'],
+            question: meta.question,
+          },
+        };
       }
       return {
         ...next,
         state: outcome?.type === 'cancelled' ? 'cancelled' : 'completed',
+        interruptKind: null,
         approval: undefined,
       };
     }
@@ -273,6 +505,7 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
         ...next,
         state: event.code && TIMEOUT_CODES.has(event.code) ? 'timed_out' : 'failed',
         failureCode: event.code ?? null,
+        interruptKind: null,
         approval: undefined,
       };
     default:
@@ -285,7 +518,7 @@ export const isDelta = ({ event }: RunFrame) =>
   event.type === EventType.TEXT_MESSAGE_CONTENT ||
   event.type === EventType.REASONING_MESSAGE_CONTENT;
 
-/** 整轮运行是否已到达终态帧（审批中断仅暂停当前协议流，不属于运行终态）。 */
+/** 整轮运行是否已到达终态帧（中断仅暂停当前协议流，不属于运行终态）。 */
 export const isTerminalFrame = ({ event }: RunFrame) =>
   event.type === EventType.RUN_ERROR ||
   (event.type === EventType.RUN_FINISHED && event.outcome?.type !== 'interrupt');

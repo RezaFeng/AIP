@@ -1,5 +1,5 @@
 import type { AGUIEvent } from '@ag-ui/core';
-import type { RunFrame, RunStreamEvent, RunSummary } from './chat';
+import type { RunStreamEvent, RunSummary } from './chat';
 
 export interface SseMessage {
   id?: string;
@@ -81,15 +81,15 @@ export async function* parseSseStream(
 function parseSequence(id: string | undefined, runId: string): number {
   const prefix = `${runId}:`;
   const raw = String(id ?? '');
-  if (!raw.startsWith(prefix)) throw new Error('AG-UI 事件标识不匹配');
+  if (!raw.startsWith(prefix)) throw new Error('事件标识不匹配');
   const value = raw.slice(prefix.length);
-  if (!/^[1-9]\d*$/.test(value)) throw new Error('AG-UI 事件游标无效');
+  if (!/^[1-9]\d*$/.test(value)) throw new Error('事件游标无效');
   const sequence = Number(value);
-  if (!Number.isSafeInteger(sequence)) throw new Error('AG-UI 事件游标无效');
+  if (!Number.isSafeInteger(sequence)) throw new Error('事件游标无效');
   return sequence;
 }
 
-/** 解析运行 SSE：支持标准协议帧与 y-point.run-state / y-point.resource 持久通知。 */
+/** 解析运行 SSE：支持标准协议帧、run-state / resource 通知以及子代理多路复用事件。 */
 export async function* readRunStream(
   body: ReadableStream<Uint8Array>,
   runId: string,
@@ -108,16 +108,36 @@ export async function* readRunStream(
     if (msg.event === 'y-point.resource') {
       const payload = JSON.parse(msg.data) as { artifactId?: string };
       yield { kind: 'resource', artifactId: payload.artifactId };
+      continue;
     }
-  }
-}
-
-/** 解析 AG-UI POST 响应 SSE：仅取标准协议帧，游标来自 id「业务运行ID:序号」。 */
-export async function* readRunFrames(
-  body: ReadableStream<Uint8Array>,
-  runId: string,
-): AsyncGenerator<RunFrame> {
-  for await (const item of readRunStream(body, runId)) {
-    if (item.kind === 'frame') yield item.frame;
+    if (msg.event === 'y-point.subagent-state') {
+      yield { kind: 'subagent-state', run: JSON.parse(msg.data) as RunSummary };
+      continue;
+    }
+    if (msg.event === 'y-point.subagent-frame') {
+      const payload = JSON.parse(msg.data) as {
+        runId?: string;
+        sequence?: number;
+        event?: AGUIEvent;
+      };
+      if (
+        typeof payload.runId === 'string' &&
+        typeof payload.sequence === 'number' &&
+        payload.event
+      ) {
+        yield {
+          kind: 'subagent-frame',
+          runId: payload.runId,
+          frame: { sequence: payload.sequence, event: payload.event },
+        };
+      }
+      continue;
+    }
+    if (msg.event === 'y-point.subagent-resource') {
+      const payload = JSON.parse(msg.data) as { runId?: string; artifactId?: string };
+      if (typeof payload.runId === 'string') {
+        yield { kind: 'subagent-resource', runId: payload.runId, artifactId: payload.artifactId };
+      }
+    }
   }
 }

@@ -174,7 +174,12 @@ function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
   const finished = terminalStates.has(reply.state);
   const parts: NonNullable<Exclude<ThreadMessageLike['content'], string>[number]>[] = [];
 
-  if (processSteps(reply).length > 0 || (finished && reply.elapsedMs !== undefined)) {
+  if (
+    processSteps(reply).length > 0 ||
+    reply.subagents.length > 0 ||
+    Boolean(reply.taskList?.items?.length) ||
+    (finished && reply.elapsedMs !== undefined)
+  ) {
     parts.push({
       type: 'data-y-point-process',
       id: `process-${reply.runId}`,
@@ -221,6 +226,7 @@ function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
 function extractAppendPayload(
   msg: Pick<AppendMessage, 'content' | 'attachments'>,
   modelId: number | undefined,
+  mentionedAgentIds: number[],
 ): { input: ChatInput; attachments: FileRef[] } {
   const text = msg.content
     .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
@@ -251,7 +257,15 @@ function extractAppendPayload(
     });
   }
 
-  return { input: { text, modelId, files }, attachments };
+  return {
+    input: {
+      text,
+      modelId,
+      files,
+      ...(mentionedAgentIds.length > 0 ? { mentionedAgentIds } : {}),
+    },
+    attachments,
+  };
 }
 
 interface Options {
@@ -261,6 +275,7 @@ interface Options {
   running: boolean;
   sendDisabled?: boolean;
   modelId: number | null;
+  mentionedAgentIds: number[];
   onNew: (input: ChatInput, attachments: FileRef[]) => Promise<void>;
   onEdit: (turn: Turn, text: string) => void;
   onReload: (turn: Turn) => void;
@@ -275,6 +290,7 @@ export function useYPointRuntime({
   running,
   sendDisabled = false,
   modelId,
+  mentionedAgentIds,
   onNew,
   onEdit,
   onReload,
@@ -285,11 +301,13 @@ export function useYPointRuntime({
   const liveReply = useLiveRuns((s) => (sessionId ? s.runs[sessionId] : undefined));
 
   const modelIdRef = useRef(modelId);
+  const mentionedRef = useRef(mentionedAgentIds);
   const onNewRef = useRef(onNew);
   useEffect(() => {
     modelIdRef.current = modelId;
+    mentionedRef.current = mentionedAgentIds;
     onNewRef.current = onNew;
-  }, [modelId, onNew]);
+  }, [modelId, mentionedAgentIds, onNew]);
 
   const messages = useMemo(
     () => buildChatEntries(turns, liveReply, entryCache),
@@ -307,6 +325,7 @@ export function useYPointRuntime({
       const { input, attachments: optimisticFiles } = extractAppendPayload(
         msg,
         modelIdRef.current ?? undefined,
+        mentionedRef.current,
       );
       attachments.reset();
       try {

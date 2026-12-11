@@ -1,7 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { agentApi, type ThinkingMode } from '@/api/agents';
 import { useUiStore, type ReasoningStrength } from '@/layouts/uiStore';
-import { chatKeys, useAgentDetail, type AgentSummary } from './queries';
+import { chatKeys, useDefaultAgent } from './queries';
 
 export type ReasoningLevel = 'auto' | 'off' | ReasoningStrength;
 
@@ -17,28 +17,33 @@ const modeOf = (level: ReasoningLevel): ThinkingMode =>
   level === 'auto' ? 'auto' : level === 'off' ? 'disabled' : 'enabled';
 
 /**
- * 推理等级：y-point 只在智能体上提供 自动 / 开启 / 关闭。
- * 强度（低/中/高）暂为前端偏好，选择任一强度即对应“开启”。共享来的智能体只读。
+ * 推理等级：读取系统默认主控助手的 thinking_mode；管理员可持久化更新，普通用户只读展示。
  */
-export function useReasoning(agent: AgentSummary) {
+export function useReasoning() {
   const client = useQueryClient();
-  const { data: detail } = useAgentDetail(agent);
-  const strength = useUiStore((s) => s.reasoningStrength[agent.id] ?? 'high');
+  const { data: defaultAgent } = useDefaultAgent();
+  const agentId = defaultAgent?.id ?? 0;
+  const strength = useUiStore((s) => s.reasoningStrength[agentId] ?? 'high');
   const setStrength = useUiStore((s) => s.setReasoningStrength);
+  const config = defaultAgent?.config;
 
-  const level: ReasoningLevel | undefined = detail
-    ? { auto: 'auto' as const, disabled: 'off' as const, enabled: strength }[detail.thinking_mode]
+  const level: ReasoningLevel | undefined = config
+    ? { auto: 'auto' as const, disabled: 'off' as const, enabled: strength }[config.thinking_mode]
     : undefined;
 
   const change = async (next: ReasoningLevel) => {
-    if (!detail) return;
-    if (next !== 'auto' && next !== 'off') setStrength(agent.id, next);
-    if (modeOf(next) === detail.thinking_mode) return;
-    client.setQueryData(
-      chatKeys.agent(agent.id),
-      await agentApi.update(detail, { thinking_mode: modeOf(next) }),
-    );
+    if (!defaultAgent?.can_edit || !config) return;
+    if (next !== 'auto' && next !== 'off') setStrength(agentId, next);
+    if (modeOf(next) === config.thinking_mode) return;
+    const updated = await agentApi.updateDefaultAgent(defaultAgent.version ?? 1, {
+      thinking_mode: modeOf(next),
+    });
+    client.setQueryData(chatKeys.defaultAgent, {
+      ...defaultAgent,
+      version: updated.version,
+      config: updated,
+    });
   };
 
-  return { level, editable: Boolean(detail), change };
+  return { level, editable: Boolean(defaultAgent?.can_edit && config), change };
 }

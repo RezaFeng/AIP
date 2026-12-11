@@ -16,7 +16,6 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
-import type { AgentSummary } from './queries';
 import { reasoningLabels, useReasoning, type ReasoningLevel } from './reasoning';
 
 export interface ModelOption {
@@ -28,7 +27,6 @@ export interface ModelOption {
 }
 
 interface Props {
-  agent: AgentSummary;
   models: ModelOption[];
   modelId?: number;
   onModelChange: (id: number) => void;
@@ -38,8 +36,8 @@ interface Props {
 const levels: ReasoningLevel[] = ['auto', 'off', 'low', 'medium', 'high'];
 
 /** 输入框右下角：模型与推理等级两级菜单，按钮显示“模型 · 推理等级”。 */
-export function ModelPicker({ agent, models, modelId, onModelChange, disabled }: Props) {
-  const reasoning = useReasoning(agent);
+export function ModelPicker({ models, modelId, onModelChange, disabled }: Props) {
+  const reasoning = useReasoning();
   const current = models.find((m) => m.id === modelId);
   const [open, setOpen] = useState(false);
 
@@ -117,7 +115,7 @@ export function ModelPicker({ agent, models, modelId, onModelChange, disabled }:
           <DropdownMenuSubTrigger disabled={!reasoning.editable} className="justify-between gap-3">
             <span>推理等级</span>
             <span className="text-xs text-muted-foreground">
-              {reasoning.level ? reasoningLabels[reasoning.level] : '跟随 AI员工'}
+              {reasoning.level ? reasoningLabels[reasoning.level] : '默认'}
             </span>
           </DropdownMenuSubTrigger>
           <DropdownMenuSubContent className="w-40 max-w-[calc(100vw-1rem)]">

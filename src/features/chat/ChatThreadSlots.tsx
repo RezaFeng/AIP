@@ -1,19 +1,22 @@
 import { spring, useShouldReduceMotion, useTempoTransition } from '@animate-ui/react/utils/motion';
-import { Sparkles } from 'lucide-react';
+import { Sparkles, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { createContext, useContext } from 'react';
+import type { Agent, DefaultAgentSummary } from '@/api/agents';
 import type { ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
+import { Badge } from '@/components/ui/badge';
 import { ApprovalCard } from './ApprovalCard';
-import { isAssistant } from './assistant';
 import { ComposerStartControls } from './Composer';
 import { YPointAssistantMessage, YPointUserMessage } from './MessageList';
 import { ModelPicker, type ModelOption } from './ModelPicker';
-import type { AgentSummary } from './queries';
 import type { Approval } from './reply';
 import { ScrollToBottom } from './ScrollToBottom';
 
 export interface ChatComposerState {
-  agent?: AgentSummary;
+  defaultAgent?: DefaultAgentSummary;
+  employees: Agent[];
+  mentionedAgentIds: number[];
+  onToggleMention: (agentId: number) => void;
   models: ModelOption[];
   modelId?: number;
   onModelChange: (id: number) => void;
@@ -23,6 +26,9 @@ export interface ChatComposerState {
 }
 
 export const ChatComposerContext = createContext<ChatComposerState>({
+  employees: [],
+  mentionedAgentIds: [],
+  onToggleMention: () => undefined,
   models: [],
   onModelChange: () => undefined,
   running: false,
@@ -30,19 +36,17 @@ export const ChatComposerContext = createContext<ChatComposerState>({
 });
 
 function ChatWelcome() {
-  const { agent, isNewChat } = useContext(ChatComposerContext);
-  if (!isNewChat || !agent) return null;
+  const { defaultAgent, isNewChat } = useContext(ChatComposerContext);
+  if (!isNewChat) return null;
 
   return (
     <div className="mb-6 flex flex-col items-center gap-3 px-2 text-center">
       <h2 className="flex max-w-full items-center justify-center gap-2 text-xl font-semibold text-foreground sm:gap-3 sm:text-2xl">
         <Sparkles className="size-6 shrink-0 text-primary sm:size-7" />
-        <span>{isAssistant(agent) ? '嗨，我是你的专属AI' : agent.name}</span>
+        <span>嗨，我是你的专属AI</span>
       </h2>
-      {!isAssistant(agent) && (agent.welcome_message || agent.description) && (
-        <p className="max-w-lg text-sm text-muted-foreground">
-          {agent.welcome_message || agent.description}
-        </p>
+      {defaultAgent?.welcome_message && (
+        <p className="max-w-lg text-sm text-muted-foreground">{defaultAgent.welcome_message}</p>
       )}
     </div>
   );
@@ -54,40 +58,71 @@ function SessionScrollToBottom() {
 }
 
 function SessionComposerTop() {
-  const { pendingApproval } = useContext(ChatComposerContext);
+  const { pendingApproval, employees, mentionedAgentIds, onToggleMention } =
+    useContext(ChatComposerContext);
   const reduce = useShouldReduceMotion();
   const popTransition = useTempoTransition(spring.pop);
+  const selected = employees.filter((e) => mentionedAgentIds.includes(e.id));
 
   return (
-    <AnimatePresence initial={false}>
-      {pendingApproval && (
-        <motion.div
-          key={pendingApproval.id}
-          initial={reduce ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.985 }}
-          animate={reduce ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
-          exit={reduce ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.985 }}
-          transition={popTransition}
-          className="relative z-10 mb-2 origin-bottom"
-        >
-          <ApprovalCard approval={pendingApproval} />
-        </motion.div>
+    <>
+      <AnimatePresence initial={false}>
+        {pendingApproval && (
+          <motion.div
+            key={pendingApproval.id}
+            initial={reduce ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.985 }}
+            animate={reduce ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
+            exit={reduce ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.985 }}
+            transition={popTransition}
+            className="relative z-10 mb-2 origin-bottom"
+          >
+            <ApprovalCard approval={pendingApproval} />
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {selected.length > 0 && (
+        <div className="mb-2 flex flex-wrap items-center gap-1.5 px-1">
+          {selected.map((agent) => (
+            <Badge
+              key={agent.id}
+              variant="outline"
+              className="gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] pr-1.5 font-normal text-primary"
+            >
+              <span>@{agent.name}</span>
+              <button
+                type="button"
+                aria-label={`移除 ${agent.name}`}
+                onClick={() => onToggleMention(agent.id)}
+                className="cursor-pointer rounded-full p-0.5 hover:bg-primary/15"
+              >
+                <X className="size-3" />
+              </button>
+            </Badge>
+          ))}
+        </div>
       )}
-    </AnimatePresence>
+    </>
   );
 }
 
 function SessionComposerStart() {
-  const { agent, isNewChat } = useContext(ChatComposerContext);
-  if (!agent) return null;
-  return <ComposerStartControls agent={agent} showWorkspace={isNewChat} />;
+  const { employees, mentionedAgentIds, onToggleMention, isNewChat } =
+    useContext(ChatComposerContext);
+  return (
+    <ComposerStartControls
+      employees={employees}
+      mentionedAgentIds={mentionedAgentIds}
+      onToggleMention={onToggleMention}
+      showWorkspace={isNewChat}
+    />
+  );
 }
 
 function SessionComposerEnd() {
-  const { agent, models, modelId, onModelChange, running } = useContext(ChatComposerContext);
-  if (!agent) return null;
+  const { models, modelId, onModelChange, running } = useContext(ChatComposerContext);
   return (
     <ModelPicker
-      agent={agent}
       models={models}
       modelId={modelId}
       onModelChange={onModelChange}

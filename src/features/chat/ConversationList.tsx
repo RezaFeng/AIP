@@ -2,7 +2,6 @@ import { Highlight, HighlightItem } from '@animate-ui/react/primitives/effects/h
 import {
   Archive,
   ArrowLeft,
-  Bot,
   Ellipsis,
   LoaderCircle,
   MessageSquare,
@@ -12,17 +11,12 @@ import {
 import { Fragment, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
+import type { Session } from '@/api/chat';
 import { EmptyState } from '@/components/EmptyState';
 import { SearchInput } from '@/components/SearchInput';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { Button } from '@/components/ui/button';
-import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuSeparator,
-  ContextMenuTrigger,
-} from '@/components/ui/context-menu';
+import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from '@/components/ui/context-menu';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -33,10 +27,9 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { matchesKeyword } from '@/utils/search';
-import { isAssistant } from './assistant';
 import { useConversationMenu } from './conversationActions';
 import { useLiveRuns } from './liveRuns';
-import { useConversations, type Conversation } from './queries';
+import { useConversations } from './queries';
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -56,15 +49,15 @@ export function ConversationList() {
   const { data = [], isPending } = useConversations(archived);
   const menuFor = useConversationMenu();
 
-  const visible = data.filter((c) => matchesKeyword(keyword, c.session.title));
-  const open = ({ session }: Conversation) => navigate(`/chat/${session.agent_id}/${session.id}`);
+  const visible = data.filter((session) => matchesKeyword(keyword, session.title));
+  const open = (session: Session) => navigate(`/chat/${session.id}`);
 
-  const groups: { label: string; items: Conversation[] }[] = [];
-  for (const item of visible) {
-    const label = archived ? '已归档' : timeGroup(item.session.update_time);
+  const groups: { label: string; items: Session[] }[] = [];
+  for (const session of visible) {
+    const label = archived ? '已归档' : timeGroup(session.updated_at);
     const existing = groups.find((g) => g.label === label);
-    if (existing) existing.items.push(item);
-    else groups.push({ label, items: [item] });
+    if (existing) existing.items.push(session);
+    else groups.push({ label, items: [session] });
   }
 
   return (
@@ -132,13 +125,9 @@ export function ConversationList() {
                   <div className="px-2 py-1 text-xs font-medium text-[var(--nw-text-tertiary)]">
                     {group.label}
                   </div>
-                  {group.items.map((item) => {
-                    const { session, agent } = item;
+                  {group.items.map((session) => {
                     const active = session.id === sessionId;
                     const menuItems = menuFor(session);
-                    const titleText = isAssistant(agent)
-                      ? session.title
-                      : `${agent.name} · ${session.title}`;
 
                     return (
                       <ContextMenu key={session.id}>
@@ -157,17 +146,14 @@ export function ConversationList() {
                           >
                             <button
                               type="button"
-                              title={titleText}
-                              onClick={() => open(item)}
+                              title={session.title}
+                              onClick={() => open(session)}
                               className={cn(
                                 'flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-2 pr-8 pl-2 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring',
                                 active ? 'font-medium text-[var(--nw-type-accent)]' : 'font-normal',
                               )}
                             >
-                              <ConversationIcon
-                                sessionId={session.id}
-                                assistant={isAssistant(agent)}
-                              />
+                              <ConversationIcon sessionId={session.id} />
                               <span className="min-w-0 flex-1 truncate">{session.title}</span>
                             </button>
 
@@ -204,13 +190,13 @@ export function ConversationList() {
                         <ContextMenuContent>
                           {menuItems.map((m, idx) => (
                             <Fragment key={m.key}>
-                              {m.destructive && idx > 0 && <ContextMenuSeparator />}
-                              <ContextMenuItem
+                              {m.destructive && idx > 0 && <DropdownMenuSeparator />}
+                              <DropdownMenuItem
                                 variant={m.destructive ? 'destructive' : 'default'}
                                 onClick={m.onSelect}
                               >
                                 {m.label}
-                              </ContextMenuItem>
+                              </DropdownMenuItem>
                             </Fragment>
                           ))}
                         </ContextMenuContent>
@@ -245,10 +231,10 @@ export function ConversationList() {
   );
 }
 
-/** 会话图标：回答进行中显示加载圈，等待审批显示提醒，其余按智能体类型区分。 */
-function ConversationIcon({ sessionId, assistant }: { sessionId: string; assistant: boolean }) {
+/** 对话图标：回答进行中显示加载圈，等待审批显示提醒，其余显示对话图标。 */
+function ConversationIcon({ sessionId }: { sessionId: string }) {
   const state = useLiveRuns((s) => s.runs[sessionId]?.state);
-  if (state === 'waiting_for_approval') {
+  if (state === 'interrupted') {
     return (
       <ShieldAlert className="size-4 shrink-0 text-[var(--nw-warning)]" aria-label="等待你的确认" />
     );
@@ -261,11 +247,7 @@ function ConversationIcon({ sessionId, assistant }: { sessionId: string; assista
       />
     );
   }
-  return assistant ? (
-    <MessageSquare className="size-4 shrink-0 text-muted-foreground" />
-  ) : (
-    <Bot className="size-4 shrink-0 text-muted-foreground" />
-  );
+  return <MessageSquare className="size-4 shrink-0 text-muted-foreground" />;
 }
 
 function Placeholder({ label }: { label: string }) {

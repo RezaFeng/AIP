@@ -1,6 +1,6 @@
 import { useAui, useAuiState } from '@assistant-ui/react';
 import {
-  Blocks,
+  AtSign,
   Bot,
   ChevronDown,
   Folder,
@@ -19,8 +19,8 @@ import {
   type ChangeEvent,
   type RefObject,
 } from 'react';
-import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
+import type { Agent } from '@/api/agents';
 import { breakpoints } from '@/app/breakpoints';
 import { Button } from '@/components/ui/button';
 import {
@@ -39,14 +39,11 @@ import {
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { cn } from '@/lib/utils';
-import { isAssistant } from './assistant';
-import { useAgentCapabilities, useChatAgents, type AgentSummary } from './queries';
 
 export const ACCEPT = '.txt,.md,.pdf,.docx,.xlsx,.pptx,.png,.jpg,.jpeg';
 export const MAX_FILES = 5;
 const COMPACT_WORKSPACE_WIDTH = 480;
 
-/** 监听输入区容器宽度，窄容器内自动把工作区按钮收入 "+" 菜单。 */
 function useCompactContainer(
   anchorRef: RefObject<HTMLElement | null>,
   maxWidth: number,
@@ -76,12 +73,16 @@ function useCompactContainer(
   return compact;
 }
 
-/** 官方 Thread 输入框左侧通用操作区：+ 菜单（含多文件选择）与可选工作区按钮。 */
+/** 输入框左侧通用操作区：+ 菜单、@ AI员工 选择器与可选工作区按钮。 */
 export function ComposerStartControls({
-  agent,
+  employees,
+  mentionedAgentIds,
+  onToggleMention,
   showWorkspace = false,
 }: {
-  agent: AgentSummary;
+  employees: Agent[];
+  mentionedAgentIds: number[];
+  onToggleMention: (agentId: number) => void;
   showWorkspace?: boolean;
 }) {
   const aui = useAui();
@@ -108,12 +109,19 @@ export function ComposerStartControls({
   };
 
   return (
-    <div ref={controlsRef} className="flex shrink-0 items-center gap-2">
+    <div ref={controlsRef} className="flex shrink-0 items-center gap-1.5">
       <input ref={pickerRef} type="file" accept={ACCEPT} multiple hidden onChange={pick} />
       <ComposerPlusMenu
-        agent={agent}
+        employees={employees}
+        mentionedAgentIds={mentionedAgentIds}
+        onToggleMention={onToggleMention}
         onPickFiles={openFilePicker}
         showWorkspace={Boolean(showWorkspace && compactWorkspace)}
+      />
+      <MentionAgentPicker
+        employees={employees}
+        mentionedAgentIds={mentionedAgentIds}
+        onToggleMention={onToggleMention}
       />
       {showWorkspace && !compactWorkspace && (
         <Button
@@ -133,19 +141,80 @@ export function ComposerStartControls({
   );
 }
 
-/** “+”菜单：附件与 AI员工可用；技能/连接器只读展示当前 AI员工的配置；其余为占位。 */
+/** 快捷 @ AI员工 下拉选择器：支持单轮多选，选后以药丸展示于输入框顶部。 */
+const MentionAgentPicker = memo(function MentionAgentPicker({
+  employees,
+  mentionedAgentIds,
+  onToggleMention,
+}: {
+  employees: Agent[];
+  mentionedAgentIds: number[];
+  onToggleMention: (agentId: number) => void;
+}) {
+  const count = mentionedAgentIds.length;
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        render={
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label="调用 AI员工"
+            className={cn(
+              'h-8 gap-1 px-2 text-xs font-normal',
+              count > 0
+                ? 'bg-[var(--nw-primary-subtle)] text-primary hover:bg-[var(--nw-primary-subtle)] hover:text-primary'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+          />
+        }
+      >
+        <AtSign className="size-3.5" />
+        <span>AI员工{count > 0 ? `（${count}）` : ''}</span>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent
+        side="top"
+        align="start"
+        className="max-h-72 w-56 max-w-[calc(100vw-1rem)]"
+      >
+        <DropdownMenuGroup>
+          <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
+            本轮指定协作的 AI员工
+          </DropdownMenuLabel>
+        </DropdownMenuGroup>
+        <DropdownMenuSeparator />
+        {employees.length === 0 ? (
+          <DropdownMenuItem disabled>暂无已启用的 AI员工</DropdownMenuItem>
+        ) : (
+          employees.map((employee) => (
+            <DropdownMenuCheckboxItem
+              key={employee.id}
+              checked={mentionedAgentIds.includes(employee.id)}
+              onCheckedChange={() => onToggleMention(employee.id)}
+            >
+              <span className="truncate">{employee.name}</span>
+            </DropdownMenuCheckboxItem>
+          ))
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+});
+
 const ComposerPlusMenu = memo(function ComposerPlusMenu({
-  agent,
+  employees,
+  mentionedAgentIds,
+  onToggleMention,
   onPickFiles,
   showWorkspace,
 }: {
-  agent: AgentSummary;
+  employees: Agent[];
+  mentionedAgentIds: number[];
+  onToggleMention: (agentId: number) => void;
   onPickFiles: () => void;
   showWorkspace?: boolean;
 }) {
-  const navigate = useNavigate();
-  const { data: agents } = useChatAgents();
-  const capabilities = useAgentCapabilities(agent.id, !agent.shared && !isAssistant(agent));
   const confirmTools = useUiStore((s) => s.confirmTools);
   const toggleConfirmTools = useUiStore((s) => s.toggleConfirmTools);
   const pending = () => toast.info('暂未开放');
@@ -188,88 +257,30 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
         <DropdownMenuSub>
           <DropdownMenuSubTrigger>
             <Bot className="size-4" />
-            AI员工
+            @AI员工
           </DropdownMenuSubTrigger>
           <DropdownMenuSubContent className="max-h-64 w-48 max-w-[calc(100vw-1rem)]">
-            {[
-              ...(agents?.assistant
-                ? [{ id: agents.assistant.id, label: '南枢助手（通用）' }]
-                : []),
-              ...(agents?.employees ?? []).map((e) => ({ id: e.id, label: e.name })),
-            ].map((item) => {
-              const active = item.id === agent.id;
-              return (
-                <DropdownMenuItem
-                  key={item.id}
-                  aria-current={active ? 'true' : undefined}
-                  className={cn(
-                    'justify-between gap-2',
-                    active &&
-                      'bg-[var(--nw-nav-active-bg)] font-medium text-primary focus:bg-[var(--nw-nav-active-bg)] focus:text-primary focus:**:text-primary data-highlighted:bg-[var(--nw-nav-active-bg)] data-highlighted:text-primary',
-                  )}
-                  onClick={() => {
-                    if (!active) navigate(`/chat?agent=${item.id}`);
-                  }}
-                >
-                  <span className="truncate">{item.label}</span>
-                  {active && (
-                    <span
-                      aria-hidden="true"
-                      className="size-1.5 shrink-0 rounded-full bg-primary"
-                    />
-                  )}
-                </DropdownMenuItem>
-              );
-            })}
-          </DropdownMenuSubContent>
-        </DropdownMenuSub>
-        <DropdownMenuSub>
-          <DropdownMenuSubTrigger>
-            <Blocks className="size-4" />
-            技能
-          </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-64 w-60 max-w-[calc(100vw-1rem)]">
-            <DropdownMenuGroup>
-              <DropdownMenuLabel className="flex items-center justify-between gap-2 text-xs font-normal text-muted-foreground">
-                <span>当前 AI员工技能</span>
-                <span className="text-[var(--nw-text-tertiary)]">按对话勾选暂未开放</span>
-              </DropdownMenuLabel>
-            </DropdownMenuGroup>
-            <DropdownMenuSeparator />
-            {capabilities?.skills.length ? (
-              capabilities.skills.map((name) => (
-                <DropdownMenuItem key={name} disabled>
-                  <span className="truncate">{name}</span>
-                </DropdownMenuItem>
-              ))
+            {employees.length === 0 ? (
+              <DropdownMenuItem disabled>暂无已启用的 AI员工</DropdownMenuItem>
             ) : (
-              <DropdownMenuItem disabled>未配置技能</DropdownMenuItem>
+              employees.map((employee) => (
+                <DropdownMenuCheckboxItem
+                  key={employee.id}
+                  checked={mentionedAgentIds.includes(employee.id)}
+                  onCheckedChange={() => onToggleMention(employee.id)}
+                >
+                  <span className="truncate">{employee.name}</span>
+                </DropdownMenuCheckboxItem>
+              ))
             )}
           </DropdownMenuSubContent>
         </DropdownMenuSub>
         <DropdownMenuSub>
           <DropdownMenuSubTrigger>
             <Plug className="size-4" />
-            连接器
+            工具审批
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-64 w-60 max-w-[calc(100vw-1rem)]">
-            <DropdownMenuGroup>
-              <DropdownMenuLabel className="flex items-center justify-between gap-2 text-xs font-normal text-muted-foreground">
-                <span>当前 AI员工连接器</span>
-                <span className="text-[var(--nw-text-tertiary)]">按对话勾选暂未开放</span>
-              </DropdownMenuLabel>
-            </DropdownMenuGroup>
-            <DropdownMenuSeparator />
-            {capabilities?.connectors.length ? (
-              capabilities.connectors.map((name) => (
-                <DropdownMenuItem key={name} disabled>
-                  <span className="truncate">{name}</span>
-                </DropdownMenuItem>
-              ))
-            ) : (
-              <DropdownMenuItem disabled>未配置连接器</DropdownMenuItem>
-            )}
-            <DropdownMenuSeparator />
+          <DropdownMenuSubContent className="w-48 max-w-[calc(100vw-1rem)]">
             <DropdownMenuCheckboxItem checked={confirmTools} onCheckedChange={toggleConfirmTools}>
               调用工具前都确认
             </DropdownMenuCheckboxItem>
