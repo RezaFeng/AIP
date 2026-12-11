@@ -1295,13 +1295,13 @@ async def list_pending_filenames_by_runs(db: AsyncSession, owner_id: int, run_id
     return by_run
 
 
-async def list_ready_deliverables_by_runs(db: AsyncSession, run_ids: Sequence[str]) -> dict[str, list[dict[str, str]]]:
-    """供 sessions/delegation 汇总子代理已发布交付物。"""
+async def list_ready_deliverables_by_runs(db: AsyncSession, run_ids: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
+    """供 sessions/delegation 汇总子代理已发布交付物（含类型与体积决策元信息）。"""
     if not run_ids:
         return {}
     rows = (
         await db.execute(
-            select(Artifact.run_id, Artifact.id, Artifact.filename)
+            select(Artifact.run_id, Artifact.id, Artifact.filename, Artifact.media_type, Artifact.byte_size)
             .where(
                 Artifact.run_id.in_(run_ids),
                 Artifact.source == ArtifactOrigin.GENERATED,
@@ -1311,10 +1311,17 @@ async def list_ready_deliverables_by_runs(db: AsyncSession, run_ids: Sequence[st
             .order_by(Artifact.create_time, Artifact.id)
         )
     ).all()
-    by_run: dict[str, list[dict[str, str]]] = {}
+    by_run: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         if row.run_id is not None:
-            by_run.setdefault(row.run_id, []).append({"artifact_id": row.id, "filename": row.filename})
+            by_run.setdefault(row.run_id, []).append(
+                {
+                    "artifact_id": row.id,
+                    "filename": row.filename,
+                    "media_type": row.media_type,
+                    "byte_size": int(row.byte_size or 0),
+                }
+            )
     return by_run
 
 

@@ -14,12 +14,17 @@ from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptKind, RunCallKind, RunEventType, RunState, RunTriggerSource
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
+from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunEvent
 from app.services.harness.engine import execute_text_run
 from app.services.runs.events import append_reasoning_delta, append_text_delta, append_tool_event
 from app.services.runs.lifecycle import claim_run, complete_run, create_run, enqueue_run_steering
 from app.services.runs.streaming.ag_ui import RunProjection
-from app.services.sessions.delegation import make_read_delivery_tool, make_send_message_to_subagent_tool
+from app.services.sessions.delegation import (
+    make_read_delivery_tool,
+    make_send_message_to_subagent_tool,
+    provide_session_subagent_context,
+)
 from app.services.tools.execution import (
     build_tool_event_preview,
     extract_stored_result_artifact_id,
@@ -569,18 +574,37 @@ async def test_lead_run_auto_receives_session_subagent_context(tmp_path: Path) -
             )
             child2 = await claim_run(db, child2.id)
             assert child2.lease_token is not None
-            await complete_run(db, child2.id, child2.lease_token, final_text="用户追问后补充确认：滞纳金按日万分之三计算。")
+            await complete_run(db, child2.id, child2.lease_token, final_text="已确认滞纳金条款：按日万分之三计算。")
+
+            long_middle = "详细条款逐条核对说明。" * 180
+            child3_answer = f"综合核对背景。\n{long_middle}\n最终修订结论：违约金上限下调至 15%，滞纳金按日万分之三计算。"
+            assert len(child3_answer) > 1800
+            child3 = await create_run(
+                db,
+                2,
+                session_id=session_id,
+                parent_run_id=main1_id,
+                thread_id=shared_thread_id,
+                trigger_source=RunTriggerSource.USER_DIRECT.value,
+                display_name="法务专员",
+                model_id=1,
+                input_text="把违约金上限下调到 15% 并输出修订稿",
+                request_key=f"ctx-c3-{uuid4().hex[:8]}",
+            )
+            child3 = await claim_run(db, child3.id)
+            assert child3.lease_token is not None
+            await complete_run(db, child3.id, child3.lease_token, final_text=child3_answer)
             deliverable_id = str(uuid4())
             db.add(
                 Artifact(
                     id=deliverable_id,
                     owner_id=2,
-                    run_id=child2.id,
+                    run_id=child3.id,
                     source=ArtifactOrigin.GENERATED,
                     state=ArtifactState.READY,
                     filename="revised_contract_review.md",
                     media_type="text/markdown",
-                    byte_size=128,
+                    byte_size=2048,
                     sha256="a" * 64,
                     storage_key=f"test/{deliverable_id}/revised_contract_review.md",
                     status=1,
@@ -592,13 +616,13 @@ async def test_lead_run_auto_receives_session_subagent_context(tmp_path: Path) -
         main2_resp = await client.post(
             f"/api/v2/sessions/{session_id}/runs",
             headers={**owner_headers, "Idempotency-Key": str(uuid4())},
-            json={"input_text": "请结合法务专员最新讨论的结论继续汇总。"},
+            json={"input_text": "继续整理最终合同评审结论。"},
         )
         assert main2_resp.status_code == 201
         main2_id = main2_resp.json()["id"]
 
         lead_model = ResilientScriptedChatModel(
-            responses=[AIMessage(content="已结合法务专员关于滞纳金按日万分之三的最新结论完成汇总。")],
+            responses=[AIMessage(content="已结合法务专员最新修订结论完成汇总。")],
             seen_messages=[],
         )
         ran_main2 = await execute_text_run(env.sessions, main2_id, lead_model, checkpoint)
@@ -606,9 +630,107 @@ async def test_lead_run_auto_receives_session_subagent_context(tmp_path: Path) -
         assert len(lead_model.seen_messages) == 1
         seen_text = "\n".join(str(msg.content) for msg in lead_model.seen_messages[0])
         assert "法务专员" in seen_text
+        assert "新增用户直聊轮次=2" in seen_text
         assert "补充核查滞纳金" in seen_text
-        assert "滞纳金按日万分之三计算" in seen_text
-        assert "含用户直接补充 1 轮" in seen_text
-        assert "revised_contract_review.md" in seen_text
+        assert "把违约金上限下调到 15% 并输出修订稿" in seen_text
+        assert "最终修订结论：违约金上限下调至 15%，滞纳金按日万分之三计算。" in seen_text
+        assert "revised_contract_review.md | text/markdown | 2.0 KB" in seen_text
         assert deliverable_id in seen_text
-        assert "主对话后，用户已与该子代理直接补充沟通" in seen_text
+
+        # 主控第 3 轮前没有任何新增子代理直聊 -> 严格增量，返回空，杜绝重复注入污染主线程 checkpoint
+        main3_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "帮我把标题改得更正式一点"},
+        )
+        assert main3_resp.status_code == 201
+        main3_id = main3_resp.json()["id"]
+        async with env.sessions() as db:
+            main3_row = await db.get(AgentRun, main3_id)
+            assert main3_row is not None
+            model_row = await db.get(ModelCatalog, 1)
+            no_delta = await provide_session_subagent_context(db, main3_row, catalog_model=model_row, resume=False)
+            assert no_delta == []
+
+
+@pytest.mark.anyio
+async def test_subagent_delta_context_folds_head_and_tail_when_over_budget(tmp_path: Path) -> None:
+    async with _env(tmp_path) as env:
+        client = env.client
+        owner_headers = env.auth("sub-owner")
+
+        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "超预算首尾折叠"})
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+
+        main1_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "首轮分析"},
+        )
+        assert main1_resp.status_code == 201
+        main1_id = main1_resp.json()["id"]
+
+        async with env.sessions.begin() as db:
+            main1 = await claim_run(db, main1_id)
+            assert main1.lease_token is not None
+            child1 = await create_run(
+                db,
+                2,
+                session_id=session_id,
+                parent_run_id=main1_id,
+                thread_id=None,
+                display_name="架构师",
+                model_id=1,
+                input_text="分析架构",
+                request_key=f"fold-c1-{uuid4().hex[:8]}",
+            )
+            shared_thread_id = child1.thread_id
+            child1 = await claim_run(db, child1.id)
+            assert child1.lease_token is not None
+            await complete_run(db, child1.id, child1.lease_token, final_text="初版架构分析。")
+
+            huge_body = "中间详尽分析段落与数据明细。\n" * 1600
+            oversized_answer = f"开头核心概述：系统需按事件驱动解耦。\n\n{huge_body}\n\n结尾最终拍板结论：优先落地三阶段灰度方案。"
+            child2 = await create_run(
+                db,
+                2,
+                session_id=session_id,
+                parent_run_id=main1_id,
+                thread_id=shared_thread_id,
+                trigger_source=RunTriggerSource.USER_DIRECT.value,
+                display_name="架构师",
+                model_id=1,
+                input_text="输出详尽架构评审报告",
+                request_key=f"fold-c2-{uuid4().hex[:8]}",
+            )
+            child2_id = child2.id
+            child2 = await claim_run(db, child2_id)
+            assert child2.lease_token is not None
+            await complete_run(db, child2_id, child2.lease_token, final_text=oversized_answer)
+            await complete_run(db, main1_id, main1.lease_token, final_text="首轮完成。")
+
+        main2_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "基于架构师最新报告做决策"},
+        )
+        assert main2_resp.status_code == 201
+        main2_id = main2_resp.json()["id"]
+
+        async with env.sessions() as db:
+            main2_row = await db.get(AgentRun, main2_id)
+            assert main2_row is not None
+            small_window_model = ModelCatalog(id=99, provider_id=1, external_id="small", display_name="Small", context_window=8192)
+            contributions = await provide_session_subagent_context(
+                db,
+                main2_row,
+                catalog_model=small_window_model,
+                resume=False,
+            )
+            assert len(contributions) == 1
+            doc = contributions[0].documents[0]
+            assert doc.metadata["truncated"] is True
+            assert "开头核心概述：系统需按事件驱动解耦。" in doc.content
+            assert "结尾最终拍板结论：优先落地三阶段灰度方案。" in doc.content
+            assert f'read_delivery(run_id="{child2_id}"' in doc.content
