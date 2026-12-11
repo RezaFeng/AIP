@@ -25,7 +25,6 @@ from app.core.enums.model import (
 import app.db.session as db_session
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import ModelCallRecord
 from app.schemas.provider import ConnectionTestOut, ModelTestOut, ProbeCapability
 from app.services.providers.availability import record_model_availability
 from app.services.providers.client_pool import TransportProfile, get_provider_client_pool
@@ -158,36 +157,6 @@ def default_probe_capabilities_for_kind(model_kind: ModelKind | str) -> list[Pro
         ModelCapability.VISION,
         ModelCapability.STRUCTURED_OUTPUT,
     ]
-
-
-def record_probe_call(
-    db: AsyncSession,
-    *,
-    actor_id: int,
-    provider_id: int,
-    model: ModelCatalog,
-    call_type: str,
-    result: ModelTestOut,
-) -> ModelCallRecord:
-    """将单次探测结果持久化为 ModelCallRecord 诊断记录。"""
-    record = ModelCallRecord(
-        actor_id=actor_id,
-        provider_id=provider_id,
-        model_id=model.id,
-        external_id=model.external_id,
-        call_type=call_type,
-        available=result.available,
-        latency_ms=result.latency_ms,
-        ttft_ms=result.ttft_ms,
-        upstream_status_code=result.upstream_status_code,
-        failure=result.failure,
-        input_tokens=result.input_tokens,
-        output_tokens=result.output_tokens,
-        cached_input_tokens=result.cached_input_tokens,
-        reasoning_tokens=result.reasoning_tokens,
-    )
-    db.add(record)
-    return record
 
 
 async def probe_provider(provider: ProviderConnection, client: httpx.AsyncClient | None = None) -> ConnectionTestOut:
@@ -724,19 +693,8 @@ async def apply_probe_results_to_model(
     any_available = False
     first_failure_res: ModelTestOut | None = None
     discovered_dimensions: int | None = None
-    pending_records: list[tuple[int, ModelCallRecord]] = []
 
-    for idx, (cap, res, should_record) in enumerate(items):
-        if should_record:
-            rec = record_probe_call(
-                db,
-                actor_id=actor_id,
-                provider_id=provider_id,
-                model=model,
-                call_type=call_type_override or f"{cap}{call_type_suffix}",
-                result=res,
-            )
-            pending_records.append((idx, rec))
+    for _idx, (cap, res, _should_record) in enumerate(items):
         if res.available:
             any_available = True
             verified.add(str(cap))
@@ -746,18 +704,6 @@ async def apply_probe_results_to_model(
             verified.discard(str(cap))
         if not res.available and first_failure_res is None:
             first_failure_res = res
-
-    if pending_records:
-        await db.flush()
-        idx_to_rec = {idx: rec for idx, rec in pending_records}
-        last_recorded_id: int | None = None
-        for idx, (_cap, res, should_record) in enumerate(items):
-            if should_record and idx in idx_to_rec:
-                rec_id = idx_to_rec[idx].id
-                res.record_id = rec_id
-                last_recorded_id = rec_id
-            elif last_recorded_id is not None and res.record_id is None and res.latency_ms > 0:
-                res.record_id = last_recorded_id
 
     snapshot = availability_snapshot or (model.id, model.version)
     if any_available:

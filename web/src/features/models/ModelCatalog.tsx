@@ -6,7 +6,7 @@ import {
 } from "antd";
 import { useSearchParams } from "react-router-dom";
 import type { ColumnsType } from "antd/es/table";
-import { Activity, Check, CheckCircle2, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Star, Trash2, Unplug } from "lucide-react";
+import { Check, CheckCircle2, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Star, Trash2, Unplug } from "lucide-react";
 import {
   createModel, createProvider, deleteModel, deleteProvider, discoverModels, importModels, listModels, listProviderKinds,
   listProviders, setDefaultModel, testModel, testModelCapability, testProvider, updateModel, updateProvider,
@@ -15,7 +15,6 @@ import {
 } from "@/lib/api";
 import { PageHeader } from "@/components/ResourcePage";
 import { ModelCapabilityVerification } from "./ModelCapabilityVerification";
-import { ModelCallsDrawer } from "./ModelCallsDrawer";
 import "@/styles/model-catalog.css";
 
 const allCapabilities = [
@@ -853,7 +852,6 @@ export default function ModelCatalog() {
   const [importAutoProbe, setImportAutoProbe] = useState(true);
   const [testResult, setTestResult] = useState("");
   const [verificationModel, setVerificationModel] = useState<Model | null>(null);
-  const [callsModel, setCallsModel] = useState<Model | null>(null);
 
   const fetchAll = useCallback(async () => {
     const [nextProviders, nextKinds, nextModels] = await Promise.all([listProviders(), listProviderKinds(), listModels()]);
@@ -1091,12 +1089,6 @@ export default function ModelCatalog() {
                 label: "测试基础推理连通性",
                 disabled: row.status !== 1 || !providerEnabled(row.provider_id),
                 onClick: () => void probe(`test-${row.id}`, () => testModel(row.id), row.display_name),
-              },
-              {
-                key: "calls",
-                label: "调用诊断记录",
-                icon: <Activity size={14} />,
-                onClick: () => setCallsModel(row),
               },
               { type: "divider" },
               { key: "edit", label: "编辑模型", onClick: () => setModelEditor(row) },
@@ -1400,12 +1392,6 @@ export default function ModelCatalog() {
           onClose={() => setVerificationModel(null)}
         />
       )}
-
-      <ModelCallsDrawer
-        model={callsModel}
-        failureLabels={failureLabels}
-        onClose={() => setCallsModel(null)}
-      />
 
       <ProviderEditor
         open={providerEditor !== null}

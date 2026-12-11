@@ -53,7 +53,7 @@ Python：
 
 前端：
 
-- 保持 Feature-First 两层目录结构：`web/src/` 根目录只保留 `main.tsx`、`App.tsx`、`ThemeProvider.tsx`，业务页面、域专属子组件与接口模块收拢在 `web/src/features/<domain>/`（`agents`、`auth`、`models`、`overview`、`runs`、`sessions`、`skills`、`tools`、`workflows`、`workspace`），禁止根目录平铺业务文件或域内深层嵌套；
+- 保持 Feature-First 两层目录结构：`web/src/` 根目录只保留 `main.tsx`、`App.tsx`、`ThemeProvider.tsx`，业务页面、域专属子组件与接口模块收拢在 `web/src/features/<domain>/`（`agents`、`auth`、`models`、`sessions`、`skills`、`tools`），禁止根目录平铺业务文件或域内深层嵌套；
 - 跨目录导入统一使用 `@/*`（指向 `./src/*`），同目录使用 `./`，禁止添加桶式 `index.ts` / `index.tsx` 重导出；基础层 `lib/` 与 `hooks/` 禁止反向依赖 `features/`、`layout/` 或 `components/`，通过 `npm run check:arch` 静态检查。
 - 复用现有 TypeScript 类型、接口封装、组件与设计变量；遵循 [组件约定](docs/web-component-guidelines.md)。
 - 保留加载、空、错误、权限失效和版本冲突反馈，核对桌面与手机布局。

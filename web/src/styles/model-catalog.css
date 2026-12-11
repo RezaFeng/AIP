@@ -19,8 +19,6 @@
 .catalog-form-row-3 .ant-form-item { min-width: 0; }
 .catalog-section-title { margin: var(--yp-space-3) 0 var(--yp-space-2); font-size: var(--yp-font-size-sm); font-weight: 600; color: var(--yp-color-text-secondary); }
 .catalog-import-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--yp-space-3); margin-bottom: var(--yp-space-3); padding-bottom: var(--yp-space-3); border-bottom: 1px solid var(--yp-color-border-subtle); }
-.catalog-calls-metrics { display: flex; flex-direction: column; gap: 2px; font-size: var(--yp-font-size-xs); color: var(--yp-color-text-secondary); }
-.catalog-calls-metrics strong { color: var(--yp-color-text); font-weight: 600; }
 .catalog-discovery { display: flex; flex-direction: column; gap: var(--yp-space-3); max-height: var(--yp-catalog-discovery-height); overflow: auto; }
 .catalog-discovery .ant-checkbox-wrapper { display: flex; align-items: flex-start; margin: 0; }
 .catalog-discovery .ant-checkbox-wrapper span:last-child { min-width: 0; overflow-wrap: anywhere; }

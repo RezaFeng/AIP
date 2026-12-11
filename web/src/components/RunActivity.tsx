@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useState } from "react";
-import { Alert, Button } from "antd";
+import { Alert } from "antd";
 import {
   Activity,
   CheckCircle2,
@@ -11,18 +11,7 @@ import {
   MinusCircle,
   XCircle,
 } from "lucide-react";
-import {
-  emptyProcess,
-  normalizeTaskListSnapshot,
-  observeProcess,
-  processStatusFromRunState,
-  reduceProcess,
-  syncProcessWithRun,
-  type ProcessEntry,
-  type ProcessState,
-  type TaskItemStatus,
-  type TaskListSnapshot,
-} from "@/lib/ag-ui";
+import type { ProcessEntry, ProcessState, TaskItemStatus } from "@/lib/ag-ui";
 import { modelAccessFailures } from "@/lib/model-failures";
 import { RunCallRow } from "./RunCalls";
 import { MessageContent } from "./MessageContent";
@@ -300,118 +289,4 @@ export default function RunActivity({
       </div>
     </section>
   );
-}
-
-export function HistoricalRunActivity({
-  runId,
-  defaultOpen = false,
-  taskList,
-  runState,
-}: {
-  runId: string;
-  defaultOpen?: boolean;
-  taskList?: TaskListSnapshot | null;
-  runState?: string | null;
-}) {
-  const [open, setOpen] = useState(defaultOpen);
-  const id = useId();
-  const validTasks = useMemo(() => normalizeTaskListSnapshot(taskList), [taskList]);
-  const collapsedStatus: ProcessState["status"] = runState
-    ? processStatusFromRunState(runState, false)
-    : validTasks?.items.some(item => item.status === "failed")
-      ? "failed"
-      : "succeeded";
-
-  if (validTasks && !open) {
-    return (
-      <RunActivity
-        state={{ ...emptyProcess(), status: collapsedStatus, taskList: validTasks }}
-        expanded={false}
-        onToggle={next => setOpen(next)}
-      />
-    );
-  }
-
-  return (
-    <div className="run-history">
-      {!defaultOpen && !validTasks && (
-        <Button
-          type="text"
-          size="small"
-          icon={<Activity size={15} />}
-          aria-expanded={open}
-          aria-controls={id}
-          onClick={() => setOpen(current => !current)}
-        >
-          处理过程
-        </Button>
-      )}
-      <div id={id} hidden={!open}>
-        {open && <HistoricalActivityContent runId={runId} initialTaskList={validTasks} initialStatus={collapsedStatus} />}
-      </div>
-    </div>
-  );
-}
-
-function HistoricalActivityContent({
-  runId,
-  initialTaskList,
-  initialStatus,
-}: {
-  runId: string;
-  initialTaskList?: TaskListSnapshot;
-  initialStatus: ProcessState["status"];
-}) {
-  const [state, setState] = useState<ProcessState>(() => ({
-    ...emptyProcess(),
-    status: initialStatus,
-    taskList: initialTaskList,
-  }));
-  const [error, setError] = useState(false);
-  const [revision, setRevision] = useState(0);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    setState({ ...emptyProcess(), status: initialStatus, taskList: initialTaskList });
-    setError(false);
-    setLoading(true);
-    return observeProcess(
-      runId,
-      {
-        onFrame: frame => setState(current => reduceProcess(current, frame)),
-        onRun: run => {
-          setLoading(false);
-          setState(current => syncProcessWithRun(current, run, false));
-        },
-        onConnection: fallback => setError(fallback),
-        onDenied: () => {
-          setState(emptyProcess());
-          setError(true);
-        },
-      },
-      false,
-    );
-  }, [runId, revision, initialTaskList, initialStatus]);
-
-  if (error) {
-    return (
-      <Alert
-        type="warning"
-        showIcon
-        message="处理过程暂时无法读取"
-        action={
-          <Button size="small" onClick={() => setRevision(value => value + 1)}>
-            重试
-          </Button>
-        }
-      />
-    );
-  }
-  if (loading && !state.taskList?.items.length) {
-    return <p role="status">正在读取执行活动…</p>;
-  }
-  if (state.entries.length || state.taskList?.items.length || state.status === "failed") {
-    return <RunActivity state={state} defaultExpanded />;
-  }
-  return <p>没有已记录的执行活动。</p>;
 }

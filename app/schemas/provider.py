@@ -299,7 +299,6 @@ class ConnectionTestOut(BaseModel):
 
 
 class ModelTestOut(BaseModel):
-    record_id: int | None = Field(default=None, description="已保存的调用记录 ID", examples=[1])
     model_id: int = Field(description="被测试的模型 ID", examples=[1])
     external_id: str = Field(description="上游模型 ID", examples=["Qwen3-32B"])
     available: bool = Field(description="本次探测调用是否成功", examples=[True])
@@ -354,32 +353,3 @@ class ModelProbeOut(BaseModel):
         examples=[["text", "streaming"]],
     )
     probe_status: ModelProbeStatus = Field(default=ModelProbeStatus.VERIFIED, description="探测完成后的模型状态", examples=["verified"])
-
-
-class ModelCallOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
-
-    id: int = Field(description="调用记录 ID", examples=[1])
-    actor_id: int = Field(description="发起调用的用户 ID", examples=[1])
-    provider_id: int = Field(description="调用时的推理通道 ID", examples=[1])
-    model_id: int = Field(description="调用时的模型 ID", examples=[1])
-    run_id: str | None = Field(default=None, description="关联运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    external_id: str = Field(description="调用时的上游模型 ID", examples=["Qwen3-32B"])
-    call_type: str = Field(description="调用类型", examples=["runtime_step"])
-    available: bool = Field(description="调用是否成功", examples=[True])
-    latency_ms: int = Field(description="总耗时（毫秒）", examples=[350])
-    ttft_ms: int | None = Field(default=None, description="首字节响应耗时（毫秒）", examples=[110])
-    upstream_status_code: int | None = Field(default=None, description="上游 HTTP 状态码", examples=[200])
-    failure: str | None = Field(default=None, description="脱敏后的故障类别", examples=[None])
-    input_tokens: int | None = Field(default=None, description="输入 Token 数", examples=[512])
-    output_tokens: int | None = Field(default=None, description="输出 Token 数", examples=[128])
-    cached_input_tokens: int | None = Field(default=None, description="KV-Cache 命中 Token 数", examples=[384])
-    reasoning_tokens: int | None = Field(default=None, description="推理思考 Token 数", examples=[64])
-    created_at: UtcDatetime = Field(validation_alias="create_time", description="调用记录创建时间（UTC）", examples=["2026-12-10T10:00:00Z"])
-
-
-class ModelGatewayCallPageOut(BaseModel):
-    items: list[ModelCallOut] = Field(description="当前页的推理网关调用记录", examples=[[]])
-    total: int = Field(ge=0, description="符合条件的记录总数", examples=[1])
-    page: int = Field(ge=1, description="当前页码", examples=[1])
-    page_size: int = Field(ge=1, description="每页数量", examples=[20])

@@ -129,11 +129,30 @@ async def check_context_files(
             build_attachment_context([item for item in context if item.media_type in CONTEXT_MEDIA_TYPES], settings=settings),
             timeout=10,
         )
-    except (ValueError, TimeoutError, BlobError) as exc:
+    except (ArtifactTooLargeError, AttachmentContextUnavailable, ArtifactValidationError):
+        raise
+    except TimeoutError as exc:
         raise ArtifactValidationError(
-            f"附件正文无法读取或超过 {limit_bytes / (1024 * 1024):g} MiB，请拆分文档后重试",
+            "附件正文提取超时，文档可能过大或结构复杂，请拆分或取消勾选「供模型读取」后重试",
         ) from exc
+    except BlobError as exc:
+        raise ArtifactValidationError("附件存储读取失败，请重新上传后重试") from exc
+    except ValueError as exc:
+        raise ArtifactValidationError(str(exc) or "附件正文无法读取") from exc
     return len((text or "").encode("utf-8"))
+
+
+def _format_non_inlined_manifest(item: Artifact) -> str:
+    payload: dict[str, Any] = {
+        "artifact_id": item.id,
+        "filename": item.filename,
+        "media_type": item.media_type,
+        "byte_size": item.byte_size,
+        "included_in_context": False,
+        "sandbox_path": f"/input/{item.filename}",
+        "notice": "用户本轮附加了该文件但未内联正文；如需处理请调用 read_session_file 或在代码沙箱中读取 /input/<文件名>。",
+    }
+    return json.dumps(payload, ensure_ascii=False)
 
 
 async def build_attachment_context(
@@ -160,25 +179,51 @@ async def build_attachment_context(
                 progressive=True,
                 settings=active,
             )
-        except AttachmentContextUnavailable:
+        except (ArtifactTooLargeError, AttachmentContextUnavailable):
             raise
+        except ArtifactValidationError as exc:
+            raise AttachmentContextUnavailable(str(exc)) from None
         except (BlobError, OSError, UnicodeError, ValueError, Boto3Error, BotoCoreError, ClientError):
-            raise AttachmentContextUnavailable("模型上下文附件不可读取") from None
+            raise AttachmentContextUnavailable(f"附件「{item.filename}」读取失败，请重新上传后重试") from None
         except Exception:  # noqa: BLE001 - 第三方解析器的损坏文件错误统一归类。
-            raise AttachmentContextUnavailable("模型上下文附件不可解析") from None
-        payload: dict[str, Any] = {
-            "artifact_id": item.id,
-            "filename": item.filename,
-            "media_type": item.media_type,
-            "content": doc.text,
-        }
-        if doc.truncated:
-            payload["truncated"] = True
-            payload["outline"] = doc.outline
-            payload["notice"] = "文档内容较长，仅内联前序片段；完整内容请调用 read_session_file 分页读取或挂载至沙箱 /input 处理。"
+            raise AttachmentContextUnavailable(f"附件「{item.filename}」格式损坏或无法解析") from None
+        if doc.metadata.get("has_text_layer") is False and not doc.metadata.get("ocr_fallback"):
+            payload: dict[str, Any] = {
+                "artifact_id": item.id,
+                "filename": item.filename,
+                "media_type": item.media_type,
+                "byte_size": item.byte_size,
+                "status": "no_text_layer",
+                "total_pages": doc.metadata.get("total_pages"),
+                "embedded_images": doc.metadata.get("embedded_images"),
+                "outline": doc.outline,
+                "sandbox_path": f"/input/{item.filename}",
+                "notice": (
+                    "该 PDF 未检测到可提取文字层（可能为扫描件或纯图片），当前未配置外部 OCR 服务。"
+                    "原始文件在开启代码沙箱时会自动只读挂载至 /input/<文件名>："
+                    "若当前模型支持视觉能力且具备代码沙箱，可通过 execute_python 使用 pymupdf (fitz) 将所需页面渲染为 PNG 保存到 /workspace/，"
+                    "再调用 read_workspace_file 查看图片内容；"
+                    "若当前模型不支持视觉能力且无 OCR 工具，请勿编造内容，应如实告知用户这是扫描件 PDF 并说明当前模型限制。"
+                ),
+            }
+        else:
+            payload = {
+                "artifact_id": item.id,
+                "filename": item.filename,
+                "media_type": item.media_type,
+                "content": doc.text,
+            }
+            if doc.truncated:
+                payload["truncated"] = True
+                payload["outline"] = doc.outline
+                payload["notice"] = "文档内容较长，仅内联前序片段；完整内容请调用 read_session_file 分页读取或挂载至沙箱 /input 处理。"
+            if doc.warnings:
+                payload["warnings"] = list(doc.warnings)
         chunks.append(json.dumps(payload, ensure_ascii=False))
     if sum(len(chunk.encode("utf-8")) for chunk in chunks) + len(chunks) - 1 > max_context:
-        raise AttachmentContextUnavailable(f"模型上下文附件提取文本超过 {max_context / (1024 * 1024):g} MiB 限制")
+        raise ArtifactTooLargeError(
+            f"模型上下文附件提取文本超过 {max_context / (1024 * 1024):g} MiB 限制，请拆分文档或取消勾选「供模型读取」后重试"
+        )
     return "\n".join(chunks)
 
 
@@ -189,8 +234,8 @@ async def load_model_attachment_context(
     *,
     settings: ArtifactStorageSettings | None = None,
 ) -> str | None:
-    """按提交顺序验证并提取选中文件；原始字节不写入公开消息。"""
-    references = (
+    """按提交顺序验证并提取选中文件；未内联的非视觉附件注入精简清单以便模型知晓 /input 文件。"""
+    all_references = (
         await db.scalars(
             select(AgentMessageAttachment)
             .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
@@ -198,15 +243,19 @@ async def load_model_attachment_context(
                 AgentRunMessage.run_id == run_id,
                 AgentRunMessage.owner_id == owner_id,
                 AgentRunMessage.role == MessageRole.USER,
-                AgentMessageAttachment.included_in_context.is_(True),
-                AgentMessageAttachment.media_type.in_(CONTEXT_MEDIA_TYPES),
             )
             .order_by(AgentMessageAttachment.position),
         )
     ).all()
+    references = [
+        ref
+        for ref in all_references
+        if not (ref.included_in_context and ref.media_type in IMAGE_CONTEXT_MEDIA_TYPES)
+    ]
     if not references:
         return None
-    if len(references) > 5:
+    inline_refs = [ref for ref in references if ref.included_in_context and ref.media_type in CONTEXT_MEDIA_TYPES]
+    if len(inline_refs) > 5:
         raise AttachmentContextUnavailable("模型上下文附件超出限制")
     items = (
         await db.scalars(
@@ -218,19 +267,32 @@ async def load_model_attachment_context(
                 Artifact.state == ArtifactState.READY,
                 Artifact.status == 1,
                 Artifact.is_deleted == 0,
-                Artifact.media_type.in_(CONTEXT_MEDIA_TYPES),
                 or_(Artifact.expires_at.is_(None), Artifact.expires_at > shanghai_now(naive=True)),
             ),
         )
     ).all()
     by_id = {item.id: item for item in items}
-    if len(by_id) != len(references):
-        raise AttachmentContextUnavailable("模型上下文附件不可用")
-    for reference in references:
-        item = by_id[reference.artifact_id]
+    inline_items: list[Artifact] = []
+    for reference in inline_refs:
+        item = by_id.get(reference.artifact_id)
+        if item is None or item.media_type not in CONTEXT_MEDIA_TYPES:
+            raise AttachmentContextUnavailable("模型上下文附件不可用")
         if item.byte_size != reference.byte_size or item.filename != reference.filename or item.media_type != reference.media_type:
             raise AttachmentContextUnavailable("模型上下文附件已变化")
-    return await build_attachment_context([by_id[reference.artifact_id] for reference in references], settings=settings)
+        inline_items.append(item)
+
+    inline_text = await build_attachment_context(inline_items, settings=settings) if inline_items else None
+    inline_chunks_by_id = dict(zip([item.id for item in inline_items], (inline_text or "").split("\n"), strict=True)) if inline_items else {}
+
+    ordered_chunks: list[str] = []
+    for reference in references:
+        if reference.artifact_id in inline_chunks_by_id:
+            ordered_chunks.append(inline_chunks_by_id[reference.artifact_id])
+            continue
+        item = by_id.get(reference.artifact_id)
+        if item is not None:
+            ordered_chunks.append(_format_non_inlined_manifest(item))
+    return "\n".join(ordered_chunks) if ordered_chunks else None
 
 
 async def load_model_image_context(

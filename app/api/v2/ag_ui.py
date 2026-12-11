@@ -12,11 +12,7 @@ from app.core.config import get_config
 from app.core.security import get_current_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
-from app.schemas.run import AgUiCapabilitiesOut, AgUiSnapshotOut
-from app.services.runs.lifecycle import get_event_seq
-from app.services.runs.queries import read_run_detail
-from app.services.runs.streaming.ag_ui import load_projection
-from app.services.runs.streaming.sse import get_authorized_run
+from app.schemas.run import AgUiCapabilitiesOut
 from app.services.sessions.protocol import ag_ui_capabilities, load_ag_ui_thread_history, submit_ag_ui_input
 from app.services.sessions.service import get_visible_session
 
@@ -59,24 +55,3 @@ async def ag_ui_thread_history_route(
     data = await load_ag_ui_thread_history(db, session, actor.id, run_settings=get_config().to_run_runtime_settings())
     response.headers["Cache-Control"] = "no-store"
     return data
-
-
-@router.get("/runs/{run_id}/snapshot", response_model=AgUiSnapshotOut, summary="读取 AG-UI 格式运行快照")
-async def ag_ui_run_snapshot_route(
-    run_id: str,
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> AgUiSnapshotOut:
-    run = await get_authorized_run(db, run_id, actor.id)
-    sequence = await get_event_seq(db, run.id)
-    _, frames = await load_projection(db, run, through=sequence)
-    run_out = await read_run_detail(db, run)
-    return AgUiSnapshotOut(
-        run=run_out,
-        resources_complete=True,
-        events=frames,
-        next_after=len(frames),
-        latest_sequence=len(frames),
-        through=sequence,
-        has_more=False,
-    )

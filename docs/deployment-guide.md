@@ -187,7 +187,7 @@ python3 -m ypoint_cli compose --environment production --sandbox -- exec api pyt
 
 访问 `http://服务器内网IP:18080`，登录后配置供应商、模型和 Agent，并验证实际模型连接。容器中的 `127.0.0.1` 指向容器自己；本机模型服务地址需要改为容器可达的地址。Docker Desktop 可使用 `host.docker.internal`，Linux 根据实际网络与模型服务监听设置。
 
-通过对话页完成一次有效会话，在执行历史中核对 Run 与用量。验证方法见 [运行追踪](runs-and-sessions.md#执行历史与-execution-trace)。
+通过对话页完成一次有效会话，确认流式响应与产物正常返回。运行与会话机制见 [Run、会话与实时恢复](runs-and-sessions.md)。
 
 ## 4. 环境、配置与镜像
 

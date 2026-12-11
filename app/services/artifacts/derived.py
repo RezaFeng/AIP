@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
@@ -32,6 +32,7 @@ from app.services.artifacts.codecs import (
     artifact_read_max_bytes,
     build_artifact_preview,
     extract_document_async,
+    get_document_ocr_hook,
     normalize_image_for_vision,
 )
 
@@ -93,6 +94,8 @@ class PaginatedTextSlice:
     next_offset: int | None
     outline: str | None = None
     truncated: bool = False
+    warnings: tuple[str, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 async def get_or_extract_document(
@@ -119,13 +122,14 @@ async def get_or_extract_document(
         settings=active,
     )
 
-    l1_key = ("doc", expected_sha256, media_type, max_bytes, progressive, CODEC_VERSION)
+    ocr_flag = 1 if (media_type == "application/pdf" and get_document_ocr_hook() is not None) else 0
+    l1_key = ("doc", expected_sha256, media_type, max_bytes, progressive, ocr_flag, CODEC_VERSION)
     cached = _L1_CACHE.get(l1_key)
     if isinstance(cached, ExtractedDocument):
         return cached
 
     media_hash = hashlib.sha256(media_type.encode("utf-8")).hexdigest()[:12]
-    suffix = f"doc-{media_hash}-p{int(progressive)}-b{max_bytes}.v{CODEC_VERSION}.json"
+    suffix = f"doc-{media_hash}-p{int(progressive)}-b{max_bytes}-o{ocr_flag}.v{CODEC_VERSION}.json"
     raw_l2 = await read_derived_bytes(root, expected_sha256, suffix, max_bytes=_L2_MAX_BYTES, settings=active)
     if raw_l2 is not None:
         try:
@@ -260,6 +264,8 @@ async def read_paginated_text(
             _L1_CACHE.put(l1_key, text, expected_size)
         outline = None
         truncated = False
+        warnings: tuple[str, ...] = ()
+        metadata: dict[str, Any] = {}
     else:
         doc = await get_or_extract_document(
             resolved_root,
@@ -274,6 +280,8 @@ async def read_paginated_text(
         text = doc.text
         outline = doc.outline
         truncated = doc.truncated
+        warnings = doc.warnings
+        metadata = dict(doc.metadata)
 
     if offset > len(text):
         raise ValueError("偏移超出文件总字符长度")
@@ -289,6 +297,8 @@ async def read_paginated_text(
         next_offset=end_offset if has_more else None,
         outline=outline,
         truncated=truncated,
+        warnings=warnings,
+        metadata=metadata,
     )
 
 

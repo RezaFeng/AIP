@@ -47,7 +47,7 @@ async def test_ag_ui_protocol_capabilities_submit_thread_and_snapshot(tmp_path: 
         assert submitted.status_code == 200, submitted.text
         run_id = submitted.headers["X-Y-Point-Run-ID"]
 
-        # 4. 推进 Run 产生事件并验证 AG-UI 1.0 官方 JSON Schema 与 snapshot 端点
+        # 4. 推进 Run 产生事件并验证 AG-UI 1.0 官方 JSON Schema 投影
         async with sessions.begin() as db:
             run = await db.get(AgentRun, run_id)
             assert run is not None
@@ -61,16 +61,10 @@ async def test_ag_ui_protocol_capabilities_submit_thread_and_snapshot(tmp_path: 
             assert run is not None and run.state == RunState.COMPLETED
             _, frames = await load_projection(db, run)
             validate_frames(frames)
-
-        snap = await client.get(f"/api/v2/protocols/ag-ui/runs/{run_id}/snapshot", headers=headers)
-        assert snap.status_code == 200
-        payload = snap.json()
-        assert payload["run"]["id"] == run_id
-        assert payload["run"]["state"] == "completed"
-        assert any(
-            ev.get("event", {}).get("type") == "TEXT_MESSAGE_CONTENT" and "你好，AG-UI！" in str(ev.get("event", {}).get("delta", ""))
-            for ev in payload["events"]
-        )
+            assert any(
+                ev.get("event", {}).get("type") == "TEXT_MESSAGE_CONTENT" and "你好，AG-UI！" in str(ev.get("event", {}).get("delta", ""))
+                for ev in frames
+            )
 
 
 def test_ag_ui_projection_keeps_in_flight_tools_running_across_interrupts_and_settles_on_cancel():

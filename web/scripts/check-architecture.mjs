@@ -11,8 +11,6 @@ const ALLOWED_FEATURES = new Set([
   "agents",
   "auth",
   "models",
-  "overview",
-  "runs",
   "sessions",
   "skills",
   "tools",

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""运行域路由：运行查询、快照、取消、分叉、子代理、跨度、事件流、Bearer SSE 与中断审批（v2）。"""
+"""运行域路由：运行查询、取消、引导、分叉、子代理、产物、Bearer SSE 与中断审批（v2）。"""
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.responses import StreamingResponse
@@ -12,17 +12,13 @@ from app.core.http import require_idempotency_key, set_etag
 from app.core.security import get_current_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
-from app.schemas.agent_session import SessionMessageOut, SessionOut
+from app.schemas.agent_session import SessionOut
 from app.schemas.artifact import ArtifactOut
 from app.schemas.run import (
     InterruptOut,
-    RunDetailOut,
-    RunEventPageOut,
     RunInterruptResolveIn,
     RunOut,
     RunPageOut,
-    RunSnapshotOut,
-    RunSpanPageOut,
     RunSteerIn,
     RunSteerOut,
     ToolApprovalResolveIn,
@@ -42,15 +38,11 @@ from app.services.runs.lifecycle import (
 from app.services.runs.queries import (
     get_run_interrupt_by_id,
     list_run_children_with_interrupts,
-    list_run_events_page,
     list_run_interrupts,
-    list_run_spans,
     list_user_runs,
     read_run_detail,
-    read_run_snapshot,
 )
 from app.services.runs.streaming.sse import build_run_stream, get_authorized_run
-from app.services.sessions.protocol import load_run_messages
 from app.services.sessions.service import fork_run_to_session
 
 router = APIRouter(prefix="/runs", tags=["runs"])
@@ -77,27 +69,17 @@ async def list_runs_route(
     )
 
 
-@router.get("/{run_id}", response_model=RunDetailOut, summary="查看运行详情与诊断摘要")
+@router.get("/{run_id}", response_model=RunOut, summary="查看运行详情")
 async def get_run_route(
     run_id: str,
     response: Response,
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
-) -> RunDetailOut:
+) -> RunOut:
     run = await get_authorized_run(db, run_id, actor.id)
     out = await read_run_detail(db, run)
     set_etag(response, out.version)
     return out
-
-
-@router.get("/{run_id}/snapshot", response_model=RunSnapshotOut, summary="查看运行终态/当前快照")
-async def get_run_snapshot_route(
-    run_id: str,
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> RunSnapshotOut:
-    run = await get_authorized_run(db, run_id, actor.id)
-    return read_run_snapshot(run)
 
 
 @router.post("/{run_id}/cancel", response_model=RunOut, summary="请求取消运行")
@@ -182,16 +164,6 @@ async def list_run_children_route(
     return await list_run_children_with_interrupts(db, run, actor.id)
 
 
-@router.get("/{run_id}/messages", response_model=list[SessionMessageOut], summary="查看单次运行产生的消息列表")
-async def list_run_messages_route(
-    run_id: str,
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> list[SessionMessageOut]:
-    run = await get_authorized_run(db, run_id, actor.id)
-    return await load_run_messages(db, run, actor.id)
-
-
 @router.get("/{run_id}/artifacts", response_model=list[ArtifactOut], summary="查看单次运行生成的私有产物列表")
 async def list_run_artifacts_route(
     run_id: str,
@@ -200,32 +172,6 @@ async def list_run_artifacts_route(
 ) -> list[ArtifactOut]:
     items = await list_run_generated_artifacts(db, run_id, actor.id)
     return [ArtifactOut.model_validate(item) for item in items]
-
-
-@router.get("/{run_id}/spans", response_model=RunSpanPageOut, summary="游标分页查询运行内模型与工具调用跨度")
-async def list_run_spans_route(
-    run_id: str,
-    kind: str | None = Query(default=None, description="按跨度类型筛选（model 或 tool）"),
-    cursor: int = Query(default=0, ge=0, description="起始序号游标"),
-    limit: int = Query(default=50, ge=1, le=200, description="每页条数"),
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> RunSpanPageOut:
-    run = await get_authorized_run(db, run_id, actor.id)
-    return await list_run_spans(db, run, actor.id, kind=kind, cursor=cursor, limit=limit)
-
-
-@router.get("/{run_id}/events", response_model=RunEventPageOut, summary="游标分页查询持久化运行事件（无 SSE 轮询回退）")
-async def list_run_events_route(
-    run_id: str,
-    cursor: int = Query(default=0, ge=0, description="起始事件序号游标"),
-    limit: int = Query(default=200, ge=1, le=500, description="每页事件数"),
-    through: int | None = Query(default=None, ge=0, description="可选截断上界序号"),
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> RunEventPageOut:
-    run = await get_authorized_run(db, run_id, actor.id)
-    return await list_run_events_page(db, run, cursor=cursor, limit=limit, through=through)
 
 
 @router.get(

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""平台运维域路由：运行限额、执行器监控、全局运行、审计日志与系统默认智能体。"""
+"""平台运维域路由：运行限额、审计日志与系统默认智能体。"""
 
 from datetime import datetime
 
@@ -7,21 +7,17 @@ from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
-from app.core.enums.run import PlatformRunWindow, RunState
 from app.core.http import require_if_match, set_etag
 from app.core.security import get_current_user, require_admin_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.agent import AgentOut, AgentUpdateIn, DefaultAgentSummaryOut
 from app.schemas.auth import AuditEventPageOut
-from app.schemas.run import PlatformRunPage, WorkerStatusOut
 from app.schemas.runtime_limits import RuntimeLimitsOut
 from app.services.agents.service import get_default_agent_summary, update_default_agent_config
 from app.services.artifacts.codecs import context_max_bytes
 from app.services.artifacts.store import MAX_FILES, upload_max_bytes
 from app.services.auth.identity import list_audit_events
-from app.services.runs.queries import list_platform_runs
-from app.services.worker.monitor import inspect_worker_status
 
 router = APIRouter(prefix="/platform", tags=["platform"])
 
@@ -47,28 +43,6 @@ async def get_runtime_limits(_: Admin = Depends(get_current_user)) -> RuntimeLim
         default_max_output_tokens=cfg.AGENT_DEFAULT_MAX_OUTPUT_TOKENS,
         max_output_tokens=cfg.AGENT_MAX_OUTPUT_TOKENS,
     )
-
-
-@router.get("/workers", response_model=WorkerStatusOut, summary="查看执行器状态与近期指标")
-async def get_workers(
-    _: Admin = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> WorkerStatusOut:
-    data = await inspect_worker_status(db)
-    return WorkerStatusOut.model_validate(data)
-
-
-@router.get("/runs", response_model=PlatformRunPage, summary="分页查询平台全局运行")
-async def get_platform_runs(
-    window: PlatformRunWindow = Query(default=PlatformRunWindow.DAY, description="统计时间窗口"),
-    state: RunState | None = Query(default=None, description="按运行状态筛选"),
-    through: int | None = Query(default=None, ge=0, description="统计截止时间戳（毫秒）"),
-    page: int = Query(default=1, ge=1, description="页码"),
-    page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
-    actor: Admin = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> PlatformRunPage:
-    return await list_platform_runs(db, actor.id, window, state, page, page_size, through)
 
 
 @router.get("/audit-events", response_model=AuditEventPageOut, summary="游标分页查询审计日志")

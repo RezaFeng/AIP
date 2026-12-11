@@ -89,11 +89,7 @@ async def test_session_lifecycle_messages_metrics_fork_and_grants(tmp_path: Path
         assert len(page2["items"]) == 1
         assert page2["items"][0]["content"] == "第一轮提问"
 
-        # 会话指标 & 审批授权查询/撤回
-        metrics = await client.get(f"/api/v2/sessions/{sid}/metrics", headers=h1)
-        assert metrics.status_code == 200
-        assert metrics.json()["run_count"] == 2
-
+        # 审批授权查询/撤回
         grants = await client.get(f"/api/v2/sessions/{sid}/approval-grants", headers=h1)
         assert grants.status_code == 200
         policy_ver = grants.json()["version"]

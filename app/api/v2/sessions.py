@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""会话域路由：会话生命周期、游标分页消息、原生运行提交、指标、附件校验与会话授权（v2）。"""
+"""会话域路由：会话生命周期、游标分页消息、原生运行提交、附件校验与会话授权（v2）。"""
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
@@ -16,7 +16,6 @@ from app.schemas.agent_session import (
     SessionAttachmentValidateOut,
     SessionCreateIn,
     SessionMessagesPageOut,
-    SessionMetricsOut,
     SessionOut,
     SessionPageOut,
     SessionRunSubmitIn,
@@ -29,7 +28,6 @@ from app.services.sessions.service import (
     delete_agent_session,
     get_visible_session,
     list_agent_sessions,
-    load_session_metrics,
     revoke_agent_session_grants,
     serialize_session_out,
     update_agent_session,
@@ -179,15 +177,6 @@ async def submit_session_run_route(
         return result
     set_etag(response, result.version)
     return result
-
-
-@router.get("/{session_id}/metrics", response_model=SessionMetricsOut, summary="查看会话累计 Token 与耗时指标")
-async def get_session_metrics_route(
-    session_id: str,
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> SessionMetricsOut:
-    return await load_session_metrics(db, actor.id, session_id)
 
 
 @router.post("/{session_id}/attachments/validate", response_model=SessionAttachmentValidateOut, summary="按会话生效模型校验本轮附件配额")

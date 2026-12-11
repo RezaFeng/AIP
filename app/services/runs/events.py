@@ -55,32 +55,19 @@ async def append_running_events(
         return []
     now = shanghai_now(naive=True)
     states = (RunState.RUNNING, RunState.CANCEL_REQUESTED) if allow_cancel_requested else (RunState.RUNNING,)
-    row = (
-        await db.execute(
-            select(AgentRun.reported_total_tokens, AgentRun.model_call_count, AgentRun.tool_call_count).where(
-                AgentRun.id == run_id,
-                AgentRun.state.in_(states),
-                AgentRun.lease_token == lease_token,
-                AgentRun.lease_expires_at > now,
-            ),
-        )
-    ).first()
-    if row is None:
+    active_run_id = await db.scalar(
+        select(AgentRun.id).where(
+            AgentRun.id == run_id,
+            AgentRun.state.in_(states),
+            AgentRun.lease_token == lease_token,
+            AgentRun.lease_expires_at > now,
+        ),
+    )
+    if active_run_id is None:
         raise RunConflictError("执行器租约已失效")
-    metrics = {
-        "reportedTotalTokens": row.reported_total_tokens,
-        "modelCalls": row.model_call_count,
-        "toolCalls": row.tool_call_count,
-    }
     start_seq = await allocate_event_sequences(db, run_id, len(items))
     events: list[AgentRunEvent] = []
     for offset, item in enumerate(items):
-        details = item.details
-        if item.event_type in {RunEventType.MODEL_FINISHED, RunEventType.TOOL_STARTED, RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED}:
-            details = {
-                **(details or {}),
-                "metrics": metrics,
-            }
         events.append(
             AgentRunEvent(
                 run_id=run_id,
@@ -89,7 +76,7 @@ async def append_running_events(
                 event_type=item.event_type,
                 state=RunState.RUNNING,
                 content=item.content,
-                details=details,
+                details=item.details,
                 tool_call_id=item.tool_call_id,
                 tool_name=item.tool_name,
                 failure_code=item.failure_code,
@@ -236,31 +223,6 @@ async def append_model_boundary(db: AsyncSession, run_id: str, lease_token: str,
             "segment_id": segment_id,
         },
     )
-
-
-async def append_model_attempt(
-    db: AsyncSession,
-    run_id: str,
-    lease_token: str,
-    event_type: RunEventType,
-    attempt_sequence: int | None = None,
-    *,
-    trace: dict[str, int | str | None] | None = None,
-) -> int:
-    details = {
-        "attempt_sequence": attempt_sequence,
-    }
-    if trace is not None:
-        details["trace"] = trace
-    event = await append_running_event(
-        db,
-        run_id,
-        lease_token,
-        event_type,
-        details=details,
-        allow_cancel_requested=event_type == RunEventType.MODEL_ATTEMPT_FINISHED,
-    )
-    return event.sequence
 
 
 class RunEventBuffer:

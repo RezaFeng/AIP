@@ -88,18 +88,3 @@ export function RunCallRow({ call, startedAtMs }: { call: RunCall; startedAtMs?:
     </div>
   );
 }
-
-export default function RunCalls({ calls }: { calls: RunCall[] }) {
-  if (!calls.length) return null;
-  return (
-    <section className="run-calls" aria-label="本轮调用">
-      <ul className="run-calls-list">
-        {calls.map(call => (
-          <li key={call.call_id}>
-            <RunCallRow call={call} />
-          </li>
-        ))}
-      </ul>
-    </section>
-  );
-}

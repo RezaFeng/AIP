@@ -162,11 +162,6 @@ async def test_provider_model_crud_overrides_defaults_and_probes(tmp_path: Path)
         assert avail_for_user.status_code == 200
         assert set(m["id"] for m in avail_for_user.json()["items"]) == {model["id"], imported_id}
 
-        # 网关调用记录分页
-        calls = await client.get(f"/api/v2/models/{model['id']}/gateway-calls?page=1&page_size=10", headers=admin_h)
-        assert calls.status_code == 200
-        assert calls.json()["total"] >= 1
-
         # 多槽位默认绑定（4 槽位，不含 ocr_default）
         set_def = await client.post(
             "/api/v2/models/defaults/update",

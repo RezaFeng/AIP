@@ -324,16 +324,6 @@ class RunProjection:
             return self.output
         if not self.open:
             return []
-        if details.get("metrics"):
-            self.emit(
-                "CUSTOM",
-                name="y-point.run.metrics",
-                value={
-                    "version": 1,
-                    "businessRunId": self.business_id,
-                    **details["metrics"],
-                },
-            )
         if kind == RunEventType.MODEL_STARTED:
             self.close_messages()
             self.segment = details["segment_id"]

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 import csv
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -31,8 +31,7 @@ from docx.table import Table
 from docx.text.paragraph import Paragraph
 from openpyxl import load_workbook
 from PIL import Image, UnidentifiedImageError
-from pypdf import PdfReader
-from pypdf.errors import PdfReadError
+import pymupdf
 
 from app.core.enums.artifact import ArtifactPreviewKind
 from app.core.settings import ArtifactStorageSettings
@@ -70,8 +69,8 @@ class ArtifactUnsupportedMediaError(ArtifactValidationError):
 
 # ── 核心常量与版本 ──
 
-CODEC_VERSION = 2
-PREVIEW_CODEC_VERSION = 2
+CODEC_VERSION = 3
+PREVIEW_CODEC_VERSION = 3
 VISION_CODEC_VERSION = 1
 
 MAX_FILES = 5
@@ -890,6 +889,47 @@ def _collect_bounded_lines(
     return "\n".join(collected), truncated
 
 
+def _open_pdf_document(content: bytes) -> pymupdf.Document:
+    """使用 PyMuPDF 打开内存 PDF，自动解锁空用户密码的权限保护，精准区分损坏与打开密码。"""
+    try:
+        doc = pymupdf.open(stream=content, filetype="pdf")
+    except Exception as exc:  # noqa: BLE001 - 统一归类底层 MuPDF 损坏文件异常
+        raise ArtifactValidationError("PDF 文件损坏或无法解析") from exc
+    try:
+        if doc.needs_pass:
+            if not doc.authenticate(""):
+                raise ArtifactValidationError("PDF 已设置打开密码，暂不支持直接读取，请先解密后再上传")
+        if doc.page_count < 1:
+            raise ArtifactValidationError("PDF 文件为空（无有效页面）")
+    except Exception:
+        doc.close()
+        raise
+    return doc
+
+
+def render_pdf_pages_to_png(
+    content: bytes,
+    *,
+    page_indices: Sequence[int] | None = None,
+    dpi: int = 150,
+    max_pages: int = 20,
+) -> list[tuple[int, bytes]]:
+    """将指定 PDF 页面（0-based 索引，默认前 max_pages 页）渲染为 PNG 字节，返回 (1-based 页码, png_bytes) 列表。"""
+    safe_dpi = max(72, min(int(dpi), 300))
+    safe_limit = max(1, int(max_pages))
+    with _open_pdf_document(content) as doc:
+        if page_indices is None:
+            targets = list(range(min(doc.page_count, safe_limit)))
+        else:
+            targets = [idx for idx in page_indices if 0 <= idx < doc.page_count][:safe_limit]
+        rendered: list[tuple[int, bytes]] = []
+        for idx in targets:
+            page = doc.load_page(idx)
+            pix = page.get_pixmap(dpi=safe_dpi, alpha=False)
+            rendered.append((idx + 1, pix.tobytes("png")))
+        return rendered
+
+
 def extract_document(
     content: bytes,
     media_type: str,
@@ -971,52 +1011,89 @@ def extract_document(
         )
 
     if media_type == "application/pdf":
-        try:
-            reader = PdfReader(io.BytesIO(content), strict=False)
-        except (PdfReadError, Exception) as exc:
-            raise ValueError("PDF 文件无法解析") from exc
-        total_pages = len(reader.pages)
-        if reader.is_encrypted or total_pages < 1:
-            raise ValueError("PDF 已加密或为空")
-        if not progressive and total_pages > 50:
-            raise ValueError("PDF 已加密、为空或超过 50 页")
+        with _open_pdf_document(content) as doc:
+            total_pages = doc.page_count
+            if not progressive and total_pages > 50:
+                raise ArtifactValidationError("PDF 页数超过 50 页，请拆分文档后重试")
 
-        page_limit = MAX_PROGRESSIVE_PDF_PAGES if progressive else 50
-        truncated = total_pages > page_limit
-        parts: list[str] = []
-        used_bytes = 0
-        char_cursor = 0
-        extracted_pages = 0
-        for idx, page in enumerate(reader.pages[:page_limit], start=1):
-            try:
-                page_text = (page.extract_text() or "").strip()
-            except PdfReadError as exc:
-                raise ValueError("PDF 文件无法提取文本") from exc
-            if not page_text:
-                continue
-            cleaned_lines = [ln.strip() for ln in page_text.splitlines() if ln.strip()]
-            if not cleaned_lines:
-                continue
-            block_text = "\n".join(cleaned_lines)
-            added = len(block_text.encode("utf-8")) + (1 if parts else 0)
-            if used_bytes + added > limit:
-                if progressive:
-                    truncated = True
-                    break
-                raise ValueError(f"文档提取文本超过 {limit / (1024 * 1024):g} MiB 上限")
-            if parts:
-                char_cursor += 1
-            sec_start = char_cursor
-            parts.append(block_text)
-            used_bytes += added
-            char_cursor += len(block_text)
-            extracted_pages += 1
-            sections.append(ExtractedSection(title=f"第 {idx} 页", char_start=sec_start, char_end=char_cursor, metadata={"page": idx}))
+            page_limit = MAX_PROGRESSIVE_PDF_PAGES if progressive else 50
+            truncated = total_pages > page_limit
+            parts: list[str] = []
+            used_bytes = 0
+            char_cursor = 0
+            extracted_pages = 0
+            embedded_images = 0
+            no_text_pages: list[int] = []
+
+            for page_idx in range(min(total_pages, page_limit)):
+                idx = page_idx + 1
+                page = doc.load_page(page_idx)
+                try:
+                    embedded_images += len(page.get_images(full=False))
+                except Exception:  # noqa: BLE001 - 单页图像统计失败不阻断正文抽取
+                    pass
+                try:
+                    page_text = (page.get_text("text") or "").strip()
+                except Exception as exc:  # noqa: BLE001
+                    raise ArtifactValidationError("PDF 文件无法提取文本") from exc
+                cleaned_lines = [ln.strip() for ln in page_text.splitlines() if ln.strip()]
+                if not cleaned_lines:
+                    no_text_pages.append(idx)
+                    continue
+                block_text = "\n".join(cleaned_lines)
+                added = len(block_text.encode("utf-8")) + (1 if parts else 0)
+                if used_bytes + added > limit:
+                    if progressive:
+                        truncated = True
+                        break
+                    raise ArtifactTooLargeError(f"文档提取文本超过 {limit / (1024 * 1024):g} MiB 上限")
+                if parts:
+                    char_cursor += 1
+                sec_start = char_cursor
+                parts.append(block_text)
+                used_bytes += added
+                char_cursor += len(block_text)
+                extracted_pages += 1
+                sections.append(ExtractedSection(title=f"第 {idx} 页", char_start=sec_start, char_end=char_cursor, metadata={"page": idx}))
 
         if not parts:
-            raise ValueError("文档没有可提取的文本")
+            if not progressive:
+                raise ArtifactValidationError("PDF 未检测到可提取文字层（可能为扫描件或纯图片）")
+            metadata.update(
+                {
+                    "total_pages": total_pages,
+                    "extracted_pages": 0,
+                    "embedded_images": embedded_images,
+                    "has_text_layer": False,
+                    "status": "no_text_layer",
+                }
+            )
+            outline = f"PDF 文档（共 {total_pages} 页，未检测到可提取文字层，内嵌图像 {embedded_images} 张）"
+            return ExtractedDocument(
+                codec_version=CODEC_VERSION,
+                text="",
+                sections=(),
+                total_chars=0,
+                truncated=False,
+                outline=outline,
+                warnings=("该 PDF 未检测到可提取文字层（可能为扫描件或纯图片），当前未配置外部 OCR 服务。",),
+                metadata=metadata,
+            )
+
         text = "\n".join(parts)
-        metadata.update({"total_pages": total_pages, "extracted_pages": extracted_pages})
+        metadata.update(
+            {
+                "total_pages": total_pages,
+                "extracted_pages": extracted_pages,
+                "embedded_images": embedded_images,
+                "has_text_layer": True,
+            }
+        )
+        if no_text_pages:
+            metadata["no_text_pages"] = no_text_pages[:20]
+            warnings.append(
+                f"其中 {len(no_text_pages)} 页未检测到可提取文字层（可能为扫描图或纯图片页）；如需查看原图细节，视觉模型可在沙箱使用 pymupdf 渲染页面查看。"
+            )
         if truncated:
             warnings.append(f"PDF 共 {total_pages} 页，已提取前 {extracted_pages} 页正文；完整内容请通过分页读取或沙箱分析。")
         outline = f"PDF 文档（共 {total_pages} 页，已提取 {extracted_pages} 页，{len(text)} 字符" + ("，已截断" if truncated else "") + "）"
@@ -1171,6 +1248,34 @@ def extract_document(
     raise ValueError("附件格式不能作为模型文本上下文")
 
 
+def _build_ocr_document(
+    ocr_text: str,
+    media_type: str,
+    *,
+    max_bytes: int | None,
+    base_metadata: dict[str, Any] | None = None,
+) -> ExtractedDocument:
+    cleaned = ocr_text.strip()
+    limit = context_max_bytes() if max_bytes is None else max_bytes
+    encoded = cleaned.encode("utf-8")
+    truncated = len(encoded) > limit
+    if truncated:
+        cleaned = encoded[:limit].decode("utf-8", errors="ignore")
+    meta = dict(base_metadata or {})
+    meta.update({"media_type": media_type, "has_text_layer": False, "ocr_fallback": True})
+    meta.pop("status", None)
+    return ExtractedDocument(
+        codec_version=CODEC_VERSION,
+        text=cleaned,
+        sections=(ExtractedSection(title="OCR 识别正文", char_start=0, char_end=len(cleaned)),),
+        total_chars=len(cleaned),
+        truncated=truncated,
+        outline=f"PDF（OCR 识别，共 {len(cleaned)} 字符）",
+        warnings=("原始 PDF 无可选中文字层，已通过内网 OCR 识别提取。",),
+        metadata=meta,
+    )
+
+
 async def extract_document_async(
     content: bytes,
     media_type: str,
@@ -1178,32 +1283,25 @@ async def extract_document_async(
     max_bytes: int | None = None,
     progressive: bool = True,
 ) -> ExtractedDocument:
-    """异步提取文档；当 PDF 无可提取文字且已注册内网 OCR 钩子时自动降级调用 OCR。"""
+    """异步提取文档；当 PDF 无可提取文字且已注册外部 OCR 钩子时自动降级调用 OCR。"""
     try:
-        return await asyncio.to_thread(extract_document, content, media_type, max_bytes=max_bytes, progressive=progressive)
+        doc = await asyncio.to_thread(extract_document, content, media_type, max_bytes=max_bytes, progressive=progressive)
     except ValueError as exc:
-        if media_type == "application/pdf" and "没有可提取的文本" in str(exc):
+        if media_type == "application/pdf" and "未检测到可提取文字层" in str(exc):
             ocr_hook = get_document_ocr_hook()
             if ocr_hook is not None:
                 ocr_text = await ocr_hook(content, media_type)
                 if ocr_text and ocr_text.strip():
-                    cleaned = ocr_text.strip()
-                    limit = context_max_bytes() if max_bytes is None else max_bytes
-                    encoded = cleaned.encode("utf-8")
-                    truncated = len(encoded) > limit
-                    if truncated:
-                        cleaned = encoded[:limit].decode("utf-8", errors="ignore")
-                    return ExtractedDocument(
-                        codec_version=CODEC_VERSION,
-                        text=cleaned,
-                        sections=(ExtractedSection(title="OCR 识别正文", char_start=0, char_end=len(cleaned)),),
-                        total_chars=len(cleaned),
-                        truncated=truncated,
-                        outline=f"PDF（OCR 识别，共 {len(cleaned)} 字符）",
-                        warnings=("原始 PDF 无可选中文字层，已通过内网 OCR 识别提取。",),
-                        metadata={"media_type": media_type, "ocr_fallback": True},
-                    )
+                    return _build_ocr_document(ocr_text, media_type, max_bytes=max_bytes)
         raise
+
+    if media_type == "application/pdf" and doc.metadata.get("has_text_layer") is False:
+        ocr_hook = get_document_ocr_hook()
+        if ocr_hook is not None:
+            ocr_text = await ocr_hook(content, media_type)
+            if ocr_text and ocr_text.strip():
+                return _build_ocr_document(ocr_text, media_type, max_bytes=max_bytes, base_metadata=doc.metadata)
+    return doc
 
 
 def extract_context_text(content: bytes, media_type: str, *, max_bytes: int | None = None, progressive: bool = False) -> str:
@@ -1329,19 +1427,19 @@ def _document_html(content: bytes, budget: _PreviewBudget) -> str:
 
 
 def _pdf_html(content: bytes, budget: _PreviewBudget) -> str:
-    reader = PdfReader(io.BytesIO(content), strict=False)
-    if reader.is_encrypted:
-        raise ValueError("无法预览加密 PDF")
-    if len(reader.pages) > MAX_PREVIEW_PAGES:
-        budget.truncated = True
-    parts: list[str] = []
-    for index, page in enumerate(reader.pages[:MAX_PREVIEW_PAGES]):
-        if budget.remaining <= 0:
+    with _open_pdf_document(content) as doc:
+        if doc.page_count > MAX_PREVIEW_PAGES:
             budget.truncated = True
-            break
-        value = budget.take(page.extract_text() or "本页没有可提取的文字，请下载查看图片内容。")
-        parts.append(f"<h2>第 {index + 1} 页</h2><pre>{html.escape(value)}</pre>")
-    return "".join(parts)
+        parts: list[str] = []
+        for index in range(min(doc.page_count, MAX_PREVIEW_PAGES)):
+            if budget.remaining <= 0:
+                budget.truncated = True
+                break
+            page = doc.load_page(index)
+            extracted = (page.get_text("text") or "").strip()
+            value = budget.take(extracted or "本页未检测到可提取文字（可能为扫描件或纯图片），请下载原件查看。")
+            parts.append(f"<h2>第 {index + 1} 页</h2><pre>{html.escape(value)}</pre>")
+        return "".join(parts)
 
 
 def _presentation_html(content: bytes, budget: _PreviewBudget) -> str:

@@ -1,17 +1,14 @@
 import { memo, useState, type MouseEvent } from "react";
 import { App, Button, Tag } from "antd";
 import { Bot, ChevronDown, ChevronRight, Square } from "lucide-react";
-import { Link } from "react-router-dom";
 import { cancelRun, type SubagentRunSummary } from "@/lib/api";
 import { processAnswer } from "@/lib/ag-ui";
-import { elapsedLabel } from "@/lib/chat-format";
 import { isTerminalRunState, runFailureMessage, runStateLabel, runStateTone } from "@/lib/run-labels";
 import { MessageContent } from "@/components/MessageContent";
 import MessageFiles from "@/components/MessageFiles";
 import RunActivity from "@/components/RunActivity";
 import RunInterruptPanel from "@/components/RunInterruptPanel";
 import RunToolResults from "@/components/RunToolResults";
-import { runHref } from "@/features/runs/run-view";
 import type { SubagentLiveState } from "./run-stream-store";
 
 export type SubagentCardProps = {
@@ -38,8 +35,6 @@ const SubagentCard = memo(function SubagentCard({ live, summary, onRefreshParent
     || (live?.run.agent_id != null ? `Agent #${live.run.agent_id}` : "临时子代理");
   const failureCode = live?.run.failure_code ?? summary?.failure_code ?? null;
   const answer = live ? processAnswer(live.process) : (summary?.answer ?? "");
-  const elapsed = summary?.metrics?.elapsed_ms ?? null;
-  const tokens = live?.run.reported_total_tokens ?? summary?.metrics?.total_tokens ?? null;
 
   async function handleCancel(event: MouseEvent<HTMLElement>) {
     event.stopPropagation();
@@ -70,8 +65,6 @@ const SubagentCard = memo(function SubagentCard({ live, summary, onRefreshParent
             <span title={title}>{title}</span>
           </span>
           <span className="sessions-subagent-meta">
-            {elapsed != null && <span>{elapsedLabel(elapsed)}</span>}
-            {tokens != null && tokens > 0 && <span>{tokens.toLocaleString("zh-CN")} tok</span>}
             <Tag color={runStateTone(state)} style={{ marginInlineEnd: 0 }}>
               {runStateLabel(state, interruptKind)}
             </Tag>
@@ -103,7 +96,7 @@ const SubagentCard = memo(function SubagentCard({ live, summary, onRefreshParent
           )}
           {answer && <MessageContent text={answer} streaming={active} runId={runId} />}
           {failureCode && (
-            <div className="run-inspector-error">{runFailureMessage(failureCode)}</div>
+            <div className="sessions-subagent-error">{runFailureMessage(failureCode)}</div>
           )}
           {live && runId ? (
             <RunToolResults
@@ -115,11 +108,6 @@ const SubagentCard = memo(function SubagentCard({ live, summary, onRefreshParent
           ) : summary?.artifacts?.length ? (
             <MessageFiles files={summary.artifacts} generated />
           ) : null}
-          {runId && (
-            <Link className="session-trace-link" to={runHref(runId)}>
-              查看子代理执行追踪
-            </Link>
-          )}
         </div>
       )}
     </div>

@@ -280,7 +280,6 @@ def test_invoke_with_provider_retry_and_detailed_usage(tmp_path) -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'retry.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         attempts = 0
-        finished_outcomes: list[dict] = []
 
         async def flaky_invoke() -> AIMessage:
             nonlocal attempts
@@ -299,25 +298,22 @@ def test_invoke_with_provider_retry_and_detailed_usage(tmp_path) -> None:
                 response_metadata={"ttft_ms": 88, "served_model_id": 77, "served_provider_id": 9},
             )
 
-        async def on_finish(_seq: int, outcome: dict) -> None:
-            finished_outcomes.append(outcome)
-
         result = await invoke_with_provider_retry(
             flaky_invoke,
             sessions,
             max_retries=2,
             retry_delay_seconds=0.01,
-            on_attempt_finish=on_finish,
         )
         await engine.dispose()
 
         assert result.content == "done"
         assert attempts == 2
-        assert finished_outcomes[-1]["ttft_ms"] == 88
-        assert finished_outcomes[-1]["cached_input_tokens"] == 150
-        assert finished_outcomes[-1]["reasoning_tokens"] == 20
-        assert finished_outcomes[-1]["served_model_id"] == 77
-        assert finished_outcomes[-1]["served_provider_id"] == 9
+        details = reported_detailed_usage(result)
+        assert details["ttft_ms"] == 88
+        assert details["cached_input_tokens"] == 150
+        assert details["reasoning_tokens"] == 20
+        assert details["served_model_id"] == 77
+        assert details["served_provider_id"] == 9
 
     asyncio.run(scenario())
 

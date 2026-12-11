@@ -31,7 +31,7 @@ from app.services.harness.prompts import (
     extract_compaction_summary,
 )
 from app.services.providers.dialects import ProviderTimeoutError, classify_model_failure, is_model_context_overflow
-from app.services.providers.gateway import ModelRetryWindowExpired, invoke_with_provider_retry, reported_model_usage
+from app.services.providers.gateway import ModelRetryWindowExpired, invoke_with_provider_retry
 from app.services.tools.approval import denied_tool_names
 from app.services.runs.lifecycle import ModelCallBudgetExceeded, RunConflictError, TokenBudgetExceeded, get_event_seq
 from app.services.tools.registry import ToolSpec, selected_deferred_tools
@@ -504,9 +504,7 @@ async def summarize_history(
     max_retries: int,
     retry_delay_seconds: float,
     messages: list[BaseMessage],
-    on_attempt_start: Callable[[AsyncSession, UpstreamRetryOperation], Awaitable[int]] | None = None,
-    on_first_data: Callable[[int], Awaitable[None]] | None = None,
-    on_attempt_finish: Callable[[int, dict[str, int | str | None]], Awaitable[None]] | None = None,
+    on_attempt_start: Callable[[AsyncSession, UpstreamRetryOperation], Awaitable[None]] | None = None,
     on_response: Callable[[AIMessage], Awaitable[None]] | None = None,
 ) -> str:
     prompt = CONVERSATION_SUMMARY_PROMPT.format(messages=get_buffer_string(summary_messages_without_images(messages)))
@@ -522,13 +520,10 @@ async def summarize_history(
                 sessions,
                 deadline=model_deadline.when(),
                 operation=UpstreamRetryOperation.SUMMARY,
-                reported_usage=reported_model_usage,
                 max_retries=max_retries,
                 retry_delay_seconds=retry_delay_seconds,
                 log_context=f"run_id={run_id}",
                 on_attempt_start=on_attempt_start,
-                on_first_data=on_first_data,
-                on_attempt_finish=on_attempt_finish,
             )
     except TimeoutError as exc:
         if model_deadline.expired() or isinstance(exc, ModelRetryWindowExpired):

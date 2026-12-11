@@ -24,12 +24,3 @@
 ### 主动取消后的继续对话
 
 运行中取消先进入 `cancel_requested`，由 worker 停止模型/工具任务并保护已公开流式分片落库后确认 `cancelled`。后续新提问在通过归属与副作用审计后，通过 `reconcile_checkpoint` 与 `build_tape_healing_updates` 对原磁带悬空调用补齐错误 `ToolMessage` 与状态闭合消息，保留已公开正文上下文而不重放已发出的外部写操作。
-
-## 执行历史与 Execution Trace
-
-会话历史与管理员平台执行视图的聚合查询位于 [app/services/runs/queries.py](../app/services/runs/queries.py)，前端展示位于 [web/src/features/runs/](../web/src/features/runs/)。Execution Trace 关联状态、公开事件时间线、工具调用（按 `task_id` 归组）、审批记录、产物及脱敏的逐次模型尝试；平台统计窗口与跨用户追踪仅对管理员开放。
-
-## 运行诊断与队列监控
-
-- 会话状态行与运行诊断聚合排队、等待模型、工具执行、待审批与租约状态；管理员可通过「观测 → 运行监控」查看队列深度、Worker 心跳与近 15 分钟失败率（心跳与监护实现见 [app/services/worker/monitor.py](../app/services/worker/monitor.py)）。
-- 指标口径仅累计供应商已报告的 Token 与本轮价格快照估算成本，缺失字段保持 `null` 不伪造 0。

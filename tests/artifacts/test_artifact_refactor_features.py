@@ -20,7 +20,6 @@ from PIL import Image
 import pytest
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.ops import migrate_local_artifacts_to_s3
@@ -36,7 +35,6 @@ from app.models.auth import Admin
 from app.models.base import Base, shanghai_now
 from app.models.tool import SandboxLease
 import app.services.artifacts.blob as blob_module
-import app.services.artifacts.codecs as codecs_module
 import app.services.artifacts.derived as derived_module
 from app.services.artifacts.blob import (
     SANDBOX_BLOB_NAMESPACE,
@@ -47,11 +45,18 @@ from app.services.artifacts.blob import (
 from app.services.artifacts.codecs import (
     DOCX_MEDIA_TYPE,
     XLSX_MEDIA_TYPE,
+    ArtifactValidationError,
     build_artifact_preview,
     extract_document,
     extract_document_async,
     normalize_image_for_vision,
     register_document_ocr_hook,
+    render_pdf_pages_to_png,
+)
+from app.services.artifacts.context import (
+    build_attachment_context,
+    check_context_files,
+    load_model_attachment_context,
 )
 from app.services.artifacts.derived import clear_derived_l1_cache, get_or_extract_document
 from app.services.artifacts.store import (
@@ -537,3 +542,161 @@ def test_alembic_migration_112_upgrade_downgrade_roundtrip(tmp_path: Path) -> No
     for args in (["upgrade", "111"], ["upgrade", "112"], ["downgrade", "111"], ["upgrade", "112"]):
         proc = subprocess.run([alembic_bin, *args], cwd=worktree_root, env=env, capture_output=True, text=True, check=False)
         assert proc.returncode == 0, f"alembic {' '.join(args)} failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def _build_image_only_pdf() -> bytes:
+    import pymupdf
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (240, 120), color=(240, 240, 240)).save(img_buf, format="JPEG")
+    doc = pymupdf.open()
+    page = doc.new_page(width=400, height=300)
+    page.insert_image(pymupdf.Rect(20, 20, 380, 280), stream=img_buf.getvalue())
+    out = doc.tobytes()
+    doc.close()
+    return out
+
+
+def _build_hybrid_pdf() -> bytes:
+    import pymupdf
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (200, 100), color=(180, 200, 220)).save(img_buf, format="JPEG")
+    doc = pymupdf.open()
+    p1 = doc.new_page(width=400, height=300)
+    p1.insert_text((40, 60), "Hybrid page 1 digital text")
+    p2 = doc.new_page(width=400, height=300)
+    p2.insert_image(pymupdf.Rect(20, 20, 380, 280), stream=img_buf.getvalue())
+    out = doc.tobytes()
+    doc.close()
+    return out
+
+
+def _build_encrypted_pdf(*, user_pw: str, owner_pw: str) -> bytes:
+    import pymupdf
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=400, height=300)
+    page.insert_text((40, 60), "Unlocked encrypted PDF body")
+    out = doc.tobytes(
+        encryption=pymupdf.PDF_ENCRYPT_AES_256,
+        user_pw=user_pw,
+        owner_pw=owner_pw,
+    )
+    doc.close()
+    return out
+
+
+def test_scanned_pdf_passthrough_ocr_cache_isolation_encrypted_and_manifest(tmp_path: Path) -> None:
+    """验证扫描件 PDF 放行交给模型决策、OCR 缓存隔离、加密/损坏 PDF 精准报错、混合页提示与未内联附件清单。"""
+    from app.services.artifacts.context import save_run_attachments
+
+    async def exercise() -> None:
+        clear_derived_l1_cache()
+        root = tmp_path / "pdf-root"
+        root.mkdir(mode=0o700)
+        settings = ArtifactStorageSettings(storage_dir=str(root))
+
+        # 1. 纯图片扫描件 PDF（无 OCR 钩子）：不报错，返回 no_text_layer 元信息且可通过 check_context_files
+        scan_bytes = _build_image_only_pdf()
+        scan_art, _ = await save_test_upload(scan_bytes, 1, root, filename="scan.pdf", settings=settings)
+        scan_doc = await extract_document_async(scan_bytes, "application/pdf", max_bytes=1024 * 1024, progressive=True)
+        assert scan_doc.text == ""
+        assert scan_doc.metadata["has_text_layer"] is False
+        assert scan_doc.metadata["status"] == "no_text_layer"
+        assert scan_doc.metadata["total_pages"] == 1
+        assert scan_doc.metadata["embedded_images"] >= 1
+
+        ctx_bytes = await check_context_files([scan_art], {scan_art.id}, supports_vision=False, settings=settings)
+        assert ctx_bytes > 0
+        ctx_text = await build_attachment_context([scan_art], settings=settings)
+        assert ctx_text is not None
+        parsed_ctx = json.loads(ctx_text)
+        assert parsed_ctx["status"] == "no_text_layer"
+        assert parsed_ctx["sandbox_path"] == "/input/scan.pdf"
+        assert parsed_ctx["total_pages"] == 1
+
+        # 渲染辅助函数可生成有效 PNG
+        rendered = render_pdf_pages_to_png(scan_bytes, dpi=120, max_pages=5)
+        assert len(rendered) == 1 and rendered[0][0] == 1 and rendered[0][1].startswith(b"\x89PNG")
+
+        # 2. 先前未开 OCR 写入了 L1/L2 缓存，后续注册 OCR 钩子应立刻命中新缓存键并触发 OCR
+        async def fake_ocr(raw: bytes, media_type: str) -> str | None:
+            return "后续挂载外部 OCR 识别正文"
+
+        register_document_ocr_hook(fake_ocr)
+        try:
+            ocr_doc = await get_or_extract_document(
+                root,
+                scan_art.storage_key,
+                expected_sha256=scan_art.sha256,
+                expected_size=scan_art.byte_size,
+                media_type="application/pdf",
+                max_bytes=1024 * 1024,
+                progressive=True,
+                settings=settings,
+            )
+            assert ocr_doc.metadata.get("ocr_fallback") is True
+            assert "后续挂载外部 OCR 识别正文" in ocr_doc.text
+        finally:
+            register_document_ocr_hook(None)
+
+        # 3. 权限保护 PDF（空用户密码）自动解锁读取与预览；打开密码 PDF 精准报错不误报 20 MiB
+        owner_only_pdf = _build_encrypted_pdf(user_pw="", owner_pw="owner-secret")
+        unlocked_doc = extract_document(owner_only_pdf, "application/pdf", max_bytes=1024 * 1024, progressive=True)
+        assert "Unlocked encrypted PDF body" in unlocked_doc.text
+        unlocked_preview = build_artifact_preview("id-perm", "perm.pdf", "application/pdf", owner_only_pdf)
+        assert "Unlocked encrypted PDF body" in unlocked_preview.content
+
+        locked_pdf = _build_encrypted_pdf(user_pw="open-secret", owner_pw="owner-secret")
+        locked_art, _ = await save_test_upload(locked_pdf, 1, root, filename="locked.pdf", settings=settings)
+        with pytest.raises(ArtifactValidationError) as locked_exc:
+            await check_context_files([locked_art], {locked_art.id}, supports_vision=False, settings=settings)
+        assert "打开密码" in str(locked_exc.value)
+        assert "20 MiB" not in str(locked_exc.value)
+
+        # 4. 损坏 PDF 精准报错，不被掩盖为超过 20 MiB
+        corrupt_pdf = b"%PDF-1.4\nnot-a-valid-xref-stream\n%%EOF"
+        corrupt_art, _ = await save_test_upload(corrupt_pdf, 1, root, filename="broken.pdf", settings=settings)
+        with pytest.raises(ArtifactValidationError) as corrupt_exc:
+            await check_context_files([corrupt_art], {corrupt_art.id}, supports_vision=False, settings=settings)
+        assert "损坏" in str(corrupt_exc.value) or "无法解析" in str(corrupt_exc.value)
+        assert "20 MiB" not in str(corrupt_exc.value)
+
+        # 5. 混合型 PDF（第 1 页文字 + 第 2 页扫描图）提取正文并附带扫描页提示
+        hybrid_doc = extract_document(_build_hybrid_pdf(), "application/pdf", max_bytes=1024 * 1024, progressive=True)
+        assert "Hybrid page 1 digital text" in hybrid_doc.text
+        assert hybrid_doc.metadata["has_text_layer"] is True
+        assert hybrid_doc.metadata["no_text_pages"] == [2]
+        assert any("1 页未检测到可提取文字层" in w for w in hybrid_doc.warnings)
+
+        # 6. 未勾选「供模型读取」的附件注入精简 /input 清单，且不重复包含已选入视觉的图片
+        img_buf = io.BytesIO()
+        Image.new("RGB", (64, 64), color=(10, 20, 30)).save(img_buf, format="PNG")
+        img_art, _ = await save_test_upload(img_buf.getvalue(), 1, root, filename="pic.png", settings=settings)
+        csv_art, _ = await save_test_upload(b"k,v\na,1\n", 1, root, filename="table.csv", settings=settings)
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'att-ctx.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="u1", password=hash_password("P@ss123456"), role=UserRole.USER, status=1))
+                for art in (scan_art, img_art, csv_art):
+                    db.add(art)
+                await db.flush()
+                run = await create_run(db, 1, input_text="分析附件")
+                await save_run_attachments(db, run.id, [scan_art, img_art, csv_art], {img_art.id})
+            async with sessions() as db:
+                loaded = await load_model_attachment_context(db, run.id, 1, settings=settings)
+            assert loaded is not None
+            lines = [json.loads(line) for line in loaded.splitlines()]
+            assert [entry["filename"] for entry in lines] == ["scan.pdf", "table.csv"]
+            assert all(entry["included_in_context"] is False for entry in lines)
+            assert lines[0]["sandbox_path"] == "/input/scan.pdf"
+            assert lines[1]["sandbox_path"] == "/input/table.csv"
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())

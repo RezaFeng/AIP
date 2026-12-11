@@ -14,11 +14,11 @@ from langchain_core.tools import BaseTool
 from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
 from openai import APITimeoutError as OpenAITimeoutError
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.common import MessageRole
-from app.core.enums.model import ContextBudgetScope, ModelCapability, ModelDefaultSlot, ModelThinkingMode
+from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
 from app.core.enums.run import (
     RunEventType,
     RunModelFailureReason,
@@ -26,11 +26,11 @@ from app.core.enums.run import (
     RunState,
     RunTimeoutReason,
 )
-from app.core.settings import CONTEXT_OVERHEAD_TOKENS, AppSettings, ArtifactStorageSettings
+from app.core.settings import AppSettings, ArtifactStorageSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunMessage, ModelCallRecord, RunInterrupt
+from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.schemas.task_list import prepare_inherited_task_list
 from app.services.agents.access import can_access_run_agent
 from app.services.artifacts.context import (
@@ -44,7 +44,6 @@ from app.services.harness.context import (
     ModelProviderTimeout,
     SummaryModelError,
     build_tape_healing_updates,
-    estimate_context_budget,
     load_incomplete_runs_since,
     split_incomplete_runs_for_tape,
     summarize_history,
@@ -62,7 +61,7 @@ from app.services.harness.graph import (
     TokenUsageUnavailableError,
     account_model_response,
     build_graph_resume_command,
-    build_run_attempt_callbacks,
+    build_model_call_reserver,
     check_model_output,
     extract_graph_interrupt,
     invoke_step_model,
@@ -76,7 +75,7 @@ from app.services.providers.availability import (
     resolve_default_model,
 )
 from app.services.providers.dialects import ProviderTimeoutError, classify_model_failure, public_reasoning_text
-from app.services.providers.gateway import RequestContext, build_chat_model, reported_detailed_usage
+from app.services.providers.gateway import RequestContext, build_chat_model
 from app.services.runs.events import (
     RunEventBuffer,
     RunningEventDraft,
@@ -152,9 +151,7 @@ class RunExecutionContext:
     resume: bool
     resolve_tools: ToolResolver | None
     summary_model: BaseChatModel | None = None
-    model_usage: list[AIMessage] = field(default_factory=list)
     context_messages: list[BaseMessage] = field(default_factory=list)
-    started: float | None = None
     deadline: float | None = None
 
     @property
@@ -213,13 +210,12 @@ class LoopOutcome:
 class _ExceptionPolicy:
     exc_type: type[BaseException] | tuple[type[BaseException], ...]
     failure_code: str
-    include_model_usage: bool = False
 
 
 EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
     _ExceptionPolicy(ContextOverflowError, RunModelFailureReason.CONTEXT),
     _ExceptionPolicy(ModelCallBudgetExceeded, "model_call_budget_exceeded"),
-    _ExceptionPolicy(ModelOutputLimitExceeded, RunModelFailureReason.OUTPUT_LIMIT, include_model_usage=True),
+    _ExceptionPolicy(ModelOutputLimitExceeded, RunModelFailureReason.OUTPUT_LIMIT),
     _ExceptionPolicy(GraphRecursionError, RunRuntimeFailureReason.GRAPH_STEP_LIMIT),
     _ExceptionPolicy(DoomLoopDetectedError, RunRuntimeFailureReason.DOOM_LOOP),
     _ExceptionPolicy(SummaryModelError, RunModelFailureReason.SUMMARY),
@@ -236,88 +232,6 @@ EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
 )
 
 
-async def observe_context_budget(
-    sessions: async_sessionmaker[AsyncSession],
-    run_id: str,
-    lease_token: str,
-    budget: dict,
-) -> None:
-    async with sessions.begin() as db:
-        await db.execute(
-            update(AgentRun)
-            .where(AgentRun.id == run_id, AgentRun.lease_token == lease_token, AgentRun.state == RunState.RUNNING)
-            .values(context_budget=budget)
-        )
-
-
-async def record_runtime_call(
-    db: AsyncSession,
-    run: AgentRun,
-    catalog_model: ModelCatalog | None,
-    started: float | None,
-    *,
-    failure: str | None,
-    upstream_status_code: int | None = None,
-    messages: Sequence | None = None,
-) -> None:
-    if catalog_model is None or started is None:
-        return
-    input_tokens = None
-    output_tokens = None
-    cached_input_tokens = None
-    reasoning_tokens = None
-    ttft_ms = None
-    served_model_id = None
-    served_provider_id = None
-    served_external_id = None
-    for message in messages or ():
-        if not isinstance(message, AIMessage):
-            continue
-        details = reported_detailed_usage(message)
-        reported_input = details["input_tokens"]
-        reported_output = details["output_tokens"]
-        reported_cached = details["cached_input_tokens"]
-        reported_reasoning = details["reasoning_tokens"]
-        if reported_input is not None:
-            input_tokens = (input_tokens or 0) + reported_input
-        if reported_output is not None:
-            output_tokens = (output_tokens or 0) + reported_output
-        if reported_cached is not None:
-            cached_input_tokens = (cached_input_tokens or 0) + reported_cached
-        if reported_reasoning is not None:
-            reasoning_tokens = (reasoning_tokens or 0) + reported_reasoning
-        if ttft_ms is None and details["ttft_ms"] is not None:
-            ttft_ms = details["ttft_ms"]
-        if details.get("served_model_id") is not None:
-            served_model_id = details["served_model_id"]
-        if details.get("served_provider_id") is not None:
-            served_provider_id = details["served_provider_id"]
-        if details.get("served_external_id") is not None:
-            served_external_id = details["served_external_id"]
-    resolved_model_id = served_model_id if served_model_id is not None else catalog_model.id
-    resolved_provider_id = served_provider_id if served_provider_id is not None else catalog_model.provider_id
-    resolved_external_id = served_external_id if served_external_id is not None else catalog_model.external_id
-    db.add(
-        ModelCallRecord(
-            actor_id=run.owner_id,
-            provider_id=resolved_provider_id,
-            model_id=resolved_model_id,
-            run_id=run.id,
-            external_id=resolved_external_id,
-            call_type="runtime_run",
-            available=failure is None,
-            latency_ms=round((time.perf_counter() - started) * 1000),
-            ttft_ms=ttft_ms,
-            upstream_status_code=upstream_status_code,
-            failure=failure,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cached_input_tokens=cached_input_tokens,
-            reasoning_tokens=reasoning_tokens,
-        )
-    )
-
-
 async def finish_interrupted(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
@@ -325,9 +239,6 @@ async def finish_interrupted(
     failure_code: str,
     *,
     catalog_model: ModelCatalog | None = None,
-    started: float | None = None,
-    model_usage: Sequence | None = None,
-    upstream_status_code: int | None = None,
     redis_enabled: bool = False,
 ) -> AgentRun:
     settled: AgentRun | None = None
@@ -342,22 +253,12 @@ async def finish_interrupted(
             try:
                 if run.state == RunState.CANCEL_REQUESTED and run.lease_token == lease_token:
                     interrupted_result = await acknowledge_cancel(db, run_id, lease_token)
-                    await record_runtime_call(db, run, catalog_model, started, failure="cancelled", messages=model_usage)
                 elif run.state == RunState.RUNNING and run.lease_token == lease_token:
                     if failure_code in set(RunTimeoutReason):
                         interrupted_result = await timeout_run(db, run_id, lease_token, failure_code)
                     else:
                         interrupted_result = await fail_run(db, run_id, lease_token, failure_code)
                     await record_model_availability(db, catalog_model, failure=failure_code)
-                    await record_runtime_call(
-                        db,
-                        run,
-                        catalog_model,
-                        started,
-                        failure=failure_code,
-                        messages=model_usage,
-                        upstream_status_code=upstream_status_code,
-                    )
                 else:
                     settled = run
                     break
@@ -606,24 +507,6 @@ async def prepare_run_context(
     try:
         runtime_config.input_budget()
     except ValueError:
-        output_reserve = (
-            runtime_config.max_output_tokens
-            if runtime_config.max_output_tokens is not None
-            else (runtime_config.context_window or 0) // 4
-        )
-        budget = estimate_context_budget(
-            [*context_messages, HumanMessage(content=input_content)],
-            None,
-            [],
-            context_window=runtime_config.context_window,
-            output_reserve=output_reserve,
-            input_limit=max(0, (runtime_config.context_window or 0) - output_reserve - CONTEXT_OVERHEAD_TOKENS),
-        )
-        budget["scope"] = ContextBudgetScope.CURRENT_INPUT_LOWER_BOUND
-        budget["fits"] = False
-        budget["notice"] += " 当前输出配置未留下最小输入空间；本次仅统计当前输入下限，尚未构造系统提示和工具集合。"
-        budget["suggestions"] = ["降低输出预留或选择更大窗口模型"]
-        await observe_context_budget(sessions, run_id, lease_token, budget)
         return await finish_interrupted(
             sessions,
             run_id,
@@ -974,7 +857,6 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
                 ctx.lease_token,
                 "runtime_error",
                 catalog_model=ctx.catalog_model,
-                started=ctx.started,
                 redis_enabled=ctx.settings.run.redis_enabled,
             )
         if run is not None and (run.state != RunState.RUNNING or run.lease_token != ctx.lease_token):
@@ -986,7 +868,6 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
             run = await db.get(AgentRun, ctx.run_id)
             if run is not None and run.state == RunState.CANCEL_REQUESTED and run.lease_token == ctx.lease_token:
                 cancelled_result = await acknowledge_cancel(db, ctx.run_id, ctx.lease_token)
-                await record_runtime_call(db, run, ctx.catalog_model, ctx.started, failure="cancelled")
             else:
                 return run
         await notify_run_event(ctx.run_id, terminal=True, redis_enabled=ctx.settings.run.redis_enabled)
@@ -999,19 +880,15 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
                 ctx.lease_token,
                 policy.failure_code,
                 catalog_model=ctx.catalog_model,
-                started=ctx.started,
-                model_usage=ctx.model_usage if policy.include_model_usage else None,
                 redis_enabled=ctx.settings.run.redis_enabled,
             )
-    reason, status = classify_model_failure(exc)
+    reason, _status = classify_model_failure(exc)
     return await finish_interrupted(
         ctx.sessions,
         ctx.run_id,
         ctx.lease_token,
         reason,
         catalog_model=ctx.catalog_model,
-        started=ctx.started,
-        upstream_status_code=status,
         redis_enabled=ctx.settings.run.redis_enabled,
     )
 
@@ -1076,7 +953,6 @@ async def run_loop(
     *,
     lease_watcher: LeaseWatcher | None = None,
 ) -> LoopOutcome | AgentRun:
-    ctx.started = time.perf_counter()
     ctx.deadline = time.monotonic() + ctx.timeout_seconds if ctx.timeout_seconds is not None else None
     await _await_stream(ctx, runtime, prepared.invocation, lease_watcher=lease_watcher)
     runtime.config["configurable"].pop("checkpoint_id", None)
@@ -1089,7 +965,6 @@ async def run_loop(
             ctx.lease_token,
             "checkpoint_error",
             catalog_model=ctx.catalog_model,
-            started=ctx.started,
             redis_enabled=ctx.settings.run.redis_enabled,
         )
     messages = snapshot.values.get("messages", [])
@@ -1108,7 +983,6 @@ async def run_loop(
                 graph_interrupt_id=graph_interrupt_id,
                 secret_key=ctx.settings.run.secret_key,
             )
-            await record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=new_messages)
             await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
             paused_run = await db.get(AgentRun, ctx.run_id)
             signals = pop_post_commit_signals(db)
@@ -1132,7 +1006,6 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             ctx.lease_token,
             RunModelFailureReason.EMPTY,
             catalog_model=ctx.catalog_model,
-            started=ctx.started,
             redis_enabled=ctx.settings.run.redis_enabled,
         )
     final_result: AgentRun | None = None
@@ -1142,7 +1015,6 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
         if user is None or user.status != 1 or user.is_deleted != 0:
             await request_cancel(db, ctx.run_id, ctx.run.owner_id)
             final_result = await acknowledge_cancel(db, ctx.run_id, ctx.lease_token)
-            await record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure="cancelled", messages=outcome.new_messages)
         else:
             if ctx.should_emit_buffered_text():
                 await append_running_events(
@@ -1162,7 +1034,6 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
                 final_text=final_text,
                 artifact_settings=ctx.settings.artifact,
             )
-            await record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=outcome.new_messages)
             await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
         signals = pop_post_commit_signals(db)
     await notify_run_event(ctx.run_id, terminal=True, redis_enabled=ctx.settings.run.redis_enabled)
@@ -1231,13 +1102,12 @@ async def execute_text_run(
                     model=ctx.model,
                     context=ctx.context,
                     sessions=ctx.sessions,
-                    model_usage=ctx.model_usage,
                     prepared=prepared,
                     runnable_config=runnable_config,
                 )
 
             async def summarize_step_history(messages: list[BaseMessage]) -> str:
-                on_start, on_data, on_finish = build_run_attempt_callbacks(ctx.sessions, ctx.run_id, ctx.lease_token)
+                on_start = build_model_call_reserver(ctx.run_id, ctx.lease_token)
 
                 async def on_summary_response(response: AIMessage) -> None:
                     await account_model_response(
@@ -1247,7 +1117,7 @@ async def execute_text_run(
                         ctx.lease_token,
                         ctx.run.max_total_tokens,
                     )
-                    check_model_output(response, ctx.model_usage)
+                    check_model_output(response)
 
                 return await summarize_history(
                     model=ctx.summary_model or ctx.model,
@@ -1258,13 +1128,8 @@ async def execute_text_run(
                     retry_delay_seconds=ctx.settings.run.model_retry_delay_seconds,
                     messages=messages,
                     on_attempt_start=on_start,
-                    on_first_data=on_data,
-                    on_attempt_finish=on_finish,
                     on_response=on_summary_response,
                 )
-
-            async def observe_budget(budget: dict) -> None:
-                await observe_context_budget(ctx.sessions, ctx.run_id, ctx.lease_token, budget)
 
             completion_guards = iter_run_completion_guards()
 
@@ -1291,7 +1156,7 @@ async def execute_text_run(
                 tool_specs=ctx.context.authorization.tool_specs,
                 allowed_names=ctx.context.authorization.allowed_names,
                 summarizer=summarize_step_history,
-                budget_observer=observe_budget,
+                budget_observer=None,
                 completion_guard=check_completion_guards if completion_guards else None,
             )
 

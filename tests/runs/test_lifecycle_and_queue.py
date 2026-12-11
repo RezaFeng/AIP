@@ -42,7 +42,6 @@ from app.services.runs.lifecycle import (
     reserve_tool_call,
     resume_interrupted_run,
 )
-from app.services.runs.queries import load_run_calls
 from app.services.runs.streaming import ag_ui as ag_ui_module
 from app.services.runs.streaming.ag_ui import RunProjection, register_ag_ui_delivery_hook
 from app.services.sessions.delegation import register_delegation_plugins, set_max_parallel_subagents
@@ -975,9 +974,14 @@ def test_public_call_identity_reads_recorded_metadata_without_name_guessing(tmp_
                     display_name="工单列表",
                 )
             async with sessions() as db:
-                calls = await load_run_calls(db, 1, [created.id])
-                assert calls[created.id][0].name == "工单列表"
-                assert calls[created.id][0].kind == RunCallKind.MCP
+                ev = await db.scalar(
+                    select(AgentRunEvent).where(
+                        AgentRunEvent.run_id == created.id,
+                        AgentRunEvent.event_type == RunEventType.TOOL_STARTED,
+                    )
+                )
+                assert ev is not None
+                assert resolve_public_call_identity(ev.tool_name, ev.details) == (RunCallKind.MCP, "工单列表")
         finally:
             await engine.dispose()
 

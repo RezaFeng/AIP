@@ -34,16 +34,6 @@ export function agentDirectoryHref(state: unknown) {
   return "/agents";
 }
 
-export function sessionDirectoryParams(search: string) {
-  const location = new URLSearchParams(search);
-  const directory = new URLSearchParams();
-  for (const key of ["archive", "page", "q"]) {
-    const value = location.get(key);
-    if (value !== null) directory.set(key, value);
-  }
-  return directory;
-}
-
 export function resourceDirectoryHref(path: "/skills" | "/tools", state: unknown) {
   if (
     typeof state === "object"

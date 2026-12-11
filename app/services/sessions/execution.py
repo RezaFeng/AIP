@@ -1,4 +1,4 @@
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,8 +13,7 @@ from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.session import AgentSession
-from app.schemas.agent_session import SessionAttachmentCheckIn, SessionRunCreateIn, SessionRunPageOut
-from app.schemas.run import RunOut
+from app.schemas.agent_session import SessionAttachmentCheckIn, SessionRunCreateIn
 from app.services.agents.access import can_invoke_agent
 from app.services.agents.service import ensure_system_default_agent
 from app.services.agents.spec import normalize_delegation_card, render_agent_prompt
@@ -31,7 +30,7 @@ from app.services.artifacts.context import (
     uploaded_artifacts,
 )
 from app.services.providers.availability import check_model_eligibility, effective_capabilities
-from app.services.runs.lifecycle import RunConflictError, create_run, get_event_seqs
+from app.services.runs.lifecycle import RunConflictError, create_run
 from app.services.runs.streaming.bus import notify_worker_wakeup
 from app.services.sessions.service import (
     effective_session_model,
@@ -351,35 +350,3 @@ async def create_session_run(
             },
         ) from None
     return run
-
-
-async def list_agent_session_runs(
-    db: AsyncSession,
-    session_id: str,
-    owner_id: int,
-    *,
-    page: int = 1,
-    page_size: int = 20,
-    include_subagents: bool = False,
-) -> SessionRunPageOut:
-    await get_visible_session(db, session_id, owner_id)
-    conditions = [AgentRun.owner_id == owner_id, AgentRun.session_id == session_id, AgentRun.is_deleted == 0]
-    if not include_subagents:
-        conditions.append(AgentRun.parent_run_id.is_(None))
-    total = await db.scalar(select(func.count()).select_from(AgentRun).where(*conditions))
-    runs = (
-        await db.scalars(
-            select(AgentRun)
-            .where(*conditions)
-            .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size),
-        )
-    ).all()
-    seqs = await get_event_seqs(db, [run.id for run in runs])
-    return SessionRunPageOut(
-        items=[RunOut.from_run(run, seqs.get(run.id, 0)) for run in runs],
-        total=total or 0,
-        page=page,
-        page_size=page_size,
-    )

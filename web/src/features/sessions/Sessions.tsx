@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, App as AntApp, Button, Drawer, Empty, Input, Modal, Skeleton, Tag, Tooltip } from "antd";
-import { ArrowDown, Bot, History, Menu, PanelRight, Sparkles, UserRound } from "lucide-react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Alert, App as AntApp, Button, Drawer, Empty, Input, Modal, Skeleton, Tag } from "antd";
+import { ArrowDown, Bot, Menu, Sparkles, UserRound } from "lucide-react";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { Message } from "@ag-ui/core";
 import {
   ApiError,
@@ -43,19 +43,15 @@ import MessageActions from "@/components/MessageActions";
 import { MessageContent } from "@/components/MessageContent";
 import MessageFiles from "@/components/MessageFiles";
 import ModelSelector from "@/components/ModelSelector";
-import RunActivity, { HistoricalRunActivity } from "@/components/RunActivity";
+import RunActivity from "@/components/RunActivity";
 import RunInterruptPanel from "@/components/RunInterruptPanel";
-import RunMetrics from "@/components/RunMetrics";
 import RunToolResults from "@/components/RunToolResults";
 import { useMediaMatch } from "@/hooks/useMediaMatch";
 import { usePageLocation } from "@/layout/page-location";
-import { runHref, sessionHistoryHref } from "@/features/runs/run-view";
 import ChatComposer, { type ComposerAttachment } from "./ChatComposer";
 import ConversationRail from "./ConversationRail";
-import RunInspector from "./RunInspector";
 import { RunStreamStore, useRunStreamSnapshot } from "./run-stream-store";
 import SessionApprovalPolicy from "./SessionApprovalPolicy";
-import SessionMetrics from "./SessionMetrics";
 import SubagentCard from "./SubagentCard";
 import "@/styles/sessions.css";
 import "@/styles/chat-activity.css";
@@ -101,7 +97,6 @@ export default function Sessions() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const compact = useMediaMatch("(width < 960px)");
-  const inlineInspector = useMediaMatch("(width >= 1280px)");
 
   const [defaultAgent, setDefaultAgent] = useState<DefaultAgentSummary | null>(null);
   const [agents, setAgents] = useState<ChatAgentOption[]>([]);
@@ -131,10 +126,9 @@ export default function Sessions() {
   const [uploading, setUploading] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [switchingModel, setSwitchingModel] = useState(false);
-  const [metricsTick, setMetricsTick] = useState(0);
+  const [policyTick, setPolicyTick] = useState(0);
 
   const [railOpen, setRailOpen] = useState(false);
-  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<AgentSession | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [following, setFollowing] = useState(true);
@@ -305,7 +299,7 @@ export default function Sessions() {
           onFrame: (frame, replay) => {
             streamStore.applyMainFrame(frame, replay);
             if (frame.event.type === "RUN_FINISHED" || frame.event.type === "RUN_ERROR") {
-              setMetricsTick((v) => v + 1);
+              setPolicyTick((v) => v + 1);
               void getRun(runId)
                 .then((updated) => {
                   setLatestRun(updated);
@@ -321,7 +315,7 @@ export default function Sessions() {
             setLatestRun(run);
             streamStore.syncMainRun(run, !isTerminalRunState(run.state));
             if (isTerminalRunState(run.state)) {
-              setMetricsTick((v) => v + 1);
+              setPolicyTick((v) => v + 1);
               void loadSessionContext(sessionId);
             }
           },
@@ -518,7 +512,7 @@ export default function Sessions() {
         update_time: new Date().toISOString(),
       });
       attachStream(stream.runId, currentSession.id, stream);
-      setMetricsTick((v) => v + 1);
+      setPolicyTick((v) => v + 1);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "发送消息失败");
       if (failure instanceof ApiError && failure.status === 409 && selected) {
@@ -564,7 +558,7 @@ export default function Sessions() {
         answer,
       });
       attachStream(latestRun.id, selected.id);
-      setMetricsTick((v) => v + 1);
+      setPolicyTick((v) => v + 1);
     },
     [selected, latestRun, attachStream],
   );
@@ -719,17 +713,6 @@ export default function Sessions() {
     />
   );
 
-  const inspectorNode = (
-    <RunInspector
-      run={latestRun}
-      loading={false}
-      process={activeRun ? streamSnapshot.process : undefined}
-      active={Boolean(activeRun)}
-      status={latestRun ? runStateLabel(latestRun.state, latestRun.interrupt_kind) : undefined}
-      onClose={inlineInspector ? () => setInspectorOpen(false) : undefined}
-    />
-  );
-
   const selectableAgents = useMemo(() => agents.filter((item) => item.enabled && item.selectable), [agents]);
   const visibleModels = selected ? models : generalModels;
   const activeModelId = selected ? (selected.model_id ?? undefined) : draftModelId;
@@ -745,11 +728,10 @@ export default function Sessions() {
   );
 
   const leadAgentName = defaultAgent?.name || selected?.agent_name || "Y-Point 主控助手";
-  const showInlineInspector = Boolean(selected && inspectorOpen && inlineInspector);
 
   return (
     <div className="workspace sessions-page">
-      <div className={`sessions-surface${showInlineInspector ? " sessions-surface-inspecting" : ""}`}>
+      <div className="sessions-surface">
         {!compact && (
           <aside className="sessions-rail" aria-label="对话列表">
             {railNode}
@@ -785,38 +767,11 @@ export default function Sessions() {
                   onChange={(val) => void handleModelChange(val)}
                 />
               )}
-              {selected && (
-                <Tooltip title="查看此对话的执行历史">
-                  <Link
-                    className="sessions-history-link"
-                    to={sessionHistoryHref(selected.id, selected.archived)}
-                    aria-label="查看执行历史"
-                  >
-                    <History size={16} />
-                  </Link>
-                </Tooltip>
-              )}
-              {selected && (
-                <Tooltip title={inspectorOpen ? "收起本轮执行详情" : "展开本轮执行详情"}>
-                  <Button
-                    type="text"
-                    className="sessions-inspector-toggle"
-                    aria-expanded={inspectorOpen}
-                    icon={<PanelRight size={17} />}
-                    aria-label="切换本轮执行详情"
-                    onClick={() => setInspectorOpen((prev) => !prev)}
-                  />
-                </Tooltip>
-              )}
             </div>
           </header>
 
           {selected && (
-            <SessionMetrics sessionId={selected.id} refreshKey={metricsTick} active={Boolean(activeRun)} />
-          )}
-
-          {selected && (
-            <SessionApprovalPolicy sessionId={selected.id} revision={`${selected.version}:${metricsTick}`} />
+            <SessionApprovalPolicy sessionId={selected.id} revision={`${selected.version}:${policyTick}`} />
           )}
 
           {error && (
@@ -942,13 +897,6 @@ export default function Sessions() {
                           )}
                           {timeLabel && <time dateTime={detail?.create_time}>{timeLabel}</time>}
                         </div>
-                        {runId && (
-                          <HistoricalRunActivity
-                            runId={runId}
-                            taskList={detail?.task_list ?? undefined}
-                            runState={detail?.run_state ?? undefined}
-                          />
-                        )}
                         {subagents.length > 0 && (
                           <div className="sessions-subagent-group" aria-label="委派子代理协作记录">
                             {subagents.map((sub) => (
@@ -972,22 +920,16 @@ export default function Sessions() {
                         {detail?.artifacts && detail.artifacts.length > 0 && (
                           <MessageFiles files={detail.artifacts} generated />
                         )}
-                        {runId && (
+                        {runId && displayBody && (
                           <div className="session-message-footer">
-                            <RunMetrics metrics={detail?.metrics} runId={runId} />
-                            {displayBody && (
-                              <MessageActions
-                                text={displayBody}
-                                onBranch={
-                                  detail?.run_state === "completed" && !selected.archived
-                                    ? () => void handleBranch(runId)
-                                    : undefined
-                                }
-                              />
-                            )}
-                            <Link className="session-trace-link" to={runHref(runId)}>
-                              追踪
-                            </Link>
+                            <MessageActions
+                              text={displayBody}
+                              onBranch={
+                                detail?.run_state === "completed" && !selected.archived
+                                  ? () => void handleBranch(runId)
+                                  : undefined
+                              }
+                            />
                           </div>
                         )}
                       </div>
@@ -1043,9 +985,6 @@ export default function Sessions() {
                         active
                         allArtifacts
                       />
-                      <div className="session-message-footer">
-                        <RunMetrics run={activeRun} active />
-                      </div>
                     </div>
                   </article>
                 )}
@@ -1094,12 +1033,6 @@ export default function Sessions() {
             onRequireMcpApprovalChange={setRequireMcpApproval}
           />
         </section>
-
-        {showInlineInspector && (
-          <aside className="sessions-inspector" aria-label="本轮执行">
-            {inspectorNode}
-          </aside>
-        )}
       </div>
 
       {compact && (
@@ -1112,18 +1045,6 @@ export default function Sessions() {
           width="min(300px, 85vw)"
         >
           {railNode}
-        </Drawer>
-      )}
-
-      {!inlineInspector && (
-        <Drawer
-          className="sessions-inspector-drawer"
-          title="本轮执行详情"
-          open={Boolean(selected && inspectorOpen)}
-          onClose={() => setInspectorOpen(false)}
-          width="min(100vw, 420px)"
-        >
-          {inspectorNode}
         </Drawer>
       )}
 

@@ -12,7 +12,6 @@ from app.core.enums.run import InterruptKind, RunState, SessionModelReason
 from app.core.enums.tool import SessionApprovalMode
 from app.core.http import UtcDatetime
 from app.schemas.artifact import ArtifactId, ArtifactReferenceOut, GeneratedArtifactReferenceOut
-from app.schemas.run import RunCallOut, RunMetricsOut, RunOut
 from app.schemas.task_list import TaskListSnapshotOut
 
 SessionTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
@@ -133,22 +132,6 @@ class SessionRunCreateIn(SessionRunSubmitIn):
     request_key: str = Field(min_length=1, max_length=128, description="本轮提交幂等键", examples=["session-001"])
 
 
-class SessionMetricsOut(BaseModel):
-    run_count: int = Field(ge=0, description="会话全部主轮次数", examples=[24])
-    active_run_count: int = Field(ge=0, description="尚未结束的轮次数", examples=[1])
-    elapsed_ms: int = Field(ge=0, description="累计耗时毫秒数", examples=[123400])
-    total_tokens: int | None = Field(ge=0, description="累计已报告 Token 之和", examples=[18234])
-    missing_duration_runs: int = Field(ge=0, description="缺少终态事件而无法计算耗时的历史轮次数", examples=[0])
-    calculated_at: UtcDatetime = Field(description="统计时间（UTC）", examples=["2026-11-11T14:00:00Z"])
-
-
-class SessionRunPageOut(BaseModel):
-    items: list[RunOut] = Field(description="当前页运行", examples=[[]])
-    total: int = Field(ge=0, description="该会话运行总数", examples=[1])
-    page: int = Field(ge=1, description="页码", examples=[1])
-    page_size: int = Field(ge=1, description="每页数量", examples=[20])
-
-
 class SubagentRunSummaryOut(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -162,8 +145,6 @@ class SubagentRunSummaryOut(BaseModel):
     answer: str = Field(default="", description="子代理最终可见交付正文", examples=["已完成条款核查。"])
     partial_content: str = Field(default="", description="失败、超时或取消前已公开的正文", examples=[""])
     reasoning_content: str = Field(default="", description="子代理公开思考过程", examples=[""])
-    metrics: RunMetricsOut | None = Field(default=None, description="子代理耗时与用量", examples=[None])
-    calls: list[RunCallOut] = Field(default_factory=list, description="子代理公开调用记录", examples=[[]])
     artifacts: list[GeneratedArtifactReferenceOut] = Field(default_factory=list, description="子代理发布的生成产物", examples=[[]])
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-10-26T14:00:00Z"])
     finished_at: UtcDatetime | None = Field(default=None, description="终态时间（UTC）", examples=["2026-10-26T14:00:12Z"])
@@ -189,9 +170,7 @@ class SessionMessageOut(BaseModel):
     partial_content: str = Field(default="", description="失败、超时或取消前已公开的未完成正文", examples=[""])
     run_state: RunState | None = Field(default=None, description="消息所属轮次的当前状态", examples=["completed"])
     failure_code: str | None = Field(default=None, description="消息所属轮次的脱敏故障类别", examples=[None])
-    metrics: RunMetricsOut | None = Field(default=None, description="本轮耗时和累计已报告用量", examples=[None])
     task_list: TaskListSnapshotOut | None = Field(default=None, description="本轮动态任务清单最新快照", examples=[None])
-    calls: list[RunCallOut] = Field(default_factory=list, description="消息所属运行的调用记录", examples=[[]])
     subagents: list[SubagentRunSummaryOut] = Field(default_factory=list, description="本轮委派的子代理运行摘要列表", examples=[[]])
     mentioned_agents: list[MentionedAgentOut] = Field(default_factory=list, description="用户本轮显式 @ 指定的专职智能体列表", examples=[[]])
     created_at: UtcDatetime | None = Field(default=None, validation_alias="create_time", description="消息创建时间（UTC）", examples=["2026-10-26T14:00:00Z"])

@@ -43,7 +43,6 @@ from app.services.runs.lifecycle import (
     resume_interrupted_run,
     timeout_run,
 )
-from app.services.runs.queries import load_run_calls
 from app.services.runs.streaming.ag_ui import RunProjection, load_projection, projection_messages
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.builtin.task_list import TaskListToolSource
@@ -400,8 +399,15 @@ def test_task_list_tool_returns_markdown_artifact_and_enforces_limits(tmp_path: 
                     TaskItemStatus.COMPLETED,
                     TaskItemStatus.PENDING,
                 ]
-                calls = await load_run_calls(db, 1, [finished.id])
-                assert all(item.kind == RunCallKind.PLAN for item in calls[finished.id])
+                tool_events = (
+                    await db.scalars(
+                        select(AgentRunEvent).where(
+                            AgentRunEvent.run_id == finished.id,
+                            AgentRunEvent.event_type == RunEventType.TOOL_STARTED,
+                        )
+                    )
+                ).all()
+                assert tool_events and all((ev.details or {}).get("call_kind") == RunCallKind.PLAN for ev in tool_events)
 
             async with sessions.begin() as db:
                 capped_run = await create_run(
@@ -723,10 +729,6 @@ def test_step_linked_tool_calls_and_ag_ui_projection(tmp_path: Path) -> None:
                     )
                 ).all()
                 assert [ev.details.get("task_id") for ev in started_events] == ["step-1", "step-2"]
-
-                calls = await load_run_calls(db, 1, [run.id])
-                echo_calls = [item for item in calls[run.id] if item.kind == RunCallKind.TOOL]
-                assert [item.task_id for item in echo_calls] == ["step-1", "step-2"]
 
                 _, frames = await load_projection(db, finished)
                 events = validate_frames(frames)
@@ -1253,8 +1255,17 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_
             assert [item["status"] for item in finished.task_list["items"]] == ["completed", "completed", "pending"]
 
             async with sessions() as db:
-                calls = await load_run_calls(db, 1, [exec_run.id])
-                echo_calls = [item for item in calls[exec_run.id] if item.kind == RunCallKind.TOOL]
-                assert [item.task_id for item in echo_calls] == [None, None, None, "step-2"]
+                echo_events = (
+                    await db.scalars(
+                        select(AgentRunEvent)
+                        .where(
+                            AgentRunEvent.run_id == exec_run.id,
+                            AgentRunEvent.event_type == RunEventType.TOOL_STARTED,
+                            AgentRunEvent.tool_name == "demo_echo",
+                        )
+                        .order_by(AgentRunEvent.sequence)
+                    )
+                ).all()
+                assert [(ev.details or {}).get("task_id") for ev in echo_events] == [None, None, None, "step-2"]
 
     asyncio.run(exercise())

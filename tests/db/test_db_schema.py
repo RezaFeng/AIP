@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""数据库迁移与模型结构一致性测试：验证全量升级、Alembic check 及 112/113/114/115/116 迁移往返。"""
+"""数据库迁移与模型结构一致性测试：验证全量升级、Alembic check 及 112-118 迁移往返。"""
 
 import json
 import os
@@ -257,6 +257,35 @@ def test_worker_runtime_migration_117_roundtrip(tmp_path: Path) -> None:
         assert "yp_distributed_lease" not in tables_back
         hb_cols_back = {row[1] for row in conn.execute("PRAGMA table_info(yp_run_worker_heartbeat)")}
         assert not ({"hostname", "max_concurrency", "active_runs", "draining"} & hb_cols_back)
+
+    _run_alembic(db_path, "upgrade", "head")
+    _run_alembic(db_path, "check")
+
+
+def test_drop_observability_schema_migration_118_roundtrip(tmp_path: Path) -> None:
+    """验证 118 迁移删除 yp_model_call_record 表与 yp_agent_run.context_budget 列并支持可逆降级。"""
+    db_path = tmp_path / "observability-118.db"
+
+    _run_alembic(db_path, "upgrade", "117")
+    with sqlite3.connect(db_path) as conn:
+        tables_117 = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "yp_model_call_record" in tables_117
+        run_cols_117 = {row[1] for row in conn.execute("PRAGMA table_info(yp_agent_run)")}
+        assert "context_budget" in run_cols_117
+
+    _run_alembic(db_path, "upgrade", "118")
+    with sqlite3.connect(db_path) as conn:
+        tables_118 = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "yp_model_call_record" not in tables_118
+        run_cols_118 = {row[1] for row in conn.execute("PRAGMA table_info(yp_agent_run)")}
+        assert "context_budget" not in run_cols_118
+
+    _run_alembic(db_path, "downgrade", "117")
+    with sqlite3.connect(db_path) as conn:
+        tables_back = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "yp_model_call_record" in tables_back
+        run_cols_back = {row[1] for row in conn.execute("PRAGMA table_info(yp_agent_run)")}
+        assert "context_budget" in run_cols_back
 
     _run_alembic(db_path, "upgrade", "head")
     _run_alembic(db_path, "check")

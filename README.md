@@ -21,7 +21,6 @@ Y-Point 提供 React 工作台和 FastAPI 服务端。开发者可在 Agent Stud
 | Skill 文件包与脚本 | 管理可版本固定的 `SKILL.md` 文件包、参考资料、受管脚本与静态资产；激活后的技能资产按需只读挂载至沙箱 `/skills/<skill_name>/`。 |
 | Tool 与 MCP | 运行沙箱中的 Python/Bash Tool，或接入远端 Streamable HTTP MCP 服务。支持按连接授权工具子集、固定版本、调用预检、审批、按需加载工具 Schema 和大结果私有留存。 |
 | 文件交付 | 会话支持上传附件、授权读取历史文件、预览和下载生成产物。 |
-| 概览与执行追踪 | 概览展示 Agent 和选定会话的活动。Execution Trace 展示 Run 状态、耗时、已报告 Token、公开事件、工具调用及脱敏的模型请求尝试。管理员另可查看平台执行统计、历史和 Worker 队列状态。 |
 
 功能与使用边界见 [架构与业务概览](docs/architecture.md) 和 [会话与运行](docs/runs-and-sessions.md)。
 

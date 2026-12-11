@@ -170,6 +170,8 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
                 progressive=True,
                 settings=artifact_settings,
             )
+        except ArtifactValidationError as exc:
+            raise ToolException(str(exc)) from None
         except ValueError as exc:
             if "偏移" in str(exc):
                 raise ToolException("offset 超出文件总字符长度，请先调用不大于总长度的偏移量") from None
@@ -194,9 +196,22 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
             "next_offset": sliced.next_offset,
             "content": sliced.text_fragment,
         }
-        if sliced.truncated and sliced.outline:
-            payload["truncated"] = True
+        if sliced.metadata.get("has_text_layer") is False and not sliced.metadata.get("ocr_fallback"):
+            payload["status"] = "no_text_layer"
             payload["outline"] = sliced.outline
+            payload["warnings"] = list(sliced.warnings)
+            payload["sandbox_path"] = f"/input/{filename}"
+            payload["notice"] = (
+                "该 PDF 未检测到可提取文字层（可能为扫描件或纯图片），当前未配置外部 OCR 服务。"
+                "若当前模型支持视觉且具备代码沙箱，可通过 execute_python 使用 pymupdf (fitz) 渲染页面为 PNG 后调用 read_workspace_file 查看；"
+                "若不支持视觉且无 OCR 工具，请如实告知用户无法读取扫描件内容。"
+            )
+        else:
+            if sliced.truncated and sliced.outline:
+                payload["truncated"] = True
+                payload["outline"] = sliced.outline
+            if sliced.warnings:
+                payload["warnings"] = list(sliced.warnings)
         return json.dumps(payload, ensure_ascii=False)
 
     read_session_file.handle_tool_error = True

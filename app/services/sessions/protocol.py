@@ -2,7 +2,6 @@ from uuid import UUID
 
 from ag_ui.core import AgentCapabilities, RunAgentInput
 from fastapi import Request
-from typing import Any
 
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
@@ -43,7 +42,7 @@ from app.services.runs.lifecycle import (
     drain_run_notifications,
     get_event_seq,
 )
-from app.services.runs.queries import load_run_calls, load_run_presentation
+from app.services.runs.queries import load_run_presentation
 from app.services.runs.streaming.ag_ui import (
     PUBLIC_HISTORY_PROJECTION_VERSION,
     cache_public_history_messages,
@@ -192,7 +191,6 @@ async def _load_subagents_by_parent(
     answer_by_run = {msg.run_id: msg.content for msg in assistant_msgs}
     artifacts_by_msg = await load_message_artifacts(db, owner_id, assistant_msgs)
     artifacts_by_run = {msg.run_id: artifacts_by_msg.get(msg.id, []) for msg in assistant_msgs}
-    calls_by_run = await load_run_calls(db, owner_id, child_ids)
     pres_by_run = await load_run_presentation(db, owner_id, child_ids)
     pending_interrupts: dict[str, str] = {}
     interrupted_ids = [c.id for c in children if c.state == RunState.INTERRUPTED]
@@ -220,8 +218,6 @@ async def _load_subagents_by_parent(
             answer=answer_by_run.get(child.id, ""),
             partial_content=pres.get("partial_content", ""),
             reasoning_content=pres.get("reasoning_content", ""),
-            metrics=pres.get("metrics"),
-            calls=calls_by_run.get(child.id, []),
             artifacts=artifacts_by_run.get(child.id, []),
             create_time=child.create_time,
             finished_at=child.finished_at,
@@ -262,7 +258,6 @@ async def load_session_message_details(
     run_ids = list({item.run_id for item in messages})
     by_message = await load_message_attachments(db, owner_id, [item.id for item in messages])
     by_artifact = await load_message_artifacts(db, owner_id, messages)
-    calls = await load_run_calls(db, owner_id, run_ids)
     presentation = await load_run_presentation(db, owner_id, run_ids)
     subagents_by_run = await _load_subagents_by_parent(db, owner_id, run_ids)
     model_rows = (
@@ -311,7 +306,6 @@ async def load_session_message_details(
         data["task_list"] = label.task_list if label else None
         data["attachments"] = by_message.get(item.id, [])
         data["artifacts"] = by_artifact.get(item.id, [])
-        data["calls"] = [call.model_dump(mode="json") for call in calls.get(item.run_id, [])]
         data["subagents"] = subagents_by_run.get(item.run_id, [])
         if item.role == MessageRole.USER and label and label.mentioned_agent_ids:
             data["mentioned_agents"] = [
@@ -404,43 +398,6 @@ async def load_session_messages_page(
         session_version=session.version,
         approval_policy=policy,
     )
-
-
-async def load_run_messages(
-    db: AsyncSession,
-    run: AgentRun,
-    owner_id: int,
-) -> list[SessionMessageOut]:
-    """加载单次运行产生的消息及其附件、产物与子代理摘要。"""
-    rows = list(
-        (
-            await db.scalars(
-                select(AgentRunMessage)
-                .where(AgentRunMessage.run_id == run.id, AgentRunMessage.owner_id == owner_id)
-                .order_by(AgentRunMessage.id)
-            )
-        ).all()
-    )
-    if not rows:
-        return []
-    attachments_by_msg = await load_message_attachments(db, owner_id, [r.id for r in rows])
-    assistant_rows = [r for r in rows if r.role == MessageRole.ASSISTANT]
-    artifacts_by_msg = await load_message_artifacts(db, owner_id, assistant_rows)
-    subagents_by_parent = await _load_subagents_by_parent(db, owner_id, [run.id])
-    items: list[SessionMessageOut] = []
-    for row in rows:
-        payload: dict[str, Any] = {
-            "id": str(row.id),
-            "run_id": row.run_id,
-            "role": MessageRole(row.role),
-            "content": row.content,
-            "created_at": row.create_time,
-            "attachments": attachments_by_msg.get(row.id, []),
-            "artifacts": artifacts_by_msg.get(row.id, []) if row.role == MessageRole.ASSISTANT else [],
-            "subagents": subagents_by_parent.get(row.run_id, []) if row.role == MessageRole.ASSISTANT else [],
-        }
-        items.append(SessionMessageOut.model_validate(payload))
-    return items
 
 
 async def submit_session_run(

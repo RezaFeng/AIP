@@ -22,11 +22,10 @@ from langgraph.types import Command, interrupt
 from loguru import logger
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.model import ModelOutputLimitReason, UpstreamRetryOperation
-from app.core.enums.run import InterruptKind, RunEventType
+from app.core.enums.run import InterruptKind
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS, AppSettings, RunRuntimeSettings
 from app.models.run import AgentRun, RunInterrupt
 from app.schemas.ask_user import AskUserQuestionIn
@@ -40,9 +39,7 @@ from app.services.harness.context import (
 )
 from app.services.harness.prompts import build_system_prompt
 from app.services.providers.gateway import ModelRetryWindowExpired, invoke_with_provider_retry, reported_model_usage
-from app.services.runs.events import append_model_attempt
 from app.services.runs.lifecycle import (
-    RunConflictError,
     TokenBudgetExceeded,
     ack_run_steering,
     peek_run_steering,
@@ -430,35 +427,14 @@ def _exception_cause_types(error: BaseException) -> list[str]:
     return names
 
 
-def build_run_attempt_callbacks(
-    sessions: async_sessionmaker[AsyncSession],
+def build_model_call_reserver(
     run_id: str,
     lease_token: str,
-) -> tuple[
-    Callable[[AsyncSession, UpstreamRetryOperation], Awaitable[int]],
-    Callable[[int], Awaitable[None]],
-    Callable[[int, dict[str, int | str | None]], Awaitable[None]],
-]:
-    async def record(event_type: RunEventType, attempt_sequence: int, trace: dict[str, int | str | None] | None = None) -> None:
-        try:
-            async with sessions.begin() as db:
-                await append_model_attempt(db, run_id, lease_token, event_type, attempt_sequence, trace=trace)
-        except RunConflictError:
-            return
-        except SQLAlchemyError as exc:
-            logger.warning("模型尝试诊断写入失败 run_id={} event_type={} error_type={}", run_id, event_type, type(exc).__name__)
-
-    async def on_attempt_start(db: AsyncSession, operation: UpstreamRetryOperation) -> int:
+) -> Callable[[AsyncSession, UpstreamRetryOperation], Awaitable[None]]:
+    async def on_attempt_start(db: AsyncSession, _operation: UpstreamRetryOperation) -> None:
         await reserve_model_call(db, run_id, lease_token)
-        return await append_model_attempt(db, run_id, lease_token, RunEventType.MODEL_ATTEMPT_STARTED, trace={"operation": operation})
 
-    async def on_first_data(attempt_sequence: int) -> None:
-        await record(RunEventType.MODEL_ATTEMPT_RESPONDING, attempt_sequence)
-
-    async def on_attempt_finish(attempt_sequence: int, outcome: dict[str, int | str | None]) -> None:
-        await record(RunEventType.MODEL_ATTEMPT_FINISHED, attempt_sequence, outcome)
-
-    return on_attempt_start, on_first_data, on_attempt_finish
+    return on_attempt_start
 
 
 async def account_model_response(
@@ -479,14 +455,7 @@ async def account_model_response(
         raise TokenBudgetExceeded("总 Token 用量已超过上限")
 
 
-def check_model_output(message: AIMessage, model_usage: list[AIMessage]) -> None:
-    model_usage.append(
-        AIMessage(
-            content="",
-            usage_metadata=message.usage_metadata,
-            response_metadata=message.response_metadata,
-        )
-    )
+def check_model_output(message: AIMessage) -> None:
     metadata = message.response_metadata
     reason = metadata.get("finish_reason") or metadata.get("stop_reason") or metadata.get("stopReason")
     if isinstance(reason, str) and reason.casefold() in set(ModelOutputLimitReason):
@@ -498,7 +467,6 @@ async def invoke_step_model(
     model: BaseChatModel,
     context: RunContext,
     sessions: async_sessionmaker[AsyncSession],
-    model_usage: list[AIMessage],
     prepared: PreparedModelInput,
     runnable_config: RunnableConfig,
 ) -> AIMessage:
@@ -508,7 +476,7 @@ async def invoke_step_model(
     async def invoke() -> AIMessage:
         return await bound_model.ainvoke(input_messages)
 
-    on_start, on_data, on_finish = build_run_attempt_callbacks(sessions, context.run_id, context.lease_token)
+    on_start = build_model_call_reserver(context.run_id, context.lease_token)
     started = time.perf_counter()
     timeout_seconds = context.budgets.model_timeout_seconds
     logger.info("模型调用开始 run_id={} timeout_seconds={}", context.run_id, timeout_seconds)
@@ -519,13 +487,10 @@ async def invoke_step_model(
                 invoke,
                 sessions,
                 deadline=model_deadline.when(),
-                reported_usage=reported_model_usage,
                 max_retries=context.settings.run.model_retry_max_attempts,
                 retry_delay_seconds=context.settings.run.model_retry_delay_seconds,
                 log_context=f"run_id={context.run_id}",
                 on_attempt_start=on_start,
-                on_first_data=on_data,
-                on_attempt_finish=on_finish,
                 config=runnable_config,
             )
         logger.info(
@@ -572,7 +537,7 @@ async def invoke_step_model(
         normalized = [{**call, "name": aliases.get(call["name"], call["name"])} for call in response.tool_calls]
         response = response.model_copy(update={"tool_calls": normalized})
     await account_model_response(response, sessions, context.run_id, context.lease_token, context.budgets.max_total_tokens)
-    check_model_output(response, model_usage)
+    check_model_output(response)
     return response
 
 

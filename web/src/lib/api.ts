@@ -1,5 +1,4 @@
 import type { Message } from "@ag-ui/core";
-import type { AgUiFrame } from "./ag-ui";
 
 const API_ROOT = "/api/v2";
 const sessionChannel = new BroadcastChannel("yp:auth");
@@ -229,27 +228,6 @@ export type CapabilityBatchTestResult = {
   effective_capabilities?: string[];
   probe_status?: ModelProbeStatus;
 };
-export type ModelCall = {
-  id: number;
-  actor_id: number;
-  provider_id: number;
-  model_id: number;
-  run_id: string | null;
-  external_id: string;
-  call_type: string;
-  available: boolean;
-  latency_ms: number;
-  ttft_ms: number | null;
-  upstream_status_code: number | null;
-  failure: string | null;
-  input_tokens: number | null;
-  output_tokens: number | null;
-  cached_input_tokens: number | null;
-  reasoning_tokens: number | null;
-  created_at?: string;
-  create_time: string;
-};
-export type ModelCallPage = { items: ModelCall[]; records: ModelCall[]; page: number; page_size: number; size: number; total: number };
 
 type BrowserSessionTokens = { access_token: string; session_id: string; expires_in: number; token_type: string };
 
@@ -574,21 +552,6 @@ export const testModelCapabilitiesBatch = (id: number, capabilities?: string[]):
     method: "POST",
     body: JSON.stringify({ capabilities: capabilities && capabilities.length ? capabilities : null }),
   });
-
-export async function listModelCalls(modelId: number, page = 1, pageSize = 20): Promise<ModelCallPage> {
-  const data = await request<{ items: ModelCall[]; page: number; page_size: number; total: number }>(
-    `/models/${modelId}/gateway-calls?page=${page}&page_size=${pageSize}`,
-  );
-  const items = data.items.map((item) => ({ ...item, create_time: item.created_at ?? item.create_time }));
-  return {
-    items,
-    records: items,
-    page: data.page,
-    page_size: data.page_size,
-    size: data.page_size,
-    total: data.total,
-  };
-}
 
 export const importModels = (
   provider_id: number,
@@ -1185,8 +1148,6 @@ export type SubagentRunSummary = {
   answer: string;
   partial_content?: string;
   reasoning_content?: string;
-  metrics?: RunMetrics | null;
-  calls?: RunCall[];
   artifacts: MessageArtifact[];
   created_at?: string;
   create_time?: string;
@@ -1231,20 +1192,6 @@ export type RunCall = {
   failure_code?: string | null;
   failure_reason?: string | null;
 };
-export type SessionMetrics = {
-  run_count: number;
-  active_run_count: number;
-  elapsed_ms: number;
-  total_tokens: number | null;
-  missing_duration_runs: number;
-  calculated_at: string;
-};
-export type RunMetrics = {
-  prompt_version?: number | null;
-  context_budget?: ContextBudget | null;
-  elapsed_ms: number | null;
-  total_tokens: number | null;
-};
 export type SessionModelOption = {
   id: number;
   display_name: string;
@@ -1268,12 +1215,10 @@ export type SessionMessage = {
   create_time: string;
   attachments: MessageArtifact[];
   artifacts: MessageArtifact[];
-  calls?: RunCall[];
   reasoning_content?: string;
   partial_content?: string;
   run_state?: string | null;
   failure_code?: string | null;
-  metrics?: RunMetrics | null;
   task_list?: TaskListSnapshot | null;
   subagents?: SubagentRunSummary[];
   mentioned_agents?: MentionedAgent[];
@@ -1286,25 +1231,7 @@ export type SessionMessagesPage = {
   session_version: number;
   approval_policy?: SessionApprovalPolicy | null;
 };
-export type RunDiagnosticPhase =
-  | "queued"
-  | "interrupted"
-  | "waiting_for_model"
-  | "model_responding"
-  | "executing_tool"
-  | "cancelling"
-  | "executor_lease_expired"
-  | "terminal"
-  | "unknown";
-export type RunDiagnostics = {
-  phase: RunDiagnosticPhase;
-  reason_code: "queue_deadline_reached" | "lease_expired" | "insufficient_evidence" | null;
-  observed_at: string;
-  phase_started_at: string | null;
-  queue_wait_ms: number | null;
-};
 export type SessionRun = {
-  context_budget?: ContextBudget | null;
   task_list?: TaskListSnapshot | null;
   agent_builtin_capabilities?: BuiltinCapability[];
   reported_total_tokens?: number;
@@ -1325,28 +1252,12 @@ export type SessionRun = {
   update_time: string;
   event_seq?: number;
   version?: number;
-  diagnostics?: RunDiagnostics;
   prompt_version?: number | null;
   model_call_count?: number;
   max_model_calls?: number | null;
   tool_call_count?: number;
   max_tool_calls?: number | null;
   max_total_tokens?: number | null;
-};
-export type RunMessage = Pick<SessionMessage, "role" | "content" | "create_time" | "attachments" | "artifacts">;
-export type WorkerStatus = {
-  worker_available: boolean;
-  active_workers: number;
-  latest_heartbeat_at: string | null;
-  queued_runs: number;
-  oldest_queued_seconds: number | null;
-  expired_running_runs: number;
-  window_started_at?: string;
-  window_ended_at?: string;
-  run_failure_rate?: number | null;
-  run_sample_count?: number;
-  avg_tool_duration_ms?: number | null;
-  tool_sample_count?: number;
 };
 export type InterruptKind = "tool_approval" | "user_question" | "delegation";
 export type InterruptState = "pending" | "resolved" | "cancelled" | "expired";
@@ -1502,9 +1413,6 @@ export async function revokeSessionApprovalPolicy(
 export const deleteSession = (sessionId: string, version = 1): Promise<void> =>
   request(`${sessionPath(sessionId)}/delete`, { method: "POST", headers: ifMatchHeader(version) });
 
-export const getSessionMetrics = (sessionId: string, signal?: AbortSignal): Promise<SessionMetrics> =>
-  request(`${sessionPath(sessionId)}/metrics`, { signal });
-
 export async function listSessionRuns(
   sessionId: string,
   page = 1,
@@ -1651,79 +1559,9 @@ export async function getRunChildren(runId: string, signal?: AbortSignal): Promi
   return rows.map(normalizeRun);
 }
 
-export type RunSpan = {
-  span_id: string;
-  kind: "model" | "tool";
-  sequence: number;
-  name: string;
-  call_kind?: "skill" | "tool" | "mcp" | "plan" | null;
-  task_id?: string | null;
-  status: string;
-  model_id?: number | null;
-  operation?: string | null;
-  started_at?: string | null;
-  finished_at?: string | null;
-  elapsed_ms?: number | null;
-  input_tokens?: number | null;
-  output_tokens?: number | null;
-  total_tokens?: number | null;
-  upstream_status_code?: number | null;
-  failure_code?: string | null;
-  failure_reason?: string | null;
-};
-export type RunSpanPage = {
-  items: RunSpan[];
-  next_cursor: string | null;
-  has_more: boolean;
-};
-
-export const getRunSpans = (
-  runId: string,
-  params?: { kind?: "model" | "tool"; cursor?: number; limit?: number },
-  signal?: AbortSignal,
-): Promise<RunSpanPage> => {
-  const query = new URLSearchParams();
-  if (params?.kind) query.set("kind", params.kind);
-  if (params?.cursor !== undefined) query.set("cursor", String(params.cursor));
-  if (params?.limit !== undefined) query.set("limit", String(params.limit));
-  const suffix = query.toString();
-  return request(`/runs/${encodeURIComponent(runId)}/spans${suffix ? `?${suffix}` : ""}`, { signal });
-};
-
-export async function getRunCalls(runId: string, signal?: AbortSignal): Promise<RunCall[]> {
-  const page = await getRunSpans(runId, { kind: "tool", limit: 200 }, signal);
-  return page.items.map((item) => ({
-    call_id: item.span_id,
-    kind: (item.call_kind ?? "tool") as RunCall["kind"],
-    name: item.name,
-    status: item.status as RunCall["status"],
-    sequence: item.sequence,
-    task_id: item.task_id ?? null,
-    started_at: item.started_at ?? null,
-    finished_at: item.finished_at ?? null,
-    elapsed_ms: item.elapsed_ms ?? null,
-    failure_code: item.failure_code ?? null,
-    failure_reason: item.failure_reason ?? null,
-  }));
-}
-
-export async function getRunMessages(runId: string, signal?: AbortSignal): Promise<RunMessage[]> {
-  const rows = await request<SessionMessage[]>(`/runs/${encodeURIComponent(runId)}/messages`, { signal });
-  return rows.map((row) => ({
-    role: row.role,
-    content: row.content,
-    create_time: row.created_at ?? row.create_time ?? "",
-    attachments: row.attachments,
-    artifacts: row.artifacts,
-  }));
-}
-
 export async function getRun(runId: string, signal?: AbortSignal): Promise<SessionRun> {
   return normalizeRun(await request<SessionRun>(`/runs/${encodeURIComponent(runId)}`, { signal }));
 }
-
-export const getWorkerStatus = (signal?: AbortSignal): Promise<WorkerStatus> =>
-  request("/platform/workers", { signal });
 
 export async function getRunInterrupt(runId: string, signal?: AbortSignal): Promise<RunInterrupt> {
   const items = await request<RunInterrupt[]>(`/runs/${encodeURIComponent(runId)}/interrupts`, { signal });
@@ -1737,42 +1575,6 @@ export async function getRunInterrupt(runId: string, signal?: AbortSignal): Prom
 export async function cancelRun(runId: string): Promise<SessionRun> {
   return normalizeRun(await request<SessionRun>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }));
 }
-
-export type RunEventItem = {
-  sequence: number;
-  event_type: string;
-  state: string | null;
-  payload: Record<string, unknown> | null;
-  artifact_id: string | null;
-  created_at: string;
-};
-export type RunEventPage = {
-  items: RunEventItem[];
-  next_cursor: string | null;
-  has_more: boolean;
-  latest_sequence: number;
-  through: number;
-};
-export const getRunEvents = (
-  runId: string,
-  cursor = 0,
-  through?: number,
-  signal?: AbortSignal,
-): Promise<RunEventPage> => {
-  const query = new URLSearchParams({ cursor: String(cursor), limit: "200" });
-  if (through !== undefined) query.set("through", String(through));
-  return request(`/runs/${encodeURIComponent(runId)}/events?${query}`, { signal });
-};
-
-export type AgUiSnapshot = {
-  resources_complete?: boolean;
-  run: SessionRun;
-  events: AgUiFrame[];
-  next_after: number;
-  latest_sequence: number;
-  through: number;
-  has_more: boolean;
-};
 
 export async function createAgent(draft: AgentCreatePayload): Promise<Agent> {
   return normalizeAgent(await request<Agent>("/agents", { method: "POST", body: JSON.stringify(draft) }));
@@ -1900,20 +1702,6 @@ export const revokeMcpConnectionShare = (id: number, share: McpConnectionShare):
     headers: ifMatchHeader(share.version),
   });
 
-export type ContextBudget = {
-  tool_loading?: { mode: "dynamic"; available_deferred_tools: number; loaded_deferred_tools: number };
-  estimator: string;
-  scope?: "complete_request" | "current_input_lower_bound";
-  estimated_input_tokens: number;
-  serialized_input_bytes: number;
-  context_window: number | null;
-  output_reserve_tokens: number | null;
-  input_limit_tokens: number | null;
-  fits: boolean | null;
-  components: Record<string, { bytes: number; tokens: number }>;
-  notice: string;
-  suggestions: string[];
-};
 export type ToolResultSource = {
   tool_kind?: "mcp" | "script";
   tool_id?: number;

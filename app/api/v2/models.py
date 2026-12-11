@@ -14,7 +14,6 @@ from app.schemas.provider import (
     ModelCreateIn,
     ModelDefaultsOut,
     ModelDefaultsUpdateIn,
-    ModelGatewayCallPageOut,
     ModelImportIn,
     ModelImportOut,
     ModelOut,
@@ -29,7 +28,6 @@ from app.services.providers.catalog import (
     get_model_defaults,
     get_model_detail,
     import_models,
-    list_model_gateway_calls,
     list_models,
     run_model_probes,
     update_model,
@@ -149,14 +147,3 @@ async def run_model_probes_route(
     db: AsyncSession = Depends(get_db_session),
 ) -> ModelProbeOut:
     return await run_model_probes(db, model_id, actor.id, body.capabilities)
-
-
-@router.get("/{model_id}/gateway-calls", response_model=ModelGatewayCallPageOut, summary="分页查看模型网关调用记录")
-async def list_model_gateway_calls_route(
-    model_id: int,
-    page: int = Query(default=1, ge=1, description="页码"),
-    page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
-    _: Admin = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> ModelGatewayCallPageOut:
-    return await list_model_gateway_calls(db, model_id, page=page, page_size=page_size)

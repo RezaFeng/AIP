@@ -13,7 +13,6 @@ from app.core.enums.run import RunState, SessionModelReason
 from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
-from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage
 from app.models.session import AgentSession
@@ -23,7 +22,6 @@ from app.schemas.agent_session import (
     SessionAttachmentValidateOut,
     SessionBranchIn,
     SessionCreateIn,
-    SessionMetricsOut,
     SessionModelOptionOut,
     SessionOut,
     SessionPageOut,
@@ -707,50 +705,6 @@ async def fork_run_to_session(
         SessionBranchIn(branch_id=branch_uuid),
         owner_id,
         run_settings=run_settings,
-    )
-
-
-async def load_session_metrics(db: AsyncSession, owner_id: int, session_id: str) -> SessionMetricsOut:
-    """直接基于 AgentRun.finished_at O(1) 聚合会话累计耗时（主轮次墙钟）与总 Token（含子代理）。"""
-    rows = (
-        await db.execute(
-            select(
-                AgentRun.parent_run_id,
-                AgentRun.state,
-                AgentRun.create_time,
-                AgentRun.finished_at,
-                AgentRun.reported_total_tokens,
-            ).where(
-                AgentRun.owner_id == owner_id,
-                AgentRun.session_id == session_id,
-                AgentRun.is_deleted == 0,
-            ),
-        )
-    ).all()
-    now = shanghai_now()
-    now_naive = now.replace(tzinfo=None)
-    elapsed = tokens = active = missing = top_count = 0
-    for row in rows:
-        tokens += row.reported_total_tokens or 0
-        if row.parent_run_id is not None:
-            continue
-        top_count += 1
-        if row.state not in TERMINAL_STATES:
-            active += 1
-            end = now_naive
-        elif row.finished_at is not None:
-            end = row.finished_at
-        else:
-            missing += 1
-            continue
-        elapsed += max(0, int((end - row.create_time).total_seconds() * 1000))
-    return SessionMetricsOut(
-        run_count=top_count,
-        active_run_count=active,
-        elapsed_ms=elapsed,
-        total_tokens=tokens if tokens or not rows else None,
-        missing_duration_runs=missing,
-        calculated_at=now,
     )
 
 

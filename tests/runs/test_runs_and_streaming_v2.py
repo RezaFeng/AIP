@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""运行与流式域 v2 测试：Run 列表/详情/快照/取消/消息/产物、统一 /spans、/events 游标回放、中断审批恢复与平台运行。"""
+"""运行与流式域 v2 测试：Run 列表/详情/取消/产物/子运行与中断审批恢复。"""
 
 from pathlib import Path
 from uuid import uuid4
@@ -23,7 +23,7 @@ _RUNS_USERS = (
 
 
 @pytest.mark.anyio
-async def test_runs_queries_spans_events_cancel_and_platform(tmp_path: Path):
+async def test_runs_queries_and_cancel(tmp_path: Path):
     async with v2_test_env(
         tmp_path,
         db_name="runs-v2.db",
@@ -33,9 +33,8 @@ async def test_runs_queries_spans_events_cancel_and_platform(tmp_path: Path):
     ) as env:
         sessions = env.sessions
         client = env.client
-        admin_h = env.auth("r-admin")
         user_h = env.auth("r-user")
-        sid = (await client.post("/api/v2/sessions", headers=user_h, json={"title": "Run 观测"})).json()["id"]
+        sid = (await client.post("/api/v2/sessions", headers=user_h, json={"title": "Run 查询"})).json()["id"]
         run_id = (
             await client.post(
                 f"/api/v2/sessions/{sid}/runs",
@@ -52,7 +51,7 @@ async def test_runs_queries_spans_events_cancel_and_platform(tmp_path: Path):
         )
         assert run.state == RunState.COMPLETED, f"failure_code={run.failure_code}"
 
-        # Run 列表、详情、快照、消息、产物、子运行、spans、events
+        # Run 列表、详情、产物、子运行
         listed = await client.get(f"/api/v2/runs?session_id={sid}&page=1&page_size=10", headers=user_h)
         assert listed.status_code == 200 and listed.json()["total"] == 1
 
@@ -61,32 +60,11 @@ async def test_runs_queries_spans_events_cancel_and_platform(tmp_path: Path):
         assert detail.json()["state"] == "completed"
         assert "etag" in detail.headers
 
-        snap = await client.get(f"/api/v2/runs/{run_id}/snapshot", headers=user_h)
-        assert snap.status_code == 200
-        assert snap.json()["run_id"] == run_id
-        assert snap.json()["model_id"] == 1
-
-        msgs = await client.get(f"/api/v2/runs/{run_id}/messages", headers=user_h)
-        assert msgs.status_code == 200 and len(msgs.json()) == 2
-
         artifacts = await client.get(f"/api/v2/runs/{run_id}/artifacts", headers=user_h)
         assert artifacts.status_code == 200 and artifacts.json() == []
 
         children = await client.get(f"/api/v2/runs/{run_id}/children", headers=user_h)
         assert children.status_code == 200 and children.json() == []
-
-        spans = await client.get(f"/api/v2/runs/{run_id}/spans?kind=model&cursor=0&limit=20", headers=user_h)
-        assert spans.status_code == 200
-
-        events = await client.get(f"/api/v2/runs/{run_id}/events?cursor=0&limit=50", headers=user_h)
-        assert events.status_code == 200
-        assert len(events.json()["items"]) >= 1
-
-        # 平台运行（仅管理员可访问）
-        assert (await client.get("/api/v2/platform/runs", headers=user_h)).status_code == 403
-        plat = await client.get("/api/v2/platform/runs?page=1&page_size=10", headers=admin_h)
-        assert plat.status_code == 200
-        assert plat.json()["total"] >= 1
 
         # 取消排队中的 Run
         run2_id = (

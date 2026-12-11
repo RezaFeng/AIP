@@ -42,7 +42,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelKind, ModelThinkingMode, ProviderKind, UpstreamRetryOperation
-from app.core.enums.run import RunModelAttemptStatus
 from app.core.lifespan import register_shutdown_hook, register_startup_hook
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.services.providers.auth import ProviderHttpxAuth, RequestContext as RequestContext
@@ -62,7 +61,6 @@ from app.services.providers.dialects import (
     StreamingThinkParser,
     apply_reasoning_history_policy,
     build_thinking_payload,
-    classify_model_failure,
     is_model_context_overflow,
     public_reasoning_text,
     resolve_dialect,
@@ -1782,17 +1780,11 @@ def model_retry_hint(exc: Exception) -> tuple[float, int | None] | None:
 class ModelDataObserver(AsyncCallbackHandler):
     run_inline = True
 
-    def __init__(self, record_response: Callable[[], Awaitable[None]]) -> None:
+    def __init__(self) -> None:
         self.received_data = False
-        self.first_data_at: float | None = None
-        self.record_response = record_response
 
     async def _received(self) -> None:
-        if self.received_data:
-            return
         self.received_data = True
-        self.first_data_at = asyncio.get_running_loop().time()
-        await self.record_response()
 
     async def on_llm_new_token(self, token: str, **kwargs: Any) -> None:
         del token, kwargs
@@ -1813,16 +1805,13 @@ async def invoke_with_provider_retry(
     *,
     deadline: float | None = None,
     operation: UpstreamRetryOperation = UpstreamRetryOperation.CHAT,
-    reported_usage: Callable[[ResultT], tuple[int | None, int | None, int | None]] | None = None,
     max_retries: int = 1,
     retry_delay_seconds: float = 1.0,
     log_context: str = "",
-    on_attempt_start: Callable[[AsyncSession, UpstreamRetryOperation], Awaitable[int]] | None = None,
-    on_first_data: Callable[[int], Awaitable[None]] | None = None,
-    on_attempt_finish: Callable[[int, dict[str, int | str | None]], Awaitable[None]] | None = None,
+    on_attempt_start: Callable[[AsyncSession, UpstreamRetryOperation], Awaitable[None]] | None = None,
     config: RunnableConfig | None = None,
 ) -> ResultT:
-    """无 DB 冷却热锁的通用首包前重试包装器，完整采集单步 TTFT、缓存命中与推理 Token 指标。"""
+    """无 DB 冷却热锁的通用首包前重试包装器。"""
     attempt = 1
     loop = asyncio.get_running_loop()
     retry_until = loop.time() + MODEL_RETRY_WINDOW_SECONDS
@@ -1831,62 +1820,16 @@ async def invoke_with_provider_retry(
         async with _retry_deadline(retry_until if attempt > 1 else None):
             if on_attempt_start is not None:
                 async with sessions.begin() as db:
-                    attempt_sequence = await on_attempt_start(db, operation)
-            else:
-                attempt_sequence = attempt
+                    await on_attempt_start(db, operation)
 
-            async def record_response(sequence: int = attempt_sequence) -> None:
-                if on_first_data is not None:
-                    await on_first_data(sequence)
-
-            observer = ModelDataObserver(record_response)
+            observer = ModelDataObserver()
             inherited = ensure_config(config)
             callbacks = get_async_callback_manager_for_config(inherited).copy()
             callbacks.add_handler(observer, inherit=True)
-            outcome: dict[str, int | str | None] = {"status": RunModelAttemptStatus.UNKNOWN}
-            started = loop.time()
             try:
                 with set_config_context(patch_config(inherited, callbacks=callbacks)) as context:
-                    result = await asyncio.create_task(invoke(), context=context)
-                details = reported_detailed_usage(result)
-                total, input_tokens, output_tokens = (
-                    reported_usage(result)
-                    if reported_usage is not None
-                    else (details["total_tokens"], details["input_tokens"], details["output_tokens"])
-                )
-                ttft_ms = details["ttft_ms"]
-                if ttft_ms is None and observer.first_data_at is not None:
-                    ttft_ms = round((observer.first_data_at - started) * 1000)
-                outcome = {
-                    "status": RunModelAttemptStatus.SUCCEEDED,
-                    "total_tokens": total,
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens,
-                    "cached_input_tokens": details["cached_input_tokens"],
-                    "reasoning_tokens": details["reasoning_tokens"],
-                    "ttft_ms": ttft_ms,
-                    "served_model_id": details["served_model_id"],
-                    "served_provider_id": details["served_provider_id"],
-                }
-                return result
-            except asyncio.CancelledError:
-                now = loop.time()
-                timed_out = (deadline is not None and now >= deadline) or (attempt > 1 and now >= retry_until)
-                outcome = {"status": RunModelAttemptStatus.TIMED_OUT if timed_out else RunModelAttemptStatus.CANCELLED}
-                raise
+                    return await asyncio.create_task(invoke(), context=context)
             except Exception as exc:
-                failure, status_code = classify_model_failure(exc)
-                if isinstance(exc, (TimeoutError, httpx.TimeoutException, ProviderTimeoutError, openai.APITimeoutError)):
-                    outcome = {
-                        "status": RunModelAttemptStatus.TIMED_OUT,
-                        "upstream_status_code": status_code,
-                    }
-                else:
-                    outcome = {
-                        "status": RunModelAttemptStatus.FAILED,
-                        "failure_code": failure,
-                        "upstream_status_code": status_code,
-                    }
                 fault = None if observer.received_data else model_retry_hint(exc)
                 if fault is None:
                     raise
@@ -1908,10 +1851,6 @@ async def invoke_with_provider_retry(
                     delay,
                     type(exc).__name__,
                 )
-            finally:
-                outcome["elapsed_ms"] = round((loop.time() - started) * 1000)
-                if on_attempt_finish is not None:
-                    await on_attempt_finish(attempt_sequence, outcome)
 
         if loop.time() + delay >= retry_until:
             raise last_failure

@@ -23,17 +23,14 @@ from app.db.session import AsyncSessionLocal
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ProviderConnection
-from app.models.run import ModelCallRecord
 from app.schemas.provider import (
     CapabilityTestOut,
     ConnectionTestOut,
     DiscoveredModelOut,
-    ModelCallOut,
     ModelCreateIn,
     ModelDefaultsOut,
     ModelDefaultsUpdateIn,
     ModelDiscoveryOut,
-    ModelGatewayCallPageOut,
     ModelImportIn,
     ModelImportOut,
     ModelOut,
@@ -956,27 +953,4 @@ async def run_model_probes(
         verified_capabilities=verified_caps,
         effective_capabilities=eff_caps,
         probe_status=probe_status,
-    )
-
-
-async def list_model_gateway_calls(db: AsyncSession, model_id: int, page: int, page_size: int) -> ModelGatewayCallPageOut:
-    model = await db.get(ModelCatalog, model_id)
-    if model is None:
-        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="模型不存在")
-    condition = ModelCallRecord.model_id == model_id
-    total = await db.scalar(select(func.count()).select_from(ModelCallRecord).where(condition))
-    records = (
-        await db.scalars(
-            select(ModelCallRecord)
-            .where(condition)
-            .order_by(ModelCallRecord.id.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        )
-    ).all()
-    return ModelGatewayCallPageOut(
-        items=[ModelCallOut.model_validate(record) for record in records],
-        total=int(total or 0),
-        page=page,
-        page_size=page_size,
     )

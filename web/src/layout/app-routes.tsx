@@ -1,11 +1,8 @@
 import { lazy, type ReactNode } from "react";
 import {
-  Activity,
   Bot,
   BookOpen,
   Database,
-  History,
-  LayoutDashboard,
   MessageSquareText,
   Plug,
   Settings2,
@@ -13,22 +10,17 @@ import {
   Wrench,
   type LucideIcon,
 } from "lucide-react";
-import { generatePath, matchRoutes, Navigate, type Params } from "react-router-dom";
+import { matchRoutes, Navigate, type Params } from "react-router-dom";
 import type { User } from "@/lib/api";
-import { agentDirectoryHref, resourceDirectoryHref, sessionDirectoryParams, type PageLocation } from "./page-location";
-import { historyReturnHref } from "@/features/runs/run-view";
+import { agentDirectoryHref, resourceDirectoryHref, type PageLocation } from "./page-location";
 
 const Agents = lazy(() => import("@/features/agents/Agents"));
-const Overview = lazy(() => import("@/features/overview/Overview"));
 const AgentStudio = lazy(() => import("@/features/agents/AgentStudio"));
 const ModelCatalog = lazy(() => import("@/features/models/ModelCatalog"));
 const Sessions = lazy(() => import("@/features/sessions/Sessions"));
 const Skills = lazy(() => import("@/features/skills/Skills"));
 const SkillDetail = lazy(() => import("@/features/skills/SkillDetail"));
 const Tools = lazy(() => import("@/features/tools/Tools"));
-const RunMonitor = lazy(() => import("@/features/runs/RunMonitor"));
-const ExecutionHistory = lazy(() => import("@/features/runs/ExecutionHistory"));
-const RunTrace = lazy(() => import("@/features/runs/RunTrace"));
 const Users = lazy(() => import("@/features/auth/Users"));
 const AccountSettings = lazy(() => import("@/features/auth/AccountSettings"));
 
@@ -61,7 +53,6 @@ const groups: NavigationGroup[] = [
   {
     label: "工作区",
     destinations: [
-      { label: "概览", icon: LayoutDashboard, page: { path: "/overview", render: (user) => <Overview key={user.id} admin={user.role === "admin"} /> } },
       {
         label: "对话",
         icon: MessageSquareText,
@@ -92,18 +83,6 @@ const groups: NavigationGroup[] = [
         page: { path: "/skills", render: (user) => <Skills key={user.id} userId={user.id} /> },
         details: [{ path: "/skills/:skillId", render: (user) => <SkillDetail key={user.id} />, title: "Skill 详情" }],
       },
-    ],
-  },
-  {
-    label: "观测",
-    destinations: [
-      {
-        label: "执行历史",
-        icon: History,
-        page: { path: "/history", render: (user) => <ExecutionHistory key={user.id} admin={user.role === "admin"} /> },
-        details: [{ path: "/runs/:runId", render: (user) => <RunTrace key={user.id} />, title: "Execution Trace" }],
-      },
-      { label: "运行监控", icon: Activity, adminOnly: true, page: { path: "/run-monitor", render: () => <RunMonitor /> } },
     ],
   },
   {
@@ -167,9 +146,9 @@ type Breadcrumb = { title: string; to?: string; state?: unknown };
 
 export function routeBreadcrumbs(
   route: (typeof routes)[number],
-  params: Params,
+  _params: Params,
   state: unknown,
-  search: string,
+  _search: string,
   page?: PageLocation,
 ): Breadcrumb[] {
   const { group, destination } = route;
@@ -179,13 +158,7 @@ export function routeBreadcrumbs(
   const root = destination.page.path;
   let destinationHref = root;
   if (root === "/agents") destinationHref = agentDirectoryHref(state);
-  if (root === "/history") destinationHref = historyReturnHref(state);
   if (root === "/skills") destinationHref = resourceDirectoryHref(root, state);
   breadcrumbs.push({ title: destination.label, to: destinationHref });
-  if (route.parent) {
-    const directory = sessionDirectoryParams(search).toString();
-    const parent = generatePath(route.parent, params);
-    breadcrumbs.push({ title: page?.parentTitle || "会话", to: directory ? `${parent}?${directory}` : parent, state });
-  }
   return [...breadcrumbs, { title: page?.title || route.title }];
 }

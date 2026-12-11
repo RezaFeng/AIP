@@ -17,24 +17,6 @@ class RunState(StrEnum):
     TIMED_OUT = "timed_out"
 
 
-class PlatformRunWindow(StrEnum):
-    """平台运行历史支持的统计窗口。"""
-
-    DAY = "24h"
-    WEEK = "7d"
-
-
-class RunModelAttemptStatus(StrEnum):
-    """单次模型请求尝试的状态，兼容未记录结果的历史事件。"""
-
-    RUNNING = "running"
-    SUCCEEDED = "succeeded"
-    FAILED = "failed"
-    TIMED_OUT = "timed_out"
-    CANCELLED = "cancelled"
-    UNKNOWN = "unknown"
-
-
 class RunTimeoutReason(StrEnum):
     """运行超时的机器可读原因，区分上游请求与执行预算。"""
 
@@ -75,15 +57,6 @@ class RunCallKind(StrEnum):
     TOOL = "tool"
     MCP = "mcp"
     PLAN = "plan"
-
-
-class RunCallStatus(StrEnum):
-    """调用事件确认的执行状态，终态缺失时不推断执行结果。"""
-
-    RUNNING = "running"
-    SUCCEEDED = "succeeded"
-    FAILED = "failed"
-    INTERRUPTED = "interrupted"
 
 
 class RunCallFailure(StrEnum):
@@ -147,9 +120,6 @@ class RunEventType(StrEnum):
     REASONING_DELTA = "reasoning_delta"
     MODEL_STARTED = "model_started"
     MODEL_FINISHED = "model_finished"
-    MODEL_ATTEMPT_STARTED = "model_attempt_started"
-    MODEL_ATTEMPT_RESPONDING = "model_attempt_responding"
-    MODEL_ATTEMPT_FINISHED = "model_attempt_finished"
     DELIVERY_COMPLETED = "delivery_completed"
     TOOL_STARTED = "tool_started"
     TOOL_PROGRESS = "tool_progress"
@@ -158,28 +128,6 @@ class RunEventType(StrEnum):
     TASK_LIST_UPDATED = "task_list_updated"
     ARTIFACT_PUBLISHED = "artifact_published"
     USER_STEERING = "user_steering"
-
-
-class RunDiagnosticPhase(StrEnum):
-    """从运行状态和当前执行证据推导的公开阶段。"""
-
-    QUEUED = "queued"
-    INTERRUPTED = "interrupted"
-    WAITING_FOR_MODEL = "waiting_for_model"
-    MODEL_RESPONDING = "model_responding"
-    EXECUTING_TOOL = "executing_tool"
-    CANCELLING = "cancelling"
-    EXECUTOR_LEASE_EXPIRED = "executor_lease_expired"
-    TERMINAL = "terminal"
-    UNKNOWN = "unknown"
-
-
-class RunDiagnosticReason(StrEnum):
-    """首批诊断可以确认的原因。"""
-
-    QUEUE_DEADLINE_REACHED = "queue_deadline_reached"
-    LEASE_EXPIRED = "lease_expired"
-    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
 
 
 class InterruptKind(StrEnum):
