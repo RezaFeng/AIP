@@ -89,6 +89,7 @@ export default function SubagentWorkspace({
   const [submitting, setSubmitting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [pendingByThread, setPendingByThread] = useState<Record<string, QueuedMessage | undefined>>({});
+  const [expandedPromptIds, setExpandedPromptIds] = useState<Record<string, boolean>>({});
 
   const directStoreRef = useRef<RunStreamStore | null>(null);
   if (!directStoreRef.current) {
@@ -126,6 +127,7 @@ export default function SubagentWorkspace({
     setDirectRun(null);
     setOptimisticTurn(null);
     setAttachments([]);
+    setExpandedPromptIds({});
   }, [sessionId, effectiveThreadId, directStore, stopDirectStream]);
 
   const liveForSelected = useMemo(() => {
@@ -541,6 +543,11 @@ export default function SubagentWorkspace({
                   ? processAnswer(liveTurn.process) || turn.answer
                   : turn.answer || turn.partial_content || "";
               const timeLabel = formatTime(turn.created_at);
+              const isLongDelegation =
+                Boolean(turn.input_text)
+                && turn.trigger_source !== "user_direct"
+                && (turn.input_text.length > 180 || turn.input_text.split("\n").length > 4);
+              const promptExpanded = Boolean(expandedPromptIds[turn.run_id]);
               return (
                 <section key={turn.run_id} className="subagent-turn">
                   {turn.input_text && (
@@ -551,7 +558,25 @@ export default function SubagentWorkspace({
                         </Tag>
                         {timeLabel && <time dateTime={turn.created_at}>{timeLabel}</time>}
                       </div>
-                      <div className="subagent-turn-input-text">{turn.input_text}</div>
+                      <div
+                        className={`subagent-turn-input-text${isLongDelegation && !promptExpanded ? " is-clamped" : ""}`}
+                      >
+                        {turn.input_text}
+                      </div>
+                      {isLongDelegation && (
+                        <button
+                          type="button"
+                          className="subagent-turn-input-toggle"
+                          onClick={() =>
+                            setExpandedPromptIds((prev) => ({
+                              ...prev,
+                              [turn.run_id]: !prev[turn.run_id],
+                            }))
+                          }
+                        >
+                          {promptExpanded ? "收起委派指令" : "展开完整委派指令"}
+                        </button>
+                      )}
                       {turn.attachments.length > 0 && <MessageFiles files={turn.attachments} />}
                     </div>
                   )}
@@ -777,7 +802,7 @@ export default function SubagentWorkspace({
         open={open}
         onClose={onClose}
         placement="right"
-        width="min(560px, 96vw)"
+        width="min(620px, 94vw)"
         closable={false}
         styles={{ body: { padding: 0, display: "flex", flexDirection: "column", height: "100%" } }}
       >

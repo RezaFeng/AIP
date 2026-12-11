@@ -121,7 +121,7 @@ export default function Sessions() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const compact = useMediaMatch("(width < 960px)");
-  const subagentDrawerMode = useMediaMatch("(width < 1200px)");
+  const subagentDrawerMode = useMediaMatch("(width < 1360px)");
 
   const [defaultAgent, setDefaultAgent] = useState<DefaultAgentSummary | null>(null);
   const [agents, setAgents] = useState<ChatAgentOption[]>([]);
@@ -829,9 +829,11 @@ export default function Sessions() {
     [subagentThreads, streamSnapshot.subagents],
   );
 
+  const showSubagentSplitPane = Boolean(selected && subagentWorkspaceOpen && !subagentDrawerMode);
+
   return (
     <div className="workspace sessions-page">
-      <div className="sessions-surface">
+      <div className={`sessions-surface${showSubagentSplitPane ? " has-subagent-pane" : ""}`}>
         {!compact && (
           <aside className="sessions-rail" aria-label="对话列表">
             {railNode}
