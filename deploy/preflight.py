@@ -38,7 +38,7 @@ def main() -> None:
         Fernet(config.CREDENTIAL_ENCRYPTION_KEY.encode())
     except (ValueError, TypeError):
         raise SystemExit("部署必须配置有效的 CREDENTIAL_ENCRYPTION_KEY") from None
-    for value in (config.ARTIFACT_STORAGE_DIR, config.SCRIPT_DEPENDENCY_STORAGE_DIR, config.SCRIPT_SANDBOX_STORAGE_DIR):
+    for value in (config.ARTIFACT_STORAGE_DIR, config.SCRIPT_SANDBOX_STORAGE_DIR):
         path = Path(value)
         if not path.is_absolute():
             raise SystemExit("容器部署的持久化目录必须使用绝对路径")
@@ -60,8 +60,6 @@ def main() -> None:
                 result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
                 if result.returncode:
                     raise SystemExit("Docker 沙箱不可用：检查 socket 权限及 SCRIPT_SANDBOX_IMAGE 是否已构建")
-        if not Path(config.SCRIPT_PACKAGE_PROXY_FILE).is_file():
-            raise SystemExit("依赖代理脚本不存在，请重新执行部署 init 同步受信任脚本")
 
 
 if __name__ == "__main__":

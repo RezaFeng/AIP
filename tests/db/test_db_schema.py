@@ -312,3 +312,26 @@ def test_drop_unused_run_event_index_migration_119_roundtrip(tmp_path: Path) -> 
 
     _run_alembic(db_path, "upgrade", "head")
     _run_alembic(db_path, "check")
+
+
+def test_drop_sandbox_lease_jupyter_context_id_migration_120_roundtrip(tmp_path: Path) -> None:
+    """验证 120 迁移删除废弃列 yp_sandbox_lease.jupyter_context_id 并支持可逆降级。"""
+    db_path = tmp_path / "sandbox-lease-120.db"
+
+    _run_alembic(db_path, "upgrade", "119")
+    with sqlite3.connect(db_path) as conn:
+        cols_119 = {row[1] for row in conn.execute("PRAGMA table_info(yp_sandbox_lease)")}
+        assert "jupyter_context_id" in cols_119
+
+    _run_alembic(db_path, "upgrade", "120")
+    with sqlite3.connect(db_path) as conn:
+        cols_120 = {row[1] for row in conn.execute("PRAGMA table_info(yp_sandbox_lease)")}
+        assert "jupyter_context_id" not in cols_120
+
+    _run_alembic(db_path, "downgrade", "119")
+    with sqlite3.connect(db_path) as conn:
+        cols_back = {row[1] for row in conn.execute("PRAGMA table_info(yp_sandbox_lease)")}
+        assert "jupyter_context_id" in cols_back
+
+    _run_alembic(db_path, "upgrade", "head")
+    _run_alembic(db_path, "check")

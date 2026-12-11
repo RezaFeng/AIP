@@ -194,7 +194,7 @@ def test_dependency_free_versions_pin_once_and_never_follow_mutable_tag(tmp_path
                     await tool_environments.pin_script_image(db, version, settings=ScriptSandboxSettings(image=OLD))
                     await db.commit()
                     environment = await tool_environments.require_script_environment(version)
-                    assert environment.image == CURRENT and environment.site is None
+                    assert environment.image == CURRENT
                     assert version.verified is False
                     assert tool_environments.initial_environment_fields([], version)["environment_image"] == CURRENT
                     stored = await db.scalar(select(UserToolVersion).where(UserToolVersion.id == version.id))
@@ -283,7 +283,7 @@ def actual_sandbox_image() -> str:
     ],
 )
 def test_actual_output_failures_have_safe_codes(tmp_path: Path, source: str, expected: RunCallFailure) -> None:
-    sb_settings = ScriptSandboxSettings(storage_dir=str(tmp_path / "sbx"), dependency_storage_dir=str(tmp_path / "deps"))
+    sb_settings = ScriptSandboxSettings(storage_dir=str(tmp_path / "sbx"))
     with pytest.raises(SandboxExecutionError) as error:
         asyncio.run(run_script(ScriptLanguage.PYTHON, source, {}, 10, settings=sb_settings))
     assert error.value.failure_code == expected
@@ -291,7 +291,7 @@ def test_actual_output_failures_have_safe_codes(tmp_path: Path, source: str, exp
 
 
 def test_actual_cancellation_cleans_up_ephemeral_provider(tmp_path: Path) -> None:
-    sb_settings = ScriptSandboxSettings(storage_dir=str(tmp_path / "sbx"), dependency_storage_dir=str(tmp_path / "deps"))
+    sb_settings = ScriptSandboxSettings(storage_dir=str(tmp_path / "sbx"))
 
     async def exercise() -> None:
         baseline = asyncio.all_tasks()
@@ -463,36 +463,10 @@ def test_require_script_environment_validates_pinned_image_and_failed_state() ->
 
     async def exercise() -> None:
         env = await tool_environments.require_script_environment(version)
-        assert env.image == CURRENT and env.site is None
+        assert env.image == CURRENT
         version.environment_state = ToolEnvironmentState.FAILED
         with pytest.raises(SandboxConfigurationError):
             await tool_environments.require_script_environment(version)
-
-    asyncio.run(exercise())
-
-
-def test_async_managed_workspace_runs_blocking_io_in_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """工作区目录加锁、容量检查与清理均通过 asyncio.to_thread 执行，不阻塞事件循环。"""
-    import app.services.sandbox.resources as tool_resources
-
-    monkeypatch.setattr(get_config(), "SCRIPT_DEPENDENCY_STORAGE_DIR", str(tmp_path / "deps"))
-    thread_calls = []
-    original_to_thread = asyncio.to_thread
-
-    async def spy_to_thread(func, /, *args, **kwargs):
-        thread_calls.append(getattr(func, "__name__", str(func)))
-        return await original_to_thread(func, *args, **kwargs)
-
-    monkeypatch.setattr(tool_resources.asyncio, "to_thread", spy_to_thread)
-
-    async def exercise() -> None:
-        created_path: Path | None = None
-        sb_settings = get_config().to_script_sandbox_settings()
-        async with tool_resources.async_managed_workspace(tmp_path / "sandbox", "run-", 10, settings=sb_settings) as directory:
-            created_path = Path(directory)
-            assert created_path.is_dir()
-        assert created_path is not None and not created_path.exists()
-        assert len(thread_calls) >= 2
 
     asyncio.run(exercise())
 
@@ -766,7 +740,7 @@ def test_repeated_default_deployments_do_not_accumulate_unused_pinned_images(dep
         elif command[:3] == ["docker", "image", "rm"]:
             removed.append(command[3])
             del references[command[3]]
-        elif command[:2] == ["docker", "build"]:
+        elif command[:2] == ["docker", "build"] and image in command:
             references[image] = "sha256:" + next(builds) * 64
         elif "config" in command:
             return json.dumps(config)

@@ -192,32 +192,17 @@ class BaseConfig(BaseSettings):
     )
 
     SCRIPT_SANDBOX_IMAGE: str = "y-point-script-sandbox:1"
-    SCRIPT_DEPENDENCY_ALLOW_NETWORK: bool = True
-    SCRIPT_DEPENDENCY_INDEX_URL: str = "https://pypi.org/simple"
-    SCRIPT_DEPENDENCY_ALLOWED_HOSTS: list[str] = ["pypi.org", "files.pythonhosted.org"]
-    SCRIPT_DEPENDENCY_WHEELHOUSE: str = ""
-    SCRIPT_DEPENDENCY_STORAGE_DIR: str = ".run-private/tool-environments"
-    SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS: int = 180
     SCRIPT_EXECUTION_TIMEOUT_SECONDS: int = Field(default=30, gt=0, description="单次正式脚本执行时限", examples=[120])
     SCRIPT_TEST_TIMEOUT_SECONDS: int = Field(default=10, gt=0, description="脚本工具试运行时限", examples=[30])
     SCRIPT_SANDBOX_STORAGE_DIR: str = Field(
         default=".run-private/tool-sandbox",
         min_length=1,
-        description="脚本临时目录，须以同一绝对路径对 Docker 引擎可见",
+        description="沙箱临时工作目录（用于本地 bwrap 与技能包缓存）",
         examples=["/srv/y-point/data/tool-sandbox"],
     )
-    SCRIPT_PACKAGE_PROXY_FILE: str = Field(
-        default="sandbox/package_proxy.py",
-        min_length=1,
-        description="受信任的依赖下载代理脚本，须以同一绝对路径对 Docker 引擎可见",
-        examples=["/srv/y-point/data/runtime/package_proxy.py"],
-    )
 
-    SCRIPT_SANDBOX_MEMORY_MIB: int = Field(default=128, ge=32, le=4096, description="单个脚本容器内存上限 MiB，禁用额外 swap", examples=[256])
+    SCRIPT_SANDBOX_MEMORY_MIB: int = Field(default=128, ge=32, le=4096, description="单个脚本容器内存上限 MiB", examples=[256])
     SCRIPT_SANDBOX_CPUS: float = Field(default=1, gt=0, le=4, description="单个脚本容器 CPU 配额", examples=[1])
-    SCRIPT_SANDBOX_PIDS_LIMIT: int = Field(default=64, ge=16, le=256, description="单个脚本容器进程数量上限", examples=[64])
-    SCRIPT_SANDBOX_TMPFS_MIB: int = Field(default=8, ge=1, le=512, description="单个脚本容器临时目录容量 MiB，计入内存使用", examples=[16])
-    SCRIPT_SANDBOX_NOFILE_LIMIT: int = Field(default=256, ge=64, le=65536, description="单个脚本进程打开文件描述符上限", examples=[256])
 
     CODE_SANDBOX_ENABLED: bool = Field(default=True, description="是否全局允许模型调用内置代码与命令行沙箱")
     SANDBOX_BACKEND: str = Field(default="auto", description="沙箱驱动模式：auto / opensandbox / bwrap")
@@ -231,9 +216,6 @@ class BaseConfig(BaseSettings):
     CODE_SANDBOX_TIMEOUT_SECONDS: int = Field(default=60, gt=0, le=600, description="单次内置 Python 代码执行时限（秒）")
     CODE_SANDBOX_MEMORY_MIB: int = Field(default=512, ge=128, le=8192, description="单次代码沙箱内存上限 MiB")
     CODE_SANDBOX_CPUS: float = Field(default=1.0, gt=0, le=8, description="单次代码沙箱 CPU 配额")
-    CODE_SANDBOX_PIDS_LIMIT: int = Field(default=128, ge=16, le=512, description="单次代码沙箱进程数上限")
-    CODE_SANDBOX_TMPFS_MIB: int = Field(default=64, ge=8, le=1024, description="单次代码沙箱临时工作空间容量 MiB")
-    CODE_SANDBOX_NOFILE_LIMIT: int = Field(default=512, ge=64, le=65536, description="单次代码沙箱打开文件描述符上限")
     CODE_SANDBOX_MAX_INPUT_BYTES: int = Field(default=50 * 1024 * 1024, ge=1024 * 1024, le=200 * 1024 * 1024, description="单次挂载到 /input 的文件总字节上限")
 
     MCP_TOOL_SCHEMA_MODE: ToolSchemaMode = Field(
@@ -263,8 +245,6 @@ class BaseConfig(BaseSettings):
     TOOL_CALL_RUN_LIMIT: int = Field(default=2, ge=1, le=128, description="单 Run 工具调用并发上限", examples=[2])
     TOOL_PREPARATION_GLOBAL_LIMIT: int = Field(default=2, ge=1, le=128, description="全部进程的依赖准备并发上限", examples=[2])
     TOOL_PREPARATION_USER_LIMIT: int = Field(default=1, ge=1, le=128, description="单用户依赖准备并发上限", examples=[1])
-    TOOL_STORAGE_MAX_BYTES: int = Field(default=8 * 1024**3, ge=1024, description="依赖缓存和准备目录的应用容量预算", examples=[8589934592])
-    TOOL_STORAGE_MIN_FREE_BYTES: int = Field(default=1024**3, ge=0, description="准备前必须保留的文件系统可用字节", examples=[1073741824])
     TOOL_RESOURCE_RECONCILE_SECONDS: int = Field(default=60, ge=1, description="工具资源核对间隔秒数", examples=[60])
     TOOL_RESOURCE_GRACE_SECONDS: int = Field(default=300, ge=30, description="过期资源清理宽限秒数", examples=[300])
 
@@ -427,20 +407,8 @@ class BaseConfig(BaseSettings):
             storage_dir=self.SCRIPT_SANDBOX_STORAGE_DIR,
             memory_mib=self.SCRIPT_SANDBOX_MEMORY_MIB,
             cpus=self.SCRIPT_SANDBOX_CPUS,
-            pids_limit=self.SCRIPT_SANDBOX_PIDS_LIMIT,
-            tmpfs_mib=self.SCRIPT_SANDBOX_TMPFS_MIB,
-            nofile_limit=self.SCRIPT_SANDBOX_NOFILE_LIMIT,
             execution_timeout_seconds=self.SCRIPT_EXECUTION_TIMEOUT_SECONDS,
             test_timeout_seconds=self.SCRIPT_TEST_TIMEOUT_SECONDS,
-            dependency_allow_network=self.SCRIPT_DEPENDENCY_ALLOW_NETWORK,
-            dependency_index_url=self.SCRIPT_DEPENDENCY_INDEX_URL,
-            dependency_allowed_hosts=tuple(self.SCRIPT_DEPENDENCY_ALLOWED_HOSTS),
-            dependency_wheelhouse=self.SCRIPT_DEPENDENCY_WHEELHOUSE,
-            dependency_storage_dir=self.SCRIPT_DEPENDENCY_STORAGE_DIR,
-            dependency_build_timeout_seconds=self.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS,
-            package_proxy_file=self.SCRIPT_PACKAGE_PROXY_FILE,
-            storage_max_bytes=self.TOOL_STORAGE_MAX_BYTES,
-            storage_min_free_bytes=self.TOOL_STORAGE_MIN_FREE_BYTES,
             resource_grace_seconds=self.TOOL_RESOURCE_GRACE_SECONDS,
             resource_reconcile_seconds=self.TOOL_RESOURCE_RECONCILE_SECONDS,
         )
@@ -455,16 +423,12 @@ class BaseConfig(BaseSettings):
             timeout_seconds=self.CODE_SANDBOX_TIMEOUT_SECONDS,
             memory_mib=self.CODE_SANDBOX_MEMORY_MIB,
             cpus=self.CODE_SANDBOX_CPUS,
-            pids_limit=self.CODE_SANDBOX_PIDS_LIMIT,
-            tmpfs_mib=self.CODE_SANDBOX_TMPFS_MIB,
-            nofile_limit=self.CODE_SANDBOX_NOFILE_LIMIT,
             max_input_bytes=self.CODE_SANDBOX_MAX_INPUT_BYTES,
             idle_ttl_seconds=self.SANDBOX_IDLE_TTL_SECONDS,
             warm_pool_max_idle=self.SANDBOX_WARM_POOL_MAX_IDLE,
             enable_network_deny_policy=self.SANDBOX_NETWORK_DENY_DEFAULT,
             oci_runtime=self.SANDBOX_OCI_RUNTIME,
             storage_dir=self.SCRIPT_SANDBOX_STORAGE_DIR,
-            dependency_storage_dir=self.SCRIPT_DEPENDENCY_STORAGE_DIR,
         )
 
     def to_mcp_settings(self) -> McpSettings:

@@ -137,7 +137,6 @@ def extract_safe_tar_gz(archive_bytes: bytes) -> dict[str, bytes]:
 @runtime_checkable
 class SandboxInstance(Protocol):
     sandbox_id: str
-    context_id: str | None
 
     async def exec_python(self, code: str, *, timeout_seconds: int) -> SandboxExecResult: ...
 
@@ -193,7 +192,7 @@ class SandboxBackend(Protocol):
 
     async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int) -> SandboxInstance: ...
 
-    async def connect_session_sandbox(self, sandbox_id: str, *, context_id: str | None) -> SandboxInstance | None: ...
+    async def connect_session_sandbox(self, sandbox_id: str) -> SandboxInstance | None: ...
 
     async def run_ephemeral_command(
         self,
@@ -205,6 +204,8 @@ class SandboxBackend(Protocol):
         timeout_seconds: int,
         env: dict[str, str] | None = None,
         allowed_egress_hosts: tuple[str, ...] = (),
+        memory_mib: int | None = None,
+        cpus: float | None = None,
     ) -> tuple[int, bytes, bytes]: ...
 
     async def aclose(self) -> None: ...

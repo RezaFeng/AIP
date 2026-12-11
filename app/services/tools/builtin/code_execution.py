@@ -30,7 +30,7 @@ from app.services.tools.registry import (
 _EXECUTE_PYTHON_ENTRY = ToolCatalogEntry(
     model_name="execute_python",
     display_name="Python 代码执行",
-    description="在独立无外网会话沙箱常驻 Python 内核中运行数据分析、绘图与文档生成",
+    description="在独立无外网会话沙箱中运行 Python 数据分析、绘图与文档生成",
     tier="capability",
     capability_key="code_execution",
     prompt_group="sandbox",
@@ -123,8 +123,8 @@ def code_execution_tool(context: ToolContext) -> BaseTool:
     @tool(
         "execute_python",
         description=(
-            "在当前会话专属的常驻 Python 内核中执行代码（工作目录 /workspace，无外网访问）。\n"
-            "环境与能力：同会话内多次调用共享同一常驻内核与持久化 /workspace，已定义的变量、函数、导入及中间文件跨调用保留；"
+            "在当前会话专属的无外网沙箱中执行 Python 代码（工作目录 /workspace）。\n"
+            "环境与能力：每次调用启动干净的独立 Python 进程（不依赖易脏的内存会话状态），所有数据与中间产物通过持久化 /workspace 文件跨调用共享；"
             "内置预装 pandas、numpy、matplotlib、openpyxl、python-docx、python-pptx、reportlab、"
             "pymupdf (fitz)、pdfplumber、Pillow 及中文字体（soe_fonts），"
             "适合数据分析、数值计算、图表绘制、复杂 PDF 解析/表格抽取（pdfplumber）/"
@@ -137,7 +137,7 @@ def code_execution_tool(context: ToolContext) -> BaseTool:
         ),
     )
     async def execute_python(
-        code: Annotated[str, Field(description="待在常驻 Python 内核中执行的完整 Python 代码")],
+        code: Annotated[str, Field(description="待在会话沙箱中执行的完整 Python 代码（如需跨调用保留中间结果，请写入 /workspace 文件）")],
         input_artifact_ids: Annotated[
             list[str] | None,
             Field(
@@ -192,7 +192,7 @@ def bash_execution_tool(context: ToolContext) -> BaseTool:
             "工具选择与交付规范：检索、读取与局部编辑 /workspace 文本文件时优先使用专用结构化工具"
             "（glob_workspace_files、grep_workspace_files、read_workspace_file、write_workspace_file、edit_workspace_file），"
             "避免使用 find、grep、cat、head、sed、awk 或重定向拼接文件；"
-            "数据分析、绘图及生成 Office/PDF 二进制文件优先使用常驻内核 execute_python；"
+            "数据分析、绘图及生成 Office/PDF 二进制文件优先使用 execute_python；"
             "本工具生成在 /workspace 下的最终文件请通过唯一入口 publish_workspace_file 发布交付。"
         ),
     )

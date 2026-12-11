@@ -30,7 +30,8 @@ CODE_SANDBOX_INPUTS = (
     "sandbox/fonts/99-chinese-soe-fonts.conf",
     "sandbox/matplotlibrc",
     "sandbox/soe_fonts.py",
-    "sandbox/code_interpreter_entrypoint.sh",
+    "sandbox/yp_fs.py",
+    "app/services/sandbox/grep_kernel.py",
 )
 
 

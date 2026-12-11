@@ -120,6 +120,7 @@ class BuiltinCapability(StrEnum):
 
 class SandboxLeaseState(StrEnum):
     ACTIVE = "active"
+    HIBERNATING = "hibernating"
     HIBERNATED = "hibernated"
     DESTROYED = "destroyed"
 

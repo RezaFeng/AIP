@@ -129,19 +129,22 @@ assert 'Noto' in font
         script = """
 import asyncio, json
 from app.core.config import get_config
-from app.services.tools.script_sandbox import run_script
-from app.services.tools.environments import _package_network
+from app.services.sandbox.script_runner import run_script
+from app.services.sandbox.sessions import resolve_default_sandbox_backend
 async def exercise():
-    source = 'import json,sys; value=json.load(sys.stdin); print(json.dumps({"answer":value["value"]+1}))'
-    result = await run_script('python', source, {'value': 41}, 10)
-    assert json.loads(result) == {'answer': 42}
-    async with _package_network(get_config().SCRIPT_SANDBOX_IMAGE) as network:
-        assert network.startswith('yp-deps-net-')
+    settings = get_config().to_app_settings()
+    backend = resolve_default_sandbox_backend(settings)
+    try:
+        source = 'import json,sys; value=json.load(sys.stdin); print(json.dumps({"answer":value["value"]+1}))'
+        result = await run_script('python', source, {'value': 41}, 10, settings=settings.script_sandbox, sandbox_backend=backend)
+        assert json.loads(result) == {'answer': 42}
+    finally:
+        await backend.aclose()
 asyncio.run(exercise())
 """
         for service in ("api", "worker"):
             compose("exec", "-T", service, "python", "-c", script)
-        print("API 与 worker 的真实 Docker 脚本、同路径挂载和受信任代理启动/清理通过。")
+        print("API 与 worker 的真实隔离沙箱脚本执行验证通过。")
     if args.restart:
         marker = directory / "data/runtime/.deployment-probe"
         marker.write_text("persistent", encoding="utf-8")

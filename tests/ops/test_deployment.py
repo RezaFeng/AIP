@@ -47,7 +47,6 @@ def test_deployment_initialization_preserves_secrets_and_does_not_repair_partial
     assert "STREAM_COOKIE_SECURE=False" in application
     assert "DEBUG=False" in application and "WORKER_LOG_STDOUT=True" in application
     assert str(directory / "data/tool-sandbox") in application
-    assert (directory / "data/runtime/package_proxy.py").read_bytes() == (ROOT / "sandbox/package_proxy.py").read_bytes()
     wrong_environment = initialize(directory, "--environment", "production")
     assert wrong_environment.returncode != 0
     assert [path.read_bytes() for path in files] == original

@@ -27,7 +27,7 @@ from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from app.services.sandbox.bwrap import LocalBwrapBackend
 from app.services.sandbox.contract import SandboxExecResult, SandboxFileEntry, build_safe_tar_gz, extract_safe_tar_gz
 from app.services.sandbox.grep_kernel import grep_bytes_map
-from app.services.sandbox.resources import RESOURCE_MARKER, prune_local_tool_directories
+from app.services.sandbox.resources import prune_local_tool_directories
 from app.services.sandbox.sessions import SandboxSessionManager, destroy_scope_sandbox, hibernate_expired_sandboxes
 from app.services.tools.builtin.code_execution import bash_execution_tool, code_execution_tool
 from app.services.tools.builtin.session_files import publish_workspace_file_tool
@@ -39,7 +39,6 @@ from tests.support.paths import REPO_ROOT
 class _InMemorySandboxInstance:
     def __init__(self, sandbox_id: str, provider_registry: dict[str, "_InMemorySandboxInstance"]) -> None:
         self.sandbox_id = sandbox_id
-        self.context_id: str | None = f"ctx-{sandbox_id}"
         self.files: dict[str, bytes] = {}
         self.inputs: dict[str, bytes] = {}
         self.skills: dict[str, bytes] = {}
@@ -179,7 +178,7 @@ class _InMemorySandboxBackend:
         self.created_ids.append(sid)
         return inst
 
-    async def connect_session_sandbox(self, sandbox_id: str, *, context_id: str | None) -> _InMemorySandboxInstance | None:
+    async def connect_session_sandbox(self, sandbox_id: str) -> _InMemorySandboxInstance | None:
         inst = self.instances.get(sandbox_id)
         if inst is None or inst.destroyed:
             return None
@@ -195,6 +194,8 @@ class _InMemorySandboxBackend:
         timeout_seconds: int,
         env: dict[str, str] | None = None,
         allowed_egress_hosts: tuple[str, ...] = (),
+        memory_mib: int | None = None,
+        cpus: float | None = None,
     ) -> tuple[int, bytes, bytes]:
         return 0, b'{"ok":true}', b""
 
@@ -207,11 +208,9 @@ async def _setup_db(tmp_path: Path):
     db_path = tmp_path / "opensandbox.db"
     art_dir = tmp_path / "artifacts"
     sbx_dir = tmp_path / "sandbox"
-    dep_dir = tmp_path / "deps"
-    for d in (art_dir, sbx_dir, dep_dir):
+    for d in (art_dir, sbx_dir):
         d.mkdir(parents=True, exist_ok=True)
     os.chmod(art_dir, 0o700)
-    os.chmod(dep_dir, 0o700)
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as conn:
@@ -227,7 +226,6 @@ async def _setup_db(tmp_path: Path):
             service_url="http://sandbox:8090",
             idle_ttl_seconds=600,
             storage_dir=str(sbx_dir),
-            dependency_storage_dir=str(dep_dir),
         ),
     )
     return engine, sessions, settings, art_dir
@@ -391,7 +389,6 @@ def test_real_bwrap_provider_stateful_python_bash_and_snapshot_roundtrip(tmp_pat
             CodeSandboxSettings(
                 backend="bwrap",
                 storage_dir=str(tmp_path / "sandbox"),
-                dependency_storage_dir=str(tmp_path / "deps"),
             )
         )
         inst1 = await provider.create_session_sandbox(scope_key="u1:session:bwrap-test", ttl_seconds=120)
@@ -414,7 +411,12 @@ def test_real_bwrap_provider_stateful_python_bash_and_snapshot_roundtrip(tmp_pat
             assert py1.exit_code == 0, py1.stderr
             assert "VAL 42" in py1.stdout
 
-            py2 = await inst1.exec_python("print('AGAIN', state_val)\n", timeout_seconds=15)
+            py2 = await inst1.exec_python(
+                "from pathlib import Path\n"
+                "assert 'state_val' not in globals(), 'stateless python must not leak globals'\n"
+                "print('AGAIN', Path('figs/v.txt').read_text().strip())\n",
+                timeout_seconds=15,
+            )
             assert py2.exit_code == 0, py2.stderr
             assert "AGAIN 42" in py2.stdout
 
@@ -489,44 +491,37 @@ def test_prune_tool_resources_reaps_expired_dir_even_with_active_lease(tmp_path:
         async with engine.begin() as conn:
             await conn.run_sync(CustomBaseModel.metadata.create_all)
         sandbox_dir = tmp_path / "tool-sandbox"
-        dep_dir = tmp_path / "tool-deps"
         sandbox_dir.mkdir(parents=True, mode=0o700)
-        dep_dir.mkdir(parents=True, mode=0o700)
         settings = ScriptSandboxSettings(
             storage_dir=str(sandbox_dir),
-            dependency_storage_dir=str(dep_dir),
             resource_grace_seconds=1,
         )
-        from app.models.tool import ToolExecutionLease
-        from app.services.sandbox.resources import resource_scope
+        from app.core.enums.tool import SandboxLeaseState
 
-        expired_dir = sandbox_dir / "code-expired-1"
-        expired_dir.mkdir(mode=0o700)
-        (expired_dir / RESOURCE_MARKER).write_text(
-            json.dumps(
-                {
-                    "deadline": int(time.time()) - 100,
-                    "reserved_bytes": 0,
-                    "scope": resource_scope(settings),
-                    "mcp_run_id": None,
-                }
-            ),
-            encoding="utf-8",
-        )
+        bwrap_root = sandbox_dir / "bwrap-instances"
+        expired_dir = bwrap_root / "bwrap-orphan-1"
+        active_dir = bwrap_root / "bwrap-active-1"
+        expired_dir.mkdir(parents=True, mode=0o755)
+        active_dir.mkdir(parents=True, mode=0o755)
+        old_ts = time.time() - 3600
+        os.utime(expired_dir, (old_ts, old_ts))
+        os.utime(active_dir, (old_ts, old_ts))
         async with sessions.begin() as db:
             db.add(
-                ToolExecutionLease(
-                    token="active-lease-1",
-                    kind="preparation",
+                SandboxLease(
+                    scope_key="u1:session:active-bwrap",
                     owner_id=1,
-                    run_id=None,
-                    expires_at=shanghai_now(naive=True) + timedelta(minutes=10),
+                    session_id="s-active",
+                    provider="bwrap",
+                    sandbox_id="bwrap-active-1",
+                    state=SandboxLeaseState.ACTIVE,
                 )
             )
         try:
             result = await prune_local_tool_directories(sessions, settings=settings)
             assert result["directories"] >= 1
             assert not expired_dir.exists()
+            assert active_dir.exists()
         finally:
             await engine.dispose()
 
@@ -545,14 +540,14 @@ def test_opensandbox_connect_distinguishes_missing_vs_transient_error(monkeypatc
             raise SandboxApiException("not found", status_code=404)
 
         monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.connect", _raise_404)
-        assert await provider.connect_session_sandbox("sbx-gone", context_id=None) is None
+        assert await provider.connect_session_sandbox("sbx-gone") is None
 
         async def _raise_503(*args, **kwargs):
             raise SandboxApiException("service unavailable", status_code=503)
 
         monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.connect", _raise_503)
         with pytest.raises(SandboxExecutionError):
-            await provider.connect_session_sandbox("sbx-blip", context_id=None)
+            await provider.connect_session_sandbox("sbx-blip")
 
     asyncio.run(scenario())
 
@@ -620,3 +615,192 @@ def test_tool_context_require_sandbox_manager_ssot_and_fail_fast() -> None:
         ctx_missing.require_sandbox_manager()
     with pytest.raises(RuntimeError):
         write_workspace_file_tool(ctx_missing)
+
+
+def test_bwrap_backend_fail_closed_when_full_isolation_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """bwrap 完整命名空间不可用时默认 fail-closed 拒绝降级裸宿主机，显式 allow_unsafe_fallback=True 才允许。"""
+    from app.services.sandbox.bwrap import LocalBwrapBackend
+    from app.services.sandbox.resources import SandboxConfigurationError
+
+    monkeypatch.setattr("app.services.sandbox.bwrap._probe_bwrap_mode", lambda _bin: "none")
+
+    async def scenario() -> None:
+        settings = CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "sbx"))
+        strict_backend = LocalBwrapBackend(settings)
+        with pytest.raises(SandboxConfigurationError):
+            await strict_backend.create_session_sandbox(scope_key="u1:session:fail-closed", ttl_seconds=60)
+        with pytest.raises(SandboxConfigurationError):
+            await strict_backend.run_ephemeral_command(
+                image="y-point-sandbox:1",
+                command=["python", "-c", "print(1)"],
+                files={},
+                stdin_bytes=b"",
+                timeout_seconds=10,
+            )
+
+        unsafe_backend = LocalBwrapBackend(settings, allow_unsafe_fallback=True)
+        inst = await unsafe_backend.create_session_sandbox(scope_key="u1:session:opt-in", ttl_seconds=60)
+        try:
+            res = await inst.exec_python("print('opt-in-ok')", timeout_seconds=10)
+            assert res.exit_code == 0 and "opt-in-ok" in res.stdout
+        finally:
+            await unsafe_backend.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_bwrap_parallel_exec_python_calls_do_not_race(tmp_path: Path) -> None:
+    """无状态单次子进程模型下，同一沙箱内并发多次 exec_python 互不串扰。"""
+    from app.services.sandbox.bwrap import LocalBwrapBackend
+
+    async def scenario() -> None:
+        backend = LocalBwrapBackend(CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "sbx")))
+        inst = await backend.create_session_sandbox(scope_key="u1:session:parallel-py", ttl_seconds=60)
+        try:
+            results = await asyncio.gather(
+                *(
+                    inst.exec_python(
+                        f"from pathlib import Path\nPath('out_{idx}.txt').write_text('v{idx}')\nprint('OK-{idx}')",
+                        timeout_seconds=15,
+                    )
+                    for idx in range(4)
+                )
+            )
+            for idx, res in enumerate(results):
+                assert res.exit_code == 0, res.stderr
+                assert f"OK-{idx}" in res.stdout
+                assert await inst.read_file(f"out_{idx}.txt") == f"v{idx}".encode()
+        finally:
+            await backend.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_yp_fs_helper_blocks_symlinks_enforces_quota_and_handles_tar(tmp_path: Path) -> None:
+    """容器内安全文件助手 sandbox/yp_fs.py 拒绝符号链接读写删移，并校验配额与 tar 往返。"""
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    helper = repo_root / "sandbox" / "yp_fs.py"
+    ws = tmp_path / "workspace"
+    inp = tmp_path / "input"
+    skills = tmp_path / "skills"
+    ws.mkdir()
+    inp.mkdir()
+    skills.mkdir()
+    secret = tmp_path / "host_secret.txt"
+    secret.write_text("TOP-SECRET", encoding="utf-8")
+    (ws / "escape.txt").symlink_to(secret)
+    (ws / "sub").mkdir()
+    (ws / "sub" / "linkdir").symlink_to(tmp_path)
+
+    def _run_helper(*args: str) -> dict:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(helper), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+            env={
+                **os.environ,
+                "PYTHONPATH": str(repo_root / "app" / "services" / "sandbox"),
+                "YP_WORKSPACE_ROOT": str(ws),
+                "YP_INPUT_ROOT": str(inp),
+                "YP_SKILLS_ROOT": str(skills),
+            },
+        )
+        return json.loads(proc.stdout)
+
+    # 1. check_read 拒绝符号链接与缺失文件
+    res_sym = _run_helper("check_read", "workspace", "escape.txt")
+    assert res_sym["ok"] is False and res_sym["error_type"] == "ValueError"
+    res_missing = _run_helper("check_read", "workspace", "no_such_file.txt")
+    assert res_missing["ok"] is False and res_missing["error_type"] == "FileNotFoundError"
+
+    # 2. write 正常写入、拒绝写入符号链接父目录、配额拦截
+    stage = tmp_path / "stage.bin"
+    stage.write_bytes(b"hello-safe")
+    res_w = _run_helper("write", "notes/a.txt", str(stage), "0", "10", "1024")
+    assert res_w["ok"] is True and res_w["byte_size"] == 10
+    assert (ws / "notes" / "a.txt").read_bytes() == b"hello-safe"
+    res_sym_w = _run_helper("write", "sub/linkdir/pwn.txt", str(stage), "0", "10", "1024")
+    assert res_sym_w["ok"] is False and res_sym_w["error_type"] == "ValueError"
+    assert not (tmp_path / "pwn.txt").exists()
+    res_quota = _run_helper("write", "notes/b.txt", str(stage), "0", "1", "1024")
+    assert res_quota["ok"] is False and res_quota["error_type"] == "ValueError"
+
+    # 3. export_tar / import_tar 忽略符号链接并完整往返常规文件
+    tar_path = tmp_path / "export.tar.gz"
+    res_exp = _run_helper("export_tar", str(tar_path), "10", "1024")
+    assert res_exp["ok"] is True and tar_path.is_file()
+    (ws / "notes" / "a.txt").unlink()
+    res_imp = _run_helper("import_tar", str(tar_path), "10", "1024")
+    assert res_imp["ok"] is True
+    assert (ws / "notes" / "a.txt").read_bytes() == b"hello-safe"
+
+
+def test_hibernate_cas_state_and_scope_lock_refcount_cleanup(tmp_path: Path) -> None:
+    """休眠执行原子 ACTIVE->HIBERNATING->HIBERNATED 状态迁移，且进程内租约锁释放后自动清理无泄漏。"""
+    from app.core.enums.run import RunState
+    from app.core.enums.tool import SandboxLeaseState
+    from app.models.run import AgentRun
+
+    async def scenario() -> None:
+        engine, sessions, settings, _art_dir = await _setup_db(tmp_path)
+        backend = _InMemorySandboxBackend()
+        observed_states_during_export: list[str] = []
+
+        manager = SandboxSessionManager(backend=backend, settings=settings)
+        try:
+            async with sessions.begin() as db:
+                run = await create_run(
+                    db,
+                    1,
+                    input_text="cas hibernate test",
+                    agent_id=1,
+                    session_id="s-conv",
+                    thread_id="t-conv",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+                claimed = await claim_run(db, run.id)
+
+            handle = await manager.acquire_for_run(sessions, claimed, settings)
+            assert manager._scope_locks == {}
+            await handle.instance.write_file("memo.txt", b"persist-me")
+
+            orig_export = handle.instance.export_workspace_tar
+
+            async def _spy_export() -> bytes:
+                async with sessions() as db:
+                    row = await db.get(SandboxLease, handle.lease_id)
+                    assert row is not None
+                    observed_states_during_export.append(row.state.value if hasattr(row.state, "value") else str(row.state))
+                return await orig_export()
+
+            handle.instance.export_workspace_tar = _spy_export  # type: ignore[method-assign]
+
+            async with sessions.begin() as db:
+                db_run = await db.get(AgentRun, claimed.id)
+                assert db_run is not None
+                db_run.state = RunState.COMPLETED
+                lease = await db.get(SandboxLease, handle.lease_id)
+                assert lease is not None
+                lease.idle_expires_at = shanghai_now(naive=True) - timedelta(minutes=5)
+
+            result = await hibernate_expired_sandboxes(sessions, backend=backend, settings=settings)
+            assert result["hibernated"] == 1
+            assert observed_states_during_export == [SandboxLeaseState.HIBERNATING.value]
+
+            async with sessions() as db:
+                lease = await db.get(SandboxLease, handle.lease_id)
+                assert lease is not None
+                assert lease.state == SandboxLeaseState.HIBERNATED
+                assert lease.snapshot_storage_key is not None
+        finally:
+            await manager.aclose()
+            await engine.dispose()
+
+    asyncio.run(scenario())

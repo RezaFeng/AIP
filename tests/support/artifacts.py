@@ -259,7 +259,7 @@ class StaticCodeSandbox:
         self._instances[inst.sandbox_id] = inst
         return inst
 
-    async def connect_session_sandbox(self, sandbox_id: str, *, context_id: str | None) -> _StaticSandboxInstance | None:
+    async def connect_session_sandbox(self, sandbox_id: str) -> _StaticSandboxInstance | None:
         return self._instances.get(sandbox_id)
 
     async def run_ephemeral_command(self, **kwargs):

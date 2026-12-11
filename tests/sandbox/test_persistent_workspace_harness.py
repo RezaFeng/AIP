@@ -73,7 +73,6 @@ async def _setup_active_run(tmp_path: Path):
         code_sandbox=CodeSandboxSettings(
             backend="bwrap",
             storage_dir=str(sandbox_dir),
-            dependency_storage_dir=str(dep_dir),
         ),
     )
     manager = SandboxSessionManager(settings=settings)

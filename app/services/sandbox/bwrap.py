@@ -1,11 +1,12 @@
 import asyncio
-import json
 import os
+import resource
 import shutil
 import stat
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -29,93 +30,51 @@ from app.services.sandbox.contract import (
     validate_skill_relpath,
 )
 from app.services.sandbox.grep_kernel import WorkspaceGrepQuery, grep_directory
-from app.services.sandbox.resources import remove_tree
+from app.services.sandbox.resources import SandboxConfigurationError, remove_tree
 
 
-_BWRAP_REPL_SOURCE = """import json
-import os
-import sys
-import traceback
-
-proto_out = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1)
-proto_in = sys.stdin
-namespace = {"__name__": "__main__"}
-workspace = os.environ["YP_WORKSPACE"]
-ctrl_dir = os.environ["YP_CTRL"]
-
-for raw_line in proto_in:
-    raw_line = raw_line.strip()
-    if not raw_line:
-        continue
-    req = json.loads(raw_line)
-    seq = req["seq"]
-    code_path = req["code_path"]
-    out_file = open(os.path.join(ctrl_dir, "stdout"), "wb")
-    err_file = open(os.path.join(ctrl_dir, "stderr"), "wb")
-    os.dup2(out_file.fileno(), 1)
-    os.dup2(err_file.fileno(), 2)
-    sys.stdout = open(1, "w", encoding="utf-8", errors="replace", closefd=False)
-    sys.stderr = open(2, "w", encoding="utf-8", errors="replace", closefd=False)
-    exit_code = 0
-    try:
-        os.chdir(workspace)
-        with open(code_path, "r", encoding="utf-8") as handle:
-            source = handle.read()
-        compiled = compile(source, "<execute_python>", "exec")
-        exec(compiled, namespace, namespace)
-    except SystemExit as exc:
-        if exc.code is None:
-            exit_code = 0
-        elif isinstance(exc.code, int):
-            exit_code = exc.code
-        else:
-            print(exc.code, file=sys.stderr)
-            exit_code = 1
-    except BaseException:
-        traceback.print_exc()
-        exit_code = 1
-    finally:
-        try:
-            sys.stdout.flush()
-            sys.stderr.flush()
-            sys.stdout.close()
-            sys.stderr.close()
-        except Exception:
-            pass
-        out_file.close()
-        err_file.close()
-    proto_out.write(json.dumps({"seq": seq, "exit_code": exit_code}) + "\\n")
-    proto_out.flush()
-"""
+_FULL_BWRAP_FLAGS = (
+    "--unshare-pid",
+    "--unshare-ipc",
+    "--unshare-uts",
+    "--unshare-net",
+    "--die-with-parent",
+)
+_CHILD_MAX_NOFILE = 512
 
 
 def _probe_bwrap_mode(bwrap_bin: str | None) -> str:
     if not bwrap_bin:
         return "none"
-    for mode, flags in (
-        ("full", ["--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-net", "--die-with-parent"]),
-        ("mount", ["--die-with-parent"]),
-    ):
-        cmd = [bwrap_bin, *flags]
-        for sysdir in ("/usr", "/bin", "/lib", "/lib64", "/etc"):
-            if Path(sysdir).exists():
-                cmd.extend(["--ro-bind", sysdir, sysdir])
-        cmd.extend(["--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev", "/bin/true"])
-        try:
-            res = subprocess.run(cmd, capture_output=True, timeout=5)
-            if res.returncode == 0:
-                return mode
-        except Exception:
-            continue
+    cmd = [bwrap_bin, *_FULL_BWRAP_FLAGS]
+    for sysdir in ("/usr", "/bin", "/lib", "/lib64", "/etc"):
+        if Path(sysdir).exists():
+            cmd.extend(["--ro-bind", sysdir, sysdir])
+    cmd.extend(["--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev", "/bin/true"])
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=5, check=False)
+        if res.returncode == 0:
+            return "full"
+    except Exception:
+        return "none"
     return "none"
 
 
-def _read_bounded(path: Path, max_bytes: int) -> tuple[str, bool]:
-    if not path.is_file() or path.is_symlink():
-        return "", False
-    with path.open("rb") as stream:
-        raw = stream.read(max_bytes + 1)
-    return raw[:max_bytes].decode("utf-8", errors="replace"), len(raw) > max_bytes
+def _make_rlimit_preexec(timeout_seconds: int) -> Callable[[], None]:
+    cpu_limit = max(1, int(timeout_seconds) + 5)
+
+    def _apply_limits() -> None:
+        for limit_kind, desired in (
+            (resource.RLIMIT_NOFILE, _CHILD_MAX_NOFILE),
+            (resource.RLIMIT_FSIZE, MAX_WORKSPACE_BYTES),
+            (resource.RLIMIT_CPU, cpu_limit),
+        ):
+            with suppress(OSError, ValueError):
+                _, hard = resource.getrlimit(limit_kind)
+                target = desired if hard == resource.RLIM_INFINITY else min(desired, hard)
+                resource.setrlimit(limit_kind, (target, hard))
+
+    return _apply_limits
 
 
 class LocalBwrapInstance:
@@ -129,7 +88,6 @@ class LocalBwrapInstance:
         registry: dict[str, "LocalBwrapInstance"],
     ) -> None:
         self.sandbox_id = sandbox_id
-        self.context_id: str | None = f"bwrap-{sandbox_id}"
         self.root_dir = root_dir
         self.workspace_dir = root_dir / "workspace"
         self.inputs_dir = root_dir / "input"
@@ -138,11 +96,8 @@ class LocalBwrapInstance:
         self._bwrap_bin = bwrap_bin
         self._bwrap_mode = bwrap_mode
         self._registry = registry
-        self._repl_proc: asyncio.subprocess.Process | None = None
-        self._seq = 0
         for d in (self.workspace_dir, self.inputs_dir, self.skills_dir, self.ctrl_dir):
             d.mkdir(mode=0o755, parents=True, exist_ok=True)
-        (self.ctrl_dir / "kernel.py").write_text(_BWRAP_REPL_SOURCE, encoding="utf-8")
 
     def _wrap_command(self, inner: list[str], *, cwd_inside: str) -> tuple[list[str], dict[str, str]]:
         env = {
@@ -152,17 +107,12 @@ class LocalBwrapInstance:
             "PYTHONUNBUFFERED": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
             "LANG": "C.UTF-8",
-            "YP_WORKSPACE": "/workspace" if self._bwrap_mode != "none" else str(self.workspace_dir),
-            "YP_CTRL": "/ctrl" if self._bwrap_mode != "none" else str(self.ctrl_dir),
+            "YP_WORKSPACE": "/workspace" if self._bwrap_mode == "full" else str(self.workspace_dir),
+            "YP_CTRL": "/ctrl" if self._bwrap_mode == "full" else str(self.ctrl_dir),
         }
-        if self._bwrap_mode == "none" or not self._bwrap_bin:
+        if self._bwrap_mode != "full" or not self._bwrap_bin:
             return inner, env
-        flags = (
-            ["--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-net", "--die-with-parent"]
-            if self._bwrap_mode == "full"
-            else ["--die-with-parent"]
-        )
-        cmd = [self._bwrap_bin, *flags]
+        cmd = [self._bwrap_bin, *_FULL_BWRAP_FLAGS]
         for sysdir in ("/usr", "/bin", "/lib", "/lib64", "/etc", "/opt"):
             if Path(sysdir).exists():
                 cmd.extend(["--ro-bind", sysdir, sysdir])
@@ -196,36 +146,6 @@ class LocalBwrapInstance:
         )
         return cmd, env
 
-    async def _ensure_repl(self) -> asyncio.subprocess.Process:
-        if self._repl_proc is not None and self._repl_proc.returncode is None:
-            return self._repl_proc
-        kernel_arg = "/ctrl/kernel.py" if self._bwrap_mode != "none" else str(self.ctrl_dir / "kernel.py")
-        cmd, env = self._wrap_command([sys.executable, "-B", "-u", kernel_arg], cwd_inside="/workspace")
-        cwd = None if self._bwrap_mode != "none" else str(self.workspace_dir)
-        self._repl_proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=cwd,
-            env=env,
-        )
-        return self._repl_proc
-
-    async def _kill_repl(self) -> None:
-        if self._repl_proc is None:
-            return
-        proc = self._repl_proc
-        self._repl_proc = None
-        if proc.stdin is not None and not proc.stdin.is_closing():
-            with suppress(Exception):
-                proc.stdin.close()
-        if proc.returncode is None:
-            with suppress(ProcessLookupError):
-                proc.kill()
-            with suppress(Exception):
-                await asyncio.wait_for(proc.wait(), timeout=3)
-
     async def exec_python(self, code: str, *, timeout_seconds: int) -> SandboxExecResult:
         if not isinstance(code, str) or not code.strip():
             raise ValueError("待执行的 Python 代码不能为空")
@@ -233,39 +153,42 @@ class LocalBwrapInstance:
             raise ValueError("Python 代码不能超过 64 KiB")
         if timeout_seconds <= 0:
             raise ValueError("代码执行超时配置无效")
+
         started = time.perf_counter()
-        proc = await self._ensure_repl()
-        self._seq += 1
-        seq = self._seq
+        cell_name = f"cell-{uuid4().hex}.py"
+        cell_file = self.ctrl_dir / cell_name
 
-        def _prep() -> None:
-            (self.ctrl_dir / "cell.py").write_text(code, encoding="utf-8")
-            (self.ctrl_dir / "stdout").unlink(missing_ok=True)
-            (self.ctrl_dir / "stderr").unlink(missing_ok=True)
+        def _write_cell() -> None:
+            cell_file.write_text(code, encoding="utf-8")
 
-        await asyncio.to_thread(_prep)
-        assert proc.stdin is not None and proc.stdout is not None
-        cell_path = "/ctrl/cell.py" if self._bwrap_mode != "none" else str(self.ctrl_dir / "cell.py")
+        await asyncio.to_thread(_write_cell)
+        cell_arg = f"/ctrl/{cell_name}" if self._bwrap_mode == "full" else str(cell_file)
+        cmd, proc_env = self._wrap_command([sys.executable, "-B", cell_arg], cwd_inside="/workspace")
         try:
-            proc.stdin.write((json.dumps({"seq": seq, "code_path": cell_path}) + "\n").encode("utf-8"))
-            await proc.stdin.drain()
-            raw_reply = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout_seconds)
-        except TimeoutError:
-            await self._kill_repl()
-            raise
-        if not raw_reply:
-            await self._kill_repl()
-            raise RuntimeError("本地 bwrap Python 内核异常退出")
-        reply = json.loads(raw_reply.decode("utf-8"))
-        exit_code = int(reply.get("exit_code", 1))
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=None if self._bwrap_mode == "full" else str(self.workspace_dir),
+                env=proc_env,
+                preexec_fn=_make_rlimit_preexec(timeout_seconds),
+            )
+            try:
+                raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+            except TimeoutError:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                with suppress(Exception):
+                    await proc.wait()
+                raise
+        finally:
+            with suppress(OSError):
+                cell_file.unlink(missing_ok=True)
+
         duration_ms = max(1, int((time.perf_counter() - started) * 1000))
-
-        def _collect() -> tuple[str, bool, str, bool]:
-            out_t, out_tr = _read_bounded(self.ctrl_dir / "stdout", MAX_STDOUT_BYTES)
-            err_t, err_tr = _read_bounded(self.ctrl_dir / "stderr", MAX_STDERR_BYTES)
-            return out_t, out_tr, err_t, err_tr
-
-        out_t, out_tr, err_t, err_tr = await asyncio.to_thread(_collect)
+        exit_code = proc.returncode if proc.returncode is not None else 1
+        out_t, out_tr = truncate_text(raw_out.decode("utf-8", errors="replace"), MAX_STDOUT_BYTES)
+        err_t, err_tr = truncate_text(raw_err.decode("utf-8", errors="replace"), MAX_STDERR_BYTES)
         return SandboxExecResult(
             exit_code=exit_code,
             stdout=out_t,
@@ -299,7 +222,7 @@ class LocalBwrapInstance:
         host_cwd = self.workspace_dir / rel_cwd if rel_cwd else self.workspace_dir
         started = time.perf_counter()
         cmd, proc_env = self._wrap_command(["/bin/bash", "-c", command], cwd_inside=cwd_inside)
-        if self._bwrap_mode == "none":
+        if self._bwrap_mode != "full":
             proc_env.update(
                 {
                     "WORKSPACE_DIR": str(self.workspace_dir),
@@ -313,8 +236,9 @@ class LocalBwrapInstance:
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            cwd=None if self._bwrap_mode != "none" else str(host_cwd),
+            cwd=None if self._bwrap_mode == "full" else str(host_cwd),
             env=proc_env,
+            preexec_fn=_make_rlimit_preexec(timeout_seconds),
         )
         try:
             raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
@@ -638,7 +562,6 @@ class LocalBwrapInstance:
 
     async def destroy(self) -> None:
         self._registry.pop(self.sandbox_id, None)
-        await self._kill_repl()
         if self.root_dir.exists():
             with suppress(OSError):
                 await asyncio.to_thread(remove_tree, self.root_dir)
@@ -647,11 +570,18 @@ class LocalBwrapInstance:
 class LocalBwrapBackend:
     backend_name = "bwrap"
 
-    def __init__(self, settings: CodeSandboxSettings) -> None:
+    def __init__(self, settings: CodeSandboxSettings, *, allow_unsafe_fallback: bool = False) -> None:
         self._settings = settings
+        self._allow_unsafe_fallback = allow_unsafe_fallback
         self._bwrap_bin = shutil.which("bwrap")
         self._bwrap_mode = _probe_bwrap_mode(self._bwrap_bin)
         self._instances: dict[str, LocalBwrapInstance] = {}
+
+    def _ensure_isolation_available(self) -> None:
+        if self._bwrap_mode != "full" and not self._allow_unsafe_fallback:
+            raise SandboxConfigurationError(
+                "本地 bwrap 完整命名空间隔离不可用（拒绝降级为裸宿主机进程）；请安装或授权 bubblewrap，或切换 OpenSandbox 后端"
+            )
 
     def _base_root(self) -> Path:
         root = resolve_sandbox_root(self._settings.storage_dir) / "bwrap-instances"
@@ -659,6 +589,7 @@ class LocalBwrapBackend:
         return root
 
     async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int) -> LocalBwrapInstance:
+        self._ensure_isolation_available()
         sid = f"bwrap-{uuid4().hex}"
         root_dir = self._base_root() / sid
         inst = LocalBwrapInstance(
@@ -671,7 +602,8 @@ class LocalBwrapBackend:
         self._instances[sid] = inst
         return inst
 
-    async def connect_session_sandbox(self, sandbox_id: str, *, context_id: str | None) -> LocalBwrapInstance | None:
+    async def connect_session_sandbox(self, sandbox_id: str) -> LocalBwrapInstance | None:
+        self._ensure_isolation_available()
         inst = self._instances.get(sandbox_id)
         if inst is not None and inst.root_dir.is_dir():
             return inst
@@ -698,7 +630,10 @@ class LocalBwrapBackend:
         timeout_seconds: int,
         env: dict[str, str] | None = None,
         allowed_egress_hosts: tuple[str, ...] = (),
+        memory_mib: int | None = None,
+        cpus: float | None = None,
     ) -> tuple[int, bytes, bytes]:
+        self._ensure_isolation_available()
         inst = await self.create_session_sandbox(scope_key="ephemeral", ttl_seconds=timeout_seconds)
         try:
             for rel, raw in files.items():
@@ -716,9 +651,9 @@ class LocalBwrapBackend:
             rewritten_cmd = [
                 (
                     sys.executable
-                    if idx == 0 and part == "python" and (inst._bwrap_mode == "none" or shutil.which("python") is None)
+                    if idx == 0 and part == "python" and (inst._bwrap_mode != "full" or shutil.which("python") is None)
                     else part.replace("/app/", "/workspace/")
-                    if inst._bwrap_mode != "none"
+                    if inst._bwrap_mode == "full"
                     else part.replace("/app/", f"{inst.workspace_dir}/")
                 )
                 for idx, part in enumerate(command)
@@ -730,8 +665,9 @@ class LocalBwrapBackend:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=None if inst._bwrap_mode != "none" else str(inst.workspace_dir),
+                cwd=None if inst._bwrap_mode == "full" else str(inst.workspace_dir),
                 env=merged_env,
+                preexec_fn=_make_rlimit_preexec(timeout_seconds),
             )
             try:
                 stdout, stderr = await asyncio.wait_for(proc.communicate(stdin_bytes), timeout=timeout_seconds)

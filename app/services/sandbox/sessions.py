@@ -2,24 +2,27 @@ import asyncio
 import hashlib
 import re
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from contextlib import suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
+from uuid import uuid4
+
 from loguru import logger
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from uuid import uuid4
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.run import RunState
 from app.core.enums.tool import SandboxBackendMode, SandboxLeaseState
+from app.core.lifespan import register_shutdown_hook
 from app.core.settings import AppSettings
+from app.db.redis_client import get_redis_pool
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.tool import SandboxLease
-from app.services.artifacts.access import resolve_sandbox_input_artifacts
+from app.services.artifacts.access import resolve_sandbox_input_artifacts, sandbox_input_hydration_watermark
 from app.services.artifacts.blob import (
     SANDBOX_BLOB_NAMESPACE,
     artifact_root,
@@ -31,6 +34,7 @@ from app.services.artifacts.blob import (
 from app.services.sandbox.bwrap import LocalBwrapBackend
 from app.services.sandbox.contract import MAX_WORKSPACE_BYTES, SandboxBackend, SandboxInstance
 from app.services.sandbox.opensandbox import OpenSandboxBackend
+
 
 @dataclass(frozen=True, slots=True)
 class SandboxSkillFileSpec:
@@ -46,13 +50,23 @@ SandboxSkillPackageLoader = Callable[
 ]
 _SANDBOX_SKILL_PACKAGE_LOADER: SandboxSkillPackageLoader | None = None
 
+_SHARED_SANDBOX_BACKEND: SandboxBackend | None = None
+_SHARED_SANDBOX_BACKEND_KEY: tuple[object, ...] | None = None
+
+LEASE_RENEW_THROTTLE_SECONDS = 60.0
+_REDIS_SCOPE_LOCK_TTL_SECONDS = 45
+_REDIS_SCOPE_LOCK_WAIT_SECONDS = 15.0
+_HIBERNATING_WAIT_SECONDS = 5.0
+_REDIS_UNLOCK_LUA = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+    "return redis.call('del', KEYS[1]) "
+    "else return 0 end"
+)
+
 
 def register_sandbox_skill_package_loader(loader: SandboxSkillPackageLoader) -> None:
     global _SANDBOX_SKILL_PACKAGE_LOADER
     _SANDBOX_SKILL_PACKAGE_LOADER = loader
-
-
-LEASE_RENEW_THROTTLE_SECONDS = 60.0
 
 
 def resolve_default_sandbox_backend(settings: AppSettings) -> SandboxBackend:
@@ -60,6 +74,42 @@ def resolve_default_sandbox_backend(settings: AppSettings) -> SandboxBackend:
     if mode == SandboxBackendMode.OPENSANDBOX or (mode == SandboxBackendMode.AUTO and bool(settings.code_sandbox.service_url.strip())):
         return OpenSandboxBackend(settings.code_sandbox, redis_enabled=settings.run.redis_enabled)
     return LocalBwrapBackend(settings.code_sandbox)
+
+
+def _backend_cache_key(settings: AppSettings) -> tuple[object, ...]:
+    cs = settings.code_sandbox
+    return (
+        (cs.backend or SandboxBackendMode.AUTO).strip().lower(),
+        cs.service_url.strip(),
+        cs.service_api_key,
+        cs.image,
+        cs.storage_dir,
+        cs.warm_pool_max_idle,
+        cs.cpus,
+        cs.memory_mib,
+        cs.enable_network_deny_policy,
+        settings.run.redis_enabled,
+    )
+
+
+def get_shared_sandbox_backend(settings: AppSettings) -> SandboxBackend:
+    global _SHARED_SANDBOX_BACKEND, _SHARED_SANDBOX_BACKEND_KEY
+    key = _backend_cache_key(settings)
+    if _SHARED_SANDBOX_BACKEND is not None and _SHARED_SANDBOX_BACKEND_KEY == key:
+        return _SHARED_SANDBOX_BACKEND
+    _SHARED_SANDBOX_BACKEND = resolve_default_sandbox_backend(settings)
+    _SHARED_SANDBOX_BACKEND_KEY = key
+    return _SHARED_SANDBOX_BACKEND
+
+
+async def shutdown_shared_sandbox_backend() -> None:
+    global _SHARED_SANDBOX_BACKEND, _SHARED_SANDBOX_BACKEND_KEY
+    backend = _SHARED_SANDBOX_BACKEND
+    _SHARED_SANDBOX_BACKEND = None
+    _SHARED_SANDBOX_BACKEND_KEY = None
+    if backend is not None:
+        with suppress(Exception):
+            await backend.aclose()
 
 
 def _safe_scope_token(raw: str) -> str:
@@ -84,6 +134,7 @@ class ManagedSandboxHandle:
     mounted_inputs: list[dict[str, str | int]] = field(default_factory=list)
     last_renewed_at: float = 0.0
     hydrated_skill_revision: int | None = None
+    hydrated_signature: tuple[object, ...] | None = None
 
 
 def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
@@ -117,14 +168,56 @@ class SandboxSessionManager:
         self._active_instances: dict[str, SandboxInstance] = {}
         self._run_handles: dict[str, ManagedSandboxHandle] = {}
         self._run_skill_revision: dict[str, int] = {}
-        self._scope_locks: dict[str, asyncio.Lock] = {}
+        # 引用计数的进程内租约锁：最后一个持有者释放后自动 pop，避免长运行进程字典膨胀
+        self._scope_locks: dict[str, tuple[asyncio.Lock, int]] = {}
 
-    def _scope_lock(self, scope_key: str) -> asyncio.Lock:
-        lock = self._scope_locks.get(scope_key)
+    @asynccontextmanager
+    async def _acquire_scope_lock(self, scope_key: str, *, redis_enabled: bool) -> AsyncIterator[None]:
+        lock, refs = self._scope_locks.get(scope_key, (None, 0))
         if lock is None:
             lock = asyncio.Lock()
-            self._scope_locks[scope_key] = lock
-        return lock
+        self._scope_locks[scope_key] = (lock, refs + 1)
+        try:
+            async with lock:
+                redis_client = None
+                redis_key = f"yp:lock:sandbox:{scope_key}"
+                redis_token = uuid4().hex
+                acquired_redis = False
+                if redis_enabled:
+                    try:
+                        redis_client = await get_redis_pool()
+                        deadline = time.monotonic() + _REDIS_SCOPE_LOCK_WAIT_SECONDS
+                        while True:
+                            ok = await redis_client.set(
+                                redis_key,
+                                redis_token,
+                                nx=True,
+                                ex=_REDIS_SCOPE_LOCK_TTL_SECONDS,
+                            )
+                            if ok:
+                                acquired_redis = True
+                                break
+                            if time.monotonic() >= deadline:
+                                logger.warning("等待沙箱分布式租约锁超时 scope={}，继续以 DB 行锁兜底", scope_key)
+                                break
+                            await asyncio.sleep(0.05)
+                    except Exception as exc:
+                        logger.warning("沙箱分布式租约锁不可用，降级为进程内锁：{}", type(exc).__name__)
+                        redis_client = None
+                try:
+                    yield
+                finally:
+                    if acquired_redis and redis_client is not None:
+                        with suppress(Exception):
+                            await redis_client.eval(_REDIS_UNLOCK_LUA, 1, redis_key, redis_token)
+        finally:
+            cur = self._scope_locks.get(scope_key)
+            if cur is not None:
+                cur_lock, cur_refs = cur
+                if cur_refs <= 1:
+                    self._scope_locks.pop(scope_key, None)
+                else:
+                    self._scope_locks[scope_key] = (cur_lock, cur_refs - 1)
 
     def notify_run_skill_activated(self, run_id: str) -> None:
         """通知沙箱管理器当前 Run 激活了新的 Skill，下次沙箱操作将按哈希差量水合 /skills。"""
@@ -147,7 +240,7 @@ class SandboxSessionManager:
         ttl_seconds = max(60, active_settings.code_sandbox.idle_ttl_seconds)
         now_mono = time.monotonic()
         scope = resolve_sandbox_scope(run)
-        async with self._scope_lock(scope.scope_key):
+        async with self._acquire_scope_lock(scope.scope_key, redis_enabled=active_settings.run.redis_enabled):
             cached_handle = self._run_handles.get(run.id)
             if cached_handle is not None and cached_handle.instance.sandbox_id in self._active_instances:
                 if now_mono - cached_handle.last_renewed_at >= LEASE_RENEW_THROTTLE_SECONDS:
@@ -165,13 +258,20 @@ class SandboxSessionManager:
                         await self._hydrate_handle(sessions, run, cached_handle, active_settings, extra_input_ids=extra_input_ids)
                     return cached_handle
 
-            async with sessions() as db:
-                lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key))
-                existing_id = lease.sandbox_id if lease is not None and lease.state == SandboxLeaseState.ACTIVE else None
-                existing_ctx = lease.jupyter_context_id if lease is not None and lease.state == SandboxLeaseState.ACTIVE else None
-                snapshot_key = lease.snapshot_storage_key if lease is not None else None
-                snapshot_sha = lease.snapshot_sha256 if lease is not None else None
-                synced_inputs = dict(lease.synced_inputs or {}) if lease is not None and lease.state == SandboxLeaseState.ACTIVE else {}
+            lease: SandboxLease | None = None
+            wait_deadline = time.monotonic() + _HIBERNATING_WAIT_SECONDS
+            while True:
+                async with sessions() as db:
+                    lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key))
+                if lease is not None and lease.state == SandboxLeaseState.HIBERNATING and time.monotonic() < wait_deadline:
+                    await asyncio.sleep(0.1)
+                    continue
+                break
+
+            existing_id = lease.sandbox_id if lease is not None and lease.state == SandboxLeaseState.ACTIVE else None
+            snapshot_key = lease.snapshot_storage_key if lease is not None else None
+            snapshot_sha = lease.snapshot_sha256 if lease is not None else None
+            synced_inputs = dict(lease.synced_inputs or {}) if lease is not None and lease.state == SandboxLeaseState.ACTIVE else {}
 
             instance: SandboxInstance | None = None
             if existing_id:
@@ -183,7 +283,7 @@ class SandboxSessionManager:
                     except Exception:
                         self._active_instances.pop(existing_id, None)
                 if instance is None:
-                    instance = await self._backend.connect_session_sandbox(existing_id, context_id=existing_ctx)
+                    instance = await self._backend.connect_session_sandbox(existing_id)
                     if instance is not None:
                         with suppress(Exception):
                             await instance.renew(ttl_seconds)
@@ -233,6 +333,26 @@ class SandboxSessionManager:
                 await self._hydrate_handle(sessions, run, handle, active_settings, extra_input_ids=extra_input_ids)
             return handle
 
+    async def _hydration_fingerprint(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        run: AgentRun,
+        handle: ManagedSandboxHandle,
+        extra_input_ids: tuple[str, ...],
+        current_skill_rev: int,
+    ) -> tuple[object, ...]:
+        synced_ids = [
+            str(meta["artifact_id"])
+            for key, meta in handle.synced_inputs.items()
+            if not key.startswith("skill:") and isinstance(meta, dict) and meta.get("artifact_id")
+        ]
+        tool_result_count, read_count, active_synced_count = await sandbox_input_hydration_watermark(
+            sessions,
+            run,
+            synced_ids,
+        )
+        return (run.id, extra_input_ids, current_skill_rev, tool_result_count, read_count, active_synced_count)
+
     async def _hydrate_handle(
         self,
         sessions: async_sessionmaker[AsyncSession],
@@ -242,14 +362,19 @@ class SandboxSessionManager:
         *,
         extra_input_ids: Sequence[str] = (),
     ) -> None:
+        extra_tuple = tuple(extra_input_ids)
+        current_skill_rev = self._run_skill_revision.get(run.id, 0)
+        fingerprint = await self._hydration_fingerprint(sessions, run, handle, extra_tuple, current_skill_rev)
+        if handle.hydrated_signature == fingerprint:
+            return
+
         max_input_bytes = settings.code_sandbox.max_input_bytes
         desired_inputs = await resolve_sandbox_input_artifacts(
             sessions,
             run,
             max_input_bytes=max_input_bytes,
-            extra_input_ids=extra_input_ids,
+            extra_input_ids=extra_tuple,
         )
-        current_skill_rev = self._run_skill_revision.get(run.id, 0)
         need_skill_sync = handle.hydrated_skill_revision != current_skill_rev and _SANDBOX_SKILL_PACKAGE_LOADER is not None
         skill_specs: list[SandboxSkillFileSpec] = []
         if need_skill_sync:
@@ -372,6 +497,7 @@ class SandboxSessionManager:
                 new_synced,
                 settings.code_sandbox.idle_ttl_seconds,
             )
+        handle.hydrated_signature = await self._hydration_fingerprint(sessions, run, handle, extra_tuple, current_skill_rev)
 
     async def _touch_active_lease(
         self,
@@ -407,7 +533,6 @@ class SandboxSessionManager:
                             session_id=scope.session_id,
                             provider=self._backend.backend_name,
                             sandbox_id=instance.sandbox_id,
-                            jupyter_context_id=instance.context_id,
                             state=SandboxLeaseState.ACTIVE,
                             synced_inputs=synced_inputs,
                             last_active_at=now,
@@ -418,7 +543,6 @@ class SandboxSessionManager:
                     else:
                         lease.provider = self._backend.backend_name
                         lease.sandbox_id = instance.sandbox_id
-                        lease.jupyter_context_id = instance.context_id
                         lease.state = SandboxLeaseState.ACTIVE
                         lease.synced_inputs = synced_inputs
                         lease.last_active_at = now
@@ -486,35 +610,55 @@ async def hibernate_expired_sandboxes(
     now = shanghai_now(naive=True)
     counts = {"hibernated": 0, "destroyed": 0, "skipped_busy": 0}
     async with sessions() as db:
-        candidates = (
-            await db.scalars(
-                select(SandboxLease)
-                .where(
-                    SandboxLease.state == SandboxLeaseState.ACTIVE,
-                    SandboxLease.idle_expires_at.is_not(None),
-                    SandboxLease.idle_expires_at <= now,
+        candidate_ids = list(
+            (
+                await db.scalars(
+                    select(SandboxLease.id)
+                    .where(
+                        SandboxLease.state == SandboxLeaseState.ACTIVE,
+                        SandboxLease.idle_expires_at.is_not(None),
+                        SandboxLease.idle_expires_at <= now,
+                    )
+                    .order_by(SandboxLease.idle_expires_at)
+                    .limit(limit)
                 )
-                .order_by(SandboxLease.idle_expires_at)
-                .limit(limit)
-            )
-        ).all()
+            ).all()
+        )
 
     root = artifact_root(settings.artifact)
-    for lease in candidates:
-        async with sessions() as db:
-            if await _is_lease_busy(db, lease):
+    for lease_id in candidate_ids:
+        # 原子 CAS 抢占 ACTIVE -> HIBERNATING，防止新请求在导出 tar 期间并发写入或续期丢失数据
+        claimed_scope: str | None = None
+        claimed_session_id: str | None = None
+        claimed_sandbox_id: str | None = None
+        old_snapshot_key: str | None = None
+        async with sessions.begin() as db:
+            row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
+            if (
+                row is None
+                or row.state != SandboxLeaseState.ACTIVE
+                or row.idle_expires_at is None
+                or row.idle_expires_at > now
+            ):
+                continue
+            if await _is_lease_busy(db, row):
                 counts["skipped_busy"] += 1
                 continue
-        old_snapshot_key = lease.snapshot_storage_key
+            row.state = SandboxLeaseState.HIBERNATING
+            claimed_scope = row.scope_key
+            claimed_session_id = row.session_id
+            claimed_sandbox_id = row.sandbox_id
+            old_snapshot_key = row.snapshot_storage_key
+
         new_snapshot_key: str | None = None
         new_snapshot_sha: str | None = None
         new_snapshot_bytes = 0
-        if lease.sandbox_id:
+        if claimed_sandbox_id:
             inst = None
             with suppress(Exception):
-                inst = await backend.connect_session_sandbox(lease.sandbox_id, context_id=lease.jupyter_context_id)
+                inst = await backend.connect_session_sandbox(claimed_sandbox_id)
             if inst is not None:
-                if lease.session_id:
+                if claimed_session_id:
                     try:
                         archive = await inst.export_workspace_tar()
                         if archive:
@@ -529,14 +673,14 @@ async def hibernate_expired_sandboxes(
                                 settings=settings.artifact,
                             )
                     except Exception as exc:
-                        logger.warning("休眠导出工作区快照失败 scope={} err={}", lease.scope_key, type(exc).__name__)
+                        logger.warning("休眠导出工作区快照失败 scope={} err={}", claimed_scope, type(exc).__name__)
                 with suppress(Exception):
                     await inst.destroy()
 
-        target_state = SandboxLeaseState.HIBERNATED if lease.session_id else SandboxLeaseState.DESTROYED
+        target_state = SandboxLeaseState.HIBERNATED if claimed_session_id else SandboxLeaseState.DESTROYED
         async with sessions.begin() as db:
-            row = await db.get(SandboxLease, lease.id)
-            if row is None or row.state != SandboxLeaseState.ACTIVE:
+            row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
+            if row is None or row.state != SandboxLeaseState.HIBERNATING:
                 if new_snapshot_key:
                     with suppress(Exception):
                         await delete_blob(
@@ -548,7 +692,6 @@ async def hibernate_expired_sandboxes(
                 continue
             row.state = target_state
             row.sandbox_id = None
-            row.jupyter_context_id = None
             row.synced_inputs = None
             row.idle_expires_at = None
             if new_snapshot_key:
@@ -578,10 +721,9 @@ async def destroy_scope_sandbox(
     if not session_id:
         return
     active_settings = settings if settings is not None else AppSettings()
-    active_backend = backend if backend is not None else resolve_default_sandbox_backend(active_settings)
-    owns_backend = backend is None
+    active_backend = backend if backend is not None else get_shared_sandbox_backend(active_settings)
     scope_key = _safe_scope_token(f"u{owner_id}:session:{session_id}")
-    destroyed_targets: list[tuple[str | None, str | None, str | None]] = []
+    destroyed_targets: list[tuple[str | None, str | None]] = []
     async with sessions.begin() as db:
         leases = list(
             (
@@ -603,37 +745,31 @@ async def destroy_scope_sandbox(
         if not leases:
             return
         for lease in leases:
-            destroyed_targets.append((lease.sandbox_id, lease.jupyter_context_id, lease.snapshot_storage_key))
+            destroyed_targets.append((lease.sandbox_id, lease.snapshot_storage_key))
             lease.state = SandboxLeaseState.DESTROYED
             lease.sandbox_id = None
-            lease.jupyter_context_id = None
             lease.snapshot_storage_key = None
             lease.snapshot_sha256 = None
             lease.snapshot_bytes = 0
             lease.synced_inputs = None
             lease.idle_expires_at = None
-    try:
-        root = artifact_root(active_settings.artifact)
-        for sandbox_id, context_id, snapshot_key in destroyed_targets:
-            if sandbox_id:
-                inst = None
-                with suppress(Exception):
-                    inst = await active_backend.connect_session_sandbox(sandbox_id, context_id=context_id)
-                if inst is not None:
-                    with suppress(Exception):
-                        await inst.destroy()
-            if snapshot_key:
-                with suppress(Exception):
-                    await delete_blob(
-                        root,
-                        snapshot_key,
-                        namespace=SANDBOX_BLOB_NAMESPACE,
-                        settings=active_settings.artifact,
-                    )
-    finally:
-        if owns_backend:
+    root = artifact_root(active_settings.artifact)
+    for sandbox_id, snapshot_key in destroyed_targets:
+        if sandbox_id:
+            inst = None
             with suppress(Exception):
-                await active_backend.aclose()
+                inst = await active_backend.connect_session_sandbox(sandbox_id)
+            if inst is not None:
+                with suppress(Exception):
+                    await inst.destroy()
+        if snapshot_key:
+            with suppress(Exception):
+                await delete_blob(
+                    root,
+                    snapshot_key,
+                    namespace=SANDBOX_BLOB_NAMESPACE,
+                    settings=active_settings.artifact,
+                )
 
 
 async def _referenced_sandbox_snapshot_keys(db: AsyncSession, keys: list[str]) -> set[str]:
@@ -650,3 +786,4 @@ async def _referenced_sandbox_snapshot_keys(db: AsyncSession, keys: list[str]) -
 
 def register_sandbox_plugins() -> None:
     register_blob_gc_provider(SANDBOX_BLOB_NAMESPACE, _referenced_sandbox_snapshot_keys)
+    register_shutdown_hook("sandbox_shared_backend", shutdown_shared_sandbox_backend)

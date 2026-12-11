@@ -74,7 +74,7 @@ from app.services.sandbox.script_runner import (
     require_script_environment,
     run_script,
 )
-from app.services.sandbox.sessions import resolve_default_sandbox_backend
+from app.services.sandbox.sessions import get_shared_sandbox_backend
 
 TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 MAX_SOURCE_BYTES = 64 * 1024
@@ -1148,23 +1148,20 @@ async def test_user_tool(
         options = {"environment": environment} if environment is not None else {}
         sessions = async_sessionmaker(db.bind, expire_on_commit=False)
         timeout = sandbox_settings.test_timeout_seconds
-        backend = resolve_default_sandbox_backend(app_settings)
-        try:
-            async with tool_execution_slot(sessions, actor_id, None, ToolLeaseKind.CALL, timeout, settings=app_settings.run):
-                result = await asyncio.wait_for(
-                    run_script(
-                        version.script_language,
-                        version.source_code,
-                        arguments,
-                        timeout,
-                        settings=sandbox_settings,
-                        sandbox_backend=backend,
-                        **options,
-                    ),
-                    timeout=timeout,
-                )
-        finally:
-            await backend.aclose()
+        backend = get_shared_sandbox_backend(app_settings)
+        async with tool_execution_slot(sessions, actor_id, None, ToolLeaseKind.CALL, timeout, settings=app_settings.run):
+            result = await asyncio.wait_for(
+                run_script(
+                    version.script_language,
+                    version.source_code,
+                    arguments,
+                    timeout,
+                    settings=sandbox_settings,
+                    sandbox_backend=backend,
+                    **options,
+                ),
+                timeout=timeout,
+            )
     except ToolCapacityError as exc:
         raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
     except (SandboxConfigurationError, SandboxExecutionError) as exc:

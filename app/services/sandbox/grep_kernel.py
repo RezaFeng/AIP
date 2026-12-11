@@ -1,11 +1,11 @@
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
-import sys
+import subprocess
 from typing import Any, Literal
 
 
@@ -464,9 +464,90 @@ def _grep_bytes_items(
     return result
 
 
+def _try_rg_candidate_files(
+    resolved_root: Path,
+    search_target: Path,
+    query: WorkspaceGrepQuery,
+    *,
+    is_input: bool,
+) -> list[tuple[str, int, int, Callable[[], bytes]]] | None:
+    rg_bin = shutil.which("rg")
+    if not rg_bin:
+        return None
+    cmd = [
+        rg_bin,
+        "--files-with-matches",
+        "--null",
+        "--hidden",
+        "--no-ignore",
+        "--no-messages",
+        f"--max-filesize={MAX_GREP_TEXT_FILE_BYTES}",
+        "--glob",
+        "!.yp-*",
+        "--glob",
+        "!.yp-*/**",
+    ]
+    if is_input:
+        cmd.extend(["--max-depth", "1"])
+    if query.fixed_strings:
+        cmd.append("-F")
+    if not query.case_sensitive:
+        cmd.append("-i")
+    cmd.extend(["-e", query.pattern, "--", str(search_target)])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode == 1:
+        return []
+    if proc.returncode != 0:
+        return None
+    collected: list[tuple[str, int, int, Callable[[], bytes]]] = []
+    for raw_path in proc.stdout.split(b"\x00"):
+        if not raw_path:
+            continue
+        full = Path(os.fsdecode(raw_path))
+        try:
+            rel_path = full.relative_to(resolved_root)
+        except ValueError:
+            continue
+        parts = rel_path.parts
+        if not parts:
+            continue
+        if is_input and (len(parts) != 1 or parts[0].startswith(".")):
+            continue
+        if any(part.startswith(".yp-") for part in parts):
+            continue
+        cur = resolved_root
+        has_symlink = False
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink():
+                has_symlink = True
+                break
+        if has_symlink:
+            continue
+        try:
+            st = cur.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        collected.append((rel_path.as_posix(), int(st.st_size), int(st.st_mtime_ns), cur.read_bytes))
+    return collected
+
+
 def grep_directory(root_dir: Path, query: WorkspaceGrepQuery) -> dict[str, Any]:
     if query.root not in VALID_GREP_ROOTS:
         raise ValueError("root 必须为 workspace、input 或 skills")
+    if not isinstance(query.pattern, str) or not query.pattern:
+        raise ValueError("pattern 不能为空")
+    flags = 0 if query.case_sensitive else re.IGNORECASE
+    raw_pattern = re.escape(query.pattern) if query.fixed_strings else query.pattern
+    try:
+        re.compile(raw_pattern, flags)
+    except re.error as exc:
+        raise ValueError(f"无效的正则表达式：{exc}") from None
     is_input = query.root == "input"
     is_skills = query.root == "skills"
     base = (
@@ -478,6 +559,7 @@ def grep_directory(root_dir: Path, query: WorkspaceGrepQuery) -> dict[str, Any]:
     )
     resolved_root = root_dir.resolve()
     base_exists = True
+    search_target = resolved_root
     if base:
         target = resolved_root
         for part in base.split("/"):
@@ -487,41 +569,63 @@ def grep_directory(root_dir: Path, query: WorkspaceGrepQuery) -> dict[str, Any]:
             target = candidate
         if not target.exists():
             base_exists = False
+        else:
+            search_target = target
+
+    if not base_exists or not resolved_root.is_dir():
+        return _grep_bytes_items([], query, base_exists=base_exists)
+
+    if search_target.is_file():
+        try:
+            st = search_target.lstat()
+        except FileNotFoundError:
+            return _grep_bytes_items([], query, base_exists=False)
+        if stat.S_ISREG(st.st_mode):
+            rel = search_target.relative_to(resolved_root).as_posix()
+            return _grep_bytes_items(
+                [(rel, int(st.st_size), int(st.st_mtime_ns), search_target.read_bytes)],
+                query,
+                base_exists=True,
+            )
+        return _grep_bytes_items([], query, base_exists=True)
+
+    rg_candidates = _try_rg_candidate_files(resolved_root, search_target, query, is_input=is_input)
+    if rg_candidates is not None:
+        return _grep_bytes_items(rg_candidates, query, base_exists=base_exists)
 
     collected: list[tuple[str, int, int, Callable[[], bytes]]] = []
-    if resolved_root.is_dir():
-        if is_input:
-            for entry in sorted(resolved_root.iterdir(), key=lambda p: p.name):
-                if entry.name.startswith(".") or entry.is_symlink():
+    if is_input:
+        for entry in sorted(resolved_root.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith(".") or entry.is_symlink():
+                continue
+            try:
+                st = entry.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            collected.append((entry.name, int(st.st_size), int(st.st_mtime_ns), entry.read_bytes))
+    else:
+        for dirpath, dirnames, filenames in os.walk(search_target, followlinks=False):
+            dirnames[:] = [
+                name
+                for name in sorted(dirnames)
+                if not name.startswith(".yp-") and not (Path(dirpath) / name).is_symlink()
+            ]
+            for fname in sorted(filenames):
+                if fname.startswith(".yp-"):
+                    continue
+                full = Path(dirpath) / fname
+                if full.is_symlink():
                     continue
                 try:
-                    st = entry.lstat()
+                    st = full.lstat()
                 except FileNotFoundError:
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     continue
-                collected.append((entry.name, int(st.st_size), int(st.st_mtime_ns), entry.read_bytes))
-        else:
-            for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
-                dirnames[:] = [
-                    name
-                    for name in sorted(dirnames)
-                    if not name.startswith(".yp-") and not (Path(dirpath) / name).is_symlink()
-                ]
-                for fname in sorted(filenames):
-                    if fname.startswith(".yp-"):
-                        continue
-                    full = Path(dirpath) / fname
-                    if full.is_symlink():
-                        continue
-                    try:
-                        st = full.lstat()
-                    except FileNotFoundError:
-                        continue
-                    if not stat.S_ISREG(st.st_mode):
-                        continue
-                    rel = full.relative_to(resolved_root).as_posix()
-                    collected.append((rel, int(st.st_size), int(st.st_mtime_ns), full.read_bytes))
+                rel = full.relative_to(resolved_root).as_posix()
+                collected.append((rel, int(st.st_size), int(st.st_mtime_ns), full.read_bytes))
     return _grep_bytes_items(collected, query, base_exists=base_exists)
 
 
@@ -537,23 +641,3 @@ def grep_bytes_map(
         for rel, raw in sorted(files.items())
     ]
     return _grep_bytes_items(collected, query, base_exists=False)
-
-
-GREP_KERNEL_SOURCE = Path(__file__).read_text(encoding="utf-8") if "__file__" in globals() else ""
-
-
-if __name__ == "__main__":
-    try:
-        raw_query = json.loads(os.environ["YP_GREP_QUERY"])
-        query = WorkspaceGrepQuery.from_dict(raw_query)
-        default_root = "/input" if query.root == "input" else "/skills" if query.root == "skills" else "/workspace"
-        root_path = Path(os.environ.get("YP_GREP_ROOT", default_root))
-        payload = grep_directory(root_path, query)
-        sys.stdout.write(json.dumps({"ok": True, "data": payload}, ensure_ascii=False))
-    except (FileNotFoundError, ValueError) as exc:
-        sys.stdout.write(
-            json.dumps(
-                {"ok": False, "error_type": type(exc).__name__, "message": str(exc)},
-                ensure_ascii=False,
-            )
-        )

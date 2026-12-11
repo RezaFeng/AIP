@@ -323,14 +323,6 @@ def initialize(args: argparse.Namespace, directory: Path, *, root: Path = ROOT) 
         private_file(directory / "database.env", f"POSTGRES_USER=y_point\nPOSTGRES_DB=y_point\nPOSTGRES_PASSWORD={password}\n", uid, gid)
         private_file(directory / "compose.env", "".join(f"{key}='{value}'\n" for key, value in compose.items()), uid, gid)
         _write_opensandbox_config(opensandbox_config_path, sandbox_api_key, uid, gid, oci_runtime=sandbox_oci_runtime)
-    # 两个服务通过同一路径向引擎提交受信任的代理脚本；原子替换避免读到半份文件。
-    proxy = data / "runtime/package_proxy.py"
-    temporary = proxy.with_suffix(".tmp")
-    shutil.copyfile(root / "sandbox/package_proxy.py", temporary)
-    temporary.chmod(0o644)
-    if os.getuid() == 0:
-        os.chown(temporary, uid, gid)
-    temporary.replace(proxy)
     print(f"部署配置：{directory / 'compose.env'}")
     print(f"私有数据：{data}")
     print(f"访问协议：{'HTTPS（HTTP 自动跳转）' if https else 'HTTP'}")

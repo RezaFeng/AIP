@@ -72,7 +72,7 @@ async def test_builtin_capabilities_and_script_tool_lifecycle(tmp_path: Path):
         with (
             patch("app.services.tools.user_tools.pin_script_image", new=AsyncMock()),
             patch("app.services.tools.user_tools.require_script_environment", new=AsyncMock(return_value=None)),
-            patch("app.services.tools.user_tools.resolve_default_sandbox_backend", return_value=fake_backend),
+            patch("app.services.tools.user_tools.get_shared_sandbox_backend", return_value=fake_backend),
             patch("app.services.tools.user_tools.run_script", new=AsyncMock(return_value='{"words": 2}')),
         ):
             tested = await client.post(f"/api/v2/script-tools/{tid}/test", headers=h1, json={"arguments": {"text": "hello world"}})

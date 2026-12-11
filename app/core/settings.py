@@ -36,20 +36,8 @@ class ScriptSandboxSettings:
     storage_dir: str = ".run-private/tool-sandbox"
     memory_mib: int = 128
     cpus: float = 1.0
-    pids_limit: int = 64
-    tmpfs_mib: int = 8
-    nofile_limit: int = 256
     execution_timeout_seconds: int = 30
     test_timeout_seconds: int = 10
-    dependency_allow_network: bool = True
-    dependency_index_url: str = "https://pypi.org/simple"
-    dependency_allowed_hosts: tuple[str, ...] = ("pypi.org", "files.pythonhosted.org")
-    dependency_wheelhouse: str = ""
-    dependency_storage_dir: str = ".run-private/tool-environments"
-    dependency_build_timeout_seconds: int = 180
-    package_proxy_file: str = "sandbox/package_proxy.py"
-    storage_max_bytes: int = 8 * 1024**3
-    storage_min_free_bytes: int = 1024**3
     resource_grace_seconds: int = 300
     resource_reconcile_seconds: int = 60
 
@@ -64,16 +52,12 @@ class CodeSandboxSettings:
     timeout_seconds: int = 60
     memory_mib: int = 512
     cpus: float = 1.0
-    pids_limit: int = 128
-    tmpfs_mib: int = 64
-    nofile_limit: int = 512
     max_input_bytes: int = 50 * 1024 * 1024
     idle_ttl_seconds: int = 1200
     warm_pool_max_idle: int = 1
     enable_network_deny_policy: bool = True
     oci_runtime: str = ""
     storage_dir: str = ".run-private/tool-sandbox"
-    dependency_storage_dir: str = ".run-private/tool-environments"
 
 
 @dataclass(frozen=True, slots=True)

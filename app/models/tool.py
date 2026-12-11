@@ -132,7 +132,6 @@ class SandboxLease(CustomBaseModel):
     session_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联会话 ID")
     provider: Mapped[str] = mapped_column(String(24), nullable=False, comment="沙箱隔离后端驱动类型")
     sandbox_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="远端或本地运行中沙箱实例 ID")
-    jupyter_context_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="常驻 Python Jupyter 内核上下文 ID")
     state: Mapped[str] = mapped_column(String(24), nullable=False, default=SandboxLeaseState.ACTIVE, index=True, comment="沙箱租约生命周期状态")
     snapshot_storage_key: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="休眠工作区快照私有存储键")
     snapshot_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="休眠快照文件 SHA-256 摘要")

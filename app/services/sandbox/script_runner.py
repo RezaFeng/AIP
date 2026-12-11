@@ -21,7 +21,6 @@ from app.services.sandbox.resources import (
 @dataclass(frozen=True)
 class ScriptEnvironment:
     image: str
-    site: Path | None = None
 
 
 class ScriptInputRejected(ValueError):
@@ -95,6 +94,8 @@ async def _execute_backend_script(
         files=files,
         stdin_bytes=input_bytes,
         timeout_seconds=timeout_seconds,
+        memory_mib=settings.memory_mib,
+        cpus=settings.cpus,
     )
     if len(output) > MAX_OUTPUT_BYTES:
         raise SandboxExecutionError(RunCallFailure.RESPONSE_LIMIT, "脚本输出超过 64 KiB")
@@ -274,4 +275,4 @@ async def require_script_environment(
         raise SandboxConfigurationError("脚本依赖环境状态异常，请重试或重新试运行")
     if not version.environment_image:
         raise SandboxConfigurationError("脚本运行镜像尚未固定，请先显式试运行当前版本")
-    return ScriptEnvironment(image=version.environment_image, site=None)
+    return ScriptEnvironment(image=version.environment_image)

@@ -12,7 +12,6 @@ from app.core.settings import CodeSandboxSettings
 from app.services.sandbox.bwrap import LocalBwrapBackend
 from app.services.sandbox.contract import SandboxBackend, SandboxInstance
 from app.services.sandbox.grep_kernel import (
-    GREP_KERNEL_SOURCE,
     WorkspaceGrepQuery,
     compile_workspace_glob,
     grep_bytes_map,
@@ -132,13 +131,15 @@ def test_grep_kernel_modes_context_merging_and_tri_mode_parity(tmp_path: Path) -
     q_fixed = WorkspaceGrepQuery(pattern="def foo(x[0]):", fixed_strings=True, context_lines=2)
     dir_res = grep_directory(ws, q_fixed)
     mem_res = grep_bytes_map(raw_map, q_fixed, mtimes_ns=mtimes)
+    repo_root = Path(__file__).resolve().parents[2]
     proc = subprocess.run(
-        [sys.executable, "-c", GREP_KERNEL_SOURCE],
+        [sys.executable, "-B", str(repo_root / "sandbox" / "yp_fs.py"), "grep"],
         capture_output=True,
         text=True,
         check=True,
         env={
             **os.environ,
+            "PYTHONPATH": str(repo_root / "app" / "services" / "sandbox"),
             "YP_GREP_QUERY": json.dumps(q_fixed.to_dict(), ensure_ascii=False),
             "YP_GREP_ROOT": str(ws),
         },

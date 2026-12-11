@@ -42,20 +42,20 @@ COPY sandbox/code_requirements.txt /opt/code-sandbox/code_requirements.txt
 ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
 
 RUN --mount=type=cache,target=/root/.cache/pip \
-    python -m pip install -i "${PIP_INDEX_URL}" -r /opt/code-sandbox/code_requirements.txt && \
-    python -m ipykernel install --sys-prefix --name python --display-name "Python"
+    python -m pip install -i "${PIP_INDEX_URL}" -r /opt/code-sandbox/code_requirements.txt
 
 COPY sandbox/matplotlibrc /opt/code-sandbox/matplotlibrc
 COPY sandbox/soe_fonts.py /opt/code-sandbox/soe_fonts.py
-COPY sandbox/code_interpreter_entrypoint.sh /opt/code-interpreter/code-interpreter.sh
+COPY app/services/sandbox/grep_kernel.py /opt/code-sandbox/grep_kernel.py
+COPY sandbox/yp_fs.py /opt/code-sandbox/yp_fs.py
 
 RUN groupadd --gid 10001 ypoint && \
     useradd --uid 10001 --gid 10001 --no-create-home ypoint && \
     mkdir -p /app /workspace /input /skills /work && \
-    chmod 0755 /opt/code-interpreter/code-interpreter.sh && \
-    chmod -R a+rX /opt/code-sandbox /usr/share/fonts/soe /opt/code-interpreter && \
+    chmod -R a+rX /opt/code-sandbox /usr/share/fonts/soe && \
     chmod 0755 /app && \
-    chmod 0777 /workspace /input /skills /work
+    chown -R 10001:10001 /workspace /input /skills /work && \
+    chmod 0755 /workspace /input /skills /work
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -63,9 +63,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     XDG_CACHE_HOME=/tmp/.cache \
     MPLCONFIGDIR=/tmp/matplotlib \
     MATPLOTLIBRC=/opt/code-sandbox/matplotlibrc \
-    PYTHONPATH=/opt/code-sandbox \
-    JUPYTER_HOST=http://127.0.0.1:44771 \
-    JUPYTER_PORT=44771
+    PYTHONPATH=/opt/code-sandbox
 
 ARG YPOINT_DEPS_HASH=""
 LABEL io.ypoint.deps.sha256="${YPOINT_DEPS_HASH}"
