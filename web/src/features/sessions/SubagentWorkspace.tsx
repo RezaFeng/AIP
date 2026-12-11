@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, App as AntApp, Button, Drawer, Empty, Input, Skeleton, Tag, Tooltip } from "antd";
-import { Bot, Paperclip, Send, Square, X } from "lucide-react";
+import { Bot, History, Paperclip, Send, Square, X } from "lucide-react";
+import { useNavigate } from "react-router-dom";
 import {
   cancelRun,
   getSessionSubagentDetail,
@@ -78,6 +79,7 @@ export default function SubagentWorkspace({
   onRefreshParent,
 }: SubagentWorkspaceProps) {
   const { message } = AntApp.useApp();
+  const navigate = useNavigate();
   const [detail, setDetail] = useState<SubagentThreadDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -572,6 +574,14 @@ export default function SubagentWorkspace({
                       <Tag color={runStateTone(turnState)} style={{ marginInlineEnd: 0 }}>
                         {runStateLabel(turnState, turnInterrupt)}
                       </Tag>
+                      <Button
+                        type="text"
+                        size="small"
+                        icon={<History size={13} />}
+                        onClick={() => navigate(`/observability/runs/${turn.run_id}`)}
+                      >
+                        回放
+                      </Button>
                     </div>
                     {needsInterrupt && (
                       <RunInterruptPanel

@@ -1,5 +1,6 @@
 import { lazy, type ReactNode } from "react";
 import {
+  Activity,
   Bot,
   BookOpen,
   Clock,
@@ -20,6 +21,8 @@ const AgentStudio = lazy(() => import("@/features/agents/AgentStudio"));
 const Automations = lazy(() => import("@/features/automations/Automations"));
 const AutomationDetail = lazy(() => import("@/features/automations/AutomationDetail"));
 const ModelCatalog = lazy(() => import("@/features/models/ModelCatalog"));
+const Observability = lazy(() => import("@/features/observability/Observability"));
+const RunReplayView = lazy(() => import("@/features/observability/RunReplayView"));
 const Sessions = lazy(() => import("@/features/sessions/Sessions"));
 const Skills = lazy(() => import("@/features/skills/Skills"));
 const SkillDetail = lazy(() => import("@/features/skills/SkillDetail"));
@@ -79,6 +82,14 @@ const groups: NavigationGroup[] = [
         page: { path: "/automations", render: () => <Automations /> },
         details: [
           { path: "/automations/:automationId", render: () => <AutomationDetail />, title: "自动化详情" },
+        ],
+      },
+      {
+        label: "运行观测",
+        icon: Activity,
+        page: { path: "/observability", render: (user) => <Observability user={user} /> },
+        details: [
+          { path: "/observability/runs/:runId", render: () => <RunReplayView />, title: "运行回放" },
         ],
       },
     ],

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, App as AntApp, Badge, Button, Drawer, Empty, Input, Modal, Skeleton, Tag } from "antd";
-import { ArrowDown, Bot, Menu, PanelRightOpen, Sparkles, UserRound } from "lucide-react";
+import { ArrowDown, Bot, History, Menu, PanelRightOpen, Sparkles, UserRound } from "lucide-react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { Message } from "@ag-ui/core";
 import {
@@ -1050,16 +1050,28 @@ export default function Sessions() {
                         {detail?.artifacts && detail.artifacts.length > 0 && (
                           <MessageFiles files={detail.artifacts} generated />
                         )}
-                        {runId && displayBody && (
+                        {runId && (displayBody || detail?.run_state === "completed" || detail?.run_state === "failed" || detail?.run_state === "interrupted" || detail?.run_state === "timed_out" || detail?.run_state === "cancelled") && (
                           <div className="session-message-footer">
-                            <MessageActions
-                              text={displayBody}
-                              onBranch={
-                                detail?.run_state === "completed" && !selected.archived
-                                  ? () => void handleBranch(runId)
-                                  : undefined
-                              }
-                            />
+                            {displayBody && (
+                              <MessageActions
+                                text={displayBody}
+                                onBranch={
+                                  detail?.run_state === "completed" && !selected.archived
+                                    ? () => void handleBranch(runId)
+                                    : undefined
+                                }
+                              />
+                            )}
+                            {(detail?.run_state === "completed" || detail?.run_state === "failed" || detail?.run_state === "interrupted" || detail?.run_state === "timed_out" || detail?.run_state === "cancelled") && (
+                              <Button
+                                type="link"
+                                size="small"
+                                icon={<History size={14} />}
+                                onClick={() => navigate(`/observability/runs/${runId}`)}
+                              >
+                                回放轨迹
+                              </Button>
+                            )}
                           </div>
                         )}
                       </div>

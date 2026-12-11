@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Alert, App as AntApp, Button, Empty, Pagination, Space, Spin, Tag, Typography } from "antd";
-import { Check, ExternalLink, MessageSquareText, ShieldAlert } from "lucide-react";
+import { Check, ExternalLink, History, MessageSquareText, ShieldAlert } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   getRunInterrupt,
@@ -199,6 +199,15 @@ export default function AutomationInboxList({
                 {!item.is_read && (
                   <Button size="small" icon={<Check size={14} />} onClick={() => void handleMarkRead(item)}>
                     标为已读
+                  </Button>
+                )}
+                {item.run_id && (
+                  <Button
+                    size="small"
+                    icon={<History size={14} />}
+                    onClick={() => navigate(`/observability/runs/${item.run_id}`)}
+                  >
+                    回放轨迹
                   </Button>
                 )}
                 {item.session_id && (
