@@ -21,10 +21,12 @@ import type { Selectable } from './queries';
 export function BasicFields({
   models,
   editing,
+  isSystemDefault = false,
   disabled = false,
 }: {
   models: AvailableModel[];
   editing: boolean;
+  isSystemDefault?: boolean;
   disabled?: boolean;
 }) {
   const {
@@ -108,12 +110,26 @@ export function BasicFields({
           render={({ field }) => (
             <Select
               disabled={disabled}
-              value={field.value ? String(field.value) : null}
-              items={models.map((m) => ({
-                value: String(m.id),
-                label: `${m.display_name}${m.notice ? `（${m.notice}）` : ''}`,
-              }))}
-              onValueChange={(value) => value && field.onChange(Number(value))}
+              value={
+                field.value == null
+                  ? isSystemDefault
+                    ? 'platform_default'
+                    : null
+                  : String(field.value)
+              }
+              items={[
+                ...(isSystemDefault
+                  ? [{ value: 'platform_default', label: '跟随平台默认模型' }]
+                  : []),
+                ...models.map((m) => ({
+                  value: String(m.id),
+                  label: `${m.display_name}${m.notice ? `（${m.notice}）` : ''}`,
+                })),
+              ]}
+              onValueChange={(value) => {
+                if (value === 'platform_default') field.onChange(null);
+                else if (value) field.onChange(Number(value));
+              }}
             >
               <SelectTrigger
                 id="agent-default-model"
@@ -123,6 +139,9 @@ export function BasicFields({
                 <SelectValue placeholder="选择模型" />
               </SelectTrigger>
               <SelectContent>
+                {isSystemDefault && (
+                  <SelectItem value="platform_default">跟随平台默认模型</SelectItem>
+                )}
                 {models.map((m) => (
                   <SelectItem
                     key={m.id}
@@ -145,7 +164,15 @@ export function BasicFields({
 
       {editing && (
         <div className="flex flex-col gap-2">
-          <FieldHint htmlFor="agent-enabled" label="启用" hint="停用后不能再与它对话。" />
+          <FieldHint
+            htmlFor="agent-enabled"
+            label="启用"
+            hint={
+              isSystemDefault
+                ? '系统默认主控助手始终保持启用，不可停用。'
+                : '停用后不能再与它对话。'
+            }
+          />
           <Controller
             control={control}
             name="enabled"
@@ -153,7 +180,7 @@ export function BasicFields({
               <div>
                 <Switch
                   id="agent-enabled"
-                  disabled={disabled}
+                  disabled={disabled || isSystemDefault}
                   checked={field.value}
                   onCheckedChange={field.onChange}
                 />

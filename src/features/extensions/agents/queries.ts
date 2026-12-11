@@ -21,14 +21,14 @@ export const useMyAgents = () =>
     queryFn: agentApi.listMine,
   });
 
-/** AI员工变化后刷新本页与对话页（AI员工列表、绑定健康度）。 */
+/** AI员工变化后刷新本页与对话页（默认主控助手、AI员工列表、绑定健康度）。 */
 export function useRefreshAgents() {
   const client = useQueryClient();
   return useCallback(
     () =>
       Promise.all(
-        [agentKeys.mine, agentKeys.allHealth, chatKeys.agents].map((queryKey) =>
-          client.invalidateQueries({ queryKey }),
+        [agentKeys.mine, agentKeys.allHealth, chatKeys.agents, chatKeys.defaultAgent].map(
+          (queryKey) => client.invalidateQueries({ queryKey }),
         ),
       ),
     [client],

@@ -1,7 +1,8 @@
-import { Bot, Ellipsis } from 'lucide-react';
+import { Bot, Ellipsis, Sparkles } from 'lucide-react';
 import { useNavigate } from 'react-router';
-import { agentApi, type Agent } from '@/api/agents';
+import { agentApi, type Agent, type DefaultAgentSummary } from '@/api/agents';
 import { confirmDialog } from '@/components/ConfirmDialog';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -70,6 +71,57 @@ export function MyAgentCard({ agent, onEdit }: CardProps) {
         ...(agent.enabled ? [] : ['已停用']),
       ].join(' · ')}
       tag={<VisibilityTag visibility="private" />}
+    />
+  );
+}
+
+/** 平台默认主控助手：管理员点击可编辑配置，普通用户点击直接进入对话；不可删除。 */
+export function DefaultAgentCard({
+  agent,
+  onEdit,
+}: {
+  agent: DefaultAgentSummary;
+  onEdit?: () => void;
+}) {
+  const navigate = useNavigate();
+  const editable = Boolean(agent.can_edit && onEdit);
+  const startChat = () => navigate('/chat');
+
+  return (
+    <ResourceCard
+      icon={<Sparkles className="size-[18px]" />}
+      title={agent.name}
+      onOpen={editable ? onEdit : startChat}
+      extra={
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            render={<Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作" />}
+          >
+            <Ellipsis className="size-4" />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onClick={startChat}>开始对话</DropdownMenuItem>
+            {editable && <DropdownMenuItem onClick={onEdit}>编辑</DropdownMenuItem>}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      }
+      description={description(agent.description ?? '负责日常对话与多 AI员工协作调度')}
+      meta={
+        agent.config
+          ? [
+              `技能 ${(agent.config.skill_ids ?? []).length}`,
+              `连接器 ${(agent.config.mcp_connections ?? []).length}`,
+            ].join(' · ')
+          : '平台默认主控'
+      }
+      tag={
+        <Badge
+          variant="outline"
+          className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+        >
+          默认主控
+        </Badge>
+      }
     />
   );
 }

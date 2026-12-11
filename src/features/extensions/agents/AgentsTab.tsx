@@ -1,23 +1,28 @@
 import { Plus } from 'lucide-react';
 import { useState } from 'react';
 import { createPortal } from 'react-dom';
+import type { Agent, DefaultAgentSummary } from '@/api/agents';
 import { EmptyState } from '@/components/EmptyState';
 import { Button } from '@/components/ui/button';
+import { useDefaultAgent } from '@/features/chat/queries';
 import { matchesKeyword } from '@/utils/search';
 import { CardGridSkeleton, ResourceFilters, ResourceGrid, type Scope } from '../ExtensionsLayout';
-import { MyAgentCard } from './AgentCard';
+import { DefaultAgentCard, MyAgentCard } from './AgentCard';
 import { AgentDrawer } from './AgentDrawer';
 import { useMyAgents } from './queries';
 
-type Overlay = { type: 'create' } | { type: 'edit'; id: number };
+type Overlay = { type: 'create' } | { type: 'edit'; id: number } | { type: 'edit-default' };
+type AgentGridItem =
+  { kind: 'default'; agent: DefaultAgentSummary } | { kind: 'custom'; agent: Agent };
 
-/** AI员工：个人页为我创建的专职 AI员工；共享资源暂未开放。 */
+/** AI员工：个人页展示平台默认主控助手与我创建的专职 AI员工；共享资源暂未开放。 */
 export function AgentsTab({ actionsHost }: { actionsHost: HTMLElement | null }) {
   const [scope, setScope] = useState<Scope>('mine');
   const [keyword, setKeyword] = useState('');
   const [overlay, setOverlay] = useState<Overlay>();
   const [overlayOpen, setOverlayOpen] = useState(false);
   const [sessionKey, setSessionKey] = useState(0);
+  const lead = useDefaultAgent();
   const mine = useMyAgents();
 
   const openOverlay = (next: Overlay) => {
@@ -26,26 +31,53 @@ export function AgentsTab({ actionsHost }: { actionsHost: HTMLElement | null }) 
     setSessionKey((k) => k + 1);
   };
   const create = () => openOverlay({ type: 'create' });
-  const target = overlay?.type === 'edit' ? mine.data?.find((a) => a.id === overlay.id) : undefined;
+  const target =
+    overlay?.type === 'edit-default'
+      ? lead.data?.can_edit
+        ? (lead.data.config ?? undefined)
+        : undefined
+      : overlay?.type === 'edit'
+        ? mine.data?.find((a) => a.id === overlay.id)
+        : undefined;
   const filtered = keyword.trim() !== '';
 
   const content = () => {
     if (scope === 'shared') {
       return <EmptyState description="共享AI员工暂未开放" />;
     }
-    if (!mine.data) return <CardGridSkeleton />;
-    const items = mine.data.filter((a) => matchesKeyword(keyword, a.name, a.description));
-    if (!items.length) return <AgentsEmpty filtered={filtered} onCreate={create} />;
+    if (!mine.data && !lead.data) return <CardGridSkeleton />;
+    const cards: AgentGridItem[] = [];
+    if (lead.data && matchesKeyword(keyword, lead.data.name, lead.data.description)) {
+      cards.push({ kind: 'default', agent: lead.data });
+    }
+    for (const agent of mine.data ?? []) {
+      if (matchesKeyword(keyword, agent.name, agent.description)) {
+        cards.push({ kind: 'custom', agent });
+      }
+    }
+    if (!cards.length) return <AgentsEmpty filtered={filtered} onCreate={create} />;
     return (
       <ResourceGrid
-        items={items}
-        render={(agent) => (
-          <MyAgentCard
-            key={agent.id}
-            agent={agent}
-            onEdit={() => openOverlay({ type: 'edit', id: agent.id })}
-          />
-        )}
+        items={cards}
+        render={(item) =>
+          item.kind === 'default' ? (
+            <DefaultAgentCard
+              key={`default-${item.agent.id}`}
+              agent={item.agent}
+              onEdit={
+                item.agent.can_edit && item.agent.config
+                  ? () => openOverlay({ type: 'edit-default' })
+                  : undefined
+              }
+            />
+          ) : (
+            <MyAgentCard
+              key={item.agent.id}
+              agent={item.agent}
+              onEdit={() => openOverlay({ type: 'edit', id: item.agent.id })}
+            />
+          )
+        }
       />
     );
   };
@@ -69,11 +101,8 @@ export function AgentsTab({ actionsHost }: { actionsHost: HTMLElement | null }) 
       />
       {content()}
       <AgentDrawer
-        open={
-          overlayOpen &&
-          (overlay?.type === 'create' || (overlay?.type === 'edit' && Boolean(target)))
-        }
-        current={overlay?.type === 'edit' ? target : undefined}
+        open={overlayOpen && (overlay?.type === 'create' || Boolean(target))}
+        current={overlay?.type === 'create' ? undefined : target}
         sessionKey={sessionKey}
         onOpenChange={setOverlayOpen}
       />

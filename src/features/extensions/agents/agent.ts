@@ -13,7 +13,7 @@ export interface AgentValues {
   description?: string;
   system_prompt: string;
   welcome_message?: string;
-  default_model_id: number;
+  default_model_id: number | null;
   enabled: boolean;
   skill_ids: number[];
   connector_ids: number[];
@@ -41,7 +41,7 @@ export function agentValuesOf(
 ) {
   if (!agent) {
     const values: InitialValues = {
-      default_model_id: modelId,
+      default_model_id: modelId ?? null,
       enabled: true,
       skill_ids: [],
       connector_ids: [],
@@ -56,7 +56,9 @@ export function agentValuesOf(
     description: agent.description ?? undefined,
     system_prompt: agent.system_prompt,
     welcome_message: agent.welcome_message ?? undefined,
-    default_model_id: agent.default_model_id ?? modelId,
+    default_model_id: agent.is_system_default
+      ? (agent.default_model_id ?? null)
+      : (agent.default_model_id ?? modelId ?? null),
     enabled: agent.enabled,
     skill_ids: agent.skill_ids ?? [],
     connector_ids: kept,
@@ -74,7 +76,7 @@ const connectionsOf = (connectorIds: number[]): AgentConnection[] =>
 
 const text = (value?: string) => value?.trim() || null;
 
-/** 保存 AI员工：没有时创建，否则提交局部更新（带 If-Match）。 */
+/** 保存 AI员工（含系统默认主控助手）：没有时创建，否则提交局部更新（带 If-Match）。 */
 export function saveAgent(values: AgentValues, current?: Agent) {
   const common = {
     name: values.name.trim(),
@@ -82,17 +84,22 @@ export function saveAgent(values: AgentValues, current?: Agent) {
     system_prompt: values.system_prompt.trim(),
     welcome_message: text(values.welcome_message),
     default_model_id: values.default_model_id,
-    enabled: values.enabled,
+    enabled: current?.is_system_default ? true : values.enabled,
     skill_ids: values.skill_ids,
     tool_ids: [],
     mcp_connections: connectionsOf(values.connector_ids),
   };
+  if (current?.is_system_default) {
+    const patch: AgentUpdateInput = common;
+    return agentApi.updateDefaultAgent(current.version, patch);
+  }
   if (current) {
     const patch: AgentUpdateInput = common;
     return agentApi.update(current, patch);
   }
   const draft: AgentCreateInput = {
     ...common,
+    default_model_id: values.default_model_id!,
     temperature: '1.00',
     thinking_mode: 'auto',
     tool_timeout_seconds: 30,

@@ -38,16 +38,19 @@ interface Props {
   onOpenChange: (open: boolean) => void;
 }
 
-const agentSchema = z.object({
-  name: z.string().trim().min(1, '请输入名称').max(128, '最多 128 个字'),
-  description: z.string().max(1024, '最多 1024 个字').optional(),
-  system_prompt: z.string().trim().min(1, '请输入岗位职责').max(32768, '最多 32768 个字'),
-  welcome_message: z.string().max(2048, '最多 2048 个字').optional(),
-  default_model_id: z.number({ error: '请选择默认模型' }).min(1, '请选择默认模型'),
-  enabled: z.boolean(),
-  skill_ids: z.array(z.number()).max(MAX_AGENT_SKILLS, `最多关联 ${MAX_AGENT_SKILLS} 个技能`),
-  connector_ids: z.array(z.number()),
-});
+const buildAgentSchema = (isSystemDefault: boolean) =>
+  z.object({
+    name: z.string().trim().min(1, '请输入名称').max(128, '最多 128 个字'),
+    description: z.string().max(1024, '最多 1024 个字').optional(),
+    system_prompt: z.string().trim().min(1, '请输入岗位职责').max(32768, '最多 32768 个字'),
+    welcome_message: z.string().max(2048, '最多 2048 个字').optional(),
+    default_model_id: isSystemDefault
+      ? z.number().min(1).nullable()
+      : z.number({ error: '请选择默认模型' }).min(1, '请选择默认模型'),
+    enabled: z.boolean(),
+    skill_ids: z.array(z.number()).max(MAX_AGENT_SKILLS, `最多关联 ${MAX_AGENT_SKILLS} 个技能`),
+    connector_ids: z.array(z.number()),
+  });
 
 const FORM_ID = 'agent-form';
 
@@ -92,7 +95,11 @@ function AgentDrawerBody({ current, onClose }: { current?: Agent; onClose: () =>
             health={health.data}
             pending={pending}
             onSubmit={async (values) => {
-              const done = current ? 'AI员工已保存' : 'AI员工已创建';
+              const done = current?.is_system_default
+                ? '主控助手已保存'
+                : current
+                  ? 'AI员工已保存'
+                  : 'AI员工已创建';
               if (await run(() => saveAgent(values, current), done)) onClose();
             }}
           />
@@ -128,6 +135,7 @@ interface FormProps {
 }
 
 function AgentForm({ current, models, selectable, health, pending, onSubmit }: FormProps) {
+  const isSystemDefault = Boolean(current?.is_system_default);
   const [tab, setTab] = useState<'basic' | 'capability'>('basic');
   const defaultModel = models.find((m) => m.selectable !== false)?.id;
   const { values, lostConnectors } = agentValuesOf(current, defaultModel, selectable.connectors);
@@ -135,13 +143,13 @@ function AgentForm({ current, models, selectable, health, pending, onSubmit }: F
   const lost = values.skill_ids.length - skillIds.length + lostConnectors;
 
   const form = useForm<AgentValues>({
-    resolver: zodResolver(agentSchema),
+    resolver: zodResolver(buildAgentSchema(isSystemDefault)),
     defaultValues: {
       name: values.name ?? '',
       description: values.description ?? '',
       system_prompt: values.system_prompt ?? '',
       welcome_message: values.welcome_message ?? '',
-      default_model_id: values.default_model_id ?? 0,
+      default_model_id: values.default_model_id ?? (isSystemDefault ? null : 0),
       enabled: values.enabled ?? true,
       skill_ids: skillIds,
       connector_ids: values.connector_ids ?? [],
@@ -182,7 +190,12 @@ function AgentForm({ current, models, selectable, health, pending, onSubmit }: F
         </Tabs>
 
         <div className={cn(tab !== 'basic' && 'hidden')}>
-          <BasicFields models={models} editing={Boolean(current)} disabled={pending} />
+          <BasicFields
+            models={models}
+            editing={Boolean(current)}
+            isSystemDefault={isSystemDefault}
+            disabled={pending}
+          />
         </div>
         <div className={cn(tab !== 'capability' && 'hidden')}>
           <CapabilityFields selectable={selectable} disabled={pending} />
