@@ -1,16 +1,16 @@
 # -*- coding: utf-8 -*-
 """为 yp_agent_run 新增 trigger_source 发起源字段及 (session_id, thread_id, create_time, id) 复合索引。
 
-Revision ID: 121
-Revises: 120
+Revision ID: 122
+Revises: 121
 Create Date: 2026-12-11 21:30:00
 """
 
 from alembic import op
 import sqlalchemy as sa
 
-revision = "121"
-down_revision = "120"
+revision = "122"
+down_revision = "121"
 branch_labels = None
 depends_on = None
 
