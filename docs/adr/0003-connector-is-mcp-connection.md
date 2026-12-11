@@ -1,6 +1,8 @@
 # 连接器 = y-point 的 MCP 连接及绑定它的 Tool
 
 > 取代 [ADR 0002](./0002-connector-groups-tools-by-mcp-url.md)。
+>
+> **y-point API v2 演进（2026-12-11）**：`/api/v2/mcp-connections` 原生支持 `scope=all&include_tools=true` 直接内嵌工具目录、`POST /mcp-connections/{id}/sync`（`dry_run` 探测与一步同步）、`If-Match` 乐观锁以及连接级级联删除与审批策略；独立的 `/tools` 增删改与单工具只读人工确认/重命名/单独启停流程已移除，前端连接器抽屉改为只读工具目录 + 一键远端同步。
 
 y-point `e03c587` 新增了 MCP 连接实体（`/api/v1/mcp-connections`），保存名称、地址与 Bearer 凭据，Tool 通过 `mcp_connection_id` 绑定连接并有可编辑的 `display_name`。前端删除按 `mcp_url` 聚合和从工具名前缀反推 serverName 的逻辑，一个连接器直接对应一个连接；迁移前的旧 Tool（只有 deepwiki 测试数据）已手动绑定到新建的连接，前端不保留无连接 Tool 的兼容分支。
 

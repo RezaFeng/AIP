@@ -1,8 +1,30 @@
-# 交接记录（2026-11-20 更新）
+# 交接记录（2026-12-11 更新）
 
 南枢前端（`nashu-aip`）对接 y-point 后端。决策与术语见 `GLOSSARY.md`、`docs/adr/`、`docs/backlog.md`。
 
-## 〇、当前状态（2026-11-20）
+## 〇、当前状态（2026-12-11：全量完成 y-point API v2 迁移）
+
+已完成从 y-point API v1 到 **y-point API v2**（OpenAPI 3.1.0，分支 `refactor/major` `ed7b162`）的全量迁移，共分 5 个阶段提交（`ece4d52`、`eb19a19`、`a86b23f`、`11bc503`、`272b8a6`），全部通过 `prettier` / `typecheck` / `lint` / `build` 校验，**待用户联调验收**：
+
+1. **API v2 协议底座、OpenAPI 类型生成与 HttpOnly Cookie 认证（`ece4d52`）**：
+   - 引入 `openapi-typescript`（`pnpm gen:api`，脚本 `scripts/gen-api-types.mjs` 支持 `OPENAPI_FILE` / `OPENAPI_URL` / `../y-point/.venv/bin/python`），生成 `src/api/schema.generated.ts`。
+   - `src/api/client.ts` 切换至 `/api/v2`，移除 `{code, message, data}` 外壳，接入 RFC 9457 `ProblemDetails` 错误解析、`204` 空响应、`If-Match` 乐观锁、基于 `src/utils/id.ts` 的 `Idempotency-Key` 与 `BroadcastChannel('nashu:auth')` 多标签同步。
+   - 登录认证升级为 HttpOnly `SameSite=Strict` Cookie 会话（`/api/v2/auth/sessions`、`/auth/sessions/current/refresh`、`/auth/sessions/current/logout`、`GET /api/v2/users/me`），Access Token 仅驻留内存，不再写 `localStorage`。
+   - `vite.config.ts` 开发代理设置 `changeOrigin: false`（满足后端同源 `Origin` 校验，避免 `/api/v2/auth/sessions` 返回 403）。
+2. **模型与供应商管理（`eb19a19`）**：
+   - `src/api/models.ts` 与 `src/features/model-admin/` 全量对接 v2：支持 `openai_chat` / `openai_responses`、6 种鉴权方式、三段超时、`verify_ssl`、`max_concurrency`、`model_kind`（对话/向量/重排）、`reasoning`/`rerank` 能力、多槽位默认模型（`GET/POST /models/defaults`）、统一探活（`POST /models/{id}/probes`）与 `If-Match`。
+3. **技能管理（`a86b23f`）**：
+   - 对接 v2 不可变包接口：`POST /skills`、`POST /skills/{id}/versions`、`POST /skills/{id}/update`（`If-Match` 使用元数据锁 `skill.version`，而非包版本 `current_version`）、`POST /skills/{id}/delete`，移除草稿/发布/回退链路。
+4. **连接器与 AI员工管理（`11bc503`）**：
+   - 连接器改为 `GET /mcp-connections?scope=all&include_tools=true`、单步 `POST /mcp-connections/{id}/sync`（支持 `dry_run` 探测）、只读工具目录与连接级删除/审批策略，移除旧 `/tools` 增删改与单工具只读人工确认弹窗。
+   - AI员工改为 v2 `AgentMcpConnectionIn`（`selection_mode: 'all'`）、`bindingsHealth` / `upgradeBindings`，点击开始对话跳转 `/chat?mention=<agentId>`。
+5. **统一对话 + `@AI员工` + V2 原生事件流（`272b8a6`）**：
+   - 废止 ADR 0001 客户端私有“南枢助手”（删除 `src/features/chat/assistant.ts`），所有新对话走顶层 `/api/v2/sessions`（由后端平台默认主智能体驱动），支持每轮 `@AI员工`（`mentioned_agent_ids`）并在运行过程中实时与历史展示子智能体委派卡片（`y-point.subagent-state` / `subagent-frame` / `subagent-resource`）。
+   - 对话提交走 `POST /api/v2/sessions/{id}/runs`（`Accept: text/event-stream`、`Idempotency-Key`、`If-Match`），审批恢复走 `POST /api/v2/runs/{id}/interrupts/{iid}/resolve`，续传走 `GET /api/v2/runs/{id}/stream?after=&include_children=true`，历史走 `GET /api/v2/sessions/{id}/messages` + `GET /api/v2/protocols/ag-ui/runs/{id}/snapshot`，附件走 `/api/v2/artifacts`。旧路由 `/chat/:agentId/:sessionId` 自动重定向至 `/chat/:sessionId`。
+
+---
+
+### 历史记录（v1 阶段，2026-11-20 ~ 2026-11-24）
 
 第 4 步“会话文件预览”、第 5 步“连接器”、第 6 步“技能”、第 7 步“AI员工”已完成，**等待用户验收**；下一步是第 8 步“工作台 / 工作台模板 / 自动任务 / 知识空间 静态页”。开发规则与必读文档见根目录 [AGENTS.md](../AGENTS.md)。本地共有若干未推送提交，**仓库没有配置 git 远程**（用户需要时提供地址）。
 

@@ -2,45 +2,33 @@
 
 本期交付顺序之外、已确认需要后续处理的事项。
 
-## AG-UI 对接后续
+## 对话与运行流（API v2 迁移后，2026-12-11）
 
-y-point 已直接输出 AG-UI 1.0（2026-11-17，y-point `6a66226`），前端删除了翻译层：提交与审批恢复走 `POST /agents/{id}/ag-ui`，历史走 `GET /agents/{id}/ag-ui/threads/{sessionId}`，刷新或断线后用 `GET /runs/{id}/stream?after=` 续传。剩余可优化项：
+前端已从 v1 AG-UI 入口迁移至 y-point API v2 原生接口：提交走 `POST /api/v2/sessions/{id}/runs`（带 `Idempotency-Key` 与 `If-Match` 乐观锁，**不再需要传完整历史，issue #2 的 409 重读重试已移除**），审批恢复走 `POST /api/v2/runs/{id}/interrupts/{iid}/resolve`，续传走 `GET /api/v2/runs/{id}/stream?after=&include_children=true`，历史走 `GET /api/v2/sessions/{id}/messages` 与 `GET /api/v2/protocols/ag-ui/runs/{id}/snapshot`，附件走 `/api/v2/artifacts`。剩余可优化项：
 
-- **提交幂等重试**：协议支持用相同 runId 与消息 ID 重试结果不明的提交，前端目前直接报错，未自动重试。
+- **提交幂等重试**：协议支持用相同 `Idempotency-Key` 重试结果不明的提交，前端目前直接报错，未自动重试。
 - **运行中的文件**：`y-point.artifact.available` 只给出文件 ID，前端在运行结束刷新历史后才显示文件卡片。
-- **旧数据补充信息**：迁移前的助手消息补充信息以数据库 ID 为键，无法按消息 ID 对应，前端按 run_id 合并。
-- **`@ag-ui/client`**：y-point 的游标续传、审批恢复需带完整历史等扩展与通用客户端不完全一致，暂未接入。
-- **对话内按需勾选技能与连接器**：当前技能/连接器仅静态绑定在 AI员工上，AG-UI `forwardedProps` 也不允许动态传参。已提 issue：https://github.com/ExileLine/y-point/issues/7（副本 `docs/backend-proposals/run-capability-selection.md`）。前端先在 `+ → 技能 / 连接器` 子菜单保持只读展示并标注“按对话勾选暂未开放”；后端支持后改为显式勾选并在对话框显示选中标签。
-- **用户主动停止生成后保留上下文**：当前 y-point 将 `CANCELLED` 轮次等同于失败轮次整体回滚，导致停止后再发“继续”完全失去前文上下文。已提 issue：https://github.com/ExileLine/y-point/issues/8（副本 `docs/backend-proposals/cancelled-run-context.md`），建议按行业通行做法保留原提问与已输出 `partial_content` 进入后续模型上下文。
-
-## 对话性能（对照 dsh-desktop / Octop，2026-11-17）
-
-- **长会话分页加载**：打开很长的会话时，首次挂载所有轮次（开发构建约 0.7s）。两个参考项目都按页加载历史（25～50 条，滚到顶部再加载更早的）。y-point 的 `/ag-ui/threads/{id}` 目前一次返回全部历史，**等后端支持分页后**再做；届时历史轮次折叠的“运行过程”也改为折叠时不挂载。
-- **提交时的历史校验（临时方案，待后端）**：y-point 要求提交时带上与服务器逐条一致的完整公开历史，长对话读取一次要 2～5 秒。已提 issue：https://github.com/ExileLine/y-point/issues/2（副本 `docs/backend-proposals/agui-history-check.md`）。前端临时处理：提交时直接用页面已加载的历史（新对话用空历史），409 时重读一次再提交（`submit.ts`）；提交期间输入框忙碌、拒绝重复提交。**后端支持按会话版本校验后**：删除重读与重试，只带会话版本提交；审批恢复（`resumeRun`）同样改造。回归脚本：`/tmp/pw/agui-409.js`（连按两次发送）、`/tmp/pw/agui-stale.js`（另一页先发一轮后本页再发）。
-- **无标题长回答的增量解析**：XMarkdown 只在标题处分段，没有标题的长回答整体是一段，每次发布都整段重新解析（发布已降到约 20 次/秒）。若仍有卡顿，可参考 dsh-desktop 按块冻结、只重新解析末尾。
+- **长会话分页加载**：v2 `GET /sessions/{id}/messages` 已支持游标分页，后续可改为按页加载（如 25～50 条，滚到顶部再加载更早轮次），并在折叠时延迟挂载历史运行过程。
+- **对话内按需勾选技能与连接器**：当前技能/连接器仍绑定在 AI员工上（已支持每轮 `@AI员工` 动态委派）。若后续后端支持单轮覆盖技能/连接器（issue #7），再开放 `+ → 技能 / 连接器` 勾选。
+- **用户主动停止生成后保留上下文**：见 issue #8（副本 `docs/backend-proposals/cancelled-run-context.md`）。
+- **无标题长回答的增量解析**：如长回答流式渲染出现卡顿，可考虑按块冻结、只重新解析末尾。
 
 ## 连接器（MCP）后端缺口
 
-issue #1、#3、#4 已由 y-point `82d2efe` 处理（额外 Headers、批量同步、连接目录、写工具审批后可调用、按连接关联、取消工具数量上限），前端已接入。仍待处理：
+y-point API v2 已完成连接级目录内嵌（`scope=all&include_tools=true`）、`sync` 一步同步（含 `dry_run`）、连接级级联删除与 `If-Match` 乐观锁，前端已全部接入。仍待处理：
 
-- 删除连接时一并删除或停用 Tool：目前前端先逐个删 Tool。
-- **“无需审批”对写操作不生效**：审批实际由读写推断（未声明只读即按写）与幂等契约决定，而非所有者配置。已提 issue https://github.com/ExileLine/y-point/issues/6（副本 `docs/backend-proposals/mcp-approval-policy.md`，参照 Octop 修订）：审批方式以所有者配置为准，幂等契约只保留恢复语义，并支持对话内“本对话允许此工具 / 全部允许”。后端支持后：去掉强制审批的悬停说明，审批卡片增加两种“始终允许”，对话中可查看并撤销放行策略。
-- 共享连接器：后端新增的是“指定用户”共享（连接摘要、工具子集、凭据借用），与 #5（可见范围 + 单位授权）方向不一致，暂未接入；共享资源页仍为静态示例。
+- **“无需审批”与对话内始终允许（issue #6）**：后续如后端支持会话级放行策略，在审批卡片中补充“本对话允许此工具 / 全部允许”。
+- **可见范围与单位授权（issue #5）**：连接器目前仅支持私有与指定用户共享（`can_edit === false` 归入“共享资源”），尚无“公开 + 单位授权”。
 - 大结果分页读取 `artifacts/{id}/result-page` 未接入（结果已作为会话文件可预览 / 下载）。
 
-## 技能后端缺口（2026-11-19）
+## 技能后端缺口
 
-验收后统一向 y-point 提 issue（副本 `docs/backend-proposals/skills.md`）：
+y-point API v2 已取消草稿/发布/回退流程，改为不可变包直接上传（`POST /skills`、`POST /skills/{id}/versions`）与元数据轻量更新（`POST /skills/{id}/update`，不再生成新版本），前端已接入。仍待后端支持：
 
-- 登记的脚本须试运行后才能发布；南枢希望允许直接发布、运行时报错（或管理员豁免）。
-- 启停、公开需走“草稿 → 发布”并生成新版本；希望提供不生成版本的轻量接口。
-- 公开技能不返回发布者姓名与部门（用户接口仅管理员可用），共享卡片为占位。
-- 删除不检查引用，正在使用的 AI员工之后运行失败且无法恢复。
-- 导入重名只返回笼统的 409，不含已有技能 ID。
-- 公开范围没有单位授权，编辑抽屉中为占位。
-- 没有显示名称字段：希望与 SKILL.md 的 name（技能标识）分开存储、默认相同、修改不生成新版本；抽屉中为占位。
+- 公开技能返回发布者姓名与部门（共享卡片发布者现为占位）。
+- 删除前引用检查、导入重名返回已有技能 ID、显示名称字段、单位授权。
 
-本期未做、后续可做：详情（文件树与预览）、版本列表 / 下载 / 回退、在线编辑（含描述）、从对话创建。
+本期未做、后续可做：详情（文件树与预览）、版本列表 / 下载、在线编辑（含描述）、从对话创建。
 
 ## AI员工后端缺口（2026-11-20）
 
