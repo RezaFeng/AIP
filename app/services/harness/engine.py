@@ -464,15 +464,21 @@ async def prepare_run_context(
     context_messages: list[BaseMessage] = []
     if not resume:
         for contribution in context_contributions:
-            docs = [
-                UntrustedDocument(
-                    source_type=doc.source,
-                    content=doc.content,
-                    title=doc.title,
-                    metadata=doc.metadata,
+            docs: list[UntrustedDocument] = []
+            for doc in contribution.documents:
+                meta = doc.metadata if isinstance(doc.metadata, dict) else {}
+                docs.append(
+                    UntrustedDocument(
+                        source_type=doc.source,
+                        content=doc.content,
+                        label=doc.title,
+                        run_id=meta.get("run_id") if isinstance(meta.get("run_id"), str) else None,
+                        source_agent_id=meta.get("source_agent_id") if isinstance(meta.get("source_agent_id"), int) else None,
+                        source_agent_name=meta.get("source_agent_name") if isinstance(meta.get("source_agent_name"), str) else None,
+                        owned_by_actor=meta.get("owned_by_actor") if isinstance(meta.get("owned_by_actor"), bool) else None,
+                        truncated=bool(meta.get("truncated", False)),
+                    )
                 )
-                for doc in contribution.documents
-            ]
             if docs:
                 contrib_msg = build_untrusted_context_message(
                     docs,

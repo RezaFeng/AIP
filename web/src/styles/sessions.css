@@ -699,11 +699,31 @@
   box-shadow: none;
 }
 
+.subagent-workspace-composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--yp-space-2);
+}
+
+.subagent-workspace-composer-tools {
+  display: flex;
+  align-items: center;
+  gap: var(--yp-space-1);
+}
+
 .subagent-workspace-composer-actions {
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: var(--yp-space-2);
+}
+
+.subagent-workspace-header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--yp-space-1);
+  flex: none;
 }
 
 .subagent-workspace-queue {

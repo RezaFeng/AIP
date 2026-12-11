@@ -133,6 +133,26 @@ class SessionRunCreateIn(SessionRunSubmitIn):
     request_key: str = Field(min_length=1, max_length=128, description="本轮提交幂等键", examples=["session-001"])
 
 
+class SubagentRunSubmitIn(BaseModel):
+    """用户在子代理线程内直接发起新一轮对话的提交请求体（幂等键通过 Idempotency-Key 请求头传递）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    input_text: str = Field(min_length=1, max_length=32768, description="发送给子代理的本轮补充指令或提问内容", examples=["请顺便核查不可抗力条款"])
+    require_mcp_approval: bool = Field(default=False, strict=True, description="本轮是否要求所有 MCP 调用均审批", examples=[False])
+    artifact_ids: list[ArtifactId] = Field(default_factory=list, max_length=5, description="本轮引用的已上传私有文件 ID", examples=[[]])
+    context_artifact_ids: list[ArtifactId] = Field(default_factory=list, max_length=5, description="进入本轮模型上下文的附件 ID", examples=[[]])
+
+    @model_validator(mode="after")
+    def _validate_attachments(self) -> "SubagentRunSubmitIn":
+        if len(set(self.artifact_ids)) != len(self.artifact_ids):
+            raise ValueError("消息附件不可重复")
+        context_set = set(self.context_artifact_ids)
+        if len(context_set) != len(self.context_artifact_ids) or not context_set <= set(self.artifact_ids):
+            raise ValueError("模型上下文附件必须是未重复的消息附件")
+        return self
+
+
 class SubagentRunSummaryOut(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 

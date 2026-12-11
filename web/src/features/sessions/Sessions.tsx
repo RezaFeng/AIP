@@ -1116,6 +1116,7 @@ export default function Sessions() {
         {selected && (
           <SubagentWorkspace
             sessionId={selected.id}
+            sessionArchived={Boolean(selected.archived)}
             open={subagentWorkspaceOpen}
             drawerMode={subagentDrawerMode}
             threads={subagentThreads}
@@ -1126,6 +1127,15 @@ export default function Sessions() {
             onClose={() => setSubagentWorkspaceOpen(false)}
             onRefreshParent={() => {
               if (selected) void loadSessionContext(selected.id);
+            }}
+            onBringToMain={(subagentThread) => {
+              const label = subagentThread.display_name || subagentThread.agent_name || "子代理";
+              const prompt = `请结合「${label}」最新讨论的结论继续汇总。`;
+              setInputValue((prev) =>
+                prev.includes(prompt) ? prev : prev.trim() ? `${prev.trim()}\n${prompt}` : prompt,
+              );
+              if (subagentDrawerMode) setSubagentWorkspaceOpen(false);
+              message.success(`已将「${label}」的汇总提示填入主对话输入框`);
             }}
           />
         )}

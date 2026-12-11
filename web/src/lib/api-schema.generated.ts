@@ -1276,6 +1276,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/sessions/{session_id}/subagents/{thread_id}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 在既有子代理线程中由用户直接发起新一轮对话（支持 JSON 201 或 SSE 流式返回） */
+        post: operations["submit_session_subagent_run_route_api_v2_sessions__session_id__subagents__thread_id__runs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/sessions/{session_id}/attachments/validate": {
         parameters: {
             query?: never;
@@ -8751,6 +8768,37 @@ export interface components {
              */
             tool_id?: number | null;
         };
+        /**
+         * SubagentRunSubmitIn
+         * @description 用户在子代理线程内直接发起新一轮对话的提交请求体（幂等键通过 Idempotency-Key 请求头传递）。
+         */
+        SubagentRunSubmitIn: {
+            /**
+             * Input Text
+             * @description 发送给子代理的本轮补充指令或提问内容
+             * @example 请顺便核查不可抗力条款
+             */
+            input_text: string;
+            /**
+             * Require Mcp Approval
+             * @description 本轮是否要求所有 MCP 调用均审批
+             * @default false
+             * @example false
+             */
+            require_mcp_approval: boolean;
+            /**
+             * Artifact Ids
+             * @description 本轮引用的已上传私有文件 ID
+             * @example []
+             */
+            artifact_ids?: string[];
+            /**
+             * Context Artifact Ids
+             * @description 进入本轮模型上下文的附件 ID
+             * @example []
+             */
+            context_artifact_ids?: string[];
+        };
         /** SubagentRunSummaryOut */
         SubagentRunSummaryOut: {
             /**
@@ -13079,6 +13127,60 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SubagentThreadDetailOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    submit_session_subagent_run_route_api_v2_sessions__session_id__subagents__thread_id__runs_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path: {
+                session_id: string;
+                thread_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubagentRunSubmitIn"];
+            };
+        };
+        responses: {
+            /** @description 当请求头 Accept 包含 text/event-stream 时直接返回子代理 SSE 事件流 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": unknown;
+                };
+            };
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunOut"];
                 };
             };
             /** @description Not found */

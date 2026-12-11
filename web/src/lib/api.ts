@@ -1677,6 +1677,50 @@ export async function getSessionSubagentDetail(
   );
 }
 
+export type SubagentRunSubmitBody = {
+  content: string;
+  artifact_ids?: string[];
+  context_artifact_ids?: string[];
+  require_mcp_approval?: boolean;
+};
+
+/** Direct multi-turn subagent run submission (POST /sessions/{id}/subagents/{thread_id}/runs). */
+export async function submitSubagentRunStream(
+  sessionId: string,
+  threadId: string,
+  body: SubagentRunSubmitBody,
+  idempotencyKey?: string,
+): Promise<AgUiStream> {
+  const { content, ...rest } = body;
+  const headers: Record<string, string> = {
+    Accept: "text/event-stream",
+    ...idempotencyKeyHeader(idempotencyKey),
+  };
+  const response = await authorizedFetch(
+    `${sessionPath(sessionId)}/subagents/${encodeURIComponent(threadId)}/runs`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ input_text: content, ...rest }),
+    },
+  );
+  if (!response.ok) await readResponse<never>(response);
+  const runId = response.headers.get("X-Y-Point-Run-ID");
+  const afterHeader = response.headers.get("X-Y-Point-After");
+  const after = Number(afterHeader ?? "0");
+  if (
+    !response.headers.get("Content-Type")?.includes("text/event-stream")
+    || !response.body
+    || !runId
+    || !Number.isSafeInteger(after)
+    || after < 0
+  ) {
+    await response.body?.cancel();
+    throw new ApiError("子代理运行流响应缺少有效的运行身份或事件流", response.status);
+  }
+  return { runId, after, response };
+}
+
 export async function createAgent(draft: AgentCreatePayload): Promise<Agent> {
   return normalizeAgent(await request<Agent>("/agents", { method: "POST", body: JSON.stringify(draft) }));
 }

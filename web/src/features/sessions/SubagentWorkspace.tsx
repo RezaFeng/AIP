@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, App as AntApp, Button, Drawer, Empty, Input, Skeleton, Tag } from "antd";
-import { Bot, Send, Square, X } from "lucide-react";
+import { Alert, App as AntApp, Button, Drawer, Empty, Input, Skeleton, Tag, Tooltip } from "antd";
+import { Bot, CornerUpLeft, Paperclip, Send, Square, X } from "lucide-react";
 import {
   cancelRun,
   getSessionSubagentDetail,
   steerRun,
+  submitSubagentRunStream,
+  uploadChatFile,
+  type SessionRun,
   type SubagentThreadDetail,
   type SubagentThreadSummary,
+  type UploadedArtifact,
 } from "@/lib/api";
-import { processAnswer, processFromFrames } from "@/lib/ag-ui";
+import { observeProcess, processAnswer, processFromFrames } from "@/lib/ag-ui";
 import { serverTime } from "@/lib/chat-format";
 import {
   isTerminalRunState,
@@ -23,10 +27,11 @@ import MessageFiles from "@/components/MessageFiles";
 import RunActivity from "@/components/RunActivity";
 import RunInterruptPanel from "@/components/RunInterruptPanel";
 import RunToolResults from "@/components/RunToolResults";
-import type { SubagentLiveState } from "./run-stream-store";
+import { RunStreamStore, useRunStreamSnapshot, type SubagentLiveState } from "./run-stream-store";
 
 export type SubagentWorkspaceProps = {
   sessionId: string;
+  sessionArchived?: boolean;
   open: boolean;
   drawerMode: boolean;
   threads: SubagentThreadSummary[];
@@ -36,6 +41,20 @@ export type SubagentWorkspaceProps = {
   onSelectThread: (threadId: string) => void;
   onClose: () => void;
   onRefreshParent: () => void;
+  onBringToMain?: (thread: SubagentThreadSummary) => void;
+};
+
+type QueuedMessage = {
+  text: string;
+  attachments: UploadedArtifact[];
+};
+
+type OptimisticTurn = {
+  runId: string;
+  threadId: string;
+  text: string;
+  attachments: UploadedArtifact[];
+  createdAt: string;
 };
 
 function formatTime(value?: string | null): string | null {
@@ -47,6 +66,7 @@ function formatTime(value?: string | null): string | null {
 
 export default function SubagentWorkspace({
   sessionId,
+  sessionArchived = false,
   open,
   drawerMode,
   threads,
@@ -56,17 +76,56 @@ export default function SubagentWorkspace({
   onSelectThread,
   onClose,
   onRefreshParent,
+  onBringToMain,
 }: SubagentWorkspaceProps) {
   const { message } = AntApp.useApp();
   const [detail, setDetail] = useState<SubagentThreadDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [inputValue, setInputValue] = useState("");
+  const [attachments, setAttachments] = useState<UploadedArtifact[]>([]);
+  const [uploading, setUploading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [pendingByThread, setPendingByThread] = useState<Record<string, QueuedMessage | undefined>>({});
+
+  const directStoreRef = useRef<RunStreamStore | null>(null);
+  if (!directStoreRef.current) {
+    directStoreRef.current = new RunStreamStore();
+  }
+  const directStore = directStoreRef.current;
+  const directSnapshot = useRunStreamSnapshot(directStore);
+  const [directRun, setDirectRun] = useState<SessionRun | null>(null);
+  const [optimisticTurn, setOptimisticTurn] = useState<OptimisticTurn | null>(null);
+  const stopDirectRef = useRef<(() => void) | null>(null);
+  const attachedRunIdRef = useRef<string | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const effectiveThreadId = selectedThreadId || threads[0]?.thread_id || null;
+
+  const stopDirectStream = useCallback(() => {
+    stopDirectRef.current?.();
+    stopDirectRef.current = null;
+    attachedRunIdRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopDirectRef.current?.();
+      stopDirectRef.current = null;
+      directStoreRef.current?.dispose();
+    };
+  }, []);
+
+  // Reset local direct stream state when switching session or thread
+  useEffect(() => {
+    stopDirectStream();
+    directStore.reset(null);
+    setDirectRun(null);
+    setOptimisticTurn(null);
+    setAttachments([]);
+  }, [sessionId, effectiveThreadId, directStore, stopDirectStream]);
 
   const liveForSelected = useMemo(() => {
     if (!effectiveThreadId) return null;
@@ -101,45 +160,242 @@ export default function SubagentWorkspace({
     return () => controller.abort();
   }, [open, effectiveThreadId, loadDetail]);
 
-  // Refresh detail silently when the live run state changes or finishes
+  // Refresh detail silently when parent-multiplexed live run state changes
   const liveStateKey = liveForSelected ? `${liveForSelected.run.id}:${liveForSelected.run.state}` : "";
   useEffect(() => {
     if (!open || !effectiveThreadId || !liveStateKey) return;
     void loadDetail(effectiveThreadId, undefined, true);
   }, [open, effectiveThreadId, liveStateKey, loadDetail]);
 
+  // Re-attach live SSE stream when reopening or refreshing mid-direct-subagent-run
+  useEffect(() => {
+    if (
+      !open
+      || !effectiveThreadId
+      || !detail
+      || detail.thread_id !== effectiveThreadId
+      || liveForSelected
+      || isTerminalRunState(detail.latest_state)
+      || directRun?.id === detail.latest_run_id
+      || attachedRunIdRef.current === detail.latest_run_id
+    ) {
+      return;
+    }
+    const targetRunId = detail.latest_run_id;
+    const targetThreadId = effectiveThreadId;
+    stopDirectStream();
+    attachedRunIdRef.current = targetRunId;
+    directStore.reset(targetRunId);
+    const nowIso = new Date().toISOString();
+    setDirectRun({
+      id: targetRunId,
+      thread_id: targetThreadId,
+      session_id: sessionId,
+      agent_id: detail.agent_id,
+      run_kind: "subagent",
+      state: detail.latest_state,
+      interrupt_kind: detail.interrupt_kind ?? null,
+      failure_code: null,
+      create_time: nowIso,
+      update_time: nowIso,
+    });
+    stopDirectRef.current = observeProcess(targetRunId, {
+      onFrame: (frame) => directStore.applyMainFrame(frame),
+      onResource: () => directStore.bumpResource(),
+      onRun: (run) => {
+        const normalized: SessionRun = { ...run, thread_id: run.thread_id ?? targetThreadId };
+        setDirectRun(normalized);
+        directStore.syncMainRun(normalized, !isTerminalRunState(normalized.state));
+        if (isTerminalRunState(normalized.state)) {
+          stopDirectStream();
+          void loadDetail(targetThreadId, undefined, true).then(() => {
+            setDirectRun(null);
+            setOptimisticTurn(null);
+          });
+          onRefreshParent();
+        }
+      },
+    });
+  }, [
+    open,
+    effectiveThreadId,
+    detail,
+    liveForSelected,
+    directRun?.id,
+    sessionId,
+    directStore,
+    stopDirectStream,
+    loadDetail,
+    onRefreshParent,
+  ]);
+
   const activeSummary = useMemo(
     () => threads.find((item) => item.thread_id === effectiveThreadId) ?? null,
     [threads, effectiveThreadId],
   );
 
-  const activeRunId = liveForSelected && !isTerminalRunState(liveForSelected.run.state)
-    ? liveForSelected.run.id
-    : detail && !isTerminalRunState(detail.latest_state)
-      ? detail.latest_run_id
-      : null;
+  const directActiveRun = directRun && directRun.thread_id === effectiveThreadId && !isTerminalRunState(directRun.state)
+    ? directRun
+    : null;
 
-  const activeRunState = liveForSelected?.run.state ?? detail?.latest_state ?? activeSummary?.latest_state ?? "completed";
+  const activeRunId = directActiveRun?.id
+    ?? (liveForSelected && !isTerminalRunState(liveForSelected.run.state)
+      ? liveForSelected.run.id
+      : detail && !isTerminalRunState(detail.latest_state)
+        ? detail.latest_run_id
+        : null);
+
+  const activeRunState =
+    directActiveRun?.state
+    ?? liveForSelected?.run.state
+    ?? detail?.latest_state
+    ?? activeSummary?.latest_state
+    ?? "completed";
+
   const canSteer = Boolean(activeRunId && activeRunState !== "cancel_requested");
+  const isThreadIdle = !activeRunId && isTerminalRunState(activeRunState);
+  const queuedForThread = effectiveThreadId ? pendingByThread[effectiveThreadId] : undefined;
+
+  const dispatchDirectTurn = useCallback(
+    async (threadId: string, text: string, files: UploadedArtifact[]) => {
+      setSubmitting(true);
+      try {
+        const stream = await submitSubagentRunStream(sessionId, threadId, {
+          content: text,
+          artifact_ids: files.map((item) => item.id),
+          context_artifact_ids: files.map((item) => item.id),
+        });
+        stopDirectStream();
+        attachedRunIdRef.current = stream.runId;
+        directStore.reset(stream.runId);
+        const nowIso = new Date().toISOString();
+        setDirectRun({
+          id: stream.runId,
+          thread_id: threadId,
+          session_id: sessionId,
+          agent_id: detail?.agent_id ?? activeSummary?.agent_id ?? null,
+          run_kind: "subagent",
+          trigger_source: "user_direct",
+          state: "running",
+          failure_code: null,
+          create_time: nowIso,
+          update_time: nowIso,
+        });
+        setOptimisticTurn({
+          runId: stream.runId,
+          threadId,
+          text,
+          attachments: files,
+          createdAt: nowIso,
+        });
+        stopDirectRef.current = observeProcess(
+          stream.runId,
+          {
+            onFrame: (frame) => directStore.applyMainFrame(frame),
+            onResource: () => directStore.bumpResource(),
+            onRun: (run) => {
+              const normalized: SessionRun = { ...run, thread_id: run.thread_id ?? threadId };
+              setDirectRun(normalized);
+              directStore.syncMainRun(normalized, !isTerminalRunState(normalized.state));
+              if (isTerminalRunState(normalized.state)) {
+                stopDirectStream();
+                void loadDetail(threadId, undefined, true).then(() => {
+                  setDirectRun(null);
+                  setOptimisticTurn(null);
+                });
+                onRefreshParent();
+              }
+            },
+          },
+          stream,
+        );
+        requestAnimationFrame(() => {
+          if (bodyRef.current) {
+            bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
+          }
+        });
+      } catch (failure) {
+        message.error(failure instanceof Error ? failure.message : "发送给子代理失败");
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [sessionId, detail?.agent_id, activeSummary?.agent_id, directStore, stopDirectStream, loadDetail, onRefreshParent, message],
+  );
+
+  // Auto-dispatch queued message as soon as the main run finishes and the thread is idle
+  useEffect(() => {
+    if (!open || !effectiveThreadId || sessionArchived || mainRunActive || canSteer || submitting) return;
+    const queued = pendingByThread[effectiveThreadId];
+    if (!queued) return;
+    setPendingByThread((prev) => {
+      const next = { ...prev };
+      delete next[effectiveThreadId];
+      return next;
+    });
+    void dispatchDirectTurn(effectiveThreadId, queued.text, queued.attachments);
+  }, [open, effectiveThreadId, sessionArchived, mainRunActive, canSteer, submitting, pendingByThread, dispatchDirectTurn]);
+
+  async function handleUploadFile(file: File) {
+    setUploading(true);
+    try {
+      const uploaded = await uploadChatFile(file);
+      setAttachments((prev) => [...prev, uploaded]);
+    } catch (failure) {
+      message.error(failure instanceof Error ? failure.message : "上传附件失败");
+    } finally {
+      setUploading(false);
+    }
+  }
 
   async function handleSend() {
     const trimmed = inputValue.trim();
-    if (!trimmed || submitting) return;
-    if (!canSteer || !activeRunId) {
-      message.info("当前子代理已结束，后续将支持直接续聊");
+    if ((!trimmed && attachments.length === 0) || submitting || sessionArchived || !effectiveThreadId) return;
+
+    if (canSteer && activeRunId) {
+      if (!trimmed) {
+        message.info("执行中补充信息请输入文字内容");
+        return;
+      }
+      setSubmitting(true);
+      try {
+        await steerRun(activeRunId, trimmed);
+        setInputValue("");
+        message.success("已实时补充给执行中的助手");
+        void loadDetail(effectiveThreadId, undefined, true);
+      } catch (failure) {
+        message.error(failure instanceof Error ? failure.message : "发送补充信息失败");
+      } finally {
+        setSubmitting(false);
+      }
       return;
     }
-    setSubmitting(true);
-    try {
-      await steerRun(activeRunId, trimmed);
+
+    const contentToSend = trimmed || "请查看我上传的附件并继续处理。";
+    const filesToSend = attachments;
+
+    if (mainRunActive) {
+      setPendingByThread((prev) => {
+        const existing = prev[effectiveThreadId];
+        return {
+          ...prev,
+          [effectiveThreadId]: existing
+            ? {
+                text: `${existing.text}\n${contentToSend}`,
+                attachments: [...existing.attachments, ...filesToSend],
+              }
+            : { text: contentToSend, attachments: filesToSend },
+        };
+      });
       setInputValue("");
-      message.success("已实时补充给执行中的助手");
-      if (effectiveThreadId) void loadDetail(effectiveThreadId, undefined, true);
-    } catch (failure) {
-      message.error(failure instanceof Error ? failure.message : "发送补充信息失败");
-    } finally {
-      setSubmitting(false);
+      setAttachments([]);
+      message.info("已加入排队，主控本轮汇总完成后将自动发送");
+      return;
     }
+
+    setInputValue("");
+    setAttachments([]);
+    await dispatchDirectTurn(effectiveThreadId, contentToSend, filesToSend);
   }
 
   async function handleCancel() {
@@ -165,6 +421,22 @@ export default function SubagentWorkspace({
     || activeSummary?.agent_name
     || "子代理协作";
 
+  const showOptimisticTurn = Boolean(
+    optimisticTurn
+    && optimisticTurn.threadId === effectiveThreadId
+    && !detail?.turns.some((item) => item.run_id === optimisticTurn.runId),
+  );
+
+  const composerDisabled = sessionArchived || !effectiveThreadId;
+  const sendLabel = canSteer ? "补充发送" : mainRunActive ? "排队发送" : "继续发送";
+  const composerPlaceholder = sessionArchived
+    ? "当前对话已归档，取消归档后可继续沟通"
+    : canSteer
+      ? "执行中可随时补充信息或调整要求，Enter 发送…"
+      : mainRunActive
+        ? "主控助手正在汇总，现在发送会自动排队并在汇总后继续…"
+        : "继续和这位助手深入沟通，它会完整记住上面的讨论，Enter 发送…";
+
   const content = (
     <div className="subagent-workspace" aria-label="子代理协作工作区">
       <header className="subagent-workspace-header">
@@ -177,13 +449,26 @@ export default function SubagentWorkspace({
             </Tag>
           )}
         </div>
-        <Button
-          type="text"
-          size="small"
-          icon={<X size={16} />}
-          aria-label="关闭子代理面板"
-          onClick={onClose}
-        />
+        <div className="subagent-workspace-header-actions">
+          {activeSummary && isThreadIdle && !sessionArchived && onBringToMain && (
+            <Tooltip title="将汇总提示填入主对话输入框，方便主控助手结合最新结论继续">
+              <Button
+                size="small"
+                icon={<CornerUpLeft size={13} />}
+                onClick={() => onBringToMain(activeSummary)}
+              >
+                带回主对话汇总
+              </Button>
+            </Tooltip>
+          )}
+          <Button
+            type="text"
+            size="small"
+            icon={<X size={16} />}
+            aria-label="关闭子代理面板"
+            onClick={onClose}
+          />
+        </div>
       </header>
 
       {threads.length > 0 && (
@@ -193,8 +478,9 @@ export default function SubagentWorkspace({
             const liveItem = Object.values(liveSubagents).find(
               (s) => s.run.thread_id === item.thread_id || s.run.id === item.latest_run_id,
             );
-            const tabState = liveItem?.run.state ?? item.latest_state;
-            const tabInterrupt = liveItem?.run.interrupt_kind ?? item.interrupt_kind;
+            const tabDirect = directRun?.thread_id === item.thread_id ? directRun : null;
+            const tabState = tabDirect?.state ?? liveItem?.run.state ?? item.latest_state;
+            const tabInterrupt = tabDirect?.interrupt_kind ?? liveItem?.run.interrupt_kind ?? item.interrupt_kind;
             const needsAttn = tabState === "interrupted" && tabInterrupt !== "delegation";
             const label = item.display_name || item.agent_name || "临时子代理";
             return (
@@ -227,25 +513,32 @@ export default function SubagentWorkspace({
         ) : (
           <div className="subagent-workspace-turns">
             {detail.turns.map((turn) => {
+              const isDirectForTurn = directRun?.id === turn.run_id;
               const liveTurn = liveSubagents[turn.run_id];
-              const turnState = liveTurn?.run.state ?? turn.state;
-              const turnInterrupt = liveTurn?.run.interrupt_kind ?? turn.interrupt_kind;
+              const turnState = isDirectForTurn ? directRun.state : (liveTurn?.run.state ?? turn.state);
+              const turnInterrupt = isDirectForTurn
+                ? directRun.interrupt_kind
+                : (liveTurn?.run.interrupt_kind ?? turn.interrupt_kind);
               const isTurnActive = !isTerminalRunState(turnState);
               const needsInterrupt = turnState === "interrupted" && turnInterrupt !== "delegation";
-              const process = liveTurn
-                ? liveTurn.process
-                : processFromFrames(
-                    turn.frames,
-                    {
-                      state: turn.state,
-                      failure_code: turn.failure_code,
-                      task_list: turn.task_list ?? undefined,
-                    },
-                    isTurnActive,
-                  );
-              const answer = liveTurn
-                ? processAnswer(liveTurn.process) || turn.answer
-                : turn.answer || turn.partial_content || "";
+              const process = isDirectForTurn
+                ? directSnapshot.process
+                : liveTurn
+                  ? liveTurn.process
+                  : processFromFrames(
+                      turn.frames,
+                      {
+                        state: turn.state,
+                        failure_code: turn.failure_code,
+                        task_list: turn.task_list ?? undefined,
+                      },
+                      isTurnActive,
+                    );
+              const answer = isDirectForTurn
+                ? processAnswer(directSnapshot.process) || turn.answer
+                : liveTurn
+                  ? processAnswer(liveTurn.process) || turn.answer
+                  : turn.answer || turn.partial_content || "";
               const timeLabel = formatTime(turn.created_at);
               return (
                 <section key={turn.run_id} className="subagent-turn">
@@ -286,7 +579,14 @@ export default function SubagentWorkspace({
                     {turn.failure_code && (
                       <div className="sessions-subagent-error">{runFailureMessage(turn.failure_code)}</div>
                     )}
-                    {liveTurn ? (
+                    {isDirectForTurn ? (
+                      <RunToolResults
+                        key={`${turn.run_id}:${directSnapshot.resourceTick}`}
+                        runId={turn.run_id}
+                        active={isTurnActive}
+                        allArtifacts
+                      />
+                    ) : liveTurn ? (
                       <RunToolResults
                         key={`${turn.run_id}:${liveTurn.resourceTick}`}
                         runId={turn.run_id}
@@ -300,23 +600,113 @@ export default function SubagentWorkspace({
                 </section>
               );
             })}
+
+            {showOptimisticTurn && optimisticTurn && directRun && (
+              <section key={optimisticTurn.runId} className="subagent-turn">
+                <div className="subagent-turn-input">
+                  <div className="subagent-turn-meta">
+                    <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                      {triggerSourceLabel("user_direct")}
+                    </Tag>
+                    {formatTime(optimisticTurn.createdAt) && (
+                      <time dateTime={optimisticTurn.createdAt}>{formatTime(optimisticTurn.createdAt)}</time>
+                    )}
+                  </div>
+                  <div className="subagent-turn-input-text">{optimisticTurn.text}</div>
+                  {optimisticTurn.attachments.length > 0 && (
+                    <MessageFiles
+                      files={optimisticTurn.attachments.map((item) => ({
+                        artifact_id: item.id,
+                        filename: item.filename,
+                        available: true,
+                      }))}
+                    />
+                  )}
+                </div>
+                <div className="subagent-turn-output">
+                  <div className="subagent-turn-meta">
+                    <strong>{detail.agent_name || detail.display_name || "子代理"}</strong>
+                    <Tag color={runStateTone(directRun.state)} style={{ marginInlineEnd: 0 }}>
+                      {runStateLabel(directRun.state, directRun.interrupt_kind)}
+                    </Tag>
+                  </div>
+                  {directRun.state === "interrupted" && directRun.interrupt_kind !== "delegation" && (
+                    <RunInterruptPanel
+                      runId={directRun.id}
+                      onRefreshRun={() => {
+                        onRefreshParent();
+                        if (effectiveThreadId) void loadDetail(effectiveThreadId, undefined, true);
+                      }}
+                    />
+                  )}
+                  <RunActivity
+                    state={directSnapshot.process}
+                    active={!isTerminalRunState(directRun.state)}
+                    defaultExpanded
+                  />
+                  {processAnswer(directSnapshot.process) && (
+                    <div className="subagent-turn-answer">
+                      <MessageContent
+                        text={processAnswer(directSnapshot.process)}
+                        streaming={!isTerminalRunState(directRun.state)}
+                        runId={directRun.id}
+                      />
+                    </div>
+                  )}
+                  <RunToolResults
+                    key={`${directRun.id}:${directSnapshot.resourceTick}`}
+                    runId={directRun.id}
+                    active={!isTerminalRunState(directRun.state)}
+                    allArtifacts
+                  />
+                </div>
+              </section>
+            )}
           </div>
         )}
       </div>
 
       <footer className="subagent-workspace-composer">
+        {queuedForThread && effectiveThreadId && (
+          <div className="subagent-workspace-queue" role="status">
+            <span className="subagent-workspace-queue-text" title={queuedForThread.text}>
+              已排队，待主控本轮汇总完成后自动发送：{queuedForThread.text}
+            </span>
+            <Button
+              type="text"
+              size="small"
+              onClick={() =>
+                setPendingByThread((prev) => {
+                  const next = { ...prev };
+                  delete next[effectiveThreadId];
+                  return next;
+                })
+              }
+            >
+              取消
+            </Button>
+          </div>
+        )}
+
         <div className="subagent-workspace-composer-box">
+          {attachments.length > 0 && (
+            <div className="sessions-attachments">
+              {attachments.map((item) => (
+                <Tag
+                  key={item.id}
+                  closable
+                  onClose={() => setAttachments((prev) => prev.filter((a) => a.id !== item.id))}
+                >
+                  {item.filename}
+                </Tag>
+              ))}
+            </div>
+          )}
           <Input.TextArea
             value={inputValue}
             autoSize={{ minRows: 1, maxRows: 4 }}
-            disabled={!canSteer}
-            placeholder={
-              canSteer
-                ? "执行中可随时补充信息或调整要求，Enter 发送…"
-                : mainRunActive
-                  ? "主控助手正在汇总，本轮结束后可继续沟通"
-                  : "当前子代理已完成"
-            }
+            disabled={composerDisabled}
+            placeholder={composerPlaceholder}
             onChange={(event) => setInputValue(event.target.value)}
             onPressEnter={(event) => {
               if (!event.shiftKey && !event.nativeEvent.isComposing) {
@@ -325,28 +715,55 @@ export default function SubagentWorkspace({
               }
             }}
           />
-          <div className="subagent-workspace-composer-actions">
-            {canSteer && (
+          <div className="subagent-workspace-composer-bar">
+            <div className="subagent-workspace-composer-tools">
+              <input
+                ref={fileInputRef}
+                type="file"
+                hidden
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = "";
+                  if (file) void handleUploadFile(file);
+                }}
+              />
+              {!canSteer && (
+                <Tooltip title="上传附件给当前子代理">
+                  <Button
+                    type="text"
+                    size="small"
+                    icon={<Paperclip size={14} />}
+                    loading={uploading}
+                    disabled={composerDisabled}
+                    aria-label="上传附件"
+                    onClick={() => fileInputRef.current?.click()}
+                  />
+                </Tooltip>
+              )}
+            </div>
+            <div className="subagent-workspace-composer-actions">
+              {canSteer && (
+                <Button
+                  danger
+                  size="small"
+                  icon={<Square size={12} />}
+                  loading={cancelling}
+                  onClick={() => void handleCancel()}
+                >
+                  停止
+                </Button>
+              )}
               <Button
-                danger
+                type="primary"
                 size="small"
-                icon={<Square size={12} />}
-                loading={cancelling}
-                onClick={() => void handleCancel()}
+                icon={<Send size={13} />}
+                loading={submitting}
+                disabled={composerDisabled || (!inputValue.trim() && attachments.length === 0)}
+                onClick={() => void handleSend()}
               >
-                停止
+                {sendLabel}
               </Button>
-            )}
-            <Button
-              type="primary"
-              size="small"
-              icon={<Send size={13} />}
-              loading={submitting}
-              disabled={!canSteer || !inputValue.trim()}
-              onClick={() => void handleSend()}
-            >
-              补充发送
-            </Button>
+            </div>
           </div>
         </div>
       </footer>

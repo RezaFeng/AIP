@@ -2,25 +2,30 @@
 """子代理全过程透视、工具脱敏预览、运行中引导投影与子代理线程只读/交互接口测试。"""
 
 from datetime import timedelta
+import json
 from pathlib import Path
 from uuid import uuid4
 
+from langchain_core.messages import AIMessage
 import pytest
 
 from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptKind, RunCallKind, RunEventType, RunState, RunTriggerSource
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent
+from app.services.harness.engine import execute_text_run
 from app.services.runs.events import append_reasoning_delta, append_text_delta, append_tool_event
 from app.services.runs.lifecycle import claim_run, complete_run, create_run, enqueue_run_steering
 from app.services.runs.streaming.ag_ui import RunProjection
+from app.services.sessions.delegation import make_read_delivery_tool, make_send_message_to_subagent_tool
 from app.services.tools.execution import (
     build_tool_event_preview,
     extract_stored_result_artifact_id,
     summarize_tool_call_activity,
 )
+from app.services.tools.registry import ToolContext
 from tests.support.ag_ui import validate_frames
-from tests.support.models import seed_model
+from tests.support.models import ResilientScriptedChatModel, seed_model
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 _USERS = (
@@ -297,3 +302,280 @@ async def test_subagent_threads_read_apis_and_steering_projection(tmp_path: Path
         assert forbidden_list.status_code == 404
         forbidden_detail = await client.get(f"/api/v2/sessions/{session_id}/subagents/{shared_thread_id}", headers=other_headers)
         assert forbidden_detail.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_user_direct_subagent_run_validation_idempotency_and_checkpoint_memory(tmp_path: Path) -> None:
+    checkpoint = tmp_path / "checkpoints.db"
+    async with _env(tmp_path) as env:
+        client = env.client
+        owner_headers = env.auth("sub-owner")
+
+        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "子代理直连续聊"})
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+
+        main1_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "请帮我审合同"},
+        )
+        assert main1_resp.status_code == 201
+        main1_id = main1_resp.json()["id"]
+
+        async with env.sessions.begin() as db:
+            main1 = await claim_run(db, main1_id)
+            assert main1.lease_token is not None
+            child1 = await create_run(
+                db,
+                2,
+                session_id=session_id,
+                parent_run_id=main1_id,
+                thread_id=None,
+                display_name="合同条款核查",
+                model_id=1,
+                input_text="核查违约条款",
+                request_key=f"sub-direct-c1-{uuid4().hex[:8]}",
+            )
+            shared_thread_id = child1.thread_id
+            child1_id = child1.id
+
+        # 先真实执行子代理第 1 轮，写入 LangGraph checkpoint 记忆
+        turn1_model = ResilientScriptedChatModel(
+            responses=[AIMessage(content="已核查违约金上限 20%。")],
+            seen_messages=[],
+        )
+        ran1 = await execute_text_run(env.sessions, child1_id, turn1_model, checkpoint)
+        assert ran1.state == RunState.COMPLETED, ran1.failure_code
+
+        # 主控运行未结束时直接向子代理发消息应返回 409 BUSY
+        busy_main = await client.post(
+            f"/api/v2/sessions/{session_id}/subagents/{shared_thread_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "主控未结束时的追问"},
+        )
+        assert busy_main.status_code == 409
+
+        # 结束主控第 1 轮
+        async with env.sessions.begin() as db:
+            await complete_run(db, main1_id, main1.lease_token, final_text="首轮汇总完成。")
+
+        # 主控空闲后，用户直接向子代理发第 2 轮（校验幂等重放、幂等冲突与并发忙碌拦截）
+        idem_key = str(uuid4())
+        direct_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/subagents/{shared_thread_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": idem_key},
+            json={"input_text": "再核对一下第 12 条管辖仲裁条款"},
+        )
+        assert direct_resp.status_code == 201, direct_resp.text
+        direct_run = direct_resp.json()
+        assert direct_run["thread_id"] == shared_thread_id
+        assert direct_run["trigger_source"] == RunTriggerSource.USER_DIRECT.value
+
+        replay = await client.post(
+            f"/api/v2/sessions/{session_id}/subagents/{shared_thread_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": idem_key},
+            json={"input_text": "再核对一下第 12 条管辖仲裁条款"},
+        )
+        assert replay.status_code == 201
+        assert replay.json()["id"] == direct_run["id"]
+
+        mismatch = await client.post(
+            f"/api/v2/sessions/{session_id}/subagents/{shared_thread_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": idem_key},
+            json={"input_text": "不同的请求内容"},
+        )
+        assert mismatch.status_code == 409
+
+        busy_sub = await client.post(
+            f"/api/v2/sessions/{session_id}/subagents/{shared_thread_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "重复并发追问"},
+        )
+        assert busy_sub.status_code == 409
+
+        # 真实执行子代理第 2 轮，确认完整继承第 1 轮对话记忆
+        turn2_model = ResilientScriptedChatModel(
+            responses=[AIMessage(content="第 12 条约定了上海国际经济贸易仲裁委员会。")],
+            seen_messages=[],
+        )
+        ran2 = await execute_text_run(env.sessions, direct_run["id"], turn2_model, checkpoint)
+        assert ran2.state == RunState.COMPLETED, ran2.failure_code
+        assert len(turn2_model.seen_messages) == 1
+        seen_text = "\n".join(str(msg.content) for msg in turn2_model.seen_messages[0])
+        assert "核查违约条款" in seen_text
+        assert "已核查违约金上限 20%。" in seen_text
+        assert "再核对一下第 12 条管辖仲裁条款" in seen_text
+
+
+@pytest.mark.anyio
+async def test_cross_turn_lead_send_message_and_read_delivery(tmp_path: Path) -> None:
+    async with _env(tmp_path) as env:
+        client = env.client
+        owner_headers = env.auth("sub-owner")
+
+        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "跨轮子代理复用"})
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+
+        main1_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "第 1 轮审计"},
+        )
+        assert main1_resp.status_code == 201
+        main1_id = main1_resp.json()["id"]
+
+        async with env.sessions.begin() as db:
+            main1 = await claim_run(db, main1_id)
+            assert main1.lease_token is not None
+            child1 = await create_run(
+                db,
+                2,
+                session_id=session_id,
+                parent_run_id=main1_id,
+                thread_id=None,
+                display_name="财务核查员",
+                model_id=1,
+                input_text="核查凭证",
+                request_key=f"cross-c1-{uuid4().hex[:8]}",
+            )
+            child1_id = child1.id
+            shared_thread_id = child1.thread_id
+            child1 = await claim_run(db, child1_id)
+            assert child1.lease_token is not None
+            await complete_run(db, child1_id, child1.lease_token, final_text="初版审计结论：发现 2 处异常。")
+            await complete_run(db, main1_id, main1.lease_token, final_text="首轮汇总完毕。")
+
+        # 开启主控第 2 轮，验证跨父轮 read_delivery 与 send_message_to_subagent(thread_id=...)
+        main2_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "第 2 轮复核"},
+        )
+        assert main2_resp.status_code == 201
+        main2_id = main2_resp.json()["id"]
+
+        async with env.sessions.begin() as db:
+            main2 = await claim_run(db, main2_id)
+            assert main2.lease_token is not None
+            main2_lease = main2.lease_token
+
+        tool_ctx = ToolContext(
+            sessions=env.sessions,
+            run_id=main2_id,
+            owner_id=2,
+            lease_token=main2_lease,
+        )
+        read_delivery = make_read_delivery_tool(tool_ctx)
+        send_message = make_send_message_to_subagent_tool(tool_ctx)
+
+        delivered = await read_delivery.ainvoke({"run_id": child1_id})
+        assert "初版审计结论：发现 2 处异常。" in delivered
+
+        follow_up_raw = await send_message.ainvoke(
+            {"thread_id": shared_thread_id, "message": "请进一步核查第 2 处异常的凭证", "wait": False}
+        )
+        follow_up = json.loads(follow_up_raw)
+        assert follow_up["wait"] is False
+        assert follow_up["state"] == RunState.QUEUED.value
+        assert follow_up["thread_id"] == shared_thread_id
+        assert follow_up["previous_run_id"] == child1_id
+
+        async with env.sessions.begin() as db:
+            from sqlalchemy import select
+            from app.core.enums.common import MessageRole
+            from app.models.run import AgentRunMessage
+
+            rows = (
+                await db.scalars(
+                    select(AgentRun)
+                    .where(AgentRun.session_id == session_id, AgentRun.thread_id == shared_thread_id)
+                    .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+                )
+            ).all()
+            assert len(rows) == 2
+            assert rows[1].parent_run_id == main2_id
+            follow_msg = await db.scalar(
+                select(AgentRunMessage.content).where(
+                    AgentRunMessage.run_id == rows[1].id,
+                    AgentRunMessage.role == MessageRole.USER,
+                )
+            )
+            assert follow_msg == "请进一步核查第 2 处异常的凭证"
+
+
+@pytest.mark.anyio
+async def test_lead_run_auto_receives_session_subagent_context(tmp_path: Path) -> None:
+    checkpoint = tmp_path / "checkpoints-context.db"
+    async with _env(tmp_path) as env:
+        client = env.client
+        owner_headers = env.auth("sub-owner")
+
+        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "主控自动感知子代理上下文"})
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+
+        main1_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "请审核合同"},
+        )
+        assert main1_resp.status_code == 201
+        main1_id = main1_resp.json()["id"]
+
+        async with env.sessions.begin() as db:
+            main1 = await claim_run(db, main1_id)
+            assert main1.lease_token is not None
+            child1 = await create_run(
+                db,
+                2,
+                session_id=session_id,
+                parent_run_id=main1_id,
+                thread_id=None,
+                display_name="法务专员",
+                model_id=1,
+                input_text="核查违约金",
+                request_key=f"ctx-c1-{uuid4().hex[:8]}",
+            )
+            shared_thread_id = child1.thread_id
+            child1 = await claim_run(db, child1.id)
+            assert child1.lease_token is not None
+            await complete_run(db, child1.id, child1.lease_token, final_text="违约金上限 20%。")
+
+            child2 = await create_run(
+                db,
+                2,
+                session_id=session_id,
+                parent_run_id=main1_id,
+                thread_id=shared_thread_id,
+                trigger_source=RunTriggerSource.USER_DIRECT.value,
+                display_name="法务专员",
+                model_id=1,
+                input_text="补充核查滞纳金",
+                request_key=f"ctx-c2-{uuid4().hex[:8]}",
+            )
+            child2 = await claim_run(db, child2.id)
+            assert child2.lease_token is not None
+            await complete_run(db, child2.id, child2.lease_token, final_text="用户追问后补充确认：滞纳金按日万分之三计算。")
+            await complete_run(db, main1_id, main1.lease_token, final_text="第 1 轮汇总完成。")
+
+        main2_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "请结合法务专员最新讨论的结论继续汇总。"},
+        )
+        assert main2_resp.status_code == 201
+        main2_id = main2_resp.json()["id"]
+
+        lead_model = ResilientScriptedChatModel(
+            responses=[AIMessage(content="已结合法务专员关于滞纳金按日万分之三的最新结论完成汇总。")],
+            seen_messages=[],
+        )
+        ran_main2 = await execute_text_run(env.sessions, main2_id, lead_model, checkpoint)
+        assert ran_main2.state == RunState.COMPLETED, ran_main2.failure_code
+        assert len(lead_model.seen_messages) == 1
+        seen_text = "\n".join(str(msg.content) for msg in lead_model.seen_messages[0])
+        assert "法务专员" in seen_text
+        assert "滞纳金按日万分之三计算" in seen_text
+        assert "含用户直接补充 1 轮" in seen_text

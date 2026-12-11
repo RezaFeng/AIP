@@ -32,6 +32,7 @@ from app.schemas.agent_session import (
     SessionMessagesPageOut,
     SessionRunCreateIn,
     SessionRunSubmitIn,
+    SubagentRunSubmitIn,
     SubagentRunSummaryOut,
     SubagentThreadDetailOut,
     SubagentThreadSummaryOut,
@@ -57,6 +58,7 @@ from app.services.runs.streaming.ag_ui import (
 )
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.runs.streaming.sse import build_run_stream, get_authorized_run
+from app.services.sessions.delegation import create_user_subagent_run
 from app.services.sessions.execution import create_session_run
 from app.services.sessions.service import get_visible_session
 from app.services.tools.approval import session_policy_output
@@ -686,6 +688,51 @@ async def submit_session_run(
             db,
             after=0,
             include_children=True,
+            redis_enabled=redis_enabled,
+        )
+        response.headers["X-Y-Point-Run-ID"] = run.id
+        response.headers["X-Y-Point-After"] = "0"
+        return response
+    return RunOut.from_run(run, event_seq)
+
+
+async def submit_subagent_run(
+    session: AgentSession,
+    thread_id: str,
+    body: SubagentRunSubmitIn,
+    request: Request,
+    actor: Admin,
+    db: AsyncSession,
+    *,
+    idempotency_key: str,
+    artifact_settings: ArtifactStorageSettings | None = None,
+    mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+    redis_enabled: bool = False,
+) -> StreamingResponse | RunOut:
+    """用户在子代理线程内直接发起新一轮对话：Accept: text/event-stream 直接开 SSE 流，否则返回 RunOut。"""
+    run = await create_user_subagent_run(
+        db,
+        session,
+        thread_id,
+        body,
+        actor,
+        idempotency_key=idempotency_key,
+        artifact_settings=artifact_settings,
+        mcp_settings=mcp_settings,
+        run_settings=run_settings,
+        redis_enabled=redis_enabled,
+    )
+    event_seq = await get_event_seq(db, run.id)
+    accept = (request.headers.get("accept") or "").lower()
+    if "text/event-stream" in accept:
+        response = await build_run_stream(
+            run.id,
+            request,
+            actor,
+            db,
+            after=0,
+            include_children=False,
             redis_enabled=redis_enabled,
         )
         response.headers["X-Y-Point-Run-ID"] = run.id

@@ -20,6 +20,7 @@ from app.schemas.agent_session import (
     SessionPageOut,
     SessionRunSubmitIn,
     SessionUpdateIn,
+    SubagentRunSubmitIn,
     SubagentThreadDetailOut,
     SubagentThreadSummaryOut,
 )
@@ -29,6 +30,7 @@ from app.services.sessions.protocol import (
     load_session_messages_page,
     load_subagent_thread_detail,
     submit_session_run,
+    submit_subagent_run,
 )
 from app.services.sessions.service import (
     create_agent_session,
@@ -207,6 +209,44 @@ async def get_session_subagent_detail_route(
 ) -> SubagentThreadDetailOut:
     session = await get_visible_session(db, session_id, actor.id)
     return await load_subagent_thread_detail(db, session, thread_id, actor.id)
+
+
+@router.post(
+    "/{session_id}/subagents/{thread_id}/runs",
+    response_model=RunOut,
+    status_code=201,
+    responses={200: {"description": "当请求头 Accept 包含 text/event-stream 时直接返回子代理 SSE 事件流", "content": {"text/event-stream": {}}}},
+    summary="在既有子代理线程中由用户直接发起新一轮对话（支持 JSON 201 或 SSE 流式返回）",
+)
+async def submit_session_subagent_run_route(
+    session_id: str,
+    thread_id: str,
+    body: SubagentRunSubmitIn,
+    request: Request,
+    response: Response,
+    idempotency_key: str = Depends(require_idempotency_key),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+):
+    cfg = get_config()
+    session = await get_visible_session(db, session_id, actor.id)
+    result = await submit_subagent_run(
+        session,
+        thread_id,
+        body,
+        request,
+        actor,
+        db,
+        idempotency_key=idempotency_key,
+        artifact_settings=cfg.to_artifact_settings(),
+        mcp_settings=cfg.to_mcp_settings(),
+        run_settings=cfg.to_run_runtime_settings(),
+        redis_enabled=cfg.REDIS_ENABLED,
+    )
+    if isinstance(result, StreamingResponse):
+        return result
+    set_etag(response, result.version)
+    return result
 
 
 @router.post("/{session_id}/attachments/validate", response_model=SessionAttachmentValidateOut, summary="按会话生效模型校验本轮附件配额")
