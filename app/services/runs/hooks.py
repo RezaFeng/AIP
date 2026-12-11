@@ -26,6 +26,10 @@ class InterruptPersistedListener(Protocol):
     async def __call__(self, db: AsyncSession, interrupt: RunInterrupt) -> None: ...
 
 
+class InterruptResolvedListener(Protocol):
+    async def __call__(self, db: AsyncSession, run: AgentRun, interrupt: RunInterrupt) -> None: ...
+
+
 class RunAccessGuard(Protocol):
     async def __call__(self, db: AsyncSession, run: AgentRun, actor_id: int) -> bool: ...
 
@@ -99,6 +103,7 @@ _RUN_CLAIM_GUARDS: dict[str, RunClaimGuard] = {}
 _RUN_STATE_LISTENERS: dict[str, RunStateListener] = {}
 _RUN_DISPATCH_FILTERS: dict[str, RunDispatchFilter] = {}
 _INTERRUPT_PERSISTED_LISTENERS: dict[str, InterruptPersistedListener] = {}
+_INTERRUPT_RESOLVED_LISTENERS: dict[str, InterruptResolvedListener] = {}
 _RUN_ACCESS_GUARDS: dict[str, RunAccessGuard] = {}
 _RUN_COMPLETION_GUARDS: dict[str, RunCompletionGuard] = {}
 _RUN_COMPLETION_HOOKS: dict[str, RunCompletionHook] = {}
@@ -148,6 +153,18 @@ def register_interrupt_persisted_listener(name: str, listener: InterruptPersiste
 
 def iter_interrupt_persisted_listeners() -> tuple[InterruptPersistedListener, ...]:
     return tuple(_INTERRUPT_PERSISTED_LISTENERS.values())
+
+
+def register_interrupt_resolved_listener(name: str, listener: InterruptResolvedListener) -> None:
+    _INTERRUPT_RESOLVED_LISTENERS[name] = listener
+
+
+def unregister_interrupt_resolved_listener(name: str) -> None:
+    _INTERRUPT_RESOLVED_LISTENERS.pop(name, None)
+
+
+def iter_interrupt_resolved_listeners() -> tuple[InterruptResolvedListener, ...]:
+    return tuple(_INTERRUPT_RESOLVED_LISTENERS.values())
 
 
 def register_run_access_guard(name: str, guard: RunAccessGuard) -> None:

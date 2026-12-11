@@ -4155,6 +4155,18 @@ export interface components {
              */
             run_id?: string | null;
             /**
+             * Pending Interrupt Run Id
+             * @description 当前待人工处理的中断所属运行 ID（主运行或委派子运行）
+             * @example null
+             */
+            pending_interrupt_run_id?: string | null;
+            /**
+             * Pending Interrupt Kind
+             * @description 当前待人工处理的中断类型：tool_approval / user_question
+             * @example null
+             */
+            pending_interrupt_kind?: string | null;
+            /**
              * Result Summary
              * @description 助手最终输出摘要
              * @example 今日共整理 5 条行业动态...

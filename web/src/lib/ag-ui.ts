@@ -391,8 +391,11 @@ export function observeProcess(
   let syncScheduled = false;
   let syncSeq = 0;
   let lastAppliedSyncSeq = 0;
+  let syncedThroughSeq = 0;
   let terminalFrameSeen = false;
   let terminalRunDelivered = false;
+  let terminalSyncAttempts = 0;
+  const MAX_TERMINAL_SYNC_ATTEMPTS = 10;
   const controller = new AbortController();
 
   const stopOnDenied = () => {
@@ -408,9 +411,14 @@ export function observeProcess(
       if (token < lastAppliedSyncSeq) return;
       lastAppliedSyncSeq = token;
     }
+    if (typeof run.event_seq === "number" && Number.isFinite(run.event_seq)) {
+      syncedThroughSeq = Math.max(syncedThroughSeq, run.event_seq);
+    }
     if (isTerminalRunState(run.state)) {
       terminalRunDelivered = true;
+      terminalSyncAttempts = 0;
       window.clearTimeout(syncRetryTimer);
+      callbacks.onConnection?.(false);
     }
     callbacks.onRun(run);
   };
@@ -423,7 +431,13 @@ export function observeProcess(
       const run = await getRun(runId, controller.signal);
       applyRunSnapshot(run, token);
       if (active && terminalFrameSeen && !terminalRunDelivered) {
-        syncRetryTimer = window.setTimeout(() => void syncRun(), 500);
+        if (terminalSyncAttempts < MAX_TERMINAL_SYNC_ATTEMPTS) {
+          terminalSyncAttempts += 1;
+          const delayMs = Math.min(15_000, 500 * 2 ** Math.min(terminalSyncAttempts - 1, 5));
+          syncRetryTimer = window.setTimeout(() => void syncRun(), delayMs);
+        } else {
+          callbacks.onConnection?.(true);
+        }
       }
     } catch (error) {
       if (!active) return;
@@ -432,7 +446,12 @@ export function observeProcess(
         return;
       }
       if (terminalFrameSeen && !terminalRunDelivered) {
-        syncRetryTimer = window.setTimeout(() => void syncRun(), 1000);
+        callbacks.onConnection?.(true);
+        if (terminalSyncAttempts < MAX_TERMINAL_SYNC_ATTEMPTS) {
+          terminalSyncAttempts += 1;
+          const delayMs = Math.min(15_000, 1000 * 2 ** Math.min(terminalSyncAttempts - 1, 4));
+          syncRetryTimer = window.setTimeout(() => void syncRun(), delayMs);
+        }
       }
     }
   };
@@ -523,16 +542,18 @@ export function observeProcess(
           }
           const frame = readFrame(message.id || "", message.data);
           apply(frame);
-          if (
-            frame.event.type === "RUN_STARTED"
-            || frame.event.type === "RUN_FINISHED"
-            || frame.event.type === "RUN_ERROR"
-          ) {
-            scheduleRunSync();
-          }
-          if (isTerminalProtocolEvent(frame.event)) {
+          const isTerminal = isTerminalProtocolEvent(frame.event);
+          if (isTerminal) {
             finished = true;
             terminalFrameSeen = true;
+          }
+          if (
+            (frame.event.type === "RUN_STARTED"
+              || frame.event.type === "RUN_FINISHED"
+              || frame.event.type === "RUN_ERROR")
+            && (frame.sequence > syncedThroughSeq || (isTerminal && !terminalRunDelivered))
+          ) {
+            scheduleRunSync();
           }
         },
       });

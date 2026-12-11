@@ -199,6 +199,16 @@ class AutomationDispatchOut(BaseModel):
     error_message: str | None = Field(default=None, description="脱敏错误或跳过说明", examples=[None])
     session_id: str | None = Field(default=None, description="关联执行会话 ID", examples=["770e8400-e29b-41d4-a716-446655440000"])
     run_id: str | None = Field(default=None, description="关联标准 Run ID", examples=["880e8400-e29b-41d4-a716-446655440000"])
+    pending_interrupt_run_id: str | None = Field(
+        default=None,
+        description="当前待人工处理的中断所属运行 ID（主运行或委派子运行）",
+        examples=[None],
+    )
+    pending_interrupt_kind: str | None = Field(
+        default=None,
+        description="当前待人工处理的中断类型：tool_approval / user_question",
+        examples=[None],
+    )
     result_summary: str | None = Field(default=None, description="助手最终输出摘要", examples=["今日共整理 5 条行业动态..."])
     is_read: bool = Field(description="用户在站内收件箱是否已读", examples=[False])
 

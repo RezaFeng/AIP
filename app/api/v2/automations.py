@@ -217,7 +217,13 @@ async def delete_automation_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
-    await delete_automation(db, automation_id, actor.id, expected_version=expected_version)
+    await delete_automation(
+        db,
+        automation_id,
+        actor.id,
+        expected_version=expected_version,
+        redis_enabled=get_config().REDIS_ENABLED,
+    )
     return Response(status_code=204)
 
 

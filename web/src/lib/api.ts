@@ -1983,15 +1983,19 @@ export const triggerAutomationNow = async (id: string, idempotencyKey: string): 
   return res;
 };
 
-export const previewAutomationSchedule = (payload: {
-  trigger_type: AutomationTriggerType;
-  trigger_config: Record<string, unknown>;
-  timezone: string;
-  count?: number;
-}): Promise<AutomationSchedulePreview> =>
+export const previewAutomationSchedule = (
+  payload: {
+    trigger_type: AutomationTriggerType;
+    trigger_config: Record<string, unknown>;
+    timezone: string;
+    count?: number;
+  },
+  signal?: AbortSignal,
+): Promise<AutomationSchedulePreview> =>
   request("/automations/schedule-preview", {
     method: "POST",
     body: JSON.stringify(payload),
+    signal,
   });
 
 export const rotateAutomationWebhookSecret = (id: string, version: number): Promise<WebhookSecretRotateResult> =>

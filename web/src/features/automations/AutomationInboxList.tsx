@@ -42,7 +42,15 @@ const AUTOMATION_SCOPE_LABELS: Partial<Record<SessionApprovalScope, string>> = {
   all: "永久授权此自动化免批全部已选工具",
 };
 
-function InlineApprovalBox({ runId, onResolved }: { runId: string; onResolved: () => void }) {
+function InlineApprovalBox({
+  runId,
+  isSubagent = false,
+  onResolved,
+}: {
+  runId: string;
+  isSubagent?: boolean;
+  onResolved: () => void;
+}) {
   const { message } = AntApp.useApp();
   const [interrupt, setInterrupt] = useState<RunInterrupt | null>(null);
   const [loading, setLoading] = useState(true);
@@ -55,8 +63,10 @@ function InlineApprovalBox({ runId, onResolved }: { runId: string; onResolved: (
     setLoadError(null);
     getRunInterrupt(runId, controller.signal)
       .then((item) => {
-        if (!controller.signal.aborted && item.state === "pending") {
+        if (!controller.signal.aborted && item.state === "pending" && item.kind === "tool_approval") {
           setInterrupt(item);
+        } else if (!controller.signal.aborted) {
+          setInterrupt(null);
         }
       })
       .catch((err) => {
@@ -107,12 +117,19 @@ function InlineApprovalBox({ runId, onResolved }: { runId: string; onResolved: (
   }
 
   return (
-    <ToolApprovalCard
-      interrupt={interrupt}
-      busy={busy}
-      scopeLabelOverrides={AUTOMATION_SCOPE_LABELS}
-      onSubmit={handleSubmit}
-    />
+    <div>
+      {isSubagent && (
+        <Text type="secondary" style={{ display: "block", fontSize: 12, marginBottom: 6 }}>
+          来自委派子代理的操作确认
+        </Text>
+      )}
+      <ToolApprovalCard
+        interrupt={interrupt}
+        busy={busy}
+        scopeLabelOverrides={AUTOMATION_SCOPE_LABELS}
+        onSubmit={handleSubmit}
+      />
+    </div>
   );
 }
 
@@ -222,8 +239,21 @@ export default function AutomationInboxList({
               </Text>
             )}
 
-            {item.dispatch_state === "waiting_approval" && item.run_id && (
-              <InlineApprovalBox runId={item.run_id} onResolved={onRefresh} />
+            {item.dispatch_state === "waiting_approval" &&
+              item.pending_interrupt_kind === "tool_approval" &&
+              item.pending_interrupt_run_id && (
+                <InlineApprovalBox
+                  runId={item.pending_interrupt_run_id}
+                  isSubagent={item.pending_interrupt_run_id !== item.run_id}
+                  onResolved={onRefresh}
+                />
+              )}
+            {item.dispatch_state === "waiting_approval" && item.pending_interrupt_kind === "user_question" && (
+              <Alert
+                type="info"
+                showIcon
+                message="该自动化运行正在等待您回答问题，请点击上方「进入对话追问」完成回复。"
+              />
             )}
           </div>
         );

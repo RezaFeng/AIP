@@ -73,11 +73,13 @@ function parseTimeOfDay(timeOfDay: string): { hour: number; minute: number } {
   return { hour, minute };
 }
 
-export function compileScheduleDraft(draft: ScheduleDraft): {
+export type CompiledScheduleSpec = {
   trigger_type: AutomationTriggerType;
   trigger_config: Record<string, unknown>;
   timezone: string;
-} {
+};
+
+export function compileScheduleDraft(draft: ScheduleDraft): CompiledScheduleSpec {
   const { hour, minute } = parseTimeOfDay(draft.timeOfDay);
   switch (draft.preset) {
     case "once":
@@ -215,4 +217,22 @@ export function decompileScheduleDraft(
     preset: "custom_cron",
     cronExpression: expr || base.cronExpression,
   };
+}
+
+export function sameCompiledSchedule(a: CompiledScheduleSpec, b: CompiledScheduleSpec): boolean {
+  if (a.trigger_type !== b.trigger_type || a.timezone !== b.timezone) return false;
+  switch (a.trigger_type) {
+    case "once":
+      return String(a.trigger_config.run_at ?? "") === String(b.trigger_config.run_at ?? "");
+    case "cron":
+      return String(a.trigger_config.expression ?? "").trim() === String(b.trigger_config.expression ?? "").trim();
+    case "interval":
+      return Number(a.trigger_config.every_minutes) === Number(b.trigger_config.every_minutes);
+    case "webhook":
+      return (
+        String(a.trigger_config.auth_mode ?? "") === String(b.trigger_config.auth_mode ?? "")
+        && String(a.trigger_config.header_name ?? "Authorization").trim()
+          === String(b.trigger_config.header_name ?? "Authorization").trim()
+      );
+  }
 }

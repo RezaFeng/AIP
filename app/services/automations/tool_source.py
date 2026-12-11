@@ -308,7 +308,12 @@ def _make_delete_tool(context: ToolContext) -> BaseTool:
     async def _run(automation_id: str) -> str:
         try:
             async with context.sessions() as db:
-                await delete_automation(db, automation_id, context.owner_id)
+                await delete_automation(
+                    db,
+                    automation_id,
+                    context.owner_id,
+                    redis_enabled=context.settings.run.redis_enabled,
+                )
         except CustomException as exc:
             raise ToolException(str(exc.detail)) from None
         return _dump({"deleted": True, "automation_id": automation_id})

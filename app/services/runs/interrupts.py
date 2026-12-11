@@ -11,7 +11,7 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.schemas.ask_user import AskUserQuestionIn, validate_ask_user_answer
 from app.schemas.run import InterruptOut
-from app.services.runs.hooks import iter_interrupt_persisted_listeners
+from app.services.runs.hooks import iter_interrupt_persisted_listeners, iter_interrupt_resolved_listeners
 from app.services.runs.lifecycle import (
     RunConflictError,
     RunNotFoundError,
@@ -414,6 +414,8 @@ async def resolve_interrupt(
     elif next_state == InterruptState.RESOLVED:
         queue_worker_wakeup(db, "interrupt_resolved")
     await db.refresh(interrupt)
+    for listener in iter_interrupt_resolved_listeners():
+        await listener(db, run, interrupt)
     return interrupt
 
 

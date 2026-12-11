@@ -30,6 +30,7 @@ import {
   decompileScheduleDraft,
   defaultScheduleDraft,
   FRIENDLY_TIMEZONES,
+  sameCompiledSchedule,
   WEEKDAY_OPTIONS,
   type ScheduleDraft,
   type SchedulePresetKind,
@@ -127,6 +128,13 @@ export default function AutomationFormDrawer({
   }, [open, editing]);
 
   const compiled = useMemo(() => compileScheduleDraft(schedule), [schedule]);
+  const initialCompiledSchedule = useMemo(
+    () =>
+      editing
+        ? compileScheduleDraft(decompileScheduleDraft(editing.trigger_type, editing.trigger_config, editing.timezone))
+        : null,
+    [editing],
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -143,28 +151,31 @@ export default function AutomationFormDrawer({
       });
       return;
     }
-    let active = true;
+    const controller = new AbortController();
     setPreviewPending(true);
     const timer = window.setTimeout(() => {
-      previewAutomationSchedule({
-        trigger_type: compiled.trigger_type,
-        trigger_config: compiled.trigger_config,
-        timezone: compiled.timezone,
-        count: 3,
-      })
+      previewAutomationSchedule(
+        {
+          trigger_type: compiled.trigger_type,
+          trigger_config: compiled.trigger_config,
+          timezone: compiled.timezone,
+          count: 3,
+        },
+        controller.signal,
+      )
         .then((res) => {
-          if (active) setPreview(res);
+          if (!controller.signal.aborted) setPreview(res);
         })
         .catch(() => {
-          if (active) setPreview(null);
+          if (!controller.signal.aborted) setPreview(null);
         })
         .finally(() => {
-          if (active) setPreviewPending(false);
+          if (!controller.signal.aborted) setPreviewPending(false);
         });
     }, 220);
     return () => {
-      active = false;
       window.clearTimeout(timer);
+      controller.abort();
     };
   }, [open, compiled, schedule.webhookAuthMode]);
 
@@ -200,9 +211,7 @@ export default function AutomationFormDrawer({
         if (maxToolCalls !== (editing.max_tool_calls ?? null)) diff.max_tool_calls = maxToolCalls;
         if (maxTotalTokens !== (editing.max_total_tokens ?? null)) diff.max_total_tokens = maxTotalTokens;
         const scheduleChanged =
-          compiled.trigger_type !== editing.trigger_type
-          || compiled.timezone !== editing.timezone
-          || JSON.stringify(compiled.trigger_config) !== JSON.stringify(editing.trigger_config);
+          initialCompiledSchedule === null || !sameCompiledSchedule(compiled, initialCompiledSchedule);
         if (scheduleChanged) {
           diff.trigger_type = compiled.trigger_type;
           diff.trigger_config = compiled.trigger_config;

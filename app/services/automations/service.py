@@ -22,13 +22,14 @@ from app.core.enums.automation import (
     AutomationTriggerType,
     WebhookAuthMode,
 )
+from app.core.enums.run import InterruptKind, InterruptState
 from app.core.enums.tool import SessionApprovalMode
 from app.core.settings import AutomationSettings
 from app.models.agent import AgentConfig
 from app.models.automation import Automation, AutomationDispatch
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun
+from app.models.run import AgentRun, RunInterrupt
 from app.schemas.automation import (
     AutomationCreateIn,
     AutomationCreateOut,
@@ -60,7 +61,12 @@ from app.services.automations.spec import (
     webhook_secret_hint,
 )
 from app.services.providers.availability import check_model_eligibility
-from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
+from app.services.runs.lifecycle import (
+    TERMINAL_STATES,
+    drain_run_notifications,
+    queue_run_notification,
+    request_cancel,
+)
 from app.services.tools.approval import build_revoked_policy, serialize_policy_tools
 
 WEBHOOK_CALLBACK_PREFIX = "/api/v2/automations/webhooks"
@@ -508,6 +514,10 @@ async def update_automation(
                     updates["pause_reason"] = None
                     updates["consecutive_failures"] = 0
             else:
+                if item.trigger_type == AutomationTriggerType.WEBHOOK.value:
+                    updates["webhook_secret_hash"] = None
+                    updates["webhook_secret_encrypted"] = None
+                    updates["webhook_secret_hint"] = None
                 now = shanghai_now(naive=True)
                 next_at = compute_next_run_at(resolved_type, normalized_cfg, resolved_tz, after_dt=now)
                 if resolved_type == AutomationTriggerType.ONCE and item.state != AutomationState.PAUSED.value and next_at is None:
@@ -600,6 +610,7 @@ async def delete_automation(
     owner_id: int,
     *,
     expected_version: int | None = None,
+    redis_enabled: bool = False,
 ) -> None:
     item = await get_owned_automation(db, automation_id, owner_id)
     target_version = item.version if expected_version is None else expected_version
@@ -628,9 +639,11 @@ async def delete_automation(
         )
     ).all()
     for run_id, run_owner_id in active_runs:
-        await request_cancel(db, run_id, run_owner_id)
+        updated = await request_cancel(db, run_id, run_owner_id)
+        queue_run_notification(db, updated.id, terminal=(updated.state in TERMINAL_STATES))
     audit(db, "automation.deleted", actor_id=owner_id, target_id=item.agent_id, subject=automation_id)
     await db.commit()
+    await drain_run_notifications(db, redis_enabled=redis_enabled)
 
 
 async def rotate_webhook_secret(
@@ -694,7 +707,47 @@ async def revoke_standing_grants(
     return await serialize_automation(db, item)
 
 
-def serialize_dispatch(row: AutomationDispatch, *, automation_name: str) -> AutomationDispatchOut:
+async def find_pending_human_interrupts_by_roots(
+    db: AsyncSession,
+    root_run_ids: Sequence[str],
+) -> dict[str, tuple[str, str]]:
+    """批量查找每个根运行及其委派子运行下待处理的人工中断，优先返回 tool_approval。"""
+    ids = sorted({rid for rid in root_run_ids if rid})
+    if not ids:
+        return {}
+    root_expr = func.coalesce(AgentRun.parent_run_id, AgentRun.id)
+    rows = (
+        await db.execute(
+            select(root_expr, RunInterrupt.run_id, RunInterrupt.kind)
+            .join(AgentRun, AgentRun.id == RunInterrupt.run_id)
+            .where(
+                RunInterrupt.state == InterruptState.PENDING,
+                RunInterrupt.kind != InterruptKind.DELEGATION,
+                or_(
+                    AgentRun.id.in_(ids),
+                    AgentRun.parent_run_id.in_(ids),
+                ),
+            )
+            .order_by(RunInterrupt.create_time.asc(), RunInterrupt.id.asc())
+        )
+    ).all()
+    result: dict[str, tuple[str, str]] = {}
+    for root_id, int_run_id, int_kind in rows:
+        key = str(root_id)
+        kind_str = str(int_kind)
+        existing = result.get(key)
+        if existing is None or (existing[1] != InterruptKind.TOOL_APPROVAL.value and kind_str == InterruptKind.TOOL_APPROVAL.value):
+            result[key] = (str(int_run_id), kind_str)
+    return result
+
+
+def serialize_dispatch(
+    row: AutomationDispatch,
+    *,
+    automation_name: str,
+    pending_interrupt_run_id: str | None = None,
+    pending_interrupt_kind: str | None = None,
+) -> AutomationDispatchOut:
     return AutomationDispatchOut(
         id=row.id,
         automation_id=row.automation_id,
@@ -708,6 +761,8 @@ def serialize_dispatch(row: AutomationDispatch, *, automation_name: str) -> Auto
         error_message=row.error_message,
         session_id=row.session_id,
         run_id=row.run_id,
+        pending_interrupt_run_id=pending_interrupt_run_id,
+        pending_interrupt_kind=pending_interrupt_kind,
         result_summary=row.result_summary,
         is_read=bool(row.is_read),
     )
@@ -716,14 +771,36 @@ def serialize_dispatch(row: AutomationDispatch, *, automation_name: str) -> Auto
 async def _serialize_dispatches(
     db: AsyncSession,
     dispatches: Sequence[AutomationDispatch],
+    *,
+    automation_name_override: str | None = None,
 ) -> list[AutomationDispatchOut]:
     rows = list(dispatches)
     if not rows:
         return []
-    auto_ids = sorted({row.automation_id for row in rows})
-    auto_rows = (await db.execute(select(Automation.id, Automation.name).where(Automation.id.in_(auto_ids)))).all()
-    auto_names = {str(aid): str(name) for aid, name in auto_rows}
-    return [serialize_dispatch(row, automation_name=auto_names.get(row.automation_id, "已删除自动化")) for row in rows]
+    auto_names: dict[str, str] = {}
+    if automation_name_override is None:
+        auto_ids = sorted({row.automation_id for row in rows})
+        auto_rows = (await db.execute(select(Automation.id, Automation.name).where(Automation.id.in_(auto_ids)))).all()
+        auto_names = {str(aid): str(name) for aid, name in auto_rows}
+    waiting_root_ids = [
+        row.run_id
+        for row in rows
+        if row.dispatch_state == AutomationDispatchState.WAITING_APPROVAL.value and row.run_id
+    ]
+    pending_map = await find_pending_human_interrupts_by_roots(db, waiting_root_ids) if waiting_root_ids else {}
+    return [
+        serialize_dispatch(
+            row,
+            automation_name=(
+                automation_name_override
+                if automation_name_override is not None
+                else auto_names.get(row.automation_id, "已删除自动化")
+            ),
+            pending_interrupt_run_id=pending_map[row.run_id][0] if row.run_id and row.run_id in pending_map else None,
+            pending_interrupt_kind=pending_map[row.run_id][1] if row.run_id and row.run_id in pending_map else None,
+        )
+        for row in rows
+    ]
 
 
 async def _query_inbox_counts(db: AsyncSession, owner_id: int) -> AutomationInboxSummaryOut:
@@ -777,7 +854,7 @@ async def list_automation_dispatches(
         )
     ).all()
     return AutomationDispatchPageOut(
-        items=[serialize_dispatch(row, automation_name=automation.name) for row in rows],
+        items=await _serialize_dispatches(db, rows, automation_name_override=automation.name),
         total=int(total or 0),
         page=page,
         page_size=page_size,

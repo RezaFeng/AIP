@@ -39,6 +39,7 @@ from app.services.agents.service import register_agent_deleted_listener
 from app.services.automations.service import (
     AutomationApprovalPolicyStore,
     decrypt_automation_hmac_secret,
+    find_pending_human_interrupts_by_roots,
     get_owned_automation,
     serialize_dispatch,
     webhook_auth_settings,
@@ -53,10 +54,11 @@ from app.services.runs.hooks import (
     ContextDocumentItem,
     RunContextContribution,
     register_interrupt_persisted_listener,
+    register_interrupt_resolved_listener,
     register_run_context_provider,
     register_run_state_listener,
 )
-from app.services.runs.lifecycle import TERMINAL_STATES
+from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError
 from app.services.runs.streaming.bus import notify_worker_wakeup
 from app.services.sessions.execution import create_session_run
 from app.services.sessions.service import create_automation_session
@@ -78,32 +80,11 @@ async def _count_active_runs_for_automation(db: AsyncSession, automation_id: str
     count = await db.scalar(
         select(func.count(AgentRun.id)).where(
             AgentRun.automation_id == automation_id,
+            AgentRun.parent_run_id.is_(None),
             AgentRun.state.not_in(TERMINAL_STATES),
         )
     )
     return int(count or 0)
-
-
-async def _prepare_session_for_dispatch(
-    db: AsyncSession,
-    automation: Automation,
-    *,
-    settings: AppSettings,
-) -> str:
-    if automation.session_mode == AutomationSessionMode.REUSE.value and automation.dedicated_session_id:
-        return automation.dedicated_session_id
-    session = await create_automation_session(
-        db,
-        owner_id=automation.owner_id,
-        agent_id=automation.agent_id,
-        model_id=automation.model_id,
-        title=f"[自动化] {automation.name}",
-        automation_id=automation.id,
-        run_settings=settings.run,
-    )
-    if automation.session_mode == AutomationSessionMode.REUSE.value:
-        automation.dedicated_session_id = session.id
-    return session.id
 
 
 async def _launch_dispatch_run(
@@ -119,49 +100,75 @@ async def _launch_dispatch_run(
     settings: AppSettings,
 ) -> AutomationDispatch:
     now = shanghai_now(naive=True)
-    session_id = await _prepare_session_for_dispatch(db, automation, settings=settings)
+    reuse_mode = automation.session_mode == AutomationSessionMode.REUSE.value
+    existing_dedicated = automation.dedicated_session_id if reuse_mode else None
+    auto_id = automation.id
+    auto_owner_id = automation.owner_id
+    auto_agent_id = automation.agent_id
+    auto_model_id = automation.model_id
+    auto_name = automation.name
+    auto_policy = automation.approval_policy
+    budget_overrides = {
+        "max_model_calls": automation.max_model_calls,
+        "max_tool_calls": automation.max_tool_calls,
+        "max_total_tokens": automation.max_total_tokens,
+    }
+
+    async with db.begin_nested():
+        if existing_dedicated:
+            session_id = existing_dedicated
+        else:
+            session = await create_automation_session(
+                db,
+                owner_id=auto_owner_id,
+                agent_id=auto_agent_id,
+                model_id=auto_model_id,
+                title=f"[自动化] {auto_name}",
+                automation_id=auto_id,
+                run_settings=settings.run,
+            )
+            session_id = session.id
+
+        run_body = SessionRunCreateIn(
+            input_text=prompt_text,
+            model_id=auto_model_id,
+            request_key=f"auto:{auto_id}:{slot_key}"[:128],
+        )
+        run = await create_session_run(
+            session_id,
+            run_body,
+            owner,
+            db,
+            commit=False,
+            artifact_settings=settings.artifact,
+            mcp_settings=settings.mcp,
+            run_settings=settings.run,
+            redis_enabled=settings.run.redis_enabled,
+            automation_id=auto_id,
+            automation_approval_policy=auto_policy,
+            require_explicit_agent=(auto_agent_id is not None),
+            budget_overrides=budget_overrides,
+        )
+
+    if reuse_mode and not existing_dedicated:
+        automation.dedicated_session_id = session_id
+
     dispatch = AutomationDispatch(
         id=str(uuid4()),
-        automation_id=automation.id,
-        owner_id=automation.owner_id,
+        automation_id=auto_id,
+        owner_id=auto_owner_id,
         trigger_source=trigger_source.value,
         slot_key=slot_key,
         scheduled_at=scheduled_at,
         triggered_at=now,
         dispatch_state=AutomationDispatchState.DISPATCHED.value,
         session_id=session_id,
+        run_id=run.id,
         webhook_payload_excerpt=webhook_payload_excerpt,
         is_read=False,
     )
     db.add(dispatch)
     await db.flush()
-
-    budget_overrides = {
-        "max_model_calls": automation.max_model_calls,
-        "max_tool_calls": automation.max_tool_calls,
-        "max_total_tokens": automation.max_total_tokens,
-    }
-    run_body = SessionRunCreateIn(
-        input_text=prompt_text,
-        model_id=automation.model_id,
-        request_key=f"auto:{automation.id}:{slot_key}"[:128],
-    )
-    run = await create_session_run(
-        session_id,
-        run_body,
-        owner,
-        db,
-        commit=False,
-        artifact_settings=settings.artifact,
-        mcp_settings=settings.mcp,
-        run_settings=settings.run,
-        redis_enabled=settings.run.redis_enabled,
-        automation_id=automation.id,
-        automation_approval_policy=automation.approval_policy,
-        require_explicit_agent=(automation.agent_id is not None),
-        budget_overrides=budget_overrides,
-    )
-    dispatch.run_id = run.id
     automation.last_triggered_at = now
     automation.last_dispatch_status = AutomationDispatchState.DISPATCHED.value
     return dispatch
@@ -271,8 +278,7 @@ async def dispatch_due_automations(
                 )
                 if claimed.rowcount != 1:
                     continue
-                automation.next_run_at = next_after
-                automation.version = expected_version + 1
+                await db.refresh(automation)
 
                 # 校验所属用户状态
                 owner = await db.get(Admin, automation.owner_id)
@@ -353,6 +359,18 @@ async def dispatch_due_automations(
                     )
                     wake_needed = True
                     dispatched_runs += 1
+                except RunConflictError:
+                    await _record_non_run_dispatch(
+                        db,
+                        automation,
+                        trigger_source=AutomationDispatchSource.SCHEDULE,
+                        slot_key=slot_key,
+                        scheduled_at=scheduled_at,
+                        state=AutomationDispatchState.SKIPPED,
+                        reason_code="session_conflict",
+                        error_message="关联会话正被其他操作占用，已跳过本次时间槽",
+                        mark_unread=False,
+                    )
                 except CustomException as exc:
                     automation.consecutive_failures = int(automation.consecutive_failures or 0) + 1
                     if automation.consecutive_failures >= auto_cfg.max_consecutive_failures:
@@ -391,18 +409,20 @@ async def trigger_automation_manual(
     """手动立即试跑（不影响原定 next_run_at 节奏）。"""
     active_settings = settings or AppSettings()
     automation = await get_owned_automation(db, automation_id, actor.id)
+    auto_id = automation.id
+    auto_name = automation.name
     slot_key = f"manual:{idempotency_key}"
 
     existing = await db.scalar(
         select(AutomationDispatch).where(
-            AutomationDispatch.automation_id == automation.id,
+            AutomationDispatch.automation_id == auto_id,
             AutomationDispatch.slot_key == slot_key,
         )
     )
     if existing is not None:
-        return serialize_dispatch(existing, automation_name=automation.name)
+        return serialize_dispatch(existing, automation_name=auto_name)
 
-    if automation.session_mode == AutomationSessionMode.REUSE.value and await _count_active_runs_for_automation(db, automation.id) > 0:
+    if automation.session_mode == AutomationSessionMode.REUSE.value and await _count_active_runs_for_automation(db, auto_id) > 0:
         raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话仍有未结束的运行，请等待结束后再试跑")
 
     try:
@@ -417,19 +437,21 @@ async def trigger_automation_manual(
             settings=active_settings,
         )
         await db.commit()
-    except IntegrityError:
+    except (IntegrityError, RunConflictError) as exc:
         await db.rollback()
         existing = await db.scalar(
             select(AutomationDispatch).where(
-                AutomationDispatch.automation_id == automation.id,
+                AutomationDispatch.automation_id == auto_id,
                 AutomationDispatch.slot_key == slot_key,
             )
         )
         if existing is not None:
-            return serialize_dispatch(existing, automation_name=automation.name)
+            return serialize_dispatch(existing, automation_name=auto_name)
+        if isinstance(exc, RunConflictError):
+            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话当前正在运行，请稍后重试") from None
         raise
     await notify_worker_wakeup("session_run_created", redis_enabled=active_settings.run.redis_enabled)
-    return serialize_dispatch(dispatch, automation_name=automation.name)
+    return serialize_dispatch(dispatch, automation_name=auto_name)
 
 
 async def _check_webhook_rate_limit(
@@ -561,6 +583,7 @@ async def trigger_automation_webhook(
             parsed_payload = raw_body.decode("utf-8", errors="replace")
 
     excerpt = format_webhook_payload_excerpt(parsed_payload) if raw_body.strip() else None
+    auto_id = automation.id
 
     try:
         dispatch = await _launch_dispatch_run(
@@ -575,11 +598,11 @@ async def trigger_automation_webhook(
             settings=active_settings,
         )
         await db.commit()
-    except IntegrityError:
+    except (IntegrityError, RunConflictError) as exc:
         await db.rollback()
         existing = await db.scalar(
             select(AutomationDispatch).where(
-                AutomationDispatch.automation_id == automation.id,
+                AutomationDispatch.automation_id == auto_id,
                 AutomationDispatch.slot_key == slot_key,
             )
         )
@@ -591,6 +614,8 @@ async def trigger_automation_webhook(
                 dispatch_state=AutomationDispatchState(existing.dispatch_state),
                 deduplicated=True,
             )
+        if isinstance(exc, RunConflictError):
+            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话当前正在运行，请稍后重试") from None
         raise
     await notify_worker_wakeup("session_run_created", redis_enabled=active_settings.run.redis_enabled)
     return WebhookTriggerAcceptedOut(
@@ -639,10 +664,48 @@ async def _on_interrupt_persisted(db: AsyncSession, interrupt: RunInterrupt) -> 
         automation.last_dispatch_status = AutomationDispatchState.WAITING_APPROVAL.value
 
 
+async def _reconcile_dispatch_waiting_state(
+    db: AsyncSession,
+    root_run_id: str,
+    automation_id: str,
+) -> None:
+    """若根运行及其委派子运行已无待处理人工中断，则将 WAITING_APPROVAL 派发恢复为 RUNNING。"""
+    dispatch = await db.scalar(select(AutomationDispatch).where(AutomationDispatch.run_id == root_run_id))
+    if dispatch is None or dispatch.dispatch_state != AutomationDispatchState.WAITING_APPROVAL.value:
+        return
+    root_run = await db.get(AgentRun, root_run_id)
+    if root_run is None or root_run.state in TERMINAL_STATES:
+        return
+    if await find_pending_human_interrupts_by_roots(db, [root_run_id]):
+        return
+    dispatch.dispatch_state = AutomationDispatchState.RUNNING.value
+    automation = await db.get(Automation, automation_id)
+    if automation is not None and automation.last_dispatch_status == AutomationDispatchState.WAITING_APPROVAL.value:
+        automation.last_dispatch_status = AutomationDispatchState.RUNNING.value
+
+
+async def _on_interrupt_resolved(db: AsyncSession, run: AgentRun, interrupt: RunInterrupt) -> None:
+    """人工中断处置完成后，在同事务内即时收敛派发的待审批状态。"""
+    if interrupt.kind == InterruptKind.DELEGATION.value or run.automation_id is None:
+        return
+    root_run_id = run.parent_run_id or run.id
+    await _reconcile_dispatch_waiting_state(db, root_run_id, run.automation_id)
+
+
 def _make_run_state_listener(max_consecutive_failures: int):
     async def _on_run_state_changed(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
-        """监听自动化主 Run 状态机变化，同步 AutomationDispatch、未读红点与连续失败自动熔断。"""
-        if run.automation_id is None or run.parent_run_id is not None:
+        """监听自动化主 Run 与子 Run 状态机变化，同步 AutomationDispatch、待审批收敛与连续失败熔断。"""
+        if run.automation_id is None:
+            return
+        if run.parent_run_id is not None:
+            if state in (
+                RunState.RUNNING.value,
+                RunState.COMPLETED.value,
+                RunState.FAILED.value,
+                RunState.TIMED_OUT.value,
+                RunState.CANCELLED.value,
+            ):
+                await _reconcile_dispatch_waiting_state(db, run.parent_run_id, run.automation_id)
             return
         dispatch = await db.scalar(select(AutomationDispatch).where(AutomationDispatch.run_id == run.id))
         if dispatch is None:
@@ -771,6 +834,7 @@ def register_automation_plugins(*, settings: AutomationSettings | None = None) -
     register_agent_deleted_listener(AUTOMATION_PLUGIN_NAME, _on_agent_deleted)
     register_run_state_listener(AUTOMATION_PLUGIN_NAME, _make_run_state_listener(max_failures))
     register_interrupt_persisted_listener(AUTOMATION_PLUGIN_NAME, _on_interrupt_persisted)
+    register_interrupt_resolved_listener(AUTOMATION_PLUGIN_NAME, _on_interrupt_resolved)
     register_run_context_provider(AUTOMATION_PLUGIN_NAME, _automation_run_context_provider)
     register_tool_source(AUTOMATION_PLUGIN_NAME, AutomationToolSource())
     for entry in (

@@ -8,7 +8,8 @@ from pathlib import Path
 from cryptography.fernet import Fernet
 from langchain_core.tools import ToolException
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_config
 from app.core.enums.automation import (
@@ -18,16 +19,23 @@ from app.core.enums.automation import (
     AutomationState,
 )
 from app.core.enums.run import InterruptKind, RunState
+from app.core.settings import AppSettings, AutomationSettings
+from app.models.session import AgentSession
 from app.models.automation import Automation, AutomationDispatch
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
-from app.services.automations.dispatcher import dispatch_due_automations
+import app.services.automations.dispatcher as automation_dispatcher
+from app.services.automations.dispatcher import (
+    _count_active_runs_for_automation,
+    dispatch_due_automations,
+)
 from app.services.automations.service import AutomationApprovalPolicyStore
 from app.services.automations.spec import compute_hmac_signature
 from app.services.automations.tool_source import AutomationToolSource
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import claim_run, complete_run, fail_run, request_cancel
+import app.services.runs.lifecycle as runs_lifecycle
 from app.services.sessions.delegation import _create_adhoc_subagent_run
 from app.services.tools.builtin.ask_user import AskUserToolSource
 from app.services.tools.registry import ToolContext, ToolSourceContext
@@ -616,3 +624,390 @@ async def test_once_manual_run_preserves_schedule_delegation_governance_and_dedu
         assert reactivated.status_code == 200, reactivated.text
         assert reactivated.json()["state"] == "active"
         assert reactivated.json()["next_run_at"] is not None
+
+
+@pytest.mark.anyio
+async def test_idempotency_integrity_error_fallback_no_missing_greenlet(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """并发幂等触发撞 IntegrityError 后回滚重查，绝不访问已过期 ORM 属性导致 MissingGreenlet 500。"""
+    async with v2_test_env(tmp_path, seed_default_model=True, seed_default_agent=True) as env:
+        headers = env.auth("user")
+        create_resp = await env.client.post(
+            "/api/v2/automations",
+            headers=headers,
+            json={
+                "name": "幂等并发回归",
+                "prompt": "执行检查",
+                "trigger_type": "webhook",
+                "trigger_config": {"auth_mode": "bearer_token"},
+            },
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        created = create_resp.json()
+        auto_id = created["id"]
+        callback_path = created["webhook"]["callback_path"]
+        secret = created["webhook_secret"]
+
+        async def _simulate_race(
+            db,
+            automation,
+            owner,
+            *,
+            trigger_source,
+            slot_key,
+            scheduled_at,
+            prompt_text,
+            webhook_payload_excerpt=None,
+            settings,
+        ):
+            del owner, scheduled_at, prompt_text, webhook_payload_excerpt, settings
+            # 模拟另一并发事务已经抢先提交了同 slot_key 的派发记录
+            async with env.sessions.begin() as other_db:
+                other_db.add(
+                    AutomationDispatch(
+                        id=f"winner-{slot_key}",
+                        automation_id=automation.id,
+                        owner_id=automation.owner_id,
+                        trigger_source=trigger_source.value,
+                        slot_key=slot_key,
+                        triggered_at=shanghai_now(naive=True),
+                        dispatch_state=AutomationDispatchState.DISPATCHED.value,
+                        is_read=False,
+                    )
+                )
+            raise IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed"))
+
+        monkeypatch.setattr(automation_dispatcher, "_launch_dispatch_run", _simulate_race)
+
+        manual_resp = await env.client.post(
+            f"/api/v2/automations/{auto_id}/trigger",
+            headers={**headers, "Idempotency-Key": "race-manual-1"},
+        )
+        assert manual_resp.status_code == 202, manual_resp.text
+        assert manual_resp.json()["id"] == "winner-manual:race-manual-1"
+        assert manual_resp.json()["automation_name"] == "幂等并发回归"
+
+        wh_resp = await env.client.post(
+            callback_path,
+            headers={"Authorization": f"Bearer {secret}", "Idempotency-Key": "race-wh-1"},
+            json={"event": "ping"},
+        )
+        assert wh_resp.status_code == 202, wh_resp.text
+        assert wh_resp.json()["dispatch_id"] == "winner-webhook:race-wh-1"
+        assert wh_resp.json()["deduplicated"] is True
+
+
+@pytest.mark.anyio
+async def test_subagent_runs_do_not_consume_automation_concurrency_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """委派子代理运行不计入自动化并发上限，只有根运行计入 max_concurrent_runs。"""
+    async with v2_test_env(tmp_path, seed_default_model=True, seed_default_agent=True) as env:
+        headers = env.auth("user")
+        monkeypatch.setattr(get_config(), "AUTOMATION_MAX_CONCURRENT_RUNS", 2)
+
+        create_resp = await env.client.post(
+            "/api/v2/automations",
+            headers=headers,
+            json={
+                "name": "并发上限测试",
+                "prompt": "分析事件",
+                "trigger_type": "webhook",
+                "trigger_config": {"auth_mode": "bearer_token"},
+                "session_mode": "fresh",
+            },
+        )
+        assert create_resp.status_code == 201
+        auto_id = create_resp.json()["id"]
+        callback_path = create_resp.json()["webhook"]["callback_path"]
+        secret = create_resp.json()["webhook_secret"]
+
+        first = await env.client.post(
+            callback_path,
+            headers={"Authorization": f"Bearer {secret}", "Idempotency-Key": "conc-1"},
+            json={"n": 1},
+        )
+        assert first.status_code == 202
+        root_run_id = first.json()["run_id"]
+
+        # 为第一个根运行创建 3 个活跃委派子代理（均继承 automation_id）
+        async with env.sessions.begin() as db:
+            claimed = await claim_run(db, root_run_id)
+            assert claimed is not None
+            for idx in range(3):
+                await _create_adhoc_subagent_run(
+                    db,
+                    parent=claimed,
+                    actor_id=2,
+                    role=f"子代理-{idx}",
+                    system_prompt="子任务",
+                    text=f"调研-{idx}",
+                    request_key=f"conc-child-{idx}",
+                    workspace_mode="readonly",
+                    enable_code_execution=False,
+                    artifacts=[],
+                    context_ids=[],
+                )
+
+        async with env.sessions() as db:
+            assert await _count_active_runs_for_automation(db, auto_id) == 1
+
+        # 第 2 次 Webhook 应正常受理（总根运行=2 <= 上限 2），第 3 次应返回 429
+        second = await env.client.post(
+            callback_path,
+            headers={"Authorization": f"Bearer {secret}", "Idempotency-Key": "conc-2"},
+            json={"n": 2},
+        )
+        assert second.status_code == 202, second.text
+
+        third = await env.client.post(
+            callback_path,
+            headers={"Authorization": f"Bearer {secret}", "Idempotency-Key": "conc-3"},
+            json={"n": 3},
+        )
+        assert third.status_code == 429
+        assert third.json()["code"] == "AUTOMATION_CONCURRENCY_LIMIT"
+
+
+@pytest.mark.anyio
+async def test_subagent_approval_inbox_targeting_and_immediate_reconcile(tmp_path: Path) -> None:
+    """子代理触发审批时，收件箱与历史返回子运行 pending_interrupt_run_id；双子代理逐个批准后立即收敛状态。"""
+    async with v2_test_env(tmp_path, seed_default_model=True, seed_default_agent=True) as env:
+        headers = env.auth("user")
+        create_resp = await env.client.post(
+            "/api/v2/automations",
+            headers=headers,
+            json={
+                "name": "子代理审批回归",
+                "prompt": "委派执行",
+                "trigger_type": "interval",
+                "trigger_config": {"every_minutes": 30},
+            },
+        )
+        assert create_resp.status_code == 201
+        auto_id = create_resp.json()["id"]
+
+        trig = await env.client.post(
+            f"/api/v2/automations/{auto_id}/trigger",
+            headers={**headers, "Idempotency-Key": "sub-app-1"},
+        )
+        assert trig.status_code == 202
+        root_run_id = trig.json()["run_id"]
+
+        async with env.sessions.begin() as db:
+            root = await claim_run(db, root_run_id)
+            assert root is not None and root.lease_token
+            child1 = await _create_adhoc_subagent_run(
+                db,
+                parent=root,
+                actor_id=2,
+                role="执行员1",
+                system_prompt="子任务1",
+                text="任务1",
+                request_key="sub-app-child-1",
+                workspace_mode="readonly",
+                enable_code_execution=False,
+                artifacts=[],
+                context_ids=[],
+            )
+            child2 = await _create_adhoc_subagent_run(
+                db,
+                parent=root,
+                actor_id=2,
+                role="执行员2",
+                system_prompt="子任务2",
+                text="任务2",
+                request_key="sub-app-child-2",
+                workspace_mode="readonly",
+                enable_code_execution=False,
+                artifacts=[],
+                context_ids=[],
+            )
+            await persist_interrupt(
+                db,
+                root.id,
+                root.lease_token,
+                "cp-root-del",
+                InterruptKind.DELEGATION,
+                {"child_run_ids": [child1.id, child2.id], "wait_mode": "all"},
+            )
+            c1 = await claim_run(db, child1.id)
+            c2 = await claim_run(db, child2.id)
+            assert c1 is not None and c1.lease_token and c2 is not None and c2.lease_token
+            int1 = await persist_interrupt(
+                db,
+                c1.id,
+                c1.lease_token,
+                "cp-c1",
+                InterruptKind.TOOL_APPROVAL,
+                {"actions": [{"action_id": "a1", "name": "send_email", "args": {}}]},
+            )
+            int2 = await persist_interrupt(
+                db,
+                c2.id,
+                c2.lease_token,
+                "cp-c2",
+                InterruptKind.TOOL_APPROVAL,
+                {"actions": [{"action_id": "a2", "name": "post_slack", "args": {}}]},
+            )
+            child1_id, child2_id = c1.id, c2.id
+            int1_id, int2_id = int1.id, int2.id
+
+        # 1. 收件箱与规则历史均应准确暴露 child1 的待审批目标，而非根运行的 delegation 中断
+        inbox_resp = await env.client.get("/api/v2/automations/inbox?filter=waiting_approval", headers=headers)
+        assert inbox_resp.status_code == 200
+        item = inbox_resp.json()["items"][0]
+        assert item["dispatch_state"] == "waiting_approval"
+        assert item["pending_interrupt_run_id"] == child1_id
+        assert item["pending_interrupt_kind"] == "tool_approval"
+
+        history_resp = await env.client.get(f"/api/v2/automations/{auto_id}/dispatches", headers=headers)
+        assert history_resp.status_code == 200
+        assert history_resp.json()["items"][0]["pending_interrupt_run_id"] == child1_id
+
+        # 2. 批准 child1 -> 因 child2 仍待批，dispatch 维持 waiting_approval 且目标自动切到 child2
+        res1 = await env.client.post(
+            f"/api/v2/runs/{child1_id}/interrupts/{int1_id}/resolve",
+            headers=headers,
+            json={"kind": "tool_approval", "decision": "approve", "scope": "once"},
+        )
+        assert res1.status_code == 200, res1.text
+
+        inbox_mid = (await env.client.get("/api/v2/automations/inbox?filter=waiting_approval", headers=headers)).json()
+        assert len(inbox_mid["items"]) == 1
+        assert inbox_mid["items"][0]["pending_interrupt_run_id"] == child2_id
+
+        # 3. 批准 child2 -> 即使 Worker 尚未 claim，dispatch 也已在同事务内立即恢复为 running
+        res2 = await env.client.post(
+            f"/api/v2/runs/{child2_id}/interrupts/{int2_id}/resolve",
+            headers=headers,
+            json={"kind": "tool_approval", "decision": "approve", "scope": "once"},
+        )
+        assert res2.status_code == 200, res2.text
+
+        history_after = (await env.client.get(f"/api/v2/automations/{auto_id}/dispatches", headers=headers)).json()
+        assert history_after["items"][0]["dispatch_state"] == "running"
+        assert history_after["items"][0]["pending_interrupt_run_id"] is None
+        assert history_after["items"][0]["pending_interrupt_kind"] is None
+
+
+@pytest.mark.anyio
+async def test_dispatch_due_failure_savepoint_preserves_circuit_breaker_and_no_orphan_session(
+    tmp_path: Path,
+) -> None:
+    """定时派发建 Run 抛 CustomException 时，Savepoint 回滚不留孤儿会话、不自撞 slot_key，连续失败正确熔断。"""
+    async with v2_test_env(tmp_path, seed_default_model=True, seed_default_agent=True) as env:
+        headers = env.auth("user")
+        create_resp = await env.client.post(
+            "/api/v2/automations",
+            headers=headers,
+            json={
+                "name": "失败熔断测试",
+                "prompt": "执行汇报",
+                "trigger_type": "interval",
+                "trigger_config": {"every_minutes": 10},
+                "model_id": 1,
+                "session_mode": "fresh",
+            },
+        )
+        assert create_resp.status_code == 201
+        auto_id = create_resp.json()["id"]
+
+        # 软删除绑定模型，使 create_session_run 抛出 CustomException
+        async with env.sessions.begin() as db:
+            model = await db.get(ModelCatalog, 1)
+            assert model is not None
+            model.is_deleted = 1
+
+        settings = AppSettings(automation=AutomationSettings(max_consecutive_failures=2))
+        for attempt in range(2):
+            async with env.sessions.begin() as db:
+                auto = await db.get(Automation, auto_id)
+                assert auto is not None
+                auto.next_run_at = shanghai_now(naive=True) - timedelta(seconds=30 + attempt * 10)
+            assert await dispatch_due_automations(env.sessions, settings=settings) == 0
+
+        async with env.sessions() as db:
+            auto = await db.get(Automation, auto_id)
+            assert auto is not None
+            assert auto.consecutive_failures == 2
+            assert auto.state == AutomationState.PAUSED.value
+            assert auto.pause_reason == AutomationPauseReason.CONSECUTIVE_FAILURES.value
+            assert auto.next_run_at is None
+            failed_count = await db.scalar(
+                select(func.count(AutomationDispatch.id)).where(
+                    AutomationDispatch.automation_id == auto_id,
+                    AutomationDispatch.dispatch_state == AutomationDispatchState.FAILED.value,
+                )
+            )
+            assert int(failed_count or 0) == 2
+            orphan_sessions = await db.scalar(
+                select(func.count(AgentSession.id)).where(AgentSession.automation_id == auto_id)
+            )
+            assert int(orphan_sessions or 0) == 0
+
+
+@pytest.mark.anyio
+async def test_delete_automation_broadcasts_cancel_and_webhook_to_cron_clears_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """删除自动化必须向 Worker 广播取消信号；从 webhook 切到定时触发器必须清空残留密钥列。"""
+    async with v2_test_env(tmp_path, seed_default_model=True, seed_default_agent=True) as env:
+        headers = env.auth("user")
+        create_resp = await env.client.post(
+            "/api/v2/automations",
+            headers=headers,
+            json={
+                "name": "密钥与取消广播测试",
+                "prompt": "任务",
+                "trigger_type": "webhook",
+                "trigger_config": {"auth_mode": "bearer_token"},
+            },
+        )
+        assert create_resp.status_code == 201
+        auto_id = create_resp.json()["id"]
+        etag = create_resp.headers["ETag"]
+
+        # 1. webhook -> cron 必须清空残留密钥列
+        upd = await env.client.post(
+            f"/api/v2/automations/{auto_id}/update",
+            headers={**headers, "If-Match": etag},
+            json={"trigger_type": "cron", "trigger_config": {"expression": "0 9 * * *"}, "timezone": "Asia/Shanghai"},
+        )
+        assert upd.status_code == 200, upd.text
+        etag = upd.headers["ETag"]
+        async with env.sessions() as db:
+            row = await db.get(Automation, auto_id)
+            assert row is not None
+            assert row.webhook_secret_hash is None
+            assert row.webhook_secret_encrypted is None
+            assert row.webhook_secret_hint is None
+
+        # 2. 触发一次运行并进入 RUNNING，再删除自动化 -> 必须广播 notify_run_cancel
+        trig = await env.client.post(
+            f"/api/v2/automations/{auto_id}/trigger",
+            headers={**headers, "Idempotency-Key": "del-broadcast-1"},
+        )
+        assert trig.status_code == 202
+        run_id = trig.json()["run_id"]
+        async with env.sessions.begin() as db:
+            claimed = await claim_run(db, run_id)
+            assert claimed is not None
+
+        cancelled_ids: list[str] = []
+
+        async def _capture_cancel(rid: str, *, redis_enabled: bool = False) -> None:
+            del redis_enabled
+            cancelled_ids.append(rid)
+
+        monkeypatch.setattr(runs_lifecycle, "notify_run_cancel", _capture_cancel)
+        del_resp = await env.client.post(
+            f"/api/v2/automations/{auto_id}/delete",
+            headers={**headers, "If-Match": etag},
+        )
+        assert del_resp.status_code == 204
+        assert run_id in cancelled_ids

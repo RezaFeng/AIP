@@ -329,6 +329,16 @@ export default function Sessions() {
     setSubagentWorkspaceOpen(true);
   }, []);
 
+  const lastReloadedTerminalRunIdRef = useRef<string | null>(null);
+  const reloadSessionContextForTerminalRun = useCallback(
+    (sessionId: string, runId: string) => {
+      if (lastReloadedTerminalRunIdRef.current === runId) return;
+      lastReloadedTerminalRunIdRef.current = runId;
+      void loadSessionContext(sessionId);
+    },
+    [loadSessionContext],
+  );
+
   const attachStream = useCallback(
     (runId: string, sessionId: string, initialStream?: Awaited<ReturnType<typeof submitSessionRunStream>>) => {
       stopStreamRef.current?.();
@@ -343,7 +353,6 @@ export default function Sessions() {
         .catch(() => undefined);
 
       let disposed = false;
-      let reloadedOnTerminal = false;
       const stop = observeProcess(
         runId,
         {
@@ -360,10 +369,7 @@ export default function Sessions() {
             streamStore.syncMainRun(run, !isTerminalRunState(run.state));
             if (isTerminalRunState(run.state)) {
               setPolicyTick((v) => v + 1);
-              if (!reloadedOnTerminal) {
-                reloadedOnTerminal = true;
-                void loadSessionContext(sessionId);
-              }
+              reloadSessionContextForTerminalRun(sessionId, run.id);
             }
           },
           onConnection: (fallback) => {
@@ -395,7 +401,7 @@ export default function Sessions() {
         stop();
       };
     },
-    [streamStore, loadSessionContext],
+    [streamStore, reloadSessionContextForTerminalRun],
   );
 
   // Load selected session when URL changes, without aborting a stream just created by handleSend
@@ -638,13 +644,13 @@ export default function Sessions() {
         setLatestRun((prev) => preferNewerRun(prev, updated));
         streamStore.syncMainRun(updated, !isTerminalRunState(updated.state));
         if (isTerminalRunState(updated.state)) {
-          void loadSessionContext(sessionId);
+          reloadSessionContextForTerminalRun(sessionId, updated.id);
         }
       } catch {
         // Existing SSE stream stays connected and will deliver Attempt 2 / terminal frames.
       }
     },
-    [selected, latestRun, attachStream, streamStore, loadSessionContext],
+    [selected, latestRun, attachStream, streamStore, reloadSessionContextForTerminalRun],
   );
 
   const handleCancel = useCallback(async () => {
