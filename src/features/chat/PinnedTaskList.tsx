@@ -1,13 +1,66 @@
-import { CheckCircle2, ChevronUp, CircleAlert, ListTodo, LoaderCircle } from 'lucide-react';
+import {
+  ArrowUpRight,
+  Bot,
+  CheckCircle2,
+  ChevronUp,
+  CircleAlert,
+  ListTodo,
+  LoaderCircle,
+} from 'lucide-react';
 import { useState } from 'react';
 import type { TaskListSnapshot } from '@/api/chat';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { cn } from '@/lib/utils';
+import {
+  subagentStateLabel,
+  subagentStateTone,
+  TONE_BADGE_CLASS,
+  TONE_DOT_CLASS,
+  type SubagentThreadView,
+} from './subagentStatus';
+import type { SubagentTabTarget } from './Workspace';
 
-/** 固定在输入框上方的主控任务清单：默认折叠，展开后内部滚动查看。 */
-export function PinnedTaskList({ taskList }: { taskList: TaskListSnapshot }) {
+type LinkedTaskItem = NonNullable<TaskListSnapshot['items']>[number] & {
+  subagent_thread_id?: string | null;
+  subagent_name?: string | null;
+};
+
+/** 优先按后端显式 subagent_thread_id 匹配；缺省时仅在任务标题显式包含成员名称时关联。 */
+function matchTaskSubagent(
+  item: LinkedTaskItem,
+  subagents: SubagentThreadView[],
+): SubagentThreadView | undefined {
+  if (subagents.length === 0) return undefined;
+  if (item.subagent_thread_id) {
+    return subagents.find((s) => s.thread_id === item.subagent_thread_id);
+  }
+  const title = item.title.toLowerCase();
+  return subagents.find((s) => {
+    const names = [s.display_name, s.agent_name].filter((n): n is string =>
+      Boolean(n && n.trim().length >= 2),
+    );
+    return names.some((name) => title.includes(name.trim().toLowerCase()));
+  });
+}
+
+interface Props {
+  taskList: TaskListSnapshot;
+  subagents?: SubagentThreadView[];
+  activeSubagentThreadId?: string;
+  onOpenSubagent?: (target: SubagentTabTarget) => void;
+  onOpenSubagentList?: () => void;
+}
+
+/** 固定在输入框上方的主控任务清单：默认折叠，展开后支持直接点击关联的协作 AI员工进入对话标签页。 */
+export function PinnedTaskList({
+  taskList,
+  subagents = [],
+  activeSubagentThreadId,
+  onOpenSubagent,
+  onOpenSubagentList,
+}: Props) {
   const [open, setOpen] = useState(false);
-  const items = taskList.items ?? [];
+  const items = (taskList.items ?? []) as LinkedTaskItem[];
   if (items.length === 0) return null;
 
   let completed = 0;
@@ -36,60 +89,131 @@ export function PinnedTaskList({ taskList }: { taskList: TaskListSnapshot }) {
       onOpenChange={setOpen}
       className="mx-2 mb-2 overflow-hidden rounded-xl border border-border bg-card shadow-xs"
     >
-      <CollapsibleTrigger
-        render={
+      <div className="flex items-center gap-1 pr-2">
+        <CollapsibleTrigger
+          render={
+            <button
+              type="button"
+              aria-label="主控任务清单"
+              className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-3.5 py-2.5 text-left transition-colors outline-none hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-ring"
+            />
+          }
+        >
+          <ListTodo className="size-4 shrink-0 text-muted-foreground" />
+          <span className="shrink-0 text-sm font-medium text-foreground">任务清单</span>
+          {summary && (
+            <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground tabular-nums">
+              {summary}
+            </span>
+          )}
+          <ChevronUp
+            className={cn(
+              'size-4 shrink-0 text-muted-foreground transition-transform duration-200',
+              open && 'rotate-180',
+            )}
+          />
+        </CollapsibleTrigger>
+
+        {subagents.length > 0 && onOpenSubagentList && (
           <button
             type="button"
-            aria-label="主控任务清单"
-            className="flex w-full cursor-pointer items-center gap-2 px-3.5 py-2.5 text-left transition-colors outline-none hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-ring"
-          />
-        }
-      >
-        <ListTodo className="size-4 shrink-0 text-muted-foreground" />
-        <span className="shrink-0 text-sm font-medium text-foreground">任务</span>
-        {summary && (
-          <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground tabular-nums">
-            {summary}
-          </span>
+            onClick={onOpenSubagentList}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-2 py-0.5 text-xs font-medium text-[var(--nw-type-accent)] transition-colors hover:bg-[var(--nw-primary-subtle)]/80"
+          >
+            <Bot className="size-3" />
+            <span className="tabular-nums">{subagents.length} 位协作成员</span>
+            <ArrowUpRight className="size-3" />
+          </button>
         )}
-        <ChevronUp
-          className={cn(
-            'size-4 shrink-0 text-muted-foreground transition-transform duration-200',
-            open && 'rotate-180',
-          )}
-        />
-      </CollapsibleTrigger>
+      </div>
 
       <CollapsibleContent>
-        <ul className="flex max-h-56 flex-col gap-2 overflow-y-auto border-t border-border/60 px-3.5 py-2.5">
-          {items.map((item) => (
-            <li key={item.id} className="flex items-start gap-2.5 text-sm leading-5">
-              {item.status === 'completed' ? (
-                <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-[var(--nw-success)]" />
-              ) : item.status === 'in_progress' ? (
-                <LoaderCircle className="mt-0.5 size-4 shrink-0 animate-spin text-primary motion-reduce:animate-pulse" />
-              ) : item.status === 'failed' ? (
-                <CircleAlert className="mt-0.5 size-4 shrink-0 text-[var(--nw-error)]" />
-              ) : (
-                <span
-                  aria-hidden="true"
-                  className="mt-2 mr-1 ml-1.5 size-1.5 shrink-0 rounded-full bg-muted-foreground/50"
-                />
-              )}
-              <span
+        <ul className="flex max-h-56 flex-col gap-1.5 overflow-y-auto border-t border-border/60 px-3 py-2">
+          {items.map((item) => {
+            const linked = matchTaskSubagent(item, subagents);
+            const isSelected = Boolean(linked && linked.thread_id === activeSubagentThreadId);
+            const linkedTone = linked
+              ? subagentStateTone(linked.latest_state, linked.interrupt_kind)
+              : undefined;
+            const linkedLabel = linked
+              ? linked.agent_name || linked.display_name || item.subagent_name || 'AI员工'
+              : undefined;
+            const linkedTitle = linked
+              ? linked.display_name || linked.agent_name || 'AI员工'
+              : undefined;
+
+            return (
+              <li
+                key={item.id}
                 className={cn(
-                  'min-w-0 flex-1 break-words',
-                  item.status === 'in_progress'
-                    ? 'font-medium text-foreground'
-                    : item.status === 'failed'
-                      ? 'text-[var(--nw-error)]'
-                      : 'text-muted-foreground',
+                  'flex items-center gap-2 rounded-md px-2 py-1.5 text-sm leading-5 transition-colors',
+                  isSelected
+                    ? 'border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]'
+                    : item.status === 'in_progress'
+                      ? 'bg-[var(--nw-surface-muted)]'
+                      : undefined,
                 )}
               >
-                {item.title}
-              </span>
-            </li>
-          ))}
+                {item.status === 'completed' ? (
+                  <CheckCircle2 className="size-4 shrink-0 text-[var(--nw-success)]" />
+                ) : item.status === 'in_progress' ? (
+                  <LoaderCircle className="size-4 shrink-0 animate-spin text-primary motion-reduce:animate-pulse" />
+                ) : item.status === 'failed' ? (
+                  <CircleAlert className="size-4 shrink-0 text-[var(--nw-error)]" />
+                ) : (
+                  <span
+                    aria-hidden="true"
+                    className="mx-1.5 size-1.5 shrink-0 rounded-full bg-muted-foreground/50"
+                  />
+                )}
+                <span
+                  className={cn(
+                    'min-w-0 flex-1 break-words',
+                    isSelected
+                      ? 'font-medium text-[var(--nw-type-accent)]'
+                      : item.status === 'in_progress'
+                        ? 'font-medium text-foreground'
+                        : item.status === 'failed'
+                          ? 'text-[var(--nw-error)]'
+                          : 'text-muted-foreground',
+                  )}
+                >
+                  {item.title}
+                </span>
+
+                {linked && linkedTone && linkedLabel && linkedTitle && onOpenSubagent && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenSubagent({ threadId: linked.thread_id, title: linkedTitle })
+                    }
+                    className={cn(
+                      'inline-flex max-w-[190px] shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                      isSelected
+                        ? 'border-primary bg-primary text-primary-foreground'
+                        : TONE_BADGE_CLASS[linkedTone],
+                    )}
+                  >
+                    {!isSelected && (
+                      <span
+                        aria-hidden="true"
+                        className={cn('size-1.5 shrink-0 rounded-full', TONE_DOT_CLASS[linkedTone])}
+                      />
+                    )}
+                    <Bot className="size-3 shrink-0" />
+                    <span className="truncate">
+                      {isSelected
+                        ? `${linkedLabel} · 查看中`
+                        : linkedTone === 'running' || linkedTone === 'warning'
+                          ? `${linkedLabel} · ${subagentStateLabel(linked.latest_state, linked.interrupt_kind)}`
+                          : linkedLabel}
+                    </span>
+                    <ArrowUpRight className="size-3 shrink-0" />
+                  </button>
+                )}
+              </li>
+            );
+          })}
         </ul>
       </CollapsibleContent>
     </Collapsible>

@@ -6,14 +6,15 @@ import type {
   FileRef,
   InterruptKind,
   MentionedAgent,
-  RunCall,
   RunFrame,
   RunInterrupt,
   RunState,
   RunSummary,
   SessionMessage,
   SubagentRunSummary,
+  SubagentThreadTurn,
   TaskListSnapshot,
+  WorkspaceMode,
 } from '@/api/chat';
 
 /** y-point 以 ACTIVITY_SNAPSHOT(y-point.call) 下发的能力调用状态。 */
@@ -26,13 +27,18 @@ export interface CallActivity {
   finishedAt?: number;
   failureReason?: string;
   summary?: string;
+  actionSummary?: string;
+  inputPreview?: string;
+  outputPreview?: string;
+  resultArtifactId?: string;
 }
 
-/** 处理过程的一步，按实际发生顺序排列：公开思考、中间说明、能力调用。 */
+/** 处理过程的一步，按实际发生顺序排列：公开思考、中间说明、能力调用与中途引导。 */
 export type Step =
   | { kind: 'reasoning'; id: string; text: string; startedAt?: number; finishedAt?: number }
   | { kind: 'text'; id: string; text: string }
-  | { kind: 'call'; id: string; call: CallActivity };
+  | { kind: 'call'; id: string; call: CallActivity }
+  | { kind: 'steering'; id: string; content: string; createdAt?: string };
 
 /** 待审批的一次调用：动作 ID 用于逐项决定；预览为脱敏后的目标与数量。 */
 export interface ApprovalAction {
@@ -67,14 +73,18 @@ export interface Approval {
 /** 委派子代理执行摘要（来自历史消息或实时多路复用流）。 */
 export interface SubagentReply {
   id: string;
+  threadId: string;
   agentId: number | null;
+  agentName: string;
   name: string;
+  workspaceMode: WorkspaceMode;
   state: RunState;
   failureCode: string | null;
   interruptKind?: InterruptKind | null;
   answer: string;
   reasoning: string;
   calls: CallActivity[];
+  artifacts: FileRef[];
   elapsedMs?: number;
 }
 
@@ -137,30 +147,30 @@ export const answerOf = (reply: Reply) => {
 export const processSteps = (reply: Reply) =>
   reply.steps.filter((s) => s.id !== reply.answerId && !(s.kind === 'text' && !s.text));
 
-function callFromHistory(call: RunCall): CallActivity {
-  return {
-    toolCallId: call.call_id,
-    name: call.name,
-    kind: call.kind,
-    status: call.status,
-    startedAt: call.started_at ? Date.parse(call.started_at) : 0,
-    finishedAt: call.finished_at ? Date.parse(call.finished_at) : undefined,
-    failureReason: call.failure_reason ?? undefined,
-  };
+function elapsedBetween(createdAt?: string | null, finishedAt?: string | null) {
+  if (!createdAt || !finishedAt) return undefined;
+  const start = Date.parse(createdAt);
+  const end = Date.parse(finishedAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return undefined;
+  return end - start;
 }
 
 function subagentFromHistory(item: SubagentRunSummary): SubagentReply {
   return {
     id: item.id,
+    threadId: item.thread_id,
     agentId: item.agent_id ?? null,
+    agentName: item.agent_name || item.display_name || 'AI员工',
     name: item.display_name || item.agent_name || 'AI员工',
+    workspaceMode: item.workspace_mode ?? 'shared',
     state: item.state,
     failureCode: item.failure_code ?? null,
     interruptKind: item.interrupt_kind ?? null,
     answer: item.answer || item.partial_content || '',
     reasoning: item.reasoning_content || '',
-    calls: (item.calls ?? []).map(callFromHistory),
-    elapsedMs: item.metrics?.elapsed_ms ?? undefined,
+    calls: [],
+    artifacts: (item.artifacts ?? []).map(fileRefOf),
+    elapsedMs: elapsedBetween(item.created_at, item.finished_at),
   };
 }
 
@@ -191,11 +201,6 @@ function populateReplyFromMessage(
   if (msg.reasoning_content && !steps.some((s) => s.kind === 'reasoning')) {
     steps.push({ kind: 'reasoning', id: `r-${msg.id}`, text: msg.reasoning_content });
   }
-  for (const call of msg.calls ?? []) {
-    if (!steps.some((s) => s.id === call.call_id)) {
-      steps.push({ kind: 'call', id: call.call_id, call: callFromHistory(call) });
-    }
-  }
   let answerId = reply.answerId;
   const bodyText = isAssistantMsg
     ? msg.content || msg.partial_content || ''
@@ -221,8 +226,6 @@ function populateReplyFromMessage(
         ? msg.subagents.map(subagentFromHistory)
         : reply.subagents,
     taskList: msg.task_list ?? reply.taskList,
-    elapsedMs: msg.metrics?.elapsed_ms ?? reply.elapsedMs,
-    totalTokens: msg.metrics?.total_tokens ?? reply.totalTokens,
     finishedAt: isAssistantMsg ? (msg.created_at ?? reply.finishedAt) : reply.finishedAt,
   };
 }
@@ -316,9 +319,27 @@ function upsertCall(reply: Reply, id: string, content: Record<string, unknown>):
 const appendText = (reply: Reply, id: string, delta: string): Reply => ({
   ...reply,
   steps: reply.steps.map((s) =>
-    s.id === id && s.kind !== 'call' ? { ...s, text: s.text + delta } : s,
+    s.id === id && (s.kind === 'text' || s.kind === 'reasoning')
+      ? { ...s, text: s.text + delta }
+      : s,
   ),
 });
+
+function upsertSteering(reply: Reply, id: string, content: Record<string, unknown>): Reply {
+  const text = typeof content.content === 'string' ? content.content.trim() : '';
+  if (!text) return reply;
+  const step: Step = {
+    kind: 'steering',
+    id,
+    content: text,
+    createdAt: typeof content.createdAt === 'string' ? content.createdAt : undefined,
+  };
+  const exists = reply.steps.some((s) => s.id === id);
+  return {
+    ...reply,
+    steps: exists ? reply.steps.map((s) => (s.id === id ? step : s)) : [...reply.steps, step],
+  };
+}
 
 const TIMEOUT_CODES = new Set([
   'timed_out',
@@ -346,6 +367,8 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
   const nextItem: SubagentReply = existing
     ? {
         ...existing,
+        threadId: run.thread_id || existing.threadId,
+        workspaceMode: run.workspace_mode ?? existing.workspaceMode,
         state: run.state,
         failureCode: run.failure_code ?? existing.failureCode,
         interruptKind: run.interrupt_kind ?? null,
@@ -353,14 +376,18 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
       }
     : {
         id: run.id,
+        threadId: run.thread_id,
         agentId: run.agent_id ?? null,
+        agentName: run.display_name || 'AI员工',
         name: run.display_name || 'AI员工',
+        workspaceMode: run.workspace_mode ?? 'shared',
         state: run.state,
         failureCode: run.failure_code ?? null,
         interruptKind: run.interrupt_kind ?? null,
         answer: '',
         reasoning: '',
         calls: [],
+        artifacts: [],
       };
   return {
     ...reply,
@@ -370,7 +397,7 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
   };
 }
 
-/** 合并子代理的实时协议帧（思考、正文、工具调用）。 */
+/** 合并子代理的实时协议帧（思考、正文、工具调用与中断状态）。 */
 export function applySubagentFrame(reply: Reply, childRunId: string, { event }: RunFrame): Reply {
   const existing = reply.subagents.find((s) => s.id === childRunId);
   if (!existing) return reply;
@@ -388,11 +415,69 @@ export function applySubagentFrame(reply: Reply, childRunId: string, { event }: 
         ? existing.calls.map((c) => (c.toolCallId === call.toolCallId ? call : c))
         : [...existing.calls, call],
     };
+  } else if (event.type === EventType.RUN_FINISHED && event.outcome?.type === 'interrupt') {
+    const [interrupt] = event.outcome.interrupts;
+    const reason = interrupt?.reason;
+    if (reason && reason !== 'delegation') {
+      updated = {
+        ...existing,
+        state: 'interrupted',
+        interruptKind: reason === 'user_question' ? 'user_question' : 'tool_approval',
+      };
+    }
   }
   if (updated === existing) return reply;
   return {
     ...reply,
     subagents: reply.subagents.map((s) => (s.id === childRunId ? updated : s)),
+  };
+}
+
+/** 将子代理历史轮次的 AG-UI 投影帧还原为 Reply，供 RunProcess 复用展示。 */
+export function replyFromTurnFrames(turn: SubagentThreadTurn): Reply {
+  let reply: Reply = {
+    ...emptyReply(turn.run_id),
+    state: turn.state,
+    failureCode: turn.failure_code ?? null,
+    interruptKind: turn.interrupt_kind ?? null,
+    taskList: turn.task_list ?? undefined,
+    artifacts: (turn.artifacts ?? []).map(fileRefOf),
+    elapsedMs: elapsedBetween(turn.created_at, turn.finished_at),
+  };
+
+  for (const raw of turn.frames ?? []) {
+    if (
+      !raw ||
+      typeof raw !== 'object' ||
+      typeof (raw as { sequence?: unknown }).sequence !== 'number' ||
+      !(raw as { event?: unknown }).event
+    ) {
+      continue;
+    }
+    reply = applyFrame(reply, {
+      sequence: (raw as { sequence: number }).sequence,
+      event: (raw as { event: AGUIEvent }).event,
+    });
+  }
+
+  if (turn.reasoning_content && !reply.steps.some((s) => s.kind === 'reasoning')) {
+    reply = {
+      ...reply,
+      steps: [
+        { kind: 'reasoning', id: `r-${turn.run_id}`, text: turn.reasoning_content },
+        ...reply.steps,
+      ],
+    };
+  }
+
+  return {
+    ...reply,
+    state: turn.state,
+    failureCode: turn.failure_code ?? reply.failureCode,
+    interruptKind: turn.interrupt_kind ?? reply.interruptKind,
+    taskList: turn.task_list ?? reply.taskList,
+    artifacts: (turn.artifacts ?? []).map(fileRefOf),
+    elapsedMs: elapsedBetween(turn.created_at, turn.finished_at) ?? reply.elapsedMs,
   };
 }
 
@@ -423,6 +508,9 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
       }
       if (event.activityType === 'y-point.call') {
         return upsertCall(next, event.messageId, event.content);
+      }
+      if (event.activityType === 'y-point.steering') {
+        return upsertSteering(next, event.messageId, event.content);
       }
       return next;
     case EventType.REASONING_MESSAGE_START:

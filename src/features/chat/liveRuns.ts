@@ -181,6 +181,7 @@ function handleStreamEvent(
   reply: Reply,
   event: RunStreamEvent,
   onResource: () => void,
+  onSubagentChange?: () => void,
 ): { reply: Reply; action: StreamAction } {
   if (event.kind === 'frame') {
     if (event.frame.sequence <= reply.cursor) return { reply, action: 'continue' };
@@ -197,6 +198,7 @@ function handleStreamEvent(
   if (event.kind === 'subagent-state') {
     const next = applySubagentState(reply, event.run);
     put(sessionId, next);
+    onSubagentChange?.();
     return { reply: next, action: 'continue' };
   }
   if (event.kind === 'subagent-frame') {
@@ -204,8 +206,11 @@ function handleStreamEvent(
     put(sessionId, next, isDelta(event.frame));
     return { reply: next, action: 'continue' };
   }
-  if (event.kind === 'resource' || event.kind === 'subagent-resource') {
+  if (event.kind === 'resource') {
     onResource();
+  } else if (event.kind === 'subagent-resource') {
+    onResource();
+    onSubagentChange?.();
   }
   return { reply, action: 'continue' };
 }
@@ -216,6 +221,7 @@ async function followLive(
   initialReply: Reply,
   onFinish: () => Promise<unknown>,
   needsInitialHydrate: boolean,
+  onSubagentChange?: () => void,
 ) {
   let reply = initialReply;
   let shouldHydrate = needsInitialHydrate;
@@ -240,7 +246,13 @@ async function followLive(
 
       for await (const event of runApi.observe(runId, reply.cursor, abort.signal)) {
         if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
-        const result = handleStreamEvent(sessionId, reply, event, () => void onFinish());
+        const result = handleStreamEvent(
+          sessionId,
+          reply,
+          event,
+          () => void onFinish(),
+          onSubagentChange,
+        );
         reply = result.reply;
         if (result.action === 'terminal') {
           await onFinish();
@@ -276,10 +288,11 @@ export async function observeRun(
   sessionId: string,
   runId: string,
   onFinish: () => Promise<unknown>,
+  onSubagentChange?: () => void,
 ) {
   const abort = beginTracking(sessionId, runId);
   setFlag('hydrating', sessionId, true);
-  await followLive(sessionId, abort, emptyReply(runId), onFinish, true);
+  await followLive(sessionId, abort, emptyReply(runId), onFinish, true, onSubagentChange);
 }
 
 export async function trackRun(
@@ -287,6 +300,7 @@ export async function trackRun(
   initial: Reply,
   stream: RunStream,
   onFinish: () => Promise<unknown>,
+  onSubagentChange?: () => void,
 ) {
   const abort = beginTracking(sessionId, stream.runId);
   setFlag('hydrating', sessionId, false);
@@ -304,7 +318,13 @@ export async function trackRun(
 
     for await (const event of stream.events) {
       if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
-      const result = handleStreamEvent(sessionId, reply, event, () => void onFinish());
+      const result = handleStreamEvent(
+        sessionId,
+        reply,
+        event,
+        () => void onFinish(),
+        onSubagentChange,
+      );
       reply = result.reply;
       if (result.action === 'terminal') {
         await onFinish();
@@ -327,7 +347,7 @@ export async function trackRun(
     await sleep(RECONNECT_DELAY, abort.signal);
     if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
   }
-  await followLive(sessionId, abort, reply, onFinish, streamError);
+  await followLive(sessionId, abort, reply, onFinish, streamError, onSubagentChange);
 }
 
 export function dropRun(sessionId: string) {

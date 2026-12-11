@@ -1,10 +1,11 @@
 import { createContext, useContext } from 'react';
 import type { FileRef } from '@/api/chat';
 import type { ApprovalDecision } from './submit';
+import type { SubagentTabTarget } from './Workspace';
 
 /**
  * 消息气泡里的业务交互，通过 context 下发以保持组件引用稳定。
- * 编辑与重发由 assistant-ui useExternalStoreRuntime 驱动；这里只保留审批与文件操作。
+ * 编辑与重发由 assistant-ui useExternalStoreRuntime 驱动；这里只保留审批、文件与协作成员跳转。
  */
 export interface ChatActions {
   sessionId: string;
@@ -12,6 +13,7 @@ export interface ChatActions {
   decide: (decision: ApprovalDecision) => Promise<void>;
   previewFile: (file: FileRef) => void;
   downloadFile: (file: FileRef) => void;
+  openSubagent: (target: SubagentTabTarget) => void;
 }
 
 export const ChatActionsContext = createContext<ChatActions | null>(null);

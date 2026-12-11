@@ -1,8 +1,20 @@
-# 交接记录（2026-12-11 更新）
+# 交接记录（2026-12-12 更新）
 
 南枢前端（`nashu-aip`）对接 y-point 后端。决策与术语见 `GLOSSARY.md`、`docs/adr/`、`docs/backlog.md`。
 
-## 〇、当前状态（2026-12-11：全量完成 y-point API v2 迁移）
+## 〇、当前状态（2026-12-12：对话页多智能体编排与协作成员工作区）
+
+已完成对话页多智能体编排可视化与交互功能（全部通过 `prettier` / `typecheck` / `lint` / `build` 与 Playwright E2E 验证，**待用户验收**）：
+
+- **OpenAPI 类型与 API 封装**：重新执行 `pnpm gen:api` 对齐 y-point `72d9625`，在 `src/api/chat.ts` 接入 `GET /sessions/{id}/subagents`、`GET /sessions/{id}/subagents/{thread_id}`、`POST /sessions/{id}/subagents/{thread_id}/runs` 与 `POST /runs/{id}/steer`，适配新版 `RunOut` / `SubagentRunSummaryOut` 与 `y-point.steering` 帧。
+- **右上角协作成员入口**：`ChatHeader.tsx` 新增 `Bot` 图标 + 数量 + 聚合状态点胶囊（按最高优先级着色：琥珀待确认 > 主蓝运行中 > 红异常 > 绿已完成），点击展开右侧工作区抽屉。
+- **右侧统一多标签工作区**：`Workspace.tsx` 统一管理 `协作成员`、`文件` 两个根标签以及已打开的文件预览与协作成员独立可关闭标签页；`SubagentList.tsx` 按优先级列出协作成员与实时状态；`SubagentTab.tsx` 完整呈现多轮对话（主控委派折叠指令、执行过程、交付物预览、就地审批复用 `ApprovalCard`），支持运行中 `steer` 补充引导、`cancel` 停止、主控汇总期自动排队及空闲直聊与附件上传。
+- **任务清单与运行过程直达**：`PinnedTaskList.tsx` 与 `RunProcess.tsx` 支持直接点击协作成员跳转至对应独立标签页并高亮查看中状态；任务项显式 `subagent_thread_id` 关联缺口已向 y-point 提交 [issue #69](https://github.com/ExileLine/y-point/issues/69)（副本 `docs/backend-proposals/task-list-subagent-link.md`），当前兼容按成员名称匹配及任务清单标题栏快捷入口。
+- **回归脚本**：`/tmp/pw/multi-agent-e2e.mjs`（验证右上角状态入口、抽屉列表、标签页切换、委派指令折叠、运行中 `steer`、任务清单跳转与直聊补充）。
+
+---
+
+### 前序记录（2026-12-11：全量完成 y-point API v2 迁移）
 
 已完成从 y-point API v1 到 **y-point API v2**（OpenAPI 3.1.0，分支 `refactor/major` `ed7b162`）的全量迁移，共分 5 个阶段提交（`ece4d52`、`eb19a19`、`a86b23f`、`11bc503`、`272b8a6`），全部通过 `prettier` / `typecheck` / `lint` / `build` 校验，**待用户联调验收**：
 

@@ -11,6 +11,7 @@
 - **长会话分页加载**：v2 `GET /sessions/{id}/messages` 已支持游标分页，后续可改为按页加载（如 25～50 条，滚到顶部再加载更早轮次），并在折叠时延迟挂载历史运行过程。
 - **对话内按需勾选技能与连接器**：当前技能/连接器仍绑定在 AI员工上（已支持每轮 `@AI员工` 动态委派）。若后续后端支持单轮覆盖技能/连接器（issue #7），再开放 `+ → 技能 / 连接器` 勾选。
 - **用户主动停止生成后保留上下文**：见 issue #8（副本 `docs/backend-proposals/cancelled-run-context.md`）。
+- **任务清单项显式关联子代理线程 ID（[issue #69](https://github.com/ExileLine/y-point/issues/69)）**：副本 `docs/backend-proposals/task-list-subagent-link.md`。`PinnedTaskList.tsx` 已预留读取 `item.subagent_thread_id` 并兼容成员名称匹配，待后端实现后即可实现 100% 精准绑定。
 - **无标题长回答的增量解析**：如长回答流式渲染出现卡顿，可考虑按块冻结、只重新解析末尾。
 
 ## 连接器（MCP）后端缺口

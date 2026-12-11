@@ -1,12 +1,14 @@
 import { ShimmeringText } from '@animate-ui/react/primitives/texts/shimmering';
 import { SlidingNumber } from '@animate-ui/react/primitives/texts/sliding-number';
 import {
+  ArrowUpRight,
   Bot,
   Brain,
   ChevronDown,
   CircleAlert,
   ListChecks,
   LoaderCircle,
+  MessageSquarePlus,
   MessageSquareText,
   Plug,
   Sparkles,
@@ -19,10 +21,17 @@ import { LoadingDots } from '@/components/LoadingDots';
 import { Badge } from '@/components/ui/badge';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { cn } from '@/lib/utils';
+import { useChatActions } from './chatContext';
 import { formatDuration } from './format';
 import { callKindLabels, runStateLabels } from './labels';
 import { useCallLabel } from './queries';
 import { answerOf, processSteps, type Reply, type Step, type SubagentReply } from './reply';
+import {
+  subagentStateLabel,
+  subagentStateTone,
+  TONE_BADGE_CLASS,
+  TONE_DOT_CLASS,
+} from './subagentStatus';
 
 const kindIcons: Record<CallKind, LucideIcon> = {
   skill: Sparkles,
@@ -215,6 +224,21 @@ export function RunProcess({ reply }: { reply: Reply }) {
                     );
                   }
 
+                  if (step.kind === 'steering') {
+                    return (
+                      <li
+                        key={step.id}
+                        className="flex items-start gap-2 rounded-md bg-[var(--nw-primary-subtle)]/70 px-2 py-1.5 text-xs text-[var(--nw-type-accent)]"
+                      >
+                        <MessageSquarePlus className="mt-0.5 size-3.5 shrink-0" />
+                        <span className="min-w-0 flex-1 break-words">
+                          <span className="font-medium">已补充引导：</span>
+                          {step.content}
+                        </span>
+                      </li>
+                    );
+                  }
+
                   const { call } = step;
                   const isFailed = call.status === 'failed';
                   const isWaiting = call.status === 'interrupted' && !finished;
@@ -286,9 +310,11 @@ function SubagentCard({
   subagent: SubagentReply;
   callLabel: (name: string) => string;
 }) {
+  const { openSubagent } = useChatActions();
   const [open, setOpen] = useState(false);
-  const running = !terminalStates.has(subagent.state);
-  const failed = subagent.state === 'failed' || subagent.state === 'timed_out';
+  const tone = subagentStateTone(subagent.state, subagent.interruptKind);
+  const running = tone === 'running';
+  const failed = tone === 'error';
   const hasDetail = Boolean(subagent.answer || subagent.calls.length);
 
   return (
@@ -297,58 +323,72 @@ function SubagentCard({
       onOpenChange={(next) => hasDetail && setOpen(next)}
       className="rounded-md border border-border bg-card"
     >
-      <CollapsibleTrigger
-        render={
+      <div className="flex items-center gap-1 pr-2">
+        <CollapsibleTrigger
+          render={
+            <button
+              type="button"
+              disabled={!hasDetail}
+              className={cn(
+                'flex min-w-0 flex-1 items-center gap-2 px-2.5 py-2 text-left text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                hasDetail ? 'cursor-pointer hover:bg-accent/40' : 'cursor-default',
+              )}
+            />
+          }
+        >
+          {running ? (
+            <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-pulse" />
+          ) : failed ? (
+            <CircleAlert className="size-3.5 shrink-0 text-[var(--nw-error)]" />
+          ) : (
+            <Bot className="size-3.5 shrink-0 text-primary" />
+          )}
+          <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+            {subagent.name}
+          </span>
+          {subagent.calls.length > 0 && (
+            <span className="shrink-0 text-[var(--nw-text-tertiary)]">
+              {subagent.calls.length} 次调用
+            </span>
+          )}
+          {subagent.elapsedMs !== undefined && (
+            <span className="shrink-0 text-[var(--nw-text-tertiary)] tabular-nums">
+              {formatDuration(subagent.elapsedMs)}
+            </span>
+          )}
+          <Badge
+            variant="outline"
+            className={cn('shrink-0 gap-1 font-normal', TONE_BADGE_CLASS[tone])}
+          >
+            <span
+              aria-hidden="true"
+              className={cn('size-1.5 rounded-full', TONE_DOT_CLASS[tone])}
+            />
+            {subagentStateLabel(subagent.state, subagent.interruptKind)}
+          </Badge>
+          {hasDetail && (
+            <ChevronDown
+              className={cn(
+                'size-3.5 shrink-0 text-muted-foreground transition-transform duration-200',
+                open && 'rotate-180',
+              )}
+            />
+          )}
+        </CollapsibleTrigger>
+        {subagent.threadId && (
           <button
             type="button"
-            disabled={!hasDetail}
-            className={cn(
-              'flex w-full items-center gap-2 px-2.5 py-2 text-left text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring',
-              hasDetail ? 'cursor-pointer hover:bg-accent/40' : 'cursor-default',
-            )}
-          />
-        }
-      >
-        {running ? (
-          <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-pulse" />
-        ) : failed ? (
-          <CircleAlert className="size-3.5 shrink-0 text-[var(--nw-error)]" />
-        ) : (
-          <Bot className="size-3.5 shrink-0 text-primary" />
+            onClick={(event) => {
+              event.stopPropagation();
+              openSubagent({ threadId: subagent.threadId, title: subagent.name });
+            }}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
+          >
+            查看对话
+            <ArrowUpRight className="size-3" />
+          </button>
         )}
-        <span className="min-w-0 flex-1 truncate font-medium text-foreground">{subagent.name}</span>
-        {subagent.calls.length > 0 && (
-          <span className="shrink-0 text-[var(--nw-text-tertiary)]">
-            {subagent.calls.length} 次调用
-          </span>
-        )}
-        {subagent.elapsedMs !== undefined && (
-          <span className="shrink-0 text-[var(--nw-text-tertiary)] tabular-nums">
-            {formatDuration(subagent.elapsedMs)}
-          </span>
-        )}
-        <Badge
-          variant="outline"
-          className={cn(
-            'shrink-0 font-normal',
-            failed
-              ? 'border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] text-[var(--nw-error)]'
-              : running
-                ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-primary'
-                : 'border-[var(--nw-success-border)] bg-[var(--nw-success-bg)] text-[var(--nw-success)]',
-          )}
-        >
-          {runStateLabels[subagent.state]}
-        </Badge>
-        {hasDetail && (
-          <ChevronDown
-            className={cn(
-              'size-3.5 shrink-0 text-muted-foreground transition-transform duration-200',
-              open && 'rotate-180',
-            )}
-          />
-        )}
-      </CollapsibleTrigger>
+      </div>
       {hasDetail && (
         <CollapsibleContent className="flex flex-col gap-1.5 border-t border-border/70 px-3 py-2 text-xs">
           {subagent.calls.length > 0 && (

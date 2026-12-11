@@ -14,6 +14,12 @@ export const chatKeys = {
   conversations: (archived: boolean) => ['conversations', archived],
   session: (id: string) => ['session', id],
   messages: (id: string) => ['session-messages', id],
+  subagents: (id: string) => ['session-subagents', id],
+  subagentDetail: (sessionId: string, threadId: string) => [
+    'session-subagent-detail',
+    sessionId,
+    threadId,
+  ],
   models: ['session-models'],
   skills: ['skills'],
   /** 有权使用的 MCP 连接及其工具（连接器页、AI员工页、对话页共用）。 */
@@ -75,6 +81,26 @@ export const useTurns = (sessionId: string | undefined) =>
     select: (page) => buildTurnsFromMessages(page.items),
   });
 
+/** 当前对话内的协作成员线程摘要列表。 */
+export const useSessionSubagents = (sessionId: string | undefined) =>
+  useQuery({
+    queryKey: chatKeys.subagents(sessionId ?? ''),
+    enabled: Boolean(sessionId),
+    queryFn: ({ signal }) => sessionApi.subagents(sessionId!, signal),
+  });
+
+/** 单个协作成员线程的完整多轮过程与对话历史。 */
+export const useSubagentDetail = (
+  sessionId: string | undefined,
+  threadId: string | undefined,
+  enabled = true,
+) =>
+  useQuery({
+    queryKey: chatKeys.subagentDetail(sessionId ?? '', threadId ?? ''),
+    enabled: Boolean(sessionId && threadId && enabled),
+    queryFn: ({ signal }) => sessionApi.subagentDetail(sessionId!, threadId!, signal),
+  });
+
 export const useSessionModels = () =>
   useQuery({
     queryKey: chatKeys.models,
@@ -97,7 +123,12 @@ export function useChatCache() {
         Promise.all([
           client.invalidateQueries({ queryKey: chatKeys.session(id) }),
           client.invalidateQueries({ queryKey: chatKeys.messages(id) }),
+          client.invalidateQueries({ queryKey: chatKeys.subagents(id) }),
         ]),
+      refreshSubagents: (id: string) =>
+        client.invalidateQueries({ queryKey: chatKeys.subagents(id) }),
+      refreshSubagentDetail: (sessionId: string, threadId: string) =>
+        client.invalidateQueries({ queryKey: chatKeys.subagentDetail(sessionId, threadId) }),
       putSession: (session: Session) => client.setQueryData(chatKeys.session(session.id), session),
       sessionVersion: (id: string) =>
         client.getQueryData<SessionMessagesPage>(chatKeys.messages(id))?.session_version ??

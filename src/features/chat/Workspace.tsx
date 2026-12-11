@@ -1,68 +1,118 @@
-import { FolderOpen, LoaderCircle, PanelRightClose, X } from 'lucide-react';
+import { Bot, FolderOpen, LoaderCircle, PanelRightClose, X } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from 'react';
 import type { FileRef } from '@/api/chat';
 import { FileTypeIcon } from '@/components/fileType';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
+import { subagentStateTone, TONE_DOT_CLASS, type SubagentThreadView } from './subagentStatus';
 
-/** 预览引擎体积大，不进入首屏包；文件栏打开后空闲时预取，点击文件时无需再等待代码加载。 */
+/** 预览引擎体积大，不进入首屏包；工作区打开后空闲时预取，点击文件时无需再等待代码加载。 */
 const loadPreview = () => import('./FilePreview');
 const FilePreview = lazy(() => loadPreview().then((module) => ({ default: module.FilePreview })));
 
-const FILES_TAB = 'files';
+export const FILES_TAB = 'files';
+export const SUBAGENTS_TAB = 'subagents';
+const FILE_PREFIX = 'file:';
+const SUBAGENT_PREFIX = 'subagent:';
+
+export interface SubagentTabTarget {
+  threadId: string;
+  title: string;
+}
+
+type DynamicTab =
+  | { kind: 'file'; key: string; file: FileRef }
+  | { kind: 'subagent'; key: string; threadId: string; title: string };
 
 /**
- * 文件栏的标签页状态：“文件”标签显示文件树，每个预览的文件各占一个标签。
- * 关闭全部标签即收起文件栏；收起按钮只隐藏文件栏，保留已打开的标签。
+ * 右侧对话工作区的标签页状态：支持“文件”、“协作成员”两个根标签，
+ * 以及每个预览的文件与每个协作成员的独立可关闭标签页。
+ * 关闭全部标签即收起工作区；收起按钮只隐藏工作区，保留已打开的标签。
  */
 export function useWorkspaceTabs() {
   const [open, setOpen] = useState(false);
-  const [previews, setPreviews] = useState<FileRef[]>([]);
   const [showFiles, setShowFiles] = useState(true);
-  const [active, setActive] = useState(FILES_TAB);
+  const [showSubagents, setShowSubagents] = useState(false);
+  const [dynamicTabs, setDynamicTabs] = useState<DynamicTab[]>([]);
+  const [active, setActive] = useState<string>(FILES_TAB);
 
-  const openFiles = () => {
+  const openFiles = useCallback(() => {
     setShowFiles(true);
     setActive(FILES_TAB);
     setOpen(true);
-  };
+  }, []);
 
-  // 引用稳定：经对话操作 context 传给每个文件卡片
-  const openPreview = useCallback((file: FileRef) => {
-    setPreviews((tabs) =>
-      tabs.some((t) => t.artifact_id === file.artifact_id) ? tabs : [...tabs, file],
-    );
-    setActive(file.artifact_id);
+  const openSubagents = useCallback(() => {
+    setShowSubagents(true);
+    setActive(SUBAGENTS_TAB);
     setOpen(true);
   }, []);
 
-  const close = (key: string) => {
-    const keys = [...(showFiles ? [FILES_TAB] : []), ...previews.map((f) => f.artifact_id)];
-    const rest = keys.filter((k) => k !== key);
-    if (key === FILES_TAB) setShowFiles(false);
-    else setPreviews((tabs) => tabs.filter((t) => t.artifact_id !== key));
-    if (rest.length === 0) {
-      setOpen(false);
-      setShowFiles(true);
-      setActive(FILES_TAB);
-    } else if (key === active) {
-      // 关闭当前标签时激活相邻的标签
-      setActive(rest[Math.min(keys.indexOf(key), rest.length - 1)]);
-    }
-  };
+  const openPreview = useCallback((file: FileRef) => {
+    const key = `${FILE_PREFIX}${file.artifact_id}`;
+    setDynamicTabs((tabs) =>
+      tabs.some((t) => t.key === key) ? tabs : [...tabs, { kind: 'file', key, file }],
+    );
+    setActive(key);
+    setOpen(true);
+  }, []);
+
+  const openSubagent = useCallback(({ threadId, title }: SubagentTabTarget) => {
+    const key = `${SUBAGENT_PREFIX}${threadId}`;
+    setShowSubagents(true);
+    setDynamicTabs((tabs) =>
+      tabs.some((t) => t.key === key)
+        ? tabs.map((t) => (t.key === key && t.kind === 'subagent' ? { ...t, title } : t))
+        : [...tabs, { kind: 'subagent', key, threadId, title }],
+    );
+    setActive(key);
+    setOpen(true);
+  }, []);
+
+  const close = useCallback(
+    (key: string) => {
+      const keys = [
+        ...(showSubagents ? [SUBAGENTS_TAB] : []),
+        ...(showFiles ? [FILES_TAB] : []),
+        ...dynamicTabs.map((t) => t.key),
+      ];
+      const rest = keys.filter((k) => k !== key);
+      if (key === FILES_TAB) setShowFiles(false);
+      else if (key === SUBAGENTS_TAB) setShowSubagents(false);
+      else setDynamicTabs((tabs) => tabs.filter((t) => t.key !== key));
+
+      if (rest.length === 0) {
+        setOpen(false);
+        setShowFiles(true);
+        setShowSubagents(false);
+        setActive(FILES_TAB);
+      } else if (key === active) {
+        setActive(rest[Math.min(keys.indexOf(key), rest.length - 1)]);
+      }
+    },
+    [active, dynamicTabs, showFiles, showSubagents],
+  );
+
+  const collapse = useCallback(() => setOpen(false), []);
 
   return {
     open,
-    previews,
     showFiles,
+    showSubagents,
+    dynamicTabs,
     active,
-    activeFileId: active === FILES_TAB ? undefined : active,
+    activeFileId: active.startsWith(FILE_PREFIX) ? active.slice(FILE_PREFIX.length) : undefined,
+    activeSubagentThreadId: active.startsWith(SUBAGENT_PREFIX)
+      ? active.slice(SUBAGENT_PREFIX.length)
+      : undefined,
     setActive,
     openFiles,
+    openSubagents,
     openPreview,
+    openSubagent,
     close,
-    collapse: () => setOpen(false),
+    collapse,
   };
 }
 
@@ -71,48 +121,107 @@ type WorkspaceTabs = ReturnType<typeof useWorkspaceTabs>;
 interface Props {
   tabs: WorkspaceTabs;
   files: ReactNode;
+  subagents: ReactNode;
+  renderSubagent: (threadId: string, title: string) => ReactNode;
+  fileCount: number;
+  subagentCount: number;
+  subagentsByThreadId: ReadonlyMap<string, SubagentThreadView>;
   onDownload: (file: FileRef) => void;
 }
 
-export function Workspace({ tabs, files, onDownload }: Props) {
+export function Workspace({
+  tabs,
+  files,
+  subagents,
+  renderSubagent,
+  fileCount,
+  subagentCount,
+  subagentsByThreadId,
+  onDownload,
+}: Props) {
   useEffect(() => {
     const idle = requestIdleCallback(() => void loadPreview());
     return () => cancelIdleCallback(idle);
   }, []);
 
-  const items = [
+  const showSubagentsTab = tabs.showSubagents || subagentCount > 0;
+
+  const items: Array<{
+    key: string;
+    label: string;
+    badge?: number;
+    icon: ReactNode;
+    dotClass?: string;
+    closable: boolean;
+    content: ReactNode;
+  }> = [
+    ...(showSubagentsTab
+      ? [
+          {
+            key: SUBAGENTS_TAB,
+            label: '协作成员',
+            badge: subagentCount > 0 ? subagentCount : undefined,
+            icon: <Bot className="size-4 shrink-0 text-primary" />,
+            closable: true,
+            content: subagents,
+          },
+        ]
+      : []),
     ...(tabs.showFiles
       ? [
           {
             key: FILES_TAB,
             label: '文件',
-            icon: <FolderOpen className="size-4 text-[var(--nw-folder)]" />,
+            badge: fileCount > 0 ? fileCount : undefined,
+            icon: <FolderOpen className="size-4 shrink-0 text-[var(--nw-folder)]" />,
+            closable: true,
             content: files,
           },
         ]
       : []),
-    ...tabs.previews.map((file) => ({
-      key: file.artifact_id,
-      label: file.filename,
-      icon: <FileTypeIcon name={file.filename} />,
-      content: (
-        <Suspense
-          fallback={
-            <div className="grid h-full place-items-center bg-[var(--nw-canvas-bg)]">
-              <LoaderCircle className="size-6 animate-spin text-primary motion-reduce:animate-pulse" />
-            </div>
-          }
-        >
-          <FilePreview file={file} onDownload={onDownload} />
-        </Suspense>
-      ),
-    })),
+    ...tabs.dynamicTabs.map((tab) => {
+      if (tab.kind === 'file') {
+        return {
+          key: tab.key,
+          label: tab.file.filename,
+          icon: <FileTypeIcon name={tab.file.filename} />,
+          closable: true,
+          content: (
+            <Suspense
+              fallback={
+                <div className="grid h-full place-items-center bg-[var(--nw-canvas-bg)]">
+                  <LoaderCircle className="size-6 animate-spin text-primary motion-reduce:animate-pulse" />
+                </div>
+              }
+            >
+              <FilePreview file={tab.file} onDownload={onDownload} />
+            </Suspense>
+          ),
+        };
+      }
+      const liveInfo = subagentsByThreadId.get(tab.threadId);
+      const label = liveInfo?.display_name || liveInfo?.agent_name || tab.title;
+      const tone = liveInfo
+        ? subagentStateTone(liveInfo.latest_state, liveInfo.interrupt_kind)
+        : 'muted';
+      return {
+        key: tab.key,
+        label,
+        icon: <Bot className="size-3.5 shrink-0 text-primary" />,
+        dotClass: TONE_DOT_CLASS[tone],
+        closable: true,
+        content: renderSubagent(tab.threadId, label),
+      };
+    }),
   ];
 
   const activeItem = items.find((item) => item.key === tabs.active) ?? items[0];
 
   return (
-    <aside className="flex h-full flex-col border-l border-border bg-background">
+    <aside
+      aria-label="对话工作区"
+      className="flex h-full flex-col border-l border-border bg-background"
+    >
       <header className="flex h-11 shrink-0 items-center gap-1 border-b border-border bg-[var(--nw-surface-muted)] px-2">
         <div
           role="tablist"
@@ -125,10 +234,10 @@ export function Workspace({ tabs, files, onDownload }: Props) {
               <div
                 key={item.key}
                 className={cn(
-                  'group flex h-8 max-w-[180px] shrink-0 items-center gap-1 rounded-md pr-1 pl-2.5 text-xs transition-colors',
+                  'group flex h-8 max-w-[196px] shrink-0 items-center gap-1 rounded-md pr-1 pl-2.5 text-xs transition-colors',
                   isActive
-                    ? 'bg-background font-medium text-foreground shadow-xs'
-                    : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground',
+                    ? 'border border-border bg-background font-medium text-foreground shadow-xs'
+                    : 'border border-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground',
                 )}
               >
                 <button
@@ -139,17 +248,37 @@ export function Workspace({ tabs, files, onDownload }: Props) {
                   onClick={() => tabs.setActive(item.key)}
                   className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 outline-none"
                 >
+                  {item.dotClass && (
+                    <span
+                      aria-hidden="true"
+                      className={cn('size-1.5 shrink-0 rounded-full', item.dotClass)}
+                    />
+                  )}
                   {item.icon}
                   <span className="truncate">{item.label}</span>
+                  {item.badge !== undefined && (
+                    <span
+                      className={cn(
+                        'shrink-0 rounded-full px-1.5 py-0.5 text-[10px] leading-none font-medium tabular-nums',
+                        isActive
+                          ? 'bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
+                          : 'bg-muted text-muted-foreground',
+                      )}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => tabs.close(item.key)}
-                  aria-label={`关闭 ${item.label}`}
-                  className="cursor-pointer rounded-xs p-0.5 text-muted-foreground opacity-65 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100"
-                >
-                  <X className="size-3" />
-                </button>
+                {item.closable && (
+                  <button
+                    type="button"
+                    onClick={() => tabs.close(item.key)}
+                    aria-label={`关闭 ${item.label}`}
+                    className="cursor-pointer rounded-xs p-0.5 text-muted-foreground opacity-65 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100"
+                  >
+                    <X className="size-3" />
+                  </button>
+                )}
               </div>
             );
           })}
@@ -163,13 +292,13 @@ export function Workspace({ tabs, files, onDownload }: Props) {
                 variant="ghost"
                 size="icon-xs"
                 onClick={tabs.collapse}
-                aria-label="收起文件栏"
+                aria-label="收起工作区"
               />
             }
           >
             <PanelRightClose className="size-4" />
           </TooltipTrigger>
-          <TooltipContent>收起文件栏</TooltipContent>
+          <TooltipContent>收起工作区</TooltipContent>
         </Tooltip>
       </header>
 

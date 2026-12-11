@@ -14,6 +14,8 @@ import { ModelPicker, type ModelOption } from './ModelPicker';
 import { PinnedTaskList } from './PinnedTaskList';
 import type { Approval } from './reply';
 import { ScrollToBottom } from './ScrollToBottom';
+import type { SubagentThreadView } from './subagentStatus';
+import type { SubagentTabTarget } from './Workspace';
 
 export interface ChatComposerState {
   defaultAgent?: DefaultAgentSummary;
@@ -31,6 +33,10 @@ export interface ChatComposerState {
   isNewChat: boolean;
   pendingApproval?: Approval;
   activeTaskList?: TaskListSnapshot;
+  subagents?: SubagentThreadView[];
+  activeSubagentThreadId?: string;
+  onOpenSubagent?: (target: SubagentTabTarget) => void;
+  onOpenSubagentList?: () => void;
 }
 
 export const ChatComposerContext = createContext<ChatComposerState>({
@@ -69,7 +75,14 @@ function SessionScrollToBottom() {
 }
 
 function SessionComposerTop() {
-  const { pendingApproval, activeTaskList } = useContext(ChatComposerContext);
+  const {
+    pendingApproval,
+    activeTaskList,
+    subagents,
+    activeSubagentThreadId,
+    onOpenSubagent,
+    onOpenSubagentList,
+  } = useContext(ChatComposerContext);
   const reduce = useShouldReduceMotion();
   const popTransition = useTempoTransition(spring.pop);
 
@@ -90,7 +103,15 @@ function SessionComposerTop() {
         )}
       </AnimatePresence>
 
-      {activeTaskList && <PinnedTaskList taskList={activeTaskList} />}
+      {activeTaskList && (
+        <PinnedTaskList
+          taskList={activeTaskList}
+          subagents={subagents}
+          activeSubagentThreadId={activeSubagentThreadId}
+          onOpenSubagent={onOpenSubagent}
+          onOpenSubagentList={onOpenSubagentList}
+        />
+      )}
     </>
   );
 }

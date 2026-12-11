@@ -28,14 +28,18 @@ import {
   useDefaultAgent,
   useSession,
   useSessionModels,
+  useSessionSubagents,
   useTurns,
 } from './queries';
 import { emptyReply, type Turn } from './reply';
 import { SessionFiles } from './SessionFiles';
+import { SubagentList } from './SubagentList';
+import { aggregateSubagentStatus, mergeLiveSubagents } from './subagentStatus';
+import { SubagentTab } from './SubagentTab';
 import { submitMessage, type ChatInput } from './submit';
 import { TurnNav } from './TurnNav';
 import { useLiveRun } from './useLiveRun';
-import { useWorkspaceTabs, Workspace } from './Workspace';
+import { SUBAGENTS_TAB, useWorkspaceTabs, Workspace } from './Workspace';
 import { useYPointRuntime } from './yPointRuntime';
 
 const TITLE_LENGTH = 30;
@@ -170,6 +174,7 @@ function ChatConversation({
   const effectiveSession = session ?? pendingDraft?.session ?? undefined;
   const effectiveSessionId = effectiveSession?.id;
   const turns = useTurns(effectiveSessionId);
+  const subagentsQuery = useSessionSubagents(effectiveSessionId);
   const workspaceWidthRef = useRef(workspaceWidth);
   const viewportRef = useRef<HTMLDivElement>(null);
   const [atBottom, setAtBottom] = useState(true);
@@ -210,12 +215,28 @@ function ChatConversation({
   const liveTaskList = useLiveRuns((s) =>
     effectiveSessionId ? s.runs[effectiveSessionId]?.taskList : undefined,
   );
+  const liveSubagents = useLiveRuns((s) =>
+    effectiveSessionId ? s.runs[effectiveSessionId]?.subagents : undefined,
+  );
   const activeTaskList = liveTaskList?.items?.length
     ? liveTaskList
     : last?.taskList?.items?.length
       ? last.taskList
       : undefined;
   const running = liveRunning || Boolean(activeDraft && !activeDraft.session);
+
+  const mergedSubagents = useMemo(
+    () => mergeLiveSubagents(subagentsQuery.data ?? [], liveSubagents ?? []),
+    [subagentsQuery.data, liveSubagents],
+  );
+  const subagentsByThreadId = useMemo(
+    () => new Map(mergedSubagents.map((item) => [item.thread_id, item])),
+    [mergedSubagents],
+  );
+  const subagentAggregate = useMemo(
+    () => aggregateSubagentStatus(mergedSubagents),
+    [mergedSubagents],
+  );
 
   const isNewChat = !effectiveSession && !activeDraft;
   const uploads = uniqueFiles(history.flatMap((t) => t.question.attachments));
@@ -263,8 +284,12 @@ function ChatConversation({
         const stream = await submitMessage(created.id, input, {
           expectedVersion: created.version,
         });
-        void trackRun(created.id, emptyReply(stream.runId), stream, () =>
-          Promise.all([cache.refreshSession(created.id), cache.refreshConversations()]),
+        void trackRun(
+          created.id,
+          emptyReply(stream.runId),
+          stream,
+          () => Promise.all([cache.refreshSession(created.id), cache.refreshConversations()]),
+          () => void cache.refreshSubagents(created.id),
         );
         cache.putSession(created);
         if (!unmountedRef.current) {
@@ -382,8 +407,9 @@ function ChatConversation({
       previewFile: tabs.openPreview,
       downloadFile: (file: FileRef) =>
         downloadFile(file).catch((error: Error) => toast.error(error.message)),
+      openSubagent: tabs.openSubagent,
     }),
-    [effectiveSessionId, defaultAgent?.name, decide, tabs.openPreview],
+    [effectiveSessionId, defaultAgent?.name, decide, tabs.openPreview, tabs.openSubagent],
   );
 
   const modelOptions = useMemo<ModelOption[]>(
@@ -414,6 +440,10 @@ function ChatConversation({
       isNewChat,
       pendingApproval,
       activeTaskList,
+      subagents: mergedSubagents,
+      activeSubagentThreadId: tabs.open ? tabs.activeSubagentThreadId : undefined,
+      onOpenSubagent: tabs.openSubagent,
+      onOpenSubagentList: tabs.openSubagents,
     }),
     [
       defaultAgent,
@@ -430,6 +460,11 @@ function ChatConversation({
       isNewChat,
       pendingApproval,
       activeTaskList,
+      mergedSubagents,
+      tabs.open,
+      tabs.activeSubagentThreadId,
+      tabs.openSubagent,
+      tabs.openSubagents,
     ],
   );
 
@@ -439,6 +474,11 @@ function ChatConversation({
         bordered={!isNewChat}
         title={isNewChat ? undefined : (effectiveSession?.title ?? activeDraft?.title)}
         menu={effectiveSession ? menuFor(effectiveSession) : undefined}
+        subagentSummary={effectiveSession ? subagentAggregate : undefined}
+        onOpenSubagents={effectiveSession ? tabs.openSubagents : undefined}
+        subagentsActive={
+          tabs.open && (tabs.active === SUBAGENTS_TAB || Boolean(tabs.activeSubagentThreadId))
+        }
         onOpenFiles={effectiveSession && !tabs.open ? tabs.openFiles : undefined}
         fileCount={uploads.length + generated.length}
       />
@@ -471,6 +511,9 @@ function ChatConversation({
   const renderWorkspace = () => (
     <Workspace
       tabs={tabs}
+      fileCount={uploads.length + generated.length}
+      subagentCount={mergedSubagents.length}
+      subagentsByThreadId={subagentsByThreadId}
       files={
         <SessionFiles
           title={effectiveSession?.title ?? activeDraft?.title ?? ''}
@@ -482,6 +525,29 @@ function ChatConversation({
           onPreview={actions.previewFile}
           onDownload={actions.downloadFile}
         />
+      }
+      subagents={
+        <SubagentList
+          threads={mergedSubagents}
+          selectedThreadId={tabs.activeSubagentThreadId}
+          refreshing={subagentsQuery.isFetching}
+          onRefresh={() => effectiveSession && void cache.refreshSubagents(effectiveSession.id)}
+          onOpenSubagent={tabs.openSubagent}
+        />
+      }
+      renderSubagent={(threadId, title) =>
+        effectiveSessionId ? (
+          <SubagentTab
+            key={threadId}
+            sessionId={effectiveSessionId}
+            threadId={threadId}
+            fallbackTitle={title}
+            sessionArchived={Boolean(effectiveSession?.archived)}
+            mainRunActive={running}
+            liveSubagent={(liveSubagents ?? []).find((s) => s.threadId === threadId)}
+            onBack={tabs.openSubagents}
+          />
+        ) : null
       }
       onDownload={actions.downloadFile}
     />

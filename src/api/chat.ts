@@ -17,19 +17,24 @@ export type SessionMessage = components['schemas']['SessionMessageOut'];
 export type SessionMessagesPage = components['schemas']['SessionMessagesPageOut'];
 export type SessionRunSubmitInput = components['schemas']['SessionRunSubmitIn'];
 export type SubagentRunSummary = components['schemas']['SubagentRunSummaryOut'];
+export type SubagentThreadSummary = components['schemas']['SubagentThreadSummaryOut'];
+export type SubagentThreadTurn = components['schemas']['SubagentThreadTurnOut'];
+export type SubagentThreadDetail = components['schemas']['SubagentThreadDetailOut'];
+export type SubagentRunSubmitInput = components['schemas']['SubagentRunSubmitIn'];
 export type MentionedAgent = components['schemas']['MentionedAgentOut'];
 export type ApprovalPolicy = components['schemas']['SessionApprovalPolicyOut'];
 export type ApprovalScope = components['schemas']['SessionApprovalScope'];
 export type TaskListSnapshot = components['schemas']['TaskListSnapshotOut'];
+export type WorkspaceMode = components['schemas']['AgentWorkspaceMode'];
+export type TriggerSource = components['schemas']['RunTriggerSource'];
 
 export type RunState = components['schemas']['RunState'];
 export type InterruptKind = components['schemas']['InterruptKind'];
-export type CallKind = components['schemas']['RunCallKind'];
-export type CallStatus = components['schemas']['RunCallStatus'];
-export type RunCall = components['schemas']['RunCallOut'];
+export type CallKind = 'skill' | 'tool' | 'mcp' | 'plan';
+export type CallStatus = 'running' | 'succeeded' | 'failed' | 'interrupted';
 export type RunSummary = components['schemas']['RunOut'];
-export type RunDetail = components['schemas']['RunDetailOut'];
 export type RunInterrupt = components['schemas']['InterruptOut'];
+export type RunSteerResult = components['schemas']['RunSteerOut'];
 export type ToolApprovalResolveInput = components['schemas']['ToolApprovalResolveIn'];
 export type UserQuestionResolveInput = components['schemas']['UserQuestionResolveIn'];
 export type InterruptResolveInput = ToolApprovalResolveInput | UserQuestionResolveInput;
@@ -94,6 +99,30 @@ export interface RunStream {
 const sessionPath = (sessionId = '') =>
   `/sessions${sessionId ? `/${encodeURIComponent(sessionId)}` : ''}`;
 
+async function openStreamRun(
+  path: string,
+  body: unknown,
+  options: { key?: string; expectedVersion?: number; signal?: AbortSignal } = {},
+): Promise<RunStream> {
+  const response = await authorizedFetch(path, {
+    method: 'POST',
+    json: body,
+    headers: {
+      Accept: 'text/event-stream',
+      ...idempotencyKey(options.key),
+      ...(options.expectedVersion !== undefined ? ifMatch(options.expectedVersion) : {}),
+    },
+    signal: options.signal,
+  });
+  if (!response.ok) await unwrap(response);
+  const runId = response.headers.get('X-Y-Point-Run-ID');
+  const after = Number(response.headers.get('X-Y-Point-After') ?? '0');
+  if (!runId || !response.body || !Number.isSafeInteger(after) || after < 0) {
+    throw new ApiError('运行事件流缺少运行标识', response.status);
+  }
+  return { runId, after, events: readRunStream(response.body, runId) };
+}
+
 export const sessionApi = {
   list: (archived: boolean) =>
     request<Page<Session>>(`/sessions?page=1&page_size=100&archived=${archived}`).then(
@@ -125,29 +154,32 @@ export const sessionApi = {
     return request<SessionMessagesPage>(`${sessionPath(sessionId)}/messages?${query}`);
   },
   /** 提交新一轮对话运行（V2 原生接口，带 Accept: text/event-stream 直接返回实时事件流）。 */
-  async submitRun(
+  submitRun: (
     sessionId: string,
     body: SessionRunSubmitInput,
     options: { key?: string; expectedVersion?: number; signal?: AbortSignal } = {},
-  ): Promise<RunStream> {
-    const response = await authorizedFetch(`${sessionPath(sessionId)}/runs`, {
-      method: 'POST',
-      json: body,
-      headers: {
-        Accept: 'text/event-stream',
-        ...idempotencyKey(options.key),
-        ...(options.expectedVersion !== undefined ? ifMatch(options.expectedVersion) : {}),
-      },
-      signal: options.signal,
-    });
-    if (!response.ok) await unwrap(response);
-    const runId = response.headers.get('X-Y-Point-Run-ID');
-    const after = Number(response.headers.get('X-Y-Point-After') ?? '0');
-    if (!runId || !response.body || !Number.isSafeInteger(after) || after < 0) {
-      throw new ApiError('运行事件流缺少运行标识', response.status);
-    }
-    return { runId, after, events: readRunStream(response.body, runId) };
-  },
+  ) => openStreamRun(`${sessionPath(sessionId)}/runs`, body, options),
+  /** 查询当前对话内按线程聚合的协作成员列表。 */
+  subagents: (sessionId: string, signal?: AbortSignal) =>
+    request<SubagentThreadSummary[]>(`${sessionPath(sessionId)}/subagents`, { signal }),
+  /** 查询单个协作成员线程的完整多轮执行过程。 */
+  subagentDetail: (sessionId: string, threadId: string, signal?: AbortSignal) =>
+    request<SubagentThreadDetail>(
+      `${sessionPath(sessionId)}/subagents/${encodeURIComponent(threadId)}`,
+      { signal },
+    ),
+  /** 在协作成员线程中由用户直接发起新一轮对话（SSE 流式返回）。 */
+  submitSubagentRun: (
+    sessionId: string,
+    threadId: string,
+    body: SubagentRunSubmitInput,
+    options: { key?: string; signal?: AbortSignal } = {},
+  ) =>
+    openStreamRun(
+      `${sessionPath(sessionId)}/subagents/${encodeURIComponent(threadId)}/runs`,
+      body,
+      options,
+    ),
   approvalGrants: (sessionId: string) =>
     request<ApprovalPolicy>(`${sessionPath(sessionId)}/approval-grants`),
   revokeApprovalGrants: (sessionId: string, version: number, toolId?: number) =>
@@ -170,9 +202,14 @@ export const sessionApi = {
 
 export const runApi = {
   get: (runId: string, signal?: AbortSignal) =>
-    request<RunDetail>(`/runs/${encodeURIComponent(runId)}`, { signal }),
+    request<RunSummary>(`/runs/${encodeURIComponent(runId)}`, { signal }),
   cancel: (runId: string) =>
     request<RunSummary>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' }),
+  steer: (runId: string, content: string) =>
+    request<RunSteerResult>(`/runs/${encodeURIComponent(runId)}/steer`, {
+      method: 'POST',
+      json: { content },
+    }),
   snapshot: (runId: string, signal?: AbortSignal) =>
     request<RunSnapshot>(`/protocols/ag-ui/runs/${encodeURIComponent(runId)}/snapshot`, { signal }),
   interrupts: (runId: string, state?: 'pending' | 'resolved' | 'cancelled', signal?: AbortSignal) =>
@@ -187,14 +224,15 @@ export const runApi = {
     ),
   children: (runId: string, signal?: AbortSignal) =>
     request<RunSummary[]>(`/runs/${encodeURIComponent(runId)}/children`, { signal }),
-  /** 观察已有运行：从游标之后回放并跟随实时事件（含子代理多路复用）。 */
+  /** 观察已有运行：从游标之后回放并跟随实时事件（默认含子代理多路复用）。 */
   async *observe(
     runId: string,
     after: number,
     signal: AbortSignal,
+    includeChildren = true,
   ): AsyncGenerator<RunStreamEvent> {
     const response = await authorizedFetch(
-      `/runs/${encodeURIComponent(runId)}/stream?after=${after}&include_children=true`,
+      `/runs/${encodeURIComponent(runId)}/stream?after=${after}&include_children=${includeChildren}`,
       {
         headers: { Accept: 'text/event-stream' },
         signal,

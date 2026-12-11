@@ -1,4 +1,4 @@
-import { Ellipsis, Menu, PanelRightOpen, Search } from 'lucide-react';
+import { Bot, Ellipsis, Menu, PanelRightOpen, Search } from 'lucide-react';
 import { Fragment, type ReactNode } from 'react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -13,10 +13,26 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { cn } from '@/lib/utils';
 import { useChatLayout } from './ChatPage';
 import type { ConversationMenuItem } from './conversationActions';
+import {
+  TONE_BADGE_CLASS,
+  TONE_DOT_CLASS,
+  TONE_HALO_CLASS,
+  type SubagentTone,
+} from './subagentStatus';
+
+export interface HeaderSubagentSummary {
+  count: number;
+  tone: SubagentTone;
+  label: string;
+}
 
 interface Props {
   title?: ReactNode;
   menu?: ConversationMenuItem[];
+  /** 当前对话的协作成员聚合状态；存在成员时在右上角展示协作入口。 */
+  subagentSummary?: HeaderSubagentSummary;
+  onOpenSubagents?: () => void;
+  subagentsActive?: boolean;
   /** 文件栏收起时显示展开按钮。 */
   onOpenFiles?: () => void;
   fileCount?: number;
@@ -24,8 +40,19 @@ interface Props {
   bordered?: boolean;
 }
 
-export function ChatHeader({ title, menu, onOpenFiles, fileCount = 0, bordered = true }: Props) {
+export function ChatHeader({
+  title,
+  menu,
+  subagentSummary,
+  onOpenSubagents,
+  subagentsActive = false,
+  onOpenFiles,
+  fileCount = 0,
+  bordered = true,
+}: Props) {
   const { openConversations } = useChatLayout();
+  const hasSubagents = Boolean(subagentSummary && subagentSummary.count > 0 && onOpenSubagents);
+  const pulseDot = subagentSummary?.tone === 'running' || subagentSummary?.tone === 'warning';
 
   return (
     <header
@@ -78,6 +105,48 @@ export function ChatHeader({ title, menu, onOpenFiles, fileCount = 0, bordered =
             </DropdownMenuContent>
           </DropdownMenu>
         </>
+      )}
+      {hasSubagents && subagentSummary && (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onOpenSubagents}
+                aria-label={`协作成员（${subagentSummary.count} 位 · ${subagentSummary.label}）`}
+                aria-pressed={subagentsActive}
+                className={cn(
+                  'h-8 gap-1.5 rounded-lg px-2.5 text-xs font-semibold shadow-none',
+                  TONE_BADGE_CLASS[subagentSummary.tone],
+                  subagentsActive && 'ring-2 ring-ring/25',
+                )}
+              />
+            }
+          >
+            <Bot className="size-4 shrink-0" />
+            <span className="tabular-nums">{subagentSummary.count}</span>
+            <span
+              aria-hidden="true"
+              className={cn(
+                'inline-flex size-3 shrink-0 items-center justify-center rounded-full',
+                TONE_HALO_CLASS[subagentSummary.tone],
+              )}
+            >
+              <span
+                className={cn(
+                  'size-1.5 rounded-full',
+                  TONE_DOT_CLASS[subagentSummary.tone],
+                  pulseDot && 'animate-pulse motion-reduce:animate-none',
+                )}
+              />
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>
+            协作成员（{subagentSummary.count} 位 · {subagentSummary.label}）
+          </TooltipContent>
+        </Tooltip>
       )}
       {onOpenFiles && (
         <Tooltip>

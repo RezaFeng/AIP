@@ -68,16 +68,29 @@ function confirmLabel(allowed: number, total: number) {
 /**
  * 人工中断处置卡片：支持工具调用审批（含逐项勾选与会话放行范围）及用户提问作答。
  */
-export function ApprovalCard({ approval }: { approval: Approval }) {
+export function ApprovalCard({
+  approval,
+  onDecide,
+}: {
+  approval: Approval;
+  onDecide?: (decision: ApprovalDecision) => Promise<void>;
+}) {
   if (approval.kind === 'user_question' && approval.question) {
-    return <QuestionCard approval={approval} />;
+    return <QuestionCard approval={approval} onDecide={onDecide} />;
   }
-  return <ToolApprovalCard approval={approval} />;
+  return <ToolApprovalCard approval={approval} onDecide={onDecide} />;
 }
 
-function ToolApprovalCard({ approval }: { approval: Approval }) {
+function ToolApprovalCard({
+  approval,
+  onDecide,
+}: {
+  approval: Approval;
+  onDecide?: (decision: ApprovalDecision) => Promise<void>;
+}) {
   const titleId = useId();
-  const { decide } = useChatActions();
+  const { decide: contextDecide } = useChatActions();
+  const decide = onDecide ?? contextDecide;
   const callLabel = useCallLabel();
   const [pending, setPending] = useState<Pending>();
   const [scope, setScope] = useState<ApprovalScope>(approval.allowedScopes[0] ?? 'once');
@@ -290,9 +303,16 @@ function ToolApprovalCard({ approval }: { approval: Approval }) {
   );
 }
 
-function QuestionCard({ approval }: { approval: Approval }) {
+function QuestionCard({
+  approval,
+  onDecide,
+}: {
+  approval: Approval;
+  onDecide?: (decision: ApprovalDecision) => Promise<void>;
+}) {
   const titleId = useId();
-  const { decide } = useChatActions();
+  const { decide: contextDecide } = useChatActions();
+  const decide = onDecide ?? contextDecide;
   const question = approval.question!;
   const [pending, setPending] = useState<Pending>();
   const [selected, setSelected] = useState<string[]>([]);

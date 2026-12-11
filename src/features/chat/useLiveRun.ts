@@ -27,10 +27,14 @@ export function useLiveRun(sessionId: string | undefined, activeRunId?: string) 
     [cache, sessionId],
   );
 
+  const onSubagentChange = useCallback(() => {
+    if (sessionId) void cache.refreshSubagents(sessionId);
+  }, [cache, sessionId]);
+
   useEffect(() => {
     if (!sessionId || !activeRunId || isTrackingRun(sessionId, activeRunId)) return;
-    void observeRun(sessionId, activeRunId, finish);
-  }, [activeRunId, sessionId, finish]);
+    void observeRun(sessionId, activeRunId, finish, onSubagentChange);
+  }, [activeRunId, sessionId, finish, onSubagentChange]);
 
   const send = useCallback(
     (input: ChatInput) => {
@@ -39,11 +43,11 @@ export function useLiveRun(sessionId: string | undefined, activeRunId?: string) 
         const stream = await submitMessage(sessionId, input, {
           expectedVersion: cache.sessionVersion(sessionId),
         });
-        void trackRun(sessionId, emptyReply(stream.runId), stream, finish);
+        void trackRun(sessionId, emptyReply(stream.runId), stream, finish, onSubagentChange);
         void Promise.all([cache.refreshSession(sessionId), cache.refreshConversations()]);
       });
     },
-    [sessionId, cache, finish],
+    [sessionId, cache, finish, onSubagentChange],
   );
 
   const decide = useCallback(
@@ -53,7 +57,7 @@ export function useLiveRun(sessionId: string | undefined, activeRunId?: string) 
       if (!current?.approval) return;
       try {
         await resolveInterrupt(current.runId, current.approval.id, decision);
-        void observeRun(sessionId, current.runId, finish);
+        void observeRun(sessionId, current.runId, finish, onSubagentChange);
       } catch (error) {
         const latest = await runApi.get(current.runId).catch(() => null);
         if (latest && terminalStates.has(latest.state)) {
@@ -63,14 +67,14 @@ export function useLiveRun(sessionId: string | undefined, activeRunId?: string) 
           return;
         }
         if (latest) {
-          void observeRun(sessionId, current.runId, finish);
+          void observeRun(sessionId, current.runId, finish, onSubagentChange);
           toast.info('审批状态已更新，已同步最新进度');
           return;
         }
         toast.error(error instanceof Error ? error.message : '审批提交失败，请重试');
       }
     },
-    [sessionId, finish],
+    [sessionId, finish, onSubagentChange],
   );
 
   const cancel = useCallback(async () => {
