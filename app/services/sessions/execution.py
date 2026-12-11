@@ -152,6 +152,10 @@ async def create_session_run(
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
     redis_enabled: bool = False,
+    automation_id: str | None = None,
+    automation_approval_policy: str | None = None,
+    require_explicit_agent: bool = False,
+    budget_overrides: dict[str, int | None] | None = None,
 ) -> AgentRun:
     """无全局排他锁地完成附件 I/O 预检、@ 专职智能体校验与乐观 CAS 提交建 Run（全量统一走系统默认主控管道）。"""
     owner_id = actor.id
@@ -163,6 +167,8 @@ async def create_session_run(
 
     agent: AgentConfig | None = await db.get(AgentConfig, session.agent_id) if session.agent_id is not None else None
     if agent is None or agent.is_deleted != 0:
+        if require_explicit_agent and session.agent_id is not None:
+            raise CustomException(status_code=404, custom_code=10002, detail="绑定的智能体已删除")
         agent = await ensure_system_default_agent(db, fallback_owner_id=owner_id)
     elif not await can_invoke_agent(db, agent.id, owner_id):
         if agent.owner_id == owner_id and not agent.enabled:
@@ -238,9 +244,23 @@ async def create_session_run(
         mentioned_agent_ids=list(body.mentioned_agent_ids),
         model_timeout_seconds=agent.model_timeout_seconds,
         tool_timeout_seconds=agent.tool_timeout_seconds,
-        max_model_calls=agent.max_model_calls,
-        max_tool_calls=agent.max_tool_calls,
-        max_total_tokens=agent.max_total_tokens,
+        max_model_calls=(
+            budget_overrides["max_model_calls"]
+            if budget_overrides and budget_overrides.get("max_model_calls") is not None
+            else agent.max_model_calls
+        ),
+        max_tool_calls=(
+            budget_overrides["max_tool_calls"]
+            if budget_overrides and budget_overrides.get("max_tool_calls") is not None
+            else agent.max_tool_calls
+        ),
+        max_total_tokens=(
+            budget_overrides["max_total_tokens"]
+            if budget_overrides and budget_overrides.get("max_total_tokens") is not None
+            else agent.max_total_tokens
+        ),
+        automation_id=automation_id,
+        automation_approval_policy=automation_approval_policy,
     )
 
     session_updates: dict = {
@@ -249,6 +269,8 @@ async def create_session_run(
         "model_id": model.id,
         "agent_id": agent.id,
     }
+    if automation_id is None and session.hidden_in_chat:
+        session_updates["hidden_in_chat"] = False
     if session.title == "新对话" and session.source_session_id is None:
         has_prior = await db.scalar(select(AgentRun.id).where(AgentRun.session_id == session_id).limit(1))
         if has_prior is None:

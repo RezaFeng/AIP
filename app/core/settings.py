@@ -56,7 +56,6 @@ class CodeSandboxSettings:
     idle_ttl_seconds: int = 1200
     warm_pool_max_idle: int = 1
     enable_network_deny_policy: bool = True
-    oci_runtime: str = ""
     storage_dir: str = ".run-private/tool-sandbox"
 
 
@@ -132,6 +131,22 @@ class WorkerSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class AutomationSettings:
+
+    max_per_user: int = 20
+    min_interval_seconds: int = 300
+    dispatch_poll_seconds: float = 5.0
+    misfire_grace_seconds: int = 300
+    once_misfire_grace_seconds: int = 86400
+    max_consecutive_failures: int = 5
+    webhook_max_body_bytes: int = 256 * 1024
+    webhook_max_per_minute: int = 10
+    webhook_replay_window_seconds: int = 300
+    max_concurrent_runs: int = 3
+    dispatch_retention_days: int = 90
+
+
+@dataclass(frozen=True, slots=True)
 class AppSettings:
 
     run: RunRuntimeSettings = field(default_factory=RunRuntimeSettings)
@@ -140,6 +155,7 @@ class AppSettings:
     code_sandbox: CodeSandboxSettings = field(default_factory=CodeSandboxSettings)
     mcp: McpSettings = field(default_factory=McpSettings)
     worker: WorkerSettings = field(default_factory=WorkerSettings)
+    automation: AutomationSettings = field(default_factory=AutomationSettings)
 
 
 SKILL_PACKAGE_CACHE_SUBDIR = "packages"

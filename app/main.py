@@ -20,6 +20,7 @@ from app.db.session import AsyncSessionLocal
 from app.schemas.runtime_limits import HealthLiveOut
 from app.services.agents.service import ensure_system_default_agent, register_agent_plugins
 from app.services.artifacts.store import register_artifact_plugins
+from app.services.automations.dispatcher import register_automation_plugins
 from app.services.mcp.tool_source import register_mcp_tool_source
 from app.services.providers.gateway import register_provider_lifecycle
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
@@ -43,6 +44,7 @@ register_skill_tool_sources()
 register_mcp_tool_source()
 register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
+register_automation_plugins()
 register_provider_lifecycle()
 
 

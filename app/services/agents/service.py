@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """私有 Agent 配置生命周期、零 N+1 批量序列化与用户检索服务。"""
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from decimal import Decimal
 from typing import Any
 
@@ -65,6 +65,16 @@ SYSTEM_DEFAULT_AGENT_PERSONA_PROMPT = (
 )
 
 _SYSTEM_DEFAULT_ID_CACHE: dict[int, int] = {}
+AgentDeletedListener = Callable[[AsyncSession, int], Awaitable[None]]
+_AGENT_DELETED_LISTENERS: dict[str, AgentDeletedListener] = {}
+
+
+def register_agent_deleted_listener(name: str, listener: AgentDeletedListener) -> None:
+    _AGENT_DELETED_LISTENERS[name] = listener
+
+
+def unregister_agent_deleted_listener(name: str) -> None:
+    _AGENT_DELETED_LISTENERS.pop(name, None)
 
 
 async def serialize_agents_batch(db: AsyncSession, agents: Sequence[AgentConfig]) -> list[dict[str, Any]]:
@@ -637,6 +647,8 @@ async def delete_agent_config(
     ).all()
     for run_id, run_owner_id in active_runs:
         await request_cancel(db, run_id, run_owner_id)
+    for listener in tuple(_AGENT_DELETED_LISTENERS.values()):
+        await listener(db, agent_id)
     audit(db, "agent.deleted", actor_id=actor_id, target_id=agent_id)
     await db.commit()
     invalidate_agent_access_cache(agent_id)

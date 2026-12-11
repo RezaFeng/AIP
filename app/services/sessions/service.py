@@ -121,7 +121,7 @@ class _SessionCheckpointPointerStore:
 
 class _SessionApprovalPolicyStore:
     async def read(self, db: AsyncSession, run: AgentRun) -> tuple[str, dict | None, int] | None:
-        if run.session_id is None:
+        if run.session_id is None or run.automation_id is not None:
             return None
         session = await db.get(AgentSession, run.session_id, populate_existing=True)
         if session is None or session.owner_id != run.owner_id or session.is_deleted != 0 or session.archived:
@@ -502,6 +502,51 @@ async def create_agent_session(
     return await serialize_session_out(db, session, agent=default_agent, run_settings=run_settings)
 
 
+async def create_automation_session(
+    db: AsyncSession,
+    *,
+    owner_id: int,
+    agent_id: int | None,
+    model_id: int | None,
+    title: str,
+    automation_id: str,
+    run_settings: RunRuntimeSettings | None = None,
+) -> AgentSession:
+    """为自动化创建隐藏于普通 /chat 侧栏的专属会话（不自动提交事务，由派发事务统一落库）。"""
+    if agent_id is None:
+        resolved_agent = await ensure_system_default_agent(db, fallback_owner_id=owner_id)
+    else:
+        resolved_agent = await db.get(AgentConfig, agent_id)
+        if resolved_agent is None or resolved_agent.is_deleted != 0:
+            raise CustomException(status_code=404, custom_code=10002, detail="目标智能体不存在或已删除")
+        if not resolved_agent.enabled or not await can_invoke_agent(db, resolved_agent.id, owner_id):
+            raise CustomException(status_code=409, custom_code=10005, detail="目标智能体当前不可用")
+    target_model_id = model_id
+    if target_model_id is None and resolved_agent.default_model_id is not None:
+        target_model_id = resolved_agent.default_model_id
+    if target_model_id is None:
+        active_run = run_settings or RunRuntimeSettings()
+        eligible = await list_eligible_text_models(db, default_max_output_tokens=active_run.agent_default_max_output_tokens)
+        target_model_id = eligible[0][0].id if eligible else None
+    session = AgentSession(
+        id=str(uuid4()),
+        owner_id=owner_id,
+        agent_id=resolved_agent.id,
+        thread_id=str(uuid4()),
+        model_id=target_model_id,
+        title=(title or "自动化运行")[:128],
+        archived=False,
+        automation_id=automation_id,
+        hidden_in_chat=True,
+        version=1,
+        is_deleted=0,
+        status=1,
+    )
+    db.add(session)
+    await db.flush()
+    return session
+
+
 async def list_agent_sessions(
     db: AsyncSession,
     owner_id: int,
@@ -510,12 +555,15 @@ async def list_agent_sessions(
     page_size: int = 20,
     archived: bool | None = None,
     search: str | None = None,
+    include_automated: bool = False,
     run_settings: RunRuntimeSettings | None = None,
 ) -> SessionPageOut:
     conditions = [
         AgentSession.owner_id == owner_id,
         AgentSession.is_deleted == 0,
     ]
+    if not include_automated:
+        conditions.append(AgentSession.hidden_in_chat.is_(False))
     if archived is not None:
         conditions.append(AgentSession.archived == archived)
     if search:

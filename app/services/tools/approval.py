@@ -26,6 +26,7 @@ from app.services.tools.user_tools import model_tool_name, tool_display_name
 SessionGrantCandidateProvider = Callable[[AsyncSession, AgentRun, RunRuntimeSettings], Awaitable[dict[str, dict]]]
 ApprovalActionBinder = Callable[[AsyncSession, str], Awaitable[dict[str, dict]]]
 DenialRuleProvider = Callable[[AsyncSession, str], Awaitable[dict[str, tuple[ToolEffect, tuple[Any, ...]]]]]
+ApprovalPreviewProvider = Callable[[dict], dict]
 
 
 class ApprovalPolicyStore(Protocol):
@@ -38,6 +39,11 @@ _SESSION_GRANT_PROVIDERS: dict[str, SessionGrantCandidateProvider] = {}
 _APPROVAL_ACTION_BINDERS: dict[str, ApprovalActionBinder] = {}
 _DENIAL_RULE_PROVIDERS: dict[str, DenialRuleProvider] = {}
 _APPROVAL_POLICY_STORES: dict[str, ApprovalPolicyStore] = {}
+_APPROVAL_PREVIEW_PROVIDERS: dict[str, ApprovalPreviewProvider] = {}
+
+
+def register_approval_preview_provider(tool_name: str, provider: ApprovalPreviewProvider) -> None:
+    _APPROVAL_PREVIEW_PROVIDERS[tool_name] = provider
 
 
 def register_approval_policy_store(name: str, store: ApprovalPolicyStore) -> None:
@@ -109,11 +115,19 @@ async def allowed_session_tools(
     *,
     run_settings: RunRuntimeSettings | None = None,
 ) -> dict[str, dict]:
-    policy = await _active_session_policy(db, run, run_settings=run_settings)
+    active = run_settings or RunRuntimeSettings()
+    if (
+        run.automation_id is not None
+        and run.automation_approval_policy == "auto_approve"
+        and not run.require_mcp_approval
+        and not active.force_tool_approval
+    ):
+        return await _candidates(db, run, run_settings=active)
+    policy = await _active_session_policy(db, run, run_settings=active)
     if policy is None:
         return {}
     saved = policy.get("tools", [])
-    return {name: token for name, token in (await _candidates(db, run, run_settings=run_settings)).items() if token in saved}
+    return {name: token for name, token in (await _candidates(db, run, run_settings=active)).items() if token in saved}
 
 
 async def is_session_tool_allowed(
@@ -127,6 +141,9 @@ async def is_session_tool_allowed(
     active = run_settings or RunRuntimeSettings()
     if run.require_mcp_approval or active.force_tool_approval:
         return False
+    if run.automation_id is not None and run.automation_approval_policy == "auto_approve":
+        resolved_token = token if token is not None else (await _candidates(db, run, run_settings=active)).get(tool_name)
+        return resolved_token is not None
     policy = await _active_session_policy(db, run, run_settings=active)
     if policy is None:
         return False
@@ -168,8 +185,13 @@ async def prepare_session_grant(
     existing = raw_existing or {}
     if existing.get("mode") == SessionApprovalMode.ALLOW_ALL and not active.session_allow_all:
         existing = {}
-    merged = {(item.get("connection_id"), item.get("remote_name")): item for item in existing.get("tools", [])}
-    merged.update({(item.get("connection_id"), item.get("remote_name")): item for item in selected})
+    def _grant_token_key(item: dict) -> tuple:
+        if item.get("connection_id") is not None or item.get("remote_name") is not None:
+            return ("mcp", item.get("connection_id"), item.get("remote_name"))
+        return ("script", item.get("tool_id"), item.get("tool_version"))
+
+    merged = {_grant_token_key(item): item for item in existing.get("tools", [])}
+    merged.update({_grant_token_key(item): item for item in selected})
     mode = (
         SessionApprovalMode.ALLOW_ALL
         if scope == SessionApprovalScope.ALL or existing.get("mode") == SessionApprovalMode.ALLOW_ALL
@@ -203,7 +225,12 @@ async def save_session_grant(db: AsyncSession, run: AgentRun, grant: dict) -> No
             state=run.state,
             details={
                 "mode": grant["policy"]["mode"],
-                "tools": [f"{item['connection_id']}:{item['remote_name']}" for item in grant["policy"]["tools"]],
+                "tools": [
+                    f"{item['connection_id']}:{item['remote_name']}"
+                    if item.get("connection_id") is not None
+                    else f"tool:{item.get('tool_id')}"
+                    for item in grant["policy"]["tools"]
+                ],
                 "policy_version": grant["version"] + 1,
             },
         )
@@ -243,7 +270,14 @@ def build_revoked_policy(current_policy: dict | None, tool_id: int | None = None
     }
 
 
-def approval_preview(arguments: dict) -> dict:
+def approval_preview(arguments: dict, *, tool_name: str | None = None) -> dict:
+    if tool_name and tool_name in _APPROVAL_PREVIEW_PROVIDERS:
+        try:
+            custom = _APPROVAL_PREVIEW_PROVIDERS[tool_name](arguments)
+            if isinstance(custom, dict) and custom:
+                return custom
+        except Exception:
+            pass
     preview = {}
     for key, value in arguments.items():
         if key in {"count", "limit", "quantity", "offset", "page"} and type(value) is int and 0 <= value <= 1_000_000:

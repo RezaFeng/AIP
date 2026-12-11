@@ -390,6 +390,7 @@ def test_services_organized_into_domain_subpackages() -> None:
         "agents",
         "artifacts",
         "auth",
+        "automations",
         "harness",
         "mcp",
         "providers",
@@ -843,6 +844,42 @@ def test_agents_stays_pure_and_encapsulated() -> None:
                     if alias.name in encapsulated_models or alias.name == "*":
                         model_violations.append(f"{rel}:{node.lineno} -> {node.module}.{alias.name}")
     assert not model_violations, "AgentRevision 仅允许在 app/services/agents/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
+
+
+def test_automations_stays_pure_and_encapsulated() -> None:
+    auto_dir = APP_ROOT / "services" / "automations"
+    subdirs = [p.name for p in auto_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/automations/ 禁止子目录: {subdirs}"
+    _assert_empty_init(auto_dir / "__init__.py")
+    files = {p.name for p in auto_dir.glob("*.py")}
+    expected = {"__init__.py", "spec.py", "service.py", "dispatcher.py", "tool_source.py"}
+    assert files == expected, f"app/services/automations/ 仅允许 4 个平铺领域模块: {files ^ expected}"
+    _assert_no_forbidden_imports(
+        auto_dir,
+        ("app.services.worker", "app.services.harness"),
+    )
+
+    spec_path = auto_dir / "spec.py"
+    spec_forbidden = ("sqlalchemy", "app.models", "app.services")
+    spec_hits = [
+        f"app/services/automations/spec.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(spec_path)
+        if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in spec_forbidden)
+    ]
+    assert not spec_hits, "app/services/automations/spec.py 必须保持零数据库与零跨服务依赖:\n" + "\n".join(spec_hits)
+
+    model_violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        parts = rel.parts
+        if len(parts) >= 3 and parts[1] == "models":
+            continue
+        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "automations":
+            continue
+        for lineno, module_name in _imported_modules(path):
+            if module_name == "app.models.automation" or module_name.startswith("app.models.automation."):
+                model_violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not model_violations, "app.models.automation 仅允许在 app/services/automations/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
 
 
 def test_base_config_and_app_settings_defaults_match() -> None:

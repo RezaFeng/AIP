@@ -110,6 +110,8 @@ class AgentRun(CustomBaseModel):
     checkpoint_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="最近持久化检查点 ID")
     failure_code: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="脱敏运行故障类别")
     finished_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="运行进入终态的时间")
+    automation_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="触发本次运行的自动化规则 ID；空值表示交互式运行")
+    automation_approval_policy: Mapped[str | None] = mapped_column(String(24), nullable=True, comment="自动化运行提交时固定的审批策略快照（wait_approval / deny_unapproved / auto_approve）")
 
 
 class AgentRunEvent(CustomBaseModel):

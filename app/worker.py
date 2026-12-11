@@ -43,6 +43,11 @@ from app.db.session import AsyncSessionLocal, close_db
 from app.services.agents.prompt_history import claim_next_evaluation, execute_claimed_evaluation
 from app.services.agents.service import register_agent_plugins
 from app.services.artifacts.store import artifact_root, prune_artifacts, register_artifact_plugins
+from app.services.automations.dispatcher import (
+    dispatch_due_automations,
+    prune_automation_dispatches,
+    register_automation_plugins,
+)
 from app.services.mcp.tool_source import create_worker_mcp_tool_source, register_mcp_tool_source
 from app.services.providers.gateway import shutdown_provider_gateway
 from app.services.runs.lifecycle import (
@@ -54,7 +59,13 @@ from app.services.runs.lifecycle import (
 )
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.sandbox.resources import prune_local_tool_directories, reconcile_stale_tool_invocations
-from app.services.sandbox.sessions import SandboxSessionManager, hibernate_expired_sandboxes, register_sandbox_plugins
+from app.services.sandbox.sessions import (
+    SandboxSessionManager,
+    get_shared_sandbox_backend,
+    hibernate_expired_sandboxes,
+    register_sandbox_plugins,
+    shutdown_shared_sandbox_backend,
+)
 from app.services.sessions.delegation import (
     reconcile_pending_delegations,
     register_delegation_plugins,
@@ -78,6 +89,7 @@ register_skill_tool_sources()
 register_mcp_tool_source()
 register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
+register_automation_plugins()
 
 
 def _build_maintenance_tasks(
@@ -145,6 +157,17 @@ def _build_maintenance_tasks(
         )
         if expired_files or orphan_files:
             logger.info("已清理 {} 个到期文件及 {} 个孤儿文件", expired_files, orphan_files)
+        pruned_dispatches = await prune_automation_dispatches(
+            AsyncSessionLocal,
+            retention_days=settings.automation.dispatch_retention_days,
+        )
+        if pruned_dispatches:
+            logger.info("已清理 {} 条超期自动化触发审计记录", pruned_dispatches)
+
+    async def _dispatch_automations() -> None:
+        dispatched = await dispatch_due_automations(AsyncSessionLocal, settings=settings)
+        if dispatched:
+            logger.info("已到期派发 {} 次自动化运行", dispatched)
 
     async def _maintain_local_dirs() -> None:
         local = await prune_local_tool_directories(AsyncSessionLocal, settings=settings.script_sandbox)
@@ -158,6 +181,15 @@ def _build_maintenance_tasks(
             interval_seconds=10.0,
             timeout_seconds=30.0,
             handler=_maintain_runs,
+            run_on_start=True,
+            run_in_once=True,
+        ),
+        MaintenanceTask(
+            name="automations_dispatch",
+            scope="cluster",
+            interval_seconds=float(settings.automation.dispatch_poll_seconds),
+            timeout_seconds=30.0,
+            handler=_dispatch_automations,
             run_on_start=True,
             run_in_once=True,
         ),
@@ -207,7 +239,11 @@ async def _serve(
     terminating_signal: int | None = None
 
     mcp_source = create_worker_mcp_tool_source(settings=app_settings.mcp)
-    sandbox_manager = SandboxSessionManager(settings=app_settings)
+    sandbox_manager = SandboxSessionManager(
+        backend=get_shared_sandbox_backend(app_settings),
+        settings=app_settings,
+        owns_backend=False,
+    )
     root = artifact_root(app_settings.artifact)
     health_file = Path(config.WORKER_HEALTH_FILE) if config.WORKER_HEALTH_FILE and not once else None
     resolve_tools = make_worker_tool_resolver(
@@ -226,7 +262,12 @@ async def _serve(
             poll_seconds=max(idle_seconds, 3.0),
         ),
     )
-    shutdown_hooks = (mcp_source.aclose, sandbox_manager.aclose, shutdown_provider_gateway)
+    shutdown_hooks = (
+        mcp_source.aclose,
+        sandbox_manager.aclose,
+        shutdown_shared_sandbox_backend,
+        shutdown_provider_gateway,
+    )
 
     def _maintenance_factory(cp) -> list[MaintenanceTask]:
         return _build_maintenance_tasks(

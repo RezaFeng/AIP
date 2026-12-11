@@ -3,6 +3,7 @@
 from app.models.agent import AgentConfig, AgentRevision, PromptEvaluation
 from app.models.artifact import Artifact, ArtifactOwnerLock, ArtifactSource
 from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession
+from app.models.automation import Automation, AutomationDispatch
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
 from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ProviderConnection
 from app.models.run import (
@@ -41,6 +42,8 @@ __all__ = [
     "AuditEvent",
     "AuthAttempt",
     "AuthSession",
+    "Automation",
+    "AutomationDispatch",
     "DistributedLease",
     "McpConnection",
     "McpConnectionShare",

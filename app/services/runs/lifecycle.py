@@ -144,6 +144,8 @@ async def create_run(
     max_total_tokens: int | None = None,
     max_tool_calls: int | None = None,
     require_mcp_approval: bool = False,
+    automation_id: str | None = None,
+    automation_approval_policy: str | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
     if owner_id <= 0 or request_key is not None and (not request_key or len(request_key) > 128):
@@ -279,6 +281,8 @@ async def create_run(
         max_tool_calls=max_tool_calls,
         require_mcp_approval=require_mcp_approval,
         tool_call_count=0,
+        automation_id=automation_id,
+        automation_approval_policy=automation_approval_policy,
     )
     run.active_thread_id = run.thread_id
     db.add(run)

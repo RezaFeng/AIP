@@ -80,6 +80,8 @@ class AskUserToolSource:
     catalog_entries: tuple[ToolCatalogEntry, ...] = (ASK_USER_CATALOG_ENTRY,)
 
     async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if run.automation_id is not None:
+            return ()
         if not supports_tools(context.model):
             return ()
         return (

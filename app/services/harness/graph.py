@@ -652,6 +652,19 @@ class HarnessToolScheduler:
             allowed = await allowed_session_tools(db, current_run, run_settings=self.context.settings.run) if current_run else {}
             self.session_allowed_names = frozenset(allowed)
 
+        auto_approve_automation = (
+            current_run is not None
+            and current_run.automation_id is not None
+            and current_run.automation_approval_policy == "auto_approve"
+            and not current_run.require_mcp_approval
+            and not self.context.settings.run.force_tool_approval
+        )
+        deny_unapproved_automation = (
+            current_run is not None
+            and current_run.automation_id is not None
+            and current_run.automation_approval_policy == "deny_unapproved"
+        )
+
         approval_calls: list[dict] = []
         for call in calls:
             name = call["name"]
@@ -661,31 +674,46 @@ class HarnessToolScheduler:
                 and name not in self.session_allowed_names
                 and name not in denied_names
             ):
-                approval_calls.append(call)
-
-        rejected_ids: set[str] = set()
-        if approval_calls:
-            resume_payload = interrupt(
-                {
-                    "action_requests": [
-                        {"name": call["name"], "args": call.get("args", {})}
-                        for call in approval_calls
-                    ]
-                }
-            )
-            self.resuming_call_ids.clear()
-            decisions = resume_payload.get("decisions", []) if isinstance(resume_payload, dict) else []
-            for call, decision in zip(approval_calls, decisions, strict=False):
-                dec_type = decision.get("type") if isinstance(decision, dict) else str(decision)
-                if dec_type == "approve":
+                if auto_approve_automation:
                     self.approved_call_ids.add(call["id"])
                 else:
-                    rejected_ids.add(call["id"])
+                    approval_calls.append(call)
+
+        rejected_ids: set[str] = set()
+        policy_denied_ids: set[str] = set()
+        if approval_calls:
+            if deny_unapproved_automation:
+                for call in approval_calls:
+                    policy_denied_ids.add(call["id"])
+            else:
+                resume_payload = interrupt(
+                    {
+                        "action_requests": [
+                            {"name": call["name"], "args": call.get("args", {})}
+                            for call in approval_calls
+                        ]
+                    }
+                )
+                self.resuming_call_ids.clear()
+                decisions = resume_payload.get("decisions", []) if isinstance(resume_payload, dict) else []
+                for call, decision in zip(approval_calls, decisions, strict=False):
+                    dec_type = decision.get("type") if isinstance(decision, dict) else str(decision)
+                    if dec_type == "approve":
+                        self.approved_call_ids.add(call["id"])
+                    else:
+                        rejected_ids.add(call["id"])
 
         indexed_results: dict[int, ToolMessage] = {}
         runnable: list[tuple[int, dict[str, Any]]] = []
         for idx, call in enumerate(calls):
-            if call["id"] in rejected_ids:
+            if call["id"] in policy_denied_ids:
+                indexed_results[idx] = ToolMessage(
+                    content="当前自动化配置为严格无人工审批模式（deny_unapproved），未预先授予常驻放行权限的写操作已自动拦截；请勿重试该写操作，直接基于已有只读信息汇总结果。",
+                    tool_call_id=call["id"],
+                    name=call["name"],
+                    status="error",
+                )
+            elif call["id"] in rejected_ids:
                 indexed_results[idx] = ToolMessage(
                     content="用户已拒绝该操作；该工具未执行，请根据已完成的结果继续或向用户说明。",
                     tool_call_id=call["id"],
@@ -968,7 +996,7 @@ def _approval_actions(snapshot: Any, *, secret_key: str) -> tuple[str | None, li
                     "name": action["name"],
                     "arguments_hash": digest,
                 }
-                preview = approval_preview(action["args"])
+                preview = approval_preview(action["args"], tool_name=action["name"])
                 if preview:
                     approved_action["preview"] = preview
                 for call in calls:

@@ -13,6 +13,7 @@ from app.core.enums.tool import ToolSchemaMode
 from app.core.settings import (
     AppSettings,
     ArtifactStorageSettings,
+    AutomationSettings,
     CodeSandboxSettings,
     McpSettings,
     RunRuntimeSettings,
@@ -138,7 +139,7 @@ class BaseConfig(BaseSettings):
     DB_POOL_SIZE: int = Field(default=10, ge=1, le=200, description="非 SQLite 异步数据库连接池常驻大小", examples=[10])
     DB_MAX_OVERFLOW: int = Field(default=20, ge=0, le=200, description="非 SQLite 异步数据库连接池最大溢出连接数", examples=[20])
 
-    SENSITIVE_HEADERS: str = "authorization,cookie,set-cookie,x-api-key"
+    SENSITIVE_HEADERS: str = "authorization,cookie,set-cookie,x-api-key,x-webhook-secret,x-webhook-signature"
 
     SQLITE_DATABASE: str = "y_point.db"
     CHECKPOINT_BACKEND: str = "sqlite"
@@ -265,6 +266,18 @@ class BaseConfig(BaseSettings):
         description="流式事件单次触发立即刷盘的内存字符上限",
         examples=[2048],
     )
+
+    AUTOMATION_MAX_PER_USER: int = Field(default=20, ge=1, le=500, description="单用户最多创建的未删除自动化数量上限", examples=[20])
+    AUTOMATION_MIN_INTERVAL_SECONDS: int = Field(default=300, ge=60, le=86400, description="周期 Cron 与固定间隔自动化的最短触发间隔秒数", examples=[300])
+    AUTOMATION_DISPATCH_POLL_SECONDS: float = Field(default=5.0, ge=1.0, le=60.0, description="Worker 集群 Leader 扫描到期自动化的周期秒数", examples=[5.0])
+    AUTOMATION_MISFIRE_GRACE_SECONDS: int = Field(default=300, ge=30, le=86400, description="周期自动化停机补跑宽限窗口秒数", examples=[300])
+    AUTOMATION_ONCE_MISFIRE_GRACE_SECONDS: int = Field(default=86400, ge=60, le=604800, description="一次性定时自动化停机补跑宽限窗口秒数", examples=[86400])
+    AUTOMATION_MAX_CONSECUTIVE_FAILURES: int = Field(default=5, ge=1, le=50, description="自动化连续失败自动熔断暂停阈值", examples=[5])
+    AUTOMATION_WEBHOOK_MAX_BODY_BYTES: int = Field(default=256 * 1024, ge=1024, le=4 * 1024 * 1024, description="Inbound Webhook 单次请求体字节上限", examples=[262144])
+    AUTOMATION_WEBHOOK_MAX_PER_MINUTE: int = Field(default=10, ge=1, le=600, description="单条 Inbound Webhook 每分钟最大触发次数", examples=[10])
+    AUTOMATION_WEBHOOK_REPLAY_WINDOW_SECONDS: int = Field(default=300, ge=30, le=3600, description="HMAC-SHA256 签名时间戳防重放窗口秒数", examples=[300])
+    AUTOMATION_MAX_CONCURRENT_RUNS: int = Field(default=3, ge=1, le=32, description="fresh 模式下单条自动化允许的最大并行运行数", examples=[3])
+    AUTOMATION_DISPATCH_RETENTION_DAYS: int = Field(default=90, ge=1, le=3650, description="自动化触发审计记录保留天数", examples=[90])
 
     @field_validator("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", mode="before")
     @classmethod
@@ -427,7 +440,6 @@ class BaseConfig(BaseSettings):
             idle_ttl_seconds=self.SANDBOX_IDLE_TTL_SECONDS,
             warm_pool_max_idle=self.SANDBOX_WARM_POOL_MAX_IDLE,
             enable_network_deny_policy=self.SANDBOX_NETWORK_DENY_DEFAULT,
-            oci_runtime=self.SANDBOX_OCI_RUNTIME,
             storage_dir=self.SCRIPT_SANDBOX_STORAGE_DIR,
         )
 
@@ -490,6 +502,21 @@ class BaseConfig(BaseSettings):
             checkpoint_pool_max_size=self.CHECKPOINT_POOL_MAX_SIZE,
         )
 
+    def to_automation_settings(self) -> AutomationSettings:
+        return AutomationSettings(
+            max_per_user=self.AUTOMATION_MAX_PER_USER,
+            min_interval_seconds=self.AUTOMATION_MIN_INTERVAL_SECONDS,
+            dispatch_poll_seconds=self.AUTOMATION_DISPATCH_POLL_SECONDS,
+            misfire_grace_seconds=self.AUTOMATION_MISFIRE_GRACE_SECONDS,
+            once_misfire_grace_seconds=self.AUTOMATION_ONCE_MISFIRE_GRACE_SECONDS,
+            max_consecutive_failures=self.AUTOMATION_MAX_CONSECUTIVE_FAILURES,
+            webhook_max_body_bytes=self.AUTOMATION_WEBHOOK_MAX_BODY_BYTES,
+            webhook_max_per_minute=self.AUTOMATION_WEBHOOK_MAX_PER_MINUTE,
+            webhook_replay_window_seconds=self.AUTOMATION_WEBHOOK_REPLAY_WINDOW_SECONDS,
+            max_concurrent_runs=self.AUTOMATION_MAX_CONCURRENT_RUNS,
+            dispatch_retention_days=self.AUTOMATION_DISPATCH_RETENTION_DAYS,
+        )
+
     def to_app_settings(self) -> AppSettings:
         return AppSettings(
             run=self.to_run_runtime_settings(),
@@ -498,6 +525,7 @@ class BaseConfig(BaseSettings):
             code_sandbox=self.to_code_sandbox_settings(),
             mcp=self.to_mcp_settings(),
             worker=self.to_worker_settings(),
+            automation=self.to_automation_settings(),
         )
 
 

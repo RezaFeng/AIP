@@ -54,6 +54,7 @@ async def create_session_route(
 async def list_sessions_route(
     archived: bool | None = Query(default=None, description="按归档状态筛选"),
     q: str | None = Query(default=None, max_length=128, description="按会话标题检索"),
+    include_automated: bool = Query(default=False, description="是否包含自动化创建的隐藏会话"),
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
     actor: Admin = Depends(get_current_user),
@@ -66,6 +67,7 @@ async def list_sessions_route(
         page_size=page_size,
         archived=archived,
         search=q,
+        include_automated=include_automated,
         run_settings=get_config().to_run_runtime_settings(),
     )
 
