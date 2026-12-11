@@ -4,7 +4,6 @@ import { Controller, useFieldArray, useFormContext, useWatch } from 'react-hook-
 import { z } from 'zod';
 import type { McpConnection } from '@/api/extensions';
 import { Button } from '@/components/ui/button';
-import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
@@ -16,9 +15,8 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { FieldHint, visibilityOptions } from '../ExtensionsLayout';
+import { FieldHint } from '../ExtensionsLayout';
 import {
-  hasCredentials,
   headerNameError,
   needsSecret,
   plainHeadersChanged,
@@ -31,7 +29,6 @@ const authOptions = [
   { value: 'api_key', label: 'API Key' },
 ] as const;
 
-/** 连接默认审批方式；工具可单独覆盖。未验收幂等契约的写操作无论如何都需审批。 */
 const approvalOptions = [
   { value: 'writes', label: '写操作需审批' },
   { value: 'always', label: '全部需审批' },
@@ -64,8 +61,7 @@ export function buildConnectionSchema(connection?: McpConnection) {
         }),
       ),
       approvalMode: z.enum(['writes', 'always', 'never']),
-      visibility: z.enum(['private', 'public']),
-      shareCredentials: z.boolean().optional(),
+      stateful: z.boolean(),
       enabled: z.boolean().optional(),
     })
     .superRefine((values, ctx) => {
@@ -113,18 +109,6 @@ export function buildConnectionSchema(connection?: McpConnection) {
           }
         }
       });
-
-      if (
-        values.visibility === 'public' &&
-        hasCredentials({ auth: values.auth, headers: values.headers }) &&
-        !values.shareCredentials
-      ) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['shareCredentials'],
-          message: '公开带凭据的连接器，需允许他人使用你的凭据',
-        });
-      }
     });
 }
 
@@ -142,9 +126,6 @@ export function ConnectionFields({ connection, disabled = false }: Props) {
     formState: { errors },
   } = useFormContext<ConnectionValues>();
   const auth = useWatch({ control, name: 'auth' });
-  const headers = useWatch({ control, name: 'headers' }) ?? [];
-  const visibility = useWatch({ control, name: 'visibility' });
-  const enabled = useWatch({ control, name: 'enabled' });
   const secretRequired = needsSecret(auth, connection);
 
   return (
@@ -163,7 +144,7 @@ export function ConnectionFields({ connection, disabled = false }: Props) {
       </div>
 
       <div className="flex flex-col gap-2">
-        <Label htmlFor="conn-url">MCP URL</Label>
+        <Label htmlFor="conn-url">服务地址</Label>
         <Input
           id="conn-url"
           disabled={disabled}
@@ -234,10 +215,7 @@ export function ConnectionFields({ connection, disabled = false }: Props) {
       <HeaderFields connection={connection} disabled={disabled} />
 
       <div className="flex flex-col gap-2">
-        <FieldHint
-          label="调用审批"
-          hint="选“无需审批”时，写操作仍需审批（已验收幂等契约的除外）；可在工具页为单个工具单独设置。"
-        />
+        <FieldHint label="调用审批" hint="选“无需审批”时，写操作仍受平台幂等策略保护。" />
         <Controller
           control={control}
           name="approvalMode"
@@ -258,6 +236,28 @@ export function ConnectionFields({ connection, disabled = false }: Props) {
                 );
               })}
             </RadioGroup>
+          )}
+        />
+      </div>
+
+      <div className="flex flex-col gap-2">
+        <FieldHint
+          htmlFor="conn-stateful"
+          label="有状态连接"
+          hint="远端服务需要在单轮执行内保持协议会话状态时开启（如浏览器自动化）。"
+        />
+        <Controller
+          control={control}
+          name="stateful"
+          render={({ field }) => (
+            <div>
+              <Switch
+                id="conn-stateful"
+                disabled={disabled}
+                checked={field.value}
+                onCheckedChange={field.onChange}
+              />
+            </div>
           )}
         />
       </div>
@@ -285,63 +285,10 @@ export function ConnectionFields({ connection, disabled = false }: Props) {
           />
         </div>
       )}
-
-      {/* 停用的连接器不能保存工具设置，重新启用后再调整可见范围 */}
-      <div className="flex flex-col gap-2">
-        <Label>可见范围</Label>
-        <Controller
-          control={control}
-          name="visibility"
-          render={({ field }) => (
-            <RadioGroup
-              disabled={disabled || enabled === false}
-              value={field.value}
-              onValueChange={field.onChange}
-              className="flex flex-wrap gap-4 pt-1"
-            >
-              {visibilityOptions.map((option) => {
-                const id = `conn-visibility-${option.value}`;
-                return (
-                  <Label key={option.value} htmlFor={id} className="cursor-pointer font-normal">
-                    <RadioGroupItem id={id} value={option.value} />
-                    <span>{option.label}</span>
-                  </Label>
-                );
-              })}
-            </RadioGroup>
-          )}
-        />
-      </div>
-
-      {visibility === 'public' && hasCredentials({ auth, headers }) && (
-        <div className="flex flex-col gap-2">
-          <Controller
-            control={control}
-            name="shareCredentials"
-            render={({ field }) => (
-              <Label className="cursor-pointer font-normal">
-                <Checkbox
-                  disabled={disabled}
-                  checked={Boolean(field.value)}
-                  onCheckedChange={(checked) => field.onChange(checked === true)}
-                />
-                <span>允许他人使用我的凭据调用这些工具</span>
-              </Label>
-            )}
-          />
-          {errors.shareCredentials && (
-            <p className="text-xs text-destructive">{errors.shareCredentials.message}</p>
-          )}
-        </div>
-      )}
     </div>
   );
 }
 
-/**
- * 额外 Header：新增的按敏感信息保存，值不回显；已保存的项名称不可改，值留空保持不变。
- * 普通 Header（由其他客户端保存）只能整体替换：修改其中任一项时须重填全部普通 Header 的值。
- */
 function HeaderFields({ connection, disabled }: Props) {
   const { control } = useFormContext<ConnectionValues>();
   const { fields, append, remove } = useFieldArray({ control, name: 'headers' });
@@ -380,7 +327,6 @@ function HeaderFields({ connection, disabled }: Props) {
 
 interface HeaderRowProps {
   index: number;
-  /** 普通 Header 有修改：已保存的普通 Header 须重填值。 */
   plainChanged: boolean;
   disabled: boolean;
   onRemove: () => void;

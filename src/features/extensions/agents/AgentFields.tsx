@@ -127,7 +127,7 @@ export function BasicFields({
                   <SelectItem
                     key={m.id}
                     value={String(m.id)}
-                    disabled={!m.selectable}
+                    disabled={m.selectable === false}
                     title={m.notice ?? undefined}
                   >
                     {m.display_name}
@@ -240,10 +240,7 @@ export function CapabilityFields({
       </div>
 
       <div className="flex flex-col gap-2">
-        <FieldHint
-          label="连接器"
-          hint="AI员工可以调用所选连接器中的全部工具；已关联工具的新版本需要在这里确认更新。"
-        />
+        <FieldHint label="连接器" hint="AI员工可以调用所选连接器中的全部已同步工具。" />
         <Controller
           control={control}
           name="connector_ids"

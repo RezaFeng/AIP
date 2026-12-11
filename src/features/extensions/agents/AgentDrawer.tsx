@@ -8,7 +8,7 @@ import {
   MAX_AGENT_SKILLS,
   type Agent,
   type AvailableModel,
-  type ToolUpgradePreview,
+  type BindingsHealth,
 } from '@/api/agents';
 import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -27,8 +27,8 @@ import { useAction } from '@/hooks/useAction';
 import { cn } from '@/lib/utils';
 import { BasicFields, CapabilityFields } from './AgentFields';
 import { ToolUpgradeModal } from './ToolUpgradeModal';
-import { agentValuesOf, pinnedVersionsOf, saveAgent, type AgentValues } from './agent';
-import { useRefreshAgents, useSelectable, useToolUpgrades, type Selectable } from './queries';
+import { agentValuesOf, saveAgent, type AgentValues } from './agent';
+import { useBindingsHealth, useRefreshAgents, useSelectable, type Selectable } from './queries';
 
 interface Props {
   open: boolean;
@@ -71,9 +71,8 @@ function AgentDrawerBody({ current, onClose }: { current?: Agent; onClose: () =>
   const { run, pending } = useAction(refresh);
   const models = useAvailableModels();
   const selectable = useSelectable();
-  // 编辑时需先取得已关联工具的固定版本：保存沿用固定版本，升级另行确认
-  const upgrades = useToolUpgrades(current?.id);
-  const ready = Boolean(models.data && selectable && (!current || upgrades.data));
+  const health = useBindingsHealth(current?.id);
+  const ready = Boolean(models.data && selectable);
 
   return (
     <>
@@ -90,15 +89,11 @@ function AgentDrawerBody({ current, onClose }: { current?: Agent; onClose: () =>
             current={current}
             models={models.data!}
             selectable={selectable!}
-            upgrades={upgrades.data}
+            health={health.data}
             pending={pending}
             onSubmit={async (values) => {
               const done = current ? 'AI员工已保存' : 'AI员工已创建';
-              const context = {
-                connectors: selectable!.connectors,
-                pinned: pinnedVersionsOf(upgrades.data),
-              };
-              if (await run(() => saveAgent(values, context, current), done)) onClose();
+              if (await run(() => saveAgent(values, current), done)) onClose();
             }}
           />
         ) : (
@@ -127,18 +122,17 @@ interface FormProps {
   current?: Agent;
   models: AvailableModel[];
   selectable: Selectable;
-  upgrades?: ToolUpgradePreview;
+  health?: BindingsHealth;
   pending: boolean;
   onSubmit: (values: AgentValues) => Promise<void>;
 }
 
-function AgentForm({ current, models, selectable, upgrades, pending, onSubmit }: FormProps) {
+function AgentForm({ current, models, selectable, health, pending, onSubmit }: FormProps) {
   const [tab, setTab] = useState<'basic' | 'capability'>('basic');
-  const defaultModel = models.find((m) => m.selectable)?.id;
-  const { values, lostTools } = agentValuesOf(current, defaultModel, selectable.connectors);
-  // 已关联但现在不可用（停用、删除或不再公开）的技能与工具：后端不允许保存，打开时剔除并提示
+  const defaultModel = models.find((m) => m.selectable !== false)?.id;
+  const { values, lostConnectors } = agentValuesOf(current, defaultModel, selectable.connectors);
   const skillIds = values.skill_ids.filter((id) => selectable.skillIds.has(id));
-  const lost = values.skill_ids.length - skillIds.length + lostTools;
+  const lost = values.skill_ids.length - skillIds.length + lostConnectors;
 
   const form = useForm<AgentValues>({
     resolver: zodResolver(agentSchema),
@@ -154,7 +148,6 @@ function AgentForm({ current, models, selectable, upgrades, pending, onSubmit }:
     },
   });
 
-  /** 校验未通过时切到第一个出错字段所在的页。 */
   const showError = (errors: FieldErrors<AgentValues>) => {
     const firstKey = Object.keys(errors)[0];
     setTab(firstKey === 'skill_ids' || firstKey === 'connector_ids' ? 'capability' : 'basic');
@@ -172,12 +165,14 @@ function AgentForm({ current, models, selectable, upgrades, pending, onSubmit }:
           <Alert className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-foreground">
             <AlertTriangle className="text-[var(--nw-warning)]" />
             <AlertTitle className="line-clamp-none">
-              {lost} 个已关联的技能或工具已停用或删除，保存后将移除
+              {lost} 个已关联的技能或连接器已停用或删除，保存后将移除
             </AlertTitle>
           </Alert>
         )}
 
-        {current && upgrades && <UpgradeAlert agent={current} preview={upgrades} />}
+        {current && health && health.outdated_count > 0 && (
+          <UpgradeAlert agent={current} health={health} />
+        )}
 
         <Tabs value={tab} onValueChange={(next) => setTab(next as 'basic' | 'capability')}>
           <TabsList variant="line" className="mb-2">
@@ -197,18 +192,16 @@ function AgentForm({ current, models, selectable, upgrades, pending, onSubmit }:
   );
 }
 
-/** 已关联工具有新版本时提示，查看变化并勾选后更新（不影响表单中尚未保存的修改）。 */
-function UpgradeAlert({ agent, preview }: { agent: Agent; preview: ToolUpgradePreview }) {
+function UpgradeAlert({ agent, health }: { agent: Agent; health: BindingsHealth }) {
   const [reviewing, setReviewing] = useState(false);
-  const items = preview.items.filter((i) => i.changed && i.callability.status !== 'blocked');
-  if (!items.length) return null;
-
   return (
     <>
       <Alert className="items-center border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-foreground">
         <Info className="text-primary" />
         <div className="col-start-2 flex flex-wrap items-center justify-between gap-2">
-          <AlertTitle className="col-start-auto">{items.length} 个工具有新版本</AlertTitle>
+          <AlertTitle className="col-start-auto">
+            {health.outdated_count} 项关联依赖有新版本
+          </AlertTitle>
           <Button type="button" size="xs" onClick={() => setReviewing(true)}>
             查看并更新
           </Button>
@@ -217,8 +210,7 @@ function UpgradeAlert({ agent, preview }: { agent: Agent; preview: ToolUpgradePr
       <ToolUpgradeModal
         open={reviewing}
         agent={agent}
-        preview={preview}
-        items={items}
+        items={health.items}
         onOpenChange={setReviewing}
       />
     </>

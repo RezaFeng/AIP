@@ -3,65 +3,52 @@ import { useCallback, useMemo } from 'react';
 import { agentApi } from '@/api/agents';
 import type { SkillSummary } from '@/api/extensions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
-import { isAssistant } from '@/features/chat/assistant';
-import { chatKeys, useConnectionCatalog } from '@/features/chat/queries';
+import { chatKeys } from '@/features/chat/queries';
+import { useConnectors } from '../connectors/queries';
 import { useSkills } from '../skills/queries';
 import type { ConnectorOption } from './agent';
 
 const agentKeys = {
   mine: ['my-agents'],
-  shared: ['shared-agents'],
-  allUpgrades: ['tool-upgrades'],
-  upgrades: (agentId: number) => ['tool-upgrades', agentId],
+  allHealth: ['agent-bindings-health'],
+  health: (agentId: number) => ['agent-bindings-health', agentId],
 };
 
-/** 我创建的 AI员工（不含南枢助手）。 */
+/** 我创建的专职 AI员工（v2 列表已自动排除系统默认助手）。 */
 export const useMyAgents = () =>
   useQuery({
     queryKey: agentKeys.mine,
-    queryFn: () => agentApi.listMine().then((agents) => agents.filter((a) => !isAssistant(a))),
+    queryFn: agentApi.listMine,
   });
 
-export const useSharedAgents = () =>
-  useQuery({ queryKey: agentKeys.shared, queryFn: agentApi.listShared });
-
-/** AI员工变化后刷新本页与对话页（AI员工列表、配置缓存、会话列表）及工具版本对比。 */
+/** AI员工变化后刷新本页与对话页（AI员工列表、绑定健康度）。 */
 export function useRefreshAgents() {
   const client = useQueryClient();
   return useCallback(
     () =>
       Promise.all(
-        [
-          agentKeys.mine,
-          agentKeys.allUpgrades,
-          chatKeys.agents,
-          chatKeys.allAgentDetails,
-          chatKeys.allConversations,
-        ].map((queryKey) => client.invalidateQueries({ queryKey })),
+        [agentKeys.mine, agentKeys.allHealth, chatKeys.agents].map((queryKey) =>
+          client.invalidateQueries({ queryKey }),
+        ),
       ),
     [client],
   );
 }
 
-/**
- * AI员工可关联的连接器：连接目录中启用、且有未被阻断工具的连接，
- * 选中即关联其中未被阻断的全部工具。卡片计数与编辑抽屉共用同一口径。
- */
+/** AI员工可关联的连接器：已启用且至少包含一个已同步工具的连接。 */
 export function useSelectableConnectors(): ConnectorOption[] | undefined {
-  const { data: me } = useCurrentUser();
-  const catalog = useConnectionCatalog();
+  const connectors = useConnectors();
   return useMemo(() => {
-    if (!me || !catalog.data) return undefined;
-    return catalog.data
-      .filter((c) => c.enabled)
+    if (!connectors.data) return undefined;
+    return connectors.data
+      .filter((c) => c.enabled && (c.tools?.length ?? 0) > 0)
       .map((c) => ({
         id: c.id,
         name: c.name,
-        shared: c.owner_id !== me.id,
-        tools: c.tools.filter((t) => t.callability.status !== 'blocked'),
-      }))
-      .filter((c) => c.tools.length > 0);
-  }, [me, catalog.data]);
+        shared: c.can_edit === false,
+        tools: c.tools ?? [],
+      }));
+  }, [connectors.data]);
 }
 
 export interface Selectable {
@@ -81,18 +68,22 @@ export function useSelectable(): Selectable | undefined {
     if (!me || !skills.data || !connectors) return undefined;
     const enabledSkills = skills.data.filter((s) => s.enabled);
     return {
-      mySkills: enabledSkills.filter((s) => s.owner_id === me.id),
-      sharedSkills: enabledSkills.filter((s) => s.owner_id !== me.id),
+      mySkills: enabledSkills.filter((s) =>
+        s.readonly === undefined ? s.owner_id === me.id : !s.readonly,
+      ),
+      sharedSkills: enabledSkills.filter((s) =>
+        s.readonly === undefined ? s.owner_id !== me.id : s.readonly,
+      ),
       skillIds: new Set(enabledSkills.map((s) => s.id)),
       connectors,
     };
   }, [me, skills.data, connectors]);
 }
 
-/** 已关联工具的固定版本与最新版本（创建时不查询）。 */
-export const useToolUpgrades = (agentId?: number) =>
+/** 已关联技能与工具的版本健康度检查（创建时不查询）。 */
+export const useBindingsHealth = (agentId?: number) =>
   useQuery({
-    queryKey: agentKeys.upgrades(agentId ?? 0),
-    queryFn: () => agentApi.toolUpgrades(agentId!),
+    queryKey: agentKeys.health(agentId ?? 0),
+    queryFn: () => agentApi.bindingsHealth(agentId!),
     enabled: agentId !== undefined,
   });

@@ -1,8 +1,6 @@
-import { useState } from 'react';
-import { agentApi, type Agent, type ToolUpgradeItem, type ToolUpgradePreview } from '@/api/agents';
+import { agentApi, type Agent, type OutdatedBinding } from '@/api/agents';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Checkbox } from '@/components/ui/checkbox';
 import {
   Dialog,
   DialogContent,
@@ -11,129 +9,83 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { Label } from '@/components/ui/label';
 import { useAction } from '@/hooks/useAction';
-import { toggled } from '@/utils/set';
-import { CallabilityTag } from '../connectors/CallabilityTag';
 import { useRefreshAgents } from './queries';
-
-/** 新版本相对固定版本的变化项。 */
-const changeLabels: Record<string, string> = {
-  input_schema: '参数变化',
-  effect: '读写属性变化',
-  approval_mode: '审批方式变化',
-  mcp_annotations: '远端声明变化',
-  share_credentials: '凭据共享变化',
-  mcp_config: '连接配置变化',
-  access: '无权查看详情',
-};
 
 interface Props {
   open: boolean;
   agent: Agent;
-  preview: ToolUpgradePreview;
-  /** 有新版本且可调用的工具。 */
-  items: ToolUpgradeItem[];
+  items: OutdatedBinding[];
   onOpenChange: (open: boolean) => void;
 }
 
-/** 逐个查看工具新版本的变化，勾选后更新（默认全选）。 */
-export function ToolUpgradeModal({ open, agent, preview, items, onOpenChange }: Props) {
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
-        <ToolUpgradeBody
-          key={`${agent.id}-${items.length}`}
-          agent={agent}
-          preview={preview}
-          items={items}
-          onClose={() => onOpenChange(false)}
-        />
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-function ToolUpgradeBody({
-  agent,
-  preview,
-  items,
-  onClose,
-}: {
-  agent: Agent;
-  preview: ToolUpgradePreview;
-  items: ToolUpgradeItem[];
-  onClose: () => void;
-}) {
+/** 展示已关联但落后于最新版本的技能或工具，确认后一键升级并发布新修订版。 */
+export function ToolUpgradeModal({ open, agent, items, onOpenChange }: Props) {
   const refresh = useRefreshAgents();
   const { run, pending } = useAction(refresh);
-  const [chosen, setChosen] = useState(() => new Set(items.map((i) => i.tool_id)));
+
+  const hasSkills = items.some((i) => i.resource_type === 'skill');
+  const hasTools = items.some((i) => i.resource_type !== 'skill');
 
   const upgrade = async () => {
-    const selected = items.filter((i) => chosen.has(i.tool_id));
-    if (await run(() => agentApi.upgradeTools(agent.id, preview, selected), '工具已更新')) {
-      onClose();
-    }
+    const ok = await run(
+      () =>
+        agentApi.upgradeBindings(agent, {
+          upgrade_skills: hasSkills,
+          upgrade_tools: hasTools,
+          publish: true,
+        }),
+      '依赖版本已更新',
+    );
+    if (ok) onOpenChange(false);
   };
 
   return (
-    <>
-      <DialogHeader>
-        <DialogTitle>更新工具版本</DialogTitle>
-        <DialogDescription className="sr-only">
-          查看并勾选需要更新到新版本的已关联工具
-        </DialogDescription>
-      </DialogHeader>
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>更新依赖版本</DialogTitle>
+          <DialogDescription className="sr-only">
+            查看并确认将落后版本的技能与工具绑定更新至最新版本
+          </DialogDescription>
+        </DialogHeader>
 
-      <ul className="flex max-h-[55vh] flex-col gap-3 overflow-y-auto py-1">
-        {items.map((item) => (
-          <li key={item.tool_id} className="flex flex-col gap-1.5">
-            <Label className="cursor-pointer font-normal text-foreground">
-              <Checkbox
-                checked={chosen.has(item.tool_id)}
-                onCheckedChange={(checked) =>
-                  setChosen((prev) => toggled(prev, item.tool_id, checked === true))
-                }
-              />
-              <span>{item.display_name}</span>
-            </Label>
-            <div className="flex flex-wrap gap-1.5 pl-6">
-              {item.changes.map((change) => (
-                <Badge
-                  key={change}
-                  variant="outline"
-                  className="border-border bg-muted font-normal text-muted-foreground"
-                >
-                  {changeLabels[change] ?? change}
-                </Badge>
-              ))}
-              {item.requires_read_confirmation && (
+        <ul className="flex max-h-[55vh] flex-col gap-3 overflow-y-auto py-1">
+          {items.map((item) => (
+            <li
+              key={`${item.resource_type}-${item.resource_id}`}
+              className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2 text-sm"
+            >
+              <div className="flex min-w-0 items-center gap-2">
                 <Badge
                   variant="outline"
-                  className="border-border bg-muted font-normal text-muted-foreground"
+                  className="shrink-0 border-border bg-muted font-normal text-muted-foreground"
                 >
-                  只读由所有者确认
+                  {item.resource_type === 'skill' ? '技能' : '工具'}
                 </Badge>
-              )}
-              <CallabilityTag callability={item.callability} />
-            </div>
-          </li>
-        ))}
-      </ul>
+                <span className="truncate font-medium text-foreground">{item.name}</span>
+              </div>
+              <span className="shrink-0 font-mono text-xs text-muted-foreground">
+                v{item.pinned_version} → v{item.latest_version}
+              </span>
+            </li>
+          ))}
+        </ul>
 
-      <DialogFooter>
-        <Button type="button" variant="outline" disabled={pending} onClick={onClose}>
-          取消
-        </Button>
-        <Button
-          type="button"
-          disabled={chosen.size === 0}
-          loading={pending}
-          onClick={() => void upgrade()}
-        >
-          更新 {chosen.size} 个工具
-        </Button>
-      </DialogFooter>
-    </>
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={pending}
+            onClick={() => onOpenChange(false)}
+          >
+            取消
+          </Button>
+          <Button type="button" loading={pending} onClick={() => void upgrade()}>
+            全部更新（{items.length}）
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

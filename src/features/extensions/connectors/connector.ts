@@ -1,12 +1,12 @@
 import type {
+  Callability,
   ConnectionApprovalMode,
   McpAuthType,
   McpConnection,
-  McpConnectionInput,
-  SyncItem,
-  ToolDetail,
+  McpConnectionCreateInput,
+  McpConnectionTool,
+  McpConnectionUpdateInput,
   ToolEffect,
-  Visibility,
 } from '@/api/extensions';
 
 /** 工具列表每页条数（远端工具可能多达上百个）。 */
@@ -32,56 +32,31 @@ export interface ConnectionValues {
   apiKeyHeader?: string;
   headers: HeaderValue[];
   approvalMode: ConnectionApprovalMode;
-  visibility: Visibility;
-  /** 公开且带凭据时，须明确允许他人使用该凭据。 */
-  shareCredentials?: boolean;
+  stateful: boolean;
   /** 只在编辑时显示，添加的连接器默认启用。 */
   enabled?: boolean;
 }
 
-/**
- * 连接器 = 一个 MCP 连接及绑定它的工具（ADR 0003）。连接没有可见范围，
- * 可见范围保存在每个工具上，由连接器统一设置。
- */
-export interface Connector {
-  connection: McpConnection;
-  tools: ToolDetail[];
-  /** 全部工具公开时为公开，否则视为私有（修改时统一应用到全部工具）。 */
-  visibility: Visibility;
-}
-
-export function groupConnectors(connections: McpConnection[], tools: ToolDetail[]): Connector[] {
-  return connections.map((connection) => {
-    const own = tools.filter((t) => t.mcp_connection_id === connection.id);
-    return {
-      connection,
-      tools: own,
-      visibility: own.length && own.every((t) => t.visibility === 'public') ? 'public' : 'private',
-    };
-  });
-}
-
 export const DEFAULT_API_KEY_HEADER = 'X-API-Key';
 
-/** 表单初始值：添加时为空白配置，编辑时取连接器当前配置。 */
-export const connectionValuesOf = (connector?: Connector): ConnectionValues =>
-  connector
+/** 表单初始值：添加时为空白配置，编辑时取连接当前配置。 */
+export const connectionValuesOf = (connection?: McpConnection): ConnectionValues =>
+  connection
     ? {
-        name: connector.connection.name,
-        url: connector.connection.url,
-        auth: connector.connection.auth_type,
-        apiKeyHeader: connector.connection.api_key_header ?? DEFAULT_API_KEY_HEADER,
+        name: connection.name,
+        url: connection.url ?? '',
+        auth: (connection.auth_type as McpAuthType | null | undefined) ?? 'none',
+        apiKeyHeader: connection.api_key_header ?? DEFAULT_API_KEY_HEADER,
         headers: [
-          ...connector.connection.header_names.map((name) => ({ name, saved: 'plain' as const })),
-          ...connector.connection.sensitive_header_names.map((name) => ({
+          ...(connection.header_names ?? []).map((name) => ({ name, saved: 'plain' as const })),
+          ...(connection.sensitive_header_names ?? []).map((name) => ({
             name,
             saved: 'secret' as const,
           })),
         ],
-        approvalMode: connector.connection.approval_mode,
-        visibility: connector.visibility,
-        shareCredentials: connector.connection.share_credentials,
-        enabled: connector.connection.enabled,
+        approvalMode: (connection.approval_mode as ConnectionApprovalMode | undefined) ?? 'writes',
+        stateful: Boolean(connection.stateful),
+        enabled: connection.enabled,
       }
     : {
         name: '',
@@ -90,16 +65,12 @@ export const connectionValuesOf = (connector?: Connector): ConnectionValues =>
         apiKeyHeader: DEFAULT_API_KEY_HEADER,
         headers: [],
         approvalMode: 'writes',
-        visibility: 'private',
+        stateful: false,
       };
 
 /** 是否须重新填写密钥：首次使用该鉴权方式，或更换了鉴权方式（后端会丢弃原密钥）。 */
 export const needsSecret = (auth: McpAuthType, connection?: McpConnection) =>
   auth !== 'none' && !(connection?.has_auth_key && connection.auth_type === auth);
-
-/** 保存后是否带凭据（密钥或敏感 Header）：公开时须授权共享。 */
-export const hasCredentials = (values: Pick<ConnectionValues, 'auth' | 'headers'>) =>
-  values.auth !== 'none' || values.headers.some((h) => h.saved !== 'plain');
 
 /** Header 名称不区分大小写，后端按小写保存。 */
 const headerKey = (name: string) => name.trim().toLowerCase();
@@ -141,7 +112,7 @@ export function headerNameError(name: string, others: string[], apiKeyHeader?: s
 /** 普通 Header 是否有修改：移除了已保存项或填写了新值（只能整体替换，须重填全部值）。 */
 export const plainHeadersChanged = (headers: HeaderValue[], connection?: McpConnection) => {
   const plain = headers.filter((h) => h.saved === 'plain');
-  return plain.length !== (connection?.header_names.length ?? 0) || plain.some((h) => h.value);
+  return plain.length !== (connection?.header_names?.length ?? 0) || plain.some((h) => h.value);
 };
 
 /** Header 的变化：敏感 Header 按名称合并（移除的已保存项置为 null），普通 Header 有修改时整体提交。 */
@@ -163,57 +134,81 @@ function headerChanges(values: ConnectionValues, connection?: McpConnection) {
   };
 }
 
-/** 表单对应的连接请求体。密钥留空表示保持原密钥；新增的额外 Header 一律作为敏感 Header 保存。 */
-export function connectionInput(
-  values: ConnectionValues,
-  connection?: McpConnection,
-): McpConnectionInput {
+/** 构造新建连接请求体。 */
+export function connectionCreateInput(values: ConnectionValues): McpConnectionCreateInput {
   const secret = values.secret?.trim() || undefined;
+  const { sensitive_headers, headers } = headerChanges(values);
+  return {
+    name: values.name.trim(),
+    transport: 'streamable_http',
+    url: values.url.trim(),
+    auth_type: values.auth,
+    ...(values.auth !== 'none' && secret ? { secret } : {}),
+    api_key_header:
+      values.auth === 'api_key' && values.apiKeyHeader ? headerKey(values.apiKeyHeader) : null,
+    headers: headers ?? {},
+    sensitive_headers,
+    share_credentials: false,
+    enabled: true,
+    stateful: values.stateful,
+    approval_mode: values.approvalMode,
+  };
+}
+
+/** 构造局部更新连接请求体（JSON Merge Patch：密钥留空省略表示保留）。 */
+export function connectionUpdateInput(
+  values: ConnectionValues,
+  connection: McpConnection,
+): McpConnectionUpdateInput {
+  const secret = values.secret?.trim() || undefined;
+  const { sensitive_headers, headers } = headerChanges(values, connection);
   return {
     name: values.name.trim(),
     url: values.url.trim(),
     auth_type: values.auth,
-    bearer_token: values.auth === 'bearer' ? secret : undefined,
-    api_key: values.auth === 'api_key' ? secret : undefined,
+    ...(values.auth !== 'none' && secret ? { secret } : {}),
     api_key_header:
-      values.auth === 'api_key' && values.apiKeyHeader ? headerKey(values.apiKeyHeader) : undefined,
-    ...headerChanges(values, connection),
-    // 公开且带凭据时由用户在表单中授权共享（后端要求）
-    share_credentials:
-      values.visibility === 'public' && hasCredentials(values) && Boolean(values.shareCredentials),
-    enabled: values.enabled ?? true,
+      values.auth === 'api_key' && values.apiKeyHeader ? headerKey(values.apiKeyHeader) : null,
+    ...(headers !== undefined ? { headers } : {}),
+    ...(Object.keys(sensitive_headers).length > 0 ? { sensitive_headers } : {}),
+    enabled: values.enabled ?? connection.enabled,
+    stateful: values.stateful,
     approval_mode: values.approvalMode,
   };
 }
 
 /** 表单相对已保存连接是否有修改（填写密钥或 Header 值即视为修改）。 */
 export function connectionChanged(values: ConnectionValues, connection: McpConnection) {
-  const input = connectionInput(values, connection);
+  const input = connectionUpdateInput(values, connection);
   return (
-    Boolean(input.bearer_token || input.api_key) ||
-    Object.keys(input.sensitive_headers).length > 0 ||
+    Boolean(input.secret) ||
+    Boolean(input.sensitive_headers && Object.keys(input.sensitive_headers).length > 0) ||
     input.headers !== undefined ||
     input.name !== connection.name ||
     input.url !== connection.url ||
     input.auth_type !== connection.auth_type ||
     (input.auth_type === 'api_key' && input.api_key_header !== connection.api_key_header) ||
-    input.share_credentials !== connection.share_credentials ||
     input.enabled !== connection.enabled ||
+    input.stateful !== Boolean(connection.stateful) ||
     input.approval_mode !== connection.approval_mode
   );
 }
 
-/** 工具的显示名称：连接器名称 · 远端工具名，与后端批量发布时的默认名称一致（截取前 110 字）。 */
-export const toolDisplayName = (connectorName: string, remote: string) =>
-  `${connectorName} · ${remote}`.slice(0, 110);
+/** 安全解析工具副作用枚举。 */
+export const toolEffectOf = (tool: McpConnectionTool): ToolEffect =>
+  tool.effect === 'read' ? 'read' : 'write';
 
-/** 远端声明的读写属性；未声明时按写操作处理（与后端一致）。 */
-export const declaredEffect = (item: SyncItem): ToolEffect =>
-  item.annotations.readOnlyHint === true ? 'read' : 'write';
-
-/** 汇总逐个工具操作的失败：部分失败时继续处理其余工具，再次操作即可重试。 */
-export function throwFailures(failures: string[], verb: string) {
-  if (failures.length) {
-    throw new Error(`${failures.length} 个工具${verb}失败，请重试（${failures.join('；')}）`);
+/** 安全解析工具可调用状态。 */
+export function callabilityOf(tool: McpConnectionTool): Callability | null {
+  const raw = tool.callability as Partial<Callability> | null | undefined;
+  if (!raw || typeof raw.status !== 'string') return null;
+  if (raw.status !== 'direct' && raw.status !== 'approval_required' && raw.status !== 'blocked') {
+    return null;
   }
+  return {
+    status: raw.status,
+    message: typeof raw.message === 'string' ? raw.message : '',
+    action: typeof raw.action === 'string' ? raw.action : null,
+    policy: raw.policy,
+  };
 }

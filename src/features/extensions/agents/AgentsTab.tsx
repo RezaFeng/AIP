@@ -5,14 +5,13 @@ import { EmptyState } from '@/components/EmptyState';
 import { Button } from '@/components/ui/button';
 import { matchesKeyword } from '@/utils/search';
 import { CardGridSkeleton, ResourceFilters, ResourceGrid, type Scope } from '../ExtensionsLayout';
-import { MyAgentCard, SharedAgentCard } from './AgentCard';
+import { MyAgentCard } from './AgentCard';
 import { AgentDrawer } from './AgentDrawer';
-import { useMyAgents, useSharedAgents } from './queries';
+import { useMyAgents } from './queries';
 
-/** 创建 AI员工，或编辑某个 AI员工（以 ID 定位，始终读取列表中的最新数据）。 */
 type Overlay = { type: 'create' } | { type: 'edit'; id: number };
 
-/** AI员工：个人页为我创建的，共享资源为他人共享的。 */
+/** AI员工：个人页为我创建的专职 AI员工；共享资源暂未开放。 */
 export function AgentsTab({ actionsHost }: { actionsHost: HTMLElement | null }) {
   const [scope, setScope] = useState<Scope>('mine');
   const [keyword, setKeyword] = useState('');
@@ -20,7 +19,6 @@ export function AgentsTab({ actionsHost }: { actionsHost: HTMLElement | null }) 
   const [overlayOpen, setOverlayOpen] = useState(false);
   const [sessionKey, setSessionKey] = useState(0);
   const mine = useMyAgents();
-  const shared = useSharedAgents();
 
   const openOverlay = (next: Overlay) => {
     setOverlay(next);
@@ -29,39 +27,25 @@ export function AgentsTab({ actionsHost }: { actionsHost: HTMLElement | null }) 
   };
   const create = () => openOverlay({ type: 'create' });
   const target = overlay?.type === 'edit' ? mine.data?.find((a) => a.id === overlay.id) : undefined;
-  const matches = (a: { name: string; description: string | null }) =>
-    matchesKeyword(keyword, a.name, a.description);
   const filtered = keyword.trim() !== '';
 
   const content = () => {
-    if (scope === 'mine') {
-      if (!mine.data) return <CardGridSkeleton />;
-      const items = mine.data.filter(matches);
-      if (!items.length) return <AgentsEmpty filtered={filtered} onCreate={create} />;
-      return (
-        <ResourceGrid
-          items={items}
-          render={(agent) => (
-            <MyAgentCard
-              key={agent.id}
-              agent={agent}
-              onEdit={() => openOverlay({ type: 'edit', id: agent.id })}
-            />
-          )}
-        />
-      );
+    if (scope === 'shared') {
+      return <EmptyState description="共享AI员工暂未开放" />;
     }
-    if (!shared.data) return <CardGridSkeleton />;
-    const items = shared.data.filter(matches);
-    if (!items.length) {
-      return (
-        <EmptyState description={filtered ? '没有匹配的AI员工' : '暂时还没有其他人公开的AI员工'} />
-      );
-    }
+    if (!mine.data) return <CardGridSkeleton />;
+    const items = mine.data.filter((a) => matchesKeyword(keyword, a.name, a.description));
+    if (!items.length) return <AgentsEmpty filtered={filtered} onCreate={create} />;
     return (
       <ResourceGrid
         items={items}
-        render={(agent) => <SharedAgentCard key={agent.id} agent={agent} />}
+        render={(agent) => (
+          <MyAgentCard
+            key={agent.id}
+            agent={agent}
+            onEdit={() => openOverlay({ type: 'edit', id: agent.id })}
+          />
+        )}
       />
     );
   };
