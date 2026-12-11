@@ -30,6 +30,7 @@ async def check_worker() -> None:
             cutoff = shanghai_now(naive=True) - timedelta(seconds=WORKER_STALE_SECONDS)
             if heartbeat is None or heartbeat.stopped_at is not None or heartbeat.last_seen_at < cutoff:
                 raise RuntimeError("当前 worker 心跳已失效")
+            # 优雅排空期间（heartbeat.draining=True）保持容器 liveness 通过，避免被容器编排提前 SIGKILL。
     finally:
         await close_db()
 

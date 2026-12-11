@@ -59,7 +59,7 @@ flowchart LR
 
 - `AgentSession.committed_checkpoint_id`（`app/models/session.py`，迁移 `migrations/versions/100_session_committed_checkpoint_and_delegation.py`）记录当前会话线程最新已提交或已自愈闭合的检查点指针；`fail_run` 本身不推进该指针，避免写入未闭合的悬空工具调用。
 - 同一 `thread_id` 上所有未正常结束的轮次（`FAILED` / `CANCELLED` / `TIMED_OUT`，包含首字前报错、进图前失败与流式中途中断）均纳入追加式磁带统一自愈，保持前端可见历史与模型上下文单一真相源一致：`reconcile_checkpoint`（`app/services/harness/engine.py`）调用 `load_incomplete_runs_since`（按最近轮次优先分配容量预算）、`split_incomplete_runs_for_tape`、`hydrate_incomplete_run_attachments`（仅为未入图轮次补回持久化的参考附件与视觉图片块）与 `build_tape_healing_updates`（`app/services/harness/context.py`），对检查点尾部悬空 `AIMessage.tool_calls` 补齐错误 `ToolMessage` 与按 `RunEventType.MODEL_FINISHED` 对齐的未落盘尾拍流式正文及状态闭合 `AIMessage`（幂等识别 `heal:<run_id>` 标记），通过 `HarnessRuntimeAdapter.update_messages`（`app/services/harness/graph.py`）落盘并推进 `committed_checkpoint_id`；`stream_graph_events` 退出时以 `asyncio.shield` 保护 `RunEventBuffer.commit_segment`，确保超时或取消中断时已公开流式分片可靠落库且不泄漏 `max_total_tokens` 保护下未公开草稿。
-- 租约过期补偿与完整状态分支克隆通过原生检查点存储完成（`app/services/worker/reconciler.py`、`app/services/harness/graph.py`、`app/services/sessions/service.py`）。
+- 租约过期补偿与完整状态分支克隆通过原生检查点存储完成（`app/services/worker/maintenance.py`、`app/services/harness/graph.py`、`app/services/sessions/service.py`）。
 
 ## 6. TaskList 单一真相源、尾部注意力锚点与一体化执行视图
 

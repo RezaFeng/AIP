@@ -34,4 +34,4 @@ python3 -m ypoint_cli verify-deployment --help
 
 ## 沙箱镜像引用预览与清理
 
-`yp sandbox-images` 默认只读预览可回收的历史受管沙箱镜像标签，确认后追加 `--apply` 执行删除。正在被历史 Tool 版本固定引用的内容标签（`y-point-script-sandbox-pinned:<sha256>`）以及存在未结束任务时会自动保留；实现见 [app/cli/sandbox_images.py](../app/cli/sandbox_images.py) 与 [ypoint_cli/deploy.py](../ypoint_cli/deploy.py)。
+`yp sandbox-images` 默认只读预览可回收的历史受管沙箱镜像标签，确认后追加 `--apply` 执行删除。正在被历史 Tool 版本固定引用的内容标签（`y-point-script-sandbox-pinned:<sha256>`）以及存在未结束任务时会自动保留；实现见 [app/ops.py](../app/ops.py) 与 [ypoint_cli/deploy.py](../ypoint_cli/deploy.py)。

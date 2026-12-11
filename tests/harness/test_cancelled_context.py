@@ -21,7 +21,7 @@ from app.services.harness.context import CANCELLED_CONTEXT_NOTE, build_tape_heal
 from app.services.harness.engine import execute_text_run
 from app.services.runs.events import append_model_boundary, append_reasoning_delta, append_text_delta, replay_events
 from app.services.runs.lifecycle import acknowledge_cancel, claim_run, create_run, get_owned_messages, request_cancel
-from app.services.worker.monitor import watch_run
+from app.services.worker.lease import make_single_run_lease_watcher
 from tests.support.models import ScriptedChatModel as ScriptedModel
 
 
@@ -88,7 +88,7 @@ def test_cancelled_stream_inherits_only_published_answer(tmp_path: Path, publish
                     checkpoint,
                     lease_seconds=2,
                     poll_seconds=0.05,
-                    lease_watcher=watch_run,
+                    lease_watcher=make_single_run_lease_watcher,
                 ),
             )
             await asyncio.wait_for(started.wait(), timeout=5)
@@ -183,7 +183,7 @@ def test_cancelled_tool_drops_unclosed_calls_without_replaying(tmp_path: Path, s
                     resolve_tools=resolve_tools,
                     lease_seconds=2,
                     poll_seconds=0.05,
-                    lease_watcher=watch_run,
+                    lease_watcher=make_single_run_lease_watcher,
                 ),
             )
             await asyncio.wait_for(started.wait(), timeout=5)

@@ -87,8 +87,8 @@ def test_one_click_orders_steps_and_hides_private_configuration(docker_probe, tm
     output = capsys.readouterr().out
     assert "http://<服务器IP>:19080" in output
     assert "must-never-print-this-secret" not in output
-    assert "app.cli.create_admin" in output
-    assert not any("app.cli.create_admin" in command for command in commands)
+    assert "app.ops create-admin" in output
+    assert not any("create-admin" in command for command in commands)
 
 
 @pytest.mark.parametrize("skip_build", [False, True])
@@ -144,7 +144,7 @@ def test_failed_step_stops_without_cleanup(docker_probe, monkeypatch: pytest.Mon
     assert error.value.code == 7
     commands = [command for command, _ in calls]
     assert commands[-1][-1] != "ps"
-    assert not any("down" in command or "rm" in command or "app.cli.create_admin" in command for command in commands)
+    assert not any("down" in command or "rm" in command or "create-admin" in command for command in commands)
     output = capsys.readouterr()
     assert "已保留配置、数据和容器" in output.err
     assert "部署完成" not in output.out
@@ -175,7 +175,7 @@ def test_prune_failure_reports_deployed_services(docker_probe, monkeypatch: pyte
     with pytest.raises(SystemExit) as error:
         deploy_all.main(["--sandbox", "--prune-sandbox-images", "--create-admin", "admin"])
     assert error.value.code == 9
-    assert not any("app.cli.create_admin" in command for command, _ in calls)
+    assert not any("create-admin" in command for command, _ in calls)
     output = capsys.readouterr()
     assert "服务已部署，但历史沙箱镜像核对或清理失败" in output.err
     assert "部署中止" not in output.err
@@ -188,7 +188,7 @@ def test_admin_creation_runs_only_after_health_wait(docker_probe, monkeypatch: p
     deploy_all.main(["--create-admin", "admin"])
     commands = [command for command, _ in calls]
     assert commands[-2][-1] == "ps"
-    assert commands[-1][-6:] == ["exec", "api", "python", "-m", "app.cli.create_admin", "admin"]
+    assert commands[-1][-7:] == ["exec", "api", "python", "-m", "app.ops", "create-admin", "admin"]
     assert calls[-1][1]["capture_output"] is False
 
 

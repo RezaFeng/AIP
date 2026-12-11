@@ -52,7 +52,7 @@ MCP 审批由连接默认（`writes`/`always`/`never`）、Agent 绑定覆盖、
 业务容器 `api` 与 `worker` 已全面退役本地 Docker 子进程沙箱与宿主 `docker.sock`（控制面与数据面分离见 [独立沙箱架构规范](sandbox-architecture-spec-261209.md)）。本地临时工作区目录与缓存带 `.yp-resource.json` 标记；正常退出沿用即时清理，常驻 worker 每 60 秒核对，过期资源等待宽限后回收，也可手动执行：
 
 ```bash
-uv run python -m app.cli.reconcile_tool_resources
+uv run python -m app.worker --once
 ```
 
 核对只触及本部署标记的资源，且绝不删除仍被历史 Tool 版本引用的资源目录。应用层预算与容量告警（默认值见 `app/core/config.py`）属于应用准入与故障回收，**不是文件系统硬磁盘配额**；需要硬隔离时须在目标主机配置专用卷与文件系统配额。

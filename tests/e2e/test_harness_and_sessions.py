@@ -9,7 +9,7 @@ import pytest
 
 from app.core.enums.run import RunState
 from app.services.tools.assembly import make_worker_tool_resolver
-from app.services.worker.dispatcher import dispatch_next_run
+from app.services.worker.executor import dispatch_next_run
 from tests.support.ag_ui import environment, submit_agent_run
 from tests.support.models import ScriptedChatModel
 

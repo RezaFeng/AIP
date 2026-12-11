@@ -232,25 +232,29 @@ def _prune_directories(
     return removed
 
 
-async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession], *, settings: ScriptSandboxSettings | None = None) -> dict:
-    active = settings or ScriptSandboxSettings()
-    cutoff = time.time() - active.resource_grace_seconds
-    scope = resource_scope(active)
-    removed = {
-        "containers": 0,
-        "networks": 0,
-        "directories": 0,
-        "unknown_invocations": 0,
-    }
+async def reconcile_stale_tool_invocations(sessions: async_sessionmaker[AsyncSession]) -> int:
+    """集群单例维护：将已进入终态的运行上残留的 RUNNING 工具调用标记为 UNKNOWN。"""
     async with sessions.begin() as db:
-        referenced = set((await db.scalars(select(UserToolVersion.environment_key).where(UserToolVersion.environment_key.is_not(None)))).all())
         ended_runs = select(AgentRun.id).where(AgentRun.state.in_([RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT]))
         result = await db.execute(
             update(ToolInvocation)
             .where(ToolInvocation.state == ToolInvocationState.RUNNING, ToolInvocation.run_id.in_(ended_runs))
             .values(state=ToolInvocationState.UNKNOWN, failure_code="worker_interrupted"),
         )
-        removed["unknown_invocations"] = result.rowcount
+        return int(result.rowcount or 0)
+
+
+async def prune_local_tool_directories(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    settings: ScriptSandboxSettings | None = None,
+) -> dict:
+    """进程本地维护：清理本节点过期工具临时目录与技能包缓存并检查磁盘水位。"""
+    active = settings or ScriptSandboxSettings()
+    cutoff = time.time() - active.resource_grace_seconds
+    scope = resource_scope(active)
+    async with sessions() as db:
+        referenced = set((await db.scalars(select(UserToolVersion.environment_key).where(UserToolVersion.environment_key.is_not(None)))).all())
         building = await db.scalar(select(ToolExecutionLease.id).where(ToolExecutionLease.expires_at > shanghai_now(naive=True)).limit(1))
         active_mcp_runs = set(
             (
@@ -262,7 +266,7 @@ async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession], *, se
                 )
             ).all(),
         )
-    removed["directories"] = await asyncio.to_thread(_prune_directories, referenced, building is not None, scope, cutoff, active_mcp_runs, settings=active)
+    removed_dirs = await asyncio.to_thread(_prune_directories, referenced, building is not None, scope, cutoff, active_mcp_runs, settings=active)
     status = await asyncio.to_thread(storage_status, active)
     if status["warning"]:
         logger.warning(
@@ -272,6 +276,18 @@ async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession], *, se
             status["free_bytes"],
         )
     return {
-        **removed,
+        "directories": removed_dirs,
         "storage": status,
+    }
+
+
+async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession], *, settings: ScriptSandboxSettings | None = None) -> dict:
+    unknown_invocations = await reconcile_stale_tool_invocations(sessions)
+    local = await prune_local_tool_directories(sessions, settings=settings)
+    return {
+        "containers": 0,
+        "networks": 0,
+        "directories": local["directories"],
+        "unknown_invocations": unknown_invocations,
+        "storage": local["storage"],
     }

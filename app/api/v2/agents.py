@@ -4,6 +4,7 @@
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_config
 from app.core.enums.common import UserRole
 from app.core.http import require_idempotency_key, require_if_match, set_etag
 from app.core.security import get_current_user
@@ -274,6 +275,7 @@ async def create_evaluation_route(
         body,
         idempotency_key=idempotency_key,
         is_admin=actor.role == UserRole.ADMIN,
+        redis_enabled=get_config().REDIS_ENABLED,
     )
     response.status_code = 202 if created else 200
     set_etag(response, out.version)

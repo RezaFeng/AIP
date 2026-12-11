@@ -164,7 +164,7 @@ def run_services(*, root: Path = ROOT) -> int:
     web_env["API_PROXY_TARGET"] = f"http://127.0.0.1:{API_PORT}"
     services = (
         ("api", ["uv", "run", "python", "local_run.py"], root, None),
-        ("worker", ["uv", "run", "python", "-m", "app.cli.run_worker"], root, None),
+        ("worker", ["uv", "run", "python", "-m", "app.worker"], root, None),
         ("web", ["npm", "run", "dev", "--", "--port", str(web_port), "--strictPort"], root / "web", web_env),
     )
     processes: list[subprocess.Popen] = []

@@ -1,10 +1,10 @@
 import asyncio
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from httpx import TimeoutException as HttpTimeoutError
 from langchain_core.exceptions import ContextOverflowError
@@ -387,6 +387,7 @@ async def prepare_run_context(
     resolve_summary_model: SummaryModelResolver | None = None,
     resolve_tools: ToolResolver | None = None,
     resume: bool = False,
+    claimed_run: AgentRun | None = None,
     timeout_seconds: float | None = None,
     lease_seconds: int = 30,
     poll_seconds: float = 5,
@@ -405,7 +406,17 @@ async def prepare_run_context(
     try:
         async with sessions.begin() as db:
             try:
-                run = await (resume_interrupted_run if resume else claim_run)(db, run_id, lease_seconds=lease_seconds)
+                if claimed_run is not None:
+                    run = await db.get(AgentRun, run_id)
+                    if (
+                        run is None
+                        or run.state != RunState.RUNNING
+                        or not claimed_run.lease_token
+                        or run.lease_token != claimed_run.lease_token
+                    ):
+                        raise RunConflictError("预认领的执行器租约已失效")
+                else:
+                    run = await (resume_interrupted_run if resume else claim_run)(db, run_id, lease_seconds=lease_seconds)
                 claimed = True
                 lease_token = run.lease_token
                 thread_id = run.thread_id
@@ -1136,6 +1147,8 @@ async def execute_text_run(
     resolve_summary_model: SummaryModelResolver | None = None,
     resolve_tools: ToolResolver | None = None,
     resume: bool = False,
+    claimed_run: AgentRun | None = None,
+    checkpointer: Any | None = None,
     timeout_seconds: float | None = None,
     lease_seconds: int = 30,
     poll_seconds: float = 5,
@@ -1150,6 +1163,7 @@ async def execute_text_run(
         resolve_summary_model=resolve_summary_model,
         resolve_tools=resolve_tools,
         resume=resume,
+        claimed_run=claimed_run,
         timeout_seconds=timeout_seconds,
         lease_seconds=lease_seconds,
         poll_seconds=poll_seconds,
@@ -1157,8 +1171,13 @@ async def execute_text_run(
     )
     if isinstance(ctx, AgentRun):
         return ctx
+    checkpointer_cm = (
+        nullcontext(checkpointer)
+        if checkpointer is not None
+        else open_async_checkpointer(checkpoint_path, settings=ctx.context.settings.run)
+    )
     try:
-        async with open_async_checkpointer(checkpoint_path, settings=ctx.context.settings.run) as checkpointer:
+        async with checkpointer_cm as active_checkpointer:
             scheduler = HarnessToolScheduler(
                 ctx.context,
                 sessions=ctx.sessions,
@@ -1225,7 +1244,7 @@ async def execute_text_run(
                 ctx.runtime_config,
                 model=ctx.model,
                 tools=ctx.tools,
-                checkpointer=checkpointer,
+                checkpointer=active_checkpointer,
                 sessions=ctx.sessions,
                 tool_scheduler=scheduler,
                 model_caller=call_model,

@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Callable, Collection
 from contextlib import suppress
 import json
 import time
@@ -15,21 +16,26 @@ _REDIS_STREAM_MAXLEN = 4096
 _REDIS_STREAM_ACTIVE_TTL = 3600
 _REDIS_STREAM_TERMINAL_TTL = 300
 WORKER_WAKEUP_STREAM_KEY = "ypoint:worker:wakeup"
+WORKER_CONTROL_STREAM_KEY = "ypoint:worker:control"
 _WAKEUP_STREAM_MAXLEN = 128
+_CONTROL_STREAM_MAXLEN = 256
 _LOCAL_WAKEUP_SEQ = 0
+_LOCAL_WAKEUP_REASON_SEQS: dict[str, int] = {}
 _LOCAL_WAKEUP_WAITERS: set[asyncio.Event] = set()
+_LOCAL_CANCEL_LISTENERS: set[Callable[[str], None]] = set()
 
 
-def _bump_local_wakeup() -> None:
+def _bump_local_wakeup(reason: str = "run_ready") -> None:
     global _LOCAL_WAKEUP_SEQ
     _LOCAL_WAKEUP_SEQ += 1
+    _LOCAL_WAKEUP_REASON_SEQS[reason] = _LOCAL_WAKEUP_SEQ
     for waiter in list(_LOCAL_WAKEUP_WAITERS):
         waiter.set()
 
 
 async def notify_worker_wakeup(reason: str = "run_ready", *, redis_enabled: bool = False) -> None:
     """唤醒空闲等待中的 Worker 执行器（支持进程内 Event 与跨进程 Redis Stream 双路径）。"""
-    _bump_local_wakeup()
+    _bump_local_wakeup(reason)
     if redis_enabled:
         try:
             redis = await get_redis_pool()
@@ -46,42 +52,122 @@ async def notify_worker_wakeup(reason: str = "run_ready", *, redis_enabled: bool
             pass
 
 
-class WorkerWakeupSubscription:
-    """Worker 调度循环唤醒订阅器；启用 Redis 时仅启动单条后台读流协程，避免每次等待反复创建/取消 XREAD 任务。"""
+async def notify_run_cancel(run_id: str, *, redis_enabled: bool = False) -> None:
+    """向持有该 run_id 的 Worker 广播实时取消信号（进程内回调 + Redis 控制流双路径）。"""
+    if not run_id:
+        return
+    for listener in list(_LOCAL_CANCEL_LISTENERS):
+        with suppress(Exception):
+            listener(run_id)
+    if redis_enabled:
+        try:
+            redis = await get_redis_pool()
+            await asyncio.wait_for(
+                redis.xadd(
+                    WORKER_CONTROL_STREAM_KEY,
+                    {"action": "cancel", "run_id": run_id, "ts": str(int(time.time() * 1000))},
+                    maxlen=_CONTROL_STREAM_MAXLEN,
+                    approximate=True,
+                ),
+                timeout=0.3,
+            )
+        except (RedisError, RuntimeError, TimeoutError, OSError):
+            pass
 
-    def __init__(self, *, redis_enabled: bool = False) -> None:
+
+def _decode_field(raw_fields: dict, name: str) -> str | None:
+    raw = raw_fields.get(name.encode("ascii")) if name.encode("ascii") in raw_fields else raw_fields.get(name)
+    if raw is None:
+        return None
+    return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+
+
+class WorkerWakeupSubscription:
+    """Worker 调度与控制面统一订阅器；启用 Redis 时复用单条后台 XREAD 协程同时监听唤醒流与取消控制流。"""
+
+    def __init__(
+        self,
+        *,
+        redis_enabled: bool = False,
+        on_cancel: Callable[[str], None] | None = None,
+    ) -> None:
         self._redis_enabled = redis_enabled
+        self._on_cancel = on_cancel
         self._redis = None
         self._redis_cursor = "$"
+        self._control_cursor = "$"
         self._local_waiter = asyncio.Event()
         self._seen_local_seq = _LOCAL_WAKEUP_SEQ
+        self._seen_local_reason_seqs: dict[str, int] = dict(_LOCAL_WAKEUP_REASON_SEQS)
         self._redis_wakeup_seq = 0
         self._seen_redis_seq = 0
+        self._redis_reason_seqs: dict[str, int] = {}
+        self._seen_redis_reason_seqs: dict[str, int] = {}
         self._reader_task: asyncio.Task[None] | None = None
         self._closed = False
 
-    def _consume_pending(self) -> bool:
+    def set_cancel_handler(self, handler: Callable[[str], None] | None) -> None:
+        self._on_cancel = handler
+
+    def _dispatch_cancel(self, run_id: str) -> None:
+        if self._on_cancel is not None and run_id:
+            with suppress(Exception):
+                self._on_cancel(run_id)
+
+    def _consume_pending(self, reasons: Collection[str] | None = None) -> bool:
+        if reasons is None:
+            changed = False
+            if _LOCAL_WAKEUP_SEQ != self._seen_local_seq:
+                self._seen_local_seq = _LOCAL_WAKEUP_SEQ
+                self._seen_local_reason_seqs.update(_LOCAL_WAKEUP_REASON_SEQS)
+                changed = True
+            if self._redis_wakeup_seq != self._seen_redis_seq:
+                self._seen_redis_seq = self._redis_wakeup_seq
+                self._seen_redis_reason_seqs.update(self._redis_reason_seqs)
+                changed = True
+            return changed
+
         changed = False
-        if _LOCAL_WAKEUP_SEQ != self._seen_local_seq:
-            self._seen_local_seq = _LOCAL_WAKEUP_SEQ
-            changed = True
-        if self._redis_wakeup_seq != self._seen_redis_seq:
-            self._seen_redis_seq = self._redis_wakeup_seq
-            changed = True
+        for reason in reasons:
+            local_cur = _LOCAL_WAKEUP_REASON_SEQS.get(reason, 0)
+            if local_cur != self._seen_local_reason_seqs.get(reason, 0):
+                self._seen_local_reason_seqs[reason] = local_cur
+                changed = True
+            redis_cur = self._redis_reason_seqs.get(reason, 0)
+            if redis_cur != self._seen_redis_reason_seqs.get(reason, 0):
+                self._seen_redis_reason_seqs[reason] = redis_cur
+                changed = True
         return changed
 
     async def _redis_reader_loop(self) -> None:
         while not self._closed and self._redis is not None:
             try:
+                streams = {
+                    WORKER_WAKEUP_STREAM_KEY: self._redis_cursor,
+                    WORKER_CONTROL_STREAM_KEY: self._control_cursor,
+                }
                 response = await self._redis.xread(
-                    {WORKER_WAKEUP_STREAM_KEY: self._redis_cursor},
-                    count=16,
+                    streams,
+                    count=32,
                     block=1000,
                 )
-                for _raw_key, entries in response or ():
-                    if entries:
+                for raw_key, entries in response or ():
+                    if not entries:
+                        continue
+                    key = _decode_stream_id(raw_key)
+                    if key == WORKER_CONTROL_STREAM_KEY:
+                        self._control_cursor = _decode_stream_id(entries[-1][0])
+                        for _raw_id, fields in entries:
+                            if _decode_field(fields, "action") == "cancel":
+                                run_id = _decode_field(fields, "run_id")
+                                if run_id:
+                                    self._dispatch_cancel(run_id)
+                    else:
                         self._redis_cursor = _decode_stream_id(entries[-1][0])
-                        self._redis_wakeup_seq += 1
+                        for _raw_id, fields in entries:
+                            reason = _decode_field(fields, "reason") or "run_ready"
+                            self._redis_wakeup_seq += 1
+                            self._redis_reason_seqs[reason] = self._redis_wakeup_seq
                         self._local_waiter.set()
             except asyncio.CancelledError:
                 raise
@@ -91,6 +177,7 @@ class WorkerWakeupSubscription:
     async def __aenter__(self) -> "WorkerWakeupSubscription":
         self._closed = False
         _LOCAL_WAKEUP_WAITERS.add(self._local_waiter)
+        _LOCAL_CANCEL_LISTENERS.add(self._dispatch_cancel)
         if self._redis_enabled:
             try:
                 self._redis = await get_redis_pool()
@@ -100,6 +187,12 @@ class WorkerWakeupSubscription:
                 )
                 if tail:
                     self._redis_cursor = _decode_stream_id(tail[0][0])
+                ctrl_tail = await asyncio.wait_for(
+                    self._redis.xrevrange(WORKER_CONTROL_STREAM_KEY, "+", "-", count=1),
+                    timeout=0.3,
+                )
+                if ctrl_tail:
+                    self._control_cursor = _decode_stream_id(ctrl_tail[0][0])
                 self._reader_task = asyncio.create_task(self._redis_reader_loop())
             except (RedisError, RuntimeError, TimeoutError, OSError):
                 self._redis = None
@@ -108,26 +201,33 @@ class WorkerWakeupSubscription:
     async def __aexit__(self, exc_type, exc, tb) -> None:
         self._closed = True
         _LOCAL_WAKEUP_WAITERS.discard(self._local_waiter)
+        _LOCAL_CANCEL_LISTENERS.discard(self._dispatch_cancel)
         if self._reader_task is not None:
             self._reader_task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._reader_task
             self._reader_task = None
 
-    async def wait(self, *, timeout: float) -> bool:
+    async def wait_for(self, reasons: Collection[str] | None = None, *, timeout: float) -> bool:
         if timeout <= 0:
             return False
-        if self._consume_pending():
-            return True
-        self._local_waiter.clear()
-        if self._consume_pending():
-            return True
-        try:
-            await asyncio.wait_for(self._local_waiter.wait(), timeout=timeout)
-        except TimeoutError:
-            return False
-        self._consume_pending()
-        return True
+        deadline = time.monotonic() + timeout
+        while True:
+            if self._consume_pending(reasons):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._local_waiter.clear()
+            if self._consume_pending(reasons):
+                return True
+            try:
+                await asyncio.wait_for(self._local_waiter.wait(), timeout=remaining)
+            except TimeoutError:
+                return self._consume_pending(reasons)
+
+    async def wait(self, *, timeout: float) -> bool:
+        return await self.wait_for(None, timeout=timeout)
 
 
 def run_stream_key(run_id: str) -> str:

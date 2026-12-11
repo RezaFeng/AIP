@@ -101,7 +101,7 @@ local 的 HTTPS 使用 30 天自签证书，访问 `https://localhost:18443`，H
 首次创建管理员使用交互式密码，不将密码写入命令行或 Git：
 
 ```bash
-python3 -m ypoint_cli compose -- exec api python -m app.cli.create_admin admin
+python3 -m ypoint_cli compose -- exec api python -m app.ops create-admin admin
 ```
 
 本套部署默认全新数据库，不导入开发机的 `y_point.db`、现有用户、Agent、文件或供应商凭据。宿主模型服务地址也要改为容器能访问的地址；Docker Desktop 可使用 `host.docker.internal`，容器中的 `127.0.0.1` 指向容器自身。正式模型连接请登录后配置并重新验证。

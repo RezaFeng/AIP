@@ -289,8 +289,11 @@ class RunDetailOut(RunOut):
 
 
 class WorkerStatusOut(BaseModel):
-    worker_available: bool = Field(description="是否有心跳未过期的执行器", examples=[True])
-    active_workers: int = Field(ge=0, description="心跳未过期的执行器数量", examples=[1])
+    worker_available: bool = Field(description="是否有心跳未过期且未排空的可用执行器", examples=[True])
+    active_workers: int = Field(ge=0, description="心跳未过期且可接新任务的执行器数量", examples=[1])
+    draining_workers: int = Field(default=0, ge=0, description="正在优雅排空等待存量任务完成的执行器数量", examples=[0])
+    active_runs: int = Field(default=0, ge=0, description="集群活跃执行器当前正在执行的运行总数", examples=[3])
+    total_concurrency: int = Field(default=0, ge=0, description="集群可接新执行器的并发槽位总上限", examples=[10])
     latest_heartbeat_at: UtcDatetime | None = Field(description="最近一次执行器心跳时间（UTC）", examples=["2026-10-23T02:00:00Z"])
     queued_runs: int = Field(ge=0, description="等待执行的运行数量", examples=[2])
     oldest_queued_seconds: int | None = Field(description="最早排队运行已等待的秒数", examples=[35])

@@ -142,7 +142,7 @@ def sandbox_image_references(
     extra_args: list[str] = []
     for tag, digest in (image_overrides or {}).items():
         extra_args.extend(["--image-id", f"{tag}={digest}"])
-    commands = [[*compose, "exec", "-T", "api", "python", "-m", "app.cli.sandbox_images", *extra_args]]
+    commands = [[*compose, "exec", "-T", "api", "python", "-m", "app.ops", "sandbox-images", *extra_args]]
     containers = set()
     for service in ("api", "worker"):
         listed = run(
@@ -153,7 +153,7 @@ def sandbox_image_references(
         if any(re.fullmatch(r"[a-f0-9]{12,64}", identifier) is None for identifier in listed):
             raise ValueError("Docker 返回无效的部署容器 ID，停止清理")
         containers.update(listed)
-    commands.extend(["docker", "exec", identifier, "python", "-m", "app.cli.sandbox_images", *extra_args] for identifier in sorted(containers))
+    commands.extend(["docker", "exec", identifier, "python", "-m", "app.ops", "sandbox-images", *extra_args] for identifier in sorted(containers))
     protected = {}
     unbound = set()
     for command in commands:
@@ -411,7 +411,7 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
     print(f"\n部署完成。访问：{'https' if https else 'http'}://{host}:{port['published']}")
     print(f"私有配置与数据目录：{directory}")
     print(f"查看日志：{shlex.join([*compose, 'logs', '--follow', '--tail', '100'])}")
-    admin = [*compose, "exec", "api", "python", "-m", "app.cli.create_admin", args.create_admin or "admin"]
+    admin = [*compose, "exec", "api", "python", "-m", "app.ops", "create-admin", args.create_admin or "admin"]
     if args.create_admin:
         try:
             execute(admin)

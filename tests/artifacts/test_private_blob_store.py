@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v2 import artifacts as artifact_api
-from app.cli.migrate_artifacts_to_s3 import migrate_local_artifacts_to_s3
+from app.ops import migrate_local_artifacts_to_s3
 from app.core.config import get_config
 from app.core.settings import ArtifactStorageSettings
 from app.models.artifact import Artifact

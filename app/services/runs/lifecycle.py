@@ -1,10 +1,10 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta
 from decimal import Decimal
 from types import EllipsisType
 from uuid import uuid4
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.agent import AgentWorkspaceMode
@@ -33,7 +33,7 @@ from app.services.runs.hooks import (
     validate_checkpoint_thread_owner,
     write_committed_checkpoint,
 )
-from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
+from app.services.runs.streaming.bus import notify_run_cancel, notify_run_event, notify_worker_wakeup
 
 
 class RunConflictError(Exception):
@@ -504,6 +504,9 @@ def queue_run_notification(db: AsyncSession, run_id: str, *, terminal: bool = Fa
     pending[run_id] = pending.get(run_id, False) or terminal
 
 
+_CANCEL_SIGNAL_PREFIX = "cancel:"
+
+
 def queue_worker_wakeup(db: AsyncSession, reason: str = "run_ready") -> None:
     """记录事务提交后需唤醒空闲 Worker 的可认领事件原因。"""
     reasons: list[str] = db.info.setdefault("_pending_worker_wakeups", [])
@@ -511,8 +514,32 @@ def queue_worker_wakeup(db: AsyncSession, reason: str = "run_ready") -> None:
         reasons.append(reason)
 
 
+def queue_run_cancel_signal(db: AsyncSession, run_id: str) -> None:
+    """记录事务提交后需向持有租约的 Worker 广播的实时取消信号。"""
+    token = f"{_CANCEL_SIGNAL_PREFIX}{run_id}"
+    reasons: list[str] = db.info.setdefault("_pending_worker_wakeups", [])
+    if token not in reasons:
+        reasons.append(token)
+
+
+async def _dispatch_wakeup_and_cancel_signals(signals: Sequence[str], *, redis_enabled: bool = False) -> None:
+    wakeups: list[str] = []
+    cancels: list[str] = []
+    for item in signals:
+        if item.startswith(_CANCEL_SIGNAL_PREFIX):
+            rid = item.removeprefix(_CANCEL_SIGNAL_PREFIX)
+            if rid:
+                cancels.append(rid)
+        elif item:
+            wakeups.append(item)
+    for rid in cancels:
+        await notify_run_cancel(rid, redis_enabled=redis_enabled)
+    for reason in dict.fromkeys(wakeups):
+        await notify_worker_wakeup(reason, redis_enabled=redis_enabled)
+
+
 def pop_post_commit_signals(db: AsyncSession) -> tuple[dict[str, bool], list[str]]:
-    """在退出事务前提取待推送的运行通知与按需 Worker 唤醒信号。"""
+    """在退出事务前提取待推送的运行通知、按需 Worker 唤醒信号与实时取消信号。"""
     return (
         dict(db.info.pop("_pending_run_notifications", {})),
         list(db.info.pop("_pending_worker_wakeups", [])),
@@ -526,7 +553,7 @@ async def flush_post_commit_signals(
     *,
     redis_enabled: bool = False,
 ) -> None:
-    """在事务提交后推送运行通知，并仅当存在可认领事件时触发 Worker 唤醒。"""
+    """在事务提交后推送运行通知、实时取消信号与按需 Worker 唤醒。"""
     if pending_notifications:
         async with sessions() as db:
             db.info["_pending_run_notifications"] = dict(pending_notifications)
@@ -534,7 +561,7 @@ async def flush_post_commit_signals(
                 db.info["_pending_worker_wakeups"] = list(wakeup_reasons)
             await drain_run_notifications(db, redis_enabled=redis_enabled)
     elif wakeup_reasons:
-        await notify_worker_wakeup(wakeup_reasons[0], redis_enabled=redis_enabled)
+        await _dispatch_wakeup_and_cancel_signals(wakeup_reasons, redis_enabled=redis_enabled)
 
 
 async def drain_run_notifications(db: AsyncSession, *, redis_enabled: bool = False) -> None:
@@ -545,7 +572,7 @@ async def drain_run_notifications(db: AsyncSession, *, redis_enabled: bool = Fal
         for rid, is_terminal in pending.items():
             await notify_run_event(rid, seqs.get(rid, 0), terminal=is_terminal, redis_enabled=redis_enabled)
     if wakeups:
-        await notify_worker_wakeup(wakeups[0], redis_enabled=redis_enabled)
+        await _dispatch_wakeup_and_cancel_signals(wakeups, redis_enabled=redis_enabled)
 
 
 async def expire_queued_runs(db: AsyncSession, *, limit: int = 100) -> int:
@@ -583,6 +610,37 @@ async def heartbeat_run(db: AsyncSession, run_id: str, lease_token: str, *, leas
     run = await db.get(AgentRun, run_id)
     await db.refresh(run)
     return run
+
+
+async def heartbeat_runs_batch(
+    db: AsyncSession,
+    leases: Mapping[str, str],
+    *,
+    lease_seconds: int = 30,
+) -> set[str]:
+    """单条 SQL 批量续租当前 Worker 持有的全部活跃 Run（不递增业务 version，避免与 /steer、/cancel 冲突）。"""
+    if lease_seconds <= 0:
+        raise ValueError("租约时长必须大于零")
+    if not leases:
+        return set()
+    now = shanghai_now(naive=True)
+    new_expires = now + timedelta(seconds=lease_seconds)
+    lease_pairs = [and_(AgentRun.id == rid, AgentRun.lease_token == tok) for rid, tok in leases.items() if rid and tok]
+    if not lease_pairs:
+        return set()
+    statement = (
+        update(AgentRun)
+        .where(
+            AgentRun.state == RunState.RUNNING,
+            AgentRun.lease_expires_at > now,
+            or_(*lease_pairs),
+        )
+        .values(heartbeat_at=now, lease_expires_at=new_expires)
+        .returning(AgentRun.id)
+        .execution_options(synchronize_session=False)
+    )
+    renewed_ids = (await db.scalars(statement)).all()
+    return set(renewed_ids)
 
 
 async def _append_delivery(db: AsyncSession, run: AgentRun, final_text: str | None) -> None:
@@ -657,7 +715,14 @@ async def complete_run(
     return completed
 
 
-async def complete_expired_run(db: AsyncSession, run_id: str, *, checkpoint_id: str, final_text: str) -> AgentRun:
+async def complete_expired_run(
+    db: AsyncSession,
+    run_id: str,
+    *,
+    checkpoint_id: str,
+    final_text: str,
+    artifact_settings: ArtifactStorageSettings | None = None,
+) -> AgentRun:
     if not checkpoint_id or not final_text.strip() or len(final_text) > 262144:
         raise ValueError("无效的补偿检查点或最终回答")
     run = await db.get(AgentRun, run_id)
@@ -674,6 +739,9 @@ async def complete_expired_run(db: AsyncSession, run_id: str, *, checkpoint_id: 
         notify_listeners=False,
     )
     db.add(AgentRunMessage(run_id=run_id, owner_id=run.owner_id, role=MessageRole.ASSISTANT, content=final_text))
+    await db.flush()
+    for hook in iter_run_completion_hooks():
+        await hook(db, completed, completed_at, artifact_settings=artifact_settings)
     await write_committed_checkpoint(db, completed, checkpoint_id)
     await db.flush()
     await _append_delivery(db, completed, final_text)
@@ -868,7 +936,10 @@ async def request_cancel(db: AsyncSession, run_id: str, owner_id: int) -> AgentR
             )
         state = RunState.CANCEL_REQUESTED if run.state == RunState.RUNNING else RunState.CANCELLED
         try:
-            return await transition_run_state(db, run, state, now=shanghai_now(naive=True))
+            updated = await transition_run_state(db, run, state, now=shanghai_now(naive=True))
+            if updated.state == RunState.CANCEL_REQUESTED:
+                queue_run_cancel_signal(db, updated.id)
+            return updated
         except RunConflictError:
             await db.refresh(run)
     raise RunConflictError("取消运行时状态持续变化")

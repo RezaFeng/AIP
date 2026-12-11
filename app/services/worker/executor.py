@@ -1,19 +1,18 @@
-from collections.abc import Collection, Sequence
-from langchain_core.language_models.chat_models import BaseChatModel
+"""Worker 侧单次 Run 执行装配：模型/回退链解析、共享 Checkpointer 池注入与批量租约接入。"""
+
+import asyncio
 from pathlib import Path
-from sqlalchemy import and_, or_, select
+from typing import Any
+
+from langchain_core.language_models.chat_models import BaseChatModel
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.sql import ColumnElement
-from typing import Protocol
 
 from app.core.enums.model import ModelDefaultSlot
-from app.core.enums.run import InterruptState, RunState
 from app.core.settings import AppSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
-from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, RunInterrupt
+from app.models.run import AgentRun
 from app.services.agents.access import can_access_run_agent
 from app.services.harness.engine import ModelResolver, execute_text_run
 from app.services.providers.availability import (
@@ -21,10 +20,10 @@ from app.services.providers.availability import (
     resolve_default_model,
 )
 from app.services.providers.gateway import RequestContext, build_chat_model, resolve_model_targets
-from app.services.runs.hooks import iter_run_dispatch_filters
 from app.services.runs.lifecycle import RunConflictError
 from app.services.tools.registry import ToolResolver
-from app.services.worker.monitor import watch_run
+from app.services.worker.lease import BatchLeaseManager, make_single_run_lease_watcher
+from app.services.worker.queue import ClaimedRun, claim_next_run
 
 
 async def _pick_run_model_and_provider(
@@ -188,153 +187,13 @@ async def resolve_summary_model(
     )
 
 
-class SchedulingPolicy(Protocol):
-
-    def blocked_predicate(self) -> ColumnElement[bool]:
-        ...
-
-
-class RunQueue(Protocol):
-    async def claim_batch(
-        self,
-        limit: int,
-        *,
-        include_approved: bool,
-        exclude_ids: Collection[str] = (),
-    ) -> list[tuple[str, RunState]]:
-        ...
-
-
-class DatabaseRunQueue:
-
-    def __init__(
-        self,
-        sessions: async_sessionmaker[AsyncSession],
-        *,
-        policies: Sequence[SchedulingPolicy] | None = None,
-        max_parallel_subagents: int = 4,
-    ) -> None:
-        self._sessions = sessions
-        self._policies = tuple(policies) if policies is not None else None
-        self._max_parallel_subagents = max(1, int(max_parallel_subagents))
-
-    def _blocked_predicates(self) -> tuple[ColumnElement[bool], ...]:
-        if self._policies is not None:
-            return tuple(policy.blocked_predicate() for policy in self._policies)
-        return tuple(blocked_filter() for blocked_filter in iter_run_dispatch_filters())
-
-    @staticmethod
-    def _supports_skip_locked(db: AsyncSession) -> bool:
-        bind = db.get_bind()
-        dialect = bind.dialect.name if bind is not None else ""
-        return dialect in {"postgresql", "mysql", "mariadb"}
-
-    def _build_state_query(
-        self,
-        db: AsyncSession,
-        state_predicate: ColumnElement[bool],
-        *,
-        limit: int,
-        exclude_ids: Collection[str],
-        blocked_predicates: tuple[ColumnElement[bool], ...],
-    ):
-        statement = select(AgentRun.id, AgentRun.state, AgentRun.create_time, AgentRun.parent_run_id).where(
-            state_predicate,
-            *(~predicate for predicate in blocked_predicates),
-        )
-        if exclude_ids:
-            statement = statement.where(AgentRun.id.not_in(exclude_ids))
-        statement = statement.order_by(AgentRun.create_time, AgentRun.id).limit(limit)
-        if self._supports_skip_locked(db):
-            statement = statement.with_for_update(skip_locked=True)
-        return statement
-
-    async def claim_batch(
-        self,
-        limit: int,
-        *,
-        include_approved: bool,
-        exclude_ids: Collection[str] = (),
-    ) -> list[tuple[str, RunState]]:
-        if limit <= 0:
-            return []
-        blocked_predicates = self._blocked_predicates()
-        queued_predicate = and_(
-            AgentRun.state == RunState.QUEUED,
-            or_(AgentRun.queue_expires_at.is_(None), AgentRun.queue_expires_at > shanghai_now(naive=True)),
-        )
-        async with self._sessions() as db:
-            queued_rows = (
-                await db.execute(
-                    self._build_state_query(
-                        db,
-                        queued_predicate,
-                        limit=limit,
-                        exclude_ids=exclude_ids,
-                        blocked_predicates=blocked_predicates,
-                    ),
-                )
-            ).all()
-            approved_rows = []
-            if include_approved:
-                approved = (
-                    select(RunInterrupt.id)
-                    .where(
-                        RunInterrupt.run_id == AgentRun.id,
-                        RunInterrupt.checkpoint_id == AgentRun.checkpoint_id,
-                        RunInterrupt.state == InterruptState.RESOLVED,
-                    )
-                    .exists()
-                )
-                approved_predicate = and_(AgentRun.state == RunState.INTERRUPTED, approved)
-                approved_rows = (
-                    await db.execute(
-                        self._build_state_query(
-                            db,
-                            approved_predicate,
-                            limit=limit,
-                            exclude_ids=exclude_ids,
-                            blocked_predicates=blocked_predicates,
-                        ),
-                    )
-                ).all()
-        merged = sorted([*queued_rows, *approved_rows], key=lambda row: (row.create_time, row.id))
-        max_per_parent = self._max_parallel_subagents
-        per_parent_counts: dict[str, int] = {}
-        selected: list[tuple[str, RunState]] = []
-        for row in merged:
-            if row.parent_run_id is not None and row.state == RunState.QUEUED:
-                seen = per_parent_counts.get(row.parent_run_id, 0)
-                if seen >= max_per_parent:
-                    continue
-                per_parent_counts[row.parent_run_id] = seen + 1
-            selected.append((row.id, RunState(row.state)))
-            if len(selected) >= limit:
-                break
-        return selected
-
-
-async def find_next_run(
-    sessions: async_sessionmaker[AsyncSession],
-    *,
-    include_approved: bool,
-    exclude_ids: Collection[str] = (),
-    max_parallel_subagents: int = 4,
-) -> tuple[str, RunState] | None:
-    batch = await DatabaseRunQueue(sessions, max_parallel_subagents=max_parallel_subagents).claim_batch(
-        1,
-        include_approved=include_approved,
-        exclude_ids=exclude_ids,
-    )
-    return batch[0] if batch else None
-
-
-async def dispatch_run(
+async def execute_claimed_run(
     sessions: async_sessionmaker[AsyncSession],
     checkpoint_path: Path,
-    run_id: str,
-    state: RunState,
+    claimed: ClaimedRun,
     *,
+    checkpointer: Any | None = None,
+    lease_manager: BatchLeaseManager | None = None,
     resolve_model: ModelResolver = resolve_stored_model,
     resolve_tools: ToolResolver | None = None,
     timeout_seconds: float | None = None,
@@ -354,30 +213,49 @@ async def dispatch_run(
     async def _resolve_summary(db: AsyncSession, run: AgentRun) -> BaseChatModel | None:
         return await resolve_summary_model(db, run, redis_enabled=redis_enabled)
 
+    run = claimed.run
+    current_task = asyncio.current_task()
+    registered = False
+    if lease_manager is not None and current_task is not None and run.lease_token:
+        lease_manager.register(
+            run_id=run.id,
+            lease_token=run.lease_token,
+            owner_id=run.owner_id,
+            model_id=run.model_id,
+            agent_id=run.agent_id,
+            task=current_task,
+        )
+        registered = True
     try:
         return await execute_text_run(
             sessions,
-            run_id,
+            run.id,
             None,
             checkpoint_path,
             resolve_model=effective_model_resolver,
             resolve_summary_model=_resolve_summary,
             resolve_tools=resolve_tools,
-            resume=state == RunState.INTERRUPTED,
+            resume=claimed.resumed,
+            claimed_run=run,
+            checkpointer=checkpointer,
             timeout_seconds=timeout_seconds,
             lease_seconds=lease_seconds,
             poll_seconds=poll_seconds,
-            lease_watcher=watch_run,
+            lease_watcher=None if registered else make_single_run_lease_watcher,
             settings=settings,
         )
     except RunConflictError:
         return None
+    finally:
+        if registered and lease_manager is not None:
+            lease_manager.unregister(run.id)
 
 
 async def dispatch_next_run(
     sessions: async_sessionmaker[AsyncSession],
     checkpoint_path: Path,
     *,
+    checkpointer: Any | None = None,
     resolve_model: ModelResolver = resolve_stored_model,
     resolve_tools: ToolResolver | None = None,
     timeout_seconds: float | None = None,
@@ -386,17 +264,21 @@ async def dispatch_next_run(
     settings: AppSettings | None = None,
 ) -> AgentRun | None:
     max_parallel = settings.run.max_parallel_subagents if settings is not None else 4
-    candidate = await find_next_run(
+    redis_enabled = settings.run.redis_enabled if settings is not None else False
+    claimed = await claim_next_run(
         sessions,
         include_approved=resolve_tools is not None,
         max_parallel_subagents=max_parallel,
+        lease_seconds=lease_seconds,
+        redis_enabled=redis_enabled,
     )
-    if candidate is None:
+    if claimed is None:
         return None
-    return await dispatch_run(
+    return await execute_claimed_run(
         sessions,
         checkpoint_path,
-        *candidate,
+        claimed,
+        checkpointer=checkpointer,
         resolve_model=resolve_model,
         resolve_tools=resolve_tools,
         timeout_seconds=timeout_seconds,

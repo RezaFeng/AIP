@@ -178,7 +178,7 @@ python3 -m ypoint_cli compose --environment production --sandbox -- ps
 ### 第五步：创建首位管理员
 
 ```bash
-python3 -m ypoint_cli compose --environment production --sandbox -- exec api python -m app.cli.create_admin admin
+python3 -m ypoint_cli compose --environment production --sandbox -- exec api python -m app.ops create-admin admin
 ```
 
 交互输入两次密码，仅在新数据库首次使用时执行。后续更新不重复创建管理员。

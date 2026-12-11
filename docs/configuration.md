@@ -7,7 +7,7 @@
 ## 配置来源、覆盖顺序与生效时间
 
 - **配置加载链**：由 `FAST_API_ENV` 决定加载 `.env.<env>` 与可选 `.env.<env>.local`（实现见 [app/core/config.py](../app/core/config.py) 的 `resolve_env_files`），操作系统环境变量优先级高于文件。
-- **单一真相源与注入约束**：`BaseConfig` 映射到不可变 `AppSettings` 各子域快照（默认值一致性由 [test_architecture_imports.py](../tests/test_architecture_imports.py) 强制校验）；`app/services/` 内禁止直接导入或调用 `get_config()`，须由 `app/api/` 或 `app/cli/` 装配注入。
+- **单一真相源与注入约束**：`BaseConfig` 映射到不可变 `AppSettings` 各子域快照（默认值一致性由 [test_architecture_imports.py](../tests/test_architecture_imports.py) 强制校验）；`app/services/` 内禁止直接导入或调用 `get_config()`，须由 `app/api/`、`app/worker.py` 或 `app/ops.py` 装配注入。
 - **运行快照固定**：新建 Run 时会把当时的模型、超时、输出额度、工具与预算快照固化到 `yp_agent_run`；后续修改环境变量或 Agent 配置只影响新提交的 Run，不回溯改写进行中或历史 Run。
 - **前端运行限额读取**：工作台通过 `GET /api/v1/runtime-limits`（见 [app/api/v2/agents.py](../app/api/v2/agents.py)）获取服务端暴露的实时限额约束，避免前后端硬编码漂移。
 

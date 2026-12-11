@@ -8,7 +8,7 @@ Tool 与 MCP 连接的 HTTP 接口及校验 Schema 以 [app/api/v2/tools.py](../
 
 - **不可变版本与发布前置**：脚本 Tool 每次编辑生成草稿，须先完成试运行验证再发布不可变版本，Agent 与 Run 均绑定固定版本摘要，后续编辑不会静默改写已绑定定义。
 - **独立沙箱执行架构**：业务容器 `api` 与 `worker` 已全面移除 `docker.sock` 与 `docker-cli`，脚本试运行、正式执行与会话级代码执行统一经 [app/services/sandbox/](../app/services/sandbox/) 通过独立 OpenSandbox 控制面服务或 `LocalBwrapBackend` 隔离执行（详见 [独立沙箱架构规范](sandbox-architecture-spec-261209.md)）。固定镜像引用清理见 [沙箱镜像清理](cli.md#沙箱镜像引用预览与清理)。
-- **资源核对**：应用层临时目录与缓存受 `.yp-resource.json` 标记与 worker 定时核对管理，也可手动运行 `uv run python -m app.cli.reconcile_tool_resources`。
+- **资源核对**：应用层临时目录与缓存受 `.yp-resource.json` 标记与 worker 定时核对管理（`app/services/sandbox/resources.py`），也可运行 `uv run python -m app.worker --once` 触发单轮对账。
 
 ## MCP 连接与工具同步
 

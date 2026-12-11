@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from unittest.mock import AsyncMock
 from uuid import uuid4
 from ypoint_cli import deploy
-from app.cli.sandbox_images import image_references
+from app.ops import image_references
 from app.core.config import get_config
 from app.core.enums.common import Visibility
 from app.core.enums.run import RunCallFailure
@@ -67,7 +67,7 @@ def test_cleanup_preserves_referenced_versions_and_previews_without_mutation(mon
             return identities[command[3]]
         if command[:3] == ["docker", "image", "ls"]:
             return "\n".join(tag for tag in identities if tag != "sandbox:1")
-        if "app.cli.sandbox_images" in command:
+        if "sandbox-images" in command:
             return reference_snapshot()
         return ""
 
@@ -109,7 +109,7 @@ def test_cleanup_refuses_unknown_or_busy_references(monkeypatch: pytest.MonkeyPa
         calls.append(command)
         if command[:3] == ["docker", "image", "inspect"]:
             return CURRENT
-        return snapshot if "app.cli.sandbox_images" in command else ""
+        return snapshot if "sandbox-images" in command else ""
 
     monkeypatch.setattr(deploy, "run", execute)
     with pytest.raises(ValueError):
@@ -387,7 +387,7 @@ def test_preview_lists_images_even_when_cleanup_is_blocked(monkeypatch: pytest.M
     def execute(command, **kwargs):
         """提供一个未知是否可删除的旧镜像和完整快照。"""
         calls.append(command)
-        if "app.cli.sandbox_images" in command:
+        if "sandbox-images" in command:
             return reference_snapshot(**changes)
         if command[:2] == ["docker", "ps"]:
             return ""
@@ -411,7 +411,7 @@ def test_legacy_unbound_version_does_not_block_unreferenced_image_cleanup(monkey
     def execute(command, **kwargs):
         """模拟用户报告的 tool:1:v1 与一枚真正无引用的旧标签。"""
         calls.append(command)
-        if "app.cli.sandbox_images" in command:
+        if "sandbox-images" in command:
             return reference_snapshot(unbound_details=["tool:1:v1"])
         if command[:2] == ["docker", "ps"]:
             return ""

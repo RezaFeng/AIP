@@ -13,12 +13,15 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
+import aiosqlite
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
 from loguru import logger
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -310,6 +313,49 @@ async def open_async_checkpointer(
             raise ValueError("PostgreSQL 检查点必须配置独立连接地址")
         async with AsyncPostgresSaver.from_conn_string(active.checkpoint_postgres_dsn) as checkpointer:
             yield checkpointer
+    else:
+        raise ValueError("不支持的检查点存储后端")
+
+
+@asynccontextmanager
+async def open_shared_checkpointer(
+    database_path: Path,
+    *,
+    settings: RunRuntimeSettings | None = None,
+    max_pool_size: int = 10,
+) -> AsyncIterator[AsyncSqliteSaver | AsyncPostgresSaver]:
+    """为独立 Worker 进程建立可跨 Run 复用的共享 Checkpointer（PG 走异步连接池，SQLite 走 WAL 单长连接）。"""
+    active = settings or RunRuntimeSettings()
+    backend = active.checkpoint_backend.lower()
+    if backend == "sqlite":
+        if database_path == Path(":memory:"):
+            raise ValueError("持久化检查点必须使用文件路径")
+        database_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        async with aiosqlite.connect(str(database_path)) as conn:
+            await conn.execute("PRAGMA journal_mode=WAL")
+            await conn.execute("PRAGMA busy_timeout=10000")
+            await conn.execute("PRAGMA synchronous=NORMAL")
+            saver = AsyncSqliteSaver(conn)
+            await saver.setup()
+            yield saver
+    elif backend == "postgres":
+        if not active.checkpoint_postgres_dsn:
+            raise ValueError("PostgreSQL 检查点必须配置独立连接地址")
+        pool_max = max(1, int(max_pool_size))
+        pool = AsyncConnectionPool(
+            conninfo=active.checkpoint_postgres_dsn,
+            min_size=1,
+            max_size=pool_max,
+            open=False,
+            kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        )
+        await pool.open()
+        try:
+            saver = AsyncPostgresSaver(pool)
+            await saver.setup()
+            yield saver
+        finally:
+            await pool.close()
     else:
         raise ValueError("不支持的检查点存储后端")
 

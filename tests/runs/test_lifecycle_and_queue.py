@@ -3,19 +3,15 @@
 
 import app.services.runs.lifecycle as run_manager_module
 import asyncio
-import os
 import pytest
-import subprocess
-import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from sqlalchemy import event, inspect, select, update
+from sqlalchemy import event, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from uuid import uuid4
 from app.core.enums.common import MessageRole
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunCallKind, RunEventType, RunState
-from app.db.session import check_mapped_schema
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import Base, shanghai_now
@@ -51,8 +47,7 @@ from app.services.runs.streaming import ag_ui as ag_ui_module
 from app.services.runs.streaming.ag_ui import RunProjection, register_ag_ui_delivery_hook
 from app.services.sessions.delegation import register_delegation_plugins, set_max_parallel_subagents
 from app.services.sessions.execution import create_session_run
-from app.services.worker.dispatcher import DatabaseRunQueue, find_next_run
-from tests.support.paths import REPO_ROOT
+from app.services.worker.queue import DatabaseRunQueue, claim_next_run
 
 
 # ── test_run_manager ──
@@ -609,7 +604,7 @@ def test_run_queue_queries_use_state_created_id_index(tmp_path: Path) -> None:
             event.listen(engine.sync_engine, "before_cursor_execute", _before_exec)
             try:
                 queue = DatabaseRunQueue(sessions)
-                await queue.claim_batch(5, include_approved=True)
+                await queue.peek_batch(5, include_approved=True)
             finally:
                 event.remove(engine.sync_engine, "before_cursor_execute", _before_exec)
 
@@ -692,22 +687,35 @@ def test_database_run_queue_batch_order_affinity_and_policy(tmp_path: Path) -> N
                             state=RunState.QUEUED,
                             create_time=base_time + timedelta(seconds=6),
                         ),
+                        *(
+                            AgentRunEventSequence(run_id=rid, latest_seq=1)
+                            for rid in ("run-1-approved", "run-2-queued", "run-3-blocked-owner", "run-5-expired", "run-6-next")
+                        ),
                     ],
                 )
 
             queue = DatabaseRunQueue(sessions, policies=[_OwnerBlockPolicy(2)])
-            batch = await queue.claim_batch(10, include_approved=True)
+            batch = await queue.peek_batch(10, include_approved=True)
             assert batch == [
                 ("run-1-approved", RunState.INTERRUPTED),
                 ("run-2-queued", RunState.QUEUED),
                 ("run-6-next", RunState.QUEUED),
             ]
-            limited = await queue.claim_batch(
+            limited = await queue.peek_batch(
                 2,
                 include_approved=False,
                 exclude_ids={"run-2-queued"},
             )
             assert limited == [("run-6-next", RunState.QUEUED)]
+            claimed = await queue.claim_batch(2, include_approved=True)
+            assert [(item.run.id, item.resumed, item.run.state) for item in claimed] == [
+                ("run-1-approved", True, RunState.RUNNING),
+                ("run-2-queued", False, RunState.RUNNING),
+            ]
+            claimed_again = await queue.claim_batch(2, include_approved=True)
+            assert [(item.run.id, item.resumed, item.run.state) for item in claimed_again] == [
+                ("run-6-next", False, RunState.RUNNING),
+            ]
         finally:
             await engine.dispose()
 
@@ -780,8 +788,14 @@ def test_custom_run_hooks_intercept_lifecycle_and_dispatch(tmp_path: Path) -> No
                 skipped = await create_run(db, 1, model_id=1, agent_id=1, input_text="skip", request_key="skip-me")
                 kept = await create_run(db, 1, model_id=1, agent_id=1, input_text="keep", request_key="keep-me")
 
-            candidate = await find_next_run(sessions, include_approved=False)
-            assert candidate == (kept.id, RunState.QUEUED)
+            candidate = await claim_next_run(sessions, include_approved=False)
+            assert candidate is not None and candidate.run.id == kept.id and candidate.run.state == RunState.RUNNING
+            async with sessions.begin() as db:
+                await db.execute(
+                    update(AgentRun)
+                    .where(AgentRun.id == kept.id)
+                    .values(state=RunState.QUEUED, lease_token=None, lease_expires_at=None, version=0)
+                )
 
             block_claim = True
             with pytest.raises(RunConflictError, match="自定义领取槽位拒绝"):
@@ -856,7 +870,7 @@ def test_delegation_hooks_handle_slots_and_dispatch(tmp_path: Path) -> None:
                 await claim_run(db, p_runs[1].id)
                 with pytest.raises(RunConflictError, match="当前轮次并行子代理执行槽位已满"):
                     await claim_run(db, p_runs[2].id)
-            assert await find_next_run(sessions, include_approved=False) is None
+            assert await claim_next_run(sessions, include_approved=False) is None
         finally:
             set_max_parallel_subagents(4)
             await engine.dispose()

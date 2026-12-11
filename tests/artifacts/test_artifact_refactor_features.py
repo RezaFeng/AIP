@@ -23,7 +23,7 @@ from reportlab.pdfgen import canvas
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.cli.migrate_artifacts_to_s3 import migrate_local_artifacts_to_s3
+from app.ops import migrate_local_artifacts_to_s3
 from app.core.config import get_config
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.common import UserRole

@@ -176,7 +176,7 @@ services:
 
   worker:
     <<: *server
-    command: [ python, -m, app.cli.run_worker ]
+    command: [ python, -m, app.worker ]
     restart: unless-stopped
     depends_on:
       migrate:

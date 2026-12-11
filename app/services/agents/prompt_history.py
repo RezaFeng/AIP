@@ -2,6 +2,7 @@
 """智能体双修订版异步对比评测与人工复核服务（Worker 驱动）。"""
 
 import asyncio
+from contextlib import suppress
 from datetime import timedelta
 from time import monotonic
 from typing import Any
@@ -28,9 +29,11 @@ from app.services.agents.revisions import read_agent_revision
 from app.services.agents.service import get_owned_agent, require_available_text_model
 from app.services.providers.availability import list_eligible_text_models
 from app.services.providers.gateway import build_chat_model
+from app.services.runs.streaming.bus import notify_worker_wakeup
 
 _MAX_CONCURRENT_EVAL_CALLS = 4
 _EVAL_LEASE_SECONDS = 300
+_EVAL_HEARTBEAT_SECONDS = 15.0
 
 
 def _serialize_evaluation(row: PromptEvaluation) -> AgentEvaluationOut:
@@ -58,6 +61,7 @@ async def enqueue_agent_evaluation(
     *,
     idempotency_key: str,
     is_admin: bool = False,
+    redis_enabled: bool = False,
 ) -> tuple[AgentEvaluationOut, bool]:
     """幂等提交异步修订版对比评测任务，立即入队等待 Worker 执行。"""
     agent = await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
@@ -138,6 +142,7 @@ async def enqueue_agent_evaluation(
             return _serialize_evaluation(existing), False
         raise
     await db.refresh(entry)
+    await notify_worker_wakeup("eval_queued", redis_enabled=redis_enabled)
     return _serialize_evaluation(entry), True
 
 
@@ -350,17 +355,56 @@ async def compare_samples(model: Any, versions: list[tuple[int, str]], timeout: 
     return results
 
 
+async def _watch_eval_lease_and_cancel(
+    sessions: async_sessionmaker[AsyncSession],
+    eval_id: str,
+    worker_id: str,
+    exec_task: asyncio.Task,
+    *,
+    lease_seconds: int = _EVAL_LEASE_SECONDS,
+    poll_seconds: float = _EVAL_HEARTBEAT_SECONDS,
+) -> None:
+    """评测执行期间持续续租，并在用户取消或租约丢失时立即中断在飞 LLM 请求。"""
+    while not exec_task.done():
+        await asyncio.sleep(poll_seconds)
+        if exec_task.done():
+            return
+        try:
+            now = shanghai_now(naive=True)
+            async with sessions.begin() as db:
+                renewed = await db.execute(
+                    update(PromptEvaluation)
+                    .where(
+                        PromptEvaluation.id == eval_id,
+                        PromptEvaluation.state == EvaluationState.RUNNING,
+                        PromptEvaluation.lease_owner == worker_id,
+                    )
+                    .values(lease_expires_at=now + timedelta(seconds=lease_seconds))
+                    .execution_options(synchronize_session=False)
+                )
+            if renewed.rowcount != 1:
+                exec_task.cancel()
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("评测任务 {} 续租巡检失败 error_type={}", eval_id, type(exc).__name__)
+
+
 async def claim_and_execute_next_evaluation(
     sessions: async_sessionmaker[AsyncSession],
     *,
     worker_id: str = "worker",
     model_factory: Any = None,
+    heartbeat_seconds: float = _EVAL_HEARTBEAT_SECONDS,
 ) -> PromptEvaluation | None:
-    """供 Worker 领取并执行一条排队中的智能体修订对比评测任务。"""
+    """供 Worker 原子领取并执行一条排队中的智能体修订对比评测任务（支持 SKIP LOCKED、续租与中途取消）。"""
     now = shanghai_now(naive=True)
     lease_until = now + timedelta(seconds=_EVAL_LEASE_SECONDS)
-    async with sessions() as db:
-        candidate = await db.scalar(
+    async with sessions.begin() as db:
+        bind = db.get_bind()
+        dialect = bind.dialect.name if bind is not None else ""
+        stmt = (
             select(PromptEvaluation)
             .where(
                 or_(
@@ -373,6 +417,9 @@ async def claim_and_execute_next_evaluation(
             .order_by(PromptEvaluation.saved_at.asc(), PromptEvaluation.id.asc())
             .limit(1)
         )
+        if dialect in {"postgresql", "mysql", "mariadb"}:
+            stmt = stmt.with_for_update(skip_locked=True)
+        candidate = await db.scalar(stmt)
         if candidate is None:
             return None
         claimed = await db.execute(
@@ -387,9 +434,7 @@ async def claim_and_execute_next_evaluation(
             .execution_options(synchronize_session=False)
         )
         if claimed.rowcount != 1:
-            await db.rollback()
             return None
-        await db.commit()
         eval_id = candidate.id
 
     try:
@@ -424,10 +469,25 @@ async def claim_and_execute_next_evaluation(
                     max_output_tokens=cap,
                     thinking_mode=agent.thinking_mode,
                 )
-        evaluated_samples = await compare_samples(adapter, versions, timeout, samples)
+        exec_task = asyncio.create_task(compare_samples(adapter, versions, timeout, samples))
+        watcher = asyncio.create_task(
+            _watch_eval_lease_and_cancel(
+                sessions,
+                eval_id,
+                worker_id,
+                exec_task,
+                poll_seconds=heartbeat_seconds,
+            )
+        )
+        try:
+            evaluated_samples = await exec_task
+        finally:
+            watcher.cancel()
+            with suppress(asyncio.CancelledError):
+                await watcher
         async with sessions() as db:
             row = await db.get(PromptEvaluation, eval_id)
-            if row is None or row.state == EvaluationState.CANCELLED:
+            if row is None or row.state == EvaluationState.CANCELLED or row.lease_owner != worker_id:
                 return row
             updated_report = dict(row.report or {})
             updated_report["samples"] = evaluated_samples
@@ -440,6 +500,12 @@ async def claim_and_execute_next_evaluation(
             await db.commit()
             await db.refresh(row)
             return row
+    except asyncio.CancelledError:
+        async with sessions() as db:
+            row = await db.get(PromptEvaluation, eval_id)
+            if row is not None and row.state == EvaluationState.CANCELLED:
+                return row
+        raise
     except Exception as exc:
         logger.warning("异步评测任务 {} 执行失败 error_type={}", eval_id, type(exc).__name__)
         async with sessions() as db:

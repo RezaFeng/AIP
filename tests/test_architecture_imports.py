@@ -77,19 +77,8 @@ def test_run_core_and_worker_boundaries() -> None:
         ),
     )
 
-    dispatcher_forbidden = (
-        "app.services.orchestration",
-        "app.models.orchestration",
-        "app.services.sessions",
-        "app.models.session",
-    )
-    dispatcher_path = APP_ROOT / "services" / "worker" / "dispatcher.py"
-    dispatcher_hits = [
-        f"worker/dispatcher.py:{lineno} -> {mod}"
-        for lineno, mod in _imported_modules(dispatcher_path)
-        if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in dispatcher_forbidden)
-    ]
-    assert not dispatcher_hits, "后台调度模块越界依赖上层业务:\n" + "\n".join(dispatcher_hits)
+    assert not (APP_ROOT / "tasks").exists(), "旧版 app/tasks 目录应已彻底清理"
+    assert not (APP_ROOT / "cli").exists(), "旧版 app/cli 目录应已收口为 app/worker.py 与 app/ops.py"
 
     services_dir = APP_ROOT / "services"
     worker_violations: list[str] = []
@@ -101,6 +90,56 @@ def test_run_core_and_worker_boundaries() -> None:
             if mod == "app.services.worker" or mod.startswith("app.services.worker."):
                 worker_violations.append(f"app/services/{rel}:{lineno} -> {mod}")
     assert not worker_violations, "服务域禁止反向依赖后台 worker 调度层:\n" + "\n".join(worker_violations)
+
+
+def test_worker_stays_pure_and_encapsulated() -> None:
+    worker_dir = APP_ROOT / "services" / "worker"
+    subdirs = [p.name for p in worker_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/worker/ 禁止子目录: {subdirs}"
+    _assert_empty_init(worker_dir / "__init__.py")
+    files = {p.name for p in worker_dir.glob("*.py")}
+    expected = {
+        "__init__.py",
+        "queue.py",
+        "lease.py",
+        "executor.py",
+        "maintenance.py",
+        "monitor.py",
+        "runtime.py",
+    }
+    assert files == expected, f"app/services/worker/ 仅允许 6 个平铺领域模块: {files ^ expected}"
+    _assert_no_forbidden_imports(
+        worker_dir,
+        (
+            "app.services.orchestration",
+            "app.models.orchestration",
+            "app.services.sessions",
+            "app.models.session",
+            "app.services.artifacts",
+            "app.models.artifact",
+            "app.services.sandbox",
+            "app.services.mcp",
+            "app.models.mcp",
+            "app.services.skills",
+            "app.models.skill",
+        ),
+    )
+
+    lease_model_violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        parts = rel.parts
+        if len(parts) >= 3 and parts[1] == "models":
+            continue
+        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "worker":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module in ("app.models.run", "app.models"):
+                for alias in node.names:
+                    if alias.name == "DistributedLease":
+                        lease_model_violations.append(f"{rel}:{node.lineno} -> {node.module}.{alias.name}")
+    assert not lease_model_violations, "DistributedLease 仅允许在 app/services/worker/ 与 app/models/ 内部访问:\n" + "\n".join(lease_model_violations)
 
 
 def _all_app_modules() -> dict[str, Path]:
@@ -423,11 +462,23 @@ def test_domain_internal_boundaries() -> None:
                 "app.services.sandbox.opensandbox",
             },
         ),
+        (
+            "worker",
+            {
+                "app.services.worker.queue",
+                "app.services.worker.lease",
+                "app.services.worker.executor",
+                "app.services.worker.maintenance",
+                "app.services.worker.runtime",
+            },
+        ),
     )
     violations: list[str] = []
     for path in sorted(APP_ROOT.rglob("*.py")):
         rel = path.relative_to(APP_ROOT.parent)
         parts = rel.parts
+        if rel == Path("app/worker.py"):
+            continue
         owner_domain = parts[2] if len(parts) >= 4 and parts[1] == "services" else None
         for lineno, module_name in _imported_modules(path):
             for allowed_domain, protected in internal_rules:

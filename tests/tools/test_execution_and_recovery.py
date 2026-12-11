@@ -31,7 +31,7 @@ from app.services.tools.call_runner import execute_governed_tool_call
 from app.services.tools.execution import ToolNotSentError
 from app.services.tools.registry import ToolSpec, attach_tool_spec
 from app.services.tools.user_tools import snapshot_run_tools
-from app.services.worker.monitor import watch_run
+from app.services.worker.lease import make_single_run_lease_watcher
 
 
 # ── test_tool_arguments ──
@@ -381,7 +381,7 @@ def test_read_tool_exceptions_return_sanitized_tool_message_for_model_recovery(t
                 timeout_seconds=15,
                 lease_seconds=2,
                 poll_seconds=0.1,
-                lease_watcher=watch_run,
+                lease_watcher=make_single_run_lease_watcher,
             )
             assert result.state == RunState.COMPLETED
             assert observed[0][0] == "error" and observed[0][1]["error"] == RunCallFailure.EXECUTION_ERROR
