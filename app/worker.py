@@ -235,6 +235,7 @@ async def _serve(
     config = get_config()
     app_settings = config.to_app_settings()
     set_max_parallel_subagents(app_settings.run.max_parallel_subagents)
+    register_automation_plugins(settings=app_settings.automation)
     loop = asyncio.get_running_loop()
     terminating_signal: int | None = None
 

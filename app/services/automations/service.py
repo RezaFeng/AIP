@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
@@ -24,7 +23,7 @@ from app.core.enums.automation import (
     WebhookAuthMode,
 )
 from app.core.enums.tool import SessionApprovalMode
-from app.core.settings import AutomationSettings, RunRuntimeSettings
+from app.core.settings import AutomationSettings
 from app.models.agent import AgentConfig
 from app.models.automation import Automation, AutomationDispatch
 from app.models.base import shanghai_now
@@ -429,6 +428,8 @@ async def update_automation(
         updates["prompt"] = str(changes["prompt"]).strip()
     if "agent_id" in changes:
         updates["agent_id"] = target_agent_id
+        if target_agent_id != item.agent_id and item.dedicated_session_id is not None:
+            updates["dedicated_session_id"] = None
     if "model_id" in changes:
         updates["model_id"] = target_model_id
     if "session_mode" in changes and changes["session_mode"] is not None:

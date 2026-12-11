@@ -36,7 +36,13 @@ class Automation(CustomBaseModel):
     model_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="可选模型覆写 ID；空值继承目标智能体默认模型")
     trigger_type: Mapped[str] = mapped_column(String(24), nullable=False, comment="触发器插件类型：once / cron / interval / webhook")
     trigger_config: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict, comment="规范化后的触发器配置载荷")
-    timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="Asia/Shanghai", server_default="Asia/Shanghai", comment="调度计算使用的 IANA 时区名称")
+    timezone: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="Asia/Shanghai",
+        server_default="Asia/Shanghai",
+        comment="调度计算使用的 IANA 时区名称",
+    )
     session_mode: Mapped[str] = mapped_column(
         String(16),
         nullable=False,
@@ -65,7 +71,11 @@ class Automation(CustomBaseModel):
         server_default=AutomationState.ACTIVE.value,
         comment="自动化生命周期状态：active / paused / completed",
     )
-    pause_reason: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="暂停原因：manual / consecutive_failures / agent_deleted / owner_inactive")
+    pause_reason: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        comment="暂停原因：manual / consecutive_failures / agent_deleted / owner_inactive",
+    )
     consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="连续运行失败次数（用于自动熔断暂停）")
     next_run_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, index=True, comment="下次计划触发时间（上海时间）")
     last_triggered_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="最近一次触发时间（上海时间）")

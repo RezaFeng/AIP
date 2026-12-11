@@ -7,8 +7,10 @@ from collections.abc import Sequence
 import json
 from typing import Any, Literal
 
-from langchain_core.tools import BaseTool, StructuredTool
+from langchain_core.tools import BaseTool, StructuredTool, ToolException
 from pydantic import BaseModel, Field
+
+from app.core.custom_exception import CustomException
 
 from app.core.enums.automation import (
     AutomationApprovalPolicy,
@@ -39,9 +41,12 @@ from app.services.tools.registry import (
 
 AUTOMATION_PROMPT_FRAGMENT = (
     "## 自动化任务工具使用指南\n"
-    "- 当用户希望定时、周期、一次性提醒或通过 Webhook 自动运行任务时，优先使用 `list_automations` / `create_automation` / `update_automation` / `toggle_automation` / `delete_automation`。\n"
-    "- 创建前请补齐清晰的名称、触发规则（`once` 需完整 ISO 时间，`cron` 需 5 段表达式，`interval` 需 `every_minutes >= 5`，`webhook` 需 `auth_mode`）以及自包含的执行指令（`prompt`）。\n"
-    "- 所有写操作均会向用户展示确认卡片，经用户确认后才会落库生效；切勿在对话中索要或编造 Webhook 密钥，创建后引导用户前往自动化详情页查看或轮换一次性密钥。"
+    "- 当用户希望定时、周期、一次性提醒或通过 Webhook 自动运行任务时，优先使用 "
+    "`list_automations` / `create_automation` / `update_automation` / `toggle_automation` / `delete_automation`。\n"
+    "- 创建前请补齐清晰的名称、触发规则（`once` 需完整 ISO 时间，`cron` 需 5 段表达式，"
+    "`interval` 需 `every_minutes >= 5`，`webhook` 需 `auth_mode`）以及自包含的执行指令（`prompt`）。\n"
+    "- 所有写操作均会向用户展示确认卡片，经用户确认后才会落库生效；"
+    "切勿在对话中索要或编造 Webhook 密钥，创建后引导用户前往自动化详情页查看或轮换一次性密钥。"
 )
 
 LIST_AUTOMATIONS_ENTRY = ToolCatalogEntry(
@@ -86,7 +91,10 @@ class _CreateAutomationArgs(BaseModel):
     trigger_type: Literal["once", "cron", "interval", "webhook"] = Field(description="触发类型：once / cron / interval / webhook")
     trigger_config: dict[str, Any] = Field(
         default_factory=dict,
-        description="触发配置：once 传 {'run_at':'2026-12-12T09:00:00'}，cron 传 {'expression':'0 9 * * 1-5'}，interval 传 {'every_minutes':30}，webhook 传 {'auth_mode':'bearer_token'}",
+        description=(
+            "触发配置：once 传 {'run_at':'2026-12-12T09:00:00'}，cron 传 {'expression':'0 9 * * 1-5'}，"
+            "interval 传 {'every_minutes':30}，webhook 传 {'auth_mode':'bearer_token'}"
+        ),
     )
     timezone: str = Field(default=DEFAULT_TIMEZONE, description="IANA 时区，默认 Asia/Shanghai")
     agent_id: int | None = Field(default=None, description="可选目标专职智能体 ID；留空使用平台默认主控")
@@ -161,29 +169,32 @@ def _make_create_tool(context: ToolContext) -> BaseTool:
         session_mode: Literal["fresh", "reuse"] = "fresh",
         description: str | None = None,
     ) -> str:
-        async with context.sessions() as db:
-            current_run = await db.get(AgentRun, context.run_id)
-            source_session_id = current_run.session_id if current_run is not None else None
-            body = AutomationCreateIn(
-                name=name,
-                description=description,
-                prompt=prompt,
-                agent_id=agent_id,
-                trigger_type=AutomationTriggerType(trigger_type),
-                trigger_config=trigger_config or {},
-                timezone=timezone,
-                session_mode=AutomationSessionMode(session_mode),
-                approval_policy=AutomationApprovalPolicy.WAIT_APPROVAL,
-                source_session_id=source_session_id,
-            )
-            # 安全红线：对话内创建的 Webhook 自动化不在 LLM 上下文中生成或回传明文密钥
-            created = await create_automation(
-                db,
-                body,
-                context.owner_id,
-                settings=context.settings.automation,
-                generate_secret_now=(trigger_type != "webhook"),
-            )
+        try:
+            async with context.sessions() as db:
+                current_run = await db.get(AgentRun, context.run_id)
+                source_session_id = current_run.session_id if current_run is not None else None
+                body = AutomationCreateIn(
+                    name=name,
+                    description=description,
+                    prompt=prompt,
+                    agent_id=agent_id,
+                    trigger_type=AutomationTriggerType(trigger_type),
+                    trigger_config=trigger_config or {},
+                    timezone=timezone,
+                    session_mode=AutomationSessionMode(session_mode),
+                    approval_policy=AutomationApprovalPolicy.WAIT_APPROVAL,
+                    source_session_id=source_session_id,
+                )
+                # 安全红线：对话内创建的 Webhook 自动化不在 LLM 上下文中生成或回传明文密钥
+                created = await create_automation(
+                    db,
+                    body,
+                    context.owner_id,
+                    settings=context.settings.automation,
+                    generate_secret_now=(trigger_type != "webhook"),
+                )
+        except CustomException as exc:
+            raise ToolException(str(exc.detail)) from None
         payload: dict[str, Any] = {
             "id": created.id,
             "name": created.name,
@@ -219,29 +230,32 @@ def _make_update_tool(context: ToolContext) -> BaseTool:
         timezone: str | None = None,
         session_mode: Literal["fresh", "reuse"] | None = None,
     ) -> str:
-        async with context.sessions() as db:
-            current = await get_owned_automation(db, automation_id, context.owner_id)
-            raw_updates: dict[str, Any] = {}
-            if name is not None:
-                raw_updates["name"] = name
-            if prompt is not None:
-                raw_updates["prompt"] = prompt
-            if trigger_type is not None:
-                raw_updates["trigger_type"] = AutomationTriggerType(trigger_type)
-            if trigger_config is not None:
-                raw_updates["trigger_config"] = trigger_config
-            if timezone is not None:
-                raw_updates["timezone"] = timezone
-            if session_mode is not None:
-                raw_updates["session_mode"] = AutomationSessionMode(session_mode)
-            updated = await update_automation(
-                db,
-                automation_id,
-                AutomationUpdateIn(**raw_updates),
-                context.owner_id,
-                expected_version=current.version,
-                settings=context.settings.automation,
-            )
+        try:
+            async with context.sessions() as db:
+                current = await get_owned_automation(db, automation_id, context.owner_id)
+                raw_updates: dict[str, Any] = {}
+                if name is not None:
+                    raw_updates["name"] = name
+                if prompt is not None:
+                    raw_updates["prompt"] = prompt
+                if trigger_type is not None:
+                    raw_updates["trigger_type"] = AutomationTriggerType(trigger_type)
+                if trigger_config is not None:
+                    raw_updates["trigger_config"] = trigger_config
+                if timezone is not None:
+                    raw_updates["timezone"] = timezone
+                if session_mode is not None:
+                    raw_updates["session_mode"] = AutomationSessionMode(session_mode)
+                updated = await update_automation(
+                    db,
+                    automation_id,
+                    AutomationUpdateIn(**raw_updates),
+                    context.owner_id,
+                    expected_version=current.version,
+                    settings=context.settings.automation,
+                )
+        except CustomException as exc:
+            raise ToolException(str(exc.detail)) from None
         return _dump(
             {
                 "id": updated.id,
@@ -265,12 +279,15 @@ def _make_update_tool(context: ToolContext) -> BaseTool:
 
 def _make_toggle_tool(context: ToolContext) -> BaseTool:
     async def _run(automation_id: str, action: Literal["pause", "resume"]) -> str:
-        async with context.sessions() as db:
-            current = await get_owned_automation(db, automation_id, context.owner_id)
-            if action == "pause":
-                updated = await pause_automation(db, automation_id, context.owner_id, expected_version=current.version)
-            else:
-                updated = await resume_automation(db, automation_id, context.owner_id, expected_version=current.version)
+        try:
+            async with context.sessions() as db:
+                current = await get_owned_automation(db, automation_id, context.owner_id)
+                if action == "pause":
+                    updated = await pause_automation(db, automation_id, context.owner_id, expected_version=current.version)
+                else:
+                    updated = await resume_automation(db, automation_id, context.owner_id, expected_version=current.version)
+        except CustomException as exc:
+            raise ToolException(str(exc.detail)) from None
         return _dump(
             {
                 "id": updated.id,
@@ -293,9 +310,12 @@ def _make_toggle_tool(context: ToolContext) -> BaseTool:
 
 def _make_delete_tool(context: ToolContext) -> BaseTool:
     async def _run(automation_id: str) -> str:
-        async with context.sessions() as db:
-            current = await get_owned_automation(db, automation_id, context.owner_id)
-            await delete_automation(db, automation_id, context.owner_id, expected_version=current.version)
+        try:
+            async with context.sessions() as db:
+                current = await get_owned_automation(db, automation_id, context.owner_id)
+                await delete_automation(db, automation_id, context.owner_id, expected_version=current.version)
+        except CustomException as exc:
+            raise ToolException(str(exc.detail)) from None
         return _dump({"deleted": True, "automation_id": automation_id})
 
     tool = StructuredTool.from_function(

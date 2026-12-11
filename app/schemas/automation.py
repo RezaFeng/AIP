@@ -55,13 +55,22 @@ class AutomationCreateIn(BaseModel):
 
     name: str = Field(min_length=1, max_length=128, description="自动化名称", examples=["每日竞品简报"])
     description: str | None = Field(default=None, max_length=512, description="自动化补充说明", examples=["每天上午汇总行业动态并生成报告"])
-    prompt: str = Field(min_length=1, max_length=16384, description="触发时下发给目标智能体的执行指令", examples=["汇总过去 24 小时的重要更新并输出 Markdown 摘要"])
+    prompt: str = Field(
+        min_length=1,
+        max_length=16384,
+        description="触发时下发给目标智能体的执行指令",
+        examples=["汇总过去 24 小时的重要更新并输出 Markdown 摘要"],
+    )
     agent_id: int | None = Field(default=None, ge=1, description="目标智能体 ID；留空表示使用平台默认主控智能体", examples=[None, 5])
     model_id: int | None = Field(default=None, ge=1, description="可选模型覆写 ID；留空继承目标智能体默认模型", examples=[None, 2])
     trigger_type: AutomationTriggerType = Field(description="触发器类型：once / cron / interval / webhook", examples=[AutomationTriggerType.CRON])
     trigger_config: dict[str, Any] = Field(default_factory=dict, description="触发器配置对象", examples=[{"expression": "0 9 * * 1-5"}])
     timezone: str = Field(default="Asia/Shanghai", min_length=1, max_length=64, description="IANA 时区名称", examples=["Asia/Shanghai"])
-    session_mode: AutomationSessionMode = Field(default=AutomationSessionMode.FRESH, description="执行会话模式：fresh 或 reuse", examples=[AutomationSessionMode.FRESH])
+    session_mode: AutomationSessionMode = Field(
+        default=AutomationSessionMode.FRESH,
+        description="执行会话模式：fresh 或 reuse",
+        examples=[AutomationSessionMode.FRESH],
+    )
     approval_policy: AutomationApprovalPolicy = Field(
         default=AutomationApprovalPolicy.WAIT_APPROVAL,
         description="无人值守写操作审批策略：wait_approval / deny_unapproved / auto_approve",
@@ -70,7 +79,12 @@ class AutomationCreateIn(BaseModel):
     max_model_calls: int | None = Field(default=None, ge=1, le=2000, description="单次运行最大模型调用次数覆写", examples=[None, 20])
     max_tool_calls: int | None = Field(default=None, ge=1, le=2000, description="单次运行最大工具调用次数覆写", examples=[None, 30])
     max_total_tokens: int | None = Field(default=None, ge=1, le=10_000_000, description="单次运行总 Token 上限覆写", examples=[None, 200000])
-    source_session_id: str | None = Field(default=None, max_length=36, description="在对话中创建时关联的来源会话 ID", examples=[None, "550e8400-e29b-41d4-a716-446655440000"])
+    source_session_id: str | None = Field(
+        default=None,
+        max_length=36,
+        description="在对话中创建时关联的来源会话 ID",
+        examples=[None, "550e8400-e29b-41d4-a716-446655440000"],
+    )
 
 
 class AutomationUpdateIn(BaseModel):

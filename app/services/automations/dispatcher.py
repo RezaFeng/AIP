@@ -70,6 +70,7 @@ from app.services.automations.tool_source import (
 )
 
 AUTOMATION_PLUGIN_NAME = "automations"
+_MAX_CONSECUTIVE_FAILURES = AutomationSettings().max_consecutive_failures
 
 
 async def _count_active_runs_for_automation(db: AsyncSession, automation_id: str) -> int:
@@ -665,7 +666,7 @@ async def _on_run_state_changed(db: AsyncSession, run: AgentRun, state: str, now
         if automation is not None:
             automation.last_dispatch_status = AutomationDispatchState.FAILED.value
             automation.consecutive_failures = int(automation.consecutive_failures or 0) + 1
-            if automation.consecutive_failures >= AutomationSettings().max_consecutive_failures:
+            if automation.consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
                 automation.state = AutomationState.PAUSED.value
                 automation.pause_reason = AutomationPauseReason.CONSECUTIVE_FAILURES.value
                 automation.next_run_at = None
@@ -743,8 +744,11 @@ async def prune_automation_dispatches(
         return int(result.rowcount or 0)
 
 
-def register_automation_plugins() -> None:
+def register_automation_plugins(*, settings: AutomationSettings | None = None) -> None:
     """将自动化领域的所有插件单向注册到工具、审批、运行与智能体生命周期钩子。"""
+    global _MAX_CONSECUTIVE_FAILURES
+    if settings is not None:
+        _MAX_CONSECUTIVE_FAILURES = max(1, int(settings.max_consecutive_failures))
     register_approval_policy_store(AUTOMATION_PLUGIN_NAME, AutomationApprovalPolicyStore())
     register_agent_deleted_listener(AUTOMATION_PLUGIN_NAME, _on_agent_deleted)
     register_run_state_listener(AUTOMATION_PLUGIN_NAME, _on_run_state_changed)

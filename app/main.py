@@ -44,7 +44,7 @@ register_skill_tool_sources()
 register_mcp_tool_source()
 register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
-register_automation_plugins()
+register_automation_plugins(settings=project_config.to_automation_settings())
 register_provider_lifecycle()
 
 

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from cryptography.fernet import Fernet
+from langchain_core.tools import ToolException
 import pytest
 from sqlalchemy import select
 
@@ -17,19 +18,17 @@ from app.core.enums.automation import (
     AutomationState,
 )
 from app.core.enums.run import RunState
-from app.models.agent import AgentConfig
 from app.models.automation import Automation, AutomationDispatch
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
-from app.models.session import AgentSession
 from app.services.automations.dispatcher import dispatch_due_automations
+from app.services.automations.service import AutomationApprovalPolicyStore
 from app.services.automations.spec import compute_hmac_signature
 from app.services.automations.tool_source import AutomationToolSource
-from app.services.runs.lifecycle import complete_run, fail_run
-from app.services.tools.approval import allowed_session_tools
+from app.services.runs.lifecycle import claim_run, fail_run, request_cancel
 from app.services.tools.builtin.ask_user import AskUserToolSource
-from app.services.tools.registry import ToolSourceContext
+from app.services.tools.registry import ToolContext, ToolSourceContext
 from tests.support.v2 import v2_test_env
 
 
@@ -317,3 +316,120 @@ async def test_headless_tool_boundaries_ask_user_stripped_and_anti_recursion(tmp
             # 自动化无头运行：禁用 ask_user 且禁用自动化管理工具（彻底防套娃）
             assert len(await ask_src.specs(db, automation_run, context=ctx)) == 0
             assert len(await auto_src.specs(db, automation_run, context=ctx)) == 0
+
+
+@pytest.mark.anyio
+async def test_consecutive_failure_circuit_breaker_standing_grants_and_session_promotion(tmp_path: Path) -> None:
+    async with v2_test_env(tmp_path, seed_default_model=True, seed_default_agent=True) as env:
+        headers = env.auth("user")
+
+        create_resp = await env.client.post(
+            "/api/v2/automations",
+            headers=headers,
+            json={
+                "name": "熔断与授权测试",
+                "prompt": "执行测试",
+                "trigger_type": "interval",
+                "trigger_config": {"every_minutes": 30},
+            },
+        )
+        assert create_resp.status_code == 201
+        auto_id = create_resp.json()["id"]
+
+        # 1. 触发 5 次失败 -> 第 5 次自动熔断暂停；中途一次取消不计入失败
+        last_session_id: str | None = None
+        for idx in range(5):
+            trig = await env.client.post(
+                f"/api/v2/automations/{auto_id}/trigger",
+                headers={**headers, "Idempotency-Key": f"fail-round-{idx}"},
+            )
+            assert trig.status_code == 202, trig.text
+            run_id = trig.json()["run_id"]
+            last_session_id = trig.json()["session_id"]
+            async with env.sessions.begin() as db:
+                claimed = await claim_run(db, run_id)
+                assert claimed is not None and claimed.lease_token
+                await fail_run(db, run_id, claimed.lease_token, "model_error")
+
+        async with env.sessions() as db:
+            auto = await db.get(Automation, auto_id)
+            assert auto is not None
+            assert auto.consecutive_failures == 5
+            assert auto.state == AutomationState.PAUSED.value
+            assert auto.pause_reason == AutomationPauseReason.CONSECUTIVE_FAILURES.value
+
+        # 2. 人类向自动化隐藏会话发送追问 -> hidden_in_chat 自动翻转为 False 并出现在 /chat 列表
+        assert last_session_id is not None
+        follow_resp = await env.client.post(
+            f"/api/v2/sessions/{last_session_id}/runs",
+            headers={**headers, "Idempotency-Key": "human-follow-1"},
+            json={"input_text": "继续分析一下原因"},
+        )
+        assert follow_resp.status_code == 201, follow_resp.text
+        follow_run_id = follow_resp.json()["id"]
+        async with env.sessions.begin() as db:
+            await request_cancel(db, follow_run_id, 2)
+        sessions_resp = await env.client.get("/api/v2/sessions", headers=headers)
+        assert any(item["id"] == last_session_id for item in sessions_resp.json()["items"])
+
+        # 3. Standing Grants 通过 AutomationApprovalPolicyStore 写入、读取并通过 API 撤销
+        store = AutomationApprovalPolicyStore()
+        fake_run = AgentRun(id="r-grant", owner_id=2, automation_id=auto_id, thread_id="t-grant", state=RunState.RUNNING)
+        async with env.sessions.begin() as db:
+            read_before = await store.read(db, fake_run)
+            assert read_before is not None
+            scope_id, _policy, ver = read_before
+            ok = await store.write(
+                db,
+                fake_run,
+                scope_id,
+                ver,
+                {"mode": "allow_tools", "tools": [{"tool_id": 99, "connection_id": 1, "remote_name": "notify", "name": "推送"}]},
+            )
+            assert ok is True
+
+        detail = (await env.client.get(f"/api/v2/automations/{auto_id}", headers=headers)).json()
+        assert len(detail["standing_grants"]["tools"]) == 1
+        grants_ver = detail["standing_grants"]["version"]
+
+        revoke_resp = await env.client.post(
+            f"/api/v2/automations/{auto_id}/standing-grants/revoke",
+            headers={**headers, "If-Match": f'"{grants_ver}"'},
+            json={"tool_id": 99},
+        )
+        assert revoke_resp.status_code == 200, revoke_resp.text
+        assert revoke_resp.json()["standing_grants"]["tools"] == []
+
+
+@pytest.mark.anyio
+async def test_chat_tool_create_webhook_hides_secret_and_wraps_errors(tmp_path: Path) -> None:
+    async with v2_test_env(tmp_path, seed_default_model=True, seed_default_agent=True) as env:
+        async with env.sessions() as db:
+            model = await db.get(ModelCatalog, 1)
+            assert model is not None
+            root_run = AgentRun(id="run-chat-1", owner_id=2, thread_id="t-chat-1", state=RunState.RUNNING)
+            specs = await AutomationToolSource().specs(db, root_run, context=ToolSourceContext(sessions=env.sessions, model=model))
+            create_spec = next(spec for spec in specs if spec.name == "create_automation")
+
+        tool = create_spec.factory(ToolContext(sessions=env.sessions, run_id="run-chat-1", owner_id=2, lease_token="lease"))
+
+        # 1. 创建 Webhook 自动化：返回值绝不含明文密钥
+        raw_out = await tool.coroutine(
+            name="对话建 Webhook",
+            prompt="处理外部告警",
+            trigger_type="webhook",
+            trigger_config={"auth_mode": "bearer_token"},
+        )
+        parsed = json.loads(raw_out)
+        assert "webhook_secret" not in parsed
+        assert "ypwh_" not in raw_out
+        assert "webhook_notice" in parsed
+
+        # 2. 非法高频 Cron 转为 ToolException 供模型自愈
+        with pytest.raises(ToolException, match="间隔不能小于"):
+            await tool.coroutine(
+                name="非法高频",
+                prompt="test",
+                trigger_type="cron",
+                trigger_config={"expression": "* * * * *"},
+            )
