@@ -24,6 +24,8 @@ import type { ModelOption } from './ModelPicker';
 import {
   useChatAgents,
   useChatCache,
+  useChatSkills,
+  useConnectionCatalog,
   useDefaultAgent,
   useSession,
   useSessionModels,
@@ -152,6 +154,8 @@ function ChatConversation({
 
   const { data: defaultAgent } = useDefaultAgent();
   const { data: employees = [] } = useChatAgents();
+  const { data: skills = [] } = useChatSkills();
+  const { data: connectors = [] } = useConnectionCatalog();
   const sessionModels = useSessionModels();
   const menuFor = useConversationMenu();
 
@@ -159,6 +163,7 @@ function ChatConversation({
   const [mentionedAgentIds, setMentionedAgentIds] = useState<number[]>(() =>
     Number.isInteger(initialMention) && initialMention > 0 ? [initialMention] : [],
   );
+  const [selectedSkillIds, setSelectedSkillIds] = useState<number[]>([]);
   const [pendingDraft, setPendingDraft] = useState<PendingDraft | null>(null);
   const [draftModelId, setDraftModelId] = useState<number>();
 
@@ -209,8 +214,30 @@ function ChatConversation({
   const generated = uniqueFiles(history.flatMap((t) => t.reply.artifacts));
 
   const toggleMention = useCallback((agentId: number) => {
-    setMentionedAgentIds((prev) =>
-      prev.includes(agentId) ? prev.filter((id) => id !== agentId) : [...prev, agentId],
+    setMentionedAgentIds((prev) => {
+      if (prev.includes(agentId)) return prev.filter((id) => id !== agentId);
+      if (prev.length >= 8) {
+        toast.warning('单轮最多 @ 指定 8 位 AI员工');
+        return prev;
+      }
+      return [...prev, agentId];
+    });
+  }, []);
+
+  const addMention = useCallback((agentId: number) => {
+    setMentionedAgentIds((prev) => {
+      if (prev.includes(agentId)) return prev;
+      if (prev.length >= 8) {
+        toast.warning('单轮最多 @ 指定 8 位 AI员工');
+        return prev;
+      }
+      return [...prev, agentId];
+    });
+  }, []);
+
+  const toggleSkill = useCallback((skillId: number) => {
+    setSelectedSkillIds((prev) =>
+      prev.includes(skillId) ? prev.filter((id) => id !== skillId) : [...prev, skillId],
     );
   }, []);
 
@@ -262,6 +289,7 @@ function ChatConversation({
         cache.putSession(created);
         if (!unmountedRef.current) {
           setMentionedAgentIds([]);
+          setSelectedSkillIds([]);
           setPendingDraft((prev) =>
             prev
               ? {
@@ -292,7 +320,10 @@ function ChatConversation({
     async (input: ChatInput, files: FileRef[]) => {
       if (effectiveSession) {
         await send(input);
-        if (!unmountedRef.current) setMentionedAgentIds([]);
+        if (!unmountedRef.current) {
+          setMentionedAgentIds([]);
+          setSelectedSkillIds([]);
+        }
       } else {
         await sendFirst(input, files);
       }
@@ -321,6 +352,7 @@ function ChatConversation({
     running,
     modelId: effectiveSession ? effectiveSession.model_id : (draftSelectedModel ?? null),
     mentionedAgentIds,
+    skillIds: selectedSkillIds,
     onNew: handleNewMessage,
     onEdit: resend,
     onReload: (turn) => resend(turn),
@@ -391,6 +423,11 @@ function ChatConversation({
       employees,
       mentionedAgentIds,
       onToggleMention: toggleMention,
+      onAddMention: addMention,
+      skills,
+      selectedSkillIds,
+      onToggleSkill: toggleSkill,
+      connectors,
       models: modelOptions,
       modelId: effectiveSession ? (effectiveSession.model_id ?? undefined) : draftSelectedModel,
       onModelChange: changeModel,
@@ -403,6 +440,11 @@ function ChatConversation({
       employees,
       mentionedAgentIds,
       toggleMention,
+      addMention,
+      skills,
+      selectedSkillIds,
+      toggleSkill,
+      connectors,
       modelOptions,
       effectiveSession,
       draftSelectedModel,

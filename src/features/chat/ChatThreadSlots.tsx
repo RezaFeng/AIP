@@ -1,12 +1,14 @@
 import { spring, useShouldReduceMotion, useTempoTransition } from '@animate-ui/react/utils/motion';
-import { Sparkles, X } from 'lucide-react';
+import { BookOpen, Sparkles, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { createContext, useContext } from 'react';
 import type { Agent, DefaultAgentSummary } from '@/api/agents';
+import type { McpConnection, SkillSummary } from '@/api/extensions';
 import type { ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
 import { Badge } from '@/components/ui/badge';
 import { ApprovalCard } from './ApprovalCard';
 import { ComposerStartControls } from './Composer';
+import { ComposerMentionInput } from './MentionInput';
 import { YPointAssistantMessage, YPointUserMessage } from './MessageList';
 import { ModelPicker, type ModelOption } from './ModelPicker';
 import type { Approval } from './reply';
@@ -17,6 +19,11 @@ export interface ChatComposerState {
   employees: Agent[];
   mentionedAgentIds: number[];
   onToggleMention: (agentId: number) => void;
+  onAddMention: (agentId: number) => void;
+  skills: SkillSummary[];
+  selectedSkillIds: number[];
+  onToggleSkill: (skillId: number) => void;
+  connectors: McpConnection[];
   models: ModelOption[];
   modelId?: number;
   onModelChange: (id: number) => void;
@@ -29,6 +36,11 @@ export const ChatComposerContext = createContext<ChatComposerState>({
   employees: [],
   mentionedAgentIds: [],
   onToggleMention: () => undefined,
+  onAddMention: () => undefined,
+  skills: [],
+  selectedSkillIds: [],
+  onToggleSkill: () => undefined,
+  connectors: [],
   models: [],
   onModelChange: () => undefined,
   running: false,
@@ -58,11 +70,19 @@ function SessionScrollToBottom() {
 }
 
 function SessionComposerTop() {
-  const { pendingApproval, employees, mentionedAgentIds, onToggleMention } =
-    useContext(ChatComposerContext);
+  const {
+    pendingApproval,
+    employees,
+    mentionedAgentIds,
+    onToggleMention,
+    skills,
+    selectedSkillIds,
+    onToggleSkill,
+  } = useContext(ChatComposerContext);
   const reduce = useShouldReduceMotion();
   const popTransition = useTempoTransition(spring.pop);
-  const selected = employees.filter((e) => mentionedAgentIds.includes(e.id));
+  const selectedAgents = employees.filter((e) => mentionedAgentIds.includes(e.id));
+  const selectedSkills = skills.filter((s) => selectedSkillIds.includes(s.id));
 
   return (
     <>
@@ -81,11 +101,11 @@ function SessionComposerTop() {
         )}
       </AnimatePresence>
 
-      {selected.length > 0 && (
+      {(selectedAgents.length > 0 || selectedSkills.length > 0) && (
         <div className="mb-2 flex flex-wrap items-center gap-1.5 px-1">
-          {selected.map((agent) => (
+          {selectedAgents.map((agent) => (
             <Badge
-              key={agent.id}
+              key={`agent-${agent.id}`}
               variant="outline"
               className="gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] pr-1.5 font-normal text-primary"
             >
@@ -100,20 +120,69 @@ function SessionComposerTop() {
               </button>
             </Badge>
           ))}
+          {selectedSkills.map((skill) => (
+            <Badge
+              key={`skill-${skill.id}`}
+              variant="outline"
+              className="gap-1 border-border bg-[var(--nw-surface-muted)] pr-1.5 font-normal text-foreground"
+            >
+              <BookOpen className="size-3 text-muted-foreground" />
+              <span>{skill.name}</span>
+              <button
+                type="button"
+                aria-label={`移除技能 ${skill.name}`}
+                onClick={() => onToggleSkill(skill.id)}
+                className="cursor-pointer rounded-full p-0.5 hover:bg-accent"
+              >
+                <X className="size-3" />
+              </button>
+            </Badge>
+          ))}
         </div>
       )}
     </>
   );
 }
 
+function SessionComposerInput({
+  autoFocus,
+  placeholder,
+}: {
+  autoFocus: boolean;
+  placeholder?: string | undefined;
+}) {
+  const { employees, mentionedAgentIds, onAddMention } = useContext(ChatComposerContext);
+  return (
+    <ComposerMentionInput
+      autoFocus={autoFocus}
+      placeholder={placeholder}
+      employees={employees}
+      mentionedAgentIds={mentionedAgentIds}
+      onAddMention={onAddMention}
+    />
+  );
+}
+
 function SessionComposerStart() {
-  const { employees, mentionedAgentIds, onToggleMention, isNewChat } =
-    useContext(ChatComposerContext);
+  const {
+    employees,
+    mentionedAgentIds,
+    onToggleMention,
+    skills,
+    selectedSkillIds,
+    onToggleSkill,
+    connectors,
+    isNewChat,
+  } = useContext(ChatComposerContext);
   return (
     <ComposerStartControls
       employees={employees}
       mentionedAgentIds={mentionedAgentIds}
       onToggleMention={onToggleMention}
+      skills={skills}
+      selectedSkillIds={selectedSkillIds}
+      onToggleSkill={onToggleSkill}
+      connectors={connectors}
       showWorkspace={isNewChat}
     />
   );
@@ -138,6 +207,7 @@ export const THREAD_COMPONENTS: ThreadComponents = {
   AssistantMessage: YPointAssistantMessage,
   ScrollToBottom: SessionScrollToBottom,
   ComposerTop: SessionComposerTop,
+  ComposerInput: SessionComposerInput,
   ComposerActionStart: SessionComposerStart,
   ComposerActionEnd: SessionComposerEnd,
 };

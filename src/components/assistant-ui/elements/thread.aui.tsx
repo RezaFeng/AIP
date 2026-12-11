@@ -45,6 +45,8 @@ export type ThreadComponents = {
   Welcome?: ComponentType | undefined;
   ScrollToBottom?: ComponentType | undefined;
   ComposerTop?: ComponentType | undefined;
+  ComposerInput?:
+    ComponentType<{ autoFocus: boolean; placeholder?: string | undefined }> | undefined;
   ComposerActionStart?: ComponentType | undefined;
   ComposerActionEnd?: ComponentType | undefined;
 };
@@ -273,28 +275,35 @@ const ThreadMessage: FC = () => {
 const Composer: FC<{ autoFocus: boolean; placeholder?: string | undefined }> = ({
   autoFocus,
   placeholder,
-}) => (
-  <ComposerPrimitive.Root className="aui-composer-root relative flex w-full flex-col">
-    <ComposerPrimitive.AttachmentDropzone asChild>
-      <div
-        data-slot="aui_composer-shell"
-        className="@container/composer flex w-full min-w-0 cursor-text flex-col gap-2 rounded-(--composer-radius) border border-border bg-card px-3 pt-3 pb-3 shadow-[var(--nw-composer-shadow)] transition-[border-color,box-shadow] focus-within:border-[var(--nw-primary-border)] focus-within:shadow-[var(--nw-composer-focus-shadow)] data-[dragging=true]:border-dashed data-[dragging=true]:border-ring data-[dragging=true]:bg-[color-mix(in_oklab,var(--color-accent)_50%,var(--color-background))] @sm/composer:px-4 @sm/composer:pt-4 @sm/composer:pb-3"
-      >
-        <ComposerAttachments />
-        <ComposerPrimitive.Input
-          placeholder={placeholder ?? '输入消息...'}
-          className="aui-composer-input max-h-[220px] min-h-[60px] w-full resize-none bg-transparent text-sm leading-6 caret-primary outline-none placeholder:text-muted-foreground @sm/composer:min-h-[72px]"
-          rows={3}
-          maxRows={9}
-          autoFocus={autoFocus}
-          enterKeyHint="send"
-          aria-label="输入消息"
-        />
-        <ComposerAction />
-      </div>
-    </ComposerPrimitive.AttachmentDropzone>
-  </ComposerPrimitive.Root>
-);
+}) => {
+  const { ComposerInput } = useContext(ThreadComponentsContext);
+  return (
+    <ComposerPrimitive.Root className="aui-composer-root relative flex w-full flex-col">
+      <ComposerPrimitive.AttachmentDropzone asChild>
+        <div
+          data-slot="aui_composer-shell"
+          className="@container/composer relative flex w-full min-w-0 cursor-text flex-col gap-2 rounded-(--composer-radius) border border-border bg-card px-3 pt-3 pb-3 shadow-[var(--nw-composer-shadow)] transition-[border-color,box-shadow] focus-within:border-[var(--nw-primary-border)] focus-within:shadow-[var(--nw-composer-focus-shadow)] data-[dragging=true]:border-dashed data-[dragging=true]:border-ring data-[dragging=true]:bg-[color-mix(in_oklab,var(--color-accent)_50%,var(--color-background))] @sm/composer:px-4 @sm/composer:pt-4 @sm/composer:pb-3"
+        >
+          <ComposerAttachments />
+          {ComposerInput ? (
+            <ComposerInput autoFocus={autoFocus} placeholder={placeholder} />
+          ) : (
+            <ComposerPrimitive.Input
+              placeholder={placeholder ?? '输入消息...'}
+              className="aui-composer-input max-h-[220px] min-h-[60px] w-full resize-none bg-transparent text-sm leading-6 caret-primary outline-none placeholder:text-muted-foreground @sm/composer:min-h-[72px]"
+              rows={3}
+              maxRows={9}
+              autoFocus={autoFocus}
+              enterKeyHint="send"
+              aria-label="输入消息"
+            />
+          )}
+          <ComposerAction />
+        </div>
+      </ComposerPrimitive.AttachmentDropzone>
+    </ComposerPrimitive.Root>
+  );
+};
 
 const ComposerAction: FC = () => {
   const { ComposerActionStart, ComposerActionEnd } = useContext(ThreadComponentsContext);

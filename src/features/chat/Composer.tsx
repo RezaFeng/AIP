@@ -1,6 +1,7 @@
 import { useAui, useAuiState } from '@assistant-ui/react';
 import {
   AtSign,
+  BookOpen,
   Bot,
   ChevronDown,
   Folder,
@@ -21,6 +22,7 @@ import {
 } from 'react';
 import { toast } from 'sonner';
 import type { Agent } from '@/api/agents';
+import type { McpConnection, SkillSummary } from '@/api/extensions';
 import { breakpoints } from '@/app/breakpoints';
 import { Button } from '@/components/ui/button';
 import {
@@ -78,11 +80,19 @@ export function ComposerStartControls({
   employees,
   mentionedAgentIds,
   onToggleMention,
+  skills,
+  selectedSkillIds,
+  onToggleSkill,
+  connectors,
   showWorkspace = false,
 }: {
   employees: Agent[];
   mentionedAgentIds: number[];
   onToggleMention: (agentId: number) => void;
+  skills: SkillSummary[];
+  selectedSkillIds: number[];
+  onToggleSkill: (skillId: number) => void;
+  connectors: McpConnection[];
   showWorkspace?: boolean;
 }) {
   const aui = useAui();
@@ -115,6 +125,10 @@ export function ComposerStartControls({
         employees={employees}
         mentionedAgentIds={mentionedAgentIds}
         onToggleMention={onToggleMention}
+        skills={skills}
+        selectedSkillIds={selectedSkillIds}
+        onToggleSkill={onToggleSkill}
+        connectors={connectors}
         onPickFiles={openFilePicker}
         showWorkspace={Boolean(showWorkspace && compactWorkspace)}
       />
@@ -206,18 +220,27 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
   employees,
   mentionedAgentIds,
   onToggleMention,
+  skills,
+  selectedSkillIds,
+  onToggleSkill,
+  connectors,
   onPickFiles,
   showWorkspace,
 }: {
   employees: Agent[];
   mentionedAgentIds: number[];
   onToggleMention: (agentId: number) => void;
+  skills: SkillSummary[];
+  selectedSkillIds: number[];
+  onToggleSkill: (skillId: number) => void;
+  connectors: McpConnection[];
   onPickFiles: () => void;
   showWorkspace?: boolean;
 }) {
   const confirmTools = useUiStore((s) => s.confirmTools);
   const toggleConfirmTools = useUiStore((s) => s.toggleConfirmTools);
   const pending = () => toast.info('暂未开放');
+  const enabledConnectors = connectors.filter((c) => c.enabled);
 
   return (
     <DropdownMenu>
@@ -277,13 +300,55 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
         </DropdownMenuSub>
         <DropdownMenuSub>
           <DropdownMenuSubTrigger>
-            <Plug className="size-4" />
-            工具审批
+            <BookOpen className="size-4" />
+            技能{selectedSkillIds.length > 0 ? `（${selectedSkillIds.length}）` : ''}
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="w-48 max-w-[calc(100vw-1rem)]">
+          <DropdownMenuSubContent className="max-h-64 w-56 max-w-[calc(100vw-1rem)]">
+            <DropdownMenuGroup>
+              <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
+                本轮临时挂载的技能
+              </DropdownMenuLabel>
+            </DropdownMenuGroup>
+            <DropdownMenuSeparator />
+            {skills.length === 0 ? (
+              <DropdownMenuItem disabled>暂无可用技能</DropdownMenuItem>
+            ) : (
+              skills.map((skill) => (
+                <DropdownMenuCheckboxItem
+                  key={skill.id}
+                  checked={selectedSkillIds.includes(skill.id)}
+                  onCheckedChange={() => onToggleSkill(skill.id)}
+                >
+                  <span className="truncate">{skill.name}</span>
+                </DropdownMenuCheckboxItem>
+              ))
+            )}
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger>
+            <Plug className="size-4" />
+            连接器
+          </DropdownMenuSubTrigger>
+          <DropdownMenuSubContent className="max-h-64 w-56 max-w-[calc(100vw-1rem)]">
             <DropdownMenuCheckboxItem checked={confirmTools} onCheckedChange={toggleConfirmTools}>
               调用工具前都确认
             </DropdownMenuCheckboxItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuGroup>
+              <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
+                按对话勾选暂未开放
+              </DropdownMenuLabel>
+            </DropdownMenuGroup>
+            {enabledConnectors.length === 0 ? (
+              <DropdownMenuItem disabled>暂无已启用连接器</DropdownMenuItem>
+            ) : (
+              enabledConnectors.map((conn) => (
+                <DropdownMenuItem key={conn.id} disabled>
+                  <span className="truncate">{conn.name}</span>
+                </DropdownMenuItem>
+              ))
+            )}
           </DropdownMenuSubContent>
         </DropdownMenuSub>
       </DropdownMenuContent>

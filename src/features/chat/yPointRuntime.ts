@@ -227,6 +227,7 @@ function extractAppendPayload(
   msg: Pick<AppendMessage, 'content' | 'attachments'>,
   modelId: number | undefined,
   mentionedAgentIds: number[],
+  skillIds: number[],
 ): { input: ChatInput; attachments: FileRef[] } {
   const text = msg.content
     .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
@@ -263,6 +264,7 @@ function extractAppendPayload(
       modelId,
       files,
       ...(mentionedAgentIds.length > 0 ? { mentionedAgentIds } : {}),
+      ...(skillIds.length > 0 ? { skillIds } : {}),
     },
     attachments,
   };
@@ -276,6 +278,7 @@ interface Options {
   sendDisabled?: boolean;
   modelId: number | null;
   mentionedAgentIds: number[];
+  skillIds: number[];
   onNew: (input: ChatInput, attachments: FileRef[]) => Promise<void>;
   onEdit: (turn: Turn, text: string) => void;
   onReload: (turn: Turn) => void;
@@ -291,6 +294,7 @@ export function useYPointRuntime({
   sendDisabled = false,
   modelId,
   mentionedAgentIds,
+  skillIds,
   onNew,
   onEdit,
   onReload,
@@ -302,12 +306,14 @@ export function useYPointRuntime({
 
   const modelIdRef = useRef(modelId);
   const mentionedRef = useRef(mentionedAgentIds);
+  const skillIdsRef = useRef(skillIds);
   const onNewRef = useRef(onNew);
   useEffect(() => {
     modelIdRef.current = modelId;
     mentionedRef.current = mentionedAgentIds;
+    skillIdsRef.current = skillIds;
     onNewRef.current = onNew;
-  }, [modelId, mentionedAgentIds, onNew]);
+  }, [modelId, mentionedAgentIds, skillIds, onNew]);
 
   const messages = useMemo(
     () => buildChatEntries(turns, liveReply, entryCache),
@@ -326,6 +332,7 @@ export function useYPointRuntime({
         msg,
         modelIdRef.current ?? undefined,
         mentionedRef.current,
+        skillIdsRef.current,
       );
       attachments.reset();
       try {

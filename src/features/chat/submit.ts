@@ -1,18 +1,19 @@
 import { runApi, sessionApi, type ApprovalScope, type InterruptResolveInput } from '@/api/chat';
 import { useUiStore } from '@/layouts/uiStore';
 
-/** 输入框提交的内容：附件已上传，mentionedAgentIds 为本轮显式 @ 指定的 AI员工。 */
+/** 输入框提交的内容：附件已上传，mentionedAgentIds / skillIds 为本轮临时指定的 AI员工与技能。 */
 export interface ChatInput {
   text: string;
   modelId?: number;
   files: { id: string; inContext: boolean }[];
   mentionedAgentIds?: number[];
+  skillIds?: number[];
 }
 
-/** V2 原生接口提交新轮次：仅传本轮文本、附件与 @AI员工，无需传完整历史。 */
+/** V2 原生接口提交新轮次：仅传本轮文本、附件、技能与 @AI员工，无需传完整历史。 */
 export function submitMessage(
   sessionId: string,
-  { text, modelId, files, mentionedAgentIds = [] }: ChatInput,
+  { text, modelId, files, mentionedAgentIds = [], skillIds = [] }: ChatInput,
   options: { expectedVersion?: number; signal?: AbortSignal } = {},
 ) {
   return sessionApi.submitRun(
@@ -23,7 +24,7 @@ export function submitMessage(
       require_mcp_approval: useUiStore.getState().confirmTools,
       artifact_ids: files.map((f) => f.id),
       context_artifact_ids: files.filter((f) => f.inContext).map((f) => f.id),
-      skill_ids: [],
+      skill_ids: skillIds,
       mentioned_agent_ids: mentionedAgentIds,
     },
     options,

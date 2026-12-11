@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import { agentApi } from '@/api/agents';
 import { sessionApi, type Session, type SessionMessagesPage } from '@/api/chat';
-import { connectionApi } from '@/api/extensions';
+import { connectionApi, skillApi } from '@/api/extensions';
 import { builtinCallLabel } from './labels';
 import { buildTurnsFromMessages } from './reply';
 
@@ -33,6 +33,17 @@ export const useChatAgents = () =>
   useQuery({
     queryKey: chatKeys.agents,
     queryFn: () => agentApi.listMine().then((items) => items.filter((a) => a.enabled)),
+    staleTime: 60_000,
+  });
+
+/** 当前用户可在对话中临时挂载的已启用技能。 */
+export const useChatSkills = () =>
+  useQuery({
+    queryKey: chatKeys.skills,
+    queryFn: () =>
+      skillApi
+        .list()
+        .then((items) => items.filter((s) => s.enabled && s.current_version >= 1)),
     staleTime: 60_000,
   });
 
