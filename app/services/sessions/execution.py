@@ -13,7 +13,7 @@ from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.session import AgentSession
-from app.schemas.agent_session import SessionAttachmentCheckIn, SessionRunCreateIn
+from app.schemas.agent_session import SessionRunCreateIn
 from app.services.agents.access import can_invoke_agent
 from app.services.agents.service import ensure_system_default_agent
 from app.services.agents.spec import normalize_delegation_card, render_agent_prompt
@@ -22,7 +22,6 @@ from app.services.artifacts.codecs import (
     ArtifactError,
     ArtifactNotFoundError,
     ArtifactTooLargeError,
-    context_max_bytes,
 )
 from app.services.artifacts.context import (
     check_context_files,
@@ -83,43 +82,6 @@ async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body:
             data={"reason": SessionSubmissionReason.REQUEST_CONFLICT},
         )
     return run
-
-
-async def check_session_attachments(
-    db: AsyncSession,
-    session_id: str,
-    body: SessionAttachmentCheckIn,
-    owner_id: int,
-    *,
-    artifact_settings: ArtifactStorageSettings | None = None,
-    run_settings: RunRuntimeSettings | None = None,
-) -> dict:
-    session = await get_visible_session(db, session_id, owner_id)
-    agent = await db.get(AgentConfig, session.agent_id) if session.agent_id is not None else None
-    context_ids = set(body.context_artifact_ids)
-    model_id = await effective_session_model(db, session, agent, run_settings=run_settings)
-    model = await validate_session_model(db, agent, model_id, run_settings=run_settings)
-    try:
-        items = await uploaded_artifacts(db, owner_id, body.artifact_ids)
-        size = await check_context_files(
-            items,
-            context_ids,
-            supports_vision=ModelCapability.VISION in (model.verified_capabilities or []),
-            settings=artifact_settings,
-        )
-    except ArtifactNotFoundError as exc:
-        raise CustomException(status_code=404, custom_code=10002, detail=str(exc)) from None
-    except ArtifactConflictError as exc:
-        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
-    except ArtifactTooLargeError as exc:
-        raise CustomException(status_code=413, custom_code=10005, detail=str(exc)) from None
-    except ArtifactError as exc:
-        raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
-    return {
-        "valid": True,
-        "context_bytes": size,
-        "max_context_bytes": context_max_bytes(artifact_settings),
-    }
 
 
 async def _validate_mentioned_agents(

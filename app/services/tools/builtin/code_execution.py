@@ -126,7 +126,7 @@ def code_execution_tool(context: ToolContext) -> BaseTool:
             "在当前会话专属的常驻 Python 内核中执行代码（工作目录 /workspace，无外网访问）。\n"
             "环境与能力：同会话内多次调用共享同一常驻内核与持久化 /workspace，已定义的变量、函数、导入及中间文件跨调用保留；"
             "内置预装 pandas、numpy、matplotlib、openpyxl、python-docx、python-pptx、reportlab、"
-            "pymupdf (fitz)、pdfplumber、pypdf、Pillow 及中文字体（soe_fonts），"
+            "pymupdf (fitz)、pdfplumber、Pillow 及中文字体（soe_fonts），"
             "适合数据分析、数值计算、图表绘制、复杂 PDF 解析/表格抽取（pdfplumber）/"
             "页面渲染为 PNG（pymupdf，保存至 /workspace 后可配合 read_workspace_file 查看扫描页）"
             "与生成 DOCX/XLSX/PPTX/PDF/图片等二进制文件。\n"

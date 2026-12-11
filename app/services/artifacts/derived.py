@@ -106,7 +106,6 @@ async def get_or_extract_document(
     expected_size: int,
     media_type: str,
     max_bytes: int,
-    progressive: bool = True,
     settings: ArtifactStorageSettings | None = None,
 ) -> ExtractedDocument:
     """先做零大堆分配完整性核验，再按 (sha256, codec_version) 命中 L1/L2 派生缓存，仅 Miss 时读取源正文并解析。"""
@@ -123,13 +122,13 @@ async def get_or_extract_document(
     )
 
     ocr_flag = 1 if (media_type == "application/pdf" and get_document_ocr_hook() is not None) else 0
-    l1_key = ("doc", expected_sha256, media_type, max_bytes, progressive, ocr_flag, CODEC_VERSION)
+    l1_key = ("doc", expected_sha256, media_type, max_bytes, ocr_flag, CODEC_VERSION)
     cached = _L1_CACHE.get(l1_key)
     if isinstance(cached, ExtractedDocument):
         return cached
 
     media_hash = hashlib.sha256(media_type.encode("utf-8")).hexdigest()[:12]
-    suffix = f"doc-{media_hash}-p{int(progressive)}-b{max_bytes}-o{ocr_flag}.v{CODEC_VERSION}.json"
+    suffix = f"doc-{media_hash}-b{max_bytes}-o{ocr_flag}.v{CODEC_VERSION}.json"
     raw_l2 = await read_derived_bytes(root, expected_sha256, suffix, max_bytes=_L2_MAX_BYTES, settings=active)
     if raw_l2 is not None:
         try:
@@ -148,7 +147,7 @@ async def get_or_extract_document(
         namespace=DEFAULT_BLOB_NAMESPACE,
         settings=active,
     )
-    doc = await extract_document_async(content, media_type, max_bytes=max_bytes, progressive=progressive)
+    doc = await extract_document_async(content, media_type, max_bytes=max_bytes)
     serialized = json.dumps(doc.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     _L1_CACHE.put(l1_key, doc, len(serialized))
     if len(serialized) <= _L2_MAX_BYTES:
@@ -232,7 +231,6 @@ async def read_paginated_text(
     offset: int,
     max_chars: int,
     max_bytes: int,
-    progressive: bool = True,
     settings: ArtifactStorageSettings | None = None,
 ) -> PaginatedTextSlice:
     """面向 read_session_file 与 read_tool_result 的 O(1) 缓存分页引擎（每次均做 C 级防篡改核验）。"""
@@ -274,7 +272,6 @@ async def read_paginated_text(
             expected_size=expected_size,
             media_type=media_type,
             max_bytes=max_bytes,
-            progressive=progressive,
             settings=active,
         )
         text = doc.text

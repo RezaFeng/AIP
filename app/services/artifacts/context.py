@@ -24,7 +24,7 @@ from app.core.settings import ArtifactStorageSettings
 from app.models.artifact import Artifact, ArtifactSource
 from app.models.base import shanghai_now
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunArtifactRead
-from app.services.artifacts.access import filter_accessible_artifacts
+from app.services.artifacts.access import filter_accessible_artifacts, safe_input_filename
 from app.services.artifacts.blob import BlobError, artifact_root, storage_path, using_s3
 from app.services.artifacts.codecs import (
     CONTEXT_MEDIA_TYPES,
@@ -34,7 +34,9 @@ from app.services.artifacts.codecs import (
     ArtifactNotFoundError,
     ArtifactTooLargeError,
     ArtifactValidationError,
+    build_no_text_layer_pdf_fields,
     context_max_bytes,
+    is_no_text_layer_pdf,
 )
 from app.services.artifacts.derived import get_or_extract_document, get_or_normalize_vision_image
 from app.services.auth.identity import audit
@@ -129,44 +131,45 @@ async def check_context_files(
             build_attachment_context([item for item in context if item.media_type in CONTEXT_MEDIA_TYPES], settings=settings),
             timeout=10,
         )
-    except (ArtifactTooLargeError, AttachmentContextUnavailable, ArtifactValidationError):
+    except ArtifactValidationError:
         raise
     except TimeoutError as exc:
         raise ArtifactValidationError(
             "附件正文提取超时，文档可能过大或结构复杂，请拆分或取消勾选「供模型读取」后重试",
         ) from exc
-    except BlobError as exc:
-        raise ArtifactValidationError("附件存储读取失败，请重新上传后重试") from exc
-    except ValueError as exc:
-        raise ArtifactValidationError(str(exc) or "附件正文无法读取") from exc
     return len((text or "").encode("utf-8"))
 
 
-def _format_non_inlined_manifest(item: Artifact) -> str:
+def _format_non_inlined_manifest(item: Artifact, *, sandbox_name: str) -> str:
     payload: dict[str, Any] = {
         "artifact_id": item.id,
         "filename": item.filename,
         "media_type": item.media_type,
         "byte_size": item.byte_size,
         "included_in_context": False,
-        "sandbox_path": f"/input/{item.filename}",
-        "notice": "用户本轮附加了该文件但未内联正文；如需处理请调用 read_session_file 或在代码沙箱中读取 /input/<文件名>。",
+        "sandbox_path": f"/input/{sandbox_name}",
+        "notice": "用户本轮附加了该文件但未内联正文；如需处理请调用 read_session_file 或在代码沙箱中读取 sandbox_path。",
     }
     return json.dumps(payload, ensure_ascii=False)
 
 
-async def build_attachment_context(
+async def _build_attachment_chunks(
     items: list[Artifact],
     *,
     settings: ArtifactStorageSettings | None = None,
-) -> str | None:
-    """对已授权文件执行带完整性校验的派生缓存提取与总预算核对（零重复解析）。"""
-    if not items:
-        return None
+    sandbox_names: dict[str, str] | None = None,
+) -> tuple[list[tuple[str, str]], int]:
+    """对已授权文件执行带完整性校验的派生缓存提取，返回 [(artifact_id, json_chunk), ...] 与总字节预算。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     root = artifact_root(active)
     max_context = context_max_bytes(active)
-    chunks: list[str] = []
+    if sandbox_names is None:
+        used_names: set[str] = set()
+        resolved_names = {item.id: safe_input_filename(item.filename, used_names) for item in items}
+    else:
+        resolved_names = sandbox_names
+
+    chunks: list[tuple[str, str]] = []
     for item in items:
         try:
             doc = await get_or_extract_document(
@@ -176,7 +179,6 @@ async def build_attachment_context(
                 expected_size=item.byte_size,
                 media_type=item.media_type,
                 max_bytes=max_context,
-                progressive=True,
                 settings=active,
             )
         except (ArtifactTooLargeError, AttachmentContextUnavailable):
@@ -187,23 +189,18 @@ async def build_attachment_context(
             raise AttachmentContextUnavailable(f"附件「{item.filename}」读取失败，请重新上传后重试") from None
         except Exception:  # noqa: BLE001 - 第三方解析器的损坏文件错误统一归类。
             raise AttachmentContextUnavailable(f"附件「{item.filename}」格式损坏或无法解析") from None
-        if doc.metadata.get("has_text_layer") is False and not doc.metadata.get("ocr_fallback"):
+        if is_no_text_layer_pdf(doc.metadata):
+            sandbox_name = resolved_names.get(item.id) or safe_input_filename(item.filename, set())
             payload: dict[str, Any] = {
                 "artifact_id": item.id,
                 "filename": item.filename,
                 "media_type": item.media_type,
                 "byte_size": item.byte_size,
-                "status": "no_text_layer",
-                "total_pages": doc.metadata.get("total_pages"),
-                "embedded_images": doc.metadata.get("embedded_images"),
-                "outline": doc.outline,
-                "sandbox_path": f"/input/{item.filename}",
-                "notice": (
-                    "该 PDF 未检测到可提取文字层（可能为扫描件或纯图片），当前未配置外部 OCR 服务。"
-                    "原始文件在开启代码沙箱时会自动只读挂载至 /input/<文件名>："
-                    "若当前模型支持视觉能力且具备代码沙箱，可通过 execute_python 使用 pymupdf (fitz) 将所需页面渲染为 PNG 保存到 /workspace/，"
-                    "再调用 read_workspace_file 查看图片内容；"
-                    "若当前模型不支持视觉能力且无 OCR 工具，请勿编造内容，应如实告知用户这是扫描件 PDF 并说明当前模型限制。"
+                **build_no_text_layer_pdf_fields(
+                    sandbox_path=f"/input/{sandbox_name}",
+                    outline=doc.outline,
+                    warnings=doc.warnings,
+                    metadata=doc.metadata,
                 ),
             }
         else:
@@ -219,12 +216,25 @@ async def build_attachment_context(
                 payload["notice"] = "文档内容较长，仅内联前序片段；完整内容请调用 read_session_file 分页读取或挂载至沙箱 /input 处理。"
             if doc.warnings:
                 payload["warnings"] = list(doc.warnings)
-        chunks.append(json.dumps(payload, ensure_ascii=False))
-    if sum(len(chunk.encode("utf-8")) for chunk in chunks) + len(chunks) - 1 > max_context:
+        chunks.append((item.id, json.dumps(payload, ensure_ascii=False)))
+
+    if chunks and sum(len(chunk.encode("utf-8")) for _, chunk in chunks) + len(chunks) - 1 > max_context:
         raise ArtifactTooLargeError(
             f"模型上下文附件提取文本超过 {max_context / (1024 * 1024):g} MiB 限制，请拆分文档或取消勾选「供模型读取」后重试"
         )
-    return "\n".join(chunks)
+    return chunks, max_context
+
+
+async def build_attachment_context(
+    items: list[Artifact],
+    *,
+    settings: ArtifactStorageSettings | None = None,
+) -> str | None:
+    """对已授权文件执行带完整性校验的派生缓存提取与总预算核对（零重复解析）。"""
+    if not items:
+        return None
+    chunks, _ = await _build_attachment_chunks(items, settings=settings)
+    return "\n".join(chunk for _, chunk in chunks)
 
 
 async def load_model_attachment_context(
@@ -247,6 +257,11 @@ async def load_model_attachment_context(
             .order_by(AgentMessageAttachment.position),
         )
     ).all()
+    if not all_references:
+        return None
+    # 与 resolve_sandbox_input_artifacts 保持一致：按本轮全部附件 position 顺序分配 /input 文件名。
+    used_names: set[str] = set()
+    sandbox_names = {ref.artifact_id: safe_input_filename(ref.filename, used_names) for ref in all_references}
     references = [
         ref
         for ref in all_references
@@ -281,8 +296,12 @@ async def load_model_attachment_context(
             raise AttachmentContextUnavailable("模型上下文附件已变化")
         inline_items.append(item)
 
-    inline_text = await build_attachment_context(inline_items, settings=settings) if inline_items else None
-    inline_chunks_by_id = dict(zip([item.id for item in inline_items], (inline_text or "").split("\n"), strict=True)) if inline_items else {}
+    inline_chunks, _ = (
+        await _build_attachment_chunks(inline_items, settings=settings, sandbox_names=sandbox_names)
+        if inline_items
+        else ([], 0)
+    )
+    inline_chunks_by_id = dict(inline_chunks)
 
     ordered_chunks: list[str] = []
     for reference in references:
@@ -291,7 +310,7 @@ async def load_model_attachment_context(
             continue
         item = by_id.get(reference.artifact_id)
         if item is not None:
-            ordered_chunks.append(_format_non_inlined_manifest(item))
+            ordered_chunks.append(_format_non_inlined_manifest(item, sandbox_name=sandbox_names[reference.artifact_id]))
     return "\n".join(ordered_chunks) if ordered_chunks else None
 
 

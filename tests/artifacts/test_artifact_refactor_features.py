@@ -293,9 +293,9 @@ def test_progressive_disclosure_new_formats_vision_resize_and_ocr_hook(tmp_path:
     """验证 >50 页 PDF 渐进披露、空格式膨胀 XLSX 免疫、新格式上传与预览、高清图动态缩放与 OCR 钩子。"""
 
     async def exercise() -> None:
-        # 1. >50 页 PDF 在 progressive=True 下不再硬拒绝
+        # 1. >50 页 PDF 不再硬拒绝
         pdf60 = _build_multipage_pdf(60)
-        doc_pdf = extract_document(pdf60, "application/pdf", max_bytes=2 * 1024 * 1024, progressive=True)
+        doc_pdf = extract_document(pdf60, "application/pdf", max_bytes=2 * 1024 * 1024)
         assert doc_pdf.metadata["total_pages"] == 60
         assert "Page 60" in doc_pdf.text and len(doc_pdf.sections) == 60
 
@@ -307,7 +307,7 @@ def test_progressive_disclosure_new_formats_vision_resize_and_ocr_hook(tmp_path:
         ws.append(["营收", 1000])
         buf = io.BytesIO()
         wb.save(buf)
-        doc_xlsx = extract_document(buf.getvalue(), XLSX_MEDIA_TYPE, max_bytes=1024 * 1024, progressive=True)
+        doc_xlsx = extract_document(buf.getvalue(), XLSX_MEDIA_TYPE, max_bytes=1024 * 1024)
         assert "财务" in doc_xlsx.outline and "营收\t1000" in doc_xlsx.text
 
         # 3. 扫描件（空白文本）PDF 触发可插拔 OCR 钩子
@@ -597,13 +597,13 @@ def test_scanned_pdf_passthrough_ocr_cache_isolation_encrypted_and_manifest(tmp_
         root.mkdir(mode=0o700)
         settings = ArtifactStorageSettings(storage_dir=str(root))
 
-        # 1. 纯图片扫描件 PDF（无 OCR 钩子）：不报错，返回 no_text_layer 元信息且可通过 check_context_files
+        # 1. 纯图片扫描件 PDF（无 OCR 钩子）：不报错，返回 has_text_layer=False 元信息且可通过 check_context_files
         scan_bytes = _build_image_only_pdf()
         scan_art, _ = await save_test_upload(scan_bytes, 1, root, filename="scan.pdf", settings=settings)
-        scan_doc = await extract_document_async(scan_bytes, "application/pdf", max_bytes=1024 * 1024, progressive=True)
+        scan_doc = await extract_document_async(scan_bytes, "application/pdf", max_bytes=1024 * 1024)
         assert scan_doc.text == ""
         assert scan_doc.metadata["has_text_layer"] is False
-        assert scan_doc.metadata["status"] == "no_text_layer"
+        assert "status" not in scan_doc.metadata
         assert scan_doc.metadata["total_pages"] == 1
         assert scan_doc.metadata["embedded_images"] >= 1
 
@@ -633,7 +633,6 @@ def test_scanned_pdf_passthrough_ocr_cache_isolation_encrypted_and_manifest(tmp_
                 expected_size=scan_art.byte_size,
                 media_type="application/pdf",
                 max_bytes=1024 * 1024,
-                progressive=True,
                 settings=settings,
             )
             assert ocr_doc.metadata.get("ocr_fallback") is True
@@ -643,7 +642,7 @@ def test_scanned_pdf_passthrough_ocr_cache_isolation_encrypted_and_manifest(tmp_
 
         # 3. 权限保护 PDF（空用户密码）自动解锁读取与预览；打开密码 PDF 精准报错不误报 20 MiB
         owner_only_pdf = _build_encrypted_pdf(user_pw="", owner_pw="owner-secret")
-        unlocked_doc = extract_document(owner_only_pdf, "application/pdf", max_bytes=1024 * 1024, progressive=True)
+        unlocked_doc = extract_document(owner_only_pdf, "application/pdf", max_bytes=1024 * 1024)
         assert "Unlocked encrypted PDF body" in unlocked_doc.text
         unlocked_preview = build_artifact_preview("id-perm", "perm.pdf", "application/pdf", owner_only_pdf)
         assert "Unlocked encrypted PDF body" in unlocked_preview.content
@@ -655,7 +654,7 @@ def test_scanned_pdf_passthrough_ocr_cache_isolation_encrypted_and_manifest(tmp_
         assert "打开密码" in str(locked_exc.value)
         assert "20 MiB" not in str(locked_exc.value)
 
-        # 4. 损坏 PDF 精准报错，不被掩盖为超过 20 MiB
+        # 4. 损坏 PDF 与空白 DOCX 精准透传业务原因，不被吞成通用错误或 20 MiB
         corrupt_pdf = b"%PDF-1.4\nnot-a-valid-xref-stream\n%%EOF"
         corrupt_art, _ = await save_test_upload(corrupt_pdf, 1, root, filename="broken.pdf", settings=settings)
         with pytest.raises(ArtifactValidationError) as corrupt_exc:
@@ -663,17 +662,23 @@ def test_scanned_pdf_passthrough_ocr_cache_isolation_encrypted_and_manifest(tmp_
         assert "损坏" in str(corrupt_exc.value) or "无法解析" in str(corrupt_exc.value)
         assert "20 MiB" not in str(corrupt_exc.value)
 
+        empty_docx_art, _ = await save_test_upload(build_docx_bytes(""), 1, root, filename="empty.docx", settings=settings)
+        with pytest.raises(ArtifactValidationError) as empty_docx_exc:
+            await check_context_files([empty_docx_art], {empty_docx_art.id}, supports_vision=False, settings=settings)
+        assert "文档没有可提取的文本" in str(empty_docx_exc.value)
+
         # 5. 混合型 PDF（第 1 页文字 + 第 2 页扫描图）提取正文并附带扫描页提示
-        hybrid_doc = extract_document(_build_hybrid_pdf(), "application/pdf", max_bytes=1024 * 1024, progressive=True)
+        hybrid_doc = extract_document(_build_hybrid_pdf(), "application/pdf", max_bytes=1024 * 1024)
         assert "Hybrid page 1 digital text" in hybrid_doc.text
         assert hybrid_doc.metadata["has_text_layer"] is True
         assert hybrid_doc.metadata["no_text_pages"] == [2]
         assert any("1 页未检测到可提取文字层" in w for w in hybrid_doc.warnings)
 
-        # 6. 未勾选「供模型读取」的附件注入精简 /input 清单，且不重复包含已选入视觉的图片
+        # 6. 未勾选「供模型读取」的附件注入精简 /input 清单，不重复包含视觉图片，且同名文件按 safe_input_filename 去重
         img_buf = io.BytesIO()
         Image.new("RGB", (64, 64), color=(10, 20, 30)).save(img_buf, format="PNG")
         img_art, _ = await save_test_upload(img_buf.getvalue(), 1, root, filename="pic.png", settings=settings)
+        scan_art_dup, _ = await save_test_upload(scan_bytes, 1, root, filename="scan.pdf", settings=settings)
         csv_art, _ = await save_test_upload(b"k,v\na,1\n", 1, root, filename="table.csv", settings=settings)
 
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'att-ctx.db'}")
@@ -683,19 +688,19 @@ def test_scanned_pdf_passthrough_ocr_cache_isolation_encrypted_and_manifest(tmp_
                 await conn.run_sync(Base.metadata.create_all)
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="u1", password=hash_password("P@ss123456"), role=UserRole.USER, status=1))
-                for art in (scan_art, img_art, csv_art):
+                for art in (scan_art, img_art, scan_art_dup, csv_art):
                     db.add(art)
                 await db.flush()
                 run = await create_run(db, 1, input_text="分析附件")
-                await save_run_attachments(db, run.id, [scan_art, img_art, csv_art], {img_art.id})
+                await save_run_attachments(db, run.id, [scan_art, img_art, scan_art_dup, csv_art], {img_art.id, scan_art_dup.id})
             async with sessions() as db:
                 loaded = await load_model_attachment_context(db, run.id, 1, settings=settings)
             assert loaded is not None
             lines = [json.loads(line) for line in loaded.splitlines()]
-            assert [entry["filename"] for entry in lines] == ["scan.pdf", "table.csv"]
-            assert all(entry["included_in_context"] is False for entry in lines)
-            assert lines[0]["sandbox_path"] == "/input/scan.pdf"
-            assert lines[1]["sandbox_path"] == "/input/table.csv"
+            assert [entry["filename"] for entry in lines] == ["scan.pdf", "scan.pdf", "table.csv"]
+            assert lines[0]["included_in_context"] is False and lines[0]["sandbox_path"] == "/input/scan.pdf"
+            assert lines[1]["status"] == "no_text_layer" and lines[1]["sandbox_path"] == "/input/scan_2.pdf"
+            assert lines[2]["included_in_context"] is False and lines[2]["sandbox_path"] == "/input/table.csv"
         finally:
             await engine.dispose()
 

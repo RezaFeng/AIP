@@ -734,7 +734,6 @@ async def read_artifact_slice(
             offset=offset,
             max_chars=safe_limit,
             max_bytes=artifact_read_max_bytes(active),
-            progressive=False,
             settings=active,
         )
     except BlobIntegrityError:
@@ -1209,7 +1208,6 @@ async def read_tool_result_page(
             offset=offset,
             max_chars=max_chars,
             max_bytes=limit,
-            progressive=False,
             settings=active,
         )
     except BlobIntegrityError:

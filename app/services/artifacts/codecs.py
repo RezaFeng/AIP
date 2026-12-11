@@ -69,7 +69,7 @@ class ArtifactUnsupportedMediaError(ArtifactValidationError):
 
 # ── 核心常量与版本 ──
 
-CODEC_VERSION = 3
+CODEC_VERSION = 4
 PREVIEW_CODEC_VERSION = 3
 VISION_CODEC_VERSION = 1
 
@@ -583,14 +583,14 @@ class _SlideBuilder:
         if not text:
             return
         if len(text.encode()) > PPTX_MAX_SOURCE_BYTES or len(self.blocks) >= 10_000:
-            raise ValueError("PPTX 内容超过大小限制")
+            raise ArtifactTooLargeError("PPTX 内容超过大小限制")
         if self.parts:
             self.parts.append("\n")
             self.offset += 1
         start = self.offset
         self.offset += len(text)
         if self.offset > PPTX_MAX_TEXT_CHARACTERS:
-            raise ValueError("PPTX 内容超过字符限制")
+            raise ArtifactTooLargeError("PPTX 内容超过字符限制")
         self.parts.append(text)
         self.blocks.append(
             {
@@ -609,7 +609,7 @@ class _SlideBuilder:
 
     def finish(self) -> ParsedPptx:
         if not self.blocks:
-            raise ValueError("PPTX 没有可提取的文本")
+            raise ArtifactValidationError("PPTX 没有可提取的文本")
         self.metadata["block_count"] = len(self.blocks)
         return ParsedPptx("".join(self.parts), self.blocks, self.metadata)
 
@@ -628,18 +628,18 @@ def _read_pptx_xml(archive: zipfile.ZipFile, name: str):
     try:
         text = archive.read(name).decode("utf-8-sig")
         if "<!DOCTYPE" in text.upper() or "<!ENTITY" in text.upper():
-            raise ValueError("PPTX XML 结构无效")
+            raise ArtifactValidationError("PPTX XML 结构无效")
         root = ET.fromstring(text)
         pending, count = [(root, 0)], 0
         while pending:
             node, depth = pending.pop()
             count += 1
             if count > PPTX_MAX_SOURCE_NODES or depth > 48:
-                raise ValueError("PPTX XML 超过节点限制")
+                raise ArtifactValidationError("PPTX XML 超过节点限制")
             pending.extend((child, depth + 1) for child in node)
         return root
     except (KeyError, UnicodeError, ET.ParseError):
-        raise ValueError("PPTX XML 结构无效") from None
+        raise ArtifactValidationError("PPTX XML 结构无效") from None
 
 
 def _pptx_relationships(archive: zipfile.ZipFile, part: str, namelist_set: set[str]) -> dict[str, tuple[str, str]]:
@@ -652,14 +652,14 @@ def _pptx_relationships(archive: zipfile.ZipFile, part: str, namelist_set: set[s
     for row in _read_pptx_xml(archive, relation_file):
         identity = row.get("Id")
         if not identity or identity in seen:
-            raise ValueError("PPTX 关系表无效")
+            raise ArtifactValidationError("PPTX 关系表无效")
         seen.add(identity)
         target = row.get("Target", "")
         if row.get("TargetMode") == "External":
             continue
         resolved = posixpath.normpath(target.lstrip("/") if target.startswith("/") else posixpath.join(directory, target))
         if not target or ":" in target or "\\" in target or resolved.startswith("../") or resolved not in namelist_set:
-            raise ValueError("PPTX 关系目标无效")
+            raise ArtifactValidationError("PPTX 关系目标无效")
         result[identity] = (row.get("Type", "").rsplit("/", 1)[-1], resolved)
     return result
 
@@ -723,14 +723,14 @@ def _collect_slide_units(root, builder: _SlideBuilder, page: int, title: str, *,
             table_number += 1
             rows = table.findall("a:tr", PPTX_NS)
             if len(rows) > 2000:
-                raise ValueError("PPTX 表格行数超过限制")
+                raise ArtifactValidationError("PPTX 表格行数超过限制")
             properties = table.find("a:tblPr", PPTX_NS)
             has_header = properties is not None and properties.get("firstRow") in {"1", "true"}
             headers = None
             for number, row in enumerate(rows, 1):
                 cells = row.findall("a:tc", PPTX_NS)
                 if len(cells) > 128:
-                    raise ValueError("PPTX 表格列数超过限制")
+                    raise ArtifactValidationError("PPTX 表格列数超过限制")
                 values = [
                     "\n".join("".join(item.text or "" for item in paragraph.findall(".//a:t", PPTX_NS)) for paragraph in cell.findall(".//a:p", PPTX_NS))
                     for cell in cells
@@ -765,7 +765,7 @@ def parse_pptx_slides(content: bytes) -> ParsedPptx:
             names = [item.filename for item in infos]
             namelist_set = set(names)
             if len(infos) > MAX_OFFICE_ENTRIES or len(namelist_set) != len(names) or sum(item.file_size for item in infos) > 32 * 1024 * 1024:
-                raise ValueError("PPTX 文件大小超过限制")
+                raise ArtifactTooLargeError("PPTX 文件大小超过限制")
             if any(
                 "vbaproject.bin" in name.casefold()
                 or ".." in name.split("/")
@@ -774,21 +774,21 @@ def parse_pptx_slides(content: bytes) -> ParsedPptx:
                 or (info.flag_bits & 1)
                 for info, name in zip(infos, names, strict=True)
             ):
-                raise ValueError("PPTX 文件结构无效")
+                raise ArtifactValidationError("PPTX 文件结构无效")
             presentation = "ppt/presentation.xml"
             slides = _read_pptx_xml(archive, presentation).findall("./p:sldIdLst/p:sldId", PPTX_NS)
             if not slides:
-                raise ValueError("PPTX 缺少幻灯片内容")
+                raise ArtifactValidationError("PPTX 缺少幻灯片内容")
             if len(slides) > 200:
-                raise ValueError("PPTX 幻灯片页数超过限制")
+                raise ArtifactValidationError("PPTX 幻灯片页数超过限制")
             relationships = _pptx_relationships(archive, presentation, namelist_set)
             for page, slide in enumerate(slides, 1):
                 relation = relationships.get(slide.get(f"{{{RELATIONSHIP_NS}}}id", ""))
                 if relation is None or relation[0] != "slide":
-                    raise ValueError("PPTX 幻灯片引用无效")
+                    raise ArtifactValidationError("PPTX 幻灯片引用无效")
                 root = _read_pptx_xml(archive, relation[1])
                 if root.tag != f"{{{PRESENTATION_NS}}}sld":
-                    raise ValueError("PPTX 幻灯片结构无效")
+                    raise ArtifactValidationError("PPTX 幻灯片结构无效")
                 if root.get("show", "1") in {"0", "false"}:
                     hidden += 1
                     continue
@@ -807,11 +807,11 @@ def parse_pptx_slides(content: bytes) -> ParsedPptx:
                         beginning = len(builder.blocks)
                         notes_root = _read_pptx_xml(archive, target)
                         if notes_root.tag != f"{{{PRESENTATION_NS}}}notes":
-                            raise ValueError("PPTX 备注结构无效")
+                            raise ArtifactValidationError("PPTX 备注结构无效")
                         _collect_slide_units(notes_root, builder, page, title or "未命名幻灯片", notes=True)
                         notes_count += len(builder.blocks) - beginning
     except (zipfile.BadZipFile, OSError, RuntimeError, EOFError):
-        raise ValueError("PPTX 文件损坏或无法解析") from None
+        raise ArtifactValidationError("PPTX 文件损坏或无法解析") from None
     builder.metadata.update(
         {
             "slide_count": len(slides),
@@ -857,36 +857,59 @@ def _iter_docx_blocks(content: bytes) -> Iterator[Paragraph | Table]:
     yield from document.iter_inner_content()
 
 
-def _collect_bounded_lines(
-    lines: Iterable[str],
-    *,
-    max_bytes: int,
-    progressive: bool,
-    max_lines: int | None = None,
-) -> tuple[str, bool]:
+def _collect_bounded_lines(lines: Iterable[str], *, max_bytes: int) -> tuple[str, bool]:
     collected: list[str] = []
     size = 0
     truncated = False
-    for index, raw_line in enumerate(lines):
-        if max_lines is not None and index >= max_lines:
-            if progressive:
-                truncated = True
-                break
-            raise ValueError("文档内容超过行数上限")
+    for raw_line in lines:
         line = raw_line.strip()
         if not line:
             continue
         added = len(line.encode("utf-8")) + (1 if collected else 0)
         if size + added > max_bytes:
-            if progressive:
-                truncated = True
-                break
-            raise ValueError(f"文档提取文本超过 {max_bytes / (1024 * 1024):g} MiB 上限")
+            truncated = True
+            break
         size += added
         collected.append(line)
     if not collected:
-        raise ValueError("文档没有可提取的文本")
+        raise ArtifactValidationError("文档没有可提取的文本")
     return "\n".join(collected), truncated
+
+
+NO_TEXT_LAYER_PDF_NOTICE = (
+    "该 PDF 未检测到可提取文字层（可能为扫描件或纯图片），当前未配置外部 OCR 服务。"
+    "若当前模型支持视觉能力且具备代码沙箱，可通过 execute_python 使用 pymupdf (fitz) 读取 sandbox_path 并将所需页面渲染为 PNG 保存到 /workspace/，"
+    "再调用 read_workspace_file 查看图片内容；"
+    "若当前模型不支持视觉能力且无 OCR 工具，请勿编造内容，应如实告知用户这是扫描件 PDF 并说明当前模型限制。"
+)
+
+
+def is_no_text_layer_pdf(metadata: dict[str, Any] | None) -> bool:
+    """判断提取结果是否为无文字层且未经 OCR 兜底的扫描件 PDF。"""
+    return bool(metadata) and metadata.get("has_text_layer") is False and not metadata.get("ocr_fallback")
+
+
+def build_no_text_layer_pdf_fields(
+    *,
+    sandbox_path: str,
+    outline: str | None = None,
+    warnings: Sequence[str] = (),
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """生成无文字层扫描件 PDF 的统一结构化提示字段（供上下文注入与 read_session_file 共享）。"""
+    fields: dict[str, Any] = {"status": "no_text_layer"}
+    if metadata:
+        if metadata.get("total_pages") is not None:
+            fields["total_pages"] = metadata["total_pages"]
+        if metadata.get("embedded_images") is not None:
+            fields["embedded_images"] = metadata["embedded_images"]
+    if outline:
+        fields["outline"] = outline
+    if warnings:
+        fields["warnings"] = list(warnings)
+    fields["sandbox_path"] = sandbox_path
+    fields["notice"] = NO_TEXT_LAYER_PDF_NOTICE
+    return fields
 
 
 def _open_pdf_document(content: bytes) -> pymupdf.Document:
@@ -935,9 +958,8 @@ def extract_document(
     media_type: str,
     *,
     max_bytes: int | None = None,
-    progressive: bool = True,
 ) -> ExtractedDocument:
-    """统一提取文档正文与结构大纲；progressive=True 时对超长文档采用有界渐进披露而非硬拒绝。"""
+    """统一提取文档正文与结构大纲，对超长文档采用有界渐进披露而非硬拒绝。"""
     limit = context_max_bytes() if max_bytes is None else max_bytes
     sections: list[ExtractedSection] = []
     warnings: list[str] = []
@@ -945,12 +967,7 @@ def extract_document(
 
     if media_type in UTF8_TEXT_MEDIA_TYPES:
         decoded = content.decode("utf-8")
-        text, truncated = _collect_bounded_lines(
-            decoded.splitlines(),
-            max_bytes=limit,
-            progressive=progressive,
-            max_lines=None if progressive else 5000,
-        )
+        text, truncated = _collect_bounded_lines(decoded.splitlines(), max_bytes=limit)
         outline = f"文本文件（共 {len(text)} 字符" + ("，已按预算截断" if truncated else "") + "）"
         return ExtractedDocument(
             codec_version=CODEC_VERSION,
@@ -966,12 +983,7 @@ def extract_document(
     if media_type == "text/html":
         parser = _HTMLText()
         parser.feed(content.decode("utf-8"))
-        text, truncated = _collect_bounded_lines(
-            "".join(parser.lines).splitlines(),
-            max_bytes=limit,
-            progressive=progressive,
-            max_lines=None if progressive else 5000,
-        )
+        text, truncated = _collect_bounded_lines("".join(parser.lines).splitlines(), max_bytes=limit)
         outline = f"HTML 文档（共 {len(text)} 字符" + ("，已按预算截断" if truncated else "") + "）"
         return ExtractedDocument(
             codec_version=CODEC_VERSION,
@@ -996,7 +1008,7 @@ def extract_document(
                 if heading:
                     lines.append(heading)
             lines.extend(parsed.text[block["start"] : block["end"]].splitlines())
-        text, truncated = _collect_bounded_lines(lines, max_bytes=limit, progressive=progressive)
+        text, truncated = _collect_bounded_lines(lines, max_bytes=limit)
         metadata.update(parsed.metadata)
         outline = f"PPTX 演示文稿（共 {parsed.metadata.get('slide_count', 0)} 页，{len(text)} 字符" + ("，已按预算截断" if truncated else "") + "）"
         return ExtractedDocument(
@@ -1013,11 +1025,7 @@ def extract_document(
     if media_type == "application/pdf":
         with _open_pdf_document(content) as doc:
             total_pages = doc.page_count
-            if not progressive and total_pages > 50:
-                raise ArtifactValidationError("PDF 页数超过 50 页，请拆分文档后重试")
-
-            page_limit = MAX_PROGRESSIVE_PDF_PAGES if progressive else 50
-            truncated = total_pages > page_limit
+            truncated = total_pages > MAX_PROGRESSIVE_PDF_PAGES
             parts: list[str] = []
             used_bytes = 0
             char_cursor = 0
@@ -1025,7 +1033,7 @@ def extract_document(
             embedded_images = 0
             no_text_pages: list[int] = []
 
-            for page_idx in range(min(total_pages, page_limit)):
+            for page_idx in range(min(total_pages, MAX_PROGRESSIVE_PDF_PAGES)):
                 idx = page_idx + 1
                 page = doc.load_page(page_idx)
                 try:
@@ -1043,10 +1051,8 @@ def extract_document(
                 block_text = "\n".join(cleaned_lines)
                 added = len(block_text.encode("utf-8")) + (1 if parts else 0)
                 if used_bytes + added > limit:
-                    if progressive:
-                        truncated = True
-                        break
-                    raise ArtifactTooLargeError(f"文档提取文本超过 {limit / (1024 * 1024):g} MiB 上限")
+                    truncated = True
+                    break
                 if parts:
                     char_cursor += 1
                 sec_start = char_cursor
@@ -1057,15 +1063,12 @@ def extract_document(
                 sections.append(ExtractedSection(title=f"第 {idx} 页", char_start=sec_start, char_end=char_cursor, metadata={"page": idx}))
 
         if not parts:
-            if not progressive:
-                raise ArtifactValidationError("PDF 未检测到可提取文字层（可能为扫描件或纯图片）")
             metadata.update(
                 {
                     "total_pages": total_pages,
                     "extracted_pages": 0,
                     "embedded_images": embedded_images,
                     "has_text_layer": False,
-                    "status": "no_text_layer",
                 }
             )
             outline = f"PDF 文档（共 {total_pages} 页，未检测到可提取文字层，内嵌图像 {embedded_images} 张）"
@@ -1117,12 +1120,7 @@ def extract_document(
                     for row in block.rows:
                         yield "\t".join(cell.text for cell in row.cells)
 
-        text, truncated = _collect_bounded_lines(
-            _docx_lines(),
-            max_bytes=limit,
-            progressive=progressive,
-            max_lines=None if progressive else 5000,
-        )
+        text, truncated = _collect_bounded_lines(_docx_lines(), max_bytes=limit)
         outline = f"DOCX 文档（共 {len(text)} 字符" + ("，已按预算截断" if truncated else "") + "）"
         return ExtractedDocument(
             codec_version=CODEC_VERSION,
@@ -1141,42 +1139,32 @@ def extract_document(
         try:
             total_sheets = len(workbook.worksheets)
             if total_sheets < 1:
-                raise ValueError("工作表数量超过限制")
-            if not progressive and total_sheets > 5:
-                raise ValueError("工作表数量超过限制")
+                raise ArtifactValidationError("工作簿不包含有效工作表")
 
-            sheet_limit = MAX_PROGRESSIVE_XLSX_SHEETS if progressive else 5
-            row_limit = MAX_PROGRESSIVE_XLSX_ROWS_PER_SHEET if progressive else 1000
-            col_limit = MAX_PROGRESSIVE_XLSX_COLS if progressive else 100
-            truncated = total_sheets > sheet_limit
+            truncated = total_sheets > MAX_PROGRESSIVE_XLSX_SHEETS
             parts: list[str] = []
             used_bytes = 0
             char_cursor = 0
             sheet_summaries: list[str] = []
 
-            for sheet in workbook.worksheets[:sheet_limit]:
+            for sheet in workbook.worksheets[:MAX_PROGRESSIVE_XLSX_SHEETS]:
                 sheet_lines: list[str] = [f"[工作表: {sheet.title}]"]
                 non_empty_rows = 0
                 header_preview = ""
                 for row in sheet.iter_rows(values_only=True):
                     # 裁剪尾部连续空单元格，彻底免疫 Excel 整列带格式导致的 phantom max_row/max_col 膨胀
-                    trimmed = list(row[: col_limit + 1])
+                    trimmed = list(row[: MAX_PROGRESSIVE_XLSX_COLS + 1])
                     while trimmed and trimmed[-1] is None:
                         trimmed.pop()
                     if not trimmed:
                         continue
-                    if len(trimmed) > col_limit:
-                        if progressive:
-                            trimmed = trimmed[:col_limit]
-                            truncated = True
-                        else:
-                            raise ValueError("工作表行列数超过限制")
+                    if len(trimmed) > MAX_PROGRESSIVE_XLSX_COLS:
+                        trimmed = trimmed[:MAX_PROGRESSIVE_XLSX_COLS]
+                        truncated = True
                     non_empty_rows += 1
-                    if non_empty_rows > row_limit:
-                        if progressive:
-                            truncated = True
-                            break
-                        raise ValueError("工作表行列数超过限制")
+                    if non_empty_rows > MAX_PROGRESSIVE_XLSX_ROWS_PER_SHEET:
+                        truncated = True
+                        break
                     line = "\t".join("" if value is None else str(value) for value in trimmed)
                     if non_empty_rows == 1:
                         header_preview = line[:120]
@@ -1185,29 +1173,27 @@ def extract_document(
                 block_text = "\n".join(sheet_lines)
                 added = len(block_text.encode("utf-8")) + (1 if parts else 0)
                 if used_bytes + added > limit:
-                    if progressive:
-                        # 仅追加到字节预算内
-                        remaining = limit - used_bytes - (1 if parts else 0)
-                        if remaining > 32:
-                            partial_lines: list[str] = []
-                            cur = 0
-                            for sl in sheet_lines:
-                                sl_bytes = len(sl.encode("utf-8")) + (1 if partial_lines else 0)
-                                if cur + sl_bytes > remaining:
-                                    break
-                                partial_lines.append(sl)
-                                cur += sl_bytes
-                            if partial_lines:
-                                part_str = "\n".join(partial_lines)
-                                if parts:
-                                    char_cursor += 1
-                                parts.append(part_str)
-                                used_bytes += cur + (1 if len(parts) > 1 else 0)
-                                char_cursor += len(part_str)
-                        truncated = True
-                        sheet_summaries.append(f"{sheet.title}({non_empty_rows}行,截断)")
-                        break
-                    raise ValueError(f"文档提取文本超过 {limit / (1024 * 1024):g} MiB 上限")
+                    # 仅追加到字节预算内
+                    remaining = limit - used_bytes - (1 if parts else 0)
+                    if remaining > 32:
+                        partial_lines: list[str] = []
+                        cur = 0
+                        for sl in sheet_lines:
+                            sl_bytes = len(sl.encode("utf-8")) + (1 if partial_lines else 0)
+                            if cur + sl_bytes > remaining:
+                                break
+                            partial_lines.append(sl)
+                            cur += sl_bytes
+                        if partial_lines:
+                            part_str = "\n".join(partial_lines)
+                            if parts:
+                                char_cursor += 1
+                            parts.append(part_str)
+                            used_bytes += cur + (1 if len(parts) > 1 else 0)
+                            char_cursor += len(part_str)
+                    truncated = True
+                    sheet_summaries.append(f"{sheet.title}({non_empty_rows}行,截断)")
+                    break
 
                 if parts:
                     char_cursor += 1
@@ -1226,7 +1212,7 @@ def extract_document(
                 )
 
             if not parts:
-                raise ValueError("文档没有可提取的文本")
+                raise ArtifactValidationError("文档没有可提取的文本")
             text = "\n".join(parts)
             metadata.update({"total_sheets": total_sheets, "sheets": sheet_summaries})
             if truncated:
@@ -1245,7 +1231,7 @@ def extract_document(
         finally:
             workbook.close()
 
-    raise ValueError("附件格式不能作为模型文本上下文")
+    raise ArtifactValidationError("附件格式不能作为模型文本上下文")
 
 
 def _build_ocr_document(
@@ -1263,7 +1249,6 @@ def _build_ocr_document(
         cleaned = encoded[:limit].decode("utf-8", errors="ignore")
     meta = dict(base_metadata or {})
     meta.update({"media_type": media_type, "has_text_layer": False, "ocr_fallback": True})
-    meta.pop("status", None)
     return ExtractedDocument(
         codec_version=CODEC_VERSION,
         text=cleaned,
@@ -1281,32 +1266,16 @@ async def extract_document_async(
     media_type: str,
     *,
     max_bytes: int | None = None,
-    progressive: bool = True,
 ) -> ExtractedDocument:
     """异步提取文档；当 PDF 无可提取文字且已注册外部 OCR 钩子时自动降级调用 OCR。"""
-    try:
-        doc = await asyncio.to_thread(extract_document, content, media_type, max_bytes=max_bytes, progressive=progressive)
-    except ValueError as exc:
-        if media_type == "application/pdf" and "未检测到可提取文字层" in str(exc):
-            ocr_hook = get_document_ocr_hook()
-            if ocr_hook is not None:
-                ocr_text = await ocr_hook(content, media_type)
-                if ocr_text and ocr_text.strip():
-                    return _build_ocr_document(ocr_text, media_type, max_bytes=max_bytes)
-        raise
-
-    if media_type == "application/pdf" and doc.metadata.get("has_text_layer") is False:
+    doc = await asyncio.to_thread(extract_document, content, media_type, max_bytes=max_bytes)
+    if media_type == "application/pdf" and is_no_text_layer_pdf(doc.metadata):
         ocr_hook = get_document_ocr_hook()
         if ocr_hook is not None:
             ocr_text = await ocr_hook(content, media_type)
             if ocr_text and ocr_text.strip():
                 return _build_ocr_document(ocr_text, media_type, max_bytes=max_bytes, base_metadata=doc.metadata)
     return doc
-
-
-def extract_context_text(content: bytes, media_type: str, *, max_bytes: int | None = None, progressive: bool = False) -> str:
-    """兼容同步文本提取入口；默认 progressive=False 严格拒绝超出字节预算的文档。"""
-    return extract_document(content, media_type, max_bytes=max_bytes, progressive=progressive).text
 
 
 # ── 动态视觉图片派生（剥离 EXIF + 自动缩略） ──
@@ -1322,12 +1291,12 @@ def normalize_image_for_vision(
     """剥离全部元数据并按视觉模型预算动态缩略/重编码，返回 (target_media_type, clean_bytes)。"""
     expected_fmt = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}.get(media_type)
     if expected_fmt is None:
-        raise ValueError("不支持的图片格式")
+        raise ArtifactValidationError("不支持的图片格式")
     with Image.open(io.BytesIO(content)) as image:
         if image.format != expected_fmt or getattr(image, "n_frames", 1) != 1:
-            raise ValueError("图片格式无效")
+            raise ArtifactValidationError("图片格式无效")
         if not 1 <= image.width <= MAX_UPLOAD_IMAGE_DIMENSION or not 1 <= image.height <= MAX_UPLOAD_IMAGE_DIMENSION:
-            raise ValueError("图片尺寸无效")
+            raise ArtifactValidationError("图片尺寸无效")
         rgb = image.convert("RGB")
         if rgb.width > max_dimension or rgb.height > max_dimension:
             rgb.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
@@ -1357,7 +1326,7 @@ def normalize_image_for_vision(
                 output = io.BytesIO()
                 rgb.save(output, format="JPEG", quality=72, optimize=True)
         if output.tell() > max_bytes:
-            raise ValueError("图片编码超过限制")
+            raise ArtifactTooLargeError("图片编码超过限制")
         return out_media, output.getvalue()
 
 

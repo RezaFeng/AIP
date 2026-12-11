@@ -18,6 +18,7 @@ from app.services.artifacts.access import (
     find_readable_session_file,
     list_scoped_session_files,
     record_run_artifact_read,
+    safe_input_filename,
 )
 from app.services.artifacts.blob import artifact_root, delete_blob
 from app.services.artifacts.codecs import (
@@ -25,6 +26,8 @@ from app.services.artifacts.codecs import (
     ArtifactNotFoundError,
     ArtifactValidationError,
     artifact_read_max_bytes,
+    build_no_text_layer_pdf_fields,
+    is_no_text_layer_pdf,
 )
 from app.services.artifacts.derived import read_paginated_text
 from app.services.artifacts.store import stage_generated_artifact, withdraw_pending_artifact
@@ -167,7 +170,6 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
                 offset=offset,
                 max_chars=max_chars,
                 max_bytes=max(artifact_read_max_bytes(artifact_settings), artifact_settings.attachment_context_max_bytes),
-                progressive=True,
                 settings=artifact_settings,
             )
         except ArtifactValidationError as exc:
@@ -196,15 +198,14 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
             "next_offset": sliced.next_offset,
             "content": sliced.text_fragment,
         }
-        if sliced.metadata.get("has_text_layer") is False and not sliced.metadata.get("ocr_fallback"):
-            payload["status"] = "no_text_layer"
-            payload["outline"] = sliced.outline
-            payload["warnings"] = list(sliced.warnings)
-            payload["sandbox_path"] = f"/input/{filename}"
-            payload["notice"] = (
-                "该 PDF 未检测到可提取文字层（可能为扫描件或纯图片），当前未配置外部 OCR 服务。"
-                "若当前模型支持视觉且具备代码沙箱，可通过 execute_python 使用 pymupdf (fitz) 渲染页面为 PNG 后调用 read_workspace_file 查看；"
-                "若不支持视觉且无 OCR 工具，请如实告知用户无法读取扫描件内容。"
+        if is_no_text_layer_pdf(sliced.metadata):
+            payload.update(
+                build_no_text_layer_pdf_fields(
+                    sandbox_path=f"/input/{safe_input_filename(filename, set())}",
+                    outline=sliced.outline,
+                    warnings=sliced.warnings,
+                    metadata=sliced.metadata,
+                )
             )
         else:
             if sliced.truncated and sliced.outline:
