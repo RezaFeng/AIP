@@ -160,6 +160,8 @@ class PromptEvaluation(CustomBaseModel):
             sqlite_where=text("idempotency_key IS NOT NULL"),
             postgresql_where=text("idempotency_key IS NOT NULL"),
         ),
+        Index("ix_yp_prompt_eval_state_saved_id", "state", "saved_at", "id"),
+        Index("ix_yp_prompt_eval_state_lease_expires", "state", "lease_expires_at"),
         {
             "comment": "智能体异步对比评测任务与报告表",
         },

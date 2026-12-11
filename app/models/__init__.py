@@ -12,12 +12,12 @@ from app.models.run import (
     AgentRunEventSequence,
     AgentRunMessage,
     AgentRunPublicHistory,
+    DistributedLease,
     ModelCallRecord,
     RunArtifactRead,
     RunInterrupt,
     RunWorkerHeartbeat,
 )
-from app.models.scheduler import ApsTask
 from app.models.session import AgentSession
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.tool import AgentTool, RunTool, ToolExecutionGate, ToolExecutionLease, ToolInvocation, UserTool, UserToolVersion
@@ -36,13 +36,13 @@ __all__ = [
     "AgentSession",
     "AgentSkill",
     "AgentTool",
-    "ApsTask",
     "Artifact",
     "ArtifactOwnerLock",
     "ArtifactSource",
     "AuditEvent",
     "AuthAttempt",
     "AuthSession",
+    "DistributedLease",
     "McpConnection",
     "McpConnectionShare",
     "McpConnectionTool",

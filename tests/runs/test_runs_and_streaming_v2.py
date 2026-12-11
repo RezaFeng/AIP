@@ -8,8 +8,8 @@ from langchain_core.messages import AIMessage
 import pytest
 
 from app.core.enums.common import UserRole
-from app.core.enums.run import InterruptKind, RunState
-from app.models.run import AgentRun
+from app.core.enums.run import InterruptKind, InterruptState, RunState
+from app.models.run import AgentRun, RunInterrupt
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import claim_run
@@ -154,3 +154,8 @@ async def test_user_question_interrupt_list_get_and_resolve(tmp_path: Path):
         async with sessions() as db:
             row = await db.get(AgentRun, run_id)
             assert row is not None and row.state == RunState.INTERRUPTED
+            persisted = await db.get(RunInterrupt, interrupt_id)
+            assert persisted is not None
+            assert persisted.state == InterruptState.RESOLVED
+            assert persisted.resolution is not None
+            assert persisted.resolution.get("answer", {}).get("selected") == ["生产"]

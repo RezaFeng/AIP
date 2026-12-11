@@ -31,6 +31,7 @@ from app.services.artifacts.store import list_run_generated_artifacts
 from app.services.runs.interrupts import interrupt_output, resolve_interrupt_by_id
 from app.services.runs.lifecycle import (
     RunConflictError,
+    RunNotFoundError,
     drain_run_notifications,
     enqueue_run_steering,
     get_event_seq,
@@ -290,27 +291,43 @@ async def resolve_run_interrupt_route(
     db: AsyncSession = Depends(get_db_session),
 ) -> InterruptOut:
     await get_authorized_run(db, run_id, actor.id)
-    if isinstance(body, ToolApprovalResolveIn):
-        row = await resolve_interrupt_by_id(
-            db,
-            run_id=run_id,
-            interrupt_id=interrupt_id,
-            owner_id=actor.id,
-            kind=body.kind,
-            decision=body.decision,
-            decisions=[item.model_dump(mode="json") for item in body.decisions] if body.decisions is not None else None,
-            scope=body.scope,
-            run_settings=get_config().to_run_runtime_settings(),
-        )
-    else:
-        row = await resolve_interrupt_by_id(
-            db,
-            run_id=run_id,
-            interrupt_id=interrupt_id,
-            owner_id=actor.id,
-            kind=body.kind,
-            decision=body.decision,
-            answer=body.answer,
-            run_settings=get_config().to_run_runtime_settings(),
-        )
-    return InterruptOut.model_validate(await interrupt_output(db, row, actor.id, run_settings=get_config().to_run_runtime_settings()))
+    cfg = get_config()
+    run_settings = cfg.to_run_runtime_settings()
+    try:
+        if isinstance(body, ToolApprovalResolveIn):
+            row = await resolve_interrupt_by_id(
+                db,
+                run_id=run_id,
+                interrupt_id=interrupt_id,
+                owner_id=actor.id,
+                kind=body.kind,
+                decision=body.decision,
+                decisions=[item.model_dump(mode="json") for item in body.decisions] if body.decisions is not None else None,
+                scope=body.scope,
+                run_settings=run_settings,
+            )
+        else:
+            row = await resolve_interrupt_by_id(
+                db,
+                run_id=run_id,
+                interrupt_id=interrupt_id,
+                owner_id=actor.id,
+                kind=body.kind,
+                decision=body.decision,
+                answer=body.answer,
+                run_settings=run_settings,
+            )
+        await db.commit()
+    except RunNotFoundError as exc:
+        await db.rollback()
+        raise CustomException(status_code=404, custom_code=10002, detail=str(exc)) from None
+    except RunConflictError as exc:
+        await db.rollback()
+        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+    except ValueError as exc:
+        await db.rollback()
+        raise CustomException(status_code=422, custom_code=10006, detail=str(exc)) from None
+    event_seq = await get_event_seq(db, run_id)
+    await notify_run_event(run_id, event_seq, redis_enabled=cfg.REDIS_ENABLED)
+    await drain_run_notifications(db, redis_enabled=cfg.REDIS_ENABLED)
+    return InterruptOut.model_validate(await interrupt_output(db, row, actor.id, run_settings=run_settings))

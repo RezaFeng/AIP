@@ -15,7 +15,17 @@ from app.models.base import Base
 
 project_config = get_config()
 
-engine = create_async_engine(project_config.database_url, pool_pre_ping=True, pool_recycle=3600, echo=project_config.DEBUG, hide_parameters=True)
+_engine_kwargs: dict = {
+    "pool_pre_ping": True,
+    "pool_recycle": 3600,
+    "echo": project_config.DEBUG,
+    "hide_parameters": True,
+}
+if (project_config.DB_BACKEND or "").lower() != "sqlite":
+    _engine_kwargs["pool_size"] = project_config.DB_POOL_SIZE
+    _engine_kwargs["max_overflow"] = project_config.DB_MAX_OVERFLOW
+
+engine = create_async_engine(project_config.database_url, **_engine_kwargs)
 
 AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
 

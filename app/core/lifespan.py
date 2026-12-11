@@ -3,9 +3,8 @@ import os
 import platform
 import threading
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 
-from apscheduler.schedulers.base import SchedulerNotRunningError
 from fastapi import FastAPI
 from loguru import logger
 
@@ -13,7 +12,6 @@ import app.db.redis_client as redis_module
 from app.core.config import get_config
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import close_db, init_db
-from app.tasks.scheduler import scheduler
 
 project_config = get_config()
 _STARTUP_HOOKS: dict[str, Callable[[], Awaitable[None]]] = {}
@@ -56,18 +54,6 @@ async def _init_redis() -> None:
     logger.info(">>> Redis 连接池初始化完成")
 
 
-async def _shutdown_scheduler() -> None:
-    if getattr(scheduler, "running", False):
-        try:
-            with suppress(SchedulerNotRunningError):
-                scheduler.shutdown(wait=False)
-            logger.info(">>> 定时任务已关闭")
-        except Exception:
-            logger.exception(">>> 定时任务关闭失败")
-    else:
-        logger.info(">>> 定时任务未启动，跳过关闭")
-
-
 async def _shutdown_redis() -> None:
     try:
         await close_redis_connection_pool()
@@ -103,7 +89,6 @@ async def startup_event(app: FastAPI) -> None:
             await hook()
     except Exception:
         logger.exception("应用启动失败，开始回收资源")
-        await _shutdown_scheduler()
         await _shutdown_redis()
         await _shutdown_db()
         raise

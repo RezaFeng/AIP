@@ -131,6 +131,23 @@ class RunRuntimeSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkerSettings:
+
+    run_concurrency: int = 10
+    eval_concurrency: int = 2
+    drain_seconds: int = 60
+    lease_seconds: int = 30
+    lease_renew_seconds: float = 10.0
+    maintenance_lease_seconds: int = 30
+    checkpoint_pool_max_size: int = 0
+
+    def effective_checkpoint_pool_max_size(self) -> int:
+        if self.checkpoint_pool_max_size > 0:
+            return self.checkpoint_pool_max_size
+        return min(max(self.run_concurrency, 4), 20)
+
+
+@dataclass(frozen=True, slots=True)
 class AppSettings:
 
     run: RunRuntimeSettings = field(default_factory=RunRuntimeSettings)
@@ -138,6 +155,7 @@ class AppSettings:
     script_sandbox: ScriptSandboxSettings = field(default_factory=ScriptSandboxSettings)
     code_sandbox: CodeSandboxSettings = field(default_factory=CodeSandboxSettings)
     mcp: McpSettings = field(default_factory=McpSettings)
+    worker: WorkerSettings = field(default_factory=WorkerSettings)
 
 
 SKILL_PACKAGE_CACHE_SUBDIR = "packages"

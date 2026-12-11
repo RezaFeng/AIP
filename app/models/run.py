@@ -3,7 +3,7 @@
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.agent import AgentWorkspaceMode
@@ -21,6 +21,8 @@ class AgentRun(CustomBaseModel):
         Index("ix_yp_agent_run_parent_state", "parent_run_id", "state"),
         Index("ix_yp_agent_run_created_id", "create_time", "id"),
         Index("ix_yp_agent_run_state_created_id", "state", "create_time", "id"),
+        Index("ix_yp_agent_run_state_lease_expires", "state", "lease_expires_at"),
+        Index("ix_yp_agent_run_state_queue_expires", "state", "queue_expires_at"),
         {
             "comment": "智能体运行任务表",
         },
@@ -209,6 +211,8 @@ class RunInterrupt(CustomBaseModel):
     __table_name__ = "run_interrupt"
     __table_args__ = (
         UniqueConstraint("run_id", "checkpoint_id", name="uq_yp_run_interrupt_run_checkpoint"),
+        Index("ix_yp_run_interrupt_state_kind_created", "state", "kind", "create_time"),
+        Index("ix_yp_run_interrupt_state_expires", "state", "expires_at"),
         {
             "comment": "运行人工中断请求表",
         },
@@ -258,10 +262,11 @@ class RunArtifactRead(CustomBaseModel):
 
 
 class RunWorkerHeartbeat(CustomBaseModel):
-    """记录一次 worker 启动周期的最后存活时间。"""
+    """记录一次 worker 启动周期的最后存活时间与负载水位。"""
 
     __table_name__ = "run_worker_heartbeat"
     __table_args__ = (
+        Index("ix_yp_worker_hb_stopped_last_seen", "stopped_at", "last_seen_at"),
         {
             "comment": "运行执行器心跳表",
         },
@@ -274,6 +279,29 @@ class RunWorkerHeartbeat(CustomBaseModel):
     started_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, comment="执行器启动时间")
     last_seen_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, index=True, comment="最近心跳时间")
     stopped_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="正常退出时间")
+    hostname: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="执行器所在主机或容器名")
+    max_concurrency: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="执行器运行并发上限")
+    active_runs: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="当前正在执行的运行数")
+    draining: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false(), comment="是否处于优雅排空停止接新状态")
+
+
+class DistributedLease(CustomBaseModel):
+    """多实例集群选主与分片运维通用分布式租约表。"""
+
+    __table_name__ = "distributed_lease"
+    __table_args__ = (
+        {
+            "comment": "多实例集群分布式租约表",
+        },
+    )
+
+    __enable_auto_id__ = False
+    __enable_audit_columns__ = False
+
+    lease_key: Mapped[str] = mapped_column(String(64), primary_key=True, comment="分布式租约键")
+    holder_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="当前持有租约的实例 ID")
+    acquired_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, comment="租约获取时间")
+    expires_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, index=True, comment="租约到期时间")
 
 
 class ModelCallRecord(CustomBaseModel):

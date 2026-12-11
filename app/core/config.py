@@ -17,6 +17,7 @@ from app.core.settings import (
     McpSettings,
     RunRuntimeSettings,
     ScriptSandboxSettings,
+    WorkerSettings,
 )
 
 
@@ -133,9 +134,9 @@ class BaseConfig(BaseSettings):
     REDIS_PWD: str = ""
     REDIS_DB: int = 0
     DECODE_RESPONSES: bool = True
-    CELERY_BROKER_URL: Optional[str] = None
-    CELERY_RESULT_BACKEND: Optional[str] = None
-    CELERY_TASK_QUEUE: str = "y_point_task_queue"
+
+    DB_POOL_SIZE: int = Field(default=10, ge=1, le=200, description="非 SQLite 异步数据库连接池常驻大小", examples=[10])
+    DB_MAX_OVERFLOW: int = Field(default=20, ge=0, le=200, description="非 SQLite 异步数据库连接池最大溢出连接数", examples=[20])
 
     SENSITIVE_HEADERS: str = "authorization,cookie,set-cookie,x-api-key"
 
@@ -143,6 +144,7 @@ class BaseConfig(BaseSettings):
     CHECKPOINT_BACKEND: str = "sqlite"
     CHECKPOINT_POSTGRES_DSN: str = ""
     CHECKPOINT_SQLITE_PATH: Path = BASE_DIR / ".run-private" / "checkpoints.sqlite"
+    CHECKPOINT_POOL_MAX_SIZE: int = Field(default=0, ge=0, le=100, description="共享 Checkpointer 连接池上限，0 表示按运行并发自动推导", examples=[0, 12])
     RUNTIME_RECURSION_LIMIT: int = Field(default=9999, ge=1, description="每次运行或恢复的 LangGraph 最大图步数，非时间限制", examples=[9999])
 
     ARTIFACT_STORAGE_DIR: str = ".run-private/artifacts"
@@ -165,6 +167,11 @@ class BaseConfig(BaseSettings):
     WORKER_LOG_STDOUT: bool = Field(default=False, description="容器部署直接输出标准流，由容器日志驱动控制容量", examples=[True])
     WORKER_HEALTH_FILE: str = Field(default="", description="当前 worker 心跳标识文件，留空不写入，容器探针逐进程核对", examples=["/tmp/y-point-worker-id"])
     WORKER_RUN_CONCURRENCY: int = Field(default=10, ge=1, description="单个 Worker 同时执行的对话运行上限", examples=[4, 1])
+    WORKER_EVAL_CONCURRENCY: int = Field(default=2, ge=1, le=16, description="单个 Worker 异步评测作业并发上限", examples=[2])
+    WORKER_DRAIN_SECONDS: int = Field(default=60, ge=1, le=600, description="Worker 收到停机信号后等待存量任务自然排空的秒数", examples=[60])
+    WORKER_LEASE_SECONDS: int = Field(default=30, ge=10, le=300, description="单个运行租约有效期（秒）", examples=[30])
+    WORKER_LEASE_RENEW_SECONDS: float = Field(default=10.0, gt=0, description="Worker 集中批量续租周期（秒）", examples=[10.0])
+    WORKER_MAINTENANCE_LEASE_SECONDS: int = Field(default=30, ge=10, le=300, description="集群运维选主分布式租约 TTL（秒）", examples=[30])
     MAX_PARALLEL_SUBAGENTS: int = Field(default=4, ge=1, le=32, description="单轮多 Agent 委派允许并发执行的子运行上限", examples=[4, 8])
     WORKER_TOOL_ENVIRONMENT_CONCURRENCY: int = Field(default=4, ge=1, description="单个 Worker 同时准备的工具依赖环境上限", examples=[1, 2])
 
@@ -292,6 +299,8 @@ class BaseConfig(BaseSettings):
             default = getattr(self, f"AGENT_DEFAULT_{name}")
             if default is not None and default > getattr(self, maximum):
                 raise ValueError(f"AGENT_DEFAULT_{name} 不能超过 {maximum}")
+        if self.WORKER_LEASE_RENEW_SECONDS >= self.WORKER_LEASE_SECONDS / 2:
+            raise ValueError("WORKER_LEASE_RENEW_SECONDS 必须小于 WORKER_LEASE_SECONDS 的一半")
         return self
 
     @property
@@ -331,14 +340,6 @@ class BaseConfig(BaseSettings):
     def redis_transport_url(self) -> str:
         auth = f":{self.REDIS_PWD}@" if self.REDIS_PWD else ""
         return f"redis://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}"
-
-    @property
-    def celery_broker_url(self) -> str:
-        return self.CELERY_BROKER_URL or self.redis_transport_url
-
-    @property
-    def celery_result_backend(self) -> str:
-        return self.CELERY_RESULT_BACKEND or self.redis_transport_url
 
     @property
     def mysql_url(self) -> str:
@@ -515,6 +516,17 @@ class BaseConfig(BaseSettings):
             max_parallel_subagents=self.MAX_PARALLEL_SUBAGENTS,
         )
 
+    def to_worker_settings(self) -> WorkerSettings:
+        return WorkerSettings(
+            run_concurrency=self.WORKER_RUN_CONCURRENCY,
+            eval_concurrency=self.WORKER_EVAL_CONCURRENCY,
+            drain_seconds=self.WORKER_DRAIN_SECONDS,
+            lease_seconds=self.WORKER_LEASE_SECONDS,
+            lease_renew_seconds=self.WORKER_LEASE_RENEW_SECONDS,
+            maintenance_lease_seconds=self.WORKER_MAINTENANCE_LEASE_SECONDS,
+            checkpoint_pool_max_size=self.CHECKPOINT_POOL_MAX_SIZE,
+        )
+
     def to_app_settings(self) -> AppSettings:
         return AppSettings(
             run=self.to_run_runtime_settings(),
@@ -522,6 +534,7 @@ class BaseConfig(BaseSettings):
             script_sandbox=self.to_script_sandbox_settings(),
             code_sandbox=self.to_code_sandbox_settings(),
             mcp=self.to_mcp_settings(),
+            worker=self.to_worker_settings(),
         )
 
 

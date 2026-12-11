@@ -224,3 +224,39 @@ def test_drop_provider_verify_ssl_migration_116_roundtrip(tmp_path: Path) -> Non
 
     _run_alembic(db_path, "upgrade", "head")
     _run_alembic(db_path, "check")
+
+
+def test_worker_runtime_migration_117_roundtrip(tmp_path: Path) -> None:
+    """验证 117 迁移清理 yp_aps_tasks、新增 yp_distributed_lease、心跳水位列与热路径索引并支持可逆降级。"""
+    db_path = tmp_path / "worker-117.db"
+
+    _run_alembic(db_path, "upgrade", "116")
+    with sqlite3.connect(db_path) as conn:
+        tables_116 = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "yp_aps_tasks" in tables_116
+        assert "yp_distributed_lease" not in tables_116
+
+    _run_alembic(db_path, "upgrade", "117")
+    with sqlite3.connect(db_path) as conn:
+        tables_117 = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "yp_aps_tasks" not in tables_117
+        assert "yp_distributed_lease" in tables_117
+        hb_cols = {row[1] for row in conn.execute("PRAGMA table_info(yp_run_worker_heartbeat)")}
+        assert {"hostname", "max_concurrency", "active_runs", "draining"} <= hb_cols
+        run_indexes = {row[1] for row in conn.execute("PRAGMA index_list(yp_agent_run)")}
+        assert {"ix_yp_agent_run_state_lease_expires", "ix_yp_agent_run_state_queue_expires"} <= run_indexes
+        int_indexes = {row[1] for row in conn.execute("PRAGMA index_list(yp_run_interrupt)")}
+        assert {"ix_yp_run_interrupt_state_kind_created", "ix_yp_run_interrupt_state_expires"} <= int_indexes
+        eval_indexes = {row[1] for row in conn.execute("PRAGMA index_list(yp_prompt_evaluation)")}
+        assert {"ix_yp_prompt_eval_state_saved_id", "ix_yp_prompt_eval_state_lease_expires"} <= eval_indexes
+
+    _run_alembic(db_path, "downgrade", "116")
+    with sqlite3.connect(db_path) as conn:
+        tables_back = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "yp_aps_tasks" in tables_back
+        assert "yp_distributed_lease" not in tables_back
+        hb_cols_back = {row[1] for row in conn.execute("PRAGMA table_info(yp_run_worker_heartbeat)")}
+        assert not ({"hostname", "max_concurrency", "active_runs", "draining"} & hb_cols_back)
+
+    _run_alembic(db_path, "upgrade", "head")
+    _run_alembic(db_path, "check")
