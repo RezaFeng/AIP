@@ -206,9 +206,10 @@ class RunProjection:
 
     def finish(self, outcome: dict) -> None:
         self.close_messages()
-        for call_id, tool in list(self.tools.items()):
-            if tool["status"] == "running":
-                self.activity(call_id, tool["name"], "interrupted")
+        if outcome["type"] != "interrupt":
+            for call_id, tool in list(self.tools.items()):
+                if tool["status"] == "running":
+                    self.activity(call_id, tool["name"], "interrupted")
         if outcome["type"] == "success":
             self._reconcile_task_list(RunState.COMPLETED)
         elif outcome["type"] == "cancelled":
@@ -305,7 +306,7 @@ class RunProjection:
                         ],
                     },
                 )
-            elif source.state == RunState.CANCELLED and (self.open or details.get("protocol_run_id")):
+            elif source.state == RunState.CANCELLED and (self.open or self.started or details.get("protocol_run_id")):
                 self.start(details.get("protocol_run_id"))
                 self.finish(
                     {
