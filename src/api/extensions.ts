@@ -1,28 +1,18 @@
 import { randomUuid } from '@/utils/id';
-import { request } from './client';
+import { ifMatch, request, type Page } from './client';
+import type { components } from './schema.generated';
 
-export type Visibility = 'private' | 'public';
+export type Visibility = components['schemas']['Visibility'];
 
-/** 技能列表条目：我的全部技能 + 他人公开且启用的技能。 */
-export interface SkillSummary {
-  id: number;
-  owner_id: number;
-  name: string;
-  description: string;
-  visibility: Visibility;
-  enabled: boolean;
-  current_version: number;
-}
+/** 技能列表条目（v2 不可变包仓库）。 */
+export type SkillSummary = components['schemas']['SkillOut'];
 
-/** 发布时生效的设置。 */
+/** 技能轻量更新设置（不生成新包版本）。 */
 export interface SkillSettings {
   visibility: Visibility;
   enabled: boolean;
-}
-
-/** 技能草稿：所有修改先进入草稿，发布后成为新版本；修订号用于并发保护。 */
-export interface SkillDraft {
-  revision: number;
+  category?: string | null;
+  current_version?: number;
 }
 
 /** 工具列表中的条目：别人公开的工具不含连接配置。 */
@@ -188,45 +178,36 @@ export interface SyncResult {
   message?: string;
 }
 
-const zipForm = (file: File, revision?: number) => {
-  const body = new FormData();
-  if (revision !== undefined) body.append('expected_revision', String(revision));
-  body.append('file', file);
-  return body;
-};
-
-/** 技能统一使用文件包接口：导入或替换草稿 → 发布。 */
+/** 技能统一使用 v2 不可变包仓库接口：导入即发布 v1，修改元数据直接局部更新。 */
 export const skillApi = {
-  list: () => request<SkillSummary[]>('/skills'),
-  /** 导入为尚未发布的私有技能，草稿修订号为 1。 */
-  import: (file: File) =>
-    request<SkillSummary>('/skills/packages/import', { method: 'POST', body: zipForm(file) }),
-  /** 已有草稿时原样返回；带 fromVersion 时把该版本恢复到草稿。 */
-  draft: (id: number, restore?: { fromVersion: number; revision: number }) =>
-    request<SkillDraft>(`/skills/${id}/draft`, {
+  list: () => request<Page<SkillSummary>>('/skills?page=1&page_size=100').then((p) => p.items),
+  import: (
+    file: File,
+    options: { visibility?: Visibility; enabled?: boolean; category?: string } = {},
+  ) => {
+    const body = new FormData();
+    body.append('file', file);
+    if (options.visibility) body.append('visibility', options.visibility);
+    if (options.enabled !== undefined) body.append('enabled', String(options.enabled));
+    if (options.category) body.append('category', options.category);
+    return request<SkillSummary>('/skills', { method: 'POST', body });
+  },
+  uploadVersion: (id: number, file: File) => {
+    const body = new FormData();
+    body.append('file', file);
+    return request<SkillSummary>(`/skills/${id}/versions`, { method: 'POST', body });
+  },
+  update: (skill: Pick<SkillSummary, 'id' | 'version'>, settings: Partial<SkillSettings>) =>
+    request<SkillSummary>(`/skills/${skill.id}/update`, {
       method: 'POST',
-      json: restore
-        ? { from_version: restore.fromVersion, expected_revision: restore.revision }
-        : {},
+      headers: ifMatch(skill.version ?? 1),
+      json: settings,
     }),
-  saveSettings: (id: number, revision: number, settings: Partial<SkillSettings>) =>
-    request<SkillDraft>(`/skills/${id}/draft`, {
-      method: 'PUT',
-      json: { expected_revision: revision, ...settings },
-    }),
-  /** 用完整 ZIP 整体替换草稿，已发布内容不受影响。 */
-  replace: (id: number, revision: number, file: File) =>
-    request<SkillDraft>(`/skills/${id}/draft/import`, {
+  remove: (skill: Pick<SkillSummary, 'id' | 'version'>) =>
+    request<void>(`/skills/${skill.id}/delete`, {
       method: 'POST',
-      body: zipForm(file, revision),
+      headers: ifMatch(skill.version ?? 1),
     }),
-  /** 校验未通过时返回 409，message 为后端给出的原因。 */
-  publish: (id: number, revision: number) =>
-    request<SkillSummary>(`/skills/${id}/draft/publish`, {
-      method: 'POST',
-      json: { expected_revision: revision },
-    }),
-  remove: (id: number) => request<void>(`/skills/${id}`, { method: 'DELETE' }),
 };
 
 export const toolApi = {

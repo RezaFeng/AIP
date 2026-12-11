@@ -41,7 +41,7 @@ export function SkillsTab({ actionsHost }: { actionsHost: HTMLElement | null }) 
 
   const visible = skills.filter(
     (s) =>
-      (scope === 'mine') === (s.owner_id === me?.id) &&
+      (scope === 'mine') === (s.readonly === undefined ? s.owner_id === me?.id : !s.readonly) &&
       matchesKeyword(keyword, s.name, s.description),
   );
 

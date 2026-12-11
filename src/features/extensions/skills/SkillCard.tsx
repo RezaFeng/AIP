@@ -35,7 +35,7 @@ export function MySkillCard({ skill, owner, onEdit, onUploadVersion }: CardProps
       description: '删除后无法恢复，正在使用该技能的 AI员工将无法运行。',
       confirmText: '删除',
       destructive: true,
-      onConfirm: () => run(() => skillApi.remove(skill.id), '技能已删除'),
+      onConfirm: () => run(() => skillApi.remove(skill), '技能已删除'),
     });
 
   return (
