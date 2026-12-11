@@ -192,7 +192,7 @@ const MentionAgentPicker = memo(function MentionAgentPicker({
             className={cn(
               'h-8 gap-1 px-2 text-xs font-normal',
               count > 0
-                ? 'bg-[var(--nw-primary-subtle)] text-primary hover:bg-[var(--nw-primary-subtle)] hover:text-primary'
+                ? 'text-primary hover:text-primary'
                 : 'text-muted-foreground hover:text-foreground',
             )}
           />
@@ -285,7 +285,7 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
         <DropdownMenuSub>
           <DropdownMenuSubTrigger>
             <Bot className="size-4" />
-            @AI员工
+            AI员工
           </DropdownMenuSubTrigger>
           <DropdownMenuSubContent className="max-h-64 w-48 max-w-[calc(100vw-1rem)]">
             {employees.length === 0 ? (

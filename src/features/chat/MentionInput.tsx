@@ -381,11 +381,7 @@ export function ComposerMentionInput({
         >
           {segments.map((seg, index) =>
             seg.highlighted ? (
-              <span
-                key={index}
-                data-inline-token="true"
-                className="rounded-sm bg-[var(--nw-primary-subtle)] text-primary"
-              >
+              <span key={index} data-inline-token="true" className="text-primary">
                 {seg.text}
               </span>
             ) : (
