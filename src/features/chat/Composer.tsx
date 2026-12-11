@@ -22,7 +22,7 @@ import {
 } from 'react';
 import { toast } from 'sonner';
 import type { Agent } from '@/api/agents';
-import type { McpConnection, SkillSummary } from '@/api/extensions';
+import type { SkillSummary } from '@/api/extensions';
 import { breakpoints } from '@/app/breakpoints';
 import { Button } from '@/components/ui/button';
 import {
@@ -80,14 +80,12 @@ export function ComposerStartControls({
   mentionedAgentIds,
   skills,
   selectedSkillIds,
-  connectors,
   showWorkspace = false,
 }: {
   employees: Agent[];
   mentionedAgentIds: number[];
   skills: SkillSummary[];
   selectedSkillIds: number[];
-  connectors: McpConnection[];
   showWorkspace?: boolean;
 }) {
   const aui = useAui();
@@ -145,7 +143,6 @@ export function ComposerStartControls({
         skills={skills}
         selectedSkillIds={selectedSkillIds}
         onToggleSkill={toggleSkill}
-        connectors={connectors}
         onPickFiles={openFilePicker}
         showWorkspace={Boolean(showWorkspace && compactWorkspace)}
       />
@@ -234,7 +231,6 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
   skills,
   selectedSkillIds,
   onToggleSkill,
-  connectors,
   onPickFiles,
   showWorkspace,
 }: {
@@ -244,14 +240,12 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
   skills: SkillSummary[];
   selectedSkillIds: number[];
   onToggleSkill: (skill: SkillSummary) => void;
-  connectors: McpConnection[];
   onPickFiles: () => void;
   showWorkspace?: boolean;
 }) {
   const confirmTools = useUiStore((s) => s.confirmTools);
   const toggleConfirmTools = useUiStore((s) => s.toggleConfirmTools);
   const pending = () => toast.info('暂未开放');
-  const enabledConnectors = connectors.filter((c) => c.enabled);
 
   return (
     <DropdownMenu>
@@ -330,27 +324,14 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
             )}
           </DropdownMenuSubContent>
         </DropdownMenuSub>
-        <DropdownMenuSub>
-          <DropdownMenuSubTrigger>
-            <Plug className="size-4" />
-            连接器
-          </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-64 w-56 max-w-[calc(100vw-1rem)]">
-            <DropdownMenuCheckboxItem checked={confirmTools} onCheckedChange={toggleConfirmTools}>
-              调用工具前都确认
-            </DropdownMenuCheckboxItem>
-            <DropdownMenuSeparator />
-            {enabledConnectors.length === 0 ? (
-              <DropdownMenuItem disabled>暂无已启用连接器</DropdownMenuItem>
-            ) : (
-              enabledConnectors.map((conn) => (
-                <DropdownMenuItem key={conn.id} disabled title="按对话勾选暂未开放">
-                  <span className="truncate">{conn.name}</span>
-                </DropdownMenuItem>
-              ))
-            )}
-          </DropdownMenuSubContent>
-        </DropdownMenuSub>
+        <DropdownMenuItem onClick={pending}>
+          <Plug className="size-4" />
+          连接器
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuCheckboxItem checked={confirmTools} onCheckedChange={toggleConfirmTools}>
+          调用工具前都确认
+        </DropdownMenuCheckboxItem>
       </DropdownMenuContent>
     </DropdownMenu>
   );

@@ -25,7 +25,6 @@ import {
   useChatAgents,
   useChatCache,
   useChatSkills,
-  useConnectionCatalog,
   useDefaultAgent,
   useSession,
   useSessionModels,
@@ -155,7 +154,6 @@ function ChatConversation({
   const { data: defaultAgent } = useDefaultAgent();
   const { data: employees = [] } = useChatAgents();
   const { data: skills = [] } = useChatSkills();
-  const { data: connectors = [] } = useConnectionCatalog();
   const sessionModels = useSessionModels();
   const menuFor = useConversationMenu();
 
@@ -409,7 +407,6 @@ function ChatConversation({
       skills,
       selectedSkillIds,
       onSkillIdsChange: setSelectedSkillIds,
-      connectors,
       models: modelOptions,
       modelId: effectiveSession ? (effectiveSession.model_id ?? undefined) : draftSelectedModel,
       onModelChange: changeModel,
@@ -425,7 +422,6 @@ function ChatConversation({
       initialMentionId,
       skills,
       selectedSkillIds,
-      connectors,
       modelOptions,
       effectiveSession,
       draftSelectedModel,

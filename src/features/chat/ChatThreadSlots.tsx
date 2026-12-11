@@ -4,7 +4,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { createContext, useContext } from 'react';
 import type { Agent, DefaultAgentSummary } from '@/api/agents';
 import type { TaskListSnapshot } from '@/api/chat';
-import type { McpConnection, SkillSummary } from '@/api/extensions';
+import type { SkillSummary } from '@/api/extensions';
 import type { ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
 import { ApprovalCard } from './ApprovalCard';
 import { ComposerStartControls } from './Composer';
@@ -24,7 +24,6 @@ export interface ChatComposerState {
   skills: SkillSummary[];
   selectedSkillIds: number[];
   onSkillIdsChange: (ids: number[]) => void;
-  connectors: McpConnection[];
   models: ModelOption[];
   modelId?: number;
   onModelChange: (id: number) => void;
@@ -41,7 +40,6 @@ export const ChatComposerContext = createContext<ChatComposerState>({
   skills: [],
   selectedSkillIds: [],
   onSkillIdsChange: () => undefined,
-  connectors: [],
   models: [],
   onModelChange: () => undefined,
   running: false,
@@ -129,7 +127,7 @@ function SessionComposerInput({
 }
 
 function SessionComposerStart() {
-  const { employees, mentionedAgentIds, skills, selectedSkillIds, connectors, isNewChat } =
+  const { employees, mentionedAgentIds, skills, selectedSkillIds, isNewChat } =
     useContext(ChatComposerContext);
   return (
     <ComposerStartControls
@@ -137,7 +135,6 @@ function SessionComposerStart() {
       mentionedAgentIds={mentionedAgentIds}
       skills={skills}
       selectedSkillIds={selectedSkillIds}
-      connectors={connectors}
       showWorkspace={isNewChat}
     />
   );
