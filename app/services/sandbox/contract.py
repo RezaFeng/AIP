@@ -1,10 +1,14 @@
 import io
-import posixpath
 import tarfile
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
-from app.services.sandbox.grep_kernel import WorkspaceGrepQuery
+from app.services.sandbox.grep_kernel import (
+    WorkspaceGrepQuery,
+    normalize_input_relpath,
+    normalize_skill_relpath,
+    normalize_workspace_relpath,
+)
 
 
 MAX_CODE_BYTES = 64 * 1024
@@ -35,52 +39,15 @@ class SandboxExecResult:
 
 
 def validate_sandbox_relpath(relative_path: str) -> str:
-    if not isinstance(relative_path, str):
-        raise ValueError("path 必须为相对路径字符串")
-    normalized = relative_path.strip()
-    if (
-        not normalized
-        or normalized.startswith("/")
-        or normalized.startswith("\\")
-        or "\\" in normalized
-        or "\x00" in normalized
-    ):
-        raise ValueError("path 必须是合法的 /workspace 内相对路径")
-    parts = [part for part in normalized.split("/") if part != ""]
-    if not parts or any(part in {".", ".."} for part in parts):
-        raise ValueError("path 不允许包含 . 或 .. 路径段")
-    if parts[0].startswith(".yp-"):
-        raise ValueError("path 不允许访问系统内部元数据文件")
-    return "/".join(parts)
+    return normalize_workspace_relpath(relative_path, allow_root=False, strip_prefix=False)
 
 
 def validate_input_filename(raw_name: str) -> str:
-    if not isinstance(raw_name, str):
-        raise ValueError("输入文件名必须为字符串")
-    cleaned = raw_name.strip()
-    if not cleaned or "/" in cleaned or "\\" in cleaned or "\x00" in cleaned:
-        raise ValueError("输入文件名不能包含路径分隔符或非法字符")
-    if cleaned in {".", ".."} or cleaned.startswith("."):
-        raise ValueError("输入文件名不合法")
-    return cleaned
+    return normalize_input_relpath(raw_name, allow_root=False, strip_prefix=False)
 
 
 def validate_skill_relpath(relative_path: str) -> str:
-    if not isinstance(relative_path, str):
-        raise ValueError("技能文件路径必须为相对路径字符串")
-    normalized = relative_path.strip()
-    if (
-        not normalized
-        or normalized.startswith("/")
-        or normalized.startswith("\\")
-        or "\\" in normalized
-        or "\x00" in normalized
-    ):
-        raise ValueError("path 必须是合法的 /skills 内相对路径")
-    parts = [part for part in normalized.split("/") if part != ""]
-    if not parts or any(part in {".", ".."} or part.startswith(".") for part in parts):
-        raise ValueError("path 不允许包含 .、.. 或隐藏路径段")
-    return "/".join(parts)
+    return normalize_skill_relpath(relative_path, allow_root=False, strip_prefix=False)
 
 
 def truncate_text(raw: str, max_bytes: int) -> tuple[str, bool]:
@@ -119,8 +86,12 @@ def extract_safe_tar_gz(archive_bytes: bytes) -> dict[str, bytes]:
                 continue
             if not member.isfile() or member.issym() or member.islnk():
                 raise ValueError(f"快照包含不允许的条目类型：{member.name}")
-            clean_name = member.name.lstrip("./")
-            clean = validate_sandbox_relpath(posixpath.normpath(clean_name))
+            raw_name = member.name
+            while raw_name.startswith("./"):
+                raw_name = raw_name[2:]
+            if not raw_name or raw_name.startswith("/") or raw_name.startswith("\\"):
+                raise ValueError(f"快照路径非法：{member.name}")
+            clean = validate_sandbox_relpath(raw_name)
             if member.size < 0 or member.size > MAX_WORKSPACE_BYTES:
                 raise ValueError(f"快照文件体积非法：{clean}")
             stream = archive.extractfile(member)

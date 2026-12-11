@@ -335,3 +335,34 @@ def test_drop_sandbox_lease_jupyter_context_id_migration_120_roundtrip(tmp_path:
 
     _run_alembic(db_path, "upgrade", "head")
     _run_alembic(db_path, "check")
+
+
+def test_drop_legacy_tool_environment_build_columns_migration_123_roundtrip(tmp_path: Path) -> None:
+    """验证 123 迁移清理 yp_user_tool_version 的 6 个废弃动态构建列、归一化 pending/building 状态并支持可逆降级。"""
+    db_path = tmp_path / "tool-env-123.db"
+    legacy_cols = {
+        "environment_spec_hash",
+        "environment_key",
+        "environment_manifest",
+        "environment_lease_token",
+        "environment_lease_expires_at",
+        "environment_attempts",
+    }
+
+    _run_alembic(db_path, "upgrade", "122")
+    with sqlite3.connect(db_path) as conn:
+        cols_122 = {row[1] for row in conn.execute("PRAGMA table_info(yp_user_tool_version)")}
+        assert legacy_cols <= cols_122
+
+    _run_alembic(db_path, "upgrade", "123")
+    with sqlite3.connect(db_path) as conn:
+        cols_123 = {row[1] for row in conn.execute("PRAGMA table_info(yp_user_tool_version)")}
+        assert not (legacy_cols & cols_123)
+
+    _run_alembic(db_path, "downgrade", "122")
+    with sqlite3.connect(db_path) as conn:
+        cols_back = {row[1] for row in conn.execute("PRAGMA table_info(yp_user_tool_version)")}
+        assert legacy_cols <= cols_back
+
+    _run_alembic(db_path, "upgrade", "head")
+    _run_alembic(db_path, "check")

@@ -186,11 +186,8 @@ async def run_script(
 
 ENVIRONMENT_FIELDS = (
     "environment_state",
-    "environment_spec_hash",
-    "environment_key",
     "environment_image",
     "environment_lock",
-    "environment_manifest",
     "environment_error_code",
     "environment_error_detail",
 )
@@ -198,12 +195,7 @@ ENVIRONMENT_FIELDS = (
 FAILURE_MESSAGES = {
     ToolEnvironmentFailure.IMAGE_UNAVAILABLE: "基础镜像不可用，请联系维护者准备沙箱镜像后重试",
     ToolEnvironmentFailure.DEPENDENCIES_UNAVAILABLE: "预构建沙箱镜像缺少所需依赖，请联系维护者更新基础镜像",
-    ToolEnvironmentFailure.DEPENDENCY_NETWORK_ERROR: "依赖准备网络连接失败，请稍后重试",
     ToolEnvironmentFailure.INSTALL_FAILED: "依赖环境不可用，请联系维护者检查基础镜像",
-    ToolEnvironmentFailure.BUILD_TIMEOUT: "依赖环境准备超时，请稍后重试",
-    ToolEnvironmentFailure.SIZE_LIMIT: "依赖环境超过文件数量或容量限制",
-    ToolEnvironmentFailure.INVALID_ARTIFACT: "依赖环境校验失败，请重新试运行",
-    ToolEnvironmentFailure.WORKER_INTERRUPTED: "环境准备任务被中断，请重试",
     ToolEnvironmentFailure.CONFIGURATION_ERROR: "沙箱镜像配置不可用，请联系维护者",
 }
 
@@ -247,6 +239,7 @@ async def pin_script_image(
     version: UserToolVersion,
     *,
     settings: ScriptSandboxSettings | None = None,
+    commit: bool = True,
 ) -> str:
     active = settings or ScriptSandboxSettings()
     if version.environment_image is not None:
@@ -262,15 +255,12 @@ async def pin_script_image(
         version.environment_lock = list(version.requirements)
         version.environment_error_code = None
         version.environment_error_detail = None
-    await db.commit()
+    if commit:
+        await db.commit()
     return image
 
 
-async def require_script_environment(
-    version: UserToolVersion,
-    *,
-    settings: ScriptSandboxSettings | None = None,
-) -> ScriptEnvironment:
+async def require_script_environment(version: UserToolVersion) -> ScriptEnvironment:
     if version.environment_state == ToolEnvironmentState.FAILED:
         raise SandboxConfigurationError("脚本依赖环境状态异常，请重试或重新试运行")
     if not version.environment_image:

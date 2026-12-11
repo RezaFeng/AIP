@@ -244,8 +244,6 @@ class BaseConfig(BaseSettings):
     TOOL_CALL_GLOBAL_LIMIT: int = Field(default=16, ge=1, le=1024, description="全部进程的工具调用并发上限", examples=[16])
     TOOL_CALL_USER_LIMIT: int = Field(default=4, ge=1, le=1024, description="单用户工具调用并发上限", examples=[4])
     TOOL_CALL_RUN_LIMIT: int = Field(default=2, ge=1, le=128, description="单 Run 工具调用并发上限", examples=[2])
-    TOOL_PREPARATION_GLOBAL_LIMIT: int = Field(default=2, ge=1, le=128, description="全部进程的依赖准备并发上限", examples=[2])
-    TOOL_PREPARATION_USER_LIMIT: int = Field(default=1, ge=1, le=128, description="单用户依赖准备并发上限", examples=[1])
     TOOL_RESOURCE_RECONCILE_SECONDS: int = Field(default=60, ge=1, description="工具资源核对间隔秒数", examples=[60])
     TOOL_RESOURCE_GRACE_SECONDS: int = Field(default=300, ge=30, description="过期资源清理宽限秒数", examples=[300])
 
@@ -479,8 +477,6 @@ class BaseConfig(BaseSettings):
             tool_call_global_limit=self.TOOL_CALL_GLOBAL_LIMIT,
             tool_call_user_limit=self.TOOL_CALL_USER_LIMIT,
             tool_call_run_limit=self.TOOL_CALL_RUN_LIMIT,
-            tool_preparation_global_limit=self.TOOL_PREPARATION_GLOBAL_LIMIT,
-            tool_preparation_user_limit=self.TOOL_PREPARATION_USER_LIMIT,
             script_result_max_bytes=self.SCRIPT_RESULT_MAX_BYTES,
             script_result_preview_bytes=self.SCRIPT_RESULT_PREVIEW_BYTES,
             session_allow_all=self.MCP_SESSION_ALLOW_ALL,

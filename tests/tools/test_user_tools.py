@@ -66,12 +66,17 @@ async def test_builtin_capabilities_and_script_tool_lifecycle(tmp_path: Path):
         # 非所有者不可见
         assert (await client.get(f"/api/v2/script-tools/{tid}", headers=h2)).status_code == 404
 
+        from app.services.sandbox.script_runner import ScriptEnvironment
+
         # 试运行通过后自动标记 verified=True 且 enabled=True
         fake_backend = AsyncMock()
         fake_backend.aclose = AsyncMock()
         with (
             patch("app.services.tools.user_tools.pin_script_image", new=AsyncMock()),
-            patch("app.services.tools.user_tools.require_script_environment", new=AsyncMock(return_value=None)),
+            patch(
+                "app.services.tools.user_tools.require_script_environment",
+                new=AsyncMock(return_value=ScriptEnvironment(image="y-point-script-sandbox:1")),
+            ),
             patch("app.services.tools.user_tools.get_shared_sandbox_backend", return_value=fake_backend),
             patch("app.services.tools.user_tools.run_script", new=AsyncMock(return_value='{"words": 2}')),
         ):

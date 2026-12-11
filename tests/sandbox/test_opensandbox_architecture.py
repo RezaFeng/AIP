@@ -380,7 +380,7 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
     asyncio.run(scenario())
 
 
-def test_real_bwrap_provider_stateful_python_bash_and_snapshot_roundtrip(tmp_path: Path) -> None:
+def test_real_bwrap_provider_stateless_python_bash_and_snapshot_roundtrip(tmp_path: Path) -> None:
     if shutil.which("bwrap") is None:
         pytest.skip("bwrap 未安装")
 
@@ -428,6 +428,9 @@ def test_real_bwrap_provider_stateful_python_bash_and_snapshot_roundtrip(tmp_pat
 
             b_ro = await inst1.exec_bash("echo nope > /input/nope.txt", timeout_seconds=15)
             assert b_ro.exit_code != 0
+
+            b_ctrl_ro = await inst1.exec_bash("touch /ctrl/pwn", timeout_seconds=15)
+            assert b_ctrl_ro.exit_code != 0
 
             archive = await inst1.export_workspace_tar()
             assert len(archive) > 0
@@ -804,3 +807,312 @@ def test_hibernate_cas_state_and_scope_lock_refcount_cleanup(tmp_path: Path) -> 
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_opensandbox_ensure_pool_is_single_flight_under_concurrency(monkeypatch: pytest.MonkeyPatch) -> None:
+    """并发首次触发 _ensure_pool 时只创建并启动一份 SandboxPoolAsync，防止预热循环泄漏。"""
+    from app.services.sandbox.opensandbox import OpenSandboxBackend
+
+    created_pools: list[object] = []
+
+    class _FakePool:
+        def __init__(self, **kwargs) -> None:
+            self.kwargs = kwargs
+            self.started = 0
+            self.shutdown_calls = 0
+            created_pools.append(self)
+
+        async def start(self) -> None:
+            await asyncio.sleep(0.05)
+            self.started += 1
+
+        async def shutdown(self, *, graceful: bool = False) -> None:
+            self.shutdown_calls += 1
+
+    monkeypatch.setattr("app.services.sandbox.opensandbox.SandboxPoolAsync", _FakePool)
+
+    async def scenario() -> None:
+        backend = OpenSandboxBackend(
+            CodeSandboxSettings(service_url="http://127.0.0.1:18090", warm_pool_max_idle=1),
+            redis_enabled=False,
+        )
+        try:
+            pools = await asyncio.gather(
+                *(backend._ensure_pool(image="y-point-code-sandbox:1", cpus=1.0, memory_mib=512) for _ in range(5))
+            )
+            assert len(created_pools) == 1
+            assert all(p is created_pools[0] for p in pools)
+            assert created_pools[0].started == 1  # type: ignore[attr-defined]
+        finally:
+            await backend.aclose()
+        assert created_pools[0].shutdown_calls == 1  # type: ignore[attr-defined]
+
+    asyncio.run(scenario())
+
+
+def test_hibernate_recovers_stale_hibernating_and_protects_active_non_session_run(tmp_path: Path) -> None:
+    """超时卡在 HIBERNATING 的租约自动自愈回收，且活跃无会话单次运行不被误休眠。"""
+    from app.core.enums.tool import SandboxLeaseState
+
+    async def scenario() -> None:
+        engine, sessions, settings, _art_dir = await _setup_db(tmp_path)
+        backend = _InMemorySandboxBackend()
+        manager = SandboxSessionManager(backend=backend, settings=settings)
+        try:
+            async with sessions.begin() as db:
+                run = await create_run(
+                    db,
+                    1,
+                    input_text="ephemeral active run",
+                    agent_id=1,
+                    session_id=None,
+                    thread_id=None,
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+                claimed = await claim_run(db, run.id)
+
+            handle = await manager.acquire_for_run(sessions, claimed, settings)
+            stale_inst = await backend.create_session_sandbox(scope_key="u1:session:stale-hib", ttl_seconds=60)
+            async with sessions.begin() as db:
+                lease = await db.get(SandboxLease, handle.lease_id)
+                assert lease is not None
+                lease.idle_expires_at = shanghai_now(naive=True) - timedelta(minutes=10)
+
+                stale_row = SandboxLease(
+                    scope_key="u1:session:stale-hib",
+                    owner_id=1,
+                    session_id="s-stale",
+                    provider="opensandbox",
+                    sandbox_id=stale_inst.sandbox_id,
+                    state=SandboxLeaseState.HIBERNATING,
+                    snapshot_storage_key="keep-old-snap",
+                    update_time=shanghai_now(naive=True) - timedelta(minutes=10),
+                )
+                db.add(stale_row)
+                await db.flush()
+                stale_id = stale_row.id
+
+            result = await hibernate_expired_sandboxes(sessions, backend=backend, settings=settings)
+            assert result["skipped_busy"] == 1
+            assert result["recovered_hibernating"] == 1
+            assert stale_inst.destroyed is True
+
+            async with sessions() as db:
+                active_lease = await db.get(SandboxLease, handle.lease_id)
+                assert active_lease is not None and active_lease.state == SandboxLeaseState.ACTIVE
+                recovered = await db.get(SandboxLease, stale_id)
+                assert recovered is not None
+                assert recovered.state == SandboxLeaseState.HIBERNATED
+                assert recovered.sandbox_id is None
+                assert recovered.snapshot_storage_key == "keep-old-snap"
+        finally:
+            await manager.aclose()
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_validate_sandbox_relpath_ssot_rejects_nested_internal_and_prefixed_paths() -> None:
+    """validate_sandbox_relpath 与 grep_kernel 共享 SSOT：拒绝任意层级 .yp-* 与绝对前缀路径。"""
+    from app.services.sandbox.contract import validate_sandbox_relpath
+
+    assert validate_sandbox_relpath("drafts/a.md") == "drafts/a.md"
+    for bad in ("sub/.yp-meta", ".yp-hidden", "/workspace/a.md", "../escape"):
+        with pytest.raises(ValueError):
+            validate_sandbox_relpath(bad)
+
+
+def test_tar_extract_and_yp_fs_preserve_hidden_files_and_reject_absolute_or_internal(tmp_path: Path) -> None:
+    """tar 恢复精确剥离 ./ 前缀：保留 .env，拒绝 /etc/passwd 与 .yp-internal，且支持 copy_read/write_ro/YP_OUT_FILE。"""
+    import io
+    import subprocess
+    import sys
+    import tarfile
+    from app.services.sandbox.contract import extract_safe_tar_gz
+
+    def _make_tar(entries: list[tuple[str, bytes]]) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, data in entries:
+                info = tarfile.TarInfo(name=name)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+        return buf.getvalue()
+
+    ok_tar = _make_tar([("./.env", b"KEY=1\n"), ("./notes/a.txt", b"hi")])
+    assert extract_safe_tar_gz(ok_tar) == {".env": b"KEY=1\n", "notes/a.txt": b"hi"}
+
+    for bad_name in ("/etc/passwd", "./.yp-internal", ".yp-meta", "../escape"):
+        with pytest.raises(ValueError):
+            extract_safe_tar_gz(_make_tar([(bad_name, b"x")]))
+
+    repo_root = Path(__file__).resolve().parents[2]
+    helper = repo_root / "sandbox" / "yp_fs.py"
+    ws = tmp_path / "ws"
+    inp = tmp_path / "inp"
+    skills = tmp_path / "skills"
+    for d in (ws, inp, skills):
+        d.mkdir()
+
+    def _run_out_file(*args: str) -> dict:
+        out_file = tmp_path / f"out-{len(list(tmp_path.glob('out-*')))}.json"
+        subprocess.run(
+            [sys.executable, "-B", str(helper), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+            env={
+                **os.environ,
+                "PYTHONPATH": str(repo_root / "app" / "services" / "sandbox"),
+                "YP_WORKSPACE_ROOT": str(ws),
+                "YP_INPUT_ROOT": str(inp),
+                "YP_SKILLS_ROOT": str(skills),
+                "YP_OUT_FILE": str(out_file),
+            },
+        )
+        return json.loads(out_file.read_text(encoding="utf-8"))
+
+    # write_ro + copy_read + O_NOFOLLOW
+    stage_in = tmp_path / "in.bin"
+    stage_in.write_bytes(b"readonly-payload")
+    assert _run_out_file("write_ro", "input", "brief.txt", str(stage_in))["ok"] is True
+    stage_out = tmp_path / "read.bin"
+    assert _run_out_file("copy_read", "input", "brief.txt", str(stage_out))["ok"] is True
+    assert stage_out.read_bytes() == b"readonly-payload"
+
+    # import_tar preserves .env and rejects /etc/passwd
+    ok_tar_path = tmp_path / "ok.tar.gz"
+    ok_tar_path.write_bytes(ok_tar)
+    assert _run_out_file("import_tar", str(ok_tar_path), "10", "4096")["ok"] is True
+    assert (ws / ".env").read_bytes() == b"KEY=1\n"
+
+    bad_tar_path = tmp_path / "bad.tar.gz"
+    bad_tar_path.write_bytes(_make_tar([("/etc/passwd", b"root:x")]))
+    bad_res = _run_out_file("import_tar", str(bad_tar_path), "10", "4096")
+    assert bad_res["ok"] is False and bad_res["error_type"] == "ValueError"
+
+
+def test_bwrap_aclose_preserves_persistent_workspace_and_validates_sandbox_id(tmp_path: Path) -> None:
+    """LocalBwrapBackend.aclose() 保留持久化会话工作区目录，仅清理临时目录；connect 拒绝非法 sandbox_id。"""
+    from app.services.sandbox.bwrap import LocalBwrapBackend
+
+    async def scenario() -> None:
+        backend = LocalBwrapBackend(CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "sbx")))
+        inst = await backend.create_session_sandbox(scope_key="u1:session:keep", ttl_seconds=60)
+        await inst.write_file("keep.txt", b"do-not-delete")
+        sid = inst.sandbox_id
+        root_dir = inst.root_dir
+        assert await backend.connect_session_sandbox("../../etc") is None
+        assert await backend.connect_session_sandbox("not-a-bwrap-id") is None
+
+        # 停机 aclose 不得删除持久化会话工作区
+        await backend.aclose()
+        assert root_dir.is_dir()
+        assert (root_dir / "workspace" / "keep.txt").read_bytes() == b"do-not-delete"
+
+        # 临时脚本 /app 必须只读
+        code, out, err = await backend.run_ephemeral_command(
+            image="y-point-script-sandbox:1",
+            command=["python", "/app/main.py"],
+            files={
+                "main.py": (
+                    b"import pathlib\n"
+                    b"try:\n"
+                    b"  pathlib.Path('/app/hack.txt').write_text('x')\n"
+                    b"  print('WRITABLE')\n"
+                    b"except OSError:\n"
+                    b"  print('RO-OK')\n"
+                )
+            },
+            stdin_bytes=b"",
+            timeout_seconds=10,
+        )
+        assert code == 0, err
+        assert b"RO-OK" in out
+
+        reconnected = await backend.connect_session_sandbox(sid)
+        assert reconnected is not None
+        assert await reconnected.read_file("keep.txt") == b"do-not-delete"
+        await reconnected.destroy()
+
+    asyncio.run(scenario())
+
+
+def test_hibernate_preserves_active_container_when_export_fails(tmp_path: Path) -> None:
+    """休眠导出快照失败时不得销毁活跃容器，租约必须退回 ACTIVE 并延期重试。"""
+    from app.core.enums.tool import SandboxLeaseState
+    from app.models.run import AgentRun
+    from app.core.enums.run import RunState
+
+    async def scenario() -> None:
+        engine, sessions, settings, _art_dir = await _setup_db(tmp_path)
+        backend = _InMemorySandboxBackend()
+        manager = SandboxSessionManager(backend=backend, settings=settings)
+        try:
+            async with sessions.begin() as db:
+                run = await create_run(
+                    db,
+                    1,
+                    input_text="export fail test",
+                    agent_id=1,
+                    session_id="s-conv",
+                    thread_id="t-conv",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+                claimed = await claim_run(db, run.id)
+
+            handle = await manager.acquire_for_run(sessions, claimed, settings)
+
+            async def _boom_export() -> bytes:
+                raise RuntimeError("S3 unavailable")
+
+            handle.instance.export_workspace_tar = _boom_export  # type: ignore[method-assign]
+
+            async with sessions.begin() as db:
+                db_run = await db.get(AgentRun, claimed.id)
+                assert db_run is not None
+                db_run.state = RunState.COMPLETED
+                lease = await db.get(SandboxLease, handle.lease_id)
+                assert lease is not None
+                lease.idle_expires_at = shanghai_now(naive=True) - timedelta(minutes=5)
+
+            result = await hibernate_expired_sandboxes(sessions, backend=backend, settings=settings)
+            assert result["export_failed"] == 1
+            assert result["hibernated"] == 0
+            assert handle.instance.destroyed is False
+
+            async with sessions() as db:
+                lease = await db.get(SandboxLease, handle.lease_id)
+                assert lease is not None
+                assert lease.state == SandboxLeaseState.ACTIVE
+                assert lease.sandbox_id == handle.instance.sandbox_id
+                assert lease.idle_expires_at is not None and lease.idle_expires_at > shanghai_now(naive=True)
+        finally:
+            await manager.aclose()
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_grep_glob_invalid_regex_bool_query_and_toml_escaping() -> None:
+    """compile_workspace_glob 转换 re.error 为 ValueError，from_dict 拒绝 bool，TOML 渲染安全转义并拒绝换行。"""
+    from app.services.sandbox.grep_kernel import WorkspaceGrepQuery, compile_workspace_glob
+    from ypoint_cli.deployment import _render_opensandbox_toml
+
+    with pytest.raises(ValueError):
+        compile_workspace_glob("[z-a]")
+    with pytest.raises(ValueError):
+        WorkspaceGrepQuery.from_dict({"pattern": "x", "context_lines": True})
+    with pytest.raises(ValueError):
+        WorkspaceGrepQuery.from_dict({"pattern": "x", "max_results": False})
+
+    rendered = _render_opensandbox_toml('key"with"quotes', oci_runtime="runsc")
+    assert 'api_key = "key\\"with\\"quotes"' in rendered
+    with pytest.raises(SystemExit):
+        _render_opensandbox_toml("bad\n[injected]")

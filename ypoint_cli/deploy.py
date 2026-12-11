@@ -334,7 +334,7 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
         print("[3/5] 准备运行镜像", flush=True)
         if args.sandbox:
             ensure_opensandbox_images(root=root)
-            image = config["services"]["api"]["environment"]["SCRIPT_SANDBOX_IMAGE"]
+            image = config["services"]["api"]["environment"].get("SCRIPT_SANDBOX_IMAGE", "y-point-script-sandbox:1")
             code_image = config["services"]["api"]["environment"].get("CODE_SANDBOX_IMAGE", "y-point-code-sandbox:1")
             if not args.skip_build:
                 script_hash = dependency_fingerprint(root, SCRIPT_SANDBOX_INPUTS)

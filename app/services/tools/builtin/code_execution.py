@@ -12,7 +12,7 @@ from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.artifacts.access import normalize_extra_input_ids
 from app.services.sandbox.contract import (
-    MAX_CODE_BYTES,
+    MAX_COMMAND_BYTES,
     SandboxExecResult,
     SandboxInstance,
     validate_sandbox_relpath,
@@ -197,7 +197,7 @@ def bash_execution_tool(context: ToolContext) -> BaseTool:
         ),
     )
     async def execute_bash(
-        command: Annotated[str, Field(description="待执行的非交互式 Bash 命令字符串（最大 64 KiB）")],
+        command: Annotated[str, Field(description="待执行的非交互式 Bash 命令字符串（最大 16 KiB）")],
         cwd: Annotated[str, Field(default="/workspace", description="命令执行工作目录，必须位于 /workspace 内，默认 /workspace")] = "/workspace",
         input_artifact_ids: Annotated[
             list[str] | None,
@@ -210,8 +210,8 @@ def bash_execution_tool(context: ToolContext) -> BaseTool:
     ) -> str:
         if not isinstance(command, str) or not command.strip():
             raise ToolException("待执行的 Bash 命令不能为空")
-        if len(command.encode("utf-8")) > MAX_CODE_BYTES:
-            raise ToolException("Bash 命令不能超过 64 KiB")
+        if len(command.encode("utf-8")) > MAX_COMMAND_BYTES:
+            raise ToolException("Bash 命令不能超过 16 KiB")
         try:
             extra_ids = normalize_extra_input_ids(input_artifact_ids)
         except ValueError as exc:

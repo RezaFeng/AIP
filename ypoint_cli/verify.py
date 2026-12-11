@@ -30,7 +30,7 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
     parser = argparse.ArgumentParser(prog="yp verify-deployment", description=__doc__)
     parser.add_argument("--environment", choices=("local", "staging", "production"), default="local", help="要检查的部署环境，默认 local")
     parser.add_argument("--directory", type=Path, help="私有部署目录，默认 .deployment/<environment>")
-    parser.add_argument("--sandbox", action="store_true", help="使用脚本沙箱覆盖配置，并检查 API/Worker 的真实 Docker 脚本能力")
+    parser.add_argument("--sandbox", action="store_true", help="使用 OpenSandbox 沙箱覆盖配置，并检查 API/Worker 的隔离脚本执行能力")
     parser.add_argument("--restart", action="store_true", help="重新创建 API 并验证代理重新发现；仅在无活跃任务的隔离部署执行")
     args = parser.parse_args(argv)
     directory = (args.directory or root / ".deployment" / args.environment).expanduser().resolve()
@@ -127,17 +127,26 @@ assert 'Noto' in font
     print("迁移结构、专属心跳、日志轮转与请求 ID 追踪通过。")
     if args.sandbox:
         script = """
-import asyncio, json
+import asyncio, dataclasses, json
 from app.core.config import get_config
 from app.services.sandbox.script_runner import run_script
 from app.services.sandbox.sessions import resolve_default_sandbox_backend
 async def exercise():
-    settings = get_config().to_app_settings()
+    raw = get_config().to_app_settings()
+    settings = dataclasses.replace(raw, code_sandbox=dataclasses.replace(raw.code_sandbox, warm_pool_max_idle=0))
     backend = resolve_default_sandbox_backend(settings)
     try:
         source = 'import json,sys; value=json.load(sys.stdin); print(json.dumps({"answer":value["value"]+1}))'
         result = await run_script('python', source, {'value': 41}, 10, settings=settings.script_sandbox, sandbox_backend=backend)
         assert json.loads(result) == {'answer': 42}
+        inst = await backend.create_session_sandbox(scope_key='verify-probe', ttl_seconds=120)
+        try:
+            await inst.write_file('probe.txt', b'verify-ok')
+            assert await inst.read_file('probe.txt') == b'verify-ok'
+            py = await inst.exec_python("from pathlib import Path; print(Path('probe.txt').read_text())", timeout_seconds=15)
+            assert py.exit_code == 0 and 'verify-ok' in py.stdout
+        finally:
+            await inst.destroy()
     finally:
         await backend.aclose()
 asyncio.run(exercise())

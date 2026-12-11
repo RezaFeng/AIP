@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import re
 import shlex
@@ -16,7 +17,12 @@ from opensandbox._async_pool_store import InMemoryAsyncPoolStateStore
 from opensandbox.async_redis_pool_store import AsyncRedisPoolStateStore
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import SandboxApiException, SandboxException
-from opensandbox.models.execd import Execution, RunCommandOpts
+from opensandbox.models.execd import (
+    Execution,
+    ExecutionHandlers,
+    RunCommandOpts,
+    _format_output_messages,
+)
 from opensandbox.models.filesystem import DirectoryListEntry, SearchEntry, WriteEntry
 from opensandbox.models.sandboxes import NetworkPolicy, NetworkRule
 from opensandbox.pool_async import SandboxPoolAsync
@@ -60,11 +66,19 @@ def _parse_service_url(service_url: str) -> tuple[str, str]:
 
 
 def _format_execution_streams(execution: Execution) -> tuple[int, str, str]:
-    stdout_parts = [item.text for item in execution.logs.stdout if item.text is not None]
+    stdout_parts: list[str] = []
+    stdout_text = _format_output_messages(execution.logs.stdout, preserve_fragments=False)
+    if stdout_text:
+        stdout_parts.append(stdout_text)
     for res in execution.result:
         if getattr(res, "text", None):
-            stdout_parts.append(str(res.text))
-    stderr_parts = [item.text for item in execution.logs.stderr if item.text is not None]
+            stdout_parts.append(str(res.text).rstrip("\n"))
+
+    stderr_parts: list[str] = []
+    stderr_text = _format_output_messages(execution.logs.stderr, preserve_fragments=False)
+    if stderr_text:
+        stderr_parts.append(stderr_text)
+
     exit_code = 0
     if execution.error is not None:
         tb = "\n".join(execution.error.traceback or ())
@@ -94,31 +108,66 @@ def _entry_mtime_ns(entry: object) -> int:
     return int(modified_at.timestamp() * 1_000_000_000)
 
 
-def _pool_slug(image: str, cpus: float, memory_mib: int) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", image).strip("-").lower()[-32:] or "sandbox"
-    return f"y-point-{cleaned}-{str(cpus).replace('.', 'p')}-{memory_mib}mi"
+def _pool_slug(
+    image: str,
+    cpus: float,
+    memory_mib: int,
+    *,
+    network_deny: bool,
+    service_url: str,
+) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", image).strip("-").lower()[-24:] or "sandbox"
+    digest = hashlib.sha256(f"{image}|{cpus}|{memory_mib}|{network_deny}|{service_url}".encode("utf-8")).hexdigest()[:8]
+    return f"y-point-{cleaned}-{digest}"
+
+
+def _rewrite_entrypoint_command(command: list[str], work_dir: str) -> list[str]:
+    """仅重写解释器后的脚本入口路径（/app/...），不触碰用户业务命令行参数。"""
+    rewritten = list(command)
+    for idx, part in enumerate(rewritten):
+        if idx > 2:
+            break
+        if part.startswith("/app/"):
+            rewritten[idx] = f"{work_dir}/{part.removeprefix('/app/')}"
+            break
+    return rewritten
+
+
+async def _run_command_with_interrupt(
+    sandbox: Sandbox,
+    command: str,
+    *,
+    opts: RunCommandOpts,
+    wait_timeout: int,
+) -> Execution:
+    exec_id_holder: list[str | None] = [None]
+
+    async def _on_init(init_event: Any) -> None:
+        exec_id = getattr(init_event, "id", None)
+        if exec_id:
+            exec_id_holder[0] = str(exec_id)
+
+    try:
+        return await asyncio.wait_for(
+            sandbox.commands.run(
+                command,
+                opts=opts,
+                handlers=ExecutionHandlers(on_init=_on_init),
+            ),
+            timeout=wait_timeout,
+        )
+    except (TimeoutError, asyncio.CancelledError):
+        exec_id = exec_id_holder[0]
+        if exec_id:
+            with suppress(Exception):
+                await asyncio.wait_for(sandbox.commands.interrupt(exec_id), timeout=2)
+        raise
 
 
 class OpenSandboxInstance:
     def __init__(self, sandbox: Sandbox) -> None:
         self._sandbox = sandbox
         self.sandbox_id = sandbox.id
-
-    async def _run_helper_cmd(
-        self,
-        command: str,
-        *,
-        timeout_seconds: int = 30,
-        envs: dict[str, str] | None = None,
-    ) -> Execution:
-        return await self._sandbox.commands.run(
-            command,
-            opts=RunCommandOpts(
-                working_directory="/workspace",
-                timeout=timedelta(seconds=timeout_seconds),
-                envs=envs or None,
-            ),
-        )
 
     async def _run_fs_helper(
         self,
@@ -129,19 +178,37 @@ class OpenSandboxInstance:
         timeout_seconds: int = 30,
     ) -> dict[str, Any]:
         cmdline = shlex.join(["python", "-B", SANDBOX_FS_HELPER, subcmd, *args])
+        out_path = f"/tmp/.yp-out-{uuid4().hex}.json"
+        merged_envs = {**(envs or {}), "YP_OUT_FILE": out_path}
         try:
-            execution = await self._run_helper_cmd(cmdline, timeout_seconds=timeout_seconds, envs=envs)
+            execution = await _run_command_with_interrupt(
+                self._sandbox,
+                cmdline,
+                opts=RunCommandOpts(
+                    working_directory="/workspace",
+                    timeout=timedelta(seconds=timeout_seconds),
+                    envs=merged_envs,
+                ),
+                wait_timeout=timeout_seconds + 2,
+            )
+            exit_code, _, raw_err = _format_execution_streams(execution)
+            if exit_code != 0:
+                raise SandboxExecutionError(
+                    RunCallFailure.REMOTE_ERROR,
+                    f"{action_label}失败：{raw_err.strip() or f'exit={exit_code}'}",
+                )
+            raw_bytes = await self._sandbox.files.read_bytes(out_path)
         except SandboxException as exc:
             raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"{action_label}失败：{exc}") from None
-        exit_code, raw_out, raw_err = _format_execution_streams(execution)
-        if exit_code != 0 or not raw_out.strip():
-            raise SandboxExecutionError(
-                RunCallFailure.REMOTE_ERROR,
-                f"{action_label}失败：{raw_err.strip() or '空返回'}",
-            )
+        finally:
+            with suppress(Exception):
+                await self._sandbox.files.delete_files([out_path])
+
+        if not raw_bytes:
+            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"{action_label}失败：空返回")
         try:
-            payload = json.loads(raw_out)
-        except json.JSONDecodeError as exc:
+            payload = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"{action_label}输出无法解析：{exc}") from None
         if not payload.get("ok"):
             message = str(payload.get("message") or f"{action_label}失败")
@@ -164,15 +231,14 @@ class OpenSandboxInstance:
         cell_path = f"/tmp/.yp-cell-{uuid4().hex}.py"
         try:
             await self._sandbox.files.write_file(cell_path, code.encode("utf-8"), mode=600)
-            execution = await asyncio.wait_for(
-                self._sandbox.commands.run(
-                    shlex.join(["python", "-B", cell_path]),
-                    opts=RunCommandOpts(
-                        working_directory="/workspace",
-                        timeout=timedelta(seconds=timeout_seconds),
-                    ),
+            execution = await _run_command_with_interrupt(
+                self._sandbox,
+                shlex.join(["python", "-B", cell_path]),
+                opts=RunCommandOpts(
+                    working_directory="/workspace",
+                    timeout=timedelta(seconds=timeout_seconds),
                 ),
-                timeout=timeout_seconds + 2,
+                wait_timeout=timeout_seconds + 2,
             )
         except TimeoutError:
             raise
@@ -209,26 +275,24 @@ class OpenSandboxInstance:
         if timeout_seconds <= 0:
             raise ValueError("命令执行超时配置无效")
         safe_cwd = "/workspace"
-        if cwd and cwd.strip() != "/workspace":
-            cleaned_cwd = cwd.strip()
+        cleaned_cwd = (cwd or "/workspace").strip()
+        if cleaned_cwd and cleaned_cwd not in {".", "/workspace", "/workspace/"}:
             if cleaned_cwd.startswith("/workspace/"):
                 rel = validate_sandbox_relpath(cleaned_cwd.removeprefix("/workspace/"))
-                safe_cwd = f"/workspace/{rel}"
             else:
                 rel = validate_sandbox_relpath(cleaned_cwd)
-                safe_cwd = f"/workspace/{rel}"
+            safe_cwd = f"/workspace/{rel}"
         started = time.perf_counter()
         try:
-            execution = await asyncio.wait_for(
-                self._sandbox.commands.run(
-                    command,
-                    opts=RunCommandOpts(
-                        working_directory=safe_cwd,
-                        timeout=timedelta(seconds=timeout_seconds),
-                        envs=env or None,
-                    ),
+            execution = await _run_command_with_interrupt(
+                self._sandbox,
+                command,
+                opts=RunCommandOpts(
+                    working_directory=safe_cwd,
+                    timeout=timedelta(seconds=timeout_seconds),
+                    envs=env or None,
                 ),
-                timeout=timeout_seconds + 2,
+                wait_timeout=timeout_seconds + 2,
             )
         except TimeoutError:
             raise
@@ -270,13 +334,32 @@ class OpenSandboxInstance:
             with suppress(Exception):
                 await self._sandbox.files.delete_files([stage_path])
 
+    async def _atomic_read(self, root_name: str, clean_rel: str, *, action_label: str) -> bytes:
+        stage_path = f"/tmp/.yp-read-{uuid4().hex}"
+        try:
+            await self._run_fs_helper("copy_read", root_name, clean_rel, stage_path, action_label=action_label)
+            return await self._sandbox.files.read_bytes(stage_path)
+        except SandboxException as exc:
+            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"{action_label}失败：{exc}") from None
+        finally:
+            with suppress(Exception):
+                await self._sandbox.files.delete_files([stage_path])
+
+    async def _atomic_write_ro(self, root_name: str, clean_rel: str, data: bytes, *, action_label: str) -> int:
+        stage_path = f"/tmp/.yp-stage-{uuid4().hex}"
+        try:
+            await self._sandbox.files.write_file(stage_path, data, mode=600)
+            payload = await self._run_fs_helper("write_ro", root_name, clean_rel, stage_path, action_label=action_label)
+            return int(payload["byte_size"])
+        except SandboxException as exc:
+            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"{action_label}失败：{exc}") from None
+        finally:
+            with suppress(Exception):
+                await self._sandbox.files.delete_files([stage_path])
+
     async def read_file(self, rel_path: str) -> bytes:
         clean = validate_sandbox_relpath(rel_path)
-        await self._run_fs_helper("check_read", "workspace", clean, action_label="沙箱读取文件")
-        try:
-            return await self._sandbox.files.read_bytes(f"/workspace/{clean}")
-        except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱读取文件失败：{exc}") from None
+        return await self._atomic_read("workspace", clean, action_label="沙箱读取文件")
 
     async def delete_file(self, rel_path: str) -> None:
         clean = validate_sandbox_relpath(rel_path)
@@ -334,19 +417,11 @@ class OpenSandboxInstance:
 
     async def write_input_file(self, filename: str, data: bytes) -> int:
         clean = validate_input_filename(filename)
-        full_path = f"/input/{clean}"
-        with suppress(Exception):
-            await self._sandbox.files.delete_files([full_path])
-        await self._sandbox.files.write_file(full_path, data, mode=444)
-        return len(data)
+        return await self._atomic_write_ro("input", clean, data, action_label="沙箱写入输入文件")
 
     async def read_input_file(self, filename: str) -> bytes:
         clean = validate_input_filename(filename)
-        await self._run_fs_helper("check_read", "input", clean, action_label="沙箱读取输入文件")
-        try:
-            return await self._sandbox.files.read_bytes(f"/input/{clean}")
-        except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱读取输入文件失败：{exc}") from None
+        return await self._atomic_read("input", clean, action_label="沙箱读取输入文件")
 
     async def delete_input_file(self, filename: str) -> None:
         clean = validate_input_filename(filename)
@@ -371,22 +446,11 @@ class OpenSandboxInstance:
 
     async def write_skill_file(self, rel_path: str, data: bytes) -> int:
         clean = validate_skill_relpath(rel_path)
-        full_path = f"/skills/{clean}"
-        parent = str(Path(full_path).parent)
-        if parent != "/skills":
-            await self._sandbox.files.create_directories([WriteEntry(path=parent, mode=755)])
-        with suppress(Exception):
-            await self._sandbox.files.delete_files([full_path])
-        await self._sandbox.files.write_file(full_path, data, mode=444)
-        return len(data)
+        return await self._atomic_write_ro("skills", clean, data, action_label="沙箱写入技能文件")
 
     async def read_skill_file(self, rel_path: str) -> bytes:
         clean = validate_skill_relpath(rel_path)
-        await self._run_fs_helper("check_read", "skills", clean, action_label="沙箱读取技能文件")
-        try:
-            return await self._sandbox.files.read_bytes(f"/skills/{clean}")
-        except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱读取技能文件失败：{exc}") from None
+        return await self._atomic_read("skills", clean, action_label="沙箱读取技能文件")
 
     async def delete_skill_file(self, rel_path: str) -> None:
         clean = validate_skill_relpath(rel_path)
@@ -452,6 +516,11 @@ class OpenSandboxInstance:
     async def renew(self, ttl_seconds: int) -> None:
         await self._sandbox.renew(timedelta(seconds=max(60, ttl_seconds)))
 
+    async def close_client(self) -> None:
+        """仅关闭本地 HTTP 客户端连接池，保留远端会话容器。"""
+        with suppress(Exception):
+            await self._sandbox.close()
+
     async def destroy(self) -> None:
         with suppress(Exception):
             await self._sandbox.kill()
@@ -462,7 +531,13 @@ class OpenSandboxInstance:
 class OpenSandboxBackend:
     backend_name = "opensandbox"
 
-    def __init__(self, settings: CodeSandboxSettings, *, redis_enabled: bool = False) -> None:
+    def __init__(
+        self,
+        settings: CodeSandboxSettings,
+        *,
+        redis_enabled: bool = False,
+        script_image: str = "",
+    ) -> None:
         self._settings = settings
         self._redis_enabled = redis_enabled
         protocol, domain = _parse_service_url(settings.service_url)
@@ -472,7 +547,13 @@ class OpenSandboxBackend:
             protocol=protocol,
             request_timeout=timedelta(seconds=60),
         )
+        # 仅对主代码沙箱与当前脚本沙箱两个主镜像启用常驻预热池，历史固定镜像直连按需创建
+        self._primary_pool_images = frozenset(
+            img for img in (settings.image.strip(), script_image.strip()) if img
+        )
         self._pools: dict[tuple[str, str, str], SandboxPoolAsync] = {}
+        self._pool_is_in_memory: dict[tuple[str, str, str], bool] = {}
+        self._pool_init_lock = asyncio.Lock()
 
     def _network_policy(self, allowed_egress_hosts: tuple[str, ...] = ()) -> NetworkPolicy | None:
         if not self._settings.enable_network_deny_policy and not allowed_egress_hosts:
@@ -504,34 +585,45 @@ class OpenSandboxBackend:
             network_policy=self._network_policy(allowed_egress_hosts),
         )
 
-    async def _build_pool_state_store(self):
+    async def _build_pool_state_store(self) -> tuple[Any, bool]:
         if self._redis_enabled:
             try:
                 redis = await get_redis_pool()
-                return AsyncRedisPoolStateStore(redis=redis, key_prefix="ypoint:opensandbox:pool")
+                return AsyncRedisPoolStateStore(redis=redis, key_prefix="ypoint:opensandbox:pool"), False
             except Exception as exc:
                 logger.warning("OpenSandbox Redis 预热池状态存储不可用，降级为进程内状态存储：{}", type(exc).__name__)
-        return InMemoryAsyncPoolStateStore()
+        return InMemoryAsyncPoolStateStore(), True
 
     async def _ensure_pool(self, *, image: str, cpus: float, memory_mib: int) -> SandboxPoolAsync | None:
-        if self._settings.warm_pool_max_idle <= 0:
+        if self._settings.warm_pool_max_idle <= 0 or image not in self._primary_pool_images:
             return None
         key = (image, str(cpus), f"{memory_mib}Mi")
         pool = self._pools.get(key)
         if pool is not None:
             return pool
-        state_store = await self._build_pool_state_store()
-        pool = SandboxPoolAsync(
-            pool_name=_pool_slug(image, cpus, memory_mib),
-            max_idle=self._settings.warm_pool_max_idle,
-            state_store=state_store,
-            connection_config=self._connection_config,
-            creation_spec=self._creation_spec(image=image, cpus=cpus, memory_mib=memory_mib),
-            idle_timeout=timedelta(seconds=max(300, self._settings.idle_ttl_seconds)),
-        )
-        await pool.start()
-        self._pools[key] = pool
-        return pool
+        async with self._pool_init_lock:
+            pool = self._pools.get(key)
+            if pool is not None:
+                return pool
+            state_store, is_in_memory = await self._build_pool_state_store()
+            pool = SandboxPoolAsync(
+                pool_name=_pool_slug(
+                    image,
+                    cpus,
+                    memory_mib,
+                    network_deny=self._settings.enable_network_deny_policy,
+                    service_url=self._settings.service_url,
+                ),
+                max_idle=self._settings.warm_pool_max_idle,
+                state_store=state_store,
+                connection_config=self._connection_config,
+                creation_spec=self._creation_spec(image=image, cpus=cpus, memory_mib=memory_mib),
+                idle_timeout=timedelta(seconds=max(300, self._settings.idle_ttl_seconds)),
+            )
+            await pool.start()
+            self._pools[key] = pool
+            self._pool_is_in_memory[key] = is_in_memory
+            return pool
 
     async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int) -> OpenSandboxInstance:
         timeout = timedelta(seconds=max(120, ttl_seconds))
@@ -572,12 +664,14 @@ class OpenSandboxBackend:
                 ]
             )
             return OpenSandboxInstance(sandbox)
-        except Exception as exc:
+        except BaseException as exc:
             if sandbox is not None:
                 with suppress(Exception):
                     await sandbox.kill()
                 with suppress(Exception):
                     await sandbox.close()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise SandboxConfigurationError(f"独立 OpenSandbox 会话沙箱创建失败：{exc}") from None
 
     async def connect_session_sandbox(self, sandbox_id: str) -> OpenSandboxInstance | None:
@@ -609,73 +703,93 @@ class OpenSandboxBackend:
         eff_cpus = cpus if cpus is not None else self._settings.cpus
         eff_memory = memory_mib if memory_mib is not None else self._settings.memory_mib
         timeout = timedelta(seconds=max(60, timeout_seconds + 30))
-        pool = (
-            await self._ensure_pool(image=image, cpus=eff_cpus, memory_mib=eff_memory)
-            if not allowed_egress_hosts
-            else None
-        )
-        if pool is not None:
-            sandbox = await pool.acquire(
-                sandbox_timeout=timeout,
-                policy=AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE,
-            )
-        else:
-            spec = self._creation_spec(
-                image=image,
-                cpus=eff_cpus,
-                memory_mib=eff_memory,
-                allowed_egress_hosts=allowed_egress_hosts,
-                env=env,
-            )
-            sandbox = await Sandbox.create(
-                spec.image,
-                entrypoint=spec.entrypoint,
-                resource=spec.resource,
-                env=spec.env,
-                network_policy=spec.network_policy,
-                timeout=timeout,
-                ready_timeout=timedelta(seconds=30),
-                connection_config=self._connection_config,
-            )
+        sandbox: Sandbox | None = None
         try:
+            pool = (
+                await self._ensure_pool(image=image, cpus=eff_cpus, memory_mib=eff_memory)
+                if not allowed_egress_hosts
+                else None
+            )
+            if pool is not None:
+                sandbox = await pool.acquire(
+                    sandbox_timeout=timeout,
+                    policy=AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE,
+                )
+            else:
+                spec = self._creation_spec(
+                    image=image,
+                    cpus=eff_cpus,
+                    memory_mib=eff_memory,
+                    allowed_egress_hosts=allowed_egress_hosts,
+                    env=env,
+                )
+                sandbox = await Sandbox.create(
+                    spec.image,
+                    entrypoint=spec.entrypoint,
+                    resource=spec.resource,
+                    env=spec.env,
+                    network_policy=spec.network_policy,
+                    timeout=timeout,
+                    ready_timeout=timedelta(seconds=30),
+                    connection_config=self._connection_config,
+                )
             work_dir = f"/tmp/yp-app-{uuid4().hex}"
             unique_dirs: set[str] = {work_dir}
             write_entries: list[WriteEntry] = []
             for rel, raw in files.items():
-                clean = rel.lstrip("/")
-                if clean.startswith("app/"):
-                    clean = clean.removeprefix("app/")
-                target = f"{work_dir}/{clean}"
+                cleaned = rel.removeprefix("/app/").removeprefix("app/")
+                safe_rel = validate_sandbox_relpath(cleaned)
+                target = f"{work_dir}/{safe_rel}"
                 unique_dirs.add(str(Path(target).parent))
-                write_entries.append(WriteEntry(path=target, data=raw, mode=644))
+                write_entries.append(WriteEntry(path=target, data=raw, mode=444))
             await sandbox.files.create_directories([WriteEntry(path=d, mode=755) for d in sorted(unique_dirs)])
             stdin_path = f"/tmp/.yp-stdin-{uuid4().hex}"
+            stdout_path = f"/tmp/.yp-stdout-{uuid4().hex}"
+            stderr_path = f"/tmp/.yp-stderr-{uuid4().hex}"
             write_entries.append(WriteEntry(path=stdin_path, data=stdin_bytes, mode=600))
             await sandbox.files.write_files(write_entries)
-            rewritten = [part.replace("/app/", f"{work_dir}/") for part in command]
-            cmdline = " ".join(shlex.quote(part) for part in rewritten) + f" < {stdin_path}"
-            execution = await asyncio.wait_for(
-                sandbox.commands.run(
-                    cmdline,
-                    opts=RunCommandOpts(
-                        working_directory=work_dir,
-                        timeout=timedelta(seconds=timeout_seconds),
-                        envs=env or None,
-                    ),
-                ),
-                timeout=timeout_seconds + 2,
+            rewritten = _rewrite_entrypoint_command(command, work_dir)
+            cmdline = (
+                f"{shlex.join(rewritten)} < {shlex.quote(stdin_path)} "
+                f"> {shlex.quote(stdout_path)} 2> {shlex.quote(stderr_path)}"
             )
-            exit_code, stdout, stderr = _format_execution_streams(execution)
-            return exit_code, stdout.encode("utf-8", errors="replace"), stderr.encode("utf-8", errors="replace")
+            execution = await _run_command_with_interrupt(
+                sandbox,
+                cmdline,
+                opts=RunCommandOpts(
+                    working_directory=work_dir,
+                    timeout=timedelta(seconds=timeout_seconds),
+                    envs=env or None,
+                ),
+                wait_timeout=timeout_seconds + 2,
+            )
+            exit_code, _, _ = _format_execution_streams(execution)
+            raw_out = b""
+            raw_err = b""
+            with suppress(Exception):
+                raw_out = await sandbox.files.read_bytes(stdout_path)
+            with suppress(Exception):
+                raw_err = await sandbox.files.read_bytes(stderr_path)
+            return exit_code, raw_out, raw_err
+        except TimeoutError:
+            raise
+        except SandboxException as exc:
+            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"脚本沙箱执行失败：{exc}") from None
         finally:
-            with suppress(Exception):
-                await sandbox.kill()
-            with suppress(Exception):
-                await sandbox.close()
+            if sandbox is not None:
+                with suppress(Exception):
+                    await sandbox.kill()
+                with suppress(Exception):
+                    await sandbox.close()
 
     async def aclose(self) -> None:
-        pools = list(self._pools.values())
-        self._pools.clear()
-        for pool in pools:
+        async with self._pool_init_lock:
+            entries = [(key, pool, self._pool_is_in_memory.get(key, False)) for key, pool in self._pools.items()]
+            self._pools.clear()
+            self._pool_is_in_memory.clear()
+        for _, pool, is_in_memory in entries:
+            if is_in_memory:
+                with suppress(Exception):
+                    await pool.release_all_idle_parallel()
             with suppress(Exception):
                 await pool.shutdown(graceful=False)

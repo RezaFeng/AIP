@@ -8,6 +8,7 @@
 import argparse
 import base64
 from ipaddress import IPv4Address
+import json
 import os
 import secrets
 import shlex
@@ -100,12 +101,18 @@ def redis_configuration(directory: Path, previous: dict[str, str], application: 
     return path, password
 
 
+def _toml_str(value: str, *, field_name: str) -> str:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise SystemExit(f"{field_name} 不允许包含换行或控制字符")
+    return json.dumps(value, ensure_ascii=False)
+
+
 def _render_opensandbox_toml(api_key: str, *, oci_runtime: str = "") -> str:
     lines = [
         "[server]",
         'host = "0.0.0.0"',
         "port = 8090",
-        f'api_key = "{api_key}"',
+        f"api_key = {_toml_str(api_key, field_name='SANDBOX_SERVICE_API_KEY')}",
         "max_sandbox_timeout_seconds = 86400",
         "",
         "[log]",
@@ -137,8 +144,8 @@ def _render_opensandbox_toml(api_key: str, *, oci_runtime: str = "") -> str:
         lines.extend(
             [
                 "[secure_runtime]",
-                f'type = "{runtime_type}"',
-                f'docker_runtime = "{clean_oci}"',
+                f"type = {_toml_str(runtime_type, field_name='SANDBOX_OCI_RUNTIME')}",
+                f"docker_runtime = {_toml_str(clean_oci, field_name='SANDBOX_OCI_RUNTIME')}",
                 "",
             ]
         )
@@ -199,7 +206,7 @@ def initialize(args: argparse.Namespace, directory: Path, *, root: Path = ROOT) 
     redis_path, redis_password = redis_configuration(directory, previous, application)
     uid = args.uid if args.uid is not None else int(previous.get("YPOINT_UID", os.getuid() or 10001))
     gid = args.gid if args.gid is not None else int(previous.get("YPOINT_GID", os.getgid() if os.getuid() else 10001))
-    directories = [directory, data, data / "runtime", data / "artifacts", data / "tool-environments", data / "tool-sandbox"]
+    directories = [directory, data, data / "runtime", data / "artifacts", data / "tool-sandbox"]
     if https:
         directories.append(tls)
     for path in directories:
@@ -270,6 +277,8 @@ def initialize(args: argparse.Namespace, directory: Path, *, root: Path = ROOT) 
             app_updates["SANDBOX_SERVICE_URL"] = "http://sandbox:8090"
         if not application.get("CODE_SANDBOX_IMAGE"):
             app_updates["CODE_SANDBOX_IMAGE"] = "y-point-code-sandbox:1"
+        if not application.get("SCRIPT_SANDBOX_IMAGE"):
+            app_updates["SCRIPT_SANDBOX_IMAGE"] = "y-point-script-sandbox:1"
         for key, value in (("YPOINT_BIND_IP", args.bind_ip), ("YPOINT_HTTP_PORT", args.http_port), ("YPOINT_HTTPS_PORT", args.https_port)):
             if value is not None:
                 compose_updates[key] = f"'{value}'"
@@ -359,7 +368,7 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
         "--environment", choices=("local", "staging", "production"), default="local", help="local / staging / production；默认 local，各环境配置独立"
     )
     parser.add_argument("--directory", type=Path, help="私有部署目录，默认 .deployment/<environment>")
-    parser.add_argument("--sandbox", action="store_true", help="显式允许 API/worker 管理本机 Docker")
+    parser.add_argument("--sandbox", action="store_true", help="显式启用独立 OpenSandbox 沙箱服务")
     if command == "init":
         parser.add_argument("--uid", type=int, help="init：私有文件和数据目录的容器用户 UID；默认当前用户")
         parser.add_argument("--gid", type=int, help="init：私有文件和数据目录的容器用户 GID；默认当前用户组")

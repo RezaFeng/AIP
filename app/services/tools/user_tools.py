@@ -774,7 +774,7 @@ class ScriptToolSource:
                         timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=selected.kind, settings=active_settings)
                 validate_tool_arguments(selected_version.input_schema, arguments)
                 language, source = selected_version.script_language, selected_version.source_code
-                environment = await require_script_environment(selected_version, settings=active_settings.script_sandbox)
+                environment = await require_script_environment(selected_version)
             except (ToolArgumentsError, ToolNotSentError):
                 raise
             except asyncio.CancelledError as exc:
@@ -783,14 +783,13 @@ class ScriptToolSource:
             except Exception as exc:
                 raise ToolNotSentError("工具执行前核对失败，业务调用尚未发送") from exc
 
-            options = {"environment": environment} if environment is not None else {}
             try:
                 output = await run_script(
                     language,
                     source,
                     arguments,
                     timeout,
-                    **options,
+                    environment=environment,
                     settings=active_settings.script_sandbox,
                     sandbox_backend=source_context.sandbox_manager.backend if source_context.sandbox_manager is not None else None,
                 )
@@ -1143,9 +1142,8 @@ async def test_user_tool(
     try:
         sandbox_settings = app_settings.script_sandbox
         Draft202012Validator(version.input_schema).validate(arguments)
-        await pin_script_image(db, version, settings=sandbox_settings)
-        environment = await require_script_environment(version, settings=sandbox_settings)
-        options = {"environment": environment} if environment is not None else {}
+        await pin_script_image(db, version, settings=sandbox_settings, commit=False)
+        environment = await require_script_environment(version)
         sessions = async_sessionmaker(db.bind, expire_on_commit=False)
         timeout = sandbox_settings.test_timeout_seconds
         backend = get_shared_sandbox_backend(app_settings)
@@ -1156,11 +1154,11 @@ async def test_user_tool(
                     version.source_code,
                     arguments,
                     timeout,
+                    environment=environment,
                     settings=sandbox_settings,
                     sandbox_backend=backend,
-                    **options,
                 ),
-                timeout=timeout,
+                timeout=timeout + 35,
             )
     except ToolCapacityError as exc:
         raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
@@ -1168,6 +1166,8 @@ async def test_user_tool(
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
     except TimeoutError as exc:
         raise CustomException(status_code=400, custom_code=10005, detail="脚本试运行超时，请减少计算量或联系管理员调整执行时限") from exc
+    except ScriptInputRejected as exc:
+        raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
     except (ValidationError, ValueError, OSError) as exc:
         raise CustomException(status_code=400, custom_code=10005, detail="脚本试运行失败或参数无效") from exc
     tool = await _owned_script_tool(db, tool_id, actor_id, lock=True)
@@ -1212,7 +1212,7 @@ async def retry_user_tool_environment(
         )
         db.add(version)
     elif version.environment_state == ToolEnvironmentState.FAILED:
-        version.environment_state = ToolEnvironmentState.PENDING
+        version.environment_state = ToolEnvironmentState.READY if version.requirements else ToolEnvironmentState.NOT_REQUIRED
         version.environment_error_code = None
         version.environment_error_detail = None
     else:

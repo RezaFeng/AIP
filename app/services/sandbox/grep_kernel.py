@@ -22,6 +22,7 @@ BINARY_MAGIC_PREFIXES = (
     b"GIF89a",
 )
 MAX_GREP_TEXT_FILE_BYTES = 2 * 1024 * 1024
+MAX_GREP_PATTERN_CHARS = 512
 MAX_GREP_RESULTS_LIMIT = 200
 DEFAULT_GREP_RESULTS = 50
 MAX_GREP_CONTEXT_LINES = 5
@@ -65,28 +66,35 @@ class WorkspaceGrepQuery:
         root_val: Literal["workspace", "input", "skills"] = (
             "input" if raw_root == "input" else "skills" if raw_root == "skills" else "workspace"
         )
+        raw_ctx = raw.get("context_lines", 0)
+        if type(raw_ctx) is not int:
+            raise ValueError(f"context_lines 须为 0 至 {MAX_GREP_CONTEXT_LINES} 的整数")
+        raw_max = raw.get("max_results", DEFAULT_GREP_RESULTS)
+        if type(raw_max) is not int:
+            raise ValueError(f"max_results 须为 1 至 {MAX_GREP_RESULTS_LIMIT} 的整数")
         return cls(
             pattern=str(raw.get("pattern", "")),
             path=str(raw.get("path", "")),
             include=str(raw.get("include", "")),
             fixed_strings=bool(raw.get("fixed_strings", False)),
             case_sensitive=bool(raw.get("case_sensitive", True)),
-            context_lines=int(raw.get("context_lines", 0)),
+            context_lines=raw_ctx,
             output_mode=str(raw.get("output_mode", "content")),
-            max_results=int(raw.get("max_results", DEFAULT_GREP_RESULTS)),
+            max_results=raw_max,
             root=root_val,
         )
 
 
-def normalize_workspace_relpath(raw_path: str, *, allow_root: bool = False) -> str:
+def normalize_workspace_relpath(raw_path: str, *, allow_root: bool = False, strip_prefix: bool = True) -> str:
     if not isinstance(raw_path, str):
         raise ValueError("path 必须为相对路径字符串")
     normalized = raw_path.strip()
-    if normalized in {"", ".", "/workspace", "/workspace/"}:
+    root_tokens = {"", ".", "/workspace", "/workspace/"} if strip_prefix else {"", "."}
+    if normalized in root_tokens:
         if allow_root:
             return ""
         raise ValueError("path 不能为空，且不能指向工作区根目录")
-    if normalized.startswith("/workspace/"):
+    if strip_prefix and normalized.startswith("/workspace/"):
         normalized = normalized[len("/workspace/") :]
     if (
         not normalized
@@ -104,15 +112,16 @@ def normalize_workspace_relpath(raw_path: str, *, allow_root: bool = False) -> s
     return "/".join(parts)
 
 
-def normalize_input_relpath(raw_path: str, *, allow_root: bool = False) -> str:
+def normalize_input_relpath(raw_path: str, *, allow_root: bool = False, strip_prefix: bool = True) -> str:
     if not isinstance(raw_path, str):
         raise ValueError("path 必须为字符串")
     normalized = raw_path.strip()
-    if normalized in {"", ".", "/input", "/input/"}:
+    root_tokens = {"", ".", "/input", "/input/"} if strip_prefix else {"", "."}
+    if normalized in root_tokens:
         if allow_root:
             return ""
         raise ValueError("path 不能为空，且不能指向 /input 根目录")
-    if normalized.startswith("/input/"):
+    if strip_prefix and normalized.startswith("/input/"):
         normalized = normalized[len("/input/") :]
     if (
         not normalized
@@ -126,15 +135,16 @@ def normalize_input_relpath(raw_path: str, *, allow_root: bool = False) -> str:
     return normalized
 
 
-def normalize_skill_relpath(raw_path: str, *, allow_root: bool = False) -> str:
+def normalize_skill_relpath(raw_path: str, *, allow_root: bool = False, strip_prefix: bool = True) -> str:
     if not isinstance(raw_path, str):
         raise ValueError("path 必须为字符串")
     normalized = raw_path.strip()
-    if normalized in {"", ".", "/skills", "/skills/"}:
+    root_tokens = {"", ".", "/skills", "/skills/"} if strip_prefix else {"", "."}
+    if normalized in root_tokens:
         if allow_root:
             return ""
         raise ValueError("path 不能为空，且不能指向 /skills 根目录")
-    if normalized.startswith("/skills/"):
+    if strip_prefix and normalized.startswith("/skills/"):
         normalized = normalized[len("/skills/") :]
     if (
         not normalized
@@ -290,7 +300,10 @@ def compile_workspace_glob(pattern: str) -> re.Pattern[str]:
             regex_parts.append(f"^{body}$")
         else:
             regex_parts.append(f"^(?:.*/)?{body}$")
-    return re.compile("|".join(regex_parts))
+    try:
+        return re.compile("|".join(regex_parts))
+    except re.error as exc:
+        raise ValueError(f"无效的通配符模式：{exc}") from None
 
 
 def _grep_bytes_items(
@@ -303,6 +316,8 @@ def _grep_bytes_items(
         raise ValueError("root 必须为 workspace、input 或 skills")
     if not isinstance(query.pattern, str) or not query.pattern:
         raise ValueError("pattern 不能为空")
+    if len(query.pattern) > MAX_GREP_PATTERN_CHARS:
+        raise ValueError(f"pattern 长度不能超过 {MAX_GREP_PATTERN_CHARS} 字符")
     if query.output_mode not in VALID_GREP_OUTPUT_MODES:
         raise ValueError("output_mode 必须为 content、files_with_matches 或 count")
     if type(query.context_lines) is not int or not 0 <= query.context_lines <= MAX_GREP_CONTEXT_LINES:
@@ -470,6 +485,7 @@ def _try_rg_candidate_files(
     query: WorkspaceGrepQuery,
     *,
     is_input: bool,
+    explicit_base: str = "",
 ) -> list[tuple[str, int, int, Callable[[], bytes]]] | None:
     rg_bin = shutil.which("rg")
     if not rg_bin:
@@ -489,6 +505,11 @@ def _try_rg_candidate_files(
     ]
     if is_input:
         cmd.extend(["--max-depth", "1"])
+    else:
+        base_parts = set(explicit_base.split("/")) if explicit_base else set()
+        for noise_dir in sorted(DEFAULT_NOISE_DIRS):
+            if noise_dir not in base_parts:
+                cmd.extend(["--glob", f"!{noise_dir}/**"])
     if query.fixed_strings:
         cmd.append("-F")
     if not query.case_sensitive:
@@ -542,6 +563,8 @@ def grep_directory(root_dir: Path, query: WorkspaceGrepQuery) -> dict[str, Any]:
         raise ValueError("root 必须为 workspace、input 或 skills")
     if not isinstance(query.pattern, str) or not query.pattern:
         raise ValueError("pattern 不能为空")
+    if len(query.pattern) > MAX_GREP_PATTERN_CHARS:
+        raise ValueError(f"pattern 长度不能超过 {MAX_GREP_PATTERN_CHARS} 字符")
     flags = 0 if query.case_sensitive else re.IGNORECASE
     raw_pattern = re.escape(query.pattern) if query.fixed_strings else query.pattern
     try:
@@ -589,7 +612,13 @@ def grep_directory(root_dir: Path, query: WorkspaceGrepQuery) -> dict[str, Any]:
             )
         return _grep_bytes_items([], query, base_exists=True)
 
-    rg_candidates = _try_rg_candidate_files(resolved_root, search_target, query, is_input=is_input)
+    rg_candidates = _try_rg_candidate_files(
+        resolved_root,
+        search_target,
+        query,
+        is_input=is_input,
+        explicit_base=base,
+    )
     if rg_candidates is not None:
         return _grep_bytes_items(rg_candidates, query, base_exists=base_exists)
 

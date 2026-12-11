@@ -97,8 +97,6 @@ class RunRuntimeSettings:
     tool_call_global_limit: int = 16
     tool_call_user_limit: int = 4
     tool_call_run_limit: int = 2
-    tool_preparation_global_limit: int = 2
-    tool_preparation_user_limit: int = 1
     script_result_max_bytes: int = 64 * 1024
     script_result_preview_bytes: int = 32768
     session_allow_all: bool = True

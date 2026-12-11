@@ -6,8 +6,8 @@
 """启动容器前校验生产密钥及必要的私有目录，不输出凭据。"""
 
 import os
-import subprocess
 import sys
+from urllib.parse import urlsplit
 import urllib.request
 from pathlib import Path
 
@@ -26,7 +26,7 @@ def main() -> None:
     JWT密钥：长度至少 32 个字符，拒绝指定的示例值
     供应商凭据加密密钥：符合 Fernet 密钥格式
     持久化目录：使用绝对路径，目录能够创建并且可写
-    Docker沙箱：当部署要求启用沙箱时，检查引擎连接、沙箱镜像和依赖代理脚本
+    独立沙箱：当部署要求启用沙箱时，检查 SANDBOX_SERVICE_URL 配置与 OpenSandbox 服务健康状态
     :return:
     """
     config = get_config()
@@ -47,19 +47,18 @@ def main() -> None:
             raise SystemExit("持久化目录不可写，请检查部署 UID/GID 和挂载权限")
     if os.getenv("YPOINT_SANDBOX_REQUIRED") == "1":
         service_url = (config.SANDBOX_SERVICE_URL or "").strip()
-        if service_url:
-            health_url = f"{service_url.rstrip('/')}/health"
-            try:
-                with urllib.request.urlopen(health_url, timeout=10) as resp:
-                    if resp.status != 200:
-                        raise SystemExit(f"独立沙箱服务健康检查失败：{health_url} HTTP {resp.status}")
-            except Exception as exc:
-                raise SystemExit(f"独立沙箱服务不可达：{health_url} ({type(exc).__name__})") from None
-        else:
-            for command in (["docker", "version"], ["docker", "image", "inspect", config.SCRIPT_SANDBOX_IMAGE]):
-                result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
-                if result.returncode:
-                    raise SystemExit("Docker 沙箱不可用：检查 socket 权限及 SCRIPT_SANDBOX_IMAGE 是否已构建")
+        if not service_url:
+            raise SystemExit("独立沙箱服务未配置：请设置 SANDBOX_SERVICE_URL")
+        parsed = urlsplit(service_url)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            raise SystemExit(f"独立沙箱服务地址非法（仅允许 http/https）：{service_url}")
+        health_url = f"{service_url.rstrip('/')}/health"
+        try:
+            with urllib.request.urlopen(health_url, timeout=10) as resp:
+                if resp.status != 200:
+                    raise SystemExit(f"独立沙箱服务健康检查失败：{health_url} HTTP {resp.status}")
+        except Exception as exc:
+            raise SystemExit(f"独立沙箱服务不可达：{health_url} ({type(exc).__name__})") from None
 
 
 if __name__ == "__main__":

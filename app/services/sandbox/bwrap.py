@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import resource
 import shutil
 import stat
@@ -30,7 +31,12 @@ from app.services.sandbox.contract import (
     validate_skill_relpath,
 )
 from app.services.sandbox.grep_kernel import WorkspaceGrepQuery, grep_directory
-from app.services.sandbox.resources import SandboxConfigurationError, remove_tree
+from app.services.sandbox.resources import (
+    SandboxConfigurationError,
+    register_active_bwrap_id,
+    remove_tree,
+    unregister_active_bwrap_id,
+)
 
 
 _FULL_BWRAP_FLAGS = (
@@ -39,8 +45,10 @@ _FULL_BWRAP_FLAGS = (
     "--unshare-uts",
     "--unshare-net",
     "--die-with-parent",
+    "--new-session",
 )
 _CHILD_MAX_NOFILE = 512
+_BWRAP_ID_RE = re.compile(r"^bwrap-[0-9a-f]{32}$")
 
 
 def _probe_bwrap_mode(bwrap_bin: str | None) -> str:
@@ -61,6 +69,7 @@ def _probe_bwrap_mode(bwrap_bin: str | None) -> str:
 
 
 def _make_rlimit_preexec(timeout_seconds: int) -> Callable[[], None]:
+    # 注意：刻意不设 RLIMIT_AS，因 OpenBLAS/PyMuPDF 虚拟内存映射常超过 1 GiB，设低会直接触发 MemoryError
     cpu_limit = max(1, int(timeout_seconds) + 5)
 
     def _apply_limits() -> None:
@@ -99,7 +108,13 @@ class LocalBwrapInstance:
         for d in (self.workspace_dir, self.inputs_dir, self.skills_dir, self.ctrl_dir):
             d.mkdir(mode=0o755, parents=True, exist_ok=True)
 
-    def _wrap_command(self, inner: list[str], *, cwd_inside: str) -> tuple[list[str], dict[str, str]]:
+    def _wrap_command(
+        self,
+        inner: list[str],
+        *,
+        cwd_inside: str,
+        ro_app_dir: Path | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
         env = {
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
             "HOME": "/tmp",
@@ -107,8 +122,6 @@ class LocalBwrapInstance:
             "PYTHONUNBUFFERED": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
             "LANG": "C.UTF-8",
-            "YP_WORKSPACE": "/workspace" if self._bwrap_mode == "full" else str(self.workspace_dir),
-            "YP_CTRL": "/ctrl" if self._bwrap_mode == "full" else str(self.ctrl_dir),
         }
         if self._bwrap_mode != "full" or not self._bwrap_bin:
             return inner, env
@@ -119,6 +132,8 @@ class LocalBwrapInstance:
         venv_prefix = Path(sys.prefix).resolve()
         if venv_prefix.exists() and not any(str(venv_prefix).startswith(p) for p in ("/usr", "/opt")):
             cmd.extend(["--ro-bind", str(venv_prefix), str(venv_prefix)])
+        if ro_app_dir is not None:
+            cmd.extend(["--ro-bind", str(ro_app_dir), "/app"])
         cmd.extend(
             [
                 "--tmpfs",
@@ -136,7 +151,7 @@ class LocalBwrapInstance:
                 "--ro-bind",
                 str(self.skills_dir),
                 "/skills",
-                "--bind",
+                "--ro-bind",
                 str(self.ctrl_dir),
                 "/ctrl",
                 "--chdir",
@@ -175,11 +190,11 @@ class LocalBwrapInstance:
             )
             try:
                 raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
-            except TimeoutError:
+            except (TimeoutError, asyncio.CancelledError):
                 with suppress(ProcessLookupError):
                     proc.kill()
                 with suppress(Exception):
-                    await proc.wait()
+                    await asyncio.wait_for(proc.wait(), timeout=2)
                 raise
         finally:
             with suppress(OSError):
@@ -213,13 +228,15 @@ class LocalBwrapInstance:
         if timeout_seconds <= 0:
             raise ValueError("命令执行超时配置无效")
         rel_cwd = ""
-        if cwd and cwd.strip() != "/workspace":
-            cleaned = cwd.strip()
+        cleaned_cwd = (cwd or "/workspace").strip()
+        if cleaned_cwd and cleaned_cwd not in {".", "/workspace", "/workspace/"}:
             rel_cwd = validate_sandbox_relpath(
-                cleaned.removeprefix("/workspace/") if cleaned.startswith("/workspace/") else cleaned
+                cleaned_cwd.removeprefix("/workspace/") if cleaned_cwd.startswith("/workspace/") else cleaned_cwd
             )
+            host_cwd = self._safe_host_path(rel_cwd)
+        else:
+            host_cwd = self.workspace_dir
         cwd_inside = f"/workspace/{rel_cwd}" if rel_cwd else "/workspace"
-        host_cwd = self.workspace_dir / rel_cwd if rel_cwd else self.workspace_dir
         started = time.perf_counter()
         cmd, proc_env = self._wrap_command(["/bin/bash", "-c", command], cwd_inside=cwd_inside)
         if self._bwrap_mode != "full":
@@ -242,11 +259,11 @@ class LocalBwrapInstance:
         )
         try:
             raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
-        except TimeoutError:
+        except (TimeoutError, asyncio.CancelledError):
             with suppress(ProcessLookupError):
                 proc.kill()
             with suppress(Exception):
-                await proc.wait()
+                await asyncio.wait_for(proc.wait(), timeout=2)
             raise
         duration_ms = max(1, int((time.perf_counter() - started) * 1000))
         exit_code = proc.returncode if proc.returncode is not None else 1
@@ -278,6 +295,8 @@ class LocalBwrapInstance:
     async def write_file(self, rel_path: str, data: bytes, *, append: bool = False) -> int:
         def _do() -> int:
             target = self._safe_host_path(rel_path)
+            if target.is_dir():
+                raise ValueError(f"目标路径已存在同名目录：{rel_path}")
             existing = target.lstat().st_size if target.exists() else 0
             entries = self._list_sync()
             total_bytes = sum(e.byte_size for e in entries)
@@ -558,6 +577,8 @@ class LocalBwrapInstance:
         await asyncio.to_thread(_do)
 
     async def renew(self, ttl_seconds: int) -> None:
+        if not self.root_dir.is_dir():
+            raise FileNotFoundError(f"本地 bwrap 沙箱目录已不存在：{self.sandbox_id}")
         return None
 
     async def destroy(self) -> None:
@@ -574,14 +595,21 @@ class LocalBwrapBackend:
         self._settings = settings
         self._allow_unsafe_fallback = allow_unsafe_fallback
         self._bwrap_bin = shutil.which("bwrap")
-        self._bwrap_mode = _probe_bwrap_mode(self._bwrap_bin)
+        self._bwrap_mode: str | None = None
+        self._probe_lock = asyncio.Lock()
         self._instances: dict[str, LocalBwrapInstance] = {}
+        self._ephemeral_ids: set[str] = set()
 
-    def _ensure_isolation_available(self) -> None:
+    async def _ensure_isolation_available(self) -> str:
+        if self._bwrap_mode is None:
+            async with self._probe_lock:
+                if self._bwrap_mode is None:
+                    self._bwrap_mode = await asyncio.to_thread(_probe_bwrap_mode, self._bwrap_bin)
         if self._bwrap_mode != "full" and not self._allow_unsafe_fallback:
             raise SandboxConfigurationError(
                 "本地 bwrap 完整命名空间隔离不可用（拒绝降级为裸宿主机进程）；请安装或授权 bubblewrap，或切换 OpenSandbox 后端"
             )
+        return self._bwrap_mode
 
     def _base_root(self) -> Path:
         root = resolve_sandbox_root(self._settings.storage_dir) / "bwrap-instances"
@@ -589,31 +617,34 @@ class LocalBwrapBackend:
         return root
 
     async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int) -> LocalBwrapInstance:
-        self._ensure_isolation_available()
+        mode = await self._ensure_isolation_available()
         sid = f"bwrap-{uuid4().hex}"
         root_dir = self._base_root() / sid
         inst = LocalBwrapInstance(
             sid,
             root_dir,
             bwrap_bin=self._bwrap_bin,
-            bwrap_mode=self._bwrap_mode,
+            bwrap_mode=mode,
             registry=self._instances,
         )
         self._instances[sid] = inst
         return inst
 
     async def connect_session_sandbox(self, sandbox_id: str) -> LocalBwrapInstance | None:
-        self._ensure_isolation_available()
+        mode = await self._ensure_isolation_available()
+        if not isinstance(sandbox_id, str) or not _BWRAP_ID_RE.fullmatch(sandbox_id):
+            return None
         inst = self._instances.get(sandbox_id)
         if inst is not None and inst.root_dir.is_dir():
             return inst
-        candidate = self._base_root() / sandbox_id
-        if candidate.is_dir() and not candidate.is_symlink():
+        base = self._base_root().resolve()
+        candidate = base / sandbox_id
+        if candidate.is_dir() and not candidate.is_symlink() and candidate.resolve().is_relative_to(base):
             inst = LocalBwrapInstance(
                 sandbox_id,
                 candidate,
                 bwrap_bin=self._bwrap_bin,
-                bwrap_mode=self._bwrap_mode,
+                bwrap_mode=mode,
                 registry=self._instances,
             )
             self._instances[sandbox_id] = inst
@@ -633,14 +664,19 @@ class LocalBwrapBackend:
         memory_mib: int | None = None,
         cpus: float | None = None,
     ) -> tuple[int, bytes, bytes]:
-        self._ensure_isolation_available()
+        mode = await self._ensure_isolation_available()
         inst = await self.create_session_sandbox(scope_key="ephemeral", ttl_seconds=timeout_seconds)
+        self._ephemeral_ids.add(inst.sandbox_id)
+        register_active_bwrap_id(inst.sandbox_id)
         try:
+            app_dir = inst.root_dir / "app"
+            app_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
             for rel, raw in files.items():
-                clean = rel.lstrip("/")
-                if clean.startswith("app/"):
-                    clean = clean.removeprefix("app/")
-                await inst.write_file(clean, raw)
+                clean = validate_sandbox_relpath(rel.removeprefix("/app/").removeprefix("app/"))
+                target = app_dir / clean
+                target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                target.write_bytes(raw)
+                os.chmod(target, 0o444)
             proc_env = {
                 "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
                 "HOME": "/tmp",
@@ -648,39 +684,51 @@ class LocalBwrapBackend:
                 "PYTHONUNBUFFERED": "1",
                 **(env or {}),
             }
-            rewritten_cmd = [
-                (
-                    sys.executable
-                    if idx == 0 and part == "python" and (inst._bwrap_mode != "full" or shutil.which("python") is None)
-                    else part.replace("/app/", "/workspace/")
-                    if inst._bwrap_mode == "full"
-                    else part.replace("/app/", f"{inst.workspace_dir}/")
-                )
-                for idx, part in enumerate(command)
-            ]
-            wrapped, merged_env = inst._wrap_command(rewritten_cmd, cwd_inside="/workspace")
+            rewritten_cmd = list(command)
+            if rewritten_cmd and rewritten_cmd[0] == "python" and (mode != "full" or shutil.which("python") is None):
+                rewritten_cmd[0] = sys.executable
+            if mode != "full":
+                for idx, part in enumerate(rewritten_cmd):
+                    if idx > 2:
+                        break
+                    if part.startswith("/app/"):
+                        rewritten_cmd[idx] = str(app_dir / part.removeprefix("/app/"))
+                        break
+            wrapped, merged_env = inst._wrap_command(
+                rewritten_cmd,
+                cwd_inside="/workspace",
+                ro_app_dir=app_dir if mode == "full" else None,
+            )
             merged_env.update(proc_env)
             proc = await asyncio.create_subprocess_exec(
                 *wrapped,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=None if inst._bwrap_mode == "full" else str(inst.workspace_dir),
+                cwd=None if mode == "full" else str(inst.workspace_dir),
                 env=merged_env,
                 preexec_fn=_make_rlimit_preexec(timeout_seconds),
             )
             try:
                 stdout, stderr = await asyncio.wait_for(proc.communicate(stdin_bytes), timeout=timeout_seconds)
-            except TimeoutError:
+            except (TimeoutError, asyncio.CancelledError):
                 with suppress(ProcessLookupError):
                     proc.kill()
                 with suppress(Exception):
-                    await proc.wait()
+                    await asyncio.wait_for(proc.wait(), timeout=2)
                 raise
             return (proc.returncode if proc.returncode is not None else 1), stdout, stderr
         finally:
+            self._ephemeral_ids.discard(inst.sandbox_id)
+            unregister_active_bwrap_id(inst.sandbox_id)
             await inst.destroy()
 
     async def aclose(self) -> None:
-        for inst in list(self._instances.values()):
-            await inst.destroy()
+        # 仅销毁临时运行目录，保留持久化会话目录（由休眠/销毁租约流程按 DB 状态回收）
+        for sid in list(self._ephemeral_ids):
+            inst = self._instances.get(sid)
+            self._ephemeral_ids.discard(sid)
+            unregister_active_bwrap_id(sid)
+            if inst is not None:
+                await inst.destroy()
+        self._instances.clear()

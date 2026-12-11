@@ -139,8 +139,9 @@ def _build_maintenance_tasks(
             AsyncSessionLocal,
             backend=sandbox_manager.backend,
             settings=settings,
+            limit=6,
         )
-        if hibernated["hibernated"] or hibernated["destroyed"]:
+        if hibernated["hibernated"] or hibernated["destroyed"] or hibernated.get("recovered_hibernating"):
             logger.info("空闲会话沙箱休眠回收完成：{}", hibernated)
 
     async def _maintain_cluster_gc() -> None:

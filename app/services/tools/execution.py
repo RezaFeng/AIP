@@ -558,15 +558,9 @@ async def acquire_tool_slot(
     now = shanghai_now(naive=True)
     await db.execute(delete(ToolExecutionLease).where(ToolExecutionLease.expires_at <= now))
     active = settings or RunRuntimeSettings()
-    if kind == ToolLeaseKind.CALL:
-        limits = [(None, active.tool_call_global_limit), (ToolExecutionLease.owner_id == owner_id, active.tool_call_user_limit)]
-        if run_id is not None:
-            limits.append((ToolExecutionLease.run_id == run_id, active.tool_call_run_limit))
-    else:
-        limits = [
-            (None, active.tool_preparation_global_limit),
-            (ToolExecutionLease.owner_id == owner_id, active.tool_preparation_user_limit),
-        ]
+    limits = [(None, active.tool_call_global_limit), (ToolExecutionLease.owner_id == owner_id, active.tool_call_user_limit)]
+    if run_id is not None:
+        limits.append((ToolExecutionLease.run_id == run_id, active.tool_call_run_limit))
     for condition, limit in limits:
         query = select(ToolExecutionLease.id).where(ToolExecutionLease.kind == kind)
         if condition is not None:

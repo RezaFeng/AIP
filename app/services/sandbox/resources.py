@@ -12,11 +12,21 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.run import RunCallFailure, RunState
 from app.core.enums.tool import SandboxLeaseState, ToolInvocationState
 from app.core.settings import SKILL_PACKAGE_CACHE_SUBDIR, ScriptSandboxSettings, resolve_sandbox_root
-from app.models.base import shanghai_now
 from app.models.run import AgentRun
-from app.models.tool import SandboxLease, ToolExecutionLease, ToolInvocation
+from app.models.tool import SandboxLease, ToolInvocation
 
 MAX_OUTPUT_BYTES = 64 * 1024
+
+# 本进程正在执行中的临时 bwrap 目录 ID 集合，防止长运行脚本在宽限期后被本地清理误删
+_ACTIVE_EPHEMERAL_BWRAP_IDS: set[str] = set()
+
+
+def register_active_bwrap_id(sandbox_id: str) -> None:
+    _ACTIVE_EPHEMERAL_BWRAP_IDS.add(sandbox_id)
+
+
+def unregister_active_bwrap_id(sandbox_id: str) -> None:
+    _ACTIVE_EPHEMERAL_BWRAP_IDS.discard(sandbox_id)
 
 
 def remove_tree(path: Path) -> None:
@@ -43,7 +53,6 @@ class SandboxConfigurationError(ValueError):
 
 def _prune_directories(
     *,
-    active_lease: bool,
     active_sandbox_ids: set[str],
     cutoff: float,
     settings: ScriptSandboxSettings | None = None,
@@ -53,7 +62,7 @@ def _prune_directories(
     sandbox_root = resolve_sandbox_root(active.storage_dir)
 
     packages_dir = sandbox_root / SKILL_PACKAGE_CACHE_SUBDIR
-    if packages_dir.is_dir() and not packages_dir.is_symlink() and not active_lease:
+    if packages_dir.is_dir() and not packages_dir.is_symlink():
         for path in packages_dir.iterdir():
             if path.is_symlink() or not path.is_dir():
                 continue
@@ -104,7 +113,6 @@ async def prune_local_tool_directories(
     active = settings or ScriptSandboxSettings()
     cutoff = time.time() - active.resource_grace_seconds
     async with sessions() as db:
-        building = await db.scalar(select(ToolExecutionLease.id).where(ToolExecutionLease.expires_at > shanghai_now(naive=True)).limit(1))
         active_sandbox_ids = set(
             (
                 await db.scalars(
@@ -115,9 +123,9 @@ async def prune_local_tool_directories(
                 )
             ).all()
         )
+    active_sandbox_ids.update(_ACTIVE_EPHEMERAL_BWRAP_IDS)
     removed_dirs = await asyncio.to_thread(
         _prune_directories,
-        active_lease=building is not None,
         active_sandbox_ids=active_sandbox_ids,
         cutoff=cutoff,
         settings=active,

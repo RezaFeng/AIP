@@ -75,8 +75,6 @@ class ToolFeedbackFailure(StrEnum):
 class ToolEnvironmentState(StrEnum):
 
     NOT_REQUIRED = "not_required"
-    PENDING = "pending"
-    BUILDING = "building"
     READY = "ready"
     FAILED = "failed"
 
@@ -85,19 +83,13 @@ class ToolEnvironmentFailure(StrEnum):
 
     IMAGE_UNAVAILABLE = "image_unavailable"
     DEPENDENCIES_UNAVAILABLE = "dependencies_unavailable"
-    DEPENDENCY_NETWORK_ERROR = "dependency_network_error"
     INSTALL_FAILED = "install_failed"
-    BUILD_TIMEOUT = "build_timeout"
-    SIZE_LIMIT = "size_limit"
-    INVALID_ARTIFACT = "invalid_artifact"
-    WORKER_INTERRUPTED = "worker_interrupted"
     CONFIGURATION_ERROR = "configuration_error"
 
 
 class ToolLeaseKind(StrEnum):
 
     CALL = "call"
-    PREPARATION = "preparation"
 
 
 class ToolResultDelivery(StrEnum):

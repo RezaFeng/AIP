@@ -111,14 +111,13 @@ async def image_references(sessions: async_sessionmaker, *, image_ids: dict[str,
             .limit(1),
         )
         busy_lease = await db.scalar(select(ToolExecutionLease.id).where(ToolExecutionLease.expires_at > shanghai_now(naive=True)).limit(1))
-        building = await db.scalar(select(UserToolVersion.id).where(UserToolVersion.environment_state == ToolEnvironmentState.BUILDING).limit(1))
     return {
         "version": 2,
         "unbound_details": unbound_details,
         "images": images,
         "unresolved": unresolved,
         "unresolved_details": unresolved_details,
-        "busy": busy_run is not None or busy_lease is not None or building is not None,
+        "busy": busy_run is not None or busy_lease is not None,
     }
 
 

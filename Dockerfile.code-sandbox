@@ -49,13 +49,13 @@ COPY sandbox/soe_fonts.py /opt/code-sandbox/soe_fonts.py
 COPY app/services/sandbox/grep_kernel.py /opt/code-sandbox/grep_kernel.py
 COPY sandbox/yp_fs.py /opt/code-sandbox/yp_fs.py
 
+# OpenSandbox execd 以容器运行用户 10001:10001 执行文件水合，因此 /input 与 /skills 需归属 10001:10001
 RUN groupadd --gid 10001 ypoint && \
     useradd --uid 10001 --gid 10001 --no-create-home ypoint && \
-    mkdir -p /app /workspace /input /skills /work && \
+    mkdir -p /workspace /input /skills && \
     chmod -R a+rX /opt/code-sandbox /usr/share/fonts/soe && \
-    chmod 0755 /app && \
-    chown -R 10001:10001 /workspace /input /skills /work && \
-    chmod 0755 /workspace /input /skills /work
+    chown -R 10001:10001 /workspace /input /skills && \
+    chmod 0755 /workspace /input /skills
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

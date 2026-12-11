@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence, Set as Abstr
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -704,53 +704,3 @@ async def resolve_sandbox_input_artifacts(
 
     used_names: set[str] = set()
     return [(safe_input_filename(item.filename, used_names), item) for item in ordered_artifacts]
-
-
-async def sandbox_input_hydration_watermark(
-    sessions: async_sessionmaker[AsyncSession],
-    run: AgentRun,
-    synced_artifact_ids: Sequence[str] = (),
-) -> tuple[int, int, int]:
-    """返回当前 Run 的工具大结果快照数、已读产物审计数与已挂载产物有效数，用于判断沙箱 /input 是否需要重水合。"""
-    unique_synced = tuple(sorted(set(synced_artifact_ids)))
-    async with sessions() as db:
-        tool_result_count = int(
-            (
-                await db.scalar(
-                    select(func.count(Artifact.id)).where(
-                        Artifact.run_id == run.id,
-                        Artifact.owner_id == run.owner_id,
-                        Artifact.tool_result.is_not(None),
-                    )
-                )
-            )
-            or 0
-        )
-        read_count = int(
-            (
-                await db.scalar(
-                    select(func.count(RunArtifactRead.source_artifact_id)).where(
-                        RunArtifactRead.run_id == run.id,
-                        RunArtifactRead.owner_id == run.owner_id,
-                    )
-                )
-            )
-            or 0
-        )
-        active_synced_count = 0
-        if unique_synced:
-            active_synced_count = int(
-                (
-                    await db.scalar(
-                        select(func.count(Artifact.id)).where(
-                            Artifact.id.in_(unique_synced),
-                            Artifact.owner_id == run.owner_id,
-                            Artifact.state == ArtifactState.READY,
-                            Artifact.status == 1,
-                            Artifact.is_deleted == 0,
-                        )
-                    )
-                )
-                or 0
-            )
-    return tool_result_count, read_count, active_synced_count
