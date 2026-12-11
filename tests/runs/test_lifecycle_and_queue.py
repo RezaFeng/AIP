@@ -85,7 +85,8 @@ async def exercise_run_manager(database_path: Path) -> None:
             with pytest.raises(RunConflictError):
                 await append_text_delta(db, run_id, "wrong-token", "private")
             heartbeat = await heartbeat_run(db, run_id, token)
-            assert heartbeat.version == 2
+            assert heartbeat.version == claimed.version
+            assert heartbeat.heartbeat_at is not None
             await persist_interrupt(
                 db,
                 run_id,
@@ -153,8 +154,9 @@ def test_heartbeat_survives_concurrent_text_event(tmp_path: Path) -> None:
                 async with sessions.begin() as stream_db:
                     await append_text_delta(stream_db, run.id, token, "hello")
                 renewed = await heartbeat_run(watcher_db, run.id, token)
-                assert renewed.version == 2
+                assert renewed.version == stale.version
                 assert renewed.lease_token == token
+                assert renewed.heartbeat_at is not None
                 assert await get_event_seq(watcher_db, run.id) == 3
                 await watcher_db.commit()
         finally:
@@ -416,7 +418,8 @@ def test_streaming_events_do_not_conflict_with_agent_run_updates(tmp_path: Path)
                 current = await db.get(AgentRun, run.id)
                 seq_row = await db.get(AgentRunEventSequence, run.id)
                 events = await replay_events(db, run.id, 1, limit=50)
-                assert current.version == start_version + 2
+                assert current.version == start_version
+                assert current.heartbeat_at is not None
                 assert current.tool_call_count == 3
                 assert seq_row is not None and seq_row.latest_seq == 14
                 assert [event.sequence for event in events] == list(range(1, 15))
@@ -576,16 +579,6 @@ def test_queue_wait_timeout(tmp_path: Path) -> None:
 
 
 
-class _OwnerBlockPolicy:
-    """屏蔽指定用户的测试调度策略。"""
-
-    def __init__(self, blocked_owner_id: int) -> None:
-        self._owner_id = blocked_owner_id
-
-    def blocked_predicate(self):
-        return AgentRun.owner_id == self._owner_id
-
-
 @pytest.mark.slow
 def test_run_queue_queries_use_state_created_id_index(tmp_path: Path) -> None:
 
@@ -595,7 +588,8 @@ def test_run_queue_queries_use_state_created_id_index(tmp_path: Path) -> None:
         captured: list[tuple[str, dict]] = []
 
         def _before_exec(_conn, _cursor, statement, parameters, _context, _executemany):
-            if "FROM yp_agent_run" in statement and "EXPLAIN" not in statement:
+            upper = statement.lstrip().upper()
+            if upper.startswith("SELECT") and "FROM yp_agent_run" in statement and "EXPLAIN" not in upper:
                 captured.append((statement, parameters))
 
         try:
@@ -604,7 +598,7 @@ def test_run_queue_queries_use_state_created_id_index(tmp_path: Path) -> None:
             event.listen(engine.sync_engine, "before_cursor_execute", _before_exec)
             try:
                 queue = DatabaseRunQueue(sessions)
-                await queue.peek_batch(5, include_approved=True)
+                await queue.claim_batch(5, include_approved=True)
             finally:
                 event.remove(engine.sync_engine, "before_cursor_execute", _before_exec)
 
@@ -623,7 +617,7 @@ def test_run_queue_queries_use_state_created_id_index(tmp_path: Path) -> None:
 
 @pytest.mark.slow
 def test_database_run_queue_batch_order_affinity_and_policy(tmp_path: Path) -> None:
-    """DatabaseRunQueue 批量按 (create_time, id) 领取并遵守排重、租期、前置、Worker 亲和与调度策略。"""
+    """DatabaseRunQueue 批量按 (create_time, id) 原子领取并遵守排重、过期过滤与调度钩子。"""
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'queue.db'}")
@@ -694,28 +688,21 @@ def test_database_run_queue_batch_order_affinity_and_policy(tmp_path: Path) -> N
                     ],
                 )
 
-            queue = DatabaseRunQueue(sessions, policies=[_OwnerBlockPolicy(2)])
-            batch = await queue.peek_batch(10, include_approved=True)
-            assert batch == [
-                ("run-1-approved", RunState.INTERRUPTED),
-                ("run-2-queued", RunState.QUEUED),
-                ("run-6-next", RunState.QUEUED),
-            ]
-            limited = await queue.peek_batch(
-                2,
-                include_approved=False,
-                exclude_ids={"run-2-queued"},
-            )
-            assert limited == [("run-6-next", RunState.QUEUED)]
-            claimed = await queue.claim_batch(2, include_approved=True)
-            assert [(item.run.id, item.resumed, item.run.state) for item in claimed] == [
-                ("run-1-approved", True, RunState.RUNNING),
-                ("run-2-queued", False, RunState.RUNNING),
-            ]
-            claimed_again = await queue.claim_batch(2, include_approved=True)
-            assert [(item.run.id, item.resumed, item.run.state) for item in claimed_again] == [
-                ("run-6-next", False, RunState.RUNNING),
-            ]
+            register_run_dispatch_filter("test_block_owner_2", lambda: AgentRun.owner_id == 2)
+            try:
+                queue = DatabaseRunQueue(sessions)
+                claimed = await queue.claim_batch(2, include_approved=True, exclude_ids={"run-2-queued"})
+                assert [(item.run.id, item.resumed, item.run.state) for item in claimed] == [
+                    ("run-1-approved", True, RunState.RUNNING),
+                    ("run-6-next", False, RunState.RUNNING),
+                ]
+                claimed_again = await queue.claim_batch(2, include_approved=True)
+                assert [(item.run.id, item.resumed, item.run.state) for item in claimed_again] == [
+                    ("run-2-queued", False, RunState.RUNNING),
+                ]
+                assert await queue.claim_batch(2, include_approved=True) == []
+            finally:
+                run_hooks._RUN_DISPATCH_FILTERS.pop("test_block_owner_2", None)
         finally:
             await engine.dispose()
 

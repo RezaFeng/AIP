@@ -30,6 +30,7 @@ from app.services.mcp.connections import (
     sync_owned_connection,
     update_owned_connection,
 )
+from app.services.runs.lifecycle import drain_run_notifications
 
 router = APIRouter(prefix="/mcp-connections", tags=["mcp-connections"])
 
@@ -90,14 +91,16 @@ async def update_mcp_connection_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> McpConnectionOut:
+    cfg = get_config()
     raw = await update_owned_connection(
         db,
         connection_id,
         actor.id,
         body,
         expected_version=expected_version,
-        settings=get_config().to_mcp_settings(),
+        settings=cfg.to_mcp_settings(),
     )
+    await drain_run_notifications(db, redis_enabled=cfg.REDIS_ENABLED)
     out = McpConnectionOut.model_validate(raw)
     set_etag(response, out.version)
     return out
@@ -111,6 +114,7 @@ async def delete_mcp_connection_route(
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
     await delete_owned_connection(db, connection_id, actor.id, expected_version=expected_version)
+    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
     return Response(status_code=204)
 
 
@@ -130,6 +134,7 @@ async def sync_mcp_connection_route(
         mcp_settings=cfg.to_mcp_settings(),
         run_settings=cfg.to_run_runtime_settings(),
     )
+    await drain_run_notifications(db, redis_enabled=cfg.REDIS_ENABLED)
     return McpSyncResultOut.model_validate(raw)
 
 
@@ -154,6 +159,7 @@ async def set_mcp_connection_share_route(
     db: AsyncSession = Depends(get_db_session),
 ) -> McpConnectionShareOut:
     raw = await save_connection_share(db, connection_id, user_id, actor.id, body, expected_version=expected_version)
+    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
     out = McpConnectionShareOut.model_validate(raw)
     set_etag(response, out.version)
     return out
@@ -168,4 +174,5 @@ async def delete_mcp_connection_share_route(
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
     await revoke_connection_share(db, connection_id, user_id, actor.id, expected_version=expected_version)
+    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
     return Response(status_code=204)

@@ -32,12 +32,13 @@ from app.services.runs.interrupts import interrupt_output, resolve_interrupt_by_
 from app.services.runs.lifecycle import (
     RunConflictError,
     RunNotFoundError,
+    TERMINAL_STATES,
     drain_run_notifications,
     enqueue_run_steering,
     get_event_seq,
+    queue_run_notification,
     request_cancel,
 )
-from app.services.runs.streaming.bus import notify_run_event
 from app.services.runs.queries import (
     get_run_interrupt_by_id,
     list_run_children_with_interrupts,
@@ -114,9 +115,9 @@ async def cancel_run_route(
         await db.rollback()
         raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
     redis_enabled = get_config().REDIS_ENABLED
-    event_seq = await get_event_seq(db, run.id)
-    await notify_run_event(run.id, event_seq, redis_enabled=redis_enabled)
+    queue_run_notification(db, run.id, terminal=(run.state in TERMINAL_STATES))
     await drain_run_notifications(db, redis_enabled=redis_enabled)
+    event_seq = await get_event_seq(db, run.id)
     out = RunOut.from_run(run, event_seq=event_seq)
     set_etag(response, out.version)
     return out
@@ -140,8 +141,6 @@ async def steer_run_route(
         await db.rollback()
         raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
     redis_enabled = get_config().REDIS_ENABLED
-    event_seq = await get_event_seq(db, run.id)
-    await notify_run_event(run.id, event_seq, redis_enabled=redis_enabled)
     await drain_run_notifications(db, redis_enabled=redis_enabled)
     return RunSteerOut(
         id=entry["id"],
@@ -327,7 +326,6 @@ async def resolve_run_interrupt_route(
     except ValueError as exc:
         await db.rollback()
         raise CustomException(status_code=422, custom_code=10006, detail=str(exc)) from None
-    event_seq = await get_event_seq(db, run_id)
-    await notify_run_event(run_id, event_seq, redis_enabled=cfg.REDIS_ENABLED)
+    queue_run_notification(db, run_id)
     await drain_run_notifications(db, redis_enabled=cfg.REDIS_ENABLED)
     return InterruptOut.model_validate(await interrupt_output(db, row, actor.id, run_settings=run_settings))

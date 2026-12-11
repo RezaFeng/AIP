@@ -89,6 +89,14 @@ async def prune_worker_heartbeats(
     return int(result.rowcount or 0)
 
 
+def _ready_worker_filters(cutoff: datetime) -> tuple:
+    return (
+        RunWorkerHeartbeat.stopped_at.is_(None),
+        RunWorkerHeartbeat.draining.is_(False),
+        RunWorkerHeartbeat.last_seen_at >= cutoff,
+    )
+
+
 async def count_active_workers(db: AsyncSession, *, stale_after_seconds: int = WORKER_STALE_SECONDS) -> int:
     if stale_after_seconds <= 0:
         raise ValueError("心跳过期时长必须大于零")
@@ -96,11 +104,7 @@ async def count_active_workers(db: AsyncSession, *, stale_after_seconds: int = W
     count = await db.scalar(
         select(func.count())
         .select_from(RunWorkerHeartbeat)
-        .where(
-            RunWorkerHeartbeat.stopped_at.is_(None),
-            RunWorkerHeartbeat.draining.is_(False),
-            RunWorkerHeartbeat.last_seen_at >= cutoff,
-        )
+        .where(*_ready_worker_filters(cutoff))
     )
     return int(count or 0)
 
@@ -111,11 +115,7 @@ async def worker_available(db: AsyncSession, *, stale_after_seconds: int = WORKE
     cutoff = shanghai_now(naive=True) - timedelta(seconds=stale_after_seconds)
     worker_id = await db.scalar(
         select(RunWorkerHeartbeat.id)
-        .where(
-            RunWorkerHeartbeat.stopped_at.is_(None),
-            RunWorkerHeartbeat.draining.is_(False),
-            RunWorkerHeartbeat.last_seen_at >= cutoff,
-        )
+        .where(*_ready_worker_filters(cutoff))
         .limit(1),
     )
     return worker_id is not None
@@ -133,20 +133,25 @@ async def inspect_worker_status(
     cutoff = now - timedelta(seconds=stale_after_seconds)
 
     alive_cond = and_(RunWorkerHeartbeat.stopped_at.is_(None), RunWorkerHeartbeat.last_seen_at >= cutoff)
-    ready_cond = and_(alive_cond, RunWorkerHeartbeat.draining.is_(False))
-    draining_cond = and_(alive_cond, RunWorkerHeartbeat.draining.is_(True))
+    ready_cond = RunWorkerHeartbeat.draining.is_(False)
+    draining_cond = RunWorkerHeartbeat.draining.is_(True)
 
     hb_row = (
         await db.execute(
             select(
                 func.coalesce(func.sum(case((ready_cond, 1), else_=0)), 0).label("active_workers"),
                 func.coalesce(func.sum(case((draining_cond, 1), else_=0)), 0).label("draining_workers"),
-                func.coalesce(func.sum(case((alive_cond, RunWorkerHeartbeat.active_runs), else_=0)), 0).label("active_runs"),
+                func.coalesce(func.sum(RunWorkerHeartbeat.active_runs), 0).label("active_runs"),
                 func.coalesce(func.sum(case((ready_cond, RunWorkerHeartbeat.max_concurrency), else_=0)), 0).label("total_concurrency"),
-                func.max(RunWorkerHeartbeat.last_seen_at).label("latest_heartbeat_at"),
-            )
+            ).where(alive_cond)
         )
     ).one()
+
+    latest_heartbeat_at = await db.scalar(
+        select(RunWorkerHeartbeat.last_seen_at)
+        .order_by(RunWorkerHeartbeat.last_seen_at.desc())
+        .limit(1)
+    )
 
     queued_cond = AgentRun.state == RunState.QUEUED
     expired_cond = and_(
@@ -159,7 +164,7 @@ async def inspect_worker_status(
                 func.coalesce(func.sum(case((queued_cond, 1), else_=0)), 0).label("queued_runs"),
                 func.min(case((queued_cond, AgentRun.create_time), else_=None)).label("oldest_queued_at"),
                 func.coalesce(func.sum(case((expired_cond, 1), else_=0)), 0).label("expired_running_runs"),
-            )
+            ).where(AgentRun.state.in_((RunState.QUEUED, RunState.RUNNING, RunState.CANCEL_REQUESTED)))
         )
     ).one()
 
@@ -175,7 +180,7 @@ async def inspect_worker_status(
         "draining_workers": int(hb_row.draining_workers or 0),
         "active_runs": int(hb_row.active_runs or 0),
         "total_concurrency": int(hb_row.total_concurrency or 0),
-        "latest_heartbeat_at": shanghai_datetime(hb_row.latest_heartbeat_at),
+        "latest_heartbeat_at": shanghai_datetime(latest_heartbeat_at),
         "queued_runs": int(run_row.queued_runs or 0),
         "oldest_queued_seconds": oldest_queued_seconds,
         "expired_running_runs": int(run_row.expired_running_runs or 0),

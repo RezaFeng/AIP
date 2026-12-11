@@ -27,7 +27,7 @@ from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from app.services.sandbox.bwrap import LocalBwrapBackend
 from app.services.sandbox.contract import SandboxExecResult, SandboxFileEntry, build_safe_tar_gz, extract_safe_tar_gz
 from app.services.sandbox.grep_kernel import grep_bytes_map
-from app.services.sandbox.resources import RESOURCE_MARKER, prune_tool_resources
+from app.services.sandbox.resources import RESOURCE_MARKER, prune_local_tool_directories
 from app.services.sandbox.sessions import SandboxSessionManager, destroy_scope_sandbox, hibernate_expired_sandboxes
 from app.services.tools.builtin.code_execution import bash_execution_tool, code_execution_tool
 from app.services.tools.builtin.session_files import publish_workspace_file_tool
@@ -524,7 +524,7 @@ def test_prune_tool_resources_reaps_expired_dir_even_with_active_lease(tmp_path:
                 )
             )
         try:
-            result = await prune_tool_resources(sessions, settings=settings)
+            result = await prune_local_tool_directories(sessions, settings=settings)
             assert result["directories"] >= 1
             assert not expired_dir.exists()
         finally:

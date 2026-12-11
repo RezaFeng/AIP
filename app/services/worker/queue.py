@@ -13,6 +13,7 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.services.runs.hooks import iter_run_dispatch_filters
 from app.services.runs.lifecycle import (
+    PostCommitSignals,
     RunConflictError,
     claim_run,
     flush_post_commit_signals,
@@ -25,10 +26,6 @@ from app.services.runs.lifecycle import (
 class ClaimedRun:
     run: AgentRun
     resumed: bool
-
-
-class SchedulingPolicy(Protocol):
-    def blocked_predicate(self) -> ColumnElement[bool]: ...
 
 
 class RunQueue(Protocol):
@@ -50,16 +47,12 @@ class DatabaseRunQueue:
         self,
         sessions: async_sessionmaker[AsyncSession],
         *,
-        policies: Sequence[SchedulingPolicy] | None = None,
         max_parallel_subagents: int = 4,
     ) -> None:
         self._sessions = sessions
-        self._policies = tuple(policies) if policies is not None else None
         self._max_parallel_subagents = max(1, int(max_parallel_subagents))
 
     def _blocked_predicates(self) -> tuple[ColumnElement[bool], ...]:
-        if self._policies is not None:
-            return tuple(policy.blocked_predicate() for policy in self._policies)
         return tuple(blocked_filter() for blocked_filter in iter_run_dispatch_filters())
 
     @staticmethod
@@ -132,62 +125,6 @@ class DatabaseRunQueue:
         fair_subagents = _round_robin(subagent_rows, cap_per_parent=self._max_parallel_subagents)
         return [*fair_primary, *fair_subagents][:limit]
 
-    async def peek_batch(
-        self,
-        limit: int,
-        *,
-        include_approved: bool,
-        exclude_ids: Collection[str] = (),
-    ) -> list[tuple[str, RunState]]:
-        """只读预览下一批可调度 Run（不修改状态，用于队列计划与策略检验）。"""
-        if limit <= 0:
-            return []
-        blocked_predicates = self._blocked_predicates()
-        scan_limit = min(max(limit * 3, limit + 8), 200)
-        queued_predicate = and_(
-            AgentRun.state == RunState.QUEUED,
-            or_(AgentRun.queue_expires_at.is_(None), AgentRun.queue_expires_at > shanghai_now(naive=True)),
-        )
-        async with self._sessions() as db:
-            queued_rows = (
-                await db.execute(
-                    self._build_state_query(
-                        db,
-                        queued_predicate,
-                        limit=scan_limit,
-                        exclude_ids=exclude_ids,
-                        blocked_predicates=blocked_predicates,
-                        for_update=False,
-                    ),
-                )
-            ).all()
-            approved_rows = []
-            if include_approved:
-                approved = (
-                    select(RunInterrupt.id)
-                    .where(
-                        RunInterrupt.run_id == AgentRun.id,
-                        RunInterrupt.checkpoint_id == AgentRun.checkpoint_id,
-                        RunInterrupt.state == InterruptState.RESOLVED,
-                    )
-                    .exists()
-                )
-                approved_predicate = and_(AgentRun.state == RunState.INTERRUPTED, approved)
-                approved_rows = (
-                    await db.execute(
-                        self._build_state_query(
-                            db,
-                            approved_predicate,
-                            limit=scan_limit,
-                            exclude_ids=exclude_ids,
-                            blocked_predicates=blocked_predicates,
-                            for_update=False,
-                        ),
-                    )
-                ).all()
-        selected = self._fair_select_candidates([*queued_rows, *approved_rows], limit)
-        return [(row.id, RunState(row.state)) for row in selected]
-
     async def claim_batch(
         self,
         limit: int,
@@ -207,8 +144,7 @@ class DatabaseRunQueue:
             or_(AgentRun.queue_expires_at.is_(None), AgentRun.queue_expires_at > shanghai_now(naive=True)),
         )
         claimed: list[ClaimedRun] = []
-        pending_notifications: dict[str, bool] = {}
-        pending_wakeups: list[str] = []
+        signals = PostCommitSignals()
         async with self._sessions.begin() as db:
             queued_rows = (
                 await db.execute(
@@ -262,12 +198,11 @@ class DatabaseRunQueue:
                     claimed.append(ClaimedRun(run=run, resumed=is_resume))
                 except RunConflictError:
                     continue
-            pending_notifications, pending_wakeups = pop_post_commit_signals(db)
-        if pending_notifications or pending_wakeups:
+            signals = pop_post_commit_signals(db)
+        if signals:
             await flush_post_commit_signals(
                 self._sessions,
-                pending_notifications,
-                pending_wakeups,
+                signals,
                 redis_enabled=redis_enabled,
             )
         return claimed

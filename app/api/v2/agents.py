@@ -50,6 +50,7 @@ from app.services.agents.service import (
     serialize_agent,
     update_agent_config,
 )
+from app.services.runs.lifecycle import drain_run_notifications
 
 router = APIRouter(prefix="/agents", tags=["agents"])
 
@@ -139,6 +140,7 @@ async def delete_agent_route(
         expected_version=expected_version,
         is_admin=actor.role == UserRole.ADMIN,
     )
+    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
     return Response(status_code=204)
 
 

@@ -20,6 +20,7 @@ from app.schemas.tool import (
     ToolTestOut,
     ToolUpdateIn,
 )
+from app.services.runs.lifecycle import drain_run_notifications
 from app.services.tools.user_tools import (
     create_user_tool,
     delete_user_tool,
@@ -112,6 +113,7 @@ async def update_script_tool_route(
         changes=changes,
         actor_id=actor.id,
     )
+    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
     out = ScriptToolOut.model_validate(raw)
     set_etag(response, out.current_version)
     return out
@@ -125,6 +127,7 @@ async def delete_script_tool_route(
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
     await delete_user_tool(db, tool_id, actor.id, expected_version=expected_version)
+    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
     return Response(status_code=204)
 
 

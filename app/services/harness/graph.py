@@ -289,42 +289,13 @@ class RunContext:
 
 
 @asynccontextmanager
-async def open_async_sqlite_checkpointer(database_path: Path) -> AsyncIterator[AsyncSqliteSaver]:
-    if database_path == Path(":memory:"):
-        raise ValueError("持久化检查点必须使用文件路径")
-    database_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    async with AsyncSqliteSaver.from_conn_string(str(database_path)) as checkpointer:
-        yield checkpointer
-
-
-@asynccontextmanager
 async def open_async_checkpointer(
     database_path: Path,
     *,
     settings: RunRuntimeSettings | None = None,
+    max_pool_size: int | None = None,
 ) -> AsyncIterator[AsyncSqliteSaver | AsyncPostgresSaver]:
-    active = settings or RunRuntimeSettings()
-    backend = active.checkpoint_backend.lower()
-    if backend == "sqlite":
-        async with open_async_sqlite_checkpointer(database_path) as checkpointer:
-            yield checkpointer
-    elif backend == "postgres":
-        if not active.checkpoint_postgres_dsn:
-            raise ValueError("PostgreSQL 检查点必须配置独立连接地址")
-        async with AsyncPostgresSaver.from_conn_string(active.checkpoint_postgres_dsn) as checkpointer:
-            yield checkpointer
-    else:
-        raise ValueError("不支持的检查点存储后端")
-
-
-@asynccontextmanager
-async def open_shared_checkpointer(
-    database_path: Path,
-    *,
-    settings: RunRuntimeSettings | None = None,
-    max_pool_size: int = 10,
-) -> AsyncIterator[AsyncSqliteSaver | AsyncPostgresSaver]:
-    """为独立 Worker 进程建立可跨 Run 复用的共享 Checkpointer（PG 走异步连接池，SQLite 走 WAL 单长连接）。"""
+    """统一的异步 Checkpointer 打开入口（SQLite 统一开启 WAL 与 busy_timeout；PG 按需启用共享连接池）。"""
     active = settings or RunRuntimeSettings()
     backend = active.checkpoint_backend.lower()
     if backend == "sqlite":
@@ -341,21 +312,25 @@ async def open_shared_checkpointer(
     elif backend == "postgres":
         if not active.checkpoint_postgres_dsn:
             raise ValueError("PostgreSQL 检查点必须配置独立连接地址")
-        pool_max = max(1, int(max_pool_size))
-        pool = AsyncConnectionPool(
-            conninfo=active.checkpoint_postgres_dsn,
-            min_size=1,
-            max_size=pool_max,
-            open=False,
-            kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
-        )
-        await pool.open()
-        try:
-            saver = AsyncPostgresSaver(pool)
-            await saver.setup()
-            yield saver
-        finally:
-            await pool.close()
+        if max_pool_size is not None:
+            pool_max = max(1, int(max_pool_size))
+            pool = AsyncConnectionPool(
+                conninfo=active.checkpoint_postgres_dsn,
+                min_size=1,
+                max_size=pool_max,
+                open=False,
+                kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+            )
+            await pool.open()
+            try:
+                saver = AsyncPostgresSaver(pool)
+                await saver.setup()
+                yield saver
+            finally:
+                await pool.close()
+        else:
+            async with AsyncPostgresSaver.from_conn_string(active.checkpoint_postgres_dsn) as checkpointer:
+                yield checkpointer
     else:
         raise ValueError("不支持的检查点存储后端")
 

@@ -95,10 +95,13 @@ async def test_worker_heartbeat_ready_probe_draining_and_metrics(tmp_path: Path)
         assert body["tool_sample_count"] == 1
         assert 1900 <= body["avg_tool_duration_ms"] <= 2100
 
-        # 停止可接新执行器后，仅剩排空执行器 -> /health/ready 恢复 503
+        # 停止可接新执行器后，仅剩排空执行器 -> /health/ready 恢复 503，但 latest_heartbeat_at 仍可 O(1) 命中
         async with sessions.begin() as db:
             await stop_worker(db, "worker-node-1")
         r2 = await client.get("/health/ready")
         assert r2.status_code == 503
         assert r2.json()["worker_available"] is False
+        ws2 = await client.get("/api/v2/platform/workers", headers=admin_h)
+        assert ws2.status_code == 200
+        assert ws2.json()["latest_heartbeat_at"] is not None
 

@@ -391,14 +391,12 @@ async def _watch_eval_lease_and_cancel(
             logger.warning("评测任务 {} 续租巡检失败 error_type={}", eval_id, type(exc).__name__)
 
 
-async def claim_and_execute_next_evaluation(
+async def claim_next_evaluation(
     sessions: async_sessionmaker[AsyncSession],
     *,
     worker_id: str = "worker",
-    model_factory: Any = None,
-    heartbeat_seconds: float = _EVAL_HEARTBEAT_SECONDS,
-) -> PromptEvaluation | None:
-    """供 Worker 原子领取并执行一条排队中的智能体修订对比评测任务（支持 SKIP LOCKED、续租与中途取消）。"""
+) -> str | None:
+    """原子领取一条排队中或租约过期的修订对比评测任务，返回 eval_id（全方言严格 CAS）。"""
     now = shanghai_now(naive=True)
     lease_until = now + timedelta(seconds=_EVAL_LEASE_SECONDS)
     async with sessions.begin() as db:
@@ -422,9 +420,24 @@ async def claim_and_execute_next_evaluation(
         candidate = await db.scalar(stmt)
         if candidate is None:
             return None
+        owner_cond = (
+            PromptEvaluation.lease_owner == candidate.lease_owner
+            if candidate.lease_owner is not None
+            else PromptEvaluation.lease_owner.is_(None)
+        )
+        expires_cond = (
+            PromptEvaluation.lease_expires_at == candidate.lease_expires_at
+            if candidate.lease_expires_at is not None
+            else PromptEvaluation.lease_expires_at.is_(None)
+        )
         claimed = await db.execute(
             update(PromptEvaluation)
-            .where(PromptEvaluation.id == candidate.id, PromptEvaluation.state == candidate.state)
+            .where(
+                PromptEvaluation.id == candidate.id,
+                PromptEvaluation.state == candidate.state,
+                owner_cond,
+                expires_cond,
+            )
             .values(
                 state=EvaluationState.RUNNING,
                 lease_owner=worker_id,
@@ -435,12 +448,22 @@ async def claim_and_execute_next_evaluation(
         )
         if claimed.rowcount != 1:
             return None
-        eval_id = candidate.id
+        return candidate.id
 
+
+async def execute_claimed_evaluation(
+    sessions: async_sessionmaker[AsyncSession],
+    eval_id: str,
+    *,
+    worker_id: str = "worker",
+    model_factory: Any = None,
+    heartbeat_seconds: float = _EVAL_HEARTBEAT_SECONDS,
+) -> PromptEvaluation | None:
+    """执行已认领的修订对比评测任务（自动续租并响应用户中途取消）。"""
     try:
         async with sessions() as db:
             row = await db.get(PromptEvaluation, eval_id)
-            if row is None or row.state != EvaluationState.RUNNING:
+            if row is None or row.state != EvaluationState.RUNNING or row.lease_owner != worker_id:
                 return None
             agent = await db.get(AgentConfig, row.agent_id)
             if agent is None or agent.is_deleted != 0:
@@ -519,3 +542,23 @@ async def claim_and_execute_next_evaluation(
                 await db.commit()
                 await db.refresh(row)
             return row
+
+
+async def claim_and_execute_next_evaluation(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    worker_id: str = "worker",
+    model_factory: Any = None,
+    heartbeat_seconds: float = _EVAL_HEARTBEAT_SECONDS,
+) -> PromptEvaluation | None:
+    """领取并执行一条排队中的智能体修订对比评测任务。"""
+    eval_id = await claim_next_evaluation(sessions, worker_id=worker_id)
+    if eval_id is None:
+        return None
+    return await execute_claimed_evaluation(
+        sessions,
+        eval_id,
+        worker_id=worker_id,
+        model_factory=model_factory,
+        heartbeat_seconds=heartbeat_seconds,
+    )

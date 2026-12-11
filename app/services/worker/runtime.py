@@ -1,4 +1,4 @@
-"""Worker 运行时核心编排器：多工作负载隔离池、实时控制总线、共享 Checkpointer 池与两阶段优雅排空。"""
+"""Worker 运行时核心编排器：多工作负载隔离池、独立唤醒通道、共享 Checkpointer 池与两阶段优雅排空。"""
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
@@ -14,8 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
-from app.services.harness.graph import open_shared_checkpointer
-from app.services.runs.streaming.bus import WorkerWakeupSubscription
+from app.services.harness.graph import open_async_checkpointer
+from app.services.runs.streaming.bus import WakeupChannel, WorkerWakeupSubscription
 from app.services.tools.registry import ToolResolver
 from app.services.worker.executor import dispatch_next_run, execute_claimed_run
 from app.services.worker.lease import BatchLeaseManager
@@ -32,31 +32,31 @@ from app.services.worker.queue import ClaimedRun, DatabaseRunQueue, RunQueue
 
 @dataclass(frozen=True, slots=True)
 class JobSpec:
-    """可插拔的后台非交互式异步作业规范（并发隔离、按需唤醒、优雅排空）。"""
+    """可插拔的后台非交互式异步作业规范（显式 claim/execute 两阶段、并发隔离与独立唤醒）。"""
 
     name: str
-    claim_and_execute: Callable[[str], Awaitable[Any | None]]
+    claim: Callable[[str], Awaitable[Any | None]]
+    execute: Callable[[Any, str], Awaitable[Any]]
     concurrency: int = 1
     wakeup_reasons: frozenset[str] = field(default_factory=frozenset)
     poll_seconds: float = 5.0
 
 
 class BackgroundJobPool:
-    """通用有界并发异步作业池，彻底与 Run 调度池及运维维护循环隔离。"""
+    """通用有界并发异步作业池，使用独立唤醒通道与 Run 调度池彻底隔离。"""
 
     def __init__(
         self,
         spec: JobSpec,
         *,
         worker_id: str,
-        wakeup: WorkerWakeupSubscription,
+        channel: WakeupChannel,
     ) -> None:
         self._spec = spec
         self._worker_id = worker_id
-        self._wakeup = wakeup
+        self._channel = channel
         self._concurrency = max(1, int(spec.concurrency))
         self._running: set[asyncio.Task] = set()
-        self._draining = False
         self._stop_event = asyncio.Event()
         self._loop_task: asyncio.Task[None] | None = None
 
@@ -66,15 +66,14 @@ class BackgroundJobPool:
 
     def start(self) -> None:
         if self._loop_task is None or self._loop_task.done():
-            self._draining = False
             self._stop_event.clear()
             self._loop_task = asyncio.create_task(self._run_loop(), name=f"worker-job-pool-{self._spec.name}")
 
     def begin_drain(self) -> None:
-        self._draining = True
         self._stop_event.set()
 
     async def wait_drained(self, timeout: float) -> bool:
+        self._stop_event.set()
         if self._loop_task is not None and not self._loop_task.done():
             self._loop_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -85,7 +84,6 @@ class BackgroundJobPool:
         return not pending
 
     async def force_stop(self) -> None:
-        self._draining = True
         self._stop_event.set()
         if self._loop_task is not None and not self._loop_task.done():
             self._loop_task.cancel()
@@ -97,53 +95,55 @@ class BackgroundJobPool:
             await asyncio.gather(*self._running, return_exceptions=True)
             self._running.clear()
 
-    async def _run_one(self) -> bool:
+    async def _execute_one(self, job: Any) -> None:
         try:
-            outcome = await self._spec.claim_and_execute(self._worker_id)
-            return outcome is not None
+            await self._spec.execute(job, self._worker_id)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.error("异步作业 {} 执行失败：{}", self._spec.name, type(exc).__name__)
-            return False
 
     async def _run_loop(self) -> None:
-        reasons = self._spec.wakeup_reasons or None
-        while not self._draining and not self._stop_event.is_set():
-            if len(self._running) < self._concurrency:
-                # 先探一次是否可领取，非空则立即继续填充并发槽，避免空等
-                probe = asyncio.create_task(self._run_one(), name=f"worker-job-{self._spec.name}")
-                self._running.add(probe)
-                probe.add_done_callback(self._running.discard)
-                done, _ = await asyncio.wait({probe}, timeout=0.05)
-                if done:
-                    with suppress(Exception, asyncio.CancelledError):
-                        if probe.result():
-                            continue
-                else:
-                    if len(self._running) < self._concurrency:
-                        await asyncio.sleep(0.01)
-                        continue
+        stop_task = asyncio.create_task(self._stop_event.wait(), name=f"worker-job-stop-{self._spec.name}")
+        try:
+            while not self._stop_event.is_set():
+                while len(self._running) < self._concurrency and not self._stop_event.is_set():
+                    try:
+                        job = await self._spec.claim(self._worker_id)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.error("异步作业 {} 领取失败：{}", self._spec.name, type(exc).__name__)
+                        break
+                    if job is None:
+                        break
+                    task = asyncio.create_task(self._execute_one(job), name=f"worker-job-{self._spec.name}")
+                    self._running.add(task)
+                    task.add_done_callback(self._running.discard)
 
-            if not self._running:
-                await self._wakeup.wait_for(reasons, timeout=self._spec.poll_seconds)
-                continue
+                if self._stop_event.is_set():
+                    break
 
-            wait_tasks: set[asyncio.Task] = set(self._running)
-            wake_task: asyncio.Task | None = None
-            if len(self._running) < self._concurrency:
-                wake_task = asyncio.create_task(self._wakeup.wait_for(reasons, timeout=self._spec.poll_seconds))
-                wait_tasks.add(wake_task)
-            try:
-                await asyncio.wait(wait_tasks, timeout=self._spec.poll_seconds, return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                if wake_task is not None and not wake_task.done():
-                    wake_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await wake_task
-                elif wake_task is not None and not wake_task.cancelled():
-                    with suppress(Exception):
-                        wake_task.exception()
+                wait_tasks: set[asyncio.Task] = set(self._running) | {stop_task}
+                wake_task: asyncio.Task | None = None
+                if len(self._running) < self._concurrency:
+                    wake_task = asyncio.create_task(self._channel.wait(timeout=self._spec.poll_seconds))
+                    wait_tasks.add(wake_task)
+                try:
+                    await asyncio.wait(wait_tasks, timeout=self._spec.poll_seconds, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    if wake_task is not None and not wake_task.done():
+                        wake_task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await wake_task
+                    elif wake_task is not None and not wake_task.cancelled():
+                        with suppress(Exception):
+                            wake_task.exception()
+        finally:
+            if not stop_task.done():
+                stop_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await stop_task
 
 
 class WorkerRuntime:
@@ -161,7 +161,6 @@ class WorkerRuntime:
         health_file: Path | None = None,
         run_queue: RunQueue | None = None,
         job_specs: Sequence[JobSpec] = (),
-        maintenance_tasks: Sequence[MaintenanceTask] = (),
         maintenance_factory: Callable[[Any], Sequence[MaintenanceTask]] | None = None,
         on_shutdown: Sequence[Callable[[], Awaitable[None]]] = (),
         worker_id: str | None = None,
@@ -180,16 +179,14 @@ class WorkerRuntime:
             max_parallel_subagents=settings.run.max_parallel_subagents,
         )
         self._job_specs = tuple(job_specs)
-        self._static_maintenance_tasks = tuple(maintenance_tasks)
         self._maintenance_factory = maintenance_factory
         self._on_shutdown = tuple(on_shutdown)
         self.worker_id = worker_id or str(uuid4())
 
         self._drain_event = asyncio.Event()
         self._running_runs: dict[asyncio.Task[AgentRun | None], str] = {}
-        self._deferred_until: dict[str, float] = {}
-        self._deferred_strikes: dict[str, int] = {}
         self._warned_sqlite_multi_worker = False
+        self._last_sqlite_check = 0.0
 
     def request_drain(self) -> None:
         """触发两阶段优雅停机（Phase 1：停止接新、保持续租等待存量完成）。"""
@@ -199,26 +196,20 @@ class WorkerRuntime:
     def active_run_count(self) -> int:
         return len(self._running_runs)
 
-    def _record_defer(self, run_id: str) -> None:
-        strikes = min(self._deferred_strikes.get(run_id, 0) + 1, 5)
-        self._deferred_strikes[run_id] = strikes
-        backoff = min(self._idle_seconds * (2 ** (strikes - 1)), 30.0)
-        self._deferred_until[run_id] = time.monotonic() + backoff
-
-    def _prune_deferred(self) -> set[str]:
-        now = time.monotonic()
-        expired = [rid for rid, until in self._deferred_until.items() if until <= now]
-        for rid in expired:
-            self._deferred_until.pop(rid, None)
-        return set(self._deferred_until)
-
     async def _heartbeat_loop(self, stop_event: asyncio.Event) -> None:
+        is_sqlite_cp = self._settings.run.checkpoint_backend.lower() == "sqlite"
         while not stop_event.is_set():
             with suppress(TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=self._heartbeat_seconds)
             if stop_event.is_set():
                 return
             try:
+                now_mono = time.monotonic()
+                should_check_multi = (
+                    is_sqlite_cp
+                    and not self._warned_sqlite_multi_worker
+                    and (now_mono - self._last_sqlite_check >= 60.0)
+                )
                 async with self._sessions.begin() as db:
                     await touch_worker(
                         db,
@@ -226,8 +217,8 @@ class WorkerRuntime:
                         active_runs=self.active_run_count,
                         draining=self._drain_event.is_set(),
                     )
-                if not self._warned_sqlite_multi_worker and self._settings.run.checkpoint_backend.lower() == "sqlite":
-                    async with self._sessions() as db:
+                    if should_check_multi:
+                        self._last_sqlite_check = now_mono
                         if await count_active_workers(db) > 1:
                             self._warned_sqlite_multi_worker = True
                             logger.warning(
@@ -242,7 +233,7 @@ class WorkerRuntime:
     async def _dispatch_runs_loop(
         self,
         checkpointer: Any,
-        wakeup: WorkerWakeupSubscription,
+        channel: WakeupChannel,
         lease_manager: BatchLeaseManager,
     ) -> None:
         concurrency = self._settings.worker.run_concurrency
@@ -251,22 +242,18 @@ class WorkerRuntime:
         drain_wait_task = asyncio.create_task(self._drain_event.wait(), name="worker-drain-watch")
         try:
             while not self._drain_event.is_set():
-                deferred = self._prune_deferred()
-                exclude_ids = deferred.union(self._running_runs.values())
                 slots = concurrency - len(self._running_runs)
                 if slots > 0:
                     try:
                         claimed_batch: list[ClaimedRun] = await self._run_queue.claim_batch(
                             slots,
                             include_approved=True,
-                            exclude_ids=exclude_ids,
+                            exclude_ids=self._running_runs.values(),
                             lease_seconds=lease_seconds,
                             redis_enabled=redis_enabled,
                         )
                         for claimed in claimed_batch:
                             run_id = claimed.run.id
-                            self._deferred_until.pop(run_id, None)
-                            self._deferred_strikes.pop(run_id, None)
                             task = asyncio.create_task(
                                 execute_claimed_run(
                                     self._sessions,
@@ -290,7 +277,7 @@ class WorkerRuntime:
                 wait_set: set[asyncio.Task] = set(self._running_runs) | {drain_wait_task}
                 wake_task: asyncio.Task | None = None
                 if len(self._running_runs) < concurrency:
-                    wake_task = asyncio.create_task(wakeup.wait(timeout=self._idle_seconds))
+                    wake_task = asyncio.create_task(channel.wait(timeout=self._idle_seconds))
                     wait_set.add(wake_task)
                 try:
                     done, _ = await asyncio.wait(wait_set, timeout=self._idle_seconds, return_when=asyncio.FIRST_COMPLETED)
@@ -312,10 +299,7 @@ class WorkerRuntime:
                     except (Exception, asyncio.CancelledError) as exc:
                         logger.error("运行 {} 调度失败：{}", run_id, type(exc).__name__)
                         run = None
-                    if run is None and run_id:
-                        self._record_defer(run_id)
-                    elif run is not None:
-                        self._deferred_strikes.pop(run.id, None)
+                    if run is not None:
                         logger.info("运行 {} 结束，状态 {}", run.id, run.state)
         finally:
             if not drain_wait_task.done():
@@ -324,7 +308,7 @@ class WorkerRuntime:
                     await drain_wait_task
 
     async def _drain_active_workloads(self, job_pools: list[BackgroundJobPool]) -> None:
-        """两阶段优雅停机：Phase 1 宽限等待存量完成，Phase 2 超时后强制取消并安全清理。"""
+        """两阶段优雅停机：Phase 1 并发宽限等待存量 Run 与后台作业自然完成，Phase 2 超时强制清理。"""
         drain_seconds = float(self._settings.worker.drain_seconds)
         with suppress(Exception):
             async with self._sessions.begin() as db:
@@ -334,7 +318,10 @@ class WorkerRuntime:
             pool.begin_drain()
 
         deadline = time.monotonic() + drain_seconds
-        if self._running_runs:
+
+        async def _wait_runs() -> None:
+            if not self._running_runs:
+                return
             logger.info("执行器进入优雅排空，等待 {} 个在跑运行结束（上限 {}s）", len(self._running_runs), int(drain_seconds))
             while self._running_runs:
                 remaining = deadline - time.monotonic()
@@ -348,9 +335,10 @@ class WorkerRuntime:
                         if run is not None:
                             logger.info("排空期间运行 {} 正常结束，状态 {}", run.id, run.state)
 
-        for pool in job_pools:
-            remaining = max(0.0, deadline - time.monotonic())
-            await pool.wait_drained(remaining)
+        async def _wait_pool(pool: BackgroundJobPool) -> None:
+            await pool.wait_drained(max(0.0, deadline - time.monotonic()))
+
+        await asyncio.gather(_wait_runs(), *(_wait_pool(pool) for pool in job_pools))
 
         if self._running_runs:
             logger.warning("排空超时，强制中止 {} 个未结束运行", len(self._running_runs))
@@ -388,7 +376,7 @@ class WorkerRuntime:
         )
 
         try:
-            async with open_shared_checkpointer(
+            async with open_async_checkpointer(
                 self._checkpoint_path,
                 settings=self._settings.run,
                 max_pool_size=pool_max,
@@ -398,17 +386,22 @@ class WorkerRuntime:
                     on_cancel=lease_manager.cancel_run,
                 ) as wakeup:
                     lease_manager.start()
-                    dynamic_tasks = tuple(self._maintenance_factory(checkpointer)) if self._maintenance_factory is not None else ()
-                    all_maint_tasks = (*self._static_maintenance_tasks, *dynamic_tasks)
+                    maint_tasks = tuple(self._maintenance_factory(checkpointer)) if self._maintenance_factory is not None else ()
                     scheduler = MaintenanceScheduler(
                         self._sessions,
                         worker_id=self.worker_id,
-                        tasks=all_maint_tasks,
+                        tasks=maint_tasks,
                         lease_ttl_seconds=self._settings.worker.maintenance_lease_seconds,
                     )
                     scheduler.start()
+                    job_wakeup_reasons = frozenset().union(*(spec.wakeup_reasons for spec in self._job_specs))
+                    run_channel = wakeup.channel(exclude_reasons=job_wakeup_reasons)
                     for spec in self._job_specs:
-                        pool = BackgroundJobPool(spec, worker_id=self.worker_id, wakeup=wakeup)
+                        pool = BackgroundJobPool(
+                            spec,
+                            worker_id=self.worker_id,
+                            channel=wakeup.channel(reasons=spec.wakeup_reasons or None),
+                        )
                         pool.start()
                         job_pools.append(pool)
 
@@ -419,7 +412,7 @@ class WorkerRuntime:
                         self._settings.worker.eval_concurrency,
                     )
                     try:
-                        await self._dispatch_runs_loop(checkpointer, wakeup, lease_manager)
+                        await self._dispatch_runs_loop(checkpointer, run_channel, lease_manager)
                     finally:
                         if scheduler is not None:
                             await scheduler.stop()
@@ -449,30 +442,45 @@ async def run_worker_once(
     *,
     settings: AppSettings,
     resolve_tools: ToolResolver,
-    maintenance_handlers: Sequence[Callable[[Any], Awaitable[None]]] = (),
+    maintenance_factory: Callable[[Any], Sequence[MaintenanceTask]] | None = None,
     job_specs: Sequence[JobSpec] = (),
     on_shutdown: Sequence[Callable[[], Awaitable[None]]] = (),
     worker_id: str = "worker-once",
 ) -> AgentRun | None:
-    """单轮同步执行模式（--once）：执行维护对账、一条待运行 Run 及已注册异步作业后立即退出。"""
+    """单轮同步执行模式（--once）：执行标记为 run_in_once 的维护任务、一条待运行 Run 及已注册异步作业后立即退出。"""
+    lease_manager = BatchLeaseManager(
+        sessions,
+        lease_seconds=settings.worker.lease_seconds,
+        renew_seconds=settings.worker.lease_renew_seconds,
+        redis_enabled=settings.run.redis_enabled,
+    )
     try:
-        async with open_shared_checkpointer(
+        async with open_async_checkpointer(
             checkpoint_path,
             settings=settings.run,
             max_pool_size=2,
         ) as checkpointer:
-            for handler in maintenance_handlers:
-                await handler(checkpointer)
-            run = await dispatch_next_run(
-                sessions,
-                checkpoint_path,
-                checkpointer=checkpointer,
-                resolve_tools=resolve_tools,
-                lease_seconds=settings.worker.lease_seconds,
-                settings=settings,
-            )
+            if maintenance_factory is not None:
+                for task in maintenance_factory(checkpointer):
+                    if task.run_in_once:
+                        await task.handler()
+            lease_manager.start()
+            try:
+                run = await dispatch_next_run(
+                    sessions,
+                    checkpoint_path,
+                    checkpointer=checkpointer,
+                    lease_manager=lease_manager,
+                    resolve_tools=resolve_tools,
+                    lease_seconds=settings.worker.lease_seconds,
+                    settings=settings,
+                )
+            finally:
+                await lease_manager.stop()
             for spec in job_specs:
-                await spec.claim_and_execute(worker_id)
+                job = await spec.claim(worker_id)
+                if job is not None:
+                    await spec.execute(job, worker_id)
             if run is not None:
                 logger.info("运行 {} 结束，状态 {}", run.id, run.state)
             return run

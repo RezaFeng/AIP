@@ -29,7 +29,7 @@ from app.core.enums.run import (
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, AppSettings, ArtifactStorageSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
-from app.models.provider import ModelCatalog
+from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, ModelCallRecord, RunInterrupt
 from app.schemas.task_list import prepare_inherited_task_list
 from app.services.agents.access import can_access_run_agent
@@ -70,6 +70,7 @@ from app.services.harness.graph import (
 )
 from app.services.harness.prompts import UntrustedDocument, build_untrusted_context_message
 from app.services.providers.availability import (
+    check_model_eligibility,
     effective_capabilities,
     record_model_availability,
     resolve_default_model,
@@ -95,6 +96,7 @@ from app.services.runs.interrupts import get_interrupt_handler, persist_interrup
 from app.services.runs.lifecycle import (
     LeaseMonitorError,
     ModelCallBudgetExceeded,
+    PostCommitSignals,
     RunConflictError,
     TokenBudgetExceeded,
     ToolCallBudgetExceeded,
@@ -330,8 +332,7 @@ async def finish_interrupted(
 ) -> AgentRun:
     settled: AgentRun | None = None
     transitioned = False
-    pending_notifications: dict[str, bool] = {}
-    pending_wakeups: list[str] = []
+    signals = PostCommitSignals()
     for _ in range(3):
         interrupted_result: AgentRun | None = None
         async with sessions.begin() as db:
@@ -360,7 +361,7 @@ async def finish_interrupted(
                 else:
                     settled = run
                     break
-                pending_notifications, pending_wakeups = pop_post_commit_signals(db)
+                signals = pop_post_commit_signals(db)
             except RunConflictError:
                 continue
         if interrupted_result is not None:
@@ -374,8 +375,60 @@ async def finish_interrupted(
                 raise RunConflictError("运行已不存在")
     if transitioned:
         await notify_run_event(run_id, terminal=True, redis_enabled=redis_enabled)
-        await flush_post_commit_signals(sessions, pending_notifications, pending_wakeups, redis_enabled=redis_enabled)
+        if signals:
+            await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
     return settled
+
+
+async def _resolve_default_summary_model(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    redis_enabled: bool,
+) -> BaseChatModel | None:
+    """单一真相源的摘要模型解析：AgentConfig.summary_model_id -> 平台 SUMMARY 默认槽位 -> None（回退主模型）。"""
+    resolved: tuple[ModelCatalog, ProviderConnection] | None = None
+    if run.agent_id is not None:
+        agent = await db.get(AgentConfig, run.agent_id)
+        if agent is not None and agent.summary_model_id is not None:
+            cand_model = await db.get(ModelCatalog, agent.summary_model_id)
+            cand_provider = (
+                await db.get(ProviderConnection, cand_model.provider_id)
+                if cand_model is not None
+                else None
+            )
+            if (
+                cand_model is not None
+                and cand_provider is not None
+                and check_model_eligibility(
+                    cand_model,
+                    cand_provider,
+                    max_output_tokens=None,
+                    thinking_mode=None,
+                    requires_tools=False,
+                )
+                is None
+            ):
+                resolved = (cand_model, cand_provider)
+    if resolved is None:
+        resolved = await resolve_default_model(db, ModelDefaultSlot.SUMMARY)
+    if resolved is None:
+        return None
+    s_model, s_provider = resolved
+    s_user = await db.get(Admin, run.owner_id)
+    return build_chat_model(
+        s_model,
+        s_provider,
+        session_id=run.session_id,
+        request_context=RequestContext(
+            user_id=s_user.id if s_user is not None else run.owner_id,
+            username=s_user.username if s_user is not None else None,
+            session_id=run.session_id,
+            thread_id=run.thread_id,
+            run_id=run.id,
+        ),
+        redis_enabled=redis_enabled,
+    )
 
 
 async def prepare_run_context(
@@ -401,8 +454,7 @@ async def prepare_run_context(
     if resume and resolve_tools is None:
         raise ValueError("恢复审批运行必须重新解析可用工具")
     claimed = False
-    pending_notifications: dict[str, bool] = {}
-    pending_wakeups: list[str] = []
+    signals = PostCommitSignals()
     try:
         async with sessions.begin() as db:
             try:
@@ -461,23 +513,11 @@ async def prepare_run_context(
                         summary_model = await resolve_summary_model(db, run)
                 else:
                     with suppress(Exception):
-                        resolved_summary = await resolve_default_model(db, ModelDefaultSlot.SUMMARY)
-                        if resolved_summary is not None:
-                            s_model, s_provider = resolved_summary
-                            s_user = await db.get(Admin, run.owner_id)
-                            summary_model = build_chat_model(
-                                s_model,
-                                s_provider,
-                                session_id=run.session_id,
-                                request_context=RequestContext(
-                                    user_id=s_user.id if s_user is not None else run.owner_id,
-                                    username=s_user.username if s_user is not None else None,
-                                    session_id=run.session_id,
-                                    thread_id=run.thread_id,
-                                    run_id=run.id,
-                                ),
-                                redis_enabled=active_settings.run.redis_enabled,
-                            )
+                        summary_model = await _resolve_default_summary_model(
+                            db,
+                            run,
+                            redis_enabled=active_settings.run.redis_enabled,
+                        )
                 toolset = await resolve_run_toolset(
                     db,
                     sessions,
@@ -503,7 +543,7 @@ async def prepare_run_context(
                 )
                 session_allowed_names = frozenset(await allowed_session_tools(db, run, run_settings=active_settings.run))
             finally:
-                pending_notifications, pending_wakeups = pop_post_commit_signals(db)
+                signals = pop_post_commit_signals(db)
     except RunConflictError:
         raise
     except Exception:
@@ -513,12 +553,12 @@ async def prepare_run_context(
     finally:
         if claimed:
             await notify_run_event(run_id, redis_enabled=active_settings.run.redis_enabled)
-        await flush_post_commit_signals(
-            sessions,
-            pending_notifications,
-            pending_wakeups,
-            redis_enabled=active_settings.run.redis_enabled,
-        )
+        if signals:
+            await flush_post_commit_signals(
+                sessions,
+                signals,
+                redis_enabled=active_settings.run.redis_enabled,
+            )
 
     context_messages: list[BaseMessage] = []
     if not resume:
@@ -1056,7 +1096,7 @@ async def run_loop(
     new_messages = messages[prepared.previous_message_count :]
     if snapshot.next:
         kind, graph_interrupt_id, raw_payload = extract_graph_interrupt(snapshot, secret_key=ctx.settings.run.secret_key)
-        pending_notifications: dict[str, bool] = {}
+        signals = PostCommitSignals()
         async with ctx.sessions.begin() as db:
             await persist_interrupt(
                 db,
@@ -1071,14 +1111,14 @@ async def run_loop(
             await record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=new_messages)
             await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
             paused_run = await db.get(AgentRun, ctx.run_id)
-            pending_notifications, pending_wakeups = pop_post_commit_signals(db)
+            signals = pop_post_commit_signals(db)
         await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
-        await flush_post_commit_signals(
-            ctx.sessions,
-            pending_notifications,
-            pending_wakeups,
-            redis_enabled=ctx.settings.run.redis_enabled,
-        )
+        if signals:
+            await flush_post_commit_signals(
+                ctx.sessions,
+                signals,
+                redis_enabled=ctx.settings.run.redis_enabled,
+            )
         return paused_run
     return LoopOutcome(checkpoint_id=checkpoint_id, messages=messages, new_messages=new_messages)
 
@@ -1096,8 +1136,7 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             redis_enabled=ctx.settings.run.redis_enabled,
         )
     final_result: AgentRun | None = None
-    pending_notifications: dict[str, bool] = {}
-    pending_wakeups: list[str] = []
+    signals = PostCommitSignals()
     async with ctx.sessions.begin() as db:
         user = await db.get(Admin, ctx.run.owner_id)
         if user is None or user.status != 1 or user.is_deleted != 0:
@@ -1125,14 +1164,14 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             )
             await record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=outcome.new_messages)
             await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
-        pending_notifications, pending_wakeups = pop_post_commit_signals(db)
+        signals = pop_post_commit_signals(db)
     await notify_run_event(ctx.run_id, terminal=True, redis_enabled=ctx.settings.run.redis_enabled)
-    await flush_post_commit_signals(
-        ctx.sessions,
-        pending_notifications,
-        pending_wakeups,
-        redis_enabled=ctx.settings.run.redis_enabled,
-    )
+    if signals:
+        await flush_post_commit_signals(
+            ctx.sessions,
+            signals,
+            redis_enabled=ctx.settings.run.redis_enabled,
+        )
     assert final_result is not None
     return final_result
 

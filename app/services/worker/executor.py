@@ -7,7 +7,6 @@ from typing import Any
 from langchain_core.language_models.chat_models import BaseChatModel
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums.model import ModelDefaultSlot
 from app.core.settings import AppSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
@@ -15,10 +14,7 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.services.agents.access import can_access_run_agent
 from app.services.harness.engine import ModelResolver, execute_text_run
-from app.services.providers.availability import (
-    check_model_eligibility,
-    resolve_default_model,
-)
+from app.services.providers.availability import check_model_eligibility
 from app.services.providers.gateway import RequestContext, build_chat_model, resolve_model_targets
 from app.services.runs.lifecycle import RunConflictError
 from app.services.tools.registry import ToolResolver
@@ -135,58 +131,6 @@ async def resolve_stored_model(
     )
 
 
-async def resolve_summary_model(
-    db: AsyncSession,
-    run: AgentRun,
-    *,
-    redis_enabled: bool = False,
-) -> BaseChatModel | None:
-    """优先使用 AgentConfig.summary_model_id -> 平台 summary_default -> 返回 None 回退主模型。"""
-    resolved: tuple[ModelCatalog, ProviderConnection] | None = None
-    if run.agent_id is not None:
-        agent = await db.get(AgentConfig, run.agent_id)
-        if agent is not None and agent.summary_model_id is not None:
-            cand_model = await db.get(ModelCatalog, agent.summary_model_id)
-            cand_provider = (
-                await db.get(ProviderConnection, cand_model.provider_id)
-                if cand_model is not None
-                else None
-            )
-            if (
-                cand_model is not None
-                and cand_provider is not None
-                and check_model_eligibility(
-                    cand_model,
-                    cand_provider,
-                    max_output_tokens=None,
-                    thinking_mode=None,
-                    requires_tools=False,
-                )
-                is None
-            ):
-                resolved = (cand_model, cand_provider)
-    if resolved is None:
-        resolved = await resolve_default_model(db, ModelDefaultSlot.SUMMARY)
-    if resolved is None:
-        return None
-    model, provider = resolved
-    user = await db.get(Admin, run.owner_id)
-    request_context = RequestContext(
-        user_id=user.id if user is not None else run.owner_id,
-        username=user.username if user is not None else None,
-        session_id=run.session_id,
-        thread_id=run.thread_id,
-        run_id=run.id,
-    )
-    return build_chat_model(
-        model,
-        provider,
-        session_id=run.session_id,
-        request_context=request_context,
-        redis_enabled=redis_enabled,
-    )
-
-
 async def execute_claimed_run(
     sessions: async_sessionmaker[AsyncSession],
     checkpoint_path: Path,
@@ -210,9 +154,6 @@ async def execute_claimed_run(
 
         effective_model_resolver = _resolve_with_redis
 
-    async def _resolve_summary(db: AsyncSession, run: AgentRun) -> BaseChatModel | None:
-        return await resolve_summary_model(db, run, redis_enabled=redis_enabled)
-
     run = claimed.run
     current_task = asyncio.current_task()
     registered = False
@@ -233,7 +174,6 @@ async def execute_claimed_run(
             None,
             checkpoint_path,
             resolve_model=effective_model_resolver,
-            resolve_summary_model=_resolve_summary,
             resolve_tools=resolve_tools,
             resume=claimed.resumed,
             claimed_run=run,
@@ -256,6 +196,7 @@ async def dispatch_next_run(
     checkpoint_path: Path,
     *,
     checkpointer: Any | None = None,
+    lease_manager: BatchLeaseManager | None = None,
     resolve_model: ModelResolver = resolve_stored_model,
     resolve_tools: ToolResolver | None = None,
     timeout_seconds: float | None = None,
@@ -279,6 +220,7 @@ async def dispatch_next_run(
         checkpoint_path,
         claimed,
         checkpointer=checkpointer,
+        lease_manager=lease_manager,
         resolve_model=resolve_model,
         resolve_tools=resolve_tools,
         timeout_seconds=timeout_seconds,

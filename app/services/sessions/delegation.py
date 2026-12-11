@@ -47,6 +47,7 @@ from app.services.runs.hooks import (
 )
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
+    PostCommitSignals,
     RunConflictError,
     create_run,
     flush_post_commit_signals,
@@ -793,8 +794,7 @@ def make_delegation_tool(
         wave_hash = sha256(raw_seed.encode("utf-8")).hexdigest()[:24]
         request_keys = [f"sub:{context.run_id}:{wave_hash}:{idx}" for idx in range(len(tasks))]
         dispatched_runs: list[AgentRun] = []
-        pending_notifications: dict[str, bool] = {}
-        pending_wakeups: list[str] = []
+        signals = PostCommitSignals()
         created_new = False
 
         async with context.sessions.begin() as db:
@@ -955,13 +955,12 @@ def make_delegation_tool(
                     dispatched_runs.append(child)
                 queue_worker_wakeup(db, "subagent_queued")
                 created_new = True
-            pending_notifications, pending_wakeups = pop_post_commit_signals(db)
+            signals = pop_post_commit_signals(db)
 
-        if created_new:
+        if created_new and signals:
             await flush_post_commit_signals(
                 context.sessions,
-                pending_notifications,
-                pending_wakeups,
+                signals,
                 redis_enabled=context.settings.run.redis_enabled,
             )
 
@@ -1136,8 +1135,7 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BaseTool:
         request_key = f"submsg:{context.run_id}:{msg_hash}"
         followup_run: AgentRun | None = None
         created_new = False
-        pending_notifications: dict[str, bool] = {}
-        pending_wakeups: list[str] = []
+        signals = PostCommitSignals()
 
         async with context.sessions.begin() as db:
             existing = await db.scalar(
@@ -1245,14 +1243,13 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BaseTool:
                 queue_run_notification(db, followup_run.id)
                 queue_worker_wakeup(db, "subagent_followup_queued")
                 created_new = True
-            pending_notifications, pending_wakeups = pop_post_commit_signals(db)
+            signals = pop_post_commit_signals(db)
 
         assert followup_run is not None
-        if created_new:
+        if created_new and signals:
             await flush_post_commit_signals(
                 context.sessions,
-                pending_notifications,
-                pending_wakeups,
+                signals,
                 redis_enabled=context.settings.run.redis_enabled,
             )
 
@@ -1297,8 +1294,7 @@ def make_cancel_subagent_tool(context: ToolContext) -> BaseTool:
         target_id = run_id.strip()
         if not target_id:
             raise ToolException("run_id 不能为空")
-        pending_notifications: dict[str, bool] = {}
-        pending_wakeups: list[str] = []
+        signals = PostCommitSignals()
         payload: dict
 
         async with context.sessions.begin() as db:
@@ -1327,13 +1323,12 @@ def make_cancel_subagent_tool(context: ToolContext) -> BaseTool:
                     "cancelled": True,
                     "already_terminal": False,
                 }
-            pending_notifications, pending_wakeups = pop_post_commit_signals(db)
+            signals = pop_post_commit_signals(db)
 
-        if pending_notifications or pending_wakeups:
+        if signals:
             await flush_post_commit_signals(
                 context.sessions,
-                pending_notifications,
-                pending_wakeups,
+                signals,
                 redis_enabled=context.settings.run.redis_enabled,
             )
         return json.dumps(payload, ensure_ascii=False)

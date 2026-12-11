@@ -40,12 +40,13 @@ if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
 
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import AsyncSessionLocal, close_db
-from app.services.agents.prompt_history import claim_and_execute_next_evaluation
+from app.services.agents.prompt_history import claim_next_evaluation, execute_claimed_evaluation
 from app.services.agents.service import register_agent_plugins
 from app.services.artifacts.store import artifact_root, prune_artifacts, register_artifact_plugins
 from app.services.mcp.tool_source import create_worker_mcp_tool_source, register_mcp_tool_source
 from app.services.providers.gateway import shutdown_provider_gateway
 from app.services.runs.lifecycle import (
+    PostCommitSignals,
     expire_interrupts,
     expire_queued_runs,
     flush_post_commit_signals,
@@ -99,20 +100,14 @@ def _build_maintenance_tasks(
             artifact_settings=settings.artifact,
             redis_enabled=redis_enabled,
         )
-        pending_notifications: dict[str, bool] = {}
-        pending_wakeups: list[str] = []
+        signals = PostCommitSignals()
         async with AsyncSessionLocal.begin() as db:
             expired = await expire_interrupts(db)
             queue_expired = await expire_queued_runs(db)
             delegations_resolved = await reconcile_pending_delegations(db)
-            pending_notifications, pending_wakeups = pop_post_commit_signals(db)
-        if pending_notifications or pending_wakeups:
-            await flush_post_commit_signals(
-                AsyncSessionLocal,
-                pending_notifications,
-                pending_wakeups,
-                redis_enabled=redis_enabled,
-            )
+            signals = pop_post_commit_signals(db)
+        if signals:
+            await flush_post_commit_signals(AsyncSessionLocal, signals, redis_enabled=redis_enabled)
         if reconciled:
             logger.info("已从检查点补偿 {} 个已完成运行", reconciled)
         if recovered:
@@ -160,16 +155,15 @@ def _build_maintenance_tasks(
         MaintenanceTask(
             name="runs_lifecycle",
             scope="cluster",
-            lease_key="maint:runs",
             interval_seconds=10.0,
             timeout_seconds=30.0,
             handler=_maintain_runs,
             run_on_start=True,
+            run_in_once=True,
         ),
         MaintenanceTask(
             name="sandboxes_and_invocations",
             scope="cluster",
-            lease_key="maint:sandboxes",
             interval_seconds=float(settings.script_sandbox.resource_reconcile_seconds),
             timeout_seconds=60.0,
             handler=_maintain_sandboxes,
@@ -177,7 +171,6 @@ def _build_maintenance_tasks(
         MaintenanceTask(
             name="cluster_gc",
             scope="cluster",
-            lease_key="maint:gc",
             interval_seconds=3600.0,
             timeout_seconds=300.0,
             handler=_maintain_cluster_gc,
@@ -188,6 +181,7 @@ def _build_maintenance_tasks(
             interval_seconds=15.0,
             timeout_seconds=10.0,
             handler=mcp_source.sweep,
+            run_in_once=True,
         ),
         MaintenanceTask(
             name="local_tool_directories",
@@ -205,7 +199,6 @@ async def _serve(
     once: bool,
     idle_seconds: float,
     heartbeat_seconds: float,
-    artifact_path: Path | None = None,
 ) -> None:
     config = get_config()
     app_settings = config.to_app_settings()
@@ -215,7 +208,7 @@ async def _serve(
 
     mcp_source = create_worker_mcp_tool_source(settings=app_settings.mcp)
     sandbox_manager = SandboxSessionManager(settings=app_settings)
-    root = artifact_path or artifact_root(app_settings.artifact)
+    root = artifact_root(app_settings.artifact)
     health_file = Path(config.WORKER_HEALTH_FILE) if config.WORKER_HEALTH_FILE and not once else None
     resolve_tools = make_worker_tool_resolver(
         AsyncSessionLocal,
@@ -226,13 +219,24 @@ async def _serve(
     job_specs = (
         JobSpec(
             name="prompt_evaluation",
-            claim_and_execute=lambda wid: claim_and_execute_next_evaluation(AsyncSessionLocal, worker_id=wid),
+            claim=lambda wid: claim_next_evaluation(AsyncSessionLocal, worker_id=wid),
+            execute=lambda eval_id, wid: execute_claimed_evaluation(AsyncSessionLocal, eval_id, worker_id=wid),
             concurrency=app_settings.worker.eval_concurrency,
             wakeup_reasons=frozenset({"eval_queued"}),
             poll_seconds=max(idle_seconds, 3.0),
         ),
     )
     shutdown_hooks = (mcp_source.aclose, sandbox_manager.aclose, shutdown_provider_gateway)
+
+    def _maintenance_factory(cp) -> list[MaintenanceTask]:
+        return _build_maintenance_tasks(
+            checkpoint_path,
+            cp,
+            settings=app_settings,
+            mcp_source=mcp_source,
+            sandbox_manager=sandbox_manager,
+            root=root,
+        )
 
     runtime: WorkerRuntime | None = None
     if not once:
@@ -245,14 +249,7 @@ async def _serve(
             heartbeat_seconds=heartbeat_seconds,
             health_file=health_file,
             job_specs=job_specs,
-            maintenance_factory=lambda cp: _build_maintenance_tasks(
-                checkpoint_path,
-                cp,
-                settings=app_settings,
-                mcp_source=mcp_source,
-                sandbox_manager=sandbox_manager,
-                root=root,
-            ),
+            maintenance_factory=_maintenance_factory,
             on_shutdown=shutdown_hooks,
         )
 
@@ -274,24 +271,12 @@ async def _serve(
             except (ValueError, RuntimeError) as exc:
                 logger.warning("Redis 连接初始化失败：{}", type(exc).__name__)
         if once:
-            async def _once_maintenance(cp) -> None:
-                tasks = _build_maintenance_tasks(
-                    checkpoint_path,
-                    cp,
-                    settings=app_settings,
-                    mcp_source=mcp_source,
-                    sandbox_manager=sandbox_manager,
-                    root=root,
-                )
-                await tasks[0].handler()
-                await mcp_source.sweep()
-
             await run_worker_once(
                 AsyncSessionLocal,
                 checkpoint_path,
                 settings=app_settings,
                 resolve_tools=resolve_tools,
-                maintenance_handlers=(_once_maintenance,),
+                maintenance_factory=_maintenance_factory,
                 job_specs=job_specs,
                 on_shutdown=shutdown_hooks,
             )

@@ -25,12 +25,15 @@ from app.models.run import AgentRun, AgentRunMessage, DistributedLease
 from app.models.tool import ToolInvocation
 from app.services.harness.graph import build_readonly_checkpoint_graph, open_async_checkpointer
 from app.services.runs.lifecycle import (
+    PostCommitSignals,
     RunConflictError,
     complete_expired_run,
     flush_post_commit_signals,
     pop_post_commit_signals,
     recover_expired_runs,
 )
+
+CLUSTER_LEADER_LEASE_KEY = "maint:leader"
 
 
 async def try_acquire_or_renew_lease(
@@ -72,26 +75,11 @@ async def try_acquire_or_renew_lease(
         return False
 
 
-async def release_lease(
-    sessions: async_sessionmaker[AsyncSession],
-    lease_key: str,
-    holder_id: str,
-) -> None:
-    """优雅停机时主动释放指定分布式租约，让备节点秒级接管。"""
-    async with sessions.begin() as db:
-        await db.execute(
-            delete(DistributedLease).where(
-                DistributedLease.lease_key == lease_key,
-                DistributedLease.holder_id == holder_id,
-            )
-        )
-
-
 async def release_all_leases(
     sessions: async_sessionmaker[AsyncSession],
     holder_id: str,
 ) -> int:
-    """优雅停机时主动释放当前实例持有的全部分布式租约。"""
+    """优雅停机时主动释放当前实例持有的全部分布式租约，让备节点秒级接管。"""
     async with sessions.begin() as db:
         result = await db.execute(delete(DistributedLease).where(DistributedLease.holder_id == holder_id))
         return int(result.rowcount or 0)
@@ -146,8 +134,7 @@ async def reconcile_and_recover_expired_runs(
                 final_text = str(messages[-1].text)
                 if not final_text.strip() or len(final_text) > 262144:
                     continue
-                pending_notifications: dict[str, bool] = {}
-                pending_wakeups: list[str] = []
+                signals = PostCommitSignals()
                 try:
                     async with sessions.begin() as db:
                         user = await db.get(Admin, owner_id)
@@ -177,30 +164,19 @@ async def reconcile_and_recover_expired_runs(
                             final_text=final_text,
                             artifact_settings=artifact_settings,
                         )
-                        pending_notifications, pending_wakeups = pop_post_commit_signals(db)
+                        signals = pop_post_commit_signals(db)
                     completed += 1
-                    if pending_notifications or pending_wakeups:
-                        await flush_post_commit_signals(
-                            sessions,
-                            pending_notifications,
-                            pending_wakeups,
-                            redis_enabled=redis_enabled,
-                        )
+                    if signals:
+                        await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
                 except RunConflictError:
                     continue
 
-    pending_notifications = {}
-    pending_wakeups = []
+    signals = PostCommitSignals()
     async with sessions.begin() as db:
         recovered = await recover_expired_runs(db, limit=limit)
-        pending_notifications, pending_wakeups = pop_post_commit_signals(db)
-    if pending_notifications or pending_wakeups:
-        await flush_post_commit_signals(
-            sessions,
-            pending_notifications,
-            pending_wakeups,
-            redis_enabled=redis_enabled,
-        )
+        signals = pop_post_commit_signals(db)
+    if signals:
+        await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
     return completed, recovered
 
 
@@ -211,12 +187,12 @@ class MaintenanceTask:
     interval_seconds: float
     timeout_seconds: float
     handler: Callable[[], Awaitable[None]]
-    lease_key: str | None = None
     run_on_start: bool = False
+    run_in_once: bool = False
 
 
 class MaintenanceScheduler:
-    """按任务作用域（cluster/local）与周期分频执行的声明式运维调度器。"""
+    """基于单条集群 Leader 分布式租约选主的分频运维调度器（支持停机主动交棒与故障 TTL 接管）。"""
 
     def __init__(
         self,
@@ -225,50 +201,94 @@ class MaintenanceScheduler:
         worker_id: str,
         tasks: Sequence[MaintenanceTask],
         lease_ttl_seconds: int = 30,
+        leader_lease_key: str = CLUSTER_LEADER_LEASE_KEY,
+        leader_renew_seconds: float | None = None,
     ) -> None:
         self._sessions = sessions
         self._worker_id = worker_id
         self._tasks = tuple(tasks)
-        self._lease_ttl_seconds = max(10, int(lease_ttl_seconds))
+        self._lease_ttl_seconds = max(1, int(lease_ttl_seconds))
+        self._leader_lease_key = leader_lease_key
+        self._leader_renew_seconds = (
+            max(0.02, float(leader_renew_seconds))
+            if leader_renew_seconds is not None
+            else max(0.5, min(self._lease_ttl_seconds / 3.0, 10.0))
+        )
         self._stop_event = asyncio.Event()
+        self._leader_ready = asyncio.Event()
+        self._is_leader = False
+        self._leader_task: asyncio.Task[None] | None = None
         self._runners: list[asyncio.Task[None]] = []
 
+    @property
+    def is_leader(self) -> bool:
+        return self._is_leader
+
     def start(self) -> None:
-        if self._runners:
+        if self._runners or self._leader_task is not None:
             return
         self._stop_event.clear()
+        self._leader_ready.clear()
+        self._is_leader = False
+        has_cluster = any(task.scope == "cluster" for task in self._tasks)
+        if has_cluster:
+            self._leader_task = asyncio.create_task(self._leader_loop(), name="worker-maint-leader")
+        else:
+            self._leader_ready.set()
         for task in self._tasks:
             runner = asyncio.create_task(self._loop_task(task), name=f"worker-maint-{task.name}")
             self._runners.append(runner)
 
     async def stop(self) -> None:
         self._stop_event.set()
-        for runner in self._runners:
+        tasks_to_stop = list(self._runners)
+        if self._leader_task is not None:
+            tasks_to_stop.append(self._leader_task)
+        for runner in tasks_to_stop:
             runner.cancel()
-        if self._runners:
-            await asyncio.gather(*self._runners, return_exceptions=True)
-            self._runners.clear()
+        if tasks_to_stop:
+            await asyncio.gather(*tasks_to_stop, return_exceptions=True)
+        self._runners.clear()
+        self._leader_task = None
+        self._is_leader = False
         with suppress(Exception):
             await release_all_leases(self._sessions, self._worker_id)
 
+    async def _leader_loop(self) -> None:
+        """持续竞争并按 lease_ttl/3 周期续期集群 Leader 租约；续期失败时立即退位。"""
+        while not self._stop_event.is_set():
+            try:
+                acquired = await try_acquire_or_renew_lease(
+                    self._sessions,
+                    self._leader_lease_key,
+                    self._worker_id,
+                    ttl_seconds=self._lease_ttl_seconds,
+                )
+                self._is_leader = acquired
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._is_leader = False
+                logger.warning("集群运维选主租约续期失败：{}", type(exc).__name__)
+            finally:
+                self._leader_ready.set()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self._leader_renew_seconds)
+
     async def _execute_once(self, task: MaintenanceTask) -> None:
-        if task.scope == "cluster":
-            lease_key = task.lease_key or f"maint:{task.name}"
-            effective_ttl = max(self._lease_ttl_seconds, int(task.timeout_seconds) + 10)
-            acquired = await try_acquire_or_renew_lease(
-                self._sessions,
-                lease_key,
-                self._worker_id,
-                ttl_seconds=effective_ttl,
-            )
-            if not acquired:
-                return
+        if task.scope == "cluster" and not self._is_leader:
+            return
         await asyncio.wait_for(task.handler(), timeout=task.timeout_seconds)
 
     async def _loop_task(self, task: MaintenanceTask) -> None:
         first_round = True
         while not self._stop_event.is_set():
-            if not (first_round and task.run_on_start):
+            if first_round and task.run_on_start:
+                if task.scope == "cluster":
+                    await self._leader_ready.wait()
+                    if self._stop_event.is_set():
+                        return
+            else:
                 jitter = random.uniform(0.9, 1.1)
                 wait_seconds = max(0.05, task.interval_seconds * jitter)
                 with suppress(TimeoutError):

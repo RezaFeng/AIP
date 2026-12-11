@@ -173,7 +173,6 @@ class BaseConfig(BaseSettings):
     WORKER_LEASE_RENEW_SECONDS: float = Field(default=10.0, gt=0, description="Worker 集中批量续租周期（秒）", examples=[10.0])
     WORKER_MAINTENANCE_LEASE_SECONDS: int = Field(default=30, ge=10, le=300, description="集群运维选主分布式租约 TTL（秒）", examples=[30])
     MAX_PARALLEL_SUBAGENTS: int = Field(default=4, ge=1, le=32, description="单轮多 Agent 委派允许并发执行的子运行上限", examples=[4, 8])
-    WORKER_TOOL_ENVIRONMENT_CONCURRENCY: int = Field(default=4, ge=1, description="单个 Worker 同时准备的工具依赖环境上限", examples=[1, 2])
 
     AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS: int | None = Field(
         default=None, gt=0, description="新建 Agent 或独立 Run 的默认单次模型超时秒数，空值不设置平台倒计时", examples=[300, None]

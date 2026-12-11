@@ -1,4 +1,5 @@
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from types import EllipsisType
@@ -499,12 +500,21 @@ async def list_child_runs(db: AsyncSession, parent_run_id: str, owner_id: int) -
     )
 
 
+@dataclass(frozen=True, slots=True)
+class PostCommitSignals:
+    """事务提交后需异步推送的强类型信号集合（流事件通知、Worker 唤醒、实时取消）。"""
+
+    notifications: dict[str, bool] = field(default_factory=dict)
+    wakeups: tuple[str, ...] = ()
+    cancels: tuple[str, ...] = ()
+
+    def __bool__(self) -> bool:
+        return bool(self.notifications or self.wakeups or self.cancels)
+
+
 def queue_run_notification(db: AsyncSession, run_id: str, *, terminal: bool = False) -> None:
     pending: dict[str, bool] = db.info.setdefault("_pending_run_notifications", {})
     pending[run_id] = pending.get(run_id, False) or terminal
-
-
-_CANCEL_SIGNAL_PREFIX = "cancel:"
 
 
 def queue_worker_wakeup(db: AsyncSession, reason: str = "run_ready") -> None:
@@ -516,63 +526,53 @@ def queue_worker_wakeup(db: AsyncSession, reason: str = "run_ready") -> None:
 
 def queue_run_cancel_signal(db: AsyncSession, run_id: str) -> None:
     """记录事务提交后需向持有租约的 Worker 广播的实时取消信号。"""
-    token = f"{_CANCEL_SIGNAL_PREFIX}{run_id}"
-    reasons: list[str] = db.info.setdefault("_pending_worker_wakeups", [])
-    if token not in reasons:
-        reasons.append(token)
+    cancels: list[str] = db.info.setdefault("_pending_run_cancels", [])
+    if run_id and run_id not in cancels:
+        cancels.append(run_id)
 
 
-async def _dispatch_wakeup_and_cancel_signals(signals: Sequence[str], *, redis_enabled: bool = False) -> None:
-    wakeups: list[str] = []
-    cancels: list[str] = []
-    for item in signals:
-        if item.startswith(_CANCEL_SIGNAL_PREFIX):
-            rid = item.removeprefix(_CANCEL_SIGNAL_PREFIX)
-            if rid:
-                cancels.append(rid)
-        elif item:
-            wakeups.append(item)
-    for rid in cancels:
-        await notify_run_cancel(rid, redis_enabled=redis_enabled)
-    for reason in dict.fromkeys(wakeups):
-        await notify_worker_wakeup(reason, redis_enabled=redis_enabled)
-
-
-def pop_post_commit_signals(db: AsyncSession) -> tuple[dict[str, bool], list[str]]:
+def pop_post_commit_signals(db: AsyncSession) -> PostCommitSignals:
     """在退出事务前提取待推送的运行通知、按需 Worker 唤醒信号与实时取消信号。"""
-    return (
-        dict(db.info.pop("_pending_run_notifications", {})),
-        list(db.info.pop("_pending_worker_wakeups", [])),
+    return PostCommitSignals(
+        notifications=dict(db.info.pop("_pending_run_notifications", {})),
+        wakeups=tuple(dict.fromkeys(item for item in db.info.pop("_pending_worker_wakeups", []) if item)),
+        cancels=tuple(dict.fromkeys(item for item in db.info.pop("_pending_run_cancels", []) if item)),
     )
+
+
+async def _dispatch_control_signals(signals: PostCommitSignals, *, redis_enabled: bool = False) -> None:
+    for rid in signals.cancels:
+        await notify_run_cancel(rid, redis_enabled=redis_enabled)
+    for reason in signals.wakeups:
+        await notify_worker_wakeup(reason, redis_enabled=redis_enabled)
 
 
 async def flush_post_commit_signals(
     sessions: async_sessionmaker[AsyncSession],
-    pending_notifications: dict[str, bool],
-    wakeup_reasons: Sequence[str] = (),
+    signals: PostCommitSignals,
     *,
     redis_enabled: bool = False,
 ) -> None:
     """在事务提交后推送运行通知、实时取消信号与按需 Worker 唤醒。"""
-    if pending_notifications:
+    if not signals:
+        return
+    if signals.notifications:
         async with sessions() as db:
-            db.info["_pending_run_notifications"] = dict(pending_notifications)
-            if wakeup_reasons:
-                db.info["_pending_worker_wakeups"] = list(wakeup_reasons)
-            await drain_run_notifications(db, redis_enabled=redis_enabled)
-    elif wakeup_reasons:
-        await _dispatch_wakeup_and_cancel_signals(wakeup_reasons, redis_enabled=redis_enabled)
+            seqs = await get_event_seqs(db, list(signals.notifications))
+        for rid, is_terminal in signals.notifications.items():
+            await notify_run_event(rid, seqs.get(rid, 0), terminal=is_terminal, redis_enabled=redis_enabled)
+    await _dispatch_control_signals(signals, redis_enabled=redis_enabled)
 
 
 async def drain_run_notifications(db: AsyncSession, *, redis_enabled: bool = False) -> None:
-    pending: dict[str, bool] = db.info.pop("_pending_run_notifications", {})
-    wakeups: list[str] = db.info.pop("_pending_worker_wakeups", [])
-    if pending:
-        seqs = await get_event_seqs(db, list(pending))
-        for rid, is_terminal in pending.items():
+    signals = pop_post_commit_signals(db)
+    if not signals:
+        return
+    if signals.notifications:
+        seqs = await get_event_seqs(db, list(signals.notifications))
+        for rid, is_terminal in signals.notifications.items():
             await notify_run_event(rid, seqs.get(rid, 0), terminal=is_terminal, redis_enabled=redis_enabled)
-    if wakeups:
-        await _dispatch_wakeup_and_cancel_signals(wakeups, redis_enabled=redis_enabled)
+    await _dispatch_control_signals(signals, redis_enabled=redis_enabled)
 
 
 async def expire_queued_runs(db: AsyncSession, *, limit: int = 100) -> int:
@@ -596,18 +596,12 @@ async def expire_queued_runs(db: AsyncSession, *, limit: int = 100) -> int:
 
 
 async def heartbeat_run(db: AsyncSession, run_id: str, lease_token: str, *, lease_seconds: int = 30) -> AgentRun:
-    if lease_seconds <= 0:
-        raise ValueError("租约时长必须大于零")
-    now = shanghai_now(naive=True)
-    statement = (
-        update(AgentRun)
-        .where(AgentRun.id == run_id, AgentRun.state == RunState.RUNNING, AgentRun.lease_token == lease_token, AgentRun.lease_expires_at > now)
-        .values(version=AgentRun.version + 1, heartbeat_at=now, lease_expires_at=now + timedelta(seconds=lease_seconds))
-    )
-    result = await db.execute(statement.execution_options(synchronize_session=False))
-    if result.rowcount != 1:
+    renewed = await heartbeat_runs_batch(db, {run_id: lease_token}, lease_seconds=lease_seconds)
+    if run_id not in renewed:
         raise RunConflictError("执行器租约已失效")
     run = await db.get(AgentRun, run_id)
+    if run is None:
+        raise RunConflictError("执行器租约已失效")
     await db.refresh(run)
     return run
 

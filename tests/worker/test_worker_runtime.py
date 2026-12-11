@@ -310,11 +310,7 @@ async def test_database_run_queue_fair_scheduling_and_atomic_claim(tmp_path: Pat
             u2_a.create_time = base + timedelta(seconds=6)
 
         queue = DatabaseRunQueue(sessions, max_parallel_subagents=2)
-        preview = await queue.peek_batch(4, include_approved=False)
-        # 主运行优先，且按 owner 轮转：u1_a, u2_a, u1_b，再轮到子代理 s1
-        assert [rid for rid, _ in preview] == [u1_a.id, u2_a.id, u1_b.id, s1.id]
-
-        # 两轮原子批量认领，互不重复且均已转为 RUNNING 并分配独立租约令牌
+        # 主运行优先，且按 owner 轮转：u1_a, u2_a -> u1_b, s1，互不重复且分配独立租约令牌
         b1 = await queue.claim_batch(2, include_approved=False)
         b2 = await queue.claim_batch(2, include_approved=False)
         assert [item.run.id for item in b1] == [u1_a.id, u2_a.id]
@@ -377,11 +373,12 @@ async def test_batch_lease_manager_renews_without_version_bump_and_cancels_realt
                 assert (await db.get(AgentRun, c1.id)).version == v1_before
                 assert (await db.get(AgentRun, c2.id)).version == v2_before
 
-            # 订阅控制流并触发 request_cancel + drain_run_notifications -> 亚秒级取消 t1
+            # 订阅控制流并触发 request_cancel 提交后排空信号 -> 亚秒级取消 t1
             async with WorkerWakeupSubscription(redis_enabled=False, on_cancel=mgr.cancel_run):
                 started = time.monotonic()
-                async with sessions.begin() as db:
+                async with sessions() as db:
                     await request_cancel(db, c1.id, 1)
+                    await db.commit()
                     await drain_run_notifications(db, redis_enabled=False)
                 await asyncio.wait_for(cancelled_1.wait(), timeout=0.5)
                 assert time.monotonic() - started < 0.5
@@ -395,14 +392,14 @@ async def test_batch_lease_manager_renews_without_version_bump_and_cancels_realt
 
 @pytest.mark.anyio
 async def test_distributed_lease_and_maintenance_singleton(tmp_path: Path) -> None:
-    """验证 DistributedLease 互斥抢占、主动交棒，以及 MaintenanceScheduler 集群单例防重。"""
+    """验证 DistributedLease 互斥抢占、停机主动交棒，以及 MaintenanceScheduler 集群 Leader 单例与故障接管。"""
     import asyncio
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
     from app.models.base import CustomBaseModel
     from app.services.worker.maintenance import (
         MaintenanceScheduler,
         MaintenanceTask,
-        release_lease,
+        release_all_leases,
         try_acquire_or_renew_lease,
     )
 
@@ -411,12 +408,12 @@ async def test_distributed_lease_and_maintenance_singleton(tmp_path: Path) -> No
     async with engine.begin() as conn:
         await conn.run_sync(CustomBaseModel.metadata.create_all)
     try:
-        assert await try_acquire_or_renew_lease(sessions, "maint:runs", "w1", ttl_seconds=30) is True
-        assert await try_acquire_or_renew_lease(sessions, "maint:runs", "w2", ttl_seconds=30) is False
-        assert await try_acquire_or_renew_lease(sessions, "maint:runs", "w1", ttl_seconds=30) is True
-        await release_lease(sessions, "maint:runs", "w1")
-        assert await try_acquire_or_renew_lease(sessions, "maint:runs", "w2", ttl_seconds=30) is True
-        await release_lease(sessions, "maint:runs", "w2")
+        assert await try_acquire_or_renew_lease(sessions, "maint:leader", "w1", ttl_seconds=30) is True
+        assert await try_acquire_or_renew_lease(sessions, "maint:leader", "w2", ttl_seconds=30) is False
+        assert await try_acquire_or_renew_lease(sessions, "maint:leader", "w1", ttl_seconds=30) is True
+        assert await release_all_leases(sessions, "w1") == 1
+        assert await try_acquire_or_renew_lease(sessions, "maint:leader", "w2", ttl_seconds=30) is True
+        assert await release_all_leases(sessions, "w2") == 1
 
         calls: list[str] = []
 
@@ -430,7 +427,6 @@ async def test_distributed_lease_and_maintenance_singleton(tmp_path: Path) -> No
                 MaintenanceTask(
                     name="singleton",
                     scope="cluster",
-                    lease_key="maint:test",
                     interval_seconds=10.0,
                     timeout_seconds=5.0,
                     handler=lambda: _hit("w1"),
@@ -438,6 +434,7 @@ async def test_distributed_lease_and_maintenance_singleton(tmp_path: Path) -> No
                 )
             ],
             lease_ttl_seconds=30,
+            leader_renew_seconds=0.05,
         )
         s2 = MaintenanceScheduler(
             sessions,
@@ -446,22 +443,29 @@ async def test_distributed_lease_and_maintenance_singleton(tmp_path: Path) -> No
                 MaintenanceTask(
                     name="singleton",
                     scope="cluster",
-                    lease_key="maint:test",
-                    interval_seconds=10.0,
+                    interval_seconds=0.05,
                     timeout_seconds=5.0,
                     handler=lambda: _hit("w2"),
                     run_on_start=True,
                 )
             ],
             lease_ttl_seconds=30,
+            leader_renew_seconds=0.05,
         )
         s1.start()
         await asyncio.sleep(0.1)
         s2.start()
-        await asyncio.sleep(0.1)
-        await s1.stop()
-        await s2.stop()
+        await asyncio.sleep(0.15)
+        assert s1.is_leader is True
+        assert s2.is_leader is False
         assert calls == ["w1"]
+
+        # s1 优雅停机释放 Leader 租约后，s2 应快速接管成为新 Leader 并执行集群任务
+        await s1.stop()
+        await asyncio.sleep(0.2)
+        assert s2.is_leader is True
+        assert "w2" in calls
+        await s2.stop()
     finally:
         await engine.dispose()
 
@@ -481,7 +485,7 @@ async def test_reconcile_expired_tool_bound_run_and_promote_artifacts(tmp_path: 
     from app.models.base import CustomBaseModel, shanghai_now
     from app.models.run import AgentRun
     from app.services.artifacts.store import register_artifact_plugins
-    from app.services.harness.graph import build_readonly_checkpoint_graph, open_shared_checkpointer
+    from app.services.harness.graph import build_readonly_checkpoint_graph, open_async_checkpointer
     from app.services.runs.lifecycle import claim_run, create_run
     from app.services.worker.maintenance import reconcile_and_recover_expired_runs
 
@@ -514,7 +518,7 @@ async def test_reconcile_expired_tool_bound_run_and_promote_artifacts(tmp_path: 
             )
             run_id, thread_id = run.id, run.thread_id
 
-        async with open_shared_checkpointer(cp_path) as cp:
+        async with open_async_checkpointer(cp_path, max_pool_size=2) as cp:
             graph = build_readonly_checkpoint_graph(cp)
             await graph.aupdate_state(
                 {
@@ -555,13 +559,16 @@ async def test_worker_runtime_two_phase_graceful_drain(tmp_path: Path) -> None:
         started = asyncio.Event()
         release = asyncio.Event()
         finished = asyncio.Event()
-        ran_once = False
+        claimed_once = False
 
-        async def _slow_job(_wid: str):
-            nonlocal ran_once
-            if ran_once:
+        async def _claim_slow(_wid: str):
+            nonlocal claimed_once
+            if claimed_once:
                 return None
-            ran_once = True
+            claimed_once = True
+            return "job-1"
+
+        async def _exec_slow(_job: str, _wid: str) -> str:
             started.set()
             await release.wait()
             finished.set()
@@ -580,7 +587,7 @@ async def test_worker_runtime_two_phase_graceful_drain(tmp_path: Path) -> None:
             resolve_tools=_dummy_tools,
             idle_seconds=0.2,
             heartbeat_seconds=1.0,
-            job_specs=[JobSpec(name="slow_eval", claim_and_execute=_slow_job, concurrency=1, poll_seconds=0.2)],
+            job_specs=[JobSpec(name="slow_eval", claim=_claim_slow, execute=_exec_slow, concurrency=1, poll_seconds=0.2)],
         )
         runner = asyncio.create_task(runtime.run())
         await asyncio.wait_for(started.wait(), timeout=3.0)
@@ -599,3 +606,23 @@ async def test_worker_runtime_two_phase_graceful_drain(tmp_path: Path) -> None:
             assert hb is not None and hb.stopped_at is not None
     finally:
         await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_wakeup_channels_are_isolated_across_workloads() -> None:
+    """验证独立 WakeupChannel 互不抢占信号：eval_queued 仅唤醒评测通道，session_run_created 仅唤醒运行通道。"""
+    from app.services.runs.streaming.bus import WorkerWakeupSubscription, notify_worker_wakeup
+
+    async with WorkerWakeupSubscription(redis_enabled=False) as sub:
+        run_ch = sub.channel(exclude_reasons={"eval_queued"})
+        eval_ch = sub.channel(reasons={"eval_queued"})
+
+        # 1. 发送 eval_queued：仅 eval_ch 立即唤醒，run_ch 不受干扰且不会吞掉信号
+        await notify_worker_wakeup("eval_queued", redis_enabled=False)
+        assert await run_ch.wait(timeout=0.04) is False
+        assert await eval_ch.wait(timeout=0.5) is True
+
+        # 2. 发送 session_run_created：仅 run_ch 立即唤醒，eval_ch 保持休眠
+        await notify_worker_wakeup("session_run_created", redis_enabled=False)
+        assert await eval_ch.wait(timeout=0.04) is False
+        assert await run_ch.wait(timeout=0.5) is True

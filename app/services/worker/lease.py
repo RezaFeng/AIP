@@ -16,10 +16,9 @@ from app.models.run import AgentRun
 from app.services.agents.access import can_access_run_agent
 from app.services.runs.hooks import iter_run_access_guards
 from app.services.runs.lifecycle import (
-    LeaseMonitorError,
+    PostCommitSignals,
     RunConflictError,
     flush_post_commit_signals,
-    heartbeat_run,
     heartbeat_runs_batch,
     pop_post_commit_signals,
     request_cancel,
@@ -224,18 +223,16 @@ class BatchLeaseManager:
         return revoked
 
     async def _cancel_revoked_runs(self, revoked: list[TrackedRun]) -> None:
-        pending_notifications: dict[str, bool] = {}
-        pending_wakeups: list[str] = []
+        signals = PostCommitSignals()
         async with self._sessions.begin() as db:
             for entry in revoked:
                 with suppress(RunConflictError):
                     await request_cancel(db, entry.run_id, entry.owner_id)
-            pending_notifications, pending_wakeups = pop_post_commit_signals(db)
-        if pending_notifications or pending_wakeups:
+            signals = pop_post_commit_signals(db)
+        if signals:
             await flush_post_commit_signals(
                 self._sessions,
-                pending_notifications,
-                pending_wakeups,
+                signals,
                 redis_enabled=self._redis_enabled,
             )
 
@@ -250,7 +247,27 @@ async def make_single_run_lease_watcher(
     lease_seconds: int,
     stop_event: asyncio.Event | None = None,
 ) -> None:
-    """单 Run 独立租约监护器（用于 --once 模式及隔离单测，与 Harness LeaseWatcher 协议对齐）。"""
+    """基于 BatchLeaseManager 的单 Run 租约监护适配器（复用唯一续租与权限校验实现）。"""
+    async with sessions() as db:
+        run = await db.get(AgentRun, run_id)
+        if run is None or run.state != RunState.RUNNING or run.lease_token != lease_token:
+            task.cancel()
+            return
+        owner_id, model_id, agent_id = run.owner_id, run.model_id, run.agent_id
+    manager = BatchLeaseManager(
+        sessions,
+        lease_seconds=lease_seconds,
+        renew_seconds=poll_seconds,
+        access_check_seconds=poll_seconds,
+    )
+    manager.register(
+        run_id=run_id,
+        lease_token=lease_token,
+        owner_id=owner_id,
+        model_id=model_id,
+        agent_id=agent_id,
+        task=task,
+    )
     while not task.done() and (stop_event is None or not stop_event.is_set()):
         if stop_event is None:
             await asyncio.sleep(poll_seconds)
@@ -259,66 +276,6 @@ async def make_single_run_lease_watcher(
                 await asyncio.wait_for(stop_event.wait(), timeout=poll_seconds)
         if task.done() or (stop_event is not None and stop_event.is_set()):
             return
-        try:
-            should_cancel = False
-            needs_cancel_write = False
-            owner_id_for_cancel: int | None = None
-            async with sessions() as db:
-                row = (
-                    await db.execute(
-                        select(
-                            AgentRun,
-                            Admin.status.label("user_status"),
-                            Admin.is_deleted.label("user_deleted"),
-                            ModelCatalog.status.label("model_status"),
-                            ModelCatalog.is_deleted.label("model_deleted"),
-                        )
-                        .outerjoin(Admin, Admin.id == AgentRun.owner_id)
-                        .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
-                        .where(AgentRun.id == run_id)
-                    )
-                ).first()
-                run = row[0] if row is not None else None
-                if run is None or run.state != RunState.RUNNING or run.lease_token != lease_token:
-                    should_cancel = True
-                else:
-                    invalid_model = False
-                    if run.model_id is not None:
-                        active_pair = await db.scalar(
-                            select(ModelCatalog.id)
-                            .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
-                            .where(
-                                ModelCatalog.id == run.model_id,
-                                ModelCatalog.is_deleted == 0,
-                                ModelCatalog.status == 1,
-                                ProviderConnection.is_deleted == 0,
-                                ProviderConnection.status == 1,
-                            )
-                            .limit(1)
-                        )
-                        invalid_model = row.model_status != 1 or row.model_deleted != 0 or active_pair is None
-                    access_denied = not await can_access_run_agent(db, run.agent_id, run.owner_id)
-                    if not access_denied:
-                        for guard in iter_run_access_guards():
-                            if not await guard(db, run, run.owner_id):
-                                access_denied = True
-                                break
-                    if row.user_status != 1 or row.user_deleted != 0 or invalid_model or access_denied:
-                        needs_cancel_write = True
-                        owner_id_for_cancel = run.owner_id
-                        should_cancel = True
-            if needs_cancel_write and owner_id_for_cancel is not None:
-                async with sessions.begin() as db:
-                    await request_cancel(db, run_id, owner_id_for_cancel)
-            elif not should_cancel:
-                async with sessions.begin() as db:
-                    await heartbeat_run(db, run_id, lease_token, lease_seconds=lease_seconds)
-            if should_cancel:
-                task.cancel()
-                return
-        except RunConflictError as exc:
-            task.cancel()
-            raise LeaseMonitorError("运行租约状态已变化") from exc
-        except Exception as exc:
-            task.cancel()
-            raise LeaseMonitorError("运行租约监视失败") from exc
+        _, cancelled = await manager.tick(force_access_check=True)
+        if run_id in cancelled:
+            return

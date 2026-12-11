@@ -279,15 +279,3 @@ async def prune_local_tool_directories(
         "directories": removed_dirs,
         "storage": status,
     }
-
-
-async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession], *, settings: ScriptSandboxSettings | None = None) -> dict:
-    unknown_invocations = await reconcile_stale_tool_invocations(sessions)
-    local = await prune_local_tool_directories(sessions, settings=settings)
-    return {
-        "containers": 0,
-        "networks": 0,
-        "directories": local["directories"],
-        "unknown_invocations": unknown_invocations,
-        "storage": local["storage"],
-    }
