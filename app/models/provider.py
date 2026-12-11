@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, Integer, JSON, String, Text, UniqueConstraint, text, true
+from sqlalchemy import Boolean, Integer, JSON, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.model import ModelKind, ModelProbeStatus, ProviderAuthType
@@ -59,13 +59,6 @@ class ProviderConnection(CustomBaseModel):
         default=30,
         server_default="30",
         comment="流式相邻分片空闲超时秒数",
-    )
-    verify_ssl: Mapped[bool] = mapped_column(
-        Boolean,
-        nullable=False,
-        default=True,
-        server_default=true(),
-        comment="是否校验证书链",
     )
     max_concurrency: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="单通道在途请求并发上限")
     remark: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="备注")

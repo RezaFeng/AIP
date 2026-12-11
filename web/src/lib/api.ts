@@ -158,7 +158,6 @@ export type Provider = {
   connect_timeout_seconds: number;
   first_token_timeout_seconds: number;
   stream_idle_timeout_seconds: number;
-  verify_ssl: boolean;
   max_concurrency: number | null;
   remark: string | null;
   status: number | null;
@@ -180,7 +179,6 @@ export type ProviderDraft = {
   connect_timeout_seconds?: number;
   first_token_timeout_seconds?: number;
   stream_idle_timeout_seconds?: number;
-  verify_ssl?: boolean;
   max_concurrency?: number | null;
   remark?: string | null;
   status?: number;

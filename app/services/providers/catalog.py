@@ -152,7 +152,6 @@ def _snapshot_provider(provider: ProviderConnection) -> ProviderConnection:
         connect_timeout_seconds=provider.connect_timeout_seconds,
         first_token_timeout_seconds=provider.first_token_timeout_seconds,
         stream_idle_timeout_seconds=provider.stream_idle_timeout_seconds,
-        verify_ssl=provider.verify_ssl,
         max_concurrency=provider.max_concurrency,
         remark=provider.remark,
         status=provider.status,
@@ -274,7 +273,6 @@ async def create_provider(db: AsyncSession, actor_id: int, body: ProviderCreateI
         connect_timeout_seconds=body.connect_timeout_seconds,
         first_token_timeout_seconds=body.first_token_timeout_seconds,
         stream_idle_timeout_seconds=body.stream_idle_timeout_seconds,
-        verify_ssl=body.verify_ssl,
         max_concurrency=body.max_concurrency,
         remark=body.remark,
         status=body.status,
@@ -349,7 +347,6 @@ async def update_provider(
         "connect_timeout_seconds",
         "first_token_timeout_seconds",
         "stream_idle_timeout_seconds",
-        "verify_ssl",
         "status",
     }
     for name in (
@@ -359,7 +356,6 @@ async def update_provider(
         "connect_timeout_seconds",
         "first_token_timeout_seconds",
         "stream_idle_timeout_seconds",
-        "verify_ssl",
         "max_concurrency",
         "remark",
         "status",

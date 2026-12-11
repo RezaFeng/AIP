@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""数据库迁移与模型结构一致性测试：验证全量升级、Alembic check 及 112/113/114/115 迁移往返。"""
+"""数据库迁移与模型结构一致性测试：验证全量升级、Alembic check 及 112/113/114/115/116 迁移往返。"""
 
 import json
 import os
@@ -49,6 +49,8 @@ def test_alembic_upgrade_head_check_and_112_roundtrip(tmp_path: Path) -> None:
         model_cols = {col["name"] for col in inspector.get_columns("yp_model_catalog")}
         assert {"version", "provider_id", "external_id", "capability_overrides", "probe_status"} <= model_cols
         assert not ({"is_default", "default_slot", "model_family", "capabilities", "capabilities_verified"} & model_cols)
+        provider_cols = {col["name"] for col in inspector.get_columns("yp_provider_connection")}
+        assert "verify_ssl" not in provider_cols
     finally:
         engine.dispose()
 
@@ -195,6 +197,30 @@ def test_provider_thin_protocol_migration_115_roundtrip(tmp_path: Path) -> None:
         assert "yp_model_endpoint" in tables
         ep_row = conn.execute("SELECT model_id, provider_id, external_id FROM yp_model_endpoint WHERE model_id = 1").fetchone()
         assert ep_row == (1, 1, "Qwen3-VL")
+
+    _run_alembic(db_path, "upgrade", "head")
+    _run_alembic(db_path, "check")
+
+
+
+def test_drop_provider_verify_ssl_migration_116_roundtrip(tmp_path: Path) -> None:
+    """验证 116 迁移移除 yp_provider_connection.verify_ssl 并支持可逆降级。"""
+    db_path = tmp_path / "provider-116.db"
+
+    _run_alembic(db_path, "upgrade", "115")
+    with sqlite3.connect(db_path) as conn:
+        cols_115 = {row[1] for row in conn.execute("PRAGMA table_info(yp_provider_connection)")}
+        assert "verify_ssl" in cols_115
+
+    _run_alembic(db_path, "upgrade", "116")
+    with sqlite3.connect(db_path) as conn:
+        cols_116 = {row[1] for row in conn.execute("PRAGMA table_info(yp_provider_connection)")}
+        assert "verify_ssl" not in cols_116
+
+    _run_alembic(db_path, "downgrade", "115")
+    with sqlite3.connect(db_path) as conn:
+        cols_back = {row[1] for row in conn.execute("PRAGMA table_info(yp_provider_connection)")}
+        assert "verify_ssl" in cols_back
 
     _run_alembic(db_path, "upgrade", "head")
     _run_alembic(db_path, "check")

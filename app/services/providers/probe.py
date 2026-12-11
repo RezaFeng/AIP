@@ -200,7 +200,6 @@ async def probe_provider(provider: ProviderConnection, client: httpx.AsyncClient
         connect_timeout_seconds=provider.connect_timeout_seconds,
         first_token_timeout_seconds=provider.first_token_timeout_seconds,
         stream_idle_timeout_seconds=provider.stream_idle_timeout_seconds,
-        verify_ssl=provider.verify_ssl,
     )
     active_client = client or pool.get_client(profile)
     signer = pool.get_signer(

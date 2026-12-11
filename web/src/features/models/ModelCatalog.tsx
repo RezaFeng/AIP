@@ -182,7 +182,6 @@ type ProviderFormValues = {
   connect_timeout_seconds: number;
   first_token_timeout_seconds: number;
   stream_idle_timeout_seconds: number;
-  verify_ssl: boolean;
   max_concurrency?: number | null;
   remark?: string | null;
   enabled: boolean;
@@ -251,7 +250,6 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
         connect_timeout_seconds: provider.connect_timeout_seconds ?? 5,
         first_token_timeout_seconds: provider.first_token_timeout_seconds ?? 120,
         stream_idle_timeout_seconds: provider.stream_idle_timeout_seconds ?? 30,
-        verify_ssl: provider.verify_ssl ?? true,
         max_concurrency: provider.max_concurrency,
         remark: provider.remark,
         enabled: provider.status === 1,
@@ -264,7 +262,6 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
         connect_timeout_seconds: 5,
         first_token_timeout_seconds: 120,
         stream_idle_timeout_seconds: 30,
-        verify_ssl: true,
         enabled: true,
       });
     }
@@ -292,7 +289,6 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
         connect_timeout_seconds: values.connect_timeout_seconds,
         first_token_timeout_seconds: values.first_token_timeout_seconds,
         stream_idle_timeout_seconds: values.stream_idle_timeout_seconds,
-        verify_ssl: values.verify_ssl,
         max_concurrency: values.max_concurrency ?? null,
         remark: values.remark?.trim() || null,
         status: values.enabled ? 1 : 0,
@@ -314,7 +310,6 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
         if (draft.connect_timeout_seconds !== provider.connect_timeout_seconds) changes.connect_timeout_seconds = draft.connect_timeout_seconds;
         if (draft.first_token_timeout_seconds !== provider.first_token_timeout_seconds) changes.first_token_timeout_seconds = draft.first_token_timeout_seconds;
         if (draft.stream_idle_timeout_seconds !== provider.stream_idle_timeout_seconds) changes.stream_idle_timeout_seconds = draft.stream_idle_timeout_seconds;
-        if (draft.verify_ssl !== provider.verify_ssl) changes.verify_ssl = draft.verify_ssl;
         if ((draft.max_concurrency ?? null) !== (provider.max_concurrency ?? null)) changes.max_concurrency = draft.max_concurrency;
         if ((draft.remark ?? null) !== (provider.remark ?? null)) changes.remark = draft.remark;
         if (draft.status !== provider.status) changes.status = draft.status;
@@ -509,15 +504,10 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
           </Form.Item>
         </div>
 
-        <div className="catalog-section-title">TLS 与并发限流</div>
-        <div className="catalog-form-row">
-          <Form.Item name="verify_ssl" label="校验 TLS 证书链" valuePropName="checked" extra="内网自签名 HTTPS 可关闭校验证书">
-            <Switch />
-          </Form.Item>
-          <Form.Item name="max_concurrency" label="单通道最大并发" extra="超出后排队等候槽位；留空表示不限">
-            <InputNumber min={1} max={4096} precision={0} placeholder="例如：32" className="catalog-full-input" />
-          </Form.Item>
-        </div>
+        <div className="catalog-section-title">并发限流</div>
+        <Form.Item name="max_concurrency" label="单通道最大并发" extra="超出后排队等候槽位；留空表示不限">
+          <InputNumber min={1} max={4096} precision={0} placeholder="例如：32" className="catalog-full-input" />
+        </Form.Item>
 
         <Form.Item name="remark" label="备注">
           <Input.TextArea rows={2} maxLength={512} placeholder="例如：推理集群或云端网关备注" />
@@ -1174,10 +1164,7 @@ export default function ModelCatalog() {
           <span>
             {row.connect_timeout_seconds}s / {row.first_token_timeout_seconds}s / {row.stream_idle_timeout_seconds}s
           </span>
-          <span>
-            {row.max_concurrency != null ? `并发 ≤ ${row.max_concurrency}` : "并发不限"}
-            {!row.verify_ssl ? " · 跳过 TLS" : ""}
-          </span>
+          <span>{row.max_concurrency != null ? `并发 ≤ ${row.max_concurrency}` : "并发不限"}</span>
         </div>
       ),
     },

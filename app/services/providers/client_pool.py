@@ -25,7 +25,6 @@ class TransportProfile:
     connect_timeout_seconds: int = 5
     first_token_timeout_seconds: int = 120
     stream_idle_timeout_seconds: int = 30
-    verify_ssl: bool = True
 
     def digest(self) -> str:
         payload = json.dumps(
@@ -34,7 +33,6 @@ class TransportProfile:
                 "connect": self.connect_timeout_seconds,
                 "first_token": self.first_token_timeout_seconds,
                 "stream_idle": self.stream_idle_timeout_seconds,
-                "verify_ssl": self.verify_ssl,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -65,7 +63,7 @@ def _build_http_client(profile: TransportProfile) -> httpx.AsyncClient:
         http2=_HTTP2_AVAILABLE,
         timeout=profile.build_timeout(),
         limits=limits,
-        verify=bool(profile.verify_ssl),
+        verify=True,
         follow_redirects=False,
         trust_env=True,
     )

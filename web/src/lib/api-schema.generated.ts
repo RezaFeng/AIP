@@ -6061,13 +6061,6 @@ export interface components {
              */
             stream_idle_timeout_seconds: number;
             /**
-             * Verify Ssl
-             * @description 是否校验证书链
-             * @default true
-             * @example true
-             */
-            verify_ssl: boolean;
-            /**
              * Max Concurrency
              * @description 单通道最大在途请求并发数
              * @example 32
@@ -6198,12 +6191,6 @@ export interface components {
              * @example 30
              */
             stream_idle_timeout_seconds: number;
-            /**
-             * Verify Ssl
-             * @description 是否校验证书链
-             * @example true
-             */
-            verify_ssl: boolean;
             /**
              * Max Concurrency
              * @description 单通道最大在途请求并发数
@@ -6367,12 +6354,6 @@ export interface components {
              * @example 30
              */
             stream_idle_timeout_seconds?: number | null;
-            /**
-             * Verify Ssl
-             * @description 是否校验证书链
-             * @example false
-             */
-            verify_ssl?: boolean | null;
             /**
              * Max Concurrency
              * @description 单通道最大在途请求并发数；null 清除上限

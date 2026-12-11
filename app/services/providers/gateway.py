@@ -107,7 +107,6 @@ class ModelTarget:
     connect_timeout_seconds: int = 5
     first_token_timeout_seconds: int = 120
     stream_idle_timeout_seconds: int = 30
-    verify_ssl: bool = True
     max_concurrency: int | None = None
     context_window: int | None = None
     max_output_tokens: int | None = None
@@ -121,7 +120,6 @@ class ModelTarget:
             connect_timeout_seconds=self.connect_timeout_seconds,
             first_token_timeout_seconds=self.first_token_timeout_seconds,
             stream_idle_timeout_seconds=self.stream_idle_timeout_seconds,
-            verify_ssl=self.verify_ssl,
         )
 
     def endpoint_url(self, path: str) -> str:
@@ -171,7 +169,6 @@ def build_model_target(model: ModelCatalog, provider: ProviderConnection) -> Mod
         connect_timeout_seconds=int(getattr(provider, "connect_timeout_seconds", 5) or 5),
         first_token_timeout_seconds=int(getattr(provider, "first_token_timeout_seconds", 120) or 120),
         stream_idle_timeout_seconds=int(getattr(provider, "stream_idle_timeout_seconds", 30) or 30),
-        verify_ssl=bool(getattr(provider, "verify_ssl", True)),
         max_concurrency=getattr(provider, "max_concurrency", None),
         context_window=getattr(model, "context_window", None),
         max_output_tokens=getattr(model, "max_output_tokens", None),
