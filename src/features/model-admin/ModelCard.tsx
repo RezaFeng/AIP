@@ -1,16 +1,20 @@
 import { Pencil } from 'lucide-react';
-import type { ModelParams } from '@/api/models';
+import type { Capability, ModelParams } from '@/api/models';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { cn } from '@/lib/utils';
-import { capabilityLabels, formatContextLength } from './labels';
+import { capabilityLabels, formatContextLength, modelKindLabels } from './labels';
 import type { TestOutcome } from './testing';
 import { TestStatus } from './TestStatus';
 
 interface Props {
   name: string;
   externalId: string;
-  params: Pick<ModelParams, 'capabilities' | 'context_window'>;
+  params: {
+    model_kind?: ModelParams['model_kind'];
+    capabilities: Capability[];
+    context_window?: number | null;
+  };
   /** 以下为选择阶段使用。 */
   added?: boolean;
   active?: boolean;
@@ -33,6 +37,7 @@ export function ModelCard({
   outcome,
 }: Props) {
   const summary = [
+    ...(params.model_kind ? [modelKindLabels[params.model_kind]] : []),
     ...params.capabilities.map((c) => capabilityLabels[c]),
     ...(params.context_window ? [`上下文 ${formatContextLength(params.context_window)}`] : []),
   ].join(' · ');

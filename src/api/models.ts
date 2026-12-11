@@ -1,146 +1,85 @@
-import { request } from './client';
+import { ifMatch, request, type Page } from './client';
+import type { components } from './schema.generated';
 
-export type ProviderKind =
-  'openai_compatible' | 'openai' | 'anthropic' | 'ollama' | 'azure_openai' | 'gemini' | 'bedrock';
+export type ProviderKind = components['schemas']['ProviderKind'];
+export type ProviderAuthType = components['schemas']['ProviderAuthType'];
+export type ProviderKindInfo = components['schemas']['ProviderKindOut'];
+export type Provider = components['schemas']['ProviderOut'];
+export type ProviderCreateInput = components['schemas']['ProviderCreateIn'];
+export type ProviderUpdateInput = components['schemas']['ProviderUpdateIn'];
+export type ConnectionTest = components['schemas']['ConnectionTestOut'];
+export type DiscoveredModel = components['schemas']['DiscoveredModelOut'];
+export type ModelDiscovery = components['schemas']['ModelDiscoveryOut'];
 
-export type Capability =
-  | 'text'
-  | 'embedding'
-  | 'vision'
-  | 'tools'
-  | 'streaming'
-  | 'structured_output'
-  | 'reasoning_summary';
-
-export type ProbeCapability = Exclude<Capability, 'embedding'>;
-
+export type ModelKind = components['schemas']['ModelKind'];
+export type Capability = components['schemas']['ModelCapability'];
+export type ModelDefaultSlot = components['schemas']['ModelDefaultSlot'];
+export type ModelProbeStatus = components['schemas']['ModelProbeStatus'];
+export type Model = components['schemas']['ModelOut'];
+export type ModelCreateInput = components['schemas']['ModelCreateIn'];
+export type ModelUpdateInput = components['schemas']['ModelUpdateIn'];
+export type ModelImportItem = components['schemas']['ModelImportItem'];
+export type ModelImportResult = components['schemas']['ModelImportOut'];
+export type ModelProbeResult = components['schemas']['ModelProbeOut'];
+export type ModelDefaults = components['schemas']['ModelDefaultsOut'];
+export type ModelDefaultsUpdate = components['schemas']['ModelDefaultsUpdateIn'];
 export type Status = 0 | 1;
 
-export type ConnectionFailure =
-  | 'authentication'
-  | 'rate_limit'
-  | 'model_list_unavailable'
-  | 'timeout'
-  | 'network'
-  | 'upstream'
-  | 'invalid_response';
-
-export interface ProviderKindInfo {
-  kind: ProviderKind;
-  display_name: string;
-  required_fields: string[];
-  optional_fields: string[];
-  suggested_base_url: string | null;
-}
-
-export interface Provider {
-  id: number;
-  name: string;
-  kind: ProviderKind;
-  base_url: string;
-  has_api_key: boolean;
-  has_custom_headers: boolean;
-  api_version: string | null;
-  region: string | null;
-  timeout_seconds: number;
-  remark: string | null;
-  status: Status;
-}
-
-export interface ProviderInput {
-  name: string;
-  kind: ProviderKind;
-  base_url?: string | null;
-  /** 编辑时省略表示保留原密钥。 */
-  api_key?: string;
-  api_version?: string | null;
-  region?: string | null;
-  timeout_seconds?: number;
-  remark?: string | null;
-}
-
-export interface ConnectionTest {
-  available: boolean;
-  latency_ms: number;
-  failure: ConnectionFailure | null;
-}
-
-export interface DiscoveredModel {
-  external_id: string;
-  display_name: string;
-  already_added: boolean;
-}
-
-export interface ModelDiscovery extends ConnectionTest {
-  models: DiscoveredModel[];
-}
-
+/** 表单编辑与导入共用的模型参数结构。 */
 export interface ModelParams {
   display_name: string;
+  model_kind: ModelKind;
   capabilities: Capability[];
   context_window: number | null;
-}
-
-export interface Model extends ModelParams {
-  id: number;
-  provider_id: number;
-  external_id: string;
-  verified_capabilities: Capability[];
-  embedding_dimensions: number | null;
-  is_default: boolean;
-  status: Status;
-  /** 实际调用确认的访问故障（404/401/403），存在时 AI员工不能选用；修复后重新测试即可解除。 */
-  availability_failure: string | null;
-}
-
-export interface ModelTest {
-  available: boolean;
-  latency_ms: number;
-  /** 失败原因代码，取值见 failureLabels；嵌入测试可能返回其他代码。 */
-  failure: string | null;
-}
-
-interface EmbeddingTest {
-  success: boolean;
-  failure_code: string | null;
-  latency_ms: number;
+  max_output_tokens: number | null;
 }
 
 export const providerApi = {
   kinds: () => request<ProviderKindInfo[]>('/providers/kinds'),
-  list: () => request<Provider[]>('/providers'),
-  create: (input: ProviderInput) =>
+  list: () => request<Page<Provider>>('/providers?page=1&page_size=100').then((p) => p.items),
+  create: (input: ProviderCreateInput) =>
     request<Provider>('/providers', { method: 'POST', json: input }),
-  update: (id: number, input: Partial<ProviderInput> & { status?: Status }) =>
-    request<Provider>(`/providers/${id}`, { method: 'PUT', json: input }),
-  remove: (id: number) => request<void>(`/providers/${id}`, { method: 'DELETE' }),
+  update: (provider: Pick<Provider, 'id' | 'version'>, input: ProviderUpdateInput) =>
+    request<Provider>(`/providers/${provider.id}/update`, {
+      method: 'POST',
+      headers: ifMatch(provider.version ?? 1),
+      json: input,
+    }),
+  remove: (provider: Pick<Provider, 'id' | 'version'>) =>
+    request<void>(`/providers/${provider.id}/delete`, {
+      method: 'POST',
+      headers: ifMatch(provider.version ?? 1),
+    }),
   test: (id: number) => request<ConnectionTest>(`/providers/${id}/test`, { method: 'POST' }),
-  discover: (id: number) => request<ModelDiscovery>(`/providers/${id}/available-models`),
+  discover: (id: number) =>
+    request<ModelDiscovery>(`/providers/${id}/discover-models`, { method: 'POST' }),
 };
 
 export const modelApi = {
-  list: () => request<Model[]>('/models'),
-  import: (providerId: number, models: (ModelParams & { external_id: string })[]) =>
-    request<{ created: Model[]; skipped_existing: string[] }>('/models/import', {
+  list: () => request<Page<Model>>('/models?page=1&page_size=100').then((p) => p.items),
+  create: (input: ModelCreateInput) => request<Model>('/models', { method: 'POST', json: input }),
+  import: (providerId: number, models: ModelImportItem[], autoProbe = false) =>
+    request<ModelImportResult>('/models/batch-import', {
       method: 'POST',
-      json: { provider_id: providerId, models },
+      json: { provider_id: providerId, models, auto_probe: autoProbe },
     }),
-  update: (id: number, input: Partial<ModelParams> & { status?: Status }) =>
-    request<Model>(`/models/${id}`, { method: 'PUT', json: input }),
-  remove: (id: number) => request<void>(`/models/${id}`, { method: 'DELETE' }),
-  setDefault: (id: number) => request<Model>(`/models/${id}/default`, { method: 'POST' }),
-  test: (id: number) => request<ModelTest>(`/models/${id}/test`, { method: 'POST' }),
-  testCapability: (id: number, capability: ProbeCapability) =>
-    request<{ result: ModelTest }>(`/models/${id}/capabilities/test`, {
+  update: (model: Pick<Model, 'id' | 'version'>, input: ModelUpdateInput) =>
+    request<Model>(`/models/${model.id}/update`, {
       method: 'POST',
-      json: { capability },
+      headers: ifMatch(model.version ?? 1),
+      json: input,
     }),
-  testEmbedding: (id: number) =>
-    request<EmbeddingTest>(`/models/${id}/embedding-test`, { method: 'POST' }).then(
-      (r): ModelTest => ({
-        available: r.success,
-        latency_ms: r.latency_ms,
-        failure: r.failure_code,
-      }),
-    ),
+  remove: (model: Pick<Model, 'id' | 'version'>) =>
+    request<void>(`/models/${model.id}/delete`, {
+      method: 'POST',
+      headers: ifMatch(model.version ?? 1),
+    }),
+  defaults: () => request<ModelDefaults>('/models/defaults'),
+  updateDefaults: (input: ModelDefaultsUpdate) =>
+    request<ModelDefaults>('/models/defaults/update', { method: 'POST', json: input }),
+  probe: (id: number, capabilities: Capability[] | null = null) =>
+    request<ModelProbeResult>(`/models/${id}/probes`, {
+      method: 'POST',
+      json: { capabilities },
+    }),
 };

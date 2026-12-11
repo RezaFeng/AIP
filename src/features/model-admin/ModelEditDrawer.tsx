@@ -11,7 +11,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
-import { capabilityLabels } from './labels';
+import { capabilityLabels, effectiveCapabilitiesOf, toCapabilityOverrides } from './labels';
 import { ModelParamsForm } from './ModelParamsForm';
 import { useModelAdminCache } from './queries';
 
@@ -44,10 +44,20 @@ function ModelEditBody({ model, onClose }: { model: Model; onClose: () => void }
   const cache = useModelAdminCache();
 
   const save = useMutation({
-    mutationFn: (params: ModelParams) => modelApi.update(model.id, params),
+    mutationFn: (params: ModelParams) =>
+      modelApi.update(model, {
+        display_name: params.display_name,
+        model_kind: params.model_kind,
+        capability_overrides: toCapabilityOverrides(
+          params.capabilities,
+          model.verified_capabilities,
+        ),
+        context_window: params.context_window,
+        max_output_tokens: params.max_output_tokens,
+      }),
     onSuccess: async () => {
       await cache.refreshModels();
-      toast.success('模型参数已保存，修改能力后请重新测试');
+      toast.success('模型参数已保存');
       onClose();
     },
     onError: (error) => {
@@ -55,18 +65,28 @@ function ModelEditBody({ model, onClose }: { model: Model; onClose: () => void }
     },
   });
 
+  const initialParams: ModelParams = {
+    display_name: model.display_name,
+    model_kind: model.model_kind,
+    capabilities: effectiveCapabilitiesOf(model),
+    context_window: model.context_window ?? null,
+    max_output_tokens: model.max_output_tokens ?? null,
+  };
+
   return (
     <>
       <SheetHeader className="border-b border-border px-6 py-4 pr-12">
         <SheetTitle>编辑参数 · {model.display_name}</SheetTitle>
-        <SheetDescription className="sr-only">修改模型显示名称、能力与上下文长度</SheetDescription>
+        <SheetDescription className="sr-only">
+          修改模型显示名称、模态、能力与上下文长度
+        </SheetDescription>
       </SheetHeader>
 
       <div className="flex flex-1 flex-col gap-6 overflow-y-auto px-6 py-6">
         <ModelParamsForm
           id={FORM_ID}
           externalId={model.external_id}
-          value={model}
+          value={initialParams}
           onSubmit={(params) => save.mutate(params)}
         />
 

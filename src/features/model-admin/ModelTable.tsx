@@ -1,7 +1,7 @@
 import { CircleAlert, Ellipsis } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
-import { modelApi, type Model, type Provider } from '@/api/models';
+import { modelApi, type Model, type ModelDefaultSlot, type Provider } from '@/api/models';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { InfoPanel } from '@/components/InfoPanel';
 import { PageFilters } from '@/components/PageShell';
@@ -30,6 +30,7 @@ import {
   availabilityFailureLabel,
   availabilityLabel,
   capabilityLabels,
+  defaultSlotLabels,
   formatContextLength,
   modelType,
   modelTypeLabels,
@@ -87,7 +88,7 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
       ),
       confirmText: '确认',
       destructive: true,
-      onConfirm: () => run(() => modelApi.update(model.id, { status: 0 }), '模型已停用'),
+      onConfirm: () => run(() => modelApi.update(model, { status: 0 }), '模型已停用'),
     });
 
   const confirmDelete = (model: Model) =>
@@ -96,7 +97,7 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
       description: '删除后不可恢复；仍被 AI员工使用的模型无法删除。',
       confirmText: '删除',
       destructive: true,
-      onConfirm: () => run(() => modelApi.remove(model.id), '模型已删除'),
+      onConfirm: () => run(() => modelApi.remove(model), '模型已删除'),
     });
 
   const runTest = async (model: Model) => {
@@ -120,14 +121,15 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
         <div>
           <div className="flex flex-wrap items-center gap-2 font-medium text-foreground">
             <span>{m.display_name}</span>
-            {m.is_default && (
+            {(m.default_slots ?? []).map((slot) => (
               <Badge
+                key={slot}
                 variant="outline"
                 className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
               >
-                默认
+                {defaultSlotLabels[slot]}
               </Badge>
-            )}
+            ))}
           </div>
           <div className="text-xs text-muted-foreground">{m.external_id}</div>
         </div>
@@ -239,7 +241,7 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
               variant="link"
               size="sm"
               className="h-auto px-1.5 py-0.5 font-normal"
-              onClick={() => void run(() => modelApi.update(m.id, { status: 1 }), '模型已启用')}
+              onClick={() => void run(() => modelApi.update(m, { status: 1 }), '模型已启用')}
             >
               启用
             </Button>
@@ -254,12 +256,23 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
               <DropdownMenuItem disabled={m.status !== 1} onClick={() => void runTest(m)}>
                 一键测试
               </DropdownMenuItem>
-              <DropdownMenuItem
-                disabled={m.status !== 1 || m.is_default}
-                onClick={() => void run(() => modelApi.setDefault(m.id), '已设为默认模型')}
-              >
-                设为默认
-              </DropdownMenuItem>
+              {slotsForModel(m).map((slot) => {
+                const active = (m.default_slots ?? []).includes(slot);
+                return (
+                  <DropdownMenuItem
+                    key={slot}
+                    disabled={m.status !== 1 || active}
+                    onClick={() =>
+                      void run(
+                        () => modelApi.updateDefaults({ [slot]: m.id }),
+                        `已设为${defaultSlotLabels[slot]}`,
+                      )
+                    }
+                  >
+                    设为{defaultSlotLabels[slot]}
+                  </DropdownMenuItem>
+                );
+              })}
               <DropdownMenuSeparator />
               <DropdownMenuItem variant="destructive" onClick={() => void confirmDelete(m)}>
                 删除
@@ -370,4 +383,10 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
       />
     </div>
   );
+}
+
+function slotsForModel(model: Model): ModelDefaultSlot[] {
+  if (model.model_kind === 'embedding') return ['embedding_default'];
+  if (model.model_kind === 'rerank') return ['rerank_default'];
+  return ['chat_default', 'summary_default'];
 }

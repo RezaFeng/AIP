@@ -84,7 +84,7 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
       description: '只有未接入任何模型的供应商可以删除。',
       confirmText: '删除',
       destructive: true,
-      onConfirm: () => run(() => providerApi.remove(provider.id), '供应商已删除'),
+      onConfirm: () => run(() => providerApi.remove(provider), '供应商已删除'),
     });
 
   const columns: ResponsiveColumn<Row>[] = [
@@ -166,7 +166,7 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
               {p.status === 1 ? (
                 <DropdownMenuItem
                   onClick={() =>
-                    void run(() => providerApi.update(p.id, { status: 0 }), '供应商已停用')
+                    void run(() => providerApi.update(p, { status: 0 }), '供应商已停用')
                   }
                 >
                   停用
@@ -174,7 +174,7 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
               ) : (
                 <DropdownMenuItem
                   onClick={() =>
-                    void run(() => providerApi.update(p.id, { status: 1 }), '供应商已启用')
+                    void run(() => providerApi.update(p, { status: 1 }), '供应商已启用')
                   }
                 >
                   启用

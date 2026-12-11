@@ -2,11 +2,18 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { useState } from 'react';
 import { Controller, useForm } from 'react-hook-form';
 import { z } from 'zod';
-import type { Capability, ModelParams } from '@/api/models';
+import type { Capability, ModelKind, ModelParams } from '@/api/models';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
 import { cn } from '@/lib/utils';
-import { capabilityLabels, capabilityOrder } from './labels';
+import { capabilityLabels, capabilityOrder, modelKindLabels } from './labels';
 
 interface Props {
   /** 供外部按钮通过 form 属性提交。 */
@@ -17,15 +24,20 @@ interface Props {
 }
 
 const capabilityValues = capabilityOrder as [Capability, ...Capability[]];
+const kindValues = Object.keys(modelKindLabels) as [ModelKind, ...ModelKind[]];
+
+const nullablePositiveInt = z
+  .number({ error: '请输入正整数' })
+  .int('请输入正整数')
+  .min(1, '请输入大于 0 的整数')
+  .nullable();
 
 const modelParamsSchema = z.object({
   display_name: z.string().trim().min(1, '请输入模型名称').max(128, '模型名称不超过 128 个字符'),
-  capabilities: z.array(z.enum(capabilityValues)).min(1, '至少选择一项能力'),
-  context_window: z
-    .number({ error: '请输入正整数' })
-    .int('请输入正整数')
-    .min(1, '请输入大于 0 的整数')
-    .nullable(),
+  model_kind: z.enum(kindValues),
+  capabilities: z.array(z.enum(capabilityValues)),
+  context_window: nullablePositiveInt,
+  max_output_tokens: nullablePositiveInt,
 });
 
 export function ModelParamsForm(props: Props) {
@@ -37,12 +49,17 @@ function ModelParamsFormInner({ id, externalId, value, onSubmit }: Props) {
     resolver: zodResolver(modelParamsSchema),
     defaultValues: {
       display_name: value.display_name,
+      model_kind: value.model_kind,
       capabilities: value.capabilities,
       context_window: value.context_window,
+      max_output_tokens: value.max_output_tokens,
     },
   });
   const [contextInput, setContextInput] = useState(() =>
     value.context_window ? value.context_window.toLocaleString('en-US') : '',
+  );
+  const [maxOutInput, setMaxOutInput] = useState(() =>
+    value.max_output_tokens ? value.max_output_tokens.toLocaleString('en-US') : '',
   );
 
   const {
@@ -73,19 +90,30 @@ function ModelParamsFormInner({ id, externalId, value, onSubmit }: Props) {
         )}
       </div>
 
-      <div className="flex flex-col gap-2 md:col-span-2">
-        <Label>模型能力</Label>
+      <div className="flex flex-col gap-2">
+        <Label htmlFor={`${id}-model-kind`}>模型模态</Label>
         <Controller
           control={form.control}
-          name="capabilities"
-          render={({ field }) => <CapabilityPicker value={field.value} onChange={field.onChange} />}
+          name="model_kind"
+          render={({ field }) => (
+            <Select
+              value={field.value}
+              items={kindValues.map((k) => ({ value: k, label: modelKindLabels[k] }))}
+              onValueChange={(v) => v && field.onChange(v as ModelKind)}
+            >
+              <SelectTrigger id={`${id}-model-kind`} className="w-full">
+                <SelectValue placeholder="选择模型模态" />
+              </SelectTrigger>
+              <SelectContent>
+                {kindValues.map((k) => (
+                  <SelectItem key={k} value={k}>
+                    {modelKindLabels[k]}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
         />
-        <p className="text-xs text-muted-foreground">
-          一键测试会逐项验证所选能力，AI员工只能使用验证通过的能力。
-        </p>
-        {errors.capabilities && (
-          <p className="text-xs text-destructive">{errors.capabilities.message}</p>
-        )}
       </div>
 
       <div className="flex flex-col gap-2">
@@ -123,6 +151,55 @@ function ModelParamsFormInner({ id, externalId, value, onSubmit }: Props) {
         {errors.context_window && (
           <p className="text-xs text-destructive">{errors.context_window.message}</p>
         )}
+      </div>
+
+      <div className="flex flex-col gap-2">
+        <Label htmlFor={`${id}-max-output`}>最大输出（Token，可选）</Label>
+        <Controller
+          control={form.control}
+          name="max_output_tokens"
+          render={({ field }) => (
+            <Input
+              id={`${id}-max-output`}
+              inputMode="numeric"
+              value={maxOutInput}
+              placeholder="如：16,384"
+              aria-invalid={Boolean(errors.max_output_tokens)}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setMaxOutInput(raw);
+                const stripped = raw.replaceAll(',', '').trim();
+                if (!stripped) {
+                  field.onChange(null);
+                  return;
+                }
+                field.onChange(/^\d+$/.test(stripped) ? Number(stripped) : Number.NaN);
+              }}
+              onBlur={() => {
+                field.onBlur();
+                const stripped = maxOutInput.replaceAll(',', '').trim();
+                if (/^\d+$/.test(stripped) && Number(stripped) >= 1) {
+                  setMaxOutInput(Number(stripped).toLocaleString('en-US'));
+                }
+              }}
+            />
+          )}
+        />
+        {errors.max_output_tokens && (
+          <p className="text-xs text-destructive">{errors.max_output_tokens.message}</p>
+        )}
+      </div>
+
+      <div className="flex flex-col gap-2 md:col-span-2">
+        <Label>模型能力覆写</Label>
+        <Controller
+          control={form.control}
+          name="capabilities"
+          render={({ field }) => <CapabilityPicker value={field.value} onChange={field.onChange} />}
+        />
+        <p className="text-xs text-muted-foreground">
+          保存后会结合自动探活结果生效，可在列表执行一键测试验证。
+        </p>
       </div>
     </form>
   );

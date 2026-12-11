@@ -1,4 +1,4 @@
-import { modelApi, type Model, type ProbeCapability } from '@/api/models';
+import { modelApi, type Model } from '@/api/models';
 import { capabilityLabels, failureLabel } from './labels';
 
 export type TestOutcome =
@@ -7,26 +7,27 @@ export type TestOutcome =
   | { status: 'failed'; reason: string };
 
 /**
- * 一键测试：先做文本连通测试，再逐项验证声明的能力；向量模型走独立的嵌入测试。
- * 智能体只能使用已验证的能力，所以这里的结果直接决定模型在用户端是否可用。
+ * 一键探活：调用 v2 统一探活接口，后端按模型模态自动校验可用性与各项能力。
  */
-export async function testModel(model: Pick<Model, 'id' | 'capabilities'>): Promise<TestOutcome> {
-  if (model.capabilities.includes('embedding')) {
-    const result = await modelApi.testEmbedding(model.id);
-    return result.available
-      ? { status: 'passed', latency: result.latency_ms }
-      : { status: 'failed', reason: failureLabel(result.failure) };
+export async function testModel(model: Pick<Model, 'id'>): Promise<TestOutcome> {
+  const probe = await modelApi.probe(model.id, null);
+  if (!probe.results.length) {
+    return probe.probe_status === 'verified'
+      ? { status: 'passed', latency: 0 }
+      : { status: 'failed', reason: '未返回探活结果' };
   }
-
-  const base = await modelApi.test(model.id);
-  if (!base.available) return { status: 'failed', reason: failureLabel(base.failure) };
-
-  const probes = model.capabilities.filter((c): c is ProbeCapability => c !== 'text');
-  const results = await Promise.all(probes.map((c) => modelApi.testCapability(model.id, c)));
-  const failed = probes.filter((_, i) => !results[i].result.available);
-  return failed.length
-    ? { status: 'failed', reason: `${failed.map((c) => capabilityLabels[c]).join('、')}未通过` }
-    : { status: 'passed', latency: base.latency_ms };
+  const failed = probe.results.filter((item) => !item.result.available);
+  if (failed.length === probe.results.length) {
+    return { status: 'failed', reason: failureLabel(failed[0].result.failure) };
+  }
+  if (failed.length > 0) {
+    return {
+      status: 'failed',
+      reason: `${failed.map((item) => capabilityLabels[item.capability]).join('、')}未通过`,
+    };
+  }
+  const primary = probe.results.find((item) => item.capability === 'text') ?? probe.results[0];
+  return { status: 'passed', latency: primary.result.latency_ms };
 }
 
 export const describeError = (error: unknown): TestOutcome => ({

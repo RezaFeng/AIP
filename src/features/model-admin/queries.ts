@@ -5,6 +5,7 @@ const keys = {
   kinds: ['provider-kinds'],
   providers: ['providers'],
   models: ['models'],
+  defaults: ['model-defaults'],
   providerTest: (id: number) => ['provider-test', id],
 };
 
@@ -14,6 +15,9 @@ export const useProviderKinds = () =>
 export const useProviders = () => useQuery({ queryKey: keys.providers, queryFn: providerApi.list });
 
 export const useModels = () => useQuery({ queryKey: keys.models, queryFn: modelApi.list });
+
+export const useModelDefaults = () =>
+  useQuery({ queryKey: keys.defaults, queryFn: modelApi.defaults });
 
 /** 后端不保存连接状态：进入页面时检测启用的供应商，5 分钟内复用结果。 */
 export function useProviderTests(providers: Provider[]) {
@@ -31,7 +35,11 @@ export function useModelAdminCache() {
   const client = useQueryClient();
   return {
     refreshProviders: () => client.invalidateQueries({ queryKey: keys.providers }),
-    refreshModels: () => client.invalidateQueries({ queryKey: keys.models }),
+    refreshModels: () =>
+      Promise.all([
+        client.invalidateQueries({ queryKey: keys.models }),
+        client.invalidateQueries({ queryKey: keys.defaults }),
+      ]),
     retestProvider: (id: number) => client.invalidateQueries({ queryKey: keys.providerTest(id) }),
     putProviderTest: (id: number, result: ConnectionTest) =>
       client.setQueryData(keys.providerTest(id), result),

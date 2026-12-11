@@ -35,7 +35,7 @@ import {
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { cn } from '@/lib/utils';
 import { matchesKeyword } from '@/utils/search';
-import { failureLabel } from './labels';
+import { effectiveCapabilitiesOf, failureLabel, toCapabilityOverrides } from './labels';
 import { ModelCard } from './ModelCard';
 import { ModelParamsForm } from './ModelParamsForm';
 import { useModelAdminCache, useProviders } from './queries';
@@ -140,7 +140,19 @@ function ImportModelsBody({
         providerId!,
         candidates
           .filter((m) => selected.includes(m.external_id))
-          .map((m) => ({ external_id: m.external_id, ...paramsOf(m) })),
+          .map((m) => {
+            const p = paramsOf(m);
+            return {
+              external_id: m.external_id,
+              display_name: p.display_name,
+              model_kind: p.model_kind,
+              capability_overrides: toCapabilityOverrides(p.capabilities),
+              context_window: p.context_window,
+              max_output_tokens: p.max_output_tokens,
+              status: 1,
+            };
+          }),
+        false,
       ),
     onSuccess: async (result) => {
       if (result.skipped_existing.length) {
@@ -186,7 +198,11 @@ function ImportModelsBody({
                       key={model.id}
                       name={model.display_name}
                       externalId={model.external_id}
-                      params={model}
+                      params={{
+                        model_kind: model.model_kind,
+                        capabilities: effectiveCapabilitiesOf(model),
+                        context_window: model.context_window,
+                      }}
                       outcome={outcomes[model.id]}
                     />
                   ))}
@@ -370,21 +386,32 @@ function DiscoveryStatus({ discovery }: { discovery: UseQueryResult<ModelDiscove
   }
   return (
     <span className="text-sm text-[var(--nw-success)]">
-      已获取全部 {data.models.length} 个模型 · 刚刚更新
+      已获取全部 {data.models?.length ?? 0} 个模型 · 刚刚更新
     </span>
   );
 }
 
-/** 发现的模型只有 ID 和名称，能力按模型 ID 粗略预填，由管理员确认后经一键测试验证。 */
-function defaultParams({ external_id, display_name }: DiscoveredModel): ModelParams {
+/** 结合后端推断的模态与模型 ID 预填默认参数。 */
+function defaultParams({ external_id, display_name, inferred_kind }: DiscoveredModel): ModelParams {
   const id = external_id.toLowerCase();
-  const capabilities: ModelParams['capabilities'] = /embed/.test(id)
-    ? ['embedding']
-    : [
-        'text',
-        'streaming',
-        ...(/vl|vision/.test(id) ? (['vision'] as const) : []),
-        ...(/reason|r1|think/.test(id) ? (['reasoning_summary'] as const) : []),
-      ];
-  return { display_name, capabilities, context_window: null };
+  const kind =
+    inferred_kind ?? (/embed/.test(id) ? 'embedding' : /rerank/.test(id) ? 'rerank' : 'chat');
+  const capabilities: ModelParams['capabilities'] =
+    kind === 'embedding'
+      ? ['embedding']
+      : kind === 'rerank'
+        ? ['rerank']
+        : [
+            'text',
+            'streaming',
+            ...(/vl|vision/.test(id) ? (['vision'] as const) : []),
+            ...(/reason|r1|think/.test(id) ? (['reasoning'] as const) : []),
+          ];
+  return {
+    display_name,
+    model_kind: kind,
+    capabilities,
+    context_window: null,
+    max_output_tokens: null,
+  };
 }

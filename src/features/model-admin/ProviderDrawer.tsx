@@ -9,9 +9,10 @@ import {
   providerApi,
   type ConnectionTest,
   type Provider,
-  type ProviderInput,
+  type ProviderAuthType,
+  type ProviderCreateInput,
   type ProviderKind,
-  type ProviderKindInfo,
+  type ProviderUpdateInput,
 } from '@/api/models';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -31,8 +32,9 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
+import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
-import { failureLabel } from './labels';
+import { authTypeLabels, failureLabel } from './labels';
 import { useModelAdminCache, useProviderKinds } from './queries';
 import { TestStatus } from './TestStatus';
 
@@ -44,20 +46,29 @@ interface Props {
   onOpenChange: (open: boolean) => void;
 }
 
-type FieldName = 'base_url' | 'api_key' | 'api_version' | 'region' | 'timeout_seconds' | 'remark';
-
 interface ProviderFormValues {
   name: string;
   kind: ProviderKind;
   base_url: string;
+  auth_type: ProviderAuthType;
   api_key: string;
-  api_version: string;
-  region: string;
-  timeout_seconds: string;
+  api_key_header: string;
+  token_url: string;
+  scope: string;
+  client_id: string;
+  client_secret: string;
+  access_key: string;
+  secret_key: string;
+  connect_timeout_seconds: string;
+  first_token_timeout_seconds: string;
+  stream_idle_timeout_seconds: string;
+  verify_ssl: boolean;
+  max_concurrency: string;
   remark: string;
 }
 
-const AUTH_ERROR = '当前凭据认证失败，请输入新的 API Key 后重试。';
+const AUTH_TYPES = Object.keys(authTypeLabels) as ProviderAuthType[];
+const AUTH_ERROR = '当前凭据认证失败，请检查认证配置后重试。';
 
 export function ProviderDrawer({ open, provider, sessionKey, onOpenChange }: Props) {
   return (
@@ -73,61 +84,94 @@ export function ProviderDrawer({ open, provider, sessionKey, onOpenChange }: Pro
   );
 }
 
-function buildSchema(kinds: ProviderKindInfo[], hasSavedKey: boolean) {
+const positiveIntString = (min: number, max: number) =>
+  z.string().refine(
+    (raw) => {
+      const t = raw.trim();
+      if (!t) return true;
+      return /^\d+$/.test(t) && Number(t) >= min && Number(t) <= max;
+    },
+    { message: `请输入 ${min}–${max} 之间的整数` },
+  );
+
+function buildSchema(hasSavedKey: boolean) {
   return z
     .object({
       name: z.string().trim().min(1, '请输入供应商名称').max(128, '不超过 128 个字符'),
       kind: z.custom<ProviderKind>((v) => typeof v === 'string' && v.length > 0, '请选择接口协议'),
-      base_url: z.string(),
+      base_url: z.string().trim().min(1, '请输入接口地址').max(512, '不超过 512 个字符'),
+      auth_type: z.enum(AUTH_TYPES as [ProviderAuthType, ...ProviderAuthType[]]),
       api_key: z.string(),
-      api_version: z.string(),
-      region: z.string(),
-      timeout_seconds: z.string(),
+      api_key_header: z.string().max(64, '不超过 64 个字符'),
+      token_url: z.string().max(512, '不超过 512 个字符'),
+      scope: z.string().max(256, '不超过 256 个字符'),
+      client_id: z.string(),
+      client_secret: z.string(),
+      access_key: z.string(),
+      secret_key: z.string(),
+      connect_timeout_seconds: positiveIntString(1, 120),
+      first_token_timeout_seconds: positiveIntString(5, 3600),
+      stream_idle_timeout_seconds: positiveIntString(5, 600),
+      verify_ssl: z.boolean(),
+      max_concurrency: positiveIntString(1, 4096),
       remark: z.string().max(512, '不超过 512 个字符'),
     })
     .superRefine((values, ctx) => {
-      const info = kinds.find((k) => k.kind === values.kind);
-      const visible = (field: FieldName) =>
-        Boolean(info?.required_fields.includes(field) || info?.optional_fields.includes(field));
-      const required = (field: FieldName) =>
-        Boolean(info?.required_fields.includes(field)) && !(field === 'api_key' && hasSavedKey);
-
-      if (visible('base_url') && required('base_url') && !values.base_url.trim()) {
-        ctx.addIssue({ code: 'custom', path: ['base_url'], message: '请输入接口地址' });
-      }
-      if (visible('api_key') && required('api_key') && !values.api_key) {
+      if (
+        (values.auth_type === 'bearer' || values.auth_type === 'api_key_header') &&
+        !hasSavedKey &&
+        !values.api_key
+      ) {
         ctx.addIssue({ code: 'custom', path: ['api_key'], message: '请输入 API Key' });
       }
-      if (visible('api_version') && required('api_version') && !values.api_version.trim()) {
-        ctx.addIssue({ code: 'custom', path: ['api_version'], message: '请输入 API 版本' });
+      if (values.auth_type === 'api_key_header' && !values.api_key_header.trim()) {
+        ctx.addIssue({ code: 'custom', path: ['api_key_header'], message: '请输入请求头名称' });
       }
-      if (visible('region') && required('region') && !values.region.trim()) {
-        ctx.addIssue({ code: 'custom', path: ['region'], message: '请输入服务区域' });
-      }
-      if (visible('timeout_seconds') && values.timeout_seconds.trim()) {
-        const trimmed = values.timeout_seconds.trim();
-        if (!/^\d+$/.test(trimmed) || Number(trimmed) < 1) {
-          ctx.addIssue({
-            code: 'custom',
-            path: ['timeout_seconds'],
-            message: '请输入大于 0 的整数',
-          });
-        }
+      if (values.auth_type === 'oauth2_client_credentials' && !values.token_url.trim()) {
+        ctx.addIssue({ code: 'custom', path: ['token_url'], message: '请输入 Token 地址' });
       }
     });
+}
+
+function readConfigStr(config: Record<string, unknown> | undefined, key: string): string {
+  const val = config?.[key];
+  return typeof val === 'string' ? val : '';
 }
 
 function toFormValues(provider?: Provider): ProviderFormValues {
   return {
     name: provider?.name ?? '',
-    kind: provider?.kind ?? 'openai_compatible',
+    kind: provider?.kind ?? 'openai_chat',
     base_url: provider?.base_url ?? '',
+    auth_type: provider?.auth_type ?? 'bearer',
     api_key: '',
-    api_version: provider?.api_version ?? '',
-    region: provider?.region ?? '',
-    timeout_seconds: String(provider?.timeout_seconds ?? 120),
+    api_key_header: readConfigStr(provider?.auth_config, 'header_name') || 'X-API-Key',
+    token_url: readConfigStr(provider?.auth_config, 'token_url'),
+    scope: readConfigStr(provider?.auth_config, 'scope'),
+    client_id: '',
+    client_secret: '',
+    access_key: '',
+    secret_key: '',
+    connect_timeout_seconds: String(provider?.connect_timeout_seconds ?? 5),
+    first_token_timeout_seconds: String(provider?.first_token_timeout_seconds ?? 120),
+    stream_idle_timeout_seconds: String(provider?.stream_idle_timeout_seconds ?? 30),
+    verify_ssl: provider?.verify_ssl ?? true,
+    max_concurrency: provider?.max_concurrency ? String(provider.max_concurrency) : '',
     remark: provider?.remark ?? '',
   };
+}
+
+function buildAuthConfig(values: ProviderFormValues): Record<string, unknown> {
+  if (values.auth_type === 'api_key_header') {
+    return { header_name: values.api_key_header.trim() || 'X-API-Key' };
+  }
+  if (values.auth_type === 'oauth2_client_credentials') {
+    return {
+      token_url: values.token_url.trim(),
+      ...(values.scope.trim() ? { scope: values.scope.trim() } : {}),
+    };
+  }
+  return {};
 }
 
 function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClose: () => void }) {
@@ -140,17 +184,64 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
   const form = useForm<ProviderFormValues>({
     defaultValues: toFormValues(provider),
     resolver: (values, context, options) =>
-      zodResolver(buildSchema(kinds, Boolean(saved?.has_api_key)))(values, context, options),
+      zodResolver(buildSchema(Boolean(saved?.has_api_key)))(values, context, options),
   });
 
-  const kind = useWatch({ control: form.control, name: 'kind' });
-  const info = kinds.find((k) => k.kind === kind);
-  const shows = (field: FieldName) =>
-    Boolean(info?.required_fields.includes(field) || info?.optional_fields.includes(field));
+  const authType = useWatch({ control: form.control, name: 'auth_type' });
 
   const persist = useMutation({
-    mutationFn: (payload: ProviderInput) =>
-      saved ? providerApi.update(saved.id, payload) : providerApi.create(payload),
+    mutationFn: (values: ProviderFormValues) => {
+      const authConfig = buildAuthConfig(values);
+      const connectTimeout = Number(values.connect_timeout_seconds.trim() || '5');
+      const firstTokenTimeout = Number(values.first_token_timeout_seconds.trim() || '120');
+      const streamIdleTimeout = Number(values.stream_idle_timeout_seconds.trim() || '30');
+      const maxConcurrency = values.max_concurrency.trim()
+        ? Number(values.max_concurrency.trim())
+        : null;
+      const remark = values.remark.trim() || null;
+
+      if (saved) {
+        const patch: ProviderUpdateInput = {
+          name: values.name.trim(),
+          base_url: values.base_url.trim(),
+          auth_type: values.auth_type,
+          auth_config: authConfig,
+          ...(values.api_key ? { api_key: values.api_key } : {}),
+          ...(values.client_id ? { client_id: values.client_id } : {}),
+          ...(values.client_secret ? { client_secret: values.client_secret } : {}),
+          ...(values.access_key ? { access_key: values.access_key } : {}),
+          ...(values.secret_key ? { secret_key: values.secret_key } : {}),
+          connect_timeout_seconds: connectTimeout,
+          first_token_timeout_seconds: firstTokenTimeout,
+          stream_idle_timeout_seconds: streamIdleTimeout,
+          verify_ssl: values.verify_ssl,
+          max_concurrency: maxConcurrency,
+          remark,
+        };
+        return providerApi.update(saved, patch);
+      }
+
+      const draft: ProviderCreateInput = {
+        name: values.name.trim(),
+        kind: values.kind,
+        base_url: values.base_url.trim(),
+        auth_type: values.auth_type,
+        auth_config: authConfig,
+        ...(values.api_key ? { api_key: values.api_key } : {}),
+        ...(values.client_id ? { client_id: values.client_id } : {}),
+        ...(values.client_secret ? { client_secret: values.client_secret } : {}),
+        ...(values.access_key ? { access_key: values.access_key } : {}),
+        ...(values.secret_key ? { secret_key: values.secret_key } : {}),
+        connect_timeout_seconds: connectTimeout,
+        first_token_timeout_seconds: firstTokenTimeout,
+        stream_idle_timeout_seconds: streamIdleTimeout,
+        verify_ssl: values.verify_ssl,
+        max_concurrency: maxConcurrency,
+        remark,
+        status: 1,
+      };
+      return providerApi.create(draft);
+    },
     onSuccess: async (result) => {
       setSaved(result);
       form.reset(toFormValues(result));
@@ -169,19 +260,7 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
   const save = async () => {
     const values = await validate();
     if (!values) return undefined;
-
-    const timeout = values.timeout_seconds.trim();
-    const payload: ProviderInput = {
-      name: values.name.trim(),
-      kind: values.kind,
-      base_url: shows('base_url') ? values.base_url.trim() || null : undefined,
-      api_key: shows('api_key') ? values.api_key || undefined : undefined,
-      api_version: shows('api_version') ? values.api_version.trim() || null : undefined,
-      region: shows('region') ? values.region.trim() || null : undefined,
-      timeout_seconds: shows('timeout_seconds') && timeout ? Number(timeout) : undefined,
-      remark: shows('remark') ? values.remark.trim() || null : undefined,
-    };
-    return persist.mutateAsync(payload);
+    return persist.mutateAsync(values);
   };
 
   const runRequest = async (action: () => Promise<unknown>) => {
@@ -238,7 +317,7 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
             <Input
               id="provider-name"
               maxLength={128}
-              placeholder="如：硅基流动"
+              placeholder="如：内网 OpenAI 推理通道"
               aria-invalid={Boolean(errors.name)}
               {...form.register('name')}
             />
@@ -260,7 +339,9 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
                     const nextKind = value as ProviderKind;
                     field.onChange(nextKind);
                     const suggested = kinds.find((k) => k.kind === nextKind)?.suggested_base_url;
-                    form.setValue('base_url', suggested ?? '', { shouldDirty: true });
+                    if (suggested && !form.getValues('base_url')) {
+                      form.setValue('base_url', suggested, { shouldDirty: true });
+                    }
                   }}
                 >
                   <SelectTrigger id="provider-kind" className="w-full">
@@ -279,22 +360,61 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
             {errors.kind && <p className="text-xs text-destructive">{errors.kind.message}</p>}
           </div>
 
-          {shows('base_url') && (
+          <div className="flex flex-col gap-2">
+            <Label htmlFor="provider-base-url">Base URL</Label>
+            <Input
+              id="provider-base-url"
+              placeholder="https://api.example.com/v1"
+              aria-invalid={Boolean(errors.base_url)}
+              {...form.register('base_url')}
+            />
+            {errors.base_url && (
+              <p className="text-xs text-destructive">{errors.base_url.message}</p>
+            )}
+          </div>
+
+          <div className="flex flex-col gap-2">
+            <Label htmlFor="provider-auth-type">认证方式</Label>
+            <Controller
+              control={form.control}
+              name="auth_type"
+              render={({ field }) => (
+                <Select
+                  value={field.value}
+                  items={AUTH_TYPES.map((t) => ({ value: t, label: authTypeLabels[t] }))}
+                  onValueChange={(value) => value && field.onChange(value as ProviderAuthType)}
+                >
+                  <SelectTrigger id="provider-auth-type" className="w-full">
+                    <SelectValue placeholder="选择认证方式" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {AUTH_TYPES.map((t) => (
+                      <SelectItem key={t} value={t}>
+                        {authTypeLabels[t]}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+            />
+          </div>
+
+          {authType === 'api_key_header' && (
             <div className="flex flex-col gap-2">
-              <Label htmlFor="provider-base-url">Base URL</Label>
+              <Label htmlFor="provider-api-key-header">请求头名称</Label>
               <Input
-                id="provider-base-url"
-                placeholder="https://api.example.com/v1"
-                aria-invalid={Boolean(errors.base_url)}
-                {...form.register('base_url')}
+                id="provider-api-key-header"
+                placeholder="X-API-Key"
+                aria-invalid={Boolean(errors.api_key_header)}
+                {...form.register('api_key_header')}
               />
-              {errors.base_url && (
-                <p className="text-xs text-destructive">{errors.base_url.message}</p>
+              {errors.api_key_header && (
+                <p className="text-xs text-destructive">{errors.api_key_header.message}</p>
               )}
             </div>
           )}
 
-          {shows('api_key') && (
+          {(authType === 'bearer' || authType === 'api_key_header') && (
             <div className="flex flex-col gap-2">
               <Label htmlFor="provider-api-key">API Key</Label>
               <div className="relative">
@@ -322,62 +442,160 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
             </div>
           )}
 
-          {shows('api_version') && (
-            <div className="flex flex-col gap-2">
-              <Label htmlFor="provider-api-version">API 版本</Label>
-              <Input
-                id="provider-api-version"
-                placeholder="如：2024-10-21"
-                aria-invalid={Boolean(errors.api_version)}
-                {...form.register('api_version')}
-              />
-              {errors.api_version && (
-                <p className="text-xs text-destructive">{errors.api_version.message}</p>
-              )}
+          {authType === 'oauth2_client_credentials' && (
+            <>
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="provider-token-url">Token 地址</Label>
+                <Input
+                  id="provider-token-url"
+                  placeholder="https://auth.example.com/oauth/token"
+                  aria-invalid={Boolean(errors.token_url)}
+                  {...form.register('token_url')}
+                />
+                {errors.token_url && (
+                  <p className="text-xs text-destructive">{errors.token_url.message}</p>
+                )}
+              </div>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="flex flex-col gap-2">
+                  <Label htmlFor="provider-client-id">Client ID</Label>
+                  <Input
+                    id="provider-client-id"
+                    placeholder={saved?.has_api_key ? '留空保持不变' : '请输入 Client ID'}
+                    {...form.register('client_id')}
+                  />
+                </div>
+                <div className="flex flex-col gap-2">
+                  <Label htmlFor="provider-client-secret">Client Secret</Label>
+                  <Input
+                    id="provider-client-secret"
+                    type="password"
+                    autoComplete="new-password"
+                    placeholder={saved?.has_api_key ? '留空保持不变' : '请输入 Client Secret'}
+                    {...form.register('client_secret')}
+                  />
+                </div>
+              </div>
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="provider-scope">Scope（可选）</Label>
+                <Input
+                  id="provider-scope"
+                  placeholder="如：model.invoke"
+                  {...form.register('scope')}
+                />
+              </div>
+            </>
+          )}
+
+          {authType === 'hmac_ak_sk' && (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="provider-ak">Access Key</Label>
+                <Input
+                  id="provider-ak"
+                  placeholder={saved?.has_api_key ? '留空保持不变' : '请输入 Access Key'}
+                  {...form.register('access_key')}
+                />
+              </div>
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="provider-sk">Secret Key</Label>
+                <Input
+                  id="provider-sk"
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder={saved?.has_api_key ? '留空保持不变' : '请输入 Secret Key'}
+                  {...form.register('secret_key')}
+                />
+              </div>
             </div>
           )}
 
-          {shows('region') && (
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div className="flex flex-col gap-2">
-              <Label htmlFor="provider-region">服务区域</Label>
+              <Label htmlFor="provider-connect-timeout">建连超时（秒）</Label>
               <Input
-                id="provider-region"
-                placeholder="如：us-east-1"
-                aria-invalid={Boolean(errors.region)}
-                {...form.register('region')}
-              />
-              {errors.region && <p className="text-xs text-destructive">{errors.region.message}</p>}
-            </div>
-          )}
-
-          {shows('timeout_seconds') && (
-            <div className="flex flex-col gap-2">
-              <Label htmlFor="provider-timeout">请求超时时间（秒）</Label>
-              <Input
-                id="provider-timeout"
+                id="provider-connect-timeout"
                 inputMode="numeric"
-                aria-invalid={Boolean(errors.timeout_seconds)}
-                {...form.register('timeout_seconds')}
+                aria-invalid={Boolean(errors.connect_timeout_seconds)}
+                {...form.register('connect_timeout_seconds')}
               />
-              {errors.timeout_seconds && (
-                <p className="text-xs text-destructive">{errors.timeout_seconds.message}</p>
+              {errors.connect_timeout_seconds && (
+                <p className="text-xs text-destructive">{errors.connect_timeout_seconds.message}</p>
               )}
             </div>
-          )}
-
-          {shows('remark') && (
             <div className="flex flex-col gap-2">
-              <Label htmlFor="provider-remark">备注</Label>
-              <Textarea
-                id="provider-remark"
-                maxLength={512}
-                rows={3}
-                aria-invalid={Boolean(errors.remark)}
-                {...form.register('remark')}
+              <Label htmlFor="provider-first-token-timeout">首字节超时（秒）</Label>
+              <Input
+                id="provider-first-token-timeout"
+                inputMode="numeric"
+                aria-invalid={Boolean(errors.first_token_timeout_seconds)}
+                {...form.register('first_token_timeout_seconds')}
               />
-              {errors.remark && <p className="text-xs text-destructive">{errors.remark.message}</p>}
+              {errors.first_token_timeout_seconds && (
+                <p className="text-xs text-destructive">
+                  {errors.first_token_timeout_seconds.message}
+                </p>
+              )}
             </div>
-          )}
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="provider-idle-timeout">流空闲超时（秒）</Label>
+              <Input
+                id="provider-idle-timeout"
+                inputMode="numeric"
+                aria-invalid={Boolean(errors.stream_idle_timeout_seconds)}
+                {...form.register('stream_idle_timeout_seconds')}
+              />
+              {errors.stream_idle_timeout_seconds && (
+                <p className="text-xs text-destructive">
+                  {errors.stream_idle_timeout_seconds.message}
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="provider-concurrency">最大并发数（可选）</Label>
+              <Input
+                id="provider-concurrency"
+                inputMode="numeric"
+                placeholder="不限制"
+                aria-invalid={Boolean(errors.max_concurrency)}
+                {...form.register('max_concurrency')}
+              />
+              {errors.max_concurrency && (
+                <p className="text-xs text-destructive">{errors.max_concurrency.message}</p>
+              )}
+            </div>
+            <div className="flex items-center justify-between rounded-md border border-border px-3 py-2 self-end h-9">
+              <Label htmlFor="provider-verify-ssl" className="cursor-pointer font-normal">
+                校验证书链（SSL）
+              </Label>
+              <Controller
+                control={form.control}
+                name="verify_ssl"
+                render={({ field }) => (
+                  <Switch
+                    id="provider-verify-ssl"
+                    checked={field.value}
+                    onCheckedChange={field.onChange}
+                  />
+                )}
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-2">
+            <Label htmlFor="provider-remark">备注</Label>
+            <Textarea
+              id="provider-remark"
+              maxLength={512}
+              rows={3}
+              aria-invalid={Boolean(errors.remark)}
+              {...form.register('remark')}
+            />
+            {errors.remark && <p className="text-xs text-destructive">{errors.remark.message}</p>}
+          </div>
 
           <div className="flex flex-wrap items-center gap-3 pt-1">
             <Button
