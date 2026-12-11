@@ -10,6 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.enums.automation import AutomationApprovalPolicy
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunCallFailure, RunCallKind, RunEventType
 from app.core.enums.tool import SessionApprovalMode, SessionApprovalScope, ToolEffect, ToolInvocationState
 from app.core.settings import RunRuntimeSettings
@@ -109,6 +110,22 @@ async def _active_session_policy(
     return policy
 
 
+def is_automation_auto_approved(
+    run: AgentRun | None,
+    *,
+    run_settings: RunRuntimeSettings | None = None,
+) -> bool:
+    """判断自动化运行是否处于显式 auto_approve 且未触发全局强制审批硬红线。"""
+    active = run_settings or RunRuntimeSettings()
+    return (
+        run is not None
+        and run.automation_id is not None
+        and run.automation_approval_policy == AutomationApprovalPolicy.AUTO_APPROVE.value
+        and not run.require_mcp_approval
+        and not active.force_tool_approval
+    )
+
+
 async def allowed_session_tools(
     db: AsyncSession,
     run: AgentRun,
@@ -116,12 +133,7 @@ async def allowed_session_tools(
     run_settings: RunRuntimeSettings | None = None,
 ) -> dict[str, dict]:
     active = run_settings or RunRuntimeSettings()
-    if (
-        run.automation_id is not None
-        and run.automation_approval_policy == "auto_approve"
-        and not run.require_mcp_approval
-        and not active.force_tool_approval
-    ):
+    if is_automation_auto_approved(run, run_settings=active):
         return await _candidates(db, run, run_settings=active)
     policy = await _active_session_policy(db, run, run_settings=active)
     if policy is None:
@@ -141,7 +153,7 @@ async def is_session_tool_allowed(
     active = run_settings or RunRuntimeSettings()
     if run.require_mcp_approval or active.force_tool_approval:
         return False
-    if run.automation_id is not None and run.automation_approval_policy == "auto_approve":
+    if is_automation_auto_approved(run, run_settings=active):
         resolved_token = token if token is not None else (await _candidates(db, run, run_settings=active)).get(tool_name)
         return resolved_token is not None
     policy = await _active_session_policy(db, run, run_settings=active)
@@ -238,21 +250,27 @@ async def save_session_grant(db: AsyncSession, run: AgentRun, grant: dict) -> No
     audit(db, "session.approval_policy_changed", actor_id=run.owner_id, target_id=None, subject=grant["session_id"])
 
 
+def serialize_policy_tools(policy: dict | None) -> list[dict[str, Any]]:
+    """将会话/自动化持久化审批策略中的工具条目规范化为统一字典列表。"""
+    return [
+        {
+            "tool_id": item.get("connection_tool_id") or item.get("tool_id"),
+            "connection_id": item.get("connection_id"),
+            "remote_name": item.get("remote_name"),
+            "name": str(item.get("name") or item.get("remote_name") or ""),
+        }
+        for item in (policy or {}).get("tools", [])
+        if isinstance(item, dict)
+    ]
+
+
 def session_policy_output(holder: Any, *, run_settings: RunRuntimeSettings | None = None) -> dict:
     active = run_settings or RunRuntimeSettings()
     policy = holder.approval_policy or {}
     return {
         "mode": policy.get("mode", SessionApprovalMode.ASK),
         "version": holder.approval_policy_version,
-        "tools": [
-            {
-                "tool_id": item.get("connection_tool_id") or item.get("tool_id"),
-                "connection_id": item.get("connection_id"),
-                "remote_name": item.get("remote_name"),
-                "name": item.get("name") or item.get("remote_name") or "",
-            }
-            for item in policy.get("tools", [])
-        ],
+        "tools": serialize_policy_tools(policy),
         "allow_all_available": active.session_allow_all and not active.force_tool_approval,
         "force_approval": active.force_tool_approval,
     }

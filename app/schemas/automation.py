@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
 """Agent 自动化（Automations）请求与响应契约 Schema。"""
 
-from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.enums.automation import (
     AutomationApprovalPolicy,
@@ -16,6 +15,7 @@ from app.core.enums.automation import (
     AutomationTriggerType,
     WebhookAuthMode,
 )
+from app.core.http import UtcDatetime
 
 
 class AutomationStandingGrantToolOut(BaseModel):
@@ -108,6 +108,8 @@ class AutomationUpdateIn(BaseModel):
 class AutomationOut(BaseModel):
     """自动化规则详情与列表条目响应。"""
 
+    model_config = ConfigDict(populate_by_name=True)
+
     id: str = Field(description="自动化规则 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     owner_id: int = Field(description="所属用户 ID", examples=[1])
     name: str = Field(description="自动化名称", examples=["每日竞品简报"])
@@ -134,15 +136,15 @@ class AutomationOut(BaseModel):
     state: AutomationState = Field(description="自动化生命周期状态：active / paused / completed", examples=[AutomationState.ACTIVE])
     pause_reason: AutomationPauseReason | None = Field(default=None, description="暂停原因", examples=[None])
     consecutive_failures: int = Field(description="当前连续失败次数", examples=[0])
-    next_run_at: datetime | None = Field(default=None, description="下次计划触发时间", examples=["2026-12-12T09:00:00"])
-    last_triggered_at: datetime | None = Field(default=None, description="最近一次触发时间", examples=["2026-12-11T09:00:00"])
+    next_run_at: UtcDatetime | None = Field(default=None, description="下次计划触发时间（UTC）", examples=["2026-12-12T01:00:00Z"])
+    last_triggered_at: UtcDatetime | None = Field(default=None, description="最近一次触发时间（UTC）", examples=["2026-12-11T01:00:00Z"])
     last_dispatch_status: AutomationDispatchState | None = Field(default=None, description="最近一次触发状态", examples=[AutomationDispatchState.COMPLETED])
     webhook: AutomationWebhookConfigOut | None = Field(default=None, description="Webhook 触发器公开接入配置", examples=[None])
     unread_count: int = Field(default=0, description="该自动化下的未读触发记录数", examples=[0])
     waiting_approval_count: int = Field(default=0, description="该自动化下的待审批记录数", examples=[0])
     version: int = Field(description="乐观锁版本号", examples=[1])
-    create_time: datetime = Field(description="创建时间", examples=["2026-12-11T20:00:00"])
-    update_time: datetime = Field(description="更新时间", examples=["2026-12-11T20:00:00"])
+    created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-12-11T12:00:00Z"])
+    updated_at: UtcDatetime = Field(validation_alias="update_time", description="更新时间（UTC）", examples=["2026-12-11T12:00:00Z"])
 
 
 class AutomationCreateOut(AutomationOut):
@@ -189,9 +191,9 @@ class AutomationDispatchOut(BaseModel):
     automation_id: str = Field(description="所属自动化 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     automation_name: str = Field(description="所属自动化名称", examples=["每日竞品简报"])
     trigger_source: AutomationDispatchSource = Field(description="触发来源：schedule / manual / webhook", examples=[AutomationDispatchSource.SCHEDULE])
-    scheduled_at: datetime | None = Field(default=None, description="计划触发时间", examples=["2026-12-11T09:00:00"])
-    triggered_at: datetime = Field(description="实际触发时间", examples=["2026-12-11T09:00:01"])
-    finished_at: datetime | None = Field(default=None, description="关联运行结束时间", examples=["2026-12-11T09:00:45"])
+    scheduled_at: UtcDatetime | None = Field(default=None, description="计划触发时间（UTC）", examples=["2026-12-11T01:00:00Z"])
+    triggered_at: UtcDatetime = Field(description="实际触发时间（UTC）", examples=["2026-12-11T01:00:01Z"])
+    finished_at: UtcDatetime | None = Field(default=None, description="关联运行结束时间（UTC）", examples=["2026-12-11T01:00:45Z"])
     dispatch_state: AutomationDispatchState = Field(description="派发状态", examples=[AutomationDispatchState.COMPLETED])
     reason_code: str | None = Field(default=None, description="跳过、未命中或失败原因码", examples=[None])
     error_message: str | None = Field(default=None, description="脱敏错误或跳过说明", examples=[None])
@@ -202,15 +204,20 @@ class AutomationDispatchOut(BaseModel):
 
 
 class AutomationDispatchPageOut(BaseModel):
-    """触发记录或站内收件箱分页响应。"""
+    """单条自动化的触发历史分页响应。"""
 
     items: list[AutomationDispatchOut] = Field(description="当前页触发记录列表", examples=[[]])
     total: int = Field(description="匹配总数", examples=[0])
     page: int = Field(description="当前页码", examples=[1])
     page_size: int = Field(description="每页数量", examples=[20])
+
+
+class AutomationInboxPageOut(AutomationDispatchPageOut):
+    """跨全部自动化的站内运行收件箱分页响应（含去重角标计数）。"""
+
     unread_count: int = Field(default=0, description="当前用户收件箱未读总数", examples=[0])
     waiting_approval_count: int = Field(default=0, description="当前用户待审批触发总数", examples=[0])
-    failed_count: int = Field(default=0, description="当前用户未读失败触发总数", examples=[0])
+    attention_count: int = Field(default=0, description="去重后的需关注总数（未读或待审批的并集）", examples=[0])
 
 
 class AutomationInboxSummaryOut(BaseModel):
@@ -218,7 +225,7 @@ class AutomationInboxSummaryOut(BaseModel):
 
     unread_count: int = Field(description="未读触发记录数", examples=[2])
     waiting_approval_count: int = Field(description="当前待审批记录数", examples=[1])
-    active_automation_count: int = Field(description="当前启用中的自动化总数", examples=[4])
+    attention_count: int = Field(description="去重后的需关注总数（未读或待审批的并集）", examples=[2])
 
 
 class WebhookSecretRotateOut(BaseModel):

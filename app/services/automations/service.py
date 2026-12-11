@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.credentials import decrypt_credentials, encrypt_credentials
@@ -34,6 +34,7 @@ from app.schemas.automation import (
     AutomationCreateOut,
     AutomationDispatchOut,
     AutomationDispatchPageOut,
+    AutomationInboxPageOut,
     AutomationInboxSummaryOut,
     AutomationOut,
     AutomationPageOut,
@@ -60,7 +61,7 @@ from app.services.automations.spec import (
 )
 from app.services.providers.availability import check_model_eligibility
 from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
-from app.services.tools.approval import build_revoked_policy
+from app.services.tools.approval import build_revoked_policy, serialize_policy_tools
 
 WEBHOOK_CALLBACK_PREFIX = "/api/v2/automations/webhooks"
 
@@ -69,13 +70,12 @@ def _serialize_standing_grants(automation: Automation) -> AutomationStandingGran
     policy = automation.standing_grants or {}
     tools = [
         AutomationStandingGrantToolOut(
-            tool_id=item.get("connection_tool_id") or item.get("tool_id"),
-            connection_id=item.get("connection_id"),
-            remote_name=item.get("remote_name"),
-            name=str(item.get("name") or item.get("remote_name") or f"工具 #{item.get('tool_id') or ''}"),
+            tool_id=item["tool_id"],
+            connection_id=item["connection_id"],
+            remote_name=item["remote_name"],
+            name=item["name"] or f"工具 #{item['tool_id'] or ''}",
         )
-        for item in policy.get("tools", [])
-        if isinstance(item, dict)
+        for item in serialize_policy_tools(policy)
     ]
     return AutomationStandingGrantsOut(
         mode=str(policy.get("mode") or SessionApprovalMode.ASK.value),
@@ -84,20 +84,65 @@ def _serialize_standing_grants(automation: Automation) -> AutomationStandingGran
     )
 
 
+def webhook_auth_settings(automation: Automation) -> tuple[WebhookAuthMode, str]:
+    """从 trigger_config 单一真相源读取 Webhook 鉴权模式与请求头名称。"""
+    cfg = automation.trigger_config or {}
+    auth_mode = WebhookAuthMode(cfg.get("auth_mode") or WebhookAuthMode.BEARER_TOKEN.value)
+    header_name = str(cfg.get("header_name") or "Authorization")
+    return auth_mode, header_name
+
+
 def _serialize_webhook_config(automation: Automation) -> AutomationWebhookConfigOut | None:
     if automation.trigger_type != AutomationTriggerType.WEBHOOK.value or not automation.webhook_key:
         return None
-    auth_mode_raw = automation.webhook_auth_mode or (automation.trigger_config or {}).get("auth_mode") or WebhookAuthMode.BEARER_TOKEN.value
-    header_name = automation.webhook_header_name or (automation.trigger_config or {}).get("header_name") or "Authorization"
+    auth_mode, header_name = webhook_auth_settings(automation)
     has_secret = bool(automation.webhook_secret_hash or automation.webhook_secret_encrypted)
     return AutomationWebhookConfigOut(
         webhook_key=automation.webhook_key,
         callback_path=f"{WEBHOOK_CALLBACK_PREFIX}/{automation.webhook_key}",
-        auth_mode=WebhookAuthMode(auth_mode_raw),
+        auth_mode=auth_mode,
         header_name=header_name,
         secret_hint=automation.webhook_secret_hint,
         has_secret=has_secret,
     )
+
+
+def _build_webhook_secret_values(auth_mode: WebhookAuthMode, *, secret: str | None = None) -> tuple[str, dict[str, Any]]:
+    raw_secret = secret or generate_webhook_secret()
+    values: dict[str, Any] = {
+        "webhook_secret_hint": webhook_secret_hint(raw_secret),
+    }
+    if auth_mode == WebhookAuthMode.HMAC_SHA256:
+        values["webhook_secret_encrypted"] = encrypt_credentials(raw_secret, {})
+        values["webhook_secret_hash"] = None
+    else:
+        values["webhook_secret_hash"] = hash_webhook_secret(raw_secret)
+        values["webhook_secret_encrypted"] = None
+    return raw_secret, values
+
+
+async def _cas_update_automation(
+    db: AsyncSession,
+    automation_id: str,
+    owner_id: int,
+    *,
+    expected_version: int,
+    values: dict[str, Any],
+) -> None:
+    result = await db.execute(
+        update(Automation)
+        .where(
+            Automation.id == automation_id,
+            Automation.owner_id == owner_id,
+            Automation.is_deleted == 0,
+            Automation.version == expected_version,
+        )
+        .values(**values, version=Automation.version + 1)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        await db.rollback()
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="自动化配置版本已变化，请刷新后重试")
 
 
 async def _validate_target_agent_and_model(
@@ -112,10 +157,10 @@ async def _validate_target_agent_and_model(
         agent = await db.get(AgentConfig, agent_id)
         if agent is None or agent.is_deleted != 0 or not await can_invoke_agent(db, agent_id, owner_id):
             if agent is not None and agent.is_deleted == 0 and agent.owner_id == owner_id and not agent.enabled:
-                raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{agent.name}」已停用，请先启用或更换智能体")
-            raise CustomException(status_code=404, custom_code=10002, detail="指定的智能体不存在或无权访问")
+                raise CustomException(status_code=409, error_code="AGENT_DISABLED", detail=f"智能体「{agent.name}」已停用，请先启用或更换智能体")
+            raise CustomException(status_code=404, error_code="NOT_FOUND", detail="指定的智能体不存在或无权访问")
         if not agent.enabled:
-            raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{agent.name}」已停用，请先启用或更换智能体")
+            raise CustomException(status_code=409, error_code="AGENT_DISABLED", detail=f"智能体「{agent.name}」已停用，请先启用或更换智能体")
     if model_id is not None:
         model = await db.get(ModelCatalog, model_id)
         provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
@@ -127,28 +172,8 @@ async def _validate_target_agent_and_model(
             requires_tools=False,
         )
         if issue is not None:
-            raise CustomException(status_code=409, custom_code=10005, detail=f"指定模型不可用：{issue[1]}")
+            raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail=f"指定模型不可用：{issue[1]}")
     return agent
-
-
-def _apply_webhook_secret(
-    automation: Automation,
-    auth_mode: WebhookAuthMode,
-    header_name: str,
-    *,
-    secret: str | None = None,
-) -> str:
-    raw_secret = secret or generate_webhook_secret()
-    automation.webhook_auth_mode = auth_mode.value
-    automation.webhook_header_name = header_name
-    automation.webhook_secret_hint = webhook_secret_hint(raw_secret)
-    if auth_mode == WebhookAuthMode.HMAC_SHA256:
-        automation.webhook_secret_encrypted = encrypt_credentials(raw_secret, {})
-        automation.webhook_secret_hash = None
-    else:
-        automation.webhook_secret_hash = hash_webhook_secret(raw_secret)
-        automation.webhook_secret_encrypted = None
-    return raw_secret
 
 
 def decrypt_automation_hmac_secret(automation: Automation) -> str | None:
@@ -172,31 +197,30 @@ async def serialize_automations_batch(
         agent_rows = (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(agent_ids)))).all()
         agent_names = {row.id: row.name for row in agent_rows}
 
-    unread_rows = (
+    count_rows = (
         await db.execute(
-            select(AutomationDispatch.automation_id, func.count(AutomationDispatch.id))
+            select(
+                AutomationDispatch.automation_id,
+                func.coalesce(func.sum(case((AutomationDispatch.is_read.is_(False), 1), else_=0)), 0),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (AutomationDispatch.dispatch_state == AutomationDispatchState.WAITING_APPROVAL.value, 1),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ),
+            )
             .where(
                 AutomationDispatch.automation_id.in_(auto_ids),
                 AutomationDispatch.is_deleted == 0,
-                AutomationDispatch.is_read.is_(False),
             )
             .group_by(AutomationDispatch.automation_id)
         )
     ).all()
-    unread_map = {str(aid): int(cnt) for aid, cnt in unread_rows}
-
-    wait_rows = (
-        await db.execute(
-            select(AutomationDispatch.automation_id, func.count(AutomationDispatch.id))
-            .where(
-                AutomationDispatch.automation_id.in_(auto_ids),
-                AutomationDispatch.is_deleted == 0,
-                AutomationDispatch.dispatch_state == AutomationDispatchState.WAITING_APPROVAL.value,
-            )
-            .group_by(AutomationDispatch.automation_id)
-        )
-    ).all()
-    wait_map = {str(aid): int(cnt) for aid, cnt in wait_rows}
+    unread_map = {str(aid): int(unread_cnt or 0) for aid, unread_cnt, _ in count_rows}
+    wait_map = {str(aid): int(wait_cnt or 0) for aid, _, wait_cnt in count_rows}
 
     result: list[AutomationOut] = []
     for item in rows:
@@ -233,8 +257,8 @@ async def serialize_automations_batch(
                 unread_count=unread_map.get(item.id, 0),
                 waiting_approval_count=wait_map.get(item.id, 0),
                 version=int(item.version or 1),
-                create_time=item.create_time,
-                update_time=item.update_time,
+                created_at=item.create_time,
+                updated_at=item.update_time,
             )
         )
     return result
@@ -295,6 +319,13 @@ async def create_automation(
             detail=f"每位用户最多创建 {cfg.max_per_user} 条自动化规则，请先删除不再使用的规则",
         )
 
+    cleaned_name = body.name.strip()
+    cleaned_prompt = body.prompt.strip()
+    if not cleaned_name:
+        raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="自动化名称不能为空")
+    if not cleaned_prompt:
+        raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="执行指令不能为空")
+
     await _validate_target_agent_and_model(db, owner_id, agent_id=body.agent_id, model_id=body.model_id)
 
     try:
@@ -315,9 +346,9 @@ async def create_automation(
     automation = Automation(
         id=str(uuid4()),
         owner_id=owner_id,
-        name=body.name.strip(),
-        description=body.description.strip() if body.description else None,
-        prompt=body.prompt.strip(),
+        name=cleaned_name,
+        description=body.description.strip() if body.description and body.description.strip() else None,
+        prompt=cleaned_prompt,
         agent_id=body.agent_id,
         model_id=body.model_id,
         trigger_type=trigger_type.value,
@@ -343,13 +374,12 @@ async def create_automation(
     plain_secret: str | None = None
     if trigger_type == AutomationTriggerType.WEBHOOK:
         automation.webhook_key = generate_webhook_key()
-        auth_mode = WebhookAuthMode(normalized_config["auth_mode"])
-        header_name = str(normalized_config["header_name"])
         if generate_secret_now:
-            plain_secret = _apply_webhook_secret(automation, auth_mode, header_name)
-        else:
-            automation.webhook_auth_mode = auth_mode.value
-            automation.webhook_header_name = header_name
+            auth_mode = WebhookAuthMode(normalized_config["auth_mode"])
+            plain_secret, secret_values = _build_webhook_secret_values(auth_mode)
+            automation.webhook_secret_hint = secret_values["webhook_secret_hint"]
+            automation.webhook_secret_hash = secret_values["webhook_secret_hash"]
+            automation.webhook_secret_encrypted = secret_values["webhook_secret_encrypted"]
 
     db.add(automation)
     audit(db, "automation.created", actor_id=owner_id, target_id=body.agent_id, subject=automation.id)
@@ -375,8 +405,8 @@ async def list_automations(
     if trigger_type is not None:
         conditions.append(Automation.trigger_type == trigger_type.value)
     if search and search.strip():
-        keyword = search.strip()
-        conditions.append(or_(Automation.name.contains(keyword), Automation.prompt.contains(keyword)))
+        pattern = f"%{search.strip()}%"
+        conditions.append(or_(Automation.name.ilike(pattern), Automation.prompt.ilike(pattern)))
 
     total = await db.scalar(select(func.count(Automation.id)).where(*conditions))
     rows = (
@@ -398,12 +428,13 @@ async def update_automation(
     body: AutomationUpdateIn,
     owner_id: int,
     *,
-    expected_version: int,
+    expected_version: int | None = None,
     settings: AutomationSettings | None = None,
 ) -> AutomationOut:
     cfg = settings or AutomationSettings()
     item = await get_owned_automation(db, automation_id, owner_id)
-    if item.version != expected_version:
+    target_version = item.version if expected_version is None else expected_version
+    if item.version != target_version:
         raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="自动化配置版本已变化，请刷新后重试")
 
     changes = body.model_dump(exclude_unset=True)
@@ -421,7 +452,7 @@ async def update_automation(
             raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="自动化名称不能为空")
         updates["name"] = str(changes["name"]).strip()
     if "description" in changes:
-        updates["description"] = str(changes["description"]).strip() if changes["description"] else None
+        updates["description"] = str(changes["description"]).strip() if changes["description"] and str(changes["description"]).strip() else None
     if "prompt" in changes:
         if not changes["prompt"] or not str(changes["prompt"]).strip():
             raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="执行指令不能为空")
@@ -440,8 +471,8 @@ async def update_automation(
         if budget_key in changes:
             updates[budget_key] = changes[budget_key]
 
-    schedule_changed = any(key in changes for key in ("trigger_type", "trigger_config", "timezone"))
-    if schedule_changed:
+    schedule_fields_present = any(key in changes for key in ("trigger_type", "trigger_config", "timezone"))
+    if schedule_fields_present:
         raw_type = changes.get("trigger_type") or item.trigger_type
         raw_cfg = changes["trigger_config"] if "trigger_config" in changes and changes["trigger_config"] is not None else item.trigger_config
         raw_tz = changes.get("timezone") or item.timezone
@@ -454,40 +485,45 @@ async def update_automation(
             )
         except AutomationSpecError as exc:
             raise CustomException(status_code=422, error_code="INVALID_SCHEDULE", detail=str(exc)) from None
-        updates["trigger_type"] = resolved_type.value
-        updates["trigger_config"] = normalized_cfg
-        updates["timezone"] = resolved_tz
-        if resolved_type == AutomationTriggerType.WEBHOOK:
-            updates["next_run_at"] = None
-            if not item.webhook_key:
-                updates["webhook_key"] = generate_webhook_key()
-            updates["webhook_auth_mode"] = normalized_cfg["auth_mode"]
-            updates["webhook_header_name"] = normalized_cfg["header_name"]
-            if item.webhook_auth_mode != normalized_cfg["auth_mode"]:
-                updates["webhook_secret_hash"] = None
-                updates["webhook_secret_encrypted"] = None
-                updates["webhook_secret_hint"] = None
-        else:
-            now = shanghai_now(naive=True)
-            next_at = compute_next_run_at(resolved_type, normalized_cfg, resolved_tz, after_dt=now)
-            if resolved_type == AutomationTriggerType.ONCE and item.state == AutomationState.ACTIVE.value and next_at is None:
-                raise CustomException(status_code=422, error_code="INVALID_SCHEDULE", detail="一次性触发时间必须晚于当前时间")
-            updates["next_run_at"] = next_at if item.state == AutomationState.ACTIVE.value else None
-
-    result = await db.execute(
-        update(Automation)
-        .where(
-            Automation.id == automation_id,
-            Automation.owner_id == owner_id,
-            Automation.is_deleted == 0,
-            Automation.version == expected_version,
+        schedule_actually_changed = (
+            resolved_type.value != item.trigger_type
+            or normalized_cfg != (item.trigger_config or {})
+            or resolved_tz != item.timezone
         )
-        .values(**updates, version=Automation.version + 1)
-        .execution_options(synchronize_session=False)
-    )
-    if result.rowcount != 1:
-        await db.rollback()
-        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="自动化配置版本已变化，请刷新后重试")
+        if schedule_actually_changed:
+            updates["trigger_type"] = resolved_type.value
+            updates["trigger_config"] = normalized_cfg
+            updates["timezone"] = resolved_tz
+            if resolved_type == AutomationTriggerType.WEBHOOK:
+                updates["next_run_at"] = None
+                if not item.webhook_key:
+                    updates["webhook_key"] = generate_webhook_key()
+                prev_auth_mode = (item.trigger_config or {}).get("auth_mode")
+                if item.trigger_type != AutomationTriggerType.WEBHOOK.value or prev_auth_mode != normalized_cfg["auth_mode"]:
+                    updates["webhook_secret_hash"] = None
+                    updates["webhook_secret_encrypted"] = None
+                    updates["webhook_secret_hint"] = None
+                if item.state == AutomationState.COMPLETED.value:
+                    updates["state"] = AutomationState.ACTIVE.value
+                    updates["pause_reason"] = None
+                    updates["consecutive_failures"] = 0
+            else:
+                now = shanghai_now(naive=True)
+                next_at = compute_next_run_at(resolved_type, normalized_cfg, resolved_tz, after_dt=now)
+                if resolved_type == AutomationTriggerType.ONCE and item.state != AutomationState.PAUSED.value and next_at is None:
+                    raise CustomException(status_code=422, error_code="INVALID_SCHEDULE", detail="一次性触发时间必须晚于当前时间")
+                if item.state == AutomationState.COMPLETED.value and next_at is not None:
+                    updates["state"] = AutomationState.ACTIVE.value
+                    updates["pause_reason"] = None
+                    updates["consecutive_failures"] = 0
+                    updates["next_run_at"] = next_at
+                else:
+                    updates["next_run_at"] = next_at if item.state == AutomationState.ACTIVE.value else None
+
+    if not updates:
+        return await serialize_automation(db, item)
+
+    await _cas_update_automation(db, automation_id, owner_id, expected_version=target_version, values=updates)
     audit(db, "automation.updated", actor_id=owner_id, target_id=target_agent_id, subject=automation_id)
     await db.commit()
     await db.refresh(item)
@@ -499,32 +535,25 @@ async def pause_automation(
     automation_id: str,
     owner_id: int,
     *,
-    expected_version: int,
+    expected_version: int | None = None,
 ) -> AutomationOut:
     item = await get_owned_automation(db, automation_id, owner_id)
-    if item.version != expected_version:
+    target_version = item.version if expected_version is None else expected_version
+    if item.version != target_version:
         raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="自动化配置版本已变化，请刷新后重试")
     if item.state == AutomationState.COMPLETED.value:
         raise CustomException(status_code=409, error_code="AUTOMATION_COMPLETED", detail="已完成的一次性自动化无需暂停")
-    result = await db.execute(
-        update(Automation)
-        .where(
-            Automation.id == automation_id,
-            Automation.owner_id == owner_id,
-            Automation.is_deleted == 0,
-            Automation.version == expected_version,
-        )
-        .values(
-            state=AutomationState.PAUSED.value,
-            pause_reason=AutomationPauseReason.MANUAL.value,
-            next_run_at=None,
-            version=Automation.version + 1,
-        )
-        .execution_options(synchronize_session=False)
+    await _cas_update_automation(
+        db,
+        automation_id,
+        owner_id,
+        expected_version=target_version,
+        values={
+            "state": AutomationState.PAUSED.value,
+            "pause_reason": AutomationPauseReason.MANUAL.value,
+            "next_run_at": None,
+        },
     )
-    if result.rowcount != 1:
-        await db.rollback()
-        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="自动化配置版本已变化，请刷新后重试")
     audit(db, "automation.paused", actor_id=owner_id, target_id=item.agent_id, subject=automation_id)
     await db.commit()
     await db.refresh(item)
@@ -536,36 +565,29 @@ async def resume_automation(
     automation_id: str,
     owner_id: int,
     *,
-    expected_version: int,
+    expected_version: int | None = None,
 ) -> AutomationOut:
     item = await get_owned_automation(db, automation_id, owner_id)
-    if item.version != expected_version:
+    target_version = item.version if expected_version is None else expected_version
+    if item.version != target_version:
         raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="自动化配置版本已变化，请刷新后重试")
     await _validate_target_agent_and_model(db, owner_id, agent_id=item.agent_id, model_id=item.model_id)
     now = shanghai_now(naive=True)
     next_at = compute_next_run_at(item.trigger_type, item.trigger_config or {}, item.timezone, after_dt=now)
     if item.trigger_type == AutomationTriggerType.ONCE.value and next_at is None:
         raise CustomException(status_code=409, error_code="SCHEDULE_EXPIRED", detail="一次性触发时间已过，请先更新时间后再启用")
-    result = await db.execute(
-        update(Automation)
-        .where(
-            Automation.id == automation_id,
-            Automation.owner_id == owner_id,
-            Automation.is_deleted == 0,
-            Automation.version == expected_version,
-        )
-        .values(
-            state=AutomationState.ACTIVE.value,
-            pause_reason=None,
-            consecutive_failures=0,
-            next_run_at=next_at,
-            version=Automation.version + 1,
-        )
-        .execution_options(synchronize_session=False)
+    await _cas_update_automation(
+        db,
+        automation_id,
+        owner_id,
+        expected_version=target_version,
+        values={
+            "state": AutomationState.ACTIVE.value,
+            "pause_reason": None,
+            "consecutive_failures": 0,
+            "next_run_at": next_at,
+        },
     )
-    if result.rowcount != 1:
-        await db.rollback()
-        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="自动化配置版本已变化，请刷新后重试")
     audit(db, "automation.resumed", actor_id=owner_id, target_id=item.agent_id, subject=automation_id)
     await db.commit()
     await db.refresh(item)
@@ -577,32 +599,25 @@ async def delete_automation(
     automation_id: str,
     owner_id: int,
     *,
-    expected_version: int,
+    expected_version: int | None = None,
 ) -> None:
     item = await get_owned_automation(db, automation_id, owner_id)
-    if item.version != expected_version:
+    target_version = item.version if expected_version is None else expected_version
+    if item.version != target_version:
         raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="自动化配置版本已变化，请刷新后重试")
-    result = await db.execute(
-        update(Automation)
-        .where(
-            Automation.id == automation_id,
-            Automation.owner_id == owner_id,
-            Automation.is_deleted == 0,
-            Automation.version == expected_version,
-        )
-        .values(
-            is_deleted=1,
-            state=AutomationState.PAUSED.value,
-            next_run_at=None,
-            webhook_secret_hash=None,
-            webhook_secret_encrypted=None,
-            version=Automation.version + 1,
-        )
-        .execution_options(synchronize_session=False)
+    await _cas_update_automation(
+        db,
+        automation_id,
+        owner_id,
+        expected_version=target_version,
+        values={
+            "is_deleted": 1,
+            "state": AutomationState.PAUSED.value,
+            "next_run_at": None,
+            "webhook_secret_hash": None,
+            "webhook_secret_encrypted": None,
+        },
     )
-    if result.rowcount != 1:
-        await db.rollback()
-        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="自动化配置版本已变化，请刷新后重试")
     active_runs = (
         await db.execute(
             select(AgentRun.id, AgentRun.owner_id).where(
@@ -630,17 +645,17 @@ async def rotate_webhook_secret(
         raise CustomException(status_code=409, error_code="NOT_WEBHOOK_AUTOMATION", detail="仅 Webhook 类型自动化支持生成或轮换回调密钥")
     if item.version != expected_version:
         raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="自动化配置版本已变化，请刷新后重试")
+    auth_mode, _ = webhook_auth_settings(item)
+    plain_secret, secret_values = _build_webhook_secret_values(auth_mode)
     if not item.webhook_key:
-        item.webhook_key = generate_webhook_key()
-    auth_mode = WebhookAuthMode(item.webhook_auth_mode or (item.trigger_config or {}).get("auth_mode") or WebhookAuthMode.BEARER_TOKEN.value)
-    header_name = item.webhook_header_name or (item.trigger_config or {}).get("header_name") or "Authorization"
-    plain_secret = _apply_webhook_secret(item, auth_mode, header_name)
-    item.version = expected_version + 1
+        secret_values["webhook_key"] = generate_webhook_key()
+    await _cas_update_automation(db, automation_id, owner_id, expected_version=expected_version, values=secret_values)
     audit(db, "automation.webhook_secret_rotated", actor_id=owner_id, target_id=item.agent_id, subject=automation_id)
     await db.commit()
     await db.refresh(item)
     webhook_out = _serialize_webhook_config(item)
-    assert webhook_out is not None
+    if webhook_out is None:
+        raise CustomException(status_code=409, error_code="NOT_WEBHOOK_AUTOMATION", detail="Webhook 接入配置不可用")
     return WebhookSecretRotateOut(webhook=webhook_out, webhook_secret=plain_secret, version=item.version)
 
 
@@ -679,6 +694,25 @@ async def revoke_standing_grants(
     return await serialize_automation(db, item)
 
 
+def serialize_dispatch(row: AutomationDispatch, *, automation_name: str) -> AutomationDispatchOut:
+    return AutomationDispatchOut(
+        id=row.id,
+        automation_id=row.automation_id,
+        automation_name=automation_name,
+        trigger_source=AutomationDispatchSource(row.trigger_source),
+        scheduled_at=row.scheduled_at,
+        triggered_at=row.triggered_at,
+        finished_at=row.finished_at,
+        dispatch_state=AutomationDispatchState(row.dispatch_state),
+        reason_code=row.reason_code,
+        error_message=row.error_message,
+        session_id=row.session_id,
+        run_id=row.run_id,
+        result_summary=row.result_summary,
+        is_read=bool(row.is_read),
+    )
+
+
 async def _serialize_dispatches(
     db: AsyncSession,
     dispatches: Sequence[AutomationDispatch],
@@ -689,54 +723,33 @@ async def _serialize_dispatches(
     auto_ids = sorted({row.automation_id for row in rows})
     auto_rows = (await db.execute(select(Automation.id, Automation.name).where(Automation.id.in_(auto_ids)))).all()
     auto_names = {str(aid): str(name) for aid, name in auto_rows}
-    return [
-        AutomationDispatchOut(
-            id=row.id,
-            automation_id=row.automation_id,
-            automation_name=auto_names.get(row.automation_id, "已删除自动化"),
-            trigger_source=AutomationDispatchSource(row.trigger_source),
-            scheduled_at=row.scheduled_at,
-            triggered_at=row.triggered_at,
-            finished_at=row.finished_at,
-            dispatch_state=AutomationDispatchState(row.dispatch_state),
-            reason_code=row.reason_code,
-            error_message=row.error_message,
-            session_id=row.session_id,
-            run_id=row.run_id,
-            result_summary=row.result_summary,
-            is_read=bool(row.is_read),
+    return [serialize_dispatch(row, automation_name=auto_names.get(row.automation_id, "已删除自动化")) for row in rows]
+
+
+async def _query_inbox_counts(db: AsyncSession, owner_id: int) -> AutomationInboxSummaryOut:
+    is_unread = AutomationDispatch.is_read.is_(False)
+    is_waiting = AutomationDispatch.dispatch_state == AutomationDispatchState.WAITING_APPROVAL.value
+    row = (
+        await db.execute(
+            select(
+                func.coalesce(func.sum(case((is_unread, 1), else_=0)), 0),
+                func.coalesce(func.sum(case((is_waiting, 1), else_=0)), 0),
+                func.coalesce(func.sum(case((or_(is_unread, is_waiting), 1), else_=0)), 0),
+            ).where(
+                AutomationDispatch.owner_id == owner_id,
+                AutomationDispatch.is_deleted == 0,
+            )
         )
-        for row in rows
-    ]
+    ).one()
+    return AutomationInboxSummaryOut(
+        unread_count=int(row[0] or 0),
+        waiting_approval_count=int(row[1] or 0),
+        attention_count=int(row[2] or 0),
+    )
 
 
 async def get_inbox_summary(db: AsyncSession, owner_id: int) -> AutomationInboxSummaryOut:
-    unread_count = await db.scalar(
-        select(func.count(AutomationDispatch.id)).where(
-            AutomationDispatch.owner_id == owner_id,
-            AutomationDispatch.is_deleted == 0,
-            AutomationDispatch.is_read.is_(False),
-        )
-    )
-    waiting_count = await db.scalar(
-        select(func.count(AutomationDispatch.id)).where(
-            AutomationDispatch.owner_id == owner_id,
-            AutomationDispatch.is_deleted == 0,
-            AutomationDispatch.dispatch_state == AutomationDispatchState.WAITING_APPROVAL.value,
-        )
-    )
-    active_count = await db.scalar(
-        select(func.count(Automation.id)).where(
-            Automation.owner_id == owner_id,
-            Automation.is_deleted == 0,
-            Automation.state == AutomationState.ACTIVE.value,
-        )
-    )
-    return AutomationInboxSummaryOut(
-        unread_count=int(unread_count or 0),
-        waiting_approval_count=int(waiting_count or 0),
-        active_automation_count=int(active_count or 0),
-    )
+    return await _query_inbox_counts(db, owner_id)
 
 
 async def list_automation_dispatches(
@@ -747,7 +760,7 @@ async def list_automation_dispatches(
     page: int = 1,
     page_size: int = 20,
 ) -> AutomationDispatchPageOut:
-    await get_owned_automation(db, automation_id, owner_id)
+    automation = await get_owned_automation(db, automation_id, owner_id)
     conditions = [
         AutomationDispatch.automation_id == automation_id,
         AutomationDispatch.owner_id == owner_id,
@@ -763,15 +776,11 @@ async def list_automation_dispatches(
             .limit(page_size)
         )
     ).all()
-    summary = await get_inbox_summary(db, owner_id)
     return AutomationDispatchPageOut(
-        items=await _serialize_dispatches(db, rows),
+        items=[serialize_dispatch(row, automation_name=automation.name) for row in rows],
         total=int(total or 0),
         page=page,
         page_size=page_size,
-        unread_count=summary.unread_count,
-        waiting_approval_count=summary.waiting_approval_count,
-        failed_count=0,
     )
 
 
@@ -782,7 +791,7 @@ async def list_inbox(
     filter_kind: str = "all",
     page: int = 1,
     page_size: int = 20,
-) -> AutomationDispatchPageOut:
+) -> AutomationInboxPageOut:
     conditions = [
         AutomationDispatch.owner_id == owner_id,
         AutomationDispatch.is_deleted == 0,
@@ -808,25 +817,15 @@ async def list_inbox(
             .limit(page_size)
         )
     ).all()
-    summary = await get_inbox_summary(db, owner_id)
-    failed_count = await db.scalar(
-        select(func.count(AutomationDispatch.id)).where(
-            AutomationDispatch.owner_id == owner_id,
-            AutomationDispatch.is_deleted == 0,
-            AutomationDispatch.is_read.is_(False),
-            AutomationDispatch.dispatch_state.in_(
-                (AutomationDispatchState.FAILED.value, AutomationDispatchState.MISSED.value)
-            ),
-        )
-    )
-    return AutomationDispatchPageOut(
+    summary = await _query_inbox_counts(db, owner_id)
+    return AutomationInboxPageOut(
         items=await _serialize_dispatches(db, rows),
         total=int(total or 0),
         page=page,
         page_size=page_size,
         unread_count=summary.unread_count,
         waiting_approval_count=summary.waiting_approval_count,
-        failed_count=int(failed_count or 0),
+        attention_count=summary.attention_count,
     )
 
 

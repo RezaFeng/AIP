@@ -17,7 +17,7 @@ from app.core.enums.automation import (
     AutomationPauseReason,
     AutomationState,
 )
-from app.core.enums.run import RunState
+from app.core.enums.run import InterruptKind, RunState
 from app.models.automation import Automation, AutomationDispatch
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
@@ -26,7 +26,9 @@ from app.services.automations.dispatcher import dispatch_due_automations
 from app.services.automations.service import AutomationApprovalPolicyStore
 from app.services.automations.spec import compute_hmac_signature
 from app.services.automations.tool_source import AutomationToolSource
-from app.services.runs.lifecycle import claim_run, fail_run, request_cancel
+from app.services.runs.interrupts import persist_interrupt
+from app.services.runs.lifecycle import claim_run, complete_run, fail_run, request_cancel
+from app.services.sessions.delegation import _create_adhoc_subagent_run
 from app.services.tools.builtin.ask_user import AskUserToolSource
 from app.services.tools.registry import ToolContext, ToolSourceContext
 from tests.support.v2 import v2_test_env
@@ -84,14 +86,16 @@ async def test_automation_crud_schedule_preview_and_manual_trigger(tmp_path: Pat
         assert created["schedule_summary"] == "每个工作日 09:00"
         assert created["next_run_at"] is not None
 
-        # 4. ETag 乐观锁更新
+        # 4. ETag 乐观锁更新（仅改名称不重置 next_run_at）
+        next_before = created["next_run_at"]
         update_resp = await env.client.post(
             f"/api/v2/automations/{auto_id}/update",
             headers={**headers, "If-Match": etag},
-            json={"name": "工作日晨报"},
+            json={"name": "工作日晨报", "trigger_type": "cron", "trigger_config": {"expression": "0 9 * * 1-5"}, "timezone": "Asia/Shanghai"},
         )
         assert update_resp.status_code == 200, update_resp.text
         assert update_resp.json()["name"] == "工作日晨报"
+        assert update_resp.json()["next_run_at"] == next_before
         new_etag = update_resp.headers["ETag"]
 
         # 5. 手动立即试跑（幂等）
@@ -215,31 +219,33 @@ async def test_inbound_webhook_bearer_and_hmac_idempotency(tmp_path: Path, monke
     async with v2_test_env(tmp_path, seed_default_model=True, seed_default_agent=True) as env:
         headers = env.auth("user")
 
-        # 1. Bearer Token Webhook
+        # 1. Bearer Token Webhook（自定义请求头不接受 Authorization 回退）
         wh_resp = await env.client.post(
             "/api/v2/automations",
             headers=headers,
             json={
                 "name": "告警分析",
-                "prompt": "分析事件 {{payload.event}}",
+                "prompt": "分析外部告警事件",
                 "trigger_type": "webhook",
-                "trigger_config": {"auth_mode": "bearer_token", "header_name": "Authorization"},
+                "trigger_config": {"auth_mode": "bearer_token", "header_name": "X-Webhook-Token"},
             },
         )
         assert wh_resp.status_code == 201, wh_resp.text
         wh_data = wh_resp.json()
         callback_path = wh_data["webhook"]["callback_path"]
         secret = wh_data["webhook_secret"]
+        wh_id = wh_data["id"]
+        wh_etag = wh_resp.headers["ETag"]
         assert secret and secret.startswith("ypwh_")
 
-        # 错误密钥 401
-        unauth = await env.client.post(callback_path, headers={"Authorization": "Bearer bad"}, json={"event": "cpu"})
-        assert unauth.status_code == 401
+        # 使用未配置的 Authorization 头必须 401（禁止兜底回退）
+        wrong_hdr = await env.client.post(callback_path, headers={"Authorization": f"Bearer {secret}"}, json={"event": "cpu"})
+        assert wrong_hdr.status_code == 401
 
-        # 正确密钥 + Idempotency-Key -> 202
+        # 正确自定义头 + Idempotency-Key -> 202
         ok1 = await env.client.post(
             callback_path,
-            headers={"Authorization": f"Bearer {secret}", "Idempotency-Key": "evt-001"},
+            headers={"X-Webhook-Token": f"Bearer {secret}", "Idempotency-Key": "evt-001"},
             json={"event": "cpu_high"},
         )
         assert ok1.status_code == 202, ok1.text
@@ -248,14 +254,26 @@ async def test_inbound_webhook_bearer_and_hmac_idempotency(tmp_path: Path, monke
         # 相同 Idempotency-Key 重试 -> 幂等返回同一 dispatch
         ok2 = await env.client.post(
             callback_path,
-            headers={"Authorization": f"Bearer {secret}", "Idempotency-Key": "evt-001"},
+            headers={"X-Webhook-Token": f"Bearer {secret}", "Idempotency-Key": "evt-001"},
             json={"event": "cpu_high"},
         )
         assert ok2.status_code == 202
         assert ok2.json()["deduplicated"] is True
         assert ok2.json()["dispatch_id"] == ok1.json()["dispatch_id"]
 
-        # 2. HMAC-SHA256 Webhook
+        # 轮换密钥校验 CAS 乐观锁（过期 ETag 必须 412）
+        stale_rot = await env.client.post(
+            f"/api/v2/automations/{wh_id}/webhook/rotate-secret",
+            headers={**headers, "If-Match": '"999"'},
+        )
+        assert stale_rot.status_code == 412
+        rot_ok = await env.client.post(
+            f"/api/v2/automations/{wh_id}/webhook/rotate-secret",
+            headers={**headers, "If-Match": wh_etag},
+        )
+        assert rot_ok.status_code == 200
+
+        # 2. HMAC-SHA256 Webhook（缺时间戳必须 401）
         hmac_resp = await env.client.post(
             "/api/v2/automations",
             headers=headers,
@@ -271,6 +289,13 @@ async def test_inbound_webhook_bearer_and_hmac_idempotency(tmp_path: Path, monke
         hmac_path = hmac_data["webhook"]["callback_path"]
         hmac_secret = hmac_data["webhook_secret"]
         raw_body = json.dumps({"event": "pr_opened"}).encode("utf-8")
+        no_ts_sig = compute_hmac_signature(raw_body, hmac_secret)
+        hmac_no_ts = await env.client.post(
+            hmac_path,
+            content=raw_body,
+            headers={"Content-Type": "application/json", "X-Webhook-Signature": no_ts_sig},
+        )
+        assert hmac_no_ts.status_code == 401
         ts = str(int(shanghai_now(naive=False).timestamp()))
         sig = compute_hmac_signature(raw_body, hmac_secret, timestamp=ts)
         hmac_ok = await env.client.post(
@@ -336,16 +361,39 @@ async def test_consecutive_failure_circuit_breaker_standing_grants_and_session_p
         assert create_resp.status_code == 201
         auto_id = create_resp.json()["id"]
 
-        # 1. 触发 5 次失败 -> 第 5 次自动熔断暂停；中途一次取消不计入失败
+        # 1. 手动试跑失败不计入定时熔断；定时调度连续 5 次失败才触发自动熔断暂停
+        manual_trig = await env.client.post(
+            f"/api/v2/automations/{auto_id}/trigger",
+            headers={**headers, "Idempotency-Key": "manual-fail-0"},
+        )
+        assert manual_trig.status_code == 202
+        async with env.sessions.begin() as db:
+            claimed = await claim_run(db, manual_trig.json()["run_id"])
+            assert claimed is not None and claimed.lease_token
+            await fail_run(db, claimed.id, claimed.lease_token, "model_error")
+        async with env.sessions() as db:
+            auto = await db.get(Automation, auto_id)
+            assert auto is not None
+            assert auto.consecutive_failures == 0
+            assert auto.state == AutomationState.ACTIVE.value
+
         last_session_id: str | None = None
         for idx in range(5):
-            trig = await env.client.post(
-                f"/api/v2/automations/{auto_id}/trigger",
-                headers={**headers, "Idempotency-Key": f"fail-round-{idx}"},
-            )
-            assert trig.status_code == 202, trig.text
-            run_id = trig.json()["run_id"]
-            last_session_id = trig.json()["session_id"]
+            async with env.sessions.begin() as db:
+                auto = await db.get(Automation, auto_id)
+                assert auto is not None
+                auto.next_run_at = shanghai_now(naive=True) - timedelta(seconds=30 + idx * 10)
+            assert await dispatch_due_automations(env.sessions) == 1
+            async with env.sessions() as db:
+                latest_dispatch = await db.scalar(
+                    select(AutomationDispatch)
+                    .where(AutomationDispatch.automation_id == auto_id)
+                    .order_by(AutomationDispatch.triggered_at.desc(), AutomationDispatch.id.desc())
+                    .limit(1)
+                )
+                assert latest_dispatch is not None and latest_dispatch.run_id is not None
+                run_id = latest_dispatch.run_id
+                last_session_id = latest_dispatch.session_id
             async with env.sessions.begin() as db:
                 claimed = await claim_run(db, run_id)
                 assert claimed is not None and claimed.lease_token
@@ -399,6 +447,7 @@ async def test_consecutive_failure_circuit_breaker_standing_grants_and_session_p
         )
         assert revoke_resp.status_code == 200, revoke_resp.text
         assert revoke_resp.json()["standing_grants"]["tools"] == []
+        assert revoke_resp.headers["ETag"] == f'"v{revoke_resp.json()["standing_grants"]["version"]}"'
 
 
 @pytest.mark.anyio
@@ -433,3 +482,137 @@ async def test_chat_tool_create_webhook_hides_secret_and_wraps_errors(tmp_path: 
                 trigger_type="cron",
                 trigger_config={"expression": "* * * * *"},
             )
+
+
+@pytest.mark.anyio
+async def test_once_manual_run_preserves_schedule_delegation_governance_and_dedup_badge(tmp_path: Path) -> None:
+    async with v2_test_env(tmp_path, seed_default_model=True, seed_default_agent=True) as env:
+        headers = env.auth("user")
+        future_iso = (shanghai_now(naive=True) + timedelta(hours=2)).isoformat(timespec="seconds")
+
+        create_resp = await env.client.post(
+            "/api/v2/automations",
+            headers=headers,
+            json={
+                "name": "一次性测试",
+                "prompt": "汇报状态",
+                "trigger_type": "once",
+                "trigger_config": {"run_at": future_iso},
+            },
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        auto_id = create_resp.json()["id"]
+
+        # 1. 手动试跑完成后，一次性自动化必须仍保持 active 且保留原定 next_run_at
+        trig = await env.client.post(
+            f"/api/v2/automations/{auto_id}/trigger",
+            headers={**headers, "Idempotency-Key": "once-manual-1"},
+        )
+        assert trig.status_code == 202
+        manual_run_id = trig.json()["run_id"]
+        async with env.sessions.begin() as db:
+            claimed = await claim_run(db, manual_run_id)
+            assert claimed is not None and claimed.lease_token
+            # 1a. 委派子代理必须继承 automation_id 与 automation_approval_policy，且裁剪 ask_user
+            model = await db.get(ModelCatalog, 1)
+            assert model is not None
+            child_run = await _create_adhoc_subagent_run(
+                db,
+                parent=claimed,
+                actor_id=2,
+                role="调研助手",
+                system_prompt="只读调研",
+                text="调研资料",
+                request_key="child-auto-1",
+                workspace_mode="readonly",
+                enable_code_execution=False,
+                artifacts=[],
+                context_ids=[],
+            )
+            assert child_run.automation_id == auto_id
+            assert child_run.automation_approval_policy == AutomationApprovalPolicy.WAIT_APPROVAL.value
+            assert len(await AskUserToolSource().specs(db, child_run, context=ToolSourceContext(sessions=env.sessions, model=model))) == 0
+
+            # 1b. DELEGATION 中断不误标为 WAITING_APPROVAL
+            await persist_interrupt(
+                db,
+                claimed.id,
+                claimed.lease_token,
+                "cp-del-1",
+                InterruptKind.DELEGATION,
+                {"child_run_ids": [child_run.id], "wait_mode": "all"},
+            )
+
+        async with env.sessions() as db:
+            dispatch_after_del = await db.scalar(select(AutomationDispatch).where(AutomationDispatch.run_id == manual_run_id))
+            assert dispatch_after_del is not None
+            assert dispatch_after_del.dispatch_state != AutomationDispatchState.WAITING_APPROVAL.value
+
+        # 1c. TOOL_APPROVAL 中断标为 WAITING_APPROVAL，且 attention_count 去重（不把同一条未读待审批算两次）
+        async with env.sessions.begin() as db:
+            run_obj = await db.get(AgentRun, manual_run_id)
+            assert run_obj is not None
+            run_obj.state = RunState.RUNNING.value
+            run_obj.lease_token = "lease-approval"
+            run_obj.lease_expires_at = shanghai_now(naive=True) + timedelta(minutes=5)
+            await db.flush()
+            await persist_interrupt(
+                db,
+                run_obj.id,
+                "lease-approval",
+                "cp-app-1",
+                InterruptKind.TOOL_APPROVAL,
+                {"actions": [{"name": "send_email", "args": {}}]},
+            )
+        summary_resp = await env.client.get("/api/v2/automations/inbox/summary", headers=headers)
+        assert summary_resp.status_code == 200
+        summary = summary_resp.json()
+        assert summary["unread_count"] == 1
+        assert summary["waiting_approval_count"] == 1
+        assert summary["attention_count"] == 1
+
+        # 1d. 手动试跑完成 -> 规则仍是 active 且 next_run_at 仍在
+        async with env.sessions.begin() as db:
+            run_obj = await db.get(AgentRun, manual_run_id)
+            assert run_obj is not None
+            run_obj.state = RunState.RUNNING.value
+            run_obj.lease_token = "lease-done"
+            run_obj.lease_expires_at = shanghai_now(naive=True) + timedelta(minutes=5)
+            await db.flush()
+            await complete_run(db, run_obj.id, "lease-done", final_text="试跑成功")
+
+        detail_after_manual = (await env.client.get(f"/api/v2/automations/{auto_id}", headers=headers)).json()
+        assert detail_after_manual["state"] == "active"
+        assert detail_after_manual["next_run_at"] is not None
+
+        # 2. 定时调度完成后进入 completed；编辑为新未来时间后自动重新激活
+        async with env.sessions.begin() as db:
+            auto = await db.get(Automation, auto_id)
+            assert auto is not None
+            auto.next_run_at = shanghai_now(naive=True) - timedelta(seconds=15)
+        assert await dispatch_due_automations(env.sessions) == 1
+        async with env.sessions() as db:
+            sched_dispatch = await db.scalar(
+                select(AutomationDispatch).where(
+                    AutomationDispatch.automation_id == auto_id,
+                    AutomationDispatch.trigger_source == "schedule",
+                )
+            )
+            assert sched_dispatch is not None and sched_dispatch.run_id is not None
+            sched_run_id = sched_dispatch.run_id
+        async with env.sessions.begin() as db:
+            claimed_sched = await claim_run(db, sched_run_id)
+            assert claimed_sched is not None and claimed_sched.lease_token
+            await complete_run(db, claimed_sched.id, claimed_sched.lease_token, final_text="正式完成")
+
+        completed_detail = await env.client.get(f"/api/v2/automations/{auto_id}", headers=headers)
+        assert completed_detail.json()["state"] == "completed"
+        new_future = (shanghai_now(naive=True) + timedelta(hours=5)).isoformat(timespec="seconds")
+        reactivated = await env.client.post(
+            f"/api/v2/automations/{auto_id}/update",
+            headers={**headers, "If-Match": completed_detail.headers["ETag"]},
+            json={"trigger_type": "once", "trigger_config": {"run_at": new_future}, "timezone": "Asia/Shanghai"},
+        )
+        assert reactivated.status_code == 200, reactivated.text
+        assert reactivated.json()["state"] == "active"
+        assert reactivated.json()["next_run_at"] is not None

@@ -17,7 +17,6 @@ from app.services.automations.spec import (
     hash_webhook_secret,
     normalize_trigger_spec,
     preview_next_fires,
-    render_webhook_prompt,
     verify_bearer_token,
     verify_hmac_signature,
 )
@@ -62,7 +61,7 @@ def test_interval_and_once_triggers() -> None:
     with pytest.raises(AutomationSpecError, match="不能小于 5 分钟"):
         normalize_trigger_spec("interval", {"every_minutes": 2}, "Asia/Shanghai", min_interval_seconds=300)
 
-    t_type, cfg, tz = normalize_trigger_spec("interval", {"every_hours": 2}, "Asia/Shanghai")
+    t_type, cfg, tz = normalize_trigger_spec("interval", {"every_minutes": 120}, "Asia/Shanghai")
     assert t_type == AutomationTriggerType.INTERVAL
     assert cfg == {"every_minutes": 120}
     assert describe_trigger_zh(t_type, cfg, tz) == "每隔 2 小时"
@@ -86,15 +85,12 @@ def test_webhook_bearer_and_hmac_verification() -> None:
     assert verify_hmac_signature(body, secret, sig, timestamp_header=ts, now_ts=1700000100.0) is True
     assert verify_hmac_signature(body, secret, sig, timestamp_header=ts, now_ts=1700000500.0, replay_window_seconds=300) is False
     assert verify_hmac_signature(body + b"x", secret, sig, timestamp_header=ts, now_ts=1700000100.0) is False
+    # 缺少时间戳头必须拒绝（防重放不可绕过）
+    sig_no_ts = compute_hmac_signature(body, secret)
+    assert verify_hmac_signature(body, secret, sig_no_ts, timestamp_header=None, now_ts=1700000100.0) is False
 
 
-def test_webhook_prompt_render_and_preview_sanitization() -> None:
-    rendered = render_webhook_prompt(
-        "检查事件 {{payload.event}}，服务={{payload.meta.service}}，缺失={{payload.missing}}",
-        {"event": "alert", "meta": {"service": "billing"}},
-    )
-    assert rendered == "检查事件 alert，服务=billing，缺失="
-
+def test_webhook_excerpt_and_preview_sanitization() -> None:
     excerpt = format_webhook_payload_excerpt({"a": "x" * 200}, max_bytes=80)
     assert "已安全截断" in excerpt
 

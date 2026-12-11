@@ -2,7 +2,7 @@ import { Suspense, useEffect, useLayoutEffect, useRef, useState, type MouseEvent
 import { Badge, Breadcrumb, Button, Drawer, Dropdown, Layout, Menu, Spin, Tooltip, type MenuProps } from "antd";
 import { ChevronDown, ChevronRight, Menu as MenuIcon, PanelLeftClose, PanelLeftOpen, UserRound, X } from "lucide-react";
 import { BrowserRouter, Link, useLocation, useNavigate, useNavigationType, useRoutes, type NavigateOptions } from "react-router-dom";
-import { getAutomationInboxSummary, type User } from "@/lib/api";
+import { getAutomationInboxSummary, subscribeAutomationInboxChanged, type User } from "@/lib/api";
 import { useThemePreference } from "@/ThemeProvider";
 import { useMediaMatch } from "@/hooks/useMediaMatch";
 import { accountDestinations, appRoutes, currentRoute, navigationGroups, routeBreadcrumbs } from "./app-routes";
@@ -124,13 +124,32 @@ function WorkspaceLayout({ user, onSignOut }: AppShellProps) {
     if (!isMobile) setDrawerLocation(undefined);
   }, [isMobile]);
 
+  const onAutomationsSection = location.pathname.startsWith("/automations");
+  const lastBadgeFetchRef = useRef(0);
+
   useEffect(() => {
-    const controller = new AbortController();
-    getAutomationInboxSummary(controller.signal)
-      .then((summary) => setAutomationBadge(summary.waiting_approval_count + summary.unread_count))
-      .catch(() => {});
-    return () => controller.abort();
-  }, [location.pathname, user.id]);
+    let controller: AbortController | null = null;
+    const refreshBadge = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastBadgeFetchRef.current < 30_000) return;
+      lastBadgeFetchRef.current = now;
+      controller?.abort();
+      controller = new AbortController();
+      getAutomationInboxSummary(controller.signal)
+        .then((summary) => setAutomationBadge(summary.attention_count))
+        .catch(() => {});
+    };
+
+    refreshBadge(true);
+    const unsubscribe = subscribeAutomationInboxChanged(() => refreshBadge(true));
+    const onFocus = () => refreshBadge(false);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      controller?.abort();
+      unsubscribe();
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [onAutomationsSection, user.id]);
 
   useLayoutEffect(() => {
     if (navigationType !== "POP") window.scrollTo(0, 0);

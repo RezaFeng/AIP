@@ -24,6 +24,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.enums.automation import AutomationApprovalPolicy
 from app.core.enums.model import ModelOutputLimitReason, UpstreamRetryOperation
 from app.core.enums.run import InterruptKind
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS, AppSettings, RunRuntimeSettings
@@ -46,7 +47,7 @@ from app.services.runs.lifecycle import (
     record_model_tokens,
     reserve_model_call,
 )
-from app.services.tools.approval import allowed_session_tools, approval_preview, denied_tool_names
+from app.services.tools.approval import allowed_session_tools, approval_preview, denied_tool_names, is_automation_auto_approved
 from app.services.tools.call_runner import execute_governed_tool_call
 from app.services.tools.registry import ControlStateContext, ToolSpec, get_tool_spec, merge_deferred_tool_selection
 
@@ -652,17 +653,11 @@ class HarnessToolScheduler:
             allowed = await allowed_session_tools(db, current_run, run_settings=self.context.settings.run) if current_run else {}
             self.session_allowed_names = frozenset(allowed)
 
-        auto_approve_automation = (
-            current_run is not None
-            and current_run.automation_id is not None
-            and current_run.automation_approval_policy == "auto_approve"
-            and not current_run.require_mcp_approval
-            and not self.context.settings.run.force_tool_approval
-        )
+        auto_approve_automation = is_automation_auto_approved(current_run, run_settings=self.context.settings.run)
         deny_unapproved_automation = (
             current_run is not None
             and current_run.automation_id is not None
-            and current_run.automation_approval_policy == "deny_unapproved"
+            and current_run.automation_approval_policy == AutomationApprovalPolicy.DENY_UNAPPROVED.value
         )
 
         approval_calls: list[dict] = []

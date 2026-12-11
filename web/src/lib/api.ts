@@ -1,4 +1,5 @@
 import type { Message } from "@ag-ui/core";
+import type { components } from "./api-schema.generated";
 
 const API_ROOT = "/api/v2";
 const sessionChannel = new BroadcastChannel("yp:auth");
@@ -1881,157 +1882,46 @@ export const getToolResultPage = (id: string, sha256: string, offset = 0, signal
 export const listRunArtifacts = (id: string): Promise<(MessageArtifact & { id: string; sha256: string })[]> =>
   request(`/runs/${encodeURIComponent(id)}/artifacts`);
 
-// --- Automations ---
+// --- Automations (derived from OpenAPI SSOT) ---
 
-export type AutomationTriggerType = "once" | "cron" | "interval" | "webhook";
-export type AutomationState = "active" | "paused" | "completed";
-export type AutomationSessionMode = "fresh" | "reuse";
-export type AutomationApprovalPolicy = "wait_approval" | "deny_unapproved" | "auto_approve";
-export type AutomationPauseReason = "manual" | "consecutive_failures" | "agent_deleted" | "owner_inactive";
-export type AutomationDispatchSource = "schedule" | "manual" | "webhook";
-export type AutomationDispatchState =
-  | "dispatched"
-  | "running"
-  | "waiting_approval"
-  | "completed"
-  | "failed"
-  | "skipped"
-  | "missed"
-  | "cancelled";
-export type WebhookAuthMode = "bearer_token" | "hmac_sha256";
+type AutomationSchemas = components["schemas"];
 
-export type AutomationStandingGrantTool = {
-  tool_id?: number | null;
-  connection_id?: number | null;
-  remote_name?: string | null;
-  name: string;
-};
+export type AutomationTriggerType = AutomationSchemas["AutomationTriggerType"];
+export type AutomationState = AutomationSchemas["AutomationState"];
+export type AutomationSessionMode = AutomationSchemas["AutomationSessionMode"];
+export type AutomationApprovalPolicy = AutomationSchemas["AutomationApprovalPolicy"];
+export type AutomationPauseReason = AutomationSchemas["AutomationPauseReason"];
+export type AutomationDispatchSource = AutomationSchemas["AutomationDispatchSource"];
+export type AutomationDispatchState = AutomationSchemas["AutomationDispatchState"];
+export type WebhookAuthMode = AutomationSchemas["WebhookAuthMode"];
+export type AutomationStandingGrantTool = AutomationSchemas["AutomationStandingGrantToolOut"];
+export type AutomationStandingGrants = AutomationSchemas["AutomationStandingGrantsOut"];
+export type AutomationWebhookConfig = AutomationSchemas["AutomationWebhookConfigOut"];
+export type AutomationItem = AutomationSchemas["AutomationOut"];
+export type AutomationCreateResult = AutomationSchemas["AutomationCreateOut"];
+export type AutomationPage = AutomationSchemas["AutomationPageOut"];
+export type AutomationCreatePayload = AutomationSchemas["AutomationCreateIn"];
+export type AutomationUpdatePayload = AutomationSchemas["AutomationUpdateIn"];
+export type AutomationSchedulePreview = AutomationSchemas["AutomationSchedulePreviewOut"];
+export type AutomationDispatchItem = AutomationSchemas["AutomationDispatchOut"];
+export type AutomationDispatchPage = AutomationSchemas["AutomationDispatchPageOut"];
+export type AutomationInboxPage = AutomationSchemas["AutomationInboxPageOut"];
+export type AutomationInboxSummary = AutomationSchemas["AutomationInboxSummaryOut"];
+export type WebhookSecretRotateResult = AutomationSchemas["WebhookSecretRotateOut"];
 
-export type AutomationStandingGrants = {
-  mode: string;
-  version: number;
-  tools: AutomationStandingGrantTool[];
-};
+const AUTOMATION_INBOX_CHANGED_EVENT = "y-point:automation-inbox-changed";
 
-export type AutomationWebhookConfig = {
-  webhook_key: string;
-  callback_path: string;
-  auth_mode: WebhookAuthMode;
-  header_name: string;
-  secret_hint?: string | null;
-  has_secret: boolean;
-};
+export function notifyAutomationInboxChanged(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(AUTOMATION_INBOX_CHANGED_EVENT));
+  }
+}
 
-export type AutomationItem = {
-  id: string;
-  owner_id: number;
-  name: string;
-  description?: string | null;
-  prompt: string;
-  agent_id?: number | null;
-  agent_name?: string | null;
-  model_id?: number | null;
-  trigger_type: AutomationTriggerType;
-  trigger_config: Record<string, unknown>;
-  schedule_summary: string;
-  timezone: string;
-  session_mode: AutomationSessionMode;
-  dedicated_session_id?: string | null;
-  source_session_id?: string | null;
-  approval_policy: AutomationApprovalPolicy;
-  standing_grants: AutomationStandingGrants;
-  max_model_calls?: number | null;
-  max_tool_calls?: number | null;
-  max_total_tokens?: number | null;
-  state: AutomationState;
-  pause_reason?: AutomationPauseReason | null;
-  consecutive_failures: number;
-  next_run_at?: string | null;
-  last_triggered_at?: string | null;
-  last_dispatch_status?: AutomationDispatchState | null;
-  webhook?: AutomationWebhookConfig | null;
-  unread_count: number;
-  waiting_approval_count: number;
-  version: number;
-  create_time: string;
-  update_time: string;
-};
-
-export type AutomationCreateResult = AutomationItem & {
-  webhook_secret?: string | null;
-};
-
-export type AutomationPage = {
-  items: AutomationItem[];
-  total: number;
-  page: number;
-  page_size: number;
-};
-
-export type AutomationCreatePayload = {
-  name: string;
-  description?: string | null;
-  prompt: string;
-  agent_id?: number | null;
-  model_id?: number | null;
-  trigger_type: AutomationTriggerType;
-  trigger_config: Record<string, unknown>;
-  timezone?: string;
-  session_mode?: AutomationSessionMode;
-  approval_policy?: AutomationApprovalPolicy;
-  max_model_calls?: number | null;
-  max_tool_calls?: number | null;
-  max_total_tokens?: number | null;
-  source_session_id?: string | null;
-};
-
-export type AutomationUpdatePayload = Partial<Omit<AutomationCreatePayload, "source_session_id">>;
-
-export type AutomationSchedulePreview = {
-  valid: boolean;
-  schedule_summary: string;
-  next_runs: string[];
-  error?: string | null;
-};
-
-export type AutomationDispatchItem = {
-  id: string;
-  automation_id: string;
-  automation_name: string;
-  trigger_source: AutomationDispatchSource;
-  scheduled_at?: string | null;
-  triggered_at: string;
-  finished_at?: string | null;
-  dispatch_state: AutomationDispatchState;
-  reason_code?: string | null;
-  error_message?: string | null;
-  session_id?: string | null;
-  run_id?: string | null;
-  result_summary?: string | null;
-  is_read: boolean;
-};
-
-export type AutomationDispatchPage = {
-  items: AutomationDispatchItem[];
-  total: number;
-  page: number;
-  page_size: number;
-  unread_count: number;
-  waiting_approval_count: number;
-  failed_count: number;
-};
-
-export type AutomationInboxSummary = {
-  unread_count: number;
-  waiting_approval_count: number;
-  active_automation_count: number;
-};
-
-export type WebhookSecretRotateResult = {
-  webhook: AutomationWebhookConfig;
-  webhook_secret: string;
-  version: number;
-};
+export function subscribeAutomationInboxChanged(listener: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  window.addEventListener(AUTOMATION_INBOX_CHANGED_EVENT, listener);
+  return () => window.removeEventListener(AUTOMATION_INBOX_CHANGED_EVENT, listener);
+}
 
 export const listAutomations = (
   params?: { state?: AutomationState; trigger_type?: AutomationTriggerType; q?: string; page?: number; page_size?: number },
@@ -2076,17 +1966,22 @@ export const resumeAutomation = (id: string, version: number): Promise<Automatio
     headers: ifMatchHeader(version),
   });
 
-export const deleteAutomation = (id: string, version: number): Promise<void> =>
-  request(`/automations/${encodeURIComponent(id)}/delete`, {
+export const deleteAutomation = async (id: string, version: number): Promise<void> => {
+  await request(`/automations/${encodeURIComponent(id)}/delete`, {
     method: "POST",
     headers: ifMatchHeader(version),
   });
+  notifyAutomationInboxChanged();
+};
 
-export const triggerAutomationNow = (id: string, idempotencyKey: string): Promise<AutomationDispatchItem> =>
-  request(`/automations/${encodeURIComponent(id)}/trigger`, {
+export const triggerAutomationNow = async (id: string, idempotencyKey: string): Promise<AutomationDispatchItem> => {
+  const res = await request<AutomationDispatchItem>(`/automations/${encodeURIComponent(id)}/trigger`, {
     method: "POST",
     headers: { "Idempotency-Key": idempotencyKey },
   });
+  notifyAutomationInboxChanged();
+  return res;
+};
 
 export const previewAutomationSchedule = (payload: {
   trigger_type: AutomationTriggerType;
@@ -2131,7 +2026,7 @@ export const listAutomationDispatches = (
 export const listAutomationInbox = (
   params?: { filter?: "all" | "unread" | "waiting_approval" | "failed"; page?: number; page_size?: number },
   signal?: AbortSignal,
-): Promise<AutomationDispatchPage> => {
+): Promise<AutomationInboxPage> => {
   const query = new URLSearchParams();
   if (params?.filter) query.set("filter", params.filter);
   if (params?.page) query.set("page", String(params.page));
@@ -2143,8 +2038,12 @@ export const listAutomationInbox = (
 export const getAutomationInboxSummary = (signal?: AbortSignal): Promise<AutomationInboxSummary> =>
   request("/automations/inbox/summary", { signal });
 
-export const markAutomationDispatchRead = (dispatchId: string): Promise<void> =>
-  request(`/automations/dispatches/${encodeURIComponent(dispatchId)}/read`, { method: "POST" });
+export const markAutomationDispatchRead = async (dispatchId: string): Promise<void> => {
+  await request(`/automations/dispatches/${encodeURIComponent(dispatchId)}/read`, { method: "POST" });
+  notifyAutomationInboxChanged();
+};
 
-export const markAllAutomationInboxRead = (): Promise<void> =>
-  request("/automations/inbox/read-all", { method: "POST" });
+export const markAllAutomationInboxRead = async (): Promise<void> => {
+  await request("/automations/inbox/read-all", { method: "POST" });
+  notifyAutomationInboxChanged();
+};

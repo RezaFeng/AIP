@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   App as AntApp,
@@ -7,12 +7,10 @@ import {
   Drawer,
   Input,
   InputNumber,
-  Modal,
   Select,
   Space,
   Typography,
 } from "antd";
-import { Copy } from "lucide-react";
 import {
   createAutomation,
   listChatAgents,
@@ -23,6 +21,7 @@ import {
   type AutomationItem,
   type AutomationSchedulePreview,
   type AutomationSessionMode,
+  type AutomationUpdatePayload,
   type ChatAgentOption,
   type SessionModelOption,
 } from "@/lib/api";
@@ -35,6 +34,7 @@ import {
   type ScheduleDraft,
   type SchedulePresetKind,
 } from "./schedule-presets";
+import WebhookSecretModal, { type WebhookSecretNotice } from "./WebhookSecretModal";
 
 const { Text } = Typography;
 
@@ -78,27 +78,22 @@ export default function AutomationFormDrawer({
   const [schedule, setSchedule] = useState<ScheduleDraft>(() => defaultScheduleDraft());
 
   const [preview, setPreview] = useState<AutomationSchedulePreview | null>(null);
-  const [createdSecretModal, setCreatedSecretModal] = useState<{
-    name: string;
-    callbackUrl: string;
-    secret: string;
-    authMode: string;
-    headerName: string;
-  } | null>(null);
+  const [previewPending, setPreviewPending] = useState(false);
+  const [secretNotice, setSecretNotice] = useState<WebhookSecretNotice | null>(null);
+  const loadedCatalogRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || loadedCatalogRef.current) return;
     const controller = new AbortController();
-    listChatAgents(controller.signal)
-      .then((rows) => {
-        if (!controller.signal.aborted) setAgents(rows);
-      })
-      .catch(() => undefined);
-    listGeneralModels(controller.signal)
-      .then((rows) => {
-        if (!controller.signal.aborted) setModels(rows.filter((item) => item.selectable));
-      })
-      .catch(() => undefined);
+    Promise.all([
+      listChatAgents(controller.signal).catch(() => null),
+      listGeneralModels(controller.signal).catch(() => null),
+    ]).then(([agentRows, modelRows]) => {
+      if (controller.signal.aborted) return;
+      if (agentRows) setAgents(agentRows);
+      if (modelRows) setModels(modelRows.filter((item) => item.selectable));
+      if (agentRows && modelRows) loadedCatalogRef.current = true;
+    });
     return () => controller.abort();
   }, [open]);
 
@@ -135,7 +130,21 @@ export default function AutomationFormDrawer({
 
   useEffect(() => {
     if (!open) return;
+    if (compiled.trigger_type === "webhook") {
+      setPreviewPending(false);
+      setPreview({
+        valid: true,
+        schedule_summary:
+          schedule.webhookAuthMode === "hmac_sha256"
+            ? "Webhook 触发（HMAC 签名）"
+            : "Webhook 触发（Token 鉴权）",
+        next_runs: [],
+        error: null,
+      });
+      return;
+    }
     let active = true;
+    setPreviewPending(true);
     const timer = window.setTimeout(() => {
       previewAutomationSchedule({
         trigger_type: compiled.trigger_type,
@@ -148,13 +157,16 @@ export default function AutomationFormDrawer({
         })
         .catch(() => {
           if (active) setPreview(null);
+        })
+        .finally(() => {
+          if (active) setPreviewPending(false);
         });
     }, 220);
     return () => {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [open, compiled]);
+  }, [open, compiled, schedule.webhookAuthMode]);
 
   async function handleSubmit() {
     if (!name.trim()) {
@@ -165,7 +177,7 @@ export default function AutomationFormDrawer({
       message.warning("请填写自动化执行内容");
       return;
     }
-    if (preview && !preview.valid) {
+    if (!previewPending && preview && !preview.valid) {
       message.warning(preview.error || "请修正运行时间配置");
       return;
     }
@@ -173,21 +185,34 @@ export default function AutomationFormDrawer({
     setSaving(true);
     try {
       if (editing) {
-        const updated = await updateAutomation(editing.id, editing.version, {
-          name: name.trim(),
-          description: description.trim() || null,
-          prompt: prompt.trim(),
-          agent_id: agentId,
-          model_id: modelId,
-          trigger_type: compiled.trigger_type,
-          trigger_config: compiled.trigger_config,
-          timezone: compiled.timezone,
-          session_mode: sessionMode,
-          approval_policy: approvalPolicy,
-          max_model_calls: maxModelCalls,
-          max_tool_calls: maxToolCalls,
-          max_total_tokens: maxTotalTokens,
-        });
+        const diff: AutomationUpdatePayload = {};
+        const nextName = name.trim();
+        const nextDesc = description.trim() || null;
+        const nextPrompt = prompt.trim();
+        if (nextName !== editing.name) diff.name = nextName;
+        if (nextDesc !== (editing.description ?? null)) diff.description = nextDesc;
+        if (nextPrompt !== editing.prompt) diff.prompt = nextPrompt;
+        if (agentId !== (editing.agent_id ?? null)) diff.agent_id = agentId;
+        if (modelId !== (editing.model_id ?? null)) diff.model_id = modelId;
+        if (sessionMode !== editing.session_mode) diff.session_mode = sessionMode;
+        if (approvalPolicy !== editing.approval_policy) diff.approval_policy = approvalPolicy;
+        if (maxModelCalls !== (editing.max_model_calls ?? null)) diff.max_model_calls = maxModelCalls;
+        if (maxToolCalls !== (editing.max_tool_calls ?? null)) diff.max_tool_calls = maxToolCalls;
+        if (maxTotalTokens !== (editing.max_total_tokens ?? null)) diff.max_total_tokens = maxTotalTokens;
+        const scheduleChanged =
+          compiled.trigger_type !== editing.trigger_type
+          || compiled.timezone !== editing.timezone
+          || JSON.stringify(compiled.trigger_config) !== JSON.stringify(editing.trigger_config);
+        if (scheduleChanged) {
+          diff.trigger_type = compiled.trigger_type;
+          diff.trigger_config = compiled.trigger_config;
+          diff.timezone = compiled.timezone;
+        }
+        if (Object.keys(diff).length === 0) {
+          onClose();
+          return;
+        }
+        const updated = await updateAutomation(editing.id, editing.version, diff);
         message.success("已保存自动化配置");
         onSaved(updated);
         onClose();
@@ -211,8 +236,9 @@ export default function AutomationFormDrawer({
         onSaved(created);
         onClose();
         if (created.webhook && created.webhook_secret) {
-          setCreatedSecretModal({
-            name: created.name,
+          setSecretNotice({
+            title: `Webhook 密钥已生成 · ${created.name}`,
+            warning: "该明文密钥仅展示一次，关闭后无法再次查看（如需更换可在详情页轮换）。",
             callbackUrl: `${window.location.origin}${created.webhook.callback_path}`,
             secret: created.webhook_secret,
             authMode: created.webhook.auth_mode,
@@ -563,41 +589,7 @@ export default function AutomationFormDrawer({
         </div>
       </Drawer>
 
-      <Modal
-        title={`Webhook 密钥已生成 · ${createdSecretModal?.name ?? ""}`}
-        open={Boolean(createdSecretModal)}
-        onCancel={() => setCreatedSecretModal(null)}
-        footer={
-          <Button type="primary" onClick={() => setCreatedSecretModal(null)}>
-            我已保存密钥
-          </Button>
-        }
-      >
-        {createdSecretModal && (
-          <Space direction="vertical" style={{ width: "100%" }} size="middle">
-            <Alert type="warning" showIcon message="该明文密钥仅展示一次，关闭后无法再次查看（如需更换可在详情页轮换）。" />
-            <div>
-              <Text type="secondary">回调地址</Text>
-              <pre className="yp-auto-code-block">{createdSecretModal.callbackUrl}</pre>
-            </div>
-            <div>
-              <Text type="secondary">一次性密钥</Text>
-              <pre className="yp-auto-code-block">{createdSecretModal.secret}</pre>
-              <Button
-                size="small"
-                style={{ marginTop: 6 }}
-                icon={<Copy size={14} />}
-                onClick={() => {
-                  void navigator.clipboard.writeText(createdSecretModal.secret);
-                  message.success("已复制密钥");
-                }}
-              >
-                复制密钥
-              </Button>
-            </div>
-          </Space>
-        )}
-      </Modal>
+      <WebhookSecretModal notice={secretNotice} onClose={() => setSecretNotice(null)} />
     </>
   );
 }

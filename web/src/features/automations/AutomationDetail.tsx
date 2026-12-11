@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Alert, App as AntApp, Button, Card, Empty, Modal, Space, Spin, Tag, Typography } from "antd";
+import { Alert, App as AntApp, Button, Card, Empty, Space, Spin, Tag, Typography } from "antd";
 import { Copy, Edit3, KeyRound, MessageSquareText, Pause, Play, ShieldOff, Trash2 } from "lucide-react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
@@ -14,19 +14,20 @@ import {
   type AutomationDispatchItem,
   type AutomationItem,
 } from "@/lib/api";
-import { serverTime } from "@/lib/chat-format";
 import { usePageLocation } from "@/layout/page-location";
 import AutomationFormDrawer from "./AutomationFormDrawer";
 import AutomationInboxList from "./AutomationInboxList";
+import {
+  APPROVAL_POLICY_LABELS,
+  AUTOMATION_STATE_META,
+  formatAutomationTime,
+  makeIdempotencyKey,
+  PAUSE_REASON_LABELS,
+} from "./automation-view";
+import WebhookSecretModal, { type WebhookSecretNotice } from "./WebhookSecretModal";
 import "@/styles/automations.css";
 
 const { Text } = Typography;
-
-function formatDateTime(value?: string | null): string {
-  if (!value) return "—";
-  const ts = serverTime(value);
-  return Number.isFinite(ts) ? new Date(ts).toLocaleString("zh-CN") : value;
-}
 
 export default function AutomationDetail() {
   const { automationId } = useParams();
@@ -42,7 +43,7 @@ export default function AutomationDetail() {
 
   const [editOpen, setEditOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [rotatedSecret, setRotatedSecret] = useState<string | null>(null);
+  const [secretNotice, setSecretNotice] = useState<WebhookSecretNotice | null>(null);
 
   usePageLocation({ title: item?.name || "自动化详情" });
 
@@ -128,8 +129,7 @@ export default function AutomationDetail() {
     if (!item) return;
     setBusy(true);
     try {
-      const idemKey = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`;
-      await triggerAutomationNow(item.id, idemKey);
+      await triggerAutomationNow(item.id, makeIdempotencyKey());
       message.success("已触发立即运行");
       await Promise.all([loadDetail(), loadDispatches()]);
     } catch (err) {
@@ -144,8 +144,15 @@ export default function AutomationDetail() {
     setBusy(true);
     try {
       const res = await rotateAutomationWebhookSecret(item.id, item.version);
-      setRotatedSecret(res.webhook_secret);
-      await loadDetail();
+      setItem((prev) => (prev ? { ...prev, webhook: res.webhook, version: res.version } : prev));
+      setSecretNotice({
+        title: "一次性 Webhook 密钥",
+        warning: "该明文密钥仅显示一次，旧密钥已立即失效。",
+        callbackUrl: `${window.location.origin}${res.webhook.callback_path}`,
+        authMode: res.webhook.auth_mode,
+        headerName: res.webhook.header_name,
+        secret: res.webhook_secret,
+      });
     } catch (err) {
       message.error(err instanceof Error ? err.message : "轮换密钥失败");
     } finally {
@@ -189,8 +196,8 @@ export default function AutomationDetail() {
         <div className="yp-auto-title-group">
           <Space wrap>
             <h1 className="yp-auto-title">{item.name}</h1>
-            <Tag color={item.state === "active" ? "success" : item.state === "paused" ? "warning" : "default"}>
-              {item.state === "active" ? "已开启" : item.state === "paused" ? "已暂停" : "已结束"}
+            <Tag color={AUTOMATION_STATE_META[item.state].color}>
+              {AUTOMATION_STATE_META[item.state].label}
             </Tag>
             <Tag color="blue">{item.schedule_summary}</Tag>
           </Space>
@@ -198,6 +205,14 @@ export default function AutomationDetail() {
         </div>
 
         <Space wrap>
+          {item.source_session_id && (
+            <Button
+              icon={<MessageSquareText size={14} />}
+              onClick={() => navigate(`/chat/${item.source_session_id}`)}
+            >
+              查看来源会话
+            </Button>
+          )}
           {item.dedicated_session_id && (
             <Button
               icon={<MessageSquareText size={14} />}
@@ -231,7 +246,7 @@ export default function AutomationDetail() {
         <Alert
           type="warning"
           showIcon
-          message={`自动化当前已暂停（原因：${item.pause_reason}），修复后点击「恢复启用」即可重新调度。`}
+          message={`自动化当前已暂停（${PAUSE_REASON_LABELS[item.pause_reason] ?? item.pause_reason}），修复后点击「恢复启用」即可重新调度。`}
         />
       )}
 
@@ -241,9 +256,9 @@ export default function AutomationDetail() {
             <div className="yp-auto-meta">
               <span>目标 Agent：{item.agent_name || "Y-Point 主控助手"}</span>
               <span>会话模式：{item.session_mode === "fresh" ? "每次新建独立会话" : "复用专属会话"}</span>
-              <span>审批策略：{item.approval_policy}</span>
+              <span>审批策略：{APPROVAL_POLICY_LABELS[item.approval_policy] ?? item.approval_policy}</span>
               <span>时区：{item.timezone}</span>
-              <span>下次运行：{formatDateTime(item.next_run_at)}</span>
+              <span>下次运行：{formatAutomationTime(item.next_run_at)}</span>
             </div>
             <pre className="yp-auto-code-block">{item.prompt}</pre>
           </Space>
@@ -296,18 +311,18 @@ export default function AutomationDetail() {
           size="small"
           title="常驻工具授权（Standing Grants）"
           extra={
-            item.standing_grants.tools.length > 0 && (
+            (item.standing_grants.tools?.length ?? 0) > 0 && (
               <Button size="small" danger icon={<ShieldOff size={14} />} loading={busy} onClick={() => void handleRevokeGrant(null)}>
                 全部撤销
               </Button>
             )
           }
         >
-          {item.standing_grants.tools.length === 0 ? (
+          {(item.standing_grants.tools?.length ?? 0) === 0 ? (
             <Text type="secondary">尚未授予任何工具常驻免审批权限。首次审批时可勾选永久授予此自动化放行。</Text>
           ) : (
             <Space direction="vertical" style={{ width: "100%" }} size="small">
-              {item.standing_grants.tools.map((tool, index) => (
+              {(item.standing_grants.tools ?? []).map((tool, index) => (
                 <div key={`${tool.connection_id ?? "script"}-${tool.tool_id ?? index}`} className="yp-auto-form-row">
                   <span>
                     <strong>{tool.name}</strong>
@@ -348,33 +363,7 @@ export default function AutomationDetail() {
         onSaved={(updated) => setItem(updated)}
       />
 
-      <Modal
-        title="一次性 Webhook 密钥"
-        open={Boolean(rotatedSecret)}
-        onCancel={() => setRotatedSecret(null)}
-        footer={
-          <Button type="primary" onClick={() => setRotatedSecret(null)}>
-            我已妥善保存
-          </Button>
-        }
-      >
-        {rotatedSecret && (
-          <Space direction="vertical" style={{ width: "100%" }}>
-            <Alert type="warning" showIcon message="该明文密钥仅显示一次，旧密钥已立即失效。" />
-            <pre className="yp-auto-code-block">{rotatedSecret}</pre>
-            <Button
-              size="small"
-              icon={<Copy size={14} />}
-              onClick={() => {
-                void navigator.clipboard.writeText(rotatedSecret);
-                message.success("已复制密钥");
-              }}
-            >
-              复制密钥
-            </Button>
-          </Space>
-        )}
-      </Modal>
+      <WebhookSecretModal notice={secretNotice} onClose={() => setSecretNotice(null)} />
     </div>
   );
 }

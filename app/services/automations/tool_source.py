@@ -24,7 +24,6 @@ from app.schemas.automation import AutomationCreateIn, AutomationUpdateIn
 from app.services.automations.service import (
     create_automation,
     delete_automation,
-    get_owned_automation,
     list_automations,
     pause_automation,
     resume_automation,
@@ -232,7 +231,6 @@ def _make_update_tool(context: ToolContext) -> BaseTool:
     ) -> str:
         try:
             async with context.sessions() as db:
-                current = await get_owned_automation(db, automation_id, context.owner_id)
                 raw_updates: dict[str, Any] = {}
                 if name is not None:
                     raw_updates["name"] = name
@@ -251,7 +249,6 @@ def _make_update_tool(context: ToolContext) -> BaseTool:
                     automation_id,
                     AutomationUpdateIn(**raw_updates),
                     context.owner_id,
-                    expected_version=current.version,
                     settings=context.settings.automation,
                 )
         except CustomException as exc:
@@ -281,11 +278,10 @@ def _make_toggle_tool(context: ToolContext) -> BaseTool:
     async def _run(automation_id: str, action: Literal["pause", "resume"]) -> str:
         try:
             async with context.sessions() as db:
-                current = await get_owned_automation(db, automation_id, context.owner_id)
                 if action == "pause":
-                    updated = await pause_automation(db, automation_id, context.owner_id, expected_version=current.version)
+                    updated = await pause_automation(db, automation_id, context.owner_id)
                 else:
-                    updated = await resume_automation(db, automation_id, context.owner_id, expected_version=current.version)
+                    updated = await resume_automation(db, automation_id, context.owner_id)
         except CustomException as exc:
             raise ToolException(str(exc.detail)) from None
         return _dump(
@@ -312,8 +308,7 @@ def _make_delete_tool(context: ToolContext) -> BaseTool:
     async def _run(automation_id: str) -> str:
         try:
             async with context.sessions() as db:
-                current = await get_owned_automation(db, automation_id, context.owner_id)
-                await delete_automation(db, automation_id, context.owner_id, expected_version=current.version)
+                await delete_automation(db, automation_id, context.owner_id)
         except CustomException as exc:
             raise ToolException(str(exc.detail)) from None
         return _dump({"deleted": True, "automation_id": automation_id})

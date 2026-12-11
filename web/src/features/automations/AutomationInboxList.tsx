@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { App as AntApp, Button, Empty, Pagination, Space, Tag, Typography } from "antd";
+import { Alert, App as AntApp, Button, Empty, Pagination, Space, Spin, Tag, Typography } from "antd";
 import { Check, ExternalLink, MessageSquareText, ShieldAlert } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   getRunInterrupt,
   markAutomationDispatchRead,
+  notifyAutomationInboxChanged,
   resolveRunInterrupt,
   type AutomationDispatchItem,
   type AutomationDispatchSource,
@@ -14,8 +15,8 @@ import {
   type RunInterrupt,
   type SessionApprovalScope,
 } from "@/lib/api";
-import { serverTime } from "@/lib/chat-format";
 import ToolApprovalCard from "@/components/ToolApprovalCard";
+import { formatAutomationTime } from "./automation-view";
 
 const { Text } = Typography;
 
@@ -41,29 +42,44 @@ const AUTOMATION_SCOPE_LABELS: Partial<Record<SessionApprovalScope, string>> = {
   all: "永久授权此自动化免批全部已选工具",
 };
 
-function formatTime(value?: string | null): string {
-  if (!value) return "—";
-  const ts = serverTime(value);
-  return Number.isFinite(ts) ? new Date(ts).toLocaleString("zh-CN") : value;
-}
-
 function InlineApprovalBox({ runId, onResolved }: { runId: string; onResolved: () => void }) {
   const { message } = AntApp.useApp();
   const [interrupt, setInterrupt] = useState<RunInterrupt | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
+    setLoading(true);
+    setLoadError(null);
     getRunInterrupt(runId, controller.signal)
       .then((item) => {
         if (!controller.signal.aborted && item.state === "pending") {
           setInterrupt(item);
         }
       })
-      .catch(() => undefined);
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setLoadError(err instanceof Error ? err.message : "加载审批详情失败，请进入对话查看");
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
     return () => controller.abort();
   }, [runId]);
 
+  if (loading) {
+    return (
+      <div style={{ padding: "8px 0" }}>
+        <Spin size="small" />
+      </div>
+    );
+  }
+  if (loadError) {
+    return <Alert type="warning" showIcon message={loadError} />;
+  }
   if (!interrupt) return null;
 
   async function handleSubmit(payload: {
@@ -81,6 +97,7 @@ function InlineApprovalBox({ runId, onResolved }: { runId: string; onResolved: (
       });
       message.success("已提交审批决定，后台运行将自动继续");
       setInterrupt(null);
+      notifyAutomationInboxChanged();
       onResolved();
     } catch (err) {
       message.error(err instanceof Error ? err.message : "提交审批失败");
@@ -192,8 +209,8 @@ export default function AutomationInboxList({
             </div>
 
             <div className="yp-auto-meta">
-              <span>触发时间：{formatTime(item.triggered_at)}</span>
-              {item.finished_at && <span>结束时间：{formatTime(item.finished_at)}</span>}
+              <span>触发时间：{formatAutomationTime(item.triggered_at)}</span>
+              {item.finished_at && <span>结束时间：{formatAutomationTime(item.finished_at)}</span>}
               {item.reason_code && <span>原因：{item.reason_code}</span>}
             </div>
 

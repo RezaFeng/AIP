@@ -606,6 +606,8 @@ async def _create_specialist_child_run(
         max_tool_calls=effective_max_tool_calls,
         max_total_tokens=agent.max_total_tokens,
         require_mcp_approval=parent.require_mcp_approval if require_mcp_approval is None else require_mcp_approval,
+        automation_id=parent.automation_id if trigger_source == RunTriggerSource.DELEGATION.value else None,
+        automation_approval_policy=parent.automation_approval_policy if trigger_source == RunTriggerSource.DELEGATION.value else None,
         run_settings=run_settings,
     )
     await snapshot_run_skills(db, run.id, agent.id, actor_id, extra_skill_ids=extra_skill_ids)
@@ -684,6 +686,8 @@ async def _create_adhoc_subagent_run(
         max_tool_calls=parent.max_tool_calls,
         max_total_tokens=parent.max_total_tokens,
         require_mcp_approval=parent.require_mcp_approval,
+        automation_id=parent.automation_id,
+        automation_approval_policy=parent.automation_approval_policy,
         run_settings=run_settings,
     )
     if artifacts:
@@ -1291,6 +1295,8 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BaseTool:
                             max_tool_calls=target.max_tool_calls,
                             max_total_tokens=target.max_total_tokens,
                             require_mcp_approval=target.require_mcp_approval,
+                            automation_id=parent_run.automation_id,
+                            automation_approval_policy=parent_run.automation_approval_policy,
                             run_settings=context.settings.run,
                         )
                 except (ValueError, RunConflictError) as exc:

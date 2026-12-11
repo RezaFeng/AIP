@@ -28,7 +28,7 @@ class Automation(CustomBaseModel):
     __enable_auto_id__ = False
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="自动化规则 ID")
-    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="自动化所属用户 ID")
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="自动化所属用户 ID")
     name: Mapped[str] = mapped_column(String(128), nullable=False, comment="自动化名称")
     description: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="自动化补充说明")
     prompt: Mapped[str] = mapped_column(Text, nullable=False, comment="触发时下发给目标智能体的执行指令")
@@ -81,11 +81,9 @@ class Automation(CustomBaseModel):
     last_triggered_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="最近一次触发时间（上海时间）")
     last_dispatch_status: Mapped[str | None] = mapped_column(String(24), nullable=True, comment="最近一次触发记录的状态快照")
     webhook_key: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="Inbound Webhook 不透明回调路径标识")
-    webhook_auth_mode: Mapped[str | None] = mapped_column(String(24), nullable=True, comment="Inbound Webhook 鉴权模式：bearer_token / hmac_sha256")
     webhook_secret_hash: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="Header Token 模式下的密钥 SHA-256 摘要")
     webhook_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True, comment="HMAC-SHA256 模式下的 MultiFernet 加密签名密钥")
     webhook_secret_hint: Mapped[str | None] = mapped_column(String(16), nullable=True, comment="Webhook 密钥脱敏尾缀提示")
-    webhook_header_name: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="Header Token 模式可选自定义请求头名称")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="并发乐观锁版本号")
 
 
@@ -103,8 +101,8 @@ class AutomationDispatch(CustomBaseModel):
     __enable_auto_id__ = False
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="触发记录 ID")
-    automation_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属自动化规则 ID")
-    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="触发记录所属用户 ID")
+    automation_id: Mapped[str] = mapped_column(String(36), nullable=False, comment="所属自动化规则 ID")
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="触发记录所属用户 ID")
     trigger_source: Mapped[str] = mapped_column(String(24), nullable=False, comment="触发来源：schedule / manual / webhook")
     slot_key: Mapped[str] = mapped_column(String(128), nullable=False, comment="确定性幂等槽位键（防主备切换或重试重复派发）")
     scheduled_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="原计划触发时间（手动或 Webhook 触发可为空）")

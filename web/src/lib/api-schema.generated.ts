@@ -4019,14 +4019,14 @@ export interface components {
             consecutive_failures: number;
             /**
              * Next Run At
-             * @description 下次计划触发时间
-             * @example 2026-12-12T09:00:00
+             * @description 下次计划触发时间（UTC）
+             * @example 2026-12-12T01:00:00Z
              */
             next_run_at?: string | null;
             /**
              * Last Triggered At
-             * @description 最近一次触发时间
-             * @example 2026-12-11T09:00:00
+             * @description 最近一次触发时间（UTC）
+             * @example 2026-12-11T01:00:00Z
              */
             last_triggered_at?: string | null;
             /**
@@ -4060,19 +4060,17 @@ export interface components {
              */
             version: number;
             /**
-             * Create Time
-             * Format: date-time
-             * @description 创建时间
-             * @example 2026-12-11T20:00:00
+             * Created At
+             * @description 创建时间（UTC）
+             * @example 2026-12-11T12:00:00Z
              */
-            create_time: string;
+            created_at: string;
             /**
-             * Update Time
-             * Format: date-time
-             * @description 更新时间
-             * @example 2026-12-11T20:00:00
+             * Updated At
+             * @description 更新时间（UTC）
+             * @example 2026-12-11T12:00:00Z
              */
-            update_time: string;
+            updated_at: string;
             /**
              * Webhook Secret
              * @description 仅创建 Webhook 自动化时一次性返回的明文密钥，后续不再明文展示
@@ -4111,21 +4109,20 @@ export interface components {
             trigger_source: components["schemas"]["AutomationDispatchSource"];
             /**
              * Scheduled At
-             * @description 计划触发时间
-             * @example 2026-12-11T09:00:00
+             * @description 计划触发时间（UTC）
+             * @example 2026-12-11T01:00:00Z
              */
             scheduled_at?: string | null;
             /**
              * Triggered At
-             * Format: date-time
-             * @description 实际触发时间
-             * @example 2026-12-11T09:00:01
+             * @description 实际触发时间（UTC）
+             * @example 2026-12-11T01:00:01Z
              */
             triggered_at: string;
             /**
              * Finished At
-             * @description 关联运行结束时间
-             * @example 2026-12-11T09:00:45
+             * @description 关联运行结束时间（UTC）
+             * @example 2026-12-11T01:00:45Z
              */
             finished_at?: string | null;
             /**
@@ -4172,9 +4169,51 @@ export interface components {
         };
         /**
          * AutomationDispatchPageOut
-         * @description 触发记录或站内收件箱分页响应。
+         * @description 单条自动化的触发历史分页响应。
          */
         AutomationDispatchPageOut: {
+            /**
+             * Items
+             * @description 当前页触发记录列表
+             * @example []
+             */
+            items: components["schemas"]["AutomationDispatchOut"][];
+            /**
+             * Total
+             * @description 匹配总数
+             * @example 0
+             */
+            total: number;
+            /**
+             * Page
+             * @description 当前页码
+             * @example 1
+             */
+            page: number;
+            /**
+             * Page Size
+             * @description 每页数量
+             * @example 20
+             */
+            page_size: number;
+        };
+        /**
+         * AutomationDispatchSource
+         * @description 单次触发记录的来源类型。
+         * @enum {string}
+         */
+        AutomationDispatchSource: "schedule" | "manual" | "webhook";
+        /**
+         * AutomationDispatchState
+         * @description 单次触发记录的生命周期状态。
+         * @enum {string}
+         */
+        AutomationDispatchState: "dispatched" | "running" | "waiting_approval" | "completed" | "failed" | "skipped" | "missed" | "cancelled";
+        /**
+         * AutomationInboxPageOut
+         * @description 跨全部自动化的站内运行收件箱分页响应（含去重角标计数）。
+         */
+        AutomationInboxPageOut: {
             /**
              * Items
              * @description 当前页触发记录列表
@@ -4214,25 +4253,13 @@ export interface components {
              */
             waiting_approval_count: number;
             /**
-             * Failed Count
-             * @description 当前用户未读失败触发总数
+             * Attention Count
+             * @description 去重后的需关注总数（未读或待审批的并集）
              * @default 0
              * @example 0
              */
-            failed_count: number;
+            attention_count: number;
         };
-        /**
-         * AutomationDispatchSource
-         * @description 单次触发记录的来源类型。
-         * @enum {string}
-         */
-        AutomationDispatchSource: "schedule" | "manual" | "webhook";
-        /**
-         * AutomationDispatchState
-         * @description 单次触发记录的生命周期状态。
-         * @enum {string}
-         */
-        AutomationDispatchState: "dispatched" | "running" | "waiting_approval" | "completed" | "failed" | "skipped" | "missed" | "cancelled";
         /**
          * AutomationInboxSummaryOut
          * @description 左侧导航角标使用的轻量收件箱计数响应。
@@ -4251,11 +4278,11 @@ export interface components {
              */
             waiting_approval_count: number;
             /**
-             * Active Automation Count
-             * @description 当前启用中的自动化总数
-             * @example 4
+             * Attention Count
+             * @description 去重后的需关注总数（未读或待审批的并集）
+             * @example 2
              */
-            active_automation_count: number;
+            attention_count: number;
         };
         /**
          * AutomationOut
@@ -4406,14 +4433,14 @@ export interface components {
             consecutive_failures: number;
             /**
              * Next Run At
-             * @description 下次计划触发时间
-             * @example 2026-12-12T09:00:00
+             * @description 下次计划触发时间（UTC）
+             * @example 2026-12-12T01:00:00Z
              */
             next_run_at?: string | null;
             /**
              * Last Triggered At
-             * @description 最近一次触发时间
-             * @example 2026-12-11T09:00:00
+             * @description 最近一次触发时间（UTC）
+             * @example 2026-12-11T01:00:00Z
              */
             last_triggered_at?: string | null;
             /**
@@ -4447,19 +4474,17 @@ export interface components {
              */
             version: number;
             /**
-             * Create Time
-             * Format: date-time
-             * @description 创建时间
-             * @example 2026-12-11T20:00:00
+             * Created At
+             * @description 创建时间（UTC）
+             * @example 2026-12-11T12:00:00Z
              */
-            create_time: string;
+            created_at: string;
             /**
-             * Update Time
-             * Format: date-time
-             * @description 更新时间
-             * @example 2026-12-11T20:00:00
+             * Updated At
+             * @description 更新时间（UTC）
+             * @example 2026-12-11T12:00:00Z
              */
-            update_time: string;
+            updated_at: string;
         };
         /**
          * AutomationPageOut
@@ -12192,7 +12217,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["AutomationDispatchPageOut"];
+                    "application/json": components["schemas"]["AutomationInboxPageOut"];
                 };
             };
             /** @description Not found */

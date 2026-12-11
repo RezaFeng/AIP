@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   App as AntApp,
   Badge,
@@ -18,6 +18,7 @@ import { CheckCheck, ChevronDown, Edit3, Inbox, MessageSquarePlus, Play, Plus, S
 import { Link, useNavigate } from "react-router-dom";
 import {
   deleteAutomation,
+  getAutomationInboxSummary,
   listAutomationInbox,
   listAutomations,
   markAllAutomationInboxRead,
@@ -28,10 +29,15 @@ import {
   type AutomationItem,
   type AutomationState,
 } from "@/lib/api";
-import { serverTime } from "@/lib/chat-format";
 import { usePageLocation } from "@/layout/page-location";
 import AutomationFormDrawer from "./AutomationFormDrawer";
 import AutomationInboxList from "./AutomationInboxList";
+import {
+  AUTOMATION_STATE_META,
+  formatAutomationTime,
+  makeIdempotencyKey,
+  PAUSE_REASON_LABELS,
+} from "./automation-view";
 import "@/styles/automations.css";
 
 const STATE_PILLS: { key: "active" | "paused" | "completed" | "all"; label: string }[] = [
@@ -48,19 +54,6 @@ const INBOX_PILLS: { key: "all" | "unread" | "waiting_approval" | "failed"; labe
   { key: "failed", label: "失败/未命中" },
 ];
 
-const PAUSE_REASON_LABELS: Record<string, string> = {
-  manual: "已手动暂停",
-  consecutive_failures: "连续失败自动熔断暂停",
-  agent_deleted: "绑定智能体已删除",
-  owner_inactive: "用户状态异常",
-};
-
-function formatDateTime(value?: string | null): string {
-  if (!value) return "—";
-  const ts = serverTime(value);
-  return Number.isFinite(ts) ? new Date(ts).toLocaleString("zh-CN") : value;
-}
-
 export default function Automations() {
   const { message, modal } = AntApp.useApp();
   const navigate = useNavigate();
@@ -71,6 +64,7 @@ export default function Automations() {
   // Rules state
   const [stateFilter, setStateFilter] = useState<"active" | "paused" | "completed" | "all">("active");
   const [searchText, setSearchText] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [rulesPage, setRulesPage] = useState(1);
   const [rules, setRules] = useState<AutomationItem[]>([]);
   const [rulesTotal, setRulesTotal] = useState(0);
@@ -82,7 +76,7 @@ export default function Automations() {
   const [inboxItems, setInboxItems] = useState<AutomationDispatchItem[]>([]);
   const [inboxTotal, setInboxTotal] = useState(0);
   const [unreadCount, setUnreadCount] = useState(0);
-  const [waitingCount, setWaitingCount] = useState(0);
+  const [attentionCount, setAttentionCount] = useState(0);
   const [loadingInbox, setLoadingInbox] = useState(false);
 
   // Drawer state
@@ -90,50 +84,96 @@ export default function Automations() {
   const [editing, setEditing] = useState<AutomationItem | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
+  const rulesAbortRef = useRef<AbortController | null>(null);
+  const inboxAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(searchText), 250);
+    return () => window.clearTimeout(timer);
+  }, [searchText]);
+
+  const loadInboxSummary = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const summary = await getAutomationInboxSummary(signal);
+      if (signal?.aborted) return;
+      setUnreadCount(summary.unread_count);
+      setAttentionCount(summary.attention_count);
+    } catch {
+      // Ignore transient summary badge errors
+    }
+  }, []);
+
   const loadRules = useCallback(async () => {
+    rulesAbortRef.current?.abort();
+    const controller = new AbortController();
+    rulesAbortRef.current = controller;
     setLoadingRules(true);
     try {
-      const res = await listAutomations({
-        state: stateFilter === "all" ? undefined : (stateFilter as AutomationState),
-        q: searchText,
-        page: rulesPage,
-        page_size: 20,
-      });
+      const res = await listAutomations(
+        {
+          state: stateFilter === "all" ? undefined : (stateFilter as AutomationState),
+          q: debouncedSearch,
+          page: rulesPage,
+          page_size: 20,
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
       setRules(res.items);
       setRulesTotal(res.total);
     } catch (err) {
-      message.error(err instanceof Error ? err.message : "加载自动化列表失败");
+      if (!controller.signal.aborted) {
+        message.error(err instanceof Error ? err.message : "加载自动化列表失败");
+      }
     } finally {
-      setLoadingRules(false);
+      if (!controller.signal.aborted) setLoadingRules(false);
     }
-  }, [stateFilter, searchText, rulesPage, message]);
+  }, [stateFilter, debouncedSearch, rulesPage, message]);
 
   const loadInbox = useCallback(async () => {
+    inboxAbortRef.current?.abort();
+    const controller = new AbortController();
+    inboxAbortRef.current = controller;
     setLoadingInbox(true);
     try {
-      const res = await listAutomationInbox({
-        filter: inboxFilter,
-        page: inboxPage,
-        page_size: 20,
-      });
+      const res = await listAutomationInbox(
+        {
+          filter: inboxFilter,
+          page: inboxPage,
+          page_size: 20,
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
       setInboxItems(res.items);
       setInboxTotal(res.total);
-      setUnreadCount(res.unread_count);
-      setWaitingCount(res.waiting_approval_count);
+      setUnreadCount(res.unread_count ?? 0);
+      setAttentionCount(res.attention_count ?? 0);
     } catch (err) {
-      message.error(err instanceof Error ? err.message : "加载运行收件箱失败");
+      if (!controller.signal.aborted) {
+        message.error(err instanceof Error ? err.message : "加载运行收件箱失败");
+      }
     } finally {
-      setLoadingInbox(false);
+      if (!controller.signal.aborted) setLoadingInbox(false);
     }
   }, [inboxFilter, inboxPage, message]);
 
   useEffect(() => {
     void loadRules();
+    return () => rulesAbortRef.current?.abort();
   }, [loadRules]);
 
   useEffect(() => {
+    const controller = new AbortController();
+    void loadInboxSummary(controller.signal);
+    return () => controller.abort();
+  }, [loadInboxSummary]);
+
+  useEffect(() => {
+    if (activeTab !== "inbox") return;
     void loadInbox();
-  }, [loadInbox]);
+    return () => inboxAbortRef.current?.abort();
+  }, [activeTab, loadInbox]);
 
   const createMenuItems: MenuProps["items"] = [
     {
@@ -174,10 +214,9 @@ export default function Automations() {
   async function handleTriggerNow(item: AutomationItem) {
     setBusyId(item.id);
     try {
-      const idemKey = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`;
-      await triggerAutomationNow(item.id, idemKey);
+      await triggerAutomationNow(item.id, makeIdempotencyKey());
       message.success(`已触发「${item.name}」立即运行，可在运行收件箱查看进度`);
-      await Promise.all([loadRules(), loadInbox()]);
+      await Promise.all([loadRules(), activeTab === "inbox" ? loadInbox() : loadInboxSummary()]);
     } catch (err) {
       message.error(err instanceof Error ? err.message : "立即运行失败");
     } finally {
@@ -296,11 +335,11 @@ export default function Automations() {
                             <Link to={`/automations/${item.id}`} className="yp-auto-card-name">
                               {item.name}
                             </Link>
-                            <Tag color={item.state === "active" ? "success" : item.state === "paused" ? "warning" : "default"}>
-                              {item.state === "active" ? "已开启" : item.state === "paused" ? "已暂停" : "已结束"}
+                            <Tag color={AUTOMATION_STATE_META[item.state].color}>
+                              {AUTOMATION_STATE_META[item.state].label}
                             </Tag>
                             <Tag color="blue">{item.schedule_summary}</Tag>
-                            {item.waiting_approval_count > 0 && (
+                            {(item.waiting_approval_count ?? 0) > 0 && (
                               <Tag color="warning">待审批 {item.waiting_approval_count}</Tag>
                             )}
                             {item.pause_reason && item.state === "paused" && (
@@ -351,8 +390,8 @@ export default function Automations() {
                         <div className="yp-auto-meta">
                           <span>Agent：{item.agent_name || "Y-Point 主控助手"}</span>
                           <span>会话：{item.session_mode === "fresh" ? "每次新建" : "专属复用"}</span>
-                          {item.next_run_at && <span>下次运行：{formatDateTime(item.next_run_at)}</span>}
-                          {item.last_triggered_at && <span>最近触发：{formatDateTime(item.last_triggered_at)}</span>}
+                          {item.next_run_at && <span>下次运行：{formatAutomationTime(item.next_run_at)}</span>}
+                          {item.last_triggered_at && <span>最近触发：{formatAutomationTime(item.last_triggered_at)}</span>}
                         </div>
                       </div>
                     ))}
@@ -380,9 +419,7 @@ export default function Automations() {
               <Space size={6}>
                 <Inbox size={15} />
                 <span>运行收件箱</span>
-                {(waitingCount > 0 || unreadCount > 0) && (
-                  <Badge count={waitingCount > 0 ? waitingCount : unreadCount} size="small" />
-                )}
+                {attentionCount > 0 && <Badge count={attentionCount} size="small" />}
               </Space>
             ),
             children: (
@@ -435,7 +472,8 @@ export default function Automations() {
         onClose={() => setDrawerOpen(false)}
         onSaved={() => {
           void loadRules();
-          void loadInbox();
+          if (activeTab === "inbox") void loadInbox();
+          else void loadInboxSummary();
         }}
       />
     </div>

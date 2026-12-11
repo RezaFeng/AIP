@@ -73,10 +73,6 @@ def register_agent_deleted_listener(name: str, listener: AgentDeletedListener) -
     _AGENT_DELETED_LISTENERS[name] = listener
 
 
-def unregister_agent_deleted_listener(name: str) -> None:
-    _AGENT_DELETED_LISTENERS.pop(name, None)
-
-
 async def serialize_agents_batch(db: AsyncSession, agents: Sequence[AgentConfig]) -> list[dict[str, Any]]:
     """批量序列化 Agent 列表：固定 3 次批量绑定查询 + 单次 Pydantic 校验，彻底消除 N+1 与双重序列化。"""
     agent_list = list(agents)

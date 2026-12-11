@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
-"""自动化纯规则叶子：可插拔 TriggerHandler 注册表、croniter 计算、中文调度描述、Webhook 验签与隔离载荷渲染（零 DB / 零跨服务依赖）。"""
+"""自动化纯规则叶子：触发器规范校验、croniter 计算、中文调度描述与 Webhook 验签（零 DB / 零跨服务依赖）。"""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 import hashlib
 import hmac
 import json
 import re
 import secrets
-from typing import Any, Protocol
+from types import MappingProxyType
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import CroniterBadCronError, CroniterBadDateError, croniter
@@ -20,7 +22,6 @@ DEFAULT_TIMEZONE = "Asia/Shanghai"
 SHANGHAI_TZ = ZoneInfo(DEFAULT_TIMEZONE)
 MAX_WEBHOOK_EXCERPT_BYTES = 32 * 1024
 
-_TEMPLATE_VAR_RE = re.compile(r"\{\{\s*payload\.([a-zA-Z0-9_.-]{1,128})\s*\}\}")
 _WEEKDAY_LABELS = {
     0: "周日",
     1: "周一",
@@ -83,27 +84,6 @@ def parse_iso_datetime(raw: Any, tz_name: str) -> datetime:
     return dt.astimezone(tz)
 
 
-class TriggerHandler(Protocol):
-    trigger_type: AutomationTriggerType
-
-    def validate_and_normalize(
-        self,
-        config: dict[str, Any],
-        tz_name: str,
-        *,
-        min_interval_seconds: int = 300,
-    ) -> dict[str, Any]: ...
-
-    def compute_next_fire(
-        self,
-        config: dict[str, Any],
-        after_dt: datetime,
-        tz_name: str,
-    ) -> datetime | None: ...
-
-    def describe_human(self, config: dict[str, Any], tz_name: str) -> str: ...
-
-
 class OnceTriggerHandler:
     trigger_type = AutomationTriggerType.ONCE
 
@@ -115,8 +95,7 @@ class OnceTriggerHandler:
         min_interval_seconds: int = 300,
     ) -> dict[str, Any]:
         del min_interval_seconds
-        raw_run_at = config.get("run_at") or config.get("at") or config.get("datetime")
-        dt = parse_iso_datetime(raw_run_at, tz_name)
+        dt = parse_iso_datetime(config.get("run_at"), tz_name)
         return {"run_at": dt.isoformat(timespec="seconds")}
 
     def compute_next_fire(
@@ -149,7 +128,7 @@ class CronTriggerHandler:
         *,
         min_interval_seconds: int = 300,
     ) -> dict[str, Any]:
-        raw = config.get("expression") or config.get("cron") or config.get("schedule")
+        raw = config.get("expression")
         if not isinstance(raw, str) or not raw.strip():
             raise AutomationSpecError("Cron 触发器缺少 expression 表达式")
         expr = " ".join(raw.strip().split())
@@ -224,10 +203,8 @@ class IntervalTriggerHandler:
     ) -> dict[str, Any]:
         del tz_name
         raw_minutes = config.get("every_minutes")
-        if raw_minutes is None and config.get("every_hours") is not None:
-            raw_minutes = int(config["every_hours"]) * 60
-        if raw_minutes is None and config.get("interval_seconds") is not None:
-            raw_minutes = int(config["interval_seconds"]) // 60
+        if isinstance(raw_minutes, bool):
+            raise AutomationSpecError("固定间隔触发器缺少有效的 every_minutes 正整数")
         try:
             every_minutes = int(raw_minutes)
         except (TypeError, ValueError):
@@ -304,28 +281,22 @@ class WebhookTriggerHandler:
         return "Webhook 触发（Token 鉴权）"
 
 
-_TRIGGER_HANDLERS: dict[AutomationTriggerType, TriggerHandler] = {}
+_TRIGGER_HANDLERS: Mapping[AutomationTriggerType, OnceTriggerHandler | CronTriggerHandler | IntervalTriggerHandler | WebhookTriggerHandler] = MappingProxyType(
+    {
+        AutomationTriggerType.ONCE: OnceTriggerHandler(),
+        AutomationTriggerType.CRON: CronTriggerHandler(),
+        AutomationTriggerType.INTERVAL: IntervalTriggerHandler(),
+        AutomationTriggerType.WEBHOOK: WebhookTriggerHandler(),
+    }
+)
 
 
-def register_trigger_handler(handler: TriggerHandler) -> None:
-    _TRIGGER_HANDLERS[handler.trigger_type] = handler
-
-
-def get_trigger_handler(trigger_type: AutomationTriggerType | str) -> TriggerHandler:
+def _resolve_handler(trigger_type: AutomationTriggerType | str) -> OnceTriggerHandler | CronTriggerHandler | IntervalTriggerHandler | WebhookTriggerHandler:
     try:
         key = AutomationTriggerType(trigger_type)
     except ValueError:
         raise AutomationSpecError(f"不支持的触发器类型：{trigger_type}") from None
-    handler = _TRIGGER_HANDLERS.get(key)
-    if handler is None:
-        raise AutomationSpecError(f"未注册的触发器插件：{key.value}")
-    return handler
-
-
-register_trigger_handler(OnceTriggerHandler())
-register_trigger_handler(CronTriggerHandler())
-register_trigger_handler(IntervalTriggerHandler())
-register_trigger_handler(WebhookTriggerHandler())
+    return _TRIGGER_HANDLERS[key]
 
 
 def normalize_trigger_spec(
@@ -336,7 +307,7 @@ def normalize_trigger_spec(
     min_interval_seconds: int = 300,
 ) -> tuple[AutomationTriggerType, dict[str, Any], str]:
     tz = validate_timezone(timezone_name)
-    handler = get_trigger_handler(trigger_type)
+    handler = _resolve_handler(trigger_type)
     normalized = handler.validate_and_normalize(dict(trigger_config or {}), tz, min_interval_seconds=min_interval_seconds)
     return handler.trigger_type, normalized, tz
 
@@ -348,7 +319,7 @@ def compute_next_run_at(
     *,
     after_dt: datetime | None = None,
 ) -> datetime | None:
-    handler = get_trigger_handler(trigger_type)
+    handler = _resolve_handler(trigger_type)
     base = _now_in_tz(timezone_name, after_dt)
     nxt = handler.compute_next_fire(trigger_config, base, timezone_name)
     return to_shanghai_naive(nxt)
@@ -359,7 +330,7 @@ def describe_trigger_zh(
     trigger_config: dict[str, Any],
     timezone_name: str = DEFAULT_TIMEZONE,
 ) -> str:
-    handler = get_trigger_handler(trigger_type)
+    handler = _resolve_handler(trigger_type)
     return handler.describe_human(trigger_config, timezone_name)
 
 
@@ -378,7 +349,7 @@ def preview_next_fires(
         timezone_name,
         min_interval_seconds=min_interval_seconds,
     )
-    handler = get_trigger_handler(resolved_type)
+    handler = _resolve_handler(resolved_type)
     summary = handler.describe_human(normalized, tz)
     if resolved_type == AutomationTriggerType.WEBHOOK:
         return summary, []
@@ -439,53 +410,21 @@ def verify_hmac_signature(
     replay_window_seconds: int = 300,
     now_ts: float | None = None,
 ) -> bool:
-    if not secret or not provided_signature:
+    if not secret or not provided_signature or timestamp_header is None or not timestamp_header.strip():
+        return False
+    ts_str = timestamp_header.strip()
+    try:
+        ts_val = float(ts_str)
+    except ValueError:
+        return False
+    current = now_ts if now_ts is not None else datetime.now(SHANGHAI_TZ).timestamp()
+    if abs(current - ts_val) > replay_window_seconds:
         return False
     sig = provided_signature.strip()
     if not sig.startswith("sha256="):
         sig = f"sha256={sig}"
-    ts_str: str | None = None
-    if timestamp_header is not None and timestamp_header.strip():
-        ts_str = timestamp_header.strip()
-        try:
-            ts_val = float(ts_str)
-        except ValueError:
-            return False
-        current = now_ts if now_ts is not None else datetime.now(SHANGHAI_TZ).timestamp()
-        if abs(current - ts_val) > replay_window_seconds:
-            return False
     expected = compute_hmac_signature(raw_body, secret, timestamp=ts_str)
     return hmac.compare_digest(sig.lower(), expected.lower())
-
-
-def _lookup_payload_path(payload: Any, path: str) -> Any:
-    current = payload
-    for segment in path.split("."):
-        if isinstance(current, dict) and segment in current:
-            current = current[segment]
-        elif isinstance(current, list) and segment.isdigit():
-            idx = int(segment)
-            if 0 <= idx < len(current):
-                current = current[idx]
-            else:
-                return None
-        else:
-            return None
-    return current
-
-
-def render_webhook_prompt(prompt: str, payload: Any) -> str:
-    """安全渲染只读路径模板 {{payload.xxx}}，不执行任意表达式。"""
-
-    def _replace(match: re.Match[str]) -> str:
-        val = _lookup_payload_path(payload, match.group(1))
-        if val is None:
-            return ""
-        if isinstance(val, (dict, list)):
-            return json.dumps(val, ensure_ascii=False, separators=(",", ":"))
-        return str(val)
-
-    return _TEMPLATE_VAR_RE.sub(_replace, prompt)
 
 
 def format_webhook_payload_excerpt(payload: Any, *, max_bytes: int = MAX_WEBHOOK_EXCERPT_BYTES) -> str:

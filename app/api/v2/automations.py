@@ -15,6 +15,7 @@ from app.schemas.automation import (
     AutomationCreateOut,
     AutomationDispatchOut,
     AutomationDispatchPageOut,
+    AutomationInboxPageOut,
     AutomationInboxSummaryOut,
     AutomationOut,
     AutomationPageOut,
@@ -64,14 +65,14 @@ async def get_inbox_summary_route(
     return await get_inbox_summary(db, actor.id)
 
 
-@router.get("/inbox", response_model=AutomationDispatchPageOut, summary="分页查询跨全部自动化的站内运行收件箱")
+@router.get("/inbox", response_model=AutomationInboxPageOut, summary="分页查询跨全部自动化的站内运行收件箱")
 async def list_inbox_route(
     filter_kind: str = Query(default="all", alias="filter", pattern="^(all|unread|waiting_approval|failed)$", description="收件箱筛选视图"),
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
-) -> AutomationDispatchPageOut:
+) -> AutomationInboxPageOut:
     return await list_inbox(db, actor.id, filter_kind=filter_kind, page=page, page_size=page_size)
 
 
@@ -276,5 +277,5 @@ async def revoke_standing_grants_route(
         expected_grants_version=expected_grants_version,
         tool_id=body.tool_id,
     )
-    set_etag(response, out.version)
+    set_etag(response, out.standing_grants.version)
     return out

@@ -9,7 +9,7 @@
 ## 模块边界
 
 - `app/models/automation.py`：持久化 `yp_automation` 与 `yp_automation_dispatch` 表（仅 `app/services/automations/` 与 `app/models/` 可访问）。
-- `app/services/automations/spec.py`：零数据库纯规则叶子，提供可插拔 `TriggerHandler` 注册表（`once` / `cron` / `interval` / `webhook`）、`croniter` 未来时间计算、中文调度描述、Webhook 验签与 `<webhook_payload>` 隔离渲染。
+- `app/services/automations/spec.py`：零数据库纯规则叶子，提供 `once` / `cron` / `interval` / `webhook` 规范校验、`croniter` 未来时间计算、中文调度描述与 Webhook 验签（含强制时间戳防重放）。
 - `app/services/automations/service.py`：自动化 CRUD、配额校验、Webhook 密钥管理、常驻工具授权（**Standing Grant**）与站内运行收件箱查询。
 - `app/services/automations/dispatcher.py`：集群 Leader 扫表派发、手动与 Inbound Webhook 触发、Misfire/Overlap/连续失败熔断控制，以及 `RunStateListener` / `RunContextProvider` / Agent 删除监听器。
 - `app/services/automations/tool_source.py`：`AutomationToolSource` 插件，仅向人类发起的交互式主运行暴露 5 个管理工具（子代理与自动化运行自身禁用防套娃），写操作默认走 `RunInterrupt` 审批卡片确认且不向 LLM 暴露 Webhook 密钥。
