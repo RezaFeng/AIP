@@ -49,7 +49,9 @@ from app.services.automations.dispatcher import (
     register_automation_plugins,
 )
 from app.services.mcp.tool_source import create_worker_mcp_tool_source, register_mcp_tool_source
+from app.services.observability.recorder import prune_observability_spans, register_observability_plugins
 from app.services.providers.gateway import shutdown_provider_gateway
+from app.services.runs.hooks import flush_trace_observers
 from app.services.runs.lifecycle import (
     PostCommitSignals,
     expire_interrupts,
@@ -90,6 +92,7 @@ register_mcp_tool_source()
 register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
 register_automation_plugins()
+register_observability_plugins(AsyncSessionLocal)
 
 
 def _build_maintenance_tasks(
@@ -164,6 +167,12 @@ def _build_maintenance_tasks(
         )
         if pruned_dispatches:
             logger.info("已清理 {} 条超期自动化触发审计记录", pruned_dispatches)
+        pruned_spans = await prune_observability_spans(
+            AsyncSessionLocal,
+            retention_days=settings.observability.retention_days,
+        )
+        if pruned_spans:
+            logger.info("已清理 {} 条超期运行追踪 Span 记录", pruned_spans)
 
     async def _dispatch_automations() -> None:
         dispatched = await dispatch_due_automations(AsyncSessionLocal, settings=settings)
@@ -237,6 +246,7 @@ async def _serve(
     app_settings = config.to_app_settings()
     set_max_parallel_subagents(app_settings.run.max_parallel_subagents)
     register_automation_plugins(settings=app_settings.automation)
+    register_observability_plugins(AsyncSessionLocal, settings=app_settings.observability)
     loop = asyncio.get_running_loop()
     terminating_signal: int | None = None
 
@@ -269,6 +279,7 @@ async def _serve(
         sandbox_manager.aclose,
         shutdown_shared_sandbox_backend,
         shutdown_provider_gateway,
+        flush_trace_observers,
     )
 
     def _maintenance_factory(cp) -> list[MaintenanceTask]:

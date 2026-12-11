@@ -4,6 +4,7 @@ from typing import Protocol
 from sqlalchemy import or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.enums.observability import SpanKind, SpanStatus
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunState
 from app.core.enums.tool import SessionApprovalScope
 from app.core.settings import RunRuntimeSettings
@@ -11,7 +12,17 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.schemas.ask_user import AskUserQuestionIn, validate_ask_user_answer
 from app.schemas.run import InterruptOut
-from app.services.runs.hooks import iter_interrupt_persisted_listeners, iter_interrupt_resolved_listeners
+from app.services.runs.hooks import (
+    TraceSpanEnd,
+    TraceSpanStart,
+    emit_span_end,
+    emit_span_start,
+    iter_interrupt_persisted_listeners,
+    iter_interrupt_resolved_listeners,
+    new_span_id,
+    new_trace_id,
+    now_ms,
+)
 from app.services.runs.lifecycle import (
     RunConflictError,
     RunNotFoundError,
@@ -339,6 +350,28 @@ async def persist_interrupt(
     )
     for listener in iter_interrupt_persisted_listeners():
         await listener(db, created)
+    run_row = await db.get(AgentRun, run_id)
+    await emit_span_start(
+        TraceSpanStart(
+            id=created.id,
+            trace_id=(run_row.trace_id if run_row is not None and run_row.trace_id else new_trace_id()),
+            span_id=new_span_id(),
+            run_id=run_id,
+            parent_run_id=run_row.parent_run_id if run_row is not None else None,
+            session_id=run_row.session_id if run_row is not None else None,
+            owner_id=created.owner_id,
+            agent_id=run_row.agent_id if run_row is not None else None,
+            automation_id=run_row.automation_id if run_row is not None else None,
+            span_kind=SpanKind.INTERRUPT.value,
+            name=f"interrupt.{created.kind}",
+            checkpoint_id=checkpoint_id,
+            started_at_ms=now_ms(),
+            attributes={
+                "interrupt_id": created.id,
+                "kind": str(created.kind),
+            },
+        )
+    )
     return created
 
 
@@ -416,6 +449,28 @@ async def resolve_interrupt(
     await db.refresh(interrupt)
     for listener in iter_interrupt_resolved_listeners():
         await listener(db, run, interrupt)
+    ended_ms = now_ms()
+    duration_ms: int | None = None
+    if interrupt.create_time is not None:
+        delta_s = (now - interrupt.create_time).total_seconds()
+        duration_ms = max(0, round(delta_s * 1000))
+    await emit_span_end(
+        TraceSpanEnd(
+            id=interrupt.id,
+            run_id=run.id,
+            status=SpanStatus.CANCELLED.value if cancel_run else SpanStatus.OK.value,
+            ended_at_ms=ended_ms,
+            duration_ms=duration_ms,
+            failure_code="interrupt_cancelled" if cancel_run else None,
+            checkpoint_id=interrupt.checkpoint_id,
+            attributes={
+                "interrupt_id": interrupt.id,
+                "kind": str(interrupt.kind),
+                "decision": decision,
+                "state": str(interrupt.state),
+            },
+        )
+    )
     return interrupt
 
 

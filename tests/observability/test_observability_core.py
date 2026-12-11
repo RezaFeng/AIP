@@ -1,0 +1,513 @@
+# -*- coding: utf-8 -*-
+"""Wave 1 可观测性核心单元测试：spec、DbRunTraceObserver、OTLP Noop、trace_id 继承与步骤级分叉。"""
+
+import asyncio
+import json
+from pathlib import Path
+from uuid import uuid4
+
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.core.custom_exception import CustomException
+from app.core.enums.observability import SpanKind, SpanStatus
+from app.core.enums.run import RunState
+from app.core.enums.tool import ToolInvocationState
+from app.core.settings import ObservabilitySettings, RunRuntimeSettings
+import app.models  # noqa: F401
+from app.models.auth import AuditEvent
+from app.models.base import Base
+from app.models.observability import AgentRunSpan
+from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.run import AgentRun
+from app.models.session import AgentSession
+from app.models.tool import ToolInvocation
+from app.services.harness.graph import (
+    build_readonly_checkpoint_graph,
+    fork_checkpoint_state,
+    open_async_checkpointer,
+)
+from app.services.observability.otel import OtelRunTraceObserver
+from app.services.observability.recorder import (
+    OBSERVABILITY_DB_OBSERVER_NAME,
+    OBSERVABILITY_OTEL_OBSERVER_NAME,
+    DbRunTraceObserver,
+    prune_observability_spans,
+    register_observability_plugins,
+)
+from app.services.observability.spec import (
+    REDACTED_PLACEHOLDER,
+    build_otel_span_attributes,
+    format_sanitized_jsonl_line,
+    percentile_ms,
+    redact_observability_value,
+    safe_rate,
+)
+from app.services.runs.hooks import (
+    TraceSpanEnd,
+    TraceSpanStart,
+    emit_span_end,
+    emit_span_start,
+    flush_trace_observers,
+    new_span_id,
+    new_trace_id,
+    now_ms,
+    register_run_trace_observer,
+    unregister_run_trace_observer,
+)
+from app.services.runs.lifecycle import create_run
+from app.services.sessions.service import fork_run_step_to_session
+
+
+async def _make_session_factory(tmp_path: Path) -> tuple[async_sessionmaker, object]:
+    db_file = tmp_path / "obs_test.sqlite"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    return async_sessionmaker(engine, expire_on_commit=False), engine
+
+
+def test_spec_redaction_and_metrics() -> None:
+    payload = {
+        "authorization": "Bearer super-secret-jwt-token",
+        "api_key": "sk-1234567890abcdef1234",
+        "input_tokens": 120,
+        "total_tokens": 250,
+        "note": "use Bearer abcdefgh12345678 and sk-abcdefghijklmnop",
+        "nested": {"password": "p@ss", "ok": "hello"},
+    }
+    redacted = redact_observability_value(payload)
+    assert redacted["authorization"] == REDACTED_PLACEHOLDER
+    assert redacted["api_key"] == REDACTED_PLACEHOLDER
+    assert redacted["input_tokens"] == 120
+    assert redacted["total_tokens"] == 250
+    assert "abcdefgh12345678" not in redacted["note"]
+    assert "sk-abcdefghijklmnop" not in redacted["note"]
+    assert redacted["nested"]["password"] == REDACTED_PLACEHOLDER
+    assert redacted["nested"]["ok"] == "hello"
+
+    line = format_sanitized_jsonl_line(payload)
+    parsed = json.loads(line)
+    assert parsed["api_key"] == REDACTED_PLACEHOLDER
+    assert parsed["total_tokens"] == 250
+
+    assert percentile_ms([], 95) is None
+    assert percentile_ms([100], 95) == 100.0
+    assert percentile_ms([10, 20, 30, 40, 50], 50) == 30.0
+    assert percentile_ms([10, 20, 30, 40, 50], 95) == 48.0
+    assert safe_rate(3, 0) == 0.0
+    assert safe_rate(1, 4) == 0.25
+
+
+def test_spec_otel_attributes_capture_content_toggle() -> None:
+    span_data = {
+        "span_kind": SpanKind.MODEL.value,
+        "name": "model.step.1",
+        "run_id": "run-1",
+        "session_id": "sess-1",
+        "owner_id": 7,
+        "model_name": "gpt-4o",
+        "input_tokens": 100,
+        "output_tokens": 50,
+        "cached_input_tokens": 20,
+        "reasoning_tokens": 10,
+        "total_tokens": 150,
+        "ttft_ms": 180,
+        "attributes": {
+            "prompt": "secret user prompt",
+            "api_key": "sk-secret1234567890",
+            "finish_reason": "stop",
+        },
+    }
+    no_content = build_otel_span_attributes(span_data, capture_content=False)
+    assert no_content["gen_ai.operation.name"] == "chat"
+    assert no_content["openinference.span.kind"] == "LLM"
+    assert no_content["gen_ai.usage.input_tokens"] == 100
+    assert no_content["gen_ai.usage.cache_read.input_tokens"] == 20
+    assert no_content["gen_ai.usage.reasoning_tokens"] == 10
+    assert no_content["ypoint.attr.finish_reason"] == "stop"
+    assert "ypoint.attr.prompt" not in no_content
+    assert "ypoint.attr.api_key" not in no_content
+
+    with_content = build_otel_span_attributes(span_data, capture_content=True)
+    assert with_content["ypoint.attr.prompt"] == "secret user prompt"
+
+
+def test_db_observer_persistence_fail_open_and_prune(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        sessions, engine = await _make_session_factory(tmp_path)
+        try:
+            observer = DbRunTraceObserver(sessions, enabled=True)
+            rec_id = str(uuid4())
+            trace_id = new_trace_id()
+            span_id = new_span_id()
+            started = now_ms() - 500
+            await observer.on_span_start(
+                TraceSpanStart(
+                    id=rec_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    run_id="run-obs-1",
+                    owner_id=1,
+                    span_kind=SpanKind.MODEL.value,
+                    name="model.step.1",
+                    step_index=1,
+                    started_at_ms=started,
+                    attributes={"authorization": "Bearer topsecret12345", "context_tokens": 512},
+                )
+            )
+            await observer.on_span_end(
+                TraceSpanEnd(
+                    id=rec_id,
+                    run_id="run-obs-1",
+                    status=SpanStatus.ERROR.value,
+                    ended_at_ms=started + 250,
+                    duration_ms=250,
+                    failure_code="model_error",
+                    ttft_ms=80,
+                    input_tokens=100,
+                    output_tokens=20,
+                    total_tokens=120,
+                    attributes={"finish_reason": "error"},
+                )
+            )
+            # Checkpoint-only follow-up update must NOT overwrite status=error
+            await observer.on_span_end(
+                TraceSpanEnd(
+                    id=rec_id,
+                    run_id="run-obs-1",
+                    checkpoint_id="cp-step-1",
+                    forkable=True,
+                )
+            )
+
+            async with sessions() as db:
+                row = await db.get(AgentRunSpan, rec_id)
+                assert row is not None
+                assert row.status == SpanStatus.ERROR.value
+                assert row.duration_ms == 250
+                assert row.ttft_ms == 80
+                assert row.total_tokens == 120
+                assert row.checkpoint_id == "cp-step-1"
+                assert row.forkable is True
+                assert row.attributes["authorization"] == REDACTED_PLACEHOLDER
+                assert row.attributes["context_tokens"] == 512
+                assert row.attributes["finish_reason"] == "error"
+
+            # Add an expired span (120 days old) and verify pruning
+            old_id = str(uuid4())
+            await observer.on_span_start(
+                TraceSpanStart(
+                    id=old_id,
+                    trace_id=trace_id,
+                    span_id=new_span_id(),
+                    run_id="run-old",
+                    owner_id=1,
+                    span_kind=SpanKind.RUN.value,
+                    name="agent.run",
+                    started_at_ms=now_ms() - 120 * 86400 * 1000,
+                )
+            )
+            pruned = await prune_observability_spans(sessions, retention_days=90)
+            assert pruned == 1
+            async with sessions() as db:
+                assert await db.get(AgentRunSpan, old_id) is None
+                assert await db.get(AgentRunSpan, rec_id) is not None
+
+            # Verify fail-open hook dispatch even when an observer raises
+            class _BrokenObserver:
+                async def on_span_start(self, span: TraceSpanStart) -> None:
+                    raise RuntimeError("boom start")
+
+                async def on_span_end(self, span: TraceSpanEnd) -> None:
+                    raise RuntimeError("boom end")
+
+                async def flush(self) -> None:
+                    raise RuntimeError("boom flush")
+
+            register_run_trace_observer("broken_test_observer", _BrokenObserver())
+            try:
+                await emit_span_start(
+                    TraceSpanStart(
+                        id=str(uuid4()),
+                        trace_id=trace_id,
+                        span_id=new_span_id(),
+                        run_id="run-fail-open",
+                        owner_id=1,
+                        span_kind=SpanKind.TOOL.value,
+                        name="demo",
+                        started_at_ms=now_ms(),
+                    )
+                )
+                await emit_span_end(
+                    TraceSpanEnd(
+                        id=str(uuid4()),
+                        run_id="run-fail-open",
+                        status=SpanStatus.OK.value,
+                        ended_at_ms=now_ms(),
+                    )
+                )
+                await flush_trace_observers()
+            finally:
+                unregister_run_trace_observer("broken_test_observer")
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_otel_observer_noop_and_plugin_registration(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        sessions, engine = await _make_session_factory(tmp_path)
+        try:
+            obs = OtelRunTraceObserver(ObservabilitySettings(enabled=True, otlp_endpoint=""))
+            assert obs.is_enabled is False
+            await obs.on_span_start(
+                TraceSpanStart(
+                    id=str(uuid4()),
+                    trace_id=new_trace_id(),
+                    span_id=new_span_id(),
+                    run_id="r1",
+                    owner_id=1,
+                    span_kind=SpanKind.RUN.value,
+                    name="agent.run",
+                    started_at_ms=now_ms(),
+                )
+            )
+            await obs.on_span_end(
+                TraceSpanEnd(id=str(uuid4()), run_id="r1", status=SpanStatus.OK.value, ended_at_ms=now_ms())
+            )
+            await obs.flush()
+
+            register_observability_plugins(sessions, settings=ObservabilitySettings(enabled=True))
+            register_observability_plugins(sessions, settings=ObservabilitySettings(enabled=False))
+            unregister_run_trace_observer(OBSERVABILITY_DB_OBSERVER_NAME)
+            unregister_run_trace_observer(OBSERVABILITY_OTEL_OBSERVER_NAME)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_trace_id_inheritance_on_child_runs(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        sessions, engine = await _make_session_factory(tmp_path)
+        try:
+            async with sessions.begin() as db:
+                parent = await create_run(db, owner_id=1, input_text="parent task")
+                assert parent.trace_id is not None and len(parent.trace_id) == 32
+                child = await create_run(db, owner_id=1, parent_run_id=parent.id, input_text="child task")
+                assert child.trace_id == parent.trace_id
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_fork_checkpoint_state_intermediate_and_step_fork(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        sessions, engine = await _make_session_factory(tmp_path)
+        cp_path = tmp_path / "checkpoints.sqlite"
+        run_settings = RunRuntimeSettings(checkpoint_backend="sqlite", checkpoint_sqlite_path=cp_path)
+        try:
+            source_thread_id = str(uuid4())
+            source_run_id = str(uuid4())
+            # Seed a non-terminal checkpoint where model emitted a tool_call (so next=("action",))
+            async with open_async_checkpointer(cp_path, settings=run_settings) as saver:
+                graph = build_readonly_checkpoint_graph(saver)
+                cfg = {
+                    "configurable": {"thread_id": source_thread_id},
+                    "metadata": {"run_id": source_run_id},
+                }
+                # Seed step 1: user message + AI answer + tool result + trailing incomplete AI tool call
+                updated = await graph.aupdate_state(
+                    cfg,
+                    {
+                        "messages": [
+                            HumanMessage(content="analyze sales"),
+                            AIMessage(content="First step summary"),
+                            AIMessage(
+                                content="",
+                                tool_calls=[{"id": "call_1", "name": "calc", "args": {"x": 1}}],
+                            ),
+                        ],
+                        "summary": "prior summary",
+                        "active_skill_state": {"run_id": source_run_id, "allowed_tools": None},
+                        "deferred_tool_selection": {"run_id": source_run_id, "names": []},
+                    },
+                    as_node="action",
+                )
+                step_cp_id = updated["configurable"]["checkpoint_id"]
+
+            # Default allow_intermediate=False rejects non-terminal checkpoint (next=("model",))
+            with pytest.raises(ValueError):
+                await fork_checkpoint_state(
+                    source_thread_id,
+                    step_cp_id,
+                    str(uuid4()),
+                    expected_run_id=source_run_id,
+                    settings=run_settings,
+                )
+
+            # allow_intermediate=True clones cleanly and drops trailing incomplete tool-calling AIMessage
+            new_thread_id = str(uuid4())
+            seeded_cp, forked_msgs = await fork_checkpoint_state(
+                source_thread_id,
+                step_cp_id,
+                new_thread_id,
+                expected_run_id=source_run_id,
+                allow_intermediate=True,
+                settings=run_settings,
+            )
+            assert seeded_cp is not None
+            assert len(forked_msgs) == 2
+            assert isinstance(forked_msgs[-1], AIMessage)
+            assert forked_msgs[-1].content == "First step summary"
+            assert not forked_msgs[-1].tool_calls
+
+            # Now test fork_run_step_to_session end-to-end
+            async with sessions.begin() as db:
+                provider = ProviderConnection(
+                    name="TestProvider",
+                    name_key="testprovider",
+                    kind="openai_chat",
+                    base_url="https://example.invalid/v1",
+                    creator_id=1,
+                    status=1,
+                )
+                db.add(provider)
+                await db.flush()
+                model = ModelCatalog(
+                    provider_id=provider.id,
+                    external_id="gpt-test",
+                    display_name="GPT Test",
+                    verified_capabilities=["text"],
+                    context_window=32000,
+                    max_output_tokens=4096,
+                    creator_id=1,
+                    status=1,
+                )
+                db.add(model)
+                await db.flush()
+
+                source_session = AgentSession(
+                    id=str(uuid4()),
+                    owner_id=1,
+                    agent_id=None,
+                    thread_id=source_thread_id,
+                    model_id=model.id,
+                    title="Sales Analysis",
+                    archived=False,
+                    version=1,
+                )
+                db.add(source_session)
+                await db.flush()
+
+                run = await create_run(
+                    db,
+                    owner_id=1,
+                    model_id=model.id,
+                    session_id=source_session.id,
+                    thread_id=source_thread_id,
+                    agent_system_prompt="You are helpful",
+                    agent_max_output_tokens=1024,
+                    input_text="analyze sales",
+                )
+                # Align checkpoint metadata run_id with actual run.id
+                source_run_id = run.id
+                run.state = RunState.COMPLETED
+
+            async with open_async_checkpointer(cp_path, settings=run_settings) as saver:
+                graph = build_readonly_checkpoint_graph(saver)
+                updated2 = await graph.aupdate_state(
+                    {"configurable": {"thread_id": source_thread_id}, "metadata": {"run_id": source_run_id}},
+                    {
+                        "messages": [
+                            HumanMessage(content="analyze sales"),
+                            AIMessage(content="Step 1 partial answer"),
+                            ToolMessage(content="tool ok", tool_call_id="call_1", name="calc"),
+                            AIMessage(content="Step 2 clean answer"),
+                        ],
+                        "summary": "",
+                        "active_skill_state": {},
+                        "deferred_tool_selection": {},
+                    },
+                    as_node="action",
+                )
+                step_cp_id_2 = updated2["configurable"]["checkpoint_id"]
+
+            # Non-owner is rejected with 404
+            async with sessions() as db:
+                with pytest.raises(CustomException) as exc_info:
+                    await fork_run_step_to_session(
+                        db,
+                        source_run_id,
+                        step_cp_id_2,
+                        "idem-1",
+                        owner_id=999,
+                        run_settings=run_settings,
+                    )
+                assert exc_info.value.status_code == 404
+
+            # Owner succeeds and idempotency works
+            async with sessions() as db:
+                branch_out, created = await fork_run_step_to_session(
+                    db,
+                    source_run_id,
+                    step_cp_id_2,
+                    "idem-step-1",
+                    owner_id=1,
+                    step_label="Step 2",
+                    run_settings=run_settings,
+                )
+                assert created is True
+                assert branch_out.source_run_id == source_run_id
+                assert "Step 2" in branch_out.title
+
+                branch_again, created_again = await fork_run_step_to_session(
+                    db,
+                    source_run_id,
+                    step_cp_id_2,
+                    "idem-step-1",
+                    owner_id=1,
+                    step_label="Step 2",
+                    run_settings=run_settings,
+                )
+                assert created_again is False
+                assert branch_again.id == branch_out.id
+
+                audit_row = await db.scalar(
+                    select(AuditEvent).where(AuditEvent.action == "session.step_branched", AuditEvent.actor_id == 1)
+                )
+                assert audit_row is not None
+                assert audit_row.subject_hash is not None
+
+            # Unverified write invocation blocks step fork with 409
+            async with sessions.begin() as db:
+                db.add(
+                    ToolInvocation(
+                        run_id=source_run_id,
+                        call_id=str(uuid4()),
+                        state=ToolInvocationState.UNKNOWN,
+                        arguments_hash="abc",
+                        is_deleted=0,
+                        status=1,
+                    )
+                )
+            async with sessions() as db:
+                with pytest.raises(CustomException) as exc_info:
+                    await fork_run_step_to_session(
+                        db,
+                        source_run_id,
+                        step_cp_id_2,
+                        "idem-step-2",
+                        owner_id=1,
+                        run_settings=run_settings,
+                    )
+                assert exc_info.value.status_code == 409
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())

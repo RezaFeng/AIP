@@ -255,6 +255,11 @@ async def create_run(
         if active_run is not None:
             raise RunConflictError("同一检查点线程已有未结束的运行")
     now = shanghai_now(naive=True)
+    trace_id: str | None = None
+    if parent_run_id is not None:
+        trace_id = await db.scalar(select(AgentRun.trace_id).where(AgentRun.id == parent_run_id))
+    if not trace_id:
+        trace_id = uuid4().hex
     run = AgentRun(
         id=str(uuid4()),
         owner_id=owner_id,
@@ -263,6 +268,7 @@ async def create_run(
         thread_id=thread_id or str(uuid4()),
         session_id=session_id,
         parent_run_id=parent_run_id,
+        trace_id=trace_id,
         trigger_source=normalized_trigger_source,
         display_name=display_name[:128] if display_name else None,
         agent_config_version=agent_config_version,

@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 from contextlib import suppress
-from uuid import uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -874,6 +874,158 @@ async def create_session_branch(
     )
     db.add(branch)
     audit(db, "session.branched", actor_id=owner_id, target_id=source.agent_id, subject=branch_id)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise branch_conflict("分支创建标识已被使用") from None
+    await db.refresh(branch)
+    return await serialize_session_out(db, branch, agent=agent, run_settings=run_settings), True
+
+
+async def fork_run_step_to_session(
+    db: AsyncSession,
+    run_id: str,
+    checkpoint_id: str,
+    idempotency_key: str,
+    owner_id: int,
+    *,
+    step_label: str | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+) -> tuple[SessionOut, bool]:
+    """从单次主运行的任意中间或终态步骤检查点分叉出独立新会话（严格仅限所有者）。"""
+    clean_cp = (checkpoint_id or "").strip()
+    if not clean_cp or len(clean_cp) > 128:
+        raise branch_conflict("无效的步骤检查点标识")
+    run = await db.get(AgentRun, run_id)
+    if run is None or run.owner_id != owner_id or run.is_deleted != 0 or not run.session_id or run.parent_run_id is not None:
+        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="来源运行不存在")
+    source = await get_visible_session(db, run.session_id, owner_id)
+    await lock_branch_source(db, source)
+    try:
+        branch_uuid = UUID(idempotency_key)
+    except ValueError:
+        branch_uuid = uuid5(NAMESPACE_URL, f"yp-step-fork:{owner_id}:{run_id}:{clean_cp}:{idempotency_key}")
+    branch_id = str(branch_uuid)
+    existing = await db.get(AgentSession, branch_id, with_for_update=True)
+    if existing is not None:
+        if (
+            existing.owner_id,
+            existing.source_session_id,
+            existing.source_run_id,
+            existing.source_checkpoint_id,
+            existing.is_deleted,
+        ) != (owner_id, source.id, run.id, clean_cp, 0):
+            raise branch_conflict("分支创建标识已被使用")
+        return await serialize_session_out(db, existing, run_settings=run_settings), False
+
+    agent: AgentConfig | None = None
+    if source.agent_id is not None:
+        agent = await db.get(AgentConfig, source.agent_id)
+        if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_invoke_agent(db, source.agent_id, owner_id):
+            raise branch_conflict("来源智能体已不可用")
+        if run.agent_config_version != agent.version or run.model_id is None:
+            raise branch_conflict("来源运行的智能体配置版本已失效")
+    target_model_id = run.model_id
+    await validate_session_model(db, agent, target_model_id, run_settings=run_settings)
+
+    cutoff = await db.scalar(
+        select(AgentRunMessage.id).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER)
+    )
+    if cutoff is None:
+        raise branch_conflict("来源运行缺少用户输入记录，无法分叉")
+    inherited = list(
+        await db.scalar(
+            select(AgentSession.branch_messages).where(AgentSession.id == source.id, AgentSession.owner_id == source.owner_id)
+        )
+        or []
+    )
+    prior_rows = (
+        await db.execute(
+            select(AgentRun.id, AgentRun.state)
+            .join(AgentRunMessage, AgentRunMessage.run_id == AgentRun.id)
+            .where(
+                AgentRun.session_id == source.id,
+                AgentRun.owner_id == source.owner_id,
+                AgentRun.parent_run_id.is_(None),
+                AgentRunMessage.role == MessageRole.USER,
+                AgentRunMessage.id < cutoff,
+            )
+            .order_by(AgentRunMessage.id)
+            .limit(MAX_HANDOFF_TURNS + 1),
+        )
+    ).all()
+    if len(inherited) // 2 + len(prior_rows) + 1 > MAX_HANDOFF_TURNS:
+        raise branch_conflict("来源历史超过可完整继承的轮数")
+    check_ids = [row.id for row in prior_rows] + [run.id]
+    if await has_unverified_write_invocations(db, check_ids):
+        raise branch_conflict("来源历史包含结果未知的外部操作，无法安全创建分支")
+
+    new_thread_id = str(uuid4())
+    try:
+        seeded_checkpoint_id, forked_messages = await fork_checkpoint_state(
+            run.thread_id,
+            clean_cp,
+            new_thread_id,
+            expected_run_id=run.id,
+            allow_intermediate=True,
+            settings=run_settings,
+        )
+    except Exception as exc:
+        raise branch_conflict("无法读取或克隆来源步骤检查点，请确认检查点可用且无未决中断") from exc
+
+    history = list(inherited)
+    prior_ids = [row.id for row in prior_rows]
+    if prior_ids:
+        prior_msgs = list(
+            await db.scalars(
+                select(AgentRunMessage)
+                .where(
+                    AgentRunMessage.run_id.in_(prior_ids),
+                    AgentRunMessage.owner_id == source.owner_id,
+                    AgentRunMessage.is_deleted == 0,
+                )
+                .order_by(AgentRunMessage.id)
+            )
+        )
+        for row in prior_msgs:
+            history.append({"id": str(uuid4()), "role": row.role, "content": row.content})
+    current_user_msg = await db.scalar(
+        select(AgentRunMessage).where(
+            AgentRunMessage.run_id == run.id,
+            AgentRunMessage.owner_id == source.owner_id,
+            AgentRunMessage.role == MessageRole.USER,
+            AgentRunMessage.is_deleted == 0,
+        )
+    )
+    if current_user_msg is not None:
+        history.append({"id": str(uuid4()), "role": MessageRole.USER.value, "content": current_user_msg.content})
+    if forked_messages:
+        last_msg = forked_messages[-1]
+        if getattr(last_msg, "type", None) == "ai" and not getattr(last_msg, "tool_calls", None):
+            raw_text = getattr(last_msg, "text", None)
+            if not isinstance(raw_text, str):
+                raw_text = last_msg.content if isinstance(getattr(last_msg, "content", None), str) else ""
+            if raw_text.strip():
+                history.append({"id": str(uuid4()), "role": MessageRole.ASSISTANT.value, "content": raw_text})
+
+    clean_label = (step_label or "").strip()
+    title = f"{source.title[:100]} · {clean_label[:22]}" if clean_label else f"{source.title[:120]} · 步骤分支"
+    branch = AgentSession(
+        id=branch_id,
+        thread_id=new_thread_id,
+        agent_id=source.agent_id,
+        owner_id=owner_id,
+        model_id=target_model_id,
+        title=title[:128],
+        source_session_id=source.id,
+        source_checkpoint_id=clean_cp,
+        source_run_id=run.id,
+        committed_checkpoint_id=seeded_checkpoint_id,
+        branch_messages=history,
+    )
+    db.add(branch)
+    audit(db, "session.step_branched", actor_id=owner_id, target_id=source.agent_id, subject=branch_id)
     try:
         await db.commit()
     except IntegrityError:

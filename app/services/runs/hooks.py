@@ -1,7 +1,10 @@
+import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
+from uuid import uuid4
 
+from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
@@ -99,6 +102,76 @@ class CheckpointPointerStore(Protocol):
     ) -> bool | None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class TraceSpanStart:
+    id: str
+    trace_id: str
+    span_id: str
+    run_id: str
+    owner_id: int
+    span_kind: str
+    name: str
+    started_at_ms: int
+    parent_span_id: str | None = None
+    parent_run_id: str | None = None
+    session_id: str | None = None
+    agent_id: int | None = None
+    automation_id: str | None = None
+    step_index: int | None = None
+    model_id: int | None = None
+    provider_id: int | None = None
+    model_name: str | None = None
+    tool_call_id: str | None = None
+    call_kind: str | None = None
+    checkpoint_id: str | None = None
+    forkable: bool = False
+    start_event_seq: int | None = None
+    attributes: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TraceSpanEnd:
+    id: str
+    run_id: str
+    status: str | None = None
+    ended_at_ms: int | None = None
+    duration_ms: int | None = None
+    failure_code: str | None = None
+    ttft_ms: int | None = None
+    model_id: int | None = None
+    provider_id: int | None = None
+    model_name: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    total_tokens: int | None = None
+    checkpoint_id: str | None = None
+    forkable: bool | None = None
+    end_event_seq: int | None = None
+    attributes: dict[str, Any] | None = None
+
+
+class RunTraceObserver(Protocol):
+    async def on_span_start(self, span: TraceSpanStart) -> None: ...
+
+    async def on_span_end(self, span: TraceSpanEnd) -> None: ...
+
+    async def flush(self) -> None: ...
+
+
+def new_trace_id() -> str:
+    return uuid4().hex
+
+
+def new_span_id() -> str:
+    return uuid4().hex[:16]
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
 _RUN_CLAIM_GUARDS: dict[str, RunClaimGuard] = {}
 _RUN_STATE_LISTENERS: dict[str, RunStateListener] = {}
 _RUN_DISPATCH_FILTERS: dict[str, RunDispatchFilter] = {}
@@ -109,6 +182,7 @@ _RUN_COMPLETION_GUARDS: dict[str, RunCompletionGuard] = {}
 _RUN_COMPLETION_HOOKS: dict[str, RunCompletionHook] = {}
 _RUN_CONTEXT_PROVIDERS: dict[str, RunContextProvider] = {}
 _CHECKPOINT_POINTER_STORES: dict[str, CheckpointPointerStore] = {}
+_RUN_TRACE_OBSERVERS: dict[str, RunTraceObserver] = {}
 
 
 def register_run_claim_guard(name: str, guard: RunClaimGuard) -> None:
@@ -244,3 +318,49 @@ async def validate_checkpoint_thread_owner(
         if verdict is not None:
             return verdict
     return None
+
+
+def register_run_trace_observer(name: str, observer: RunTraceObserver) -> None:
+    _RUN_TRACE_OBSERVERS[name] = observer
+
+
+def unregister_run_trace_observer(name: str) -> None:
+    _RUN_TRACE_OBSERVERS.pop(name, None)
+
+
+def iter_run_trace_observers() -> tuple[RunTraceObserver, ...]:
+    return tuple(_RUN_TRACE_OBSERVERS.values())
+
+
+async def emit_span_start(span: TraceSpanStart) -> None:
+    for observer in iter_run_trace_observers():
+        try:
+            await observer.on_span_start(span)
+        except Exception as exc:
+            logger.warning(
+                "追踪观察器 on_span_start 异常（已降级放行）run_id={} span_id={} err={}",
+                span.run_id,
+                span.span_id,
+                type(exc).__name__,
+            )
+
+
+async def emit_span_end(span: TraceSpanEnd) -> None:
+    for observer in iter_run_trace_observers():
+        try:
+            await observer.on_span_end(span)
+        except Exception as exc:
+            logger.warning(
+                "追踪观察器 on_span_end 异常（已降级放行）run_id={} span_record_id={} err={}",
+                span.run_id,
+                span.id,
+                type(exc).__name__,
+            )
+
+
+async def flush_trace_observers() -> None:
+    for observer in iter_run_trace_observers():
+        try:
+            await observer.flush()
+        except Exception as exc:
+            logger.warning("追踪观察器 flush 异常（已降级放行）err={}", type(exc).__name__)

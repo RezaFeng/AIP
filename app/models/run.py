@@ -36,6 +36,7 @@ class AgentRun(CustomBaseModel):
     agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="关联智能体 ID")
     session_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联会话 ID")
     parent_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="发起委派的父运行 ID")
+    trace_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True, comment="W3C 分布式追踪 Trace ID（主子运行自动继承）")
     trigger_source: Mapped[str] = mapped_column(
         String(16),
         nullable=False,

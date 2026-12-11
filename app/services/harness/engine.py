@@ -5,6 +5,7 @@ from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
+from uuid import uuid4
 
 from httpx import TimeoutException as HttpTimeoutError
 from langchain_core.exceptions import ContextOverflowError
@@ -19,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
+from app.core.enums.observability import SpanKind, SpanStatus
 from app.core.enums.run import (
     RunEventType,
     RunModelFailureReason,
@@ -85,9 +87,16 @@ from app.services.runs.events import (
 )
 from app.services.runs.hooks import (
     RunContextUnavailableError,
+    TraceSpanEnd,
+    TraceSpanStart,
+    emit_span_end,
+    emit_span_start,
     iter_run_access_guards,
     iter_run_completion_guards,
     iter_run_context_providers,
+    new_span_id,
+    new_trace_id,
+    now_ms,
     read_committed_checkpoint,
     write_committed_checkpoint,
 )
@@ -153,6 +162,14 @@ class RunExecutionContext:
     summary_model: BaseChatModel | None = None
     context_messages: list[BaseMessage] = field(default_factory=list)
     deadline: float | None = None
+    run_span_record_id: str = field(default_factory=lambda: str(uuid4()))
+    run_started_ms: int = field(default_factory=now_ms)
+    run_span_ended: bool = False
+    step_counter: int = 0
+    latest_model_span_id: str | None = None
+    latest_model_usage: dict[str, Any] | None = None
+    latest_model_duration_ms: int | None = None
+    pending_tool_span_ids: list[str] = field(default_factory=list)
 
     @property
     def run_id(self) -> str:
@@ -528,6 +545,12 @@ async def prepare_run_context(
         session_id=run.session_id,
         agent_id=run.agent_id,
         provider_id=catalog_model.provider_id if catalog_model is not None else None,
+        trace_id=run.trace_id or new_trace_id(),
+        root_span_id=new_span_id(),
+        parent_run_id=run.parent_run_id,
+        automation_id=run.automation_id,
+        model_id=run.model_id,
+        model_name=catalog_model.display_name if catalog_model is not None else None,
         budgets=RunBudgets(
             tool_timeout_seconds=run.tool_timeout_seconds,
             model_timeout_seconds=run.model_timeout_seconds,
@@ -784,6 +807,8 @@ async def stream_graph_events(
     flush_interval_ms: int = 50,
     flush_max_chars: int = 1024,
     redis_enabled: bool = False,
+    on_node_update: Callable[[str, str | None, int | None], Awaitable[None]] | None = None,
+    consume_model_metrics: Callable[[], tuple[dict[str, Any] | None, int | None]] | None = None,
 ) -> None:
     buffer = RunEventBuffer(
         sessions,
@@ -811,9 +836,33 @@ async def stream_graph_events(
                 next_task = None
                 break
             next_task = None
-            if mode == "updates" and isinstance(payload, dict) and "model" in payload and segment_id is not None:
-                await buffer.commit_segment(finish_segment_id=segment_id)
-                segment_id = None
+            if mode == "updates" and isinstance(payload, dict):
+                cp_id: str | None = None
+                if on_node_update is not None and any(k in payload for k in ("model", "control", "action")):
+                    with suppress(Exception):
+                        snap = await runtime.state()
+                        if snap is not None and isinstance(getattr(snap, "config", None), Mapping):
+                            raw_cp = snap.config.get("configurable", {}).get("checkpoint_id")
+                            if isinstance(raw_cp, str) and raw_cp:
+                                cp_id = raw_cp
+                if "model" in payload:
+                    usage_info, dur_ms = consume_model_metrics() if consume_model_metrics is not None else (None, None)
+                    last_seq: int | None = None
+                    if segment_id is not None:
+                        last_seq = await buffer.commit_segment(
+                            finish_segment_id=segment_id,
+                            ts_ms=now_ms(),
+                            duration_ms=dur_ms,
+                            usage=usage_info,
+                            checkpoint_id=cp_id,
+                        )
+                        segment_id = None
+                    if on_node_update is not None:
+                        await on_node_update("model", cp_id, last_seq)
+                elif "control" in payload and on_node_update is not None:
+                    await on_node_update("control", cp_id, None)
+                elif "action" in payload and on_node_update is not None:
+                    await on_node_update("action", cp_id, None)
             if mode != "messages":
                 continue
             message, metadata = payload
@@ -825,7 +874,7 @@ async def stream_graph_events(
             if segment_id != identity:
                 await buffer.commit_segment()
                 async with sessions.begin() as db:
-                    event = await append_model_boundary(db, run_id, lease_token, identity)
+                    event = await append_model_boundary(db, run_id, lease_token, identity, ts_ms=now_ms())
                 await notify_run_event(run_id, event.sequence, redis_enabled=redis_enabled)
                 buffer.start_segment(identity, anchor_seq=event.sequence)
                 segment_id = identity
@@ -899,6 +948,44 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
     )
 
 
+def _run_span_status_for(run: AgentRun | None) -> str:
+    if run is None:
+        return SpanStatus.ERROR.value
+    if run.state == RunState.COMPLETED:
+        return SpanStatus.OK.value
+    if run.state == RunState.INTERRUPTED:
+        return SpanStatus.INTERRUPTED.value
+    if run.state == RunState.CANCELLED:
+        return SpanStatus.CANCELLED.value
+    return SpanStatus.ERROR.value
+
+
+async def _emit_run_span_end(ctx: RunExecutionContext, result_run: AgentRun | None) -> None:
+    if ctx.run_span_ended:
+        return
+    ctx.run_span_ended = True
+    ended = now_ms()
+    await emit_span_end(
+        TraceSpanEnd(
+            id=ctx.run_span_record_id,
+            run_id=ctx.run_id,
+            status=_run_span_status_for(result_run),
+            ended_at_ms=ended,
+            duration_ms=max(0, ended - ctx.run_started_ms),
+            failure_code=result_run.failure_code if result_run is not None else None,
+            checkpoint_id=result_run.checkpoint_id if result_run is not None else None,
+            forkable=bool(
+                result_run is not None
+                and result_run.state == RunState.COMPLETED
+                and result_run.checkpoint_id
+                and ctx.run.session_id is not None
+                and ctx.run.parent_run_id is None
+            ),
+            total_tokens=result_run.reported_total_tokens if result_run is not None else None,
+        )
+    )
+
+
 async def _await_stream(
     ctx: RunExecutionContext,
     runtime: HarnessRuntimeAdapter,
@@ -906,6 +993,43 @@ async def _await_stream(
     *,
     lease_watcher: LeaseWatcher | None = None,
 ) -> None:
+    is_forkable_run = ctx.run.session_id is not None and ctx.run.parent_run_id is None
+
+    def _consume_model_metrics() -> tuple[dict[str, Any] | None, int | None]:
+        usage = ctx.latest_model_usage
+        dur = ctx.latest_model_duration_ms
+        ctx.latest_model_usage = None
+        ctx.latest_model_duration_ms = None
+        return usage, dur
+
+    async def _on_node_update(node_name: str, cp_id: str | None, end_seq: int | None) -> None:
+        if node_name == "model" and ctx.latest_model_span_id is not None:
+            span_rec_id = ctx.latest_model_span_id
+            ctx.latest_model_span_id = None
+            if cp_id is not None or end_seq is not None:
+                await emit_span_end(
+                    TraceSpanEnd(
+                        id=span_rec_id,
+                        run_id=ctx.run_id,
+                        checkpoint_id=cp_id,
+                        forkable=bool(is_forkable_run and cp_id is not None),
+                        end_event_seq=end_seq,
+                    )
+                )
+        elif node_name in ("control", "action") and ctx.pending_tool_span_ids:
+            span_ids = list(ctx.pending_tool_span_ids)
+            ctx.pending_tool_span_ids.clear()
+            if cp_id is not None:
+                for span_rec_id in span_ids:
+                    await emit_span_end(
+                        TraceSpanEnd(
+                            id=span_rec_id,
+                            run_id=ctx.run_id,
+                            checkpoint_id=cp_id,
+                            forkable=bool(is_forkable_run),
+                        )
+                    )
+
     task = asyncio.create_task(
         stream_graph_events(
             runtime,
@@ -918,6 +1042,8 @@ async def _await_stream(
             flush_interval_ms=ctx.settings.run.stream_flush_interval_ms,
             flush_max_chars=ctx.settings.run.stream_flush_max_chars,
             redis_enabled=ctx.settings.run.redis_enabled,
+            on_node_update=_on_node_update,
+            consume_model_metrics=_consume_model_metrics,
         )
     )
     if lease_watcher is None:
@@ -1092,6 +1218,29 @@ async def execute_text_run(
         if checkpointer is not None
         else open_async_checkpointer(checkpoint_path, settings=ctx.context.settings.run)
     )
+    await emit_span_start(
+        TraceSpanStart(
+            id=ctx.run_span_record_id,
+            trace_id=ctx.context.trace_id,
+            span_id=ctx.context.root_span_id or new_span_id(),
+            run_id=ctx.run_id,
+            parent_run_id=ctx.run.parent_run_id,
+            session_id=ctx.run.session_id,
+            owner_id=ctx.run.owner_id,
+            agent_id=ctx.run.agent_id,
+            automation_id=ctx.run.automation_id,
+            span_kind=SpanKind.SUBAGENT.value if ctx.run.parent_run_id is not None else SpanKind.RUN.value,
+            name=ctx.run.display_name or ("subagent.run" if ctx.run.parent_run_id is not None else "agent.run"),
+            model_id=ctx.run.model_id,
+            provider_id=ctx.context.provider_id,
+            model_name=ctx.context.model_name,
+            started_at_ms=ctx.run_started_ms,
+            attributes={
+                "trigger_source": ctx.run.trigger_source,
+                "resume": ctx.resume,
+            },
+        )
+    )
     try:
         async with checkpointer_cm as active_checkpointer:
             scheduler = HarnessToolScheduler(
@@ -1101,15 +1250,28 @@ async def execute_text_run(
                 interrupt_on=ctx.interrupt_on,
                 session_allowed_names=ctx.session_allowed_names,
                 resuming_call_ids=ctx.original_calls,
+                on_tool_span=ctx.pending_tool_span_ids.append,
             )
 
+            def _on_model_span_finished(span_record_id: str, detailed: dict[str, Any], duration_ms: int) -> None:
+                ctx.latest_model_span_id = span_record_id
+                ctx.latest_model_usage = {
+                    k: v
+                    for k, v in detailed.items()
+                    if v is not None
+                }
+                ctx.latest_model_duration_ms = duration_ms
+
             async def call_model(prepared, runnable_config):
+                ctx.step_counter += 1
                 return await invoke_step_model(
                     model=ctx.model,
                     context=ctx.context,
                     sessions=ctx.sessions,
                     prepared=prepared,
                     runnable_config=runnable_config,
+                    step_index=ctx.step_counter,
+                    on_span_finished=_on_model_span_finished,
                 )
 
             async def summarize_step_history(messages: list[BaseMessage]) -> str:
@@ -1167,13 +1329,19 @@ async def execute_text_run(
 
             prepared = await reconcile_checkpoint(ctx, runtime)
             if isinstance(prepared, AgentRun):
+                await _emit_run_span_end(ctx, prepared)
                 return prepared
             outcome = await run_loop(ctx, runtime, prepared, lease_watcher=lease_watcher)
             if isinstance(outcome, AgentRun):
+                await _emit_run_span_end(ctx, outcome)
                 return outcome
-            return await finalize_run(ctx, outcome)
+            final_run = await finalize_run(ctx, outcome)
+            await _emit_run_span_end(ctx, final_run)
+            return final_run
     except (Exception, asyncio.CancelledError) as exc:
-        return await handle_execution_exception(ctx, exc)
+        settled = await handle_execution_exception(ctx, exc)
+        await _emit_run_span_end(ctx, settled)
+        return settled
     finally:
         if isinstance(ctx.resolve_tools, RunSessionCloseAware):
             with suppress(Exception):

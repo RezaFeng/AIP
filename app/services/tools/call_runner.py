@@ -2,10 +2,10 @@ import asyncio
 import hashlib
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from typing import Any
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from langchain_core.messages import ToolMessage
 from langchain_core.runnables.config import merge_configs, var_child_runnable_config
@@ -15,6 +15,7 @@ from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.enums.observability import SpanKind, SpanStatus
 from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType, call_failure_message
 from app.core.enums.skill import SkillActivityPhase
 from app.core.enums.tool import ToolEffect, ToolInvocationState
@@ -23,6 +24,15 @@ from app.models.run import AgentRun, AgentRunEvent
 from app.models.tool import ToolInvocation
 from app.services.agents.access import can_access_run_agent
 from app.services.runs.events import append_tool_event
+from app.services.runs.hooks import (
+    TraceSpanEnd,
+    TraceSpanStart,
+    emit_span_end,
+    emit_span_start,
+    new_span_id,
+    new_trace_id,
+    now_ms,
+)
 from app.services.tools.approval import denied_in_run
 from app.services.runs.lifecycle import RunConflictError, reserve_tool_call
 from app.services.runs.streaming.bus import notify_run_event
@@ -116,6 +126,10 @@ async def execute_governed_tool_call(
     action_batch_size: int,
     control_plane: bool,
     task_id: str | None = None,
+    trace_id: str | None = None,
+    parent_span_id: str | None = None,
+    step_index: int | None = None,
+    on_tool_span: Callable[[str], None] | None = None,
 ) -> ToolMessage:
     tool_name = call["name"]
     spec = tool_specs.get(tool_name)
@@ -141,6 +155,10 @@ async def execute_governed_tool_call(
             action_batch_size=action_batch_size,
             control_plane=control_plane,
             task_id=task_id,
+            trace_id=trace_id,
+            parent_span_id=parent_span_id,
+            step_index=step_index,
+            on_tool_span=on_tool_span,
         )
 
     is_unknown_or_unbound = tool_name not in allowed_names or (
@@ -189,6 +207,10 @@ async def _execute_authorized_call(
     action_batch_size: int,
     control_plane: bool,
     task_id: str | None = None,
+    trace_id: str | None = None,
+    parent_span_id: str | None = None,
+    step_index: int | None = None,
+    on_tool_span: Callable[[str], None] | None = None,
 ) -> ToolMessage:
     tool_name = call["name"]
     call_id = call["id"]
@@ -257,7 +279,15 @@ async def _execute_authorized_call(
     call_kind = spec.call_kind if spec is not None else RunCallKind.TOOL
     display_name = (spec.display_name or tool_name) if spec is not None else tool_name
     exec_started = time.perf_counter()
+    started_at_ms = now_ms()
     owner_id = 0
+    resolved_trace_id = trace_id or ""
+    run_parent_id: str | None = None
+    run_session_id: str | None = None
+    run_agent_id: int | None = None
+    run_automation_id: str | None = None
+    start_event_seq: int | None = None
+    tool_span_record_id = str(uuid4())
 
     async with sessions.begin() as db:
         run = await db.get(AgentRun, run_id)
@@ -278,6 +308,11 @@ async def _execute_authorized_call(
         if run is None or not await can_access_run_agent(db, run.agent_id, run.owner_id):
             raise PermissionError("运行授权已失效")
         owner_id = run.owner_id
+        resolved_trace_id = resolved_trace_id or run.trace_id or new_trace_id()
+        run_parent_id = run.parent_run_id
+        run_session_id = run.session_id
+        run_agent_id = run.agent_id
+        run_automation_id = run.automation_id
         active_run_verified = (
             await ToolContext(sessions, run.id, run.owner_id, lease_token, settings=settings).check_active(
                 db,
@@ -368,7 +403,7 @@ async def _execute_authorized_call(
         )
         input_preview, input_truncated = build_tool_event_preview(redacted_args)
         if existing_started is None:
-            await append_tool_event(
+            started_evt = await append_tool_event(
                 db,
                 run_id,
                 lease_token,
@@ -382,9 +417,39 @@ async def _execute_authorized_call(
                 action_summary=action_summary,
                 input_preview=input_preview,
                 input_truncated=input_truncated,
+                ts_ms=started_at_ms,
             )
+            start_event_seq = started_evt.sequence
     if existing_started is None:
         await notify_run_event(run_id, redis_enabled=settings.run.redis_enabled)
+    await emit_span_start(
+        TraceSpanStart(
+            id=tool_span_record_id,
+            trace_id=resolved_trace_id or new_trace_id(),
+            span_id=new_span_id(),
+            parent_span_id=parent_span_id,
+            run_id=run_id,
+            parent_run_id=run_parent_id,
+            session_id=run_session_id,
+            owner_id=owner_id,
+            agent_id=run_agent_id,
+            automation_id=run_automation_id,
+            span_kind=SpanKind.TOOL.value,
+            name=tool_name,
+            step_index=step_index,
+            tool_call_id=tool_call_id,
+            call_kind=call_kind.value if isinstance(call_kind, RunCallKind) else str(call_kind),
+            start_event_seq=start_event_seq,
+            started_at_ms=started_at_ms,
+            attributes={
+                "display_name": display_name,
+                "call_kind": call_kind.value if isinstance(call_kind, RunCallKind) else str(call_kind),
+                "action_summary": action_summary,
+            },
+        )
+    )
+    if on_tool_span is not None:
+        on_tool_span(tool_span_record_id)
 
     try:
         tool_runtime = ToolInvocationRuntime(
@@ -445,9 +510,12 @@ async def _execute_authorized_call(
             else (call_failure_message(effective_failure) if effective_failure else None)
         )
         err_output_preview, err_output_truncated = build_tool_event_preview(err_preview_source)
+        err_ended_ms = now_ms()
+        err_duration_ms = round((time.perf_counter() - exec_started) * 1000)
+        err_end_seq: int | None = None
         with suppress(RunConflictError):
             async with sessions.begin() as db:
-                await append_tool_event(
+                err_evt = await append_tool_event(
                     db,
                     run_id,
                     lease_token,
@@ -462,8 +530,27 @@ async def _execute_authorized_call(
                     action_summary=action_summary,
                     output_preview=err_output_preview,
                     output_truncated=err_output_truncated,
+                    ts_ms=err_ended_ms,
+                    duration_ms=err_duration_ms,
                 )
+                err_end_seq = err_evt.sequence
         await notify_run_event(run_id, redis_enabled=settings.run.redis_enabled)
+        await emit_span_end(
+            TraceSpanEnd(
+                id=tool_span_record_id,
+                run_id=run_id,
+                status=SpanStatus.OK.value if confirmed_success else SpanStatus.ERROR.value,
+                ended_at_ms=err_ended_ms,
+                duration_ms=err_duration_ms,
+                failure_code=effective_failure.value if isinstance(effective_failure, RunCallFailure) else effective_failure,
+                end_event_seq=err_end_seq,
+                attributes={
+                    "display_name": display_name,
+                    "call_kind": call_kind.value if isinstance(call_kind, RunCallKind) else str(call_kind),
+                    "succeeded": confirmed_success,
+                },
+            )
+        )
         if spec is not None:
             record_tool_execution_metric(
                 tool_name=tool_name,
@@ -471,7 +558,7 @@ async def _execute_authorized_call(
                 call_kind=call_kind,
                 effect=spec.effect,
                 succeeded=confirmed_success,
-                duration_ms=(time.perf_counter() - exec_started) * 1000,
+                duration_ms=err_duration_ms,
                 owner_id=owner_id,
             )
         if not isinstance(exc, Exception):
@@ -506,10 +593,20 @@ async def _execute_authorized_call(
     )
     result_artifact_id = extract_stored_result_artifact_id(result.content)
     output_preview, output_truncated = build_tool_event_preview(result.content)
+    done_ended_ms = now_ms()
+    done_duration_ms = round((time.perf_counter() - exec_started) * 1000)
+    done_failure = (
+        RunCallFailure.RESULT_UNKNOWN
+        if result_unknown
+        else tool_result_failure(result.content)
+        if event_type == RunEventType.TOOL_FAILED
+        else None
+    )
+    done_end_seq: int | None = None
     async with sessions.begin() as db:
         if spec is not None and spec.on_result is not None:
             await spec.on_result(db, None, tool_call_id, result)
-        await append_tool_event(
+        done_evt = await append_tool_event(
             db,
             run_id,
             lease_token,
@@ -524,14 +621,11 @@ async def _execute_authorized_call(
             output_preview=output_preview,
             output_truncated=output_truncated,
             result_artifact_id=result_artifact_id,
-            failure_code=(
-                RunCallFailure.RESULT_UNKNOWN
-                if result_unknown
-                else tool_result_failure(result.content)
-                if event_type == RunEventType.TOOL_FAILED
-                else None
-            ),
+            failure_code=done_failure,
+            ts_ms=done_ended_ms,
+            duration_ms=done_duration_ms,
         )
+        done_end_seq = done_evt.sequence
         if invocation_id is not None:
             invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run_id, ToolInvocation.call_id == invocation_id))
             if invocation is not None:
@@ -550,14 +644,31 @@ async def _execute_authorized_call(
                     else None
                 )
     await notify_run_event(run_id, redis_enabled=settings.run.redis_enabled)
+    succeeded = event_type == RunEventType.TOOL_COMPLETED
+    await emit_span_end(
+        TraceSpanEnd(
+            id=tool_span_record_id,
+            run_id=run_id,
+            status=SpanStatus.OK.value if succeeded else SpanStatus.ERROR.value,
+            ended_at_ms=done_ended_ms,
+            duration_ms=done_duration_ms,
+            failure_code=done_failure.value if isinstance(done_failure, RunCallFailure) else done_failure,
+            end_event_seq=done_end_seq,
+            attributes={
+                "display_name": display_name,
+                "call_kind": call_kind.value if isinstance(call_kind, RunCallKind) else str(call_kind),
+                "succeeded": succeeded,
+            },
+        )
+    )
     if spec is not None:
         record_tool_execution_metric(
             tool_name=tool_name,
             tool_kind=spec.tool_kind,
             call_kind=call_kind,
             effect=spec.effect,
-            succeeded=event_type == RunEventType.TOOL_COMPLETED,
-            duration_ms=(time.perf_counter() - exec_started) * 1000,
+            succeeded=succeeded,
+            duration_ms=done_duration_ms,
             owner_id=owner_id,
         )
     return result

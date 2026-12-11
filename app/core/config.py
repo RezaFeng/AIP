@@ -16,6 +16,7 @@ from app.core.settings import (
     AutomationSettings,
     CodeSandboxSettings,
     McpSettings,
+    ObservabilitySettings,
     RunRuntimeSettings,
     ScriptSandboxSettings,
     WorkerSettings,
@@ -277,6 +278,14 @@ class BaseConfig(BaseSettings):
     AUTOMATION_MAX_CONCURRENT_RUNS: int = Field(default=3, ge=1, le=32, description="fresh 模式下单条自动化允许的最大并行运行数", examples=[3])
     AUTOMATION_DISPATCH_RETENTION_DAYS: int = Field(default=90, ge=1, le=3650, description="自动化触发审计记录保留天数", examples=[90])
 
+    OBSERVABILITY_ENABLED: bool = Field(default=True, description="是否启用智能体运行 Span 可观测性采集", examples=[True])
+    OBSERVABILITY_RETENTION_DAYS: int = Field(default=90, ge=1, le=3650, description="运行追踪 Span 记录保留天数", examples=[90])
+    OBSERVABILITY_OTLP_ENDPOINT: str = Field(default="", description="可选 OTLP/HTTP 追踪导出端点 URL，留空则仅落库", examples=[""])
+    OBSERVABILITY_OTLP_HEADERS: str = Field(default="", description="可选 OTLP/HTTP 请求头（逗号分隔 key=value）", examples=[""])
+    OBSERVABILITY_OTLP_SERVICE_NAME: str = Field(default="y-point", min_length=1, description="OTLP 上报服务名称", examples=["y-point"])
+    OBSERVABILITY_OTLP_CAPTURE_CONTENT: bool = Field(default=False, description="是否允许在 OTLP Span 中附带脱敏正文内容", examples=[False])
+    OBSERVABILITY_OTLP_TIMEOUT_SECONDS: int = Field(default=10, ge=1, le=120, description="OTLP/HTTP 导出超时秒数", examples=[10])
+
     @field_validator("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", mode="before")
     @classmethod
     def normalize_optional_model_timeout(cls, value):
@@ -513,6 +522,17 @@ class BaseConfig(BaseSettings):
             dispatch_retention_days=self.AUTOMATION_DISPATCH_RETENTION_DAYS,
         )
 
+    def to_observability_settings(self) -> ObservabilitySettings:
+        return ObservabilitySettings(
+            enabled=self.OBSERVABILITY_ENABLED,
+            retention_days=self.OBSERVABILITY_RETENTION_DAYS,
+            otlp_endpoint=self.OBSERVABILITY_OTLP_ENDPOINT,
+            otlp_headers=self.OBSERVABILITY_OTLP_HEADERS,
+            otlp_service_name=self.OBSERVABILITY_OTLP_SERVICE_NAME,
+            otlp_capture_content=self.OBSERVABILITY_OTLP_CAPTURE_CONTENT,
+            otlp_timeout_seconds=self.OBSERVABILITY_OTLP_TIMEOUT_SECONDS,
+        )
+
     def to_app_settings(self) -> AppSettings:
         return AppSettings(
             run=self.to_run_runtime_settings(),
@@ -522,6 +542,7 @@ class BaseConfig(BaseSettings):
             mcp=self.to_mcp_settings(),
             worker=self.to_worker_settings(),
             automation=self.to_automation_settings(),
+            observability=self.to_observability_settings(),
         )
 
 

@@ -393,6 +393,7 @@ def test_services_organized_into_domain_subpackages() -> None:
         "automations",
         "harness",
         "mcp",
+        "observability",
         "providers",
         "runs",
         "sandbox",
@@ -880,6 +881,43 @@ def test_automations_stays_pure_and_encapsulated() -> None:
             if module_name == "app.models.automation" or module_name.startswith("app.models.automation."):
                 model_violations.append(f"{rel}:{lineno} -> {module_name}")
     assert not model_violations, "app.models.automation 仅允许在 app/services/automations/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
+
+
+def test_observability_stays_pure_and_encapsulated() -> None:
+    obs_dir = APP_ROOT / "services" / "observability"
+    subdirs = [p.name for p in obs_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/observability/ 禁止子目录: {subdirs}"
+    _assert_empty_init(obs_dir / "__init__.py")
+    files = {p.name for p in obs_dir.glob("*.py")}
+    allowed = {"__init__.py", "spec.py", "recorder.py", "otel.py", "replay.py", "metrics.py"}
+    required = {"__init__.py", "spec.py", "recorder.py", "otel.py"}
+    assert required <= files, f"app/services/observability/ 缺少核心模块: {required - files}"
+    assert files <= allowed, f"app/services/observability/ 存在未登记模块: {files - allowed}"
+
+    spec_path = obs_dir / "spec.py"
+    spec_forbidden = ("sqlalchemy", "app.models", "app.services")
+    spec_hits = [
+        f"app/services/observability/spec.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(spec_path)
+        if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in spec_forbidden)
+    ]
+    assert not spec_hits, "app/services/observability/spec.py 必须保持零数据库与零跨服务依赖:\n" + "\n".join(spec_hits)
+
+    model_violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        parts = rel.parts
+        if len(parts) >= 3 and parts[1] == "models":
+            continue
+        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "observability":
+            continue
+        for lineno, module_name in _imported_modules(path):
+            if module_name == "app.models.observability" or module_name.startswith("app.models.observability."):
+                model_violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not model_violations, "app.models.observability 仅允许在 app/services/observability/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
+
+    for domain in ("runs", "harness", "tools", "worker"):
+        _assert_no_forbidden_imports(APP_ROOT / "services" / domain, ("app.services.observability",))
 
 
 def test_base_config_and_app_settings_defaults_match() -> None:
