@@ -12,7 +12,7 @@ export default defineConfig({
     alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },
   },
   server: {
-    host: '127.0.0.1',
+    host: '0.0.0.0',
     port: 5180,
     // WSL 访问 Windows 盘（/mnt/*）时收不到文件变更事件，需轮询。
     // 轮询会逐个 stat 文件并占用事件循环，排除构建产物与预览运行时资源，否则静态资源传输被拖慢数倍。
