@@ -1,8 +1,8 @@
 import { Suspense, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
-import { Breadcrumb, Button, Drawer, Dropdown, Layout, Menu, Spin, Tooltip, type MenuProps } from "antd";
+import { Badge, Breadcrumb, Button, Drawer, Dropdown, Layout, Menu, Spin, Tooltip, type MenuProps } from "antd";
 import { ChevronDown, ChevronRight, Menu as MenuIcon, PanelLeftClose, PanelLeftOpen, UserRound, X } from "lucide-react";
 import { BrowserRouter, Link, useLocation, useNavigate, useNavigationType, useRoutes, type NavigateOptions } from "react-router-dom";
-import type { User } from "@/lib/api";
+import { getAutomationInboxSummary, type User } from "@/lib/api";
 import { useThemePreference } from "@/ThemeProvider";
 import { useMediaMatch } from "@/hooks/useMediaMatch";
 import { accountDestinations, appRoutes, currentRoute, navigationGroups, routeBreadcrumbs } from "./app-routes";
@@ -25,10 +25,11 @@ function Brand({ collapsed = false, go }: { collapsed?: boolean; go: () => void 
   </Link>;
 }
 
-function Navigation({ collapsed = false, user, selected, go }: {
+function Navigation({ collapsed = false, user, selected, automationBadge = 0, go }: {
   collapsed?: boolean;
   user: User;
   selected?: string;
+  automationBadge?: number;
   go: (to: string) => void;
 }) {
   const items: MenuProps["items"] = navigationGroups(user).map(({ label, destinations }) => ({
@@ -39,8 +40,15 @@ function Navigation({ collapsed = false, user, selected, go }: {
       key: path,
       title,
       icon: <Icon size={18} aria-hidden />,
-      label: <Link tabIndex={-1} to={path} aria-current={selected === path ? "location" : undefined}
-        onClick={event => followLink(event, () => go(path))}>{title}</Link>,
+      label: (
+        <Link tabIndex={-1} to={path} aria-current={selected === path ? "location" : undefined}
+          onClick={event => followLink(event, () => go(path))}>
+          <span>{title}</span>
+          {path === "/automations" && automationBadge > 0 && !collapsed && (
+            <Badge count={automationBadge} size="small" style={{ marginLeft: 8 }} />
+          )}
+        </Link>
+      ),
     })),
   }));
 
@@ -101,6 +109,7 @@ function WorkspaceLayout({ user, onSignOut }: AppShellProps) {
   const [collapsePreference, setCollapsePreference] = useState<boolean>();
   const [drawerLocation, setDrawerLocation] = useState<string>();
   const [page, setPage] = useState<LocatedPage>();
+  const [automationBadge, setAutomationBadge] = useState(0);
   const content = useRef<HTMLElement>(null);
   const collapsed = collapsePreference ?? compact;
   const drawerOpen = isMobile && drawerLocation === location.key;
@@ -114,6 +123,14 @@ function WorkspaceLayout({ user, onSignOut }: AppShellProps) {
   useEffect(() => {
     if (!isMobile) setDrawerLocation(undefined);
   }, [isMobile]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    getAutomationInboxSummary(controller.signal)
+      .then((summary) => setAutomationBadge(summary.waiting_approval_count + summary.unread_count))
+      .catch(() => {});
+    return () => controller.abort();
+  }, [location.pathname, user.id]);
 
   useLayoutEffect(() => {
     if (navigationType !== "POP") window.scrollTo(0, 0);
@@ -135,7 +152,7 @@ function WorkspaceLayout({ user, onSignOut }: AppShellProps) {
       <a className="skip-link" href="#main-content" onClick={event => followLink(event, () => content.current?.focus({ preventScroll: true }))}>跳转到主内容</a>
       {!isMobile && <Sider className="app-sider" width="var(--yp-nav-width)" collapsedWidth="var(--yp-nav-collapsed-width)" collapsed={collapsed} trigger={null}>
         <Brand collapsed={collapsed} go={() => go("/agents")} />
-        <Navigation collapsed={collapsed} user={user} selected={selected} go={go} />
+        <Navigation collapsed={collapsed} user={user} selected={selected} automationBadge={automationBadge} go={go} />
       </Sider>}
       <Layout className="app-main">
         <Header className="app-header">
@@ -167,7 +184,7 @@ function WorkspaceLayout({ user, onSignOut }: AppShellProps) {
         open={drawerOpen} onClose={closeDrawer} closable={false} aria-label="导航"
         title={<Brand go={() => go("/agents")} />}
         extra={<Button className="nav-toggle" type="text" aria-label="关闭导航" icon={<X size={19} />} onClick={closeDrawer} />}>
-        <Navigation user={user} selected={selected} go={go} />
+        <Navigation user={user} selected={selected} automationBadge={automationBadge} go={go} />
       </Drawer>}
     </Layout>
   );

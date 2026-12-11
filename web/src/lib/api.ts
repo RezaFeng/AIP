@@ -1734,3 +1734,271 @@ export const getToolResultPage = (id: string, sha256: string, offset = 0, signal
 
 export const listRunArtifacts = (id: string): Promise<(MessageArtifact & { id: string; sha256: string })[]> =>
   request(`/runs/${encodeURIComponent(id)}/artifacts`);
+
+// --- Automations ---
+
+export type AutomationTriggerType = "once" | "cron" | "interval" | "webhook";
+export type AutomationState = "active" | "paused" | "completed";
+export type AutomationSessionMode = "fresh" | "reuse";
+export type AutomationApprovalPolicy = "wait_approval" | "deny_unapproved" | "auto_approve";
+export type AutomationPauseReason = "manual" | "consecutive_failures" | "agent_deleted" | "owner_inactive";
+export type AutomationDispatchSource = "schedule" | "manual" | "webhook";
+export type AutomationDispatchState =
+  | "dispatched"
+  | "running"
+  | "waiting_approval"
+  | "completed"
+  | "failed"
+  | "skipped"
+  | "missed"
+  | "cancelled";
+export type WebhookAuthMode = "bearer_token" | "hmac_sha256";
+
+export type AutomationStandingGrantTool = {
+  tool_id?: number | null;
+  connection_id?: number | null;
+  remote_name?: string | null;
+  name: string;
+};
+
+export type AutomationStandingGrants = {
+  mode: string;
+  version: number;
+  tools: AutomationStandingGrantTool[];
+};
+
+export type AutomationWebhookConfig = {
+  webhook_key: string;
+  callback_path: string;
+  auth_mode: WebhookAuthMode;
+  header_name: string;
+  secret_hint?: string | null;
+  has_secret: boolean;
+};
+
+export type AutomationItem = {
+  id: string;
+  owner_id: number;
+  name: string;
+  description?: string | null;
+  prompt: string;
+  agent_id?: number | null;
+  agent_name?: string | null;
+  model_id?: number | null;
+  trigger_type: AutomationTriggerType;
+  trigger_config: Record<string, unknown>;
+  schedule_summary: string;
+  timezone: string;
+  session_mode: AutomationSessionMode;
+  dedicated_session_id?: string | null;
+  source_session_id?: string | null;
+  approval_policy: AutomationApprovalPolicy;
+  standing_grants: AutomationStandingGrants;
+  max_model_calls?: number | null;
+  max_tool_calls?: number | null;
+  max_total_tokens?: number | null;
+  state: AutomationState;
+  pause_reason?: AutomationPauseReason | null;
+  consecutive_failures: number;
+  next_run_at?: string | null;
+  last_triggered_at?: string | null;
+  last_dispatch_status?: AutomationDispatchState | null;
+  webhook?: AutomationWebhookConfig | null;
+  unread_count: number;
+  waiting_approval_count: number;
+  version: number;
+  create_time: string;
+  update_time: string;
+};
+
+export type AutomationCreateResult = AutomationItem & {
+  webhook_secret?: string | null;
+};
+
+export type AutomationPage = {
+  items: AutomationItem[];
+  total: number;
+  page: number;
+  page_size: number;
+};
+
+export type AutomationCreatePayload = {
+  name: string;
+  description?: string | null;
+  prompt: string;
+  agent_id?: number | null;
+  model_id?: number | null;
+  trigger_type: AutomationTriggerType;
+  trigger_config: Record<string, unknown>;
+  timezone?: string;
+  session_mode?: AutomationSessionMode;
+  approval_policy?: AutomationApprovalPolicy;
+  max_model_calls?: number | null;
+  max_tool_calls?: number | null;
+  max_total_tokens?: number | null;
+  source_session_id?: string | null;
+};
+
+export type AutomationUpdatePayload = Partial<Omit<AutomationCreatePayload, "source_session_id">>;
+
+export type AutomationSchedulePreview = {
+  valid: boolean;
+  schedule_summary: string;
+  next_runs: string[];
+  error?: string | null;
+};
+
+export type AutomationDispatchItem = {
+  id: string;
+  automation_id: string;
+  automation_name: string;
+  trigger_source: AutomationDispatchSource;
+  scheduled_at?: string | null;
+  triggered_at: string;
+  finished_at?: string | null;
+  dispatch_state: AutomationDispatchState;
+  reason_code?: string | null;
+  error_message?: string | null;
+  session_id?: string | null;
+  run_id?: string | null;
+  result_summary?: string | null;
+  is_read: boolean;
+};
+
+export type AutomationDispatchPage = {
+  items: AutomationDispatchItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  unread_count: number;
+  waiting_approval_count: number;
+  failed_count: number;
+};
+
+export type AutomationInboxSummary = {
+  unread_count: number;
+  waiting_approval_count: number;
+  active_automation_count: number;
+};
+
+export type WebhookSecretRotateResult = {
+  webhook: AutomationWebhookConfig;
+  webhook_secret: string;
+  version: number;
+};
+
+export const listAutomations = (
+  params?: { state?: AutomationState; trigger_type?: AutomationTriggerType; q?: string; page?: number; page_size?: number },
+  signal?: AbortSignal,
+): Promise<AutomationPage> => {
+  const query = new URLSearchParams();
+  if (params?.state) query.set("state", params.state);
+  if (params?.trigger_type) query.set("trigger_type", params.trigger_type);
+  if (params?.q?.trim()) query.set("q", params.q.trim());
+  if (params?.page) query.set("page", String(params.page));
+  if (params?.page_size) query.set("page_size", String(params.page_size));
+  const qs = query.toString();
+  return request(`/automations${qs ? `?${qs}` : ""}`, { signal });
+};
+
+export const getAutomation = (id: string, signal?: AbortSignal): Promise<AutomationItem> =>
+  request(`/automations/${encodeURIComponent(id)}`, { signal });
+
+export const createAutomation = (payload: AutomationCreatePayload): Promise<AutomationCreateResult> =>
+  request("/automations", { method: "POST", body: JSON.stringify(payload) });
+
+export const updateAutomation = (
+  id: string,
+  version: number,
+  payload: AutomationUpdatePayload,
+): Promise<AutomationItem> =>
+  request(`/automations/${encodeURIComponent(id)}/update`, {
+    method: "POST",
+    headers: ifMatchHeader(version),
+    body: JSON.stringify(payload),
+  });
+
+export const pauseAutomation = (id: string, version: number): Promise<AutomationItem> =>
+  request(`/automations/${encodeURIComponent(id)}/pause`, {
+    method: "POST",
+    headers: ifMatchHeader(version),
+  });
+
+export const resumeAutomation = (id: string, version: number): Promise<AutomationItem> =>
+  request(`/automations/${encodeURIComponent(id)}/resume`, {
+    method: "POST",
+    headers: ifMatchHeader(version),
+  });
+
+export const deleteAutomation = (id: string, version: number): Promise<void> =>
+  request(`/automations/${encodeURIComponent(id)}/delete`, {
+    method: "POST",
+    headers: ifMatchHeader(version),
+  });
+
+export const triggerAutomationNow = (id: string, idempotencyKey: string): Promise<AutomationDispatchItem> =>
+  request(`/automations/${encodeURIComponent(id)}/trigger`, {
+    method: "POST",
+    headers: { "Idempotency-Key": idempotencyKey },
+  });
+
+export const previewAutomationSchedule = (payload: {
+  trigger_type: AutomationTriggerType;
+  trigger_config: Record<string, unknown>;
+  timezone: string;
+  count?: number;
+}): Promise<AutomationSchedulePreview> =>
+  request("/automations/schedule-preview", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const rotateAutomationWebhookSecret = (id: string, version: number): Promise<WebhookSecretRotateResult> =>
+  request(`/automations/${encodeURIComponent(id)}/webhook/rotate-secret`, {
+    method: "POST",
+    headers: ifMatchHeader(version),
+  });
+
+export const revokeAutomationStandingGrants = (
+  id: string,
+  grantsVersion: number,
+  toolId?: number | null,
+): Promise<AutomationItem> =>
+  request(`/automations/${encodeURIComponent(id)}/standing-grants/revoke`, {
+    method: "POST",
+    headers: ifMatchHeader(grantsVersion),
+    body: JSON.stringify({ tool_id: toolId ?? null }),
+  });
+
+export const listAutomationDispatches = (
+  id: string,
+  params?: { page?: number; page_size?: number },
+  signal?: AbortSignal,
+): Promise<AutomationDispatchPage> => {
+  const query = new URLSearchParams();
+  if (params?.page) query.set("page", String(params.page));
+  if (params?.page_size) query.set("page_size", String(params.page_size));
+  const qs = query.toString();
+  return request(`/automations/${encodeURIComponent(id)}/dispatches${qs ? `?${qs}` : ""}`, { signal });
+};
+
+export const listAutomationInbox = (
+  params?: { filter?: "all" | "unread" | "waiting_approval" | "failed"; page?: number; page_size?: number },
+  signal?: AbortSignal,
+): Promise<AutomationDispatchPage> => {
+  const query = new URLSearchParams();
+  if (params?.filter) query.set("filter", params.filter);
+  if (params?.page) query.set("page", String(params.page));
+  if (params?.page_size) query.set("page_size", String(params.page_size));
+  const qs = query.toString();
+  return request(`/automations/inbox${qs ? `?${qs}` : ""}`, { signal });
+};
+
+export const getAutomationInboxSummary = (signal?: AbortSignal): Promise<AutomationInboxSummary> =>
+  request("/automations/inbox/summary", { signal });
+
+export const markAutomationDispatchRead = (dispatchId: string): Promise<void> =>
+  request(`/automations/dispatches/${encodeURIComponent(dispatchId)}/read`, { method: "POST" });
+
+export const markAllAutomationInboxRead = (): Promise<void> =>
+  request("/automations/inbox/read-all", { method: "POST" });

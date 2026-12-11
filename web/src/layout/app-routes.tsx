@@ -2,6 +2,7 @@ import { lazy, type ReactNode } from "react";
 import {
   Bot,
   BookOpen,
+  Clock,
   Database,
   MessageSquareText,
   Plug,
@@ -16,6 +17,8 @@ import { agentDirectoryHref, resourceDirectoryHref, type PageLocation } from "./
 
 const Agents = lazy(() => import("@/features/agents/Agents"));
 const AgentStudio = lazy(() => import("@/features/agents/AgentStudio"));
+const Automations = lazy(() => import("@/features/automations/Automations"));
+const AutomationDetail = lazy(() => import("@/features/automations/AutomationDetail"));
 const ModelCatalog = lazy(() => import("@/features/models/ModelCatalog"));
 const Sessions = lazy(() => import("@/features/sessions/Sessions"));
 const Skills = lazy(() => import("@/features/skills/Skills"));
@@ -68,6 +71,14 @@ const groups: NavigationGroup[] = [
         details: [
           { path: "/agents/new", render: () => <AgentStudio />, title: "新建 Agent" },
           { path: "/agents/:agentId/studio", render: () => <AgentStudio />, title: "Agent Studio" },
+        ],
+      },
+      {
+        label: "自动化",
+        icon: Clock,
+        page: { path: "/automations", render: () => <Automations /> },
+        details: [
+          { path: "/automations/:automationId", render: () => <AutomationDetail />, title: "自动化详情" },
         ],
       },
     ],

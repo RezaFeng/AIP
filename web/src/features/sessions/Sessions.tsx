@@ -196,6 +196,20 @@ export default function Sessions() {
     setMentionedAgents((prev) => prev.filter((item) => item.id !== agentId));
   }, []);
 
+  // Handle ?intent=create_automation entry point from Automations page
+  useEffect(() => {
+    const intentParam = searchParams.get("intent");
+    if (intentParam !== "create_automation") return;
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete("intent");
+    setSearchParams(nextParams, { replace: true });
+    setInputValue((prev) =>
+      prev.trim()
+        ? prev
+        : "帮我创建一个自动化：每天上午 9 点执行，内容是……",
+    );
+  }, [searchParams, setSearchParams]);
+
   // Handle ?mention=<id> entry point from Agents directory / Agent Studio
   useEffect(() => {
     const mentionParam = searchParams.get("mention");

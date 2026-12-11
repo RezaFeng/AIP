@@ -10,6 +10,7 @@ const ALLOWED_ROOT_DIRS = new Set(["components", "features", "hooks", "layout", 
 const ALLOWED_FEATURES = new Set([
   "agents",
   "auth",
+  "automations",
   "models",
   "sessions",
   "skills",

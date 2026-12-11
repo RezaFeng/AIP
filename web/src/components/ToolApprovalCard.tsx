@@ -22,10 +22,12 @@ const scopeLabels: Record<SessionApprovalScope, string> = {
 export default function ToolApprovalCard({
   interrupt,
   busy,
+  scopeLabelOverrides,
   onSubmit,
 }: {
   interrupt: RunInterrupt;
   busy: boolean;
+  scopeLabelOverrides?: Partial<Record<SessionApprovalScope, string>>;
   onSubmit: (payload: {
     decision: InterruptDecision;
     decisions?: InterruptActionDecision[];
@@ -121,7 +123,7 @@ export default function ToolApprovalCard({
               loading={busy}
               onClick={() => void onSubmit({ decision: "approve", scope })}
             >
-              {scope === "once" ? "允许执行" : scopeLabels[scope]}
+              {scope === "once" ? "允许执行" : (scopeLabelOverrides?.[scope] ?? scopeLabels[scope])}
             </Button>
           ))
         )}

@@ -866,6 +866,279 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/automations/schedule-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 校验触发配置并预览未来若干次运行时间 */
+        post: operations["preview_schedule_route_api_v2_automations_schedule_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/automations/inbox/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 读取自动化收件箱未读与待审批角标计数 */
+        get: operations["get_inbox_summary_route_api_v2_automations_inbox_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/automations/inbox": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 分页查询跨全部自动化的站内运行收件箱 */
+        get: operations["list_inbox_route_api_v2_automations_inbox_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/automations/inbox/read-all": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 将当前用户全部自动化收件箱记录标记为已读 */
+        post: operations["mark_all_inbox_read_route_api_v2_automations_inbox_read_all_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/automations/dispatches/{dispatch_id}/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 将单条触发记录标记为已读 */
+        post: operations["mark_dispatch_read_route_api_v2_automations_dispatches__dispatch_id__read_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/automations/webhooks/{webhook_key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Inbound Webhook 外部回调触发入口（异步受理返回 202） */
+        post: operations["inbound_webhook_route_api_v2_automations_webhooks__webhook_key__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/automations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 分页查询当前用户的自动化规则列表 */
+        get: operations["list_automations_route_api_v2_automations_get"];
+        put?: never;
+        /** 创建自动化规则 */
+        post: operations["create_automation_route_api_v2_automations_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/automations/{automation_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看自动化规则详情 */
+        get: operations["get_automation_route_api_v2_automations__automation_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/automations/{automation_id}/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 局部更新自动化规则 */
+        post: operations["update_automation_route_api_v2_automations__automation_id__update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/automations/{automation_id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 暂停自动化规则 */
+        post: operations["pause_automation_route_api_v2_automations__automation_id__pause_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/automations/{automation_id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 恢复启用自动化规则 */
+        post: operations["resume_automation_route_api_v2_automations__automation_id__resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/automations/{automation_id}/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 软删除自动化规则并取消关联活跃运行 */
+        post: operations["delete_automation_route_api_v2_automations__automation_id__delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/automations/{automation_id}/trigger": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 手动立即试跑自动化（不影响原定计划节奏） */
+        post: operations["trigger_automation_route_api_v2_automations__automation_id__trigger_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/automations/{automation_id}/dispatches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 分页查询单条自动化的触发历史时间线 */
+        get: operations["list_automation_dispatches_route_api_v2_automations__automation_id__dispatches_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/automations/{automation_id}/webhook/rotate-secret": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 生成或轮换 Webhook 一次性回调密钥 */
+        post: operations["rotate_webhook_secret_route_api_v2_automations__automation_id__webhook_rotate_secret_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/automations/{automation_id}/standing-grants/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 撤销自动化的全部或指定常驻工具授权 */
+        post: operations["revoke_standing_grants_route_api_v2_automations__automation_id__standing_grants_revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/sessions": {
         parameters: {
             query?: never;
@@ -963,6 +1236,40 @@ export interface paths {
         put?: never;
         /** 在会话中提交新一轮对话运行（支持 JSON 201 或 SSE 流式返回） */
         post: operations["submit_session_run_route_api_v2_sessions__session_id__runs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/sessions/{session_id}/subagents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看会话内按线程聚合的子代理列表 */
+        get: operations["list_session_subagents_route_api_v2_sessions__session_id__subagents_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/sessions/{session_id}/subagents/{thread_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看单个子代理线程的完整多轮执行过程 */
+        get: operations["get_session_subagent_detail_route_api_v2_sessions__session_id__subagents__thread_id__get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3439,6 +3746,1021 @@ export interface components {
              * @example 2026-10-22T02:00:00Z
              */
             created_at: string;
+        };
+        /**
+         * AutomationApprovalPolicy
+         * @description 自动化无人值守工具审批策略。
+         * @enum {string}
+         */
+        AutomationApprovalPolicy: "wait_approval" | "deny_unapproved" | "auto_approve";
+        /**
+         * AutomationCreateIn
+         * @description 创建自动化规则请求体。
+         */
+        AutomationCreateIn: {
+            /**
+             * Name
+             * @description 自动化名称
+             * @example 每日竞品简报
+             */
+            name: string;
+            /**
+             * Description
+             * @description 自动化补充说明
+             * @example 每天上午汇总行业动态并生成报告
+             */
+            description?: string | null;
+            /**
+             * Prompt
+             * @description 触发时下发给目标智能体的执行指令
+             * @example 汇总过去 24 小时的重要更新并输出 Markdown 摘要
+             */
+            prompt: string;
+            /**
+             * Agent Id
+             * @description 目标智能体 ID；留空表示使用平台默认主控智能体
+             * @example null
+             * @example 5
+             */
+            agent_id?: number | null;
+            /**
+             * Model Id
+             * @description 可选模型覆写 ID；留空继承目标智能体默认模型
+             * @example null
+             * @example 2
+             */
+            model_id?: number | null;
+            /**
+             * @description 触发器类型：once / cron / interval / webhook
+             * @example cron
+             */
+            trigger_type: components["schemas"]["AutomationTriggerType"];
+            /**
+             * Trigger Config
+             * @description 触发器配置对象
+             * @example {
+             *       "expression": "0 9 * * 1-5"
+             *     }
+             */
+            trigger_config?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Timezone
+             * @description IANA 时区名称
+             * @default Asia/Shanghai
+             * @example Asia/Shanghai
+             */
+            timezone: string;
+            /**
+             * @description 执行会话模式：fresh 或 reuse
+             * @default fresh
+             * @example fresh
+             */
+            session_mode: components["schemas"]["AutomationSessionMode"];
+            /**
+             * @description 无人值守写操作审批策略：wait_approval / deny_unapproved / auto_approve
+             * @default wait_approval
+             * @example wait_approval
+             */
+            approval_policy: components["schemas"]["AutomationApprovalPolicy"];
+            /**
+             * Max Model Calls
+             * @description 单次运行最大模型调用次数覆写
+             * @example null
+             * @example 20
+             */
+            max_model_calls?: number | null;
+            /**
+             * Max Tool Calls
+             * @description 单次运行最大工具调用次数覆写
+             * @example null
+             * @example 30
+             */
+            max_tool_calls?: number | null;
+            /**
+             * Max Total Tokens
+             * @description 单次运行总 Token 上限覆写
+             * @example null
+             * @example 200000
+             */
+            max_total_tokens?: number | null;
+            /**
+             * Source Session Id
+             * @description 在对话中创建时关联的来源会话 ID
+             * @example null
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            source_session_id?: string | null;
+        };
+        /**
+         * AutomationCreateOut
+         * @description 创建自动化响应（仅创建 Webhook 类型时一次性返回明文密钥）。
+         */
+        AutomationCreateOut: {
+            /**
+             * Id
+             * @description 自动化规则 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            id: string;
+            /**
+             * Owner Id
+             * @description 所属用户 ID
+             * @example 1
+             */
+            owner_id: number;
+            /**
+             * Name
+             * @description 自动化名称
+             * @example 每日竞品简报
+             */
+            name: string;
+            /**
+             * Description
+             * @description 自动化补充说明
+             * @example 每天上午汇总行业动态
+             */
+            description?: string | null;
+            /**
+             * Prompt
+             * @description 执行指令原文
+             * @example 汇总过去 24 小时重要更新
+             */
+            prompt: string;
+            /**
+             * Agent Id
+             * @description 绑定目标智能体 ID；空值表示平台默认主控
+             * @example null
+             * @example 5
+             */
+            agent_id?: number | null;
+            /**
+             * Agent Name
+             * @description 目标智能体可读名称
+             * @example Y-Point 主控助手
+             */
+            agent_name?: string | null;
+            /**
+             * Model Id
+             * @description 可选模型覆写 ID
+             * @example null
+             * @example 2
+             */
+            model_id?: number | null;
+            /**
+             * @description 触发器类型
+             * @example cron
+             */
+            trigger_type: components["schemas"]["AutomationTriggerType"];
+            /**
+             * Trigger Config
+             * @description 规范化触发器配置
+             * @example {
+             *       "expression": "0 9 * * 1-5"
+             *     }
+             */
+            trigger_config: {
+                [key: string]: unknown;
+            };
+            /**
+             * Schedule Summary
+             * @description 面向用户的自然中文调度描述
+             * @example 每个工作日 09:00
+             */
+            schedule_summary: string;
+            /**
+             * Timezone
+             * @description IANA 时区名称
+             * @example Asia/Shanghai
+             */
+            timezone: string;
+            /**
+             * @description 执行会话模式
+             * @example fresh
+             */
+            session_mode: components["schemas"]["AutomationSessionMode"];
+            /**
+             * Dedicated Session Id
+             * @description reuse 模式专属会话 ID
+             * @example null
+             */
+            dedicated_session_id?: string | null;
+            /**
+             * Source Session Id
+             * @description 对话内创建时的来源会话 ID
+             * @example null
+             */
+            source_session_id?: string | null;
+            /**
+             * @description 无人值守审批策略
+             * @example wait_approval
+             */
+            approval_policy: components["schemas"]["AutomationApprovalPolicy"];
+            /**
+             * @description 常驻工具免审批授权摘要
+             * @example {
+             *       "mode": "ask",
+             *       "tools": [],
+             *       "version": 1
+             *     }
+             */
+            standing_grants: components["schemas"]["AutomationStandingGrantsOut"];
+            /**
+             * Max Model Calls
+             * @description 单次运行最大模型调用次数覆写
+             * @example null
+             */
+            max_model_calls?: number | null;
+            /**
+             * Max Tool Calls
+             * @description 单次运行最大工具调用次数覆写
+             * @example null
+             */
+            max_tool_calls?: number | null;
+            /**
+             * Max Total Tokens
+             * @description 单次运行总 Token 上限覆写
+             * @example null
+             */
+            max_total_tokens?: number | null;
+            /**
+             * @description 自动化生命周期状态：active / paused / completed
+             * @example active
+             */
+            state: components["schemas"]["AutomationState"];
+            /**
+             * @description 暂停原因
+             * @example null
+             */
+            pause_reason?: components["schemas"]["AutomationPauseReason"] | null;
+            /**
+             * Consecutive Failures
+             * @description 当前连续失败次数
+             * @example 0
+             */
+            consecutive_failures: number;
+            /**
+             * Next Run At
+             * @description 下次计划触发时间
+             * @example 2026-12-12T09:00:00
+             */
+            next_run_at?: string | null;
+            /**
+             * Last Triggered At
+             * @description 最近一次触发时间
+             * @example 2026-12-11T09:00:00
+             */
+            last_triggered_at?: string | null;
+            /**
+             * @description 最近一次触发状态
+             * @example completed
+             */
+            last_dispatch_status?: components["schemas"]["AutomationDispatchState"] | null;
+            /**
+             * @description Webhook 触发器公开接入配置
+             * @example null
+             */
+            webhook?: components["schemas"]["AutomationWebhookConfigOut"] | null;
+            /**
+             * Unread Count
+             * @description 该自动化下的未读触发记录数
+             * @default 0
+             * @example 0
+             */
+            unread_count: number;
+            /**
+             * Waiting Approval Count
+             * @description 该自动化下的待审批记录数
+             * @default 0
+             * @example 0
+             */
+            waiting_approval_count: number;
+            /**
+             * Version
+             * @description 乐观锁版本号
+             * @example 1
+             */
+            version: number;
+            /**
+             * Create Time
+             * Format: date-time
+             * @description 创建时间
+             * @example 2026-12-11T20:00:00
+             */
+            create_time: string;
+            /**
+             * Update Time
+             * Format: date-time
+             * @description 更新时间
+             * @example 2026-12-11T20:00:00
+             */
+            update_time: string;
+            /**
+             * Webhook Secret
+             * @description 仅创建 Webhook 自动化时一次性返回的明文密钥，后续不再明文展示
+             * @example null
+             * @example ypwh_example_secret_once
+             */
+            webhook_secret?: string | null;
+        };
+        /**
+         * AutomationDispatchOut
+         * @description 单次触发与派发审计记录响应。
+         */
+        AutomationDispatchOut: {
+            /**
+             * Id
+             * @description 触发记录 ID
+             * @example 660e8400-e29b-41d4-a716-446655440000
+             */
+            id: string;
+            /**
+             * Automation Id
+             * @description 所属自动化 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            automation_id: string;
+            /**
+             * Automation Name
+             * @description 所属自动化名称
+             * @example 每日竞品简报
+             */
+            automation_name: string;
+            /**
+             * @description 触发来源：schedule / manual / webhook
+             * @example schedule
+             */
+            trigger_source: components["schemas"]["AutomationDispatchSource"];
+            /**
+             * Scheduled At
+             * @description 计划触发时间
+             * @example 2026-12-11T09:00:00
+             */
+            scheduled_at?: string | null;
+            /**
+             * Triggered At
+             * Format: date-time
+             * @description 实际触发时间
+             * @example 2026-12-11T09:00:01
+             */
+            triggered_at: string;
+            /**
+             * Finished At
+             * @description 关联运行结束时间
+             * @example 2026-12-11T09:00:45
+             */
+            finished_at?: string | null;
+            /**
+             * @description 派发状态
+             * @example completed
+             */
+            dispatch_state: components["schemas"]["AutomationDispatchState"];
+            /**
+             * Reason Code
+             * @description 跳过、未命中或失败原因码
+             * @example null
+             */
+            reason_code?: string | null;
+            /**
+             * Error Message
+             * @description 脱敏错误或跳过说明
+             * @example null
+             */
+            error_message?: string | null;
+            /**
+             * Session Id
+             * @description 关联执行会话 ID
+             * @example 770e8400-e29b-41d4-a716-446655440000
+             */
+            session_id?: string | null;
+            /**
+             * Run Id
+             * @description 关联标准 Run ID
+             * @example 880e8400-e29b-41d4-a716-446655440000
+             */
+            run_id?: string | null;
+            /**
+             * Result Summary
+             * @description 助手最终输出摘要
+             * @example 今日共整理 5 条行业动态...
+             */
+            result_summary?: string | null;
+            /**
+             * Is Read
+             * @description 用户在站内收件箱是否已读
+             * @example false
+             */
+            is_read: boolean;
+        };
+        /**
+         * AutomationDispatchPageOut
+         * @description 触发记录或站内收件箱分页响应。
+         */
+        AutomationDispatchPageOut: {
+            /**
+             * Items
+             * @description 当前页触发记录列表
+             * @example []
+             */
+            items: components["schemas"]["AutomationDispatchOut"][];
+            /**
+             * Total
+             * @description 匹配总数
+             * @example 0
+             */
+            total: number;
+            /**
+             * Page
+             * @description 当前页码
+             * @example 1
+             */
+            page: number;
+            /**
+             * Page Size
+             * @description 每页数量
+             * @example 20
+             */
+            page_size: number;
+            /**
+             * Unread Count
+             * @description 当前用户收件箱未读总数
+             * @default 0
+             * @example 0
+             */
+            unread_count: number;
+            /**
+             * Waiting Approval Count
+             * @description 当前用户待审批触发总数
+             * @default 0
+             * @example 0
+             */
+            waiting_approval_count: number;
+            /**
+             * Failed Count
+             * @description 当前用户未读失败触发总数
+             * @default 0
+             * @example 0
+             */
+            failed_count: number;
+        };
+        /**
+         * AutomationDispatchSource
+         * @description 单次触发记录的来源类型。
+         * @enum {string}
+         */
+        AutomationDispatchSource: "schedule" | "manual" | "webhook";
+        /**
+         * AutomationDispatchState
+         * @description 单次触发记录的生命周期状态。
+         * @enum {string}
+         */
+        AutomationDispatchState: "dispatched" | "running" | "waiting_approval" | "completed" | "failed" | "skipped" | "missed" | "cancelled";
+        /**
+         * AutomationInboxSummaryOut
+         * @description 左侧导航角标使用的轻量收件箱计数响应。
+         */
+        AutomationInboxSummaryOut: {
+            /**
+             * Unread Count
+             * @description 未读触发记录数
+             * @example 2
+             */
+            unread_count: number;
+            /**
+             * Waiting Approval Count
+             * @description 当前待审批记录数
+             * @example 1
+             */
+            waiting_approval_count: number;
+            /**
+             * Active Automation Count
+             * @description 当前启用中的自动化总数
+             * @example 4
+             */
+            active_automation_count: number;
+        };
+        /**
+         * AutomationOut
+         * @description 自动化规则详情与列表条目响应。
+         */
+        AutomationOut: {
+            /**
+             * Id
+             * @description 自动化规则 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            id: string;
+            /**
+             * Owner Id
+             * @description 所属用户 ID
+             * @example 1
+             */
+            owner_id: number;
+            /**
+             * Name
+             * @description 自动化名称
+             * @example 每日竞品简报
+             */
+            name: string;
+            /**
+             * Description
+             * @description 自动化补充说明
+             * @example 每天上午汇总行业动态
+             */
+            description?: string | null;
+            /**
+             * Prompt
+             * @description 执行指令原文
+             * @example 汇总过去 24 小时重要更新
+             */
+            prompt: string;
+            /**
+             * Agent Id
+             * @description 绑定目标智能体 ID；空值表示平台默认主控
+             * @example null
+             * @example 5
+             */
+            agent_id?: number | null;
+            /**
+             * Agent Name
+             * @description 目标智能体可读名称
+             * @example Y-Point 主控助手
+             */
+            agent_name?: string | null;
+            /**
+             * Model Id
+             * @description 可选模型覆写 ID
+             * @example null
+             * @example 2
+             */
+            model_id?: number | null;
+            /**
+             * @description 触发器类型
+             * @example cron
+             */
+            trigger_type: components["schemas"]["AutomationTriggerType"];
+            /**
+             * Trigger Config
+             * @description 规范化触发器配置
+             * @example {
+             *       "expression": "0 9 * * 1-5"
+             *     }
+             */
+            trigger_config: {
+                [key: string]: unknown;
+            };
+            /**
+             * Schedule Summary
+             * @description 面向用户的自然中文调度描述
+             * @example 每个工作日 09:00
+             */
+            schedule_summary: string;
+            /**
+             * Timezone
+             * @description IANA 时区名称
+             * @example Asia/Shanghai
+             */
+            timezone: string;
+            /**
+             * @description 执行会话模式
+             * @example fresh
+             */
+            session_mode: components["schemas"]["AutomationSessionMode"];
+            /**
+             * Dedicated Session Id
+             * @description reuse 模式专属会话 ID
+             * @example null
+             */
+            dedicated_session_id?: string | null;
+            /**
+             * Source Session Id
+             * @description 对话内创建时的来源会话 ID
+             * @example null
+             */
+            source_session_id?: string | null;
+            /**
+             * @description 无人值守审批策略
+             * @example wait_approval
+             */
+            approval_policy: components["schemas"]["AutomationApprovalPolicy"];
+            /**
+             * @description 常驻工具免审批授权摘要
+             * @example {
+             *       "mode": "ask",
+             *       "tools": [],
+             *       "version": 1
+             *     }
+             */
+            standing_grants: components["schemas"]["AutomationStandingGrantsOut"];
+            /**
+             * Max Model Calls
+             * @description 单次运行最大模型调用次数覆写
+             * @example null
+             */
+            max_model_calls?: number | null;
+            /**
+             * Max Tool Calls
+             * @description 单次运行最大工具调用次数覆写
+             * @example null
+             */
+            max_tool_calls?: number | null;
+            /**
+             * Max Total Tokens
+             * @description 单次运行总 Token 上限覆写
+             * @example null
+             */
+            max_total_tokens?: number | null;
+            /**
+             * @description 自动化生命周期状态：active / paused / completed
+             * @example active
+             */
+            state: components["schemas"]["AutomationState"];
+            /**
+             * @description 暂停原因
+             * @example null
+             */
+            pause_reason?: components["schemas"]["AutomationPauseReason"] | null;
+            /**
+             * Consecutive Failures
+             * @description 当前连续失败次数
+             * @example 0
+             */
+            consecutive_failures: number;
+            /**
+             * Next Run At
+             * @description 下次计划触发时间
+             * @example 2026-12-12T09:00:00
+             */
+            next_run_at?: string | null;
+            /**
+             * Last Triggered At
+             * @description 最近一次触发时间
+             * @example 2026-12-11T09:00:00
+             */
+            last_triggered_at?: string | null;
+            /**
+             * @description 最近一次触发状态
+             * @example completed
+             */
+            last_dispatch_status?: components["schemas"]["AutomationDispatchState"] | null;
+            /**
+             * @description Webhook 触发器公开接入配置
+             * @example null
+             */
+            webhook?: components["schemas"]["AutomationWebhookConfigOut"] | null;
+            /**
+             * Unread Count
+             * @description 该自动化下的未读触发记录数
+             * @default 0
+             * @example 0
+             */
+            unread_count: number;
+            /**
+             * Waiting Approval Count
+             * @description 该自动化下的待审批记录数
+             * @default 0
+             * @example 0
+             */
+            waiting_approval_count: number;
+            /**
+             * Version
+             * @description 乐观锁版本号
+             * @example 1
+             */
+            version: number;
+            /**
+             * Create Time
+             * Format: date-time
+             * @description 创建时间
+             * @example 2026-12-11T20:00:00
+             */
+            create_time: string;
+            /**
+             * Update Time
+             * Format: date-time
+             * @description 更新时间
+             * @example 2026-12-11T20:00:00
+             */
+            update_time: string;
+        };
+        /**
+         * AutomationPageOut
+         * @description 自动化分页列表响应。
+         */
+        AutomationPageOut: {
+            /**
+             * Items
+             * @description 当前页自动化列表
+             * @example []
+             */
+            items: components["schemas"]["AutomationOut"][];
+            /**
+             * Total
+             * @description 匹配总数
+             * @example 0
+             */
+            total: number;
+            /**
+             * Page
+             * @description 当前页码
+             * @example 1
+             */
+            page: number;
+            /**
+             * Page Size
+             * @description 每页数量
+             * @example 20
+             */
+            page_size: number;
+        };
+        /**
+         * AutomationPauseReason
+         * @description 自动化暂停原因。
+         * @enum {string}
+         */
+        AutomationPauseReason: "manual" | "consecutive_failures" | "agent_deleted" | "owner_inactive";
+        /**
+         * AutomationSchedulePreviewIn
+         * @description 触发规则预览请求体。
+         */
+        AutomationSchedulePreviewIn: {
+            /**
+             * @description 触发器类型
+             * @example cron
+             */
+            trigger_type: components["schemas"]["AutomationTriggerType"];
+            /**
+             * Trigger Config
+             * @description 待校验与预览的触发器配置
+             * @example {
+             *       "expression": "0 9 * * 1-5"
+             *     }
+             */
+            trigger_config?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Timezone
+             * @description IANA 时区名称
+             * @default Asia/Shanghai
+             * @example Asia/Shanghai
+             */
+            timezone: string;
+            /**
+             * Count
+             * @description 预计预览的未来触发次数
+             * @default 3
+             * @example 3
+             */
+            count: number;
+        };
+        /**
+         * AutomationSchedulePreviewOut
+         * @description 触发规则预览响应。
+         */
+        AutomationSchedulePreviewOut: {
+            /**
+             * Valid
+             * @description 配置是否合法
+             * @example true
+             */
+            valid: boolean;
+            /**
+             * Schedule Summary
+             * @description 中文可读调度描述
+             * @example 每个工作日 09:00
+             */
+            schedule_summary: string;
+            /**
+             * Next Runs
+             * @description 未来若干次预计触发时间（目标时区 ISO 格式）
+             * @example [
+             *       "2026-12-14 09:00:00",
+             *       "2026-12-15 09:00:00"
+             *     ]
+             */
+            next_runs: string[];
+            /**
+             * Error
+             * @description 不合法时的错误提示
+             * @example null
+             */
+            error?: string | null;
+        };
+        /**
+         * AutomationSessionMode
+         * @description 自动化执行会话隔离模式。
+         * @enum {string}
+         */
+        AutomationSessionMode: "fresh" | "reuse";
+        /**
+         * AutomationStandingGrantToolOut
+         * @description 自动化已授予常驻免审批权限的单个工具条目。
+         */
+        AutomationStandingGrantToolOut: {
+            /**
+             * Tool Id
+             * @description 工具或远端连接工具标识 ID
+             * @example 12
+             * @example null
+             */
+            tool_id?: number | null;
+            /**
+             * Connection Id
+             * @description MCP 连接 ID（仅 MCP 工具有值）
+             * @example 3
+             * @example null
+             */
+            connection_id?: number | null;
+            /**
+             * Remote Name
+             * @description MCP 远端工具名称
+             * @example send_message
+             * @example null
+             */
+            remote_name?: string | null;
+            /**
+             * Name
+             * @description 工具可读展示名称
+             * @example 飞书消息推送
+             */
+            name: string;
+        };
+        /**
+         * AutomationStandingGrantsOut
+         * @description 自动化常驻工具免审批授权（Standing Grants）摘要。
+         */
+        AutomationStandingGrantsOut: {
+            /**
+             * Mode
+             * @description 当前放行策略模式：ask / allow_tools / allow_all
+             * @example allow_tools
+             */
+            mode: string;
+            /**
+             * Version
+             * @description 常驻授权并发乐观锁版本号
+             * @example 2
+             */
+            version: number;
+            /**
+             * Tools
+             * @description 已授予免审批放行的工具列表
+             * @example [
+             *       {
+             *         "connection_id": 3,
+             *         "name": "飞书消息推送",
+             *         "remote_name": "send_message",
+             *         "tool_id": 12
+             *       }
+             *     ]
+             */
+            tools?: components["schemas"]["AutomationStandingGrantToolOut"][];
+        };
+        /**
+         * AutomationState
+         * @description 自动化规则生命周期状态。
+         * @enum {string}
+         */
+        AutomationState: "active" | "paused" | "completed";
+        /**
+         * AutomationTriggerType
+         * @description 自动化触发器类型。
+         * @enum {string}
+         */
+        AutomationTriggerType: "once" | "cron" | "interval" | "webhook";
+        /**
+         * AutomationUpdateIn
+         * @description 局部更新自动化规则请求体。
+         */
+        AutomationUpdateIn: {
+            /**
+             * Name
+             * @description 自动化名称
+             * @example 工作日早报
+             */
+            name?: string | null;
+            /**
+             * Description
+             * @description 自动化补充说明
+             * @example 工作日 9 点汇总
+             */
+            description?: string | null;
+            /**
+             * Prompt
+             * @description 执行指令
+             * @example 整理昨日核心数据并生成摘要
+             */
+            prompt?: string | null;
+            /**
+             * Agent Id
+             * @description 目标智能体 ID；显式传 null 切回平台默认主控
+             * @example null
+             * @example 5
+             */
+            agent_id?: number | null;
+            /**
+             * Model Id
+             * @description 可选模型覆写 ID；显式传 null 恢复继承
+             * @example null
+             * @example 2
+             */
+            model_id?: number | null;
+            /**
+             * @description 触发器类型
+             * @example cron
+             */
+            trigger_type?: components["schemas"]["AutomationTriggerType"] | null;
+            /**
+             * Trigger Config
+             * @description 触发器配置对象
+             * @example {
+             *       "expression": "0 9 * * *"
+             *     }
+             */
+            trigger_config?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Timezone
+             * @description IANA 时区名称
+             * @example Asia/Shanghai
+             */
+            timezone?: string | null;
+            /**
+             * @description 执行会话模式
+             * @example fresh
+             */
+            session_mode?: components["schemas"]["AutomationSessionMode"] | null;
+            /**
+             * @description 无人值守审批策略
+             * @example wait_approval
+             */
+            approval_policy?: components["schemas"]["AutomationApprovalPolicy"] | null;
+            /**
+             * Max Model Calls
+             * @description 单次运行最大模型调用次数覆写
+             * @example null
+             * @example 20
+             */
+            max_model_calls?: number | null;
+            /**
+             * Max Tool Calls
+             * @description 单次运行最大工具调用次数覆写
+             * @example null
+             * @example 30
+             */
+            max_tool_calls?: number | null;
+            /**
+             * Max Total Tokens
+             * @description 单次运行总 Token 上限覆写
+             * @example null
+             * @example 200000
+             */
+            max_total_tokens?: number | null;
+        };
+        /**
+         * AutomationWebhookConfigOut
+         * @description Inbound Webhook 公开接入配置（绝不包含明文密钥）。
+         */
+        AutomationWebhookConfigOut: {
+            /**
+             * Webhook Key
+             * @description 不透明回调路径标识
+             * @example wh_9f3c2a1b4d8e
+             */
+            webhook_key: string;
+            /**
+             * Callback Path
+             * @description 相对站点的 Webhook 回调路径
+             * @example /api/v2/automations/webhooks/wh_9f3c2a1b4d8e
+             */
+            callback_path: string;
+            /**
+             * @description 鉴权模式：bearer_token 或 hmac_sha256
+             * @example bearer_token
+             */
+            auth_mode: components["schemas"]["WebhookAuthMode"];
+            /**
+             * Header Name
+             * @description Token 鉴权模式读取的请求头名称
+             * @example Authorization
+             */
+            header_name: string;
+            /**
+             * Secret Hint
+             * @description 密钥脱敏尾缀提示；为空表示尚未签发密钥
+             * @example ypwh_...9a2f
+             * @example null
+             */
+            secret_hint?: string | null;
+            /**
+             * Has Secret
+             * @description 是否已配置有效 Webhook 密钥
+             * @example true
+             */
+            has_secret: boolean;
         };
         /** Body_import_skill_route_api_v2_skills_post */
         Body_import_skill_route_api_v2_skills_post: {
@@ -6070,6 +7392,12 @@ export interface components {
              */
             run_kind: "main" | "subagent";
             /**
+             * @description 运行发起源：user 主会话输入、delegation 主控委派、user_direct 用户直聊子代理
+             * @default user
+             * @example user
+             */
+            trigger_source: components["schemas"]["RunTriggerSource"];
+            /**
              * @description 当前挂起的中断类型；非中断态为空
              * @example null
              */
@@ -6311,6 +7639,12 @@ export interface components {
              */
             state: components["schemas"]["RunState"];
         };
+        /**
+         * RunTriggerSource
+         * @description 运行发起源：主会话用户输入、主控委派或用户直聊子代理。
+         * @enum {string}
+         */
+        RunTriggerSource: "user" | "delegation" | "user_direct";
         /**
          * RuntimeLimitsOut
          * @description 仅公开业务限额和默认参数，不包含部署凭据。
@@ -7404,6 +8738,19 @@ export interface components {
              */
             created_at?: string | null;
         };
+        /**
+         * StandingGrantRevokeIn
+         * @description 撤销自动化常驻工具授权请求体。
+         */
+        StandingGrantRevokeIn: {
+            /**
+             * Tool Id
+             * @description 指定撤销的工具 ID；留空表示撤销全部常驻授权
+             * @example null
+             * @example 12
+             */
+            tool_id?: number | null;
+        };
         /** SubagentRunSummaryOut */
         SubagentRunSummaryOut: {
             /**
@@ -7412,6 +8759,12 @@ export interface components {
              * @example 550e8400-e29b-41d4-a716-446655440001
              */
             id: string;
+            /**
+             * Thread Id
+             * @description 子代理检查点线程 ID
+             * @example 550e8400-e29b-41d4-a716-446655440099
+             */
+            thread_id: string;
             /**
              * Agent Id
              * @description 专职 Agent ID；临时动态子代理为空
@@ -7431,6 +8784,18 @@ export interface components {
              * @example 审查合同条款
              */
             display_name?: string | null;
+            /**
+             * @description 子代理工作区隔离模式（shared/readonly/isolated）
+             * @default shared
+             * @example isolated
+             */
+            workspace_mode: components["schemas"]["AgentWorkspaceMode"];
+            /**
+             * @description 子代理轮次发起源（delegation 主控委派或 user_direct 用户直聊）
+             * @default delegation
+             * @example delegation
+             */
+            trigger_source: components["schemas"]["RunTriggerSource"];
             /**
              * @description 子运行当前状态
              * @example completed
@@ -7483,6 +8848,323 @@ export interface components {
             /**
              * Finished At
              * @description 终态时间（UTC）
+             * @example 2026-10-26T14:00:12Z
+             */
+            finished_at?: string | null;
+        };
+        /** SubagentThreadDetailOut */
+        SubagentThreadDetailOut: {
+            /**
+             * Thread Id
+             * @description 子代理线程 ID
+             * @example 550e8400-e29b-41d4-a716-446655440099
+             */
+            thread_id: string;
+            /**
+             * Session Id
+             * @description 所属主会话 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            session_id: string;
+            /**
+             * Agent Id
+             * @description 专职 Agent ID；临时子代理为空
+             * @example 2
+             * @example null
+             */
+            agent_id?: number | null;
+            /**
+             * Agent Name
+             * @description 专职 Agent 名称或临时角色名
+             * @example 法务审查专家
+             */
+            agent_name?: string | null;
+            /**
+             * Display Name
+             * @description 子代理任务标题或角色展示名
+             * @example 审查合同条款
+             */
+            display_name?: string | null;
+            /**
+             * @description 子代理工作区隔离模式（shared/readonly/isolated）
+             * @default shared
+             * @example isolated
+             */
+            workspace_mode: components["schemas"]["AgentWorkspaceMode"];
+            /**
+             * @description 子代理最近一轮状态
+             * @example completed
+             */
+            latest_state: components["schemas"]["RunState"];
+            /**
+             * Latest Run Id
+             * @description 子代理最近一轮运行 ID
+             * @example 550e8400-e29b-41d4-a716-446655440002
+             */
+            latest_run_id: string;
+            /**
+             * @description 最近一轮挂起中的人工中断类型
+             * @example null
+             */
+            interrupt_kind?: components["schemas"]["InterruptKind"] | null;
+            /**
+             * Pending Interrupt Id
+             * @description 最近一轮挂起中的人工中断 ID
+             * @example null
+             */
+            pending_interrupt_id?: string | null;
+            /**
+             * Main Run Active
+             * @description 主会话当前是否存在进行中的主运行
+             * @default false
+             * @example false
+             */
+            main_run_active: boolean;
+            /**
+             * Can Steer
+             * @description 当前是否可向运行中的子代理追加中途引导
+             * @default false
+             * @example false
+             */
+            can_steer: boolean;
+            /**
+             * Can Send Message
+             * @description 当前是否可直接向该子代理发起新一轮对话
+             * @default true
+             * @example true
+             */
+            can_send_message: boolean;
+            /**
+             * Turns
+             * @description 按时间正序排列的完整子代理轮次列表
+             * @example []
+             */
+            turns?: components["schemas"]["SubagentThreadTurnOut"][];
+        };
+        /** SubagentThreadSummaryOut */
+        SubagentThreadSummaryOut: {
+            /**
+             * Thread Id
+             * @description 子代理线程 ID
+             * @example 550e8400-e29b-41d4-a716-446655440099
+             */
+            thread_id: string;
+            /**
+             * Session Id
+             * @description 所属主会话 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            session_id: string;
+            /**
+             * Agent Id
+             * @description 专职 Agent ID；临时子代理为空
+             * @example 2
+             * @example null
+             */
+            agent_id?: number | null;
+            /**
+             * Agent Name
+             * @description 专职 Agent 名称或临时角色名
+             * @example 法务审查专家
+             */
+            agent_name?: string | null;
+            /**
+             * Display Name
+             * @description 子代理任务标题或角色展示名
+             * @example 审查合同条款
+             */
+            display_name?: string | null;
+            /**
+             * @description 子代理工作区隔离模式（shared/readonly/isolated）
+             * @default shared
+             * @example isolated
+             */
+            workspace_mode: components["schemas"]["AgentWorkspaceMode"];
+            /**
+             * Latest Run Id
+             * @description 该线程最近一次子运行 ID
+             * @example 550e8400-e29b-41d4-a716-446655440002
+             */
+            latest_run_id: string;
+            /**
+             * @description 该线程最近一次子运行状态
+             * @example completed
+             */
+            latest_state: components["schemas"]["RunState"];
+            /**
+             * Latest Failure Code
+             * @description 最近一次子运行的脱敏故障类别
+             * @example null
+             */
+            latest_failure_code?: string | null;
+            /**
+             * @description 当前挂起中的人工中断类型
+             * @example null
+             */
+            interrupt_kind?: components["schemas"]["InterruptKind"] | null;
+            /**
+             * Pending Interrupt Id
+             * @description 当前挂起中的人工中断 ID
+             * @example null
+             */
+            pending_interrupt_id?: string | null;
+            /**
+             * Turn Count
+             * @description 该子代理线程总轮次数
+             * @default 1
+             * @example 2
+             */
+            turn_count: number;
+            /**
+             * User Turn Count
+             * @description 用户直接在该子代理线程补充对话的轮次数
+             * @default 0
+             * @example 1
+             */
+            user_turn_count: number;
+            /**
+             * @description 最近一轮的发起源
+             * @default delegation
+             * @example delegation
+             */
+            latest_trigger_source: components["schemas"]["RunTriggerSource"];
+            /**
+             * Latest Answer
+             * @description 最近一轮可见答复摘要
+             * @default
+             * @example 已完成条款核查。
+             */
+            latest_answer: string;
+            /**
+             * Created At
+             * @description 子代理线程创建时间（UTC）
+             * @example 2026-10-26T14:00:00Z
+             */
+            created_at: string;
+            /**
+             * Updated At
+             * @description 子代理线程最近更新时间（UTC）
+             * @example 2026-10-26T14:01:00Z
+             */
+            updated_at: string;
+            /**
+             * Finished At
+             * @description 最近一轮进入终态的时间（UTC）
+             * @example 2026-10-26T14:01:00Z
+             */
+            finished_at?: string | null;
+        };
+        /** SubagentThreadTurnOut */
+        SubagentThreadTurnOut: {
+            /**
+             * Run Id
+             * @description 本轮子运行 ID
+             * @example 550e8400-e29b-41d4-a716-446655440001
+             */
+            run_id: string;
+            /**
+             * Parent Run Id
+             * @description 关联的主运行 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            parent_run_id?: string | null;
+            /**
+             * @description 本轮发起源（delegation 或 user_direct）
+             * @default delegation
+             * @example delegation
+             */
+            trigger_source: components["schemas"]["RunTriggerSource"];
+            /**
+             * @description 本轮子运行状态
+             * @example completed
+             */
+            state: components["schemas"]["RunState"];
+            /**
+             * Failure Code
+             * @description 脱敏故障类别
+             * @example null
+             */
+            failure_code?: string | null;
+            /**
+             * @description 当前挂起的人工中断类型
+             * @example null
+             */
+            interrupt_kind?: components["schemas"]["InterruptKind"] | null;
+            /**
+             * Pending Interrupt Id
+             * @description 当前挂起的人工中断 ID
+             * @example null
+             */
+            pending_interrupt_id?: string | null;
+            /**
+             * Input Text
+             * @description 本轮输入指令或用户补充内容
+             * @default
+             * @example 请重点核查违约金条款
+             */
+            input_text: string;
+            /**
+             * Answer
+             * @description 本轮最终可见答复
+             * @default
+             * @example 已核查第 8 条违约金上限。
+             */
+            answer: string;
+            /**
+             * Partial Content
+             * @description 失败、取消或超时前已公开的正文片段
+             * @default
+             * @example
+             */
+            partial_content: string;
+            /**
+             * Reasoning Content
+             * @description 本轮公开思考正文
+             * @default
+             * @example
+             */
+            reasoning_content: string;
+            /**
+             * @description 本轮动态任务清单最新快照
+             * @example null
+             */
+            task_list?: components["schemas"]["TaskListSnapshotOut"] | null;
+            /**
+             * Attachments
+             * @description 本轮引用的上传附件
+             * @example []
+             */
+            attachments?: components["schemas"]["ArtifactReferenceOut"][];
+            /**
+             * Artifacts
+             * @description 本轮生成的交付产物
+             * @example []
+             */
+            artifacts?: components["schemas"]["GeneratedArtifactReferenceOut"][];
+            /**
+             * Frames
+             * @description 按 AG-UI 协议投影的完整执行过程事件帧
+             * @example []
+             */
+            frames?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Event Seq
+             * @description 本轮最新源事件序号
+             * @default 0
+             * @example 12
+             */
+            event_seq: number;
+            /**
+             * Created At
+             * @description 本轮创建时间（UTC）
+             * @example 2026-10-26T14:00:00Z
+             */
+            created_at: string;
+            /**
+             * Finished At
+             * @description 本轮终态时间（UTC）
              * @example 2026-10-26T14:00:12Z
              */
             finished_at?: string | null;
@@ -8141,6 +9823,78 @@ export interface components {
          * @enum {string}
          */
         Visibility: "private" | "public";
+        /**
+         * WebhookAuthMode
+         * @description Inbound Webhook 回调鉴权模式。
+         * @enum {string}
+         */
+        WebhookAuthMode: "bearer_token" | "hmac_sha256";
+        /**
+         * WebhookSecretRotateOut
+         * @description 生成或轮换 Inbound Webhook 密钥响应（明文仅返回一次）。
+         */
+        WebhookSecretRotateOut: {
+            /**
+             * @description 更新后的公开 Webhook 接入配置
+             * @example {
+             *       "auth_mode": "bearer_token",
+             *       "callback_path": "/api/v2/automations/webhooks/wh_9f3c2a1b4d8e",
+             *       "has_secret": true,
+             *       "header_name": "Authorization",
+             *       "secret_hint": "ypwh_...9a2f",
+             *       "webhook_key": "wh_9f3c2a1b4d8e"
+             *     }
+             */
+            webhook: components["schemas"]["AutomationWebhookConfigOut"];
+            /**
+             * Webhook Secret
+             * @description 新签发的一次性明文密钥，请妥善保存
+             * @example ypwh_example_secret_once
+             */
+            webhook_secret: string;
+            /**
+             * Version
+             * @description 更新后的自动化乐观锁版本号
+             * @example 2
+             */
+            version: number;
+        };
+        /**
+         * WebhookTriggerAcceptedOut
+         * @description Inbound Webhook 异步受理 202 响应。
+         */
+        WebhookTriggerAcceptedOut: {
+            /**
+             * Dispatch Id
+             * @description 触发记录 ID
+             * @example 660e8400-e29b-41d4-a716-446655440000
+             */
+            dispatch_id: string;
+            /**
+             * Automation Id
+             * @description 所属自动化 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            automation_id: string;
+            /**
+             * Run Id
+             * @description 已排队的标准 Run ID
+             * @example 880e8400-e29b-41d4-a716-446655440000
+             */
+            run_id?: string | null;
+            /**
+             * @description 受理后的派发状态
+             * @example dispatched
+             */
+            dispatch_state: components["schemas"]["AutomationDispatchState"];
+            /**
+             * Deduplicated
+             * @description 是否命中幂等投递键直接返回已有记录
+             * @default false
+             * @example false
+             */
+            deduplicated: boolean;
+        };
     };
     responses: never;
     parameters: never;
@@ -10301,6 +12055,669 @@ export interface operations {
             };
         };
     };
+    preview_schedule_route_api_v2_automations_schedule_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutomationSchedulePreviewIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationSchedulePreviewOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_inbox_summary_route_api_v2_automations_inbox_summary_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationInboxSummaryOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_inbox_route_api_v2_automations_inbox_get: {
+        parameters: {
+            query?: {
+                /** @description 收件箱筛选视图 */
+                filter?: string;
+                /** @description 页码 */
+                page?: number;
+                /** @description 每页数量 */
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationDispatchPageOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    mark_all_inbox_read_route_api_v2_automations_inbox_read_all_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    mark_dispatch_read_route_api_v2_automations_dispatches__dispatch_id__read_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dispatch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    inbound_webhook_route_api_v2_automations_webhooks__webhook_key__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                webhook_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookTriggerAcceptedOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_automations_route_api_v2_automations_get: {
+        parameters: {
+            query?: {
+                /** @description 按状态筛选：active / paused / completed */
+                state?: components["schemas"]["AutomationState"] | null;
+                /** @description 按触发器类型筛选 */
+                trigger_type?: components["schemas"]["AutomationTriggerType"] | null;
+                /** @description 按名称或指令关键词搜索 */
+                q?: string | null;
+                /** @description 页码 */
+                page?: number;
+                /** @description 每页数量 */
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationPageOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_automation_route_api_v2_automations_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutomationCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationCreateOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_automation_route_api_v2_automations__automation_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_automation_route_api_v2_automations__automation_id__update_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutomationUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    pause_automation_route_api_v2_automations__automation_id__pause_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resume_automation_route_api_v2_automations__automation_id__resume_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_automation_route_api_v2_automations__automation_id__delete_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    trigger_automation_route_api_v2_automations__automation_id__trigger_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path: {
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationDispatchOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_automation_dispatches_route_api_v2_automations__automation_id__dispatches_get: {
+        parameters: {
+            query?: {
+                /** @description 页码 */
+                page?: number;
+                /** @description 每页数量 */
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationDispatchPageOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rotate_webhook_secret_route_api_v2_automations__automation_id__webhook_rotate_secret_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookSecretRotateOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_standing_grants_route_api_v2_automations__automation_id__standing_grants_revoke_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StandingGrantRevokeIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_sessions_route_api_v2_sessions_get: {
         parameters: {
             query?: {
@@ -10308,6 +12725,8 @@ export interface operations {
                 archived?: boolean | null;
                 /** @description 按会话标题检索 */
                 q?: string | null;
+                /** @description 是否包含自动化创建的隐藏会话 */
+                include_automated?: boolean;
                 /** @description 页码 */
                 page?: number;
                 /** @description 每页数量 */
@@ -10583,6 +13002,83 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RunOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_session_subagents_route_api_v2_sessions__session_id__subagents_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubagentThreadSummaryOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_session_subagent_detail_route_api_v2_sessions__session_id__subagents__thread_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+                thread_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubagentThreadDetailOut"];
                 };
             };
             /** @description Not found */
