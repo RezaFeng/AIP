@@ -212,29 +212,64 @@ async def _load_subagents_by_parent(
         ).all():
             pending_interrupts.setdefault(rid, kind)
 
-    grouped: dict[str, list[dict]] = {}
+    by_parent_thread: dict[tuple[str, str], list[AgentRun]] = {}
+    thread_order: list[tuple[str, str]] = []
     for child in children:
-        pres = pres_by_run.get(child.id, {})
-        summary = SubagentRunSummaryOut(
-            id=child.id,
-            thread_id=child.thread_id,
-            agent_id=child.agent_id,
-            agent_name=agent_names.get(child.agent_id) if child.agent_id is not None else (child.display_name or "临时子代理"),
-            display_name=child.display_name,
-            workspace_mode=AgentWorkspaceMode(child.workspace_mode or AgentWorkspaceMode.SHARED.value),
-            trigger_source=RunTriggerSource(child.trigger_source or RunTriggerSource.DELEGATION.value),
-            state=RunState(child.state),
-            failure_code=child.failure_code,
-            interrupt_kind=InterruptKind(pending_interrupts[child.id]) if child.id in pending_interrupts else None,
-            answer=answer_by_run.get(child.id, ""),
-            partial_content=pres.get("partial_content", ""),
-            reasoning_content=pres.get("reasoning_content", ""),
-            artifacts=artifacts_by_run.get(child.id, []),
-            create_time=child.create_time,
-            finished_at=child.finished_at,
-        )
         assert child.parent_run_id is not None
-        grouped.setdefault(child.parent_run_id, []).append(summary.model_dump(mode="json"))
+        key = (child.parent_run_id, child.thread_id)
+        if key not in by_parent_thread:
+            by_parent_thread[key] = []
+            thread_order.append(key)
+        by_parent_thread[key].append(child)
+
+    grouped: dict[str, list[dict]] = {}
+    for parent_id, thread_id in thread_order:
+        group = by_parent_thread[(parent_id, thread_id)]
+        first = group[0]
+        latest = group[-1]
+        latest_pres = pres_by_run.get(latest.id, {})
+        latest_answer = answer_by_run.get(latest.id, "")
+        if not latest_answer:
+            for item in reversed(group[:-1]):
+                if answer_by_run.get(item.id):
+                    latest_answer = answer_by_run[item.id]
+                    break
+        latest_reasoning = latest_pres.get("reasoning_content", "")
+        if not latest_reasoning:
+            for item in reversed(group[:-1]):
+                prev_reason = pres_by_run.get(item.id, {}).get("reasoning_content", "")
+                if prev_reason:
+                    latest_reasoning = prev_reason
+                    break
+        merged_artifacts: list[dict] = []
+        seen_artifact_ids: set[str] = set()
+        for item in group:
+            for art in artifacts_by_run.get(item.id, ()):
+                aid = art.get("artifact_id") if isinstance(art, dict) else getattr(art, "artifact_id", None)
+                if aid and aid in seen_artifact_ids:
+                    continue
+                if aid:
+                    seen_artifact_ids.add(aid)
+                merged_artifacts.append(art)
+        summary = SubagentRunSummaryOut(
+            id=latest.id,
+            thread_id=thread_id,
+            agent_id=latest.agent_id,
+            agent_name=agent_names.get(latest.agent_id) if latest.agent_id is not None else (latest.display_name or "临时子代理"),
+            display_name=latest.display_name or first.display_name,
+            workspace_mode=AgentWorkspaceMode(latest.workspace_mode or AgentWorkspaceMode.SHARED.value),
+            trigger_source=RunTriggerSource(latest.trigger_source or RunTriggerSource.DELEGATION.value),
+            state=RunState(latest.state),
+            failure_code=latest.failure_code,
+            interrupt_kind=InterruptKind(pending_interrupts[latest.id]) if latest.id in pending_interrupts else None,
+            answer=latest_answer,
+            partial_content=latest_pres.get("partial_content", ""),
+            reasoning_content=latest_reasoning,
+            artifacts=merged_artifacts,
+            create_time=first.create_time,
+            finished_at=latest.finished_at,
+        )
+        grouped.setdefault(parent_id, []).append(summary.model_dump(mode="json"))
     return grouped
 
 

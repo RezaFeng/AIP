@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, App as AntApp, Button, Drawer, Empty, Input, Skeleton, Tag, Tooltip } from "antd";
-import { Bot, CornerUpLeft, Paperclip, Send, Square, X } from "lucide-react";
+import { Bot, Paperclip, Send, Square, X } from "lucide-react";
 import {
   cancelRun,
   getSessionSubagentDetail,
@@ -42,7 +42,6 @@ export type SubagentWorkspaceProps = {
   onSelectThread: (threadId: string) => void;
   onClose: () => void;
   onRefreshParent: () => void;
-  onBringToMain?: (thread: SubagentThreadSummary) => void;
 };
 
 type QueuedMessage = {
@@ -77,7 +76,6 @@ export default function SubagentWorkspace({
   onSelectThread,
   onClose,
   onRefreshParent,
-  onBringToMain,
 }: SubagentWorkspaceProps) {
   const { message } = AntApp.useApp();
   const [detail, setDetail] = useState<SubagentThreadDetail | null>(null);
@@ -256,7 +254,6 @@ export default function SubagentWorkspace({
     ?? "completed";
 
   const canSteer = Boolean(activeRunId && activeRunState !== "cancel_requested");
-  const isThreadIdle = !activeRunId && isTerminalRunState(activeRunState);
   const queuedForThread = effectiveThreadId ? pendingByThread[effectiveThreadId] : undefined;
 
   const dispatchDirectTurn = useCallback(
@@ -453,17 +450,6 @@ export default function SubagentWorkspace({
           )}
         </div>
         <div className="subagent-workspace-header-actions">
-          {activeSummary && isThreadIdle && !sessionArchived && onBringToMain && (
-            <Tooltip title="将汇总提示填入主对话输入框，方便主控助手结合最新结论继续">
-              <Button
-                size="small"
-                icon={<CornerUpLeft size={13} />}
-                onClick={() => onBringToMain(activeSummary)}
-              >
-                带回主对话汇总
-              </Button>
-            </Tooltip>
-          )}
           <Button
             type="text"
             size="small"

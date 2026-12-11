@@ -9,8 +9,10 @@ from uuid import uuid4
 from langchain_core.messages import AIMessage
 import pytest
 
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptKind, RunCallKind, RunEventType, RunState, RunTriggerSource
+from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent
 from app.services.harness.engine import execute_text_run
@@ -297,6 +299,16 @@ async def test_subagent_threads_read_apis_and_steering_projection(tmp_path: Path
         )
         assert detail["turns"][1]["trigger_source"] == "user_direct"
 
+        # 2.5 主对话消息列表按 thread_id 折叠子代理卡片，自动呈现最新结论而不重复展示多张卡片
+        msgs_resp = await client.get(f"/api/v2/sessions/{session_id}/messages", headers=owner_headers)
+        assert msgs_resp.status_code == 200, msgs_resp.text
+        parent_assistant_msgs = [m for m in msgs_resp.json()["items"] if m["run_id"] == parent_run_id and m["role"] == "assistant"]
+        if parent_assistant_msgs:
+            folded_subs = parent_assistant_msgs[0]["subagents"]
+            assert len(folded_subs) == 1
+            assert folded_subs[0]["thread_id"] == shared_thread_id
+            assert folded_subs[0]["answer"] == "不可抗力条款合规。"
+
         # 3. 非所有者隔离 404
         forbidden_list = await client.get(f"/api/v2/sessions/{session_id}/subagents", headers=other_headers)
         assert forbidden_list.status_code == 404
@@ -558,6 +570,23 @@ async def test_lead_run_auto_receives_session_subagent_context(tmp_path: Path) -
             child2 = await claim_run(db, child2.id)
             assert child2.lease_token is not None
             await complete_run(db, child2.id, child2.lease_token, final_text="用户追问后补充确认：滞纳金按日万分之三计算。")
+            deliverable_id = str(uuid4())
+            db.add(
+                Artifact(
+                    id=deliverable_id,
+                    owner_id=2,
+                    run_id=child2.id,
+                    source=ArtifactOrigin.GENERATED,
+                    state=ArtifactState.READY,
+                    filename="revised_contract_review.md",
+                    media_type="text/markdown",
+                    byte_size=128,
+                    sha256="a" * 64,
+                    storage_key=f"test/{deliverable_id}/revised_contract_review.md",
+                    status=1,
+                    is_deleted=0,
+                )
+            )
             await complete_run(db, main1_id, main1.lease_token, final_text="第 1 轮汇总完成。")
 
         main2_resp = await client.post(
@@ -577,5 +606,9 @@ async def test_lead_run_auto_receives_session_subagent_context(tmp_path: Path) -
         assert len(lead_model.seen_messages) == 1
         seen_text = "\n".join(str(msg.content) for msg in lead_model.seen_messages[0])
         assert "法务专员" in seen_text
+        assert "补充核查滞纳金" in seen_text
         assert "滞纳金按日万分之三计算" in seen_text
         assert "含用户直接补充 1 轮" in seen_text
+        assert "revised_contract_review.md" in seen_text
+        assert deliverable_id in seen_text
+        assert "主对话后，用户已与该子代理直接补充沟通" in seen_text
