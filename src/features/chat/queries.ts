@@ -41,9 +41,7 @@ export const useChatSkills = () =>
   useQuery({
     queryKey: chatKeys.skills,
     queryFn: () =>
-      skillApi
-        .list()
-        .then((items) => items.filter((s) => s.enabled && s.current_version >= 1)),
+      skillApi.list().then((items) => items.filter((s) => s.enabled && s.current_version >= 1)),
     staleTime: 60_000,
   });
 

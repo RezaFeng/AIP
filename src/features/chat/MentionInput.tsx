@@ -1,35 +1,107 @@
-import { ComposerPrimitive, useAui } from '@assistant-ui/react';
-import { Bot } from 'lucide-react';
+import { ComposerPrimitive, useAui, useAuiState } from '@assistant-ui/react';
+import { BookOpen, Bot } from 'lucide-react';
 import {
   useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
   type KeyboardEvent,
   type SyntheticEvent,
+  type UIEvent,
 } from 'react';
+import { toast } from 'sonner';
 import type { Agent } from '@/api/agents';
-import { Badge } from '@/components/ui/badge';
+import type { SkillSummary } from '@/api/extensions';
 import { cn } from '@/lib/utils';
 
-interface MentionTrigger {
+type TriggerKind = 'agent' | 'skill';
+
+interface InlineTrigger {
+  kind: TriggerKind;
   start: number;
   end: number;
   query: string;
 }
 
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 /**
- * 识别光标前的 `@` 联想片段：支持行首、空白后以及中文字符后直接输入 `@`（如 `请@调度`），
- * 排除邮箱等英文/数字紧邻 `@` 的场景（如 `user@example.com`）。
+ * 识别光标前的 `@`（AI员工）或 `/`（技能）联想片段：
+ * - `@` 支持行首、空白或中文字符后直接输入（如 `请@调度`），排除邮箱（`a@b.com`）。
+ * - `/` 仅在行首或空白后触发，避免路径（`/api/v2`）误触。
  */
-function detectMentionTrigger(text: string, cursor: number): MentionTrigger | null {
+function detectInlineTrigger(text: string, cursor: number): InlineTrigger | null {
   const before = text.slice(0, cursor);
-  const match = /(?:^|[^a-zA-Z0-9._-])@([^\s@]*)$/.exec(before);
-  if (!match) return null;
-  const query = match[1] ?? '';
-  const start = cursor - query.length - 1;
-  if (start < 0 || text[start] !== '@') return null;
-  return { start, end: cursor, query };
+  const atMatch = /(?:^|[^a-zA-Z0-9._-])@([^\s@]*)$/.exec(before);
+  if (atMatch) {
+    const query = atMatch[1] ?? '';
+    const start = cursor - query.length - 1;
+    if (start >= 0 && text[start] === '@') {
+      return { kind: 'agent', start, end: cursor, query };
+    }
+  }
+  const slashMatch = /(?:^|\s)\/([^\s/]*)$/.exec(before);
+  if (slashMatch) {
+    const query = slashMatch[1] ?? '';
+    const start = cursor - query.length - 1;
+    if (start >= 0 && text[start] === '/') {
+      return { kind: 'skill', start, end: cursor, query };
+    }
+  }
+  return null;
+}
+
+/** 在输入框文本中插入或移除 `@员工名` / `/技能名` 标记，供菜单勾选与内联高亮共用。 */
+export function toggleInlineToken(text: string, token: string, enable: boolean): string {
+  const pattern = new RegExp(`(^|\\s)${escapeRegExp(token)}(?=\\s|$)`, 'g');
+  if (!enable) {
+    return text
+      .replace(pattern, '$1')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/^ /, '');
+  }
+  if (pattern.test(text)) return text;
+  const prefix = text && !/\s$/.test(text) ? `${text} ` : text;
+  return `${prefix}${token} `;
+}
+
+function buildTokenRegex(employees: Agent[], skills: SkillSummary[]): RegExp | null {
+  const tokens = [...employees.map((e) => `@${e.name}`), ...skills.map((s) => `/${s.name}`)]
+    .filter((t) => t.length > 1)
+    .sort((a, b) => b.length - a.length);
+  if (tokens.length === 0) return null;
+  return new RegExp(`(${tokens.map(escapeRegExp).join('|')})`, 'g');
+}
+
+function parseReferencedIds(
+  text: string,
+  employees: Agent[],
+  skills: SkillSummary[],
+): { mentionedIds: number[]; skillIds: number[] } {
+  const regex = buildTokenRegex(employees, skills);
+  if (!regex || !text) return { mentionedIds: [], skillIds: [] };
+  const agentByToken = new Map(employees.map((e) => [`@${e.name}`, e.id]));
+  const skillByToken = new Map(skills.map((s) => [`/${s.name}`, s.id]));
+  const mentionedIds: number[] = [];
+  const skillIds: number[] = [];
+  for (const match of text.matchAll(regex)) {
+    const token = match[0];
+    const agentId = agentByToken.get(token);
+    if (agentId !== undefined && !mentionedIds.includes(agentId) && mentionedIds.length < 8) {
+      mentionedIds.push(agentId);
+      continue;
+    }
+    const skillId = skillByToken.get(token);
+    if (skillId !== undefined && !skillIds.includes(skillId)) {
+      skillIds.push(skillId);
+    }
+  }
+  return { mentionedIds, skillIds };
+}
+
+function sameIds(a: number[], b: number[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
 interface Props {
@@ -37,38 +109,126 @@ interface Props {
   placeholder?: string | undefined;
   employees: Agent[];
   mentionedAgentIds: number[];
-  onAddMention: (agentId: number) => void;
+  onMentionIdsChange: (ids: number[]) => void;
+  skills: SkillSummary[];
+  selectedSkillIds: number[];
+  onSkillIdsChange: (ids: number[]) => void;
+  initialMentionId?: number;
 }
 
-/** 支持输入 `@` 自动联想并键盘选择 AI员工 的对话输入框。 */
+/**
+ * 对话输入框：
+ * - 在输入框内以主题色内联高亮已选 `@AI员工` 与 `/技能`，不再堆叠外置胶囊栏；
+ * - 键入 `@` 自动联想 AI员工、键入 `/` 自动联想技能，支持键盘 `↑`/`↓`/`Enter`/`Tab`/`Esc`。
+ */
 export function ComposerMentionInput({
   autoFocus,
   placeholder,
   employees,
   mentionedAgentIds,
-  onAddMention,
+  onMentionIdsChange,
+  skills,
+  selectedSkillIds,
+  onSkillIdsChange,
+  initialMentionId,
 }: Props) {
   const aui = useAui();
+  const composerText = useAuiState((s) => s.composer.text);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const [trigger, setTrigger] = useState<MentionTrigger | null>(null);
+  const backdropRef = useRef<HTMLDivElement>(null);
+  const appliedInitialRef = useRef(false);
+  const [trigger, setTrigger] = useState<InlineTrigger | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
 
-  const query = (trigger?.query ?? '').trim().toLowerCase();
-  const filtered = useMemo(() => {
-    if (!query) return employees;
-    return employees.filter(
-      (agent) =>
-        agent.name.toLowerCase().includes(query) ||
-        (agent.description ?? '').toLowerCase().includes(query),
-    );
-  }, [employees, query]);
+  // URL ?mention=<id> 进入时直接往输入框写入 `@AI员工 `
+  useEffect(() => {
+    if (appliedInitialRef.current || !initialMentionId || employees.length === 0) return;
+    const target = employees.find((e) => e.id === initialMentionId);
+    if (!target) return;
+    appliedInitialRef.current = true;
+    const current = aui.composer().getState().text;
+    const next = toggleInlineToken(current, `@${target.name}`, true);
+    if (next !== current) aui.composer().setText(next);
+  }, [aui, employees, initialMentionId]);
 
-  const safeIndex = filtered.length > 0 ? Math.min(activeIndex, filtered.length - 1) : 0;
+  // 文本内容变化时反向同步 mentionedAgentIds 与 selectedSkillIds（删除文本即取消挂载）
+  useEffect(() => {
+    const { mentionedIds, skillIds } = parseReferencedIds(composerText, employees, skills);
+    if (!sameIds(mentionedIds, mentionedAgentIds)) onMentionIdsChange(mentionedIds);
+    if (!sameIds(skillIds, selectedSkillIds)) onSkillIdsChange(skillIds);
+  }, [
+    composerText,
+    employees,
+    skills,
+    mentionedAgentIds,
+    selectedSkillIds,
+    onMentionIdsChange,
+    onSkillIdsChange,
+  ]);
+
+  const tokenRegex = useMemo(() => buildTokenRegex(employees, skills), [employees, skills]);
+  const segments = useMemo(() => {
+    if (!composerText) return [];
+    if (!tokenRegex) return [{ text: composerText, highlighted: false }];
+    const parts: { text: string; highlighted: boolean }[] = [];
+    let lastIndex = 0;
+    for (const match of composerText.matchAll(tokenRegex)) {
+      const idx = match.index ?? 0;
+      if (idx > lastIndex) {
+        parts.push({ text: composerText.slice(lastIndex, idx), highlighted: false });
+      }
+      parts.push({ text: match[0], highlighted: true });
+      lastIndex = idx + match[0].length;
+    }
+    if (lastIndex < composerText.length) {
+      parts.push({ text: composerText.slice(lastIndex), highlighted: false });
+    }
+    return parts;
+  }, [composerText, tokenRegex]);
+
+  const query = (trigger?.query ?? '').trim().toLowerCase();
+  const options = useMemo(() => {
+    if (!trigger) return [];
+    if (trigger.kind === 'agent') {
+      const list = query
+        ? employees.filter(
+            (a) =>
+              a.name.toLowerCase().includes(query) ||
+              (a.description ?? '').toLowerCase().includes(query),
+          )
+        : employees;
+      return list.map((a) => ({
+        kind: 'agent' as const,
+        id: a.id,
+        name: a.name,
+        description: a.description ?? undefined,
+        token: `@${a.name}`,
+        selected: mentionedAgentIds.includes(a.id),
+      }));
+    }
+    const list = query
+      ? skills.filter(
+          (s) =>
+            s.name.toLowerCase().includes(query) ||
+            (s.description ?? '').toLowerCase().includes(query),
+        )
+      : skills;
+    return list.map((s) => ({
+      kind: 'skill' as const,
+      id: s.id,
+      name: s.name,
+      description: s.description ?? undefined,
+      token: `/${s.name}`,
+      selected: selectedSkillIds.includes(s.id),
+    }));
+  }, [employees, mentionedAgentIds, query, selectedSkillIds, skills, trigger]);
+
+  const safeIndex = options.length > 0 ? Math.min(activeIndex, options.length - 1) : 0;
   const open = trigger !== null;
 
   const syncTrigger = useCallback((el: HTMLTextAreaElement) => {
     const cursor = el.selectionStart ?? el.value.length;
-    const next = detectMentionTrigger(el.value, cursor);
+    const next = detectInlineTrigger(el.value, cursor);
     setTrigger(next);
     if (!next) setActiveIndex(0);
   }, []);
@@ -80,16 +240,30 @@ export function ComposerMentionInput({
     [syncTrigger],
   );
 
-  const selectEmployee = useCallback(
-    (employee: Agent) => {
+  const handleScroll = useCallback((event: UIEvent<HTMLTextAreaElement>) => {
+    if (backdropRef.current) {
+      backdropRef.current.scrollTop = event.currentTarget.scrollTop;
+    }
+  }, []);
+
+  const selectOption = useCallback(
+    (option: (typeof options)[number]) => {
       if (!trigger) return;
+      if (
+        option.kind === 'agent' &&
+        !mentionedAgentIds.includes(option.id) &&
+        mentionedAgentIds.length >= 8
+      ) {
+        toast.warning('单轮最多 @ 指定 8 位 AI员工');
+        setTrigger(null);
+        return;
+      }
       const el = textareaRef.current;
       const currentText = el?.value ?? aui.composer().getState().text;
-      const token = `@${employee.name} `;
-      const nextText = `${currentText.slice(0, trigger.start)}${token}${currentText.slice(trigger.end)}`;
-      const nextCaret = trigger.start + token.length;
+      const insert = `${option.token} `;
+      const nextText = `${currentText.slice(0, trigger.start)}${insert}${currentText.slice(trigger.end)}`;
+      const nextCaret = trigger.start + insert.length;
 
-      onAddMention(employee.id);
       aui.composer().setText(nextText);
       setTrigger(null);
       setActiveIndex(0);
@@ -101,7 +275,7 @@ export function ComposerMentionInput({
         target.setSelectionRange(nextCaret, nextCaret);
       });
     },
-    [aui, onAddMention, trigger],
+    [aui, mentionedAgentIds, trigger],
   );
 
   const handleKeyDown = useCallback(
@@ -112,26 +286,26 @@ export function ComposerMentionInput({
         setTrigger(null);
         return;
       }
-      if (filtered.length === 0) return;
+      if (options.length === 0) return;
       if (event.key === 'ArrowDown') {
         event.preventDefault();
-        setActiveIndex((prev) => (prev + 1) % filtered.length);
+        setActiveIndex((prev) => (prev + 1) % options.length);
         return;
       }
       if (event.key === 'ArrowUp') {
         event.preventDefault();
-        setActiveIndex((prev) => (prev - 1 + filtered.length) % filtered.length);
+        setActiveIndex((prev) => (prev - 1 + options.length) % options.length);
         return;
       }
       if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey) {
-        const chosen = filtered[safeIndex];
+        const chosen = options[safeIndex];
         if (chosen) {
           event.preventDefault();
-          selectEmployee(chosen);
+          selectOption(chosen);
         }
       }
     },
-    [filtered, open, safeIndex, selectEmployee],
+    [open, options, safeIndex, selectOption],
   );
 
   return (
@@ -139,33 +313,32 @@ export function ComposerMentionInput({
       {open && (
         <div
           role="listbox"
-          aria-label="选择要协作的 AI员工"
+          aria-label={trigger.kind === 'agent' ? '选择 AI员工' : '选择技能'}
           className="absolute inset-x-0 bottom-full z-30 mb-2 overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-md"
         >
-          <div className="flex items-center justify-between border-b border-border px-3 py-2 text-xs text-muted-foreground">
-            <span>选择要协作的 AI员工</span>
-            <span className="hidden sm:inline">↑↓ 选择 · Enter 确认 · Esc 关闭</span>
-          </div>
-          {filtered.length === 0 ? (
-            <div className="px-3 py-4 text-center text-xs text-muted-foreground">
-              {employees.length === 0
-                ? '暂无已启用的 AI员工，可在「拓展 · AI员工」中创建'
-                : '未找到匹配的 AI员工'}
+          {options.length === 0 ? (
+            <div className="px-3 py-3 text-center text-xs text-muted-foreground">
+              {trigger.kind === 'agent'
+                ? employees.length === 0
+                  ? '暂无已启用的 AI员工'
+                  : '未找到匹配的 AI员工'
+                : skills.length === 0
+                  ? '暂无可用技能'
+                  : '未找到匹配的技能'}
             </div>
           ) : (
             <ul className="max-h-60 overflow-y-auto p-1">
-              {filtered.map((employee, index) => {
+              {options.map((option, index) => {
                 const active = index === safeIndex;
-                const chosen = mentionedAgentIds.includes(employee.id);
                 return (
-                  <li key={employee.id}>
+                  <li key={`${option.kind}-${option.id}`}>
                     <button
                       type="button"
                       role="option"
-                      aria-selected={chosen}
+                      aria-selected={option.selected}
                       onMouseDown={(event) => {
                         event.preventDefault();
-                        selectEmployee(employee);
+                        selectOption(option);
                       }}
                       onMouseEnter={() => setActiveIndex(index)}
                       className={cn(
@@ -176,24 +349,20 @@ export function ComposerMentionInput({
                       )}
                     >
                       <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-md bg-[var(--nw-primary-subtle)] text-primary">
-                        <Bot className="size-4" />
+                        {option.kind === 'agent' ? (
+                          <Bot className="size-4" />
+                        ) : (
+                          <BookOpen className="size-4" />
+                        )}
                       </span>
                       <span className="flex min-w-0 flex-1 flex-col">
-                        <span className="truncate font-medium">{employee.name}</span>
-                        {employee.description && (
+                        <span className="truncate font-medium">{option.name}</span>
+                        {option.description && (
                           <span className="truncate text-xs text-muted-foreground">
-                            {employee.description}
+                            {option.description}
                           </span>
                         )}
                       </span>
-                      {chosen && (
-                        <Badge
-                          variant="outline"
-                          className="shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-xs font-normal text-primary"
-                        >
-                          已选
-                        </Badge>
-                      )}
                     </button>
                   </li>
                 );
@@ -203,22 +372,49 @@ export function ComposerMentionInput({
         </div>
       )}
 
-      <ComposerPrimitive.Input
-        ref={textareaRef}
-        placeholder={placeholder ?? '输入消息...'}
-        className="aui-composer-input max-h-[220px] min-h-[60px] w-full resize-none bg-transparent text-sm leading-6 caret-primary outline-none placeholder:text-muted-foreground @sm/composer:min-h-[72px]"
-        rows={3}
-        maxRows={9}
-        autoFocus={autoFocus}
-        enterKeyHint="send"
-        aria-label="输入消息"
-        onChange={handleCursorEvent}
-        onSelect={handleCursorEvent}
-        onClick={handleCursorEvent}
-        onKeyUp={handleCursorEvent}
-        onKeyDown={handleKeyDown}
-        onBlur={() => setTrigger(null)}
-      />
+      <div className="relative w-full">
+        <div
+          ref={backdropRef}
+          aria-hidden="true"
+          data-slot="composer-highlight-backdrop"
+          className="pointer-events-none absolute inset-0 overflow-hidden text-sm leading-6 break-words whitespace-pre-wrap"
+        >
+          {segments.map((seg, index) =>
+            seg.highlighted ? (
+              <span
+                key={index}
+                data-inline-token="true"
+                className="rounded-sm bg-[var(--nw-primary-subtle)] text-primary"
+              >
+                {seg.text}
+              </span>
+            ) : (
+              <span key={index} className="text-foreground">
+                {seg.text}
+              </span>
+            ),
+          )}
+          {composerText.endsWith('\n') && <br />}
+        </div>
+
+        <ComposerPrimitive.Input
+          ref={textareaRef}
+          placeholder={placeholder ?? '输入消息...'}
+          className="aui-composer-input relative z-10 max-h-[220px] min-h-[60px] w-full resize-none bg-transparent text-sm leading-6 text-transparent caret-primary outline-none selection:bg-primary/20 placeholder:text-muted-foreground @sm/composer:min-h-[72px]"
+          rows={3}
+          maxRows={9}
+          autoFocus={autoFocus}
+          enterKeyHint="send"
+          aria-label="输入消息"
+          onChange={handleCursorEvent}
+          onSelect={handleCursorEvent}
+          onClick={handleCursorEvent}
+          onKeyUp={handleCursorEvent}
+          onKeyDown={handleKeyDown}
+          onScroll={handleScroll}
+          onBlur={() => setTrigger(null)}
+        />
+      </div>
     </>
   );
 }

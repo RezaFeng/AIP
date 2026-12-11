@@ -29,9 +29,7 @@ import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
-  DropdownMenuGroup,
   DropdownMenuItem,
-  DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
@@ -41,6 +39,7 @@ import {
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { cn } from '@/lib/utils';
+import { toggleInlineToken } from './MentionInput';
 
 export const ACCEPT = '.txt,.md,.pdf,.docx,.xlsx,.pptx,.png,.jpg,.jpeg';
 export const MAX_FILES = 5;
@@ -79,19 +78,15 @@ function useCompactContainer(
 export function ComposerStartControls({
   employees,
   mentionedAgentIds,
-  onToggleMention,
   skills,
   selectedSkillIds,
-  onToggleSkill,
   connectors,
   showWorkspace = false,
 }: {
   employees: Agent[];
   mentionedAgentIds: number[];
-  onToggleMention: (agentId: number) => void;
   skills: SkillSummary[];
   selectedSkillIds: number[];
-  onToggleSkill: (skillId: number) => void;
   connectors: McpConnection[];
   showWorkspace?: boolean;
 }) {
@@ -105,6 +100,28 @@ export function ComposerStartControls({
   const openFilePicker = useCallback(() => {
     pickerRef.current?.click();
   }, []);
+
+  const toggleEmployee = useCallback(
+    (employee: Agent) => {
+      const active = mentionedAgentIds.includes(employee.id);
+      if (!active && mentionedAgentIds.length >= 8) {
+        toast.warning('单轮最多 @ 指定 8 位 AI员工');
+        return;
+      }
+      const next = toggleInlineToken(aui.composer().getState().text, `@${employee.name}`, !active);
+      aui.composer().setText(next);
+    },
+    [aui, mentionedAgentIds],
+  );
+
+  const toggleSkill = useCallback(
+    (skill: SkillSummary) => {
+      const active = selectedSkillIds.includes(skill.id);
+      const next = toggleInlineToken(aui.composer().getState().text, `/${skill.name}`, !active);
+      aui.composer().setText(next);
+    },
+    [aui, selectedSkillIds],
+  );
 
   const pick = (event: ChangeEvent<HTMLInputElement>) => {
     const list = Array.from(event.target.files ?? []);
@@ -124,10 +141,10 @@ export function ComposerStartControls({
       <ComposerPlusMenu
         employees={employees}
         mentionedAgentIds={mentionedAgentIds}
-        onToggleMention={onToggleMention}
+        onToggleEmployee={toggleEmployee}
         skills={skills}
         selectedSkillIds={selectedSkillIds}
-        onToggleSkill={onToggleSkill}
+        onToggleSkill={toggleSkill}
         connectors={connectors}
         onPickFiles={openFilePicker}
         showWorkspace={Boolean(showWorkspace && compactWorkspace)}
@@ -135,7 +152,7 @@ export function ComposerStartControls({
       <MentionAgentPicker
         employees={employees}
         mentionedAgentIds={mentionedAgentIds}
-        onToggleMention={onToggleMention}
+        onToggleEmployee={toggleEmployee}
       />
       {showWorkspace && !compactWorkspace && (
         <Button
@@ -155,15 +172,15 @@ export function ComposerStartControls({
   );
 }
 
-/** 快捷 @ AI员工 下拉选择器：支持单轮多选，选后以药丸展示于输入框顶部。 */
+/** 快捷 @ AI员工 下拉选择器：选中后在输入框内主题色内联高亮。 */
 const MentionAgentPicker = memo(function MentionAgentPicker({
   employees,
   mentionedAgentIds,
-  onToggleMention,
+  onToggleEmployee,
 }: {
   employees: Agent[];
   mentionedAgentIds: number[];
-  onToggleMention: (agentId: number) => void;
+  onToggleEmployee: (employee: Agent) => void;
 }) {
   const count = mentionedAgentIds.length;
   return (
@@ -192,12 +209,6 @@ const MentionAgentPicker = memo(function MentionAgentPicker({
         align="start"
         className="max-h-72 w-56 max-w-[calc(100vw-1rem)]"
       >
-        <DropdownMenuGroup>
-          <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
-            本轮指定协作的 AI员工
-          </DropdownMenuLabel>
-        </DropdownMenuGroup>
-        <DropdownMenuSeparator />
         {employees.length === 0 ? (
           <DropdownMenuItem disabled>暂无已启用的 AI员工</DropdownMenuItem>
         ) : (
@@ -205,7 +216,7 @@ const MentionAgentPicker = memo(function MentionAgentPicker({
             <DropdownMenuCheckboxItem
               key={employee.id}
               checked={mentionedAgentIds.includes(employee.id)}
-              onCheckedChange={() => onToggleMention(employee.id)}
+              onCheckedChange={() => onToggleEmployee(employee)}
             >
               <span className="truncate">{employee.name}</span>
             </DropdownMenuCheckboxItem>
@@ -219,7 +230,7 @@ const MentionAgentPicker = memo(function MentionAgentPicker({
 const ComposerPlusMenu = memo(function ComposerPlusMenu({
   employees,
   mentionedAgentIds,
-  onToggleMention,
+  onToggleEmployee,
   skills,
   selectedSkillIds,
   onToggleSkill,
@@ -229,10 +240,10 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
 }: {
   employees: Agent[];
   mentionedAgentIds: number[];
-  onToggleMention: (agentId: number) => void;
+  onToggleEmployee: (employee: Agent) => void;
   skills: SkillSummary[];
   selectedSkillIds: number[];
-  onToggleSkill: (skillId: number) => void;
+  onToggleSkill: (skill: SkillSummary) => void;
   connectors: McpConnection[];
   onPickFiles: () => void;
   showWorkspace?: boolean;
@@ -290,7 +301,7 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
                 <DropdownMenuCheckboxItem
                   key={employee.id}
                   checked={mentionedAgentIds.includes(employee.id)}
-                  onCheckedChange={() => onToggleMention(employee.id)}
+                  onCheckedChange={() => onToggleEmployee(employee)}
                 >
                   <span className="truncate">{employee.name}</span>
                 </DropdownMenuCheckboxItem>
@@ -304,12 +315,6 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
             技能{selectedSkillIds.length > 0 ? `（${selectedSkillIds.length}）` : ''}
           </DropdownMenuSubTrigger>
           <DropdownMenuSubContent className="max-h-64 w-56 max-w-[calc(100vw-1rem)]">
-            <DropdownMenuGroup>
-              <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
-                本轮临时挂载的技能
-              </DropdownMenuLabel>
-            </DropdownMenuGroup>
-            <DropdownMenuSeparator />
             {skills.length === 0 ? (
               <DropdownMenuItem disabled>暂无可用技能</DropdownMenuItem>
             ) : (
@@ -317,7 +322,7 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
                 <DropdownMenuCheckboxItem
                   key={skill.id}
                   checked={selectedSkillIds.includes(skill.id)}
-                  onCheckedChange={() => onToggleSkill(skill.id)}
+                  onCheckedChange={() => onToggleSkill(skill)}
                 >
                   <span className="truncate">{skill.name}</span>
                 </DropdownMenuCheckboxItem>
@@ -335,16 +340,11 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
               调用工具前都确认
             </DropdownMenuCheckboxItem>
             <DropdownMenuSeparator />
-            <DropdownMenuGroup>
-              <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
-                按对话勾选暂未开放
-              </DropdownMenuLabel>
-            </DropdownMenuGroup>
             {enabledConnectors.length === 0 ? (
               <DropdownMenuItem disabled>暂无已启用连接器</DropdownMenuItem>
             ) : (
               enabledConnectors.map((conn) => (
-                <DropdownMenuItem key={conn.id} disabled>
+                <DropdownMenuItem key={conn.id} disabled title="按对话勾选暂未开放">
                   <span className="truncate">{conn.name}</span>
                 </DropdownMenuItem>
               ))

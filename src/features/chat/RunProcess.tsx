@@ -3,9 +3,7 @@ import { SlidingNumber } from '@animate-ui/react/primitives/texts/sliding-number
 import {
   Bot,
   Brain,
-  CheckCircle2,
   ChevronDown,
-  Circle,
   CircleAlert,
   ListChecks,
   LoaderCircle,
@@ -55,17 +53,16 @@ export function RunProcess({ reply }: { reply: Reply }) {
   const elapsed = useElapsedSeconds(reply.startedAt, !finished);
   const steps = processSteps(reply);
   const hasSubagents = reply.subagents.length > 0;
-  const hasTasks = Boolean(reply.taskList?.items?.length);
   const last = steps.at(-1);
   const thinking =
     !finished && last?.kind === 'reasoning' && last.finishedAt === undefined && !answerOf(reply);
   const open = expanded ?? !finished;
 
-  const expandable = steps.length > 0 || hasSubagents || hasTasks;
+  const expandable = steps.length > 0 || hasSubagents;
   if (!expandable && (!finished || reply.elapsedMs === undefined)) return null;
 
   const calls = steps.flatMap((s) => (s.kind === 'call' ? [s.call] : []));
-  const failed = calls.filter((c) => c.status === 'failed' || c.status === 'interrupted').length;
+  const failed = calls.filter((c) => c.status === 'failed').length;
   const expandedSet = new Set(userKeys ?? (thinking && last ? [last.id] : []));
 
   const toggleStep = (id: string, nextOpen: boolean) => {
@@ -138,32 +135,6 @@ export function RunProcess({ reply }: { reply: Reply }) {
       {expandable && (
         <CollapsibleContent>
           <div className="flex flex-col gap-2 border-t border-border/70 px-3 py-2.5">
-            {reply.taskList?.items && reply.taskList.items.length > 0 && (
-              <ul className="flex flex-col gap-1 rounded-md border border-border/70 bg-background/60 px-2.5 py-2 text-xs">
-                {reply.taskList.items.map((item) => (
-                  <li key={item.id} className="flex items-center gap-2">
-                    {item.status === 'completed' ? (
-                      <CheckCircle2 className="size-3.5 shrink-0 text-[var(--nw-success)]" />
-                    ) : item.status === 'in_progress' ? (
-                      <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-pulse" />
-                    ) : item.status === 'failed' ? (
-                      <CircleAlert className="size-3.5 shrink-0 text-[var(--nw-error)]" />
-                    ) : (
-                      <Circle className="size-3.5 shrink-0 text-muted-foreground" />
-                    )}
-                    <span
-                      className={cn(
-                        'min-w-0 flex-1 truncate',
-                        item.status === 'completed' ? 'text-muted-foreground' : 'text-foreground',
-                      )}
-                    >
-                      {item.title}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-
             {steps.length > 0 && (
               <ul className="flex flex-col gap-2">
                 {steps.map((step) => {
@@ -245,8 +216,13 @@ export function RunProcess({ reply }: { reply: Reply }) {
                   }
 
                   const { call } = step;
-                  const isRunning = call.status === 'running';
-                  const isFailed = call.status === 'failed' || call.status === 'interrupted';
+                  const isFailed = call.status === 'failed';
+                  const isWaiting = call.status === 'interrupted' && !finished;
+                  const isRunning = call.status === 'running' || isWaiting;
+                  const isMutedInterrupted =
+                    call.status === 'interrupted' &&
+                    finished &&
+                    !call.name.toLowerCase().includes('delegate');
                   return (
                     <li key={step.id} className="flex flex-col gap-0.5 py-0.5 text-xs">
                       <div className="flex items-center gap-2">
@@ -260,7 +236,11 @@ export function RunProcess({ reply }: { reply: Reply }) {
                         <span
                           className={cn(
                             'min-w-0 flex-1 truncate',
-                            isFailed ? 'text-[var(--nw-error)]' : 'text-foreground',
+                            isFailed
+                              ? 'text-[var(--nw-error)]'
+                              : isMutedInterrupted
+                                ? 'text-muted-foreground'
+                                : 'text-foreground',
                           )}
                         >
                           {callLabel(call.name)}

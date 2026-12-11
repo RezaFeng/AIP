@@ -159,9 +159,11 @@ function ChatConversation({
   const sessionModels = useSessionModels();
   const menuFor = useConversationMenu();
 
-  const initialMention = Number(searchParams.get('mention') || searchParams.get('agent'));
+  const rawInitialMention = Number(searchParams.get('mention') || searchParams.get('agent'));
+  const initialMentionId =
+    Number.isInteger(rawInitialMention) && rawInitialMention > 0 ? rawInitialMention : undefined;
   const [mentionedAgentIds, setMentionedAgentIds] = useState<number[]>(() =>
-    Number.isInteger(initialMention) && initialMention > 0 ? [initialMention] : [],
+    initialMentionId ? [initialMentionId] : [],
   );
   const [selectedSkillIds, setSelectedSkillIds] = useState<number[]>([]);
   const [pendingDraft, setPendingDraft] = useState<PendingDraft | null>(null);
@@ -207,39 +209,19 @@ function ChatConversation({
   const pendingApproval = useLiveRuns((s) =>
     effectiveSessionId ? s.runs[effectiveSessionId]?.approval : undefined,
   );
+  const liveTaskList = useLiveRuns((s) =>
+    effectiveSessionId ? s.runs[effectiveSessionId]?.taskList : undefined,
+  );
+  const activeTaskList = liveTaskList?.items?.length
+    ? liveTaskList
+    : last?.taskList?.items?.length
+      ? last.taskList
+      : undefined;
   const running = liveRunning || Boolean(activeDraft && !activeDraft.session);
 
   const isNewChat = !effectiveSession && !activeDraft;
   const uploads = uniqueFiles(history.flatMap((t) => t.question.attachments));
   const generated = uniqueFiles(history.flatMap((t) => t.reply.artifacts));
-
-  const toggleMention = useCallback((agentId: number) => {
-    setMentionedAgentIds((prev) => {
-      if (prev.includes(agentId)) return prev.filter((id) => id !== agentId);
-      if (prev.length >= 8) {
-        toast.warning('单轮最多 @ 指定 8 位 AI员工');
-        return prev;
-      }
-      return [...prev, agentId];
-    });
-  }, []);
-
-  const addMention = useCallback((agentId: number) => {
-    setMentionedAgentIds((prev) => {
-      if (prev.includes(agentId)) return prev;
-      if (prev.length >= 8) {
-        toast.warning('单轮最多 @ 指定 8 位 AI员工');
-        return prev;
-      }
-      return [...prev, agentId];
-    });
-  }, []);
-
-  const toggleSkill = useCallback((skillId: number) => {
-    setSelectedSkillIds((prev) =>
-      prev.includes(skillId) ? prev.filter((id) => id !== skillId) : [...prev, skillId],
-    );
-  }, []);
 
   const changeModel = useCallback(
     async (modelId: number) => {
@@ -422,11 +404,11 @@ function ChatConversation({
       defaultAgent,
       employees,
       mentionedAgentIds,
-      onToggleMention: toggleMention,
-      onAddMention: addMention,
+      onMentionIdsChange: setMentionedAgentIds,
+      initialMentionId,
       skills,
       selectedSkillIds,
-      onToggleSkill: toggleSkill,
+      onSkillIdsChange: setSelectedSkillIds,
       connectors,
       models: modelOptions,
       modelId: effectiveSession ? (effectiveSession.model_id ?? undefined) : draftSelectedModel,
@@ -434,16 +416,15 @@ function ChatConversation({
       running,
       isNewChat,
       pendingApproval,
+      activeTaskList,
     }),
     [
       defaultAgent,
       employees,
       mentionedAgentIds,
-      toggleMention,
-      addMention,
+      initialMentionId,
       skills,
       selectedSkillIds,
-      toggleSkill,
       connectors,
       modelOptions,
       effectiveSession,
@@ -452,6 +433,7 @@ function ChatConversation({
       running,
       isNewChat,
       pendingApproval,
+      activeTaskList,
     ],
   );
 

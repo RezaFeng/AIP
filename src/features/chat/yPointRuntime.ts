@@ -177,7 +177,6 @@ function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
   if (
     processSteps(reply).length > 0 ||
     reply.subagents.length > 0 ||
-    Boolean(reply.taskList?.items?.length) ||
     (finished && reply.elapsedMs !== undefined)
   ) {
     parts.push({
