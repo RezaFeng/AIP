@@ -106,9 +106,8 @@ async def test_provider_model_crud_overrides_defaults_and_probes(tmp_path: Path)
                         upstream_status_code=200,
                         failure=None,
                     ),
-                    idx == 0,
                 )
-                for idx, cap in enumerate(caps)
+                for cap in caps
             ]
 
         with patch("app.services.providers.probe.probe_model_capabilities_auto", new=_fake_auto_probe):

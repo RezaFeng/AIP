@@ -1156,7 +1156,6 @@ async def execute_text_run(
                 tool_specs=ctx.context.authorization.tool_specs,
                 allowed_names=ctx.context.authorization.allowed_names,
                 summarizer=summarize_step_history,
-                budget_observer=None,
                 completion_guard=check_completion_guards if completion_guards else None,
             )
 

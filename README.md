@@ -4,9 +4,9 @@
 
 # Y-Point
 
-**可自行部署的 AI Agent 运行平台，覆盖 Agent 配置、调试、多方协作和执行追踪。**
+**可自行部署的 AI Agent 运行平台，覆盖 Agent 配置、调试与多方协作。**
 
-Y-Point 提供 React 工作台和 FastAPI 服务端。开发者可在 Agent Studio 配置模型、Skill、Tool 和运行预算，在 Playground 调试多轮会话与工具调用，将可重复的任务发布为 Workflow。独立 Worker 执行任务，浏览器通过 AG-UI 1.0 和 SSE 展示公开执行过程、恢复会话及处理审批。执行历史可追踪到单次 Run 及其模型调用。
+Y-Point 提供 React 工作台和 FastAPI 服务端。开发者可在 Agent Studio 配置模型、Skill、Tool 和运行预算，在 Playground 调试多轮会话与工具调用，将可重复的任务发布为 Workflow。独立 Worker 执行任务，浏览器通过 AG-UI 1.0 和 SSE 展示公开执行过程、恢复会话及处理审批。
 
 [快速开始](#快速开始) · [文档](docs/README.md) · [部署手册](docs/deployment-guide.md) · [参与贡献](CONTRIBUTING.md) · [MIT 许可证](LICENSE)
 
@@ -14,7 +14,7 @@ Y-Point 提供 React 工作台和 FastAPI 服务端。开发者可在 Agent Stud
 
 | 能力 | 说明 |
 | --- | --- |
-| 多模型接入 | 支持 OpenAI、兼容 OpenAI 协议的服务、Anthropic、Ollama、Azure OpenAI、Gemini 和 Bedrock，提供模型发现、能力验证及用量记录。 |
+| 多模型接入 | 支持 OpenAI、兼容 OpenAI 协议的服务、Anthropic、Ollama、Azure OpenAI、Gemini 和 Bedrock，提供模型发现与能力验证。 |
 | Agent Studio 与 Playground | Agent 目录默认显示卡片，支持表格视图和指定用户共享。Studio 分区管理提示词、模型、工具和预算。Playground 可选择本人或获共享的 Agent，进入会话查看流式响应、审批、执行阶段和文件。会话可切换模型。 |
 | 工作区对话 | 支持自动匹配、指定 Agent 和多方协作。自动匹配可回退到普通模型对话。多方任务可交接已授权的前序答复和文件，并查看带来源的汇总或各成员交付。 |
 | Workflow | 手动配置 1～20 个串行 Agent 步骤，保存草稿并发布。运行时固定发布版本，按请求 ID 防止重复派发，并在工作区对话中查看步骤与交付。 |
@@ -54,7 +54,7 @@ python3 -m ypoint_cli deploy --sandbox --create-admin admin
 
 1. 在模型管理中创建供应商连接，录入或发现模型，并验证所需能力。
 2. 在 Agent Studio 创建 Agent，选择可用模型，按需关联 Skill、Tool 或 MCP 连接。
-3. 在 Playground 选择 Agent 并创建会话，发送消息或上传资料，从对话过程或执行历史打开 Run 详情。
+3. 在 Playground 选择 Agent 并创建会话，发送消息或上传资料。
 4. 在工作区对话尝试自动匹配或多方协作。需要重复执行固定分工时，从 Workflow 目录创建、发布并运行。
 
 后续更新使用相同入口运行 `deploy --sandbox`，已有管理员无需重复创建。`local` 环境默认挂载宿主机源码与 `web/dist`，仅在 `uv.lock`/`pyproject.toml`/`Dockerfile` 或沙箱依赖变化时才重新构建对应镜像；日常仅改后端代码可直接 `yp compose --sandbox -- restart api worker` 秒级重启，仅改前端代码直接 `npm --prefix web run build` 立即生效，机制说明见 [本机热挂载与按需构建](docs/deployment.md#本机热挂载与按需构建local)。例如，uv 环境执行：

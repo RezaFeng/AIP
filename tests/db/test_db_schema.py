@@ -289,3 +289,26 @@ def test_drop_observability_schema_migration_118_roundtrip(tmp_path: Path) -> No
 
     _run_alembic(db_path, "upgrade", "head")
     _run_alembic(db_path, "check")
+
+
+def test_drop_unused_run_event_index_migration_119_roundtrip(tmp_path: Path) -> None:
+    """验证 119 迁移删除废弃索引 ix_run_event_type_created 并支持可逆降级。"""
+    db_path = tmp_path / "run-event-index-119.db"
+
+    _run_alembic(db_path, "upgrade", "118")
+    with sqlite3.connect(db_path) as conn:
+        indexes_118 = {row[1] for row in conn.execute("PRAGMA index_list(yp_agent_run_event)")}
+        assert "ix_run_event_type_created" in indexes_118
+
+    _run_alembic(db_path, "upgrade", "119")
+    with sqlite3.connect(db_path) as conn:
+        indexes_119 = {row[1] for row in conn.execute("PRAGMA index_list(yp_agent_run_event)")}
+        assert "ix_run_event_type_created" not in indexes_119
+
+    _run_alembic(db_path, "downgrade", "118")
+    with sqlite3.connect(db_path) as conn:
+        indexes_back = {row[1] for row in conn.execute("PRAGMA index_list(yp_agent_run_event)")}
+        assert "ix_run_event_type_created" in indexes_back
+
+    _run_alembic(db_path, "upgrade", "head")
+    _run_alembic(db_path, "check")

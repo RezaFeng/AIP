@@ -234,7 +234,7 @@ python3 -m ypoint_cli compose -- up -d api worker
 | worker 日志与子进程标准流 | `WORKER_LOG_STDOUT=True`，含现有 Run ID/故障码；本地 `uv run yp dev`（或激活环境后的 `yp dev`、`make dev`）默认仍写原容量受控日志文件。 | Docker `local` 驱动轮转；不产生容器内 `.logs/worker.log`。 |
 | PostgreSQL 日志 | stderr，不启用数据库内部 logging collector，不开启 SQL 全语句日志。 | Docker `local` 驱动轮转。 |
 | Redis 日志 | stdout，仅服务启动、持久化与故障等运行信息；不启用 MONITOR 或命令明细日志。 | Docker `local` 驱动轮转。 |
-| 业务审计 | 认证/资源操作、Run 事件、模型调用与 ToolInvocation 记录保存在 PostgreSQL；请求 ID用于 HTTP 排查，Run ID用于执行链追踪。 | 随数据库备份和业务保留策略管理；不能用容器日志代替业务审计，也未宣称实现统一 request_id 到每张审计表的关联。 |
+| 业务审计 | 认证/资源操作、Run 事件与 ToolInvocation 记录保存在 PostgreSQL；请求 ID 用于 HTTP 排查，Run ID 用于执行链关联。 | 随数据库备份和业务保留策略管理；不能用容器日志代替业务审计，也未宣称实现统一 request_id 到每张审计表的关联。 |
 
 每容器默认 `max-size=20m`、`max-file=5`、压缩开启，按日志量约保留 100 MiB 的消息，而非保证保留固定天数或提供整个磁盘硬配额。修改阈值需重建容器；应用自行写其他文件不受该驱动约束。删除或重建容器后，旧容器日志不保证保留；正式跨发布追踪需先接入日志采集/远端聚合，临时诊断可在维护前导出所需范围日志到受限备份位置。Nginx 错误日志保留代理诊断，可能包含请求行；不要把凭据放进 URL。
 
@@ -249,7 +249,7 @@ du -sh .deployment/local/data
 docker system df
 ```
 
-排查顺序：从浏览器响应 `X-Request-ID` 找 Nginx/API 同一次请求，再由响应里的 `run_id` 查 worker、Run 详情/调用记录和业务审计。不要为了排查直接打印模型提示词、工具参数、原文件、Bearer 或供应商 Key。Docker 日志归 Docker 管理，不手工截断其内部文件。
+排查顺序：从浏览器响应 `X-Request-ID` 找 Nginx/API 同一次请求，再由响应里的 `run_id` 查 worker、Run 详情和业务审计。不要为了排查直接打印模型提示词、工具参数、原文件、Bearer 或供应商 Key。Docker 日志归 Docker 管理，不手工截断其内部文件。
 
 文件、数据库、检查点、Redis AOF、工具依赖缓存、镜像与构建缓存仍会增长。项目已有文件配额及工具存储预算/最小剩余空间检查，但没有整个宿主磁盘的硬配额或自动扩容。本机使用 `df`、`du`、`docker system df` 检查；目标环境需接入磁盘 80%/90%、最小剩余空间、服务 unhealthy、worker 失联和失败率告警，并明确数据库/事件保留周期。Compose 的 unhealthy 不会自动触发退出重启策略；不要用无差别自动重启掩盖数据库、磁盘或工具副作用问题。不执行全局 `docker system prune`，也不删除仍被业务版本引用的依赖目录。
 

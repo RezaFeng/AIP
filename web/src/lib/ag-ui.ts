@@ -295,7 +295,7 @@ type SubagentResourcePayload = {
 export function observeProcess(
   runId: string,
   callbacks: {
-    onFrame: (frame: AgUiFrame, replay: boolean) => void;
+    onFrame: (frame: AgUiFrame) => void;
     onRun: (run: SessionRun) => void;
     onConnection?: (fallback: boolean) => void;
     onResource?: () => void;
@@ -303,10 +303,7 @@ export function observeProcess(
     onSubagentState?: (run: SessionRun) => void;
     onSubagentFrame?: (childRunId: string, frame: AgUiFrame) => void;
     onSubagentResource?: (childRunId: string, artifactId?: string) => void;
-    shouldSubscribe?: (snapshot: { run: SessionRun; resources_complete?: boolean }) => boolean;
   },
-  live = true,
-  resourcesOnly = false,
   initial?: AgUiStream,
 ): () => void {
   let active = true;
@@ -315,10 +312,10 @@ export function observeProcess(
   let timer: number | undefined;
   const controller = new AbortController();
 
-  const apply = (frame: AgUiFrame, replay = false) => {
+  const apply = (frame: AgUiFrame) => {
     if (!active || frame.sequence <= cursor) return;
     if (frame.sequence !== cursor + 1) throw new Error("AG-UI cursor gap");
-    callbacks.onFrame(frame, replay);
+    callbacks.onFrame(frame);
     cursor = frame.sequence;
   };
 
@@ -365,7 +362,7 @@ export function observeProcess(
     }
   };
 
-  async function consumeResponse(response: Response, replayMode = false) {
+  async function consumeResponse(response: Response) {
     let finished = false;
     try {
       if (!active || !response.body) return;
@@ -381,16 +378,12 @@ export function observeProcess(
             }
             if (message.event === "y-point.resource") {
               callbacks.onResource?.();
-              if (resourcesOnly) {
-                finished = true;
-                active = false;
-              }
               return;
             }
             throw new Error("标准流包含非协议通知");
           }
           const frame = readFrame(message.id || "", message.data);
-          apply(frame, replayMode);
+          apply(frame);
           if (frame.event.type === "RUN_ERROR") {
             finished = true;
           } else if (frame.event.type === "RUN_FINISHED" && !isDelegationInterruptEvent(frame.event)) {
@@ -408,7 +401,7 @@ export function observeProcess(
         }
         parser.feed(decoder.decode(chunk.value, { stream: true }));
       }
-      if (active && !finished && live) retry();
+      if (active && !finished) retry();
     } catch (error) {
       if (!active) return;
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
@@ -416,7 +409,7 @@ export function observeProcess(
         active = false;
         return;
       }
-      if (live) retry();
+      retry();
     } finally {
       await reader?.cancel().catch(() => undefined);
       if (!response.body?.locked) await response.body?.cancel().catch(() => undefined);
@@ -428,8 +421,7 @@ export function observeProcess(
       const run = await getRun(runId, controller.signal);
       if (!active) return;
       callbacks.onRun(run);
-      const terminal = ["completed", "failed", "cancelled", "timed_out"].includes(run.state);
-      if (callbacks.shouldSubscribe?.({ run, resources_complete: terminal }) === false && !live) {
+      if (["completed", "failed", "cancelled", "timed_out"].includes(run.state)) {
         return;
       }
       const response = await openRunEventStream(runId, cursor, controller.signal, true);
@@ -437,7 +429,7 @@ export function observeProcess(
         await response.body?.cancel().catch(() => undefined);
         return;
       }
-      await consumeResponse(response, terminal);
+      await consumeResponse(response);
     } catch (error) {
       if (!active) return;
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
@@ -449,7 +441,7 @@ export function observeProcess(
     }
   }
 
-  if (initial) void consumeResponse(initial.response, false);
+  if (initial) void consumeResponse(initial.response);
   else void connect();
   return () => {
     active = false;

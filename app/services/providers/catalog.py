@@ -580,7 +580,6 @@ async def create_model(db: AsyncSession, actor_id: int, body: ModelCreateIn) -> 
         enqueue_provider_model_probes(
             provider.id,
             [model.id],
-            actor_id=actor_id,
             sessions=_session_factory_for_db(db),
         )
     return (await _serialize_models_batch(db, [model]))[0]
@@ -644,7 +643,6 @@ async def import_models(db: AsyncSession, actor_id: int, body: ModelImportIn) ->
             enqueue_provider_model_probes(
                 provider.id,
                 queued_ids,
-                actor_id=actor_id,
                 sessions=_session_factory_for_db(db),
             )
     serialized = await _serialize_models_batch(db, created_models)
@@ -921,7 +919,6 @@ async def run_model_probes(
         db,
         provider_id=provider_id,
         model_id=model_id,
-        actor_id=actor_id,
         items=probe_items,
         external_id=external_id,
         model_kind=model_kind,
@@ -946,7 +943,7 @@ async def run_model_probes(
             effective_capabilities=eff_caps,
             probe_status=probe_status,
         )
-        for cap, res, _should_record in probe_items
+        for cap, res in probe_items
     ]
     return ModelProbeOut(
         results=outputs,

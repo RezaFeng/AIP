@@ -508,7 +508,6 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
                 tool_specs={},
                 allowed_names=frozenset(),
                 summarizer=None,
-                budget_observer=None,
             )
             assert "<system-reminder>" not in str(prepared_fresh.messages[-1].content)
 
@@ -534,7 +533,6 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
                 tool_specs={},
                 allowed_names=frozenset(),
                 summarizer=None,
-                budget_observer=None,
             )
             assert "<system-reminder>" in str(prepared_stale.messages[-1].content)
             assert "s2: 执行计算 (in_progress)" in str(prepared_stale.messages[-1].content)
@@ -564,7 +562,6 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
                 tool_specs={},
                 allowed_names=frozenset(),
                 summarizer=None,
-                budget_observer=None,
             )
             assert "<system-reminder>" in str(prepared_inherited.messages[-1].content)
             assert inherited_messages[-1].content == "继续完成剩余步骤"
@@ -607,7 +604,6 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
                 tool_specs={},
                 allowed_names=frozenset(),
                 summarizer=fake_summarizer,
-                budget_observer=None,
             )
             assert summary_text == "已压缩较早历史"
             assert len(removals) >= 2
@@ -1104,8 +1100,7 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_
                     tool_specs={},
                     allowed_names=allowed,
                     summarizer=None,
-                    budget_observer=None,
-                )
+                    )
                 assert "<system-reminder>" not in str(prepared_early.messages[-1].content)
 
             prepared_nudge, _, _ = await prepare_step_context(
@@ -1130,7 +1125,6 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_
                 tool_specs={},
                 allowed_names=allowed,
                 summarizer=None,
-                budget_observer=None,
             )
             assert "<system-reminder>" in str(prepared_nudge.messages[-1].content)
             assert TASK_LIST_TOOL_NAME in str(prepared_nudge.messages[-1].content)
@@ -1158,7 +1152,6 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_
                 tool_specs={},
                 allowed_names=frozenset(),
                 summarizer=None,
-                budget_observer=None,
             )
             assert "<system-reminder>" not in str(prepared_without_tool.messages[-1].content)
 

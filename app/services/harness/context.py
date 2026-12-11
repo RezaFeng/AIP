@@ -18,8 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.common import MessageRole
-from app.core.enums.tool import ToolSchemaMode
-from app.core.enums.model import ContextBudgetScope, UpstreamRetryOperation
+from app.core.enums.model import UpstreamRetryOperation
 from app.core.enums.run import RunEventType, RunModelFailureReason, RunState
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage
 from app.schemas.task_list import TASK_LIST_TOOL_NAME
@@ -312,7 +311,6 @@ def estimate_context_budget(messages, system_message, tools, *, context_window, 
     )
     return {
         "estimator": "approximate_cjk_v2",
-        "scope": ContextBudgetScope.COMPLETE_REQUEST,
         "estimated_input_tokens": estimated,
         "serialized_input_bytes": messages_serialized_bytes + tools_bytes,
         "context_window": context_window,
@@ -565,7 +563,6 @@ async def prepare_step_context(
     tool_specs: Mapping[str, ToolSpec],
     allowed_names: frozenset[str],
     summarizer: Callable[[list[BaseMessage]], Awaitable[str]] | None,
-    budget_observer: Callable[[dict], Awaitable[None]] | None,
 ) -> tuple[PreparedModelInput, list[RemoveMessage], str | None]:
     availability_checks = [
         (name, spec.is_available)
@@ -655,16 +652,8 @@ async def prepare_step_context(
         output_reserve=output_reserve,
         input_limit=request_input_budget,
     )
-    if deferred_tools:
-        budget["tool_loading"] = {
-            "mode": ToolSchemaMode.DYNAMIC,
-            "available_deferred_tools": len(deferred_tools),
-            "loaded_deferred_tools": sum(tool.name in deferred_tools for tool in prepared.tools),
-        }
-    if budget_observer is not None:
-        await budget_observer(budget)
     if budget["fits"] is False:
-        raise ContextOverflowError("完整模型请求超过输入预算，请查看本轮占用分解")
+        raise ContextOverflowError("完整模型请求超过输入预算")
 
     return prepared, removals, updated_summary
 

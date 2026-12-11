@@ -118,7 +118,6 @@ class AgentRunEvent(CustomBaseModel):
         UniqueConstraint("run_id", "sequence", name="uq_yp_agent_run_event_run_sequence"),
         Index("ix_run_event_run_type_state_seq", "run_id", "event_type", "state", "sequence"),
         Index("ix_run_event_run_call_type_seq", "run_id", "tool_call_id", "event_type", "sequence"),
-        Index("ix_run_event_type_created", "event_type", "create_time"),
         {
             "comment": "智能体运行事件表",
         },

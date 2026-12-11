@@ -40,7 +40,7 @@ export const RUN_FAILURE_MESSAGES: Record<string, string> = {
   checkpoint_mismatch: "运行检查点状态不一致，请发起新一轮对话",
   empty_response: "模型返回了空内容，请重试",
   upstream_error: "上游模型服务暂时异常，请稍后重试",
-  runtime_error: "运行过程中发生异常，请重试或查看执行详情",
+  runtime_error: "运行过程中发生异常，请稍后重试",
 };
 
 export function runStateLabel(state?: string | null, interruptKind?: string | null): string {

@@ -781,7 +781,6 @@ class HarnessRuntimeAdapter:
         tool_specs: Mapping[str, ToolSpec],
         allowed_names: frozenset[str],
         summarizer: Callable[[list[BaseMessage]], Awaitable[str]] | None = None,
-        budget_observer: Callable[[dict], Awaitable[None]] | None = None,
         completion_guard: Callable[[], Awaitable[str | None]] | None = None,
     ) -> None:
         run_config = config
@@ -844,7 +843,6 @@ class HarnessRuntimeAdapter:
                 tool_specs=tool_specs,
                 allowed_names=allowed_names,
                 summarizer=summarizer,
-                budget_observer=budget_observer,
             )
             ai_message = await model_caller(prepared, config)
             if seen_steer_ids and run_config.lease_token:

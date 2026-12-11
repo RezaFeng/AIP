@@ -14,14 +14,6 @@
 .run-call-explanation p { margin: 0; }
 .run-call-error-code { display: block; margin-top: 4px; font-family: "SFMono-Regular", Consolas, monospace; font-size: 11px; }
 
-.session-partial-notice { margin-bottom: 12px; }
-.session-partial-notice .ant-alert-description { overflow-wrap: anywhere; }
-
-.partial-failure-details { margin-top: 6px; }
-.partial-failure-details summary { cursor: pointer; width: fit-content; }
-.partial-failure-details summary:focus-visible { outline: var(--yp-focus-width) solid var(--yp-color-focus); outline-offset: var(--yp-focus-width); border-radius: var(--yp-radius-sm); }
-.partial-failure-details p { margin: 8px 0 0; }
-
 .run-activity { margin: 4px 0 16px; border-radius: var(--yp-radius-lg, 10px); background: var(--yp-color-surface-muted); color: var(--yp-color-text-secondary); overflow: hidden; }
 .run-activity-toggle { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px; padding: 10px 12px; border: 0; background: transparent; color: var(--yp-color-text); font: inherit; text-align: left; cursor: pointer; }
 .run-activity-toggle:focus-visible { outline: 2px solid var(--yp-color-focus); outline-offset: -2px; }

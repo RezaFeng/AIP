@@ -98,10 +98,3 @@ class ModelProbeFailure(StrEnum):
     INVALID_RESPONSE = "invalid_response"
     UNSUPPORTED_CAPABILITY = "unsupported_capability"
     OUTPUT_LIMIT = "output_limit"
-
-
-class ContextBudgetScope(StrEnum):
-    """区分已构造的完整请求与提前拒绝时仅有的当前输入下限。"""
-
-    COMPLETE_REQUEST = "complete_request"
-    CURRENT_INPUT_LOWER_BOUND = "current_input_lower_bound"

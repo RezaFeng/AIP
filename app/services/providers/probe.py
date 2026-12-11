@@ -414,7 +414,7 @@ async def _probe_basic_chat_stream(
     target: ModelTarget,
     *,
     requested_basics: Sequence[ProbeCapability],
-) -> dict[ProbeCapability, tuple[ModelTestOut, bool]]:
+) -> dict[ProbeCapability, ModelTestOut]:
     """将 TEXT + STREAMING + REASONING 合并为单次流式请求（max_tokens=256），降级非流式仅在流式被拒绝时触发。"""
     active_chat = build_chat_model(
         targets=[target],
@@ -476,18 +476,15 @@ async def _probe_basic_chat_stream(
     if failure == ModelProbeFailure.INVALID_REQUEST and any(
         cap in {ModelCapability.TEXT, ModelCapability.REASONING} for cap in requested_basics
     ):
-        results: dict[ProbeCapability, tuple[ModelTestOut, bool]] = {}
+        results: dict[ProbeCapability, ModelTestOut] = {}
         if ModelCapability.STREAMING in requested_basics:
-            results[ModelCapability.STREAMING] = (
-                ModelTestOut(
-                    model_id=target.model_id,
-                    external_id=target.external_id,
-                    available=False,
-                    latency_ms=latency_ms,
-                    upstream_status_code=status,
-                    failure=failure,
-                ),
-                True,
+            results[ModelCapability.STREAMING] = ModelTestOut(
+                model_id=target.model_id,
+                external_id=target.external_id,
+                available=False,
+                latency_ms=latency_ms,
+                upstream_status_code=status,
+                failure=failure,
             )
         fallback_started = time.perf_counter()
         fb_status: int | None = None
@@ -524,7 +521,6 @@ async def _probe_basic_chat_stream(
             fb_failure = ModelProbeFailure.INVALID_RESPONSE
 
         fb_latency = round((time.perf_counter() - fallback_started) * 1000)
-        recorded_fb = False
         for cap in requested_basics:
             if cap == ModelCapability.STREAMING:
                 continue
@@ -535,27 +531,23 @@ async def _probe_basic_chat_stream(
                         cap_fail = ModelProbeFailure.OUTPUT_LIMIT if fb_limited else ModelProbeFailure.INVALID_RESPONSE
                 elif cap == ModelCapability.REASONING and not fb_reasoning:
                     cap_fail = ModelProbeFailure.UNSUPPORTED_CAPABILITY
-            results[cap] = (
-                ModelTestOut(
-                    model_id=target.model_id,
-                    external_id=target.external_id,
-                    available=cap_fail is None,
-                    latency_ms=fb_latency,
-                    ttft_ms=fb_ttft,
-                    upstream_status_code=fb_status,
-                    input_tokens=fb_in,
-                    output_tokens=fb_out,
-                    cached_input_tokens=fb_cached,
-                    reasoning_tokens=fb_reason_tokens,
-                    failure=cap_fail,
-                ),
-                not recorded_fb,
+            results[cap] = ModelTestOut(
+                model_id=target.model_id,
+                external_id=target.external_id,
+                available=cap_fail is None,
+                latency_ms=fb_latency,
+                ttft_ms=fb_ttft,
+                upstream_status_code=fb_status,
+                input_tokens=fb_in,
+                output_tokens=fb_out,
+                cached_input_tokens=fb_cached,
+                reasoning_tokens=fb_reason_tokens,
+                failure=cap_fail,
             )
-            recorded_fb = True
         return results
 
     results = {}
-    for index, cap in enumerate(requested_basics):
+    for cap in requested_basics:
         cap_fail = failure
         if cap_fail is None:
             if cap == ModelCapability.STREAMING:
@@ -568,21 +560,18 @@ async def _probe_basic_chat_stream(
                     )
             elif cap == ModelCapability.REASONING and not saw_reasoning:
                 cap_fail = ModelProbeFailure.UNSUPPORTED_CAPABILITY
-        results[cap] = (
-            ModelTestOut(
-                model_id=target.model_id,
-                external_id=target.external_id,
-                available=cap_fail is None,
-                latency_ms=latency_ms,
-                ttft_ms=ttft_ms,
-                upstream_status_code=status,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cached_input_tokens=cached_tokens,
-                reasoning_tokens=reasoning_tokens,
-                failure=cap_fail,
-            ),
-            index == 0,
+        results[cap] = ModelTestOut(
+            model_id=target.model_id,
+            external_id=target.external_id,
+            available=cap_fail is None,
+            latency_ms=latency_ms,
+            ttft_ms=ttft_ms,
+            upstream_status_code=status,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_input_tokens=cached_tokens,
+            reasoning_tokens=reasoning_tokens,
+            failure=cap_fail,
         )
     return results
 
@@ -593,49 +582,43 @@ async def probe_model_capabilities_auto(
     *,
     target: ModelTarget | None = None,
     capabilities: Sequence[ProbeCapability] | None = None,
-) -> list[tuple[ProbeCapability, ModelTestOut, bool]]:
-    """自动合并基础能力（TEXT+STREAMING+REASONING 单次流式调用）并探测模态剩余能力。
-
-    返回 `(capability, ModelTestOut, should_record_call)` 列表；合并调用仅标记 1 次真实调用记录。
-    """
+) -> list[tuple[ProbeCapability, ModelTestOut]]:
+    """自动合并基础能力（TEXT+STREAMING+REASONING 单次流式调用）并探测模态剩余能力。"""
     active_target = _resolve_target(model, provider, target)
     kind = ModelKind(active_target.model_kind)
     requested = list(dict.fromkeys(capabilities)) if capabilities else default_probe_capabilities_for_kind(kind)
 
     if kind in {ModelKind.EMBEDDING, ModelKind.RERANK}:
-        results: list[tuple[ProbeCapability, ModelTestOut, bool]] = []
+        results: list[tuple[ProbeCapability, ModelTestOut]] = []
         for cap in requested:
             res = await probe_capability(model, provider, cap, target=active_target)
-            results.append((cap, res, True))
+            results.append((cap, res))
         return results
 
     basic_set = {ModelCapability.TEXT, ModelCapability.STREAMING, ModelCapability.REASONING}
     basic_caps = [cap for cap in requested if cap in basic_set]
     advanced_caps = [cap for cap in requested if cap not in basic_set]
 
-    by_cap: dict[ProbeCapability, tuple[ModelTestOut, bool]] = {}
+    by_cap: dict[ProbeCapability, ModelTestOut] = {}
     fatal_failure: ModelTestOut | None = None
     if basic_caps:
         basic_results = await _probe_basic_chat_stream(active_target, requested_basics=basic_caps)
         by_cap.update(basic_results)
         for cap in basic_caps:
-            res, _ = basic_results[cap]
+            res = basic_results[cap]
             if res.failure in _FATAL_PROBE_FAILURES:
                 fatal_failure = res
                 break
 
     if fatal_failure is not None:
         for cap in advanced_caps:
-            by_cap[cap] = (
-                ModelTestOut(
-                    model_id=active_target.model_id,
-                    external_id=active_target.external_id,
-                    available=False,
-                    latency_ms=0,
-                    upstream_status_code=fatal_failure.upstream_status_code,
-                    failure=fatal_failure.failure,
-                ),
-                False,
+            by_cap[cap] = ModelTestOut(
+                model_id=active_target.model_id,
+                external_id=active_target.external_id,
+                available=False,
+                latency_ms=0,
+                upstream_status_code=fatal_failure.upstream_status_code,
+                failure=fatal_failure.failure,
             )
     elif advanced_caps:
         semaphore = asyncio.Semaphore(_PROBE_CONCURRENCY)
@@ -646,9 +629,9 @@ async def probe_model_capabilities_auto(
 
         adv_pairs = await asyncio.gather(*(_run_advanced(cap) for cap in advanced_caps))
         for cap, res in adv_pairs:
-            by_cap[cap] = (res, True)
+            by_cap[cap] = res
 
-    return [(cap, by_cap[cap][0], by_cap[cap][1]) for cap in requested if cap in by_cap]
+    return [(cap, by_cap[cap]) for cap in requested if cap in by_cap]
 
 
 async def apply_probe_results_to_model(
@@ -656,18 +639,15 @@ async def apply_probe_results_to_model(
     *,
     provider_id: int,
     model_id: int,
-    actor_id: int,
-    items: Sequence[tuple[ProbeCapability, ModelTestOut, bool]],
+    items: Sequence[tuple[ProbeCapability, ModelTestOut]],
     external_id: str,
     model_kind: str,
     provider_fingerprint: tuple[str, str],
-    call_type_suffix: str = "_probe",
-    call_type_override: str | None = None,
     availability_snapshot: tuple | None = None,
     reset_verified: bool = False,
     probe_error: bool = False,
 ) -> ModelCatalog | None:
-    """短写事务内校验配置指纹未漂移后，统一写入调用记录、可用性状态、实测维度与 probe_status。"""
+    """短写事务内校验配置指纹未漂移后，统一写入可用性状态、实测维度与 probe_status。"""
     model = await db.get(ModelCatalog, model_id)
     provider = await db.get(ProviderConnection, provider_id)
     if (
@@ -694,7 +674,7 @@ async def apply_probe_results_to_model(
     first_failure_res: ModelTestOut | None = None
     discovered_dimensions: int | None = None
 
-    for _idx, (cap, res, _should_record) in enumerate(items):
+    for cap, res in items:
         if res.available:
             any_available = True
             verified.add(str(cap))
@@ -731,7 +711,6 @@ async def apply_probe_results_to_model(
 @dataclass(slots=True)
 class _ProbeJob:
     model_id: int
-    actor_id: int
 
 
 @dataclass
@@ -763,7 +742,6 @@ async def _probe_single_model_in_db(
     *,
     provider_id: int,
     model_id: int,
-    actor_id: int,
 ) -> None:
     """在独立 DB 会话间执行单个模型的后台能力探测（不在 HTTP 调用期间持有数据库事务）。"""
     async with sessions() as db:
@@ -787,7 +765,7 @@ async def _probe_single_model_in_db(
         provider_fingerprint = (provider.base_url, provider.kind)
         target = build_model_target(model, provider)
 
-    probe_items: list[tuple[ProbeCapability, ModelTestOut, bool]] = []
+    probe_items: list[tuple[ProbeCapability, ModelTestOut]] = []
     probe_error = False
     try:
         probe_items = await probe_model_capabilities_auto(target=target)
@@ -800,12 +778,10 @@ async def _probe_single_model_in_db(
             db,
             provider_id=provider_id,
             model_id=model_id,
-            actor_id=actor_id,
             items=probe_items,
             external_id=external_id,
             model_kind=model_kind,
             provider_fingerprint=provider_fingerprint,
-            call_type_suffix="_auto_probe",
             reset_verified=True,
             probe_error=probe_error,
         )
@@ -829,7 +805,6 @@ async def _run_provider_probe_worker(queue_state: _ProviderProbeQueue) -> None:
                     queue_state.sessions,
                     provider_id=queue_state.provider_id,
                     model_id=job.model_id,
-                    actor_id=job.actor_id,
                 )
             finally:
                 queue_state.queue.task_done()
@@ -861,7 +836,6 @@ def enqueue_provider_model_probes(
     provider_id: int,
     model_ids: Sequence[int],
     *,
-    actor_id: int,
     sessions: async_sessionmaker[AsyncSession] | None = None,
     pacing_seconds: float = _DEFAULT_SERIAL_PACING_SECONDS,
 ) -> list[int]:
@@ -885,7 +859,7 @@ def enqueue_provider_model_probes(
         if mid in q.pending_model_ids:
             continue
         q.pending_model_ids.add(mid)
-        q.queue.put_nowait(_ProbeJob(model_id=int(mid), actor_id=actor_id))
+        q.queue.put_nowait(_ProbeJob(model_id=int(mid)))
         enqueued.append(int(mid))
 
     if enqueued:

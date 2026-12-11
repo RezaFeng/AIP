@@ -296,8 +296,8 @@ export default function Sessions() {
       stopStreamRef.current = observeProcess(
         runId,
         {
-          onFrame: (frame, replay) => {
-            streamStore.applyMainFrame(frame, replay);
+          onFrame: (frame) => {
+            streamStore.applyMainFrame(frame);
             if (frame.event.type === "RUN_FINISHED" || frame.event.type === "RUN_ERROR") {
               setPolicyTick((v) => v + 1);
               void getRun(runId)
@@ -324,10 +324,7 @@ export default function Sessions() {
           onSubagentState: (childRun) => streamStore.applySubagentState(childRun),
           onSubagentFrame: (childRunId, frame) => streamStore.applySubagentFrame(childRunId, frame),
           onSubagentResource: (childRunId) => streamStore.bumpSubagentResource(childRunId),
-          shouldSubscribe: (snapshot) => !isTerminalRunState(snapshot.run.state),
         },
-        true,
-        false,
         initialStream,
       );
     },

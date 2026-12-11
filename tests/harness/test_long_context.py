@@ -864,7 +864,6 @@ def test_complete_request_budget_reserves_output_and_counts_system_and_tools() -
                     tool_specs={},
                     allowed_names=frozenset({"review_plan"}),
                     summarizer=None,
-                    budget_observer=None,
                 )
         finally:
             await engine.dispose()

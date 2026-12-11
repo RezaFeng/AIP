@@ -7,11 +7,11 @@ HTTP/SSE 入口、请求与响应 Schema 以 [app/api/v2/ag_ui.py](../app/api/v2
 ## 执行与事件来源
 
 - 持久化业务事件 `AgentRunEvent`（`(run_id, sequence)` 唯一）与 Redis Streams 实时分片（[app/services/runs/events.py](../app/services/runs/events.py)、[app/services/runs/streaming/bus.py](../app/services/runs/streaming/bus.py)）共同构成投影源；源事件序号与 AG-UI 协议线序号分别计数，绝不混用。
-- 业务 `run_id` 标识一次用户提交及其终态，AG-UI 协议 `runId` 标识一次执行尝试（审批恢复生成新协议 `runId` 并延续同一业务 Run）；标准 POST 提交、观察流与断线快照共用同一套投影器与前端 reducer。
+- 业务 `run_id` 标识一次用户提交及其终态，AG-UI 协议 `runId` 标识一次执行尝试（审批恢复生成新协议 `runId` 并延续同一业务 Run）；标准 POST 提交与 SSE 实时流共用同一套投影器与前端 reducer。
 
 ## 接口兼容边界
 
-- 对话提交与审批恢复统一经 `POST /api/v1/agents/{agent_id}/ag-ui`；公开历史通过 `GET /api/v1/agents/{agent_id}/ag-ui/threads/{session_id}` 读取（`messages` 与 `messageDetails`），断线恢复通过冻结上界的 `/ag-ui/snapshot` 分页追平后再续接观察 SSE。
+- 对话提交与审批恢复统一经 `POST /api/v2/protocols/ag-ui/runs`；公开历史通过 `GET /api/v2/protocols/ag-ui/threads/{session_id}` 读取（`messages` 与 `messageDetails`），断线恢复经 `GET /api/v2/runs/{run_id}/stream` 携带协议线游标追平续传。
 - 携带 `forwardedProps.expected_session_version` 时可仅提交新用户消息；省略或传 `null` 时须提交完整公开历史与新用户消息。审批中断后必须携带原 `interruptId` 与明确 `decision` 经 `resume` 恢复。
 - Run 查询、取消与中断读取接口仍由 [app/api/v2/runs.py](../app/api/v2/runs.py) 提供；不公开私有检查点正文、未脱敏工具参数或模型隐藏推理。
 

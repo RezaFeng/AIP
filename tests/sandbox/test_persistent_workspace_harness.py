@@ -321,11 +321,6 @@ def test_context_compaction_active_when_context_window_none_and_folds_old_tool_c
     async def scenario() -> None:
         engine, sessions, claimed, _ctx, settings = await _setup_active_run(tmp_path)
         try:
-            observed: list[dict] = []
-
-            async def observer(budget: dict) -> None:
-                observed.append(budget)
-
             huge_messages: list = [HumanMessage(content="start")]
             for idx in range(9):
                 cid = f"big-{idx}"
@@ -366,9 +361,7 @@ def test_context_compaction_active_when_context_window_none_and_folds_old_tool_c
                 tool_specs={},
                 allowed_names=frozenset(),
                 summarizer=None,
-                budget_observer=observer,
             )
-            assert observed and observed[0]["fits"] is None
             first_ai = next(m for m in prepared.messages if isinstance(m, AIMessage))
             assert len(first_ai.tool_calls[0]["args"]["code"]) < 400
         finally:

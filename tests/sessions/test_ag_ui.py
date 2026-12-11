@@ -19,7 +19,7 @@ from tests.support.ag_ui import _submission_stream, environment, validate_frames
 
 
 @pytest.mark.anyio
-async def test_ag_ui_protocol_capabilities_submit_thread_and_snapshot(tmp_path: Path):
+async def test_ag_ui_protocol_capabilities_submit_and_thread(tmp_path: Path):
     async with environment(tmp_path) as (sessions, client, headers):
         # 1. Capabilities
         caps = await client.get("/api/v2/protocols/ag-ui/capabilities", headers=headers)

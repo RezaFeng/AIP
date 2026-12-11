@@ -88,12 +88,12 @@ export class RunStreamStore {
     this.scheduleNotify(true);
   }
 
-  applyMainFrame(frame: AgUiFrame, immediate = false) {
+  applyMainFrame(frame: AgUiFrame) {
     const nextProcess = reduceProcess(this.snapshot.process, frame);
     if (nextProcess === this.snapshot.process) return;
     this.snapshot = { ...this.snapshot, process: nextProcess };
     const isDelta = frame.event.type === "TEXT_MESSAGE_CONTENT" || frame.event.type === "REASONING_MESSAGE_CONTENT";
-    this.scheduleNotify(immediate || !isDelta);
+    this.scheduleNotify(!isDelta);
   }
 
   syncMainRun(run: SessionRun, active: boolean) {

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""会话域 v2 测试：会话 CRUD、If-Match、原生提交（201 + SSE + Idempotency-Key）、游标消息、指标、授权撤回与检查点分叉。"""
+"""会话域 v2 测试：会话 CRUD、If-Match、原生提交（201 + SSE + Idempotency-Key）、游标消息、授权撤回与检查点分叉。"""
 
 from pathlib import Path
 from unittest.mock import patch
@@ -18,7 +18,7 @@ from tests.support.v2 import TestUserSpec, v2_test_env
 
 
 @pytest.mark.anyio
-async def test_session_lifecycle_messages_metrics_fork_and_grants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+async def test_session_lifecycle_messages_fork_and_grants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     checkpoint_path = tmp_path / "checkpoint.db"
     monkeypatch.setattr(get_config(), "CHECKPOINT_SQLITE_PATH", checkpoint_path)
     async with v2_test_env(
