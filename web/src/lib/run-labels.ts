@@ -65,6 +65,10 @@ export function isTerminalRunState(state?: string | null): boolean {
   return Boolean(state && TERMINAL_RUN_STATES.has(state));
 }
 
+export function isHumanInterruptWaiting(state?: string | null, interruptKind?: string | null): boolean {
+  return state === "interrupted" && (interruptKind === "tool_approval" || interruptKind === "user_question");
+}
+
 export function workspaceModeLabel(mode?: string | null): string {
   if (mode === "readonly") return "只读调研";
   if (mode === "isolated") return "独立工作区";

@@ -15,6 +15,7 @@ import {
 import { observeProcess, processAnswer, processFromFrames } from "@/lib/ag-ui";
 import { serverTime } from "@/lib/chat-format";
 import {
+  isHumanInterruptWaiting,
   isTerminalRunState,
   runFailureMessage,
   runStateLabel,
@@ -520,7 +521,7 @@ export default function SubagentWorkspace({
                 ? directRun.interrupt_kind
                 : (liveTurn?.run.interrupt_kind ?? turn.interrupt_kind);
               const isTurnActive = !isTerminalRunState(turnState);
-              const needsInterrupt = turnState === "interrupted" && turnInterrupt !== "delegation";
+              const needsInterrupt = isHumanInterruptWaiting(turnState, turnInterrupt);
               const process = isDirectForTurn
                 ? directSnapshot.process
                 : liveTurn
@@ -630,7 +631,7 @@ export default function SubagentWorkspace({
                       {runStateLabel(directRun.state, directRun.interrupt_kind)}
                     </Tag>
                   </div>
-                  {directRun.state === "interrupted" && directRun.interrupt_kind !== "delegation" && (
+                  {isHumanInterruptWaiting(directRun.state, directRun.interrupt_kind) && (
                     <RunInterruptPanel
                       runId={directRun.id}
                       onRefreshRun={() => {

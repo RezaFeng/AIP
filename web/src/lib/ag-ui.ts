@@ -11,6 +11,7 @@ import {
   type TaskListItem,
   type TaskListSnapshot,
 } from "./api";
+import { isTerminalRunState } from "./run-labels";
 
 export type { TaskItemStatus, TaskListItem, TaskListSnapshot };
 
@@ -162,13 +163,14 @@ function deactivateEntries(entries: ProcessEntry[]): ProcessEntry[] {
   );
 }
 
-export function isDelegationInterruptEvent(event: Event): boolean {
+export function isInterruptFinishedEvent(event: Event): boolean {
   if (event.type !== "RUN_FINISHED") return false;
-  const outcome = event.outcome as { type?: string; interrupts?: Array<{ reason?: string }> } | undefined;
-  if (!outcome || outcome.type !== "interrupt" || !Array.isArray(outcome.interrupts) || outcome.interrupts.length === 0) {
-    return false;
-  }
-  return outcome.interrupts.every((item) => item?.reason === "delegation");
+  const outcome = event.outcome as { type?: string } | undefined;
+  return outcome?.type === "interrupt";
+}
+
+export function isTerminalProtocolEvent(event: Event): boolean {
+  return event.type === "RUN_ERROR" || (event.type === "RUN_FINISHED" && !isInterruptFinishedEvent(event));
 }
 
 export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessState {
@@ -384,8 +386,65 @@ export function observeProcess(
   let active = true;
   let cursor = 0;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  let timer: number | undefined;
+  let reconnectTimer: number | undefined;
+  let syncRetryTimer: number | undefined;
+  let syncScheduled = false;
+  let syncSeq = 0;
+  let lastAppliedSyncSeq = 0;
+  let terminalFrameSeen = false;
+  let terminalRunDelivered = false;
   const controller = new AbortController();
+
+  const stopOnDenied = () => {
+    callbacks.onDenied?.();
+    active = false;
+    window.clearTimeout(reconnectTimer);
+    window.clearTimeout(syncRetryTimer);
+  };
+
+  const applyRunSnapshot = (run: SessionRun, token?: number) => {
+    if (!active) return;
+    if (token !== undefined) {
+      if (token < lastAppliedSyncSeq) return;
+      lastAppliedSyncSeq = token;
+    }
+    if (isTerminalRunState(run.state)) {
+      terminalRunDelivered = true;
+      window.clearTimeout(syncRetryTimer);
+    }
+    callbacks.onRun(run);
+  };
+
+  const syncRun = async () => {
+    if (!active) return;
+    window.clearTimeout(syncRetryTimer);
+    const token = ++syncSeq;
+    try {
+      const run = await getRun(runId, controller.signal);
+      applyRunSnapshot(run, token);
+      if (active && terminalFrameSeen && !terminalRunDelivered) {
+        syncRetryTimer = window.setTimeout(() => void syncRun(), 500);
+      }
+    } catch (error) {
+      if (!active) return;
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+        stopOnDenied();
+        return;
+      }
+      if (terminalFrameSeen && !terminalRunDelivered) {
+        syncRetryTimer = window.setTimeout(() => void syncRun(), 1000);
+      }
+    }
+  };
+
+  const scheduleRunSync = () => {
+    if (!active || syncScheduled) return;
+    syncScheduled = true;
+    queueMicrotask(() => {
+      syncScheduled = false;
+      if (active) void syncRun();
+    });
+  };
 
   const apply = (frame: AgUiFrame) => {
     if (!active || frame.sequence <= cursor) return;
@@ -429,16 +488,16 @@ export function observeProcess(
     return false;
   };
 
-  const retry = () => {
-    if (active) {
-      callbacks.onConnection?.(true);
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => void connect(), 1500);
-    }
+  const scheduleReconnect = (showFallback: boolean, delayMs: number) => {
+    if (!active) return;
+    if (showFallback) callbacks.onConnection?.(true);
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = window.setTimeout(() => void connect(), delayMs);
   };
 
   async function consumeResponse(response: Response) {
     let finished = false;
+    const openedAt = Date.now();
     try {
       if (!active || !response.body) return;
       callbacks.onConnection?.(false);
@@ -448,7 +507,12 @@ export function observeProcess(
           if (message.event && message.event !== "message") {
             if (handleSubagentEvent(message.event, message.data)) return;
             if (message.event === "y-point.run-state") {
-              callbacks.onRun(JSON.parse(message.data) as SessionRun);
+              const run = JSON.parse(message.data) as SessionRun;
+              applyRunSnapshot(run);
+              if (isTerminalRunState(run.state)) {
+                finished = true;
+                terminalFrameSeen = true;
+              }
               return;
             }
             if (message.event === "y-point.resource") {
@@ -459,10 +523,16 @@ export function observeProcess(
           }
           const frame = readFrame(message.id || "", message.data);
           apply(frame);
-          if (frame.event.type === "RUN_ERROR") {
+          if (
+            frame.event.type === "RUN_STARTED"
+            || frame.event.type === "RUN_FINISHED"
+            || frame.event.type === "RUN_ERROR"
+          ) {
+            scheduleRunSync();
+          }
+          if (isTerminalProtocolEvent(frame.event)) {
             finished = true;
-          } else if (frame.event.type === "RUN_FINISHED" && !isDelegationInterruptEvent(frame.event)) {
-            finished = true;
+            terminalFrameSeen = true;
           }
         },
       });
@@ -476,15 +546,17 @@ export function observeProcess(
         }
         parser.feed(decoder.decode(chunk.value, { stream: true }));
       }
-      if (active && !finished) retry();
+      if (active && !finished) {
+        const normalIdleClose = Date.now() - openedAt >= 5000;
+        scheduleReconnect(!normalIdleClose, normalIdleClose ? 250 : 1500);
+      }
     } catch (error) {
       if (!active) return;
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-        callbacks.onDenied?.();
-        active = false;
+        stopOnDenied();
         return;
       }
-      retry();
+      scheduleReconnect(true, 1500);
     } finally {
       await reader?.cancel().catch(() => undefined);
       if (!response.body?.locked) await response.body?.cancel().catch(() => undefined);
@@ -493,10 +565,10 @@ export function observeProcess(
 
   async function connect() {
     try {
+      const token = ++syncSeq;
       const run = await getRun(runId, controller.signal);
-      if (!active) return;
-      callbacks.onRun(run);
-      if (["completed", "failed", "cancelled", "timed_out"].includes(run.state)) {
+      applyRunSnapshot(run, token);
+      if (!active || isTerminalRunState(run.state)) {
         return;
       }
       const response = await openRunEventStream(runId, cursor, controller.signal, true);
@@ -508,11 +580,10 @@ export function observeProcess(
     } catch (error) {
       if (!active) return;
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-        callbacks.onDenied?.();
-        active = false;
+        stopOnDenied();
         return;
       }
-      retry();
+      scheduleReconnect(true, 1500);
     }
   }
 
@@ -521,7 +592,8 @@ export function observeProcess(
   return () => {
     active = false;
     controller.abort();
-    window.clearTimeout(timer);
+    window.clearTimeout(reconnectTimer);
+    window.clearTimeout(syncRetryTimer);
     void reader?.cancel().catch(() => undefined);
     if (initial && !initial.response.body?.locked) void initial.response.body?.cancel().catch(() => undefined);
   };

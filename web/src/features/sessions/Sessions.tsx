@@ -39,7 +39,7 @@ import {
 } from "@/lib/api";
 import { observeProcess, processAnswer } from "@/lib/ag-ui";
 import { serverTime } from "@/lib/chat-format";
-import { isTerminalRunState, runFailureMessage, runStateLabel } from "@/lib/run-labels";
+import { isHumanInterruptWaiting, isTerminalRunState, runFailureMessage, runStateLabel } from "@/lib/run-labels";
 import { isNearConversationEnd, scrollToConversationEnd } from "@/components/conversation-scroll";
 import MessageActions from "@/components/MessageActions";
 import { MessageContent } from "@/components/MessageContent";
@@ -92,6 +92,27 @@ function formatMessageTime(value?: string | null): string | null {
   const ts = serverTime(value);
   if (!Number.isFinite(ts)) return null;
   return new Date(ts).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+}
+
+function preferNewerRun(prev: SessionRun | null, incoming: SessionRun): SessionRun {
+  if (!prev || prev.id !== incoming.id) return incoming;
+  if (isTerminalRunState(prev.state) && !isTerminalRunState(incoming.state)) return prev;
+  if (
+    typeof prev.version === "number"
+    && typeof incoming.version === "number"
+    && incoming.version < prev.version
+  ) {
+    return prev;
+  }
+  if (
+    typeof prev.event_seq === "number"
+    && typeof incoming.event_seq === "number"
+    && incoming.event_seq < prev.event_seq
+    && !isTerminalRunState(incoming.state)
+  ) {
+    return prev;
+  }
+  return incoming;
 }
 
 export default function Sessions() {
@@ -288,13 +309,13 @@ export default function Sessions() {
         listSessionRuns(sessionId, 1, signal).catch(() => ({ items: [], total: 0, page: 1, page_size: 20 })),
         listSessionSubagents(sessionId, signal).catch(() => []),
       ]);
-      if (signal?.aborted) return null;
+      if (signal?.aborted || activeSessionIdRef.current !== sessionId) return null;
       setSelected(sessionData);
       setThread(threadData);
       setModels(modelOptions);
       setSubagentThreads(subThreads);
       const newest = runsPage.items[0] ?? null;
-      setLatestRun(newest);
+      setLatestRun((prev) => (newest ? preferNewerRun(prev, newest) : null));
       setSessions((prev) =>
         prev.map((item) => (item.id === sessionData.id ? sessionData : item)),
       );
@@ -321,35 +342,38 @@ export default function Sessions() {
         })
         .catch(() => undefined);
 
-      stopStreamRef.current = observeProcess(
+      let disposed = false;
+      let reloadedOnTerminal = false;
+      const stop = observeProcess(
         runId,
         {
           onFrame: (frame) => {
+            if (disposed) return;
             streamStore.applyMainFrame(frame);
             if (frame.event.type === "RUN_FINISHED" || frame.event.type === "RUN_ERROR") {
               setPolicyTick((v) => v + 1);
-              void getRun(runId)
-                .then((updated) => {
-                  setLatestRun(updated);
-                  streamStore.syncMainRun(updated, !isTerminalRunState(updated.state));
-                  if (isTerminalRunState(updated.state)) {
-                    void loadSessionContext(sessionId);
-                  }
-                })
-                .catch(() => undefined);
             }
           },
           onRun: (run) => {
-            setLatestRun(run);
+            if (disposed || activeSessionIdRef.current !== sessionId) return;
+            setLatestRun((prev) => preferNewerRun(prev, run));
             streamStore.syncMainRun(run, !isTerminalRunState(run.state));
             if (isTerminalRunState(run.state)) {
               setPolicyTick((v) => v + 1);
-              void loadSessionContext(sessionId);
+              if (!reloadedOnTerminal) {
+                reloadedOnTerminal = true;
+                void loadSessionContext(sessionId);
+              }
             }
           },
-          onConnection: (fallback) => streamStore.setConnectionFallback(fallback),
-          onResource: () => streamStore.bumpResource(),
+          onConnection: (fallback) => {
+            if (!disposed) streamStore.setConnectionFallback(fallback);
+          },
+          onResource: () => {
+            if (!disposed) streamStore.bumpResource();
+          },
           onSubagentState: (childRun) => {
+            if (disposed) return;
             streamStore.applySubagentState(childRun);
             void listSessionSubagents(sessionId)
               .then((rows) => {
@@ -357,11 +381,19 @@ export default function Sessions() {
               })
               .catch(() => undefined);
           },
-          onSubagentFrame: (childRunId, frame) => streamStore.applySubagentFrame(childRunId, frame),
-          onSubagentResource: (childRunId) => streamStore.bumpSubagentResource(childRunId),
+          onSubagentFrame: (childRunId, frame) => {
+            if (!disposed) streamStore.applySubagentFrame(childRunId, frame);
+          },
+          onSubagentResource: (childRunId) => {
+            if (!disposed) streamStore.bumpSubagentResource(childRunId);
+          },
         },
         initialStream,
       );
+      stopStreamRef.current = () => {
+        disposed = true;
+        stop();
+      };
     },
     [streamStore, loadSessionContext],
   );
@@ -414,8 +446,7 @@ export default function Sessions() {
   }, [routeSessionId, loadSessionContext, attachStream, streamStore]);
 
   const activeRun = latestRun && !isTerminalRunState(latestRun.state) ? latestRun : null;
-  const isWaitingHumanInterrupt =
-    activeRun?.state === "interrupted" && activeRun.interrupt_kind !== "delegation";
+  const isWaitingHumanInterrupt = isHumanInterruptWaiting(activeRun?.state, activeRun?.interrupt_kind);
 
   const liveAnswer = useMemo(() => processAnswer(streamSnapshot.process), [streamSnapshot.process]);
 
@@ -584,7 +615,9 @@ export default function Sessions() {
       answer?: AskUserAnswer,
     ) => {
       if (!selected || !latestRun) return;
-      await resolveRunInterrupt(latestRun.id, {
+      const runId = latestRun.id;
+      const sessionId = selected.id;
+      await resolveRunInterrupt(runId, {
         interrupt_id: interruptId,
         kind: answer !== undefined ? "user_question" : "tool_approval",
         decision,
@@ -592,10 +625,26 @@ export default function Sessions() {
         scope,
         answer,
       });
-      attachStream(latestRun.id, selected.id);
       setPolicyTick((v) => v + 1);
+      const streamAlreadyAttached =
+        stopStreamRef.current !== null && streamStore.getSnapshot().runId === runId;
+      if (!streamAlreadyAttached) {
+        attachStream(runId, sessionId);
+        return;
+      }
+      try {
+        const updated = await getRun(runId);
+        if (activeSessionIdRef.current !== sessionId) return;
+        setLatestRun((prev) => preferNewerRun(prev, updated));
+        streamStore.syncMainRun(updated, !isTerminalRunState(updated.state));
+        if (isTerminalRunState(updated.state)) {
+          void loadSessionContext(sessionId);
+        }
+      } catch {
+        // Existing SSE stream stays connected and will deliver Attempt 2 / terminal frames.
+      }
     },
-    [selected, latestRun, attachStream],
+    [selected, latestRun, attachStream, streamStore, loadSessionContext],
   );
 
   const handleCancel = useCallback(async () => {
@@ -1047,6 +1096,7 @@ export default function Sessions() {
                       {isWaitingHumanInterrupt && (
                         <RunInterruptPanel
                           runId={activeRun.id}
+                          refreshKey={activeRun.pending_interrupt_id ?? activeRun.version}
                           onResume={handleResumeMainInterrupt}
                           onRefreshRun={() => {
                             if (selected) void loadSessionContext(selected.id);

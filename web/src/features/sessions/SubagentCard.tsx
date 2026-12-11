@@ -3,7 +3,7 @@ import { App, Button, Tag } from "antd";
 import { Bot, Brain, ChevronDown, ChevronRight, PanelRightOpen, Square } from "lucide-react";
 import { cancelRun, type SubagentRunSummary } from "@/lib/api";
 import { processAnswer } from "@/lib/ag-ui";
-import { isTerminalRunState, runFailureMessage, runStateLabel, runStateTone } from "@/lib/run-labels";
+import { isHumanInterruptWaiting, isTerminalRunState, runFailureMessage, runStateLabel, runStateTone } from "@/lib/run-labels";
 import { MessageContent } from "@/components/MessageContent";
 import MessageFiles from "@/components/MessageFiles";
 import RunActivity from "@/components/RunActivity";
@@ -32,7 +32,7 @@ const SubagentCard = memo(function SubagentCard({
   const state = live?.run.state ?? summary?.state ?? "queued";
   const interruptKind = live?.run.interrupt_kind ?? summary?.interrupt_kind ?? null;
   const active = !isTerminalRunState(state);
-  const needsAttention = state === "interrupted" && interruptKind !== "delegation";
+  const needsAttention = isHumanInterruptWaiting(state, interruptKind);
   const [expanded, setExpanded] = useState(needsAttention);
   const [cancelling, setCancelling] = useState(false);
   const isOpen = expanded || needsAttention;

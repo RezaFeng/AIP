@@ -1320,6 +1320,7 @@ export type SessionRun = {
   trigger_source?: RunTriggerSource;
   workspace_mode?: AgentWorkspaceMode;
   interrupt_kind?: InterruptKind | null;
+  pending_interrupt_id?: string | null;
   state: string;
   failure_code: string | null;
   created_at?: string;
