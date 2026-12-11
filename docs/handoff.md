@@ -12,7 +12,7 @@
    - 登录认证升级为 HttpOnly `SameSite=Strict` Cookie 会话（`/api/v2/auth/sessions`、`/auth/sessions/current/refresh`、`/auth/sessions/current/logout`、`GET /api/v2/users/me`），Access Token 仅驻留内存，不再写 `localStorage`。
    - `vite.config.ts` 开发代理设置 `changeOrigin: false`（满足后端同源 `Origin` 校验，避免 `/api/v2/auth/sessions` 返回 403）。
 2. **模型与供应商管理（`eb19a19`）**：
-   - `src/api/models.ts` 与 `src/features/model-admin/` 全量对接 v2：支持 `openai_chat` / `openai_responses`、6 种鉴权方式、三段超时、`verify_ssl`、`max_concurrency`、`model_kind`（对话/向量/重排）、`reasoning`/`rerank` 能力、多槽位默认模型（`GET/POST /models/defaults`）、统一探活（`POST /models/{id}/probes`）与 `If-Match`。
+   - `src/api/models.ts` 与 `src/features/model-admin/` 全量对接 v2：支持 `openai_chat` / `openai_responses`、6 种鉴权方式、三段超时、`max_concurrency`、`model_kind`（对话/向量/重排）、`reasoning`/`rerank` 能力、多槽位默认模型（`GET/POST /models/defaults`）、统一探活（`POST /models/{id}/probes`）与 `If-Match`。
 3. **技能管理（`a86b23f`）**：
    - 对接 v2 不可变包接口：`POST /skills`、`POST /skills/{id}/versions`、`POST /skills/{id}/update`（`If-Match` 使用元数据锁 `skill.version`，而非包版本 `current_version`）、`POST /skills/{id}/delete`，移除草稿/发布/回退链路。
 4. **连接器与 AI员工管理（`11bc503`）**：
@@ -153,9 +153,9 @@
   ```bash
   cd ../y-point
   DEBUG=False nohup uv run python local_run.py > /tmp/yp-api.log 2>&1 &
-  DEBUG=False nohup uv run python -m app.cli.run_worker > /tmp/yp-worker.log 2>&1 &
+  DEBUG=False nohup uv run python -m app.worker > /tmp/yp-worker.log 2>&1 &
   ```
-  注意：`pkill -f` 与带 vite/python 字样的 grep 都会匹配到当前 shell 自身；用 `ps -eo pid,args | grep -E "vite/bin/vite\.js|local_run\.py|run_worker" | grep -v grep` 取 pid 再 kill。
+  注意：`pkill -f` 与带 vite/python 字样的 grep 都会匹配到当前 shell 自身；用 `ps -eo pid,args | grep -E "vite/bin/vite\.js|local_run\.py|app\.worker" | grep -v grep` 取 pid 再 kill。
 - 账号：`admin` / `Admin123456!`。库里已有 deepseek 供应商与 DeepSeek-V4.1-Flash 模型，可直接联调。
 - 浏览器验证：用户的 huashu-chrome 桥不可用；用 /tmp/pw 下的 Playwright 脚本（`chromium-1254` 可执行文件路径见脚本；/tmp 重启会丢失）。常用：`followup.js`（已有会话追问的流式采样）、`perf.js`（预览耗时分解）、`composer.js`（内联附件）、`tabs2.js`（文件栏标签）。输入框现为 contenteditable，脚本里用 `.ant-sender [contenteditable=true]` 点击后键入。
 

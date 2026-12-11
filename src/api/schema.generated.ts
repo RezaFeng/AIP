@@ -6061,13 +6061,6 @@ export interface components {
              */
             stream_idle_timeout_seconds: number;
             /**
-             * Verify Ssl
-             * @description 是否校验证书链
-             * @default true
-             * @example true
-             */
-            verify_ssl: boolean;
-            /**
              * Max Concurrency
              * @description 单通道最大在途请求并发数
              * @example 32
@@ -6198,12 +6191,6 @@ export interface components {
              * @example 30
              */
             stream_idle_timeout_seconds: number;
-            /**
-             * Verify Ssl
-             * @description 是否校验证书链
-             * @example true
-             */
-            verify_ssl: boolean;
             /**
              * Max Concurrency
              * @description 单通道最大在途请求并发数
@@ -6367,12 +6354,6 @@ export interface components {
              * @example 30
              */
             stream_idle_timeout_seconds?: number | null;
-            /**
-             * Verify Ssl
-             * @description 是否校验证书链
-             * @example false
-             */
-            verify_ssl?: boolean | null;
             /**
              * Max Concurrency
              * @description 单通道最大在途请求并发数；null 清除上限
@@ -9386,16 +9367,37 @@ export interface components {
         WorkerStatusOut: {
             /**
              * Worker Available
-             * @description 是否有心跳未过期的执行器
+             * @description 是否有心跳未过期且未排空的可用执行器
              * @example true
              */
             worker_available: boolean;
             /**
              * Active Workers
-             * @description 心跳未过期的执行器数量
+             * @description 心跳未过期且可接新任务的执行器数量
              * @example 1
              */
             active_workers: number;
+            /**
+             * Draining Workers
+             * @description 正在优雅排空等待存量任务完成的执行器数量
+             * @default 0
+             * @example 0
+             */
+            draining_workers: number;
+            /**
+             * Active Runs
+             * @description 集群活跃执行器当前正在执行的运行总数
+             * @default 0
+             * @example 3
+             */
+            active_runs: number;
+            /**
+             * Total Concurrency
+             * @description 集群可接新执行器的并发槽位总上限
+             * @default 0
+             * @example 10
+             */
+            total_concurrency: number;
             /**
              * Latest Heartbeat At
              * @description 最近一次执行器心跳时间（UTC）

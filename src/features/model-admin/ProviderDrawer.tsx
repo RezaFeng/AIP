@@ -32,7 +32,6 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
-import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { authTypeLabels, failureLabel } from './labels';
 import { useModelAdminCache, useProviderKinds } from './queries';
@@ -62,7 +61,6 @@ interface ProviderFormValues {
   connect_timeout_seconds: string;
   first_token_timeout_seconds: string;
   stream_idle_timeout_seconds: string;
-  verify_ssl: boolean;
   max_concurrency: string;
   remark: string;
 }
@@ -112,7 +110,6 @@ function buildSchema(hasSavedKey: boolean) {
       connect_timeout_seconds: positiveIntString(1, 120),
       first_token_timeout_seconds: positiveIntString(5, 3600),
       stream_idle_timeout_seconds: positiveIntString(5, 600),
-      verify_ssl: z.boolean(),
       max_concurrency: positiveIntString(1, 4096),
       remark: z.string().max(512, '不超过 512 个字符'),
     })
@@ -155,7 +152,6 @@ function toFormValues(provider?: Provider): ProviderFormValues {
     connect_timeout_seconds: String(provider?.connect_timeout_seconds ?? 5),
     first_token_timeout_seconds: String(provider?.first_token_timeout_seconds ?? 120),
     stream_idle_timeout_seconds: String(provider?.stream_idle_timeout_seconds ?? 30),
-    verify_ssl: provider?.verify_ssl ?? true,
     max_concurrency: provider?.max_concurrency ? String(provider.max_concurrency) : '',
     remark: provider?.remark ?? '',
   };
@@ -214,7 +210,6 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
           connect_timeout_seconds: connectTimeout,
           first_token_timeout_seconds: firstTokenTimeout,
           stream_idle_timeout_seconds: streamIdleTimeout,
-          verify_ssl: values.verify_ssl,
           max_concurrency: maxConcurrency,
           remark,
         };
@@ -235,7 +230,6 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
         connect_timeout_seconds: connectTimeout,
         first_token_timeout_seconds: firstTokenTimeout,
         stream_idle_timeout_seconds: streamIdleTimeout,
-        verify_ssl: values.verify_ssl,
         max_concurrency: maxConcurrency,
         remark,
         status: 1,
@@ -553,36 +547,18 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div className="flex flex-col gap-2">
-              <Label htmlFor="provider-concurrency">最大并发数（可选）</Label>
-              <Input
-                id="provider-concurrency"
-                inputMode="numeric"
-                placeholder="不限制"
-                aria-invalid={Boolean(errors.max_concurrency)}
-                {...form.register('max_concurrency')}
-              />
-              {errors.max_concurrency && (
-                <p className="text-xs text-destructive">{errors.max_concurrency.message}</p>
-              )}
-            </div>
-            <div className="flex items-center justify-between rounded-md border border-border px-3 py-2 self-end h-9">
-              <Label htmlFor="provider-verify-ssl" className="cursor-pointer font-normal">
-                校验证书链（SSL）
-              </Label>
-              <Controller
-                control={form.control}
-                name="verify_ssl"
-                render={({ field }) => (
-                  <Switch
-                    id="provider-verify-ssl"
-                    checked={field.value}
-                    onCheckedChange={field.onChange}
-                  />
-                )}
-              />
-            </div>
+          <div className="flex flex-col gap-2">
+            <Label htmlFor="provider-concurrency">最大并发数（可选）</Label>
+            <Input
+              id="provider-concurrency"
+              inputMode="numeric"
+              placeholder="不限制"
+              aria-invalid={Boolean(errors.max_concurrency)}
+              {...form.register('max_concurrency')}
+            />
+            {errors.max_concurrency && (
+              <p className="text-xs text-destructive">{errors.max_concurrency.message}</p>
+            )}
           </div>
 
           <div className="flex flex-col gap-2">

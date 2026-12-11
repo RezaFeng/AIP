@@ -39,7 +39,7 @@
 ## 运行与验证
 
 - 前端：`pnpm dev` → http://127.0.0.1:5180（`/api` 代理到 127.0.0.1:7769）。账号 `admin` / `Admin123456!`。
-- 后端：在 `../y-point` 以 `DEBUG=False` 启动 API（`uv run python local_run.py`）与 worker（`uv run python -m app.cli.run_worker`）。结束进程时不要用 `pkill -f`，它会匹配到当前 shell，先用 `ps` 找到 pid。
+- 后端：在 `../y-point` 以 `DEBUG=False` 启动 API（`uv run python local_run.py`）与 worker（`uv run python -m app.worker`）。结束进程时不要用 `pkill -f`，它会匹配到当前 shell，先用 `ps` 找到 pid。
 - 浏览器实测：用 `/tmp/pw` 下的 Playwright 脚本（`/tmp` 重启后会丢失，需重建）；对话输入框用 `textarea[aria-label="输入消息"]`（或 `getByLabel("输入消息")`）定位。
 - MCP 联调用公开免鉴权的 `https://mcp.deepwiki.com/mcp`。y-point 只允许公网 HTTPS，本机代理的 fake-ip（198.18.x.x）会被拒绝，需在 WSL `/etc/hosts` 写入真实 IP。
 - GitHub：WSL 的 `gh` 通过包装脚本复用 Windows Git Credential Manager 的凭据，见 handoff 的“环境要点”。
