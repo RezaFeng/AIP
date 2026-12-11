@@ -1,6 +1,6 @@
 import { memo, useState, type MouseEvent } from "react";
 import { App, Button, Tag } from "antd";
-import { Bot, ChevronDown, ChevronRight, Square } from "lucide-react";
+import { Bot, Brain, ChevronDown, ChevronRight, PanelRightOpen, Square } from "lucide-react";
 import { cancelRun, type SubagentRunSummary } from "@/lib/api";
 import { processAnswer } from "@/lib/ag-ui";
 import { isTerminalRunState, runFailureMessage, runStateLabel, runStateTone } from "@/lib/run-labels";
@@ -14,12 +14,21 @@ import type { SubagentLiveState } from "./run-stream-store";
 export type SubagentCardProps = {
   live?: SubagentLiveState;
   summary?: SubagentRunSummary;
+  userTurnCount?: number;
+  onOpenThread?: (threadId: string) => void;
   onRefreshParent?: () => void;
 };
 
-const SubagentCard = memo(function SubagentCard({ live, summary, onRefreshParent }: SubagentCardProps) {
+const SubagentCard = memo(function SubagentCard({
+  live,
+  summary,
+  userTurnCount = 0,
+  onOpenThread,
+  onRefreshParent,
+}: SubagentCardProps) {
   const { message } = App.useApp();
   const runId = live?.run.id ?? summary?.id ?? "";
+  const threadId = live?.run.thread_id ?? summary?.thread_id ?? "";
   const state = live?.run.state ?? summary?.state ?? "queued";
   const interruptKind = live?.run.interrupt_kind ?? summary?.interrupt_kind ?? null;
   const active = !isTerminalRunState(state);
@@ -34,7 +43,8 @@ const SubagentCard = memo(function SubagentCard({ live, summary, onRefreshParent
     || summary?.agent_name
     || (live?.run.agent_id != null ? `Agent #${live.run.agent_id}` : "临时子代理");
   const failureCode = live?.run.failure_code ?? summary?.failure_code ?? null;
-  const answer = live ? processAnswer(live.process) : (summary?.answer ?? "");
+  const answer = live ? processAnswer(live.process) : (summary?.answer || summary?.partial_content || "");
+  const summaryReasoning = !live ? (summary?.reasoning_content?.trim() || "") : "";
 
   async function handleCancel(event: MouseEvent<HTMLElement>) {
     event.stopPropagation();
@@ -50,8 +60,13 @@ const SubagentCard = memo(function SubagentCard({ live, summary, onRefreshParent
     }
   }
 
+  function handleOpenWorkspace(event: MouseEvent<HTMLElement>) {
+    event.stopPropagation();
+    if (threadId) onOpenThread?.(threadId);
+  }
+
   return (
-    <div className="sessions-subagent-card" data-subagent-run-id={runId}>
+    <div className="sessions-subagent-card" data-subagent-run-id={runId} data-subagent-thread-id={threadId || undefined}>
       <div className="sessions-subagent-header">
         <button
           type="button"
@@ -65,11 +80,27 @@ const SubagentCard = memo(function SubagentCard({ live, summary, onRefreshParent
             <span title={title}>{title}</span>
           </span>
           <span className="sessions-subagent-meta">
+            {userTurnCount > 0 && (
+              <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                已补充 {userTurnCount} 轮 · 已同步
+              </Tag>
+            )}
             <Tag color={runStateTone(state)} style={{ marginInlineEnd: 0 }}>
               {runStateLabel(state, interruptKind)}
             </Tag>
           </span>
         </button>
+        {threadId && onOpenThread && (
+          <Button
+            type="text"
+            size="small"
+            className="sessions-subagent-open"
+            icon={<PanelRightOpen size={13} aria-hidden />}
+            onClick={handleOpenWorkspace}
+          >
+            过程与对话
+          </Button>
+        )}
         {active && runId && (
           <Button
             type="text"
@@ -93,6 +124,17 @@ const SubagentCard = memo(function SubagentCard({ live, summary, onRefreshParent
           )}
           {live && live.process.entries.length > 0 && (
             <RunActivity state={live.process} active={active} defaultExpanded={false} />
+          )}
+          {summaryReasoning && (
+            <details className="run-activity-reasoning">
+              <summary>
+                <Brain size={13} aria-hidden="true" />
+                <span>已思考 · 约 {summaryReasoning.length} 字 · 查看思考过程</span>
+              </summary>
+              <div className="run-activity-reasoning-body">
+                <MessageContent text={summaryReasoning} />
+              </div>
+            </details>
           )}
           {answer && <MessageContent text={answer} streaming={active} runId={runId} />}
           {failureCode && (

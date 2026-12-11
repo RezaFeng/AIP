@@ -64,3 +64,14 @@ export const TERMINAL_RUN_STATES = new Set(["completed", "failed", "cancelled", 
 export function isTerminalRunState(state?: string | null): boolean {
   return Boolean(state && TERMINAL_RUN_STATES.has(state));
 }
+
+export function workspaceModeLabel(mode?: string | null): string {
+  if (mode === "readonly") return "只读调研";
+  if (mode === "isolated") return "独立工作区";
+  return "共享工作区";
+}
+
+export function triggerSourceLabel(source?: string | null): string {
+  if (source === "delegation") return "主控委派";
+  return "我";
+}

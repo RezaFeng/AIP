@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, App as AntApp, Button, Drawer, Empty, Input, Modal, Skeleton, Tag } from "antd";
-import { ArrowDown, Bot, Menu, Sparkles, UserRound } from "lucide-react";
+import { Alert, App as AntApp, Badge, Button, Drawer, Empty, Input, Modal, Skeleton, Tag } from "antd";
+import { ArrowDown, Bot, Menu, PanelRightOpen, Sparkles, UserRound } from "lucide-react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { Message } from "@ag-ui/core";
 import {
@@ -19,6 +19,7 @@ import {
   listGeneralModels,
   listSessionModels,
   listSessionRuns,
+  listSessionSubagents,
   listSessions,
   resolveRunInterrupt,
   submitSessionRunStream,
@@ -34,6 +35,7 @@ import {
   type SessionApprovalScope,
   type SessionModelOption,
   type SessionRun,
+  type SubagentThreadSummary,
 } from "@/lib/api";
 import { observeProcess, processAnswer } from "@/lib/ag-ui";
 import { serverTime } from "@/lib/chat-format";
@@ -53,6 +55,7 @@ import ConversationRail from "./ConversationRail";
 import { RunStreamStore, useRunStreamSnapshot } from "./run-stream-store";
 import SessionApprovalPolicy from "./SessionApprovalPolicy";
 import SubagentCard from "./SubagentCard";
+import SubagentWorkspace from "./SubagentWorkspace";
 import "@/styles/sessions.css";
 import "@/styles/chat-activity.css";
 
@@ -97,6 +100,7 @@ export default function Sessions() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const compact = useMediaMatch("(width < 960px)");
+  const subagentDrawerMode = useMediaMatch("(width < 1200px)");
 
   const [defaultAgent, setDefaultAgent] = useState<DefaultAgentSummary | null>(null);
   const [agents, setAgents] = useState<ChatAgentOption[]>([]);
@@ -115,6 +119,9 @@ export default function Sessions() {
   const [thread, setThread] = useState<AgUiThread | null>(null);
   const [models, setModels] = useState<SessionModelOption[]>([]);
   const [latestRun, setLatestRun] = useState<SessionRun | null>(null);
+  const [subagentThreads, setSubagentThreads] = useState<SubagentThreadSummary[]>([]);
+  const [subagentWorkspaceOpen, setSubagentWorkspaceOpen] = useState(false);
+  const [selectedSubagentThreadId, setSelectedSubagentThreadId] = useState<string | null>(null);
   const [error, setError] = useState("");
 
   const [inputValue, setInputValue] = useState("");
@@ -274,16 +281,18 @@ export default function Sessions() {
 
   const loadSessionContext = useCallback(
     async (sessionId: string, signal?: AbortSignal) => {
-      const [sessionData, threadData, modelOptions, runsPage] = await Promise.all([
+      const [sessionData, threadData, modelOptions, runsPage, subThreads] = await Promise.all([
         getSession(sessionId, signal),
         getAgUiThread(sessionId, signal),
         listSessionModels(sessionId, signal).catch(() => []),
         listSessionRuns(sessionId, 1, signal).catch(() => ({ items: [], total: 0, page: 1, page_size: 20 })),
+        listSessionSubagents(sessionId, signal).catch(() => []),
       ]);
       if (signal?.aborted) return null;
       setSelected(sessionData);
       setThread(threadData);
       setModels(modelOptions);
+      setSubagentThreads(subThreads);
       const newest = runsPage.items[0] ?? null;
       setLatestRun(newest);
       setSessions((prev) =>
@@ -293,6 +302,11 @@ export default function Sessions() {
     },
     [],
   );
+
+  const handleOpenSubagentThread = useCallback((threadId: string) => {
+    setSelectedSubagentThreadId(threadId);
+    setSubagentWorkspaceOpen(true);
+  }, []);
 
   const attachStream = useCallback(
     (runId: string, sessionId: string, initialStream?: Awaited<ReturnType<typeof submitSessionRunStream>>) => {
@@ -335,7 +349,14 @@ export default function Sessions() {
           },
           onConnection: (fallback) => streamStore.setConnectionFallback(fallback),
           onResource: () => streamStore.bumpResource(),
-          onSubagentState: (childRun) => streamStore.applySubagentState(childRun),
+          onSubagentState: (childRun) => {
+            streamStore.applySubagentState(childRun);
+            void listSessionSubagents(sessionId)
+              .then((rows) => {
+                if (activeSessionIdRef.current === sessionId) setSubagentThreads(rows);
+              })
+              .catch(() => undefined);
+          },
           onSubagentFrame: (childRunId, frame) => streamStore.applySubagentFrame(childRunId, frame),
           onSubagentResource: (childRunId) => streamStore.bumpSubagentResource(childRunId),
         },
@@ -355,6 +376,9 @@ export default function Sessions() {
     streamStore.reset(null);
     activeSessionIdRef.current = routeSessionId ?? null;
     setError("");
+    setSubagentThreads([]);
+    setSubagentWorkspaceOpen(false);
+    setSelectedSubagentThreadId(null);
     followingRef.current = true;
     setFollowing(true);
 
@@ -739,6 +763,22 @@ export default function Sessions() {
   );
 
   const leadAgentName = defaultAgent?.name || selected?.agent_name || "Y-Point 主控助手";
+  const subagentThreadById = useMemo(
+    () => new Map(subagentThreads.map((item) => [item.thread_id, item])),
+    [subagentThreads],
+  );
+  const subagentAttentionCount = useMemo(
+    () =>
+      subagentThreads.filter((item) => {
+        const live = Object.values(streamSnapshot.subagents).find(
+          (s) => s.run.thread_id === item.thread_id || s.run.id === item.latest_run_id,
+        );
+        const st = live?.run.state ?? item.latest_state;
+        const ik = live?.run.interrupt_kind ?? item.interrupt_kind;
+        return !isTerminalRunState(st) || (st === "interrupted" && ik !== "delegation");
+      }).length,
+    [subagentThreads, streamSnapshot.subagents],
+  );
 
   return (
     <div className="workspace sessions-page">
@@ -766,6 +806,23 @@ export default function Sessions() {
             </div>
 
             <div className="sessions-current-actions">
+              {selected && subagentThreads.length > 0 && (
+                <Badge count={subagentAttentionCount} size="small">
+                  <Button
+                    size="small"
+                    type={subagentWorkspaceOpen ? "primary" : "default"}
+                    icon={<PanelRightOpen size={14} />}
+                    onClick={() => {
+                      if (!subagentWorkspaceOpen && !selectedSubagentThreadId && subagentThreads[0]) {
+                        setSelectedSubagentThreadId(subagentThreads[0].thread_id);
+                      }
+                      setSubagentWorkspaceOpen((prev) => !prev);
+                    }}
+                  >
+                    子代理协作 ({subagentThreads.length})
+                  </Button>
+                </Badge>
+              )}
               {modelOptions.length > 0 && (
                 <ModelSelector
                   className="sessions-model-select"
@@ -911,7 +968,12 @@ export default function Sessions() {
                         {subagents.length > 0 && (
                           <div className="sessions-subagent-group" aria-label="委派子代理协作记录">
                             {subagents.map((sub) => (
-                              <SubagentCard key={sub.id} summary={sub} />
+                              <SubagentCard
+                                key={sub.id}
+                                summary={sub}
+                                userTurnCount={sub.thread_id ? (subagentThreadById.get(sub.thread_id)?.user_turn_count ?? 0) : 0}
+                                onOpenThread={handleOpenSubagentThread}
+                              />
                             ))}
                           </div>
                         )}
@@ -968,6 +1030,12 @@ export default function Sessions() {
                               <SubagentCard
                                 key={childId}
                                 live={liveChild}
+                                userTurnCount={
+                                  liveChild.run.thread_id
+                                    ? (subagentThreadById.get(liveChild.run.thread_id)?.user_turn_count ?? 0)
+                                    : 0
+                                }
+                                onOpenThread={handleOpenSubagentThread}
                                 onRefreshParent={() => {
                                   if (selected) void loadSessionContext(selected.id);
                                 }}
@@ -1044,6 +1112,23 @@ export default function Sessions() {
             onRequireMcpApprovalChange={setRequireMcpApproval}
           />
         </section>
+
+        {selected && (
+          <SubagentWorkspace
+            sessionId={selected.id}
+            open={subagentWorkspaceOpen}
+            drawerMode={subagentDrawerMode}
+            threads={subagentThreads}
+            selectedThreadId={selectedSubagentThreadId}
+            liveSubagents={streamSnapshot.subagents}
+            mainRunActive={Boolean(activeRun)}
+            onSelectThread={setSelectedSubagentThreadId}
+            onClose={() => setSubagentWorkspaceOpen(false)}
+            onRefreshParent={() => {
+              if (selected) void loadSessionContext(selected.id);
+            }}
+          />
+        )}
       </div>
 
       {compact && (

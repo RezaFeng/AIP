@@ -17,6 +17,14 @@ class RunState(StrEnum):
     TIMED_OUT = "timed_out"
 
 
+class RunTriggerSource(StrEnum):
+    """运行发起源：主会话用户输入、主控委派或用户直聊子代理。"""
+
+    USER = "user"
+    DELEGATION = "delegation"
+    USER_DIRECT = "user_direct"
+
+
 class RunTimeoutReason(StrEnum):
     """运行超时的机器可读原因，区分上游请求与执行预算。"""
 

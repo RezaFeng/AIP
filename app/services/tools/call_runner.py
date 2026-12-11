@@ -33,12 +33,15 @@ from app.services.tools.execution import (
     ToolExecutionError,
     ToolInvocationRuntime,
     ToolLeaseKind,
+    build_tool_event_preview,
     effective_tool_timeout,
+    extract_stored_result_artifact_id,
     is_confirmed_tool_error,
     is_tool_argument_error,
     record_tool_execution_metric,
     redact_sensitive_value,
     request_not_sent,
+    summarize_tool_call_activity,
     tool_exception_failure,
     tool_execution_slot,
     tool_result_failure,
@@ -356,6 +359,14 @@ async def _execute_authorized_call(
             if control_plane or (spec is not None and not spec.uses_execution_slot)
             else None
         )
+        redacted_args = redact_sensitive_value(args) if isinstance(args, Mapping) else {}
+        action_summary = summarize_tool_call_activity(
+            tool_name,
+            display_name,
+            redacted_args if isinstance(redacted_args, Mapping) else None,
+            call_kind=call_kind,
+        )
+        input_preview, input_truncated = build_tool_event_preview(redacted_args)
         if existing_started is None:
             await append_tool_event(
                 db,
@@ -368,6 +379,9 @@ async def _execute_authorized_call(
                 call_kind=call_kind,
                 display_name=display_name,
                 task_id=task_id,
+                action_summary=action_summary,
+                input_preview=input_preview,
+                input_truncated=input_truncated,
             )
     if existing_started is None:
         await notify_run_event(run_id, redis_enabled=settings.run.redis_enabled)
@@ -425,6 +439,12 @@ async def _execute_authorized_call(
                 type(exc).__name__,
                 (time.perf_counter() - exec_started) * 1000,
             )
+        err_preview_source = (
+            str(exc).strip()
+            if isinstance(exc, (ToolException, ToolArgumentsError, ScriptInputToolError)) and str(exc).strip()
+            else (call_failure_message(effective_failure) if effective_failure else None)
+        )
+        err_output_preview, err_output_truncated = build_tool_event_preview(err_preview_source)
         with suppress(RunConflictError):
             async with sessions.begin() as db:
                 await append_tool_event(
@@ -439,6 +459,9 @@ async def _execute_authorized_call(
                     call_kind=call_kind,
                     display_name=display_name,
                     task_id=task_id,
+                    action_summary=action_summary,
+                    output_preview=err_output_preview,
+                    output_truncated=err_output_truncated,
                 )
         await notify_run_event(run_id, redis_enabled=settings.run.redis_enabled)
         if spec is not None:
@@ -481,6 +504,8 @@ async def _execute_authorized_call(
         and not argument_error
         and not confirmed_error
     )
+    result_artifact_id = extract_stored_result_artifact_id(result.content)
+    output_preview, output_truncated = build_tool_event_preview(result.content)
     async with sessions.begin() as db:
         if spec is not None and spec.on_result is not None:
             await spec.on_result(db, None, tool_call_id, result)
@@ -495,6 +520,10 @@ async def _execute_authorized_call(
             call_kind=call_kind,
             display_name=display_name,
             task_id=task_id,
+            action_summary=action_summary,
+            output_preview=output_preview,
+            output_truncated=output_truncated,
+            result_artifact_id=result_artifact_id,
             failure_code=(
                 RunCallFailure.RESULT_UNKNOWN
                 if result_unknown

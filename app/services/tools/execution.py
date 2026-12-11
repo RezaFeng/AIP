@@ -129,6 +129,180 @@ def redact_sensitive_value(value: Any, *, secrets: Sequence[str | None] = ()) ->
     return _redact_node(value, normalized, 0)
 
 
+MAX_PUBLIC_TOOL_PREVIEW_CHARS = 4096
+
+
+def build_tool_event_preview(
+    value: Any,
+    *,
+    max_chars: int = MAX_PUBLIC_TOOL_PREVIEW_CHARS,
+    secrets: Sequence[str | None] = (),
+) -> tuple[str | None, bool]:
+    """将工具入参或输出递归脱敏并截断为有界公开预览文本。"""
+    if value is None:
+        return None, False
+    if isinstance(value, str):
+        if not value.strip():
+            return None, False
+        redacted = redact_sensitive_value(value, secrets=secrets)
+        text = redacted if isinstance(redacted, str) else str(redacted)
+    elif isinstance(value, (dict, list)):
+        if not value:
+            return None, False
+        redacted = redact_sensitive_value(value, secrets=secrets)
+        try:
+            text = json.dumps(redacted, ensure_ascii=False, indent=2, default=str)
+        except (TypeError, ValueError):
+            text = str(redacted)
+    else:
+        redacted = redact_sensitive_value(value, secrets=secrets)
+        text = str(redacted).strip()
+    if not text or not text.strip():
+        return None, False
+    if len(text) > max_chars:
+        return text[:max_chars], True
+    return text, False
+
+
+def extract_stored_result_artifact_id(raw_content: Any) -> str | None:
+    """从工具返回内容中提取 delivery=stored 的产物 ID。"""
+    payload: Any = None
+    if isinstance(raw_content, dict):
+        payload = raw_content
+    elif isinstance(raw_content, str):
+        stripped = raw_content.lstrip()
+        if stripped.startswith("{") and len(raw_content) <= 64 * 1024:
+            try:
+                payload = json.loads(raw_content)
+            except (ValueError, TypeError):
+                return None
+    if not isinstance(payload, dict) or payload.get("delivery") != "stored":
+        return None
+    artifact_id = payload.get("artifact_id")
+    if isinstance(artifact_id, str) and 1 <= len(artifact_id) <= 36:
+        return artifact_id
+    return None
+
+
+def _short_label(value: Any, limit: int = 48) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = " ".join(value.strip().split())
+    if not cleaned:
+        return ""
+    return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "…"
+
+
+def _basename_label(value: Any, limit: int = 48) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip().rstrip("/")
+    if not cleaned:
+        return ""
+    name = cleaned.rsplit("/", 1)[-1]
+    return _short_label(name or cleaned, limit)
+
+
+def summarize_tool_call_activity(
+    tool_name: str,
+    display_name: str | None,
+    redacted_args: Mapping[str, Any] | None,
+    *,
+    call_kind: RunCallKind | None = None,
+) -> str:
+    """基于已脱敏参数生成面向普通用户的简洁中文动作摘要。"""
+    args = redacted_args if isinstance(redacted_args, Mapping) else {}
+    summary = ""
+    if tool_name == "read_workspace_file":
+        target = _basename_label(args.get("path") or args.get("file_path"))
+        summary = f"读取文件 {target}" if target else "读取工作区文件"
+    elif tool_name == "write_workspace_file":
+        target = _basename_label(args.get("path") or args.get("file_path"))
+        summary = f"写入文件 {target}" if target else "写入工作区文件"
+    elif tool_name == "edit_workspace_file":
+        target = _basename_label(args.get("path") or args.get("file_path"))
+        summary = f"编辑文件 {target}" if target else "编辑工作区文件"
+    elif tool_name == "delete_workspace_file":
+        target = _basename_label(args.get("path") or args.get("file_path"))
+        summary = f"删除文件 {target}" if target else "删除工作区文件"
+    elif tool_name == "move_workspace_file":
+        src = _basename_label(args.get("source_path") or args.get("src"), 24)
+        dst = _basename_label(args.get("target_path") or args.get("dst"), 24)
+        summary = f"移动文件 {src} → {dst}" if src and dst else "移动工作区文件"
+    elif tool_name == "glob_workspace_files":
+        pat = _short_label(args.get("pattern"), 40)
+        summary = f"查找文件 {pat}" if pat else "查找工作区文件"
+    elif tool_name == "grep_workspace_files":
+        pat = _short_label(args.get("pattern") or args.get("query"), 36)
+        summary = f"搜索内容「{pat}」" if pat else "搜索文件内容"
+    elif tool_name == "publish_workspace_file":
+        target = _basename_label(args.get("path") or args.get("file_path"))
+        summary = f"发布交付文件 {target}" if target else "发布交付文件"
+    elif tool_name == "list_session_files":
+        summary = "查看会话文件清单"
+    elif tool_name == "read_session_file":
+        target = _short_label(args.get("filename") or args.get("artifact_id"), 36)
+        summary = f"读取会话文件 {target}" if target else "读取会话文件"
+    elif tool_name == "read_tool_result":
+        summary = "读取完整工具结果"
+    elif tool_name == "execute_python":
+        summary = "运行 Python 代码"
+    elif tool_name == "execute_bash":
+        cmd = args.get("command") or args.get("cmd")
+        first_line = _short_label(cmd.splitlines()[0] if isinstance(cmd, str) and cmd.splitlines() else cmd, 40)
+        summary = f"执行命令「{first_line}」" if first_line else "执行终端命令"
+    elif tool_name == "load_skill":
+        skill = _short_label(args.get("skill_name") or args.get("name"), 36)
+        summary = f"加载技能「{skill}」" if skill else "加载技能说明"
+    elif tool_name == "search_skills":
+        query = _short_label(args.get("query"), 36)
+        summary = f"检索技能「{query}」" if query else "检索可用技能"
+    elif tool_name == "run_skill_script":
+        script = _basename_label(args.get("script") or args.get("script_name") or args.get("path"), 36)
+        summary = f"运行技能脚本 {script}" if script else "运行技能脚本"
+    elif tool_name == "tool_search":
+        query = _short_label(args.get("query"), 36)
+        summary = f"检索可用工具「{query}」" if query else "检索可用工具"
+    elif tool_name == "delegate_to_agent":
+        tasks = args.get("tasks")
+        if isinstance(tasks, list) and tasks:
+            titles = [_short_label(item.get("task") or item.get("role"), 18) for item in tasks if isinstance(item, Mapping)]
+            titles = [t for t in titles if t]
+            if titles:
+                joined = "、".join(titles[:3]) + ("等" if len(titles) > 3 else "")
+                summary = f"委派 {len(tasks)} 个子代理：{joined}"
+            else:
+                summary = f"委派 {len(tasks)} 个子代理执行任务"
+        else:
+            summary = "委派子代理执行任务"
+    elif tool_name == "await_subagents":
+        summary = "等待子代理返回结果"
+    elif tool_name == "send_message_to_subagent":
+        msg = _short_label(args.get("message"), 32)
+        summary = f"向子代理补充：{msg}" if msg else "向子代理补充指令"
+    elif tool_name == "cancel_subagent":
+        summary = "停止子代理任务"
+    elif tool_name == "read_delivery":
+        summary = "读取子代理完整交付"
+    elif tool_name == "discover_agents":
+        query = _short_label(args.get("query"), 36)
+        summary = f"检索专职智能体「{query}」" if query else "检索专职智能体"
+    elif tool_name in ("ask_user", "ask_user_question"):
+        summary = "向用户发起确认提问"
+    else:
+        base = (display_name or tool_name or "调用工具").strip()
+        hint = ""
+        for k, v in args.items():
+            if not _is_sensitive_key(str(k)) and isinstance(v, str) and v.strip() and v != "[已脱敏]":
+                hint = _short_label(v, 32)
+                break
+        if call_kind == RunCallKind.MCP:
+            summary = f"调用 {base}（{hint}）" if hint else f"调用 {base}"
+        else:
+            summary = f"{base}（{hint}）" if hint else base
+    return summary[:120]
+
+
 def effective_tool_timeout(
     agent_timeout: int,
     *,

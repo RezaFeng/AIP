@@ -18,6 +18,7 @@ class AgentRun(CustomBaseModel):
         UniqueConstraint("owner_id", "request_key", name="uq_yp_agent_run_owner_request_key"),
         UniqueConstraint("active_thread_id", name="uq_yp_agent_run_active_thread_id"),
         Index("ix_yp_agent_run_session_parent_created", "session_id", "parent_run_id", "create_time", "id"),
+        Index("ix_yp_agent_run_session_thread_created", "session_id", "thread_id", "create_time", "id"),
         Index("ix_yp_agent_run_parent_state", "parent_run_id", "state"),
         Index("ix_yp_agent_run_created_id", "create_time", "id"),
         Index("ix_yp_agent_run_state_created_id", "state", "create_time", "id"),
@@ -35,6 +36,13 @@ class AgentRun(CustomBaseModel):
     agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="关联智能体 ID")
     session_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联会话 ID")
     parent_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="发起委派的父运行 ID")
+    trigger_source: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="user",
+        server_default="user",
+        comment="运行发起源：user 主会话输入、delegation 主控委派、user_direct 用户直聊子代理",
+    )
     display_name: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="运行时展示名称（如子代理任务或角色名）")
     agent_config_version: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="提交时智能体配置版本")
     agent_system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True, comment="提交时系统指令快照")
@@ -134,7 +142,7 @@ class AgentRunEvent(CustomBaseModel):
     content: Mapped[str | None] = mapped_column(Text, nullable=True, comment="可公开的模型文本增量")
     tool_call_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="服务端生成的工具调用关联 ID")
     tool_name: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="已授权工具名称")
-    details: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="公开事件的版本化结构数据，不含原始工具参数或私有思考")
+    details: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="公开事件的版本化结构数据（工具入参与输出均经脱敏和截断，不含明文凭据或私有思考）")
     artifact_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="已发布生成产物 ID")
 
 

@@ -22,7 +22,7 @@ from app.services.runs.streaming.bus import read_uncommitted_live_deltas
 
 EVENT_ADAPTER = TypeAdapter(Event)
 MESSAGE_ADAPTER = TypeAdapter(Message)
-PUBLIC_HISTORY_PROJECTION_VERSION = 3
+PUBLIC_HISTORY_PROJECTION_VERSION = 4
 
 
 def project_interrupt_event(interrupt_id: str, details: dict) -> dict:
@@ -95,6 +95,7 @@ class RunProjection:
         self.last_text = ""
         self.tools: dict[str, dict] = {}
         self.hidden_call_ids: set[str] = set()
+        self.pending_steerings: list[dict] = []
         self.task_list: dict | None = None
         self.timestamp = 0
         self.output: list[dict] = []
@@ -136,6 +137,20 @@ class RunProjection:
                 },
             },
         )
+        if self.pending_steerings:
+            queued = self.pending_steerings
+            self.pending_steerings = []
+            for item in queued:
+                self._emit_steering(item)
+
+    def _emit_steering(self, payload: dict) -> None:
+        steering_id = str(payload.get("steeringId") or "")
+        self.emit(
+            "ACTIVITY_SNAPSHOT",
+            messageId=self.identity(f"steering:{steering_id}"),
+            activityType="y-point.steering",
+            content=payload,
+        )
 
     def close_messages(self) -> None:
         if self.reasoning_id:
@@ -157,6 +172,12 @@ class RunProjection:
         call_kind: str | None = None,
         display_name: str | None = None,
         task_id: str | None = None,
+        action_summary: str | None = None,
+        input_preview: str | None = None,
+        input_truncated: bool = False,
+        output_preview: str | None = None,
+        output_truncated: bool = False,
+        result_artifact_id: str | None = None,
     ) -> None:
         inferred_kind, inferred_name = resolve_public_call_identity(
             name,
@@ -166,6 +187,12 @@ class RunProjection:
         kind = call_kind or previous.get("kind") or inferred_kind.value
         resolved_name = display_name or previous.get("name") or inferred_name
         resolved_task_id = task_id or previous.get("taskId")
+        resolved_action_summary = action_summary or previous.get("actionSummary")
+        resolved_input_preview = input_preview if input_preview is not None else previous.get("inputPreview")
+        resolved_input_truncated = input_truncated or bool(previous.get("inputTruncated"))
+        resolved_output_preview = output_preview if output_preview is not None else previous.get("outputPreview")
+        resolved_output_truncated = output_truncated or bool(previous.get("outputTruncated"))
+        resolved_result_artifact_id = result_artifact_id or previous.get("resultArtifactId")
         content = {
             "version": 1,
             "toolCallId": call_id,
@@ -178,6 +205,18 @@ class RunProjection:
         }
         if isinstance(resolved_task_id, str) and resolved_task_id:
             content["taskId"] = resolved_task_id
+        if isinstance(resolved_action_summary, str) and resolved_action_summary:
+            content["actionSummary"] = resolved_action_summary
+        if isinstance(resolved_input_preview, str) and resolved_input_preview:
+            content["inputPreview"] = resolved_input_preview
+            if resolved_input_truncated:
+                content["inputTruncated"] = True
+        if isinstance(resolved_output_preview, str) and resolved_output_preview:
+            content["outputPreview"] = resolved_output_preview
+            if resolved_output_truncated:
+                content["outputTruncated"] = True
+        if isinstance(resolved_result_artifact_id, str) and resolved_result_artifact_id:
+            content["resultArtifactId"] = resolved_result_artifact_id
         if kind == "skill" and status == "succeeded":
             content["summary"] = (
                 "已加载技能说明" if content["skillPhase"] == "instructions" else "技能脚本已完成" if content["skillPhase"] == "script" else "已读取技能资料"
@@ -322,6 +361,18 @@ class RunProjection:
                 self.emit("RUN_ERROR", message=MODEL_AVAILABILITY_MESSAGES.get(source.failure_code, "本轮运行未完成"), code=source.failure_code or source.state)
                 self.open = False
             return self.output
+        if kind == RunEventType.USER_STEERING:
+            steering_payload = {
+                "version": 1,
+                "steeringId": str(details.get("steering_id") or source.sequence),
+                "content": source.content or "",
+                "createdAt": details.get("created_at"),
+            }
+            if self.open:
+                self._emit_steering(steering_payload)
+            else:
+                self.pending_steerings.append(steering_payload)
+            return self.output
         if not self.open:
             return []
         if kind == RunEventType.MODEL_STARTED:
@@ -369,6 +420,9 @@ class RunProjection:
                     call_kind=details.get("call_kind"),
                     display_name=details.get("display_name"),
                     task_id=details.get("task_id") if isinstance(details.get("task_id"), str) else None,
+                    action_summary=details.get("action_summary") if isinstance(details.get("action_summary"), str) else None,
+                    input_preview=details.get("input_preview") if isinstance(details.get("input_preview"), str) else None,
+                    input_truncated=bool(details.get("input_truncated")),
                 )
         elif kind == RunEventType.TASK_LIST_UPDATED:
             if isinstance(details, dict) and isinstance(details.get("items"), list):
@@ -409,6 +463,10 @@ class RunProjection:
                     call_kind=details.get("call_kind"),
                     display_name=details.get("display_name"),
                     task_id=details.get("task_id") if isinstance(details.get("task_id"), str) else None,
+                    action_summary=details.get("action_summary") if isinstance(details.get("action_summary"), str) else None,
+                    output_preview=details.get("output_preview") if isinstance(details.get("output_preview"), str) else None,
+                    output_truncated=bool(details.get("output_truncated")),
+                    result_artifact_id=details.get("result_artifact_id") if isinstance(details.get("result_artifact_id"), str) else None,
                 )
         elif kind == RunEventType.ARTIFACT_PUBLISHED:
             self.emit(

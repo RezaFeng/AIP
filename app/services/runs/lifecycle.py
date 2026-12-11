@@ -20,6 +20,7 @@ from app.core.enums.run import (
     RunRuntimeFailureReason,
     RunState,
     RunTimeoutReason,
+    RunTriggerSource,
 )
 from app.core.enums.tool import BuiltinCapability, ToolInvocationState
 from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings
@@ -124,6 +125,7 @@ async def create_run(
     model_id: int | None = None,
     session_id: str | None = None,
     parent_run_id: str | None = None,
+    trigger_source: str | None = None,
     display_name: str | None = None,
     agent_config_version: int | None = None,
     agent_system_prompt: str | None = None,
@@ -161,6 +163,11 @@ async def create_run(
         raise ValueError("用户输入为空或超过长度限制")
     agent_thinking_mode = ModelThinkingMode(agent_thinking_mode)
     normalized_workspace_mode = AgentWorkspaceMode(workspace_mode).value
+    normalized_trigger_source = RunTriggerSource(
+        trigger_source
+        if trigger_source is not None
+        else (RunTriggerSource.DELEGATION.value if parent_run_id is not None else RunTriggerSource.USER.value)
+    ).value
     raw_capabilities = (
         [BuiltinCapability.CODE_EXECUTION.value]
         if agent_builtin_capabilities is None
@@ -201,6 +208,7 @@ async def create_run(
                 or (existing.agent_builtin_capabilities or []) != normalized_capabilities
                 or [int(item) for item in (existing.mentioned_agent_ids or ())] != normalized_mentions
                 or existing.workspace_mode != normalized_workspace_mode
+                or existing.trigger_source != normalized_trigger_source
                 or existing.model_timeout_seconds != model_timeout_seconds
                 or existing.tool_timeout_seconds != tool_timeout_seconds
                 or existing.max_queue_wait_seconds != max_queue_wait_seconds
@@ -255,6 +263,7 @@ async def create_run(
         thread_id=thread_id or str(uuid4()),
         session_id=session_id,
         parent_run_id=parent_run_id,
+        trigger_source=normalized_trigger_source,
         display_name=display_name[:128] if display_name else None,
         agent_config_version=agent_config_version,
         agent_system_prompt=agent_system_prompt,
@@ -1007,10 +1016,12 @@ async def enqueue_run_steering(db: AsyncSession, run_id: str, owner_id: int, con
                     protocol_version=1,
                     event_type=RunEventType.USER_STEERING,
                     state=run.state,
+                    content=cleaned,
                     details={
                         "version": 1,
                         "steering_id": entry["id"],
                         "char_count": len(cleaned),
+                        "created_at": entry["created_at"],
                     },
                 )
             )

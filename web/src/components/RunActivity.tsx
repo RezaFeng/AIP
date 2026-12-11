@@ -1,21 +1,45 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Alert } from "antd";
 import {
   Activity,
+  Brain,
   CheckCircle2,
   ChevronDown,
   Circle,
   CircleDashed,
   CircleHelp,
   LoaderCircle,
+  MessageSquarePlus,
   MinusCircle,
   XCircle,
 } from "lucide-react";
 import type { ProcessEntry, ProcessState, TaskItemStatus } from "@/lib/ag-ui";
+import { elapsedLabel } from "@/lib/chat-format";
 import { modelAccessFailures } from "@/lib/model-failures";
 import { RunCallRow } from "./RunCalls";
 import { MessageContent } from "./MessageContent";
 import "@/styles/chat-activity.css";
+
+function LiveReasoningPreview({ text }: { text: string }) {
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = boxRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [text]);
+  return (
+    <div className="run-activity-reasoning-live" aria-label="实时思考过程">
+      <div className="run-activity-reasoning-live-head">
+        <Brain size={13} aria-hidden="true" />
+        <span>正在思考…</span>
+      </div>
+      {text ? (
+        <div ref={boxRef} className="run-activity-reasoning-live-body">
+          {text}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 function renderStepIcon(status: TaskItemStatus, active: boolean) {
   if (status === "completed") return <CheckCircle2 size={14} className="run-task-icon run-task-icon-completed" aria-hidden="true" />;
@@ -35,7 +59,33 @@ function renderTimelineEntries(entries: ProcessEntry[], active: boolean) {
       {entries.map(entry => (
         <li key={entry.id}>
           {entry.kind === "reasoning" ? (
-            <span className="run-activity-source">{entry.active && active ? "模型处理中" : "模型处理阶段"}</span>
+            entry.active && active ? (
+              <LiveReasoningPreview text={entry.text} />
+            ) : entry.text.trim() ? (
+              <details className="run-activity-reasoning">
+                <summary>
+                  <Brain size={13} aria-hidden="true" />
+                  <span>
+                    已思考
+                    {entry.startedAt && entry.finishedAt && entry.finishedAt >= entry.startedAt
+                      ? `（${elapsedLabel(entry.finishedAt - entry.startedAt)}）`
+                      : ""}
+                    {` · 约 ${entry.text.trim().length} 字 · 查看思考过程`}
+                  </span>
+                </summary>
+                <div className="run-activity-reasoning-body">
+                  <MessageContent text={entry.text} />
+                </div>
+              </details>
+            ) : (
+              <span className="run-activity-source">模型思考阶段</span>
+            )
+          ) : entry.kind === "steering" ? (
+            <div className="run-activity-steering">
+              <MessageSquarePlus size={13} aria-hidden="true" />
+              <span className="run-activity-steering-label">已实时补充：</span>
+              <span className="run-activity-steering-text">{entry.content}</span>
+            </div>
           ) : entry.kind === "text" ? (
             <details className="run-activity-text">
               <summary>中间说明</summary>
@@ -49,6 +99,12 @@ function renderTimelineEntries(entries: ProcessEntry[], active: boolean) {
                   call_id: entry.call.toolCallId,
                   kind: entry.call.kind,
                   name: entry.call.name,
+                  action_summary: entry.call.actionSummary ?? null,
+                  input_preview: entry.call.inputPreview ?? null,
+                  input_truncated: entry.call.inputTruncated,
+                  output_preview: entry.call.outputPreview ?? null,
+                  output_truncated: entry.call.outputTruncated,
+                  result_artifact_id: entry.call.resultArtifactId ?? null,
                   status: entry.call.status,
                   sequence: 0,
                   task_id: entry.taskId ?? null,

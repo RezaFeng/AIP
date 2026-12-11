@@ -516,6 +516,217 @@
   flex: none;
 }
 
+.sessions-subagent-open {
+  flex: none;
+  color: var(--yp-color-brand);
+}
+
+/* Right-side subagent workbench pane */
+.sessions-subagent-pane {
+  flex: 0 0 min(460px, 42%);
+  min-width: 340px;
+  border-inline-start: 1px solid var(--yp-color-border-subtle);
+  background: var(--yp-color-surface);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.subagent-workspace {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--yp-color-surface);
+}
+
+.subagent-workspace-header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--yp-space-2);
+  padding: var(--yp-space-3) var(--yp-space-4);
+  border-bottom: 1px solid var(--yp-color-border-subtle);
+}
+
+.subagent-workspace-heading {
+  display: flex;
+  align-items: center;
+  gap: var(--yp-space-2);
+  min-width: 0;
+}
+
+.subagent-workspace-heading strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--yp-font-size-md);
+}
+
+.subagent-workspace-tabs {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--yp-space-2);
+  padding: var(--yp-space-2) var(--yp-space-4);
+  overflow-x: auto;
+  border-bottom: 1px solid var(--yp-color-border-subtle);
+  background: var(--yp-color-page);
+}
+
+.subagent-workspace-tab {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--yp-space-2);
+  max-width: 220px;
+  padding: var(--yp-space-1) var(--yp-space-3);
+  border: 1px solid var(--yp-color-border);
+  border-radius: var(--yp-radius-pill);
+  background: var(--yp-color-surface);
+  color: var(--yp-color-text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: var(--yp-font-size-xs);
+}
+
+.subagent-workspace-tab.is-active {
+  border-color: var(--yp-color-brand);
+  background: var(--yp-color-brand-soft);
+  color: var(--yp-color-text);
+  font-weight: 500;
+}
+
+.subagent-workspace-tab.has-attention {
+  border-color: var(--yp-color-warning-border);
+}
+
+.subagent-workspace-tab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subagent-workspace-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--yp-space-4);
+}
+
+.subagent-workspace-turns {
+  display: flex;
+  flex-direction: column;
+  gap: var(--yp-space-4);
+}
+
+.subagent-turn {
+  display: flex;
+  flex-direction: column;
+  gap: var(--yp-space-2);
+  padding-bottom: var(--yp-space-4);
+  border-bottom: 1px solid var(--yp-color-border-subtle);
+}
+
+.subagent-turn:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.subagent-turn-input {
+  padding: var(--yp-space-3);
+  border-radius: var(--yp-radius-lg);
+  background: var(--yp-color-chat-user-bg);
+  border: 1px solid var(--yp-color-chat-user-border);
+}
+
+.subagent-turn-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--yp-space-2);
+  margin-bottom: var(--yp-space-1);
+  font-size: var(--yp-font-size-xs);
+  color: var(--yp-color-text-secondary);
+}
+
+.subagent-turn-input-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--yp-font-size-sm);
+  color: var(--yp-color-text);
+}
+
+.subagent-turn-output {
+  display: flex;
+  flex-direction: column;
+  gap: var(--yp-space-2);
+}
+
+.subagent-turn-answer {
+  font-size: var(--yp-font-size-sm);
+}
+
+.subagent-workspace-composer {
+  flex: none;
+  padding: var(--yp-space-3) var(--yp-space-4);
+  border-top: 1px solid var(--yp-color-border-subtle);
+  background: var(--yp-color-surface);
+}
+
+.subagent-workspace-composer-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--yp-space-2);
+  padding: var(--yp-space-2) var(--yp-space-3);
+  border: 1px solid var(--yp-color-border);
+  border-radius: var(--yp-radius-lg);
+  background: var(--yp-color-surface);
+}
+
+.subagent-workspace-composer-box:focus-within {
+  border-color: var(--yp-color-brand);
+  box-shadow: 0 0 0 var(--yp-focus-width) var(--yp-color-brand-soft);
+}
+
+.subagent-workspace-composer-box .ant-input {
+  padding: 0;
+  resize: none;
+  background: transparent;
+}
+
+.subagent-workspace-composer-box .ant-input:focus {
+  box-shadow: none;
+}
+
+.subagent-workspace-composer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--yp-space-2);
+}
+
+.subagent-workspace-queue {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--yp-space-2);
+  margin-bottom: var(--yp-space-2);
+  padding: var(--yp-space-2) var(--yp-space-3);
+  border-radius: var(--yp-radius-md);
+  background: var(--yp-color-warning-bg);
+  border: 1px solid var(--yp-color-warning-border);
+  color: var(--yp-color-warning-text);
+  font-size: var(--yp-font-size-xs);
+}
+
+.subagent-workspace-queue-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .sessions-subagent-title {
   display: flex;
   align-items: center;

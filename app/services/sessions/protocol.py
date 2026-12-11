@@ -9,8 +9,9 @@ from sqlalchemy import String, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
-from app.core.enums.run import AgUiConflictReason, InterruptKind, InterruptState, RunState, SessionSubmissionReason
+from app.core.enums.run import AgUiConflictReason, InterruptKind, InterruptState, RunState, RunTriggerSource, SessionSubmissionReason
 from app.core.enums.tool import SessionApprovalScope
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
@@ -32,8 +33,12 @@ from app.schemas.agent_session import (
     SessionRunCreateIn,
     SessionRunSubmitIn,
     SubagentRunSummaryOut,
+    SubagentThreadDetailOut,
+    SubagentThreadSummaryOut,
+    SubagentThreadTurnOut,
 )
 from app.schemas.run import RunOut
+from app.services.agents.access import can_access_run_agent
 from app.services.artifacts.context import load_message_artifacts, load_message_attachments
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import (
@@ -41,6 +46,7 @@ from app.services.runs.lifecycle import (
     RunConflictError,
     drain_run_notifications,
     get_event_seq,
+    get_event_seqs,
 )
 from app.services.runs.queries import load_run_presentation
 from app.services.runs.streaming.ag_ui import (
@@ -209,9 +215,12 @@ async def _load_subagents_by_parent(
         pres = pres_by_run.get(child.id, {})
         summary = SubagentRunSummaryOut(
             id=child.id,
+            thread_id=child.thread_id,
             agent_id=child.agent_id,
             agent_name=agent_names.get(child.agent_id) if child.agent_id is not None else (child.display_name or "临时子代理"),
             display_name=child.display_name,
+            workspace_mode=AgentWorkspaceMode(child.workspace_mode or AgentWorkspaceMode.SHARED.value),
+            trigger_source=RunTriggerSource(child.trigger_source or RunTriggerSource.DELEGATION.value),
             state=RunState(child.state),
             failure_code=child.failure_code,
             interrupt_kind=InterruptKind(pending_interrupts[child.id]) if child.id in pending_interrupts else None,
@@ -225,6 +234,241 @@ async def _load_subagents_by_parent(
         assert child.parent_run_id is not None
         grouped.setdefault(child.parent_run_id, []).append(summary.model_dump(mode="json"))
     return grouped
+
+
+async def list_session_subagent_threads(
+    db: AsyncSession,
+    session: AgentSession,
+    owner_id: int,
+) -> list[SubagentThreadSummaryOut]:
+    """按 thread_id 聚合当前会话内所有有权访问的子代理线程摘要。"""
+    runs = list(
+        (
+            await db.scalars(
+                select(AgentRun)
+                .where(
+                    AgentRun.session_id == session.id,
+                    AgentRun.owner_id == owner_id,
+                    AgentRun.parent_run_id.is_not(None),
+                    AgentRun.is_deleted == 0,
+                )
+                .order_by(AgentRun.create_time, AgentRun.id)
+            )
+        ).all()
+    )
+    if not runs:
+        return []
+    distinct_agent_ids = sorted({r.agent_id for r in runs if r.agent_id is not None})
+    allowed_agent_ids: set[int] = set()
+    for aid in distinct_agent_ids:
+        if await can_access_run_agent(db, aid, owner_id):
+            allowed_agent_ids.add(aid)
+    visible_runs = [r for r in runs if r.agent_id is None or r.agent_id in allowed_agent_ids]
+    if not visible_runs:
+        return []
+
+    agent_names: dict[int, str] = {}
+    if allowed_agent_ids:
+        agent_names = {
+            row.id: row.name
+            for row in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(sorted(allowed_agent_ids))))).all()
+        }
+
+    threads: dict[str, list[AgentRun]] = {}
+    for run in visible_runs:
+        threads.setdefault(run.thread_id, []).append(run)
+
+    latest_run_ids = [group[-1].id for group in threads.values()]
+    latest_answers = {
+        row.run_id: row.content
+        for row in (
+            await db.execute(
+                select(AgentRunMessage.run_id, AgentRunMessage.content).where(
+                    AgentRunMessage.run_id.in_(latest_run_ids),
+                    AgentRunMessage.owner_id == owner_id,
+                    AgentRunMessage.role == MessageRole.ASSISTANT,
+                    AgentRunMessage.is_deleted == 0,
+                )
+            )
+        ).all()
+    }
+    interrupted_ids = [group[-1].id for group in threads.values() if group[-1].state == RunState.INTERRUPTED]
+    pending_interrupts: dict[str, tuple[str, str]] = {}
+    if interrupted_ids:
+        for rid, iid, kind in (
+            await db.execute(
+                select(RunInterrupt.run_id, RunInterrupt.id, RunInterrupt.kind)
+                .where(RunInterrupt.run_id.in_(interrupted_ids), RunInterrupt.state == InterruptState.PENDING)
+                .order_by(RunInterrupt.create_time.desc(), RunInterrupt.id.desc())
+            )
+        ).all():
+            pending_interrupts.setdefault(rid, (iid, kind))
+
+    summaries: list[SubagentThreadSummaryOut] = []
+    for thread_id, group in threads.items():
+        first = group[0]
+        latest = group[-1]
+        agent_name = agent_names.get(latest.agent_id) if latest.agent_id is not None else (latest.display_name or "临时子代理")
+        user_turns = sum(1 for item in group if item.trigger_source == RunTriggerSource.USER_DIRECT.value)
+        pend = pending_interrupts.get(latest.id)
+        summaries.append(
+            SubagentThreadSummaryOut(
+                thread_id=thread_id,
+                session_id=session.id,
+                agent_id=latest.agent_id,
+                agent_name=agent_name,
+                display_name=latest.display_name or first.display_name or agent_name,
+                workspace_mode=AgentWorkspaceMode(latest.workspace_mode or AgentWorkspaceMode.SHARED.value),
+                latest_run_id=latest.id,
+                latest_state=RunState(latest.state),
+                latest_failure_code=latest.failure_code,
+                interrupt_kind=InterruptKind(pend[1]) if pend is not None else None,
+                pending_interrupt_id=pend[0] if pend is not None else None,
+                turn_count=len(group),
+                user_turn_count=user_turns,
+                latest_trigger_source=RunTriggerSource(latest.trigger_source or RunTriggerSource.DELEGATION.value),
+                latest_answer=(latest_answers.get(latest.id) or "")[:400],
+                created_at=first.create_time,
+                updated_at=latest.update_time or latest.create_time,
+                finished_at=latest.finished_at,
+            )
+        )
+    return summaries
+
+
+async def load_subagent_thread_detail(
+    db: AsyncSession,
+    session: AgentSession,
+    thread_id: str,
+    owner_id: int,
+) -> SubagentThreadDetailOut:
+    """加载指定子代理线程的完整多轮历史及每轮 AG-UI 投影事件帧。"""
+    runs = list(
+        (
+            await db.scalars(
+                select(AgentRun)
+                .where(
+                    AgentRun.session_id == session.id,
+                    AgentRun.owner_id == owner_id,
+                    AgentRun.thread_id == thread_id,
+                    AgentRun.parent_run_id.is_not(None),
+                    AgentRun.is_deleted == 0,
+                )
+                .order_by(AgentRun.create_time, AgentRun.id)
+            )
+        ).all()
+    )
+    if not runs:
+        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="子代理线程不存在")
+    latest = runs[-1]
+    if latest.agent_id is not None and not await can_access_run_agent(db, latest.agent_id, owner_id):
+        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="子代理线程不存在")
+
+    agent_name: str | None = None
+    if latest.agent_id is not None:
+        agent_name = await db.scalar(select(AgentConfig.name).where(AgentConfig.id == latest.agent_id))
+    if not agent_name:
+        agent_name = latest.display_name or "临时子代理"
+
+    run_ids = [r.id for r in runs]
+    all_msgs = list(
+        (
+            await db.scalars(
+                select(AgentRunMessage)
+                .where(
+                    AgentRunMessage.run_id.in_(run_ids),
+                    AgentRunMessage.owner_id == owner_id,
+                    AgentRunMessage.is_deleted == 0,
+                )
+                .order_by(AgentRunMessage.id)
+            )
+        ).all()
+    )
+    user_msgs = [m for m in all_msgs if m.role == MessageRole.USER]
+    assistant_msgs = [m for m in all_msgs if m.role == MessageRole.ASSISTANT]
+    user_msg_by_run = {m.run_id: m for m in user_msgs}
+    assistant_msg_by_run = {m.run_id: m for m in assistant_msgs}
+
+    attachments_by_msg = await load_message_attachments(db, owner_id, [m.id for m in user_msgs])
+    artifacts_by_msg = await load_message_artifacts(db, owner_id, assistant_msgs)
+    pres_by_run = await load_run_presentation(db, owner_id, run_ids)
+    seqs = await get_event_seqs(db, run_ids)
+
+    interrupted_ids = [r.id for r in runs if r.state == RunState.INTERRUPTED]
+    pending_interrupts: dict[str, tuple[str, str]] = {}
+    if interrupted_ids:
+        for rid, iid, kind in (
+            await db.execute(
+                select(RunInterrupt.run_id, RunInterrupt.id, RunInterrupt.kind)
+                .where(RunInterrupt.run_id.in_(interrupted_ids), RunInterrupt.state == InterruptState.PENDING)
+                .order_by(RunInterrupt.create_time.desc(), RunInterrupt.id.desc())
+            )
+        ).all():
+            pending_interrupts.setdefault(rid, (iid, kind))
+
+    main_active = (
+        await db.scalar(
+            select(AgentRun.id)
+            .where(
+                AgentRun.session_id == session.id,
+                AgentRun.owner_id == owner_id,
+                AgentRun.parent_run_id.is_(None),
+                AgentRun.is_deleted == 0,
+                AgentRun.state.not_in(TERMINAL_STATES),
+            )
+            .limit(1)
+        )
+    ) is not None
+
+    turns: list[SubagentThreadTurnOut] = []
+    for run in runs:
+        _, frames = await load_projection(db, run)
+        u_msg = user_msg_by_run.get(run.id)
+        a_msg = assistant_msg_by_run.get(run.id)
+        pres = pres_by_run.get(run.id, {})
+        pend = pending_interrupts.get(run.id)
+        turns.append(
+            SubagentThreadTurnOut(
+                run_id=run.id,
+                parent_run_id=run.parent_run_id,
+                trigger_source=RunTriggerSource(run.trigger_source or RunTriggerSource.DELEGATION.value),
+                state=RunState(run.state),
+                failure_code=run.failure_code,
+                interrupt_kind=InterruptKind(pend[1]) if pend is not None else None,
+                pending_interrupt_id=pend[0] if pend is not None else None,
+                input_text=u_msg.content if u_msg is not None else "",
+                answer=a_msg.content if a_msg is not None else "",
+                partial_content=pres.get("partial_content", ""),
+                reasoning_content=pres.get("reasoning_content", ""),
+                task_list=run.task_list,
+                attachments=attachments_by_msg.get(u_msg.id, []) if u_msg is not None else [],
+                artifacts=artifacts_by_msg.get(a_msg.id, []) if a_msg is not None else [],
+                frames=frames,
+                event_seq=seqs.get(run.id, 0),
+                created_at=run.create_time,
+                finished_at=run.finished_at,
+            )
+        )
+
+    latest_pend = pending_interrupts.get(latest.id)
+    can_steer = latest.state not in TERMINAL_STATES and latest.state != RunState.CANCEL_REQUESTED
+    can_send_message = (not session.archived) and (latest.state in TERMINAL_STATES) and (not main_active)
+    return SubagentThreadDetailOut(
+        thread_id=thread_id,
+        session_id=session.id,
+        agent_id=latest.agent_id,
+        agent_name=agent_name,
+        display_name=latest.display_name or runs[0].display_name or agent_name,
+        workspace_mode=AgentWorkspaceMode(latest.workspace_mode or AgentWorkspaceMode.SHARED.value),
+        latest_state=RunState(latest.state),
+        latest_run_id=latest.id,
+        interrupt_kind=InterruptKind(latest_pend[1]) if latest_pend is not None else None,
+        pending_interrupt_id=latest_pend[0] if latest_pend is not None else None,
+        main_run_active=main_active,
+        can_steer=can_steer,
+        can_send_message=can_send_message,
+        turns=turns,
+    )
 
 
 async def load_session_message_details(

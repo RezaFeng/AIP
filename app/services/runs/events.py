@@ -144,6 +144,12 @@ async def append_tool_event(
     call_kind: RunCallKind | None = None,
     display_name: str | None = None,
     task_id: str | None = None,
+    action_summary: str | None = None,
+    input_preview: str | None = None,
+    input_truncated: bool = False,
+    output_preview: str | None = None,
+    output_truncated: bool = False,
+    result_artifact_id: str | None = None,
 ) -> AgentRunEvent:
     if event_type not in {RunEventType.TOOL_STARTED, RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED}:
         raise ValueError("不允许的工具事件类型")
@@ -157,8 +163,19 @@ async def append_tool_event(
         raise ValueError("无效的工具公开类型或名称")
     if task_id is not None and not 1 <= len(task_id) <= 32:
         raise ValueError("无效的工具步骤标识")
+    if result_artifact_id is not None and not 1 <= len(result_artifact_id) <= 36:
+        raise ValueError("无效的工具结果产物标识")
     details: dict | None = None
-    if skill_phase or call_kind or display_name or task_id:
+    if (
+        skill_phase
+        or call_kind
+        or display_name
+        or task_id
+        or action_summary
+        or input_preview
+        or output_preview
+        or result_artifact_id
+    ):
         details = {
             "version": 1,
             "skill_phase": skill_phase,
@@ -167,6 +184,18 @@ async def append_tool_event(
         }
         if task_id is not None:
             details["task_id"] = task_id
+        if action_summary:
+            details["action_summary"] = action_summary[:256]
+        if input_preview:
+            details["input_preview"] = input_preview[:4096]
+            if input_truncated:
+                details["input_truncated"] = True
+        if output_preview:
+            details["output_preview"] = output_preview[:4096]
+            if output_truncated:
+                details["output_truncated"] = True
+        if result_artifact_id:
+            details["result_artifact_id"] = result_artifact_id
     return await append_running_event(
         db,
         run_id,

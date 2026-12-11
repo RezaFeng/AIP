@@ -1137,11 +1137,15 @@ export type ChatAgentOption = {
   reason: string | null;
   notice: string | null;
 };
+export type RunTriggerSource = "user" | "delegation" | "user_direct";
 export type SubagentRunSummary = {
   id: string;
+  thread_id?: string;
   agent_id: number | null;
   agent_name?: string | null;
   display_name: string | null;
+  workspace_mode?: AgentWorkspaceMode;
+  trigger_source?: RunTriggerSource;
   state: string;
   failure_code: string | null;
   interrupt_kind?: InterruptKind | null;
@@ -1152,6 +1156,70 @@ export type SubagentRunSummary = {
   created_at?: string;
   create_time?: string;
   finished_at?: string | null;
+};
+export type SubagentThreadSummary = {
+  thread_id: string;
+  session_id: string;
+  agent_id: number | null;
+  agent_name?: string | null;
+  display_name?: string | null;
+  workspace_mode: AgentWorkspaceMode;
+  latest_run_id: string;
+  latest_state: string;
+  latest_failure_code: string | null;
+  interrupt_kind?: InterruptKind | null;
+  pending_interrupt_id?: string | null;
+  turn_count: number;
+  user_turn_count: number;
+  latest_trigger_source: RunTriggerSource;
+  latest_answer: string;
+  created_at: string;
+  updated_at: string;
+  finished_at?: string | null;
+};
+export type SubagentThreadTurn = {
+  run_id: string;
+  parent_run_id?: string | null;
+  trigger_source: RunTriggerSource;
+  state: string;
+  failure_code: string | null;
+  interrupt_kind?: InterruptKind | null;
+  pending_interrupt_id?: string | null;
+  input_text: string;
+  answer: string;
+  partial_content?: string;
+  reasoning_content?: string;
+  task_list?: TaskListSnapshot | null;
+  attachments: MessageArtifact[];
+  artifacts: MessageArtifact[];
+  frames: Array<{ sequence: number; event: Record<string, unknown> }>;
+  event_seq: number;
+  created_at: string;
+  finished_at?: string | null;
+};
+export type SubagentThreadDetail = {
+  thread_id: string;
+  session_id: string;
+  agent_id: number | null;
+  agent_name?: string | null;
+  display_name?: string | null;
+  workspace_mode: AgentWorkspaceMode;
+  latest_state: string;
+  latest_run_id: string;
+  interrupt_kind?: InterruptKind | null;
+  pending_interrupt_id?: string | null;
+  main_run_active: boolean;
+  can_steer: boolean;
+  can_send_message: boolean;
+  turns: SubagentThreadTurn[];
+};
+export type RunSteerResult = {
+  id: string;
+  run_id: string;
+  content: string;
+  created_at: string;
+  pending_count: number;
+  state: string;
 };
 export type AgentSessionPage = { items: AgentSession[]; total: number; page: number; page_size: number };
 export type ArtifactPreview = {
@@ -1183,6 +1251,12 @@ export type RunCall = {
   call_id: string;
   kind: "skill" | "tool" | "mcp" | "plan";
   name: string;
+  action_summary?: string | null;
+  input_preview?: string | null;
+  input_truncated?: boolean;
+  output_preview?: string | null;
+  output_truncated?: boolean;
+  result_artifact_id?: string | null;
   status: "running" | "succeeded" | "failed" | "interrupted";
   sequence: number;
   task_id?: string | null;
@@ -1237,11 +1311,13 @@ export type SessionRun = {
   reported_total_tokens?: number;
   model_id?: number | null;
   id: string;
+  thread_id?: string;
   session_id: string | null;
   agent_id: number | null;
   parent_run_id?: string | null;
   display_name?: string | null;
   run_kind?: "main" | "subagent";
+  trigger_source?: RunTriggerSource;
   workspace_mode?: AgentWorkspaceMode;
   interrupt_kind?: InterruptKind | null;
   state: string;
@@ -1574,6 +1650,31 @@ export async function getRunInterrupt(runId: string, signal?: AbortSignal): Prom
 
 export async function cancelRun(runId: string): Promise<SessionRun> {
   return normalizeRun(await request<SessionRun>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }));
+}
+
+export async function steerRun(runId: string, content: string): Promise<RunSteerResult> {
+  return request<RunSteerResult>(`/runs/${encodeURIComponent(runId)}/steer`, {
+    method: "POST",
+    body: JSON.stringify({ content }),
+  });
+}
+
+export async function listSessionSubagents(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SubagentThreadSummary[]> {
+  return request<SubagentThreadSummary[]>(`${sessionPath(sessionId)}/subagents`, { signal });
+}
+
+export async function getSessionSubagentDetail(
+  sessionId: string,
+  threadId: string,
+  signal?: AbortSignal,
+): Promise<SubagentThreadDetail> {
+  return request<SubagentThreadDetail>(
+    `${sessionPath(sessionId)}/subagents/${encodeURIComponent(threadId)}`,
+    { signal },
+  );
 }
 
 export async function createAgent(draft: AgentCreatePayload): Promise<Agent> {

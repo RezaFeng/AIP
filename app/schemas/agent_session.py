@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
 """统一对话会话、原生提交与消息游标分页接口契约（v2）。"""
 
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, model_validator
 
+from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
-from app.core.enums.run import InterruptKind, RunState, SessionModelReason
+from app.core.enums.run import InterruptKind, RunState, RunTriggerSource, SessionModelReason
 from app.core.enums.tool import SessionApprovalMode
 from app.core.http import UtcDatetime
 from app.schemas.artifact import ArtifactId, ArtifactReferenceOut, GeneratedArtifactReferenceOut
@@ -136,9 +137,12 @@ class SubagentRunSummaryOut(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     id: str = Field(description="子代理运行 ID", examples=["550e8400-e29b-41d4-a716-446655440001"])
+    thread_id: str = Field(description="子代理检查点线程 ID", examples=["550e8400-e29b-41d4-a716-446655440099"])
     agent_id: int | None = Field(default=None, description="专职 Agent ID；临时动态子代理为空", examples=[2, None])
     agent_name: str | None = Field(default=None, description="专职 Agent 名称或临时子代理角色名", examples=["法务审查专家"])
     display_name: str | None = Field(default=None, description="委派任务标题或角色展示名", examples=["审查合同条款"])
+    workspace_mode: AgentWorkspaceMode = Field(default=AgentWorkspaceMode.SHARED, description="子代理工作区隔离模式（shared/readonly/isolated）", examples=["isolated"])
+    trigger_source: RunTriggerSource = Field(default=RunTriggerSource.DELEGATION, description="子代理轮次发起源（delegation 主控委派或 user_direct 用户直聊）", examples=["delegation"])
     state: RunState = Field(description="子运行当前状态", examples=["completed"])
     failure_code: str | None = Field(default=None, description="脱敏故障类别", examples=[None])
     interrupt_kind: InterruptKind | None = Field(default=None, description="挂起中的中断类型", examples=[None])
@@ -148,6 +152,71 @@ class SubagentRunSummaryOut(BaseModel):
     artifacts: list[GeneratedArtifactReferenceOut] = Field(default_factory=list, description="子代理发布的生成产物", examples=[[]])
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-10-26T14:00:00Z"])
     finished_at: UtcDatetime | None = Field(default=None, description="终态时间（UTC）", examples=["2026-10-26T14:00:12Z"])
+
+
+class SubagentThreadSummaryOut(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    thread_id: str = Field(description="子代理线程 ID", examples=["550e8400-e29b-41d4-a716-446655440099"])
+    session_id: str = Field(description="所属主会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    agent_id: int | None = Field(default=None, description="专职 Agent ID；临时子代理为空", examples=[2, None])
+    agent_name: str | None = Field(default=None, description="专职 Agent 名称或临时角色名", examples=["法务审查专家"])
+    display_name: str | None = Field(default=None, description="子代理任务标题或角色展示名", examples=["审查合同条款"])
+    workspace_mode: AgentWorkspaceMode = Field(default=AgentWorkspaceMode.SHARED, description="子代理工作区隔离模式（shared/readonly/isolated）", examples=["isolated"])
+    latest_run_id: str = Field(description="该线程最近一次子运行 ID", examples=["550e8400-e29b-41d4-a716-446655440002"])
+    latest_state: RunState = Field(description="该线程最近一次子运行状态", examples=["completed"])
+    latest_failure_code: str | None = Field(default=None, description="最近一次子运行的脱敏故障类别", examples=[None])
+    interrupt_kind: InterruptKind | None = Field(default=None, description="当前挂起中的人工中断类型", examples=[None])
+    pending_interrupt_id: str | None = Field(default=None, description="当前挂起中的人工中断 ID", examples=[None])
+    turn_count: int = Field(default=1, ge=1, description="该子代理线程总轮次数", examples=[2])
+    user_turn_count: int = Field(default=0, ge=0, description="用户直接在该子代理线程补充对话的轮次数", examples=[1])
+    latest_trigger_source: RunTriggerSource = Field(default=RunTriggerSource.DELEGATION, description="最近一轮的发起源", examples=["delegation"])
+    latest_answer: str = Field(default="", description="最近一轮可见答复摘要", examples=["已完成条款核查。"])
+    created_at: UtcDatetime = Field(description="子代理线程创建时间（UTC）", examples=["2026-10-26T14:00:00Z"])
+    updated_at: UtcDatetime = Field(description="子代理线程最近更新时间（UTC）", examples=["2026-10-26T14:01:00Z"])
+    finished_at: UtcDatetime | None = Field(default=None, description="最近一轮进入终态的时间（UTC）", examples=["2026-10-26T14:01:00Z"])
+
+
+class SubagentThreadTurnOut(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    run_id: str = Field(description="本轮子运行 ID", examples=["550e8400-e29b-41d4-a716-446655440001"])
+    parent_run_id: str | None = Field(default=None, description="关联的主运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    trigger_source: RunTriggerSource = Field(default=RunTriggerSource.DELEGATION, description="本轮发起源（delegation 或 user_direct）", examples=["delegation"])
+    state: RunState = Field(description="本轮子运行状态", examples=["completed"])
+    failure_code: str | None = Field(default=None, description="脱敏故障类别", examples=[None])
+    interrupt_kind: InterruptKind | None = Field(default=None, description="当前挂起的人工中断类型", examples=[None])
+    pending_interrupt_id: str | None = Field(default=None, description="当前挂起的人工中断 ID", examples=[None])
+    input_text: str = Field(default="", description="本轮输入指令或用户补充内容", examples=["请重点核查违约金条款"])
+    answer: str = Field(default="", description="本轮最终可见答复", examples=["已核查第 8 条违约金上限。"])
+    partial_content: str = Field(default="", description="失败、取消或超时前已公开的正文片段", examples=[""])
+    reasoning_content: str = Field(default="", description="本轮公开思考正文", examples=[""])
+    task_list: TaskListSnapshotOut | None = Field(default=None, description="本轮动态任务清单最新快照", examples=[None])
+    attachments: list[ArtifactReferenceOut] = Field(default_factory=list, description="本轮引用的上传附件", examples=[[]])
+    artifacts: list[GeneratedArtifactReferenceOut] = Field(default_factory=list, description="本轮生成的交付产物", examples=[[]])
+    frames: list[dict[str, Any]] = Field(default_factory=list, description="按 AG-UI 协议投影的完整执行过程事件帧", examples=[[]])
+    event_seq: int = Field(default=0, ge=0, description="本轮最新源事件序号", examples=[12])
+    created_at: UtcDatetime = Field(description="本轮创建时间（UTC）", examples=["2026-10-26T14:00:00Z"])
+    finished_at: UtcDatetime | None = Field(default=None, description="本轮终态时间（UTC）", examples=["2026-10-26T14:00:12Z"])
+
+
+class SubagentThreadDetailOut(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    thread_id: str = Field(description="子代理线程 ID", examples=["550e8400-e29b-41d4-a716-446655440099"])
+    session_id: str = Field(description="所属主会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    agent_id: int | None = Field(default=None, description="专职 Agent ID；临时子代理为空", examples=[2, None])
+    agent_name: str | None = Field(default=None, description="专职 Agent 名称或临时角色名", examples=["法务审查专家"])
+    display_name: str | None = Field(default=None, description="子代理任务标题或角色展示名", examples=["审查合同条款"])
+    workspace_mode: AgentWorkspaceMode = Field(default=AgentWorkspaceMode.SHARED, description="子代理工作区隔离模式（shared/readonly/isolated）", examples=["isolated"])
+    latest_state: RunState = Field(description="子代理最近一轮状态", examples=["completed"])
+    latest_run_id: str = Field(description="子代理最近一轮运行 ID", examples=["550e8400-e29b-41d4-a716-446655440002"])
+    interrupt_kind: InterruptKind | None = Field(default=None, description="最近一轮挂起中的人工中断类型", examples=[None])
+    pending_interrupt_id: str | None = Field(default=None, description="最近一轮挂起中的人工中断 ID", examples=[None])
+    main_run_active: bool = Field(default=False, description="主会话当前是否存在进行中的主运行", examples=[False])
+    can_steer: bool = Field(default=False, description="当前是否可向运行中的子代理追加中途引导", examples=[False])
+    can_send_message: bool = Field(default=True, description="当前是否可直接向该子代理发起新一轮对话", examples=[True])
+    turns: list[SubagentThreadTurnOut] = Field(default_factory=list, description="按时间正序排列的完整子代理轮次列表", examples=[[]])
 
 
 class MentionedAgentOut(BaseModel):

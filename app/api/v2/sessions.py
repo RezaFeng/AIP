@@ -20,9 +20,16 @@ from app.schemas.agent_session import (
     SessionPageOut,
     SessionRunSubmitIn,
     SessionUpdateIn,
+    SubagentThreadDetailOut,
+    SubagentThreadSummaryOut,
 )
 from app.schemas.run import RunOut
-from app.services.sessions.protocol import load_session_messages_page, submit_session_run
+from app.services.sessions.protocol import (
+    list_session_subagent_threads,
+    load_session_messages_page,
+    load_subagent_thread_detail,
+    submit_session_run,
+)
 from app.services.sessions.service import (
     create_agent_session,
     delete_agent_session,
@@ -179,6 +186,27 @@ async def submit_session_run_route(
         return result
     set_etag(response, result.version)
     return result
+
+
+@router.get("/{session_id}/subagents", response_model=list[SubagentThreadSummaryOut], summary="查看会话内按线程聚合的子代理列表")
+async def list_session_subagents_route(
+    session_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> list[SubagentThreadSummaryOut]:
+    session = await get_visible_session(db, session_id, actor.id)
+    return await list_session_subagent_threads(db, session, actor.id)
+
+
+@router.get("/{session_id}/subagents/{thread_id}", response_model=SubagentThreadDetailOut, summary="查看单个子代理线程的完整多轮执行过程")
+async def get_session_subagent_detail_route(
+    session_id: str,
+    thread_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SubagentThreadDetailOut:
+    session = await get_visible_session(db, session_id, actor.id)
+    return await load_subagent_thread_detail(db, session, thread_id, actor.id)
 
 
 @router.post("/{session_id}/attachments/validate", response_model=SessionAttachmentValidateOut, summary="按会话生效模型校验本轮附件配额")

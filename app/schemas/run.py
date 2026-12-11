@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.model import ModelThinkingMode
-from app.core.enums.run import InterruptKind, InterruptState, RunState
+from app.core.enums.run import InterruptKind, InterruptState, RunState, RunTriggerSource
 from app.core.enums.tool import SessionApprovalScope
 from app.core.http import UtcDatetime
 from app.schemas.task_list import TaskListSnapshotOut
@@ -23,6 +23,7 @@ class RunOut(BaseModel):
     parent_run_id: str | None = Field(default=None, description="发起委派的父运行 ID", examples=[None])
     display_name: str | None = Field(default=None, description="运行时展示名称（如子代理角色或任务名）", examples=[None])
     run_kind: Literal["main", "subagent"] = Field(default="main", description="运行角色：main 主运行或 subagent 委派子代理", examples=["main"])
+    trigger_source: RunTriggerSource = Field(default=RunTriggerSource.USER, description="运行发起源：user 主会话输入、delegation 主控委派、user_direct 用户直聊子代理", examples=["user"])
     interrupt_kind: InterruptKind | None = Field(default=None, description="当前挂起的中断类型；非中断态为空", examples=[None])
     pending_interrupt_id: str | None = Field(default=None, description="当前挂起的中断 ID；非中断态为空", examples=[None])
     agent_config_version: int | None = Field(description="提交时的智能体配置版本", examples=[1])

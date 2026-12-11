@@ -27,14 +27,28 @@ export type CallActivity = {
   failureCode?: string;
   failureReason?: string;
   summary?: string;
+  actionSummary?: string;
+  inputPreview?: string;
+  inputTruncated?: boolean;
+  outputPreview?: string;
+  outputTruncated?: boolean;
+  resultArtifactId?: string;
 };
 
 type RawCallPayload = CallActivity & { taskId?: string };
 
+type RawSteeringPayload = {
+  version?: number;
+  steeringId?: string;
+  content?: string;
+  createdAt?: string | null;
+};
+
 export type ProcessEntry =
-  | { id: string; kind: "reasoning"; active: boolean; taskId?: string }
+  | { id: string; kind: "reasoning"; text: string; active: boolean; startedAt?: number; finishedAt?: number; taskId?: string }
   | { id: string; kind: "text"; text: string; active: boolean; taskId?: string }
-  | { id: string; kind: "call"; call: CallActivity; taskId?: string };
+  | { id: string; kind: "call"; call: CallActivity; taskId?: string }
+  | { id: string; kind: "steering"; steeringId: string; content: string; createdAt?: string; taskId?: string };
 
 export type ProcessState = {
   cursor: number;
@@ -137,13 +151,15 @@ function activeTaskId(taskList?: TaskListSnapshot): string | undefined {
 function deactivateEntries(entries: ProcessEntry[]): ProcessEntry[] {
   let changed = false;
   for (const entry of entries) {
-    if (entry.kind !== "call" && entry.active) {
+    if ((entry.kind === "text" || entry.kind === "reasoning") && entry.active) {
       changed = true;
       break;
     }
   }
   if (!changed) return entries;
-  return entries.map((entry) => (entry.kind !== "call" && entry.active ? { ...entry, active: false } : entry));
+  return entries.map((entry) =>
+    (entry.kind === "text" || entry.kind === "reasoning") && entry.active ? { ...entry, active: false } : entry,
+  );
 }
 
 export function isDelegationInterruptEvent(event: Event): boolean {
@@ -195,11 +211,19 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
   } else if (event.type === "TEXT_MESSAGE_START" || event.type === "REASONING_MESSAGE_START") {
     const taskId = activeTaskId(next.taskList);
     if (!entries.some((entry) => entry.id === event.messageId)) {
+      const eventTs = typeof event.timestamp === "number" && Number.isFinite(event.timestamp) ? event.timestamp : undefined;
       entries = [
         ...entries,
         event.type === "TEXT_MESSAGE_START"
           ? { id: event.messageId, kind: "text", text: "", active: true, ...(taskId ? { taskId } : {}) }
-          : { id: event.messageId, kind: "reasoning", active: true, ...(taskId ? { taskId } : {}) },
+          : {
+              id: event.messageId,
+              kind: "reasoning",
+              text: "",
+              active: true,
+              ...(eventTs !== undefined ? { startedAt: eventTs } : {}),
+              ...(taskId ? { taskId } : {}),
+            },
       ];
       next.pendingTurnEntryIds = [...next.pendingTurnEntryIds, event.messageId];
     }
@@ -213,13 +237,28 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
         entries[idx] = { ...target, text: target.text + event.delta };
       }
     }
-  } else if (event.type === "TEXT_MESSAGE_END" || event.type === "REASONING_MESSAGE_END") {
-    const idx = entries.findIndex((entry) => entry.id === event.messageId && entry.kind !== "call" && entry.active);
+  } else if (event.type === "REASONING_MESSAGE_CONTENT") {
+    const idx = entries.findIndex((entry) => entry.id === event.messageId && entry.kind === "reasoning");
     if (idx >= 0) {
       const target = entries[idx];
-      if (target.kind !== "call") {
+      if (target.kind === "reasoning") {
+        entries = entries.slice();
+        entries[idx] = { ...target, text: target.text + event.delta };
+      }
+    }
+  } else if (event.type === "TEXT_MESSAGE_END" || event.type === "REASONING_MESSAGE_END") {
+    const idx = entries.findIndex(
+      (entry) => entry.id === event.messageId && (entry.kind === "text" || entry.kind === "reasoning") && entry.active,
+    );
+    if (idx >= 0) {
+      const target = entries[idx];
+      if (target.kind === "text") {
         entries = entries.slice();
         entries[idx] = { ...target, active: false };
+      } else if (target.kind === "reasoning") {
+        const eventTs = typeof event.timestamp === "number" && Number.isFinite(event.timestamp) ? event.timestamp : undefined;
+        entries = entries.slice();
+        entries[idx] = { ...target, active: false, ...(eventTs !== undefined ? { finishedAt: eventTs } : {}) };
       }
     }
   } else if (event.type === "TOOL_CALL_START") {
@@ -253,6 +292,24 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
     if (existing < 0) entries.push(entry);
     else entries[existing] = entry;
     next.pendingTurnEntryIds = [];
+  } else if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.steering") {
+    const payload = event.content as unknown as RawSteeringPayload;
+    const content = typeof payload?.content === "string" ? payload.content.trim() : "";
+    if (content) {
+      const taskId = activeTaskId(next.taskList);
+      const steeringEntry: ProcessEntry = {
+        id: event.messageId,
+        kind: "steering",
+        steeringId: typeof payload.steeringId === "string" ? payload.steeringId : event.messageId,
+        content,
+        ...(typeof payload.createdAt === "string" ? { createdAt: payload.createdAt } : {}),
+        ...(taskId ? { taskId } : {}),
+      };
+      const existingIdx = entries.findIndex((entry) => entry.id === event.messageId);
+      entries = entries.slice();
+      if (existingIdx < 0) entries.push(steeringEntry);
+      else entries[existingIdx] = steeringEntry;
+    }
   } else if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.tasks") {
     const incoming = normalizeTaskListSnapshot(event.content);
     if (incoming) {
@@ -279,6 +336,24 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
 export function processAnswer(state: ProcessState): string {
   const entry = state.entries.find((item) => item.id === (state.answerId || state.previewId));
   return entry && entry.kind === "text" ? entry.text : "";
+}
+
+export function processFromFrames(
+  frames: Array<{ sequence: number; event: unknown }>,
+  run?: Pick<SessionRun, "state" | "failure_code" | "task_list"> | null,
+  active = false,
+): ProcessState {
+  let state = emptyProcess();
+  for (const raw of frames) {
+    if (!raw || typeof raw.sequence !== "number") continue;
+    try {
+      const parsed = EventSchema.parse(raw.event);
+      state = reduceProcess(state, { sequence: raw.sequence, event: parsed });
+    } catch {
+      continue;
+    }
+  }
+  return syncProcessWithRun(state, run, active);
 }
 
 type SubagentFramePayload = {
