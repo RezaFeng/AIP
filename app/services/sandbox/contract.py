@@ -1,14 +1,7 @@
 import io
 import tarfile
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
-
-from app.services.sandbox.grep_kernel import (
-    WorkspaceGrepQuery,
-    normalize_input_relpath,
-    normalize_skill_relpath,
-    normalize_workspace_relpath,
-)
+from typing import Protocol, runtime_checkable
 
 
 MAX_CODE_BYTES = 64 * 1024
@@ -19,6 +12,62 @@ MAX_WORKSPACE_FILES = 128
 MAX_WORKSPACE_BYTES = 100 * 1024 * 1024
 MAX_WORKSPACE_TEXT_BYTES = 2 * 1024 * 1024
 MAX_WORKSPACE_IMAGE_BYTES = 5 * 1024 * 1024
+
+
+def normalize_workspace_relpath(raw_path: str, *, allow_root: bool = False, strip_prefix: bool = True) -> str:
+    if not isinstance(raw_path, str):
+        raise ValueError("path 必须为相对路径字符串")
+    normalized = raw_path.strip()
+    root_tokens = {"", ".", "/workspace", "/workspace/"} if strip_prefix else {"", "."}
+    if normalized in root_tokens:
+        if allow_root:
+            return ""
+        raise ValueError("path 不能为空，且不能指向工作区根目录")
+    if strip_prefix and normalized.startswith("/workspace/"):
+        normalized = normalized[len("/workspace/") :]
+    if not normalized or normalized.startswith("/") or normalized.startswith("\\") or "\\" in normalized or "\x00" in normalized:
+        raise ValueError("path 必须是合法的 /workspace 内相对路径")
+    parts = [part for part in normalized.split("/") if part != ""]
+    if not parts or any(part in {".", ".."} for part in parts):
+        raise ValueError("path 不允许包含 . 或 .. 路径段")
+    if any(part.startswith(".yp-") for part in parts):
+        raise ValueError("path 不允许访问系统内部元数据文件")
+    return "/".join(parts)
+
+
+def normalize_input_relpath(raw_path: str, *, allow_root: bool = False, strip_prefix: bool = True) -> str:
+    if not isinstance(raw_path, str):
+        raise ValueError("path 必须为字符串")
+    normalized = raw_path.strip()
+    root_tokens = {"", ".", "/input", "/input/"} if strip_prefix else {"", "."}
+    if normalized in root_tokens:
+        if allow_root:
+            return ""
+        raise ValueError("path 不能为空，且不能指向 /input 根目录")
+    if strip_prefix and normalized.startswith("/input/"):
+        normalized = normalized[len("/input/") :]
+    if not normalized or "/" in normalized or "\\" in normalized or "\x00" in normalized or normalized in {".", ".."} or normalized.startswith("."):
+        raise ValueError("path 必须是合法的 /input 单级文件名")
+    return normalized
+
+
+def normalize_skill_relpath(raw_path: str, *, allow_root: bool = False, strip_prefix: bool = True) -> str:
+    if not isinstance(raw_path, str):
+        raise ValueError("path 必须为字符串")
+    normalized = raw_path.strip()
+    root_tokens = {"", ".", "/skills", "/skills/"} if strip_prefix else {"", "."}
+    if normalized in root_tokens:
+        if allow_root:
+            return ""
+        raise ValueError("path 不能为空，且不能指向 /skills 根目录")
+    if strip_prefix and normalized.startswith("/skills/"):
+        normalized = normalized[len("/skills/") :]
+    if not normalized or normalized.startswith("/") or normalized.startswith("\\") or "\\" in normalized or "\x00" in normalized:
+        raise ValueError("path 必须是合法的 /skills 内相对路径")
+    parts = [part for part in normalized.split("/") if part != ""]
+    if not parts or any(part in {".", ".."} or part.startswith(".") for part in parts):
+        raise ValueError("path 不允许包含 .、.. 或隐藏路径段")
+    return "/".join(parts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,8 +178,6 @@ class SandboxInstance(Protocol):
     async def move_file(self, src_rel_path: str, dst_rel_path: str, *, overwrite: bool = False) -> int: ...
 
     async def list_files(self) -> list[SandboxFileEntry]: ...
-
-    async def grep_files(self, query: WorkspaceGrepQuery) -> dict[str, Any]: ...
 
     async def write_input_file(self, filename: str, data: bytes) -> int: ...
 

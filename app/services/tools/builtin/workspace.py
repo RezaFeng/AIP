@@ -15,8 +15,7 @@ from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.artifacts.blob import artifact_root
 from app.services.artifacts.store import sync_pending_workspace_artifacts
-from app.services.sandbox.contract import MAX_WORKSPACE_IMAGE_BYTES, SandboxInstance
-from app.services.sandbox.grep_kernel import normalize_workspace_relpath
+from app.services.sandbox.contract import MAX_WORKSPACE_IMAGE_BYTES, SandboxInstance, normalize_workspace_relpath
 from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.sandbox.workspace import SandboxWorkspaceCapability, build_run_workspace
 from app.services.tools.builtin.session_files import has_workspace_file_access, is_readonly_workspace_run

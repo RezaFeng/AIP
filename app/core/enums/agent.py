@@ -18,13 +18,3 @@ class AgentWorkspaceMode(StrEnum):
     SHARED = "shared"
     READONLY = "readonly"
     ISOLATED = "isolated"
-
-
-class EvaluationState(StrEnum):
-    """智能体异步对比评测任务状态。"""
-
-    QUEUED = "queued"
-    RUNNING = "running"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    CANCELLED = "cancelled"

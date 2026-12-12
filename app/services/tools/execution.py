@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from itertools import islice
 import json
+import re
 from time import perf_counter
 from typing import Any
 
@@ -17,11 +18,30 @@ from pydantic_ai.messages import BinaryContent
 from app.core.concurrency import ConcurrencyLimitExceeded, DistributedConcurrencyLimiter
 from app.core.enums.run import RunCallFailure, RunCallKind
 from app.core.enums.tool import ToolEffect, ToolFeedbackFailure, ToolKind, ToolLeaseKind
-from app.core.redaction import DEFAULT_REDACT_PLACEHOLDER, is_sensitive_key, redact_value
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.services.sandbox.resources import SandboxConfigurationError, SandboxExecutionError
 
+DEFAULT_REDACT_PLACEHOLDER = "[已脱敏]"
+_KEY_NORM_RE = re.compile(r"[^a-z0-9]")
+_SENSITIVE_KEY_EXACT = frozenset(
+    {
+        "authorization", "proxyauthorization", "cookie", "setcookie", "password", "passwd", "secret",
+        "clientsecret", "apikey", "xapikey", "token", "accesstoken", "refreshtoken", "idtoken",
+        "bearertoken", "authtoken", "sessiontoken", "privatekey", "credential", "credentials",
+        "signature", "headers", "requestheaders", "responseheaders",
+    }
+)
+_SENSITIVE_SUFFIX_RE = re.compile(
+    r"(authorization|cookie|password|passwd|secret|apikey|privatekey|credential|signature|(?:access|refresh|auth|bearer|session|api|csrf|id)token)$"
+)
 _TOOL_CONCURRENCY_LIMITER = DistributedConcurrencyLimiter()
+
+
+def is_sensitive_key(key: str) -> bool:
+    norm = _KEY_NORM_RE.sub("", key.lower())
+    if norm in {"nextpagetoken", "pagetoken", "paginationtoken"} or norm.endswith(("tokens", "tokencount")) or norm.startswith("tokens"):
+        return False
+    return norm in _SENSITIVE_KEY_EXACT or bool(_SENSITIVE_SUFFIX_RE.search(norm))
 
 
 def reset_tool_concurrency_limiter() -> None:
@@ -29,14 +49,24 @@ def reset_tool_concurrency_limiter() -> None:
     _TOOL_CONCURRENCY_LIMITER.reset()
 
 
-def redact_sensitive_value(value: Any, *, secrets: Sequence[str | None] = ()) -> Any:
-    return redact_value(
-        value,
-        secrets=secrets,
-        placeholder=DEFAULT_REDACT_PLACEHOLDER,
-        max_depth=48,
-        raise_on_max_depth=True,
-    )
+def redact_sensitive_value(value: Any, *, secrets: Sequence[str | None] = (), _depth: int = 0) -> Any:
+    if _depth > 48:
+        raise ValueError("脱敏嵌套深度超限")
+    clean_secrets = tuple(sorted({s for s in secrets if isinstance(s, str) and len(s) >= 4}, key=len, reverse=True)) if _depth == 0 else secrets
+    if isinstance(value, str):
+        out = value
+        for secret in clean_secrets:
+            if secret and secret in out:
+                out = out.replace(secret, DEFAULT_REDACT_PLACEHOLDER)
+        return out
+    if isinstance(value, Mapping):
+        return {
+            str(k): DEFAULT_REDACT_PLACEHOLDER if is_sensitive_key(str(k)) else redact_sensitive_value(v, secrets=clean_secrets, _depth=_depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [redact_sensitive_value(item, secrets=clean_secrets, _depth=_depth + 1) for item in value]
+    return value
 
 
 MAX_PUBLIC_TOOL_PREVIEW_CHARS = 4096

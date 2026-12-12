@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 
-from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import Boolean, Index, Integer, JSON, Numeric, String, Text, false, text
@@ -9,7 +8,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
 from app.core.settings import RunRuntimeSettings
-from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
+from app.models.base import CustomBaseModel
 
 
 class AgentConfig(CustomBaseModel):
@@ -92,9 +91,6 @@ class AgentConfig(CustomBaseModel):
         default=RunRuntimeSettings().agent_default_tool_timeout_seconds,
         comment="单次工具执行超时秒数",
     )
-    max_model_calls: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="每轮模型调用次数上限")
-    max_tool_calls: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="每轮工具调用次数上限")
-    max_total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="每轮上游报告的总 Token 上限")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用")
     is_system_default: Mapped[bool] = mapped_column(
         Boolean,
@@ -125,63 +121,3 @@ class AgentConfig(CustomBaseModel):
         comment="允许在系统指令中渲染的安全运行时模板变量名",
     )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="并发乐观锁配置版本号")
-
-
-class AgentRevision(CustomBaseModel):
-    __table_name__ = "agent_revision"
-    __table_args__ = (
-        {
-            "comment": "智能体全配置不可变修订版本快照表",
-        },
-    )
-
-    __enable_auto_id__ = False
-    __enable_audit_columns__ = False
-
-    agent_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False, comment="智能体 ID")
-    revision: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False, comment="单调递增不可变修订号")
-    spec: Mapped[dict] = mapped_column(JSON, nullable=False, comment="冻结的完整不可变 AgentSpec 快照")
-    spec_hash: Mapped[str] = mapped_column(String(64), nullable=False, comment="规范化 AgentSpec 的 SHA-256 指纹")
-    prompt_content: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="该修订版本的系统指令原文")
-    prompt_digest: Mapped[str] = mapped_column(String(64), nullable=False, comment="系统指令原文 SHA-256 指纹")
-    change_note: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="本次发布或回滚说明")
-    editor_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="发布人用户 ID，迁移基线为空")
-    published_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, default=shanghai_now, comment="版本发布时间")
-
-
-class PromptEvaluation(CustomBaseModel):
-    __table_name__ = "prompt_evaluation"
-    __table_args__ = (
-        Index(
-            "uq_yp_prompt_evaluation_agent_idempotency",
-            "agent_id",
-            "idempotency_key",
-            unique=True,
-            sqlite_where=text("idempotency_key IS NOT NULL"),
-            postgresql_where=text("idempotency_key IS NOT NULL"),
-        ),
-        Index("ix_yp_prompt_eval_state_saved_id", "state", "saved_at", "id"),
-        Index("ix_yp_prompt_eval_state_lease_expires", "state", "lease_expires_at"),
-        {
-            "comment": "智能体异步对比评测任务与报告表",
-        },
-    )
-
-    __enable_auto_id__ = False
-    __enable_audit_columns__ = False
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="评测任务与报告 ID")
-    agent_id: Mapped[int] = mapped_column(Integer, index=True, comment="智能体 ID")
-    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", index=True, comment="发起评测的用户 ID")
-    state: Mapped[str] = mapped_column(String(24), nullable=False, default="completed", server_default="completed", index=True, comment="评测任务状态")
-    source_revision: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="基准对比修订号")
-    target_revision: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="目标对比修订号")
-    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="评测提交幂等键")
-    error_message: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="任务失败时的脱敏错误说明")
-    report: Mapped[dict] = mapped_column(JSON, comment="版本、模型参数、固定样本与逐项结果")
-    revision: Mapped[int] = mapped_column(Integer, default=1, comment="人工复核乐观锁版本号")
-    lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="当前领取该评测任务的执行器标识")
-    lease_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行器租约到期时间")
-    started_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="任务开始执行时间")
-    finished_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="任务结束时间")
-    saved_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), default=shanghai_now, comment="报告创建或保存时间")

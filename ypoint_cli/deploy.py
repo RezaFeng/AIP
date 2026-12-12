@@ -30,7 +30,6 @@ CODE_SANDBOX_INPUTS = (
     "sandbox/matplotlibrc",
     "sandbox/soe_fonts.py",
     "sandbox/yp_fs.py",
-    "app/services/sandbox/grep_kernel.py",
 )
 
 

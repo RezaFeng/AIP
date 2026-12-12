@@ -31,8 +31,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
-from app.services.sandbox.contract import MAX_WORKSPACE_TEXT_BYTES, SandboxFileEntry, SandboxInstance
-from app.services.sandbox.grep_kernel import (
+from app.services.sandbox.contract import (
+    MAX_WORKSPACE_TEXT_BYTES,
+    SandboxFileEntry,
+    SandboxInstance,
     normalize_input_relpath,
     normalize_skill_relpath,
     normalize_workspace_relpath,

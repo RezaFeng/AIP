@@ -10,7 +10,6 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
 from uuid import uuid4
 
 from app.core.settings import CodeSandboxSettings, resolve_sandbox_root
@@ -30,7 +29,6 @@ from app.services.sandbox.contract import (
     validate_sandbox_relpath,
     validate_skill_relpath,
 )
-from app.services.sandbox.grep_kernel import WorkspaceGrepQuery, grep_directory
 from app.services.sandbox.resources import (
     SandboxConfigurationError,
     register_active_bwrap_id,
@@ -397,12 +395,6 @@ class LocalBwrapInstance:
 
     async def list_files(self) -> list[SandboxFileEntry]:
         return await asyncio.to_thread(self._list_sync)
-
-    async def grep_files(self, query: WorkspaceGrepQuery) -> dict[str, Any]:
-        if query.root not in {"workspace", "input", "skills"}:
-            raise ValueError("root 必须为 workspace、input 或 skills")
-        target_dir = self.inputs_dir if query.root == "input" else self.skills_dir if query.root == "skills" else self.workspace_dir
-        return await asyncio.to_thread(grep_directory, target_dir, query)
 
     async def write_input_file(self, filename: str, data: bytes) -> int:
         clean = validate_input_filename(filename)

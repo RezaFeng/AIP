@@ -10,18 +10,16 @@ import hashlib
 import json
 from pathlib import Path
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.enums.common import UserRole
 from app.core.enums.run import RunState
-from app.core.enums.tool import ToolEnvironmentState, ToolKind
 from app.core.settings import ArtifactStorageSettings
 from app.db.session import AsyncSessionLocal, close_db
 from app.models.auth import Admin
 from app.models.run import AgentRun
-from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.artifacts.blob import (
     BlobIntegrityError,
     BlobNotFoundError,
@@ -70,40 +68,13 @@ def _resolve_image_id(tag: str, overrides: dict[str, str]) -> str:
 
 
 async def image_references(sessions: async_sessionmaker, *, image_ids: dict[str, str] | None = None) -> dict:
-    """收集当前数据库与配置仍在引用的脚本沙箱镜像快照，防止误删。"""
+    """收集当前配置仍在引用的沙箱镜像快照，防止误删。"""
     overrides = image_ids or {}
     current = _resolve_image_id(get_config().SCRIPT_SANDBOX_IMAGE, overrides)
     images = {
         current: ["deployment-config"],
     }
-    unresolved = 0
-    unresolved_details: list[str] = []
-    unbound_details: list[str] = []
     async with sessions() as db:
-        versions = (
-            await db.scalars(
-                select(UserToolVersion)
-                .outerjoin(UserTool, UserTool.id == UserToolVersion.tool_id)
-                .where(or_(UserTool.kind == ToolKind.SCRIPT, UserToolVersion.script_language.is_not(None)))
-            )
-        ).all()
-        for version in versions:
-            image = version.environment_image
-            if image is None:
-                if version.verified or version.environment_state == ToolEnvironmentState.READY:
-                    unbound_details.append(f"tool:{version.tool_id}:v{version.version}")
-                continue
-            resolved = _resolve_image_id(image, overrides)
-            images.setdefault(resolved, []).append(f"tool:{version.tool_id}:v{version.version}")
-        missing = await db.scalar(
-            select(RunTool.id)
-            .outerjoin(UserToolVersion, (RunTool.tool_id == UserToolVersion.tool_id) & (RunTool.tool_version == UserToolVersion.version))
-            .where(UserToolVersion.id.is_(None))
-            .limit(1),
-        )
-        if missing is not None:
-            unresolved += 1
-            unresolved_details.append(f"run-tool:{missing}")
         busy_run = await db.scalar(
             select(AgentRun.id)
             .where(AgentRun.state.in_((RunState.QUEUED, RunState.RUNNING, RunState.INTERRUPTED, RunState.CANCEL_REQUESTED)))
@@ -111,10 +82,10 @@ async def image_references(sessions: async_sessionmaker, *, image_ids: dict[str,
         )
     return {
         "version": 2,
-        "unbound_details": unbound_details,
+        "unbound_details": [],
         "images": images,
-        "unresolved": unresolved,
-        "unresolved_details": unresolved_details,
+        "unresolved": 0,
+        "unresolved_details": [],
         "busy": busy_run is not None,
     }
 

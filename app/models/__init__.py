@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-from app.models.agent import AgentConfig, AgentRevision, PromptEvaluation
+from app.models.agent import AgentConfig
 from app.models.artifact import Artifact, ArtifactOwnerLock, ArtifactSource
 from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession
 from app.models.automation import Automation, AutomationDispatch
@@ -20,21 +20,19 @@ from app.models.run import (
 )
 from app.models.session import AgentSession
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
-from app.models.tool import AgentTool, RunTool, SandboxLease, UserTool, UserToolVersion
+from app.models.tool import SandboxLease
 
 __all__ = [
     "Admin",
     "AgentConfig",
     "AgentMcpConnection",
     "AgentMessageAttachment",
-    "AgentRevision",
     "AgentRun",
     "AgentRunEvent",
     "AgentRunEventSequence",
     "AgentRunMessage",
     "AgentSession",
     "AgentSkill",
-    "AgentTool",
     "Artifact",
     "ArtifactOwnerLock",
     "ArtifactSource",
@@ -49,18 +47,14 @@ __all__ = [
     "McpConnectionTool",
     "ModelCatalog",
     "ModelDefaultSlotBinding",
-    "PromptEvaluation",
     "ProviderConnection",
     "RunArtifactRead",
     "RunInterrupt",
     "RunMcpTool",
     "RunSkill",
     "RunStepSnapshot",
-    "RunTool",
     "RunWorkerHeartbeat",
     "SandboxLease",
     "Skill",
     "SkillVersion",
-    "UserTool",
-    "UserToolVersion",
 ]

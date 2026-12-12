@@ -46,7 +46,6 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 COPY sandbox/matplotlibrc /opt/code-sandbox/matplotlibrc
 COPY sandbox/soe_fonts.py /opt/code-sandbox/soe_fonts.py
-COPY app/services/sandbox/grep_kernel.py /opt/code-sandbox/grep_kernel.py
 COPY sandbox/yp_fs.py /opt/code-sandbox/yp_fs.py
 
 # OpenSandbox execd 以容器运行用户 10001:10001 执行文件水合，因此 /input 与 /skills 需归属 10001:10001

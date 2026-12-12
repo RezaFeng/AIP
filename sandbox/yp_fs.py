@@ -6,22 +6,69 @@ from __future__ import annotations
 import errno
 import json
 import os
-from pathlib import Path
 import stat
 import sys
 import tarfile
 from typing import Any
 from uuid import uuid4
 
-from grep_kernel import (
-    WorkspaceGrepQuery,
-    grep_directory,
-    normalize_input_relpath,
-    normalize_skill_relpath,
-    normalize_workspace_relpath,
-)
-
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def normalize_workspace_relpath(raw_path: str, *, allow_root: bool = False, strip_prefix: bool = True) -> str:
+    if not isinstance(raw_path, str):
+        raise ValueError("path 必须为相对路径字符串")
+    normalized = raw_path.strip()
+    root_tokens = {"", ".", "/workspace", "/workspace/"} if strip_prefix else {"", "."}
+    if normalized in root_tokens:
+        if allow_root:
+            return ""
+        raise ValueError("path 不能为空，且不能指向工作区根目录")
+    if strip_prefix and normalized.startswith("/workspace/"):
+        normalized = normalized[len("/workspace/") :]
+    if not normalized or normalized.startswith("/") or normalized.startswith("\\") or "\\" in normalized or "\x00" in normalized:
+        raise ValueError("path 必须是合法的 /workspace 内相对路径")
+    parts = [part for part in normalized.split("/") if part != ""]
+    if not parts or any(part in {".", ".."} for part in parts):
+        raise ValueError("path 不允许包含 . 或 .. 路径段")
+    if any(part.startswith(".yp-") for part in parts):
+        raise ValueError("path 不允许访问系统内部元数据文件")
+    return "/".join(parts)
+
+
+def normalize_input_relpath(raw_path: str, *, allow_root: bool = False, strip_prefix: bool = True) -> str:
+    if not isinstance(raw_path, str):
+        raise ValueError("path 必须为字符串")
+    normalized = raw_path.strip()
+    root_tokens = {"", ".", "/input", "/input/"} if strip_prefix else {"", "."}
+    if normalized in root_tokens:
+        if allow_root:
+            return ""
+        raise ValueError("path 不能为空，且不能指向 /input 根目录")
+    if strip_prefix and normalized.startswith("/input/"):
+        normalized = normalized[len("/input/") :]
+    if not normalized or "/" in normalized or "\\" in normalized or "\x00" in normalized or normalized in {".", ".."} or normalized.startswith("."):
+        raise ValueError("path 必须是合法的 /input 单级文件名")
+    return normalized
+
+
+def normalize_skill_relpath(raw_path: str, *, allow_root: bool = False, strip_prefix: bool = True) -> str:
+    if not isinstance(raw_path, str):
+        raise ValueError("path 必须为字符串")
+    normalized = raw_path.strip()
+    root_tokens = {"", ".", "/skills", "/skills/"} if strip_prefix else {"", "."}
+    if normalized in root_tokens:
+        if allow_root:
+            return ""
+        raise ValueError("path 不能为空，且不能指向 /skills 根目录")
+    if strip_prefix and normalized.startswith("/skills/"):
+        normalized = normalized[len("/skills/") :]
+    if not normalized or normalized.startswith("/") or normalized.startswith("\\") or "\\" in normalized or "\x00" in normalized:
+        raise ValueError("path 必须是合法的 /skills 内相对路径")
+    parts = [part for part in normalized.split("/") if part != ""]
+    if not parts or any(part in {".", ".."} or part.startswith(".") for part in parts):
+        raise ValueError("path 不允许包含 .、.. 或隐藏路径段")
+    return "/".join(parts)
 
 
 def _emit(payload: dict[str, Any]) -> None:
@@ -511,14 +558,6 @@ def _cmd_import_tar(args: list[str]) -> None:
     _emit({"ok": True, "file_count": count, "total_bytes": total})
 
 
-def _cmd_grep() -> None:
-    raw_query = json.loads(os.environ["YP_GREP_QUERY"])
-    query = WorkspaceGrepQuery.from_dict(raw_query)
-    root_path = Path(os.environ.get("YP_GREP_ROOT") or _root_for(query.root))
-    data = grep_directory(root_path, query)
-    _emit({"ok": True, "data": data})
-
-
 def main(argv: list[str]) -> None:
     if len(argv) < 2:
         _fail("缺少子命令")
@@ -541,8 +580,6 @@ def main(argv: list[str]) -> None:
             _cmd_export_tar(rest)
         elif subcmd == "import_tar":
             _cmd_import_tar(rest)
-        elif subcmd == "grep":
-            _cmd_grep()
         else:
             _fail(f"未知子命令：{subcmd}")
     except FileNotFoundError as exc:

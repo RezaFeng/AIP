@@ -45,7 +45,6 @@ from app.services.sandbox.contract import (
     validate_sandbox_relpath,
     validate_skill_relpath,
 )
-from app.services.sandbox.grep_kernel import WorkspaceGrepQuery
 from app.services.sandbox.resources import SandboxConfigurationError, SandboxExecutionError
 
 
@@ -400,20 +399,6 @@ class OpenSandboxInstance:
             items.append(SandboxFileEntry(path=rel, byte_size=int(entry.size), mtime_ns=_entry_mtime_ns(entry)))
         items.sort(key=lambda item: item.path)
         return items
-
-    async def grep_files(self, query: WorkspaceGrepQuery) -> dict[str, Any]:
-        if query.root not in {"workspace", "input", "skills"}:
-            raise ValueError("root 必须为 workspace、input 或 skills")
-        grep_root = "/input" if query.root == "input" else "/skills" if query.root == "skills" else "/workspace"
-        payload = await self._run_fs_helper(
-            "grep",
-            envs={
-                "YP_GREP_QUERY": json.dumps(query.to_dict(), ensure_ascii=False),
-                "YP_GREP_ROOT": grep_root,
-            },
-            action_label="沙箱内容检索",
-        )
-        return payload["data"]
 
     async def write_input_file(self, filename: str, data: bytes) -> int:
         clean = validate_input_filename(filename)

@@ -41,7 +41,6 @@ if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
 
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import AsyncSessionLocal, close_db
-from app.services.agents.prompt_history import claim_next_evaluation, execute_claimed_evaluation
 from app.services.artifacts.store import artifact_root, prune_artifacts, register_artifact_plugins
 from app.services.automations.dispatcher import (
     dispatch_due_automations,
@@ -78,7 +77,7 @@ from app.services.tools.approval import register_tool_approval_interrupt_handler
 from app.services.tools.assembly import make_worker_tool_resolver, register_builtin_tool_sources
 from app.services.worker.maintenance import MaintenanceTask, reconcile_and_recover_expired_runs
 from app.services.worker.monitor import prune_worker_heartbeats
-from app.services.worker.runtime import JobSpec, WorkerRuntime, run_worker_once
+from app.services.worker.runtime import WorkerRuntime, run_worker_once
 
 register_builtin_tool_sources()
 register_artifact_plugins()
@@ -247,16 +246,7 @@ async def _serve(
         sandbox_manager=sandbox_manager,
         settings=app_settings,
     )
-    job_specs = (
-        JobSpec(
-            name="prompt_evaluation",
-            claim=lambda wid: claim_next_evaluation(AsyncSessionLocal, worker_id=wid),
-            execute=lambda eval_id, wid: execute_claimed_evaluation(AsyncSessionLocal, eval_id, worker_id=wid),
-            concurrency=app_settings.worker.eval_concurrency,
-            wakeup_reasons=frozenset({"eval_queued"}),
-            poll_seconds=max(idle_seconds, 3.0),
-        ),
-    )
+    job_specs = ()
     async def _shutdown_telemetry_hook() -> None:
         shutdown_telemetry()
 
