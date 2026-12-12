@@ -534,7 +534,7 @@ async def delete_owned_artifact(
 ) -> str:
     """带活跃运行在用保护的逻辑撤销与尽力物理清理。"""
     active = settings if settings is not None else ArtifactStorageSettings()
-    item = await get_owned_artifact(db, artifact_id, owner_id, check_result_source=False)
+    item = await get_owned_artifact(db, artifact_id, owner_id)
     if item.source == ArtifactOrigin.SKILL_RESOURCE:
         raise ArtifactConflictError("Skill 包资源是不可变版本文件，不能单独删除")
     if await _has_active_run_referencing_artifact(db, item.id, owner_id):
