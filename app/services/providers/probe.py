@@ -154,6 +154,7 @@ async def probe_model(
     status: int | None = None
     failure: ModelProbeFailure | None = None
     in_tok = out_tok = cached_tok = reason_tok = ttft_ms = emb_dim = None
+    reasoning_detected = False
 
     try:
         if kind == ModelKind.EMBEDDING:
@@ -177,7 +178,9 @@ async def probe_model(
             details = reported_detailed_usage(response)
             in_tok, out_tok = details["input_tokens"], details["output_tokens"]
             cached_tok, reason_tok, ttft_ms = details["cached_input_tokens"], details["reasoning_tokens"], details["ttft_ms"]
-            if not ((response.text or "").strip() or public_reasoning_text(response).strip()):
+            reasoning_text = public_reasoning_text(response).strip()
+            reasoning_detected = bool(reasoning_text or (reason_tok is not None and reason_tok > 0))
+            if not ((response.text or "").strip() or reasoning_text):
                 failure = ModelProbeFailure.OUTPUT_LIMIT if response.finish_reason == "length" else ModelProbeFailure.INVALID_RESPONSE
     except Exception as exc:
         failure, status = _classify_probe_exception(exc)
@@ -193,6 +196,7 @@ async def probe_model(
         output_tokens=out_tok,
         cached_input_tokens=cached_tok,
         reasoning_tokens=reason_tok,
+        reasoning_detected=reasoning_detected,
         embedding_dimensions=emb_dim,
         failure=failure,
     )

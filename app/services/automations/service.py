@@ -30,6 +30,7 @@ from app.models.automation import Automation, AutomationDispatch
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, RunInterrupt
+from app.services.agents.service import SYSTEM_DEFAULT_AGENT_NAME
 from app.schemas.automation import (
     AutomationCreateIn,
     AutomationCreateOut,
@@ -239,7 +240,7 @@ async def serialize_automations_batch(
                 description=item.description,
                 prompt=item.prompt,
                 agent_id=item.agent_id,
-                agent_name=agent_names.get(item.agent_id) if item.agent_id is not None else "Y-Point 主控助手",
+                agent_name=agent_names.get(item.agent_id) if item.agent_id is not None else SYSTEM_DEFAULT_AGENT_NAME,
                 model_id=item.model_id,
                 trigger_type=AutomationTriggerType(item.trigger_type),
                 trigger_config=dict(item.trigger_config or {}),

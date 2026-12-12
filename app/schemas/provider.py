@@ -316,5 +316,6 @@ class ModelTestOut(BaseModel):
     output_tokens: int | None = Field(default=None, description="输出 Token 数", examples=[8])
     cached_input_tokens: int | None = Field(default=None, description="KV-Cache 命中 Token 数", examples=[0])
     reasoning_tokens: int | None = Field(default=None, description="推理思考 Token 数", examples=[0])
+    reasoning_detected: bool = Field(default=False, description="本次探测响应是否观测到推理思考输出", examples=[False])
     embedding_dimensions: int | None = Field(default=None, description="Embedding 实测维度", examples=[1024])
     failure: ModelProbeFailure | None = Field(default=None, description="探测失败原因", examples=["rate_limit"])

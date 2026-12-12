@@ -257,7 +257,7 @@ class AgentPageOut(BaseModel):
 
 class DefaultAgentSummaryOut(BaseModel):
     id: int = Field(description="系统默认主控智能体 ID", examples=[1])
-    name: str = Field(description="默认主控展示名称", examples=["Y-Point 主控助手"])
+    name: str = Field(description="默认主控展示名称", examples=["Leader Agent"])
     description: str | None = Field(description="默认主控简介", examples=["平台默认主控智能体"])
     welcome_message: str | None = Field(description="欢迎语", examples=["你好！输入问题即可开始对话"])
     default_model_id: int | None = Field(default=None, description="默认模型 ID", examples=[1, None])

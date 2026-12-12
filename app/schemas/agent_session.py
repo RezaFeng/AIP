@@ -52,7 +52,7 @@ class SessionOut(BaseModel):
 
     id: str = Field(description="会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     agent_id: int | None = Field(default=None, description="所属智能体 ID", examples=[1, None])
-    agent_name: str | None = Field(default=None, description="所属智能体展示名称", examples=["Y-Point 主控助手", None])
+    agent_name: str | None = Field(default=None, description="所属智能体展示名称", examples=["Leader Agent", None])
     source_session_id: str | None = Field(default=None, description="分支来源会话 ID", examples=[None])
     source_run_id: str | None = Field(default=None, description="分支所选运行 ID", examples=[None])
     source_checkpoint_id: str | None = Field(default=None, description="分支所选检查点 ID", examples=[None])

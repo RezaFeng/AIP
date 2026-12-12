@@ -110,7 +110,7 @@ class AutomationOut(BaseModel):
     description: str | None = Field(default=None, description="自动化补充说明", examples=["每天上午汇总行业动态"])
     prompt: str = Field(description="执行指令原文", examples=["汇总过去 24 小时重要更新"])
     agent_id: int | None = Field(default=None, description="绑定目标智能体 ID；空值表示平台默认主控", examples=[None, 5])
-    agent_name: str | None = Field(default=None, description="目标智能体可读名称", examples=["Y-Point 主控助手"])
+    agent_name: str | None = Field(default=None, description="目标智能体可读名称", examples=["Leader Agent"])
     model_id: int | None = Field(default=None, description="可选模型覆写 ID", examples=[None, 2])
     trigger_type: AutomationTriggerType = Field(description="触发器类型", examples=[AutomationTriggerType.CRON])
     trigger_config: dict[str, Any] = Field(description="规范化触发器配置", examples=[{"expression": "0 9 * * 1-5"}])

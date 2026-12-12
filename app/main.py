@@ -67,6 +67,7 @@ async def _bootstrap_system_default_agent() -> None:
     try:
         async with AsyncSessionLocal() as db:
             await ensure_system_default_agent(db)
+            await db.commit()
     except (OperationalError, ProgrammingError) as exc:
         logger.warning("跳过启动时默认智能体引导（数据库表尚未就绪）: {}", type(exc).__name__)
 

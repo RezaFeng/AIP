@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from app.core.custom_exception import CustomException
 from app.db.session import AsyncSessionLocal, close_db
 from app.schemas.auth import SetupAdminIn
+from app.services.agents.service import ensure_system_default_agent
 from app.services.auth.identity import bootstrap_first_admin
 
 
@@ -26,6 +27,8 @@ async def create_first_admin(username: str, mail: str | None, password: str) -> 
             admin = await bootstrap_first_admin(db, payload)
         except CustomException as exc:
             raise SystemExit(exc.detail) from None
+        await ensure_system_default_agent(db, fallback_owner_id=admin.id)
+        await db.commit()
         print(f"管理员已创建：{admin.id} ({admin.username})")
 
 

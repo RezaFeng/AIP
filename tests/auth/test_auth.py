@@ -217,3 +217,10 @@ async def test_first_admin_setup_status_and_bootstrap(tmp_path: Path):
         users_resp = await client.get("/api/v2/users", headers=admin_h)
         assert users_resp.status_code == 200
         assert users_resp.json()["total"] == 1
+
+        # 首位管理员初始化后，默认主控 Leader Agent 已自动创建并可读
+        default_agent = await client.get("/api/v2/platform/default-agent", headers=admin_h)
+        assert default_agent.status_code == 200, default_agent.text
+        da_body = default_agent.json()
+        assert da_body["name"] == "Leader Agent"
+        assert da_body["is_system_default"] is True

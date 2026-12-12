@@ -934,6 +934,18 @@ async def run_model_probe(
     )
     await db.refresh(persisted)
     persisted.probe_status = ModelProbeStatus.VERIFIED.value if result.available else ModelProbeStatus.FAILED.value
+    if result.available:
+        confirmed = list(effective_capabilities(persisted))
+        overrides = persisted.capability_overrides or {}
+        if (
+            ModelKind(persisted.model_kind) == ModelKind.CHAT
+            and (result.reasoning_detected or (result.reasoning_tokens is not None and result.reasoning_tokens > 0))
+            and overrides.get(ModelCapability.REASONING.value) is not False
+            and ModelCapability.REASONING.value not in confirmed
+        ):
+            confirmed.append(ModelCapability.REASONING.value)
+        persisted.verified_capabilities = _normalize_capabilities(confirmed, fallback_kind=persisted.model_kind)
+        persisted.capability_overrides = {}
     if result.embedding_dimensions and persisted.embedding_dimensions is None:
         persisted.embedding_dimensions = result.embedding_dimensions
     if persisted.availability_checked_at is None:

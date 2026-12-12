@@ -47,11 +47,11 @@ from app.services.skills.bindings import (
     validate_agent_skills,
 )
 
-SYSTEM_DEFAULT_AGENT_NAME = "Y-Point 主控助手"
+SYSTEM_DEFAULT_AGENT_NAME = "Leader Agent"
 SYSTEM_DEFAULT_AGENT_DESCRIPTION = "平台默认主控智能体，负责日常对话与多智能体任务编排。"
-SYSTEM_DEFAULT_AGENT_WELCOME = "你好！我是 Y-Point 主控助手，可以直接为你解答问题，或输入 @ 指定专职智能体协作执行。"
+SYSTEM_DEFAULT_AGENT_WELCOME = "你好！我是 Leader Agent，可以直接为你解答问题，或输入 @ 指定专职智能体协作执行。"
 SYSTEM_DEFAULT_AGENT_PERSONA_PROMPT = (
-    "你是 Y-Point 企业级智能体平台的默认主控助手，以专业、清晰、务实的风格优先直接、独立地解决用户问题；"
+    "你是 Y-Point 企业级智能体平台的默认主控智能体 Leader Agent，以专业、清晰、务实的风格优先直接、独立地解决用户问题；"
     "仅在用户显式 @ 指定、任务强命中专职智能体职责或确有必要隔离上下文时再协作调度子代理。"
 )
 
@@ -293,6 +293,9 @@ async def ensure_system_default_agent(db: AsyncSession, *, fallback_owner_id: in
     if cached_id is not None:
         cached = await db.get(AgentConfig, cached_id)
         if cached is not None and cached.is_system_default and cached.is_deleted == 0:
+            if cached.owner_id == 0 and fallback_owner_id > 0:
+                cached.owner_id = int(fallback_owner_id)
+                await db.flush()
             return cached
         _SYSTEM_DEFAULT_ID_CACHE.pop(bind_key, None)
 
@@ -303,6 +306,9 @@ async def ensure_system_default_agent(db: AsyncSession, *, fallback_owner_id: in
         .limit(1)
     )
     if existing is not None:
+        if existing.owner_id == 0 and fallback_owner_id > 0:
+            existing.owner_id = int(fallback_owner_id)
+            await db.flush()
         _SYSTEM_DEFAULT_ID_CACHE[bind_key] = existing.id
         return existing
 

@@ -543,3 +543,121 @@ async def test_capability_overrides_respected_across_all_six_sites(
                 artifact_settings=app_settings.artifact,
             )
             assert vis_run.id
+
+
+@pytest.mark.anyio
+async def test_model_probe_confirms_overrides_and_auto_detects_reasoning(tmp_path: Path):
+    """方案 A 回归：连通探测成功时将生效能力确认至 verified_capabilities 并支持自动识别 reasoning。"""
+    async with v2_test_env(tmp_path, db_name="probe-caps.db") as env:
+        client = env.client
+        admin_h = env.auth("admin")
+        prov = await client.post(
+            "/api/v2/providers",
+            headers=admin_h,
+            json={"name": "DeepSeek-Test", "kind": "openai_chat", "base_url": "https://api.deepseek.com/v1", "api_key": "sk-test"},
+        )
+        assert prov.status_code == 201
+        pid = prov.json()["id"]
+
+        # 1. 手动覆写 reasoning=True -> 探测成功后写入 verified_capabilities 且清空多余 overrides
+        m1 = (
+            await client.post(
+                "/api/v2/models",
+                headers=admin_h,
+                json={
+                    "provider_id": pid,
+                    "external_id": "deepseek-flash",
+                    "display_name": "DeepSeek Flash",
+                    "capability_overrides": {"reasoning": True},
+                },
+            )
+        ).json()
+        assert "reasoning" not in m1["verified_capabilities"]
+        assert "reasoning" in m1["effective_capabilities"]
+
+        async def _ok_plain(*, target):
+            return ModelTestOut(model_id=target.model_id, external_id=target.external_id, available=True, latency_ms=25, upstream_status_code=200)
+
+        with patch("app.services.providers.catalog.probe_model", new=_ok_plain):
+            assert (await client.post(f"/api/v2/models/{m1['id']}/probes", headers=admin_h)).status_code == 200
+        m1_after = (await client.get(f"/api/v2/models/{m1['id']}", headers=admin_h)).json()
+        assert m1_after["probe_status"] == "verified"
+        assert "reasoning" in m1_after["verified_capabilities"]
+        assert "reasoning" in m1_after["effective_capabilities"]
+        assert m1_after["capability_overrides"] == {}
+
+        # 2. 未勾选 reasoning 但探测响应检测到思考内容 -> 自动补充 reasoning
+        m2 = (
+            await client.post(
+                "/api/v2/models",
+                headers=admin_h,
+                json={"provider_id": pid, "external_id": "deepseek-reasoner", "display_name": "DeepSeek Reasoner"},
+            )
+        ).json()
+
+        async def _ok_reasoning(*, target):
+            return ModelTestOut(
+                model_id=target.model_id,
+                external_id=target.external_id,
+                available=True,
+                latency_ms=30,
+                upstream_status_code=200,
+                reasoning_tokens=16,
+                reasoning_detected=True,
+            )
+
+        with patch("app.services.providers.catalog.probe_model", new=_ok_reasoning):
+            assert (await client.post(f"/api/v2/models/{m2['id']}/probes", headers=admin_h)).status_code == 200
+        m2_after = (await client.get(f"/api/v2/models/{m2['id']}", headers=admin_h)).json()
+        assert "reasoning" in m2_after["verified_capabilities"]
+        assert m2_after["capability_overrides"] == {}
+
+        # 3. 人工显式关闭 reasoning=False -> 即使探测观测到思考也不强行开启
+        m3 = (
+            await client.post(
+                "/api/v2/models",
+                headers=admin_h,
+                json={
+                    "provider_id": pid,
+                    "external_id": "deepseek-no-think",
+                    "display_name": "DeepSeek NoThink",
+                    "capability_overrides": {"reasoning": False},
+                },
+            )
+        ).json()
+        with patch("app.services.providers.catalog.probe_model", new=_ok_reasoning):
+            assert (await client.post(f"/api/v2/models/{m3['id']}/probes", headers=admin_h)).status_code == 200
+        m3_after = (await client.get(f"/api/v2/models/{m3['id']}", headers=admin_h)).json()
+        assert "reasoning" not in m3_after["verified_capabilities"]
+        assert "reasoning" not in m3_after["effective_capabilities"]
+
+        # 4. 探测失败时不改写 verified_capabilities 与 capability_overrides
+        m4 = (
+            await client.post(
+                "/api/v2/models",
+                headers=admin_h,
+                json={
+                    "provider_id": pid,
+                    "external_id": "deepseek-down",
+                    "display_name": "DeepSeek Down",
+                    "capability_overrides": {"reasoning": True},
+                },
+            )
+        ).json()
+
+        async def _fail_probe(*, target):
+            return ModelTestOut(
+                model_id=target.model_id,
+                external_id=target.external_id,
+                available=False,
+                latency_ms=10,
+                upstream_status_code=503,
+                failure="upstream",
+            )
+
+        with patch("app.services.providers.catalog.probe_model", new=_fail_probe):
+            assert (await client.post(f"/api/v2/models/{m4['id']}/probes", headers=admin_h)).status_code == 200
+        m4_after = (await client.get(f"/api/v2/models/{m4['id']}", headers=admin_h)).json()
+        assert m4_after["probe_status"] == "failed"
+        assert "reasoning" not in m4_after["verified_capabilities"]
+        assert m4_after["capability_overrides"] == {"reasoning": True}

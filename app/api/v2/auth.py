@@ -10,6 +10,7 @@ from app.core.security import REFRESH_DAYS, get_current_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.auth import BrowserSessionOut, LoginIn, RefreshIn, SetupAdminIn, SetupStatusOut, TokenOut, UserOut
+from app.services.agents.service import ensure_system_default_agent
 from app.services.auth.identity import (
     bootstrap_first_admin,
     get_setup_status,
@@ -54,6 +55,8 @@ async def setup_first_admin(
     db: AsyncSession = Depends(get_db_session),
 ) -> UserOut:
     out = await bootstrap_first_admin(db, body)
+    await ensure_system_default_agent(db, fallback_owner_id=out.id)
+    await db.commit()
     response.headers["Cache-Control"] = "no-store"
     set_etag(response, out.version)
     return out
