@@ -5,12 +5,16 @@ FROM ${UV_IMAGE} AS uv
 
 # 依赖构建阶段：依据锁文件安装生产依赖（含 OTLP 遥测），生成 /app/.venv。
 FROM ${PYTHON_IMAGE} AS dependencies
-ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 COPY --from=uv /uv /usr/local/bin/uv
-ENV UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 UV_PYTHON_DOWNLOADS=never UV_DEFAULT_INDEX=${PIP_INDEX_URL}
+ENV UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-install-project
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv export --frozen --no-dev --no-emit-project --no-header --no-annotate -o /tmp/requirements.txt \
+    && uv venv /app/.venv \
+    && uv pip install --python /app/.venv/bin/python --default-index "${PIP_INDEX_URL}" --require-hashes --no-deps -r /tmp/requirements.txt \
+    && rm -f /tmp/requirements.txt
 
 # 最终运行阶段：仅保留精简系统依赖（CJK 字体与代码隔离由独立 code-sandbox 镜像承担）。
 FROM ${PYTHON_IMAGE} AS runtime-base
