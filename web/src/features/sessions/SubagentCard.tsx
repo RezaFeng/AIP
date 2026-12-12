@@ -15,6 +15,7 @@ export type SubagentCardProps = {
   live?: SubagentLiveState;
   summary?: SubagentRunSummary;
   userTurnCount?: number;
+  pendingSyncCount?: number;
   onOpenThread?: (threadId: string) => void;
   onRefreshParent?: () => void;
 };
@@ -23,6 +24,7 @@ const SubagentCard = memo(function SubagentCard({
   live,
   summary,
   userTurnCount = 0,
+  pendingSyncCount = 0,
   onOpenThread,
   onRefreshParent,
 }: SubagentCardProps) {
@@ -30,6 +32,7 @@ const SubagentCard = memo(function SubagentCard({
   const runId = live?.run.id ?? summary?.id ?? "";
   const threadId = live?.run.thread_id ?? summary?.thread_id ?? "";
   const state = live?.run.state ?? summary?.state ?? "queued";
+  const executionMode = live?.run.execution_mode ?? summary?.execution_mode ?? "sync";
   const interruptKind = live?.run.interrupt_kind ?? summary?.interrupt_kind ?? null;
   const active = !isTerminalRunState(state);
   const needsAttention = isHumanInterruptWaiting(state, interruptKind);
@@ -80,11 +83,20 @@ const SubagentCard = memo(function SubagentCard({
             <span title={title}>{title}</span>
           </span>
           <span className="sessions-subagent-meta">
-            {userTurnCount > 0 && (
-              <Tag color="blue" style={{ marginInlineEnd: 0 }}>
-                已补充 {userTurnCount} 轮 · 已同步
+            {executionMode === "background" && active && (
+              <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
+                后台运行
               </Tag>
             )}
+            {pendingSyncCount > 0 ? (
+              <Tag color="gold" style={{ marginInlineEnd: 0 }}>
+                有 {pendingSyncCount} 轮新更新 · 待主控读取
+              </Tag>
+            ) : userTurnCount > 0 ? (
+              <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                已补充 {userTurnCount} 轮 · 主控已同步
+              </Tag>
+            ) : null}
             <Tag color={runStateTone(state)} style={{ marginInlineEnd: 0 }}>
               {runStateLabel(state, interruptKind)}
             </Tag>

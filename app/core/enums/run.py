@@ -25,6 +25,13 @@ class RunTriggerSource(StrEnum):
     USER_DIRECT = "user_direct"
 
 
+class RunExecutionMode(StrEnum):
+    """子代理执行编排模式：随父轮次同步或独立后台异步。"""
+
+    SYNC = "sync"
+    BACKGROUND = "background"
+
+
 class RunTimeoutReason(StrEnum):
     """运行超时的机器可读原因，区分上游请求与执行预算。"""
 

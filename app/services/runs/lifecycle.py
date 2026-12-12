@@ -16,6 +16,7 @@ from app.core.enums.run import (
     InterruptState,
     RunCallFailure,
     RunEventType,
+    RunExecutionMode,
     RunModelFailureReason,
     RunRuntimeFailureReason,
     RunState,
@@ -126,6 +127,7 @@ async def create_run(
     session_id: str | None = None,
     parent_run_id: str | None = None,
     trigger_source: str | None = None,
+    execution_mode: str = RunExecutionMode.SYNC.value,
     display_name: str | None = None,
     agent_config_version: int | None = None,
     agent_system_prompt: str | None = None,
@@ -168,6 +170,7 @@ async def create_run(
         if trigger_source is not None
         else (RunTriggerSource.DELEGATION.value if parent_run_id is not None else RunTriggerSource.USER.value)
     ).value
+    normalized_execution_mode = RunExecutionMode(execution_mode).value
     raw_capabilities = (
         [BuiltinCapability.CODE_EXECUTION.value]
         if agent_builtin_capabilities is None
@@ -209,6 +212,7 @@ async def create_run(
                 or [int(item) for item in (existing.mentioned_agent_ids or ())] != normalized_mentions
                 or existing.workspace_mode != normalized_workspace_mode
                 or existing.trigger_source != normalized_trigger_source
+                or existing.execution_mode != normalized_execution_mode
                 or existing.model_timeout_seconds != model_timeout_seconds
                 or existing.tool_timeout_seconds != tool_timeout_seconds
                 or existing.max_queue_wait_seconds != max_queue_wait_seconds
@@ -270,6 +274,7 @@ async def create_run(
         parent_run_id=parent_run_id,
         trace_id=trace_id,
         trigger_source=normalized_trigger_source,
+        execution_mode=normalized_execution_mode,
         display_name=display_name[:128] if display_name else None,
         agent_config_version=agent_config_version,
         agent_system_prompt=agent_system_prompt,

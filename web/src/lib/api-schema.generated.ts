@@ -7875,6 +7875,12 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /**
+         * RunExecutionMode
+         * @description 子代理执行编排模式：随父轮次同步或独立后台异步。
+         * @enum {string}
+         */
+        RunExecutionMode: "sync" | "background";
         /** RunInterruptActionIn */
         RunInterruptActionIn: {
             /**
@@ -7943,6 +7949,12 @@ export interface components {
              * @example user
              */
             trigger_source: components["schemas"]["RunTriggerSource"];
+            /**
+             * @description 执行编排模式（sync 同步或 background 后台异步）
+             * @default sync
+             * @example sync
+             */
+            execution_mode: components["schemas"]["RunExecutionMode"];
             /**
              * @description 当前挂起的中断类型；非中断态为空
              * @example null
@@ -9754,6 +9766,12 @@ export interface components {
              */
             trigger_source: components["schemas"]["RunTriggerSource"];
             /**
+             * @description 子代理执行模式（sync 同步或 background 后台异步）
+             * @default sync
+             * @example sync
+             */
+            execution_mode: components["schemas"]["RunExecutionMode"];
+            /**
              * @description 子运行当前状态
              * @example completed
              */
@@ -9859,6 +9877,19 @@ export interface components {
              * @example 550e8400-e29b-41d4-a716-446655440002
              */
             latest_run_id: string;
+            /**
+             * @description 最近一轮的执行模式（sync 同步或 background 后台异步）
+             * @default sync
+             * @example sync
+             */
+            execution_mode: components["schemas"]["RunExecutionMode"];
+            /**
+             * Pending Main Sync Count
+             * @description 尚未被主对话上下文读取的新增异步完成轮次数
+             * @default 0
+             * @example 0
+             */
+            pending_main_sync_count: number;
             /**
              * @description 最近一轮挂起中的人工中断类型
              * @example null
@@ -9985,6 +10016,25 @@ export interface components {
              * @example delegation
              */
             latest_trigger_source: components["schemas"]["RunTriggerSource"];
+            /**
+             * @description 最近一轮的执行模式（sync 同步或 background 后台异步）
+             * @default sync
+             * @example sync
+             */
+            execution_mode: components["schemas"]["RunExecutionMode"];
+            /**
+             * Pending Main Sync Count
+             * @description 尚未被主对话上下文读取的新增异步完成轮次数（含用户直聊与后台异步）
+             * @default 0
+             * @example 1
+             */
+            pending_main_sync_count: number;
+            /**
+             * Latest Deliverables
+             * @description 该子代理线程最新或未读的正式交付产物列表
+             * @example []
+             */
+            latest_deliverables?: components["schemas"]["GeneratedArtifactReferenceOut"][];
             /**
              * Latest Answer
              * @description 最近一轮可见答复摘要

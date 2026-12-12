@@ -256,6 +256,8 @@ export default function SubagentWorkspace({
     ?? "completed";
 
   const canSteer = Boolean(activeRunId && activeRunState !== "cancel_requested");
+  const isSharedWorkspace = (detail?.workspace_mode ?? activeSummary?.workspace_mode ?? "shared") === "shared";
+  const blockedByMain = mainRunActive && isSharedWorkspace;
   const queuedForThread = effectiveThreadId ? pendingByThread[effectiveThreadId] : undefined;
 
   const dispatchDirectTurn = useCallback(
@@ -325,9 +327,9 @@ export default function SubagentWorkspace({
     [sessionId, detail?.agent_id, activeSummary?.agent_id, directStore, stopDirectStream, loadDetail, onRefreshParent, message],
   );
 
-  // Auto-dispatch queued message as soon as the main run finishes and the thread is idle
+  // Auto-dispatch queued message as soon as the main run finishes (for shared workspace) and the thread is idle
   useEffect(() => {
-    if (!open || !effectiveThreadId || sessionArchived || mainRunActive || canSteer || submitting) return;
+    if (!open || !effectiveThreadId || sessionArchived || blockedByMain || canSteer || submitting) return;
     const queued = pendingByThread[effectiveThreadId];
     if (!queued) return;
     setPendingByThread((prev) => {
@@ -336,7 +338,7 @@ export default function SubagentWorkspace({
       return next;
     });
     void dispatchDirectTurn(effectiveThreadId, queued.text, queued.attachments);
-  }, [open, effectiveThreadId, sessionArchived, mainRunActive, canSteer, submitting, pendingByThread, dispatchDirectTurn]);
+  }, [open, effectiveThreadId, sessionArchived, blockedByMain, canSteer, submitting, pendingByThread, dispatchDirectTurn]);
 
   async function handleUploadFile(file: File) {
     setUploading(true);
@@ -376,7 +378,7 @@ export default function SubagentWorkspace({
     const contentToSend = trimmed || "请查看我上传的附件并继续处理。";
     const filesToSend = attachments;
 
-    if (mainRunActive) {
+    if (blockedByMain) {
       setPendingByThread((prev) => {
         const existing = prev[effectiveThreadId];
         return {

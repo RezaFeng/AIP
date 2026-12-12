@@ -44,6 +44,13 @@ class AgentRun(CustomBaseModel):
         server_default="user",
         comment="运行发起源：user 主会话输入、delegation 主控委派、user_direct 用户直聊子代理",
     )
+    execution_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="sync",
+        server_default="sync",
+        comment="执行编排模式：sync（随父轮次同步）或 background（独立后台异步）",
+    )
     display_name: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="运行时展示名称（如子代理任务或角色名）")
     agent_config_version: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="提交时智能体配置版本")
     agent_system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True, comment="提交时系统指令快照")

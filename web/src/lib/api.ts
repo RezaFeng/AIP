@@ -1139,6 +1139,7 @@ export type ChatAgentOption = {
   notice: string | null;
 };
 export type RunTriggerSource = "user" | "delegation" | "user_direct";
+export type RunExecutionMode = "sync" | "background";
 export type SubagentRunSummary = {
   id: string;
   thread_id?: string;
@@ -1147,6 +1148,7 @@ export type SubagentRunSummary = {
   display_name: string | null;
   workspace_mode?: AgentWorkspaceMode;
   trigger_source?: RunTriggerSource;
+  execution_mode?: RunExecutionMode;
   state: string;
   failure_code: string | null;
   interrupt_kind?: InterruptKind | null;
@@ -1173,6 +1175,9 @@ export type SubagentThreadSummary = {
   turn_count: number;
   user_turn_count: number;
   latest_trigger_source: RunTriggerSource;
+  execution_mode?: RunExecutionMode;
+  pending_main_sync_count?: number;
+  latest_deliverables?: MessageArtifact[];
   latest_answer: string;
   created_at: string;
   updated_at: string;
@@ -1207,6 +1212,8 @@ export type SubagentThreadDetail = {
   workspace_mode: AgentWorkspaceMode;
   latest_state: string;
   latest_run_id: string;
+  execution_mode?: RunExecutionMode;
+  pending_main_sync_count?: number;
   interrupt_kind?: InterruptKind | null;
   pending_interrupt_id?: string | null;
   main_run_active: boolean;
@@ -1339,6 +1346,7 @@ export type SessionRun = {
   display_name?: string | null;
   run_kind?: "main" | "subagent";
   trigger_source?: RunTriggerSource;
+  execution_mode?: RunExecutionMode;
   workspace_mode?: AgentWorkspaceMode;
   interrupt_kind?: InterruptKind | null;
   pending_interrupt_id?: string | null;

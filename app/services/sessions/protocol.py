@@ -11,7 +11,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
-from app.core.enums.run import AgUiConflictReason, InterruptKind, InterruptState, RunState, RunTriggerSource, SessionSubmissionReason
+from app.core.enums.run import (
+    AgUiConflictReason,
+    InterruptKind,
+    InterruptState,
+    RunExecutionMode,
+    RunState,
+    RunTriggerSource,
+    SessionSubmissionReason,
+)
 from app.core.enums.tool import SessionApprovalScope
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
@@ -60,7 +68,7 @@ from app.services.runs.streaming.ag_ui import (
 )
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.runs.streaming.sse import build_run_stream, get_authorized_run
-from app.services.sessions.delegation import create_user_subagent_run
+from app.services.sessions.delegation import compute_unseen_async_runs_for_main, create_user_subagent_run
 from app.services.sessions.execution import create_session_run
 from app.services.sessions.service import get_visible_session
 from app.services.tools.approval import session_policy_output
@@ -261,6 +269,7 @@ async def _load_subagents_by_parent(
             display_name=latest.display_name or first.display_name,
             workspace_mode=AgentWorkspaceMode(latest.workspace_mode or AgentWorkspaceMode.SHARED.value),
             trigger_source=RunTriggerSource(latest.trigger_source or RunTriggerSource.DELEGATION.value),
+            execution_mode=RunExecutionMode(latest.execution_mode or RunExecutionMode.SYNC.value),
             state=RunState(latest.state),
             failure_code=latest.failure_code,
             interrupt_kind=InterruptKind(pending_interrupts[latest.id]) if latest.id in pending_interrupts else None,
@@ -326,20 +335,30 @@ async def list_session_subagent_threads(
     for run in visible_runs:
         threads.setdefault(run.thread_id, []).append(run)
 
-    latest_run_ids = [group[-1].id for group in threads.values()]
-    latest_answers = {
-        row.run_id: row.content
-        for row in (
-            await db.execute(
-                select(AgentRunMessage.run_id, AgentRunMessage.content).where(
-                    AgentRunMessage.run_id.in_(latest_run_ids),
+    unseen_runs = await compute_unseen_async_runs_for_main(db, session.id, owner_id)
+    unseen_by_thread: dict[str, list[AgentRun]] = {}
+    for u_run in unseen_runs:
+        unseen_by_thread.setdefault(u_run.thread_id, []).append(u_run)
+
+    target_run_ids = list(
+        dict.fromkeys([group[-1].id for group in threads.values()] + [u.id for u in unseen_runs])
+    )
+    assistant_msgs = list(
+        (
+            await db.scalars(
+                select(AgentRunMessage).where(
+                    AgentRunMessage.run_id.in_(target_run_ids),
                     AgentRunMessage.owner_id == owner_id,
                     AgentRunMessage.role == MessageRole.ASSISTANT,
                     AgentRunMessage.is_deleted == 0,
                 )
             )
         ).all()
-    }
+    )
+    latest_answers = {msg.run_id: msg.content for msg in assistant_msgs}
+    artifacts_by_msg = await load_message_artifacts(db, owner_id, assistant_msgs, include_turn_children=False)
+    artifacts_by_run = {msg.run_id: artifacts_by_msg.get(msg.id, []) for msg in assistant_msgs}
+
     interrupted_ids = [group[-1].id for group in threads.values() if group[-1].state == RunState.INTERRUPTED]
     pending_interrupts: dict[str, tuple[str, str]] = {}
     if interrupted_ids:
@@ -358,6 +377,17 @@ async def list_session_subagent_threads(
         latest = group[-1]
         agent_name = agent_names.get(latest.agent_id) if latest.agent_id is not None else (latest.display_name or "临时子代理")
         user_turns = sum(1 for item in group if item.trigger_source == RunTriggerSource.USER_DIRECT.value)
+        thread_unseen = unseen_by_thread.get(thread_id, [])
+        source_runs = thread_unseen if thread_unseen else [latest]
+        deliverable_by_name: dict[str, dict] = {}
+        deliverable_order: list[str] = []
+        for s_run in source_runs:
+            for art in artifacts_by_run.get(s_run.id, ()):
+                fname = str(art.get("filename") or art.get("artifact_id") or "")
+                if fname not in deliverable_by_name:
+                    deliverable_order.append(fname)
+                deliverable_by_name[fname] = art
+        latest_deliverables = [deliverable_by_name[name] for name in deliverable_order]
         pend = pending_interrupts.get(latest.id)
         summaries.append(
             SubagentThreadSummaryOut(
@@ -375,6 +405,9 @@ async def list_session_subagent_threads(
                 turn_count=len(group),
                 user_turn_count=user_turns,
                 latest_trigger_source=RunTriggerSource(latest.trigger_source or RunTriggerSource.DELEGATION.value),
+                execution_mode=RunExecutionMode(latest.execution_mode or RunExecutionMode.SYNC.value),
+                pending_main_sync_count=len(thread_unseen),
+                latest_deliverables=latest_deliverables,
                 latest_answer=(latest_answers.get(latest.id) or "")[:400],
                 created_at=first.create_time,
                 updated_at=latest.update_time or latest.create_time,
@@ -498,18 +531,27 @@ async def load_subagent_thread_detail(
             )
         )
 
+    unseen_runs = await compute_unseen_async_runs_for_main(db, session.id, owner_id)
+    pending_sync_count = sum(1 for item in unseen_runs if item.thread_id == thread_id)
     latest_pend = pending_interrupts.get(latest.id)
+    workspace_mode_val = latest.workspace_mode or AgentWorkspaceMode.SHARED.value
     can_steer = latest.state not in TERMINAL_STATES and latest.state != RunState.CANCEL_REQUESTED
-    can_send_message = (not session.archived) and (latest.state in TERMINAL_STATES) and (not main_active)
+    can_send_message = (
+        (not session.archived)
+        and (latest.state in TERMINAL_STATES)
+        and (workspace_mode_val != AgentWorkspaceMode.SHARED.value or not main_active)
+    )
     return SubagentThreadDetailOut(
         thread_id=thread_id,
         session_id=session.id,
         agent_id=latest.agent_id,
         agent_name=agent_name,
         display_name=latest.display_name or runs[0].display_name or agent_name,
-        workspace_mode=AgentWorkspaceMode(latest.workspace_mode or AgentWorkspaceMode.SHARED.value),
+        workspace_mode=AgentWorkspaceMode(workspace_mode_val),
         latest_state=RunState(latest.state),
         latest_run_id=latest.id,
+        execution_mode=RunExecutionMode(latest.execution_mode or RunExecutionMode.SYNC.value),
+        pending_main_sync_count=pending_sync_count,
         interrupt_kind=InterruptKind(latest_pend[1]) if latest_pend is not None else None,
         pending_interrupt_id=latest_pend[0] if latest_pend is not None else None,
         main_run_active=main_active,

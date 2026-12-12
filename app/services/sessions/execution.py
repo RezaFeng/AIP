@@ -33,6 +33,7 @@ from app.services.runs.lifecycle import RunConflictError, create_run
 from app.services.runs.streaming.bus import notify_worker_wakeup
 from app.services.sessions.service import (
     effective_session_model,
+    ensure_main_thread_idle,
     ensure_session_idle,
     get_visible_session,
     session_model_conflict,
@@ -178,7 +179,7 @@ async def create_session_run(
         raise CustomException(status_code=409, custom_code=10005, detail="智能体不可用")
     if session.archived:
         raise CustomException(status_code=409, custom_code=10005, detail="会话已归档，请先取消归档")
-    await ensure_session_idle(db, session)
+    await ensure_main_thread_idle(db, session)
     if body.expected_session_version is not None and session.version != body.expected_session_version:
         raise session_model_conflict(SessionModelReason.VERSION, "会话版本已变化，请刷新后重试", version=session.version)
 

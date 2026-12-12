@@ -1233,6 +1233,64 @@
 .session-approval-policy summary { cursor: pointer; padding-block: var(--yp-space-2); font-size: var(--yp-font-size-xs); color: var(--yp-color-text-secondary); }
 .session-approval-policy button { min-height: var(--yp-control-height); }
 
+.sessions-async-updates {
+  display: flex;
+  flex-direction: column;
+  gap: var(--yp-space-2);
+  margin-top: var(--yp-space-2);
+}
+
+.sessions-async-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--yp-space-2);
+  padding: var(--yp-space-3);
+  border-radius: var(--yp-radius-lg);
+  border: 1px solid var(--yp-color-border-subtle);
+  background: var(--yp-color-surface-subtle);
+}
+
+.sessions-async-card.is-pending {
+  border-color: var(--yp-color-border);
+  background: var(--yp-color-surface);
+}
+
+.sessions-async-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--yp-space-2);
+  flex-wrap: wrap;
+}
+
+.sessions-async-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--yp-space-2);
+  min-width: 0;
+  font-size: var(--yp-font-size-sm);
+  color: var(--yp-color-text);
+}
+
+.sessions-async-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--yp-space-1);
+}
+
+.sessions-async-card-summary {
+  font-size: var(--yp-font-size-xs);
+  color: var(--yp-color-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sessions-async-card-hint {
+  font-size: var(--yp-font-size-xs);
+  color: var(--yp-color-text-tertiary);
+}
+
 /* Responsive breakpoints */
 @media (width < 960px) {
   .sessions-surface,

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, App as AntApp, Badge, Button, Drawer, Empty, Input, Modal, Skeleton, Tag } from "antd";
-import { ArrowDown, Bot, FolderOpen, History, Menu, PanelRightOpen, Sparkles, UserRound } from "lucide-react";
+import { ArrowDown, Bot, FolderOpen, History, Menu, PanelRightOpen, Sparkles, Square, UserRound } from "lucide-react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { Message } from "@ag-ui/core";
 import {
@@ -840,6 +840,74 @@ export default function Sessions() {
     () => new Map(subagentThreads.map((item) => [item.thread_id, item])),
     [subagentThreads],
   );
+  const bgWatchersRef = useRef<Map<string, () => void>>(new Map());
+  useEffect(() => {
+    const sid = selected?.id ?? null;
+    const watchers = bgWatchersRef.current;
+    const desiredIds = new Set<string>();
+    if (sid) {
+      for (const t of subagentThreads) {
+        if (!isTerminalRunState(t.latest_state) && !streamSnapshot.subagents[t.latest_run_id]) {
+          desiredIds.add(t.latest_run_id);
+        }
+      }
+    }
+    for (const [runId, stop] of Array.from(watchers.entries())) {
+      if (!desiredIds.has(runId)) {
+        stop();
+        watchers.delete(runId);
+      }
+    }
+    if (!sid) return;
+    for (const runId of desiredIds) {
+      if (watchers.has(runId)) continue;
+      const stop = observeProcess(runId, {
+        onFrame: () => {},
+        onRun: (run) => {
+          if (isTerminalRunState(run.state)) {
+            const close = watchers.get(runId);
+            watchers.delete(runId);
+            close?.();
+            if (activeSessionIdRef.current === sid) {
+              void loadSessionContext(sid);
+            }
+          } else if (run.state === "interrupted" || run.state === "cancel_requested") {
+            if (activeSessionIdRef.current === sid) {
+              void listSessionSubagents(sid)
+                .then((threads) => {
+                  if (activeSessionIdRef.current === sid) setSubagentThreads(threads);
+                })
+                .catch(() => undefined);
+            }
+          }
+        },
+      });
+      watchers.set(runId, stop);
+    }
+  }, [selected?.id, subagentThreads, streamSnapshot.subagents, loadSessionContext]);
+
+  useEffect(() => {
+    const watchers = bgWatchersRef.current;
+    return () => {
+      for (const stop of watchers.values()) stop();
+      watchers.clear();
+    };
+  }, []);
+
+  const asyncActiveThreads = useMemo(
+    () =>
+      subagentThreads.filter(
+        (t) => !isTerminalRunState(t.latest_state) && !streamSnapshot.subagents[t.latest_run_id],
+      ),
+    [subagentThreads, streamSnapshot.subagents],
+  );
+  const asyncPendingThreads = useMemo(
+    () =>
+      subagentThreads.filter(
+        (t) => isTerminalRunState(t.latest_state) && (t.pending_main_sync_count ?? 0) > 0,
+      ),
+    [subagentThreads],
+  );
   const subagentAttentionCount = useMemo(
     () =>
       subagentThreads.filter((item) => {
@@ -1073,6 +1141,7 @@ export default function Sessions() {
                                 key={sub.id}
                                 summary={sub}
                                 userTurnCount={sub.thread_id ? (subagentThreadById.get(sub.thread_id)?.user_turn_count ?? 0) : 0}
+                                pendingSyncCount={sub.thread_id ? (subagentThreadById.get(sub.thread_id)?.pending_main_sync_count ?? 0) : 0}
                                 onOpenThread={handleOpenSubagentThread}
                               />
                             ))}
@@ -1148,6 +1217,11 @@ export default function Sessions() {
                                     ? (subagentThreadById.get(liveChild.run.thread_id)?.user_turn_count ?? 0)
                                     : 0
                                 }
+                                pendingSyncCount={
+                                  liveChild.run.thread_id
+                                    ? (subagentThreadById.get(liveChild.run.thread_id)?.pending_main_sync_count ?? 0)
+                                    : 0
+                                }
                                 onOpenThread={handleOpenSubagentThread}
                                 onRefreshParent={() => {
                                   if (selected) void loadSessionContext(selected.id);
@@ -1181,6 +1255,96 @@ export default function Sessions() {
                       />
                     </div>
                   </article>
+                )}
+
+                {(asyncActiveThreads.length > 0 || asyncPendingThreads.length > 0) && (
+                  <section className="sessions-async-updates" aria-label="子代理后台与最新进展">
+                    {asyncActiveThreads.map((item) => {
+                      const title = item.display_name || item.agent_name || "后台子代理";
+                      return (
+                        <div key={`bg-active-${item.thread_id}`} className="sessions-async-card is-running">
+                          <div className="sessions-async-card-head">
+                            <span className="sessions-async-card-title">
+                              <Bot size={14} aria-hidden />
+                              <strong>{title}</strong>
+                              <Tag color="cyan" style={{ marginInlineEnd: 0 }}>后台运行中</Tag>
+                              <Tag color="processing" style={{ marginInlineEnd: 0 }}>
+                                {runStateLabel(item.latest_state, item.interrupt_kind)}
+                              </Tag>
+                            </span>
+                            <span className="sessions-async-card-actions">
+                              <Button
+                                type="text"
+                                size="small"
+                                icon={<PanelRightOpen size={13} aria-hidden />}
+                                onClick={() => handleOpenSubagentThread(item.thread_id)}
+                              >
+                                查看过程
+                              </Button>
+                              <Button
+                                type="text"
+                                danger
+                                size="small"
+                                icon={<Square size={12} aria-hidden />}
+                                disabled={item.latest_state === "cancel_requested"}
+                                onClick={() => {
+                                  void cancelRun(item.latest_run_id)
+                                    .then(() => {
+                                      if (selected) void loadSessionContext(selected.id);
+                                    })
+                                    .catch((err) => {
+                                      message.error(err instanceof Error ? err.message : "停止后台子代理失败");
+                                    });
+                                }}
+                              >
+                                {item.latest_state === "cancel_requested" ? "取消中" : "停止"}
+                              </Button>
+                            </span>
+                          </div>
+                          <div className="sessions-async-card-hint">
+                            正在后台独立执行，你可以继续在下方主对话提问；完成后结果与交付物将自动同步。
+                          </div>
+                        </div>
+                      );
+                    })}
+                    {asyncPendingThreads.map((item) => {
+                      const title = item.display_name || item.agent_name || "子代理";
+                      const syncCount = item.pending_main_sync_count ?? 0;
+                      const summaryLine = (item.latest_answer || "").replace(/\s+/g, " ").trim();
+                      return (
+                        <div key={`bg-pending-${item.thread_id}`} className="sessions-async-card is-pending">
+                          <div className="sessions-async-card-head">
+                            <span className="sessions-async-card-title">
+                              <Bot size={14} aria-hidden />
+                              <strong>{title}</strong>
+                              <Tag color="gold" style={{ marginInlineEnd: 0 }}>
+                                有 {syncCount} 轮新更新 · 待主控读取
+                              </Tag>
+                            </span>
+                            <Button
+                              type="text"
+                              size="small"
+                              icon={<PanelRightOpen size={13} aria-hidden />}
+                              onClick={() => handleOpenSubagentThread(item.thread_id)}
+                            >
+                              查看详情
+                            </Button>
+                          </div>
+                          {summaryLine && (
+                            <div className="sessions-async-card-summary" title={summaryLine}>
+                              {summaryLine}
+                            </div>
+                          )}
+                          {item.latest_deliverables && item.latest_deliverables.length > 0 && (
+                            <MessageFiles files={item.latest_deliverables} generated />
+                          )}
+                          <div className="sessions-async-card-hint">
+                            后续主对话将自动基于此最新结果继续
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </section>
                 )}
               </div>
             )}

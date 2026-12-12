@@ -2,11 +2,12 @@ from collections.abc import Sequence
 from contextlib import suppress
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
+from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunState, SessionModelReason
@@ -220,6 +221,7 @@ async def get_visible_session(
 
 
 async def ensure_session_idle(db: AsyncSession, session: AgentSession) -> None:
+    """整会话级空闲校验：用于归档、删除会话与切换模型，要求主运行与全部子代理均已终态。"""
     active = await db.scalar(
         select(AgentRun.id)
         .where(AgentRun.session_id == session.id, AgentRun.state.not_in(TERMINAL_STATES))
@@ -227,6 +229,31 @@ async def ensure_session_idle(db: AsyncSession, session: AgentSession) -> None:
     )
     if active is not None:
         raise session_model_conflict(SessionModelReason.BUSY, "会话仍有未结束的运行，请等待本轮结束后操作")
+
+
+async def ensure_main_thread_idle(db: AsyncSession, session: AgentSession) -> None:
+    """主对话提交并发边界校验：仅拦截主运行并发及 shared 共享可写子代理并发，放行 isolated/readonly 后台子代理。
+
+    并发边界说明：
+    1. 主线程自身同时最多 1 笔活动主运行（由 parent_run_id IS NULL 校验 + active_thread_id 唯一约束双保险）；
+    2. 若会话存在正在运行的 shared 共享可写工作区子代理，拒绝主运行启动以避免共享 /workspace 写竞争；
+    3. isolated / readonly 后台子代理拥有独立沙箱或只读权限，不阻塞主对话继续多轮交互。
+    """
+    active = await db.scalar(
+        select(AgentRun.id)
+        .where(
+            AgentRun.session_id == session.id,
+            AgentRun.is_deleted == 0,
+            AgentRun.state.not_in(TERMINAL_STATES),
+            or_(
+                AgentRun.parent_run_id.is_(None),
+                AgentRun.workspace_mode == AgentWorkspaceMode.SHARED.value,
+            ),
+        )
+        .limit(1)
+    )
+    if active is not None:
+        raise session_model_conflict(SessionModelReason.BUSY, "当前主对话或共享工作区子代理仍在执行中，请等待本轮结束后发送")
 
 
 async def lock_branch_source(db: AsyncSession, session: AgentSession) -> None:
