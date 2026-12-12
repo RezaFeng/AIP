@@ -9,6 +9,7 @@ import httpx
 from jsonschema import Draft202012Validator
 from loguru import logger
 from pydantic import ValidationError as PydanticValidationError
+from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import BinaryContent
 from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
@@ -19,7 +20,7 @@ from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
-from app.core.enums.run import InterruptKind, RunCallFailure, RunCallKind
+from app.core.enums.run import RunCallFailure, RunCallKind
 from app.core.enums.tool import ToolEffect, ToolFeedbackFailure, ToolKind, ToolLeaseKind
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.core.redaction import DEFAULT_REDACT_PLACEHOLDER, is_sensitive_key, redact_value
@@ -184,8 +185,11 @@ def summarize_tool_call_activity(
     elif tool_name == "run_skill_script":
         script = _basename_label(args.get("script") or args.get("script_name") or args.get("path"), 36)
         summary = f"运行技能脚本 {script}" if script else "运行技能脚本"
-    elif tool_name == "tool_search":
-        query = _short_label(args.get("query"), 36)
+    elif tool_name in ("tool_search", "search_tools"):
+        raw_query = args.get("query")
+        if not raw_query and isinstance(args.get("queries"), list):
+            raw_query = " ".join(str(q) for q in args["queries"] if isinstance(q, str) and q.strip())
+        query = _short_label(raw_query, 36)
         summary = f"检索可用工具「{query}」" if query else "检索可用工具"
     elif tool_name == "delegate_to_agent":
         tasks = args.get("tasks")
@@ -247,50 +251,28 @@ def effective_tool_timeout(
 MAX_ARGUMENT_ISSUES = 8
 
 
-class ToolFeedbackError(Exception):
-    """可安全反馈给模型以自我修正或告知原因的受控工具异常。"""
-
+class RemoteToolError(ModelRetry):
     def __init__(self, message: str = "", *, failure_code: RunCallFailure | None = None) -> None:
         super().__init__(message)
         self.failure_code = failure_code
 
 
-class DeferredToolCallSignal(Exception):
-    """非重放延迟工具挂起信号（用于 ask_user 与 subagent delegation），由 Harness 原子落盘中断并在恢复时直接注入结果。"""
-
-    def __init__(
-        self,
-        kind: InterruptKind,
-        payload: dict[str, Any],
-        *,
-        tool_call_id: str | None = None,
-        tool_name: str | None = None,
-        interrupt_id: str | None = None,
-    ) -> None:
-        super().__init__(f"deferred_tool_call:{kind.value}")
-        self.kind = kind
-        self.payload = dict(payload)
-        self.tool_call_id = tool_call_id
-        self.tool_name = tool_name
-        self.interrupt_id = interrupt_id
-
-
-class RemoteToolError(ToolFeedbackError):
-    def __init__(self, message: str = "", *, failure_code: RunCallFailure | None = None) -> None:
-        super().__init__(message, failure_code=failure_code)
-
-
-class RemoteCallTimeoutError(ToolFeedbackError):
+class RemoteCallTimeoutError(ModelRetry):
     def __init__(self, message: str = "", *, failure_code: RunCallFailure = RunCallFailure.TIMEOUT) -> None:
-        super().__init__(message, failure_code=failure_code)
+        super().__init__(message)
+        self.failure_code = failure_code
 
 
-class ScriptInputToolError(ToolFeedbackError):
-    pass
+class ScriptInputToolError(ModelRetry):
+    def __init__(self, message: str = "", *, failure_code: RunCallFailure | None = None) -> None:
+        super().__init__(message)
+        self.failure_code = failure_code
 
 
-class ToolArgumentsError(ToolFeedbackError):
-    pass
+class ToolArgumentsError(ModelRetry):
+    def __init__(self, message: str = "", *, failure_code: RunCallFailure | None = None) -> None:
+        super().__init__(message)
+        self.failure_code = failure_code
 
 
 def format_pydantic_validation_error(exc: PydanticValidationError) -> ToolArgumentsError:
@@ -428,8 +410,8 @@ def tool_exception_failure(error: BaseException) -> RunCallFailure:
         return RunCallFailure.INVALID_ARGUMENTS
     if isinstance(error, ScriptInputToolError):
         return RunCallFailure.INPUT_REJECTED
-    if isinstance(error, ToolFeedbackError):
-        return tool_result_failure(str(error))
+    if isinstance(error, ModelRetry):
+        return tool_result_failure(error.message)
     if isinstance(error, SandboxExecutionError):
         return error.failure_code
     if isinstance(error, SandboxConfigurationError):

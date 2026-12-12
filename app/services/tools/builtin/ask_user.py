@@ -1,20 +1,20 @@
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from pydantic_ai.exceptions import CallDeferred
+from pydantic_ai.tools import Tool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import InterruptKind, RunCallKind
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.models.run import AgentRun
 from app.schemas.ask_user import ASK_USER_TOOL_NAME, AskUserQuestionIn
-from app.services.tools.execution import DeferredToolCallSignal
 from app.services.tools.registry import (
-    BoundTool,
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
-    make_bound_tool,
+    make_native_tool,
     register_deferred_resume_formatter,
     supports_tools,
 )
@@ -49,15 +49,18 @@ def register_ask_user_resume_formatter() -> None:
     register_deferred_resume_formatter(InterruptKind.USER_QUESTION, format_ask_user_resume_result)
 
 
-def ask_user_tool(context: ToolContext) -> BoundTool:
+def ask_user_tool(context: ToolContext) -> Tool[Any]:
     async def ask_user(_ctx: ToolContext, args: dict[str, Any]) -> str:
         parsed = AskUserQuestionIn.model_validate(args)
-        raise DeferredToolCallSignal(
-            kind=InterruptKind.USER_QUESTION,
-            payload=parsed.model_dump(mode="json"),
+        raise CallDeferred(
+            metadata={
+                "interrupt_kind": InterruptKind.USER_QUESTION.value,
+                "payload": parsed.model_dump(mode="json"),
+            },
+            kind="question",
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name=ASK_USER_TOOL_NAME,
         description=(
             "在运行中途向用户提出单题 2–6 个选项的选择题，挂起当前运行并等待用户确认后继续。\n"

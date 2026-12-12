@@ -13,6 +13,7 @@ from jsonschema import Draft202012Validator, ValidationError
 from jsonschema.exceptions import SchemaError
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
+from pydantic_ai.tools import Tool
 from sqlalchemy import delete, func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -51,7 +52,6 @@ from app.services.tools.execution import (
     validate_tool_arguments,
 )
 from app.services.tools.registry import (
-    BoundTool,
     InvocationAuditTarget,
     ToolCallAuthResult,
     ToolCatalogEntry,
@@ -60,7 +60,7 @@ from app.services.tools.registry import (
     ToolSourceContext,
     ToolSpec,
     list_builtin_tools,
-    make_bound_tool,
+    make_native_tool,
 )
 from app.services.sandbox.script_runner import (
     SandboxConfigurationError,
@@ -708,8 +708,8 @@ class ScriptToolSource:
                 _name: str = tool_name,
                 _description: str = description,
                 _schema: dict = schema,
-            ) -> BoundTool:
-                return make_bound_tool(
+            ) -> Tool[Any]:
+                return make_native_tool(
                     name=_name,
                     description=_description,
                     handler=_runner,

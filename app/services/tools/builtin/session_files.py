@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.tools import Tool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.agent import AgentWorkspaceMode
@@ -31,14 +33,12 @@ from app.services.artifacts.codecs import (
 from app.services.artifacts.derived import read_paginated_text
 from app.services.artifacts.store import stage_generated_artifact, withdraw_pending_artifact
 from app.services.sandbox.contract import validate_sandbox_relpath
-from app.services.tools.execution import ToolFeedbackError
 from app.services.tools.registry import (
-    BoundTool,
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
-    make_bound_tool,
+    make_native_tool,
     supports_tools,
 )
 
@@ -120,7 +120,7 @@ async def _resolve_active_run(db: AsyncSession, context: ToolContext) -> AgentRu
     return await context.require_active(db, enabled=lambda current: current.id == context.run_id)
 
 
-def list_session_files_tool(context: ToolContext) -> BoundTool:
+def list_session_files_tool(context: ToolContext) -> Tool[Any]:
     async def list_session_files(ctx: ToolContext, _args: dict[str, Any]) -> str:
         async with ctx.sessions() as db:
             run = await _resolve_active_run(db, ctx)
@@ -139,7 +139,7 @@ def list_session_files_tool(context: ToolContext) -> BoundTool:
             ensure_ascii=False,
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name="list_session_files",
         description=(
             "列出本会话及已授权工作区协作步骤内可用的用户上传附件与已生成交付物清单，返回各文件的 artifact_id、filename、media_type、origin 与 byte_size。\n"
@@ -153,19 +153,19 @@ def list_session_files_tool(context: ToolContext) -> BoundTool:
     )
 
 
-def read_session_file_tool(context: ToolContext) -> BoundTool:
+def read_session_file_tool(context: ToolContext) -> Tool[Any]:
     async def read_session_file(ctx: ToolContext, args: dict[str, Any]) -> str:
         artifact_id: str = args["artifact_id"]
         offset: int = args["offset"]
         max_chars: int = args["max_chars"]
         if type(offset) is not int or offset < 0 or type(max_chars) is not int or not 1 <= max_chars <= 16000:
-            raise ToolFeedbackError("offset 须为非负整数且 max_chars 须在 1 至 16000 之间")
+            raise ModelRetry("offset 须为非负整数且 max_chars 须在 1 至 16000 之间")
         artifact_settings = ctx.settings.artifact if hasattr(ctx, "settings") else ArtifactStorageSettings()
         async with ctx.sessions() as db:
             run = await _resolve_active_run(db, ctx)
             item = await find_readable_session_file(db, run, ctx.owner_id, artifact_id, settings=artifact_settings)
             if item is None:
-                raise ToolFeedbackError(
+                raise ModelRetry(
                     json.dumps(
                         {
                             "error": ToolFeedbackFailure.GENERATED_ARTIFACT_UNAVAILABLE,
@@ -191,10 +191,10 @@ def read_session_file_tool(context: ToolContext) -> BoundTool:
                 settings=artifact_settings,
             )
         except ArtifactValidationError as exc:
-            raise ToolFeedbackError(str(exc)) from None
+            raise ModelRetry(str(exc)) from None
         except ValueError as exc:
             if "偏移" in str(exc):
-                raise ToolFeedbackError("offset 超出文件总字符长度，请先调用不大于总长度的偏移量") from None
+                raise ModelRetry("offset 超出文件总字符长度，请先调用不大于总长度的偏移量") from None
             raise ValueError("文件不可读取") from None
         except Exception:
             raise ValueError("文件不可读取") from None
@@ -233,7 +233,7 @@ def read_session_file_tool(context: ToolContext) -> BoundTool:
                 payload["warnings"] = list(sliced.warnings)
         return json.dumps(payload, ensure_ascii=False)
 
-    return make_bound_tool(
+    return make_native_tool(
         name="read_session_file",
         description=(
             "按字符偏移分页读取 list_session_files 或上下文元信息提供的上传附件或已生成交付物文本正文（支持 UTF-8 文本及常见 Office/PDF 文档正文抽取）。\n"
@@ -247,7 +247,7 @@ def read_session_file_tool(context: ToolContext) -> BoundTool:
     )
 
 
-def publish_workspace_file_tool(context: ToolContext) -> BoundTool:
+def publish_workspace_file_tool(context: ToolContext) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def publish_workspace_file(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -259,7 +259,7 @@ def publish_workspace_file_tool(context: ToolContext) -> BoundTool:
         active_manager = ctx.sandbox_manager if ctx.sandbox_manager is not None else manager
         cleaned = path.strip() if isinstance(path, str) else ""
         if not cleaned:
-            raise ToolFeedbackError("path 不能为空")
+            raise ModelRetry("path 不能为空")
         if cleaned.startswith("/workspace/"):
             cleaned = cleaned.removeprefix("/workspace/")
 
@@ -268,17 +268,17 @@ def publish_workspace_file_tool(context: ToolContext) -> BoundTool:
         try:
             rel_posix = validate_sandbox_relpath(cleaned)
         except ValueError as exc:
-            raise ToolFeedbackError(str(exc)) from None
+            raise ModelRetry(str(exc)) from None
         handle = await active_manager.acquire_for_run(ctx.sessions, run, active_settings)
         source_path = f"/workspace/{rel_posix}"
         default_name = Path(rel_posix).name
         try:
             data = await handle.instance.read_file(rel_posix)
         except FileNotFoundError:
-            raise ToolFeedbackError(f"工作区文件不存在：{rel_posix}") from None
+            raise ModelRetry(f"工作区文件不存在：{rel_posix}") from None
 
         if len(data) == 0 or len(data) > MAX_GENERATED_FILE_BYTES:
-            raise ToolFeedbackError(f"待发布文件为空或超过 {MAX_GENERATED_FILE_BYTES} 字节限制：{source_path}")
+            raise ModelRetry(f"待发布文件为空或超过 {MAX_GENERATED_FILE_BYTES} 字节限制：{source_path}")
 
         if filename is not None:
             clean_name = filename.strip() if isinstance(filename, str) else ""
@@ -290,7 +290,7 @@ def publish_workspace_file_tool(context: ToolContext) -> BoundTool:
                 or Path(clean_name).name != clean_name
                 or clean_name in {".", ".."}
             ):
-                raise ToolFeedbackError("filename 必须是单级合法文件名，不能包含路径分隔符")
+                raise ModelRetry("filename 必须是单级合法文件名，不能包含路径分隔符")
         else:
             clean_name = default_name
 
@@ -310,7 +310,7 @@ def publish_workspace_file_tool(context: ToolContext) -> BoundTool:
                 redis_enabled=active_settings.run.redis_enabled,
             )
         except ArtifactValidationError as exc:
-            raise ToolFeedbackError(str(exc)) from None
+            raise ModelRetry(str(exc)) from None
 
         return json.dumps(
             {
@@ -325,7 +325,7 @@ def publish_workspace_file_tool(context: ToolContext) -> BoundTool:
             ensure_ascii=False,
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name="publish_workspace_file",
         description=(
             "将沙箱 /workspace 中已存在的文本或二进制文件发布为正式交付物或跨成员内部交接产物（全局唯一交付发布入口，暂存为 PENDING 并在本轮完成后固化）。\n"
@@ -341,13 +341,13 @@ def publish_workspace_file_tool(context: ToolContext) -> BoundTool:
     )
 
 
-def delete_session_file_tool(context: ToolContext) -> BoundTool:
+def delete_session_file_tool(context: ToolContext) -> Tool[Any]:
     async def delete_session_file(ctx: ToolContext, args: dict[str, Any]) -> str:
         artifact_id: str = args["artifact_id"]
         active_settings = getattr(ctx, "settings", None) or AppSettings()
         clean_id = artifact_id.strip() if isinstance(artifact_id, str) else ""
         if not clean_id:
-            raise ToolFeedbackError("artifact_id 不能为空")
+            raise ModelRetry("artifact_id 不能为空")
         storage_key: str | None = None
         filename = ""
         async with ctx.sessions.begin() as db:
@@ -355,7 +355,7 @@ def delete_session_file_tool(context: ToolContext) -> BoundTool:
             try:
                 filename, storage_key = await withdraw_pending_artifact(db, ctx.run_id, ctx.owner_id, clean_id)
             except ArtifactNotFoundError as exc:
-                raise ToolFeedbackError(str(exc)) from None
+                raise ModelRetry(str(exc)) from None
         if storage_key:
             with suppress(OSError, ValueError):
                 await delete_blob(artifact_root(active_settings.artifact), storage_key, settings=active_settings.artifact)
@@ -368,7 +368,7 @@ def delete_session_file_tool(context: ToolContext) -> BoundTool:
             ensure_ascii=False,
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name="delete_session_file",
         description=(
             "按 artifact_id 撤回本轮已暂存但尚未随终态固化的待发布生成交付卡片（仅限本轮 PENDING 状态生成产物）。\n"

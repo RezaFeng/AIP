@@ -4,6 +4,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from pydantic import BaseModel, Field
+from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.tools import Tool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
@@ -17,14 +19,13 @@ from app.services.sandbox.contract import (
     validate_sandbox_relpath,
 )
 from app.services.sandbox.sessions import SandboxSessionManager
-from app.services.tools.execution import ToolFeedbackError, effective_tool_timeout
+from app.services.tools.execution import effective_tool_timeout
 from app.services.tools.registry import (
-    BoundTool,
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
-    make_bound_tool,
+    make_native_tool,
     supports_tools,
 )
 
@@ -80,14 +81,14 @@ async def run_sandbox_execution(
             extra_input_ids=extra_input_ids,
         )
     except ValueError as exc:
-        raise ToolFeedbackError(str(exc)) from None
+        raise ModelRetry(str(exc)) from None
 
     before_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
     try:
         async with asyncio.timeout(timeout_seconds + 5):
             execution = await runner(handle.instance, timeout_seconds)
     except ValueError as exc:
-        raise ToolFeedbackError(str(exc)) from None
+        raise ModelRetry(str(exc)) from None
     after_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
     workspace_changed_files = sorted(
         rel_path
@@ -136,7 +137,7 @@ class _ExecuteBashArgs(BaseModel):
     )
 
 
-def code_execution_tool(context: ToolContext) -> BoundTool:
+def code_execution_tool(context: ToolContext) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def execute_python(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -147,7 +148,7 @@ def code_execution_tool(context: ToolContext) -> BoundTool:
         try:
             extra_ids = normalize_extra_input_ids(input_artifact_ids)
         except ValueError as exc:
-            raise ToolFeedbackError(str(exc)) from None
+            raise ModelRetry(str(exc)) from None
         return await run_sandbox_execution(
             ctx,
             active_manager,
@@ -157,7 +158,7 @@ def code_execution_tool(context: ToolContext) -> BoundTool:
             extra_input_ids=extra_ids,
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name="execute_python",
         description=(
             "在当前会话专属的无外网沙箱中执行 Python 代码（工作目录 /workspace）。\n"
@@ -191,7 +192,7 @@ def _normalize_bash_cwd(cwd: str) -> str:
     raise ValueError("cwd 必须位于 /workspace 目录内")
 
 
-def bash_execution_tool(context: ToolContext) -> BoundTool:
+def bash_execution_tool(context: ToolContext) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def execute_bash(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -201,17 +202,17 @@ def bash_execution_tool(context: ToolContext) -> BoundTool:
         active_settings = getattr(ctx, "settings", None) or AppSettings()
         active_manager = ctx.sandbox_manager if ctx.sandbox_manager is not None else manager
         if not isinstance(command, str) or not command.strip():
-            raise ToolFeedbackError("待执行的 Bash 命令不能为空")
+            raise ModelRetry("待执行的 Bash 命令不能为空")
         if len(command.encode("utf-8")) > MAX_COMMAND_BYTES:
-            raise ToolFeedbackError("Bash 命令不能超过 16 KiB")
+            raise ModelRetry("Bash 命令不能超过 16 KiB")
         try:
             extra_ids = normalize_extra_input_ids(input_artifact_ids)
         except ValueError as exc:
-            raise ToolFeedbackError(str(exc)) from None
+            raise ModelRetry(str(exc)) from None
         try:
             clean_cwd = _normalize_bash_cwd(cwd)
         except ValueError as exc:
-            raise ToolFeedbackError(str(exc)) from None
+            raise ModelRetry(str(exc)) from None
         return await run_sandbox_execution(
             ctx,
             active_manager,
@@ -221,7 +222,7 @@ def bash_execution_tool(context: ToolContext) -> BoundTool:
             extra_input_ids=extra_ids,
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name="execute_bash",
         description=(
             "在当前会话沙箱中执行非交互式 Bash 命令（默认工作目录 /workspace，无外网访问）。\n"

@@ -5,7 +5,9 @@ import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import BinaryContent
+from pydantic_ai.tools import Tool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.model import ModelCapability
@@ -30,14 +32,12 @@ from app.services.sandbox.grep_kernel import (
 )
 from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.tools.builtin.session_files import has_workspace_file_access, is_readonly_workspace_run
-from app.services.tools.execution import ToolFeedbackError
 from app.services.tools.registry import (
-    BoundTool,
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
-    make_bound_tool,
+    make_native_tool,
 )
 
 
@@ -84,13 +84,13 @@ def _is_skills_path(raw_path: str) -> bool:
 
 def _resolve_writable_relpath(raw_path: str) -> str:
     if _is_input_path(raw_path):
-        raise ToolFeedbackError(READONLY_INPUT_ERROR)
+        raise ModelRetry(READONLY_INPUT_ERROR)
     if _is_skills_path(raw_path):
-        raise ToolFeedbackError(READONLY_SKILLS_ERROR)
+        raise ModelRetry(READONLY_SKILLS_ERROR)
     try:
         return normalize_workspace_relpath(raw_path)
     except ValueError as exc:
-        raise ToolFeedbackError(str(exc)) from None
+        raise ModelRetry(str(exc)) from None
 
 
 def _resolve_readable_target(raw_path: str, *, allow_root: bool) -> tuple[Literal["workspace", "input", "skills"], str]:
@@ -101,7 +101,7 @@ def _resolve_readable_target(raw_path: str, *, allow_root: bool) -> tuple[Litera
             return "skills", normalize_skill_relpath(raw_path, allow_root=allow_root)
         return "workspace", normalize_workspace_relpath(raw_path, allow_root=allow_root)
     except ValueError as exc:
-        raise ToolFeedbackError(str(exc)) from None
+        raise ModelRetry(str(exc)) from None
 
 
 async def _acquire_workspace_run_and_instance(
@@ -227,7 +227,7 @@ class _MoveWorkspaceFileArgs(BaseModel):
     overwrite: bool = Field(default=False, description="为 True 时允许覆盖已存在的目标文件；为 False（默认）时目标已存在则拒绝")
 
 
-def write_workspace_file_tool(context: ToolContext) -> BoundTool:
+def write_workspace_file_tool(context: ToolContext) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def write_workspace_file(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -238,15 +238,15 @@ def write_workspace_file_tool(context: ToolContext) -> BoundTool:
         active_manager = ctx.sandbox_manager if ctx.sandbox_manager is not None else manager
         rel_posix = _resolve_writable_relpath(path)
         if not isinstance(content, str) or not content:
-            raise ToolFeedbackError("content 不能为空")
+            raise ModelRetry("content 不能为空")
         data = content.encode("utf-8")
         if len(data) > MAX_WORKSPACE_TEXT_BYTES:
-            raise ToolFeedbackError(f"单次写入内容不能超过 {MAX_WORKSPACE_TEXT_BYTES} 字节")
+            raise ModelRetry(f"单次写入内容不能超过 {MAX_WORKSPACE_TEXT_BYTES} 字节")
         instance = await acquire_workspace_instance(ctx, active_manager, active_settings)
         try:
             byte_size = await instance.write_file(rel_posix, data, append=bool(append))
         except ValueError as exc:
-            raise ToolFeedbackError(str(exc)) from None
+            raise ModelRetry(str(exc)) from None
         latest_bytes = data
         if append:
             try:
@@ -279,7 +279,7 @@ def write_workspace_file_tool(context: ToolContext) -> BoundTool:
             payload["refreshed_deliverables"] = refreshed
         return json.dumps(payload, ensure_ascii=False)
 
-    return make_bound_tool(
+    return make_native_tool(
         name="write_workspace_file",
         description=(
             "在会话持久化工作区 /workspace 中创建、覆写或追加 UTF-8 文本文件（自动创建子目录，拒绝写入只读 /input 与 /skills），返回路径、字节大小与总行数。\n"
@@ -296,7 +296,7 @@ def write_workspace_file_tool(context: ToolContext) -> BoundTool:
     )
 
 
-def edit_workspace_file_tool(context: ToolContext) -> BoundTool:
+def edit_workspace_file_tool(context: ToolContext) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def edit_workspace_file(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -312,11 +312,11 @@ def edit_workspace_file_tool(context: ToolContext) -> BoundTool:
         normalized_edits: list[WorkspaceEditItem] = []
         if is_batch:
             if old_text is not None or new_text is not None:
-                raise ToolFeedbackError("请仅选择单次替换（old_text/new_text）或批量替换（edits）之一，勿同时传入")
+                raise ModelRetry("请仅选择单次替换（old_text/new_text）或批量替换（edits）之一，勿同时传入")
             if not isinstance(edits, list) or len(edits) == 0:
-                raise ToolFeedbackError("edits 不能为空列表")
+                raise ModelRetry("edits 不能为空列表")
             if len(edits) > MAX_WORKSPACE_EDIT_ITEMS:
-                raise ToolFeedbackError(f"edits 最多包含 {MAX_WORKSPACE_EDIT_ITEMS} 项")
+                raise ModelRetry(f"edits 最多包含 {MAX_WORKSPACE_EDIT_ITEMS} 项")
             for idx, item in enumerate(edits, start=1):
                 if isinstance(item, WorkspaceEditItem):
                     parsed_item = item
@@ -324,21 +324,21 @@ def edit_workspace_file_tool(context: ToolContext) -> BoundTool:
                     try:
                         parsed_item = WorkspaceEditItem.model_validate(item)
                     except Exception as exc:
-                        raise ToolFeedbackError(f"第 {idx} 项编辑参数无效：{exc}") from None
+                        raise ModelRetry(f"第 {idx} 项编辑参数无效：{exc}") from None
                 else:
-                    raise ToolFeedbackError(f"第 {idx} 项编辑参数无效")
+                    raise ModelRetry(f"第 {idx} 项编辑参数无效")
                 if not parsed_item.old_text:
-                    raise ToolFeedbackError(f"第 {idx} 项编辑失败：old_text 不能为空")
+                    raise ModelRetry(f"第 {idx} 项编辑失败：old_text 不能为空")
                 if parsed_item.old_text == parsed_item.new_text:
-                    raise ToolFeedbackError(f"第 {idx} 项编辑失败：new_text 与 old_text 相同，无需修改")
+                    raise ModelRetry(f"第 {idx} 项编辑失败：new_text 与 old_text 相同，无需修改")
                 normalized_edits.append(parsed_item)
         else:
             if not isinstance(old_text, str) or not old_text:
-                raise ToolFeedbackError("old_text 不能为空")
+                raise ModelRetry("old_text 不能为空")
             if not isinstance(new_text, str):
-                raise ToolFeedbackError("new_text 必须为字符串")
+                raise ModelRetry("new_text 必须为字符串")
             if old_text == new_text:
-                raise ToolFeedbackError("new_text 与 old_text 相同，无需修改")
+                raise ModelRetry("new_text 与 old_text 相同，无需修改")
             normalized_edits.append(
                 WorkspaceEditItem(old_text=old_text, new_text=new_text, replace_all=bool(replace_all))
             )
@@ -347,11 +347,11 @@ def edit_workspace_file_tool(context: ToolContext) -> BoundTool:
         try:
             raw = await instance.read_file(rel_posix)
         except FileNotFoundError:
-            raise ToolFeedbackError(f"工作区文件不存在：{rel_posix}") from None
+            raise ModelRetry(f"工作区文件不存在：{rel_posix}") from None
         if len(raw) > MAX_WORKSPACE_TEXT_BYTES:
-            raise ToolFeedbackError("该文件体积过大，请通过 execute_python 处理")
+            raise ModelRetry("该文件体积过大，请通过 execute_python 处理")
         if is_binary_bytes(raw):
-            raise ToolFeedbackError("该文件为二进制格式，无法作为纯文本编辑，请通过 execute_python 处理")
+            raise ModelRetry("该文件为二进制格式，无法作为纯文本编辑，请通过 execute_python 处理")
 
         current = raw.decode("utf-8", errors="replace")
         uses_crlf = "\r\n" in current and all("\r\n" not in item.old_text for item in normalized_edits)
@@ -370,13 +370,13 @@ def edit_workspace_file_tool(context: ToolContext) -> BoundTool:
                 if old_lines and any(_LINE_PREFIX_RE.match(line) for line in old_lines):
                     stripped_old = "".join(_LINE_PREFIX_RE.sub("", line, count=1) for line in old_lines)
                     if stripped_old != working_old and working.count(stripped_old) > 0:
-                        raise ToolFeedbackError(
+                        raise ModelRetry(
                             f"{err_prefix}未在文件中找到匹配的 old_text；检测到传入内容包含 read_workspace_file 的行号前缀（'行号\\t'），"
                             "请去掉行号前缀仅保留纯原文后重试"
                         )
-                raise ToolFeedbackError(f"{err_prefix}未在文件中找到匹配的 old_text，请先用 read_workspace_file 核对原文")
+                raise ModelRetry(f"{err_prefix}未在文件中找到匹配的 old_text，请先用 read_workspace_file 核对原文")
             if occurrences > 1 and not item.replace_all:
-                raise ToolFeedbackError(
+                raise ModelRetry(
                     f"{err_prefix}old_text 在文件中出现 {occurrences} 次，请补充上下文使其唯一或设 replace_all=True"
                 )
 
@@ -437,11 +437,11 @@ def edit_workspace_file_tool(context: ToolContext) -> BoundTool:
         final_text = working.replace("\n", "\r\n") if uses_crlf else working
         updated_bytes = final_text.encode("utf-8")
         if len(updated_bytes) > MAX_WORKSPACE_TEXT_BYTES:
-            raise ToolFeedbackError(f"单个工作区文本文件不能超过 {MAX_WORKSPACE_TEXT_BYTES} 字节")
+            raise ModelRetry(f"单个工作区文本文件不能超过 {MAX_WORKSPACE_TEXT_BYTES} 字节")
         try:
             byte_size = await instance.write_file(rel_posix, updated_bytes, append=False)
         except ValueError as exc:
-            raise ToolFeedbackError(str(exc)) from None
+            raise ModelRetry(str(exc)) from None
         refreshed = await sync_pending_workspace_artifacts(
             ctx.sessions,
             ctx.run_id,
@@ -467,7 +467,7 @@ def edit_workspace_file_tool(context: ToolContext) -> BoundTool:
             payload["refreshed_deliverables"] = refreshed
         return json.dumps(payload, ensure_ascii=False)
 
-    return make_bound_tool(
+    return make_native_tool(
         name="edit_workspace_file",
         description=(
             "对 /workspace 中已有 UTF-8 文本文件执行单次或批量原子精确字符串替换（拒绝修改只读 /input 与 /skills），"
@@ -483,7 +483,7 @@ def edit_workspace_file_tool(context: ToolContext) -> BoundTool:
     )
 
 
-def read_workspace_file_tool(context: ToolContext) -> BoundTool:
+def read_workspace_file_tool(context: ToolContext) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def read_workspace_file(ctx: ToolContext, args: dict[str, Any]) -> str | list[str | BinaryContent]:
@@ -493,7 +493,7 @@ def read_workspace_file_tool(context: ToolContext) -> BoundTool:
         active_settings = getattr(ctx, "settings", None) or AppSettings()
         active_manager = ctx.sandbox_manager if ctx.sandbox_manager is not None else manager
         if type(start_line) is not int or start_line < 1 or type(max_lines) is not int or not 1 <= max_lines <= MAX_READ_LINES_LIMIT:
-            raise ToolFeedbackError(f"start_line 须为不小于 1 的整数且 max_lines 须在 1 至 {MAX_READ_LINES_LIMIT} 之间")
+            raise ModelRetry(f"start_line 须为不小于 1 的整数且 max_lines 须在 1 至 {MAX_READ_LINES_LIMIT} 之间")
         root, rel_posix = _resolve_readable_target(path, allow_root=False)
         run, instance = await _acquire_workspace_run_and_instance(ctx, active_manager, active_settings)
         root_prefix = "/input" if root == "input" else "/skills" if root == "skills" else "/workspace"
@@ -513,16 +513,16 @@ def read_workspace_file_tool(context: ToolContext) -> BoundTool:
                 missing_label = f"技能文件不存在：{full_path}"
             else:
                 missing_label = f"工作区文件不存在：{rel_posix}"
-            raise ToolFeedbackError(missing_label) from None
+            raise ModelRetry(missing_label) from None
         except ValueError as exc:
-            raise ToolFeedbackError(str(exc)) from None
+            raise ModelRetry(str(exc)) from None
 
         image_mime = _IMAGE_MIME_BY_SUFFIX.get(Path(rel_posix).suffix.lower())
         if image_mime is not None:
             if len(raw) == 0:
-                raise ToolFeedbackError("图片文件为空，无法查看")
+                raise ModelRetry("图片文件为空，无法查看")
             if len(raw) > MAX_WORKSPACE_IMAGE_BYTES:
-                raise ToolFeedbackError(f"图片文件超过 {MAX_WORKSPACE_IMAGE_BYTES} 字节直接查看上限，请改用 execute_python 处理")
+                raise ModelRetry(f"图片文件超过 {MAX_WORKSPACE_IMAGE_BYTES} 字节直接查看上限，请改用 execute_python 处理")
             explicit_vision = getattr(ctx, "supports_vision", None)
             if explicit_vision is not None:
                 supports_vision = bool(explicit_vision)
@@ -538,7 +538,7 @@ def read_workspace_file_tool(context: ToolContext) -> BoundTool:
                         and ModelCapability.VISION in (model.verified_capabilities or [])
                     )
             if not supports_vision:
-                raise ToolFeedbackError(NO_VISION_ERROR)
+                raise ModelRetry(NO_VISION_ERROR)
             return [
                 json.dumps(
                     {
@@ -554,9 +554,9 @@ def read_workspace_file_tool(context: ToolContext) -> BoundTool:
             ]
 
         if len(raw) > MAX_WORKSPACE_TEXT_BYTES:
-            raise ToolFeedbackError("该文件体积过大，请通过 execute_python 处理")
+            raise ModelRetry("该文件体积过大，请通过 execute_python 处理")
         if is_binary_bytes(raw):
-            raise ToolFeedbackError("该文件为二进制格式（如 Office、PDF 或图片），无法作为纯文本直接读取，请通过 execute_python 解析处理")
+            raise ModelRetry("该文件为二进制格式（如 Office、PDF 或图片），无法作为纯文本直接读取，请通过 execute_python 解析处理")
 
         lines = raw.decode("utf-8", errors="replace").splitlines()
         total_lines = len(lines)
@@ -575,7 +575,7 @@ def read_workspace_file_tool(context: ToolContext) -> BoundTool:
                 ensure_ascii=False,
             )
         if start_line > total_lines:
-            raise ToolFeedbackError(f"start_line={start_line} 超出文件总行数（共 {total_lines} 行）")
+            raise ModelRetry(f"start_line={start_line} 超出文件总行数（共 {total_lines} 行）")
 
         requested_end = min(total_lines, start_line + max_lines - 1)
         content, actual_end = _format_numbered_lines(lines, start_line, requested_end)
@@ -594,7 +594,7 @@ def read_workspace_file_tool(context: ToolContext) -> BoundTool:
             ensure_ascii=False,
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name="read_workspace_file",
         description=(
             "按 1-based 行号范围分页读取会话沙箱 /workspace、只读 /input/<文件名> 或只读 /skills/<技能名>/ 中的 UTF-8 文本文件，"
@@ -611,7 +611,7 @@ def read_workspace_file_tool(context: ToolContext) -> BoundTool:
     )
 
 
-def glob_workspace_files_tool(context: ToolContext) -> BoundTool:
+def glob_workspace_files_tool(context: ToolContext) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def glob_workspace_files(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -621,7 +621,7 @@ def glob_workspace_files_tool(context: ToolContext) -> BoundTool:
         active_settings = getattr(ctx, "settings", None) or AppSettings()
         active_manager = ctx.sandbox_manager if ctx.sandbox_manager is not None else manager
         if type(max_results) is not int or not 1 <= max_results <= MAX_GLOB_RESULTS_LIMIT:
-            raise ToolFeedbackError(f"max_results 须在 1 至 {MAX_GLOB_RESULTS_LIMIT} 之间")
+            raise ModelRetry(f"max_results 须在 1 至 {MAX_GLOB_RESULTS_LIMIT} 之间")
         if not path.strip() and isinstance(pattern, str) and pattern.strip().startswith("/input/"):
             root: Literal["workspace", "input", "skills"] = "input"
             base = ""
@@ -633,7 +633,7 @@ def glob_workspace_files_tool(context: ToolContext) -> BoundTool:
         try:
             matcher = compile_workspace_glob(pattern)
         except ValueError as exc:
-            raise ToolFeedbackError(str(exc)) from None
+            raise ModelRetry(str(exc)) from None
 
         instance = await acquire_workspace_instance(ctx, active_manager, active_settings)
         if root == "input":
@@ -682,7 +682,7 @@ def glob_workspace_files_tool(context: ToolContext) -> BoundTool:
             ensure_ascii=False,
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name="glob_workspace_files",
         description=(
             "按通配符模式与目录范围检索会话沙箱 /workspace、只读 /input 或只读 /skills 目录内的文件清单，"
@@ -698,7 +698,7 @@ def glob_workspace_files_tool(context: ToolContext) -> BoundTool:
     )
 
 
-def grep_workspace_files_tool(context: ToolContext) -> BoundTool:
+def grep_workspace_files_tool(context: ToolContext) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def grep_workspace_files(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -720,10 +720,10 @@ def grep_workspace_files_tool(context: ToolContext) -> BoundTool:
         try:
             result = await instance.grep_files(query)
         except (FileNotFoundError, ValueError) as exc:
-            raise ToolFeedbackError(str(exc)) from None
+            raise ModelRetry(str(exc)) from None
         return json.dumps(result, ensure_ascii=False)
 
-    return make_bound_tool(
+    return make_native_tool(
         name="grep_workspace_files",
         description=(
             "在会话沙箱 /workspace、只读 /input 或只读 /skills 文本文件中按正则表达式或精确字面量检索内容，"
@@ -738,7 +738,7 @@ def grep_workspace_files_tool(context: ToolContext) -> BoundTool:
     )
 
 
-def delete_workspace_file_tool(context: ToolContext) -> BoundTool:
+def delete_workspace_file_tool(context: ToolContext) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def delete_workspace_file(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -749,9 +749,9 @@ def delete_workspace_file_tool(context: ToolContext) -> BoundTool:
         try:
             await instance.delete_file(rel_posix)
         except FileNotFoundError:
-            raise ToolFeedbackError(f"工作区文件不存在：{rel_posix}") from None
+            raise ModelRetry(f"工作区文件不存在：{rel_posix}") from None
         except ValueError as exc:
-            raise ToolFeedbackError(str(exc)) from None
+            raise ModelRetry(str(exc)) from None
         return json.dumps(
             {
                 "deleted": True,
@@ -761,7 +761,7 @@ def delete_workspace_file_tool(context: ToolContext) -> BoundTool:
             ensure_ascii=False,
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name="delete_workspace_file",
         description=(
             "删除会话沙箱 /workspace 内的单个工作文件（不支持删除目录，拒绝操作只读 /input 与 /skills 目录）。\n"
@@ -774,7 +774,7 @@ def delete_workspace_file_tool(context: ToolContext) -> BoundTool:
     )
 
 
-def move_workspace_file_tool(context: ToolContext) -> BoundTool:
+def move_workspace_file_tool(context: ToolContext) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def move_workspace_file(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -787,9 +787,9 @@ def move_workspace_file_tool(context: ToolContext) -> BoundTool:
         try:
             byte_size = await instance.move_file(src_rel, dst_rel, overwrite=overwrite)
         except FileNotFoundError:
-            raise ToolFeedbackError(f"工作区源文件不存在：{src_rel}") from None
+            raise ModelRetry(f"工作区源文件不存在：{src_rel}") from None
         except ValueError as exc:
-            raise ToolFeedbackError(str(exc)) from None
+            raise ModelRetry(str(exc)) from None
         return json.dumps(
             {
                 "moved": True,
@@ -803,7 +803,7 @@ def move_workspace_file_tool(context: ToolContext) -> BoundTool:
             ensure_ascii=False,
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name="move_workspace_file",
         description=(
             "在会话沙箱 /workspace 内移动或重命名单个文件（自动创建目标父目录，拒绝操作只读 /input 与 /skills 目录；默认 overwrite=False 不覆盖已有目标）。\n"

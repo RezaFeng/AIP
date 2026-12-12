@@ -9,6 +9,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 from pydantic_ai.messages import BinaryContent
+from pydantic_ai.tools import Tool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -51,7 +52,6 @@ from app.services.tools.execution import (
     validate_tool_arguments,
 )
 from app.services.tools.registry import (
-    BoundTool,
     InvocationAuditTarget,
     ToolCallAuthResult,
     ToolCatalogEntry,
@@ -59,7 +59,7 @@ from app.services.tools.registry import (
     ToolSearchMetadata,
     ToolSourceContext,
     ToolSpec,
-    make_bound_tool,
+    make_native_tool,
     register_tool_source,
 )
 from app.services.tools.user_tools import confirm_invocation_success, register_run_tool_snapshotter
@@ -487,9 +487,9 @@ class McpToolSource:
                 _name: str = tool_name,
                 _description: str = description,
                 _schema: dict = schema,
-            ) -> BoundTool:
+            ) -> Tool[Any]:
                 runner = self._make_runner(tool_ctx, run, _row, _name)
-                return make_bound_tool(
+                return make_native_tool(
                     name=_name,
                     description=_description,
                     handler=runner,

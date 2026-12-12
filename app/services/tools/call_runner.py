@@ -1,14 +1,17 @@
 import asyncio
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 import hashlib
 import json
 import time
-from collections.abc import Callable, Mapping
-from contextlib import suppress
-from typing import Any, Literal
+from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from loguru import logger
-from pydantic_ai.messages import ToolCallPart, ToolReturnPart
+from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, ToolFailed
+from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnPart
+from pydantic_ai.tool_manager import ToolRetryError
+from pydantic_ai.tools import ToolDenied
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -28,17 +31,15 @@ from app.services.runs.hooks import (
     run_root_span_id,
     trace_span,
 )
-from app.services.tools.approval import denied_in_run
 from app.services.runs.lifecycle import RunConflictError, reserve_tool_call
 from app.services.runs.streaming.bus import notify_run_event
+from app.services.tools.approval import denied_in_run
 from app.services.tools.execution import (
-    DeferredToolCallSignal,
     RemoteCallTimeoutError,
     RemoteToolError,
     ScriptInputToolError,
     ToolArgumentsError,
     ToolExecutionError,
-    ToolFeedbackError,
     ToolInvocationRuntime,
     ToolLeaseKind,
     build_tool_event_preview,
@@ -55,11 +56,9 @@ from app.services.tools.execution import (
     tool_result_failure,
 )
 from app.services.tools.registry import (
-    BoundTool,
     ToolContext,
-    ToolResultPayload,
     ToolSpec,
-    selected_deferred_tools,
+    bind_tool_context,
 )
 
 _RETRYABLE_TOOL_FAILURES = frozenset(
@@ -79,63 +78,46 @@ class ToolExecutionTimeoutError(Exception):
     pass
 
 
-def tool_error_part(
-    exc: Exception,
-    failure_code: RunCallFailure,
-    *,
-    tool_call_id: str,
-    tool_name: str,
-    outcome: Literal["failed", "denied"] = "failed",
-) -> ToolReturnPart:
+def tool_error_content(exc: Exception, failure_code: RunCallFailure) -> str:
     if isinstance(exc, (ToolArgumentsError, ScriptInputToolError, RemoteToolError, RemoteCallTimeoutError)):
-        content = str(exc)
-    else:
-        raw_detail = str(exc).strip()
-        if isinstance(exc, ToolFeedbackError) and raw_detail:
-            redacted_detail = redact_sensitive_value(raw_detail)
-            detail_str = redacted_detail if isinstance(redacted_detail, str) else str(redacted_detail)
-            parsed_feedback = None
-            if detail_str.startswith("{") and len(detail_str) <= 16 * 1024:
-                with suppress(ValueError, TypeError):
-                    candidate = json.loads(detail_str)
-                    if isinstance(candidate, dict) and isinstance(candidate.get("error"), str):
-                        parsed_feedback = candidate
-            if parsed_feedback is not None:
-                content = detail_str
-            else:
-                content = json.dumps(
-                    {
-                        "error": failure_code.value,
-                        "message": detail_str[:2000],
-                        "retryable": failure_code in _RETRYABLE_TOOL_FAILURES,
-                    },
-                    ensure_ascii=False,
-                )
-        elif raw_detail and failure_code in {RunCallFailure.INVALID_ARGUMENTS, RunCallFailure.INPUT_REJECTED}:
-            detail = str(redact_sensitive_value(raw_detail))[:2000]
-            content = json.dumps(
-                {
-                    "error": failure_code.value,
-                    "message": detail,
-                    "retryable": failure_code in _RETRYABLE_TOOL_FAILURES,
-                },
-                ensure_ascii=False,
-            )
-        else:
-            content = json.dumps(
-                {
-                    "error": failure_code.value,
-                    "message": call_failure_message(failure_code),
-                    "retryable": failure_code in _RETRYABLE_TOOL_FAILURES,
-                },
-                ensure_ascii=False,
-            )
-    return ToolReturnPart(
-        tool_name=tool_name,
-        content=content,
-        tool_call_id=tool_call_id,
-        metadata={"is_error": True},
-        outcome=outcome,
+        return exc.message or str(exc)
+    raw_detail = (exc.message if isinstance(exc, ModelRetry) else str(exc)).strip()
+    if isinstance(exc, ModelRetry) and raw_detail:
+        redacted_detail = redact_sensitive_value(raw_detail)
+        detail_str = redacted_detail if isinstance(redacted_detail, str) else str(redacted_detail)
+        parsed_feedback = None
+        if detail_str.startswith("{") and len(detail_str) <= 16 * 1024:
+            with suppress(ValueError, TypeError):
+                candidate = json.loads(detail_str)
+                if isinstance(candidate, dict) and isinstance(candidate.get("error"), str):
+                    parsed_feedback = candidate
+        if parsed_feedback is not None:
+            return detail_str
+        return json.dumps(
+            {
+                "error": failure_code.value,
+                "message": detail_str[:2000],
+                "retryable": failure_code in _RETRYABLE_TOOL_FAILURES,
+            },
+            ensure_ascii=False,
+        )
+    if raw_detail and failure_code in {RunCallFailure.INVALID_ARGUMENTS, RunCallFailure.INPUT_REJECTED}:
+        detail = str(redact_sensitive_value(raw_detail))[:2000]
+        return json.dumps(
+            {
+                "error": failure_code.value,
+                "message": detail,
+                "retryable": failure_code in _RETRYABLE_TOOL_FAILURES,
+            },
+            ensure_ascii=False,
+        )
+    return json.dumps(
+        {
+            "error": failure_code.value,
+            "message": call_failure_message(failure_code),
+            "retryable": failure_code in _RETRYABLE_TOOL_FAILURES,
+        },
+        ensure_ascii=False,
     )
 
 
@@ -176,21 +158,19 @@ async def record_deferred_tool_completed(
     await notify_run_event(run_id, redis_enabled=active.run.redis_enabled)
 
 
-async def execute_governed_tool_call(
+async def run_governed_tool_call(
     *,
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
     owner_id: int | None,
     lease_token: str,
     settings: AppSettings,
-    state: Mapping[str, Any],
     call: ToolCallPart,
-    tools_by_name: Mapping[str, BoundTool],
-    tool_specs: Mapping[str, ToolSpec],
-    allowed_names: frozenset[str],
-    deferred_tools: Mapping[str, BoundTool],
-    managed_tool_names: frozenset[str],
+    args: Mapping[str, Any],
+    handler: Callable[[dict[str, Any]], Awaitable[Any]],
+    spec: ToolSpec | None,
     active_skill_allowed: set[str] | None,
+    managed_tool_names: frozenset[str],
     session_allowed_names: frozenset[str],
     approved_call_ids: set[str],
     tool_call_semaphore: asyncio.Semaphore,
@@ -202,24 +182,19 @@ async def execute_governed_tool_call(
     trace_scope: RunTraceScope | None = None,
     step_index: int | None = None,
     on_tool_span: Callable[[str], None] | None = None,
-) -> ToolReturnPart:
-    tool_name = call.tool_name
-    spec = tool_specs.get(tool_name)
-
-    async def run_inner() -> ToolReturnPart:
-        return await _execute_authorized_call(
+) -> Any:
+    async def run_inner() -> Any:
+        return await _execute_governed_call(
             sessions=sessions,
             run_id=run_id,
             lease_token=lease_token,
             settings=settings,
-            state=state,
             call=call,
-            tools_by_name=tools_by_name,
-            tool_specs=tool_specs,
-            allowed_names=allowed_names,
-            deferred_tools=deferred_tools,
-            managed_tool_names=managed_tool_names,
+            args=args,
+            handler=handler,
+            spec=spec,
             active_skill_allowed=active_skill_allowed,
+            managed_tool_names=managed_tool_names,
             session_allowed_names=session_allowed_names,
             approved_call_ids=approved_call_ids,
             tool_timeout_seconds=tool_timeout_seconds,
@@ -232,10 +207,7 @@ async def execute_governed_tool_call(
             on_tool_span=on_tool_span,
         )
 
-    is_unknown_or_unbound = tool_name not in allowed_names or (
-        tool_name not in tools_by_name and tool_name not in deferred_tools
-    )
-    if control_plane or is_unknown_or_unbound or (spec is not None and not spec.uses_execution_slot):
+    if control_plane or (spec is not None and not spec.uses_execution_slot):
         return await run_inner()
 
     async with tool_call_semaphore:
@@ -257,20 +229,18 @@ async def execute_governed_tool_call(
             return await run_inner()
 
 
-async def _execute_authorized_call(
+async def _execute_governed_call(
     *,
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
     lease_token: str,
     settings: AppSettings,
-    state: Mapping[str, Any],
     call: ToolCallPart,
-    tools_by_name: Mapping[str, BoundTool],
-    tool_specs: Mapping[str, ToolSpec],
-    allowed_names: frozenset[str],
-    deferred_tools: Mapping[str, BoundTool],
-    managed_tool_names: frozenset[str],
+    args: Mapping[str, Any],
+    handler: Callable[[dict[str, Any]], Awaitable[Any]],
+    spec: ToolSpec | None,
     active_skill_allowed: set[str] | None,
+    managed_tool_names: frozenset[str],
     session_allowed_names: frozenset[str],
     approved_call_ids: set[str],
     tool_timeout_seconds: int,
@@ -281,14 +251,14 @@ async def _execute_authorized_call(
     trace_scope: RunTraceScope | None = None,
     step_index: int | None = None,
     on_tool_span: Callable[[str], None] | None = None,
-) -> ToolReturnPart:
+) -> Any:
     tool_name = call.tool_name
     call_id = call.tool_call_id
     args_error: ToolArgumentsError | None = None
-    try:
-        args = call.args_as_dict(raise_if_invalid=True)
-    except (ValueError, AssertionError, TypeError):
-        args = {}
+    if isinstance(args, Mapping):
+        args_dict = dict(args)
+    else:
+        args_dict = {}
         args_error = ToolArgumentsError(
             json.dumps(
                 {
@@ -301,62 +271,21 @@ async def _execute_authorized_call(
                 ensure_ascii=False,
             )
         )
-    if (
-        tool_name in deferred_tools
-        and tool_name in allowed_names
-        and tool_name not in selected_deferred_tools(state, run_id)
-    ):
-        return ToolReturnPart(
-            tool_name=tool_name,
-            content="该工具尚未加载。先用 tool_search 搜索其用途或完整调用标识，取得完整参数 Schema 后再调用；本次未执行。",
-            tool_call_id=call_id,
-            metadata={"is_error": True},
-            outcome="failed",
-        )
-    if tool_name not in allowed_names or tools_by_name.get(tool_name) is None:
-        available_names = sorted(tools_by_name.keys())
-        available_str = ", ".join(available_names) if available_names else "无"
-        deferred_hint = "（另有延迟加载工具可通过 tool_search 按关键词检索）" if deferred_tools else ""
-        return ToolReturnPart(
-            tool_name=tool_name,
-            content=(
-                f"工具 '{tool_name}' 不存在或当前运行未启用，本次调用未执行。"
-                f"当前可直接调用的工具：{available_str}{deferred_hint}。请改用上述合法工具名称重试。"
-            ),
-            tool_call_id=call_id,
-            metadata={"is_error": True},
-            outcome="failed",
-        )
+
     if active_skill_allowed is not None and tool_name in managed_tool_names and tool_name not in active_skill_allowed:
-        return ToolReturnPart(
-            tool_name=tool_name,
-            content=f"当前激活 Skill 的 allowed-tools 未授权调用工具 {tool_name}，本次未执行。",
-            tool_call_id=call_id,
-            metadata={"is_error": True},
-            outcome="denied",
-        )
-    spec = tool_specs.get(tool_name)
+        return ToolDenied(f"当前激活 Skill 的 allowed-tools 未授权调用工具 {tool_name}，本次未执行。")
     if spec is not None and spec.exclusive_scope == "turn" and batch_size > 1:
-        return ToolReturnPart(
-            tool_name=tool_name,
-            content=f"{tool_name} 禁止在同一轮与其他工具或重复调用并行执行。请先完成自动工具或在下一轮单独调用 {tool_name}。",
-            tool_call_id=call_id,
-            metadata={"is_error": True},
-            outcome="failed",
+        raise ToolFailed(
+            f"{tool_name} 禁止在同一轮与其他工具或重复调用并行执行。请先完成自动工具或在下一轮单独调用 {tool_name}。"
         )
     if spec is not None and spec.exclusive_scope == "action" and action_batch_size > 1:
-        return ToolReturnPart(
-            tool_name=tool_name,
-            content=f"{tool_name} 禁止在同一轮与其他执行类工具并行调用（允许与控制面工具同轮调用）。请单独调用 {tool_name}。",
-            tool_call_id=call_id,
-            metadata={"is_error": True},
-            outcome="failed",
+        raise ToolFailed(
+            f"{tool_name} 禁止在同一轮与其他执行类工具并行调用（允许与控制面工具同轮调用）。请单独调用 {tool_name}。"
         )
 
-    tool_obj = tools_by_name[tool_name]
     tool_call_id = str(uuid5(NAMESPACE_URL, f"{run_id}:{call_id}"))
     event_name = tool_name
-    invocation_id = None
+    invocation_id: str | None = None
     invocation_effect = ToolEffect.READ
     verified_snapshot = None
     active_run_verified = False
@@ -381,15 +310,11 @@ async def _execute_authorized_call(
             run_id,
             tool_name,
             call_id,
-            args,
+            args_dict,
             secret_key=settings.run.secret_key,
         ):
-            return ToolReturnPart(
-                tool_name=tool_name,
-                content="用户已拒绝该操作；本轮禁止以新的调用 ID、修改参数或等价工具绕过。该工具未执行，请继续汇总已完成的结果。",
-                tool_call_id=call_id,
-                metadata={"is_error": True},
-                outcome="denied",
+            return ToolDenied(
+                "用户已拒绝该操作；本轮禁止以新的调用 ID、修改参数或等价工具绕过。该工具未执行，请继续汇总已完成的结果。"
             )
         if run is None or not await can_access_run_agent(db, run.agent_id, run.owner_id):
             raise PermissionError("运行授权已失效")
@@ -436,11 +361,13 @@ async def _execute_authorized_call(
             if auth.record_invocation and target is not None and target.is_valid:
                 invocation_id = tool_call_id
                 invocation_effect = auth.invocation_effect
-                existing = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run_id, ToolInvocation.call_id == invocation_id))
+                existing = await db.scalar(
+                    select(ToolInvocation).where(ToolInvocation.run_id == run_id, ToolInvocation.call_id == invocation_id)
+                )
                 if existing is not None:
                     raise PermissionError("该工具调用已有执行记录，禁止自动重放")
                 arguments_hash = hashlib.sha256(
-                    json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode()
+                    json.dumps(args_dict, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode()
                 ).hexdigest()
                 if invocation_effect == ToolEffect.WRITE:
                     unknown_query = select(ToolInvocation.id).where(
@@ -486,7 +413,7 @@ async def _execute_authorized_call(
             if control_plane or (spec is not None and not spec.uses_execution_slot)
             else None
         )
-        redacted_args = redact_sensitive_value(args) if isinstance(args, Mapping) else {}
+        redacted_args = redact_sensitive_value(args_dict)
         action_summary = summarize_tool_call_activity(
             tool_name,
             display_name,
@@ -526,7 +453,7 @@ async def _execute_authorized_call(
             "call_kind": call_kind.value if isinstance(call_kind, RunCallKind) else str(call_kind),
             "action_summary": action_summary,
         },
-        interrupt_exc_types=(DeferredToolCallSignal,),
+        interrupt_exc_types=(CallDeferred, ApprovalRequired),
     ) as tool_span:
         if on_tool_span is not None:
             on_tool_span(tool_span.record_id)
@@ -548,64 +475,32 @@ async def _execute_authorized_call(
                 active_call_id=tool_call_id,
                 runtime=tool_runtime,
             )
-            raw_output = await asyncio.wait_for(
-                tool_obj.invoke(invoke_ctx, args),
-                timeout=call_timeout,
-            )
-            if isinstance(raw_output, ToolReturnPart):
-                result = raw_output
-            elif isinstance(raw_output, ToolResultPayload):
-                artifact = dict(raw_output.artifact) if raw_output.artifact is not None else None
-                if raw_output.is_error:
-                    result = ToolReturnPart(
-                        tool_name=tool_name,
-                        content=raw_output.content,
-                        tool_call_id=call_id,
-                        metadata={**(artifact or {}), "is_error": True},
-                        outcome="failed",
-                    )
-                else:
-                    result = ToolReturnPart(
-                        tool_name=tool_name,
-                        content=raw_output.content,
-                        tool_call_id=call_id,
-                        metadata=artifact,
-                        outcome="success",
-                    )
-            elif isinstance(raw_output, (list, tuple)):
-                result = ToolReturnPart(
-                    tool_name=tool_name,
-                    content=list(raw_output),
-                    tool_call_id=call_id,
-                    outcome="success",
+            with bind_tool_context(invoke_ctx):
+                raw_output = await asyncio.wait_for(
+                    handler(args_dict),
+                    timeout=call_timeout,
                 )
-            else:
-                result = ToolReturnPart(
-                    tool_name=tool_name,
-                    content=str(raw_output),
-                    tool_call_id=call_id,
-                    outcome="success",
-                )
-        except DeferredToolCallSignal as signal:
-            if signal.tool_call_id is None:
-                signal.tool_call_id = call_id
-            if signal.tool_name is None:
-                signal.tool_name = tool_name
+        except (CallDeferred, ApprovalRequired):
             raise
         except BaseException as exc:
+            unwrapped: BaseException = (
+                exc.__cause__
+                if isinstance(exc, ToolRetryError) and isinstance(exc.__cause__, BaseException)
+                else exc
+            )
             confirmed_success = False
             is_write_effect = invocation_effect == ToolEffect.WRITE or (spec is not None and spec.effect == ToolEffect.WRITE)
             is_confirmed_feedback = (
-                isinstance(exc, (ToolArgumentsError, ScriptInputToolError, RemoteCallTimeoutError))
+                isinstance(unwrapped, (ToolArgumentsError, ScriptInputToolError, RemoteCallTimeoutError))
                 or (
-                    isinstance(exc, RemoteToolError)
-                    and (is_confirmed_tool_error(str(exc)) or exc.failure_code == RunCallFailure.INVALID_OUTPUT)
+                    isinstance(unwrapped, RemoteToolError)
+                    and (is_confirmed_tool_error(unwrapped.message) or unwrapped.failure_code == RunCallFailure.INVALID_OUTPUT)
                 )
-                or (isinstance(exc, ToolFeedbackError) and invocation_id is None)
-                or request_not_sent(exc)
+                or (isinstance(unwrapped, ModelRetry) and invocation_id is None)
+                or request_not_sent(unwrapped)
             )
             result_unknown = is_write_effect and not is_confirmed_feedback
-            failure_code = tool_exception_failure(exc)
+            failure_code = tool_exception_failure(unwrapped)
             if invocation_id is not None:
                 async with sessions.begin() as db:
                     invocation = await db.scalar(
@@ -626,12 +521,13 @@ async def _execute_authorized_call(
                     tool_call_id,
                     effective_failure,
                     result_unknown,
-                    type(exc).__name__,
+                    type(unwrapped).__name__,
                     (time.perf_counter() - exec_started) * 1000,
                 )
+            retry_text = unwrapped.message.strip() if isinstance(unwrapped, ModelRetry) else ""
             err_preview_source = (
-                str(exc).strip()
-                if isinstance(exc, ToolFeedbackError) and str(exc).strip()
+                retry_text
+                if retry_text
                 else (call_failure_message(effective_failure) if effective_failure else None)
             )
             err_output_preview, err_output_truncated = build_tool_event_preview(err_preview_source)
@@ -674,20 +570,39 @@ async def _execute_authorized_call(
                     duration_ms=err_duration_ms,
                     owner_id=owner_id,
                 )
-            if not isinstance(exc, Exception):
+            if not isinstance(unwrapped, Exception):
                 raise
-            if isinstance(exc, RunConflictError):
-                raise
-            if isinstance(exc.__cause__, RunConflictError):
-                raise exc.__cause__
+            if isinstance(unwrapped, RunConflictError):
+                raise unwrapped
+            if isinstance(unwrapped.__cause__, RunConflictError):
+                raise unwrapped.__cause__
             if result_unknown or confirmed_success:
-                if isinstance(exc, TimeoutError):
+                if isinstance(unwrapped, TimeoutError):
                     raise ToolExecutionTimeoutError("单次工具执行超时") from None
                 raise ToolExecutionError("工具执行失败") from None
-            return tool_error_part(exc, failure_code, tool_call_id=call_id, tool_name=tool_name)
+            raise ToolFailed(tool_error_content(unwrapped, failure_code)) from None
 
-        result_artifact = result.metadata if isinstance(result.metadata, dict) else None
-        is_error_result = result.outcome != "success" or bool(result_artifact and result_artifact.get("is_error"))
+        if isinstance(raw_output, ToolDenied):
+            result_content: Any = raw_output.message
+            result_artifact: dict[str, Any] | None = None
+            is_error_result = True
+            result_outcome = "denied"
+        elif isinstance(raw_output, ToolReturn):
+            result_content = raw_output.return_value
+            result_artifact = raw_output.metadata if isinstance(raw_output.metadata, dict) else None
+            is_error_result = bool(result_artifact and result_artifact.get("is_error"))
+            result_outcome = "failed" if is_error_result else "success"
+        elif isinstance(raw_output, ToolReturnPart):
+            result_content = raw_output.content
+            result_artifact = raw_output.metadata if isinstance(raw_output.metadata, dict) else None
+            is_error_result = raw_output.outcome != "success" or bool(result_artifact and result_artifact.get("is_error"))
+            result_outcome = raw_output.outcome
+        else:
+            result_content = raw_output
+            result_artifact = None
+            is_error_result = False
+            result_outcome = "success"
+
         event_type = RunEventType.TOOL_FAILED if is_error_result else RunEventType.TOOL_COMPLETED
         if result_artifact is not None:
             artifact_phase = result_artifact.get("skill_phase")
@@ -696,8 +611,8 @@ async def _execute_authorized_call(
             artifact_display = result_artifact.get("display_name")
             if isinstance(artifact_display, str) and artifact_display.strip():
                 display_name = artifact_display.strip()
-        argument_error = event_type == RunEventType.TOOL_FAILED and is_tool_argument_error(result.content)
-        confirmed_error = event_type == RunEventType.TOOL_FAILED and is_confirmed_tool_error(result.content)
+        argument_error = event_type == RunEventType.TOOL_FAILED and is_tool_argument_error(result_content)
+        confirmed_error = event_type == RunEventType.TOOL_FAILED and is_confirmed_tool_error(result_content)
         result_unknown = (
             invocation_id is not None
             and invocation_effect == ToolEffect.WRITE
@@ -705,20 +620,31 @@ async def _execute_authorized_call(
             and not argument_error
             and not confirmed_error
         )
-        result_artifact_id = extract_stored_result_artifact_id(result.content)
-        output_preview, output_truncated = build_tool_event_preview(result.content)
+        result_artifact_id = extract_stored_result_artifact_id(result_content)
+        output_preview, output_truncated = build_tool_event_preview(result_content)
         done_ended_ms = now_ms()
         done_duration_ms = round((time.perf_counter() - exec_started) * 1000)
         done_failure = (
             RunCallFailure.RESULT_UNKNOWN
             if result_unknown
-            else tool_result_failure(result.content)
+            else tool_result_failure(result_content)
             if event_type == RunEventType.TOOL_FAILED
             else None
         )
         async with sessions.begin() as db:
             if spec is not None and spec.on_result is not None:
-                await spec.on_result(db, None, tool_call_id, result)
+                hook_part = (
+                    raw_output
+                    if isinstance(raw_output, ToolReturnPart)
+                    else ToolReturnPart(
+                        tool_name=tool_name,
+                        content=result_content,
+                        tool_call_id=call_id,
+                        metadata=result_artifact,
+                        outcome=result_outcome,  # type: ignore[arg-type]
+                    )
+                )
+                await spec.on_result(db, None, tool_call_id, hook_part)
             await append_tool_event(
                 db,
                 run_id,
@@ -738,7 +664,9 @@ async def _execute_authorized_call(
                 ts_ms=done_ended_ms,
             )
             if invocation_id is not None:
-                invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run_id, ToolInvocation.call_id == invocation_id))
+                invocation = await db.scalar(
+                    select(ToolInvocation).where(ToolInvocation.run_id == run_id, ToolInvocation.call_id == invocation_id)
+                )
                 if invocation is not None:
                     invocation.state = (
                         (
@@ -750,7 +678,7 @@ async def _execute_authorized_call(
                         else ToolInvocationState.COMPLETED
                     )
                     invocation.failure_code = (
-                        (RunCallFailure.RESULT_UNKNOWN if result_unknown else tool_result_failure(result.content))
+                        (RunCallFailure.RESULT_UNKNOWN if result_unknown else tool_result_failure(result_content))
                         if event_type == RunEventType.TOOL_FAILED
                         else None
                     )
@@ -773,4 +701,4 @@ async def _execute_authorized_call(
                 duration_ms=done_duration_ms,
                 owner_id=owner_id,
             )
-        return result
+        return raw_output

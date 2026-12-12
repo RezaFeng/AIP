@@ -9,7 +9,9 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from pydantic import BaseModel, Field
-from pydantic_ai.messages import ToolReturnPart
+from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.messages import ToolReturn, ToolReturnPart
+from pydantic_ai.tools import Tool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunCallKind
@@ -38,16 +40,14 @@ from app.services.skills.package import (
 )
 from app.services.skills.registry import ensure_version_package_dir, search_visible_skills
 from app.services.tools.builtin.tool_results import deliver_script_result, register_result_producer_check
-from app.services.tools.execution import ScriptInputToolError, ToolFeedbackError, effective_tool_timeout
+from app.services.tools.execution import ScriptInputToolError, effective_tool_timeout
 from app.services.tools.registry import (
-    BoundTool,
     ControlStateContext,
     ToolCatalogEntry,
     ToolContext,
-    ToolResultPayload,
     ToolSourceContext,
     ToolSpec,
-    make_bound_tool,
+    make_native_tool,
     register_tool_source,
     supports_tools,
 )
@@ -130,7 +130,7 @@ def _resolve_allowed_tool_names(declared: Sequence[str], ctx: ControlStateContex
 
 def _extract_skill_control_state(
     ctx: ControlStateContext,
-    msg: ToolReturnPart,
+    msg: ToolReturn[Any] | ToolReturnPart,
     state: Mapping[str, Any],
 ) -> dict[str, Any]:
     """将 load_skill 激活的 allowed-tools 交集约束持久化写入 HarnessState。"""
@@ -254,7 +254,7 @@ class SkillToolSource:
         )
         prompt_fragment = format_available_skills_fragment(mounted) or None
 
-        def search_factory(tool_ctx: ToolContext) -> BoundTool:
+        def search_factory(tool_ctx: ToolContext) -> Tool[Any]:
             async def search_skills(ctx: ToolContext, args: dict[str, Any]) -> str:
                 query: str = args["query"]
                 limit: int = args["limit"]
@@ -287,7 +287,7 @@ class SkillToolSource:
                     ensure_ascii=False,
                 )
 
-            return make_bound_tool(
+            return make_native_tool(
                 name="search_skills",
                 description=(
                     "按关键词检索当前用户可见的已发布技能目录（支持多关键词与名称/分组/简介相关性排序），"
@@ -300,18 +300,18 @@ class SkillToolSource:
                 base_context=tool_ctx,
             )
 
-        def load_factory(tool_ctx: ToolContext) -> BoundTool:
-            async def load_skill(ctx: ToolContext, args: dict[str, Any]) -> ToolResultPayload:
+        def load_factory(tool_ctx: ToolContext) -> Tool[Any]:
+            async def load_skill(ctx: ToolContext, args: dict[str, Any]) -> ToolReturn[str]:
                 skill: str | int = args["skill"]
                 path: str = args["path"]
                 offset: int = args["offset"]
                 limit: int = args["limit"]
                 if isinstance(skill, str) and not skill.strip():
-                    raise ToolFeedbackError("请指定有效的 skill 名称或整数 ID")
+                    raise ModelRetry("请指定有效的 skill 名称或整数 ID")
                 try:
                     cleaned_path = normalize_package_path((path or "SKILL.md").strip().lstrip("/"))
                 except ValueError as exc:
-                    raise ToolFeedbackError(str(exc)) from None
+                    raise ModelRetry(str(exc)) from None
 
                 newly_activated = False
                 async with ctx.sessions() as current_db:
@@ -319,12 +319,12 @@ class SkillToolSource:
                     try:
                         resolved = await resolve_run_skill(current_db, ctx.run_id, ctx.owner_id, skill)
                     except (PermissionError, ValueError) as exc:
-                        raise ToolFeedbackError(str(exc)) from None
+                        raise ModelRetry(str(exc)) from None
 
                     entry = next((row for row in resolved.manifest if row.get("path") == cleaned_path), None)
                     if entry is None or not entry.get("is_text"):
                         text_paths = sorted(row["path"] for row in resolved.manifest if row.get("is_text"))
-                        raise ToolFeedbackError(f"Skill 文件不存在或非文本资源：{cleaned_path}。可用文本文件：{text_paths}")
+                        raise ModelRetry(f"Skill 文件不存在或非文本资源：{cleaned_path}。可用文本文件：{text_paths}")
 
                     try:
                         package_dir = await ensure_version_package_dir(
@@ -336,7 +336,7 @@ class SkillToolSource:
                         )
                         raw_bytes = await asyncio.to_thread(read_cached_file_bytes, package_dir, cleaned_path)
                     except (ValueError, FileNotFoundError, OSError) as exc:
-                        raise ToolFeedbackError(f"Skill 文件暂不可读：{exc}") from None
+                        raise ModelRetry(f"Skill 文件暂不可读：{exc}") from None
 
                     if not resolved.activated:
                         newly_activated = await activate_run_skill(
@@ -404,9 +404,9 @@ class SkillToolSource:
                 }
                 if is_instructions and resolved.allowed_tools:
                     artifact["allowed_tools"] = list(resolved.allowed_tools)
-                return ToolResultPayload(content=json.dumps(payload, ensure_ascii=False), artifact=artifact)
+                return ToolReturn(return_value=json.dumps(payload, ensure_ascii=False), metadata=artifact)
 
-            return make_bound_tool(
+            return make_native_tool(
                 name="load_skill",
                 description=(
                     "按需加载指定技能的完整操作指南（默认 SKILL.md）或包内其他文本参考文件（如 references/...，可用清单见返回结果的 resources 字段）。\n"
@@ -466,20 +466,20 @@ class SkillScriptRunnerToolSource:
         if not await has_accessible_skill_scripts(db, run.id, run.owner_id):
             return ()
 
-        def runner_factory(tool_ctx: ToolContext) -> BoundTool:
-            async def run_skill_script(ctx: ToolContext, args: dict[str, Any]) -> ToolResultPayload:
+        def runner_factory(tool_ctx: ToolContext) -> Tool[Any]:
+            async def run_skill_script(ctx: ToolContext, args: dict[str, Any]) -> ToolReturn[str]:
                 skill: str | int = args["skill"]
                 path: str = args["path"]
                 arguments: dict[str, Any] | None = args["arguments"]
                 cli_args: list[str] | None = args["cli_args"]
                 if isinstance(skill, str) and not skill.strip():
-                    raise ToolFeedbackError("请指定有效的 skill 名称或整数 ID")
+                    raise ModelRetry("请指定有效的 skill 名称或整数 ID")
                 try:
                     clean_path = normalize_package_path(path)
                 except ValueError as exc:
-                    raise ToolFeedbackError(str(exc)) from None
+                    raise ModelRetry(str(exc)) from None
                 if not is_executable_script_path(clean_path):
-                    raise ToolFeedbackError("仅可执行 Skill 包内 scripts/ 下的 Python 或 Bash 脚本")
+                    raise ModelRetry("仅可执行 Skill 包内 scripts/ 下的 Python 或 Bash 脚本")
 
                 runtime = ctx.runtime
                 async with ctx.sessions() as current_db:
@@ -488,10 +488,10 @@ class SkillScriptRunnerToolSource:
                     try:
                         resolved = await resolve_run_skill(current_db, ctx.run_id, ctx.owner_id, skill)
                     except (PermissionError, ValueError) as exc:
-                        raise ToolFeedbackError(str(exc)) from None
+                        raise ModelRetry(str(exc)) from None
                     entry = next((row for row in resolved.manifest if row.get("path") == clean_path), None)
                     if entry is None:
-                        raise ToolFeedbackError(f"Skill 固定版本中不存在脚本：{clean_path}")
+                        raise ModelRetry(f"Skill 固定版本中不存在脚本：{clean_path}")
                     try:
                         package_dir = await ensure_version_package_dir(
                             current_db,
@@ -502,7 +502,7 @@ class SkillScriptRunnerToolSource:
                         )
                         source_bytes = await asyncio.to_thread(read_cached_file_bytes, package_dir, clean_path)
                     except (ValueError, FileNotFoundError, OSError) as exc:
-                        raise ToolFeedbackError(f"Skill 脚本资源暂不可用：{exc}") from None
+                        raise ModelRetry(f"Skill 脚本资源暂不可用：{exc}") from None
 
                 language = ScriptLanguage.PYTHON if PurePosixPath(clean_path).suffix.lower() == ".py" else ScriptLanguage.BASH
                 try:
@@ -537,9 +537,9 @@ class SkillScriptRunnerToolSource:
                     call_id=runtime.tool_call_id,
                     extra_source={"skill_id": resolved.skill_id},
                 )
-                return ToolResultPayload(
-                    content=delivered,
-                    artifact={
+                return ToolReturn(
+                    return_value=delivered,
+                    metadata={
                         "skill_id": resolved.skill_id,
                         "skill_name": resolved.name,
                         "skill_phase": SkillActivityPhase.SCRIPT.value,
@@ -547,7 +547,7 @@ class SkillScriptRunnerToolSource:
                     },
                 )
 
-            return make_bound_tool(
+            return make_native_tool(
                 name="run_skill_script",
                 description=(
                     "在独立、临时、无外网且只读的脚本沙箱中运行当前用户有权访问的 Skill 包内 scripts/ 下的 Python 或 Bash 脚本。\n"

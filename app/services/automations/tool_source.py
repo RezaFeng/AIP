@@ -8,6 +8,8 @@ import json
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.tools import Tool
 
 from app.core.custom_exception import CustomException
 
@@ -29,14 +31,12 @@ from app.services.automations.service import (
     update_automation,
 )
 from app.services.automations.spec import DEFAULT_TIMEZONE, build_automation_tool_preview
-from app.services.tools.execution import ToolFeedbackError
 from app.services.tools.registry import (
-    BoundTool,
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
-    make_bound_tool,
+    make_native_tool,
     supports_tools,
 )
 
@@ -126,7 +126,7 @@ def _dump(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
-def _make_list_tool(context: ToolContext) -> BoundTool:
+def _make_list_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
         search: str | None = args["search"]
         async with ctx.sessions() as db:
@@ -150,7 +150,7 @@ def _make_list_tool(context: ToolContext) -> BoundTool:
             }
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name=LIST_AUTOMATIONS_ENTRY.model_name,
         description=LIST_AUTOMATIONS_ENTRY.description,
         handler=_run,
@@ -159,7 +159,7 @@ def _make_list_tool(context: ToolContext) -> BoundTool:
     )
 
 
-def _make_create_tool(context: ToolContext) -> BoundTool:
+def _make_create_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
         name: str = args["name"]
         prompt: str = args["prompt"]
@@ -194,7 +194,7 @@ def _make_create_tool(context: ToolContext) -> BoundTool:
                     generate_secret_now=(trigger_type != "webhook"),
                 )
         except CustomException as exc:
-            raise ToolFeedbackError(str(exc.detail)) from None
+            raise ModelRetry(str(exc.detail)) from None
         payload: dict[str, Any] = {
             "id": created.id,
             "name": created.name,
@@ -210,7 +210,7 @@ def _make_create_tool(context: ToolContext) -> BoundTool:
             )
         return _dump(payload)
 
-    return make_bound_tool(
+    return make_native_tool(
         name=CREATE_AUTOMATION_ENTRY.model_name,
         description=CREATE_AUTOMATION_ENTRY.description,
         handler=_run,
@@ -219,7 +219,7 @@ def _make_create_tool(context: ToolContext) -> BoundTool:
     )
 
 
-def _make_update_tool(context: ToolContext) -> BoundTool:
+def _make_update_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
         automation_id: str = args["automation_id"]
         name: str | None = args["name"]
@@ -251,7 +251,7 @@ def _make_update_tool(context: ToolContext) -> BoundTool:
                     settings=ctx.settings.automation,
                 )
         except CustomException as exc:
-            raise ToolFeedbackError(str(exc.detail)) from None
+            raise ModelRetry(str(exc.detail)) from None
         return _dump(
             {
                 "id": updated.id,
@@ -263,7 +263,7 @@ def _make_update_tool(context: ToolContext) -> BoundTool:
             }
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name=UPDATE_AUTOMATION_ENTRY.model_name,
         description=UPDATE_AUTOMATION_ENTRY.description,
         handler=_run,
@@ -272,7 +272,7 @@ def _make_update_tool(context: ToolContext) -> BoundTool:
     )
 
 
-def _make_toggle_tool(context: ToolContext) -> BoundTool:
+def _make_toggle_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
         automation_id: str = args["automation_id"]
         action: Literal["pause", "resume"] = args["action"]
@@ -283,7 +283,7 @@ def _make_toggle_tool(context: ToolContext) -> BoundTool:
                 else:
                     updated = await resume_automation(db, automation_id, ctx.owner_id)
         except CustomException as exc:
-            raise ToolFeedbackError(str(exc.detail)) from None
+            raise ModelRetry(str(exc.detail)) from None
         return _dump(
             {
                 "id": updated.id,
@@ -294,7 +294,7 @@ def _make_toggle_tool(context: ToolContext) -> BoundTool:
             }
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name=TOGGLE_AUTOMATION_ENTRY.model_name,
         description=TOGGLE_AUTOMATION_ENTRY.description,
         handler=_run,
@@ -303,7 +303,7 @@ def _make_toggle_tool(context: ToolContext) -> BoundTool:
     )
 
 
-def _make_delete_tool(context: ToolContext) -> BoundTool:
+def _make_delete_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
         automation_id: str = args["automation_id"]
         try:
@@ -315,10 +315,10 @@ def _make_delete_tool(context: ToolContext) -> BoundTool:
                     redis_enabled=ctx.settings.run.redis_enabled,
                 )
         except CustomException as exc:
-            raise ToolFeedbackError(str(exc.detail)) from None
+            raise ModelRetry(str(exc.detail)) from None
         return _dump({"deleted": True, "automation_id": automation_id})
 
-    return make_bound_tool(
+    return make_native_tool(
         name=DELETE_AUTOMATION_ENTRY.model_name,
         description=DELETE_AUTOMATION_ENTRY.description,
         handler=_run,

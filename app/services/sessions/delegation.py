@@ -9,6 +9,8 @@ import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic_ai.exceptions import CallDeferred, ModelRetry
+from pydantic_ai.tools import Tool
 from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -82,13 +84,11 @@ from app.services.runs.lifecycle import (
 )
 from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
 from app.services.skills.bindings import list_authorized_agent_skill_summaries, snapshot_run_skills
-from app.services.tools.execution import DeferredToolCallSignal, ToolFeedbackError
 from app.services.tools.registry import (
-    BoundTool,
     ToolCatalogEntry,
     ToolContext,
     ToolSpec,
-    make_bound_tool,
+    make_native_tool,
     register_deferred_resume_formatter,
     register_tool_source,
     supports_tools,
@@ -522,7 +522,7 @@ def _resolve_child_workspace_mode(
         base_mode = AgentWorkspaceMode(card_workspace_mode or AgentWorkspaceMode.SHARED.value).value
         if base_mode == AgentWorkspaceMode.READONLY.value:
             if requested is not None and requested != AgentWorkspaceMode.READONLY.value:
-                raise ToolFeedbackError(f"专职 Agent「{specialist_name or ''}」固定为只读模式，禁止提权为可写工作区")
+                raise ModelRetry(f"专职 Agent「{specialist_name or ''}」固定为只读模式，禁止提权为可写工作区")
             return AgentWorkspaceMode.READONLY.value
         if requested is not None:
             return requested
@@ -571,9 +571,9 @@ async def _create_specialist_child_run(
 ) -> AgentRun:
     card = normalize_delegation_card(agent.delegation_card)
     if card["delegation_mode"] == AgentDelegationMode.DISABLED.value:
-        raise ToolFeedbackError(f"成员「{agent.name}」已禁止作为子代理委派")
+        raise ModelRetry(f"成员「{agent.name}」已禁止作为子代理委派")
     if card["workspace_mode"] == AgentWorkspaceMode.READONLY.value and workspace_mode != AgentWorkspaceMode.READONLY.value:
-        raise ToolFeedbackError(f"成员「{agent.name}」固定为只读模式，禁止提权为可写工作区")
+        raise ModelRetry(f"成员「{agent.name}」固定为只读模式，禁止提权为可写工作区")
     model = await db.get(ModelCatalog, agent.default_model_id)
     provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
     issue = check_model_eligibility(
@@ -584,7 +584,7 @@ async def _create_specialist_child_run(
         requires_tools=False,
     )
     if issue is not None or model is None:
-        raise ToolFeedbackError(f"成员「{agent.name}」默认模型当前不可用：{issue[1] if issue else '模型不存在'}")
+        raise ModelRetry(f"成员「{agent.name}」默认模型当前不可用：{issue[1] if issue else '模型不存在'}")
     has_image_context = any(
         item.id in context_ids and item.media_type in {"image/png", "image/jpeg"} for item in artifacts
     )
@@ -677,7 +677,7 @@ async def _create_adhoc_subagent_run(
         requires_tools=False,
     )
     if issue is not None or model is None:
-        raise ToolFeedbackError(f"临时子代理「{role}」复用主控模型失败：{issue[1] if issue else '模型不存在'}")
+        raise ModelRetry(f"临时子代理「{role}」复用主控模型失败：{issue[1] if issue else '模型不存在'}")
     has_image_context = any(
         item.id in context_ids and item.media_type in {"image/png", "image/jpeg"} for item in artifacts
     )
@@ -837,12 +837,12 @@ async def _require_active_parent_run(
         or parent_run.lease_token != context.lease_token
         or parent_run.parent_run_id is not None
     ):
-        raise ToolFeedbackError(error_detail)
+        raise ModelRetry(error_detail)
     actor: Admin | None = None
     if check_actor:
         actor = await db.get(Admin, context.owner_id)
         if actor is None or actor.status != 1 or actor.is_deleted != 0:
-            raise ToolFeedbackError("当前用户状态不可用")
+            raise ModelRetry("当前用户状态不可用")
     return parent_run, actor
 
 
@@ -851,7 +851,7 @@ def make_delegation_tool(
     *,
     allowed_agent_ids: frozenset[int] | None,
     allow_ad_hoc: bool,
-) -> BoundTool:
+) -> Tool[Any]:
     async def delegate_to_agent(ctx: ToolContext, args: dict[str, Any]) -> str:
         tasks: list[DelegationTaskIn] = args["tasks"]
         wait: Literal["all", "any", "none"] = args["wait"]
@@ -890,13 +890,13 @@ def make_delegation_tool(
                 requested_ids = {item.agent_id for item in tasks if item.agent_id is not None}
                 has_ad_hoc = any(item.agent_id is None for item in tasks)
                 if has_ad_hoc and not allow_ad_hoc:
-                    raise ToolFeedbackError("当前轮次禁止派生临时动态子代理")
+                    raise ModelRetry("当前轮次禁止派生临时动态子代理")
                 if allowed_agent_ids is not None:
                     invalid_ids = requested_ids - allowed_agent_ids
                     if invalid_ids:
-                        raise ToolFeedbackError(f"存在未授权或不在本轮范围内的专职 Agent ID：{sorted(invalid_ids)}")
+                        raise ModelRetry(f"存在未授权或不在本轮范围内的专职 Agent ID：{sorted(invalid_ids)}")
                 if parent_run.agent_id is not None and parent_run.agent_id in requested_ids:
-                    raise ToolFeedbackError("不能将任务委派给当前正在执行的 Agent 自身")
+                    raise ModelRetry("不能将任务委派给当前正在执行的 Agent 自身")
 
                 agents: dict[int, AgentConfig] = {}
                 cards: dict[int, dict] = {}
@@ -911,17 +911,17 @@ def make_delegation_tool(
                             or not agent.enabled
                             or not await can_invoke_agent(db, agent.id, actor.id)
                         ):
-                            raise ToolFeedbackError(f"专职 Agent #{aid} 当前不可用或已失去权限")
+                            raise ModelRetry(f"专职 Agent #{aid} 当前不可用或已失去权限")
                         card = normalize_delegation_card(agent.delegation_card)
                         if card["delegation_mode"] == AgentDelegationMode.DISABLED.value:
-                            raise ToolFeedbackError(f"专职 Agent「{agent.name}」已禁止作为子代理委派")
+                            raise ModelRetry(f"专职 Agent「{agent.name}」已禁止作为子代理委派")
                         agents[agent.id] = agent
                         cards[agent.id] = card
 
                 if background:
                     for item in tasks:
                         if item.workspace_mode == AgentWorkspaceMode.SHARED:
-                            raise ToolFeedbackError(
+                            raise ModelRetry(
                                 "后台异步子代理（background=True）不允许显式指定 shared 共享工作区，请省略 workspace_mode 或使用 isolated/readonly"
                             )
                 execution_mode = RunExecutionMode.BACKGROUND.value if background else RunExecutionMode.SYNC.value
@@ -977,7 +977,7 @@ def make_delegation_tool(
                     loaded_artifacts = await uploaded_artifacts(db, actor.id, artifact_ids) if artifact_ids else []
                 except (CustomException, ArtifactError) as exc:
                     detail = exc.detail if isinstance(exc, CustomException) else str(exc)
-                    raise ToolFeedbackError(str(detail)) from None
+                    raise ModelRetry(str(detail)) from None
 
                 for idx, item in enumerate(tasks):
                     child_input = _format_child_input(item, user_message)
@@ -1031,9 +1031,9 @@ def make_delegation_tool(
                                 run_settings=ctx.settings.run,
                             )
                     except (ValueError, RunConflictError) as exc:
-                        raise ToolFeedbackError(f"创建子代理任务失败：{exc}") from None
+                        raise ModelRetry(f"创建子代理任务失败：{exc}") from None
                     except CustomException as exc:
-                        raise ToolFeedbackError(f"创建子代理任务失败：{exc.detail}") from None
+                        raise ModelRetry(f"创建子代理任务失败：{exc.detail}") from None
                     queue_run_notification(db, child.id)
                     dispatched_runs.append(child)
                 queue_worker_wakeup(db, "subagent_queued")
@@ -1068,16 +1068,19 @@ def make_delegation_tool(
                 ensure_ascii=False,
             )
 
-        raise DeferredToolCallSignal(
-            kind=InterruptKind.DELEGATION,
-            payload={
-                "child_run_ids": child_run_ids,
-                "wait_mode": wait,
-                "tool_call_id": runtime.tool_call_id,
+        raise CallDeferred(
+            metadata={
+                "interrupt_kind": InterruptKind.DELEGATION.value,
+                "payload": {
+                    "child_run_ids": child_run_ids,
+                    "wait_mode": wait,
+                    "tool_call_id": runtime.tool_call_id,
+                },
             },
+            kind="external",
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name=DELEGATE_TO_AGENT_TOOL,
         description=(
             "【默认先自行完成，拿不准时不要调用】仅在满足以下条件之一时使用本工具：\n"
@@ -1094,7 +1097,7 @@ def make_delegation_tool(
     )
 
 
-def make_await_subagents_tool(context: ToolContext) -> BoundTool:
+def make_await_subagents_tool(context: ToolContext) -> Tool[Any]:
     async def await_subagents(ctx: ToolContext, args: dict[str, Any]) -> str:
         run_ids: list[str] | None = args["run_ids"]
         wait: Literal["any", "all"] = args["wait"]
@@ -1106,12 +1109,12 @@ def make_await_subagents_tool(context: ToolContext) -> BoundTool:
         async with ctx.sessions() as db:
             current = await db.get(AgentRun, ctx.run_id)
             if current is None or current.owner_id != ctx.owner_id:
-                raise ToolFeedbackError("当前主运行不存在")
+                raise ModelRetry("当前主运行不存在")
 
             if run_ids is not None:
                 cleaned = list(dict.fromkeys(item.strip() for item in run_ids if isinstance(item, str) and item.strip()))
                 if not cleaned:
-                    raise ToolFeedbackError("run_ids 不能为空列表；若要等待全部未完成子代理，请省略 run_ids 或传 null")
+                    raise ModelRetry("run_ids 不能为空列表；若要等待全部未完成子代理，请省略 run_ids 或传 null")
                 loaded = list(
                     (
                         await db.scalars(
@@ -1128,7 +1131,7 @@ def make_await_subagents_tool(context: ToolContext) -> BoundTool:
                 by_id = {item.id: item for item in loaded}
                 missing = [cid for cid in cleaned if cid not in by_id]
                 if missing:
-                    raise ToolFeedbackError(f"未找到可等待的子代理运行：{', '.join(missing)}")
+                    raise ModelRetry(f"未找到可等待的子代理运行：{', '.join(missing)}")
                 target_ids = cleaned
             else:
                 active_children = list(
@@ -1187,16 +1190,19 @@ def make_await_subagents_tool(context: ToolContext) -> BoundTool:
         if not should_defer and immediate_payload is not None:
             return json.dumps(immediate_payload, ensure_ascii=False)
 
-        raise DeferredToolCallSignal(
-            kind=InterruptKind.DELEGATION,
-            payload={
-                "child_run_ids": target_ids,
-                "wait_mode": wait,
-                "tool_call_id": runtime.tool_call_id,
+        raise CallDeferred(
+            metadata={
+                "interrupt_kind": InterruptKind.DELEGATION.value,
+                "payload": {
+                    "child_run_ids": target_ids,
+                    "wait_mode": wait,
+                    "tool_call_id": runtime.tool_call_id,
+                },
             },
+            kind="external",
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name=AWAIT_SUBAGENTS_TOOL,
         description=(
             "等待一个或多个后台/并发子代理完成并返回交付结果。当子代理在调用时已满足等待条件，"
@@ -1208,7 +1214,7 @@ def make_await_subagents_tool(context: ToolContext) -> BoundTool:
     )
 
 
-def make_send_message_to_subagent_tool(context: ToolContext) -> BoundTool:
+def make_send_message_to_subagent_tool(context: ToolContext) -> Tool[Any]:
     async def send_message_to_subagent(ctx: ToolContext, args: dict[str, Any]) -> str:
         run_id: str | None = args["run_id"]
         thread_id: str | None = args["thread_id"]
@@ -1220,7 +1226,7 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BoundTool:
         target_thread_id = (thread_id or "").strip()
         cleaned_message = message.strip()
         if (not target_run_id and not target_thread_id) or not cleaned_message:
-            raise ToolFeedbackError("必须提供 run_id 或 thread_id，且 message 不能为空")
+            raise ModelRetry("必须提供 run_id 或 thread_id，且 message 不能为空")
 
         raw_seed = runtime.tool_call_id or f"{target_thread_id or target_run_id}:{background}:{cleaned_message}"
         msg_hash = sha256(raw_seed.encode("utf-8")).hexdigest()[:24]
@@ -1256,7 +1262,7 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BoundTool:
                         or seed_run.session_id != parent_run.session_id
                         or seed_run.parent_run_id is None
                     ):
-                        raise ToolFeedbackError("未找到可续接对话的子代理运行")
+                        raise ModelRetry("未找到可续接对话的子代理运行")
                     resolved_thread_id = seed_run.thread_id
 
                 target = await db.scalar(
@@ -1272,21 +1278,21 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BoundTool:
                     .limit(1)
                 )
                 if target is None:
-                    raise ToolFeedbackError("未找到可续接对话的子代理线程")
+                    raise ModelRetry("未找到可续接对话的子代理线程")
                 previous_run_id = target.id
                 if target.state not in TERMINAL_STATES:
-                    raise ToolFeedbackError("目标子代理尚未结束，请先使用 await_subagents 等待完成后再发送追问")
+                    raise ModelRetry("目标子代理尚未结束，请先使用 await_subagents 等待完成后再发送追问")
                 active_on_thread = await db.scalar(
                     select(AgentRun.id)
                     .where(AgentRun.thread_id == target.thread_id, AgentRun.state.not_in(TERMINAL_STATES))
                     .limit(1)
                 )
                 if active_on_thread is not None:
-                    raise ToolFeedbackError(f"该子代理线程仍有未结束的运行 #{active_on_thread[:8]}")
+                    raise ModelRetry(f"该子代理线程仍有未结束的运行 #{active_on_thread[:8]}")
 
                 preserved_mode = target.workspace_mode
                 if background and preserved_mode == AgentWorkspaceMode.SHARED.value:
-                    raise ToolFeedbackError("共享工作区（shared）的子代理不支持 background=True 后台续接，请等待同步执行")
+                    raise ModelRetry("共享工作区（shared）的子代理不支持 background=True 后台续接，请等待同步执行")
                 execution_mode = RunExecutionMode.BACKGROUND.value if background else RunExecutionMode.SYNC.value
                 try:
                     if target.agent_id is not None:
@@ -1297,7 +1303,7 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BoundTool:
                             or not specialist.enabled
                             or not await can_invoke_agent(db, specialist.id, actor.id)
                         ):
-                            raise ToolFeedbackError("目标专职 Agent 当前不可用或已失去权限")
+                            raise ModelRetry("目标专职 Agent 当前不可用或已失去权限")
                         followup_run = await _create_specialist_child_run(
                             db,
                             parent=parent_run,
@@ -1327,7 +1333,7 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BoundTool:
                             requires_tools=False,
                         )
                         if issue is not None or model is None:
-                            raise ToolFeedbackError(f"子代理复用模型不可用：{issue[1] if issue else '模型不存在'}")
+                            raise ModelRetry(f"子代理复用模型不可用：{issue[1] if issue else '模型不存在'}")
                         followup_run = await create_run(
                             db,
                             actor.id,
@@ -1358,9 +1364,9 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BoundTool:
                             run_settings=ctx.settings.run,
                         )
                 except (ValueError, RunConflictError) as exc:
-                    raise ToolFeedbackError(f"续接子代理对话失败：{exc}") from None
+                    raise ModelRetry(f"续接子代理对话失败：{exc}") from None
                 except CustomException as exc:
-                    raise ToolFeedbackError(f"续接子代理对话失败：{exc.detail}") from None
+                    raise ModelRetry(f"续接子代理对话失败：{exc.detail}") from None
                 queue_run_notification(db, followup_run.id)
                 queue_worker_wakeup(db, "subagent_followup_queued")
                 created_new = True
@@ -1389,16 +1395,19 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BoundTool:
                 ensure_ascii=False,
             )
 
-        raise DeferredToolCallSignal(
-            kind=InterruptKind.DELEGATION,
-            payload={
-                "child_run_ids": [followup_run.id],
-                "wait_mode": "all",
-                "tool_call_id": runtime.tool_call_id,
+        raise CallDeferred(
+            metadata={
+                "interrupt_kind": InterruptKind.DELEGATION.value,
+                "payload": {
+                    "child_run_ids": [followup_run.id],
+                    "wait_mode": "all",
+                    "tool_call_id": runtime.tool_call_id,
+                },
             },
+            kind="external",
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name=SEND_MESSAGE_TO_SUBAGENT_TOOL,
         description=(
             "向同会话中已结束的子代理发送追问或下一阶段指令（支持传 thread_id 或 run_id，支持跨主轮次续接），"
@@ -1410,12 +1419,12 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BoundTool:
     )
 
 
-def make_cancel_subagent_tool(context: ToolContext) -> BoundTool:
+def make_cancel_subagent_tool(context: ToolContext) -> Tool[Any]:
     async def cancel_subagent(ctx: ToolContext, args: dict[str, Any]) -> str:
         run_id: str = args["run_id"]
         target_id = run_id.strip()
         if not target_id:
-            raise ToolFeedbackError("run_id 不能为空")
+            raise ModelRetry("run_id 不能为空")
         signals = PostCommitSignals()
         payload: dict
 
@@ -1429,7 +1438,7 @@ def make_cancel_subagent_tool(context: ToolContext) -> BoundTool:
                 or target.session_id != current.session_id
                 or target.parent_run_id is None
             ):
-                raise ToolFeedbackError("未找到可取消的子代理运行")
+                raise ModelRetry("未找到可取消的子代理运行")
             if target.state in TERMINAL_STATES:
                 payload = {
                     "run_id": target.id,
@@ -1456,7 +1465,7 @@ def make_cancel_subagent_tool(context: ToolContext) -> BoundTool:
             )
         return json.dumps(payload, ensure_ascii=False)
 
-    return make_bound_tool(
+    return make_native_tool(
         name=CANCEL_SUBAGENT_TOOL,
         description="取消同会话中指定 run_id 的活动子代理任务（含跨轮次后台子代理）。",
         handler=cancel_subagent,
@@ -1473,7 +1482,7 @@ class ReadDeliveryIn(BaseModel):
     limit: int = Field(default=8000, ge=1, le=16000, description="单次最多读取字符数（1~16000）。")
 
 
-def make_read_delivery_tool(context: ToolContext) -> BoundTool:
+def make_read_delivery_tool(context: ToolContext) -> Tool[Any]:
     async def read_delivery(ctx: ToolContext, args: dict[str, Any]) -> str:
         run_id: str = args["run_id"]
         offset: int = args["offset"]
@@ -1481,7 +1490,7 @@ def make_read_delivery_tool(context: ToolContext) -> BoundTool:
         async with ctx.sessions() as db:
             current = await db.get(AgentRun, ctx.run_id)
             if current is None or current.owner_id != ctx.owner_id:
-                raise ToolFeedbackError("当前运行不存在")
+                raise ModelRetry("当前运行不存在")
             target = await db.get(AgentRun, run_id.strip())
             if (
                 target is None
@@ -1490,9 +1499,9 @@ def make_read_delivery_tool(context: ToolContext) -> BoundTool:
                 or target.session_id != current.session_id
                 or target.parent_run_id is None
             ):
-                raise ToolFeedbackError("未找到可访问的子代理交付记录")
+                raise ModelRetry("未找到可访问的子代理交付记录")
             if target.agent_id is not None and not await can_access_run_agent(db, target.agent_id, ctx.owner_id):
-                raise ToolFeedbackError("该专职 Agent 的访问权限已撤销，无法读取交付")
+                raise ModelRetry("该专职 Agent 的访问权限已撤销，无法读取交付")
             content = await db.scalar(
                 select(AgentRunMessage.content).where(
                     AgentRunMessage.run_id == target.id,
@@ -1515,7 +1524,7 @@ def make_read_delivery_tool(context: ToolContext) -> BoundTool:
             ensure_ascii=False,
         )
 
-    return make_bound_tool(
+    return make_native_tool(
         name=READ_DELIVERY_TOOL,
         description=(
             "按 run_id 分页读取本轮委派子代理的完整交付正文。当 delegate_to_agent 返回的子代理结果因上下文预算被折叠时，"
@@ -1537,7 +1546,7 @@ class DiscoverAgentsIn(BaseModel):
     )
 
 
-def make_discover_agents_tool(context: ToolContext, *, exclude_agent_id: int | None = None) -> BoundTool:
+def make_discover_agents_tool(context: ToolContext, *, exclude_agent_id: int | None = None) -> Tool[Any]:
     async def discover_agents(ctx: ToolContext, args: dict[str, Any]) -> str:
         query: str = args["query"]
         raw_query = query.strip()
@@ -1611,7 +1620,7 @@ def make_discover_agents_tool(context: ToolContext, *, exclude_agent_id: int | N
         matches = [entry for _, _, entry in scored[:10]]
         return json.dumps({"query": raw_query, "matches": matches}, ensure_ascii=False)
 
-    return make_bound_tool(
+    return make_native_tool(
         name=DISCOVER_AGENTS_TOOL,
         description=(
             "按关键词检索当前用户有权调用的专职智能体（多词加权匹配名称、分类/标签、适用条件、描述与技能工具）。"
@@ -1738,7 +1747,7 @@ class DelegationToolSource:
             has_more_agents=has_more_agents or explicit_only_exists,
         )
 
-        def factory(tool_ctx: ToolContext) -> BoundTool:
+        def factory(tool_ctx: ToolContext) -> Tool[Any]:
             return make_delegation_tool(
                 tool_ctx,
                 allowed_agent_ids=allowed_ids,
@@ -1806,7 +1815,7 @@ class DelegationToolSource:
         if has_more_agents or explicit_only_exists:
             exclude_id = run.agent_id
 
-            def discover_factory(tool_ctx: ToolContext) -> BoundTool:
+            def discover_factory(tool_ctx: ToolContext) -> Tool[Any]:
                 return make_discover_agents_tool(tool_ctx, exclude_agent_id=exclude_id)
 
             specs.append(
@@ -2445,7 +2454,7 @@ async def create_user_subagent_run(
             if loaded_artifacts:
                 await save_run_attachments(db, run.id, loaded_artifacts, context_ids)
         await db.commit()
-    except (IntegrityError, RunConflictError, ValueError, ToolFeedbackError) as exc:
+    except (IntegrityError, RunConflictError, ValueError, ModelRetry) as exc:
         await db.rollback()
         retry_existing = await db.scalar(
             select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.request_key == idempotency_key)

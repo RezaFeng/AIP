@@ -5,6 +5,8 @@ import json
 from typing import Any
 
 from pydantic import BaseModel, Field
+from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.tools import Tool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,14 +18,12 @@ from app.models.tool import RunTool
 from app.services.artifacts.access import can_access_result_source
 from app.services.artifacts.blob import artifact_root
 from app.services.artifacts.store import read_tool_result_page as _read_tool_result_page, stage_generated_artifact
-from app.services.tools.execution import ToolFeedbackError
 from app.services.tools.registry import (
-    BoundTool,
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
-    make_bound_tool,
+    make_native_tool,
 )
 
 TOOL_RESULT_READER_CATALOG_ENTRY = ToolCatalogEntry(
@@ -219,7 +219,7 @@ class _ReadToolResultArgs(BaseModel):
     max_chars: int = Field(default=8000, ge=1, le=16000, description="单页最多读取字符数（1 至 16000，默认 8000）")
 
 
-def result_reader_tool(context: ToolContext) -> BoundTool:
+def result_reader_tool(context: ToolContext) -> Tool[Any]:
     async def read_tool_result(ctx: ToolContext, args: dict[str, Any]) -> str:
         artifact_id: str = args["artifact_id"]
         offset: int = args["offset"]
@@ -238,13 +238,13 @@ def result_reader_tool(context: ToolContext) -> BoundTool:
                     settings=getattr(ctx, "settings", None),
                 )
             except ValueError as exc:
-                raise ToolFeedbackError(str(exc) + "；请核对结果引用，不要重复执行原工具。") from None
+                raise ModelRetry(str(exc) + "；请核对结果引用，不要重复执行原工具。") from None
             if not ctx.runtime.active_run_verified:
                 db.expire_all()
                 await ctx.require_active(db, enabled=lambda run: True)
             return dump_result(result)
 
-    return make_bound_tool(
+    return make_native_tool(
         name="read_tool_result",
         description=(
             "按字符偏移分段读取当前运行中超大 MCP 或脚本工具输出的完整快照。\n"
