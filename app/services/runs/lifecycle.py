@@ -24,11 +24,10 @@ from app.core.enums.run import (
     RunTimeoutReason,
     RunTriggerSource,
 )
-from app.core.enums.tool import BuiltinCapability, ToolInvocationState
+from app.core.enums.tool import BuiltinCapability
 from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, RunInterrupt
-from app.models.tool import ToolInvocation
 from app.schemas.task_list import reconcile_task_list_for_terminal_state
 from app.services.runs.hooks import (
     TraceSpanEnd,
@@ -480,12 +479,6 @@ async def transition_run_state(
     result = await db.execute(statement.values(**values).execution_options(synchronize_session=False))
     if result.rowcount != 1:
         raise RunConflictError("运行状态已被其他执行器更新")
-    if state in TERMINAL_STATES:
-        await db.execute(
-            update(ToolInvocation)
-            .where(ToolInvocation.run_id == run.id, ToolInvocation.state == ToolInvocationState.RUNNING)
-            .values(state=ToolInvocationState.UNKNOWN, failure_code="run_terminated"),
-        )
     seq = await allocate_event_sequences(db, run.id, 1)
     db.add(
         AgentRunEvent(
@@ -951,7 +944,14 @@ async def timeout_run(db: AsyncSession, run_id: str, lease_token: str, failure_c
     )
 
 
-async def pause_for_interrupt(db: AsyncSession, run_id: str, lease_token: str, checkpoint_id: str) -> AgentRun:
+async def pause_for_interrupt(
+    db: AsyncSession,
+    run_id: str,
+    lease_token: str,
+    checkpoint_id: str,
+    *,
+    notify_listeners: bool = True,
+) -> AgentRun:
     if not checkpoint_id:
         raise ValueError("中断前必须保存检查点")
     run = await db.get(AgentRun, run_id)
@@ -965,6 +965,7 @@ async def pause_for_interrupt(db: AsyncSession, run_id: str, lease_token: str, c
         lease_token=lease_token,
         checkpoint_id=checkpoint_id,
         require_lease=True,
+        notify_listeners=notify_listeners,
     )
 
 
@@ -976,7 +977,6 @@ async def create_interrupt_request(
     *,
     kind: InterruptKind,
     payload: dict,
-    graph_interrupt_id: str | None = None,
     event_details_builder: Callable[[str, dict, str | None], dict] | None = None,
     ttl_seconds: int | None = None,
 ) -> RunInterrupt:
@@ -987,17 +987,17 @@ async def create_interrupt_request(
     run = await db.get(AgentRun, run_id)
     if run is None or run.state != RunState.RUNNING or run.lease_token != lease_token:
         raise RunConflictError("执行器未持有运行租约")
-    await pause_for_interrupt(db, run_id, lease_token, checkpoint_id)
+    now = shanghai_now(naive=True)
+    paused = await pause_for_interrupt(db, run_id, lease_token, checkpoint_id, notify_listeners=False)
     interrupt = RunInterrupt(
         id=str(uuid4()),
         run_id=run_id,
         owner_id=run.owner_id,
         checkpoint_id=checkpoint_id,
-        graph_interrupt_id=graph_interrupt_id,
         kind=kind,
         payload=payload,
         state=InterruptState.PENDING,
-        expires_at=shanghai_now(naive=True) + timedelta(seconds=ttl_seconds) if ttl_seconds is not None else None,
+        expires_at=now + timedelta(seconds=ttl_seconds) if ttl_seconds is not None else None,
     )
     db.add(interrupt)
     await db.flush()
@@ -1015,6 +1015,8 @@ async def create_interrupt_request(
         }
     )
     await db.flush()
+    for listener in iter_run_state_listeners():
+        await listener(db, paused, RunState.INTERRUPTED, now)
     return interrupt
 
 

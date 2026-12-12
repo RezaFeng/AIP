@@ -110,7 +110,7 @@ class RunSteerOut(BaseModel):
 class RunInterruptActionIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action_id: str = Field(min_length=1, max_length=128, description="待审批动作 ID", examples=["act-1"])
+    call_id: str = Field(min_length=1, max_length=128, description="待审批工具调用 ID", examples=["call_abc123"])
     decision: Literal["approve", "reject", "stop"] = Field(description="审批决定", examples=["approve"])
 
 

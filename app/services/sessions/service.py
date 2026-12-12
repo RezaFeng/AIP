@@ -47,7 +47,6 @@ from app.services.sandbox.sessions import destroy_scope_sandbox
 from app.services.skills.bindings import has_active_agent_skills
 from app.services.tools.approval import (
     build_revoked_policy,
-    has_unverified_write_invocations,
     register_approval_policy_store,
     session_policy_output,
 )
@@ -882,7 +881,6 @@ async def _load_prior_branch_history(
     cutoff_message_id: int,
     include_cutoff: bool,
     require_completed: bool,
-    extra_check_run_ids: Sequence[str] = (),
 ) -> list[dict]:
     inherited = list(
         await db.scalar(
@@ -913,9 +911,6 @@ async def _load_prior_branch_history(
     if require_completed and any(row.state != RunState.COMPLETED for row in run_rows):
         raise branch_conflict("来源历史包含未完成运行，无法创建分支")
     ids = [row.id for row in run_rows]
-    check_ids = [*ids, *extra_check_run_ids]
-    if check_ids and await has_unverified_write_invocations(db, check_ids):
-        raise branch_conflict("来源历史包含结果未知的外部操作，无法安全创建分支")
     history = list(inherited)
     if ids:
         msg_rows = list(
@@ -1111,7 +1106,6 @@ async def fork_run_step_to_session(
         cutoff_message_id=int(current_user_msg.id),
         include_cutoff=False,
         require_completed=False,
-        extra_check_run_ids=(run.id,),
     )
 
     new_thread_id = str(uuid4())

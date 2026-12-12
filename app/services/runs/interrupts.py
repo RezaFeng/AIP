@@ -4,7 +4,6 @@ from typing import Protocol
 from sqlalchemy import or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.observability import SpanKind, SpanStatus
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunState
 from app.core.enums.tool import SessionApprovalScope
 from app.core.settings import RunRuntimeSettings
@@ -12,25 +11,13 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.schemas.ask_user import AskUserQuestionIn, validate_ask_user_answer
 from app.schemas.run import InterruptOut
-from app.services.runs.hooks import (
-    TraceSpanStart,
-    interrupt_span_id,
-    iter_interrupt_persisted_listeners,
-    iter_interrupt_resolved_listeners,
-    new_trace_id,
-    now_ms,
-    run_root_span_id,
-)
+from app.services.runs.hooks import iter_interrupt_persisted_listeners, iter_interrupt_resolved_listeners
 from app.services.runs.lifecycle import (
     RunConflictError,
     RunNotFoundError,
-    build_interrupt_span_end,
     create_interrupt_request,
     get_owned_interrupt,
     get_owned_run,
-    queue_trace_instant_span,
-    queue_trace_span_end,
-    queue_trace_span_start,
     queue_worker_wakeup,
     transition_run_state,
 )
@@ -45,8 +32,6 @@ class InterruptHandler(Protocol):
         run_id: str,
         checkpoint_id: str,
         raw_payload: dict,
-        *,
-        secret_key: str,
     ) -> dict: ...
 
     def event_details(self, interrupt_id: str, payload: dict, expires_at: str | None) -> dict: ...
@@ -86,7 +71,6 @@ class InterruptHandler(Protocol):
         raw_payload: dict,
         *,
         interrupt_allowed_names: AbstractSet[str],
-        secret_key: str,
     ) -> bool: ...
 
     async def before_resume(
@@ -108,8 +92,6 @@ class UserQuestionInterruptHandler:
         run_id: str,
         checkpoint_id: str,
         raw_payload: dict,
-        *,
-        secret_key: str,
     ) -> dict:
         parsed = AskUserQuestionIn.model_validate(raw_payload)
         return {"question": parsed.model_dump(mode="json")}
@@ -175,7 +157,6 @@ class UserQuestionInterruptHandler:
         raw_payload: dict,
         *,
         interrupt_allowed_names: AbstractSet[str],
-        secret_key: str,
     ) -> bool:
         if kind != InterruptKind.USER_QUESTION:
             return False
@@ -208,8 +189,6 @@ class DelegationInterruptHandler:
         run_id: str,
         checkpoint_id: str,
         raw_payload: dict,
-        *,
-        secret_key: str,
     ) -> dict:
         child_run_ids = raw_payload.get("child_run_ids")
         if (
@@ -221,10 +200,7 @@ class DelegationInterruptHandler:
         wait_mode = raw_payload.get("wait_mode", "all")
         if wait_mode not in {"all", "any"}:
             raise ValueError("无效的委派等待模式")
-        payload: dict = {
-            "child_run_ids": list(dict.fromkeys(child_run_ids)),
-            "wait_mode": wait_mode,
-        }
+        payload: dict = {"child_run_ids": list(dict.fromkeys(child_run_ids)), "wait_mode": wait_mode}
         tool_call_id = raw_payload.get("tool_call_id")
         if isinstance(tool_call_id, str) and tool_call_id:
             payload["tool_call_id"] = tool_call_id
@@ -279,7 +255,6 @@ class DelegationInterruptHandler:
         raw_payload: dict,
         *,
         interrupt_allowed_names: AbstractSet[str],
-        secret_key: str,
     ) -> bool:
         if kind != InterruptKind.DELEGATION:
             return False
@@ -333,12 +308,10 @@ async def persist_interrupt(
     kind: InterruptKind,
     raw_payload: dict,
     *,
-    graph_interrupt_id: str | None = None,
-    secret_key: str = "change-me",
     ttl_seconds: int | None = None,
 ) -> RunInterrupt:
     handler = get_interrupt_handler(kind)
-    payload = await handler.prepare_payload(db, run_id, checkpoint_id, raw_payload, secret_key=secret_key)
+    payload = await handler.prepare_payload(db, run_id, checkpoint_id, raw_payload)
     created = await create_interrupt_request(
         db,
         run_id,
@@ -346,45 +319,11 @@ async def persist_interrupt(
         checkpoint_id,
         kind=kind,
         payload=payload,
-        graph_interrupt_id=graph_interrupt_id,
         event_details_builder=handler.event_details,
         ttl_seconds=ttl_seconds,
     )
     for listener in iter_interrupt_persisted_listeners():
         await listener(db, created)
-    run_row = await db.get(AgentRun, run_id)
-    span_start = TraceSpanStart(
-        id=created.id,
-        trace_id=(run_row.trace_id if run_row is not None and run_row.trace_id else new_trace_id()),
-        span_id=interrupt_span_id(created.id),
-        parent_span_id=run_root_span_id(run_id),
-        run_id=run_id,
-        parent_run_id=run_row.parent_run_id if run_row is not None else None,
-        session_id=run_row.session_id if run_row is not None else None,
-        owner_id=created.owner_id,
-        agent_id=run_row.agent_id if run_row is not None else None,
-        automation_id=run_row.automation_id if run_row is not None else None,
-        span_kind=SpanKind.INTERRUPT.value,
-        name=f"interrupt.{created.kind}",
-        checkpoint_id=checkpoint_id,
-        started_at_ms=now_ms(),
-        attributes={
-            "interrupt_id": created.id,
-            "kind": str(created.kind),
-        },
-    )
-    if created.state == InterruptState.PENDING:
-        queue_trace_span_start(db, span_start)
-    else:
-        queue_trace_instant_span(
-            db,
-            span_start,
-            status=(
-                SpanStatus.OK.value
-                if created.state == InterruptState.RESOLVED
-                else SpanStatus.CANCELLED.value
-            ),
-        )
     return created
 
 
@@ -411,6 +350,7 @@ async def resolve_interrupt(
     decisions: list[dict] | None = None,
     answer: dict | None = None,
     scope: SessionApprovalScope = SessionApprovalScope.ONCE,
+    protocol_run_id: str | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> RunInterrupt:
     if decision not in set(InterruptDecision):
@@ -441,6 +381,9 @@ async def resolve_interrupt(
         raise RunConflictError("运行或中断状态已变化")
     if interrupt.expires_at is not None and interrupt.expires_at <= now:
         raise RunConflictError("中断请求已过期")
+    values: dict = {"state": next_state, "resolution": resolution, "resolved_by": owner_id, "resolved_at": now}
+    if protocol_run_id:
+        values["ag_ui_run_id"] = protocol_run_id
     statement = (
         update(RunInterrupt)
         .where(
@@ -448,7 +391,7 @@ async def resolve_interrupt(
             RunInterrupt.state == InterruptState.PENDING,
             or_(RunInterrupt.expires_at.is_(None), RunInterrupt.expires_at > now),
         )
-        .values(state=next_state, resolution=resolution, resolved_by=owner_id, resolved_at=now)
+        .values(**values)
     )
     result = await db.execute(statement.execution_options(synchronize_session=False))
     if result.rowcount != 1:
@@ -462,22 +405,6 @@ async def resolve_interrupt(
     await db.refresh(interrupt)
     for listener in iter_interrupt_resolved_listeners():
         await listener(db, run, interrupt)
-    queue_trace_span_end(
-        db,
-        build_interrupt_span_end(
-            run,
-            interrupt,
-            status=SpanStatus.CANCELLED.value if cancel_run else SpanStatus.OK.value,
-            failure_code="interrupt_cancelled" if cancel_run else None,
-            attributes={
-                "interrupt_id": interrupt.id,
-                "kind": str(interrupt.kind),
-                "decision": decision,
-                "state": str(interrupt.state),
-            },
-            now=now,
-        ),
-    )
     return interrupt
 
 

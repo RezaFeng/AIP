@@ -1,8 +1,9 @@
+from ag_ui.core import EventType
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.model import ModelThinkingMode
-from app.core.enums.run import RunEventType, RunState
+from app.core.enums.run import RunState
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
 from app.schemas.run import RunOut, RunPageOut
 from app.services.runs.lifecycle import get_event_seq, get_event_seqs, list_child_runs
@@ -12,21 +13,22 @@ async def load_run_presentation(db: AsyncSession, owner_id: int, run_ids: list[s
     if not run_ids:
         return {}
     runs = (await db.scalars(select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.id.in_(run_ids)))).all()
-    result = {}
+    if not runs:
+        return {}
     parts = {run.id: [] for run in runs}
     text_parts = {run.id: [] for run in runs if run.state in {RunState.FAILED, RunState.TIMED_OUT, RunState.CANCELLED}}
-    if not runs:
-        return result
     events = (
         await db.execute(
             select(AgentRunEvent.run_id, AgentRunEvent.event_type, AgentRunEvent.content)
             .where(
                 AgentRunEvent.run_id.in_(parts),
                 or_(
-                    AgentRunEvent.event_type == RunEventType.REASONING_DELTA,
+                    AgentRunEvent.event_type == EventType.REASONING_MESSAGE_CONTENT.value,
                     and_(
                         AgentRunEvent.run_id.in_(text_parts),
-                        AgentRunEvent.event_type.in_([RunEventType.TEXT_DELTA, RunEventType.MODEL_STARTED, RunEventType.TOOL_STARTED]),
+                        AgentRunEvent.event_type.in_(
+                            (EventType.TEXT_MESSAGE_START.value, EventType.TEXT_MESSAGE_CONTENT.value)
+                        ),
                     ),
                 ),
             )
@@ -34,22 +36,23 @@ async def load_run_presentation(db: AsyncSession, owner_id: int, run_ids: list[s
         )
     ).all()
     for event in events:
-        if event.event_type == RunEventType.REASONING_DELTA:
+        if event.event_type == EventType.REASONING_MESSAGE_CONTENT.value:
             parts[event.run_id].append(event.content or "")
-        elif event.event_type in (RunEventType.MODEL_STARTED, RunEventType.TOOL_STARTED):
+        elif event.event_type == EventType.TEXT_MESSAGE_START.value:
             if event.run_id in text_parts:
                 text_parts[event.run_id].clear()
-        elif event.event_type == RunEventType.TEXT_DELTA:
+        elif event.event_type == EventType.TEXT_MESSAGE_CONTENT.value:
             if event.run_id in text_parts:
                 text_parts[event.run_id].append(event.content or "")
-    for run in runs:
-        result[run.id] = {
+    return {
+        run.id: {
             "reasoning_content": "".join(parts[run.id]) if run.agent_thinking_mode != ModelThinkingMode.DISABLED else "",
             "partial_content": "".join(text_parts.get(run.id, [])),
             "run_state": run.state,
             "failure_code": run.failure_code,
         }
-    return result
+        for run in runs
+    }
 
 
 async def list_user_runs(

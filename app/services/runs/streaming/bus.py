@@ -360,39 +360,41 @@ async def publish_stream_entry(
     return _append_local_stream(stream_key, entry, terminal=terminal)
 
 
-async def read_uncommitted_live_deltas(
-    run_id: str,
-    *,
-    anchor_seq: int,
-    redis_enabled: bool = False,
-) -> tuple[list[dict], str]:
-    key = run_stream_key(run_id)
-    pairs: list[tuple[str, dict]] = []
+async def current_stream_tail(stream_key: str, *, redis_enabled: bool = False) -> str:
     if redis_enabled:
         try:
             redis = await get_redis_pool()
-            raw_entries = await asyncio.wait_for(redis.xrange(key, "-", "+"), timeout=0.5)
-            for raw_id, fields in raw_entries:
-                parsed = _decode_stream_entry(fields)
-                if parsed is not None:
-                    pairs.append((_decode_stream_id(raw_id), parsed))
-            tail_id = pairs[-1][0] if pairs else "0-0"
-            deltas = [
-                item
-                for _, item in pairs
-                if item.get("kind") == "delta" and int(item.get("anchor_seq", -1)) == anchor_seq
-            ]
-            return deltas, tail_id
+            tail = await asyncio.wait_for(redis.xrevrange(stream_key, "+", "-", count=1), timeout=0.3)
+            if tail:
+                return _decode_stream_id(tail[0][0])
+            return "0-0"
         except (RedisError, RuntimeError, TimeoutError, OSError):
             pass
-    pairs = _read_local_stream_after(key, "0-0")
-    tail_id = pairs[-1][0] if pairs else "0-0"
-    deltas = [
-        item
-        for _, item in pairs
-        if item.get("kind") == "delta" and int(item.get("anchor_seq", -1)) == anchor_seq
-    ]
-    return deltas, tail_id
+    bucket = _LOCAL_STREAMS.get(stream_key)
+    return bucket.entries[-1][0] if bucket is not None and bucket.entries else "0-0"
+
+
+async def publish_ag_ui_frame(
+    run_id: str,
+    sequence: int,
+    prev_seq: int,
+    event: dict,
+    *,
+    terminal: bool = False,
+    redis_enabled: bool = False,
+) -> None:
+    await publish_stream_entry(
+        run_stream_key(run_id),
+        {
+            "kind": "ag_ui",
+            "sequence": int(sequence),
+            "prev_seq": int(prev_seq),
+            "event": event,
+            "terminal": bool(terminal),
+        },
+        redis_enabled=redis_enabled,
+        terminal=terminal,
+    )
 
 
 async def notify_run_event(

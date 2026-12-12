@@ -1,9 +1,10 @@
-import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
+from ag_ui.core import EventType
 from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType, RunState
 from app.core.enums.skill import SkillActivityPhase
@@ -11,7 +12,8 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent
 from app.schemas.task_list import TASK_LIST_TOOL_NAME
 from app.services.runs.lifecycle import RunConflictError, allocate_event_sequences, get_owned_run
-from app.services.runs.streaming.bus import notify_run_event, publish_stream_entry, run_stream_key
+
+STANDARD_AG_UI_EVENT_TYPES: frozenset[str] = frozenset(item.value for item in EventType)
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,11 +35,39 @@ def resolve_public_call_identity(tool_name: str | None, details: dict | None = N
     return kind, name
 
 
-async def replay_events(db: AsyncSession, run_id: str, owner_id: int, *, after: int = 0, limit: int = 100, through: int | None = None) -> list[AgentRunEvent]:
-    if after < 0 or not 1 <= limit <= 200 or through is not None and through < 0:
+async def replay_events(
+    db: AsyncSession,
+    run_id: str,
+    owner_id: int,
+    *,
+    after: int = 0,
+    limit: int = 100,
+    through: int | None = None,
+) -> list[AgentRunEvent]:
+    if after < 0 or not 1 <= limit <= 200 or (through is not None and through < 0):
         raise ValueError("无效的事件游标或数量")
     await get_owned_run(db, run_id, owner_id)
     statement = select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence > after)
+    if through is not None:
+        statement = statement.where(AgentRunEvent.sequence <= through)
+    return list((await db.scalars(statement.order_by(AgentRunEvent.sequence).limit(limit))).all())
+
+
+async def replay_ag_ui_events(
+    db: AsyncSession,
+    run_id: str,
+    *,
+    after: int = 0,
+    limit: int = 200,
+    through: int | None = None,
+) -> list[AgentRunEvent]:
+    if after < 0 or not 1 <= limit <= 500 or (through is not None and through < 0):
+        raise ValueError("无效的 AG-UI 事件游标或数量")
+    statement = select(AgentRunEvent).where(
+        AgentRunEvent.run_id == run_id,
+        AgentRunEvent.sequence > after,
+        AgentRunEvent.event_type.in_(STANDARD_AG_UI_EVENT_TYPES),
+    )
     if through is not None:
         statement = statement.where(AgentRunEvent.sequence <= through)
     return list((await db.scalars(statement.order_by(AgentRunEvent.sequence).limit(limit))).all())
@@ -66,22 +96,21 @@ async def append_running_events(
     if active_run_id is None:
         raise RunConflictError("执行器租约已失效")
     start_seq = await allocate_event_sequences(db, run_id, len(items))
-    events: list[AgentRunEvent] = []
-    for offset, item in enumerate(items):
-        events.append(
-            AgentRunEvent(
-                run_id=run_id,
-                sequence=start_seq + offset,
-                protocol_version=1,
-                event_type=item.event_type,
-                state=RunState.RUNNING,
-                content=item.content,
-                details=item.details,
-                tool_call_id=item.tool_call_id,
-                tool_name=item.tool_name,
-                failure_code=item.failure_code,
-            ),
+    events = [
+        AgentRunEvent(
+            run_id=run_id,
+            sequence=start_seq + offset,
+            protocol_version=1,
+            event_type=item.event_type,
+            state=RunState.RUNNING,
+            content=item.content,
+            details=item.details,
+            tool_call_id=item.tool_call_id,
+            tool_name=item.tool_name,
+            failure_code=item.failure_code,
         )
+        for offset, item in enumerate(items)
+    ]
     db.add_all(events)
     await db.flush()
     return events
@@ -117,6 +146,77 @@ async def append_running_event(
         allow_cancel_requested=allow_cancel_requested,
     )
     return events[0]
+
+
+def _ag_ui_draft(event: Mapping[str, Any]) -> RunningEventDraft:
+    ev_dict = dict(event)
+    ev_type = str(ev_dict.get("type") or "")
+    delta = ev_dict.get("delta") if isinstance(ev_dict.get("delta"), str) else None
+    raw_call_id = ev_dict.get("toolCallId")
+    tool_call_id = raw_call_id[:36] if isinstance(raw_call_id, str) and raw_call_id else None
+    raw_name = ev_dict.get("toolCallName")
+    tool_name = raw_name[:128] if isinstance(raw_name, str) and raw_name else None
+    raw_code = ev_dict.get("code")
+    failure_code = raw_code[:32] if isinstance(raw_code, str) and raw_code else None
+    return RunningEventDraft(
+        event_type=ev_type,
+        content=delta,
+        tool_call_id=tool_call_id,
+        tool_name=tool_name,
+        failure_code=failure_code,
+        details=ev_dict,
+    )
+
+
+async def append_ag_ui_events(
+    db: AsyncSession,
+    run_id: str,
+    lease_token: str,
+    events: Sequence[Mapping[str, Any]],
+    *,
+    allow_cancel_requested: bool = False,
+) -> list[AgentRunEvent]:
+    """在持有有效执行租约时批量持久化标准 AG-UI 1.0 事件行。"""
+    if not events:
+        return []
+    return await append_running_events(
+        db,
+        run_id,
+        lease_token,
+        [_ag_ui_draft(ev) for ev in events],
+        allow_cancel_requested=allow_cancel_requested,
+    )
+
+
+async def append_system_ag_ui_events(
+    db: AsyncSession,
+    run: AgentRun,
+    events: Sequence[Mapping[str, Any]],
+) -> list[AgentRunEvent]:
+    """在状态迁移事务内无租约限制地持久化标准 AG-UI 1.0 生命周期事件（如 INTERRUPTED/COMPLETED/CANCELLED/ERROR）。"""
+    if not events:
+        return []
+    start_seq = await allocate_event_sequences(db, run.id, len(events))
+    rows: list[AgentRunEvent] = []
+    for offset, ev in enumerate(events):
+        draft = _ag_ui_draft(ev)
+        rows.append(
+            AgentRunEvent(
+                run_id=run.id,
+                sequence=start_seq + offset,
+                protocol_version=1,
+                event_type=draft.event_type,
+                state=run.state,
+                content=draft.content,
+                details=draft.details,
+                tool_call_id=draft.tool_call_id,
+                tool_name=draft.tool_name,
+                failure_code=draft.failure_code or run.failure_code,
+            )
+        )
+    db.add_all(rows)
+    await db.flush()
+    return rows
 
 
 async def append_text_delta(db: AsyncSession, run_id: str, lease_token: str, content: str) -> AgentRunEvent:
@@ -167,23 +267,11 @@ async def append_tool_event(
     if result_artifact_id is not None and not 1 <= len(result_artifact_id) <= 36:
         raise ValueError("无效的工具结果产物标识")
     details: dict | None = None
-    if (
-        skill_phase
-        or call_kind
-        or display_name
-        or task_id
-        or action_summary
-        or input_preview
-        or output_preview
-        or result_artifact_id
-        or ts_ms is not None
+    if any(
+        val is not None and val != ""
+        for val in (skill_phase, call_kind, display_name, task_id, action_summary, input_preview, output_preview, result_artifact_id, ts_ms)
     ):
-        details = {
-            "version": 1,
-            "skill_phase": skill_phase,
-            "call_kind": call_kind,
-            "display_name": display_name,
-        }
+        details = {"version": 1, "skill_phase": skill_phase, "call_kind": call_kind, "display_name": display_name}
         if task_id is not None:
             details["task_id"] = task_id
         if action_summary:
@@ -243,229 +331,3 @@ async def persist_run_task_list(
         tool_name=TASK_LIST_TOOL_NAME,
         details=snapshot,
     )
-
-
-async def append_model_boundary(
-    db: AsyncSession,
-    run_id: str,
-    lease_token: str,
-    segment_id: str,
-    *,
-    finished: bool = False,
-    ts_ms: int | None = None,
-) -> AgentRunEvent:
-    details: dict = {
-        "version": 1,
-        "segment_id": segment_id,
-    }
-    if ts_ms is not None:
-        details["ts_ms"] = ts_ms
-    return await append_running_event(
-        db,
-        run_id,
-        lease_token,
-        RunEventType.MODEL_FINISHED if finished else RunEventType.MODEL_STARTED,
-        details=details,
-    )
-
-
-class RunEventBuffer:
-    def __init__(
-        self,
-        sessions: async_sessionmaker[AsyncSession],
-        run_id: str,
-        lease_token: str,
-        *,
-        flush_interval_ms: int = 50,
-        flush_max_chars: int = 1024,
-        redis_enabled: bool = False,
-    ) -> None:
-        self._sessions = sessions
-        self._run_id = run_id
-        self._lease_token = lease_token
-        self._flush_interval_seconds = flush_interval_ms / 1000.0
-        self._flush_max_chars = flush_max_chars
-        self._redis_enabled = redis_enabled
-        self._segment_id = "initial"
-        self._anchor_seq = 0
-        self._reasoning_ordinal = 0
-        self._text_ordinal = 0
-        self._current_reasoning_key: str | None = None
-        self._current_text_key: str | None = None
-        self._pending: list[list[str]] = []
-        self._buffered_chars = 0
-        self._first_buffered_at: float | None = None
-        self._segment_order: list[tuple[str, str]] = []
-        self._segment_chunks: dict[tuple[str, str], list[str]] = {}
-
-    def start_segment(self, segment_id: str, *, anchor_seq: int) -> None:
-        self._segment_id = segment_id
-        self._anchor_seq = anchor_seq
-        self._current_reasoning_key = None
-        self._current_text_key = None
-
-    @property
-    def has_pending(self) -> bool:
-        return bool(self._pending)
-
-    @property
-    def has_uncommitted(self) -> bool:
-        return bool(self._pending or self._segment_order)
-
-    def time_until_flush(self) -> float | None:
-        if self._first_buffered_at is None:
-            return None
-        return max(0.0, self._flush_interval_seconds - (time.monotonic() - self._first_buffered_at))
-
-    def _message_key_for(self, event_type: str) -> str:
-        if event_type == RunEventType.REASONING_DELTA:
-            if self._current_reasoning_key is None:
-                self._current_reasoning_key = f"reasoning:{self._anchor_seq}:{self._segment_id}:{self._reasoning_ordinal}"
-                self._reasoning_ordinal += 1
-            return self._current_reasoning_key
-        if self._current_text_key is None:
-            self._current_text_key = f"text:{self._anchor_seq}:{self._segment_id}:{self._text_ordinal}"
-            self._text_ordinal += 1
-        return self._current_text_key
-
-    async def add_reasoning(self, content: str) -> None:
-        await self._append(RunEventType.REASONING_DELTA, content)
-
-    async def add_text(self, content: str) -> None:
-        await self._append(RunEventType.TEXT_DELTA, content)
-
-    async def _append(self, event_type: str, content: str) -> None:
-        if not content:
-            return
-        if self._pending and self._pending[-1][0] == event_type:
-            self._pending[-1][1] += content
-        else:
-            self._pending.append([event_type, content])
-        self._buffered_chars += len(content)
-        if self._first_buffered_at is None:
-            self._first_buffered_at = time.monotonic()
-        if self._buffered_chars >= self._flush_max_chars or time.monotonic() - self._first_buffered_at >= self._flush_interval_seconds:
-            await self.flush_live()
-
-    async def flush_live(self) -> None:
-        if not self._pending:
-            return
-        pending = self._pending
-        self._pending = []
-        self._buffered_chars = 0
-        self._first_buffered_at = None
-        ts_ms = int(time.time() * 1000)
-        stream_key = run_stream_key(self._run_id)
-        for event_type, text in pending:
-            msg_key = self._message_key_for(event_type)
-            bucket_key = (event_type, msg_key)
-            if bucket_key not in self._segment_chunks:
-                self._segment_order.append(bucket_key)
-                self._segment_chunks[bucket_key] = []
-            chunks = self._segment_chunks[bucket_key]
-            for offset in range(0, len(text), 2048):
-                piece = text[offset : offset + 2048]
-                chunk_index = len(chunks)
-                chunks.append(piece)
-                await publish_stream_entry(
-                    stream_key,
-                    {
-                        "kind": "delta",
-                        "anchor_seq": self._anchor_seq,
-                        "event_type": event_type,
-                        "message_key": msg_key,
-                        "chunk_index": chunk_index,
-                        "content": piece,
-                        "timestamp_ms": ts_ms,
-                    },
-                    redis_enabled=self._redis_enabled,
-                )
-
-    async def commit_segment(
-        self,
-        *,
-        finish_segment_id: str | None = None,
-        allow_cancel_requested: bool = False,
-        ts_ms: int | None = None,
-    ) -> int | None:
-        await self.flush_live()
-        drafts: list[RunningEventDraft] = []
-        if self._segment_order:
-            order = self._segment_order
-            chunks_map = self._segment_chunks
-            self._segment_order = []
-            self._segment_chunks = {}
-            for event_type, msg_key in order:
-                chunks = chunks_map.get((event_type, msg_key)) or []
-                if not chunks:
-                    continue
-                batch: list[str] = []
-                batch_len = 0
-                batch_start = 0
-                for idx, chunk in enumerate(chunks):
-                    if batch and batch_len + len(chunk) > 2048:
-                        drafts.append(
-                            RunningEventDraft(
-                                event_type=event_type,
-                                content="".join(batch),
-                                details={
-                                    "version": 1,
-                                    "anchor_seq": self._anchor_seq,
-                                    "message_key": msg_key,
-                                    "chunk_start": batch_start,
-                                    "chunk_lengths": [len(c) for c in batch],
-                                },
-                            )
-                        )
-                        batch = []
-                        batch_len = 0
-                        batch_start = idx
-                    batch.append(chunk)
-                    batch_len += len(chunk)
-                if batch:
-                    drafts.append(
-                        RunningEventDraft(
-                            event_type=event_type,
-                            content="".join(batch),
-                            details={
-                                "version": 1,
-                                "anchor_seq": self._anchor_seq,
-                                "message_key": msg_key,
-                                "chunk_start": batch_start,
-                                "chunk_lengths": [len(c) for c in batch],
-                            },
-                        )
-                    )
-        if finish_segment_id is not None:
-            finish_details: dict = {
-                "version": 1,
-                "segment_id": finish_segment_id,
-            }
-            if ts_ms is not None:
-                finish_details["ts_ms"] = ts_ms
-            drafts.append(
-                RunningEventDraft(
-                    event_type=RunEventType.MODEL_FINISHED,
-                    details=finish_details,
-                )
-            )
-        self._current_reasoning_key = None
-        self._current_text_key = None
-        if not drafts:
-            return None
-        last_sequence: int | None = None
-        async with self._sessions.begin() as db:
-            events = await append_running_events(
-                db,
-                self._run_id,
-                self._lease_token,
-                drafts,
-                allow_cancel_requested=allow_cancel_requested,
-            )
-            last_sequence = events[-1].sequence
-        if last_sequence is not None:
-            await notify_run_event(self._run_id, last_sequence, redis_enabled=self._redis_enabled)
-        return last_sequence
-
-    async def flush(self) -> None:
-        await self.commit_segment(allow_cancel_requested=True)

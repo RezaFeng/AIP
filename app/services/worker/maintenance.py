@@ -16,12 +16,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunState
-from app.core.enums.tool import ToolInvocationState
 from app.core.settings import ArtifactStorageSettings
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunMessage, DistributedLease, RunStepSnapshot
-from app.models.tool import ToolInvocation
 from app.services.harness.loop import deserialize_messages, load_latest_thread_snapshot
 from app.services.runs.lifecycle import (
     PostCommitSignals,
@@ -137,16 +135,6 @@ async def reconcile_and_recover_expired_runs(
             async with sessions.begin() as db:
                 user = await db.get(Admin, owner_id)
                 if user is None or user.status != 1 or user.is_deleted != 0:
-                    continue
-                unresolved_tool = await db.scalar(
-                    select(ToolInvocation.id)
-                    .where(
-                        ToolInvocation.run_id == run_id,
-                        ToolInvocation.state.in_((ToolInvocationState.RUNNING, ToolInvocationState.UNKNOWN)),
-                    )
-                    .limit(1)
-                )
-                if unresolved_tool is not None:
                     continue
                 existing = await db.scalar(
                     select(AgentRunMessage.id)
