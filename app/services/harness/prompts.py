@@ -251,7 +251,7 @@ PROMPT_GROUP_POLICIES: dict[str, str] = {
     "progressive_loading": (
         "- 渐进式能力加载：当任务命中 <available_skills> 列表中的技能时，优先调用 load_skill 读取完整 SKILL.md 指令或包内参考文件；"
         "如需查找未挂载的其他可见技能可调用 search_skills。"
-        "在 <system-reminder> 中列出的延迟加载工具尚未加载完整参数 Schema，直接调用将触发校验失败，须先调用 tool_search 加载 Schema 后再调用。"
+        "在 <system-reminder> 中列出的延迟加载工具尚未加载完整参数 Schema，直接调用将触发校验失败，须先调用 search_tools 加载 Schema 后再调用。"
     ),
 }
 
@@ -397,11 +397,11 @@ def _deferred_tools_reminder_block(unloaded_deferred_tools: Sequence[str]) -> st
     overflow = len(unloaded_deferred_tools) - len(shown)
     listing = "\n".join(f"- {name}" for name in shown)
     if overflow > 0:
-        listing += f"\n- ... 另有 {overflow} 个延迟加载工具可用 tool_search 按关键词检索"
+        listing += f"\n- ... 另有 {overflow} 个延迟加载工具可用 search_tools 按关键词检索"
     return (
         "<system-reminder>\n"
-        "以下延迟加载工具可通过 tool_search 按需加载。它们当前的完整参数 Schema 尚未注入，直接调用会失败；"
-        "请先调用 tool_search（支持精确名称或关键词检索）加载所需工具的 Schema 后再调用：\n"
+        "以下延迟加载工具可通过 search_tools 按需加载。它们当前的完整参数 Schema 尚未注入，直接调用会失败；"
+        "请先调用 search_tools（支持精确名称或关键词检索）加载所需工具的 Schema 后再调用：\n"
         f"{listing}\n"
         "</system-reminder>"
     )

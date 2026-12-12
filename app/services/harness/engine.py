@@ -8,7 +8,12 @@ from uuid import uuid4
 
 from httpx import TimeoutException as HttpTimeoutError
 from openai import APITimeoutError as OpenAITimeoutError
-from pydantic_ai.exceptions import ModelContextWindowExceededError
+from pydantic_ai.exceptions import (
+    ModelContextWindowExceededError,
+    ModelRequestTimeout,
+    ModelTimeoutError,
+    OutputTokenLimitExceeded,
+)
 from pydantic_ai.messages import BinaryContent, ImageUrl, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models import Model
 from sqlalchemy import select, update
@@ -18,6 +23,7 @@ from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
 from app.core.enums.observability import SpanKind, SpanStatus
 from app.core.enums.run import (
+    InterruptKind,
     RunEventType,
     RunModelFailureReason,
     RunRuntimeFailureReason,
@@ -37,37 +43,32 @@ from app.services.artifacts.context import (
     load_model_image_context,
 )
 from app.services.harness.context import (
+    HarnessState,
     IncompleteRunRecord,
     ModelExecutionTimeout,
     ModelProviderTimeout,
+    RuntimeRunConfig,
     SummaryModelError,
     build_incomplete_run_messages,
     build_user_prompt_content,
     close_partial_snapshot_messages,
     load_incomplete_runs_since,
+    load_latest_thread_snapshot,
+    load_step_snapshot,
+    save_step_snapshot,
     summarize_history,
 )
 from app.services.harness.loop import (
     DoomLoopDetectedError,
-    HarnessState,
-    HarnessToolScheduler,
+    HarnessDeps,
     LoopOutcome,
     ModelOutputLimitExceeded,
-    PendingInterrupt,
-    ResumeDirective,
-    RunAuthorizationSnapshot,
-    RunBudgets,
-    RunContext,
-    RuntimeRunConfig,
     StepLimitExceededError,
     TokenUsageUnavailableError,
     account_model_response,
     build_model_call_reserver,
     check_model_output,
-    load_latest_thread_snapshot,
-    load_step_snapshot,
     run_harness_loop,
-    save_step_snapshot,
 )
 from app.services.harness.prompts import UntrustedDocument, build_untrusted_context_message
 from app.services.providers.availability import (
@@ -128,7 +129,7 @@ from app.services.tools.approval import allowed_session_tools
 from app.services.tools.assembly import resolve_run_toolset
 from app.services.tools.call_runner import ToolExecutionTimeoutError
 from app.services.tools.execution import ToolCapacityError, ToolExecutionError
-from app.services.tools.registry import BoundTool, RunSessionCloseAware, ToolResolver, ToolSpec
+from app.services.tools.registry import ResolvedToolset, RunSessionCloseAware, ToolResolver, ToolSpec
 
 ModelResolver = Callable[[AsyncSession, AgentRun], Awaitable[Model]]
 SummaryModelResolver = Callable[[AsyncSession, AgentRun], Awaitable[Model | None]]
@@ -150,19 +151,23 @@ class LeaseWatcher(Protocol):
 
 @dataclass(slots=True)
 class RunExecutionContext:
-    context: RunContext
     sessions: async_sessionmaker[AsyncSession]
     run: AgentRun
+    lease_token: str
     model: Model
     catalog_model: ModelCatalog | None
-    tools: list[BoundTool]
-    interrupt_on: dict[str, bool]
+    resolved_toolset: ResolvedToolset
     interrupt: RunInterrupt | None
     session_allowed_names: frozenset[str]
     input_content: str | list[str | BinaryContent | ImageUrl]
     runtime_config: RuntimeRunConfig
     resume: bool
     resolve_tools: ToolResolver | None
+    trace_scope: RunTraceScope
+    settings: AppSettings
+    lease_seconds: int = 30
+    poll_seconds: float = 5.0
+    timeout_seconds: float | None = None
     summary_model: Model | None = None
     context_messages: list[ModelRequest] = field(default_factory=list)
     deadline: float | None = None
@@ -174,38 +179,26 @@ class RunExecutionContext:
 
     @property
     def run_id(self) -> str:
-        return self.context.run_id
-
-    @property
-    def lease_token(self) -> str:
-        return self.context.lease_token
+        return self.run.id
 
     @property
     def thread_id(self) -> str:
-        return self.context.thread_id
+        return self.run.thread_id
+
+    @property
+    def provider_id(self) -> int | None:
+        return self.catalog_model.provider_id if self.catalog_model is not None else None
+
+    @property
+    def model_name(self) -> str | None:
+        return self.catalog_model.display_name if self.catalog_model is not None else None
 
     @property
     def tool_specs(self) -> Mapping[str, ToolSpec]:
-        return self.context.authorization.tool_specs
-
-    @property
-    def lease_seconds(self) -> int:
-        return self.context.budgets.lease_seconds
-
-    @property
-    def poll_seconds(self) -> float:
-        return self.context.budgets.poll_seconds
-
-    @property
-    def timeout_seconds(self) -> float | None:
-        return self.context.budgets.execution_timeout_seconds
-
-    @property
-    def settings(self) -> AppSettings:
-        return self.context.settings
+        return self.resolved_toolset.tool_specs
 
     def publish_text_live(self) -> bool:
-        return self.context.budgets.max_total_tokens is None
+        return self.run.max_total_tokens is None
 
     def should_emit_buffered_text(self) -> bool:
         return not self.publish_text_live()
@@ -216,7 +209,7 @@ class PreparedExecution:
     state: HarnessState
     parent_checkpoint_id: str | None
     step_index: int
-    resume_directive: ResumeDirective | None = None
+    resume_interrupt: tuple[RunInterrupt, dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,7 +221,7 @@ class _ExceptionPolicy:
 EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
     _ExceptionPolicy((ProviderContextOverflowError, ModelContextWindowExceededError), RunModelFailureReason.CONTEXT),
     _ExceptionPolicy(ModelCallBudgetExceeded, "model_call_budget_exceeded"),
-    _ExceptionPolicy(ModelOutputLimitExceeded, RunModelFailureReason.OUTPUT_LIMIT),
+    _ExceptionPolicy((ModelOutputLimitExceeded, OutputTokenLimitExceeded), RunModelFailureReason.OUTPUT_LIMIT),
     _ExceptionPolicy(StepLimitExceededError, RunRuntimeFailureReason.GRAPH_STEP_LIMIT),
     _ExceptionPolicy(DoomLoopDetectedError, RunRuntimeFailureReason.DOOM_LOOP),
     _ExceptionPolicy(SummaryModelError, RunModelFailureReason.SUMMARY),
@@ -239,7 +232,10 @@ EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
     _ExceptionPolicy(ToolExecutionError, RunRuntimeFailureReason.TOOL),
     _ExceptionPolicy(ToolExecutionTimeoutError, RunTimeoutReason.TOOL),
     _ExceptionPolicy(LeaseMonitorError, "lease_monitor_error"),
-    _ExceptionPolicy((ModelProviderTimeout, ProviderTimeoutError, OpenAITimeoutError, HttpTimeoutError), RunTimeoutReason.PROVIDER),
+    _ExceptionPolicy(
+        (ModelProviderTimeout, ProviderTimeoutError, ModelTimeoutError, ModelRequestTimeout, OpenAITimeoutError, HttpTimeoutError),
+        RunTimeoutReason.PROVIDER,
+    ),
     _ExceptionPolicy(ModelExecutionTimeout, RunTimeoutReason.MODEL),
     _ExceptionPolicy(TimeoutError, RunTimeoutReason.EXECUTION),
 )
@@ -388,7 +384,6 @@ async def prepare_run_context(
                 if not run.trace_id:
                     run.trace_id = new_trace_id()
                 lease_token = run.lease_token or ""
-                thread_id = run.thread_id
                 catalog_model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
                 input_text = await db.scalar(
                     select(AgentRunMessage.content).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER)
@@ -538,48 +533,25 @@ async def prepare_run_context(
         agent_id=run.agent_id,
         automation_id=run.automation_id,
     )
-    run_context = RunContext(
-        run_id=run_id,
-        owner_id=run.owner_id,
-        lease_token=lease_token,
-        thread_id=thread_id,
-        provider_id=catalog_model.provider_id if catalog_model is not None else None,
-        model_id=run.model_id,
-        model_name=catalog_model.display_name if catalog_model is not None else None,
-        trace_scope=trace_scope,
-        budgets=RunBudgets(
-            tool_timeout_seconds=run.tool_timeout_seconds,
-            model_timeout_seconds=run.model_timeout_seconds,
-            max_total_tokens=run.max_total_tokens,
-            recursion_limit=active_settings.run.recursion_limit,
-            tool_call_concurrency=active_settings.run.tool_call_concurrency,
-            lease_seconds=lease_seconds,
-            poll_seconds=poll_seconds,
-            execution_timeout_seconds=timeout_seconds,
-        ),
-        authorization=RunAuthorizationSnapshot(
-            allowed_names=frozenset(item.name for item in toolset.tools),
-            tool_specs=toolset.tool_specs,
-            tool_aliases=toolset.aliases,
-            deferred_tools=toolset.deferred_tools,
-        ),
-        settings=active_settings,
-    )
     assert model is not None
     return RunExecutionContext(
-        context=run_context,
         sessions=sessions,
         run=run,
+        lease_token=lease_token,
         model=model,
         catalog_model=catalog_model,
-        tools=toolset.tools,
-        interrupt_on=toolset.interrupt_on,
+        resolved_toolset=toolset,
         interrupt=interrupt,
         session_allowed_names=session_allowed_names,
         input_content=input_content,
         runtime_config=runtime_config,
         resume=resume,
         resolve_tools=resolve_tools,
+        trace_scope=trace_scope,
+        settings=active_settings,
+        lease_seconds=lease_seconds,
+        poll_seconds=poll_seconds,
+        timeout_seconds=timeout_seconds,
         summary_model=summary_model,
         context_messages=context_messages,
         run_span_record_id=run_span_record_id(run_id),
@@ -627,7 +599,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                 redis_enabled=ctx.settings.run.redis_enabled,
             )
         handler = get_interrupt_handler(ctx.interrupt.kind)
-        interrupt_allowed_names = {tool.name for tool in ctx.tools if ctx.interrupt_on.get(tool.name)}
+        interrupt_allowed_names = {tool.name for tool in ctx.resolved_toolset.tools if ctx.resolved_toolset.interrupt_on.get(tool.name)}
         async with ctx.sessions() as db:
             snapshot = await load_step_snapshot(db, ctx.run.checkpoint_id, thread_id=ctx.thread_id)
             if snapshot is None or snapshot.run_id != ctx.run_id or not isinstance(snapshot.pending_interrupt_json, dict):
@@ -638,8 +610,19 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                     "checkpoint_mismatch",
                     redis_enabled=ctx.settings.run.redis_enabled,
                 )
+            pending_json = dict(snapshot.pending_interrupt_json)
+            raw_kind = pending_json.get("kind")
+            raw_payload = pending_json.get("raw_payload")
+            if not isinstance(raw_kind, str) or not isinstance(raw_payload, Mapping):
+                return await finish_interrupted(
+                    ctx.sessions,
+                    ctx.run_id,
+                    ctx.lease_token,
+                    "checkpoint_mismatch",
+                    redis_enabled=ctx.settings.run.redis_enabled,
+                )
             try:
-                pending = PendingInterrupt.from_dict(snapshot.pending_interrupt_json)
+                pending_kind = InterruptKind(raw_kind)
             except ValueError:
                 return await finish_interrupted(
                     ctx.sessions,
@@ -650,14 +633,13 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
                 )
             checkpoint_valid = bool(
                 snapshot.id == ctx.run.checkpoint_id
-                and (not ctx.interrupt.graph_interrupt_id or not pending.interrupt_id or ctx.interrupt.graph_interrupt_id == pending.interrupt_id)
                 and await handler.verify_checkpoint(
                     db,
                     ctx.run,
                     ctx.interrupt,
                     snapshot.id,
-                    pending.kind,
-                    pending.raw_payload,
+                    pending_kind,
+                    dict(raw_payload),
                     interrupt_allowed_names=interrupt_allowed_names,
                     secret_key=ctx.settings.run.secret_key,
                 )
@@ -677,7 +659,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
             state=state,
             parent_checkpoint_id=snapshot.id,
             step_index=snapshot.step_index,
-            resume_directive=ResumeDirective(interrupt=ctx.interrupt, pending=pending),
+            resume_interrupt=(ctx.interrupt, pending_json),
         )
 
     async with ctx.sessions() as db:
@@ -765,7 +747,6 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
 
     base_state.messages.extend(ctx.context_messages)
     base_state.messages.append(ModelRequest(parts=[UserPromptPart(content=ctx.input_content)]))
-    base_state.deferred_tool_selection = {"run_id": ctx.run_id, "names": []}
     base_state.active_skill_state = {"run_id": ctx.run_id, "allowed_tools": None}
     base_state.task_list = inherited_task_list
     base_state.steps_since_task_update = 0
@@ -776,7 +757,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
         state=base_state,
         parent_checkpoint_id=parent_checkpoint_id,
         step_index=0,
-        resume_directive=None,
+        resume_interrupt=None,
     )
 
 
@@ -909,7 +890,6 @@ async def run_loop(
     ctx: RunExecutionContext,
     prepared: PreparedExecution,
     *,
-    scheduler: HarnessToolScheduler,
     summarizer: Callable[[list[ModelMessage]], Awaitable[str]] | None = None,
     completion_guard: Callable[[], Awaitable[str | None]] | None = None,
     lease_watcher: LeaseWatcher | None = None,
@@ -921,21 +901,30 @@ async def run_loop(
         ctx.step_counter += 1
         return ctx.step_counter
 
+    deps = HarnessDeps(
+        run_config=ctx.runtime_config,
+        sessions=ctx.sessions,
+        lease_token=ctx.lease_token,
+        resolved_toolset=ctx.resolved_toolset,
+        session_allowed_names=ctx.session_allowed_names,
+        state=prepared.state,
+        settings=ctx.settings,
+        tool_timeout_seconds=ctx.run.tool_timeout_seconds,
+        model_timeout_seconds=ctx.run.model_timeout_seconds,
+        max_total_tokens=ctx.run.max_total_tokens,
+        provider_id=ctx.provider_id,
+        trace_scope=ctx.trace_scope,
+        summarizer=summarizer,
+        completion_guard=completion_guard,
+    )
     outcome = await _await_with_lease_watcher(
         ctx,
         run_harness_loop(
-            run_config=ctx.runtime_config,
-            context=ctx.context,
-            sessions=ctx.sessions,
+            deps=deps,
             model=ctx.model,
-            tools=ctx.tools,
-            scheduler=scheduler,
-            state=prepared.state,
             parent_checkpoint_id=prepared.parent_checkpoint_id,
             initial_step_index=prepared.step_index,
-            resume_directive=prepared.resume_directive,
-            summarizer=summarizer,
-            completion_guard=completion_guard,
+            resume_interrupt=prepared.resume_interrupt,
             publish_text=ctx.publish_text_live(),
             publish_reasoning=ctx.run.agent_thinking_mode != ModelThinkingMode.DISABLED,
             is_forkable_run=is_forkable_run,
@@ -947,6 +936,8 @@ async def run_loop(
 
     if outcome.paused_interrupt is not None:
         pending = outcome.paused_interrupt
+        pending_kind = InterruptKind(str(pending["kind"]))
+        raw_payload = dict(pending["raw_payload"])
         signals = PostCommitSignals()
         async with ctx.sessions.begin() as db:
             snap = await save_step_snapshot(
@@ -958,7 +949,7 @@ async def run_loop(
                 step_index=outcome.step_index,
                 state=outcome.state,
                 parent_checkpoint_id=outcome.checkpoint_id,
-                pending_interrupt=pending.to_dict(),
+                pending_interrupt=pending,
                 metadata=ctx.runtime_config.snapshot_metadata(),
             )
             await persist_interrupt(
@@ -966,9 +957,8 @@ async def run_loop(
                 ctx.run_id,
                 ctx.lease_token,
                 snap.id,
-                pending.kind,
-                pending.raw_payload,
-                graph_interrupt_id=pending.interrupt_id,
+                pending_kind,
+                raw_payload,
                 secret_key=ctx.settings.run.secret_key,
             )
             await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
@@ -1100,11 +1090,11 @@ async def execute_text_run(
     )
     if isinstance(ctx, AgentRun):
         return ctx
-    scope = ctx.context.trace_scope
+    scope = ctx.trace_scope
     await emit_span_start(
         TraceSpanStart(
             id=ctx.run_span_record_id,
-            trace_id=scope.trace_id if scope is not None else (ctx.run.trace_id or new_trace_id()),
+            trace_id=scope.trace_id or (ctx.run.trace_id or new_trace_id()),
             span_id=run_root_span_id(ctx.run_id),
             parent_span_id=run_root_span_id(ctx.run.parent_run_id) if ctx.run.parent_run_id else None,
             run_id=ctx.run_id,
@@ -1116,8 +1106,8 @@ async def execute_text_run(
             span_kind=SpanKind.SUBAGENT.value if ctx.run.parent_run_id is not None else SpanKind.RUN.value,
             name=ctx.run.display_name or ("subagent.run" if ctx.run.parent_run_id is not None else "agent.run"),
             model_id=ctx.run.model_id,
-            provider_id=ctx.context.provider_id,
-            model_name=ctx.context.model_name,
+            provider_id=ctx.provider_id,
+            model_name=ctx.model_name,
             started_at_ms=ctx.run_started_ms,
             attributes={
                 "trigger_source": ctx.run.trigger_source,
@@ -1127,15 +1117,6 @@ async def execute_text_run(
     )
     final_result_run: AgentRun | None = None
     try:
-        scheduler = HarnessToolScheduler(
-            ctx.context,
-            sessions=ctx.sessions,
-            tools=ctx.tools,
-            interrupt_on=ctx.interrupt_on,
-            session_allowed_names=ctx.session_allowed_names,
-            on_tool_span=ctx.pending_tool_span_ids.append,
-        )
-
         async def summarize_step_history(messages: list[ModelMessage]) -> str:
             on_start = build_model_call_reserver(ctx.run_id, ctx.lease_token)
 
@@ -1181,7 +1162,6 @@ async def execute_text_run(
         outcome = await run_loop(
             ctx,
             prepared,
-            scheduler=scheduler,
             summarizer=summarize_step_history,
             completion_guard=check_completion_guards if completion_guards else None,
             lease_watcher=lease_watcher,
