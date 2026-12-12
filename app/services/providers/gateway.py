@@ -9,11 +9,12 @@ from datetime import UTC, datetime
 from decimal import Decimal
 import time
 from types import EllipsisType
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import httpx
 import openai
 from openai.types import chat
+from pydantic_ai.embeddings.openai import OpenAIEmbeddingModel, OpenAIEmbeddingSettings
 from pydantic_ai.exceptions import ModelContextWindowExceededError, ModelRequestTimeout, ModelTimeoutError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ModelResponseStreamEvent
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
@@ -28,7 +29,7 @@ from pydantic_ai.models.openai import (
 )
 from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage
 from sqlalchemy import select
@@ -262,17 +263,105 @@ def _stamp_details(
     return details
 
 
+def _has_dedicated_reasoning(obj: Any, custom_field: str | None = None) -> bool:
+    for field_name in (custom_field, "reasoning", "reasoning_content"):
+        if not field_name:
+            continue
+        val = obj.get(field_name) if isinstance(obj, Mapping) else getattr(obj, field_name, None)
+        if isinstance(val, str) and val:
+            return True
+    return False
+
+
+def _attach_content_to_last_delta(chunks: list[chat.ChatCompletionChunk], text: str) -> None:
+    for item in reversed(chunks):
+        if item.choices and item.choices[0].delta is not None:
+            item.choices[0].delta.content = text
+            return
+
+
 class _PrefillThinkStreamedResponse(OpenAIStreamedResponse):
-    """仅用于 initial_in_think=True：首片正文前补齐开标签，交给原生 TextTagScanner 解析。"""
+    """仅用于 initial_in_think=True：短缓冲前缀并在非专用推理流首片正文前补齐开标签，交给原生 TextTagScanner 解析。"""
 
     async def validate_chunks(self) -> AsyncIterator[chat.ChatCompletionChunk]:
-        prepended, open_tag = False, self._model_profile.get("thinking_tags", ("<think>", "</think>"))[0]
+        open_tag = self._model_profile.get("thinking_tags", ("<think>", "</think>"))[0]
+        custom_field = self._model_profile.get("openai_chat_thinking_field")
+        decided = not isinstance(open_tag, str) or not open_tag
+        prefix_buf = ""
+        pending: list[chat.ChatCompletionChunk] = []
+
+        def _drain_pending(attach_text: str | None = None) -> list[chat.ChatCompletionChunk]:
+            nonlocal prefix_buf
+            if attach_text:
+                _attach_content_to_last_delta(pending, attach_text)
+            prefix_buf = ""
+            drained = list(pending)
+            pending.clear()
+            return drained
+
         async for chunk in super().validate_chunks():
-            if not prepended and chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
-                if not chunk.choices[0].delta.content.startswith(open_tag):
-                    chunk.choices[0].delta.content = open_tag + chunk.choices[0].delta.content
-                prepended = True
-            yield chunk
+            if decided:
+                yield chunk
+                continue
+
+            choice = chunk.choices[0] if chunk.choices else None
+            delta = choice.delta if choice is not None else None
+
+            if delta is not None and _has_dedicated_reasoning(delta, custom_field):
+                decided = True
+                for buffered in _drain_pending(prefix_buf or None):
+                    yield buffered
+                yield chunk
+                continue
+
+            content = delta.content if delta is not None else None
+            terminating = bool(
+                choice is None or choice.finish_reason or (delta is not None and (delta.tool_calls or delta.refusal))
+            )
+
+            if isinstance(content, str) and content:
+                combined = prefix_buf + content
+                if len(combined) < len(open_tag) and open_tag.startswith(combined) and not terminating:
+                    prefix_buf = combined
+                    delta.content = None
+                    pending.append(chunk)
+                    continue
+                decided = True
+                resolved = combined if combined.startswith(open_tag) else (open_tag + combined)
+                for buffered in _drain_pending():
+                    yield buffered
+                delta.content = resolved
+                yield chunk
+                continue
+
+            if content is not None and not isinstance(content, str):
+                decided = True
+                for buffered in _drain_pending((open_tag + prefix_buf) if prefix_buf else None):
+                    yield buffered
+                yield chunk
+                continue
+
+            if pending:
+                if terminating:
+                    decided = True
+                    for buffered in _drain_pending((open_tag + prefix_buf) if prefix_buf else None):
+                        yield buffered
+                    yield chunk
+                else:
+                    if delta is not None and content == "":
+                        delta.content = None
+                    pending.append(chunk)
+            else:
+                yield chunk
+
+        if pending:
+            attach = (
+                (prefix_buf if (decided or prefix_buf.startswith(open_tag)) else (open_tag + prefix_buf))
+                if prefix_buf
+                else None
+            )
+            for buffered in _drain_pending(attach):
+                yield buffered
 
 
 class _GatewayOpenAIChatModel(OpenAIChatModel):
@@ -295,19 +384,28 @@ class _GatewayOpenAIChatModel(OpenAIChatModel):
         payload["created"] = 0 if payload.get("created") is None else payload["created"]
         payload["model"] = payload.get("model") or self.model_name
         open_tag = self.profile.get("thinking_tags", ("<think>", "</think>"))[0]
+        custom_field = self.profile.get("openai_chat_thinking_field")
         for idx, choice in enumerate(payload.get("choices") or ()):
             if not isinstance(choice, dict):
                 continue
             choice["index"] = idx if choice.get("index") is None else choice["index"]
             choice["finish_reason"] = choice.get("finish_reason") or "stop"
             msg = choice.get("message")
-            if self._initial_in_think and isinstance(msg, dict) and isinstance(msg.get("content"), str) and msg["content"]:
-                if not msg["content"].startswith(open_tag):
-                    msg["content"] = open_tag + msg["content"]
+            if (
+                self._initial_in_think
+                and isinstance(open_tag, str)
+                and open_tag
+                and isinstance(msg, dict)
+                and not _has_dedicated_reasoning(msg, custom_field)
+                and isinstance(msg.get("content"), str)
+                and msg["content"]
+                and not msg["content"].startswith(open_tag)
+            ):
+                msg["content"] = open_tag + msg["content"]
         return LenientChatCompletion.model_validate(payload)
 
 
-def _normalize_error(exc: Exception, *, phase: str = "first_token", wrap_openai: bool = False) -> Exception:
+def _normalize_error(exc: Exception, *, phase: str = "first_token") -> Exception:
     if isinstance(exc, (ProviderContextOverflowError, ModelContextWindowExceededError)):
         return exc
     if is_model_context_overflow(exc):
@@ -318,14 +416,6 @@ def _normalize_error(exc: Exception, *, phase: str = "first_token", wrap_openai:
         return exc
     if isinstance(exc, (TimeoutError, httpx.TimeoutException, openai.APITimeoutError)):
         return ProviderTimeoutError("模型上游响应超时", phase=phase)
-    if wrap_openai:
-        if isinstance(exc, (openai.APIConnectionError, httpx.RequestError)):
-            return ProviderConnectionError("模型上游连接失败")
-        if isinstance(exc, openai.APIStatusError):
-            return _normalize_error(ProviderStatusError(exc.status_code, body=exc.body, headers=dict(exc.response.headers) if exc.response else {}))
-        if isinstance(exc, openai.APIError):
-            status = int(getattr(exc, "status_code", None) or 502)
-            return ProviderStatusError(status, body=getattr(exc, "body", None), message=str(exc) or "上游推理服务返回错误")
     return exc
 
 
@@ -390,10 +480,12 @@ class GatewayStreamedResponse(StreamedResponse):
     _provider_name: str = field(init=False)
     _timestamp: datetime = field(default_factory=lambda: datetime.now(UTC), init=False)
     _active_inner: StreamedResponse | None = field(default=None, init=False, repr=False)
+    _raw_model_request_parameters: ModelRequestParameters = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         p = self._candidates[0]
         self._model_name, self._provider_url, self._provider_name = p.external_id, p.base_url, p.provider_kind
+        self._raw_model_request_parameters = self.model_request_parameters
 
     @property
     def model_name(self) -> str:
@@ -424,6 +516,7 @@ class GatewayStreamedResponse(StreamedResponse):
 
     def _reset_for_next_candidate(self) -> None:
         self.__dict__.pop("_parts_manager", None)
+        self.model_request_parameters = self._raw_model_request_parameters
         self._usage, self._usage_received, self.state = RequestUsage(), None, "complete"
         self.provider_response_id = self.provider_details = self.finish_reason = self._active_inner = None
 
@@ -453,13 +546,14 @@ class GatewayStreamedResponse(StreamedResponse):
         first_deadline, received_any, ttft_ms = loop.time() + float(target.first_token_timeout_seconds), False, None
         self._model_name, self._provider_url, self._provider_name = target.external_id, target.base_url, target.provider_kind
 
-        stream_cm = delegate.request_stream(messages, settings, self.model_request_parameters)
+        stream_cm = delegate.request_stream(messages, settings, self._raw_model_request_parameters)
         try:
             inner = await asyncio.wait_for(stream_cm.__aenter__(), timeout=max(0.01, first_deadline - loop.time()))
         except Exception as exc:
             _reraise_normalized(exc, phase="first_token")
 
         self._active_inner = inner
+        self.model_request_parameters = inner.model_request_parameters
         self.__dict__["_parts_manager"] = inner._parts_manager
         exit_exc: tuple[Any, Any, Any] = (None, None, None)
         try:
@@ -569,6 +663,17 @@ class GatewayModel(Model):
     def system(self) -> str:
         return "openai"
 
+    def prepare_request(
+        self,
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> tuple[ModelSettings | None, ModelRequestParameters]:
+        # 延迟到每个候选目标的原生 delegate.prepare_request 按各自 OpenAIModelProfile 独立装配，避免主目标配置污染备选目标。
+        return model_settings, model_request_parameters
+
+    def customize_request_parameters(self, model_request_parameters: ModelRequestParameters) -> ModelRequestParameters:
+        return model_request_parameters
+
     def record_served_target(self, target: ModelTarget) -> None:
         self.last_served_model_id, self.last_served_provider_id = target.model_id, target.provider_id
 
@@ -666,8 +771,8 @@ class GatewayModel(Model):
     async def request(
         self, messages: list[ModelMessage], model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters
     ) -> ModelResponse:
-        prepared_settings, prepared_params = self.prepare_request(model_settings, model_request_parameters)
-        settings_map, registry, candidates = prepared_settings or {}, get_resilience_registry(), await self._ordered_candidates()
+        settings_map = dict(merge_model_settings(self.settings, model_settings) or {})
+        registry, candidates = get_resilience_registry(), await self._ordered_candidates()
         if not candidates:
             raise CustomException(status_code=409, custom_code=10005, detail="当前模型无可用的推理通道")
         last_error: Exception | None = None
@@ -676,7 +781,7 @@ class GatewayModel(Model):
             try:
                 async with _target_slot(target, redis_enabled=self.redis_enabled, sync_redis=False) as slot:
                     try:
-                        response, ttft_ms = await self._invoke_target_once(target, messages, settings_map, prepared_params)
+                        response, ttft_ms = await self._invoke_target_once(target, messages, settings_map, model_request_parameters)
                     except FAILOVER_EXCEPTIONS as exc:
                         last_error = exc
                         if await _failover_or_cooldown(exc, target, remaining, slot, redis_enabled=self.redis_enabled):
@@ -709,11 +814,11 @@ class GatewayModel(Model):
         run_context: RunContext[Any] | None = None,
     ) -> AsyncIterator[StreamedResponse]:
         del run_context
-        prepared_settings, prepared_params = self.prepare_request(model_settings, model_request_parameters)
+        settings_map = dict(merge_model_settings(self.settings, model_settings) or {})
         candidates = await self._ordered_candidates()
         if not candidates:
             raise CustomException(status_code=409, custom_code=10005, detail="当前模型无可用的推理通道")
-        streamed = GatewayStreamedResponse(prepared_params, self, list(messages), prepared_settings or {}, candidates)
+        streamed = GatewayStreamedResponse(model_request_parameters, self, list(messages), settings_map, candidates)
         try:
             yield streamed
         finally:
@@ -757,48 +862,49 @@ async def embed_texts(
     *,
     dimensions: int | None = None,
     batch_size: int = 32,
+    input_type: Literal["query", "document"] = "document",
     request_context: RequestContext | None = None,
     redis_enabled: bool = False,
 ) -> EmbeddingResult:
-    """委托官方 OpenAI SDK 调用 /embeddings，自动分批并接入供应商并发排队与模型熔断。"""
+    """基于 Pydantic AI 原生 OpenAIEmbeddingModel 调用 /embeddings，自动分批并接入供应商并发排队与模型熔断。"""
     if not texts:
         return EmbeddingResult([], dimensions, 0, target.model_id, target.provider_id, 0)
     registry, started, resolved_dim = get_resilience_registry(), time.perf_counter(), dimensions or target.embedding_dimensions
     batches = [list(texts[i : i + batch_size]) for i in range(0, len(texts), max(1, batch_size))]
+    embed_settings: OpenAIEmbeddingSettings | None = (
+        OpenAIEmbeddingSettings(dimensions=int(resolved_dim)) if resolved_dim is not None else None
+    )
     async with _target_slot(target, redis_enabled=redis_enabled, lease_ttl_seconds=float(target.first_token_timeout_seconds + 60)) as slot:
         try:
             pool = get_provider_client_pool()
             signer = pool.get_signer(target.provider_id, target.auth_type, target.auth_config, target.encrypted_credentials)
             client = pool.get_openai_client(target.transport_profile(), signer, request_context=request_context)
+            embed_model = OpenAIEmbeddingModel(target.external_id, provider=OpenAIProvider(openai_client=client))
             all_vectors: list[list[float]] = []
             total_input, saw_usage = 0, False
             for batch in batches:
-                req_kwargs: dict[str, Any] = {"model": target.external_id, "input": batch}
-                if resolved_dim is not None:
-                    req_kwargs["dimensions"] = int(resolved_dim)
                 try:
-                    response = await client.embeddings.create(**req_kwargs)
+                    res = await asyncio.wait_for(
+                        embed_model.embed(batch, input_type=input_type, settings=embed_settings),
+                        timeout=float(target.first_token_timeout_seconds),
+                    )
                 except Exception as exc:
-                    raise _normalize_error(exc, wrap_openai=True) from exc
-                items = getattr(response, "data", None)
-                if not isinstance(items, list) or len(items) != len(batch):
+                    _reraise_normalized(exc, phase="first_token")
+                if len(res.embeddings) != len(batch):
                     raise ValueError("Embedding 响应向量数量不匹配")
-                for item in sorted(items, key=lambda entry: int(getattr(entry, "index", 0) or 0)):
-                    vec = getattr(item, "embedding", None)
-                    if not isinstance(vec, list) or not vec:
+                for vec in res.embeddings:
+                    if not vec:
                         raise ValueError("Embedding 向量格式无效")
                     all_vectors.append([float(v) for v in vec])
-                if (u := getattr(response, "usage", None)) is not None:
-                    pt = getattr(u, "prompt_tokens", None)
-                    pt = getattr(u, "total_tokens", None) if pt is None else pt
-                    if isinstance(pt, int) and pt >= 0:
-                        total_input, saw_usage = total_input + pt, True
+                if res.usage.has_values() and res.usage.unmeasured_requests == 0:
+                    total_input += res.usage.input_tokens
+                    saw_usage = True
             slot.succeeded = True
             await registry.record_success(target.model_id, is_probe=slot.is_probe, redis_enabled=redis_enabled)
             dim = len(all_vectors[0]) if all_vectors else resolved_dim
             latency_ms = round((time.perf_counter() - started) * 1000)
             return EmbeddingResult(all_vectors, dim, total_input if saw_usage else None, target.model_id, target.provider_id, latency_ms)
-        except (ProviderStatusError, ProviderConnectionError, ProviderTimeoutError) as exc:
+        except FAILOVER_EXCEPTIONS as exc:
             await _failover_or_cooldown(exc, target, (), slot, redis_enabled=redis_enabled)
             raise
 

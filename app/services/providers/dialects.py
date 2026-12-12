@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""极薄协议方言配置、预填思考标签状态机、超窗指纹与统一异常体系（纯逻辑，零 DB 依赖）。"""
+"""极薄协议方言配置、历史思考剥离、超窗指纹与统一异常体系（纯逻辑，零 DB 依赖）。"""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -141,84 +141,6 @@ def build_thinking_payload(dialect: DialectProfile, thinking_mode: str | None) -
     if style == "reasoning_effort":
         return {"reasoning_effort": "medium" if enabled else "none"}
     return {}
-
-
-class StreamingThinkParser:
-    """仅用于 initial_in_think=True 的预填思考模板（上游仅返回 </think> 时原生 TextTagScanner 不支持）。"""
-
-    def __init__(
-        self,
-        open_tag: str = "<think>",
-        close_tag: str = "</think>",
-        *,
-        initial_in_think: bool = False,
-    ) -> None:
-        self._open_tag = open_tag
-        self._close_tag = close_tag
-        self._in_think = initial_in_think
-        self._pending = ""
-
-    @staticmethod
-    def _partial_suffix_len(text: str, tag: str) -> int:
-        max_check = min(len(text), len(tag) - 1)
-        for length in range(max_check, 0, -1):
-            if text.endswith(tag[:length]):
-                return length
-        return 0
-
-    def feed(self, chunk: str) -> tuple[str, str]:
-        """输入增量文本，返回 (content_delta, reasoning_delta)。"""
-        if not chunk:
-            return "", ""
-        buf = self._pending + chunk
-        self._pending = ""
-        content_parts: list[str] = []
-        reasoning_parts: list[str] = []
-
-        while buf:
-            if self._in_think:
-                idx = buf.find(self._close_tag)
-                if idx != -1:
-                    prefix = buf[:idx]
-                    if prefix:
-                        reasoning_parts.append(prefix)
-                    buf = buf[idx + len(self._close_tag) :]
-                    self._in_think = False
-                    continue
-                partial = self._partial_suffix_len(buf, self._close_tag)
-                emit = buf[:-partial] if partial > 0 else buf
-                if partial > 0:
-                    self._pending = buf[-partial:]
-                if emit:
-                    reasoning_parts.append(emit)
-                break
-
-            open_idx = buf.find(self._open_tag)
-            if open_idx != -1:
-                prefix = buf[:open_idx]
-                if prefix:
-                    content_parts.append(prefix)
-                buf = buf[open_idx + len(self._open_tag) :]
-                self._in_think = True
-                continue
-
-            partial = self._partial_suffix_len(buf, self._open_tag)
-            emit = buf[:-partial] if partial > 0 else buf
-            if partial > 0:
-                self._pending = buf[-partial:]
-            if emit:
-                content_parts.append(emit)
-            break
-
-        return "".join(content_parts), "".join(reasoning_parts)
-
-    def flush(self) -> tuple[str, str]:
-        """流结束时冲出残留的未匹配前缀。"""
-        if not self._pending:
-            return "", ""
-        rem = self._pending
-        self._pending = ""
-        return ("", rem) if self._in_think else (rem, "")
 
 
 def strip_thinking_for_policy(messages: Sequence[ModelMessage], policy: str) -> list[ModelMessage]:

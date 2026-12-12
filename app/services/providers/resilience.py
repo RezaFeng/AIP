@@ -18,15 +18,24 @@ import httpx
 from loguru import logger
 from pydantic_ai.exceptions import (
     ModelAPIError,
+    ModelAuthenticationError,
     ModelConnectionError,
     ModelContextWindowExceededError,
     ModelHTTPError,
+    ModelNotFoundError,
+    ModelOverloadedError,
+    ModelQuotaExceededError,
+    ModelRateLimitError,
+    ModelRequestRejectedError,
     ModelRequestTimeout,
+    ModelServerError,
     ModelTimeoutError,
+    ModelUnavailableError,
 )
 from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.concurrency import ConcurrencyLease, ConcurrencyLimitExceeded, DistributedConcurrencyLimiter
 from app.core.enums.model import UpstreamRetryOperation
 from app.db.redis_client import get_redis_pool
 from app.services.providers.dialects import (
@@ -59,28 +68,18 @@ COOLDOWN_LIMIT_SECONDS = 120.0
 CONNECTION_TIMEOUT_COOLDOWN_SECONDS = 30.0
 CONNECTION_TIMEOUT_FAILURE_THRESHOLD = 3
 RECOVERY_PROBE_SECONDS = 20.0
+PROBE_RACE_BACKOFF_SECONDS = 2.0
 DEFAULT_CONCURRENCY_LEASE_SECONDS = 300.0
 DEFAULT_CONCURRENCY_WAIT_SECONDS = 30.0
 _EWMA_ALPHA = 0.25
-_CONCURRENCY_POLL_MIN_SECONDS = 0.05
-_CONCURRENCY_POLL_MAX_SECONDS = 0.4
 
-# Redis 原子并发租约 Lua：使用 ZSET（score = 到期时间戳）清理崩溃 worker 遗留租约后再判断是否准入，
-# 避免进程崩溃导致并发槽位永久泄露；同时确保跨 worker 对同一 provider_id 严格遵守 max_concurrency 上限。
-_LUA_ACQUIRE_LEASE = """
-local key = KEYS[1]
-local now = tonumber(ARGV[1])
-local limit = tonumber(ARGV[2])
-local ttl = tonumber(ARGV[3])
-local token = ARGV[4]
-redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
-local current = redis.call('ZCARD', key)
-if current < limit then
-    redis.call('ZADD', key, now + ttl, token)
-    redis.call('PEXPIRE', key, math.ceil((ttl + 60) * 1000))
-    return 1
+# 原子比对令牌后删除半开探活锁，防止已过期探活误删新 Worker 持有的锁。
+_LUA_RELEASE_PROBE = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+else
+    return 0
 end
-return 0
 """
 
 
@@ -107,13 +106,10 @@ def retry_after_seconds(headers: Mapping[str, str]) -> float:
     return max(delays)
 
 
-def retry_delay_seconds(attempt: int, base: float) -> float:
+def backoff_delay_seconds(attempt: int, base: float) -> float:
     """等抖动指数退避，单次最多等待 30 秒。"""
     ceiling = min(30.0, base * 2 ** max(0, attempt - 1))
     return uniform(ceiling / 2, ceiling)
-
-
-_calculate_retry_delay = retry_delay_seconds
 
 
 @dataclass(slots=True)
@@ -125,7 +121,6 @@ class ModelHealthState:
     consecutive_failures: int = 0
     probe_in_flight: bool = False
     probe_token: str | None = None
-    probe_acquired_at: float = 0.0
 
 
 class ModelResilienceRegistry:
@@ -133,12 +128,9 @@ class ModelResilienceRegistry:
 
     def __init__(self) -> None:
         self._states: dict[int, ModelHealthState] = {}
-        # 按事件循环隔离信号量缓存，避免测试/多事件循环切换时误复用已关闭循环的 Semaphore
-        self._local_semaphores: weakref.WeakKeyDictionary[
-            asyncio.AbstractEventLoop, dict[int, tuple[int, asyncio.Semaphore]]
-        ] = weakref.WeakKeyDictionary()
-        self._held_local_semaphores: dict[str, asyncio.Semaphore] = {}
-        self._acquire_scripts: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+        self._limiter = DistributedConcurrencyLimiter(redis_factory=lambda: get_redis_pool())
+        self._held_leases: dict[str, ConcurrencyLease] = {}
+        self._release_probe_scripts: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
 
     def _state(self, model_id: int) -> ModelHealthState:
         state = self._states.get(model_id)
@@ -149,47 +141,12 @@ class ModelResilienceRegistry:
 
     def reset(self) -> None:
         self._states.clear()
-        self._local_semaphores.clear()
-        self._held_local_semaphores.clear()
-        self._acquire_scripts.clear()
+        self._held_leases.clear()
+        self._limiter.reset()
+        self._release_probe_scripts.clear()
 
     def get_state(self, model_id: int) -> ModelHealthState:
         return self._state(model_id)
-
-    def _semaphore_for_provider(self, provider_id: int, max_concurrency: int) -> asyncio.Semaphore:
-        loop = asyncio.get_running_loop()
-        loop_bucket = self._local_semaphores.get(loop)
-        if loop_bucket is None:
-            loop_bucket = {}
-            self._local_semaphores[loop] = loop_bucket
-        existing = loop_bucket.get(provider_id)
-        if existing is not None and existing[0] == max_concurrency:
-            return existing[1]
-        semaphore = asyncio.Semaphore(max_concurrency)
-        loop_bucket[provider_id] = (max_concurrency, semaphore)
-        return semaphore
-
-    async def _eval_acquire_lease(
-        self,
-        redis: Any,
-        *,
-        key: str,
-        now_str: str,
-        limit_str: str,
-        ttl_str: str,
-        token: str,
-    ) -> Any:
-        register_fn = getattr(redis, "register_script", None)
-        if callable(register_fn):
-            script = None
-            with suppress(TypeError):
-                script = self._acquire_scripts.get(redis)
-            if script is None:
-                script = register_fn(_LUA_ACQUIRE_LEASE)
-                with suppress(TypeError):
-                    self._acquire_scripts[redis] = script
-            return await script(keys=[key], args=[now_str, limit_str, ttl_str, token])
-        return await redis.eval(_LUA_ACQUIRE_LEASE, 1, key, now_str, limit_str, ttl_str, token)
 
     async def acquire_concurrency_slot(
         self,
@@ -206,45 +163,21 @@ class ModelResilienceRegistry:
 
         wait_budget = max(0.05, float(wait_timeout_seconds))
         ttl = max(30.0, float(lease_ttl_seconds))
-
-        if redis_enabled:
-            token = f"redis:{uuid4().hex}"
-            key = f"ypoint:provider:conc:{provider_id}"
-            deadline = time.monotonic() + wait_budget
-            backoff = _CONCURRENCY_POLL_MIN_SECONDS
-            while True:
-                try:
-                    redis = await get_redis_pool()
-                    acquired = await asyncio.wait_for(
-                        self._eval_acquire_lease(
-                            redis,
-                            key=key,
-                            now_str=f"{time.time():.3f}",
-                            limit_str=str(max_concurrency),
-                            ttl_str=f"{ttl:.3f}",
-                            token=token,
-                        ),
-                        timeout=0.5,
-                    )
-                    if int(acquired or 0) == 1:
-                        return token
-                except (RedisError, RuntimeError, TimeoutError, OSError):
-                    # Redis 不可用时降级为本进程事件循环信号量排队，保证网关可用性
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise ModelCircuitOpenError(429, 1.0)
-                await asyncio.sleep(min(remaining, backoff * uniform(0.85, 1.15)))
-                backoff = min(_CONCURRENCY_POLL_MAX_SECONDS, backoff * 2.0)
-
-        semaphore = self._semaphore_for_provider(provider_id, max_concurrency)
         try:
-            await asyncio.wait_for(semaphore.acquire(), timeout=wait_budget)
-        except TimeoutError as exc:
+            lease = await self._limiter.acquire(
+                f"ypoint:provider:conc:{provider_id}",
+                max_concurrency,
+                wait_timeout_seconds=wait_budget,
+                lease_ttl_seconds=ttl,
+                redis_enabled=redis_enabled,
+                redis_factory=lambda: get_redis_pool(),
+            )
+        except ConcurrencyLimitExceeded as exc:
             raise ModelCircuitOpenError(429, 1.0) from exc
-        token = f"local:{uuid4().hex}"
-        self._held_local_semaphores[token] = semaphore
-        return token
+        if lease is None:
+            return None
+        self._held_leases[lease.token] = lease
+        return lease.token
 
     async def release_concurrency_slot(
         self,
@@ -257,17 +190,11 @@ class ModelResilienceRegistry:
         del redis_enabled
         if not slot_token:
             return
-        if slot_token.startswith("local:"):
-            semaphore = self._held_local_semaphores.pop(slot_token, None)
-            if semaphore is not None:
-                semaphore.release()
-            return
-        if slot_token.startswith("redis:"):
-            try:
-                redis = await get_redis_pool()
-                await asyncio.wait_for(redis.zrem(f"ypoint:provider:conc:{provider_id}", slot_token), timeout=0.3)
-            except (RedisError, RuntimeError, TimeoutError, OSError):
-                return
+        lease = self._held_leases.pop(slot_token, None)
+        if lease is None and slot_token.startswith("redis:"):
+            lease = ConcurrencyLease(token=slot_token, keys=(f"ypoint:provider:conc:{provider_id}",), backend="redis")
+        if lease is not None:
+            await self._limiter.release(lease, redis_factory=lambda: get_redis_pool())
 
     def _apply_redis_cooldown(self, model_id: int, raw: Any, *, now_epoch: float, now_mono: float) -> None:
         if not raw:
@@ -349,6 +276,19 @@ class ModelResilienceRegistry:
             return True, None
         return bool(acquired), (token if acquired else None)
 
+    async def _eval_release_probe(self, redis: Any, *, key: str, token: str) -> Any:
+        register_fn = getattr(redis, "register_script", None)
+        if callable(register_fn):
+            script = None
+            with suppress(TypeError):
+                script = self._release_probe_scripts.get(redis)
+            if script is None:
+                script = register_fn(_LUA_RELEASE_PROBE)
+                with suppress(TypeError):
+                    self._release_probe_scripts[redis] = script
+            return await script(keys=[key], args=[token])
+        return await redis.eval(_LUA_RELEASE_PROBE, 1, key, token)
+
     async def _clear_probe_in_redis(
         self,
         model_id: int,
@@ -357,16 +297,15 @@ class ModelResilienceRegistry:
         redis_enabled: bool,
     ) -> None:
         token = state.probe_token
-        acquired_at = state.probe_acquired_at
         state.probe_token = None
-        state.probe_acquired_at = 0.0
         if not redis_enabled or not token:
-            return
-        if time.monotonic() - acquired_at >= RECOVERY_PROBE_SECONDS - 1.0:
             return
         try:
             redis = await get_redis_pool()
-            await asyncio.wait_for(redis.delete(f"ypoint:model:probe:{model_id}"), timeout=0.3)
+            await asyncio.wait_for(
+                self._eval_release_probe(redis, key=f"ypoint:model:probe:{model_id}", token=token),
+                timeout=0.3,
+            )
         except (RedisError, RuntimeError, TimeoutError, OSError):
             return
 
@@ -418,11 +357,10 @@ class ModelResilienceRegistry:
                 raise
             if not acquired:
                 state.probe_in_flight = False
-                state.blocked_until = pre_probe_until
+                state.blocked_until = time.monotonic() + PROBE_RACE_BACKOFF_SECONDS
                 state.pre_probe_blocked_until = 0.0
-                raise ModelCircuitOpenError(state.last_status or 503, RECOVERY_PROBE_SECONDS)
+                raise ModelCircuitOpenError(state.last_status or 503, PROBE_RACE_BACKOFF_SECONDS)
             state.probe_token = probe_token
-            state.probe_acquired_at = time.monotonic() if probe_token is not None else 0.0
             return True
         return False
 
@@ -578,29 +516,19 @@ async def handle_target_failure(
     redis_enabled: bool,
     emitted_to_caller: bool = False,
 ) -> bool:
-    """记录上游失败冷却并判定是否允许切换备选模型；400/422 等客户端请求错误立即抛出。"""
-    if emitted_to_caller:
-        return False
+    """记录上游失败冷却并判定是否允许切换备选模型；半流故障仍记录熔断冷却，仅禁止切换。"""
     registry = get_resilience_registry()
+    can_failover = (not emitted_to_caller) and bool(remaining_context_windows)
+
     if is_model_context_overflow(exc):
+        if emitted_to_caller:
+            return False
         return any(
             win is not None and (current_context_window is None or win > current_context_window)
             for win in remaining_context_windows
         )
-    if isinstance(exc, (ProviderStatusError, ModelHTTPError)):
-        status = int(exc.status_code)
-        headers = getattr(exc, "headers", None) or {}
-        explicit_ra = getattr(exc, "retry_after", None)
-        ra = float(explicit_ra) if isinstance(explicit_ra, (int, float)) else retry_after_seconds(headers)
-        if status in RETRYABLE_HTTP_STATUSES:
-            await registry.record_failure(
-                model_id, status_code=status, retry_after=ra, is_probe=is_probe, redis_enabled=redis_enabled
-            )
-            return bool(remaining_context_windows)
-        if status in {401, 403, 404} and remaining_context_windows:
-            await registry.open_cooldown(model_id, status, 30.0, redis_enabled=redis_enabled)
-            return True
-        return False
+
+    # 超时与网络错误置于通用 ModelHTTPError 之前，确保 HTTP 408 (_HTTPModelTimeoutError) 按超时分类
     if isinstance(
         exc,
         (
@@ -611,11 +539,65 @@ async def handle_target_failure(
             ProviderConnectionError,
             ModelConnectionError,
         ),
+    ) or (isinstance(exc, ProviderStatusError) and int(exc.status_code) == 408):
+        status = getattr(exc, "status_code", None)
+        await registry.record_failure(
+            model_id,
+            status_code=int(status) if isinstance(status, int) else None,
+            is_connection_or_timeout=True,
+            is_probe=is_probe,
+            redis_enabled=redis_enabled,
+        )
+        return can_failover
+
+    # 额度耗尽 (HTTP 402 或 429 insufficient_quota) 置于通用 ModelHTTPError 之前，直接施加冷却并允许切换备选
+    if isinstance(exc, ModelQuotaExceededError) or (
+        isinstance(exc, (ProviderStatusError, ModelHTTPError)) and int(exc.status_code) == 402
     ):
+        status = int(getattr(exc, "status_code", None) or 402)
+        headers = getattr(exc, "headers", None) or {}
+        explicit_ra = getattr(exc, "retry_after", None)
+        ra = float(explicit_ra) if isinstance(explicit_ra, (int, float)) else retry_after_seconds(headers)
+        await registry.open_cooldown(model_id, status, max(30.0, ra), redis_enabled=redis_enabled)
+        return can_failover
+
+    if isinstance(exc, (ProviderStatusError, ModelHTTPError)):
+        status = int(exc.status_code)
+        headers = getattr(exc, "headers", None) or {}
+        explicit_ra = getattr(exc, "retry_after", None)
+        ra = float(explicit_ra) if isinstance(explicit_ra, (int, float)) else retry_after_seconds(headers)
+        if status in RETRYABLE_HTTP_STATUSES:
+            await registry.record_failure(
+                model_id, status_code=status, retry_after=ra, is_probe=is_probe, redis_enabled=redis_enabled
+            )
+            return can_failover
+        if status in {401, 403, 404}:
+            if remaining_context_windows or emitted_to_caller:
+                await registry.open_cooldown(model_id, status, 30.0, redis_enabled=redis_enabled)
+            return can_failover
+        return False
+
+    # 无 HTTP 状态码的 ModelAPIError 子类（如流内错误包或协议层异常）
+    if isinstance(exc, (ModelAuthenticationError, ModelNotFoundError)):
+        status = 404 if isinstance(exc, ModelNotFoundError) else 401
+        if remaining_context_windows or emitted_to_caller:
+            await registry.open_cooldown(model_id, status, 30.0, redis_enabled=redis_enabled)
+        return can_failover
+    if isinstance(exc, ModelRequestRejectedError):
+        return False
+    if isinstance(exc, (ModelRateLimitError, ModelOverloadedError, ModelUnavailableError, ModelServerError)):
+        inferred = 429 if isinstance(exc, ModelRateLimitError) else (503 if isinstance(exc, ModelUnavailableError) else 500)
+        explicit_ra = getattr(exc, "retry_after", None)
+        ra = float(explicit_ra) if isinstance(explicit_ra, (int, float)) else 0.0
+        await registry.record_failure(
+            model_id, status_code=inferred, retry_after=ra, is_probe=is_probe, redis_enabled=redis_enabled
+        )
+        return can_failover
+    if isinstance(exc, ModelAPIError):
         await registry.record_failure(
             model_id, is_connection_or_timeout=True, is_probe=is_probe, redis_enabled=redis_enabled
         )
-        return bool(remaining_context_windows)
+        return can_failover
     return False
 
 
@@ -642,6 +624,8 @@ def model_retry_hint(exc: Exception) -> tuple[float, int | None] | None:
             (ProviderTimeoutError, ModelTimeoutError, ModelRequestTimeout, httpx.TimeoutException, TimeoutError),
         ):
             return None
+        if isinstance(current, ModelQuotaExceededError):
+            return None
         if isinstance(
             current,
             (ProviderConnectionError, ModelConnectionError, httpx.ConnectError, httpx.RemoteProtocolError),
@@ -655,6 +639,11 @@ def model_retry_hint(exc: Exception) -> tuple[float, int | None] | None:
             explicit_ra = getattr(current, "retry_after", None)
             delay = float(explicit_ra) if isinstance(explicit_ra, (int, float)) else retry_after_seconds(lowered)
             return delay, status
+        if isinstance(current, (ModelRateLimitError, ModelOverloadedError, ModelUnavailableError, ModelServerError)):
+            inferred = 429 if isinstance(current, ModelRateLimitError) else (503 if isinstance(current, ModelUnavailableError) else 500)
+            explicit_ra = getattr(current, "retry_after", None)
+            delay = float(explicit_ra) if isinstance(explicit_ra, (int, float)) else 0.0
+            return delay, inferred
         status_code = getattr(current, "status_code", None)
         response = getattr(current, "response", None)
         if type(status_code) is int and response is not None:
@@ -705,7 +694,7 @@ async def invoke_with_provider_retry(
                 if fault is None:
                     raise
                 hint, _status = fault
-                delay = max(hint, _calculate_retry_delay(attempt, retry_delay_seconds))
+                delay = max(hint, backoff_delay_seconds(attempt, retry_delay_seconds))
                 now = loop.time()
                 retry_allowed = (
                     attempt <= max_retries

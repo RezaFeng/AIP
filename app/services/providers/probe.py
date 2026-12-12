@@ -20,6 +20,7 @@ from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
     ModelHTTPError,
+    ModelQuotaExceededError,
     ModelRequestTimeout,
     ModelTimeoutError,
     OutputTokenLimitExceeded,
@@ -125,18 +126,24 @@ def _failure_for_status(status: int) -> ModelProbeFailure:
         return ModelProbeFailure.AUTHENTICATION
     if status == 404:
         return ModelProbeFailure.MODEL_NOT_FOUND
+    if status == 408:
+        return ModelProbeFailure.TIMEOUT
     if status in {400, 422}:
         return ModelProbeFailure.INVALID_REQUEST
-    if status == 429:
+    if status in {402, 429}:
         return ModelProbeFailure.RATE_LIMIT
     return ModelProbeFailure.UPSTREAM if status >= 500 else ModelProbeFailure.INVALID_RESPONSE
 
 
 def _classify_probe_exception(exc: Exception) -> tuple[ModelProbeFailure, int | None]:
     if isinstance(exc, (TimeoutError, ProviderTimeoutError, ModelTimeoutError, ModelRequestTimeout, httpx.TimeoutException)):
-        return ModelProbeFailure.TIMEOUT, None
+        status = getattr(exc, "status_code", None)
+        return ModelProbeFailure.TIMEOUT, int(status) if isinstance(status, int) else None
     if isinstance(exc, (ProviderConnectionError, ModelConnectionError, httpx.RequestError)):
         return ModelProbeFailure.NETWORK, None
+    if isinstance(exc, ModelQuotaExceededError):
+        status = getattr(exc, "status_code", None)
+        return ModelProbeFailure.RATE_LIMIT, int(status) if isinstance(status, int) else None
     if isinstance(exc, (ModelCircuitOpenError, ProviderStatusError, ModelHTTPError)):
         status = int(exc.status_code)
         return _failure_for_status(status), status

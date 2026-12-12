@@ -29,6 +29,7 @@ from pydantic_evals.evaluators import (
     Evaluator,
     EvaluatorContext,
     LLMJudge,
+    OutputConfig,
 )
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -55,6 +56,7 @@ _MAX_CONCURRENT_EVAL_CALLS = 4
 _EVAL_LEASE_SECONDS = 300
 _EVAL_HEARTBEAT_SECONDS = 15.0
 _DEFAULT_JUDGE_RUBRIC = "回答应当准确回应输入问题，条理清晰、无事实错误，并满足预期要求。"
+_JUDGE_EVALUATION_NAME = "llm_judge"
 
 
 def _serialize_evaluation(row: PromptEvaluation) -> AgentEvaluationOut:
@@ -325,6 +327,7 @@ class PromptQualityJudgeEvaluator(Evaluator[dict[str, Any], dict[str, Any], dict
             model=self.model,
             include_input=True,
             include_expected_output=ctx.expected_output is not None,
+            assertion=OutputConfig(evaluation_name=_JUDGE_EVALUATION_NAME, include_reason=True),
         )
         sub_ctx = replace(ctx, inputs=ctx.inputs.get("question"), output=answer)
         async with asyncio.timeout(self.timeout):
@@ -497,13 +500,8 @@ async def compare_samples(
             answer_entry["evaluations"] = evaluations
         if "expected_contains" in report_case.assertions:
             answer_entry["automatic_pass"] = bool(report_case.assertions["expected_contains"].value)
-        elif judge_model is not None and not answer_entry.get("error"):
-            judge_assertion = next(
-                (res for name, res in report_case.assertions.items() if name != "expected_contains"),
-                None,
-            )
-            if judge_assertion is not None:
-                answer_entry["automatic_pass"] = bool(judge_assertion.value)
+        elif _JUDGE_EVALUATION_NAME in report_case.assertions and not answer_entry.get("error"):
+            answer_entry["automatic_pass"] = bool(report_case.assertions[_JUDGE_EVALUATION_NAME].value)
         answers_by_key[key] = answer_entry
 
     results: list[dict[str, Any]] = []
@@ -631,12 +629,34 @@ async def claim_next_evaluation(
         return candidate.id
 
 
+async def _build_eval_model(
+    db: AsyncSession,
+    model_id: int,
+    *,
+    max_output_tokens: int,
+    temperature: Any,
+    thinking_mode: str | None,
+) -> Model:
+    model = await require_available_text_model(db, model_id, max_output_tokens, thinking_mode)
+    provider = await db.get(ProviderConnection, model.provider_id)
+    if provider is None or provider.is_deleted != 0 or provider.status != 1:
+        raise RuntimeError("模型所属推理通道不可用")
+    return build_chat_model(
+        model,
+        provider,
+        temperature=temperature,
+        max_output_tokens=max_output_tokens,
+        thinking_mode=thinking_mode,
+    )
+
+
 async def execute_claimed_evaluation(
     sessions: async_sessionmaker[AsyncSession],
     eval_id: str,
     *,
     worker_id: str = "worker",
     model_factory: Any = None,
+    judge_model_factory: Any = None,
     heartbeat_seconds: float = _EVAL_HEARTBEAT_SECONDS,
 ) -> PromptEvaluation | None:
     """执行已认领的修订对比评测任务（自动续租并响应用户中途取消）。"""
@@ -661,18 +681,38 @@ async def execute_claimed_evaluation(
             if model_factory is not None:
                 adapter = model_factory()
             else:
-                model = await require_available_text_model(db, int(model_id), cap, agent.thinking_mode)
-                provider = await db.get(ProviderConnection, model.provider_id)
-                if provider is None or provider.is_deleted != 0 or provider.status != 1:
-                    raise RuntimeError("模型所属推理通道不可用")
-                adapter = build_chat_model(
-                    model,
-                    provider,
-                    temperature=agent.temperature,
+                adapter = await _build_eval_model(
+                    db,
+                    int(model_id),
                     max_output_tokens=cap,
+                    temperature=agent.temperature,
                     thinking_mode=agent.thinking_mode,
                 )
-        exec_task = asyncio.create_task(compare_samples(adapter, versions, timeout, samples))
+            raw_rubric = report.get("judge_rubric")
+            judge_rubric = raw_rubric.strip() if isinstance(raw_rubric, str) and raw_rubric.strip() else None
+            judge_adapter: Model | None = None
+            if judge_model_factory is not None:
+                judge_adapter = judge_model_factory()
+            elif (judge_model_id := report.get("judge_model_id")) is not None:
+                judge_adapter = await _build_eval_model(
+                    db,
+                    int(judge_model_id),
+                    max_output_tokens=cap,
+                    temperature=agent.temperature,
+                    thinking_mode=agent.thinking_mode,
+                )
+            elif judge_rubric is not None:
+                judge_adapter = adapter
+        exec_task = asyncio.create_task(
+            compare_samples(
+                adapter,
+                versions,
+                timeout,
+                samples,
+                judge_model=judge_adapter,
+                judge_rubric=judge_rubric,
+            )
+        )
         watcher = asyncio.create_task(
             _watch_eval_lease_and_cancel(
                 sessions,
@@ -730,6 +770,7 @@ async def claim_and_execute_next_evaluation(
     *,
     worker_id: str = "worker",
     model_factory: Any = None,
+    judge_model_factory: Any = None,
     heartbeat_seconds: float = _EVAL_HEARTBEAT_SECONDS,
 ) -> PromptEvaluation | None:
     """领取并执行一条排队中的智能体修订对比评测任务。"""
@@ -741,5 +782,6 @@ async def claim_and_execute_next_evaluation(
         eval_id,
         worker_id=worker_id,
         model_factory=model_factory,
+        judge_model_factory=judge_model_factory,
         heartbeat_seconds=heartbeat_seconds,
     )
