@@ -167,3 +167,33 @@ class AgUiCapabilitiesOut(BaseModel):
     reasoning: dict[str, Any] = Field(default_factory=dict, description="思考流能力声明", examples=[{"supported": True}])
     humanInTheLoop: dict[str, Any] = Field(default_factory=dict, description="人工中断能力声明", examples=[{"supported": True}])
     custom: dict[str, Any] = Field(default_factory=dict, description="Y-Point 扩展能力声明", examples=[{}])
+
+
+class RunStepOut(BaseModel):
+    """单次运行的步骤快照摘要。"""
+
+    id: str = Field(description="步骤快照 ID（即检查点 ID）", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    run_id: str = Field(description="所属运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    step_index: int = Field(ge=0, description="运行内单调步骤序号", examples=[1])
+    node_name: str = Field(description="产出该快照的运行节点名", examples=["model"])
+    parent_checkpoint_id: str | None = Field(default=None, description="前驱步骤快照 ID", examples=[None])
+    has_pending_interrupt: bool = Field(default=False, description="该步骤是否存在待处置中断", examples=[False])
+    forkable: bool = Field(default=False, description="该步骤是否允许直接分叉出新会话", examples=[True])
+    created_at: UtcDatetime = Field(description="步骤快照创建时间（UTC）", examples=["2026-12-12T10:00:00Z"])
+
+
+class RunStepListOut(BaseModel):
+    """单次运行的步骤快照清单。"""
+
+    run_id: str = Field(description="所属运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    steps: list[RunStepOut] = Field(default_factory=list, description="按执行顺序排列的步骤快照列表", examples=[[]])
+
+
+class RunEvalSampleOut(BaseModel):
+    """从单次运行提取的提示词评测样本。"""
+
+    agent_id: int | None = Field(default=None, description="关联的智能体 ID", examples=[1])
+    source_run_id: str = Field(description="来源运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    question: str = Field(description="提取的用户输入问题正文", examples=["请总结本季度核心财务风险"])
+    reference_answer: str | None = Field(default=None, description="提取的助手回答参考文本", examples=["本季度核心财务风险集中在应收账款回款周期拉长。"])
+    expected_contains: str | None = Field(default=None, description="建议的期望包含关键词片段", examples=["本季度核心财务风险"])

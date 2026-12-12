@@ -16,7 +16,7 @@ from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSe
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
 from app.models.session import AgentSession
 from app.models.tool import AgentTool
 from app.schemas.agent_session import (
@@ -1148,6 +1148,39 @@ async def fork_run_step_to_session(
         run_settings=run_settings,
     )
     return out, True
+
+
+async def fork_run_step_from_snapshot(
+    db: AsyncSession,
+    run_id: str,
+    step_id: str,
+    idempotency_key: str,
+    actor_id: int,
+    *,
+    run_settings: RunRuntimeSettings | None = None,
+) -> tuple[SessionOut, bool]:
+    """校验步骤快照归属并从对应 RunStepSnapshot 检查点分叉出独立新会话（严格仅限所有者）。"""
+    snapshot = await db.scalar(
+        select(RunStepSnapshot).where(
+            RunStepSnapshot.id == step_id,
+            RunStepSnapshot.run_id == run_id,
+            RunStepSnapshot.owner_id == actor_id,
+            RunStepSnapshot.is_deleted == 0,
+        )
+    )
+    if snapshot is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="步骤快照不存在")
+    if snapshot.pending_interrupt_json is not None:
+        raise branch_conflict("该步骤存在未决中断，暂不支持直接分叉")
+    return await fork_run_step_to_session(
+        db,
+        run_id,
+        snapshot.id,
+        idempotency_key,
+        actor_id,
+        step_label=f"{snapshot.node_name} #{snapshot.step_index}",
+        run_settings=run_settings,
+    )
 
 
 async def validate_session_attachments(

@@ -45,6 +45,7 @@ from app.core.enums.automation import AutomationApprovalPolicy
 from app.core.enums.model import ModelOutputLimitReason, UpstreamRetryOperation
 from app.core.enums.run import InterruptKind
 from app.core.settings import AppSettings
+from app.core.telemetry import run_trace_context
 from app.models.run import AgentRun, RunInterrupt
 from app.schemas.ask_user import AskUserQuestionIn
 from app.schemas.task_list import active_task_id
@@ -670,95 +671,111 @@ async def run_harness_loop(
     await bridge.start()
     close_err: Exception | None = None
     close_cancelled = False
+    trace_metadata = {
+        "run_id": cfg.run_id,
+        "session_id": cfg.session_id,
+        "owner_id": cfg.owner_id,
+        "agent_id": cfg.agent_id,
+        "parent_run_id": cfg.parent_run_id,
+        "automation_id": cfg.automation_id,
+    }
     try:
-        async with agent.iter(
-            None,
-            deps=deps,
-            message_history=list(state.messages),
-            deferred_tool_results=deferred_results,
-            usage_limits=UsageLimits(request_limit=None),
-        ) as agent_run:
-            async for node in agent_run:
-                if Agent.is_model_request_node(node):
-                    loop_iterations += 1
-                    if loop_iterations > max_iterations:
-                        raise StepLimitExceededError("达到单次运行最大步数上限")
-                    deps.current_model_step = on_model_step() if on_model_step is not None else (step_index + 1)
-                    started, timeout_s = time.perf_counter(), deps.model_timeout_seconds
-                    logger.info("模型调用开始 run_id={} timeout_seconds={}", cfg.run_id, timeout_s)
-                    model_deadline = asyncio.timeout(timeout_s)
-                    try:
-                        async with model_deadline:
-                            deps.current_step_deadline = model_deadline.when()
-                            async with node.stream(agent_run.ctx) as request_stream:
-                                async for ev in request_stream:
-                                    await bridge.push(ev)
-                        logger.info("模型调用完成 run_id={} timeout={} elapsed_ms={}", cfg.run_id, timeout_s, round((time.perf_counter() - started) * 1000))
-                    except TimeoutError as exc:
-                        elapsed = round((time.perf_counter() - started) * 1000)
-                        if not model_deadline.expired() and not isinstance(exc, ModelRetryWindowExpired):
-                            logger.warning("模型上游读取超时 run_id={} timeout={} elapsed_ms={} causes={}", cfg.run_id, timeout_s, elapsed, _cause_types(exc))
-                            raise ModelProviderTimeout("模型上游读取超时") from exc
-                        logger.warning("模型调用超时 run_id={} timeout={} elapsed_ms={}", cfg.run_id, timeout_s, elapsed)
-                        raise ModelExecutionTimeout("单次模型调用超过时限") from exc
-                    except Exception as exc:
-                        elapsed = round((time.perf_counter() - started) * 1000)
-                        logger.warning("模型调用失败 run_id={} elapsed_ms={} err={} causes={}", cfg.run_id, elapsed, type(exc).__name__, _cause_types(exc))
-                        raise
-                    finally:
-                        deps.current_step_deadline = None
+        with run_trace_context(cfg.trace_id, cfg.parent_run_id):
+            async with agent.iter(
+                None,
+                deps=deps,
+                message_history=list(state.messages),
+                deferred_tool_results=deferred_results,
+                usage_limits=UsageLimits(request_limit=None),
+                metadata=trace_metadata,
+            ) as agent_run:
+                async for node in agent_run:
+                    if Agent.is_model_request_node(node):
+                        loop_iterations += 1
+                        if loop_iterations > max_iterations:
+                            raise StepLimitExceededError("达到单次运行最大步数上限")
+                        deps.current_model_step = on_model_step() if on_model_step is not None else (step_index + 1)
+                        started, timeout_s = time.perf_counter(), deps.model_timeout_seconds
+                        logger.info("模型调用开始 run_id={} timeout_seconds={}", cfg.run_id, timeout_s)
+                        model_deadline = asyncio.timeout(timeout_s)
+                        try:
+                            async with model_deadline:
+                                deps.current_step_deadline = model_deadline.when()
+                                async with node.stream(agent_run.ctx) as request_stream:
+                                    async for ev in request_stream:
+                                        await bridge.push(ev)
+                            logger.info("模型调用完成 run_id={} timeout={} elapsed_ms={}", cfg.run_id, timeout_s, round((time.perf_counter() - started) * 1000))
+                        except TimeoutError as exc:
+                            elapsed = round((time.perf_counter() - started) * 1000)
+                            if not model_deadline.expired() and not isinstance(exc, ModelRetryWindowExpired):
+                                logger.warning(
+                                    "模型上游读取超时 run_id={} timeout={} elapsed_ms={} causes={}",
+                                    cfg.run_id,
+                                    timeout_s,
+                                    elapsed,
+                                    _cause_types(exc),
+                                )
+                                raise ModelProviderTimeout("模型上游读取超时") from exc
+                            logger.warning("模型调用超时 run_id={} timeout={} elapsed_ms={}", cfg.run_id, timeout_s, elapsed)
+                            raise ModelExecutionTimeout("单次模型调用超过时限") from exc
+                        except Exception as exc:
+                            elapsed = round((time.perf_counter() - started) * 1000)
+                            logger.warning("模型调用失败 run_id={} elapsed_ms={} err={} causes={}", cfg.run_id, elapsed, type(exc).__name__, _cause_types(exc))
+                            raise
+                        finally:
+                            deps.current_step_deadline = None
 
-                    history = agent_run.ctx.state.message_history
-                    injected = [*([deps.pending_doom_loop_warning] if deps.pending_doom_loop_warning is not None else []), *deps.pending_steering_messages]
-                    deps.pending_doom_loop_warning, deps.pending_steering_messages = None, []
-                    if injected and history:
-                        history[-1:-1] = injected
-                    if deps.pending_compaction is not None:
-                        compacted_prefix, updated_summary = deps.pending_compaction
-                        deps.pending_compaction = None
-                        if compacted_prefix > 0:
-                            del history[:compacted_prefix]
-                        state.summary = updated_summary
-                    state.messages = list(history)
-                    seen_steer_ids, deps.pending_steer_ids = list(deps.pending_steer_ids), []
-                    await _commit_snapshot("model", ack_steer_ids=seen_steer_ids)
-                    bridge.reset_step_text()
+                        history = agent_run.ctx.state.message_history
+                        injected = [*([deps.pending_doom_loop_warning] if deps.pending_doom_loop_warning is not None else []), *deps.pending_steering_messages]
+                        deps.pending_doom_loop_warning, deps.pending_steering_messages = None, []
+                        if injected and history:
+                            history[-1:-1] = injected
+                        if deps.pending_compaction is not None:
+                            compacted_prefix, updated_summary = deps.pending_compaction
+                            deps.pending_compaction = None
+                            if compacted_prefix > 0:
+                                del history[:compacted_prefix]
+                            state.summary = updated_summary
+                        state.messages = list(history)
+                        seen_steer_ids, deps.pending_steer_ids = list(deps.pending_steer_ids), []
+                        await _commit_snapshot("model", ack_steer_ids=seen_steer_ids)
+                        bridge.reset_step_text()
 
-                elif Agent.is_call_tools_node(node):
-                    async with node.stream(agent_run.ctx) as tool_stream:
-                        async for ev in tool_stream:
-                            await bridge.push(ev)
-                    next_node = node._next_node
-                    if not Agent.is_model_request_node(next_node):
-                        continue
-                    if not node.model_response.tool_calls:
-                        state.messages = [*agent_run.ctx.state.message_history, next_node.request]
-                        await _commit_snapshot("guard")
-                        continue
-                    loop_iterations += 1
-                    if loop_iterations > max_iterations:
-                        raise StepLimitExceededError("达到单次运行最大步数上限")
-                    call_by_id = {tc.tool_call_id: tc for tc in node.model_response.tool_calls}
-                    action_returns = [p for p in next_node.request.parts if isinstance(p, ToolReturnPart) and not deps.is_control_tool(p.tool_name)]
-                    doom_warning: ModelRequest | None = None
-                    if action_returns:
-                        state.steps_since_task_update += 1
-                        doom_warning = _check_doom_loop(deps, call_by_id, action_returns)
-                        deps.pending_doom_loop_warning = doom_warning
-                    state.messages = [*agent_run.ctx.state.message_history, next_node.request, *([doom_warning] if doom_warning is not None else [])]
-                    await _commit_snapshot("action" if action_returns else "control")
+                    elif Agent.is_call_tools_node(node):
+                        async with node.stream(agent_run.ctx) as tool_stream:
+                            async for ev in tool_stream:
+                                await bridge.push(ev)
+                        next_node = node._next_node
+                        if not Agent.is_model_request_node(next_node):
+                            continue
+                        if not node.model_response.tool_calls:
+                            state.messages = [*agent_run.ctx.state.message_history, next_node.request]
+                            await _commit_snapshot("guard")
+                            continue
+                        loop_iterations += 1
+                        if loop_iterations > max_iterations:
+                            raise StepLimitExceededError("达到单次运行最大步数上限")
+                        call_by_id = {tc.tool_call_id: tc for tc in node.model_response.tool_calls}
+                        action_returns = [p for p in next_node.request.parts if isinstance(p, ToolReturnPart) and not deps.is_control_tool(p.tool_name)]
+                        doom_warning: ModelRequest | None = None
+                        if action_returns:
+                            state.steps_since_task_update += 1
+                            doom_warning = _check_doom_loop(deps, call_by_id, action_returns)
+                            deps.pending_doom_loop_warning = doom_warning
+                        state.messages = [*agent_run.ctx.state.message_history, next_node.request, *([doom_warning] if doom_warning is not None else [])]
+                        await _commit_snapshot("action" if action_returns else "control")
 
-                elif Agent.is_end_node(node):
-                    state.messages = list(agent_run.all_messages())
-                    if isinstance(node.data.output, DeferredToolRequests):
-                        return LoopOutcome(
-                            checkpoint_id=last_cp_id,
-                            messages=list(state.messages),
-                            state=state,
-                            step_index=step_index + 1,
-                            paused_interrupt=_build_paused_interrupt(node.data.output),
-                        )
-                    return LoopOutcome(checkpoint_id=last_cp_id, messages=list(state.messages), state=state, step_index=step_index)
+                    elif Agent.is_end_node(node):
+                        state.messages = list(agent_run.all_messages())
+                        if isinstance(node.data.output, DeferredToolRequests):
+                            return LoopOutcome(
+                                checkpoint_id=last_cp_id,
+                                messages=list(state.messages),
+                                state=state,
+                                step_index=step_index + 1,
+                                paused_interrupt=_build_paused_interrupt(node.data.output),
+                            )
+                        return LoopOutcome(checkpoint_id=last_cp_id, messages=list(state.messages), state=state, step_index=step_index)
     except asyncio.CancelledError:
         close_cancelled = True
         raise

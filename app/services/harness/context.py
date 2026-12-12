@@ -123,6 +123,11 @@ class RuntimeRunConfig:
     tool_prompt_groups: tuple[str, ...] = ()
     tool_prompt_fragments: tuple[str, ...] = ()
     recursion_limit: int = 9999
+    trace_id: str | None = None
+    parent_run_id: str | None = None
+    session_id: str | None = None
+    agent_id: int | None = None
+    automation_id: str | None = None
 
     @classmethod
     def from_run(
@@ -140,6 +145,11 @@ class RuntimeRunConfig:
             tool_prompt_groups=tuple(dict.fromkeys(s.prompt_group for s in specs if s.prompt_group)),
             tool_prompt_fragments=tuple(dict.fromkeys(s.prompt_fragment for s in specs if s.prompt_fragment)),
             recursion_limit=recursion_limit,
+            trace_id=run.trace_id,
+            parent_run_id=run.parent_run_id,
+            session_id=run.session_id,
+            agent_id=run.agent_id,
+            automation_id=run.automation_id,
         )
 
     def input_budget(self) -> int | None:

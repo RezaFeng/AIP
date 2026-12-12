@@ -136,14 +136,12 @@ class AutomationSettings:
 
 
 @dataclass(frozen=True, slots=True)
-class ObservabilitySettings:
+class TelemetrySettings:
 
-    enabled: bool = True
-    retention_days: int = 90
     otlp_endpoint: str = ""
     otlp_headers: str = ""
-    otlp_service_name: str = "y-point"
-    otlp_timeout_seconds: int = 10
+    service_name: str = "y-point"
+    timeout_seconds: int = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,7 +154,7 @@ class AppSettings:
     mcp: McpSettings = field(default_factory=McpSettings)
     worker: WorkerSettings = field(default_factory=WorkerSettings)
     automation: AutomationSettings = field(default_factory=AutomationSettings)
-    observability: ObservabilitySettings = field(default_factory=ObservabilitySettings)
+    telemetry: TelemetrySettings = field(default_factory=TelemetrySettings)
 
 
 SKILL_PACKAGE_CACHE_SUBDIR = "packages"

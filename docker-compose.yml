@@ -177,9 +177,25 @@ services:
       retries: 4
       start_period: 45s
 
+  phoenix:
+    profiles: [ "observability" ]
+    image: ${YPOINT_PHOENIX_IMAGE:-arizephoenix/phoenix:latest}
+    ports:
+      - "${YPOINT_BIND_IP:-127.0.0.1}:${YPOINT_PHOENIX_PORT:-6006}:6006"
+    environment:
+      PHOENIX_WORKING_DIR: /phoenix
+    volumes:
+      - phoenix-data:/phoenix
+    restart: unless-stopped
+    mem_limit: ${YPOINT_PHOENIX_MEMORY:-1g}
+    cpus: ${YPOINT_PHOENIX_CPUS:-1.0}
+    logging: *logging
+    networks: [ backend ]
+
 networks:
   backend:
 
 volumes:
   postgres-data:
   redis-data:
+  phoenix-data:

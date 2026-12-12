@@ -16,9 +16,9 @@ from app.core.settings import (
     AutomationSettings,
     CodeSandboxSettings,
     McpSettings,
-    ObservabilitySettings,
     RunRuntimeSettings,
     ScriptSandboxSettings,
+    TelemetrySettings,
     WorkerSettings,
 )
 
@@ -280,12 +280,10 @@ class BaseConfig(BaseSettings):
     AUTOMATION_MAX_CONCURRENT_RUNS: int = Field(default=3, ge=1, le=32, description="fresh 模式下单条自动化允许的最大并行运行数", examples=[3])
     AUTOMATION_DISPATCH_RETENTION_DAYS: int = Field(default=90, ge=1, le=3650, description="自动化触发审计记录保留天数", examples=[90])
 
-    OBSERVABILITY_ENABLED: bool = Field(default=True, description="是否启用智能体运行 Span 可观测性采集", examples=[True])
-    OBSERVABILITY_RETENTION_DAYS: int = Field(default=90, ge=1, le=3650, description="运行追踪 Span 记录保留天数", examples=[90])
-    OBSERVABILITY_OTLP_ENDPOINT: str = Field(default="", description="可选 OTLP/HTTP 追踪导出端点 URL，留空则仅落库", examples=[""])
-    OBSERVABILITY_OTLP_HEADERS: str = Field(default="", description="可选 OTLP/HTTP 请求头（逗号分隔 key=value）", examples=[""])
-    OBSERVABILITY_OTLP_SERVICE_NAME: str = Field(default="y-point", min_length=1, description="OTLP 上报服务名称", examples=["y-point"])
-    OBSERVABILITY_OTLP_TIMEOUT_SECONDS: int = Field(default=10, ge=1, le=120, description="OTLP/HTTP 导出超时秒数", examples=[10])
+    OTEL_EXPORTER_OTLP_ENDPOINT: str = Field(default="", description="可选 OTLP/HTTP 追踪导出端点 URL，留空则关闭遥测导出", examples=[""])
+    OTEL_EXPORTER_OTLP_HEADERS: str = Field(default="", description="可选 OTLP/HTTP 请求头（逗号分隔 key=value）", examples=[""])
+    OTEL_SERVICE_NAME: str = Field(default="y-point", min_length=1, description="OTLP 上报服务名称", examples=["y-point"])
+    OTEL_EXPORTER_OTLP_TIMEOUT_SECONDS: int = Field(default=10, ge=1, le=120, description="OTLP/HTTP 导出超时秒数", examples=[10])
 
     @field_validator("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", mode="before")
     @classmethod
@@ -519,14 +517,12 @@ class BaseConfig(BaseSettings):
             dispatch_retention_days=self.AUTOMATION_DISPATCH_RETENTION_DAYS,
         )
 
-    def to_observability_settings(self) -> ObservabilitySettings:
-        return ObservabilitySettings(
-            enabled=self.OBSERVABILITY_ENABLED,
-            retention_days=self.OBSERVABILITY_RETENTION_DAYS,
-            otlp_endpoint=self.OBSERVABILITY_OTLP_ENDPOINT,
-            otlp_headers=self.OBSERVABILITY_OTLP_HEADERS,
-            otlp_service_name=self.OBSERVABILITY_OTLP_SERVICE_NAME,
-            otlp_timeout_seconds=self.OBSERVABILITY_OTLP_TIMEOUT_SECONDS,
+    def to_telemetry_settings(self) -> TelemetrySettings:
+        return TelemetrySettings(
+            otlp_endpoint=self.OTEL_EXPORTER_OTLP_ENDPOINT,
+            otlp_headers=self.OTEL_EXPORTER_OTLP_HEADERS,
+            service_name=self.OTEL_SERVICE_NAME,
+            timeout_seconds=self.OTEL_EXPORTER_OTLP_TIMEOUT_SECONDS,
         )
 
     def to_app_settings(self) -> AppSettings:
@@ -538,7 +534,7 @@ class BaseConfig(BaseSettings):
             mcp=self.to_mcp_settings(),
             worker=self.to_worker_settings(),
             automation=self.to_automation_settings(),
-            observability=self.to_observability_settings(),
+            telemetry=self.to_telemetry_settings(),
         )
 
 

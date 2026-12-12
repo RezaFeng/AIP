@@ -16,11 +16,13 @@ from app.schemas.agent_session import SessionOut
 from app.schemas.artifact import ArtifactOut
 from app.schemas.run import (
     InterruptOut,
+    RunEvalSampleOut,
     RunInterruptResolveIn,
     RunOut,
     RunPageOut,
     RunSteerIn,
     RunSteerOut,
+    RunStepListOut,
     ToolApprovalResolveIn,
 )
 from app.services.artifacts.store import list_run_generated_artifacts
@@ -42,8 +44,9 @@ from app.services.runs.queries import (
     list_user_runs,
     read_run_detail,
 )
+from app.services.runs.replay import extract_evaluation_sample, list_run_steps
 from app.services.runs.streaming.sse import build_run_stream, get_authorized_run
-from app.services.sessions.service import fork_run_to_session
+from app.services.sessions.service import fork_run_step_from_snapshot, fork_run_to_session
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -152,6 +155,46 @@ async def fork_run_route(
     response.status_code = 201 if created else 200
     set_etag(response, out.version)
     return out
+
+
+@router.get("/{run_id}/steps", response_model=RunStepListOut, summary="查看单次运行的步骤快照列表")
+async def list_run_steps_route(
+    run_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> RunStepListOut:
+    return await list_run_steps(db, run_id, actor.id)
+
+
+@router.post("/{run_id}/steps/{step_id}/fork", response_model=SessionOut, status_code=201, summary="从指定步骤快照检查点分叉出独立新会话")
+async def fork_run_step_route(
+    run_id: str,
+    step_id: str,
+    response: Response,
+    idempotency_key: str = Depends(require_idempotency_key),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SessionOut:
+    out, created = await fork_run_step_from_snapshot(
+        db,
+        run_id,
+        step_id,
+        idempotency_key,
+        actor.id,
+        run_settings=get_config().to_run_runtime_settings(),
+    )
+    response.status_code = 201 if created else 200
+    set_etag(response, out.version)
+    return out
+
+
+@router.post("/{run_id}/to-evaluation-sample", response_model=RunEvalSampleOut, summary="从单次运行提取提示词评测样本")
+async def extract_evaluation_sample_route(
+    run_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> RunEvalSampleOut:
+    return await extract_evaluation_sample(db, run_id, actor.id)
 
 
 @router.get("/{run_id}/children", response_model=list[RunOut], summary="查看委派子运行列表及待处理中断")

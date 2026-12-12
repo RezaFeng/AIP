@@ -11,7 +11,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelThinkingMode
-from app.core.enums.observability import SpanKind, SpanStatus
 from app.core.enums.run import (
     InterruptKind,
     InterruptState,
@@ -30,18 +29,10 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, RunInterrupt
 from app.schemas.task_list import reconcile_task_list_for_terminal_state
 from app.services.runs.hooks import (
-    TraceSpanEnd,
-    TraceSpanStart,
-    emit_instant_span,
-    emit_span_end,
-    emit_span_start,
-    interrupt_span_id,
     iter_run_claim_guards,
     iter_run_completion_hooks,
     iter_run_state_listeners,
     new_trace_id,
-    now_ms,
-    run_root_span_id,
     validate_checkpoint_thread_owner,
     write_committed_checkpoint,
 )
@@ -529,24 +520,14 @@ async def list_child_runs(db: AsyncSession, parent_run_id: str, owner_id: int) -
 
 @dataclass(frozen=True, slots=True)
 class PostCommitSignals:
-    """事务提交后需异步推送的强类型信号集合（流事件通知、Worker 唤醒、实时取消、追踪 Span）。"""
+    """事务提交后需异步推送的强类型信号集合（流事件通知、Worker 唤醒、实时取消）。"""
 
     notifications: dict[str, bool] = field(default_factory=dict)
     wakeups: tuple[str, ...] = ()
     cancels: tuple[str, ...] = ()
-    trace_span_starts: tuple[TraceSpanStart, ...] = ()
-    trace_instant_spans: tuple[tuple[TraceSpanStart, str, str | None], ...] = ()
-    trace_span_ends: tuple[TraceSpanEnd, ...] = ()
 
     def __bool__(self) -> bool:
-        return bool(
-            self.notifications
-            or self.wakeups
-            or self.cancels
-            or self.trace_span_starts
-            or self.trace_instant_spans
-            or self.trace_span_ends
-        )
+        return bool(self.notifications or self.wakeups or self.cancels)
 
 
 def queue_run_notification(db: AsyncSession, run_id: str, *, terminal: bool = False) -> None:
@@ -568,80 +549,12 @@ def queue_run_cancel_signal(db: AsyncSession, run_id: str) -> None:
         cancels.append(run_id)
 
 
-def queue_trace_span_start(db: AsyncSession, span: TraceSpanStart) -> None:
-    """记录事务提交后需发射的追踪 Span 开始事件（避免在事务内开第二条连接引发锁争用或回滚脏写）。"""
-    pending: list[TraceSpanStart] = db.info.setdefault("_pending_trace_span_starts", [])
-    pending.append(span)
-
-
-def queue_trace_instant_span(
-    db: AsyncSession,
-    span: TraceSpanStart,
-    *,
-    status: str = SpanStatus.OK.value,
-    failure_code: str | None = None,
-) -> None:
-    """记录事务提交后需发射的瞬时追踪 Span 事件。"""
-    pending: list[tuple[TraceSpanStart, str, str | None]] = db.info.setdefault("_pending_trace_instant_spans", [])
-    pending.append((span, status, failure_code))
-
-
-def queue_trace_span_end(db: AsyncSession, span: TraceSpanEnd) -> None:
-    """记录事务提交后需发射的追踪 Span 结束事件。"""
-    pending: list[TraceSpanEnd] = db.info.setdefault("_pending_trace_span_ends", [])
-    pending.append(span)
-
-
-def build_interrupt_span_end(
-    run: AgentRun | None,
-    interrupt: RunInterrupt,
-    *,
-    status: str,
-    failure_code: str | None = None,
-    attributes: dict | None = None,
-    now: datetime | None = None,
-) -> TraceSpanEnd:
-    """构造带完整信封字段的中断结束 Span 事件，确保跨进程 OTLP 导出可独立重建 Span。"""
-    ended_ms = now_ms()
-    ref_now = now or shanghai_now(naive=True)
-    duration_ms: int | None = None
-    started_at_ms: int | None = None
-    if interrupt.create_time is not None:
-        delta_s = (ref_now - interrupt.create_time).total_seconds()
-        duration_ms = max(0, round(delta_s * 1000))
-        started_at_ms = max(0, ended_ms - duration_ms)
-    return TraceSpanEnd(
-        id=interrupt.id,
-        run_id=interrupt.run_id,
-        status=status,
-        ended_at_ms=ended_ms,
-        duration_ms=duration_ms,
-        failure_code=failure_code,
-        checkpoint_id=interrupt.checkpoint_id,
-        attributes=attributes,
-        trace_id=(run.trace_id if run is not None and run.trace_id else None),
-        span_id=interrupt_span_id(interrupt.id),
-        parent_span_id=run_root_span_id(interrupt.run_id),
-        span_kind=SpanKind.INTERRUPT.value,
-        name=f"interrupt.{interrupt.kind}",
-        started_at_ms=started_at_ms,
-        parent_run_id=run.parent_run_id if run is not None else None,
-        session_id=run.session_id if run is not None else None,
-        owner_id=interrupt.owner_id,
-        agent_id=run.agent_id if run is not None else None,
-        automation_id=run.automation_id if run is not None else None,
-    )
-
-
 def pop_post_commit_signals(db: AsyncSession) -> PostCommitSignals:
-    """在退出事务前提取待推送的运行通知、按需 Worker 唤醒信号、实时取消信号与追踪 Span。"""
+    """在退出事务前提取待推送的运行通知、按需 Worker 唤醒信号与实时取消信号。"""
     return PostCommitSignals(
         notifications=dict(db.info.pop("_pending_run_notifications", {})),
         wakeups=tuple(dict.fromkeys(item for item in db.info.pop("_pending_worker_wakeups", []) if item)),
         cancels=tuple(dict.fromkeys(item for item in db.info.pop("_pending_run_cancels", []) if item)),
-        trace_span_starts=tuple(db.info.pop("_pending_trace_span_starts", [])),
-        trace_instant_spans=tuple(db.info.pop("_pending_trace_instant_spans", [])),
-        trace_span_ends=tuple(db.info.pop("_pending_trace_span_ends", [])),
     )
 
 
@@ -650,12 +563,6 @@ async def _dispatch_control_signals(signals: PostCommitSignals, *, redis_enabled
         await notify_run_cancel(rid, redis_enabled=redis_enabled)
     for reason in signals.wakeups:
         await notify_worker_wakeup(reason, redis_enabled=redis_enabled)
-    for span_start in signals.trace_span_starts:
-        await emit_span_start(span_start)
-    for span_start, status, failure_code in signals.trace_instant_spans:
-        await emit_instant_span(span_start, status=status, failure_code=failure_code)
-    for span_end in signals.trace_span_ends:
-        await emit_span_end(span_end)
 
 
 async def flush_post_commit_signals(
@@ -1052,21 +959,6 @@ async def expire_interrupts(db: AsyncSession, *, limit: int = 100) -> int:
         run = await db.get(AgentRun, interrupt.run_id)
         if run is not None and run.state == RunState.INTERRUPTED and run.checkpoint_id == interrupt.checkpoint_id:
             await transition_run_state(db, run, RunState.TIMED_OUT, now=now, failure_code="interrupt_expired")
-        queue_trace_span_end(
-            db,
-            build_interrupt_span_end(
-                run,
-                interrupt,
-                status=SpanStatus.CANCELLED.value,
-                failure_code="interrupt_expired",
-                attributes={
-                    "interrupt_id": interrupt.id,
-                    "kind": str(interrupt.kind),
-                    "state": InterruptState.EXPIRED.value,
-                },
-                now=now,
-            ),
-        )
         count += 1
     return count
 
@@ -1096,47 +988,19 @@ async def request_cancel(db: AsyncSession, run_id: str, owner_id: int) -> AgentR
     for _ in range(5):
         if run.state in TERMINAL_STATES or run.state == RunState.CANCEL_REQUESTED:
             return run
-        pending_interrupts: list[RunInterrupt] = []
         if run.state == RunState.INTERRUPTED:
-            pending_interrupts = list(
-                (
-                    await db.scalars(
-                        select(RunInterrupt).where(
-                            RunInterrupt.run_id == run_id,
-                            RunInterrupt.state == InterruptState.PENDING,
-                        )
-                    )
-                ).all()
+            await db.execute(
+                update(RunInterrupt)
+                .where(RunInterrupt.run_id == run_id, RunInterrupt.state == InterruptState.PENDING)
+                .values(state=InterruptState.CANCELLED)
+                .execution_options(synchronize_session=False),
             )
-            if pending_interrupts:
-                await db.execute(
-                    update(RunInterrupt)
-                    .where(RunInterrupt.run_id == run_id, RunInterrupt.state == InterruptState.PENDING)
-                    .values(state=InterruptState.CANCELLED)
-                    .execution_options(synchronize_session=False),
-                )
         state = RunState.CANCEL_REQUESTED if run.state == RunState.RUNNING else RunState.CANCELLED
         now = shanghai_now(naive=True)
         try:
             updated = await transition_run_state(db, run, state, now=now)
             if updated.state == RunState.CANCEL_REQUESTED:
                 queue_run_cancel_signal(db, updated.id)
-            for pending_item in pending_interrupts:
-                queue_trace_span_end(
-                    db,
-                    build_interrupt_span_end(
-                        updated,
-                        pending_item,
-                        status=SpanStatus.CANCELLED.value,
-                        failure_code="interrupt_cancelled",
-                        attributes={
-                            "interrupt_id": pending_item.id,
-                            "kind": str(pending_item.kind),
-                            "state": InterruptState.CANCELLED.value,
-                        },
-                        now=now,
-                    ),
-                )
             return updated
         except RunConflictError:
             await db.refresh(run)

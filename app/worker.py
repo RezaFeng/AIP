@@ -14,6 +14,7 @@ from loguru import logger
 
 from app.core.config import BASE_DIR, BaseConfig, get_config, normalize_env, resolve_env_files
 from app.core.settings import AppSettings
+from app.core.telemetry import configure_telemetry, shutdown_telemetry
 from app.core.worker_logging import WorkerLogCapture
 
 
@@ -49,9 +50,7 @@ from app.services.automations.dispatcher import (
     register_automation_plugins,
 )
 from app.services.mcp.tool_source import create_worker_mcp_tool_source, register_mcp_tool_source
-from app.services.observability.recorder import prune_observability_spans, register_observability_plugins
 from app.services.providers.gateway import shutdown_provider_gateway
-from app.services.runs.hooks import flush_trace_observers
 from app.services.runs.lifecycle import (
     PostCommitSignals,
     expire_interrupts,
@@ -60,7 +59,7 @@ from app.services.runs.lifecycle import (
     pop_post_commit_signals,
 )
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
-from app.services.sandbox.resources import prune_local_tool_directories, reconcile_stale_tool_invocations
+from app.services.sandbox.resources import prune_local_tool_directories
 from app.services.sandbox.sessions import (
     SandboxSessionManager,
     get_shared_sandbox_backend,
@@ -129,9 +128,6 @@ def _build_maintenance_tasks(
             logger.info("已关闭 {} 个排队超时运行", queue_expired)
 
     async def _maintain_sandboxes() -> None:
-        unknown = await reconcile_stale_tool_invocations(AsyncSessionLocal)
-        if unknown:
-            logger.info("已核对标记 {} 条残留工具调用为未知状态", unknown)
         hibernated = await hibernate_expired_sandboxes(
             AsyncSessionLocal,
             backend=sandbox_manager.backend,
@@ -161,12 +157,6 @@ def _build_maintenance_tasks(
         )
         if pruned_dispatches:
             logger.info("已清理 {} 条超期自动化触发审计记录", pruned_dispatches)
-        pruned_spans = await prune_observability_spans(
-            AsyncSessionLocal,
-            retention_days=settings.observability.retention_days,
-        )
-        if pruned_spans:
-            logger.info("已清理 {} 条超期运行追踪 Span 记录", pruned_spans)
 
     async def _dispatch_automations() -> None:
         dispatched = await dispatch_due_automations(AsyncSessionLocal, settings=settings)
@@ -198,7 +188,7 @@ def _build_maintenance_tasks(
             run_in_once=True,
         ),
         MaintenanceTask(
-            name="sandboxes_and_invocations",
+            name="sandboxes_hibernate",
             scope="cluster",
             interval_seconds=float(settings.script_sandbox.resource_reconcile_seconds),
             timeout_seconds=60.0,
@@ -239,7 +229,7 @@ async def _serve(
     app_settings = config.to_app_settings()
     set_max_parallel_subagents(app_settings.run.max_parallel_subagents)
     register_automation_plugins(settings=app_settings.automation)
-    register_observability_plugins(AsyncSessionLocal, settings=app_settings.observability)
+    configure_telemetry(app_settings.telemetry)
     loop = asyncio.get_running_loop()
     terminating_signal: int | None = None
 
@@ -267,12 +257,15 @@ async def _serve(
             poll_seconds=max(idle_seconds, 3.0),
         ),
     )
+    async def _shutdown_telemetry_hook() -> None:
+        shutdown_telemetry()
+
     shutdown_hooks = (
         mcp_source.aclose,
         sandbox_manager.aclose,
         shutdown_shared_sandbox_backend,
         shutdown_provider_gateway,
-        flush_trace_observers,
+        _shutdown_telemetry_hook,
     )
     maintenance_tasks = _build_maintenance_tasks(
         settings=app_settings,

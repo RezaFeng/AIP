@@ -16,13 +16,13 @@ from app.core.config import get_config
 from app.core.exception_handlers import register_exception_handlers
 from app.core.lifespan import lifespan, register_shutdown_hook, register_startup_hook
 from app.core.middleware import ArtifactUploadLimitMiddleware, MyMiddleware
+from app.core.telemetry import configure_telemetry, shutdown_telemetry
 from app.db.session import AsyncSessionLocal
 from app.schemas.runtime_limits import HealthLiveOut
 from app.services.agents.service import ensure_system_default_agent, register_agent_plugins
 from app.services.artifacts.store import register_artifact_plugins
 from app.services.automations.dispatcher import register_automation_plugins
 from app.services.mcp.tool_source import register_mcp_tool_source
-from app.services.observability.recorder import register_observability_plugins, shutdown_observability_plugins
 from app.services.providers.gateway import register_provider_lifecycle
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.sandbox.sessions import register_sandbox_plugins
@@ -47,15 +47,15 @@ register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
 register_automation_plugins(settings=project_config.to_automation_settings())
 register_provider_lifecycle()
-register_shutdown_hook("shutdown_observability_plugins", shutdown_observability_plugins)
+register_shutdown_hook("shutdown_telemetry", shutdown_telemetry)
 
 
-async def _register_observability_runtime() -> None:
-    """应用启动阶段注册可观测性追踪观察器，避免导入模块时启动后台导出线程。"""
-    register_observability_plugins(AsyncSessionLocal, settings=project_config.to_observability_settings())
+async def _configure_telemetry_runtime() -> None:
+    """应用启动阶段初始化 Pydantic AI 原生 OTLP 遥测（未配置端点时零开销关闭）。"""
+    configure_telemetry(project_config.to_telemetry_settings())
 
 
-register_startup_hook("register_observability_runtime", _register_observability_runtime)
+register_startup_hook("configure_telemetry_runtime", _configure_telemetry_runtime)
 
 
 async def _bootstrap_system_default_agent() -> None:

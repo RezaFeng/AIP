@@ -5,7 +5,6 @@ from app.models.artifact import Artifact, ArtifactOwnerLock, ArtifactSource
 from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession
 from app.models.automation import Automation, AutomationDispatch
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
-from app.models.observability import AgentRunSpan
 from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ProviderConnection
 from app.models.run import (
     AgentMessageAttachment,
@@ -33,7 +32,6 @@ __all__ = [
     "AgentRunEvent",
     "AgentRunEventSequence",
     "AgentRunMessage",
-    "AgentRunSpan",
     "AgentSession",
     "AgentSkill",
     "AgentTool",
