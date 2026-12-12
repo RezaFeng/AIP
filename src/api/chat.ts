@@ -82,16 +82,6 @@ export interface RunFrame {
   event: AGUIEvent;
 }
 
-export interface RunSnapshot {
-  run: RunSummary;
-  resources_complete: boolean;
-  events: RunFrame[];
-  next_after: number;
-  latest_sequence: number;
-  through: number;
-  has_more: boolean;
-}
-
 export type RunStreamEvent =
   | { kind: 'frame'; frame: RunFrame }
   | { kind: 'run-state'; run: RunSummary }
@@ -224,8 +214,6 @@ export const runApi = {
       method: 'POST',
       json: { content },
     }),
-  snapshot: (runId: string, signal?: AbortSignal) =>
-    request<RunSnapshot>(`/protocols/ag-ui/runs/${encodeURIComponent(runId)}/snapshot`, { signal }),
   interrupts: (runId: string, state?: 'pending' | 'resolved' | 'cancelled', signal?: AbortSignal) =>
     request<RunInterrupt[]>(
       `/runs/${encodeURIComponent(runId)}/interrupts${state ? `?state=${state}` : ''}`,

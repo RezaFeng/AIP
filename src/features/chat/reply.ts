@@ -89,6 +89,7 @@ export interface SubagentReply {
   calls: CallActivity[];
   artifacts: FileRef[];
   elapsedMs?: number;
+  cursor?: number;
 }
 
 /** 一轮对话中 AI 回复的展示数据，来自 V2 会话消息历史或实时事件。 */
@@ -412,35 +413,39 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
 }
 
 /** 合并子代理的实时协议帧（思考、正文、工具调用与中断状态）。 */
-export function applySubagentFrame(reply: Reply, childRunId: string, { event }: RunFrame): Reply {
+export function applySubagentFrame(
+  reply: Reply,
+  childRunId: string,
+  { sequence, event }: RunFrame,
+): Reply {
   const existing = reply.subagents.find((s) => s.id === childRunId);
   if (!existing) return reply;
-  let updated = existing;
+  if (sequence <= (existing.cursor ?? 0)) return reply;
+  let updated: SubagentReply = { ...existing, cursor: sequence };
   if (event.type === EventType.TEXT_MESSAGE_CONTENT) {
-    updated = { ...existing, answer: existing.answer + event.delta };
+    updated = { ...updated, answer: updated.answer + event.delta };
   } else if (event.type === EventType.REASONING_MESSAGE_CONTENT) {
-    updated = { ...existing, reasoning: existing.reasoning + event.delta };
+    updated = { ...updated, reasoning: updated.reasoning + event.delta };
   } else if (event.type === EventType.ACTIVITY_SNAPSHOT && event.activityType === 'y-point.call') {
     const call = event.content as unknown as CallActivity;
-    const has = existing.calls.some((c) => c.toolCallId === call.toolCallId);
+    const has = updated.calls.some((c) => c.toolCallId === call.toolCallId);
     updated = {
-      ...existing,
+      ...updated,
       calls: has
-        ? existing.calls.map((c) => (c.toolCallId === call.toolCallId ? call : c))
-        : [...existing.calls, call],
+        ? updated.calls.map((c) => (c.toolCallId === call.toolCallId ? call : c))
+        : [...updated.calls, call],
     };
   } else if (event.type === EventType.RUN_FINISHED && event.outcome?.type === 'interrupt') {
     const [interrupt] = event.outcome.interrupts;
     const reason = interrupt?.reason;
     if (reason && reason !== 'delegation') {
       updated = {
-        ...existing,
+        ...updated,
         state: 'interrupted',
         interruptKind: reason === 'user_question' ? 'user_question' : 'tool_approval',
       };
     }
   }
-  if (updated === existing) return reply;
   return {
     ...reply,
     subagents: reply.subagents.map((s) => (s.id === childRunId ? updated : s)),

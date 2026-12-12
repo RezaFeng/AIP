@@ -41,6 +41,7 @@ import {
 import { emptyReply, type Turn } from './reply';
 import { SessionFiles } from './SessionFiles';
 import { SubagentList } from './SubagentList';
+import { useSubagentLiveRuns } from './subagentLiveRuns';
 import { aggregateSubagentStatus, mergeLiveSubagents } from './subagentStatus';
 import { SubagentTab } from './SubagentTab';
 import { submitMessage, type ChatInput } from './submit';
@@ -250,11 +251,20 @@ function ChatConversation({
     [mergedSubagents],
   );
 
-  const activeMultiplexedRunIds = useMemo(
-    () => (liveRunning ? new Set((liveSubagents ?? []).map((s) => s.id)) : EMPTY_RUN_IDS),
-    [liveRunning, liveSubagents],
-  );
-  useBackgroundSubagents(effectiveSessionId, subagentsQuery.data, activeMultiplexedRunIds);
+  const subagentLiveEntries = useSubagentLiveRuns((s) => s.entries);
+  const activeTrackedRunIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (liveRunning) {
+      for (const s of liveSubagents ?? []) ids.add(s.id);
+    }
+    if (effectiveSessionId) {
+      for (const entry of Object.values(subagentLiveEntries)) {
+        if (entry.sessionId === effectiveSessionId) ids.add(entry.runId);
+      }
+    }
+    return ids.size > 0 ? ids : EMPTY_RUN_IDS;
+  }, [effectiveSessionId, liveRunning, liveSubagents, subagentLiveEntries]);
+  useBackgroundSubagents(effectiveSessionId, subagentsQuery.data, activeTrackedRunIds);
 
   const isNewChat = !effectiveSession && !activeDraft;
   const uploads = useMemo(

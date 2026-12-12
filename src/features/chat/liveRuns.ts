@@ -131,47 +131,33 @@ function finishTracking(sessionId: string, abort: AbortController, keepRun = fal
   if (!keepRun) put(sessionId);
 }
 
-/** 拉取权威运行快照并同步中断与子代理状态（用于刷新页面或断线恢复）。 */
-async function hydrateSnapshot(
+/** 拉取服务端权威运行状态并同步中断与子代理状态（用于刷新页面或断线恢复）。 */
+async function hydrateRun(
   runId: string,
   initialReply: Reply,
   signal: AbortSignal,
-  stopAtAfter?: number,
 ): Promise<{ reply: Reply; run: RunSummary }> {
   let reply = initialReply;
-  const snapshot = await runApi.snapshot(runId, signal);
-  if (signal.aborted) return { reply, run: snapshot.run };
+  const run = await runApi.get(runId, signal);
+  if (signal.aborted) return { reply, run };
 
-  for (const frame of snapshot.events) {
-    if (stopAtAfter !== undefined && frame.sequence > stopAtAfter) break;
-    if (frame.sequence <= reply.cursor) continue;
-    if (frame.sequence > reply.cursor + 1) break;
-    reply = applyFrame(reply, frame);
-  }
-
-  if (stopAtAfter === undefined) {
-    reply = applyRunState(reply, snapshot.run);
-    // 挂起于人工中断且快照帧中缺少审批/提问详情时，主动拉取 pending interrupt 补齐
-    if (
-      snapshot.run.state === 'interrupted' &&
-      snapshot.run.interrupt_kind !== 'delegation' &&
-      !reply.approval
-    ) {
-      const interrupts = await runApi.interrupts(runId, 'pending', signal).catch(() => []);
-      if (!signal.aborted && interrupts[0]) {
-        const approval = approvalFromInterrupt(interrupts[0]);
-        if (approval) reply = { ...reply, approval };
-      }
-    }
-    // 同步已派生的子代理运行状态
-    const children = await runApi.children(runId, signal).catch(() => []);
-    if (!signal.aborted) {
-      for (const child of children) {
-        reply = applySubagentState(reply, child);
-      }
+  reply = applyRunState(reply, run);
+  // 挂起于人工中断且尚未加载审批/提问详情时，主动拉取 pending interrupt 补齐
+  if (run.state === 'interrupted' && run.interrupt_kind !== 'delegation' && !reply.approval) {
+    const interrupts = await runApi.interrupts(runId, 'pending', signal).catch(() => []);
+    if (!signal.aborted && interrupts[0]) {
+      const approval = approvalFromInterrupt(interrupts[0]);
+      if (approval) reply = { ...reply, approval };
     }
   }
-  return { reply, run: snapshot.run };
+  // 同步已派生的子代理运行状态
+  const children = await runApi.children(runId, signal).catch(() => []);
+  if (!signal.aborted) {
+    for (const child of children) {
+      reply = applySubagentState(reply, child);
+    }
+  }
+  return { reply, run };
 }
 
 type StreamAction = 'continue' | 'terminal' | 'gap';
@@ -233,7 +219,7 @@ async function followLive(
   while (!abort.signal.aborted && controllers.get(sessionId) === abort) {
     try {
       if (shouldHydrate) {
-        const hydrated = await hydrateSnapshot(runId, reply, abort.signal);
+        const hydrated = await hydrateRun(runId, reply, abort.signal);
         if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
         reply = hydrated.reply;
         setFlag('hydrating', sessionId, false);
@@ -263,6 +249,7 @@ async function followLive(
           return;
         }
         if (result.action === 'gap') {
+          reply = emptyReply(runId);
           shouldHydrate = true;
           break;
         }
@@ -311,14 +298,13 @@ export async function trackRun(
   put(sessionId, reply);
 
   let streamError = false;
-  try {
-    if (stream.after > reply.cursor) {
-      const prefix = await hydrateSnapshot(stream.runId, reply, abort.signal, stream.after);
-      if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
-      reply = prefix.reply;
-      put(sessionId, reply);
-    }
+  if (stream.after > reply.cursor) {
+    // 幂等重放已有游标时直接从 after=0 完整观察，避免丢失前置事件
+    await followLive(sessionId, abort, emptyReply(stream.runId), onFinish, true, onSubagentChange);
+    return;
+  }
 
+  try {
     for await (const event of stream.events) {
       if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
       const result = handleStreamEvent(
@@ -335,6 +321,7 @@ export async function trackRun(
         return;
       }
       if (result.action === 'gap') {
+        reply = emptyReply(stream.runId);
         streamError = true;
         break;
       }
@@ -342,7 +329,7 @@ export async function trackRun(
   } catch (error) {
     if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
     streamError = true;
-    console.error('运行事件流中断，稍后通过快照重连', error);
+    console.error('运行事件流中断，稍后通过观察流重连', error);
   }
 
   if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;

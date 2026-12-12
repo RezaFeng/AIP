@@ -1,4 +1,3 @@
-import { EventType } from '@ag-ui/core';
 import { spring, useShouldReduceMotion, useTempoTransition } from '@animate-ui/react/utils/motion';
 import {
   AssistantRuntimeProvider,
@@ -27,11 +26,8 @@ import {
   type FileRef,
   type InterruptKind,
   type RunState,
-  type RunStream,
-  type RunStreamEvent,
   type SubagentThreadTurn,
 } from '@/api/chat';
-import { ApiError } from '@/api/client';
 import { Thread, type ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
 import { TooltipIconButton } from '@/components/assistant-ui/elements/tooltip-icon-button';
 import { Alert, AlertTitle } from '@/components/ui/alert';
@@ -47,12 +43,9 @@ import { YPointAssistantMessage, YPointUserMessage } from './MessageList';
 import { useChatCache, useSubagentDetail } from './queries';
 import {
   answerOf,
-  applyFrame,
-  applyRunState,
   approvalFromInterrupt,
   emptyReply,
   fileRefOf,
-  isTerminalFrame,
   replyFromTurnFrames,
   type Approval,
   type Reply,
@@ -60,6 +53,13 @@ import {
   type Turn,
 } from './reply';
 import { ScrollToBottom } from './ScrollToBottom';
+import {
+  isTrackingSubagentRun,
+  observeSubagentRun,
+  trackSubagentRun,
+  useSubagentLiveRuns,
+  type SubagentLiveCallbacks,
+} from './subagentLiveRuns';
 import {
   isHumanInterrupt,
   subagentStateLabel,
@@ -78,28 +78,6 @@ import {
   type ChatEntry,
 } from './yPointRuntime';
 
-const DENIED_STATUSES = new Set([401, 403, 404]);
-const RECONNECT_DELAY_MS = 1_500;
-const MAX_STREAM_ERRORS = 6;
-
-function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve();
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    function onAbort() {
-      clearTimeout(timer);
-      resolve();
-    }
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 interface Props {
   sessionId: string;
   threadId: string;
@@ -115,13 +93,6 @@ interface QueuedMessage {
   text: string;
   files: { id: string; inContext: boolean }[];
   attachments: FileRef[];
-}
-
-interface OptimisticTurn {
-  runId: string;
-  text: string;
-  attachments: FileRef[];
-  createdAt: string;
 }
 
 interface SubagentSlotState {
@@ -311,29 +282,15 @@ export function SubagentTab({
   const [submitting, setSubmitting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [queued, setQueued] = useState<QueuedMessage | null>(null);
-  const [directReply, setDirectReply] = useState<Reply | null>(null);
-  const [optimisticTurn, setOptimisticTurn] = useState<OptimisticTurn | null>(null);
   const [entryCache] = useState(() => new WeakMap<Turn, readonly [ChatEntry, ChatEntry]>());
   const [attachmentAdapter] = useState(() => createYPointAttachmentAdapter());
 
-  const streamAbortRef = useRef<AbortController | null>(null);
-  const attachedRunIdRef = useRef<string | null>(null);
-  const unmountedRef = useRef(false);
-
-  useEffect(() => {
-    unmountedRef.current = false;
-    return () => {
-      unmountedRef.current = true;
-    };
-  }, []);
-
-  const stopDirectStream = useCallback(() => {
-    streamAbortRef.current?.abort();
-    streamAbortRef.current = null;
-    attachedRunIdRef.current = null;
-  }, []);
-
-  useEffect(() => stopDirectStream, [stopDirectStream]);
+  const liveEntry = useSubagentLiveRuns((s) => s.entries[threadId]);
+  const directReply =
+    liveEntry && (liveEntry.reply.cursor > 0 || Boolean(liveEntry.optimisticTurn))
+      ? liveEntry.reply
+      : null;
+  const optimisticTurn = liveEntry?.optimisticTurn ?? null;
 
   const refreshAll = useCallback(() => {
     void Promise.all([
@@ -343,181 +300,44 @@ export function SubagentTab({
     ]);
   }, [cache, sessionId, threadId]);
 
+  const liveCallbacks = useMemo<SubagentLiveCallbacks>(
+    () => ({
+      onFinish: () =>
+        Promise.all([
+          cache.refreshSubagentDetail(sessionId, threadId),
+          cache.refreshSubagents(sessionId),
+          cache.refreshSession(sessionId),
+          cache.refreshConversations(),
+        ]),
+      onStateChange: () => {
+        void cache.refreshSubagents(sessionId);
+      },
+      onResource: () => {
+        void cache.refreshSubagentDetail(sessionId, threadId);
+        void cache.refreshFiles(sessionId);
+        void cache.refreshSession(sessionId);
+      },
+    }),
+    [cache, sessionId, threadId],
+  );
+
   const liveStateKey = liveSubagent ? `${liveSubagent.id}:${liveSubagent.state}` : '';
   useEffect(() => {
     if (!liveStateKey) return;
     void cache.refreshSubagentDetail(sessionId, threadId);
   }, [cache, liveStateKey, sessionId, threadId]);
 
-  const followDirectStream = useCallback(
-    async (runId: string, initialStream?: RunStream) => {
-      stopDirectStream();
-      const abort = new AbortController();
-      streamAbortRef.current = abort;
-      attachedRunIdRef.current = runId;
-
-      let current = emptyReply(runId);
-      setDirectReply(current);
-
-      const finish = async () => {
-        if (abort.signal.aborted || streamAbortRef.current !== abort) return;
-        streamAbortRef.current = null;
-        attachedRunIdRef.current = null;
-        abort.abort();
-        await Promise.all([
-          cache.refreshSubagentDetail(sessionId, threadId),
-          cache.refreshSubagents(sessionId),
-          cache.refreshSession(sessionId),
-        ]);
-        if (!unmountedRef.current) {
-          setDirectReply(null);
-          setOptimisticTurn(null);
-        }
-      };
-
-      const consume = async (
-        events: AsyncGenerator<RunStreamEvent>,
-      ): Promise<'terminal' | 'gap' | 'ended'> => {
-        for await (const event of events) {
-          if (abort.signal.aborted) return 'terminal';
-          if (event.kind === 'frame') {
-            if (event.frame.sequence <= current.cursor) continue;
-            if (event.frame.sequence > current.cursor + 1) return 'gap';
-            current = applyFrame(current, event.frame);
-            setDirectReply(current);
-            if (
-              event.frame.event.type === EventType.CUSTOM &&
-              event.frame.event.name === 'y-point.artifact.available'
-            ) {
-              void cache.refreshFiles(sessionId);
-              void cache.refreshSession(sessionId);
-            }
-            if (isTerminalFrame(event.frame)) {
-              await finish();
-              return 'terminal';
-            }
-          } else if (event.kind === 'run-state') {
-            current = applyRunState(current, event.run);
-            setDirectReply(current);
-            if (terminalStates.has(event.run.state)) {
-              await finish();
-              return 'terminal';
-            }
-            if (event.run.state === 'interrupted' || event.run.state === 'cancel_requested') {
-              void cache.refreshSubagents(sessionId);
-            }
-          } else if (event.kind === 'resource') {
-            void cache.refreshSubagentDetail(sessionId, threadId);
-            void cache.refreshFiles(sessionId);
-            void cache.refreshSession(sessionId);
-          }
-        }
-        return 'ended';
-      };
-
-      const hydrate = async (stopAtAfter?: number): Promise<boolean> => {
-        const snap = await runApi.snapshot(runId, abort.signal);
-        if (abort.signal.aborted) return true;
-        for (const frame of snap.events) {
-          if (stopAtAfter !== undefined && frame.sequence > stopAtAfter) break;
-          if (frame.sequence <= current.cursor) continue;
-          if (frame.sequence > current.cursor + 1) break;
-          current = applyFrame(current, frame);
-        }
-        if (stopAtAfter === undefined) {
-          current = applyRunState(current, snap.run);
-          setDirectReply(current);
-          if (terminalStates.has(snap.run.state)) {
-            await finish();
-            return true;
-          }
-        } else {
-          setDirectReply(current);
-        }
-        return false;
-      };
-
-      let needsHydrate = !initialStream;
-      let consecutiveErrors = 0;
-
-      if (initialStream) {
-        try {
-          if (initialStream.after > 0) {
-            const done = await hydrate(initialStream.after);
-            if (done || abort.signal.aborted) return;
-          }
-          const result = await consume(initialStream.events);
-          if (result === 'terminal' || abort.signal.aborted) return;
-          if (result === 'gap') needsHydrate = true;
-        } catch (error) {
-          if (abort.signal.aborted) return;
-          if (error instanceof ApiError && DENIED_STATUSES.has(error.status)) return;
-          console.error('协作成员初始事件流中断，准备通过快照续传', error);
-          needsHydrate = true;
-          consecutiveErrors += 1;
-          await sleepWithAbort(RECONNECT_DELAY_MS, abort.signal);
-        }
-      }
-
-      while (!abort.signal.aborted && streamAbortRef.current === abort) {
-        let hadError = false;
-        const startedAt = Date.now();
-        try {
-          if (needsHydrate) {
-            const done = await hydrate();
-            if (done || abort.signal.aborted) return;
-            needsHydrate = false;
-          }
-          const result = await consume(runApi.observe(runId, current.cursor, abort.signal, false));
-          if (result === 'terminal' || abort.signal.aborted) return;
-          if (result === 'gap') {
-            needsHydrate = true;
-            continue;
-          }
-        } catch (error) {
-          if (abort.signal.aborted) return;
-          if (error instanceof ApiError && DENIED_STATUSES.has(error.status)) return;
-          hadError = true;
-          console.error('协作成员事件流中断，稍后重连', error);
-        }
-
-        if (abort.signal.aborted || streamAbortRef.current !== abort) return;
-        const latest = await runApi.get(runId, abort.signal).catch(() => null);
-        if (abort.signal.aborted || streamAbortRef.current !== abort) return;
-        if (latest?.state && terminalStates.has(latest.state)) {
-          await finish();
-          return;
-        }
-
-        const lastedMs = Date.now() - startedAt;
-        if (!hadError && lastedMs >= 5_000) {
-          consecutiveErrors = 0;
-        } else {
-          consecutiveErrors += 1;
-          if (consecutiveErrors > MAX_STREAM_ERRORS) {
-            void cache.refreshSubagentDetail(sessionId, threadId);
-            return;
-          }
-        }
-        needsHydrate = true;
-        await sleepWithAbort(RECONNECT_DELAY_MS, abort.signal);
-      }
-    },
-    [cache, sessionId, stopDirectStream, threadId],
-  );
-
   useEffect(() => {
     if (
       !detail ||
       liveSubagent ||
       terminalStates.has(detail.latest_state) ||
-      directReply?.runId === detail.latest_run_id ||
-      attachedRunIdRef.current === detail.latest_run_id
+      isTrackingSubagentRun(threadId, detail.latest_run_id)
     ) {
       return;
     }
-    void followDirectStream(detail.latest_run_id);
-  }, [detail, directReply?.runId, followDirectStream, liveSubagent]);
+    void observeSubagentRun(sessionId, threadId, detail.latest_run_id, liveCallbacks);
+  }, [detail, liveCallbacks, liveSubagent, sessionId, threadId]);
 
   const directActive = directReply && !terminalStates.has(directReply.state) ? directReply : null;
   const activeRunId =
@@ -562,9 +382,11 @@ export function SubagentTab({
       if (!activeRunId || !pendingApproval) return;
       await resolveInterrupt(activeRunId, pendingApproval.id, decision);
       refreshAll();
-      if (!liveSubagent) void followDirectStream(activeRunId);
+      if (!liveSubagent) {
+        void observeSubagentRun(sessionId, threadId, activeRunId, liveCallbacks);
+      }
     },
-    [activeRunId, followDirectStream, liveSubagent, pendingApproval, refreshAll],
+    [activeRunId, liveCallbacks, liveSubagent, pendingApproval, refreshAll, sessionId, threadId],
   );
 
   const dispatchDirectTurn = useCallback(
@@ -581,14 +403,19 @@ export function SubagentTab({
           artifact_ids: files.map((f) => f.id),
           context_artifact_ids: files.filter((f) => f.inContext).map((f) => f.id),
         });
-        setOptimisticTurn({
-          runId: stream.runId,
-          text,
-          attachments: optimisticFiles,
-          createdAt: new Date().toISOString(),
-        });
         void cache.refreshSubagents(sessionId);
-        void followDirectStream(stream.runId, stream);
+        void trackSubagentRun(
+          sessionId,
+          threadId,
+          stream,
+          {
+            runId: stream.runId,
+            text,
+            attachments: optimisticFiles,
+            createdAt: new Date().toISOString(),
+          },
+          liveCallbacks,
+        );
       } catch (error) {
         toast.error(error instanceof Error ? error.message : '发送补充信息失败');
         throw error;
@@ -596,7 +423,7 @@ export function SubagentTab({
         setSubmitting(false);
       }
     },
-    [cache, followDirectStream, sessionId, threadId],
+    [cache, liveCallbacks, sessionId, threadId],
   );
 
   useEffect(() => {
@@ -636,9 +463,22 @@ export function SubagentTab({
         },
         reply: directReply ?? emptyReply(optimisticTurn.runId),
       });
+    } else if (liveSubagent && !base.some((t) => t.runId === liveSubagent.id)) {
+      base.push({
+        runId: liveSubagent.id,
+        question: {
+          id: `sub-q-${liveSubagent.id}`,
+          content: liveSubagent.name || fallbackTitle,
+          attachments: [],
+          mentionedAgents: [],
+          createTime: '',
+          delegation: true,
+        },
+        reply: liveSubagentToReply(liveSubagent),
+      });
     }
     return base;
-  }, [detail?.turns, directReply, optimisticTurn]);
+  }, [detail?.turns, directReply, fallbackTitle, liveSubagent, optimisticTurn]);
 
   const liveOverlay = useMemo<Reply | undefined>(() => {
     if (directReply) return directReply;
