@@ -5,22 +5,18 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage
 import pytest
 
-from app.core.config import get_config
 from app.core.enums.common import UserRole
 from app.services.harness.engine import execute_text_run
 from app.services.sessions import protocol as session_protocol
 from tests.support.ag_ui import _submission_stream
-from tests.support.models import ScriptedChatModel
+from tests.support.models import ScriptedChatModel, ai_text
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 
 @pytest.mark.anyio
-async def test_session_lifecycle_messages_fork_and_grants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    checkpoint_path = tmp_path / "checkpoint.db"
-    monkeypatch.setattr(get_config(), "CHECKPOINT_SQLITE_PATH", checkpoint_path)
+async def test_session_lifecycle_messages_fork_and_grants(tmp_path: Path):
     async with v2_test_env(
         tmp_path,
         db_name="sessions-v2.db",
@@ -66,8 +62,7 @@ async def test_session_lifecycle_messages_fork_and_grants(tmp_path: Path, monkey
         run1 = await execute_text_run(
             sessions,
             run1_id,
-            ScriptedChatModel(responses=[AIMessage(content="第一轮回答。")]),
-            checkpoint_path,
+            ScriptedChatModel(responses=[ai_text("第一轮回答。")]),
         )
         assert run1.state == "completed"
 

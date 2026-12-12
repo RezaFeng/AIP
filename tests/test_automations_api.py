@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from cryptography.fernet import Fernet
-from langchain_core.tools import ToolException
+from app.services.tools.execution import ToolFeedbackError
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -468,27 +468,35 @@ async def test_chat_tool_create_webhook_hides_secret_and_wraps_errors(tmp_path: 
             specs = await AutomationToolSource().specs(db, root_run, context=ToolSourceContext(sessions=env.sessions, model=model))
             create_spec = next(spec for spec in specs if spec.name == "create_automation")
 
-        tool = create_spec.factory(ToolContext(sessions=env.sessions, run_id="run-chat-1", owner_id=2, lease_token="lease"))
+        tool_ctx = ToolContext(sessions=env.sessions, run_id="run-chat-1", owner_id=2, lease_token="lease")
+        tool = create_spec.factory(tool_ctx)
 
         # 1. 创建 Webhook 自动化：返回值绝不含明文密钥
-        raw_out = await tool.coroutine(
-            name="对话建 Webhook",
-            prompt="处理外部告警",
-            trigger_type="webhook",
-            trigger_config={"auth_mode": "bearer_token"},
+        raw_out = await tool.invoke(
+            tool_ctx,
+            {
+                "name": "对话建 Webhook",
+                "prompt": "处理外部告警",
+                "trigger_type": "webhook",
+                "trigger_config": {"auth_mode": "bearer_token"},
+            },
         )
+        assert isinstance(raw_out, str)
         parsed = json.loads(raw_out)
         assert "webhook_secret" not in parsed
         assert "ypwh_" not in raw_out
         assert "webhook_notice" in parsed
 
-        # 2. 非法高频 Cron 转为 ToolException 供模型自愈
-        with pytest.raises(ToolException, match="间隔不能小于"):
-            await tool.coroutine(
-                name="非法高频",
-                prompt="test",
-                trigger_type="cron",
-                trigger_config={"expression": "* * * * *"},
+        # 2. 非法高频 Cron 转为 ToolFeedbackError 供模型自愈
+        with pytest.raises(ToolFeedbackError, match="间隔不能小于"):
+            await tool.invoke(
+                tool_ctx,
+                {
+                    "name": "非法高频",
+                    "prompt": "test",
+                    "trigger_type": "cron",
+                    "trigger_config": {"expression": "* * * * *"},
+                },
             )
 
 

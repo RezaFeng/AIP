@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage
 import pytest
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
@@ -32,7 +31,7 @@ from app.services.tools.execution import (
 )
 from app.services.tools.registry import ToolContext
 from tests.support.ag_ui import validate_frames
-from tests.support.models import ResilientScriptedChatModel, seed_model
+from tests.support.models import ResilientScriptedChatModel, ai_text, extract_all_text, seed_model
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 _USERS = (
@@ -323,7 +322,6 @@ async def test_subagent_threads_read_apis_and_steering_projection(tmp_path: Path
 
 @pytest.mark.anyio
 async def test_user_direct_subagent_run_validation_idempotency_and_checkpoint_memory(tmp_path: Path) -> None:
-    checkpoint = tmp_path / "checkpoints.db"
     async with _env(tmp_path) as env:
         client = env.client
         owner_headers = env.auth("sub-owner")
@@ -357,12 +355,11 @@ async def test_user_direct_subagent_run_validation_idempotency_and_checkpoint_me
             shared_thread_id = child1.thread_id
             child1_id = child1.id
 
-        # 先真实执行子代理第 1 轮，写入 LangGraph checkpoint 记忆
+        # 先真实执行子代理第 1 轮，写入单库步骤快照记忆
         turn1_model = ResilientScriptedChatModel(
-            responses=[AIMessage(content="已核查违约金上限 20%。")],
-            seen_messages=[],
+            responses=[ai_text("已核查违约金上限 20%。")],
         )
-        ran1 = await execute_text_run(env.sessions, child1_id, turn1_model, checkpoint)
+        ran1 = await execute_text_run(env.sessions, child1_id, turn1_model)
         assert ran1.state == RunState.COMPLETED, ran1.failure_code
 
         # 主控运行未结束时直接向子代理发消息应返回 409 BUSY
@@ -413,13 +410,12 @@ async def test_user_direct_subagent_run_validation_idempotency_and_checkpoint_me
 
         # 真实执行子代理第 2 轮，确认完整继承第 1 轮对话记忆
         turn2_model = ResilientScriptedChatModel(
-            responses=[AIMessage(content="第 12 条约定了上海国际经济贸易仲裁委员会。")],
-            seen_messages=[],
+            responses=[ai_text("第 12 条约定了上海国际经济贸易仲裁委员会。")],
         )
-        ran2 = await execute_text_run(env.sessions, direct_run["id"], turn2_model, checkpoint)
+        ran2 = await execute_text_run(env.sessions, direct_run["id"], turn2_model)
         assert ran2.state == RunState.COMPLETED, ran2.failure_code
         assert len(turn2_model.seen_messages) == 1
-        seen_text = "\n".join(str(msg.content) for msg in turn2_model.seen_messages[0])
+        seen_text = extract_all_text(turn2_model.seen_messages[0])
         assert "核查违约条款" in seen_text
         assert "已核查违约金上限 20%。" in seen_text
         assert "再核对一下第 12 条管辖仲裁条款" in seen_text
@@ -487,11 +483,12 @@ async def test_cross_turn_lead_send_message_and_read_delivery(tmp_path: Path) ->
         read_delivery = make_read_delivery_tool(tool_ctx)
         send_message = make_send_message_to_subagent_tool(tool_ctx)
 
-        delivered = await read_delivery.ainvoke({"run_id": child1_id})
-        assert "初版审计结论：发现 2 处异常。" in delivered
+        delivered = await read_delivery.invoke(tool_ctx, {"run_id": child1_id})
+        assert "初版审计结论：发现 2 处异常。" in str(delivered)
 
-        follow_up_raw = await send_message.ainvoke(
-            {"thread_id": shared_thread_id, "message": "请进一步核查第 2 处异常的凭证", "wait": False}
+        follow_up_raw = await send_message.invoke(
+            tool_ctx,
+            {"thread_id": shared_thread_id, "message": "请进一步核查第 2 处异常的凭证", "wait": False},
         )
         follow_up = json.loads(follow_up_raw)
         assert follow_up["wait"] is False
@@ -524,7 +521,6 @@ async def test_cross_turn_lead_send_message_and_read_delivery(tmp_path: Path) ->
 
 @pytest.mark.anyio
 async def test_lead_run_auto_receives_session_subagent_context(tmp_path: Path) -> None:
-    checkpoint = tmp_path / "checkpoints-context.db"
     async with _env(tmp_path) as env:
         client = env.client
         owner_headers = env.auth("sub-owner")
@@ -622,13 +618,12 @@ async def test_lead_run_auto_receives_session_subagent_context(tmp_path: Path) -
         main2_id = main2_resp.json()["id"]
 
         lead_model = ResilientScriptedChatModel(
-            responses=[AIMessage(content="已结合法务专员最新修订结论完成汇总。")],
-            seen_messages=[],
+            responses=[ai_text("已结合法务专员最新修订结论完成汇总。")],
         )
-        ran_main2 = await execute_text_run(env.sessions, main2_id, lead_model, checkpoint)
+        ran_main2 = await execute_text_run(env.sessions, main2_id, lead_model)
         assert ran_main2.state == RunState.COMPLETED, ran_main2.failure_code
         assert len(lead_model.seen_messages) == 1
-        seen_text = "\n".join(str(msg.content) for msg in lead_model.seen_messages[0])
+        seen_text = extract_all_text(lead_model.seen_messages[0])
         assert "法务专员" in seen_text
         assert "新增用户直聊轮次=2" in seen_text
         assert "补充核查滞纳金" in seen_text

@@ -366,3 +366,48 @@ def test_drop_legacy_tool_environment_build_columns_migration_123_roundtrip(tmp_
 
     _run_alembic(db_path, "upgrade", "head")
     _run_alembic(db_path, "check")
+
+
+def test_run_step_snapshot_migration_129_roundtrip(tmp_path: Path) -> None:
+    """验证 129 迁移创建单库事务步骤快照表 yp_run_step_snapshot 及其复合索引，并支持可逆降级。"""
+    db_path = tmp_path / "run-step-snapshot-129.db"
+
+    _run_alembic(db_path, "upgrade", "128")
+    with sqlite3.connect(db_path) as conn:
+        tables_128 = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "yp_run_step_snapshot" not in tables_128
+
+    _run_alembic(db_path, "upgrade", "129")
+    with sqlite3.connect(db_path) as conn:
+        tables_129 = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "yp_run_step_snapshot" in tables_129
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(yp_run_step_snapshot)")}
+        assert {
+            "id",
+            "thread_id",
+            "run_id",
+            "owner_id",
+            "parent_checkpoint_id",
+            "node_name",
+            "step_index",
+            "messages_json",
+            "state_json",
+            "pending_interrupt_json",
+            "metadata_json",
+        } <= cols
+        idxs = {row[1] for row in conn.execute("PRAGMA index_list(yp_run_step_snapshot)")}
+        assert {
+            "ix_yp_run_step_snapshot_thread_id",
+            "ix_yp_run_step_snapshot_run_id",
+            "ix_yp_run_step_snapshot_owner_id",
+            "ix_yp_run_step_snapshot_thread_created_id",
+            "ix_yp_run_step_snapshot_run_step",
+        } <= idxs
+
+    _run_alembic(db_path, "downgrade", "128")
+    with sqlite3.connect(db_path) as conn:
+        tables_back = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "yp_run_step_snapshot" not in tables_back
+
+    _run_alembic(db_path, "upgrade", "head")
+    _run_alembic(db_path, "check")

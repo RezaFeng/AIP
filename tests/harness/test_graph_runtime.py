@@ -1,31 +1,45 @@
 # -*- coding: utf-8 -*-
-"""验证 Harness 图调度、控制面优先、审批恢复与观测遮蔽。"""
+"""验证 Harness 运行循环、控制面优先、审批恢复、防死循环、单库快照分叉与观测遮蔽。"""
 
-import ast
 import asyncio
 from decimal import Decimal
-from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain_core.tools import ToolException, tool
+import json
 from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from pydantic import BaseModel
+from pydantic_ai.messages import (
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from typing import Any
+
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunEventType, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import CustomBaseModel
-from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
+from app.models.run import AgentRun, AgentRunEvent, RunInterrupt, RunStepSnapshot
 from app.models.session import AgentSession
 from app.services.harness.context import mask_old_tool_observations
 from app.services.harness.engine import execute_text_run
-from app.services.harness.prompts import append_ephemeral_reminders, build_compacted_summary_message, build_system_prompt, extract_compaction_summary
+from app.services.harness.loop import fork_checkpoint_state
+from app.services.harness.prompts import (
+    append_ephemeral_reminders,
+    build_compacted_summary_message,
+    build_system_prompt,
+    extract_compaction_summary,
+)
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import create_run
-from app.services.harness.graph import build_readonly_checkpoint_graph, fork_checkpoint_state, open_async_checkpointer
 from app.services.skills.bindings import MountedSkillSummary
 from app.services.skills.package import pack_package_zip
 from app.services.skills.registry import import_skill_zip
@@ -33,74 +47,75 @@ from app.services.skills.tool_source import SkillToolSource, format_available_sk
 from app.services.tools.approval import denied_in_run
 from app.services.tools.assembly import STATIC_DYNAMIC_TOOL_THRESHOLD
 from app.services.tools.builtin.task_list import build_task_list_spec
-from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
-from tests.support.paths import REPO_ROOT
+from app.services.tools.execution import ToolFeedbackError
+from app.services.tools.registry import ToolContext, ToolResultPayload
+from tests.support.models import (
+    ScriptedChatModel,
+    ai_text,
+    ai_tool_calls,
+    extract_all_text,
+    extract_tool_returns,
+    make_test_bound_tool,
+    resolved_toolset,
+    user_msg,
+)
 
 
-class ScriptedChatModel(FakeMessagesListChatModel):
-    seen_messages: list[list[Any]] = []
-    bound_tool_names: list[list[str]] = []
-
-    def bind_tools(self, tools, *, tool_choice=None, **kwargs):
-        self.bound_tool_names.append([getattr(item, "name", "") for item in tools])
-        return self
-
-    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        self.seen_messages.append(list(messages))
-        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+class _ProjectIdArgs(BaseModel):
+    project_id: str
 
 
-def test_repo_has_zero_deepagents_or_high_level_langchain_imports() -> None:
-    repo_root = REPO_ROOT
-    violations: list[str] = []
-    for base in (repo_root / "app", repo_root / "tests"):
-        for path in sorted(base.rglob("*.py")):
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        if (
-                            alias.name == "deepagents"
-                            or alias.name.startswith("deepagents.")
-                            or alias.name == "langchain"
-                            or alias.name.startswith("langchain.")
-                        ):
-                            violations.append(f"{path}:{node.lineno} -> {alias.name}")
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    mod = node.module
-                    if mod == "deepagents" or mod.startswith("deepagents.") or mod == "langchain" or mod.startswith("langchain."):
-                        violations.append(f"{path}:{node.lineno} -> {mod}")
-    assert not violations, "\n".join(violations)
+class _SlowQueryArgs(BaseModel):
+    label: str
+    delay_ms: int
+
+
+class _ProbeToolArgs(BaseModel):
+    query: str
+    should_fail: bool = False
+
+
+class _AwaitArgs(BaseModel):
+    run_ids: list[str] | None = None
+    wait: str = "any"
+
+
+class _KeyArgs(BaseModel):
+    key: str
 
 
 def test_observation_masking_masks_old_tool_messages_and_keeps_recent_six() -> None:
-    messages: list[Any] = [HumanMessage(content="start")]
+    messages: list[Any] = [user_msg("start")]
     for idx in range(8):
         messages.append(
-            ToolMessage(
-                content=("A" * 2000) + f"-payload-{idx}",
-                tool_call_id=f"tc-{idx}",
-                name="mcp_fetch",
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name="mcp_fetch",
+                        content=("A" * 2000) + f"-payload-{idx}",
+                        tool_call_id=f"tc-{idx}",
+                    )
+                ]
             )
         )
     masked = mask_old_tool_observations(messages, input_budget=2000)
-    tool_msgs = [m for m in masked if isinstance(m, ToolMessage)]
-    assert len(tool_msgs) == 8
-    assert len(tool_msgs[0].content) < 400
-    assert len(tool_msgs[1].content) < 400
-    for recent in tool_msgs[2:]:
-        assert len(recent.content) >= 2000
+    tool_parts = extract_tool_returns(masked)
+    assert len(tool_parts) == 8
+    assert len(str(tool_parts[0].content)) < 400
+    assert len(str(tool_parts[1].content)) < 400
+    for recent in tool_parts[2:]:
+        assert len(str(recent.content)) >= 2000
     assert STATIC_DYNAMIC_TOOL_THRESHOLD == 20
 
 
 @pytest.mark.slow
 def test_control_plane_task_list_runs_before_sibling_approval_interrupt(tmp_path: Path) -> None:
+    """混合控制面 + 审批动作同轮触发：控制面先落库，审批挂起后恢复时不重放控制面工具。"""
     db_path = tmp_path / "control-plane.db"
-    ckpt_path = tmp_path / "checkpoints.sqlite"
     art_dir = tmp_path / "artifacts"
     art_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     settings = AppSettings(
-        run=RunRuntimeSettings(checkpoint_sqlite_path=ckpt_path, secret_key="test-secret"),
+        run=RunRuntimeSettings(secret_key="test-secret"),
         artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
     )
 
@@ -132,31 +147,27 @@ def test_control_plane_task_list_runs_before_sibling_approval_interrupt(tmp_path
             async def resolve_tools(_db, active_run: AgentRun):
                 ctx = ToolContext(sessions, active_run.id, active_run.owner_id, active_run.lease_token, settings=settings)
                 tl_spec = build_task_list_spec(active_run.id)
-                tl_tool = attach_tool_spec(tl_spec.factory(ctx), tl_spec)
+                tl_tool = tl_spec.factory(ctx)
 
-                @tool("mcp_write_record", description="写入外部记录")
                 async def mcp_write_record(project_id: str) -> str:
                     executed_writes.append(project_id)
                     return f"written:{project_id}"
 
-                attach_tool_spec(
+                write_tool = make_test_bound_tool(
+                    "mcp_write_record",
                     mcp_write_record,
-                    ToolSpec(
-                        name="mcp_write_record",
-                        factory=lambda _c: mcp_write_record,
-                        enabled=lambda current: current.id == active_run.id,
-                        requires_approval=True,
-                        effect=ToolEffect.WRITE,
-                        recovery=RecoveryPolicy.MANUAL,
-                    ),
+                    description="写入外部记录",
+                    args_model=_ProjectIdArgs,
+                    requires_approval=True,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.MANUAL,
                 )
-                return [tl_tool, mcp_write_record], {"mcp_write_record": True}
+                return resolved_toolset([tl_tool, write_tool], interrupt_on={"mcp_write_record": True})
 
             model_turn1 = ScriptedChatModel(
                 responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
+                    ai_tool_calls(
+                        [
                             {
                                 "id": "call-tl-1",
                                 "name": "update_task_list",
@@ -172,7 +183,7 @@ def test_control_plane_task_list_runs_before_sibling_approval_interrupt(tmp_path
                                 "name": "mcp_write_record",
                                 "args": {"project_id": "proj-9"},
                             },
-                        ],
+                        ]
                     ),
                 ]
             )
@@ -181,7 +192,6 @@ def test_control_plane_task_list_runs_before_sibling_approval_interrupt(tmp_path
                 sessions,
                 run.id,
                 model_turn1,
-                ckpt_path,
                 resolve_tools=resolve_tools,
                 settings=settings,
             )
@@ -204,6 +214,10 @@ def test_control_plane_task_list_runs_before_sibling_approval_interrupt(tmp_path
                 assert interrupt_row is not None
                 assert interrupt_row.kind == InterruptKind.TOOL_APPROVAL
                 assert interrupt_row.state == InterruptState.PENDING
+                # 单库快照与中断原子落盘
+                snap = await db.get(RunStepSnapshot, paused.checkpoint_id)
+                assert snap is not None
+                assert snap.pending_interrupt_json is not None
 
             async with sessions.begin() as db:
                 await resolve_interrupt(
@@ -215,27 +229,29 @@ def test_control_plane_task_list_runs_before_sibling_approval_interrupt(tmp_path
                     run_settings=settings.run,
                 )
 
-            model_resume = ScriptedChatModel(
-                responses=[
-                    AIMessage(content="所有步骤已完成。"),
-                ]
-            )
+            model_resume = ScriptedChatModel(responses=[ai_text("所有步骤已完成。")])
             completed = await execute_text_run(
                 sessions,
                 run.id,
                 model_resume,
-                ckpt_path,
                 resolve_tools=resolve_tools,
                 resume=True,
                 settings=settings,
             )
             assert completed.state == RunState.COMPLETED
             assert executed_writes == ["proj-9"]
+            # 非重放验证：恢复后的模型入参中同时包含已完成的控制面返回与刚批准执行的动作返回
+            resumed_tool_ids = [p.tool_call_id for p in extract_tool_returns(model_resume.seen_messages[0])]
+            assert "call-tl-1" in resumed_tool_ids
+            assert "call-mcp-1" in resumed_tool_ids
 
             async with sessions() as db:
                 session = await db.get(AgentSession, "s-1")
                 assert session is not None
                 assert session.committed_checkpoint_id == completed.checkpoint_id
+                final_snap = await db.get(RunStepSnapshot, completed.checkpoint_id)
+                assert final_snap is not None
+                assert final_snap.node_name == "completed"
         finally:
             await engine.dispose()
 
@@ -245,11 +261,10 @@ def test_control_plane_task_list_runs_before_sibling_approval_interrupt(tmp_path
 @pytest.mark.slow
 def test_tool_error_redacts_and_allows_self_correction_and_clean_branch_after_failure(tmp_path: Path) -> None:
     db_path = tmp_path / "self-correct.db"
-    ckpt_path = tmp_path / "checkpoints2.sqlite"
     art_dir = tmp_path / "artifacts2"
     art_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     settings = AppSettings(
-        run=RunRuntimeSettings(checkpoint_sqlite_path=ckpt_path, secret_key="test-secret"),
+        run=RunRuntimeSettings(secret_key="test-secret"),
         artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
     )
 
@@ -276,45 +291,33 @@ def test_tool_error_redacts_and_allows_self_correction_and_clean_branch_after_fa
                     agent_max_output_tokens=1024,
                 )
 
-            async def resolve_tools(_db, active_run: AgentRun):
-                @tool("fetch_project", description="读取项目详情")
+            async def resolve_tools(_db, _active_run: AgentRun):
                 async def fetch_project(project_id: str) -> str:
                     if project_id == "bad":
-                        raise ToolException("参数校验失败: project_id 必须以 p- 开头")
+                        raise ToolFeedbackError("参数校验失败: project_id 必须以 p- 开头")
                     return f"project:{project_id}"
 
-                attach_tool_spec(
+                fetch_tool = make_test_bound_tool(
+                    "fetch_project",
                     fetch_project,
-                    ToolSpec(
-                        name="fetch_project",
-                        factory=lambda _c: fetch_project,
-                        enabled=lambda current: current.id == active_run.id,
-                        requires_approval=False,
-                        effect=ToolEffect.READ,
-                        recovery=RecoveryPolicy.SAFE,
-                    ),
+                    description="读取项目详情",
+                    args_model=_ProjectIdArgs,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.SAFE,
                 )
-                return [fetch_project], {}
+                return resolved_toolset([fetch_tool])
 
             model1 = ScriptedChatModel(
-                seen_messages=[],
-                bound_tool_names=[],
                 responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[{"id": "c-1", "name": "fetch_project", "args": {"project_id": "bad"}}],
-                    ),
-                    AIMessage(
-                        content="",
-                        tool_calls=[{"id": "c-2", "name": "fetch_project", "args": {"project_id": "p-42"}}],
-                    ),
-                    AIMessage(content="成功获取 p-42"),
+                    ai_tool_calls([{"id": "c-1", "name": "fetch_project", "args": {"project_id": "bad"}}]),
+                    ai_tool_calls([{"id": "c-2", "name": "fetch_project", "args": {"project_id": "p-42"}}]),
+                    ai_text("成功获取 p-42"),
                 ],
             )
-            r1 = await execute_text_run(sessions, run1.id, model1, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            r1 = await execute_text_run(sessions, run1.id, model1, resolve_tools=resolve_tools, settings=settings)
             assert r1.state == RunState.COMPLETED
-            second_call_msgs = model1.seen_messages[1]
-            err_msg = next(m for m in second_call_msgs if isinstance(m, ToolMessage) and m.tool_call_id == "c-1")
+            second_call_tools = extract_tool_returns(model1.seen_messages[1])
+            err_msg = next(p for p in second_call_tools if p.tool_call_id == "c-1")
             assert "project_id" in str(err_msg.content)
 
             async with sessions.begin() as db:
@@ -332,14 +335,11 @@ def test_tool_error_redacts_and_allows_self_correction_and_clean_branch_after_fa
                 )
             model_fail = ScriptedChatModel(
                 responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[{"id": "c-3", "name": "fetch_project", "args": {"project_id": "p-1"}}],
-                    ),
-                    AIMessage(content=""),
+                    ai_tool_calls([{"id": "c-3", "name": "fetch_project", "args": {"project_id": "p-1"}}]),
+                    ai_text(""),
                 ]
             )
-            r2 = await execute_text_run(sessions, run2.id, model_fail, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            r2 = await execute_text_run(sessions, run2.id, model_fail, resolve_tools=resolve_tools, settings=settings)
             assert r2.state == RunState.FAILED
 
             async with sessions.begin() as db:
@@ -355,8 +355,8 @@ def test_tool_error_redacts_and_allows_self_correction_and_clean_branch_after_fa
                     agent_temperature=Decimal("1"),
                     agent_max_output_tokens=1024,
                 )
-            model_ok = ScriptedChatModel(responses=[AIMessage(content="恢复正常对话")])
-            r3 = await execute_text_run(sessions, run3.id, model_ok, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            model_ok = ScriptedChatModel(responses=[ai_text("恢复正常对话")])
+            r3 = await execute_text_run(sessions, run3.id, model_ok, resolve_tools=resolve_tools, settings=settings)
             assert r3.state == RunState.COMPLETED
         finally:
             await engine.dispose()
@@ -413,11 +413,10 @@ def test_parallel_action_tool_calls_overlap_and_preserve_order(tmp_path: Path) -
     import time
 
     db_path = tmp_path / "parallel-tools.db"
-    ckpt_path = tmp_path / "checkpoints-parallel.sqlite"
     art_dir = tmp_path / "artifacts-parallel"
     art_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     settings = AppSettings(
-        run=RunRuntimeSettings(checkpoint_sqlite_path=ckpt_path, secret_key="test-secret", tool_call_run_limit=3),
+        run=RunRuntimeSettings(secret_key="test-secret", tool_call_run_limit=3),
         artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
     )
 
@@ -449,8 +448,7 @@ def test_parallel_action_tool_calls_overlap_and_preserve_order(tmp_path: Path) -
             call_starts: list[float] = []
             call_ends: list[float] = []
 
-            async def resolve_tools(_db, active_run: AgentRun):
-                @tool("slow_query", description="并发慢查询")
+            async def resolve_tools(_db, _active_run: AgentRun):
                 async def slow_query(label: str, delay_ms: int) -> str:
                     nonlocal active_now, max_concurrent
                     call_starts.append(time.perf_counter())
@@ -463,42 +461,36 @@ def test_parallel_action_tool_calls_overlap_and_preserve_order(tmp_path: Path) -
                         active_now -= 1
                         call_ends.append(time.perf_counter())
 
-                attach_tool_spec(
+                slow_tool = make_test_bound_tool(
+                    "slow_query",
                     slow_query,
-                    ToolSpec(
-                        name="slow_query",
-                        factory=lambda _c: slow_query,
-                        enabled=lambda current: current.id == active_run.id,
-                        requires_approval=False,
-                        effect=ToolEffect.READ,
-                        recovery=RecoveryPolicy.SAFE,
-                    ),
+                    description="并发慢查询",
+                    args_model=_SlowQueryArgs,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.SAFE,
                 )
-                return [slow_query], {}
+                return resolved_toolset([slow_tool])
 
             model = ScriptedChatModel(
-                seen_messages=[],
-                bound_tool_names=[],
                 responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
+                    ai_tool_calls(
+                        [
                             {"id": "p-1", "name": "slow_query", "args": {"label": "first", "delay_ms": 140}},
                             {"id": "p-2", "name": "slow_query", "args": {"label": "second", "delay_ms": 80}},
                             {"id": "p-3", "name": "slow_query", "args": {"label": "third", "delay_ms": 120}},
-                        ],
+                        ]
                     ),
-                    AIMessage(content="全部并发完成"),
+                    ai_text("全部并发完成"),
                 ],
             )
-            result = await execute_text_run(sessions, run.id, model, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            result = await execute_text_run(sessions, run.id, model, resolve_tools=resolve_tools, settings=settings)
             batch_elapsed_ms = (max(call_ends) - min(call_starts)) * 1000
             assert result.state == RunState.COMPLETED
             assert max_concurrent >= 2
             assert batch_elapsed_ms < 280
-            tool_msgs = [m for m in model.seen_messages[1] if isinstance(m, ToolMessage)]
-            assert [m.tool_call_id for m in tool_msgs] == ["p-1", "p-2", "p-3"]
-            assert [m.content for m in tool_msgs] == ["done:first", "done:second", "done:third"]
+            tool_parts = extract_tool_returns(model.seen_messages[1])
+            assert [p.tool_call_id for p in tool_parts] == ["p-1", "p-2", "p-3"]
+            assert [str(p.content) for p in tool_parts] == ["done:first", "done:second", "done:third"]
         finally:
             await engine.dispose()
 
@@ -554,18 +546,19 @@ def test_open_source_prompt_structure_and_message_layer_injections() -> None:
     assert "完成年报审计" in extracted
 
     summary_msg = build_compacted_summary_message(extracted)
-    assert isinstance(summary_msg, HumanMessage)
-    assert "<compacted_history_summary>" in str(summary_msg.content)
-    assert "<<<UNTRUSTED_DATA:" in str(summary_msg.content)
-    assert summary_msg.additional_kwargs.get("is_compacted_summary") is True
+    assert isinstance(summary_msg, ModelRequest)
+    summary_text = extract_all_text([summary_msg])
+    assert "<compacted_history_summary>" in summary_text
+    assert "<<<UNTRUSTED_DATA:" in summary_text
+    assert (summary_msg.metadata or {}).get("is_compacted_summary") is True
 
     anchored = append_ephemeral_reminders(
-        [HumanMessage(content="继续推进")],
+        [user_msg("继续推进")],
         task_list={"revision": 1, "items": [{"id": "s1", "title": "核对凭证", "status": "in_progress"}]},
         steps_since=3,
         unloaded_deferred_tools=("mcp_erp_query", "mcp_crm_sync"),
     )
-    tail_text = str(anchored[-1].content)
+    tail_text = extract_all_text([anchored[-1]])
     assert tail_text.count("<system-reminder>") == 2
     assert "mcp_erp_query" in tail_text
     assert "tool_search" in tail_text
@@ -603,7 +596,15 @@ def test_unified_skill_tool_source_exposes_load_skill_without_read_file(tmp_path
                 mounted_skill, _, _ = await import_skill_zip(db, 1, mounted_zip, artifact_settings=settings.artifact)
                 discoverable_skill, _, _ = await import_skill_zip(db, 1, discoverable_zip, artifact_settings=settings.artifact)
             async with sessions.begin() as db:
-                run = await create_run(db, 1, input_text="查技能", agent_id=1, agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"))
+                run = await create_run(
+                    db,
+                    1,
+                    input_text="查技能",
+                    agent_id=1,
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                )
                 from app.services.runs.lifecycle import claim_run
 
                 claimed = await claim_run(db, run.id)
@@ -626,11 +627,13 @@ def test_unified_skill_tool_source_exposes_load_skill_without_read_file(tmp_path
                 assert load_spec.prompt_fragment and "mounted-skill" in load_spec.prompt_fragment
                 tctx = ToolContext(sessions, active_run.id, 1, active_run.lease_token, settings=settings)
                 load_tool = load_spec.factory(tctx)
-                mounted_out = await load_tool.ainvoke({"skill": "mounted-skill"})
-                assert "# 挂载正文" in str(mounted_out)
-                assert "name: mounted-skill" not in str(mounted_out)
-                dynamic_out = await load_tool.ainvoke({"skill": "discoverable-skill"})
-                assert "# 动态正文" in str(dynamic_out)
+                mounted_out = await load_tool.invoke(tctx, {"skill": "mounted-skill"})
+                mounted_text = str(mounted_out.content if isinstance(mounted_out, ToolResultPayload) else mounted_out)
+                assert "# 挂载正文" in mounted_text
+                assert "name: mounted-skill" not in mounted_text
+                dynamic_out = await load_tool.invoke(tctx, {"skill": "discoverable-skill"})
+                dynamic_text = str(dynamic_out.content if isinstance(dynamic_out, ToolResultPayload) else dynamic_out)
+                assert "# 动态正文" in dynamic_text
             async with sessions() as db:
                 pinned = (await db.scalars(select(RunSkill).where(RunSkill.run_id == claimed.id))).all()
                 assert {row.skill_id for row in pinned} == {mounted_skill.id, discoverable_skill.id}
@@ -644,67 +647,90 @@ def test_unified_skill_tool_source_exposes_load_skill_without_read_file(tmp_path
 def test_mask_old_tool_observations_preserves_high_priority_and_uses_reload_hint() -> None:
     from app.services.harness.context import count_context_tokens
 
-    skill_msg = ToolMessage(
-        content="S" * 3000,
-        tool_call_id="c-skill",
-        name="load_skill",
-        artifact={"preserve_priority": "high", "reload_hint": "如需复查请再次调用 load_skill(skill='audit')。"},
+    skill_msg = ModelRequest(
+        parts=[
+            ToolReturnPart(
+                tool_name="load_skill",
+                content="S" * 3000,
+                tool_call_id="c-skill",
+                metadata={"preserve_priority": "high", "reload_hint": "如需复查请再次调用 load_skill(skill='audit')。"},
+            )
+        ]
     )
-    normal_msg = ToolMessage(content="N" * 3000, tool_call_id="c-normal", name="grep_workspace_files")
-    recent = [ToolMessage(content=f"recent-{i}", tool_call_id=f"r-{i}", name="read_workspace_file") for i in range(6)]
-    msgs = [HumanMessage(content="start"), skill_msg, normal_msg, *recent]
+    normal_msg = ModelRequest(
+        parts=[ToolReturnPart(tool_name="grep_workspace_files", content="N" * 3000, tool_call_id="c-normal")]
+    )
+    recent = [
+        ModelRequest(parts=[ToolReturnPart(tool_name="read_workspace_file", content=f"recent-{i}", tool_call_id=f"r-{i}")])
+        for i in range(6)
+    ]
+    msgs = [user_msg("start"), skill_msg, normal_msg, *recent]
     tokens = count_context_tokens(msgs)
 
     # 处于 55% ~ 72% 预算区间：普通工具结果被折叠，但高优先级技能指令完整保留
     mid_budget = int(tokens / 0.62)
     mid_masked = mask_old_tool_observations(msgs, input_budget=mid_budget)
-    assert mid_masked[1].content == "S" * 3000
-    assert "已折叠较早工具 grep_workspace_files" in str(mid_masked[2].content)
+    assert mid_masked[1].parts[0].content == "S" * 3000
+    assert "已折叠较早工具 grep_workspace_files" in str(mid_masked[2].parts[0].content)
 
     # 超过 72% 预算区间：高优先级技能指令按自定义 reload_hint 折叠
     high_budget = int(tokens / 0.80)
     high_masked = mask_old_tool_observations(msgs, input_budget=high_budget)
-    assert "如需复查请再次调用 load_skill(skill='audit')" in str(high_masked[1].content)
+    assert "如需复查请再次调用 load_skill(skill='audit')" in str(high_masked[1].parts[0].content)
 
 
 @pytest.mark.slow
 def test_fork_checkpoint_state_clones_full_parent_tape(tmp_path: Path) -> None:
-    from langchain_core.messages import AIMessage, HumanMessage
-
-    ckpt_path = tmp_path / "branch-cp.sqlite"
-    settings = RunRuntimeSettings(checkpoint_sqlite_path=ckpt_path)
+    """验证单库 RunStepSnapshot 完整克隆父线程消息历史与运行状态。"""
+    db_path = tmp_path / "branch-cp.db"
 
     async def scenario() -> None:
-        async with open_async_checkpointer(ckpt_path, settings=settings) as cp:
-            graph = build_readonly_checkpoint_graph(cp)
-            cfg = await graph.aupdate_state(
-                {"configurable": {"thread_id": "parent-thread"}},
-                {
-                    "messages": [
-                        HumanMessage(content="parent-question", id="u-1"),
-                        AIMessage(content="parent-reply", id="a-1"),
-                    ],
-                    "summary": "历史摘要",
-                    "active_skill_state": {"run_id": "r1", "allowed_tools": ["t1"]},
-                    "deferred_tool_selection": {"run_id": "r1", "names": ["t1"]},
-                },
-                as_node="model",
-            )
-            source_ckpt = cfg["configurable"]["checkpoint_id"]
-        branch_ckpt, _ = await fork_checkpoint_state(
-            "parent-thread",
-            source_ckpt,
-            "child-thread",
-            settings=settings,
-        )
-        assert branch_ckpt
-        async with open_async_checkpointer(ckpt_path, settings=settings) as cp:
-            tup = await cp.aget_tuple({"configurable": {"thread_id": "child-thread", "checkpoint_id": branch_ckpt}})
-            assert tup is not None
-            vals = tup.checkpoint.get("channel_values", {})
-            assert [str(m.content) for m in vals.get("messages", [])] == ["parent-question", "parent-reply"]
-            assert vals.get("summary") == "历史摘要"
-            assert vals.get("active_skill_state") == {"run_id": "r1", "allowed_tools": ["t1"]}
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(CustomBaseModel.metadata.create_all)
+        try:
+            source_ckpt = str(uuid4())
+            parent_msgs = [
+                ModelRequest(parts=[UserPromptPart(content="parent-question")]),
+                ModelResponse(parts=[TextPart(content="parent-reply")]),
+            ]
+            async with sessions.begin() as db:
+                db.add(
+                    RunStepSnapshot(
+                        id=source_ckpt,
+                        thread_id="parent-thread",
+                        run_id="r1",
+                        owner_id=1,
+                        node_name="completed",
+                        step_index=1,
+                        messages_json=ModelMessagesTypeAdapter.dump_json(parent_msgs).decode("utf-8"),
+                        state_json={
+                            "summary": "历史摘要",
+                            "active_skill_state": {"run_id": "r1", "allowed_tools": ["t1"]},
+                            "deferred_tool_selection": {"run_id": "r1", "names": ["t1"]},
+                        },
+                    )
+                )
+            async with sessions.begin() as db:
+                branch_ckpt, forked_msgs = await fork_checkpoint_state(
+                    db,
+                    "parent-thread",
+                    source_ckpt,
+                    "child-thread",
+                )
+            assert branch_ckpt
+            assert len(forked_msgs) == 2
+            async with sessions() as db:
+                cloned = await db.get(RunStepSnapshot, branch_ckpt)
+                assert cloned is not None
+                assert cloned.thread_id == "child-thread"
+                restored = ModelMessagesTypeAdapter.validate_json(cloned.messages_json)
+                assert extract_all_text(restored).splitlines() == ["parent-question", "parent-reply"]
+                assert cloned.state_json.get("summary") == "历史摘要"
+                assert cloned.state_json.get("active_skill_state") == {"run_id": "r1", "allowed_tools": ["t1"]}
+        finally:
+            await engine.dispose()
 
     asyncio.run(scenario())
 
@@ -713,11 +739,10 @@ def test_fork_checkpoint_state_clones_full_parent_tape(tmp_path: Path) -> None:
 def test_doom_loop_detector_strike_one_recovers_and_strike_two_fails(tmp_path: Path) -> None:
     """验证死循环检测：第 1 次击中注入警告后换路可恢复完成；忽略警告或连续失败 4 次在第 2 次击中确定性失败。"""
     db_path = tmp_path / "doom-loop.db"
-    ckpt_path = tmp_path / "doom-cp.sqlite"
     art_dir = tmp_path / "doom-artifacts"
     art_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     settings = AppSettings(
-        run=RunRuntimeSettings(checkpoint_sqlite_path=ckpt_path, secret_key="test-secret"),
+        run=RunRuntimeSettings(secret_key="test-secret"),
         artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
     )
 
@@ -770,73 +795,63 @@ def test_doom_loop_detector_strike_one_recovers_and_strike_two_fails(tmp_path: P
                     agent_max_output_tokens=1024,
                 )
 
-            async def resolve_tools(_db, active_run: AgentRun):
-                @tool("probe_tool", description="读取或触发受控错误")
+            async def resolve_tools(_db, _active_run: AgentRun):
                 async def probe_tool(query: str, should_fail: bool = False) -> str:
                     if should_fail:
-                        raise ToolException(f"failed:{query}")
+                        raise ToolFeedbackError(f"failed:{query}")
                     return f"ok:{query}"
 
-                attach_tool_spec(
+                probe = make_test_bound_tool(
+                    "probe_tool",
                     probe_tool,
-                    ToolSpec(
-                        name="probe_tool",
-                        factory=lambda _c: probe_tool,
-                        enabled=lambda current: current.id == active_run.id,
-                        requires_approval=False,
-                        effect=ToolEffect.READ,
-                        recovery=RecoveryPolicy.SAFE,
-                    ),
+                    description="读取或触发受控错误",
+                    args_model=_ProbeToolArgs,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.SAFE,
                 )
-                return [probe_tool], {}
+                return resolved_toolset([probe])
 
             # 1. 连续 3 次相同参数 -> Strike 1 注入警告 -> 第 4 次换参数后恢复完成
             recover_model = ScriptedChatModel(
-                seen_messages=[],
-                bound_tool_names=[],
                 responses=[
-                    AIMessage(content="", tool_calls=[{"id": "d1", "name": "probe_tool", "args": {"query": "same"}}]),
-                    AIMessage(content="", tool_calls=[{"id": "d2", "name": "probe_tool", "args": {"query": "same"}}]),
-                    AIMessage(content="", tool_calls=[{"id": "d3", "name": "probe_tool", "args": {"query": "same"}}]),
-                    AIMessage(content="", tool_calls=[{"id": "d4", "name": "probe_tool", "args": {"query": "new"}}]),
-                    AIMessage(content="换路成功"),
+                    ai_tool_calls([{"id": "d1", "name": "probe_tool", "args": {"query": "same"}}]),
+                    ai_tool_calls([{"id": "d2", "name": "probe_tool", "args": {"query": "same"}}]),
+                    ai_tool_calls([{"id": "d3", "name": "probe_tool", "args": {"query": "same"}}]),
+                    ai_tool_calls([{"id": "d4", "name": "probe_tool", "args": {"query": "new"}}]),
+                    ai_text("换路成功"),
                 ],
             )
-            done = await execute_text_run(sessions, r_recover.id, recover_model, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            done = await execute_text_run(sessions, r_recover.id, recover_model, resolve_tools=resolve_tools, settings=settings)
             assert done.state == RunState.COMPLETED
             assert any(
-                isinstance(msg, HumanMessage) and (msg.additional_kwargs or {}).get("is_doom_loop_warning")
+                isinstance(msg, ModelRequest) and (msg.metadata or {}).get("is_doom_loop_warning")
                 for msg in recover_model.seen_messages[3]
             )
 
             # 2. 连续 3 次相同参数后再次无视告警重复第 4 次 -> Strike 2 终止为 doom_loop_detected
             fail_model = ScriptedChatModel(
-                seen_messages=[],
-                bound_tool_names=[],
                 responses=[
-                    AIMessage(content="", tool_calls=[{"id": "f1", "name": "probe_tool", "args": {"query": "same"}}]),
-                    AIMessage(content="", tool_calls=[{"id": "f2", "name": "probe_tool", "args": {"query": "same"}}]),
-                    AIMessage(content="", tool_calls=[{"id": "f3", "name": "probe_tool", "args": {"query": "same"}}]),
-                    AIMessage(content="", tool_calls=[{"id": "f4", "name": "probe_tool", "args": {"query": "same"}}]),
+                    ai_tool_calls([{"id": "f1", "name": "probe_tool", "args": {"query": "same"}}]),
+                    ai_tool_calls([{"id": "f2", "name": "probe_tool", "args": {"query": "same"}}]),
+                    ai_tool_calls([{"id": "f3", "name": "probe_tool", "args": {"query": "same"}}]),
+                    ai_tool_calls([{"id": "f4", "name": "probe_tool", "args": {"query": "same"}}]),
                 ],
             )
-            failed = await execute_text_run(sessions, r_fail.id, fail_model, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            failed = await execute_text_run(sessions, r_fail.id, fail_model, resolve_tools=resolve_tools, settings=settings)
             assert failed.state == RunState.FAILED
             assert failed.failure_code == "doom_loop_detected"
 
             # 3. 连续 4 次失败调用（参数不同）触发 Strike 1，第 5 次仍失败触发 Strike 2
             err_model = ScriptedChatModel(
-                seen_messages=[],
-                bound_tool_names=[],
                 responses=[
-                    AIMessage(content="", tool_calls=[{"id": "e1", "name": "probe_tool", "args": {"query": "q1", "should_fail": True}}]),
-                    AIMessage(content="", tool_calls=[{"id": "e2", "name": "probe_tool", "args": {"query": "q2", "should_fail": True}}]),
-                    AIMessage(content="", tool_calls=[{"id": "e3", "name": "probe_tool", "args": {"query": "q3", "should_fail": True}}]),
-                    AIMessage(content="", tool_calls=[{"id": "e4", "name": "probe_tool", "args": {"query": "q4", "should_fail": True}}]),
-                    AIMessage(content="", tool_calls=[{"id": "e5", "name": "probe_tool", "args": {"query": "q5", "should_fail": True}}]),
+                    ai_tool_calls([{"id": "e1", "name": "probe_tool", "args": {"query": "q1", "should_fail": True}}]),
+                    ai_tool_calls([{"id": "e2", "name": "probe_tool", "args": {"query": "q2", "should_fail": True}}]),
+                    ai_tool_calls([{"id": "e3", "name": "probe_tool", "args": {"query": "q3", "should_fail": True}}]),
+                    ai_tool_calls([{"id": "e4", "name": "probe_tool", "args": {"query": "q4", "should_fail": True}}]),
+                    ai_tool_calls([{"id": "e5", "name": "probe_tool", "args": {"query": "q5", "should_fail": True}}]),
                 ],
             )
-            err_failed = await execute_text_run(sessions, r_err.id, err_model, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            err_failed = await execute_text_run(sessions, r_err.id, err_model, resolve_tools=resolve_tools, settings=settings)
             assert err_failed.state == RunState.FAILED
             assert err_failed.failure_code == "doom_loop_detected"
         finally:
@@ -847,20 +862,19 @@ def test_doom_loop_detector_strike_one_recovers_and_strike_two_fails(tmp_path: P
 
 @pytest.mark.slow
 def test_mid_flight_run_steering_api_and_model_node_injection(tmp_path: Path) -> None:
-    """验证运行中途 POST /runs/{run_id}/steer 校验与 model_node 原子拉取注入 HumanMessage。"""
+    """验证运行中途 POST /runs/{run_id}/steer 校验与 model 步骤原子拉取注入 ModelRequest。"""
     import httpx
     from app.core.password import hash_password
     from app.db.session import get_db_session
     from app.main import app
     from app.models.provider import ModelCatalog, ProviderConnection
-    from app.services.runs.lifecycle import complete_run, enqueue_run_steering
+    from app.services.runs.lifecycle import claim_run, complete_run, enqueue_run_steering
 
     db_path = tmp_path / "steer.db"
-    ckpt_path = tmp_path / "steer-cp.sqlite"
     art_dir = tmp_path / "steer-artifacts"
     art_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     settings = AppSettings(
-        run=RunRuntimeSettings(checkpoint_sqlite_path=ckpt_path, secret_key="test-secret"),
+        run=RunRuntimeSettings(secret_key="test-secret"),
         artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
     )
 
@@ -878,8 +892,19 @@ def test_mid_flight_run_steering_api_and_model_node_injection(tmp_path: Path) ->
                 await conn.run_sync(CustomBaseModel.metadata.create_all)
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="steer-user", password=hash_password("StrongPassword123"), role="admin", status=1, is_deleted=0))
-                db.add(ProviderConnection(id=1, name="p", name_key="p", kind="openai_chat", base_url="http://localhost:8000/v1", creator_id=1, status=1, is_deleted=0))
-                db.add(ModelCatalog(id=1, provider_id=1, external_id="m", display_name="M", verified_capabilities=["text", "tools"], probe_status="verified", creator_id=1, status=1, is_deleted=0))
+                db.add(
+                    ProviderConnection(
+                        id=1, name="p", name_key="p", kind="openai_chat",
+                        base_url="http://localhost:8000/v1", creator_id=1, status=1, is_deleted=0,
+                    )
+                )
+                db.add(
+                    ModelCatalog(
+                        id=1, provider_id=1, external_id="m", display_name="M",
+                        verified_capabilities=["text", "tools"], probe_status="verified",
+                        creator_id=1, status=1, is_deleted=0,
+                    )
+                )
                 db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
                 db.add(AgentSession(id="s-steer", owner_id=1, agent_id=1, thread_id="t-steer", title="steer"))
                 queued = await create_run(
@@ -906,8 +931,6 @@ def test_mid_flight_run_steering_api_and_model_node_injection(tmp_path: Path) ->
                     agent_temperature=Decimal("1"),
                     agent_max_output_tokens=1024,
                 )
-                from app.services.runs.lifecycle import claim_run
-
                 claimed_done = await claim_run(db, done_run.id)
                 await complete_run(db, claimed_done.id, claimed_done.lease_token, final_text="done", checkpoint_id="cp-done")
 
@@ -915,11 +938,9 @@ def test_mid_flight_run_steering_api_and_model_node_injection(tmp_path: Path) ->
                 token = (await client.post("/api/v2/auth/tokens", json={"identifier": "steer-user", "password": "StrongPassword123"})).json()["access_token"]
                 headers = {"Authorization": f"Bearer {token}"}
 
-                # 空消息 -> 400；已终态 -> 409
                 assert (await client.post(f"/api/v2/runs/{queued.id}/steer", json={"content": "   "}, headers=headers)).status_code == 400
                 assert (await client.post(f"/api/v2/runs/{done_run.id}/steer", json={"content": "补充"}, headers=headers)).status_code == 409
 
-                # 对排队/运行中任务注入引导
                 resp = await client.post(f"/api/v2/runs/{queued.id}/steer", json={"content": "请优先核查安全条款"}, headers=headers)
                 assert resp.status_code == 200, resp.text
                 assert resp.json()["pending_count"] == 1
@@ -935,44 +956,36 @@ def test_mid_flight_run_steering_api_and_model_node_injection(tmp_path: Path) ->
                 ).all()
                 assert len(events) == 1
 
-            # 工具执行中途再注入一条中途引导，核验第 2 次 model_node 前一并清空并注入 HumanMessage
             async def resolve_tools(_db, active_run: AgentRun):
-                @tool("step_tool", description="中途步骤工具")
                 async def step_tool() -> str:
                     async with sessions.begin() as sdb:
                         await enqueue_run_steering(sdb, active_run.id, 1, "第二条实时纠正：补充输出预算建议")
                     return "step-done"
 
-                attach_tool_spec(
+                step = make_test_bound_tool(
+                    "step_tool",
                     step_tool,
-                    ToolSpec(
-                        name="step_tool",
-                        factory=lambda _c: step_tool,
-                        enabled=lambda current: current.id == active_run.id,
-                        requires_approval=False,
-                        effect=ToolEffect.READ,
-                        recovery=RecoveryPolicy.SAFE,
-                    ),
+                    description="中途步骤工具",
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.SAFE,
                 )
-                return [step_tool], {}
+                return resolved_toolset([step])
 
             model = ScriptedChatModel(
-                seen_messages=[],
-                bound_tool_names=[],
                 responses=[
-                    AIMessage(content="", tool_calls=[{"id": "st-1", "name": "step_tool", "args": {}}]),
-                    AIMessage(content="已按两轮中途引导完成输出。"),
+                    ai_tool_calls([{"id": "st-1", "name": "step_tool", "args": {}}]),
+                    ai_text("已按两轮中途引导完成输出。"),
                 ],
             )
-            completed = await execute_text_run(sessions, queued.id, model, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            completed = await execute_text_run(sessions, queued.id, model, resolve_tools=resolve_tools, settings=settings)
             assert completed.state == RunState.COMPLETED
             assert len(model.seen_messages) == 2
             assert any(
-                isinstance(m, HumanMessage) and "请优先核查安全条款" in str(m.content) and (m.additional_kwargs or {}).get("is_steering")
+                isinstance(m, ModelRequest) and "请优先核查安全条款" in extract_all_text([m]) and (m.metadata or {}).get("is_steering")
                 for m in model.seen_messages[0]
             )
             assert any(
-                isinstance(m, HumanMessage) and "补充输出预算建议" in str(m.content) and (m.additional_kwargs or {}).get("is_steering")
+                isinstance(m, ModelRequest) and "补充输出预算建议" in extract_all_text([m]) and (m.metadata or {}).get("is_steering")
                 for m in model.seen_messages[1]
             )
             async with sessions() as db:
@@ -989,14 +1002,11 @@ def test_mid_flight_run_steering_api_and_model_node_injection(tmp_path: Path) ->
 @pytest.mark.slow
 def test_doom_loop_output_hash_avoids_await_false_positive_and_detects_oscillation(tmp_path: Path) -> None:
     """验证 output_hash 区分有效推进（如连续 wait='any'）不误杀，并能识别 [A,B,A,B,A,B] 二步空转震荡。"""
-    import json
-
     db_path = tmp_path / "doom-adv.db"
-    ckpt_path = tmp_path / "doom-adv-cp.sqlite"
     art_dir = tmp_path / "doom-adv-artifacts"
     art_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     settings = AppSettings(
-        run=RunRuntimeSettings(checkpoint_sqlite_path=ckpt_path, secret_key="test-secret"),
+        run=RunRuntimeSettings(secret_key="test-secret"),
         artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
     )
 
@@ -1038,74 +1048,59 @@ def test_doom_loop_output_hash_avoids_await_false_positive_and_detects_oscillati
 
             counter = {"await": 0}
 
-            async def resolve_tools(_db, active_run: AgentRun):
-                @tool("await_subagents", description="模拟连续增量回收子代理结果")
+            async def resolve_tools(_db, _active_run: AgentRun):
                 async def fake_await(run_ids: list[str] | None = None, wait: str = "any") -> str:
+                    del run_ids
                     counter["await"] += 1
                     return json.dumps({"wait": wait, "results": [{"run_id": f"child-{counter['await']}"}], "pending": []})
 
-                @tool("tool_a", description="静态读取 A")
                 async def tool_a(key: str) -> str:
                     return f"static-a:{key}"
 
-                @tool("tool_b", description="静态读取 B")
                 async def tool_b(key: str) -> str:
                     return f"static-b:{key}"
 
-                built = [fake_await, tool_a, tool_b]
-                for fn in built:
-                    attach_tool_spec(
-                        fn,
-                        ToolSpec(
-                            name=fn.name,
-                            factory=lambda _c, f=fn: f,
-                            enabled=lambda current: current.id == active_run.id,
-                            requires_approval=False,
-                            effect=ToolEffect.READ,
-                            recovery=RecoveryPolicy.SAFE,
-                        ),
-                    )
-                return built, {}
+                return resolved_toolset(
+                    [
+                        make_test_bound_tool("await_subagents", fake_await, args_model=_AwaitArgs),
+                        make_test_bound_tool("tool_a", tool_a, args_model=_KeyArgs),
+                        make_test_bound_tool("tool_b", tool_b, args_model=_KeyArgs),
+                    ]
+                )
 
-            # 1) 连续 4 次相同参数 await_subagents(run_ids=None, wait="any") 返回不同结果 -> 绝不误触发防死循环
             await_model = ScriptedChatModel(
-                seen_messages=[],
-                bound_tool_names=[],
                 responses=[
-                    AIMessage(content="", tool_calls=[{"id": "w1", "name": "await_subagents", "args": {"run_ids": None, "wait": "any"}}]),
-                    AIMessage(content="", tool_calls=[{"id": "w2", "name": "await_subagents", "args": {"run_ids": None, "wait": "any"}}]),
-                    AIMessage(content="", tool_calls=[{"id": "w3", "name": "await_subagents", "args": {"run_ids": None, "wait": "any"}}]),
-                    AIMessage(content="", tool_calls=[{"id": "w4", "name": "await_subagents", "args": {"run_ids": None, "wait": "any"}}]),
-                    AIMessage(content="全部 4 个子代理均已成功增量回收。"),
+                    ai_tool_calls([{"id": "w1", "name": "await_subagents", "args": {"run_ids": None, "wait": "any"}}]),
+                    ai_tool_calls([{"id": "w2", "name": "await_subagents", "args": {"run_ids": None, "wait": "any"}}]),
+                    ai_tool_calls([{"id": "w3", "name": "await_subagents", "args": {"run_ids": None, "wait": "any"}}]),
+                    ai_tool_calls([{"id": "w4", "name": "await_subagents", "args": {"run_ids": None, "wait": "any"}}]),
+                    ai_text("全部 4 个子代理均已成功增量回收。"),
                 ],
             )
-            ok = await execute_text_run(sessions, r_await.id, await_model, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            ok = await execute_text_run(sessions, r_await.id, await_model, resolve_tools=resolve_tools, settings=settings)
             assert ok.state == RunState.COMPLETED
             assert not any(
-                isinstance(msg, HumanMessage) and (msg.additional_kwargs or {}).get("is_doom_loop_warning")
+                isinstance(msg, ModelRequest) and (msg.metadata or {}).get("is_doom_loop_warning")
                 for step_msgs in await_model.seen_messages
                 for msg in step_msgs
             )
 
-            # 2) [A, B, A, B, A, B] 二步零进展震荡 -> 第 6 步击中 Strike 1 告警，第 7 步继续往复触发 Strike 2 失败
             osc_model = ScriptedChatModel(
-                seen_messages=[],
-                bound_tool_names=[],
                 responses=[
-                    AIMessage(content="", tool_calls=[{"id": "o1", "name": "tool_a", "args": {"key": "k"}}]),
-                    AIMessage(content="", tool_calls=[{"id": "o2", "name": "tool_b", "args": {"key": "k"}}]),
-                    AIMessage(content="", tool_calls=[{"id": "o3", "name": "tool_a", "args": {"key": "k"}}]),
-                    AIMessage(content="", tool_calls=[{"id": "o4", "name": "tool_b", "args": {"key": "k"}}]),
-                    AIMessage(content="", tool_calls=[{"id": "o5", "name": "tool_a", "args": {"key": "k"}}]),
-                    AIMessage(content="", tool_calls=[{"id": "o6", "name": "tool_b", "args": {"key": "k"}}]),
-                    AIMessage(content="", tool_calls=[{"id": "o7", "name": "tool_a", "args": {"key": "k"}}]),
+                    ai_tool_calls([{"id": "o1", "name": "tool_a", "args": {"key": "k"}}]),
+                    ai_tool_calls([{"id": "o2", "name": "tool_b", "args": {"key": "k"}}]),
+                    ai_tool_calls([{"id": "o3", "name": "tool_a", "args": {"key": "k"}}]),
+                    ai_tool_calls([{"id": "o4", "name": "tool_b", "args": {"key": "k"}}]),
+                    ai_tool_calls([{"id": "o5", "name": "tool_a", "args": {"key": "k"}}]),
+                    ai_tool_calls([{"id": "o6", "name": "tool_b", "args": {"key": "k"}}]),
+                    ai_tool_calls([{"id": "o7", "name": "tool_a", "args": {"key": "k"}}]),
                 ],
             )
-            failed = await execute_text_run(sessions, r_osc.id, osc_model, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            failed = await execute_text_run(sessions, r_osc.id, osc_model, resolve_tools=resolve_tools, settings=settings)
             assert failed.state == RunState.FAILED
             assert failed.failure_code == "doom_loop_detected"
             assert any(
-                isinstance(msg, HumanMessage) and (msg.additional_kwargs or {}).get("is_doom_loop_warning")
+                isinstance(msg, ModelRequest) and (msg.metadata or {}).get("is_doom_loop_warning")
                 for msg in osc_model.seen_messages[6]
             )
         finally:
@@ -1116,13 +1111,10 @@ def test_doom_loop_output_hash_avoids_await_false_positive_and_detects_oscillati
 
 @pytest.mark.slow
 def test_steering_survives_model_failure_and_acks_only_consumed_ids(tmp_path: Path) -> None:
-    """验证模型超时/崩溃时引导消息保留不丢失，重试可送达且并发新到达的引导不会被误清。"""
-    from app.services.harness.graph import HarnessRuntimeAdapter, HarnessToolScheduler, RunAuthorizationSnapshot, RunContext, RuntimeRunConfig
-    from app.services.runs.lifecycle import claim_run, enqueue_run_steering, peek_run_steering
-    from app.services.tools.registry import get_tool_spec
+    """验证模型超时/崩溃时引导消息保留不丢失，并发新到达的引导不会被误清，且只确认已消费 ID。"""
+    from app.services.runs.lifecycle import enqueue_run_steering
 
     db_path = tmp_path / "steer-dur.db"
-    ckpt_path = tmp_path / "steer-dur-cp.sqlite"
 
     async def scenario() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
@@ -1134,10 +1126,10 @@ def test_steering_survives_model_failure_and_acks_only_consumed_ids(tmp_path: Pa
                 db.add(Admin(id=1, username="tester", password="x", role="admin", status=1, is_deleted=0))
                 db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
                 db.add(AgentSession(id="s-dur", owner_id=1, agent_id=1, thread_id="t-dur", title="dur"))
-                created = await create_run(
+                r_fail = await create_run(
                     db,
                     1,
-                    input_text="check durability",
+                    input_text="fail with steering",
                     agent_id=1,
                     session_id="s-dur",
                     thread_id="t-dur",
@@ -1146,112 +1138,75 @@ def test_steering_survives_model_failure_and_acks_only_consumed_ids(tmp_path: Pa
                     agent_temperature=Decimal("1"),
                     agent_max_output_tokens=1024,
                 )
-                claimed = await claim_run(db, created.id)
-                _, steer1 = await enqueue_run_steering(db, claimed.id, 1, "首次引导：必须保留直到模型成功返回")
-                lease_token = claimed.lease_token
+                _, steer_kept = await enqueue_run_steering(db, r_fail.id, 1, "首次引导：模型失败不得丢失")
 
-            assert lease_token is not None
-            calls: list[list[Any]] = []
-            attempt = {"n": 0}
+            # 1. 模型调用超时失败 -> steer_kept 必须原封不动留在 DB，未被提前 ack
+            res_fail = await execute_text_run(
+                sessions,
+                r_fail.id,
+                ScriptedChatModel(responses=[TimeoutError("simulated upstream timeout")]),
+            )
+            assert res_fail.state in {RunState.FAILED, RunState.TIMED_OUT}
+            async with sessions() as db:
+                refreshed = await db.get(AgentRun, r_fail.id)
+                assert refreshed is not None
+                assert [item["id"] for item in (refreshed.pending_steering_messages or [])] == [steer_kept["id"]]
+
+            # 2. 模型推理期间并发追加 steer2 -> 本步 ack 只允许移除 steer1，不得误清 steer2；下一步模型收到 steer2
+            async with sessions.begin() as db:
+                r_ok = await create_run(
+                    db,
+                    1,
+                    input_text="concurrent steering ack",
+                    agent_id=1,
+                    session_id="s-dur",
+                    thread_id="t-dur",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+                _, steer1 = await enqueue_run_steering(db, r_ok.id, 1, "第一条引导：仅本步确认")
+
             steer2_holder: dict[str, str] = {}
             mid_tool_observed: list[list[str]] = []
 
-            @tool("noop_step", description="空操作探针工具，用于在 model #2 完成后检查 DB 中的引导队列")
-            async def noop_step() -> str:
-                async with sessions() as db:
-                    left = await peek_run_steering(db, claimed.id, lease_token)
-                    mid_tool_observed.append([item["id"] for item in left])
-                return "ok-step"
+            async def resolve_tools(_db, active_run: AgentRun):
+                async def noop_step() -> str:
+                    async with sessions() as db:
+                        row = await db.get(AgentRun, active_run.id)
+                        mid_tool_observed.append([item["id"] for item in (row.pending_steering_messages or [])])
+                    return "ok-step"
 
-            attach_tool_spec(
-                noop_step,
-                ToolSpec(
-                    name="noop_step",
-                    factory=lambda _c: noop_step,
-                    enabled=lambda current: current.id == claimed.id,
-                    requires_approval=False,
-                    effect=ToolEffect.READ,
-                    recovery=RecoveryPolicy.SAFE,
-                ),
-            )
+                return resolved_toolset([make_test_bound_tool("noop_step", noop_step)])
 
-            async def flaky_model_caller(prepared, _config) -> AIMessage:
-                attempt["n"] += 1
-                calls.append(list(prepared.messages))
-                if attempt["n"] == 1:
-                    raise TimeoutError("simulated upstream timeout")
-                if attempt["n"] == 2:
-                    # 推理进行中并发新入队第二条引导：本步模型返回后的 ack 只允许移除 steer1，不得误清 steer2
+            step_counter = {"n": 0}
+
+            async def _handler(_messages, _settings, _params):
+                step_counter["n"] += 1
+                if step_counter["n"] == 1:
                     async with sessions.begin() as db:
-                        _, s2 = await enqueue_run_steering(db, claimed.id, 1, "并发追加：第二条新引导")
+                        _, s2 = await enqueue_run_steering(db, r_ok.id, 1, "并发追加：第二条新引导")
                         steer2_holder["id"] = s2["id"]
-                    return AIMessage(content="", tool_calls=[{"id": "tc-mid", "name": "noop_step", "args": {}}])
-                return AIMessage(content=f"ok-{attempt['n']}")
+                    return ai_tool_calls([{"id": "tc-mid", "name": "noop_step", "args": {}}])
+                return ai_text("ok-final")
 
-            async with open_async_checkpointer(ckpt_path) as checkpointer:
-                await checkpointer.setup()
-                tools = [noop_step]
-                tool_specs = {noop_step.name: get_tool_spec(noop_step)}
-                ctx = RunContext(
-                    run_id=claimed.id,
-                    owner_id=1,
-                    lease_token=lease_token,
-                    thread_id="t-dur",
-                    session_id="s-dur",
-                    agent_id=1,
-                    authorization=RunAuthorizationSnapshot(
-                        allowed_names=frozenset({noop_step.name}),
-                        tool_specs=tool_specs,
-                    ),
-                )
-                scheduler = HarnessToolScheduler(
-                    ctx,
-                    sessions=sessions,
-                    tools=tools,
-                    interrupt_on={},
-                    session_allowed_names=frozenset(),
-                    resuming_call_ids=set(),
-                )
-                adapter = HarnessRuntimeAdapter(
-                    RuntimeRunConfig.from_run(claimed, tools, tool_specs=tool_specs),
-                    model=ScriptedChatModel(responses=[]),
-                    tools=tools,
-                    checkpointer=checkpointer,
-                    sessions=sessions,
-                    tool_scheduler=scheduler,
-                    model_caller=flaky_model_caller,
-                    deferred_tools={},
-                    tool_specs=tool_specs,
-                    allowed_names=frozenset({noop_step.name}),
-                )
-
-                # 第 1 次调用超时失败 -> steer1 必须原封不动留在 DB，且可被再次 peek
-                try:
-                    await adapter.agent.ainvoke({"messages": [HumanMessage(content="hi")]}, config=adapter.config)
-                    raise AssertionError("expected TimeoutError")
-                except TimeoutError:
-                    pass
-
-                async with sessions() as db:
-                    still_pending = await peek_run_steering(db, claimed.id, lease_token)
-                    assert [item["id"] for item in still_pending] == [steer1["id"]]
-
-                # 第 2 次从崩溃节点恢复继续运行：
-                # - model #2 收到 steer1，并在调用结束后仅 ack steer1（工具节点期间可验证仅剩 steer2）
-                # - model #3 收到并发新到达的 steer2，完成后彻底清空引导队列
-                await adapter.agent.ainvoke(None, config=adapter.config)
-                assert len(calls) == 3
-                assert any(
-                    isinstance(m, HumanMessage) and "首次引导" in str(m.content) and (m.additional_kwargs or {}).get("is_steering")
-                    for m in calls[1]
-                )
-                assert mid_tool_observed == [[steer2_holder["id"]]]
-                assert any(
-                    isinstance(m, HumanMessage) and "并发追加：第二条新引导" in str(m.content) and (m.additional_kwargs or {}).get("is_steering")
-                    for m in calls[2]
-                )
-                async with sessions() as db:
-                    assert await peek_run_steering(db, claimed.id, lease_token) == []
+            model_ok = ScriptedChatModel(handler=_handler)
+            res_ok = await execute_text_run(sessions, r_ok.id, model_ok, resolve_tools=resolve_tools)
+            assert res_ok.state == RunState.COMPLETED
+            assert len(model_ok.seen_messages) == 2
+            assert any(
+                isinstance(m, ModelRequest) and "第一条引导" in extract_all_text([m]) and (m.metadata or {}).get("is_steering")
+                for m in model_ok.seen_messages[0]
+            )
+            assert mid_tool_observed == [[steer2_holder["id"]]]
+            assert any(
+                isinstance(m, ModelRequest) and "并发追加：第二条新引导" in extract_all_text([m]) and (m.metadata or {}).get("is_steering")
+                for m in model_ok.seen_messages[1]
+            )
+            async with sessions() as db:
+                row = await db.get(AgentRun, r_ok.id)
+                assert row is not None and row.pending_steering_messages == []
         finally:
             await engine.dispose()
 

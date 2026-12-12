@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage
 import pytest
 from sqlalchemy import select
 
@@ -13,7 +12,6 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState, RunTriggerSource
-from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
@@ -32,8 +30,9 @@ from app.services.sessions.delegation import (
     set_max_parallel_subagents,
 )
 from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.execution import ToolFeedbackError
 from app.services.tools.registry import ToolContext
-from tests.support.models import ResilientScriptedChatModel, ScriptedChatModel, seed_model
+from tests.support.models import ResilientScriptedChatModel, ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text, seed_model
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 _USERS = (
@@ -87,30 +86,33 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
             assert main1.lease_token is not None
             main1_lease = main1.lease_token
 
+        del_ctx = ToolContext(sessions=env.sessions, run_id=main1_id, owner_id=2, lease_token=main1_lease)
         tool = make_delegation_tool(
-            ToolContext(sessions=env.sessions, run_id=main1_id, owner_id=2, lease_token=main1_lease),
+            del_ctx,
             allowed_agent_ids=frozenset(),
             allow_ad_hoc=True,
         )
 
         # 1. background=True 拒绝显式 shared 工作区
-        rejected = await tool.ainvoke(
-            {
-                "background": True,
-                "tasks": [
-                    {
-                        "role": "市场调研员",
-                        "task": "竞品分析",
-                        "instruction": "整理竞品清单",
-                        "workspace_mode": "shared",
-                    }
-                ],
-            }
-        )
-        assert "不允许显式指定 shared" in str(rejected)
+        with pytest.raises(ToolFeedbackError, match="不允许显式指定 shared"):
+            await tool.invoke(
+                del_ctx,
+                {
+                    "background": True,
+                    "tasks": [
+                        {
+                            "role": "市场调研员",
+                            "task": "竞品分析",
+                            "instruction": "整理竞品清单",
+                            "workspace_mode": "shared",
+                        }
+                    ],
+                },
+            )
 
         # 2. background=True 强制 isolated 且立即返回，不中断主运行
-        dispatched_raw = await tool.ainvoke(
+        dispatched_raw = await tool.invoke(
+            del_ctx,
             {
                 "background": True,
                 "tasks": [
@@ -121,7 +123,7 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
                         "enable_code_execution": True,
                     }
                 ],
-            }
+            },
         )
         dispatched = json.loads(dispatched_raw)
         assert dispatched["background"] is True
@@ -255,10 +257,9 @@ async def test_background_subagent_blackboard_sync_and_cross_turn_control(tmp_pa
             assert bg_cancel_id in active_doc.content
             assert bg_done_id in active_doc.content
 
-        cancel_tool = make_cancel_subagent_tool(
-            ToolContext(sessions=env.sessions, run_id=main2_id, owner_id=2, lease_token=main2_lease)
-        )
-        cancel_res = json.loads(await cancel_tool.ainvoke({"run_id": bg_cancel_id}))
+        cancel_ctx = ToolContext(sessions=env.sessions, run_id=main2_id, owner_id=2, lease_token=main2_lease)
+        cancel_tool = make_cancel_subagent_tool(cancel_ctx)
+        cancel_res = json.loads(await cancel_tool.invoke(cancel_ctx, {"run_id": bg_cancel_id}))
         assert cancel_res["cancelled"] is True
         assert cancel_res["run_id"] == bg_cancel_id
 
@@ -567,15 +568,13 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
         assert main1_resp.status_code == 201
         main1_id = main1_resp.json()["id"]
 
-        checkpoint = tmp_path / "detach-checkpoints.db"
         resolve_tools = make_worker_tool_resolver(env.sessions)
 
         # 1. 执行 main1：调用 delegate_to_agent（默认 wait="all", background=False）进入 INTERRUPTED (DELEGATION)
         model1 = ScriptedChatModel(
             responses=[
-                AIMessage(
-                    content="",
-                    tool_calls=[
+                ai_tool_calls(
+                    [
                         {
                             "id": "call-detach-1",
                             "name": "delegate_to_agent",
@@ -590,7 +589,7 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
                                 ]
                             },
                         }
-                    ],
+                    ]
                 ),
             ]
         )
@@ -598,7 +597,6 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
             env.sessions,
             main1_id,
             model1,
-            checkpoint,
             resolve_tools=resolve_tools,
         )
         assert ran_main1.state == RunState.INTERRUPTED, ran_main1.failure_code
@@ -653,21 +651,19 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
             finished_events = [f["event"] for f in frames if f["event"].get("type") == "RUN_FINISHED"]
             assert finished_events and finished_events[-1].get("outcome", {}).get("type") == "success"
 
-        # 3. 执行 main2：验证 reconcile_checkpoint 无缝愈合 main1 的未闭合检查点（无 checkpoint_mismatch），且注入后台运行状态
+        # 3. 执行 main2：验证无缝愈合 main1 的未闭合快照（无 checkpoint_mismatch），且注入后台运行状态
         model2 = ResilientScriptedChatModel(
-            responses=[AIMessage(content="番茄工作法由 Francesco Cirillo 在 1980 年代末发明。")],
-            seen_messages=[],
+            responses=[ai_text("番茄工作法由 Francesco Cirillo 在 1980 年代末发明。")],
         )
         ran_main2 = await execute_text_run(
             env.sessions,
             main2_id,
             model2,
-            checkpoint,
             resolve_tools=resolve_tools,
         )
         assert ran_main2.state == RunState.COMPLETED, ran_main2.failure_code
         assert len(model2.seen_messages) == 1
-        main2_prompt_text = "\n".join(str(m.content) for m in model2.seen_messages[0])
+        main2_prompt_text = extract_all_text(model2.seen_messages[0])
         assert child_id in main2_prompt_text
         assert "后台" in main2_prompt_text
 
@@ -691,18 +687,16 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
         main3_id = main3_resp.json()["id"]
 
         model3 = ResilientScriptedChatModel(
-            responses=[AIMessage(content="已根据后台完成的番茄时钟产品规划整理出核心要点。")],
-            seen_messages=[],
+            responses=[ai_text("已根据后台完成的番茄时钟产品规划整理出核心要点。")],
         )
         ran_main3 = await execute_text_run(
             env.sessions,
             main3_id,
             model3,
-            checkpoint,
             resolve_tools=resolve_tools,
         )
         assert ran_main3.state == RunState.COMPLETED, ran_main3.failure_code
-        assert "番茄时钟产品规划最终稿已完成" in "\n".join(str(m.content) for m in model3.seen_messages[0])
+        assert "番茄时钟产品规划最终稿已完成" in extract_all_text(model3.seen_messages[0])
 
         sub_resp_after = await client.get(f"/api/v2/sessions/{session_id}/subagents", headers=owner_headers)
         assert sub_resp_after.status_code == 200

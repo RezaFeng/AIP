@@ -472,10 +472,10 @@ async def test_distributed_lease_and_maintenance_singleton(tmp_path: Path) -> No
 
 @pytest.mark.anyio
 async def test_reconcile_expired_tool_bound_run_and_promote_artifacts(tmp_path: Path) -> None:
-    """验证绑定工具但无未完成调用的过期已完成 Run 能被检查点补偿并触发产物晋升钩子。"""
+    """验证绑定工具但无未完成调用的过期已完成 Run 能被单库步骤快照补偿并触发产物晋升钩子。"""
     from datetime import timedelta
     from uuid import uuid4
-    from langchain_core.messages import AIMessage
+    from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelResponse, TextPart
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
     from app.core.enums.artifact import ArtifactOrigin, ArtifactState
     from app.core.enums.common import UserRole
@@ -483,16 +483,14 @@ async def test_reconcile_expired_tool_bound_run_and_promote_artifacts(tmp_path: 
     from app.models.artifact import Artifact
     from app.models.auth import Admin
     from app.models.base import CustomBaseModel, shanghai_now
-    from app.models.run import AgentRun
+    from app.models.run import AgentRun, RunStepSnapshot
     from app.services.artifacts.store import register_artifact_plugins
-    from app.services.harness.graph import build_readonly_checkpoint_graph, open_async_checkpointer
     from app.services.runs.lifecycle import claim_run, create_run
     from app.services.worker.maintenance import reconcile_and_recover_expired_runs
 
     register_artifact_plugins()
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'reconcile.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    cp_path = tmp_path / "cp.sqlite"
     async with engine.begin() as conn:
         await conn.run_sync(CustomBaseModel.metadata.create_all)
     try:
@@ -516,21 +514,26 @@ async def test_reconcile_expired_tool_bound_run_and_promote_artifacts(tmp_path: 
                     storage_key="k1",
                 )
             )
-            run_id, thread_id = run.id, run.thread_id
-
-        async with open_async_checkpointer(cp_path, max_pool_size=2) as cp:
-            graph = build_readonly_checkpoint_graph(cp)
-            await graph.aupdate_state(
-                {
-                    "configurable": {"thread_id": thread_id},
-                    "metadata": {"run_id": run_id, "tool_count": 5},
-                },
-                {"messages": [AIMessage(content="最终补偿正文")]},
-                as_node="model",
+            db.add(
+                RunStepSnapshot(
+                    id=str(uuid4()),
+                    thread_id=run.thread_id,
+                    run_id=run.id,
+                    owner_id=1,
+                    node_name="completed",
+                    step_index=1,
+                    messages_json=ModelMessagesTypeAdapter.dump_json(
+                        [ModelResponse(parts=[TextPart(content="最终补偿正文")])]
+                    ).decode("utf-8"),
+                    state_json={},
+                    metadata_json={"run_id": run.id, "tool_count": 5},
+                )
             )
-            completed, recovered = await reconcile_and_recover_expired_runs(sessions, cp_path, checkpointer=cp)
-            assert completed == 1
-            assert recovered == 0
+            run_id = run.id
+
+        completed, recovered = await reconcile_and_recover_expired_runs(sessions)
+        assert completed == 1
+        assert recovered == 0
 
         async with sessions() as db:
             row = await db.get(AgentRun, run_id)
@@ -582,7 +585,6 @@ async def test_worker_runtime_two_phase_graceful_drain(tmp_path: Path) -> None:
         )
         runtime = WorkerRuntime(
             sessions,
-            tmp_path / "cp.sqlite",
             settings=settings,
             resolve_tools=_dummy_tools,
             idle_seconds=0.2,

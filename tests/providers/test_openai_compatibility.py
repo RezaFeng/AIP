@@ -6,7 +6,22 @@ import json
 
 import httpx
 import pytest
-from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+from pydantic_ai.direct import model_request, model_request_stream
+from pydantic_ai.messages import (
+    BinaryContent,
+    ModelRequest,
+    ModelResponse,
+    PartDeltaEvent,
+    PartStartEvent,
+    TextPart,
+    TextPartDelta,
+    ThinkingPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.tools import ToolDefinition
 
 from app.core.enums.model import ModelThinkingMode, ProviderKind
 from app.models.provider import ModelCatalog, ProviderConnection
@@ -26,6 +41,7 @@ from app.services.providers.dialects import (
 )
 from app.services.providers.gateway import ModelTarget, build_chat_model, reported_detailed_usage
 from app.services.providers.resilience import reset_resilience_state
+from tests.support.models import user_msg
 
 
 def test_clean_dialect_profile_and_overrides() -> None:
@@ -133,23 +149,33 @@ def test_reasoning_history_policy_and_sanitize_messages_preserves_in_turn() -> N
     assert "reasoning_content" not in stripped_all[1]
     assert "reasoning_content" not in stripped_all[3]
 
-    # context.sanitize_messages_for_model 必须保留本轮 HumanMessage 之后的 reasoning_content，剥离前轮
-    lc_messages = [
-        HumanMessage(content="第一轮"),
-        AIMessage(content="旧回复", additional_kwargs={"reasoning_content": "旧思考", "thought_signature": "sig-old"}),
-        HumanMessage(content="第二轮"),
-        AIMessage(
-            content="",
-            additional_kwargs={"reasoning_content": "轮内推理保留", "thought_signature": "sig-cur"},
-            tool_calls=[{"id": "tc1", "name": "lookup", "args": {"q": "x"}}],
+    # context.sanitize_messages_for_model 必须保留本轮 UserPromptPart 之后的 ThinkingPart 与 thought_signature，剥离前轮及私密 signature
+    messages = [
+        ModelRequest(parts=[UserPromptPart(content="第一轮")]),
+        ModelResponse(
+            parts=[ThinkingPart(content="旧思考", signature="sig-old"), TextPart(content="旧回复")],
+            provider_details={"thought_signature": "sig-old", "signature": "priv-old"},
         ),
-        ToolMessage(content="ok", tool_call_id="tc1"),
+        ModelRequest(parts=[UserPromptPart(content="第二轮")]),
+        ModelResponse(
+            parts=[
+                ThinkingPart(content="轮内推理保留", signature="priv-cur"),
+                ToolCallPart(tool_name="lookup", args={"q": "x"}, tool_call_id="tc1"),
+            ],
+            provider_details={"thought_signature": "sig-cur", "signature": "priv-cur"},
+        ),
+        ModelRequest(parts=[ToolReturnPart(tool_name="lookup", content="ok", tool_call_id="tc1")]),
     ]
-    sanitized = sanitize_messages_for_model(lc_messages)
-    assert "reasoning_content" not in sanitized[1].additional_kwargs
-    assert "thought_signature" not in sanitized[1].additional_kwargs
-    assert sanitized[3].additional_kwargs["reasoning_content"] == "轮内推理保留"
-    assert sanitized[3].additional_kwargs["thought_signature"] == "sig-cur"
+    sanitized = sanitize_messages_for_model(messages)
+    assert not any(isinstance(p, ThinkingPart) for p in sanitized[1].parts)
+    assert "thought_signature" not in (sanitized[1].provider_details or {})
+    assert "signature" not in (sanitized[1].provider_details or {})
+    in_turn_thinking = [p for p in sanitized[3].parts if isinstance(p, ThinkingPart)]
+    assert len(in_turn_thinking) == 1
+    assert in_turn_thinking[0].content == "轮内推理保留"
+    assert in_turn_thinking[0].signature is None
+    assert (sanitized[3].provider_details or {}).get("thought_signature") == "sig-cur"
+    assert "signature" not in (sanitized[3].provider_details or {})
 
 
 @pytest.mark.parametrize(
@@ -219,26 +245,32 @@ def test_openai_chat_streams_clean_chunks_and_multimodal_tool_message(monkeypatc
         )
 
         messages = [
-            HumanMessage(content="第一轮"),
-            AIMessage(content="旧回复", additional_kwargs={"reasoning_content": "应被剥离"}),
-            HumanMessage(content="第二轮"),
-            AIMessage(
-                content="",
-                additional_kwargs={"reasoning_content": "轮内应保留"},
-                tool_calls=[{"id": "tc1", "name": "screenshot", "args": {"q": "x"}}],
+            user_msg("第一轮"),
+            ModelResponse(parts=[ThinkingPart(content="应被剥离"), TextPart(content="旧回复")]),
+            user_msg("第二轮"),
+            ModelResponse(
+                parts=[
+                    ThinkingPart(content="轮内应保留"),
+                    ToolCallPart(tool_name="screenshot", args={"q": "x"}, tool_call_id="tc1"),
+                ]
             ),
-            ToolMessage(
-                content=[
-                    {"type": "text", "text": "截图如下"},
-                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUFB"}},
-                ],
-                tool_call_id="tc1",
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name="screenshot",
+                        content=[
+                            "截图如下",
+                            BinaryContent(data=b"AAA", media_type="image/png"),
+                        ],
+                        tool_call_id="tc1",
+                    )
+                ]
             ),
         ]
 
-        chunks: list[AIMessageChunk] = []
-        async for chunk in chat.astream(messages):
-            chunks.append(chunk)
+        async with model_request_stream(chat, messages) as stream:
+            _events = [event async for event in stream]
+            merged = stream.get()
 
         # 显式开启 send_prompt_cache_key=True 的模型才在 Chat Completions 请求体注入 prompt_cache_key
         cache_model = ModelCatalog(
@@ -251,27 +283,18 @@ def test_openai_chat_streams_clean_chunks_and_multimodal_tool_message(monkeypatc
             is_deleted=0,
         )
         chat_with_key = build_chat_model(cache_model, provider, session_id="sess-cache")
-        _ = [c async for c in chat_with_key.astream([HumanMessage(content="hi")])]
+        async with model_request_stream(chat_with_key, [user_msg("hi")]) as stream2:
+            _ = [event async for event in stream2]
 
         await mock_client.aclose()
 
-        # 只有 1 条 summary chunk 携带 model_name / usage_metadata / finish_reason（LangChain astream 尾部会附带空 chunk）
-        meta_chunks = [c for c in chunks if "model_name" in c.response_metadata]
-        usage_chunks = [c for c in chunks if c.usage_metadata is not None]
-        assert len(meta_chunks) == 1
-        assert len(usage_chunks) == 1
-        assert meta_chunks[0].response_metadata["model_name"] == "Qwen3-32B"
-        assert meta_chunks[0].response_metadata["served_model_id"] == 101
-        assert meta_chunks[0].response_metadata["served_provider_id"] == 11
-
-        # 使用 LangChain 原生 + 累加所有 chunk，不会出现 Qwen3-32BQwen3-32B 或 token 翻倍
-        merged = chunks[0]
-        for c in chunks[1:]:
-            merged = merged + c
-        assert merged.content == "最终答复"
+        assert merged.text == "最终答复"
         assert public_reasoning_text(merged) == "链式思考"
-        assert merged.response_metadata["model_name"] == "Qwen3-32B"
+        assert merged.model_name == "Qwen3-32B"
         details = reported_detailed_usage(merged)
+        assert details["served_model_id"] == 101
+        assert details["served_provider_id"] == 11
+        assert details["model_name"] == "Qwen3-32B"
         assert details["input_tokens"] == 120
         assert details["output_tokens"] == 30
         assert details["cached_input_tokens"] == 80
@@ -317,7 +340,11 @@ def test_openai_responses_protocol_streaming_and_tool_calls(monkeypatch: pytest.
                         'data: {"type":"response.output_text.delta","delta":"已完成"}',
                         "",
                         'event: response.completed',
-                        'data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[],"usage":{"input_tokens":40,"output_tokens":12,"total_tokens":52,"input_tokens_details":{"cached_tokens":10},"output_tokens_details":{"reasoning_tokens":5}}}}',
+                        (
+                            'data: {"type":"response.completed","response":{"id":"resp_1","status":"completed",'
+                            '"output":[],"usage":{"input_tokens":40,"output_tokens":12,"total_tokens":52,'
+                            '"input_tokens_details":{"cached_tokens":10},"output_tokens_details":{"reasoning_tokens":5}}}}'
+                        ),
                         "",
                     ]
                 )
@@ -356,11 +383,10 @@ def test_openai_responses_protocol_streaming_and_tool_calls(monkeypatch: pytest.
         model = ModelCatalog(id=108, provider_id=18, external_id="gpt-5", display_name="GPT-5", status=1, is_deleted=0)
         chat = build_chat_model(model, provider, session_id="resp-sess")
 
-        chunks = [c async for c in chat.astream([HumanMessage(content="测试 Responses")])]
-        merged = chunks[0]
-        for c in chunks[1:]:
-            merged = merged + c
-        assert merged.content == "已完成"
+        async with model_request_stream(chat, [user_msg("测试 Responses")]) as stream:
+            _ = [event async for event in stream]
+            merged = stream.get()
+        assert merged.text == "已完成"
         assert public_reasoning_text(merged) == "先检查步骤"
         details = reported_detailed_usage(merged)
         assert details["input_tokens"] == 40
@@ -368,10 +394,18 @@ def test_openai_responses_protocol_streaming_and_tool_calls(monkeypatch: pytest.
         assert details["cached_input_tokens"] == 10
         assert details["reasoning_tokens"] == 5
 
-        tool_msg = await chat.bind_tools([{"type": "function", "function": {"name": "lookup_weather", "parameters": {"type": "object"}}}]).ainvoke(
-            [HumanMessage(content="上海天气")]
+        tool_msg = await model_request(
+            chat,
+            [user_msg("上海天气")],
+            model_request_parameters=ModelRequestParameters(
+                function_tools=[ToolDefinition(name="lookup_weather", parameters_json_schema={"type": "object"})]
+            ),
         )
-        assert tool_msg.tool_calls == [{"name": "lookup_weather", "args": {"city": "Shanghai"}, "id": "call_r1", "type": "tool_call"}]
+        assert len(tool_msg.tool_calls) == 1
+        tc = tool_msg.tool_calls[0]
+        assert tc.tool_name == "lookup_weather"
+        assert tc.args_as_dict() == {"city": "Shanghai"}
+        assert tc.tool_call_id == "call_r1"
         assert all(p == "/v1/responses" for p in seen_paths)
         assert seen_bodies[0]["prompt_cache_key"] == "resp-sess"
 
@@ -412,11 +446,12 @@ def test_gateway_chat_model_maps_400_and_midstream_error_packets(monkeypatch: py
         model = ModelCatalog(id=102, provider_id=12, external_id="Qwen3-32B", display_name="Qwen3", status=1, is_deleted=0)
         chat = build_chat_model(model, provider)
         with pytest.raises(ProviderContextOverflowError):
-            await chat.ainvoke([HumanMessage(content="too long")])
+            await model_request(chat, [user_msg("too long")])
 
         with pytest.raises(ProviderStatusError):
-            async for _ in chat.astream([HumanMessage(content="mid-stream error")]):
-                pass
+            async with model_request_stream(chat, [user_msg("mid-stream error")]) as stream:
+                async for _ in stream:
+                    pass
 
         await mock_client.aclose()
 
@@ -457,9 +492,12 @@ def test_stream_idle_timeout_uses_phase_stream_idle(monkeypatch: pytest.MonkeyPa
         )
         seen: list[str] = []
         with pytest.raises(ProviderTimeoutError) as exc_info:
-            async for chunk in chat.astream([HumanMessage(content="idle")]):
-                if chunk.content:
-                    seen.append(str(chunk.content))
+            async with model_request_stream(chat, [user_msg("idle")]) as stream:
+                async for event in stream:
+                    if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart) and event.part.content:
+                        seen.append(event.part.content)
+                    elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta) and event.delta.content_delta:
+                        seen.append(event.delta.content_delta)
         assert seen == ["first"]
         assert exc_info.value.phase == "stream_idle"
         await mock_client.aclose()

@@ -5,11 +5,9 @@ import asyncio
 import httpx
 import json
 import pytest
-from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from langchain_core.messages import AIMessage, ToolMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.tools import tool
 from pathlib import Path
+from pydantic import BaseModel
+from pydantic_ai.messages import ToolCallPart, ToolReturnPart
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from typing import ClassVar
@@ -28,10 +26,17 @@ from app.services.runs.lifecycle import RunConflictError, claim_run, create_run
 from app.services.sandbox.script_runner import run_script
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.call_runner import execute_governed_tool_call
-from app.services.tools.execution import ToolNotSentError
-from app.services.tools.registry import ToolSpec, attach_tool_spec
+from app.services.tools.execution import ToolFeedbackError, ToolNotSentError
 from app.services.tools.user_tools import snapshot_run_tools
 from app.services.worker.lease import make_single_run_lease_watcher
+from tests.support.models import (
+    ScriptedChatModel,
+    ai_text,
+    ai_tool_calls,
+    extract_tool_returns,
+    make_test_bound_tool,
+    resolved_toolset,
+)
 
 
 # ── test_tool_arguments ──
@@ -62,31 +67,27 @@ def report_schema() -> dict:
     }
 
 
-class ArgumentRepairModel(FakeMessagesListChatModel):
+class ArgumentRepairModel(ScriptedChatModel):
     """从工具错误中读取字段问题，再生成完整参数。"""
 
-    errors: ClassVar[list[ToolMessage]] = []
+    errors: ClassVar[list[ToolReturnPart]] = []
 
-    def bind_tools(self, tools, *, tool_choice=None, **kwargs):
-        """允许测试模型进入正式工具编排图。"""
-        return self
-
-    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+    async def _next_response(self, messages, model_settings, model_request_parameters):
         """检查反馈能指导修正，且没有泄漏原始输入值与内部异常。"""
-        failures = [item for item in messages if isinstance(item, ToolMessage) and item.status == "error"]
+        failures = [part for part in extract_tool_returns(messages) if part.outcome != "success"]
         if failures:
             self.errors.extend(failures)
-            first = json.loads(failures[0].content)
+            first = json.loads(str(failures[0].content))
             assert first["error"] == "invalid_tool_arguments"
             assert first["retryable"] is True
             feedback = json.dumps(first, ensure_ascii=False)
             assert "unchecked_scope" in feedback and "findings" in feedback
             assert "PRIVATE-REVIEW-TEXT" not in feedback and "ValidationError" not in feedback
             if len(failures) > 1:
-                latest = json.loads(failures[-1].content)
+                latest = json.loads(str(failures[-1].content))
                 assert latest["error"] == "execution_error"
-                assert "PRIVATE-RUNTIME-DIAGNOSTIC" not in failures[-1].content
-        return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+                assert "PRIVATE-RUNTIME-DIAGNOSTIC" not in str(failures[-1].content)
+        return await super()._next_response(messages, model_settings, model_request_parameters)
 
 
 @pytest.mark.parametrize("kind", ["script", "mcp"])
@@ -203,34 +204,15 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
             }
             model = ArgumentRepairModel(
                 responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            {
-                                "name": called_name,
-                                "args": invalid,
-                                "id": "missing-fields",
-                            },
-                        ],
-                    ),
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            {
-                                "name": called_name,
-                                "args": valid,
-                                "id": "corrected-fields",
-                            },
-                        ],
-                    ),
-                    AIMessage(content="参数已修正且校验完成"),
+                    ai_tool_calls([{"name": called_name, "args": invalid, "id": "missing-fields"}]),
+                    ai_tool_calls([{"name": called_name, "args": valid, "id": "corrected-fields"}]),
+                    ai_text("参数已修正且校验完成"),
                 ],
             )
             result = await execute_text_run(
                 sessions,
                 run.id,
                 model,
-                tmp_path / "checkpoints.db",
                 resolve_tools=make_worker_tool_resolver(sessions),
                 lease_seconds=10,
                 poll_seconds=1,
@@ -296,33 +278,38 @@ def test_argument_feedback_is_bounded_and_contains_no_values() -> None:
 
 
 def test_only_argument_errors_are_recoverable() -> None:
-    """依赖、授权及外部执行错误不能被参数修正通道误吞或泄露给模型。"""
-    from langchain_core.tools import ToolException
-    from app.services.tools.execution import is_tool_argument_error, tool_argument_error_content
+    """依赖、授权及外部执行错误不能被参数修正通道误吞或泄露给模型；Pydantic 校验异常转受控 ToolArgumentsError。"""
+    from pydantic import ValidationError as PydanticValidationError
+    from app.services.tools.execution import (
+        ToolArgumentsError,
+        format_pydantic_validation_error,
+        is_tool_argument_error,
+    )
 
-    error = ToolException("PRIVATE-UPSTREAM-ERROR")
-    with pytest.raises(ToolException) as caught:
-        tool_argument_error_content(error)
-    assert caught.value is error
+    class _StrictPayload(BaseModel):
+        count: int
+        label: str
+
+    with pytest.raises(PydanticValidationError) as exc_info:
+        _StrictPayload.model_validate({"count": "PRIVATE-BAD-VALUE"})
+    formatted = format_pydantic_validation_error(exc_info.value)
+    assert isinstance(formatted, ToolArgumentsError)
+    assert isinstance(formatted, ToolFeedbackError)
+    assert is_tool_argument_error(str(formatted)) is True
+    assert "PRIVATE-BAD-VALUE" not in str(formatted)
     assert not is_tool_argument_error("not-json")
     assert not is_tool_argument_error('{"error":"upstream"}')
 
 
 # ── test_tool_error_recovery ──
 
-class _InspectingModel(FakeMessagesListChatModel):
-    """记录每轮接收到的 ToolMessage 并按剧本响应。"""
+def _make_inspecting_model(handler) -> ScriptedChatModel:
+    """记录每轮接收到的 ToolReturnPart 并按剧本响应。"""
+    return ScriptedChatModel(handler=lambda messages, _settings, _params: handler(messages))
 
-    def __init__(self, handler) -> None:
-        super().__init__(responses=[])
-        self._handler = handler
 
-    def bind_tools(self, tools, **kwargs):
-        return self
-
-    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        reply = self._handler(messages)
-        return ChatResult(generations=[ChatGeneration(message=reply)])
+class _FlakyReadArgs(BaseModel):
+    mode: str
 
 
 def test_read_tool_exceptions_return_sanitized_tool_message_for_model_recovery(tmp_path: Path) -> None:
@@ -338,7 +325,6 @@ def test_read_tool_exceptions_return_sanitized_tool_message_for_model_recovery(t
                 db.add(Admin(id=1, username="u", password="unused"))
                 run = await create_run(db, 1, input_text="尝试恢复工具异常", tool_timeout_seconds=1)
 
-            @tool
             async def flaky_read(mode: str) -> str:
                 """模拟异常、HTTP 错误、超时和最终成功。"""
                 if mode == "secret_boom":
@@ -351,32 +337,33 @@ def test_read_tool_exceptions_return_sanitized_tool_message_for_model_recovery(t
                     await asyncio.sleep(5)
                 return "final-ok"
 
+            flaky_tool = make_test_bound_tool("flaky_read", flaky_read, args_model=_FlakyReadArgs)
+
             observed: list[tuple[str, dict]] = []
 
-            def on_model(messages) -> AIMessage:
-                tool_msgs = [m for m in messages if isinstance(m, ToolMessage)]
-                step = len(tool_msgs)
+            def on_model(messages):
+                tool_parts = extract_tool_returns(messages)
+                step = len(tool_parts)
                 if step == 0:
-                    return AIMessage(content="", tool_calls=[{"id": "c1", "name": "flaky_read", "args": {"mode": "secret_boom"}}])
+                    return ai_tool_calls([{"id": "c1", "name": "flaky_read", "args": {"mode": "secret_boom"}}])
                 if step >= 4:
-                    return AIMessage(content="全部恢复完成")
-                last = tool_msgs[-1]
-                payload = json.loads(last.content)
-                observed.append((last.status, payload))
+                    return ai_text("全部恢复完成")
+                last = tool_parts[-1]
+                payload = json.loads(str(last.content))
+                observed.append((last.outcome, payload))
                 if step == 1:
-                    return AIMessage(content="", tool_calls=[{"id": "c2", "name": "flaky_read", "args": {"mode": "http_400"}}])
+                    return ai_tool_calls([{"id": "c2", "name": "flaky_read", "args": {"mode": "http_400"}}])
                 if step == 2:
-                    return AIMessage(content="", tool_calls=[{"id": "c3", "name": "flaky_read", "args": {"mode": "slow"}}])
-                return AIMessage(content="", tool_calls=[{"id": "c4", "name": "flaky_read", "args": {"mode": "ok"}}])
+                    return ai_tool_calls([{"id": "c3", "name": "flaky_read", "args": {"mode": "slow"}}])
+                return ai_tool_calls([{"id": "c4", "name": "flaky_read", "args": {"mode": "ok"}}])
 
             async def resolve_tools(_db, _run):
-                return [flaky_read], {}
+                return resolved_toolset([flaky_tool])
 
             result = await execute_text_run(
                 sessions,
                 run.id,
-                _InspectingModel(on_model),
-                tmp_path / "cp.db",
+                _make_inspecting_model(on_model),
                 resolve_tools=resolve_tools,
                 timeout_seconds=15,
                 lease_seconds=2,
@@ -384,7 +371,7 @@ def test_read_tool_exceptions_return_sanitized_tool_message_for_model_recovery(t
                 lease_watcher=make_single_run_lease_watcher,
             )
             assert result.state == RunState.COMPLETED
-            assert observed[0][0] == "error" and observed[0][1]["error"] == RunCallFailure.EXECUTION_ERROR
+            assert observed[0][0] == "failed" and observed[0][1]["error"] == RunCallFailure.EXECUTION_ERROR
             assert observed[0][1]["retryable"] is False and "secret-dsn" not in json.dumps(observed[0][1])
             assert observed[1][1]["error"] == RunCallFailure.REMOTE_ERROR and observed[1][1]["retryable"] is True
             assert "internal.local" not in json.dumps(observed[1][1]) and "secret" not in json.dumps(observed[1][1])
@@ -410,72 +397,67 @@ def test_write_tool_behavior_not_sent_vs_result_unknown_and_run_conflict(tmp_pat
                 run_unknown = await create_run(db, 1, input_text="已发送未知结果", tool_timeout_seconds=1)
                 run_timeout = await create_run(db, 1, input_text="已发送超时", tool_timeout_seconds=1)
 
-            @tool
             async def write_not_sent() -> str:
                 """调用尚未发出前在预检阶段失败。"""
                 raise ToolNotSentError("MCP 凭据未授权共享", failure_code=RunCallFailure.PERMISSION_DENIED)
 
-            @tool
             async def write_boom() -> str:
                 """远端执行失败导致结果不明。"""
                 raise RuntimeError("remote side-effect unknown")
 
-            @tool
             async def write_slow() -> str:
                 """写入请求超时导致结果不明。"""
                 await asyncio.sleep(5)
                 return "ok"
 
-            def make_write_resolver(target_tool):
+            def make_write_resolver(name: str, fn):
+                bound = make_test_bound_tool(
+                    name,
+                    fn,
+                    requires_approval=False,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.IDEMPOTENT,
+                    policy_verified=True,
+                )
+
                 async def resolve(_db, _run):
-                    spec = ToolSpec(
-                        name=target_tool.name,
-                        factory=lambda _ctx: target_tool,
-                        enabled=lambda _run: True,
-                        requires_approval=False,
-                        effect=ToolEffect.WRITE,
-                        recovery=RecoveryPolicy.IDEMPOTENT,
-                        policy_verified=True,
-                    )
-                    return [attach_tool_spec(target_tool, spec)], {}
+                    return resolved_toolset([bound])
 
                 return resolve
 
             not_sent_seen: list[tuple[str, dict]] = []
 
-            def model_not_sent(messages) -> AIMessage:
-                tool_msgs = [m for m in messages if isinstance(m, ToolMessage)]
-                if not tool_msgs:
-                    return AIMessage(content="", tool_calls=[{"id": "w1", "name": "write_not_sent", "args": {}}])
-                not_sent_seen.append((tool_msgs[-1].status, json.loads(tool_msgs[-1].content)))
-                return AIMessage(content="未写入已说明")
+            def model_not_sent(messages):
+                tool_parts = extract_tool_returns(messages)
+                if not tool_parts:
+                    return ai_tool_calls([{"id": "w1", "name": "write_not_sent", "args": {}}])
+                not_sent_seen.append((tool_parts[-1].outcome, json.loads(str(tool_parts[-1].content))))
+                return ai_text("未写入已说明")
 
             done = await execute_text_run(
                 sessions,
                 run_not_sent.id,
-                _InspectingModel(model_not_sent),
-                tmp_path / "cp1.db",
-                resolve_tools=make_write_resolver(write_not_sent),
+                _make_inspecting_model(model_not_sent),
+                resolve_tools=make_write_resolver("write_not_sent", write_not_sent),
             )
             assert done.state == RunState.COMPLETED
-            assert not_sent_seen[0][0] == "error"
+            assert not_sent_seen[0][0] == "failed"
             assert not_sent_seen[0][1]["error"] == RunCallFailure.PERMISSION_DENIED
 
             boom_turns = 0
 
-            def model_unknown(messages) -> AIMessage:
+            def model_unknown(messages):
                 nonlocal boom_turns
                 boom_turns += 1
                 if boom_turns == 1:
-                    return AIMessage(content="", tool_calls=[{"id": "w2", "name": "write_boom", "args": {}}])
+                    return ai_tool_calls([{"id": "w2", "name": "write_boom", "args": {}}])
                 raise AssertionError("result_unknown write error must abort without handing back to model")
 
             failed = await execute_text_run(
                 sessions,
                 run_unknown.id,
-                _InspectingModel(model_unknown),
-                tmp_path / "cp2.db",
-                resolve_tools=make_write_resolver(write_boom),
+                _make_inspecting_model(model_unknown),
+                resolve_tools=make_write_resolver("write_boom", write_boom),
             )
             assert failed.state == RunState.FAILED
             assert failed.failure_code == RunRuntimeFailureReason.TOOL
@@ -483,11 +465,10 @@ def test_write_tool_behavior_not_sent_vs_result_unknown_and_run_conflict(tmp_pat
             timed_out = await execute_text_run(
                 sessions,
                 run_timeout.id,
-                _InspectingModel(
-                    lambda _msgs: AIMessage(content="", tool_calls=[{"id": "w3", "name": "write_slow", "args": {}}]),
+                _make_inspecting_model(
+                    lambda _msgs: ai_tool_calls([{"id": "w3", "name": "write_slow", "args": {}}]),
                 ),
-                tmp_path / "cp3.db",
-                resolve_tools=make_write_resolver(write_slow),
+                resolve_tools=make_write_resolver("write_slow", write_slow),
             )
             assert timed_out.state == RunState.TIMED_OUT
             assert timed_out.failure_code == RunTimeoutReason.TOOL
@@ -496,12 +477,11 @@ def test_write_tool_behavior_not_sent_vs_result_unknown_and_run_conflict(tmp_pat
                 run_conflict = await create_run(db, 1, input_text="租约冲突")
             async with sessions.begin() as db:
                 claimed = await claim_run(db, run_conflict.id, lease_seconds=30)
-            class _ConflictTool:
-                name = "fixture"
 
-                async def ainvoke(self, _payload, config=None):
-                    del config
-                    raise RunConflictError("lease lost")
+            async def _raise_conflict() -> str:
+                raise RunConflictError("lease lost")
+
+            conflict_tool = make_test_bound_tool("fixture", _raise_conflict)
 
             with pytest.raises(RunConflictError):
                 await execute_governed_tool_call(
@@ -511,9 +491,9 @@ def test_write_tool_behavior_not_sent_vs_result_unknown_and_run_conflict(tmp_pat
                     lease_token=claimed.lease_token,
                     settings=AppSettings(),
                     state={},
-                    call={"name": "fixture", "id": "c-conflict", "args": {}},
-                    tools_by_name={"fixture": _ConflictTool()},
-                    tool_specs={},
+                    call=ToolCallPart(tool_name="fixture", args={}, tool_call_id="c-conflict"),
+                    tools_by_name={"fixture": conflict_tool},
+                    tool_specs={"fixture": conflict_tool.spec},
                     allowed_names=frozenset({"fixture"}),
                     deferred_tools={},
                     managed_tool_names=frozenset(),
@@ -543,22 +523,18 @@ print(json.dumps({'issue_count': len(payload['findings'])}))
 """
 
 
-class ScriptRepairModel(FakeMessagesListChatModel):
-    """确认正式 ToolMessage 带有业务修正提示。"""
+class ScriptRepairModel(ScriptedChatModel):
+    """确认正式 ToolReturnPart 带有业务修正提示。"""
 
-    def bind_tools(self, tools, *, tool_choice=None, **kwargs):
-        """保留假模型响应，由正式 worker 工具执行脚本及参数纠正。"""
-        return self
-
-    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+    async def _next_response(self, messages, model_settings, model_request_parameters):
         """检查脚本主动拒绝输入的受控反馈后返回下一条预设响应。"""
-        errors = [message for message in messages if isinstance(message, ToolMessage) and message.status == "error"]
+        errors = [part for part in extract_tool_returns(messages) if part.outcome != "success"]
         if errors:
-            feedback = json.loads(errors[-1].content)
+            feedback = json.loads(str(errors[-1].content))
             assert feedback["error"] == "script_input_rejected"
             assert feedback["retryable"] is True
             assert "summary" in feedback["message"] and "unchecked_scope" in feedback["message"]
-        return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        return await super()._next_response(messages, model_settings, model_request_parameters)
 
 
 @pytest.mark.parametrize("effect", [ToolEffect.READ, ToolEffect.WRITE])
@@ -636,34 +612,15 @@ def test_script_business_validation_can_be_repaired(tmp_path: Path, effect: Tool
             }
             model = ScriptRepairModel(
                 responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            {
-                                "name": "check_report",
-                                "args": invalid,
-                                "id": "scope-mismatch",
-                            },
-                        ],
-                    ),
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            {
-                                "name": "check_report",
-                                "args": repaired,
-                                "id": "scope-repaired",
-                            },
-                        ],
-                    ),
-                    AIMessage(content="报告校验完成"),
+                    ai_tool_calls([{"name": "check_report", "args": invalid, "id": "scope-mismatch"}]),
+                    ai_tool_calls([{"name": "check_report", "args": repaired, "id": "scope-repaired"}]),
+                    ai_text("报告校验完成"),
                 ],
             )
             result = await execute_text_run(
                 sessions,
                 run.id,
                 model,
-                tmp_path / "checkpoints.db",
                 resolve_tools=make_worker_tool_resolver(sessions),
                 lease_seconds=10,
                 poll_seconds=1,

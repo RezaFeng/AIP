@@ -4,14 +4,13 @@
 from pathlib import Path
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage
 import pytest
 
 from app.core.enums.run import RunState
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.worker.executor import dispatch_next_run
 from tests.support.ag_ui import environment, submit_agent_run
-from tests.support.models import ScriptedChatModel
+from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
 
 pytestmark = pytest.mark.e2e
 
@@ -19,9 +18,8 @@ pytestmark = pytest.mark.e2e
 def _lead_dispatch_model() -> ScriptedChatModel:
     return ScriptedChatModel(
         responses=[
-            AIMessage(
-                content="",
-                tool_calls=[
+            ai_tool_calls(
+                [
                     {
                         "id": "call-e2e-del",
                         "name": "delegate_to_agent",
@@ -35,15 +33,15 @@ def _lead_dispatch_model() -> ScriptedChatModel:
                             ]
                         },
                     }
-                ],
+                ]
             ),
-            AIMessage(content="委派已完成，已整合专员结论。"),
+            ai_text("委派已完成，已整合专员结论。"),
         ]
     )
 
 
 def _worker_specialist_model() -> ScriptedChatModel:
-    return ScriptedChatModel(responses=[AIMessage(content="专员结论：数据无异常。")])
+    return ScriptedChatModel(responses=[ai_text("专员结论：数据无异常。")])
 
 
 @pytest.mark.anyio
@@ -85,11 +83,9 @@ async def test_e2e_harness_worker_dispatch_and_delegation(tmp_path: Path):
             return spec_model if run.parent_run_id else lead_model
 
         tool_resolver = make_worker_tool_resolver(sessions)
-        checkpoint_path = tmp_path / "e2e-checkpoint.db"
         for _ in range(5):
             dispatched = await dispatch_next_run(
                 sessions,
-                checkpoint_path,
                 resolve_model=resolve_model,
                 resolve_tools=tool_resolver,
             )

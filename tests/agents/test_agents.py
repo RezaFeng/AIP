@@ -122,3 +122,84 @@ async def test_agent_crud_revisions_rollback_and_isolation(tmp_path: Path):
         )
         assert deleted.status_code == 204
         assert (await client.get(f"/api/v2/agents/{aid}", headers=owner_h)).status_code == 404
+
+
+@pytest.mark.anyio
+async def test_prompt_history_pydantic_evals_contains_summary_and_llm_judge() -> None:
+    """验证 prompt_history 集成 pydantic-evals Dataset、Contains 断言、LLMJudge 裁判与统计汇总。"""
+    from pydantic_ai.usage import RequestUsage
+    from app.services.agents.prompt_history import build_evaluation_summary, compare_samples
+    from tests.support.models import ScriptedChatModel, ai_text, extract_all_text
+
+    def _answer_handler(messages, _settings, _params):
+        prompt = extract_all_text(messages)
+        if "v2-strict" in prompt:
+            return ai_text(
+                "结论：批准方案，指标 OK-200。",
+                usage=RequestUsage(input_tokens=30, output_tokens=10),
+                provider_details={"usage_reported": True},
+            )
+        return ai_text(
+            "结论：需要再核查。",
+            usage=RequestUsage(input_tokens=20, output_tokens=8),
+            provider_details={"usage_reported": True},
+        )
+
+    def _judge_handler(messages, _settings, params):
+        prompt = extract_all_text(messages)
+        passed = "OK-200" in prompt
+        # LLMJudge uses output tool or structured JSON depending on model_request_parameters
+        if params.output_tools:
+            from pydantic_ai.messages import ModelResponse, ToolCallPart
+
+            out_tool = params.output_tools[0]
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name=out_tool.name,
+                        args={"reason": "包含目标关键词" if passed else "缺少关键结论", "pass": passed, "score": 1.0 if passed else 0.0},
+                        tool_call_id="judge-call-1",
+                    )
+                ]
+            )
+        return ai_text('{"reason": "ok", "pass": true}' if passed else '{"reason": "miss", "pass": false}')
+
+    model = ScriptedChatModel(handler=_answer_handler)
+    judge_model = ScriptedChatModel(handler=_judge_handler)
+
+    versions = [(1, "v1-loose"), (2, "v2-strict")]
+    samples = [
+        {"question": "请核验并输出状态码", "expected_contains": "OK-200"},
+        {"question": "请给出开放评审意见", "expected_contains": None},
+    ]
+    evaluated = await compare_samples(
+        model,
+        versions,
+        timeout=10.0,
+        samples=samples,
+        judge_model=judge_model,
+        judge_rubric="必须给出明确批准结论",
+    )
+    assert len(evaluated) == 2
+
+    # Sample 1: Contains evaluator determines automatic_pass
+    s1_by_ver = {ans["version"]: ans for ans in evaluated[0]["answers"]}
+    assert s1_by_ver[1]["automatic_pass"] is False
+    assert s1_by_ver[2]["automatic_pass"] is True
+    assert s1_by_ver[2]["evaluations"]["expected_contains"]["value"] is True
+    assert s1_by_ver[2]["total_tokens"] == 40
+
+    # Sample 2: No expected_contains -> LLMJudge evaluator populates automatic_pass
+    s2_by_ver = {ans["version"]: ans for ans in evaluated[1]["answers"]}
+    assert s2_by_ver[1]["automatic_pass"] is False
+    assert s2_by_ver[2]["automatic_pass"] is True
+
+    summary = build_evaluation_summary(evaluated, versions)
+    assert summary["framework"] == "pydantic-evals"
+    assert summary["sample_count"] == 2
+    assert summary["versions"]["1"]["passed"] == 0
+    assert summary["versions"]["1"]["failed"] == 2
+    assert summary["versions"]["1"]["pass_rate"] == 0.0
+    assert summary["versions"]["2"]["passed"] == 2
+    assert summary["versions"]["2"]["failed"] == 0
+    assert summary["versions"]["2"]["pass_rate"] == 1.0

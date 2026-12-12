@@ -7,7 +7,9 @@ import time
 
 import httpx
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
+from pydantic_ai.direct import model_request, model_request_stream
+from pydantic_ai.messages import ModelResponse, PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta
+from pydantic_ai.usage import RequestUsage
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.model import ProviderKind
@@ -30,6 +32,7 @@ from app.services.providers.gateway import (
     reported_detailed_usage,
 )
 from app.services.providers.resilience import get_resilience_registry, reset_resilience_state
+from tests.support.models import user_msg
 
 
 def _target(model_id: int, provider_id: int, base_url: str, *, context_window: int | None = None, max_concurrency: int | None = None) -> ModelTarget:
@@ -193,8 +196,8 @@ def test_runtime_fallback_chain_failover_cooldown_skip_and_context_window(monkey
                 _target(302, 32, "http://10.0.0.2/v1", context_window=131072),
             ],
         )
-        reply = await chat.ainvoke([HumanMessage(content="hello")])
-        assert reply.content == "来自备选模型"
+        reply = await model_request(chat, [user_msg("hello")])
+        assert reply.text == "来自备选模型"
         details = reported_detailed_usage(reply)
         assert details["served_model_id"] == 302
         assert details["served_provider_id"] == 32
@@ -202,8 +205,8 @@ def test_runtime_fallback_chain_failover_cooldown_skip_and_context_window(monkey
 
         # 2. 主模型 301 已冷却时，第二次请求以 0ms 直接跳过 301 命中 302
         calls.clear()
-        reply2 = await chat.ainvoke([HumanMessage(content="hello again")])
-        assert reply2.content == "来自备选模型"
+        reply2 = await model_request(chat, [user_msg("hello again")])
+        assert reply2.text == "来自备选模型"
         assert len(calls) == 1 and "10.0.0.2" in calls[0]
 
         # 3. ContextOverflowError：只有后继备选模型 context_window 更大时才切换，否则立即抛出
@@ -216,8 +219,8 @@ def test_runtime_fallback_chain_failover_cooldown_skip_and_context_window(monkey
                 _target(304, 34, "http://10.0.0.4/v1", context_window=131072),
             ],
         )
-        reply3 = await overflow_chat_expand.ainvoke([HumanMessage(content="long")])
-        assert reply3.content == "来自备选模型"
+        reply3 = await model_request(overflow_chat_expand, [user_msg("long")])
+        assert reply3.text == "来自备选模型"
         assert reported_detailed_usage(reply3)["served_model_id"] == 304
 
         overflow_chat_same = build_chat_model(
@@ -229,7 +232,7 @@ def test_runtime_fallback_chain_failover_cooldown_skip_and_context_window(monkey
             ],
         )
         with pytest.raises(ProviderContextOverflowError):
-            await overflow_chat_same.ainvoke([HumanMessage(content="still too long")])
+            await model_request(overflow_chat_same, [user_msg("still too long")])
 
         await mock_client.aclose()
 
@@ -263,10 +266,14 @@ def test_no_failover_after_first_stream_chunk_emitted(monkeypatch: pytest.Monkey
             targets=[_target(302, 32, "http://10.0.0.1/v1"), _target(309, 39, "http://10.0.0.2/v1")],
         )
 
-        chunks = []
+        chunks: list[str] = []
         with pytest.raises(ProviderTimeoutError):
-            async for chunk in chat.astream([HumanMessage(content="hi")]):
-                chunks.append(chunk.content)
+            async with model_request_stream(chat, [user_msg("hi")]) as stream:
+                async for event in stream:
+                    if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart) and event.part.content:
+                        chunks.append(event.part.content)
+                    elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta) and event.delta.content_delta:
+                        chunks.append(event.delta.content_delta)
         await mock_client.aclose()
 
         assert "".join(chunks) == "partial"
@@ -281,21 +288,21 @@ def test_invoke_with_provider_retry_and_detailed_usage(tmp_path) -> None:
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         attempts = 0
 
-        async def flaky_invoke() -> AIMessage:
+        async def flaky_invoke(mark_data_received) -> ModelResponse:
             nonlocal attempts
             attempts += 1
             if attempts == 1:
                 raise ProviderStatusError(503, headers={"Retry-After": "0.01"})
-            return AIMessage(
-                content="done",
-                usage_metadata={
-                    "input_tokens": 200,
-                    "output_tokens": 50,
-                    "total_tokens": 250,
-                    "input_token_details": {"cache_read": 150},
-                    "output_token_details": {"reasoning": 20},
-                },
-                response_metadata={"ttft_ms": 88, "served_model_id": 77, "served_provider_id": 9},
+            mark_data_received()
+            return ModelResponse(
+                parts=[TextPart(content="done")],
+                usage=RequestUsage(
+                    input_tokens=200,
+                    output_tokens=50,
+                    cache_read_tokens=150,
+                    output_reasoning_tokens=20,
+                ),
+                provider_details={"ttft_ms": 88, "served_model_id": 77, "served_provider_id": 9, "usage_reported": True},
             )
 
         result = await invoke_with_provider_retry(
@@ -306,7 +313,7 @@ def test_invoke_with_provider_retry_and_detailed_usage(tmp_path) -> None:
         )
         await engine.dispose()
 
-        assert result.content == "done"
+        assert result.text == "done"
         assert attempts == 2
         details = reported_detailed_usage(result)
         assert details["ttft_ms"] == 88
@@ -366,7 +373,7 @@ def test_strict_4xx_failover_401_403_404_cooldown_and_no_double_retry(tmp_path, 
             targets=[_target(501, 51, "http://10.0.1.1/v1"), _target(504, 54, "http://10.0.1.4/v1")],
         )
         with pytest.raises(ProviderStatusError) as exc_400:
-            await bad_req_chat.ainvoke([HumanMessage(content="bad")])
+            await model_request(bad_req_chat, [user_msg("bad")])
         assert exc_400.value.status_code == 400
         assert calls == ["http://10.0.1.1/v1/chat/completions"]
 
@@ -377,14 +384,14 @@ def test_strict_4xx_failover_401_403_404_cooldown_and_no_double_retry(tmp_path, 
             prov,
             targets=[_target(502, 52, "http://10.0.1.2/v1"), _target(504, 54, "http://10.0.1.4/v1")],
         )
-        res = await auth_fail_chat.ainvoke([HumanMessage(content="auth")])
-        assert res.content == "ok"
+        res = await model_request(auth_fail_chat, [user_msg("auth")])
+        assert res.text == "ok"
         assert get_resilience_registry().is_cooling(502) is True
         assert get_resilience_registry().cooldown_remaining(502) > 25.0
 
         calls.clear()
-        res2 = await auth_fail_chat.ainvoke([HumanMessage(content="auth again")])
-        assert res2.content == "ok"
+        res2 = await model_request(auth_fail_chat, [user_msg("auth again")])
+        assert res2.text == "ok"
         assert calls == ["http://10.0.1.4/v1/chat/completions"]
 
         # 3. 备选链全败时，invoke_with_provider_retry 不二次重放整条备选链（总调用次数仅等于链路长度，无 2x2 放大）
@@ -396,7 +403,7 @@ def test_strict_4xx_failover_401_403_404_cooldown_and_no_double_retry(tmp_path, 
         )
         with pytest.raises(ProviderStatusError):
             await invoke_with_provider_retry(
-                lambda: chain_all_fail.ainvoke([HumanMessage(content="double-retry-check")]),
+                lambda _mark: model_request(chain_all_fail, [user_msg("double-retry-check")]),
                 sessions,
                 max_retries=2,
                 retry_delay_seconds=0.01,
@@ -423,7 +430,7 @@ def test_aborted_half_open_probe_restores_window_and_redis_mget_sync(monkeypatch
         now[0] += 11.0
         assert await registry.check_circuit(77) is True
         # 探活未得出上游健康结论即中止，释放后不应留下 20s 冷却锁
-        registry.release_probe(77)
+        await registry.release_probe(77)
         assert registry.is_cooling(77) is False
         assert await registry.check_circuit(77) is True
         await registry.record_success(77, is_probe=True)
@@ -485,5 +492,77 @@ def test_aborted_half_open_probe_restores_window_and_redis_mget_sync(monkeypatch
         assert tok is not None
         assert registered_scripts == 1
         await registry.release_concurrency_slot(700, tok, redis_enabled=True)
+
+    asyncio.run(scenario())
+
+
+def test_redis_half_open_probe_mutex_across_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证多 Worker 模式下通过 Redis SET NX EX 互斥仅放行单个半开探活请求，并在中止/成功时释放锁。"""
+    import app.services.providers.resilience as resilience_mod
+    from app.services.providers.resilience import ModelResilienceRegistry
+
+    async def scenario() -> None:
+        now = [3000.0]
+        monkeypatch.setattr(time, "monotonic", lambda: now[0])
+        kv: dict[str, str] = {}
+        set_calls: list[tuple[str, bool, int | None]] = []
+
+        class _FakeProbeRedis:
+            async def mget(self, keys: list[str]) -> list[str | None]:
+                return [kv.get(k) for k in keys]
+
+            async def setex(self, key: str, _ttl: int, value: str) -> bool:
+                kv[key] = value
+                return True
+
+            async def set(self, key: str, value: str, *, nx: bool = False, ex: int | None = None) -> bool:
+                set_calls.append((key, nx, ex))
+                if nx and key in kv:
+                    return False
+                kv[key] = value
+                return True
+
+            async def delete(self, key: str) -> int:
+                return 1 if kv.pop(key, None) is not None else 0
+
+        fake_redis = _FakeProbeRedis()
+
+        async def _fake_pool() -> _FakeProbeRedis:
+            return fake_redis
+
+        monkeypatch.setattr(resilience_mod, "get_redis_pool", _fake_pool)
+
+        worker_a = ModelResilienceRegistry()
+        worker_b = ModelResilienceRegistry()
+
+        # 两个 Worker 均感知模型 42 进入 10s 冷却
+        await worker_a.open_cooldown(42, 503, 10.0, redis_enabled=True)
+        await worker_b.open_cooldown(42, 503, 10.0, redis_enabled=True)
+
+        # 冷却到期，清除冷却键模拟 TTL 到期
+        now[0] += 11.0
+        kv.pop("ypoint:model:cooldown:42", None)
+
+        # Worker A 抢到 Redis SET NX EX 半开探活互斥锁
+        assert await worker_a.check_circuit(42, redis_enabled=True) is True
+        assert "ypoint:model:probe:42" in kv
+        assert set_calls[-1][0] == "ypoint:model:probe:42"
+        assert set_calls[-1][1] is True
+        assert (set_calls[-1][2] or 0) >= 1
+
+        # Worker B 尝试进入半开探活时被 Redis NX 互斥拦截
+        with pytest.raises(ModelCircuitOpenError):
+            await worker_b.check_circuit(42, redis_enabled=True)
+
+        # Worker A 探活中止归还锁后，Worker B 可以立刻接棒探活
+        await worker_a.release_probe(42, redis_enabled=True)
+        assert "ypoint:model:probe:42" not in kv
+        assert await worker_b.check_circuit(42, redis_enabled=True) is True
+        assert "ypoint:model:probe:42" in kv
+
+        # Worker B 探活成功，清理 probe 与 cooldown 键
+        await worker_b.record_success(42, is_probe=True, redis_enabled=True)
+        assert "ypoint:model:probe:42" not in kv
+        assert worker_b.is_cooling(42) is False
 
     asyncio.run(scenario())

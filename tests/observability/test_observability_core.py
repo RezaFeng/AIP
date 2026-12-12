@@ -6,7 +6,15 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from pydantic_ai.messages import (
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -15,20 +23,16 @@ from app.core.custom_exception import CustomException
 from app.core.enums.observability import SpanKind, SpanStatus
 from app.core.enums.run import RunState
 from app.core.enums.tool import ToolInvocationState
-from app.core.settings import ObservabilitySettings, RunRuntimeSettings
+from app.core.settings import ObservabilitySettings
 import app.models  # noqa: F401
 from app.models.auth import AuditEvent
 from app.models.base import Base
 from app.models.observability import AgentRunSpan
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun
+from app.models.run import RunStepSnapshot
 from app.models.session import AgentSession
 from app.models.tool import ToolInvocation
-from app.services.harness.graph import (
-    build_readonly_checkpoint_graph,
-    fork_checkpoint_state,
-    open_async_checkpointer,
-)
+from app.services.harness.loop import fork_checkpoint_state
 from app.services.observability.otel import OtelRunTraceObserver
 from app.services.observability.recorder import (
     OBSERVABILITY_DB_OBSERVER_NAME,
@@ -395,6 +399,7 @@ def test_otel_observer_noop_and_plugin_registration(tmp_path: Path) -> None:
             assert exported[0]["context"]["trace_id"] == int(tid, 16)
             assert exported[0]["context"]["span_id"] == int(sid, 16)
             assert exported[0]["parent"]["span_id"] == int(psid, 16)
+            assert exported[0]["parent"]["is_remote"] is True
 
             register_observability_plugins(sessions, settings=ObservabilitySettings(enabled=True))
             register_observability_plugins(sessions, settings=ObservabilitySettings(enabled=False))
@@ -402,6 +407,152 @@ def test_otel_observer_noop_and_plugin_registration(tmp_path: Path) -> None:
             unregister_run_trace_observer(OBSERVABILITY_OTEL_OBSERVER_NAME)
         finally:
             await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_otel_observer_preserves_w3c_parent_span_linkage_with_real_sdk() -> None:
+    """使用真实 opentelemetry-sdk 校验父子 Span 的 W3C trace_id/span_id/parent.span_id 完整链路与非法 ID 防护。"""
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.sdk.util.instrumentation import InstrumentationScope
+    from opentelemetry.trace import SpanContext, SpanKind as OtelSpanKind, Status, StatusCode, TraceFlags
+
+    async def scenario() -> None:
+        obs = OtelRunTraceObserver(ObservabilitySettings(enabled=True, otlp_endpoint=""))
+        assert obs.is_enabled is False
+
+        exported: list[ReadableSpan] = []
+
+        class _CapturingProcessor:
+            def on_end(self, span: ReadableSpan) -> None:
+                exported.append(span)
+
+            def force_flush(self) -> bool:
+                return True
+
+            def shutdown(self) -> None:
+                return None
+
+        obs._processor = _CapturingProcessor()
+        obs._resource = Resource.create({"service.name": "y-point-test"})
+        obs._scope = InstrumentationScope("y-point.observability")
+        obs._readable_span_cls = ReadableSpan
+        obs._span_context_cls = SpanContext
+        obs._trace_flags_cls = TraceFlags
+        obs._span_kind_internal = OtelSpanKind.INTERNAL
+        obs._status_cls = Status
+        obs._status_code_cls = StatusCode
+        assert obs.is_enabled is True
+
+        tid = "0af7651916cd43dd8448eb211c80319c"
+        root_sid = "1111111111111111"
+        child_sid = "2222222222222222"
+        instant_sid = "3333333333333333"
+
+        # 1. Root span (no parent)
+        await obs.on_span_start(
+            TraceSpanStart(
+                id="rec-root",
+                trace_id=tid,
+                span_id=root_sid,
+                parent_span_id=None,
+                run_id="run-w3c",
+                owner_id=1,
+                span_kind=SpanKind.RUN.value,
+                name="agent.run",
+                started_at_ms=1000,
+            )
+        )
+        # 2. Child model span linked to root_sid
+        await obs.on_span_start(
+            TraceSpanStart(
+                id="rec-child",
+                trace_id=tid,
+                span_id=child_sid,
+                parent_span_id=root_sid,
+                run_id="run-w3c",
+                owner_id=1,
+                span_kind=SpanKind.MODEL.value,
+                name="model.step.1",
+                step_index=1,
+                started_at_ms=1100,
+            )
+        )
+        await obs.on_span_end(
+            TraceSpanEnd(
+                id="rec-child",
+                run_id="run-w3c",
+                status=SpanStatus.OK.value,
+                ended_at_ms=1350,
+                input_tokens=40,
+                output_tokens=10,
+                total_tokens=50,
+            )
+        )
+        # 3. Instant span linked to child_sid
+        await obs.on_instant_span(
+            TraceSpanStart(
+                id="rec-instant",
+                trace_id=tid,
+                span_id=instant_sid,
+                parent_span_id=child_sid,
+                run_id="run-w3c",
+                owner_id=1,
+                span_kind=SpanKind.GUARD.value,
+                name="guard.doom_loop",
+                started_at_ms=1360,
+            ),
+            status=SpanStatus.ERROR.value,
+            failure_code="doom_loop_detected",
+        )
+        await obs.on_span_end(
+            TraceSpanEnd(
+                id="rec-root",
+                run_id="run-w3c",
+                status=SpanStatus.OK.value,
+                ended_at_ms=1500,
+            )
+        )
+        # 4. Invalid/zero IDs must be safely ignored (not crash or emit bogus span)
+        await obs.on_instant_span(
+            TraceSpanStart(
+                id="rec-invalid",
+                trace_id="0" * 32,
+                span_id="not-hex",
+                parent_span_id=root_sid,
+                run_id="run-w3c",
+                owner_id=1,
+                span_kind=SpanKind.GUARD.value,
+                name="guard.invalid",
+                started_at_ms=1501,
+            ),
+            status=SpanStatus.OK.value,
+        )
+
+        assert len(exported) == 3
+        by_name = {span.name: span for span in exported}
+        root_span = by_name["agent.run"]
+        child_span = by_name["model.step.1"]
+        instant_span = by_name["guard.doom_loop"]
+
+        assert root_span.context.trace_id == int(tid, 16)
+        assert root_span.context.span_id == int(root_sid, 16)
+        assert root_span.parent is None
+
+        assert child_span.context.trace_id == int(tid, 16)
+        assert child_span.context.span_id == int(child_sid, 16)
+        assert child_span.parent is not None
+        assert child_span.parent.trace_id == int(tid, 16)
+        assert child_span.parent.span_id == int(root_sid, 16)
+        assert child_span.parent.is_remote is True
+
+        assert instant_span.parent is not None
+        assert instant_span.parent.span_id == int(child_sid, 16)
+        assert instant_span.status.status_code == StatusCode.ERROR
+
+        await obs.shutdown()
+        assert obs.is_enabled is False
 
     asyncio.run(scenario())
 
@@ -424,67 +575,76 @@ def test_trace_id_inheritance_on_child_runs(tmp_path: Path) -> None:
 def test_fork_checkpoint_state_intermediate_and_step_fork(tmp_path: Path) -> None:
     async def scenario() -> None:
         sessions, engine = await _make_session_factory(tmp_path)
-        cp_path = tmp_path / "checkpoints.sqlite"
-        run_settings = RunRuntimeSettings(checkpoint_backend="sqlite", checkpoint_sqlite_path=cp_path)
         try:
             source_thread_id = str(uuid4())
             source_run_id = str(uuid4())
-            # Seed a non-terminal checkpoint where model emitted a tool_call (so next=("action",))
-            async with open_async_checkpointer(cp_path, settings=run_settings) as saver:
-                graph = build_readonly_checkpoint_graph(saver)
-                cfg = {
-                    "configurable": {"thread_id": source_thread_id},
-                    "metadata": {"run_id": source_run_id},
-                }
-                # Seed step 1: user message + AI answer + mixed control+action tool calls with only control answered
-                updated = await graph.aupdate_state(
-                    cfg,
-                    {
-                        "messages": [
-                            HumanMessage(content="analyze sales"),
-                            AIMessage(content="First step summary"),
-                            AIMessage(
-                                content="",
-                                tool_calls=[
-                                    {"id": "call_ctrl", "name": "update_task_list", "args": {}},
-                                    {"id": "call_act", "name": "calc", "args": {"x": 1}},
-                                ],
-                            ),
-                            ToolMessage(content="tasks updated", tool_call_id="call_ctrl", name="update_task_list"),
-                        ],
-                        "summary": "prior summary",
-                        "active_skill_state": {"run_id": source_run_id, "allowed_tools": None},
-                        "deferred_tool_selection": {"run_id": source_run_id, "names": []},
-                    },
-                    as_node="action",
+            step_cp_id = str(uuid4())
+            # Seed a non-terminal RunStepSnapshot where model emitted mixed control+action calls with only control answered
+            intermediate_messages = [
+                ModelRequest(parts=[UserPromptPart(content="analyze sales")]),
+                ModelResponse(parts=[TextPart(content="First step summary")]),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(tool_name="update_task_list", args={}, tool_call_id="call_ctrl"),
+                        ToolCallPart(tool_name="calc", args={"x": 1}, tool_call_id="call_act"),
+                    ]
+                ),
+                ModelRequest(
+                    parts=[ToolReturnPart(tool_name="update_task_list", content="tasks updated", tool_call_id="call_ctrl")]
+                ),
+            ]
+            async with sessions.begin() as db:
+                db.add(
+                    RunStepSnapshot(
+                        id=step_cp_id,
+                        thread_id=source_thread_id,
+                        run_id=source_run_id,
+                        owner_id=1,
+                        node_name="control",
+                        step_index=1,
+                        messages_json=ModelMessagesTypeAdapter.dump_json(intermediate_messages).decode("utf-8"),
+                        state_json={
+                            "summary": "prior summary",
+                            "active_skill_state": {"run_id": source_run_id, "allowed_tools": None},
+                            "deferred_tool_selection": {"run_id": source_run_id, "names": []},
+                        },
+                    )
                 )
-                step_cp_id = updated["configurable"]["checkpoint_id"]
 
-            # Default allow_intermediate=False rejects non-terminal checkpoint (next=("model",))
-            with pytest.raises(ValueError):
-                await fork_checkpoint_state(
+            # Default allow_intermediate=False rejects non-terminal snapshot (node_name != "completed")
+            async with sessions.begin() as db:
+                with pytest.raises(ValueError):
+                    await fork_checkpoint_state(
+                        db,
+                        source_thread_id,
+                        step_cp_id,
+                        str(uuid4()),
+                        expected_run_id=source_run_id,
+                    )
+
+            # allow_intermediate=True clones cleanly and drops trailing incomplete tool-calling ModelResponse
+            new_thread_id = str(uuid4())
+            async with sessions.begin() as db:
+                seeded_cp, forked_msgs = await fork_checkpoint_state(
+                    db,
                     source_thread_id,
                     step_cp_id,
-                    str(uuid4()),
+                    new_thread_id,
                     expected_run_id=source_run_id,
-                    settings=run_settings,
+                    allow_intermediate=True,
                 )
-
-            # allow_intermediate=True clones cleanly and drops trailing incomplete tool-calling AIMessage
-            new_thread_id = str(uuid4())
-            seeded_cp, forked_msgs = await fork_checkpoint_state(
-                source_thread_id,
-                step_cp_id,
-                new_thread_id,
-                expected_run_id=source_run_id,
-                allow_intermediate=True,
-                settings=run_settings,
-            )
             assert seeded_cp is not None
             assert len(forked_msgs) == 2
-            assert isinstance(forked_msgs[-1], AIMessage)
-            assert forked_msgs[-1].content == "First step summary"
+            assert isinstance(forked_msgs[-1], ModelResponse)
+            assert forked_msgs[-1].text == "First step summary"
             assert not forked_msgs[-1].tool_calls
+
+            # Verify cloned snapshot row exists in RunStepSnapshot under new_thread_id
+            async with sessions() as db:
+                cloned = await db.get(RunStepSnapshot, seeded_cp)
+                assert cloned is not None
+                assert cloned.thread_id == new_thread_id
+                assert cloned.state_json.get("summary") == "prior summary"
 
             # Now test fork_run_step_to_session end-to-end
             async with sessions.begin() as db:
@@ -534,28 +694,33 @@ def test_fork_checkpoint_state_intermediate_and_step_fork(tmp_path: Path) -> Non
                     agent_max_output_tokens=1024,
                     input_text="analyze sales",
                 )
-                # Align checkpoint metadata run_id with actual run.id
                 source_run_id = run.id
                 run.state = RunState.COMPLETED
 
-            async with open_async_checkpointer(cp_path, settings=run_settings) as saver:
-                graph = build_readonly_checkpoint_graph(saver)
-                updated2 = await graph.aupdate_state(
-                    {"configurable": {"thread_id": source_thread_id}, "metadata": {"run_id": source_run_id}},
-                    {
-                        "messages": [
-                            HumanMessage(content="analyze sales"),
-                            AIMessage(content="Step 1 partial answer"),
-                            ToolMessage(content="tool ok", tool_call_id="call_1", name="calc"),
-                            AIMessage(content="Step 2 clean answer"),
-                        ],
-                        "summary": "",
-                        "active_skill_state": {},
-                        "deferred_tool_selection": {},
-                    },
-                    as_node="action",
+                step_cp_id_2 = str(uuid4())
+                step2_messages = [
+                    ModelRequest(parts=[UserPromptPart(content="analyze sales")]),
+                    ModelResponse(
+                        parts=[
+                            TextPart(content="Step 1 partial answer"),
+                            ToolCallPart(tool_name="calc", args={"x": 1}, tool_call_id="call_1"),
+                        ]
+                    ),
+                    ModelRequest(parts=[ToolReturnPart(tool_name="calc", content="tool ok", tool_call_id="call_1")]),
+                    ModelResponse(parts=[TextPart(content="Step 2 clean answer")]),
+                ]
+                db.add(
+                    RunStepSnapshot(
+                        id=step_cp_id_2,
+                        thread_id=source_thread_id,
+                        run_id=source_run_id,
+                        owner_id=1,
+                        node_name="action",
+                        step_index=2,
+                        messages_json=ModelMessagesTypeAdapter.dump_json(step2_messages).decode("utf-8"),
+                        state_json={"summary": "", "active_skill_state": {}, "deferred_tool_selection": {}},
+                    )
                 )
-                step_cp_id_2 = updated2["configurable"]["checkpoint_id"]
 
             # Non-owner is rejected with 404
             async with sessions() as db:
@@ -566,7 +731,6 @@ def test_fork_checkpoint_state_intermediate_and_step_fork(tmp_path: Path) -> Non
                         step_cp_id_2,
                         "idem-1",
                         owner_id=999,
-                        run_settings=run_settings,
                     )
                 assert exc_info.value.status_code == 404
 
@@ -579,7 +743,6 @@ def test_fork_checkpoint_state_intermediate_and_step_fork(tmp_path: Path) -> Non
                     "idem-step-1",
                     owner_id=1,
                     step_label="Step 2",
-                    run_settings=run_settings,
                 )
                 assert created is True
                 assert branch_out.source_run_id == source_run_id
@@ -592,7 +755,6 @@ def test_fork_checkpoint_state_intermediate_and_step_fork(tmp_path: Path) -> Non
                     "idem-step-1",
                     owner_id=1,
                     step_label="Step 2",
-                    run_settings=run_settings,
                 )
                 assert created_again is False
                 assert branch_again.id == branch_out.id
@@ -623,7 +785,6 @@ def test_fork_checkpoint_state_intermediate_and_step_fork(tmp_path: Path) -> Non
                         step_cp_id_2,
                         "idem-step-2",
                         owner_id=1,
-                        run_settings=run_settings,
                     )
                 assert exc_info.value.status_code == 409
         finally:

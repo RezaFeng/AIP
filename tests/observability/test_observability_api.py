@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage, HumanMessage
+from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, TextPart, UserPromptPart
 import pytest
 
 from app.core.config import get_config
@@ -16,20 +16,14 @@ from app.core.enums.run import InterruptKind, InterruptState, RunEventType, RunS
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
 from app.models.observability import AgentRunSpan
-from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, RunInterrupt, RunStepSnapshot
 from app.models.session import AgentSession
-from app.services.harness.graph import build_readonly_checkpoint_graph, open_async_checkpointer
 from app.services.observability.spec import REDACTED_PLACEHOLDER
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 
-async def _seed_observability_fixture(
-    sessions,
-    *,
-    cp_path: Path,
-    run_settings,
-) -> dict[str, object]:
-    """写入 user(id=2) 与 admin(id=1) 的运行、子代理、Span、事件、中断与可分叉检查点。"""
+async def _seed_observability_fixture(sessions) -> dict[str, object]:
+    """写入 user(id=2) 与 admin(id=1) 的运行、子代理、Span、事件、中断与可分叉单库快照。"""
     now = shanghai_now(naive=True)
     now_ms = int(shanghai_now().timestamp() * 1000)
 
@@ -49,28 +43,28 @@ async def _seed_observability_fixture(
     admin_run_id = str(uuid4())
     admin_trace_id = uuid4().hex
 
-    # 先写入真实 LangGraph 检查点，确保步骤分叉端到端可克隆
-    async with open_async_checkpointer(cp_path, settings=run_settings) as saver:
-        graph = build_readonly_checkpoint_graph(saver)
-        updated = await graph.aupdate_state(
-            {"configurable": {"thread_id": user_thread_id}, "metadata": {"run_id": user_run_id}},
-            {
-                "messages": [
-                    HumanMessage(content=user_secret_prompt),
-                    AIMessage(content="步骤一中间分析结论"),
-                ],
-                "summary": "",
-                "active_skill_state": {},
-                "deferred_tool_selection": {},
-            },
-            as_node="action",
-        )
-        forkable_cp_id = updated["configurable"]["checkpoint_id"]
-
+    forkable_cp_id = str(uuid4())
     forkable_span_id = str(uuid4())
     non_forkable_span_id = str(uuid4())
 
     async with sessions.begin() as db:
+        db.add(
+            RunStepSnapshot(
+                id=forkable_cp_id,
+                thread_id=user_thread_id,
+                run_id=user_run_id,
+                owner_id=2,
+                node_name="action",
+                step_index=1,
+                messages_json=ModelMessagesTypeAdapter.dump_json(
+                    [
+                        ModelRequest(parts=[UserPromptPart(content=user_secret_prompt)]),
+                        ModelResponse(parts=[TextPart(content="步骤一中间分析结论")]),
+                    ]
+                ).decode("utf-8"),
+                state_json={"summary": "", "active_skill_state": {}, "deferred_tool_selection": {}},
+            )
+        )
         user_agent = AgentConfig(
             name=user_secret_agent_name,
             description="用户私有财务分析智能体",
@@ -460,13 +454,8 @@ async def _seed_observability_fixture(
     }
 
 
-def test_observability_owner_workflow_and_step_fork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_observability_owner_workflow_and_step_fork(tmp_path: Path) -> None:
     """所有者可检索追踪、回放主子轨迹、导出脱敏 JSONL、提取评测样本及幂等分叉步骤检查点。"""
-    cp_path = tmp_path / "checkpoints.sqlite"
-    cfg = get_config()
-    monkeypatch.setattr(cfg, "CHECKPOINT_BACKEND", "sqlite")
-    monkeypatch.setattr(cfg, "CHECKPOINT_SQLITE_PATH", cp_path)
-    run_settings = cfg.to_run_runtime_settings()
 
     async def scenario() -> None:
         async with v2_test_env(
@@ -477,7 +466,7 @@ def test_observability_owner_workflow_and_step_fork(tmp_path: Path, monkeypatch:
             ),
             seed_default_model=True,
         ) as env:
-            seeded = await _seed_observability_fixture(env.sessions, cp_path=cp_path, run_settings=run_settings)
+            seeded = await _seed_observability_fixture(env.sessions)
             alice_headers = env.auth("alice")
             run_id = str(seeded["user_run_id"])
             sub_run_id = str(seeded["user_sub_run_id"])
@@ -605,12 +594,8 @@ def test_observability_owner_workflow_and_step_fork(tmp_path: Path, monkeypatch:
 
 def test_observability_privacy_redline_and_overview_rbac(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """隐私红线：管理员不得读取他人轨迹/导出/分叉/评测；全局概览仅管理员可见且严格匿名化。"""
-    cp_path = tmp_path / "checkpoints_privacy.sqlite"
     cfg = get_config()
-    monkeypatch.setattr(cfg, "CHECKPOINT_BACKEND", "sqlite")
-    monkeypatch.setattr(cfg, "CHECKPOINT_SQLITE_PATH", cp_path)
     monkeypatch.setattr(cfg, "OBSERVABILITY_OTLP_ENDPOINT", "")
-    run_settings = cfg.to_run_runtime_settings()
 
     async def scenario() -> None:
         async with v2_test_env(
@@ -621,7 +606,7 @@ def test_observability_privacy_redline_and_overview_rbac(tmp_path: Path, monkeyp
             ),
             seed_default_model=True,
         ) as env:
-            seeded = await _seed_observability_fixture(env.sessions, cp_path=cp_path, run_settings=run_settings)
+            seeded = await _seed_observability_fixture(env.sessions)
             admin_headers = env.auth("admin")
             alice_headers = env.auth("alice")
             alice_run_id = str(seeded["user_run_id"])

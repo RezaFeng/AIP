@@ -3,9 +3,9 @@
 
 import json
 import re
-from langchain_core.messages import HumanMessage, SystemMessage
+from pydantic_ai.messages import ModelRequest, SystemPromptPart, UserPromptPart
 from app.services.harness.context import ATTACHMENT_MARKER, estimate_context_budget
-from app.services.harness.graph import RuntimeRunConfig
+from app.services.harness.loop import RuntimeRunConfig
 from app.services.harness.prompts import UntrustedDocument, build_system_prompt, wrap_untrusted_documents
 
 
@@ -53,10 +53,10 @@ def test_wrap_untrusted_documents_escapes_spoofed_boundary_and_encodes_metadata(
 
 def test_estimate_context_budget_accounts_separate_attachment_message() -> None:
     """独立封装的附件消息仍准确计入 attachments 占用而非 history。"""
-    attachment_msg = HumanMessage(
-        content=f"{ATTACHMENT_MARKER}<<<UNTRUSTED_DATA:abcd1234>>>\n正文附件内容\n<<<END_UNTRUSTED_DATA:abcd1234>>>",
+    attachment_msg = ModelRequest(
+        parts=[UserPromptPart(content=f"{ATTACHMENT_MARKER}<<<UNTRUSTED_DATA:abcd1234>>>\n正文附件内容\n<<<END_UNTRUSTED_DATA:abcd1234>>>")],
     )
-    user_msg = HumanMessage(content="请总结附件要点")
+    user_msg = ModelRequest(parts=[UserPromptPart(content="请总结附件要点")])
     budget = estimate_context_budget(
         [attachment_msg, user_msg],
         None,
@@ -117,9 +117,10 @@ def test_build_system_prompt_keeps_static_prefix_invariant() -> None:
     assert "规则B。" in prompt_a
 
 
-def test_context_budget_ignores_cache_control_metadata_on_system_blocks() -> None:
-    plain = SystemMessage(content="静态系统提示，hello world")
-    cached = SystemMessage(content=[{"type": "text", "text": "静态系统提示，hello world", "cache_control": {"type": "ephemeral"}}])
-    plain_budget = estimate_context_budget([HumanMessage(content="hi")], plain, [], context_window=8192, output_reserve=1024, input_limit=6000)
-    cached_budget = estimate_context_budget([HumanMessage(content="hi")], cached, [], context_window=8192, output_reserve=1024, input_limit=6000)
-    assert plain_budget["components"]["system"] == cached_budget["components"]["system"]
+def test_context_budget_accounts_system_prompt_equivalently() -> None:
+    plain_text = "静态系统提示，hello world"
+    system_msg = ModelRequest(parts=[SystemPromptPart(content=plain_text)])
+    user_req = ModelRequest(parts=[UserPromptPart(content="hi")])
+    str_budget = estimate_context_budget([user_req], plain_text, [], context_window=8192, output_reserve=1024, input_limit=6000)
+    msg_budget = estimate_context_budget([user_req], system_msg, [], context_window=8192, output_reserve=1024, input_limit=6000)
+    assert str_budget["components"]["system"] == msg_budget["components"]["system"]

@@ -9,9 +9,8 @@ import pytest
 from PIL import Image
 from dataclasses import replace
 from decimal import Decimal
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain_core.tools import ToolException
 from pathlib import Path
+from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart, UserPromptPart
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.enums.artifact import ArtifactOrigin
@@ -24,7 +23,7 @@ from app.models.base import CustomBaseModel
 from app.models.session import AgentSession
 from app.services.artifacts.codecs import MAX_FILES
 from app.services.harness.context import DEFAULT_COMPACTION_INPUT_BUDGET, mask_old_tool_observations, prepare_step_context
-from app.services.harness.graph import RuntimeRunConfig
+from app.services.harness.loop import RuntimeRunConfig
 from app.services.harness.prompts import build_system_prompt
 from app.services.runs.lifecycle import claim_run, create_run
 from app.services.sandbox.contract import SandboxExecResult
@@ -32,6 +31,7 @@ from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.builtin.session_files import delete_session_file_tool, publish_workspace_file_tool
 from app.services.tools.builtin.workspace import glob_workspace_files_tool, read_workspace_file_tool, write_workspace_file_tool
+from app.services.tools.execution import ToolFeedbackError
 from app.services.tools.registry import ToolContext
 from tests.support.artifacts import StaticCodeSandbox
 
@@ -96,28 +96,28 @@ def test_workspace_tools_nested_append_and_zero_artifact_quota(tmp_path: Path) -
             globber = glob_workspace_files_tool(ctx)
 
             for bad_path in ("", "../escape.md", "/etc/passwd", ".yp-inputs.json", "a\\b.md"):
-                with pytest.raises(ToolException):
-                    await writer.coroutine(path=bad_path, content="x")
+                with pytest.raises(ToolFeedbackError):
+                    await writer.invoke(ctx, {"path": bad_path, "content": "x"})
 
-            first = json.loads(await writer.ainvoke({"path": "drafts/outline.md", "content": "# 第一章\n背景\n"}))
+            first = json.loads(await writer.invoke(ctx, {"path": "drafts/outline.md", "content": "# 第一章\n背景\n"}))
             assert first["path"] == "drafts/outline.md"
             assert first["workspace_path"] == "/workspace/drafts/outline.md"
             assert first["mode"] == "overwrite"
 
             second = json.loads(
-                await writer.ainvoke({"path": "drafts/outline.md", "content": "## 第二章\n制度\n", "append": True})
+                await writer.invoke(ctx, {"path": "drafts/outline.md", "content": "## 第二章\n制度\n", "append": True})
             )
             assert second["mode"] == "append"
 
             for idx in range(9):
-                await writer.ainvoke({"path": f"notes/part_{idx}.txt", "content": f"note-{idx}"})
+                await writer.invoke(ctx, {"path": f"notes/part_{idx}.txt", "content": f"note-{idx}"})
 
-            read_back = json.loads(await reader.ainvoke({"path": "drafts/outline.md", "start_line": 1, "max_lines": 50}))
+            read_back = json.loads(await reader.invoke(ctx, {"path": "drafts/outline.md", "start_line": 1, "max_lines": 50}))
             assert read_back["content"] == "   1\t# 第一章\n   2\t背景\n   3\t## 第二章\n   4\t制度"
             assert read_back["total_lines"] == 4
             assert read_back["has_more"] is False
 
-            listed = json.loads(await globber.ainvoke({}))
+            listed = json.loads(await globber.invoke(ctx, {}))
             paths = {item["path"] for item in listed["files"]}
             assert "drafts/outline.md" in paths
             assert "notes/part_8.txt" in paths
@@ -150,15 +150,15 @@ def test_no_per_run_deliverable_cap_upload_limit_preserved_and_delete_pending(tm
             deleter = delete_session_file_tool(ctx)
 
             for idx in range(25):
-                await ws_writer.ainvoke({"path": f"chapter_{idx}.md", "content": f"# 第 {idx} 章\n正文"})
-                batch_item = json.loads(await publisher.ainvoke({"path": f"chapter_{idx}.md"}))
+                await ws_writer.invoke(ctx, {"path": f"chapter_{idx}.md", "content": f"# 第 {idx} 章\n正文"})
+                batch_item = json.loads(await publisher.invoke(ctx, {"path": f"chapter_{idx}.md"}))
                 assert batch_item["filename"] == f"chapter_{idx}.md"
 
-            await ws_writer.ainvoke({"path": "summary.md", "content": "# 交付\n正文"})
-            created = json.loads(await publisher.ainvoke({"path": "summary.md"}))
+            await ws_writer.invoke(ctx, {"path": "summary.md", "content": "# 交付\n正文"})
+            created = json.loads(await publisher.invoke(ctx, {"path": "summary.md"}))
             artifact_id = created["artifact_id"]
 
-            deleted = json.loads(await deleter.ainvoke({"artifact_id": artifact_id}))
+            deleted = json.loads(await deleter.invoke(ctx, {"artifact_id": artifact_id}))
             assert deleted["deleted"] is True
             assert deleted["artifact_id"] == artifact_id
 
@@ -166,8 +166,8 @@ def test_no_per_run_deliverable_cap_upload_limit_preserved_and_delete_pending(tm
                 remaining = await db.get(Artifact, artifact_id)
                 assert remaining is None
 
-            await ws_writer.ainvoke({"path": "summary.md", "content": "# 重写"})
-            recreated = json.loads(await publisher.ainvoke({"path": "summary.md"}))
+            await ws_writer.invoke(ctx, {"path": "summary.md", "content": "# 重写"})
+            recreated = json.loads(await publisher.invoke(ctx, {"path": "summary.md"}))
             assert recreated["artifact_id"] != artifact_id
         finally:
             await ctx.require_sandbox_manager().aclose()
@@ -250,23 +250,23 @@ def test_code_execution_workspace_changed_files_and_input_hydration(tmp_path: Pa
             tool_fn = code_execution_tool(provider_ctx)
             publisher = publish_workspace_file_tool(provider_ctx)
 
-            listed = json.loads(await globber.ainvoke({}))
+            listed = json.loads(await globber.invoke(provider_ctx, {}))
             assert listed["files"] == []
             inst = next(iter(provider._instances.values()))
             assert [e.path for e in await inst.list_input_files()] == ["source.csv"]
 
-            res = json.loads(await tool_fn.ainvoke({"code": "make_chart()"}))
+            res = json.loads(await tool_fn.invoke(provider_ctx, {"code": "make_chart()"}))
             assert res["exit_code"] == 0
             assert "figs/chart.png" in res["workspace_changed_files"]
             assert "artifacts" not in res
 
-            pub = json.loads(await publisher.ainvoke({"path": "figs/chart.png"}))
+            pub = json.loads(await publisher.invoke(provider_ctx, {"path": "figs/chart.png"}))
             assert pub["filename"] == "chart.png"
 
             async with sessions.begin() as db:
                 art = await db.get(Artifact, "u-upload-1")
                 art.state = "deleted"
-            res2 = json.loads(await tool_fn.ainvoke({"code": "pass"}))
+            res2 = json.loads(await tool_fn.invoke(provider_ctx, {"code": "pass"}))
             assert res2["exit_code"] == 0
             assert res2["mounted_inputs"] == []
             assert await inst.list_input_files() == []
@@ -291,45 +291,55 @@ def test_context_compaction_active_when_context_window_none_and_folds_old_tool_c
     assert cfg.compaction_input_budget() == DEFAULT_COMPACTION_INPUT_BUDGET
     assert cfg.compaction_summarization_limits() == (int(DEFAULT_COMPACTION_INPUT_BUDGET * 0.85), int(DEFAULT_COMPACTION_INPUT_BUDGET * 0.3))
 
-    messages: list = [HumanMessage(content="build report")]
+    messages: list = [ModelRequest(parts=[UserPromptPart(content="build report")])]
     for idx in range(8):
         call_id = f"call-{idx}"
         messages.append(
-            AIMessage(
-                content="",
-                tool_calls=[{"id": call_id, "name": "execute_python", "args": {"code": f"# step {idx}\n" + ("x = 1\n" * 600)}}],
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="execute_python",
+                        args={"code": f"# step {idx}\n" + ("x = 1\n" * 600)},
+                        tool_call_id=call_id,
+                    )
+                ]
             )
         )
         messages.append(
-            ToolMessage(
-                content=("O" * 3000) + f"-out-{idx}",
-                tool_call_id=call_id,
-                name="execute_python",
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name="execute_python",
+                        content=("O" * 3000) + f"-out-{idx}",
+                        tool_call_id=call_id,
+                    )
+                ]
             )
         )
 
     masked = mask_old_tool_observations(messages, input_budget=2000)
-    ai_msgs = [m for m in masked if isinstance(m, AIMessage)]
-    tool_msgs = [m for m in masked if isinstance(m, ToolMessage)]
-    assert len(ai_msgs[0].tool_calls[0]["args"]["code"]) < 400
-    assert len(ai_msgs[1].tool_calls[0]["args"]["code"]) < 400
-    assert len(ai_msgs[7].tool_calls[0]["args"]["code"]) > 3000
-    assert len(tool_msgs[0].content) < 400
-    assert len(tool_msgs[7].content) > 3000
+    ai_msgs = [m for m in masked if isinstance(m, ModelResponse)]
+    tool_parts = [p for m in masked if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, ToolReturnPart)]
+    assert len(ai_msgs[0].tool_calls[0].args_as_dict()["code"]) < 400
+    assert len(ai_msgs[1].tool_calls[0].args_as_dict()["code"]) < 400
+    assert len(ai_msgs[7].tool_calls[0].args_as_dict()["code"]) > 3000
+    assert len(str(tool_parts[0].content)) < 400
+    assert len(str(tool_parts[7].content)) > 3000
 
     async def scenario() -> None:
         engine, sessions, claimed, _ctx, settings = await _setup_active_run(tmp_path)
         try:
-            huge_messages: list = [HumanMessage(content="start")]
+            huge_messages: list = [ModelRequest(parts=[UserPromptPart(content="start")])]
             for idx in range(9):
                 cid = f"big-{idx}"
                 huge_messages.append(
-                    AIMessage(
-                        content="",
-                        tool_calls=[{"id": cid, "name": "execute_python", "args": {"code": "z" * 16000}}],
+                    ModelResponse(
+                        parts=[ToolCallPart(tool_name="execute_python", args={"code": "z" * 16000}, tool_call_id=cid)]
                     )
                 )
-                huge_messages.append(ToolMessage(content="r" * 12000, tool_call_id=cid, name="execute_python"))
+                huge_messages.append(
+                    ModelRequest(parts=[ToolReturnPart(tool_name="execute_python", content="r" * 12000, tool_call_id=cid)])
+                )
 
             state = {
                 "messages": huge_messages,
@@ -361,8 +371,8 @@ def test_context_compaction_active_when_context_window_none_and_folds_old_tool_c
                 allowed_names=frozenset(),
                 summarizer=None,
             )
-            first_ai = next(m for m in prepared.messages if isinstance(m, AIMessage))
-            assert len(first_ai.tool_calls[0]["args"]["code"]) < 400
+            first_ai = next(m for m in prepared.messages if isinstance(m, ModelResponse))
+            assert len(first_ai.tool_calls[0].args_as_dict()["code"]) < 400
         finally:
             await engine.dispose()
 

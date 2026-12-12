@@ -1,6 +1,7 @@
 import sys
 
 import bcrypt
+from cryptography.fernet import Fernet
 from loguru import logger
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
@@ -8,6 +9,7 @@ from sqlalchemy.engine import Engine
 logger.remove()
 logger.add(sys.stderr, level="WARNING")
 
+from app.core.config import get_config  # noqa: E402
 from app.services.agents.service import register_agent_plugins  # noqa: E402
 from app.services.artifacts.store import register_artifact_plugins  # noqa: E402
 from app.services.mcp.tool_source import register_mcp_tool_source  # noqa: E402
@@ -46,3 +48,7 @@ register_delegation_plugins()
 register_skill_tool_sources()
 register_mcp_tool_source()
 register_tool_approval_interrupt_handler()
+
+_cfg = get_config()
+if not _cfg.CREDENTIAL_ENCRYPTION_KEY:
+    _cfg.CREDENTIAL_ENCRYPTION_KEY = Fernet.generate_key().decode()

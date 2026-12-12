@@ -4,7 +4,6 @@
 from pathlib import Path
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage
 import pytest
 
 from app.core.enums.common import UserRole
@@ -13,7 +12,7 @@ from app.models.run import AgentRun, RunInterrupt
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import claim_run
-from tests.support.models import ScriptedChatModel
+from tests.support.models import ScriptedChatModel, ai_text
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 _RUNS_USERS = (
@@ -46,8 +45,7 @@ async def test_runs_queries_and_cancel(tmp_path: Path):
         run = await execute_text_run(
             sessions,
             run_id,
-            ScriptedChatModel(responses=[AIMessage(content="执行完成。")]),
-            tmp_path / "checkpoint.db",
+            ScriptedChatModel(responses=[ai_text("执行完成。")]),
         )
         assert run.state == RunState.COMPLETED, f"failure_code={run.failure_code}"
 

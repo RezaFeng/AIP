@@ -54,6 +54,20 @@ def test_core_modules_never_import_api_or_services() -> None:
     _assert_no_forbidden_imports(APP_ROOT / "core", ("app.api", "app.services"))
 
 
+def test_app_never_imports_legacy_langchain_or_psycopg() -> None:
+    """全局强约束：整个 app/ 与 tests/ 目录禁止导入任何 LangChain、LangGraph、deepagents 或 psycopg 依赖。"""
+    forbidden = (
+        "langchain",
+        "langchain_core",
+        "langgraph",
+        "deepagents",
+        "psycopg",
+        "psycopg_pool",
+    )
+    _assert_no_forbidden_imports(APP_ROOT, forbidden)
+    _assert_no_forbidden_imports(REPO_ROOT / "tests", forbidden)
+
+
 def test_run_core_and_worker_boundaries() -> None:
     _assert_no_forbidden_imports(
         APP_ROOT / "services" / "runs",
@@ -72,8 +86,6 @@ def test_run_core_and_worker_boundaries() -> None:
             "app.models.mcp",
             "app.models.skill",
             "app.models.artifact",
-            "langchain_core",
-            "langgraph",
         ),
     )
 
@@ -639,7 +651,7 @@ def test_harness_stays_pure_and_decoupled() -> None:
     subdirs = [p.name for p in harness_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
     assert not subdirs, f"app/services/harness/ 禁止子目录: {subdirs}"
     files = {p.name for p in harness_dir.glob("*.py")}
-    expected = {"__init__.py", "prompts.py", "context.py", "graph.py", "engine.py"}
+    expected = {"__init__.py", "prompts.py", "context.py", "loop.py", "engine.py"}
     assert files == expected, f"app/services/harness/ 仅允许 4 个内核文件: {files ^ expected}"
     _assert_no_forbidden_imports(
         harness_dir,

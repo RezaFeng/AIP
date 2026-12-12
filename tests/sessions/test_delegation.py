@@ -4,36 +4,31 @@
 import asyncio
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
 
-from langchain_core.messages import AIMessage
 import pytest
 from sqlalchemy import select
 
-pytestmark = pytest.mark.slow
-
 from app.core.enums.run import InterruptKind, InterruptState, RunState
-from app.core.enums.tool import BuiltinCapability
 from app.models.agent import AgentConfig
 from app.models.run import AgentRun, RunInterrupt
 from app.services.harness.engine import execute_text_run
-from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, request_cancel
+from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from app.services.sandbox.sessions import resolve_sandbox_scope
-from app.services.sessions.delegation import DelegationToolSource, DeliveryReaderToolSource, load_delegatable_roster
+from app.services.sessions.delegation import DelegationToolSource
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.registry import ToolSourceContext
 from tests.support.ag_ui import environment, submit_agent_run
-from tests.support.models import ScriptedChatModel
+from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text
+
+pytestmark = pytest.mark.slow
 
 
 def _delegation_lead_model(*, specialist_id: int) -> ScriptedChatModel:
     """首轮发起双模委派（专职 Agent + 临时子代理），恢复后汇总交付。"""
     return ScriptedChatModel(
         responses=[
-            AIMessage(
-                content="",
-                tool_calls=[
+            ai_tool_calls(
+                [
                     {
                         "id": "call-delegate-1",
                         "name": "delegate_to_agent",
@@ -52,9 +47,9 @@ def _delegation_lead_model(*, specialist_id: int) -> ScriptedChatModel:
                             ]
                         },
                     }
-                ],
+                ]
             ),
-            AIMessage(content="已汇总专职 Agent 与临时子代理的交付结论。"),
+            ai_text("已汇总专职 Agent 与临时子代理的交付结论。"),
         ]
     )
 
@@ -178,7 +173,7 @@ def test_readonly_enforcement_parallel_isolated_scope_and_session_cleanup(tmp_pa
     from sqlalchemy import select as sa_select
     from app.core.enums.agent import AgentWorkspaceMode
     from app.core.enums.tool import SandboxLeaseState
-    from app.models.skill import Skill, SkillVersion, RunSkill
+    from app.models.skill import RunSkill
     from app.models.tool import SandboxLease
     from app.services.sandbox.sessions import SandboxSessionManager, destroy_scope_sandbox
     from app.services.skills.package import pack_package_zip
@@ -191,7 +186,6 @@ def test_readonly_enforcement_parallel_isolated_scope_and_session_cleanup(tmp_pa
     register_skill_tool_sources()
 
     async def exercise() -> None:
-        checkpoint = tmp_path / "iso-cp.db"
         sandbox_root = tmp_path / "bwrap-root"
         art_root = tmp_path / "art-root"
         art_root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -251,9 +245,8 @@ def test_readonly_enforcement_parallel_isolated_scope_and_session_cleanup(tmp_pa
             resolver = make_worker_tool_resolver(sessions)
             m1 = ScriptedChatModel(
                 responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
+                    ai_tool_calls(
+                        [
                             {
                                 "id": "call-esc",
                                 "name": "delegate_to_agent",
@@ -263,11 +256,10 @@ def test_readonly_enforcement_parallel_isolated_scope_and_session_cleanup(tmp_pa
                                     ]
                                 },
                             }
-                        ],
+                        ]
                     ),
-                    AIMessage(
-                        content="",
-                        tool_calls=[
+                    ai_tool_calls(
+                        [
                             {
                                 "id": "call-adhoc-ro",
                                 "name": "delegate_to_agent",
@@ -278,11 +270,11 @@ def test_readonly_enforcement_parallel_isolated_scope_and_session_cleanup(tmp_pa
                                     ]
                                 },
                             }
-                        ],
+                        ]
                     ),
                 ]
             )
-            paused1 = await execute_text_run(sessions, run1_id, m1, checkpoint, resolve_tools=resolver)
+            paused1 = await execute_text_run(sessions, run1_id, m1, resolve_tools=resolver)
             assert paused1.state == RunState.INTERRUPTED
             children1 = (await client.get(f"/api/v2/runs/{run1_id}/children", headers=headers)).json()
             assert len(children1) == 2
@@ -314,9 +306,8 @@ def test_readonly_enforcement_parallel_isolated_scope_and_session_cleanup(tmp_pa
             ).json()["id"]
             m2 = ScriptedChatModel(
                 responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
+                    ai_tool_calls(
+                        [
                             {
                                 "id": "call-par-iso",
                                 "name": "delegate_to_agent",
@@ -327,11 +318,11 @@ def test_readonly_enforcement_parallel_isolated_scope_and_session_cleanup(tmp_pa
                                     ]
                                 },
                             }
-                        ],
+                        ]
                     )
                 ]
             )
-            paused2 = await execute_text_run(sessions, run2_id, m2, checkpoint, resolve_tools=resolver)
+            paused2 = await execute_text_run(sessions, run2_id, m2, resolve_tools=resolver)
             assert paused2.state == RunState.INTERRUPTED
             children2 = (await client.get(f"/api/v2/runs/{run2_id}/children", headers=headers)).json()
             assert len(children2) == 2
@@ -387,12 +378,9 @@ def test_readonly_enforcement_parallel_isolated_scope_and_session_cleanup(tmp_pa
 @pytest.mark.e2e
 def test_long_horizon_reactive_wait_any_none_await_send_message_cancel_and_limits(tmp_path: Path) -> None:
     """验证无默认低步数上限、wait=any/none、await_subagents、send_message_to_subagent 线程复用与记忆、cancel_subagent 及父终态级联清理。"""
-    import json
     from app.core.enums.agent import AgentWorkspaceMode
-    from app.core.enums.tool import SandboxLeaseState
 
     async def exercise() -> None:
-        checkpoint = tmp_path / "long-horizon-cp.db"
         async with environment(tmp_path) as (sessions, client, headers):
             from app.services.agents.service import ensure_system_default_agent
 
@@ -423,9 +411,8 @@ def test_long_horizon_reactive_wait_any_none_await_send_message_cancel_and_limit
             # 第一阶段：父 run 调用 delegate_to_agent(wait='none')，立即收到 dispatched 后进入 await_subagents(wait='any') 并挂起
             parent_model = ScriptedChatModel(
                 responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
+                    ai_tool_calls(
+                        [
                             {
                                 "id": "call-bg-wave",
                                 "name": "delegate_to_agent",
@@ -437,21 +424,20 @@ def test_long_horizon_reactive_wait_any_none_await_send_message_cancel_and_limit
                                     ],
                                 },
                             }
-                        ],
+                        ]
                     ),
-                    AIMessage(
-                        content="",
-                        tool_calls=[
+                    ai_tool_calls(
+                        [
                             {
                                 "id": "call-await-any",
                                 "name": "await_subagents",
                                 "args": {"wait": "any"},
                             }
-                        ],
+                        ]
                     ),
                 ]
             )
-            paused = await execute_text_run(sessions, parent_run_id, parent_model, checkpoint, resolve_tools=resolver)
+            paused = await execute_text_run(sessions, parent_run_id, parent_model, resolve_tools=resolver)
             assert paused.state == RunState.INTERRUPTED
             children = (await client.get(f"/api/v2/runs/{parent_run_id}/children", headers=headers)).json()
             assert len(children) == 2
@@ -464,8 +450,7 @@ def test_long_horizon_reactive_wait_any_none_await_send_message_cancel_and_limit
             done_a = await execute_text_run(
                 sessions,
                 child_a["id"],
-                ScriptedChatModel(responses=[AIMessage(content="路径 A 发现关键线索 X-99")]),
-                checkpoint,
+                ScriptedChatModel(responses=[ai_text("路径 A 发现关键线索 X-99")]),
                 resolve_tools=resolver,
             )
             assert done_a.state == RunState.COMPLETED
@@ -478,34 +463,30 @@ def test_long_horizon_reactive_wait_any_none_await_send_message_cancel_and_limit
                 assert [r["run_id"] for r in (int_any.resolution or {}).get("results", [])] == [child_a["id"]]
                 assert (int_any.resolution or {}).get("pending_run_ids") == [child_b["id"]]
 
-            # 父运行恢复：先 cancel_subagent(child_b)，再单独 send_message_to_subagent(child_a, wait=False)，然后尝试提前结束触发 completion guard，随后 await_subagents(wait='all')
+            # 父运行恢复：先 cancel_subagent(child_b)，再 send_message_to_subagent(child_a, wait=False)，
+            # 然后尝试提前结束触发 completion guard，随后 await_subagents(wait='all')
             resumed_model = ScriptedChatModel(
                 responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
+                    ai_tool_calls(
+                        [
                             {"id": "call-cancel-b", "name": "cancel_subagent", "args": {"run_id": child_b["id"]}},
-                        ],
+                        ]
                     ),
-                    AIMessage(
-                        content="",
-                        tool_calls=[
+                    ai_tool_calls(
+                        [
                             {
                                 "id": "call-followup-a",
                                 "name": "send_message_to_subagent",
                                 "args": {"run_id": child_a["id"], "message": "请基于 X-99 继续核验明细", "wait": False},
                             },
-                        ],
+                        ]
                     ),
                     # 模型试图直接结束，completion guard 发现还有未完成的 followup_a，触发一次纠偏！
-                    AIMessage(content="过早结束"),
-                    AIMessage(
-                        content="",
-                        tool_calls=[{"id": "call-await-leftover", "name": "await_subagents", "args": {"wait": "all"}}],
-                    ),
+                    ai_text("过早结束"),
+                    ai_tool_calls([{"id": "call-await-leftover", "name": "await_subagents", "args": {"wait": "all"}}]),
                 ]
             )
-            paused2 = await execute_text_run(sessions, parent_run_id, resumed_model, checkpoint, resolve_tools=resolver, resume=True)
+            paused2 = await execute_text_run(sessions, parent_run_id, resumed_model, resolve_tools=resolver, resume=True)
             assert paused2.state == RunState.INTERRUPTED
 
             all_children = (await client.get(f"/api/v2/runs/{parent_run_id}/children", headers=headers)).json()
@@ -522,45 +503,36 @@ def test_long_horizon_reactive_wait_any_none_await_send_message_cancel_and_limit
                 assert a_orm is not None and f_orm is not None
                 assert a_orm.thread_id == f_orm.thread_id
 
-            from tests.support.models import ResilientScriptedChatModel
-
-            followup_model = ResilientScriptedChatModel(
-                seen_messages=[],
-                responses=[AIMessage(content="已基于 X-99 核验明细并确认。")],
-            )
-            done_f = await execute_text_run(sessions, followup_a["id"], followup_model, checkpoint, resolve_tools=resolver)
+            followup_model = ScriptedChatModel(responses=[ai_text("已基于 X-99 核验明细并确认。")])
+            done_f = await execute_text_run(sessions, followup_a["id"], followup_model, resolve_tools=resolver)
             assert done_f.state == RunState.COMPLETED
-            assert any("路径 A 发现关键线索 X-99" in str(m.content) for m in followup_model.seen_messages[0])
+            assert "路径 A 发现关键线索 X-99" in extract_all_text(followup_model.seen_messages[0])
 
-            # 恢复父运行：先验证 await_subagents 对已终态子代理直接返回结果（不触发中断），再发起一个 wait='none' 后直接完成 -> 验证 parent COMPLETED 时自动级联取消遗留子代理
-            final_model = ResilientScriptedChatModel(
-                seen_messages=[],
+            # 恢复父运行：先验证 await_subagents 对已终态子代理直接返回结果（不触发中断），
+            # 再发起一个 wait='none' 后直接完成 -> 验证 parent COMPLETED 时自动级联取消遗留子代理
+            final_model = ScriptedChatModel(
                 responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
+                    ai_tool_calls(
+                        [
                             {"id": "call-await-already-done", "name": "await_subagents", "args": {"run_ids": [followup_a["id"]]}}
-                        ],
+                        ]
                     ),
-                    AIMessage(
-                        content="",
-                        tool_calls=[
+                    ai_tool_calls(
+                        [
                             {
                                 "id": "call-orphan-bg",
                                 "name": "delegate_to_agent",
                                 "args": {"wait": "none", "tasks": [{"role": "遗留背景任务", "task": "bg", "instruction": "stay queued"}]},
                             }
-                        ],
+                        ]
                     ),
-                    AIMessage(content="全部核心探索已完成，允许退出。"),
+                    ai_text("全部核心探索已完成，允许退出。"),
                 ],
             )
-            completed_parent = await execute_text_run(sessions, parent_run_id, final_model, checkpoint, resolve_tools=resolver, resume=True)
+            completed_parent = await execute_text_run(sessions, parent_run_id, final_model, resolve_tools=resolver, resume=True)
             assert completed_parent.state == RunState.COMPLETED
-            assert any(
-                followup_a["id"] in str(m.content) and "已基于 X-99 核验明细并确认。" in str(m.content)
-                for m in final_model.seen_messages[1]
-            )
+            beat2_text = extract_all_text(final_model.seen_messages[1])
+            assert followup_a["id"] in beat2_text and "已基于 X-99 核验明细并确认。" in beat2_text
             final_children = (await client.get(f"/api/v2/runs/{parent_run_id}/children", headers=headers)).json()
             orphan = next(c for c in final_children if c["display_name"] == "遗留背景任务")
             assert orphan["state"] == RunState.CANCELLED
@@ -575,7 +547,6 @@ def test_discover_agents_weighted_and_explicit_only_delegation(tmp_path: Path) -
     from app.services.tools.registry import ToolContext
 
     async def exercise() -> None:
-        checkpoint = tmp_path / "discover-explicit-cp.db"
         async with environment(tmp_path) as (sessions, client, headers):
             explicit_id = (
                 await client.post(
@@ -614,30 +585,30 @@ def test_discover_agents_weighted_and_explicit_only_delegation(tmp_path: Path) -
             fragment = by_name["delegate_to_agent"].prompt_fragment or ""
             assert f"agent_id={explicit_id}" not in fragment
 
-            discover_tool = by_name["discover_agents"].factory(ToolContext(sessions=sessions, run_id=run_id, owner_id=1, lease_token="t-1"))
+            discover_ctx = ToolContext(sessions=sessions, run_id=run_id, owner_id=1, lease_token="t-1")
+            discover_tool = by_name["discover_agents"].factory(discover_ctx)
             # 多词非连续查询
-            matched = json.loads(await discover_tool.ainvoke({"query": "GDPR 传输"}))
+            matched = json.loads(await discover_tool.invoke(discover_ctx, {"query": "GDPR 传输"}))
             assert any(m["agent_id"] == explicit_id for m in matched["matches"])
             # 确认 non_goals 不产生正面命中
-            non_goal = json.loads(await discover_tool.ainvoke({"query": "前端样式调试"}))
+            non_goal = json.loads(await discover_tool.invoke(discover_ctx, {"query": "前端样式调试"}))
             assert all(m["agent_id"] != explicit_id for m in non_goal["matches"])
 
             # 使用 delegate_to_agent 真实调用被发现的 explicit_only 智能体 -> allowed_ids 允许，挂起于 DELEGATION
             model = ScriptedChatModel(
                 responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
+                    ai_tool_calls(
+                        [
                             {
                                 "id": "call-exp-del",
                                 "name": "delegate_to_agent",
                                 "args": {"tasks": [{"agent_id": explicit_id, "task": "GDPR 评估", "instruction": "核验欧盟传输条款"}]},
                             }
-                        ],
+                        ]
                     )
                 ]
             )
-            paused = await execute_text_run(sessions, run_id, model, checkpoint, resolve_tools=make_worker_tool_resolver(sessions))
+            paused = await execute_text_run(sessions, run_id, model, resolve_tools=make_worker_tool_resolver(sessions))
             assert paused.state == RunState.INTERRUPTED
             children = (await client.get(f"/api/v2/runs/{run_id}/children", headers=headers)).json()
             assert [c["agent_id"] for c in children] == [explicit_id]

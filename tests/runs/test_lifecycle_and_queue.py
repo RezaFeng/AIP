@@ -854,7 +854,7 @@ def test_delegation_hooks_handle_slots_and_dispatch(tmp_path: Path) -> None:
             async with sessions.begin() as db:
                 await claim_run(db, p_runs[0].id)
                 await claim_run(db, p_runs[1].id)
-                with pytest.raises(RunConflictError, match="当前轮次并行子代理执行槽位已满"):
+                with pytest.raises(RunConflictError, match="当前会话并行子代理执行槽位已满"):
                     await claim_run(db, p_runs[2].id)
             assert await claim_next_run(sessions, include_approved=False) is None
         finally:

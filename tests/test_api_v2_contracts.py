@@ -4,12 +4,11 @@
 from pathlib import Path
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage
 import pytest
 
 from app.core.enums.common import UserRole
 from app.services.agents.prompt_history import claim_and_execute_next_evaluation
-from tests.support.models import ScriptedChatModel, seed_model
+from tests.support.models import ScriptedChatModel, ai_text, seed_model
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 _V2_CONTRACT_USERS = (
@@ -246,7 +245,7 @@ async def test_async_worker_prompt_evaluation_lifecycle(tmp_path: Path):
         assert enq2.json()["id"] == eval_id
 
         # Worker 认领并异步执行评测
-        fake_model = ScriptedChatModel(responses=[AIMessage(content="OK from v1"), AIMessage(content="OK from v2")])
+        fake_model = ScriptedChatModel(responses=[ai_text("OK from v1"), ai_text("OK from v2")])
         worked = await claim_and_execute_next_evaluation(sessions, worker_id="test-worker", model_factory=lambda: fake_model)
         assert worked is not None
 
