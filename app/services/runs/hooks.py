@@ -80,6 +80,19 @@ class RunContextProvider(Protocol):
     ) -> list[RunContextContribution]: ...
 
 
+@dataclass(frozen=True, slots=True)
+class RunAccessDecision:
+    can_read: bool = False
+    can_steer: bool = False
+    can_cancel: bool = False
+    can_approve: bool = False
+    denial_reason: str | None = None
+
+
+class RunAccessPolicy(Protocol):
+    async def __call__(self, db: AsyncSession, run: AgentRun, actor_id: int) -> RunAccessDecision | None: ...
+
+
 class CheckpointPointerStore(Protocol):
     async def read(self, db: AsyncSession, run: AgentRun) -> str | None: ...
 
@@ -110,6 +123,24 @@ _RUN_COMPLETION_GUARDS: dict[str, RunCompletionGuard] = {}
 _RUN_COMPLETION_HOOKS: dict[str, RunCompletionHook] = {}
 _RUN_CONTEXT_PROVIDERS: dict[str, RunContextProvider] = {}
 _CHECKPOINT_POINTER_STORES: dict[str, CheckpointPointerStore] = {}
+_RUN_ACCESS_POLICIES: dict[str, RunAccessPolicy] = {}
+
+
+def register_run_access_policy(name: str, policy: RunAccessPolicy) -> None:
+    _RUN_ACCESS_POLICIES[name] = policy
+
+
+def unregister_run_access_policy(name: str) -> None:
+    _RUN_ACCESS_POLICIES.pop(name, None)
+
+
+async def evaluate_run_access(db: AsyncSession, run: AgentRun, actor_id: int) -> RunAccessDecision | None:
+    """调用已注册跨域策略计算 actor 对运行的读/引导/取消/审批权限；返回 None 表示走默认所有者规则。"""
+    for policy in tuple(_RUN_ACCESS_POLICIES.values()):
+        decision = await policy(db, run, actor_id)
+        if decision is not None:
+            return decision
+    return None
 
 
 def register_run_claim_guard(name: str, guard: RunClaimGuard) -> None:

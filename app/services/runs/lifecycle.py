@@ -28,6 +28,8 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, RunInterrupt
 from app.schemas.task_list import reconcile_task_list_for_terminal_state
 from app.services.runs.hooks import (
+    RunAccessDecision,
+    evaluate_run_access,
     iter_run_claim_guards,
     iter_run_completion_hooks,
     iter_run_state_listeners,
@@ -119,6 +121,11 @@ async def create_run(
     require_mcp_approval: bool = False,
     automation_id: str | None = None,
     automation_approval_policy: str | None = None,
+    space_id: str | None = None,
+    triggered_by_user_id: int | None = None,
+    credential_actor_id: int | None = None,
+    trigger_message_seq: int | None = None,
+    space_visibility: str = "space_public",
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
     if owner_id <= 0 or request_key is not None and (not request_key or len(request_key) > 128):
@@ -205,7 +212,7 @@ async def create_run(
         if owner_verdict is False:
             raise RunConflictError("会话或检查点线程不可用")
         thread_owner = await db.scalar(select(AgentRun.owner_id).where(AgentRun.thread_id == thread_id).limit(1))
-        if thread_owner is not None and thread_owner != owner_id:
+        if thread_owner is not None and thread_owner != owner_id and owner_verdict is not True:
             raise RunConflictError("检查点线程不属于当前用户")
         if thread_owner is None and session_id is None and owner_verdict is not True:
             raise RunConflictError("检查点线程不属于当前用户")
@@ -259,6 +266,11 @@ async def create_run(
         tool_call_count=0,
         automation_id=automation_id,
         automation_approval_policy=automation_approval_policy,
+        space_id=space_id,
+        triggered_by_user_id=triggered_by_user_id,
+        credential_actor_id=credential_actor_id,
+        trigger_message_seq=trigger_message_seq,
+        space_visibility=space_visibility,
     )
     run.active_thread_id = run.thread_id
     db.add(run)
@@ -307,6 +319,21 @@ async def get_owned_run(db: AsyncSession, run_id: str, owner_id: int) -> AgentRu
     if run is None:
         raise RunNotFoundError("运行不存在")
     return run
+
+
+async def get_accessible_run(db: AsyncSession, run_id: str, actor_id: int) -> tuple[AgentRun, RunAccessDecision]:
+    """统一读取运行与当前操作人权限：个人运行校验 owner_id，协作空间运行交由注册策略校验。"""
+    run = await db.get(AgentRun, run_id)
+    if run is None or run.is_deleted != 0:
+        raise RunNotFoundError("运行不存在")
+    if run.space_id is not None:
+        decision = await evaluate_run_access(db, run, actor_id)
+        if decision is None or not decision.can_read:
+            raise RunNotFoundError("运行不存在")
+        return run, decision
+    if run.owner_id != actor_id:
+        raise RunNotFoundError("运行不存在")
+    return run, RunAccessDecision(can_read=True, can_steer=True, can_cancel=True, can_approve=True)
 
 
 async def get_owned_messages(db: AsyncSession, run_id: str, owner_id: int) -> list[AgentRunMessage]:
@@ -878,8 +905,11 @@ async def resume_interrupted_run(db: AsyncSession, run_id: str, *, lease_seconds
     return resumed
 
 
-async def request_cancel(db: AsyncSession, run_id: str, owner_id: int) -> AgentRun:
-    run = await get_owned_run(db, run_id, owner_id)
+async def request_cancel_by_system(db: AsyncSession, run_id: str) -> AgentRun:
+    """系统级强制取消入口（用于撤权/退群/解散空间等后台级联取消，不受交互角色门禁限制）。"""
+    run = await db.get(AgentRun, run_id)
+    if run is None:
+        raise RunNotFoundError("运行不存在")
     for _ in range(5):
         if run.state in TERMINAL_STATES or run.state == RunState.CANCEL_REQUESTED:
             return run
@@ -900,6 +930,13 @@ async def request_cancel(db: AsyncSession, run_id: str, owner_id: int) -> AgentR
         except RunConflictError:
             await db.refresh(run)
     raise RunConflictError("取消运行时状态持续变化")
+
+
+async def request_cancel(db: AsyncSession, run_id: str, owner_id: int) -> AgentRun:
+    run, decision = await get_accessible_run(db, run_id, owner_id)
+    if not decision.can_cancel:
+        raise PermissionError(decision.denial_reason or "当前用户无权取消该运行")
+    return await request_cancel_by_system(db, run.id)
 
 
 async def acknowledge_cancel(db: AsyncSession, run_id: str, lease_token: str) -> AgentRun:
@@ -930,17 +967,29 @@ async def recover_expired_runs(db: AsyncSession, *, limit: int = 100) -> int:
     return count
 
 
-async def enqueue_run_steering(db: AsyncSession, run_id: str, owner_id: int, content: str) -> tuple[AgentRun, dict[str, str]]:
-    """向未结束的运行任务追加用户中途引导指令（通过 version 乐观锁防并发丢消息）。"""
+async def enqueue_run_steering(
+    db: AsyncSession,
+    run_id: str,
+    owner_id: int,
+    content: str,
+    *,
+    sender_name: str | None = None,
+) -> tuple[AgentRun, dict[str, object]]:
+    """向未结束的运行任务追加用户中途引导指令（通过 version 乐观锁防并发丢消息，支持空间多人署名引导）。"""
     cleaned = content.strip() if isinstance(content, str) else ""
     if not cleaned or len(cleaned) > 32768:
         raise ValueError("引导消息不能为空且不能超过 32768 字符")
-    run = await get_owned_run(db, run_id, owner_id)
-    entry = {
+    run, decision = await get_accessible_run(db, run_id, owner_id)
+    if not decision.can_steer:
+        raise PermissionError(decision.denial_reason or "当前用户无权向该运行追加引导指令")
+    entry: dict[str, object] = {
         "id": str(uuid4()),
         "content": cleaned,
         "created_at": shanghai_now().isoformat(),
+        "sender_user_id": owner_id,
     }
+    if sender_name:
+        entry["sender_name"] = sender_name[:128]
     for _ in range(5):
         if run.state in TERMINAL_STATES or run.state == RunState.CANCEL_REQUESTED:
             raise RunConflictError("运行已结束或正在取消，无法追加引导指令")
@@ -949,7 +998,6 @@ async def enqueue_run_steering(db: AsyncSession, run_id: str, owner_id: int, con
             update(AgentRun)
             .where(
                 AgentRun.id == run.id,
-                AgentRun.owner_id == owner_id,
                 AgentRun.version == run.version,
                 AgentRun.state == run.state,
             )
@@ -959,6 +1007,15 @@ async def enqueue_run_steering(db: AsyncSession, run_id: str, owner_id: int, con
         if result.rowcount == 1:
             await db.refresh(run)
             seq = await allocate_event_sequences(db, run.id, 1)
+            event_details: dict[str, object] = {
+                "version": 1,
+                "steering_id": entry["id"],
+                "char_count": len(cleaned),
+                "created_at": entry["created_at"],
+                "sender_user_id": owner_id,
+            }
+            if sender_name:
+                event_details["sender_name"] = sender_name[:128]
             db.add(
                 AgentRunEvent(
                     run_id=run.id,
@@ -967,12 +1024,7 @@ async def enqueue_run_steering(db: AsyncSession, run_id: str, owner_id: int, con
                     event_type=RunEventType.USER_STEERING,
                     state=run.state,
                     content=cleaned,
-                    details={
-                        "version": 1,
-                        "steering_id": entry["id"],
-                        "char_count": len(cleaned),
-                        "created_at": entry["created_at"],
-                    },
+                    details=event_details,
                 )
             )
             await db.flush()

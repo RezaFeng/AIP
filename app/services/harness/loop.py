@@ -295,7 +295,15 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
         deps.pending_steer_ids = [item["id"] for item in pending_steers]
         deps.pending_steering_messages = [
             ModelRequest(
-                parts=[UserPromptPart(content=f"[用户中途补充引导]\n{item['content']}")],
+                parts=[
+                    UserPromptPart(
+                        content=(
+                            f"[用户中途补充引导（来自 {item['sender_name']}）]\n{item['content']}"
+                            if isinstance(item.get("sender_name"), str) and item["sender_name"]
+                            else f"[用户中途补充引导]\n{item['content']}"
+                        )
+                    )
+                ],
                 metadata={"is_steering": True, "msg_id": f"steer:{item['id']}"},
             )
             for item in pending_steers

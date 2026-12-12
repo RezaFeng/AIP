@@ -275,6 +275,8 @@ async def snapshot_run_mcp_tools(
     agent_id: int,
     actor_id: int,
     settings: McpSettings | None = None,
+    *,
+    read_only_only: bool = False,
 ) -> list[RunMcpTool]:
     bindings = await agent_mcp_connections(db, agent_id)
     if not bindings:
@@ -322,6 +324,8 @@ async def snapshot_run_mcp_tools(
             if missing:
                 raise CustomException(status_code=409, custom_code=10005, detail=f"连接 {connection.name} 的工具已失效或未同步：{', '.join(missing)}")
         for tool in selected:
+            if read_only_only and tool.effect != ToolEffect.READ:
+                continue
             policy = mcp_approval_policy(
                 connection,
                 effect=tool.effect,

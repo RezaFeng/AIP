@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from itertools import islice
 import json
@@ -65,6 +65,21 @@ from app.services.tools.registry import (
 )
 
 _MAX_INLINE_VISION_IMAGE_BYTES = 2 * 1024 * 1024
+
+McpCallListener = Callable[[Any, AgentRun, McpConnection, RunMcpTool], Awaitable[None]]
+_MCP_CALL_LISTENERS: dict[str, McpCallListener] = {}
+
+
+def register_mcp_call_listener(name: str, listener: McpCallListener) -> None:
+    _MCP_CALL_LISTENERS[name] = listener
+
+
+def unregister_mcp_call_listener(name: str) -> None:
+    _MCP_CALL_LISTENERS.pop(name, None)
+
+
+def effective_mcp_actor_id(run: AgentRun) -> int:
+    return int(run.credential_actor_id or run.owner_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,7 +223,7 @@ async def authorize_mcp_tool_call(
 ) -> ToolCallAuthResult:
     active = settings if settings is not None else AppSettings()
     try:
-        row, connection = await load_run_mcp_tool(db, run.id, run.owner_id, connection_id, remote_name, run=run, settings=active.mcp)
+        row, connection = await load_run_mcp_tool(db, run.id, effective_mcp_actor_id(run), connection_id, remote_name, run=run, settings=active.mcp)
     except Exception as exc:
         raise PermissionError("MCP 工具授权已失效") from exc
     tool_name = mcp_model_tool_name(row.connection_id, row.remote_name)
@@ -266,7 +281,7 @@ class McpToolSource:
         return None
 
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        rows = await load_run_mcp_tools(db, run.id, run.owner_id, run=run, settings=context.settings.mcp)
+        rows = await load_run_mcp_tools(db, run.id, effective_mcp_actor_id(run), run=run, settings=context.settings.mcp)
         if not rows:
             return ()
         result: list[ToolSpec] = []
@@ -339,7 +354,7 @@ class McpToolSource:
         context: ToolSourceContext,
         defer_loading: bool = False,
     ) -> Sequence[AbstractToolset[Any]]:
-        rows = await load_run_mcp_tools(db, run.id, run.owner_id, run=run, settings=context.settings.mcp)
+        rows = await load_run_mcp_tools(db, run.id, effective_mcp_actor_id(run), run=run, settings=context.settings.mcp)
         if not rows:
             return ()
         grouped: dict[int, tuple[McpConnection, list[RunMcpTool]]] = {}
@@ -474,7 +489,7 @@ class McpToolSource:
                         fixed, live_connection = await load_run_mcp_tool(
                             current_db,
                             run.id,
-                            run.owner_id,
+                            effective_mcp_actor_id(current),
                             connection_id,
                             remote_name,
                             run=current,
@@ -488,6 +503,8 @@ class McpToolSource:
                 progress_state["secrets"] = auth.redact_secrets
                 is_read_only = fixed.effect == ToolEffect.READ
                 validate_tool_arguments(fixed.input_schema, tool_args)
+                for listener in tuple(_MCP_CALL_LISTENERS.values()):
+                    await listener(sessions, run, live_connection, fixed)
             except (ToolArgumentsError, ToolNotSentError):
                 raise
             except asyncio.CancelledError as exc:
@@ -568,14 +585,15 @@ def mcp_session_grant_token(
     active = run_settings or RunRuntimeSettings()
     if run.require_mcp_approval or active.force_tool_approval:
         return None
-    if connection.owner_id != run.owner_id or not connection.enabled or connection.is_deleted != 0:
+    actor_id = effective_mcp_actor_id(run)
+    if connection.owner_id != actor_id or not connection.enabled or connection.is_deleted != 0:
         return None
     mcp_settings = McpSettings(force_approval=active.force_tool_approval, session_allow_all=active.session_allow_all)
     binding_mode = (row.approval_policy or {}).get("mode") if (row.approval_policy or {}).get("source") == "agent" else ToolApprovalMode.INHERIT
     policy = mcp_approval_policy(
         connection,
         effect=row.effect,
-        actor_id=run.owner_id,
+        actor_id=actor_id,
         binding_approval_mode=binding_mode or ToolApprovalMode.INHERIT,
         require_all=run.require_mcp_approval,
         settings=mcp_settings,
@@ -598,11 +616,12 @@ async def _mcp_session_grant_candidates(
 ) -> dict[str, dict]:
     if run.require_mcp_approval or run_settings.force_tool_approval:
         return {}
+    actor_id = effective_mcp_actor_id(run)
     rows = (
         await db.execute(
             select(RunMcpTool, McpConnection)
             .join(McpConnection, McpConnection.id == RunMcpTool.connection_id)
-            .where(RunMcpTool.run_id == run.id, McpConnection.owner_id == run.owner_id)
+            .where(RunMcpTool.run_id == run.id, McpConnection.owner_id == actor_id)
         )
     ).all()
     result: dict[str, dict] = {}

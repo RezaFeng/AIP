@@ -97,6 +97,9 @@ async def cancel_run_route(
     try:
         run = await request_cancel(db, run_id, actor.id)
         await db.commit()
+    except PermissionError as exc:
+        await db.rollback()
+        raise CustomException(status_code=403, custom_code=10003, detail=str(exc)) from None
     except RunConflictError as exc:
         await db.rollback()
         raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
@@ -118,8 +121,17 @@ async def steer_run_route(
 ) -> RunSteerOut:
     await get_authorized_run(db, run_id, actor.id)
     try:
-        run, entry = await enqueue_run_steering(db, run_id, actor.id, body.content)
+        run, entry = await enqueue_run_steering(
+            db,
+            run_id,
+            actor.id,
+            body.content,
+            sender_name=(actor.nickname or actor.username),
+        )
         await db.commit()
+    except PermissionError as exc:
+        await db.rollback()
+        raise CustomException(status_code=403, custom_code=10003, detail=str(exc)) from None
     except ValueError as exc:
         await db.rollback()
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from None
@@ -129,10 +141,12 @@ async def steer_run_route(
     redis_enabled = get_config().REDIS_ENABLED
     await drain_run_notifications(db, redis_enabled=redis_enabled)
     return RunSteerOut(
-        id=entry["id"],
+        id=str(entry["id"]),
         run_id=run.id,
-        content=entry["content"],
-        created_at=entry["created_at"],
+        content=str(entry["content"]),
+        sender_user_id=entry.get("sender_user_id") if isinstance(entry.get("sender_user_id"), int) else None,
+        sender_name=entry.get("sender_name") if isinstance(entry.get("sender_name"), str) else None,
+        created_at=str(entry["created_at"]),
         pending_count=len(run.pending_steering_messages or ()),
         state=run.state,
     )
@@ -288,6 +302,9 @@ async def resolve_run_interrupt_route(
                 run_settings=run_settings,
             )
         await db.commit()
+    except PermissionError as exc:
+        await db.rollback()
+        raise CustomException(status_code=403, custom_code=10003, detail=str(exc)) from None
     except RunNotFoundError as exc:
         await db.rollback()
         raise CustomException(status_code=404, custom_code=10002, detail=str(exc)) from None

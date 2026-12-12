@@ -20,6 +20,15 @@ class RunOut(BaseModel):
     model_id: int | None = Field(description="使用的模型 ID", examples=[1])
     agent_id: int | None = Field(description="关联的智能体 ID", examples=[1])
     session_id: str | None = Field(description="关联的会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    space_id: str | None = Field(default=None, description="所属协作空间 ID；个人会话运行为空", examples=[None])
+    triggered_by_user_id: int | None = Field(default=None, description="协作空间内发起本次运行的用户 ID", examples=[None])
+    credential_actor_id: int | None = Field(default=None, description="工具与连接器凭据执行主体用户 ID", examples=[None])
+    trigger_message_seq: int | None = Field(default=None, description="触发本次运行的空间消息序号", examples=[None])
+    space_visibility: str = Field(
+        default="space_public",
+        description="空间运行可见范围：space_public 或 private_to_trigger",
+        examples=["space_public"],
+    )
     parent_run_id: str | None = Field(default=None, description="发起委派的父运行 ID", examples=[None])
     display_name: str | None = Field(default=None, description="运行时展示名称（如子代理角色或任务名）", examples=[None])
     run_kind: Literal["main", "subagent"] = Field(default="main", description="运行角色：main 主运行或 subagent 委派子代理", examples=["main"])
@@ -98,6 +107,8 @@ class RunSteerOut(BaseModel):
     id: str = Field(description="引导消息唯一 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     run_id: str = Field(description="目标运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     content: str = Field(description="引导指令正文", examples=["请重点核对 2026 年 Q4 华东区数据"])
+    sender_user_id: int | None = Field(default=None, description="提交该引导消息的用户 ID", examples=[1])
+    sender_name: str | None = Field(default=None, description="提交该引导消息的用户展示名", examples=["张工"])
     created_at: str = Field(description="引导消息入队时间戳", examples=["2026-12-10T22:00:00+08:00"])
     pending_count: int = Field(default=1, ge=1, description="当前待注入引导队列长度", examples=[1])
     state: RunState = Field(description="运行当前状态", examples=["running"])
@@ -146,6 +157,11 @@ class InterruptOut(BaseModel):
         default_factory=lambda: [SessionApprovalScope.ONCE],
         description="当前中断可选择的会话范围",
         examples=[["once"]],
+    )
+    can_current_user_approve: bool = Field(
+        default=True,
+        description="当前请求用户是否具有审批或处置该中断的权限",
+        examples=[True],
     )
     expires_at: UtcDatetime | None = Field(default=None, description="中断到期时间（UTC），空值表示无超时倒计时", examples=[None])
     resolved_at: UtcDatetime | None = Field(default=None, description="中断处置时间（UTC）", examples=["2026-10-22T14:30:00Z"])

@@ -10,7 +10,7 @@ from pydantic_ai_harness.ask_user import (
     ask_user_result,
     check_response,
 )
-from sqlalchemy import or_, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunState
@@ -24,8 +24,7 @@ from app.services.runs.lifecycle import (
     RunConflictError,
     RunNotFoundError,
     create_interrupt_request,
-    get_owned_interrupt,
-    get_owned_run,
+    get_accessible_run,
     queue_worker_wakeup,
     transition_run_state,
 )
@@ -451,9 +450,11 @@ async def interrupt_output(
     run_settings: RunRuntimeSettings | None = None,
 ) -> dict:
     data = InterruptOut.model_validate(interrupt).model_dump(mode="json")
-    run = await get_owned_run(db, interrupt.run_id, owner_id)
+    run, decision = await get_accessible_run(db, interrupt.run_id, owner_id)
     handler = get_interrupt_handler(interrupt.kind)
-    return await handler.enrich_output(db, run, data, owner_id, run_settings=run_settings or RunRuntimeSettings())
+    enriched = await handler.enrich_output(db, run, data, run.owner_id, run_settings=run_settings or RunRuntimeSettings())
+    enriched["can_current_user_approve"] = bool(decision.can_approve and interrupt.state == InterruptState.PENDING)
+    return enriched
 
 
 async def resolve_interrupt(
@@ -472,8 +473,17 @@ async def resolve_interrupt(
     if decision not in set(InterruptDecision):
         raise ValueError("无效的中断决定")
     scope = SessionApprovalScope(scope)
-    run = await get_owned_run(db, run_id, owner_id)
-    interrupt = await get_owned_interrupt(db, run_id, owner_id)
+    run, access = await get_accessible_run(db, run_id, owner_id)
+    if not access.can_approve:
+        raise PermissionError(access.denial_reason or "当前用户无权审批该运行中断")
+    interrupt = await db.scalar(
+        select(RunInterrupt)
+        .where(RunInterrupt.run_id == run_id)
+        .order_by(RunInterrupt.create_time.desc(), RunInterrupt.id.desc())
+        .limit(1)
+    )
+    if interrupt is None:
+        raise RunNotFoundError("中断请求不存在")
     if expected_interrupt_id is not None and interrupt.id != expected_interrupt_id:
         raise RunConflictError("中断请求已变化，请刷新后确认最新请求")
     handler = get_interrupt_handler(interrupt.kind)
@@ -539,8 +549,11 @@ async def resolve_interrupt_by_id(
 ) -> RunInterrupt:
     """按路径 interrupt_id 与强类型 kind 解决中断请求（拒绝 delegation 手动提交）。"""
     interrupt = await db.get(RunInterrupt, interrupt_id)
-    if interrupt is None or interrupt.run_id != run_id or interrupt.owner_id != owner_id:
+    if interrupt is None or interrupt.run_id != run_id:
         raise RunNotFoundError("中断请求不存在")
+    _run, access = await get_accessible_run(db, run_id, owner_id)
+    if not access.can_approve:
+        raise PermissionError(access.denial_reason or "当前用户无权审批该运行中断")
     if interrupt.kind == InterruptKind.DELEGATION:
         raise RunConflictError("子代理委派中断由系统自动唤醒，不支持手动恢复")
     if str(interrupt.kind) != kind:

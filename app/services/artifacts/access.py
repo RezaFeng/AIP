@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence, Set as AbstractSet
+from collections.abc import Awaitable, Callable, Mapping, Sequence, Set as AbstractSet
 from pathlib import Path
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
+from app.core.enums.common import Visibility
 from app.core.enums.run import RunState
 from app.core.settings import ArtifactStorageSettings
 from app.models.agent import AgentConfig
@@ -24,14 +25,26 @@ from app.services.artifacts.codecs import (
 
 MAX_EXTRA_INPUT_ARTIFACTS = 10
 
+ArtifactAccessProvider = Callable[[AsyncSession, int, Sequence[str]], Awaitable[set[str]]]
+_ARTIFACT_ACCESS_PROVIDERS: dict[str, ArtifactAccessProvider] = {}
+
+
+def register_artifact_access_provider(name: str, provider: ArtifactAccessProvider) -> None:
+    _ARTIFACT_ACCESS_PROVIDERS[name] = provider
+
+
+def unregister_artifact_access_provider(name: str) -> None:
+    _ARTIFACT_ACCESS_PROVIDERS.pop(name, None)
+
 
 async def _can_read_run_agent(db: AsyncSession, agent_id: int | None, actor_id: int) -> bool:
-    """基础产物域零反向依赖校验：允许所有者审计已删除智能体的历史运行，以及未删除系统默认主控。"""
+    """基础产物域零反向依赖校验：允许所有者审计已删除智能体的历史运行，以及未删除系统默认主控或公开智能体。"""
     if agent_id is None:
         return True
     agent = await db.get(AgentConfig, agent_id)
     return agent is not None and (
-        agent.owner_id == actor_id or (agent.is_deleted == 0 and agent.is_system_default)
+        agent.owner_id == actor_id
+        or (agent.is_deleted == 0 and (agent.is_system_default or agent.visibility == Visibility.PUBLIC.value))
     )
 
 
@@ -73,9 +86,8 @@ async def filter_accessible_artifacts(
         return set()
     now = shanghai_now(naive=True)
     candidates: list[Artifact] = []
+    cross_owner_candidates: list[Artifact] = []
     for item in artifacts:
-        if item.owner_id != owner_id:
-            continue
         if check_validity and (
             item.state != ArtifactState.READY
             or item.status != 1
@@ -83,9 +95,19 @@ async def filter_accessible_artifacts(
             or (item.expires_at is not None and item.expires_at <= now)
         ):
             continue
-        candidates.append(item)
+        if item.owner_id == owner_id:
+            candidates.append(item)
+        else:
+            cross_owner_candidates.append(item)
+
+    allowed: set[str] = set()
+    if cross_owner_candidates and _ARTIFACT_ACCESS_PROVIDERS:
+        cross_ids = [item.id for item in cross_owner_candidates]
+        for provider in tuple(_ARTIFACT_ACCESS_PROVIDERS.values()):
+            allowed.update(await provider(db, owner_id, cross_ids))
+
     if not candidates:
-        return set()
+        return allowed
 
     run_ids = sorted({item.run_id for item in candidates if item.run_id is not None})
     runs_by_id: dict[str, AgentRun] = {}
@@ -94,7 +116,6 @@ async def filter_accessible_artifacts(
         runs_by_id = {r.id: r for r in runs}
 
     visible_runs = await _visible_run_ids(db, runs_by_id, actor_id=owner_id) if (check_run and runs_by_id) else set(runs_by_id)
-    allowed: set[str] = set()
     for item in candidates:
         if check_run and item.run_id is not None and item.run_id in runs_by_id and item.run_id not in visible_runs:
             continue

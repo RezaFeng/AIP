@@ -352,9 +352,13 @@ async def snapshot_run_tools(
     actor_id: int,
     *,
     settings: McpSettings | None = None,
+    read_only_only: bool = False,
 ) -> None:
     for snapshotter in tuple(_RUN_TOOL_SNAPSHOTTERS.values()):
-        await snapshotter(db, run_id, agent_id, actor_id, settings)
+        if read_only_only:
+            await snapshotter(db, run_id, agent_id, actor_id, settings, read_only_only=True)
+        else:
+            await snapshotter(db, run_id, agent_id, actor_id, settings)
 
 
 def register_deferred_resume_formatter(kind: InterruptKind, formatter: DeferredResumeFormatter) -> None:

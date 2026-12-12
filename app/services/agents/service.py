@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
-from app.core.enums.common import UserRole
+from app.core.enums.common import UserRole, Visibility
 from app.core.enums.model import ModelCapability, ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
 from app.models.agent import AgentConfig
@@ -135,13 +135,13 @@ def render_agent_prompt(
 
 
 async def can_invoke_agent(db: AsyncSession, agent_id: int, user_id: int) -> bool:
-    """检查用户是否可发起调用：必须未删除且启用，且为所有者或系统默认主控。"""
+    """检查用户是否可发起调用：必须未删除且启用，且为所有者、公开智能体或系统默认主控。"""
     agent = await db.get(AgentConfig, agent_id)
     return (
         agent is not None
         and agent.is_deleted == 0
         and bool(agent.enabled)
-        and (agent.is_system_default or agent.owner_id == user_id)
+        and (agent.is_system_default or agent.owner_id == user_id or agent.visibility == Visibility.PUBLIC.value)
     )
 
 
@@ -149,7 +149,8 @@ async def can_read_agent_history(db: AsyncSession, agent_id: int, user_id: int) 
     """检查用户是否可查看历史会话/运行：所有者即使在智能体软删或停用后仍可审计历史。"""
     agent = await db.get(AgentConfig, agent_id)
     return agent is not None and (
-        agent.owner_id == user_id or (agent.is_deleted == 0 and agent.is_system_default)
+        agent.owner_id == user_id
+        or (agent.is_deleted == 0 and (agent.is_system_default or agent.visibility == Visibility.PUBLIC.value))
     )
 
 
@@ -177,6 +178,7 @@ def accessible_agent_filter(user_id: int):
         or_(
             AgentConfig.is_system_default.is_(True),
             AgentConfig.owner_id == user_id,
+            AgentConfig.visibility == Visibility.PUBLIC.value,
         ),
     )
 
@@ -225,6 +227,7 @@ async def serialize_agents_batch(db: AsyncSession, agents: Sequence[AgentConfig]
                 "model_timeout_seconds": agent.model_timeout_seconds,
                 "tool_timeout_seconds": agent.tool_timeout_seconds,
                 "enabled": agent.enabled,
+                "visibility": agent.visibility or Visibility.PRIVATE.value,
                 "is_system_default": agent.is_system_default,
                 "builtin_capabilities": list(agent.builtin_capabilities or ()),
                 "delegation_card": normalize_delegation_card(agent.delegation_card),
@@ -453,6 +456,7 @@ async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreate
         raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过工具调用能力验证")
 
     payload = body.model_dump(exclude={"skill_ids", "mcp_connections"})
+    payload["visibility"] = body.visibility.value
     payload["builtin_capabilities"] = [item.value for item in body.builtin_capabilities]
     payload["delegation_card"] = normalize_delegation_card(body.delegation_card.model_dump())
     agent = AgentConfig(
@@ -483,10 +487,20 @@ async def list_owned_agents(
     category: str | None = None,
     enabled: bool | None = None,
     delegatable: bool | None = None,
+    scope: str = "mine",
 ) -> AgentPageOut:
-    """分页返回当前用户未删除的专职 Agent 配置（支持检索、分组、启停与可委派筛选）。"""
+    """分页返回专职 Agent 配置（默认 mine 仅本人创建；public 公开可用；usable 本人或公开可用）。"""
+    if scope == "public":
+        scope_cond = and_(AgentConfig.visibility == Visibility.PUBLIC.value, AgentConfig.enabled.is_(True))
+    elif scope == "usable":
+        scope_cond = or_(
+            AgentConfig.owner_id == actor_id,
+            and_(AgentConfig.visibility == Visibility.PUBLIC.value, AgentConfig.enabled.is_(True)),
+        )
+    else:
+        scope_cond = AgentConfig.owner_id == actor_id
     conditions = [
-        AgentConfig.owner_id == actor_id,
+        scope_cond,
         AgentConfig.is_deleted == 0,
         AgentConfig.is_system_default.is_(False),
     ]
@@ -591,6 +605,7 @@ async def update_agent_config(
         "thinking_mode",
         "tool_timeout_seconds",
         "enabled",
+        "visibility",
         "builtin_capabilities",
         "delegation_card",
         "tags",

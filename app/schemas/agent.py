@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 
 from app.core.config import get_config
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
+from app.core.enums.common import Visibility
 from app.core.enums.mcp import McpSelectionMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability, ToolApprovalMode
@@ -123,6 +124,11 @@ class AgentCreateIn(BaseModel):
         examples=[30],
     )
     enabled: bool = Field(default=True, description="是否启用", examples=[True])
+    visibility: Visibility = Field(
+        default=Visibility.PRIVATE,
+        description="智能体可见范围：private 仅创建者私有，public 平台内公开可用",
+        examples=["private", "public"],
+    )
     builtin_capabilities: list[BuiltinCapability] = Field(
         default_factory=lambda: [BuiltinCapability.CODE_EXECUTION, BuiltinCapability.SUBAGENT_DELEGATION],
         description="Agent 启用的平台内置能力列表",
@@ -179,6 +185,11 @@ class AgentUpdateIn(BaseModel):
     model_timeout_seconds: ModelTimeout | None = Field(default=None, description="单次模型生成超时秒数；null 清除", examples=[60, None])
     tool_timeout_seconds: ToolTimeout | None = Field(default=None, description="单次工具执行超时秒数", examples=[30])
     enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
+    visibility: Visibility | None = Field(
+        default=None,
+        description="更新智能体可见范围：private 仅创建者私有，public 平台内公开可用",
+        examples=["public"],
+    )
     builtin_capabilities: list[BuiltinCapability] | None = Field(default=None, description="替换平台内置能力开关", examples=[["code_execution"]])
     delegation_card: DelegationCardIn | None = Field(default=None, description="替换多智能体协作委派契约", examples=[{"delegation_mode": "explicit_only"}])
     prompt_variables: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]] | None = Field(
@@ -231,6 +242,11 @@ class AgentOut(BaseModel):
     model_timeout_seconds: int | None = Field(description="单次模型生成超时秒数", examples=[60, None])
     tool_timeout_seconds: int = Field(description="单次工具执行超时秒数", examples=[30])
     enabled: bool = Field(description="是否启用", examples=[True])
+    visibility: Visibility = Field(
+        default=Visibility.PRIVATE,
+        description="智能体可见范围：private 仅创建者私有，public 平台内公开可用",
+        examples=["private"],
+    )
     is_system_default: bool = Field(default=False, description="是否为平台默认主控智能体", examples=[False])
     builtin_capabilities: list[BuiltinCapability] = Field(default_factory=list, description="启用的平台内置能力列表", examples=[["code_execution"]])
     delegation_card: DelegationCardOut = Field(
@@ -263,6 +279,11 @@ class DefaultAgentSummaryOut(BaseModel):
     default_model_id: int | None = Field(default=None, description="默认模型 ID", examples=[1, None])
     is_system_default: bool = Field(default=True, description="系统默认主控标记", examples=[True])
     enabled: bool = Field(default=True, description="是否启用", examples=[True])
+    visibility: Visibility = Field(
+        default=Visibility.PRIVATE,
+        description="智能体可见范围：private 仅创建者私有，public 平台内公开可用",
+        examples=["private", "public"],
+    )
     can_edit: bool = Field(default=False, description="当前用户是否具有编辑权限（仅管理员）", examples=[True])
     version: int = Field(default=1, description="配置乐观锁版本号", examples=[1])
     config: AgentOut | None = Field(default=None, description="管理员可见的完整默认主控配置", examples=[None])

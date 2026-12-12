@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """智能体配置管理路由（v2）。"""
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -53,6 +55,7 @@ async def list_agents_route(
     category: str | None = Query(default=None, max_length=64, description="按分组筛选"),
     enabled: bool | None = Query(default=None, description="按启用状态筛选"),
     delegatable: bool | None = Query(default=None, description="按是否允许被委派筛选"),
+    scope: Literal["mine", "public", "usable"] = Query(default="mine", description="可见范围筛选：mine 本人创建，public 平台公开，usable 本人或公开可用"),
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
     actor: Admin = Depends(get_current_user),
@@ -67,6 +70,7 @@ async def list_agents_route(
         category=category,
         enabled=enabled,
         delegatable=delegatable,
+        scope=scope,
     )
 
 

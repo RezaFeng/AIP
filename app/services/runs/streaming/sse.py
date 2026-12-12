@@ -24,9 +24,9 @@ from app.services.runs.events import (
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     RunNotFoundError,
+    get_accessible_run,
     get_event_seq,
     get_event_seqs,
-    get_owned_run,
     list_child_runs,
 )
 from app.services.runs.streaming.ag_ui import EVENT_ADAPTER
@@ -36,12 +36,14 @@ SSE_AUTH_RECHECK_SECONDS: float = 30.0
 
 
 async def can_read_run(db: AsyncSession, run: AgentRun, actor_id: int) -> bool:
+    if run.space_id is not None:
+        return True
     return await can_access_run_agent(db, run.agent_id, actor_id)
 
 
 async def get_authorized_run(db: AsyncSession, run_id: str, owner_id: int) -> AgentRun:
     try:
-        run = await get_owned_run(db, run_id, owner_id)
+        run, _decision = await get_accessible_run(db, run_id, owner_id)
     except RunNotFoundError:
         raise CustomException(status_code=404, custom_code=10002, detail="运行不存在") from None
     if not await can_read_run(db, run, owner_id):
@@ -209,7 +211,8 @@ async def build_run_stream(
     async def refresh_run() -> AgentRun | None:
         await db.rollback()
         try:
-            return await get_owned_run(db, run_id, owner_id)
+            current, _decision = await get_accessible_run(db, run_id, owner_id)
+            return current
         except RunNotFoundError:
             return None
 
@@ -224,7 +227,7 @@ async def build_run_stream(
         ):
             return None
         try:
-            current = await get_owned_run(db, run_id, owner_id)
+            current, _decision = await get_accessible_run(db, run_id, owner_id)
         except RunNotFoundError:
             return None
         return current if await can_read_run(db, current, owner_id) else None
@@ -291,7 +294,7 @@ async def build_run_stream(
                         current_state = checked.state
 
                     if need_pg_sync:
-                        child_runs = await list_child_runs(db, run_id, owner_id) if multiplex_children else []
+                        child_runs = await list_child_runs(db, run_id, current_run.owner_id) if multiplex_children else []
                         all_ids = [run_id, *(c.id for c in child_runs if c.id not in completed_child_ids)]
                         seqs = await get_event_seqs(db, all_ids)
                         ag_ui_counts = await count_ag_ui_events_batch(db, all_ids)
@@ -341,7 +344,7 @@ async def build_run_stream(
                             cid = child.id
                             if cid in completed_child_ids:
                                 continue
-                            if not await can_access_run_agent(db, child.agent_id, owner_id):
+                            if child.space_id is None and not await can_access_run_agent(db, child.agent_id, owner_id):
                                 child_trackers.pop(cid, None)
                                 child_live_frames.pop(cid, None)
                                 subscription.remove_stream(run_stream_key(cid))

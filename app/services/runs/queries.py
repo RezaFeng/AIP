@@ -143,7 +143,8 @@ async def read_run_detail(db: AsyncSession, run: AgentRun) -> RunOut:
 
 async def list_run_children_with_interrupts(db: AsyncSession, run: AgentRun, owner_id: int) -> list[RunOut]:
     """查询主运行委派的子代理运行列表及各自挂起中断状态。"""
-    children = await list_child_runs(db, run.id, owner_id)
+    del owner_id
+    children = await list_child_runs(db, run.id, run.owner_id)
     child_ids = [item.id for item in children]
     seqs = await get_event_seqs(db, child_ids)
     pending: dict[str, tuple[str, str]] = {}
@@ -175,8 +176,9 @@ async def list_run_interrupts(
     *,
     state: str | None = None,
 ) -> list[RunInterrupt]:
-    """按创建时间正序列出指定 Run 的全部或按状态筛选的中断记录。"""
-    statement = select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.owner_id == owner_id)
+    """按创建时间正序列出指定 Run 的全部或按状态筛选的中断记录（调用方已通过 get_authorized_run 鉴权）。"""
+    del owner_id
+    statement = select(RunInterrupt).where(RunInterrupt.run_id == run_id)
     if state is not None:
         statement = statement.where(RunInterrupt.state == state)
     return list((await db.scalars(statement.order_by(RunInterrupt.create_time.asc(), RunInterrupt.id.asc()))).all())
@@ -188,11 +190,11 @@ async def get_run_interrupt_by_id(
     interrupt_id: str,
     owner_id: int,
 ) -> RunInterrupt | None:
+    del owner_id
     return await db.scalar(
         select(RunInterrupt).where(
             RunInterrupt.id == interrupt_id,
             RunInterrupt.run_id == run_id,
-            RunInterrupt.owner_id == owner_id,
         )
     )
 
@@ -211,6 +213,8 @@ def _suggest_expected_contains(reference_answer: str | None) -> str | None:
 async def list_run_steps(db: AsyncSession, run_id: str, actor_id: int) -> RunStepListOut:
     """列出单次运行已持久化的全部步骤快照及可分叉状态（严格仅限所有者）。"""
     run = await get_authorized_run(db, run_id, actor_id)
+    if run.owner_id != actor_id:
+        raise CustomException(status_code=404, custom_code=10002, detail="运行不存在")
     rows = (
         await db.scalars(
             select(RunStepSnapshot)
@@ -242,6 +246,8 @@ async def list_run_steps(db: AsyncSession, run_id: str, actor_id: int) -> RunSte
 async def extract_evaluation_sample(db: AsyncSession, run_id: str, actor_id: int) -> RunEvalSampleOut:
     """从单次运行直接提取原始用户输入与助手回答，生成提示词评测样本（零脱敏，严格仅限所有者）。"""
     run = await get_authorized_run(db, run_id, actor_id)
+    if run.owner_id != actor_id:
+        raise CustomException(status_code=404, custom_code=10002, detail="运行不存在")
     messages = (
         await db.scalars(
             select(AgentRunMessage)

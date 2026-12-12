@@ -1,6 +1,7 @@
 """多 Worker 数据库驱动的一等公民子代理委派（专职 Agent + 全能力临时子代理）、无损长交付与零资源挂起状态机。"""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -68,6 +69,31 @@ MAX_CHILD_INPUT_CHARS, MAX_USER_MESSAGE_EXCERPT_CHARS = 32_768, 24_000
 DELIVERY_INLINE_MAX_CHARS, _DELIVERY_EXCERPT_HEAD, _DELIVERY_EXCERPT_TAIL = 16_000, 2_400, 1_600
 _MAX_PARALLEL_SUBAGENTS: int = 4
 _ARTIFACT_SETTINGS: ArtifactStorageSettings | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SpaceDelegationTarget:
+    agent_id: int
+    credential_actor_id: int
+    workspace_mode: str
+    read_only_only: bool
+    space_visibility: str
+
+
+SpaceDelegationRosterProvider = Callable[[AsyncSession, AgentRun], Awaitable[list[dict] | None]]
+SpaceDelegationTargetResolver = Callable[[AsyncSession, AgentRun, int], Awaitable[SpaceDelegationTarget | None]]
+_SPACE_DELEGATION_ROSTER_PROVIDER: SpaceDelegationRosterProvider | None = None
+_SPACE_DELEGATION_TARGET_RESOLVER: SpaceDelegationTargetResolver | None = None
+
+
+def register_space_delegation_provider(
+    *,
+    roster_provider: SpaceDelegationRosterProvider,
+    target_resolver: SpaceDelegationTargetResolver,
+) -> None:
+    global _SPACE_DELEGATION_ROSTER_PROVIDER, _SPACE_DELEGATION_TARGET_RESOLVER
+    _SPACE_DELEGATION_ROSTER_PROVIDER = roster_provider
+    _SPACE_DELEGATION_TARGET_RESOLVER = target_resolver
 _ARTIFACT_HTTP_ERRORS = ((ArtifactNotFoundError, 404, 10002), (ArtifactConflictError, 409, 10005), (ArtifactTooLargeError, 413, 10005))
 
 AD_HOC_SUBAGENT_DEFAULT_PROMPT = (
@@ -390,15 +416,34 @@ async def _spawn_child_run(
             agent_thinking_mode=src.agent_thinking_mode, model_timeout_seconds=src.model_timeout_seconds, tool_timeout_seconds=src.tool_timeout_seconds,
             require_mcp_approval=src.require_mcp_approval if require_mcp_approval is None else require_mcp_approval,
         )
+    space_target: SpaceDelegationTarget | None = None
+    if parent.space_id is not None and specialist is not None and _SPACE_DELEGATION_TARGET_RESOLVER is not None:
+        space_target = await _SPACE_DELEGATION_TARGET_RESOLVER(db, parent, specialist.id)
+        if space_target is None:
+            raise ModelRetry(f"成员「{specialist.name}」未在当前协作空间启用，无法委派")
+        workspace_mode = space_target.workspace_mode
     run = await create_run(
         db, actor_id, session_id=parent.session_id, parent_run_id=parent.id, trigger_source=trigger_source, execution_mode=execution_mode,
         display_name=display_name[:128], thread_id=thread_id, model_id=model.id, input_text=text_input, request_key=request_key,
         agent_system_prompt=prompt, agent_builtin_capabilities=caps, workspace_mode=workspace_mode, run_settings=run_settings,
-        automation_id=parent.automation_id if is_deleg else None, automation_approval_policy=parent.automation_approval_policy if is_deleg else None, **cfg,
+        automation_id=parent.automation_id if is_deleg else None, automation_approval_policy=parent.automation_approval_policy if is_deleg else None,
+        space_id=parent.space_id, triggered_by_user_id=parent.triggered_by_user_id,
+        credential_actor_id=(space_target.credential_actor_id if space_target is not None else parent.credential_actor_id),
+        trigger_message_seq=parent.trigger_message_seq,
+        space_visibility=(space_target.space_visibility if space_target is not None else parent.space_visibility),
+        **cfg,
     )
     if specialist is not None:
-        await snapshot_run_skills(db, run.id, specialist.id, actor_id)
-        await snapshot_run_tools(db, run.id, specialist.id, actor_id, settings=mcp_settings)
+        skill_actor = space_target.credential_actor_id if space_target is not None else actor_id
+        await snapshot_run_skills(db, run.id, specialist.id, skill_actor, agent_owner_id=specialist.owner_id)
+        await snapshot_run_tools(
+            db,
+            run.id,
+            specialist.id,
+            skill_actor,
+            settings=mcp_settings,
+            read_only_only=(space_target.read_only_only if space_target is not None else False),
+        )
     else:
         await _inherit_run_bindings(db, source_run=source_run or parent, target_run_id=run.id, actor_id=actor_id, mcp_settings=mcp_settings)
     if artifacts:
@@ -701,7 +746,14 @@ def make_cancel_subagent_tool(context: ToolContext) -> Tool[Any]:
         async with ctx.sessions.begin() as db:
             current, _ = await _require_active_parent_run(db, ctx, error_detail="当前主运行已失效")
             t = await db.get(AgentRun, target_id)
-            if t is None or t.is_deleted != 0 or t.owner_id != ctx.owner_id or t.session_id != current.session_id or t.parent_run_id is None:
+            if (
+                t is None
+                or t.is_deleted != 0
+                or t.owner_id != ctx.owner_id
+                or t.session_id != current.session_id
+                or t.space_id != current.space_id
+                or t.parent_run_id is None
+            ):
                 raise ModelRetry("未找到可取消的子代理运行")
             if t.state in TERMINAL_STATES:
                 payload = {"run_id": t.id, "state": t.state, "cancelled": t.state == RunState.CANCELLED, "already_terminal": True}
@@ -732,13 +784,23 @@ class DelegationToolSource:
     catalog_entries: tuple[ToolCatalogEntry, ...] = (_DELEGATE_ENTRY, _AWAIT_ENTRY, _SEND_ENTRY, _CANCEL_ENTRY)
 
     async def specs(self, db: AsyncSession, run: AgentRun, *, context) -> Sequence[ToolSpec]:
-        if not supports_tools(context.model) or run.session_id is None or run.parent_run_id is not None:
+        if not supports_tools(context.model) or (run.session_id is None and run.space_id is None) or run.parent_run_id is not None:
             return ()
         if run.agent_id is not None and BuiltinCapability.SUBAGENT_DELEGATION.value not in (run.agent_builtin_capabilities or ()):
             return ()
         mentioned = tuple(int(m) for m in (run.mentioned_agent_ids or ()) if isinstance(m, int) and m > 0)
         mentioned_set = set(mentioned)
-        roster = await load_delegatable_roster(db, run.owner_id, exclude_agent_id=run.agent_id, mentioned_agent_ids=mentioned, include_explicit_only=True)
+        allow_ad_hoc = True
+        if run.space_id is not None:
+            if _SPACE_DELEGATION_ROSTER_PROVIDER is None:
+                return ()
+            space_roster = await _SPACE_DELEGATION_ROSTER_PROVIDER(db, run)
+            if not space_roster:
+                return ()
+            roster = space_roster
+            allow_ad_hoc = False
+        else:
+            roster = await load_delegatable_roster(db, run.owner_id, exclude_agent_id=run.agent_id, mentioned_agent_ids=mentioned, include_explicit_only=True)
         allowed_ids = frozenset(item["id"] for item in roster)
         candidates = [
             i for i in roster if i["id"] in mentioned_set
@@ -747,7 +809,7 @@ class DelegationToolSource:
         prompt_roster = list(candidates[:ROSTER_PROMPT_LIMIT])
         seen = {i["id"] for i in prompt_roster}
         prompt_roster.extend(i for i in candidates if i["id"] in mentioned_set and i["id"] not in seen)
-        frag = build_delegation_prompt_fragment(prompt_roster, allow_ad_hoc=True, mentioned_agent_ids=mentioned)
+        frag = build_delegation_prompt_fragment(prompt_roster, allow_ad_hoc=allow_ad_hoc, mentioned_agent_ids=mentioned)
 
         def _s(e: ToolCatalogEntry, fn, *, f: str | None = None, sc: Literal["turn", "action"] | None = "action") -> ToolSpec:
             return ToolSpec(
@@ -757,7 +819,7 @@ class DelegationToolSource:
             )
 
         return (
-            _s(_DELEGATE_ENTRY, lambda tc: make_delegation_tool(tc, allowed_agent_ids=allowed_ids, allow_ad_hoc=True), f=frag),
+            _s(_DELEGATE_ENTRY, lambda tc: make_delegation_tool(tc, allowed_agent_ids=allowed_ids, allow_ad_hoc=allow_ad_hoc), f=frag),
             _s(_AWAIT_ENTRY, make_await_subagents_tool),
             _s(_SEND_ENTRY, make_send_message_to_subagent_tool),
             _s(_CANCEL_ENTRY, make_cancel_subagent_tool, sc=None),

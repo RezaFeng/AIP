@@ -164,7 +164,14 @@ async def list_run_mounted_skill_ids(db: AsyncSession, run_id: str) -> set[int]:
     return set((await db.scalars(select(RunSkill.skill_id).where(RunSkill.run_id == run_id))).all())
 
 
-async def _load_selectable_skills(db: AsyncSession, skill_ids: Sequence[int], actor_id: int, *, lock: bool = False) -> list[Skill]:
+async def _load_selectable_skills(
+    db: AsyncSession,
+    skill_ids: Sequence[int],
+    actor_id: int,
+    *,
+    lock: bool = False,
+    extra_allowed_owner_ids: Sequence[int] = (),
+) -> list[Skill]:
     ordered = list(skill_ids)
     if len(ordered) != len(set(ordered)):
         raise CustomException(status_code=400, custom_code=10005, detail="不能重复关联相同的 Skill")
@@ -178,12 +185,13 @@ async def _load_selectable_skills(db: AsyncSession, skill_ids: Sequence[int], ac
     if len(by_id) != len(ordered):
         raise CustomException(status_code=404, custom_code=10002, detail="Skill 不存在或不可用")
     selected = [by_id[sid] for sid in ordered]
+    allowed_owners = {actor_id, *(int(uid) for uid in extra_allowed_owner_ids if uid)}
     for item in selected:
         if (
             item.is_deleted != 0
             or not item.enabled
             or item.current_version < 1
-            or (item.owner_id != actor_id and item.visibility != Visibility.PUBLIC)
+            or (item.owner_id not in allowed_owners and item.visibility != Visibility.PUBLIC)
         ):
             raise CustomException(status_code=404, custom_code=10002, detail="Skill 不存在或不可用")
     if len({item.name for item in selected}) != len(selected):
@@ -296,6 +304,7 @@ async def snapshot_run_skills(
     owner_id: int,
     *,
     extra_skill_ids: Sequence[int] = (),
+    agent_owner_id: int | None = None,
 ) -> None:
     """在创建 Run 的事务中批量固定 Agent 绑定与本轮临时挂载的 Skill 版本（初始未激活，L3 按需水合）。"""
     agent_rows = (
@@ -310,7 +319,14 @@ async def snapshot_run_skills(
     ordered_ids = [row.skill_id for row in agent_rows] + [sid for sid in extra_list if sid not in pinned_by_id]
     if not ordered_ids:
         return
-    selected = await _load_selectable_skills(db, ordered_ids, owner_id)
+    if extra_list:
+        await _load_selectable_skills(db, extra_list, owner_id)
+    selected = await _load_selectable_skills(
+        db,
+        ordered_ids,
+        owner_id,
+        extra_allowed_owner_ids=(agent_owner_id,) if agent_owner_id is not None else (),
+    )
     by_id = {item.id: item for item in selected}
     pairs: list[tuple[int, int]] = []
     for skill_id in ordered_ids:
@@ -407,7 +423,7 @@ async def load_run_mounted_summaries(db: AsyncSession, run_id: str, owner_id: in
     ) in rows:
         if s_name is None or ver is None:
             raise CustomException(status_code=409, custom_code=10005, detail="Skill 版本不可用")
-        if s_del != 0 or not s_enabled or (s_owner != owner_id and s_vis != Visibility.PUBLIC):
+        if s_del != 0 or not s_enabled:
             raise CustomException(status_code=404, custom_code=10002, detail="Skill 授权已失效或不可用")
         if s_name in seen_names:
             raise CustomException(status_code=409, custom_code=10005, detail="关联的 Skill 名称冲突")
@@ -525,7 +541,6 @@ async def resolve_run_skill(db: AsyncSession, run_id: str, actor_id: int, select
                     Skill.name == target_name,
                     Skill.is_deleted == 0,
                     Skill.enabled.is_(True),
-                    or_(Skill.owner_id == actor_id, Skill.visibility == Visibility.PUBLIC),
                 )
                 .limit(1)
             )

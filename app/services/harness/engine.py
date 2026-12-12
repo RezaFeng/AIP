@@ -355,7 +355,9 @@ async def prepare_run_context(
                     return await fail_run(db, run_id, lease_token, "runtime_error")
                 if run.agent_id is not None:
                     agent = await db.get(AgentConfig, run.agent_id)
-                    if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_access_run_agent(db, run.agent_id, run.owner_id):
+                    if agent is None or agent.is_deleted != 0 or not agent.enabled:
+                        return await fail_run(db, run_id, lease_token, "agent_access_revoked")
+                    if run.space_id is None and not await can_access_run_agent(db, run.agent_id, run.owner_id):
                         return await fail_run(db, run_id, lease_token, "agent_access_revoked")
                 image_blocks: list[str | BinaryContent] = []
                 try:
@@ -528,14 +530,16 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
             if expected_checkpoint_id is not None
             else await load_latest_thread_snapshot(db, ctx.thread_id)
         )
+        prior_filters = [
+            AgentRun.thread_id == ctx.thread_id,
+            AgentRun.id != ctx.run_id,
+            AgentRun.state.in_(TERMINAL_STATES),
+        ]
+        if ctx.run.space_id is None:
+            prior_filters.append(AgentRun.owner_id == ctx.run.owner_id)
         prior_run = await db.scalar(
             select(AgentRun)
-            .where(
-                AgentRun.thread_id == ctx.thread_id,
-                AgentRun.owner_id == ctx.run.owner_id,
-                AgentRun.id != ctx.run_id,
-                AgentRun.state.in_(TERMINAL_STATES),
-            )
+            .where(*prior_filters)
             .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
             .limit(1)
         )
