@@ -33,6 +33,7 @@ Y-Point 是基于 Pydantic AI 2.81.0 与 `pydantic-ai-harness` 0.81.0 的纯后�
 | [ADR-0001：自动化数据库调度器](adr/0001-automation-scheduler-architecture.md) | 基于主库与 `WorkerRuntime` 集群选主的自动化调度选型。 |
 | [ADR-0002：自动化无人值守治理](adr/0002-automation-unattended-governance.md) | 无头审批策略、Standing Grant 与防递归边界。 |
 | [ADR-0003：原生 OTLP 遥测与轻量回放演进](adr/0003-observability-and-replay.md) | 历史可观测性自研表方案的演进记录及原生 Pydantic AI OTLP + `runs/queries.py` 替代说明。 |
+| [ADR-0004：多人多 Agent 协作空间架构](adr/0004-collab-space-multi-agent-architecture.md) | 零新增依赖复用现有流式总线、执行内核与 MCP 共享体系的群聊协作空间、按任务独立线程、单员双模权限、确定性隐私隔离与群自动任务方案。 |
 
 ## 唯一真相源约定
 
