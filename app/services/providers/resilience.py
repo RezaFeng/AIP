@@ -2,24 +2,59 @@
 """B2B 有界并发排队准入（按 provider_id）与模型级半开熔断/AIMD 背压状态机（按 model_id）（providers 域私有模块）。"""
 
 import asyncio
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 import math
 from random import uniform
 import time
-from typing import Any
+from typing import Any, TypeVar
 from uuid import uuid4
 import weakref
 
+import httpx
+from loguru import logger
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelConnectionError,
+    ModelContextWindowExceededError,
+    ModelHTTPError,
+    ModelRequestTimeout,
+    ModelTimeoutError,
+)
 from redis.exceptions import RedisError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.enums.model import UpstreamRetryOperation
 from app.db.redis_client import get_redis_pool
-from app.services.providers.dialects import ModelCircuitOpenError
+from app.services.providers.dialects import (
+    ModelCircuitOpenError,
+    ModelRetryWindowExpired,
+    ProviderConnectionError,
+    ProviderContextOverflowError,
+    ProviderStatusError,
+    ProviderTimeoutError,
+    is_model_context_overflow,
+)
 
+ResultT = TypeVar("ResultT")
+MODEL_RETRY_WINDOW_SECONDS = 30.0
 RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504, 529})
+FAILOVER_EXCEPTIONS = (
+    ModelHTTPError,
+    ModelContextWindowExceededError,
+    ModelConnectionError,
+    ModelTimeoutError,
+    ModelRequestTimeout,
+    ModelAPIError,
+    ProviderStatusError,
+    ProviderConnectionError,
+    ProviderTimeoutError,
+    ProviderContextOverflowError,
+    TimeoutError,
+)
 COOLDOWN_LIMIT_SECONDS = 120.0
 CONNECTION_TIMEOUT_COOLDOWN_SECONDS = 30.0
 CONNECTION_TIMEOUT_FAILURE_THRESHOLD = 3
@@ -76,6 +111,9 @@ def retry_delay_seconds(attempt: int, base: float) -> float:
     """等抖动指数退避，单次最多等待 30 秒。"""
     ceiling = min(30.0, base * 2 ** max(0, attempt - 1))
     return uniform(ceiling / 2, ceiling)
+
+
+_calculate_retry_delay = retry_delay_seconds
 
 
 @dataclass(slots=True)
@@ -485,3 +523,209 @@ def get_resilience_registry() -> ModelResilienceRegistry:
 
 def reset_resilience_state() -> None:
     _REGISTRY.reset()
+
+
+@dataclass(slots=True)
+class TargetSlotGuard:
+    is_probe: bool
+    slot_token: str | None
+    succeeded: bool = False
+
+
+@asynccontextmanager
+async def guarded_target_slot(
+    model_id: int,
+    provider_id: int,
+    *,
+    max_concurrency: int | None,
+    wait_timeout_seconds: float,
+    lease_ttl_seconds: float,
+    redis_enabled: bool,
+    sync_redis: bool = True,
+) -> AsyncIterator[TargetSlotGuard]:
+    """统一执行模型半开熔断校验与供应商有界并发槽位准入，并在退出时归还资源。"""
+    registry = get_resilience_registry()
+    is_probe = await registry.check_circuit(model_id, redis_enabled=redis_enabled, sync_redis=sync_redis)
+    try:
+        slot_token = await registry.acquire_concurrency_slot(
+            provider_id,
+            max_concurrency=max_concurrency,
+            wait_timeout_seconds=wait_timeout_seconds,
+            redis_enabled=redis_enabled,
+            lease_ttl_seconds=lease_ttl_seconds,
+        )
+    except BaseException:
+        if is_probe:
+            await registry.release_probe(model_id, redis_enabled=redis_enabled)
+        raise
+
+    guard = TargetSlotGuard(is_probe=is_probe, slot_token=slot_token)
+    try:
+        yield guard
+    finally:
+        if not guard.succeeded and guard.is_probe:
+            await registry.release_probe(model_id, redis_enabled=redis_enabled)
+        await registry.release_concurrency_slot(provider_id, guard.slot_token, redis_enabled=redis_enabled)
+
+
+async def handle_target_failure(
+    exc: Exception,
+    *,
+    model_id: int,
+    current_context_window: int | None,
+    remaining_context_windows: Sequence[int | None],
+    is_probe: bool,
+    redis_enabled: bool,
+    emitted_to_caller: bool = False,
+) -> bool:
+    """记录上游失败冷却并判定是否允许切换备选模型；400/422 等客户端请求错误立即抛出。"""
+    if emitted_to_caller:
+        return False
+    registry = get_resilience_registry()
+    if is_model_context_overflow(exc):
+        return any(
+            win is not None and (current_context_window is None or win > current_context_window)
+            for win in remaining_context_windows
+        )
+    if isinstance(exc, (ProviderStatusError, ModelHTTPError)):
+        status = int(exc.status_code)
+        headers = getattr(exc, "headers", None) or {}
+        explicit_ra = getattr(exc, "retry_after", None)
+        ra = float(explicit_ra) if isinstance(explicit_ra, (int, float)) else retry_after_seconds(headers)
+        if status in RETRYABLE_HTTP_STATUSES:
+            await registry.record_failure(
+                model_id, status_code=status, retry_after=ra, is_probe=is_probe, redis_enabled=redis_enabled
+            )
+            return bool(remaining_context_windows)
+        if status in {401, 403, 404} and remaining_context_windows:
+            await registry.open_cooldown(model_id, status, 30.0, redis_enabled=redis_enabled)
+            return True
+        return False
+    if isinstance(
+        exc,
+        (
+            ProviderTimeoutError,
+            ModelTimeoutError,
+            ModelRequestTimeout,
+            TimeoutError,
+            ProviderConnectionError,
+            ModelConnectionError,
+        ),
+    ):
+        await registry.record_failure(
+            model_id, is_connection_or_timeout=True, is_probe=is_probe, redis_enabled=redis_enabled
+        )
+        return bool(remaining_context_windows)
+    return False
+
+
+@asynccontextmanager
+async def _retry_deadline(deadline: float | None):
+    timeout = asyncio.timeout_at(deadline)
+    try:
+        async with timeout:
+            yield
+    except TimeoutError as exc:
+        if timeout.expired():
+            raise ModelRetryWindowExpired("模型重试窗口已到期") from exc
+        raise
+
+
+def model_retry_hint(exc: Exception) -> tuple[float, int | None] | None:
+    """判断异常是否可在首包前安全重试，返回 (retry_after_seconds, status_code)。"""
+    if getattr(exc, "_gateway_failed_over", False) or getattr(exc, "_gateway_emitted_data", False):
+        return None
+    current: BaseException | None = exc
+    for _ in range(8):
+        if isinstance(
+            current,
+            (ProviderTimeoutError, ModelTimeoutError, ModelRequestTimeout, httpx.TimeoutException, TimeoutError),
+        ):
+            return None
+        if isinstance(
+            current,
+            (ProviderConnectionError, ModelConnectionError, httpx.ConnectError, httpx.RemoteProtocolError),
+        ):
+            return 0.0, None
+        if isinstance(current, (ProviderStatusError, ModelHTTPError)):
+            status = int(current.status_code)
+            lowered = {str(k).lower(): str(v) for k, v in (getattr(current, "headers", None) or {}).items()}
+            if status not in RETRYABLE_HTTP_STATUSES or lowered.get("x-should-retry", "").lower() == "false":
+                return None
+            explicit_ra = getattr(current, "retry_after", None)
+            delay = float(explicit_ra) if isinstance(explicit_ra, (int, float)) else retry_after_seconds(lowered)
+            return delay, status
+        status_code = getattr(current, "status_code", None)
+        response = getattr(current, "response", None)
+        if type(status_code) is int and response is not None:
+            headers = getattr(response, "headers", None) or {}
+            if status_code not in RETRYABLE_HTTP_STATUSES or str(headers.get("x-should-retry", "")).lower() == "false":
+                return None
+            return retry_after_seconds(headers), status_code
+        if type(current).__name__ == "APIConnectionError":
+            return 0.0, None
+        if current is None or current.__cause__ is None:
+            break
+        current = current.__cause__
+    return None
+
+
+async def invoke_with_provider_retry(
+    invoke: Callable[[Callable[[], None]], Awaitable[ResultT]],
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    deadline: float | None = None,
+    operation: UpstreamRetryOperation = UpstreamRetryOperation.CHAT,
+    max_retries: int = 1,
+    retry_delay_seconds: float = 1.0,
+    log_context: str = "",
+    on_attempt_start: Callable[[AsyncSession, UpstreamRetryOperation], Awaitable[None]] | None = None,
+) -> ResultT:
+    """无 DB 冷却热锁的通用首包前重试包装器：通过 mark_data_received 回调显式封禁半流重试。"""
+    attempt = 1
+    loop = asyncio.get_running_loop()
+    retry_until = loop.time() + MODEL_RETRY_WINDOW_SECONDS
+
+    while True:
+        async with _retry_deadline(retry_until if attempt > 1 else None):
+            if on_attempt_start is not None:
+                async with sessions.begin() as db:
+                    await on_attempt_start(db, operation)
+
+            received_data = False
+
+            def mark_data_received() -> None:
+                nonlocal received_data
+                received_data = True
+
+            try:
+                return await invoke(mark_data_received)
+            except Exception as exc:
+                fault = None if received_data else model_retry_hint(exc)
+                if fault is None:
+                    raise
+                hint, _status = fault
+                delay = max(hint, _calculate_retry_delay(attempt, retry_delay_seconds))
+                now = loop.time()
+                retry_allowed = (
+                    attempt <= max_retries
+                    and now + delay < retry_until
+                    and (deadline is None or hint == 0 or now + delay < deadline)
+                )
+                if not retry_allowed:
+                    raise
+                last_failure = exc
+                logger.warning(
+                    "模型响应前发生短暂故障 {} retry={} delay_seconds={:.3f} error_type={}",
+                    log_context,
+                    attempt,
+                    delay,
+                    type(exc).__name__,
+                )
+
+        if loop.time() + delay >= retry_until:
+            raise last_failure
+        await asyncio.sleep(delay)
+        if loop.time() >= retry_until:
+            raise last_failure
+        attempt += 1

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""极薄协议方言配置、流式思考解析器、超窗指纹与统一异常体系（纯逻辑，零 DB 依赖）。"""
+"""极薄协议方言配置、预填思考标签状态机、超窗指纹与统一异常体系（纯逻辑，零 DB 依赖）。"""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -8,7 +8,16 @@ from typing import Any
 
 import httpx
 from pydantic_ai.exceptions import ModelContextWindowExceededError
-from pydantic_ai.messages import ModelResponse, PartDeltaEvent, PartStartEvent, ThinkingPart, ThinkingPartDelta
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    PartDeltaEvent,
+    PartStartEvent,
+    ThinkingPart,
+    ThinkingPartDelta,
+    UserPromptPart,
+)
 
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelKind, ModelThinkingMode
@@ -135,7 +144,7 @@ def build_thinking_payload(dialect: DialectProfile, thinking_mode: str | None) -
 
 
 class StreamingThinkParser:
-    """零多余缓冲的流式 <think>...</think> 状态机，支持跨 chunk 标签拆分与显式 initial_in_think 预填模式。"""
+    """仅用于 initial_in_think=True 的预填思考模板（上游仅返回 </think> 时原生 TextTagScanner 不支持）。"""
 
     def __init__(
         self,
@@ -212,51 +221,24 @@ class StreamingThinkParser:
         return ("", rem) if self._in_think else (rem, "")
 
 
-def split_inline_think_tags(
-    text: str,
-    *,
-    open_tag: str = "<think>",
-    close_tag: str = "</think>",
-) -> tuple[str, str]:
-    """非流式拆分内联 <think> 块（含仅含 </think> 的预填思考模板），返回 (clean_content, reasoning_text)。"""
-    if not text:
-        return text, ""
-    open_idx = text.find(open_tag) if open_tag in text else -1
-    close_idx = text.find(close_tag) if close_tag in text else -1
-    if open_idx == -1 and close_idx == -1:
-        return text, ""
-    initial_in_think = close_idx != -1 and (open_idx == -1 or close_idx < open_idx)
-    parser = StreamingThinkParser(open_tag=open_tag, close_tag=close_tag, initial_in_think=initial_in_think)
-    c1, r1 = parser.feed(text)
-    c2, r2 = parser.flush()
-    return (c1 + c2).lstrip("\n"), (r1 + r2).strip()
-
-
-def apply_reasoning_history_policy(
-    messages: Sequence[dict[str, Any]],
-    policy: str = "keep_in_turn_strip_cross_turn",
-) -> list[dict[str, Any]]:
-    """处理历史消息中的 reasoning_content：轮内工具轨迹保留，跨用户轮自动剥离。"""
-    if not messages:
-        return []
+def strip_thinking_for_policy(messages: Sequence[ModelMessage], policy: str) -> list[ModelMessage]:
+    """按方言策略剥离历史思考段：默认保留当前用户轮内推理，跨轮自动清除。"""
+    if policy not in {"keep_in_turn_strip_cross_turn", "strip_all"}:
+        return list(messages)
     last_user_idx = -1
-    for idx in range(len(messages) - 1, -1, -1):
-        if messages[idx].get("role") == "user":
-            last_user_idx = idx
-            break
-    cleaned: list[dict[str, Any]] = []
-    for idx, msg in enumerate(messages):
-        if "reasoning_content" not in msg:
-            cleaned.append(msg)
-            continue
-        keep = policy == "keep_in_turn_strip_cross_turn" and last_user_idx >= 0 and idx > last_user_idx
-        if keep:
-            cleaned.append(msg)
-        else:
-            copied = dict(msg)
-            copied.pop("reasoning_content", None)
-            cleaned.append(copied)
-    return cleaned
+    if policy == "keep_in_turn_strip_cross_turn":
+        for idx in range(len(messages) - 1, -1, -1):
+            if isinstance(messages[idx], ModelRequest) and any(isinstance(p, UserPromptPart) for p in messages[idx].parts):
+                last_user_idx = idx
+                break
+    return [
+        replace(msg, parts=[p for p in msg.parts if not isinstance(p, ThinkingPart)])
+        if isinstance(msg, ModelResponse)
+        and (policy == "strip_all" or last_user_idx < 0 or idx < last_user_idx)
+        and any(isinstance(p, ThinkingPart) for p in msg.parts)
+        else msg
+        for idx, msg in enumerate(messages)
+    ]
 
 
 def public_reasoning_text(

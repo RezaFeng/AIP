@@ -14,21 +14,27 @@ import weakref
 import httpx
 from loguru import logger
 from pydantic import BaseModel, Field
+from pydantic_ai import Agent, AgentRetries, NativeOutput, ToolOutput
 from pydantic_ai.direct import model_request, model_request_stream
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelConnectionError,
+    ModelHTTPError,
+    ModelRequestTimeout,
+    ModelTimeoutError,
+    OutputTokenLimitExceeded,
+    UnexpectedModelBehavior,
+)
 from pydantic_ai.messages import (
     BinaryContent,
-    ModelMessage,
     ModelRequest,
     ModelResponse,
     PartDeltaEvent,
     PartStartEvent,
-    RetryFeedbackPart,
-    RetryInfo,
     TextPart,
     TextPartDelta,
     ThinkingPart,
     ThinkingPartDelta,
-    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
@@ -64,7 +70,6 @@ from app.services.providers.gateway import (
     register_gateway_shutdown_hook,
     register_gateway_startup_hook,
     reported_detailed_usage,
-    request_structured_output,
     rerank_documents,
 )
 
@@ -125,6 +130,21 @@ def _failure_for_status(status: int) -> ModelProbeFailure:
     if status == 429:
         return ModelProbeFailure.RATE_LIMIT
     return ModelProbeFailure.UPSTREAM if status >= 500 else ModelProbeFailure.INVALID_RESPONSE
+
+
+def _classify_probe_exception(exc: Exception) -> tuple[ModelProbeFailure, int | None]:
+    if isinstance(exc, (TimeoutError, ProviderTimeoutError, ModelTimeoutError, ModelRequestTimeout, httpx.TimeoutException)):
+        return ModelProbeFailure.TIMEOUT, None
+    if isinstance(exc, (ProviderConnectionError, ModelConnectionError, httpx.RequestError)):
+        return ModelProbeFailure.NETWORK, None
+    if isinstance(exc, (ModelCircuitOpenError, ProviderStatusError, ModelHTTPError)):
+        status = int(exc.status_code)
+        return _failure_for_status(status), status
+    if isinstance(exc, OutputTokenLimitExceeded):
+        return ModelProbeFailure.OUTPUT_LIMIT, None
+    if isinstance(exc, (UnexpectedModelBehavior, ModelAPIError, NotImplementedError, ValueError, TypeError, KeyError, AttributeError)):
+        return ModelProbeFailure.INVALID_RESPONSE, None
+    raise exc
 
 
 def _output_limited(response: ModelResponse) -> bool:
@@ -347,59 +367,34 @@ async def probe_capability(
                     ):
                         failure = ModelProbeFailure.INVALID_RESPONSE
                 elif capability == ModelCapability.STRUCTURED_OUTPUT:
-                    probe_messages: list[ModelMessage] = [
-                        ModelRequest.user_text_prompt("Return value ping in the requested JSON structure.")
-                    ]
-                    structured_res = await request_structured_output(
+                    output_spec = (
+                        NativeOutput(VerifyStructuredOutput)
+                        if active_target.dialect.structured_output_mode in {"json_schema", "native"}
+                        else ToolOutput(VerifyStructuredOutput)
+                    )
+                    probe_agent = Agent(
                         active_chat,
-                        probe_messages,
-                        VerifyStructuredOutput,
+                        output_type=output_spec,
+                        retries=AgentRetries(output=1),
+                    )
+                    run_res = await probe_agent.run(
+                        "Return value ping in the requested JSON structure.",
                         model_settings=probe_settings,
                     )
-                    if structured_res.parsing_error is not None and not _output_limited(structured_res.raw):
-                        feedback_text = (
-                            f"Output failed schema validation: {structured_res.parsing_error}. "
-                            'Return a JSON object matching {"value": "ping"}.'
-                        )
-                        retry_parts: list[ToolReturnPart | RetryFeedbackPart] = (
-                            [
-                                ToolReturnPart(
-                                    tool_name=tc.tool_name,
-                                    content=feedback_text,
-                                    tool_call_id=tc.tool_call_id,
-                                    outcome="retried",
-                                )
-                                for tc in structured_res.raw.tool_calls
-                            ]
-                            if structured_res.raw.tool_calls
-                            else [
-                                RetryFeedbackPart(
-                                    content=feedback_text,
-                                    retry=RetryInfo(cause="validation_error"),
-                                )
-                            ]
-                        )
-                        retry_messages: list[ModelMessage] = [
-                            *probe_messages,
-                            structured_res.raw,
-                            ModelRequest(parts=retry_parts),
-                        ]
-                        structured_res = await request_structured_output(
-                            active_chat,
-                            retry_messages,
-                            VerifyStructuredOutput,
-                            model_settings=probe_settings,
-                        )
-                    raw = structured_res.raw
-                    parsed = structured_res.parsed
-                    details = reported_detailed_usage(raw)
-                    input_tokens, output_tokens = details["input_tokens"], details["output_tokens"]
-                    cached_tokens, reasoning_tokens = details["cached_input_tokens"], details["reasoning_tokens"]
-                    ttft_ms = details["ttft_ms"]
+                    last_resp = next(
+                        (m for m in reversed(run_res.all_messages()) if isinstance(m, ModelResponse)),
+                        None,
+                    )
+                    if last_resp is not None:
+                        details = reported_detailed_usage(last_resp)
+                        input_tokens, output_tokens = details["input_tokens"], details["output_tokens"]
+                        cached_tokens, reasoning_tokens = details["cached_input_tokens"], details["reasoning_tokens"]
+                        ttft_ms = details["ttft_ms"]
+                    parsed = run_res.output
                     valid_output = isinstance(parsed, VerifyStructuredOutput) and parsed.value == "ping"
-                    if _output_limited(raw) and not valid_output:
+                    if last_resp is not None and _output_limited(last_resp) and not valid_output:
                         failure = ModelProbeFailure.OUTPUT_LIMIT
-                    elif not valid_output or structured_res.parsing_error is not None:
+                    elif not valid_output:
                         failure = ModelProbeFailure.INVALID_RESPONSE
                 elif capability == ModelCapability.VISION:
                     prompt = "Name the colors you see in this image in English (for example: red, green, blue, yellow)."
@@ -456,18 +451,8 @@ async def probe_capability(
                         failure = ModelProbeFailure.OUTPUT_LIMIT
                     elif not (response.text or "").strip():
                         failure = ModelProbeFailure.INVALID_RESPONSE
-    except (TimeoutError, ProviderTimeoutError, httpx.TimeoutException):
-        failure = ModelProbeFailure.TIMEOUT
-    except (ProviderConnectionError, httpx.RequestError):
-        failure = ModelProbeFailure.NETWORK
-    except ModelCircuitOpenError as exc:
-        status = exc.status_code
-        failure = _failure_for_status(exc.status_code)
-    except ProviderStatusError as exc:
-        status = exc.status_code
-        failure = _failure_for_status(exc.status_code)
-    except (NotImplementedError, ValueError, TypeError, KeyError, AttributeError):
-        failure = ModelProbeFailure.INVALID_RESPONSE
+    except Exception as exc:
+        failure, status = _classify_probe_exception(exc)
 
     return ModelTestOut(
         model_id=active_target.model_id,
@@ -543,18 +528,8 @@ async def _probe_basic_chat_stream(
             if reasoning_tokens is not None and reasoning_tokens > 0:
                 saw_reasoning = True
             ttft_ms = details["ttft_ms"]
-    except (TimeoutError, ProviderTimeoutError, httpx.TimeoutException):
-        failure = ModelProbeFailure.TIMEOUT
-    except (ProviderConnectionError, httpx.RequestError):
-        failure = ModelProbeFailure.NETWORK
-    except ModelCircuitOpenError as exc:
-        status = exc.status_code
-        failure = _failure_for_status(exc.status_code)
-    except ProviderStatusError as exc:
-        status = exc.status_code
-        failure = _failure_for_status(exc.status_code)
-    except (NotImplementedError, ValueError, TypeError, KeyError, AttributeError):
-        failure = ModelProbeFailure.INVALID_RESPONSE
+    except Exception as exc:
+        failure, status = _classify_probe_exception(exc)
 
     latency_ms = round((time.perf_counter() - started) * 1000)
 
@@ -597,18 +572,8 @@ async def _probe_basic_chat_stream(
             fb_cached, fb_reason_tokens = details["cached_input_tokens"], details["reasoning_tokens"]
             fb_ttft = details["ttft_ms"]
             fb_reasoning = bool(public_reasoning_text(msg).strip()) or (fb_reason_tokens or 0) > 0
-        except (TimeoutError, ProviderTimeoutError, httpx.TimeoutException):
-            fb_failure = ModelProbeFailure.TIMEOUT
-        except (ProviderConnectionError, httpx.RequestError):
-            fb_failure = ModelProbeFailure.NETWORK
-        except ModelCircuitOpenError as exc:
-            fb_status = exc.status_code
-            fb_failure = _failure_for_status(exc.status_code)
-        except ProviderStatusError as exc:
-            fb_status = exc.status_code
-            fb_failure = _failure_for_status(exc.status_code)
-        except (NotImplementedError, ValueError, TypeError, KeyError, AttributeError):
-            fb_failure = ModelProbeFailure.INVALID_RESPONSE
+        except Exception as exc:
+            fb_failure, fb_status = _classify_probe_exception(exc)
 
         fb_latency = round((time.perf_counter() - fallback_started) * 1000)
         for cap in requested_basics:

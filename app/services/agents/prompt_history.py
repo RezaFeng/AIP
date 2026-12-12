@@ -10,7 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from loguru import logger
-from pydantic_ai.direct import model_request, model_request_stream
+from pydantic_ai.direct import model_request_stream
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -22,7 +22,6 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import Model
-from pydantic_ai.models.function import FunctionModel
 from pydantic_evals import Case, Dataset
 from pydantic_evals.evaluators import (
     Contains,
@@ -285,12 +284,6 @@ async def review_evaluation_sample(
     return _serialize_evaluation(row)
 
 
-def _model_supports_stream(model: Model) -> bool:
-    if isinstance(model, FunctionModel):
-        return model.stream_function is not None
-    return type(model).request_stream is not Model.request_stream
-
-
 @dataclass
 class ExpectedContainsEvaluator(Evaluator[dict[str, Any], dict[str, Any], dict[str, Any]]):
     """基于 pydantic-evals Contains 的关键词包含断言评估器。"""
@@ -366,29 +359,22 @@ async def _invoke_eval_once(
             )
         ]
         async with asyncio.timeout(timeout):
-            if _model_supports_stream(model):
-                chunks: list[str] = []
-                async with model_request_stream(model, messages) as stream:
-                    async for event in stream:
-                        piece = ""
-                        if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
-                            piece = event.part.content or ""
-                        elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
-                            piece = event.delta.content_delta or ""
-                        if piece and ttft_ms is None:
-                            ttft_ms = round((monotonic() - started) * 1000)
-                        if piece:
-                            chunks.append(piece)
-                    final_resp = stream.get()
-                answer = "".join(chunks) or str(final_resp.text or "")
-                total_tokens, _, _ = reported_model_usage(final_resp)
-                result["total_tokens"] = total_tokens
-            else:
-                response = await model_request(model, messages)
-                answer = str(response.text or "")
-                ttft_ms = round((monotonic() - started) * 1000)
-                total_tokens, _, _ = reported_model_usage(response)
-                result["total_tokens"] = total_tokens
+            chunks: list[str] = []
+            async with model_request_stream(model, messages) as stream:
+                async for event in stream:
+                    piece = ""
+                    if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+                        piece = event.part.content or ""
+                    elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
+                        piece = event.delta.content_delta or ""
+                    if piece and ttft_ms is None:
+                        ttft_ms = round((monotonic() - started) * 1000)
+                    if piece:
+                        chunks.append(piece)
+                final_resp = stream.get()
+            answer = "".join(chunks) or str(final_resp.text or "")
+            total_tokens, _, _ = reported_model_usage(final_resp)
+            result["total_tokens"] = total_tokens
         result["answer"] = answer
         result["ttft_ms"] = ttft_ms
         if not answer.strip():
