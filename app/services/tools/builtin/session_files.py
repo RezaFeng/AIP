@@ -145,7 +145,7 @@ def list_session_files_tool(context: ToolContext) -> Tool[Any]:
             "列出本会话及已授权工作区协作步骤内可用的用户上传附件与已生成交付物清单，返回各文件的 artifact_id、filename、media_type、origin 与 byte_size。\n"
             "调用时机：本轮用户上传的短文本附件已直接内联在消息上下文的 <environment_context>（参考文件内容）中，无需重复查询；"
             "仅当需要查阅历史轮次文件、工作区前序交付产物、大附件 ID（供 read_session_file 读取或传给 execute_python 的 input_artifact_ids）时调用。"
-            "若本轮未涉及任何附件或历史文件请勿盲目调用；查看沙箱 /workspace 本地工作文件请改用 glob_workspace_files。"
+            "若本轮未涉及任何附件或历史文件请勿盲目调用；查看沙箱 /workspace 本地工作文件请改用 find_files 或 list_directory。"
         ),
         handler=list_session_files,
         args_model=_ListSessionFilesArgs,
@@ -238,7 +238,7 @@ def read_session_file_tool(context: ToolContext) -> Tool[Any]:
         description=(
             "按字符偏移分页读取 list_session_files 或上下文元信息提供的上传附件或已生成交付物文本正文（支持 UTF-8 文本及常见 Office/PDF 文档正文抽取）。\n"
             "返回 JSON 包含 total_chars、offset、end_offset、has_more、next_offset 与 content；如 has_more 为 True，可按 next_offset 继续分页读取。\n"
-            "职责边界：严禁猜测不存在的 artifact_id；读取沙箱 /workspace 文本文件请用 read_workspace_file，"
+            "职责边界：严禁猜测不存在的 artifact_id；读取沙箱 /workspace 文本文件请用 read_file，"
             "读取返回了 delivery=stored 的超大 MCP/脚本工具输出请用 read_tool_result。"
         ),
         handler=read_session_file,
@@ -333,7 +333,7 @@ def publish_workspace_file_tool(context: ToolContext) -> Tool[Any]:
             "凡用户要求的报告、图表、表格、文档或成品文件在 /workspace 中生成并自检无误后，必须调用本工具以默认 visibility='deliverable' 正式发布"
             "（子代理发布后会自动呈现在主对话交付卡片中，主控无需重复发布相同副本）。\n"
             "可见范围选择：deliverable（默认）直接向用户展示交付卡片；internal 仅用于隔离沙箱子代理向主控/其他成员传递中间数据文件（不向用户界面刷卡片）。\n"
-            "一致性保障：若本轮发布后又用 write_workspace_file / edit_workspace_file 修订了同一源文件，系统会自动同步刷新待发布快照；切勿发布零散调试日志。"
+            "一致性保障：若本轮发布后又用 write_file / edit_file 修订了同一源文件，系统会自动同步刷新待发布快照；切勿发布零散调试日志。"
         ),
         handler=publish_workspace_file,
         args_model=_PublishWorkspaceFileArgs,

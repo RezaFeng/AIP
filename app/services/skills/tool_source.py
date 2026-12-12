@@ -387,7 +387,7 @@ class SkillToolSource:
                         payload["scripts_hint"] = (
                             f"可通过 run_skill_script(skill='{resolved.name}', path='scripts/...', arguments={{...}}) 在无网只读沙箱执行脚本"
                             + (
-                                f"，或通过 execute_bash / execute_python 访问只读目录 /skills/{resolved.name}/scripts/。"
+                                f"，或通过 run_command / execute_python 访问只读目录 /skills/{resolved.name}/scripts/。"
                                 if has_sandbox
                                 else "。"
                             )
@@ -554,7 +554,7 @@ class SkillScriptRunnerToolSource:
                     "参数来源：请先通过 load_skill 读取目标 Skill 以确认技能名/ID、脚本相对路径（如 scripts/check.py）及入参约定；"
                     "arguments 以 JSON 形式经 stdin 传入，cli_args 作为命令行位置参数传入。\n"
                     "环境边界：本工具运行于隔离临时脚本沙箱，不挂载会话的 /workspace 与 /input 目录；"
-                    "若需读写 /workspace 文件或读取 /input 附件，请使用 execute_python 或 execute_bash 执行 /skills/<技能名>/scripts/...。"
+                    "若需读写 /workspace 文件或读取 /input 附件，请使用 execute_python 或 run_command 执行 /skills/<技能名>/scripts/...。"
                 ),
                 handler=run_skill_script,
                 args_model=_RunSkillScriptArgs,

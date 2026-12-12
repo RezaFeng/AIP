@@ -3,7 +3,7 @@ from uuid import uuid4
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.credentials import decrypt_credentials, encrypt_credentials
 from app.core.custom_exception import CustomException
@@ -462,7 +462,6 @@ async def sync_connection_tools(
 
 
 async def _run_discovery(
-    sessions: async_sessionmaker[AsyncSession],
     config: dict,
     encrypted_credentials: str | None,
     actor_id: int,
@@ -472,7 +471,6 @@ async def _run_discovery(
 ) -> list[dict]:
     try:
         async with tool_execution_slot(
-            sessions,
             actor_id,
             None,
             ToolLeaseKind.CALL,
@@ -499,10 +497,8 @@ async def discover_owned_connection(
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接已停用")
     config = dict(item.config)
     credentials = item.encrypted_credentials
-    sessions = async_sessionmaker(db.bind, expire_on_commit=False)
     await db.rollback()
     return await _run_discovery(
-        sessions,
         config,
         credentials,
         actor_id,
@@ -527,10 +523,8 @@ async def sync_owned_connection(
     snapshot_version = item.version
     config = dict(item.config)
     credentials = item.encrypted_credentials
-    sessions = async_sessionmaker(db.bind, expire_on_commit=False)
     await db.rollback()
     discovered = await _run_discovery(
-        sessions,
         config,
         credentials,
         actor_id,

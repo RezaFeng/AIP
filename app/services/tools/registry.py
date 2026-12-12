@@ -6,9 +6,10 @@ import re
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ValidationError as PydanticValidationError
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import BinaryContent, ToolReturn, ToolReturnPart
 from pydantic_ai.tools import RunContext, Tool
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.model import ModelCapability
@@ -24,11 +25,11 @@ from app.services.agents.access import can_access_run_agent
 from app.services.providers.availability import effective_capabilities
 from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.tools.execution import (
-    ToolInvocationRuntime,
+    ToolExecutionRuntime,
     format_pydantic_validation_error,
 )
 
-RESERVED_TOOL_NAMES = frozenset({"search_tools", "tool_search"})
+RESERVED_TOOL_NAMES = frozenset({"search_tools"})
 
 ToolContent = str | Sequence[str | BinaryContent]
 ToolExecutionOutput = str | Sequence[str | BinaryContent] | ToolReturn[Any]
@@ -64,20 +65,6 @@ class ToolCatalogEntry:
 
 
 @dataclass(frozen=True, slots=True)
-class InvocationAuditTarget:
-    tool_id: int | None = None
-    tool_version: int | None = None
-    mcp_connection_id: int | None = None
-    mcp_tool_name: str | None = None
-
-    @property
-    def is_valid(self) -> bool:
-        return (self.tool_id is not None and self.tool_version is not None) or (
-            self.mcp_connection_id is not None and self.mcp_tool_name is not None
-        )
-
-
-@dataclass(frozen=True, slots=True)
 class ToolSearchMetadata:
     raw_name: str = ""
     tool_id: int | None = None
@@ -96,12 +83,12 @@ class ToolContext:
     sandbox_manager: SandboxSessionManager | None = None
     active_call_id: str | None = None
     supports_vision: bool | None = None
-    runtime: ToolInvocationRuntime = field(default_factory=ToolInvocationRuntime)
+    runtime: ToolExecutionRuntime = field(default_factory=ToolExecutionRuntime)
 
     def with_call_id(self, call_id: str | None) -> "ToolContext":
         return replace(self, active_call_id=call_id)
 
-    def with_runtime(self, runtime: ToolInvocationRuntime) -> "ToolContext":
+    def with_runtime(self, runtime: ToolExecutionRuntime) -> "ToolContext":
         return replace(
             self,
             runtime=runtime,
@@ -162,9 +149,7 @@ class ToolCallAuthResult:
     display_name: str | None = None
     skill_phase: SkillActivityPhase | None = None
     call_timeout: int | None = None
-    record_invocation: bool = False
-    audit_target: InvocationAuditTarget | None = None
-    invocation_effect: ToolEffect = ToolEffect.READ
+    effect: ToolEffect = ToolEffect.READ
     verified_snapshot: Any = None
 
 
@@ -277,7 +262,7 @@ def make_native_tool(
 @dataclass(frozen=True)
 class ToolSpec:
     name: str
-    factory: Callable[[ToolContext], Tool[Any]]
+    factory: Callable[[ToolContext], Tool[Any]] | None
     enabled: Callable[[AgentRun], bool]
     requires_approval: bool
     effect: ToolEffect
@@ -291,7 +276,6 @@ class ToolSpec:
     defer_schema: bool = False
     tool_id: int | None = None
     tool_kind: ToolKind | None = None
-    record_invocation: bool = False
     policy_verified: bool = False
     require_active_on_resolve: bool = True
     is_available: Callable[[AsyncSession, AgentRun], Awaitable[bool]] | None = None
@@ -310,6 +294,8 @@ class ToolSpec:
 @dataclass(frozen=True, slots=True)
 class ResolvedToolset:
     toolset: FunctionToolset[Any] = field(default_factory=FunctionToolset)
+    extra_toolsets: tuple[AbstractToolset[Any], ...] = ()
+    capabilities: tuple[AbstractCapability[Any], ...] = ()
     tools: list[Tool[Any]] = field(default_factory=list)
     tool_specs: dict[str, ToolSpec] = field(default_factory=dict)
     interrupt_on: dict[str, bool] = field(default_factory=dict)
@@ -324,6 +310,23 @@ class ToolSource(Protocol):
     catalog_entries: Sequence[ToolCatalogEntry] = ()
 
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]: ...
+
+
+@runtime_checkable
+class CapabilityToolSource(Protocol):
+    async def capabilities(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[AbstractCapability[Any]]: ...
+
+
+@runtime_checkable
+class ExtraToolsetSource(Protocol):
+    async def extra_toolsets(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        *,
+        context: ToolSourceContext,
+        defer_loading: bool = False,
+    ) -> Sequence[AbstractToolset[Any]]: ...
 
 
 _BUILTIN_TOOL_SOURCES: dict[str, ToolSource] = {}
@@ -466,6 +469,8 @@ class ToolRegistry:
             await context.require_active(db, enabled=lambda current: all(spec.enabled(current) for spec in active_required))
         tools: list[Tool[Any]] = []
         for spec in selected:
+            if spec.factory is None:
+                continue
             tool_obj = spec.factory(context)
             if tool_obj.name != spec.name:
                 raise ValueError("工具实现名称与注册声明不一致")

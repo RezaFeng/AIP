@@ -1,0 +1,395 @@
+# -*- coding: utf-8 -*-
+"""基于 pydantic_ai.workspaces 的会话沙箱工作区适配器（支持物理隔离、只读隔离与内容权威分级）。"""
+
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+import posixpath
+from pathlib import Path, PurePosixPath
+import shlex
+from typing import Any, Literal
+
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.tools import RunContext
+from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
+    CommandResult,
+    FileEntry,
+    ReadOnlyWorkspace,
+    SupportsCommands,
+    SupportsFilesystem,
+    SupportsMove,
+    SupportsRealpath,
+    SupportsRunInDirectory,
+    Workspace,
+    WorkspaceBackend,
+    WorkspaceCommand,
+    WorkspaceReadOnlyError,
+    WorkspaceRef,
+    WorkspaceTimeoutError,
+)
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.settings import AppSettings
+from app.models.run import AgentRun
+from app.services.sandbox.contract import MAX_WORKSPACE_TEXT_BYTES, SandboxFileEntry, SandboxInstance
+from app.services.sandbox.grep_kernel import (
+    normalize_input_relpath,
+    normalize_skill_relpath,
+    normalize_workspace_relpath,
+)
+from app.services.sandbox.sessions import SandboxSessionManager, resolve_sandbox_scope
+
+VirtualRoot = Literal["root", "workspace", "input", "skills"]
+WorkspaceWriteHook = Callable[[str, bytes], Awaitable[Any]]
+
+_ROOT_PREFIXES: tuple[tuple[str, VirtualRoot], ...] = (
+    ("/workspace", "workspace"),
+    ("/input", "input"),
+    ("/skills", "skills"),
+)
+
+
+def parse_sandbox_virtual_path(raw_path: str) -> tuple[VirtualRoot, str]:
+    """将虚拟 POSIX 路径规范化并严格限制在 /workspace、/input 或 /skills 根域内。"""
+    norm = posixpath.normpath((raw_path or "/workspace").strip())
+    if not norm.startswith("/"):
+        norm = posixpath.normpath(f"/workspace/{norm}")
+    if norm == "/":
+        return "root", ""
+    if norm == "/workspace":
+        return "workspace", ""
+    if norm.startswith("/workspace/"):
+        return "workspace", normalize_workspace_relpath(norm)
+    if norm == "/input":
+        return "input", ""
+    if norm.startswith("/input/"):
+        return "input", normalize_input_relpath(norm)
+    if norm == "/skills":
+        return "skills", ""
+    if norm.startswith("/skills/"):
+        return "skills", normalize_skill_relpath(norm)
+    raise PermissionError(f"路径超出沙箱允许边界：{raw_path}")
+
+
+class SandboxWorkspaceBackend(
+    WorkspaceBackend,
+    SupportsFilesystem,
+    SupportsCommands,
+    SupportsMove,
+    SupportsRealpath,
+    SupportsRunInDirectory,
+):
+    """将 SandboxSessionManager（bwrap / OpenSandbox）适配为原生 pydantic_ai WorkspaceBackend。"""
+
+    def __init__(
+        self,
+        *,
+        manager: SandboxSessionManager,
+        sessions: async_sessionmaker[AsyncSession],
+        run: AgentRun,
+        settings: AppSettings,
+        on_workspace_write: WorkspaceWriteHook | None = None,
+    ) -> None:
+        self._manager = manager
+        self._sessions = sessions
+        self._run = run
+        self._settings = settings
+        self._on_workspace_write = on_workspace_write
+        self._scope = resolve_sandbox_scope(run)
+        self._ref = WorkspaceRef(provider=manager.backend.backend_name, id=self._scope.scope_key)
+        self._known_dirs: set[str] = set()
+
+    @property
+    def ref(self) -> WorkspaceRef | None:
+        return self._ref
+
+    async def working_dir(self) -> str:
+        return "/workspace"
+
+    async def _instance(self) -> SandboxInstance:
+        handle = await self._manager.acquire_for_run(self._sessions, self._run, self._settings)
+        return handle.instance
+
+    async def _entries_for(self, instance: SandboxInstance, root: VirtualRoot) -> list[SandboxFileEntry]:
+        if root == "workspace":
+            return await instance.list_files()
+        if root == "input":
+            return await instance.list_input_files()
+        if root == "skills":
+            return await instance.list_skill_files()
+        return []
+
+    def _local_dir_exists(self, instance: SandboxInstance, root: VirtualRoot, rel: str) -> bool:
+        attr = "workspace_dir" if root == "workspace" else "inputs_dir" if root == "input" else "skills_dir"
+        base = getattr(instance, attr, None)
+        if not isinstance(base, Path):
+            return False
+        candidate = base / rel if rel else base
+        return candidate.is_dir() and not candidate.is_symlink()
+
+    async def realpath(self, path: str) -> str:
+        raw = (path or "/workspace").strip()
+        if not raw.startswith("/"):
+            raw = f"/workspace/{raw}"
+        return posixpath.normpath(raw)
+
+    async def exists(self, path: str) -> bool:
+        try:
+            root, rel = parse_sandbox_virtual_path(path)
+        except (PermissionError, ValueError):
+            return False
+        if root == "root" or not rel:
+            return True
+        if root == "workspace" and rel in self._known_dirs:
+            return True
+        instance = await self._instance()
+        entries = await self._entries_for(instance, root)
+        prefix = f"{rel}/"
+        if any(e.path == rel or e.path.startswith(prefix) for e in entries):
+            return True
+        return self._local_dir_exists(instance, root, rel)
+
+    async def stat(self, path: str) -> FileEntry:
+        try:
+            root, rel = parse_sandbox_virtual_path(path)
+        except ValueError as exc:
+            raise FileNotFoundError(str(exc)) from None
+        if root == "root":
+            return FileEntry(name="/", path="/", is_dir=True, size=None)
+        if not rel:
+            return FileEntry(name=root, path=f"/{root}", is_dir=True, size=None)
+        instance = await self._instance()
+        entries = await self._entries_for(instance, root)
+        for entry in entries:
+            if entry.path == rel:
+                return FileEntry(
+                    name=PurePosixPath(rel).name,
+                    path=f"/{root}/{rel}",
+                    is_dir=False,
+                    size=entry.byte_size,
+                )
+        prefix = f"{rel}/"
+        if (root == "workspace" and rel in self._known_dirs) or any(e.path.startswith(prefix) for e in entries) or self._local_dir_exists(instance, root, rel):
+            return FileEntry(name=PurePosixPath(rel).name, path=f"/{root}/{rel}", is_dir=True, size=None)
+        raise FileNotFoundError(path)
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        root, rel = parse_sandbox_virtual_path(path)
+        if root == "root":
+            return [FileEntry(name=r, path=p, is_dir=True, size=None) for p, r in _ROOT_PREFIXES]
+        instance = await self._instance()
+        entries = await self._entries_for(instance, root)
+        prefix = f"{rel}/" if rel else ""
+        if rel:
+            if any(e.path == rel for e in entries):
+                raise NotADirectoryError(path)
+            has_children = (
+                any(e.path.startswith(prefix) for e in entries)
+                or (root == "workspace" and rel in self._known_dirs)
+                or self._local_dir_exists(instance, root, rel)
+            )
+            if not has_children:
+                raise FileNotFoundError(path)
+
+        children: dict[str, FileEntry] = {}
+        for entry in entries:
+            if prefix and not entry.path.startswith(prefix):
+                continue
+            remainder = entry.path[len(prefix) :]
+            if not remainder:
+                continue
+            if "/" in remainder:
+                dir_name = remainder.split("/", 1)[0]
+                dir_rel = f"{rel}/{dir_name}" if rel else dir_name
+                children.setdefault(dir_name, FileEntry(name=dir_name, path=f"/{root}/{dir_rel}", is_dir=True, size=None))
+            else:
+                children[remainder] = FileEntry(name=remainder, path=f"/{root}/{entry.path}", is_dir=False, size=entry.byte_size)
+
+        if root == "workspace":
+            for known in self._known_dirs:
+                if prefix and not known.startswith(prefix):
+                    continue
+                rem = known[len(prefix) :]
+                if rem:
+                    top = rem.split("/", 1)[0]
+                    dir_rel = f"{rel}/{top}" if rel else top
+                    children.setdefault(top, FileEntry(name=top, path=f"/workspace/{dir_rel}", is_dir=True, size=None))
+
+        return [children[name] for name in sorted(children)]
+
+    async def read_bytes(self, path: str) -> bytes:
+        root, rel = parse_sandbox_virtual_path(path)
+        if root == "root" or not rel:
+            raise IsADirectoryError(path)
+        instance = await self._instance()
+        if root == "input":
+            return await instance.read_input_file(rel)
+        if root == "skills":
+            return await instance.read_skill_file(rel)
+        return await instance.read_file(rel)
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        root, rel = parse_sandbox_virtual_path(path)
+        if root != "workspace":
+            raise WorkspaceReadOnlyError(f"/{root} 为只读目录，请将文件写入 /workspace")
+        if not rel:
+            raise IsADirectoryError(path)
+        if len(data) > MAX_WORKSPACE_TEXT_BYTES * 8:
+            raise ValueError(f"写入文件超出容量上限：{path}")
+        instance = await self._instance()
+        await instance.write_file(rel, data, append=False)
+        if "/" in rel:
+            parent = str(PurePosixPath(rel).parent)
+            if parent and parent != ".":
+                self._known_dirs.add(parent)
+        if self._on_workspace_write is not None:
+            await self._on_workspace_write(rel, data)
+
+    async def make_dir(self, path: str) -> None:
+        root, rel = parse_sandbox_virtual_path(path)
+        if root != "workspace":
+            raise WorkspaceReadOnlyError(f"/{root} 为只读目录，禁止创建目录")
+        if not rel:
+            return
+        parts = rel.split("/")
+        for idx in range(1, len(parts) + 1):
+            self._known_dirs.add("/".join(parts[:idx]))
+        instance = await self._instance()
+        ws_dir = getattr(instance, "workspace_dir", None)
+        if isinstance(ws_dir, Path):
+            await asyncio.to_thread((ws_dir / rel).mkdir, mode=0o755, parents=True, exist_ok=True)
+        else:
+            await instance.exec_bash(f"mkdir -p -- {shlex.quote(f'/workspace/{rel}')}", cwd="/workspace", timeout_seconds=10)
+
+    async def remove(self, path: str) -> None:
+        root, rel = parse_sandbox_virtual_path(path)
+        if root != "workspace":
+            raise WorkspaceReadOnlyError(f"/{root} 为只读目录，禁止删除")
+        if not rel:
+            raise ValueError("不允许删除工作区根目录")
+        instance = await self._instance()
+        try:
+            await instance.delete_file(rel)
+            return
+        except (FileNotFoundError, ValueError):
+            entries = await instance.list_files()
+            prefix = f"{rel}/"
+            nested = [e.path for e in entries if e.path.startswith(prefix)]
+            if not nested and rel not in self._known_dirs and not self._local_dir_exists(instance, "workspace", rel):
+                raise FileNotFoundError(path) from None
+            for child in nested:
+                await instance.delete_file(child)
+            self._known_dirs = {d for d in self._known_dirs if d != rel and not d.startswith(prefix)}
+
+    async def move(self, src: str, dst: str) -> None:
+        src_root, src_rel = parse_sandbox_virtual_path(src)
+        dst_root, dst_rel = parse_sandbox_virtual_path(dst)
+        if src_root != "workspace" or dst_root != "workspace":
+            raise WorkspaceReadOnlyError("仅允许在 /workspace 内移动文件")
+        if not src_rel or not dst_rel:
+            raise ValueError("源路径或目标路径不能为根目录")
+        instance = await self._instance()
+        await instance.move_file(src_rel, dst_rel, overwrite=True)
+
+    async def _run_command(
+        self,
+        command: WorkspaceCommand,
+        *,
+        cwd: str,
+        shell: bool,
+        env: Mapping[str, str] | None,
+        timeout: float | None,
+    ) -> CommandResult:
+        if shell:
+            if not isinstance(command, str):
+                raise TypeError("shell=True requires a string command")
+            cmdline = command
+        else:
+            if isinstance(command, (str, bytes)) or not isinstance(command, Sequence):
+                raise TypeError("shell=False requires a sequence of arguments")
+            if not command:
+                raise ValueError("command argv cannot be empty")
+            cmdline = shlex.join(str(part) for part in command)
+
+        cwd_root, cwd_rel = parse_sandbox_virtual_path(cwd)
+        if cwd_root != "workspace":
+            raise WorkspaceReadOnlyError("命令工作目录必须位于 /workspace 内")
+        safe_cwd = f"/workspace/{cwd_rel}" if cwd_rel else "/workspace"
+
+        if timeout is not None and (timeout <= 0 or timeout != timeout):
+            raise ValueError("timeout must be a positive finite number")
+        eff_timeout = max(1, int(timeout)) if timeout is not None else self._settings.code_sandbox.timeout_seconds
+        instance = await self._instance()
+        try:
+            res = await instance.exec_bash(
+                cmdline,
+                cwd=safe_cwd,
+                timeout_seconds=eff_timeout,
+                env=dict(env) if env else None,
+            )
+        except TimeoutError as exc:
+            raise WorkspaceTimeoutError(f"沙箱命令执行超时（{eff_timeout}s）", stdout="", stderr="") from exc
+        return CommandResult(exit_code=res.exit_code, stdout=res.stdout, stderr=res.stderr)
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        return await self._run_command(command, cwd="/workspace", shell=shell, env=env, timeout=timeout)
+
+    async def run_in_directory(
+        self,
+        command: WorkspaceCommand,
+        *,
+        cwd: str,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        return await self._run_command(command, cwd=cwd, shell=shell, env=env, timeout=timeout)
+
+
+def build_run_workspace(
+    *,
+    manager: SandboxSessionManager,
+    sessions: async_sessionmaker[AsyncSession],
+    run: AgentRun,
+    settings: AppSettings,
+    readonly: bool = False,
+    on_workspace_write: WorkspaceWriteHook | None = None,
+) -> Workspace:
+    """构造原生 pydantic_ai Workspace：AuthorityWorkspace 分级 + 可选 ReadOnlyWorkspace 隔离。"""
+    backend = SandboxWorkspaceBackend(
+        manager=manager,
+        sessions=sessions,
+        run=run,
+        settings=settings,
+        on_workspace_write=on_workspace_write,
+    )
+    workspace: Workspace = AuthorityWorkspace(
+        Workspace(backend),
+        authority="operator",
+        path_authority={
+            "/input": "user",
+            "/skills": "operator",
+            "/workspace": "none",
+        },
+    )
+    if readonly:
+        workspace = ReadOnlyWorkspace(workspace)
+    return workspace
+
+
+class SandboxWorkspaceCapability(AbstractCapability[Any]):
+    """将物理隔离的会话沙箱工作区注入 Agent 运行上下文（get_workspace）。"""
+
+    def __init__(self, workspace: Workspace) -> None:
+        self._workspace = workspace
+
+    def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> Workspace:
+        del ctx, ref
+        return self._workspace

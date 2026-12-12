@@ -3,9 +3,9 @@ from dataclasses import replace
 import re
 from typing import Any
 
-from pydantic_ai.capabilities import ToolSearchFunc
+from pydantic_ai.capabilities import AbstractCapability, ToolSearchFunc
 from pydantic_ai.tools import RunContext, Tool, ToolDefinition
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.run import RunCallKind
@@ -23,6 +23,8 @@ from app.services.tools.builtin.tool_results import ToolResultReaderSource
 from app.services.tools.builtin.workspace import WorkspaceToolSource
 from app.services.tools.registry import (
     RESERVED_TOOL_NAMES,
+    CapabilityToolSource,
+    ExtraToolsetSource,
     ResolvedToolset,
     RunSessionCloseAware,
     ToolCatalogEntry,
@@ -133,9 +135,9 @@ def collect_tool_specs(
     interrupt_on: Mapping[str, bool] | None = None,
 ) -> dict[str, ToolSpec]:
     by_model_name = {model_tool_name(item): item for item in available_tools}
-    specs: dict[str, ToolSpec] = {}
+    specs: dict[str, ToolSpec] = dict(existing_specs) if existing_specs is not None else {}
     for item in tools:
-        spec = existing_specs.get(item.name) if existing_specs is not None else None
+        spec = specs.get(item.name)
         if spec is None:
             spec = _fallback_tool_spec(
                 item,
@@ -160,6 +162,22 @@ def collect_tool_specs(
     return specs
 
 
+def _dynamic_candidate_names(tool_specs: Mapping[str, ToolSpec]) -> frozenset[str]:
+    return frozenset(
+        name
+        for name, spec in tool_specs.items()
+        if spec.defer_schema or (spec.tool_id is not None and spec.tool_kind == ToolKind.SCRIPT)
+    )
+
+
+def _should_use_dynamic_loading(tool_specs: Mapping[str, ToolSpec], settings: AppSettings) -> bool:
+    candidates = _dynamic_candidate_names(tool_specs)
+    return (
+        settings.mcp.tool_schema_mode == ToolSchemaMode.DYNAMIC
+        or len(candidates) > STATIC_DYNAMIC_TOOL_THRESHOLD
+    )
+
+
 def finalize_resolved_toolset(
     *,
     sessions: async_sessionmaker[AsyncSession],
@@ -170,25 +188,21 @@ def finalize_resolved_toolset(
     available_tools: Sequence,
     settings: AppSettings,
     tool_specs: Mapping[str, ToolSpec] | None = None,
+    extra_toolsets: Sequence[AbstractToolset[Any]] = (),
+    capabilities: Sequence[AbstractCapability[Any]] = (),
 ) -> ResolvedToolset | str:
     del sessions, lease_token
     tool_names = [item.name for item in tools]
-    if len(tool_names) != len(set(tool_names)) or set(tool_names) & RESERVED_TOOL_NAMES:
-        return "runtime_error"
-    if not set(interrupt_on) <= set(tool_names):
-        return "runtime_error"
     resolved_specs = collect_tool_specs(tools, available_tools, existing_specs=tool_specs, interrupt_on=interrupt_on)
-    dynamic_candidate_names = frozenset(
-        item.name
-        for item in tools
-        if (spec := resolved_specs.get(item.name)) is not None
-        and (spec.defer_schema or (spec.tool_id is not None and spec.tool_kind == ToolKind.SCRIPT))
-    )
-    use_dynamic = (
-        settings.mcp.tool_schema_mode == ToolSchemaMode.DYNAMIC
-        or len(dynamic_candidate_names) > STATIC_DYNAMIC_TOOL_THRESHOLD
-    )
-    deferred_tool_names = dynamic_candidate_names if use_dynamic else frozenset()
+    all_names = set(tool_names) | set(resolved_specs)
+    if len(tool_names) != len(set(tool_names)) or (all_names & RESERVED_TOOL_NAMES):
+        return "runtime_error"
+    if not set(interrupt_on) <= all_names:
+        return "runtime_error"
+
+    dynamic_candidates = _dynamic_candidate_names(resolved_specs)
+    use_dynamic = _should_use_dynamic_loading(resolved_specs, settings)
+    deferred_tool_names = dynamic_candidates if use_dynamic else frozenset()
 
     final_tools: list[Tool[Any]] = []
     for item in tools:
@@ -212,7 +226,7 @@ def finalize_resolved_toolset(
     max_tool_retries = max(int(getattr(run, "max_tool_calls", 0) or 0), 100)
     toolset = FunctionToolset(tools=final_tools, max_retries=max_tool_retries)
 
-    existing_names = {item.name for item in final_tools} | reserved_tool_names()
+    existing_names = all_names | reserved_tool_names()
     aliases = tool_name_aliases(available_tools, existing_names)
     for spec in resolved_specs.values():
         if spec.alias_names:
@@ -221,6 +235,8 @@ def finalize_resolved_toolset(
                 aliases[primary_alias] = spec.name
     return ResolvedToolset(
         toolset=toolset,
+        extra_toolsets=tuple(extra_toolsets),
+        capabilities=tuple(capabilities),
         tools=final_tools,
         tool_specs=resolved_specs,
         interrupt_on=interrupt_on,
@@ -244,7 +260,7 @@ async def resolve_run_toolset(
             resolved = await resolve_tools(db, run)
         except Exception:
             return "runtime_error"
-        if resume and not resolved.tools:
+        if resume and not (resolved.tools or resolved.extra_toolsets or resolved.capabilities):
             return "runtime_error"
         return resolved
     try:
@@ -262,7 +278,7 @@ async def resolve_run_toolset(
     )
     if isinstance(finalized, str):
         return finalized
-    if resume and not finalized.tools:
+    if resume and not (finalized.tools or finalized.extra_toolsets or finalized.capabilities):
         return "runtime_error"
     return finalized
 
@@ -299,7 +315,8 @@ class WorkerToolResolver:
             run_tools=run_tools,
         )
         registry = ToolRegistry()
-        for source in self._active_sources():
+        active_sources = self._active_sources()
+        for source in active_sources:
             for spec in await source.specs(db, run, context=source_context):
                 registry.register(spec)
         tools, interrupt_on = await registry.resolve(
@@ -310,6 +327,16 @@ class WorkerToolResolver:
             sandbox_manager=self._sandbox_manager,
             model=model,
         )
+        use_dynamic = _should_use_dynamic_loading(registry.specs, self._settings)
+        extra_toolsets: list[AbstractToolset[Any]] = []
+        capabilities: list[AbstractCapability[Any]] = []
+        for source in active_sources:
+            if isinstance(source, CapabilityToolSource):
+                capabilities.extend(await source.capabilities(db, run, context=source_context))
+            if isinstance(source, ExtraToolsetSource):
+                extra_toolsets.extend(
+                    await source.extra_toolsets(db, run, context=source_context, defer_loading=use_dynamic)
+                )
         available_tools = [item for item, _ in run_tools]
         finalized = finalize_resolved_toolset(
             sessions=self._sessions,
@@ -320,6 +347,8 @@ class WorkerToolResolver:
             available_tools=available_tools,
             settings=self._settings,
             tool_specs=registry.specs,
+            extra_toolsets=extra_toolsets,
+            capabilities=capabilities,
         )
         if isinstance(finalized, str):
             raise ValueError(finalized)

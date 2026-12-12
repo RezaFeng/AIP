@@ -2,18 +2,18 @@
 
 import asyncio
 import os
+from pathlib import Path
 import re
 import shutil
 import time
-from pathlib import Path
-from sqlalchemy import select, update
+
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums.run import RunCallFailure, RunState
-from app.core.enums.tool import SandboxLeaseState, ToolInvocationState
+from app.core.enums.run import RunCallFailure
+from app.core.enums.tool import SandboxLeaseState
 from app.core.settings import SKILL_PACKAGE_CACHE_SUBDIR, ScriptSandboxSettings, resolve_sandbox_root
-from app.models.run import AgentRun
-from app.models.tool import SandboxLease, ToolInvocation
+from app.models.tool import SandboxLease
 
 MAX_OUTPUT_BYTES = 64 * 1024
 
@@ -90,18 +90,6 @@ def _prune_directories(
                 continue
 
     return removed
-
-
-async def reconcile_stale_tool_invocations(sessions: async_sessionmaker[AsyncSession]) -> int:
-    """集群单例维护：将已进入终态的运行上残留的 RUNNING 工具调用标记为 UNKNOWN。"""
-    async with sessions.begin() as db:
-        ended_runs = select(AgentRun.id).where(AgentRun.state.in_([RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT]))
-        result = await db.execute(
-            update(ToolInvocation)
-            .where(ToolInvocation.state == ToolInvocationState.RUNNING, ToolInvocation.run_id.in_(ended_runs))
-            .values(state=ToolInvocationState.UNKNOWN, failure_code="worker_interrupted"),
-        )
-        return int(result.rowcount or 0)
 
 
 async def prune_local_tool_directories(

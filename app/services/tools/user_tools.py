@@ -14,9 +14,9 @@ from jsonschema.exceptions import SchemaError
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 from pydantic_ai.tools import Tool
-from sqlalchemy import delete, func, or_, select, tuple_, update
+from sqlalchemy import delete, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
@@ -30,14 +30,13 @@ from app.core.enums.tool import (
     ToolEffect,
     ToolEnvironmentState,
     ToolFeedbackFailure,
-    ToolInvocationState,
     ToolKind,
     ToolLeaseKind,
 )
 from app.core.settings import AppSettings, McpSettings
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
-from app.models.tool import AgentTool, RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
 from app.services.auth.identity import audit
 from app.services.runs.lifecycle import request_cancel
 from app.services.tools.builtin.tool_results import deliver_script_result
@@ -52,7 +51,6 @@ from app.services.tools.execution import (
     validate_tool_arguments,
 )
 from app.services.tools.registry import (
-    InvocationAuditTarget,
     ToolCallAuthResult,
     ToolCatalogEntry,
     ToolContext,
@@ -239,21 +237,6 @@ class VerifiedToolSnapshot:
     tool: Any
     version: Any
     tool_timeout_seconds: int | None
-
-
-async def confirm_invocation_success(sessions: async_sessionmaker[AsyncSession], run_id: str, call_id: str | None) -> None:
-    if not call_id:
-        return
-    async with sessions.begin() as audit_db:
-        await audit_db.execute(
-            update(ToolInvocation)
-            .where(
-                ToolInvocation.run_id == run_id,
-                ToolInvocation.call_id == call_id,
-                ToolInvocation.state == ToolInvocationState.RUNNING,
-            )
-            .values(state=ToolInvocationState.COMPLETED, failure_code=None)
-        )
 
 
 async def agent_tool_rows(db: AsyncSession, agent_id: int) -> list[AgentTool]:
@@ -642,9 +625,7 @@ async def authorize_user_tool_call(
         call_kind=call_kind,
         display_name=display_name,
         call_timeout=call_timeout,
-        record_invocation=True,
-        audit_target=InvocationAuditTarget(tool_id=item.id, tool_version=version.version),
-        invocation_effect=version.effect,
+        effect=ToolEffect(version.effect),
         verified_snapshot=verified,
     )
 
@@ -731,7 +712,6 @@ class ScriptToolSource:
                     defer_schema=self.defer_schema,
                     tool_id=definition.id,
                     tool_kind=self.tool_kind,
-                    record_invocation=True,
                     policy_verified=True,
                     require_active_on_resolve=False,
                     authorize_call=authorize_call,
@@ -809,8 +789,6 @@ class ScriptToolSource:
                         ensure_ascii=False,
                     ),
                 ) from None
-            if len(output.encode(errors="backslashreplace")) > active_settings.run.script_result_preview_bytes:
-                await confirm_invocation_success(sessions, tool_ctx.run_id, runtime.tool_call_id)
             return await deliver_script_result(
                 output,
                 tool_ctx,
@@ -1145,10 +1123,9 @@ async def test_user_tool(
         Draft202012Validator(version.input_schema).validate(arguments)
         await pin_script_image(db, version, settings=sandbox_settings, commit=False)
         environment = await require_script_environment(version)
-        sessions = async_sessionmaker(db.bind, expire_on_commit=False)
         timeout = sandbox_settings.test_timeout_seconds
         backend = get_shared_sandbox_backend(app_settings)
-        async with tool_execution_slot(sessions, actor_id, None, ToolLeaseKind.CALL, timeout, settings=app_settings.run):
+        async with tool_execution_slot(actor_id, None, ToolLeaseKind.CALL, timeout, settings=app_settings.run):
             result = await asyncio.wait_for(
                 run_script(
                     version.script_language,
