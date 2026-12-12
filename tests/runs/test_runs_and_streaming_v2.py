@@ -1,21 +1,30 @@
 # -*- coding: utf-8 -*-
 """运行与流式域 v2 测试：Run 查询/取消、SSE 线契约（含子代理复用与产物通知）、步骤快照分叉、评测样本提取与中断解决。"""
 
+import asyncio
+from datetime import timedelta
 import json
 from pathlib import Path
+import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from redis.exceptions import RedisError
 from sqlalchemy import select
 
 from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptKind, InterruptState, RunState
+from app.core.security import utc_now
+from app.models.auth import Admin, AuthSession
 from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot
 from app.services.artifacts.store import stage_generated_artifact
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import claim_run, complete_run, create_run
+import app.services.runs.streaming.bus as bus_module
+import app.services.runs.streaming.sse as sse_module
 from tests.support.ag_ui import VALIDATOR
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text, make_test_tool, resolved_toolset
 from tests.support.v2 import TestUserSpec, v2_test_env
@@ -516,3 +525,413 @@ async def test_complete_run_refusal_summary_reports_real_tool_call_count_and_pur
             ):
                 with pytest.raises(ValueError, match="不允许的运行故障类别"):
                     await fail_run(db, r2.id, c2.lease_token, removed_code)
+
+
+class _FakePubSub:
+    """内存伪造 Redis Pub/Sub，验证单通道复用与断连重连。"""
+
+    def __init__(self, redis: "_FakeRedis") -> None:
+        self._redis = redis
+        self.channels: set[str] = set()
+        self.queue: asyncio.Queue[dict] = asyncio.Queue()
+        self.closed = False
+        self.fail_next_get = False
+
+    async def subscribe(self, *channels: str) -> None:
+        self.channels.update(channels)
+        self._redis.active_pubsubs.add(self)
+        self._redis.subscribed_event.set()
+
+    async def unsubscribe(self, *channels: str) -> None:
+        for ch in channels:
+            self.channels.discard(ch)
+        if not self.channels:
+            self._redis.active_pubsubs.discard(self)
+
+    async def get_message(self, *, ignore_subscribe_messages: bool = False, timeout: float = 0.0) -> dict | None:
+        if self.fail_next_get:
+            self.fail_next_get = False
+            raise RedisError("simulated pubsub disconnect")
+        try:
+            return await asyncio.wait_for(self.queue.get(), timeout=max(0.01, timeout))
+        except TimeoutError:
+            return None
+
+    async def aclose(self) -> None:
+        self.closed = True
+        self._redis.active_pubsubs.discard(self)
+
+
+class _FakePipeline:
+    """内存伪造 Redis Pipeline，验证单 RTT 批量 xadd + expire + publish。"""
+
+    def __init__(self, redis: "_FakeRedis", *, transaction: bool = True) -> None:
+        self._redis = redis
+        self.transaction = transaction
+        self._ops: list[tuple] = []
+
+    async def __aenter__(self) -> "_FakePipeline":
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        return None
+
+    def xadd(self, stream_key: str, fields: dict, *, maxlen: int | None = None, approximate: bool = True) -> "_FakePipeline":
+        self._ops.append(("xadd", stream_key, fields))
+        return self
+
+    def expire(self, stream_key: str, ttl: int) -> "_FakePipeline":
+        self._ops.append(("expire", stream_key, ttl))
+        return self
+
+    def publish(self, channel: str, message: str) -> "_FakePipeline":
+        self._ops.append(("publish", channel, message))
+        return self
+
+    async def execute(self) -> list:
+        self._redis.pipeline_execute_calls += 1
+        out: list = []
+        for op in self._ops:
+            kind = op[0]
+            if kind == "xadd":
+                _, stream_key, fields = op
+                seq = self._redis.seq_by_stream.get(stream_key, 0) + 1
+                self._redis.seq_by_stream[stream_key] = seq
+                eid = f"{seq}-0".encode("ascii")
+                raw_fields = {
+                    (k.encode("ascii") if isinstance(k, str) else k): (v.encode("utf-8") if isinstance(v, str) else v)
+                    for k, v in fields.items()
+                }
+                self._redis.streams.setdefault(stream_key, []).append((eid, raw_fields))
+                out.append(eid)
+            elif kind == "expire":
+                _, stream_key, ttl = op
+                self._redis.ttls[stream_key] = ttl
+                out.append(True)
+            elif kind == "publish":
+                _, channel, message = op
+                delivered = 0
+                for ps in list(self._redis.active_pubsubs):
+                    if channel in ps.channels:
+                        ps.queue.put_nowait(
+                            {
+                                "type": "message",
+                                "channel": channel.encode("utf-8"),
+                                "data": message.encode("utf-8"),
+                            }
+                        )
+                        delivered += 1
+                out.append(delivered)
+        self._ops.clear()
+        return out
+
+
+class _FakeRedis:
+    """内存伪造异步 Redis：断言从不调用阻塞 XREAD 并追踪共享 Pub/Sub 连接数。"""
+
+    def __init__(self) -> None:
+        self.streams: dict[str, list[tuple[bytes, dict[bytes, bytes]]]] = {}
+        self.seq_by_stream: dict[str, int] = {}
+        self.ttls: dict[str, int] = {}
+        self.active_pubsubs: set[_FakePubSub] = set()
+        self.pubsub_created_count = 0
+        self.pipeline_execute_calls = 0
+        self.xread_calls: list[dict] = []
+        self.subscribed_event = asyncio.Event()
+
+    def pubsub(self) -> _FakePubSub:
+        self.pubsub_created_count += 1
+        return _FakePubSub(self)
+
+    def pipeline(self, *, transaction: bool = True) -> _FakePipeline:
+        return _FakePipeline(self, transaction=transaction)
+
+    async def xread(self, streams: dict[str, str], count: int | None = None, block: int | None = None) -> list:
+        self.xread_calls.append({"streams": dict(streams), "count": count, "block": block})
+        assert block is None, f"禁止阻塞式 XREAD，收到 block={block}"
+        response: list = []
+        for key, cursor in streams.items():
+            after_seq = int(cursor.split("-", 1)[0]) if cursor and cursor[0].isdigit() else 0
+            matched = [
+                (eid, fields)
+                for eid, fields in self.streams.get(key, ())
+                if int(eid.decode("ascii").split("-", 1)[0]) > after_seq
+            ]
+            if count is not None:
+                matched = matched[:count]
+            if matched:
+                response.append((key.encode("utf-8"), matched))
+        return response
+
+
+@pytest.mark.anyio
+async def test_redis_stream_hub_multiplexes_subscriptions_without_blocking_xread(monkeypatch: pytest.MonkeyPatch):
+    """验证多并发 SSE 订阅共享 1 条 Pub/Sub 通道、零阻塞 XREAD、即时唤醒、断连恢复且无订阅泄露。"""
+    fake_redis = _FakeRedis()
+
+    async def _fake_pool():
+        return fake_redis
+
+    bus_module.reset_stream_hub()
+    monkeypatch.setattr(bus_module, "get_redis_pool", _fake_pool)
+    monkeypatch.setattr(bus_module, "_HUB_RECONNECT_BACKOFF_SECONDS", 0.02)
+
+    key_a = bus_module.run_stream_key(f"hub-a-{uuid4().hex[:8]}")
+    key_b = bus_module.run_stream_key(f"hub-b-{uuid4().hex[:8]}")
+    key_c = bus_module.run_stream_key(f"hub-c-{uuid4().hex[:8]}")
+
+    try:
+        async with (
+            bus_module.LiveStreamSubscription({key_a: "0-0"}, redis_enabled=True) as sub_a1,
+            bus_module.LiveStreamSubscription({key_a: "0-0"}, redis_enabled=True) as sub_a2,
+            bus_module.LiveStreamSubscription({key_b: "0-0"}, redis_enabled=True) as sub_b,
+        ):
+            await asyncio.wait_for(fake_redis.subscribed_event.wait(), timeout=1.0)
+            assert fake_redis.pubsub_created_count == 1
+            active_ps = next(iter(fake_redis.active_pubsubs))
+            assert active_ps.channels == {bus_module._STREAM_NOTIFY_CHANNEL}
+
+            t_a1 = asyncio.create_task(sub_a1.read(timeout=5.0))
+            t_a2 = asyncio.create_task(sub_a2.read(timeout=5.0))
+            t_b = asyncio.create_task(sub_b.read(timeout=5.0))
+            await asyncio.sleep(0.02)
+
+            payload_a = {"kind": "ag_ui", "sequence": 1, "prev_seq": 0, "event": {"type": "RUN_STARTED"}}
+            t0 = time.monotonic()
+            eid_a = await bus_module.publish_stream_entry(key_a, payload_a, redis_enabled=True)
+            res_a1, res_a2 = await asyncio.wait_for(asyncio.gather(t_a1, t_a2), timeout=1.0)
+            assert eid_a == "1-0"
+            assert time.monotonic() - t0 < 0.5
+            assert res_a1 == [(key_a, payload_a)]
+            assert res_a2 == [(key_a, payload_a)]
+            assert not t_b.done()
+            assert fake_redis.pipeline_execute_calls == 1
+
+            payload_b = {"kind": "pg", "sequence": 2, "terminal": True}
+            await bus_module.publish_stream_entry(key_b, payload_b, redis_enabled=True, terminal=True)
+            res_b = await asyncio.wait_for(t_b, timeout=1.0)
+            assert res_b == [(key_b, payload_b)]
+            assert fake_redis.ttls[key_b] == bus_module._REDIS_STREAM_TERMINAL_TTL
+            assert fake_redis.pipeline_execute_calls == 2
+
+            # 动态增删流与 Pub/Sub 断连自动重连
+            await sub_b.add_stream(key_c, last_id="0-0")
+            t_c = asyncio.create_task(sub_b.read(timeout=5.0))
+            await asyncio.sleep(0.02)
+            payload_c = {"kind": "ag_ui", "sequence": 1, "prev_seq": 0, "event": {"type": "RUN_FINISHED"}}
+            await bus_module.publish_stream_entry(key_c, payload_c, redis_enabled=True)
+            assert await asyncio.wait_for(t_c, timeout=1.0) == [(key_c, payload_c)]
+            sub_b.remove_stream(key_c)
+
+            hub = bus_module._STREAM_HUBS[asyncio.get_running_loop()]
+            assert key_c not in hub._subscribers
+
+            fake_redis.subscribed_event.clear()
+            active_ps.fail_next_get = True
+            active_ps.queue.put_nowait({"type": "noop"})
+            await asyncio.wait_for(fake_redis.subscribed_event.wait(), timeout=1.0)
+            assert fake_redis.pubsub_created_count == 2
+
+            t_reconn = asyncio.create_task(sub_a1.read(timeout=5.0))
+            await asyncio.sleep(0.02)
+            payload_a2 = {"kind": "ag_ui", "sequence": 2, "prev_seq": 1, "event": {"type": "RUN_FINISHED"}}
+            await bus_module.publish_stream_entry(key_a, payload_a2, redis_enabled=True)
+            assert await asyncio.wait_for(t_reconn, timeout=1.0) == [(key_a, payload_a2)]
+
+        # 退出所有订阅后，复用中心不残留任何 key 或 Event
+        hub = bus_module._STREAM_HUBS[asyncio.get_running_loop()]
+        assert hub._subscribers == {}
+        assert fake_redis.xread_calls
+        assert all(call["block"] is None for call in fake_redis.xread_calls)
+    finally:
+        await bus_module.close_stream_hub()
+
+
+@pytest.mark.anyio
+async def test_local_stream_bus_delivers_ordered_frames_without_redis(monkeypatch: pytest.MonkeyPatch):
+    """验证单机模式（redis_enabled=False）零 Redis 依赖、即时唤醒并严格按序交付帧。"""
+
+    async def _fail_if_called():
+        raise AssertionError("redis_enabled=False 不得访问 Redis 连接池")
+
+    monkeypatch.setattr(bus_module, "get_redis_pool", _fail_if_called)
+
+    key = bus_module.run_stream_key(f"local-{uuid4().hex[:8]}")
+    try:
+        async with bus_module.LiveStreamSubscription({key: "0-0"}, redis_enabled=False) as sub:
+            reader = asyncio.create_task(sub.read(timeout=5.0))
+            await asyncio.sleep(0.02)
+
+            t0 = time.monotonic()
+            for seq in (1, 2, 3):
+                await bus_module.publish_stream_entry(
+                    key,
+                    {"kind": "ag_ui", "sequence": seq, "prev_seq": seq - 1, "event": {"seq": seq}},
+                    redis_enabled=False,
+                    terminal=(seq == 3),
+                )
+
+            received = list(await asyncio.wait_for(reader, timeout=1.0))
+            assert time.monotonic() - t0 < 0.5
+            while len(received) < 3:
+                more = await asyncio.wait_for(sub.read(timeout=1.0), timeout=1.0)
+                assert more
+                received.extend(more)
+
+            assert [entry["sequence"] for _, entry in received] == [1, 2, 3]
+            assert all(stream_k == key for stream_k, _ in received)
+
+        bucket = bus_module._LOCAL_STREAMS.get(key)
+        assert bucket is not None and not bucket.waiters
+    finally:
+        bus_module._LOCAL_STREAMS.pop(key, None)
+
+
+@pytest.mark.anyio
+async def test_sse_auth_recheck_interval_and_immediate_in_memory_expiry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """验证 SSE 鉴权 DB 轮询遵循 SSE_AUTH_RECHECK_SECONDS（30s），且过期 JWT 零 DB 立即断流。"""
+    assert sse_module.SSE_AUTH_RECHECK_SECONDS == 30.0
+
+    async with v2_test_env(
+        tmp_path,
+        db_name="sse-auth-recheck.db",
+        users=_RUNS_USERS,
+    ) as env:
+        session_id = str(uuid4())
+        async with env.sessions.begin() as db:
+            actor = await db.get(Admin, 2)
+            assert actor is not None
+            db.add(
+                AuthSession(
+                    id=session_id,
+                    admin_id=actor.id,
+                    refresh_hash="h" * 64,
+                    expires_at=utc_now() + timedelta(hours=1),
+                )
+            )
+            run = await create_run(db, actor.id, input_text="验证 SSE 鉴权频次")
+            claimed = await claim_run(db, run.id)
+            assert claimed.lease_token is not None
+            run_id = run.id
+            lease_token = claimed.lease_token
+
+        auth_calls: list[float] = []
+        orig_verify = sse_module.verify_auth_session
+
+        async def _spied_verify(*args, **kwargs) -> bool:
+            auth_calls.append(time.monotonic())
+            return await orig_verify(*args, **kwargs)
+
+        monkeypatch.setattr(sse_module, "verify_auth_session", _spied_verify)
+
+        def _make_request(expires_at: float) -> SimpleNamespace:
+            state = SimpleNamespace(
+                auth_session_id=session_id,
+                auth_token_version=0,
+                auth_token_expires_at=expires_at,
+            )
+
+            async def _is_disconnected() -> bool:
+                return False
+
+            return SimpleNamespace(state=state, is_disconnected=_is_disconnected)
+
+        # 1. 正常流式推送多帧 + 触发 PG 同步时，在 30s 窗口内仅执行初始 1 次 DB 鉴权；缩短阈值后按新阈值复检
+        async with env.sessions() as db:
+            actor = await db.get(Admin, 2)
+            assert actor is not None
+            resp = await sse_module.build_run_stream(
+                run_id,
+                _make_request(time.time() + 300.0),  # type: ignore[arg-type]
+                actor,
+                db,
+                redis_enabled=False,
+            )
+            iterator = resp.body_iterator.__aiter__()
+            first_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=2.0)
+            assert "event: y-point.run-state" in first_chunk
+            assert len(auth_calls) == 1
+
+            # 推送实时帧与 PG 通知（触发 need_pg_sync），不得再次查询 DB 鉴权
+            await bus_module.publish_ag_ui_frame(
+                run_id,
+                1,
+                0,
+                {
+                    "type": "RUN_STARTED",
+                    "threadId": f"thread-{run_id}",
+                    "runId": run_id,
+                    "timestamp": int(time.time() * 1000),
+                    "protocolVersion": "1.0",
+                },
+                redis_enabled=False,
+            )
+            frame_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=2.0)
+            assert f"id: {run_id}:1" in frame_chunk
+            assert len(auth_calls) == 1
+
+            await bus_module.notify_run_event(run_id, sequence=1, redis_enabled=False)
+            await asyncio.sleep(0.05)
+            assert len(auth_calls) == 1
+
+            # 调整模块常量 SSE_AUTH_RECHECK_SECONDS 后，超时即触发第 2 次 DB 鉴权
+            monkeypatch.setattr(sse_module, "SSE_AUTH_RECHECK_SECONDS", 0.05)
+            await asyncio.sleep(0.07)
+            await bus_module.publish_ag_ui_frame(
+                run_id,
+                2,
+                1,
+                {
+                    "type": "STEP_STARTED",
+                    "stepName": "recheck",
+                    "timestamp": int(time.time() * 1000),
+                },
+                redis_enabled=False,
+            )
+            second_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=2.0)
+            assert f"id: {run_id}:2" in second_chunk
+            assert len(auth_calls) == 2
+
+            await iterator.aclose()
+
+        # 2. 恢复 30s 间隔：JWT 在 80ms 后过期，内存即时断流且 0 次额外 DB 鉴权
+        monkeypatch.setattr(sse_module, "SSE_AUTH_RECHECK_SECONDS", 30.0)
+        auth_calls.clear()
+        async with env.sessions() as db:
+            actor = await db.get(Admin, 2)
+            assert actor is not None
+            resp_exp = await sse_module.build_run_stream(
+                run_id,
+                _make_request(time.time() + 0.08),  # type: ignore[arg-type]
+                actor,
+                db,
+                redis_enabled=False,
+            )
+            t0 = time.monotonic()
+            chunks = [chunk async for chunk in resp_exp.body_iterator]
+            elapsed = time.monotonic() - t0
+            assert chunks and "event: y-point.run-state" in chunks[0]
+            assert elapsed < 0.8
+            assert len(auth_calls) == 1
+
+        # 3. 令牌在进入流时即已过期：0 次 DB 鉴权，直接空结束
+        auth_calls.clear()
+        async with env.sessions() as db:
+            actor = await db.get(Admin, 2)
+            assert actor is not None
+            resp_already_exp = await sse_module.build_run_stream(
+                run_id,
+                _make_request(time.time() - 1.0),  # type: ignore[arg-type]
+                actor,
+                db,
+                redis_enabled=False,
+            )
+            chunks_exp = [chunk async for chunk in resp_already_exp.body_iterator]
+            assert chunks_exp == []
+            assert len(auth_calls) == 0
+
+        async with env.sessions.begin() as db:
+            await complete_run(db, run_id, lease_token, final_text="完成")

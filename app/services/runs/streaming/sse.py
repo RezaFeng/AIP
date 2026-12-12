@@ -27,6 +27,8 @@ from app.services.runs.lifecycle import (
 from app.services.runs.streaming.ag_ui import EVENT_ADAPTER
 from app.services.runs.streaming.bus import LiveStreamSubscription, current_stream_tail, run_stream_key
 
+SSE_AUTH_RECHECK_SECONDS: float = 30.0
+
 
 async def can_read_run(db: AsyncSession, run: AgentRun, actor_id: int) -> bool:
     return await can_access_run_agent(db, run.agent_id, actor_id)
@@ -50,6 +52,8 @@ async def verify_auth_session(
     token_version: int,
     token_expires_at: float,
 ) -> bool:
+    if time.time() >= token_expires_at:
+        return False
     user = await db.get(Admin, owner_id)
     auth_session = await db.get(AuthSession, session_id)
     return not (
@@ -57,7 +61,6 @@ async def verify_auth_session(
         or user.status != 1
         or user.is_deleted != 0
         or user.token_version != token_version
-        or time.time() >= token_expires_at
         or auth_session is None
         or auth_session.admin_id != owner_id
         or auth_session.revoked_at is not None
@@ -194,6 +197,13 @@ async def build_run_stream(
     owner_id = actor.id
     multiplex_children = include_children and run.parent_run_id is None
 
+    async def refresh_run() -> AgentRun | None:
+        await db.rollback()
+        try:
+            return await get_owned_run(db, run_id, owner_id)
+        except RunNotFoundError:
+            return None
+
     async def authorized_run() -> AgentRun | None:
         await db.rollback()
         if not await verify_auth_session(
@@ -204,7 +214,10 @@ async def build_run_stream(
             token_expires_at=token_expires_at,
         ):
             return None
-        current = await get_owned_run(db, run_id, owner_id)
+        try:
+            current = await get_owned_run(db, run_id, owner_id)
+        except RunNotFoundError:
+            return None
         return current if await can_read_run(db, current, owner_id) else None
 
     async def event_stream():
@@ -214,7 +227,7 @@ async def build_run_stream(
         child_live_frames: dict[str, list[dict]] = {}
         completed_child_ids: set[str] = set()
         last_activity = last_heartbeat = last_pg_poll_at = time.monotonic()
-        last_auth_at = 0.0
+        last_auth_at: float | None = None
         need_pg_sync = True
         current_run = run
         current_state = run.state
@@ -223,6 +236,8 @@ async def build_run_stream(
         try:
             async with LiveStreamSubscription({main_key: main_tail}, redis_enabled=redis_enabled) as subscription:
                 while not await request.is_disconnected():
+                    if time.time() >= token_expires_at:
+                        break
                     outgoing: list[tuple[str, dict]] = []
                     had_activity = False
 
@@ -249,7 +264,8 @@ async def build_run_stream(
                                 had_activity = True
                             need_pg_sync = need_pg_sync or gap
 
-                    if need_pg_sync or time.monotonic() - last_auth_at >= 2.0:
+                    auth_due = last_auth_at is None or (time.monotonic() - last_auth_at) >= SSE_AUTH_RECHECK_SECONDS
+                    if auth_due:
                         checked = await authorized_run()
                         if checked is None:
                             break
@@ -258,6 +274,12 @@ async def build_run_stream(
                         last_auth_at = time.monotonic()
                         if not need_pg_sync:
                             await db.rollback()
+                    elif need_pg_sync:
+                        checked = await refresh_run()
+                        if checked is None:
+                            break
+                        current_run = checked
+                        current_state = checked.state
 
                     if need_pg_sync:
                         child_runs = await list_child_runs(db, run_id, owner_id) if multiplex_children else []
@@ -358,9 +380,9 @@ async def build_run_stream(
                         last_pg_poll_at = time.monotonic()
 
                     for name, data in outgoing:
-                        if await request.is_disconnected():
+                        if await request.is_disconnected() or time.time() >= token_expires_at:
                             return
-                        if time.monotonic() - last_auth_at >= 2.0:
+                        if last_auth_at is None or (time.monotonic() - last_auth_at) >= SSE_AUTH_RECHECK_SECONDS:
                             checked = await authorized_run()
                             if checked is None:
                                 return
@@ -380,6 +402,8 @@ async def build_run_stream(
                         if not tracker.terminal_drained:
                             need_pg_sync = True
 
+                    if time.time() >= token_expires_at:
+                        break
                     now = time.monotonic()
                     if had_activity:
                         last_activity = now
@@ -391,8 +415,16 @@ async def build_run_stream(
                     await db.rollback()
                     if need_pg_sync:
                         continue
+                    remaining_token = token_expires_at - time.time()
+                    if remaining_token <= 0:
+                        break
                     stream_items = await subscription.read(
-                        timeout=min(1.0, max(0.05, 10.0 - (now - last_heartbeat)), max(0.05, 60.0 - (now - last_activity)))
+                        timeout=min(
+                            1.0,
+                            max(0.05, 10.0 - (now - last_heartbeat)),
+                            max(0.05, 60.0 - (now - last_activity)),
+                            max(0.01, remaining_token),
+                        )
                     )
                     if not stream_items:
                         if time.monotonic() - last_pg_poll_at >= 2.0:
