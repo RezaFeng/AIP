@@ -69,6 +69,7 @@ from app.services.sandbox.sessions import (
 from app.services.sessions.delegation import (
     reconcile_pending_delegations,
     register_delegation_plugins,
+    set_delegation_artifact_settings,
     set_max_parallel_subagents,
 )
 from app.services.sessions.service import register_session_plugins
@@ -226,6 +227,7 @@ async def _serve(
     config = get_config()
     app_settings = config.to_app_settings()
     set_max_parallel_subagents(app_settings.run.max_parallel_subagents)
+    set_delegation_artifact_settings(app_settings.artifact)
     register_automation_plugins(settings=app_settings.automation)
     configure_telemetry(app_settings.telemetry)
     loop = asyncio.get_running_loop()

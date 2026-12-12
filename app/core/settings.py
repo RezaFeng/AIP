@@ -35,7 +35,7 @@ class ScriptSandboxSettings:
     storage_dir: str = ".run-private/tool-sandbox"
     memory_mib: int = 128
     cpus: float = 1.0
-    execution_timeout_seconds: int = 30
+    execution_timeout_seconds: int = 120
     test_timeout_seconds: int = 10
     resource_grace_seconds: int = 300
     resource_reconcile_seconds: int = 60
@@ -48,7 +48,7 @@ class CodeSandboxSettings:
     service_url: str = ""
     service_api_key: str = ""
     image: str = "y-point-code-sandbox:1"
-    timeout_seconds: int = 60
+    timeout_seconds: int = 300
     memory_mib: int = 512
     cpus: float = 1.0
     max_input_bytes: int = 50 * 1024 * 1024
@@ -90,7 +90,7 @@ class RunRuntimeSettings:
     agent_max_model_timeout_seconds: int = 3600
     agent_default_tool_timeout_seconds: int = 120
     agent_max_tool_timeout_seconds: int = 3600
-    agent_default_max_output_tokens: int = 4096
+    agent_default_max_output_tokens: int | None = None
     model_retry_max_attempts: int = 1
     model_retry_delay_seconds: float = 1.0
     tool_call_global_limit: int = 16

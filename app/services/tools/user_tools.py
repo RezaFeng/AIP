@@ -501,6 +501,29 @@ async def snapshot_run_tools(db: AsyncSession, run_id: str, agent_id: int, actor
         )
 
 
+async def copy_run_tools(db: AsyncSession, source_run_id: str, target_run_id: str) -> int:
+    """将源运行已固定的 RunTool 脚本工具快照完整复制到子运行。"""
+    rows = list((await db.scalars(select(RunTool).where(RunTool.run_id == source_run_id, RunTool.is_deleted == 0))).all())
+    if not rows:
+        return 0
+    db.add_all(
+        [
+            RunTool(
+                run_id=target_run_id,
+                tool_id=row.tool_id,
+                tool_version=row.tool_version,
+                content_hash=row.content_hash,
+                requires_approval=row.requires_approval,
+                approval_policy=dict(row.approval_policy) if isinstance(row.approval_policy, dict) else row.approval_policy,
+                is_deleted=0,
+                status=1,
+            )
+            for row in rows
+        ]
+    )
+    return len(rows)
+
+
 async def _validate_run_tool_row(
     db: AsyncSession,
     run_id: str,

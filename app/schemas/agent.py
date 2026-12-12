@@ -50,20 +50,6 @@ class DelegationCardIn(BaseModel):
         description="期望子代理返回的交付结构或格式约定",
         examples=["输出结论摘要、命中条款引用与待确认项清单"],
     )
-    max_model_calls_override: int | None = Field(
-        default=None,
-        ge=1,
-        le=2000,
-        description="作为子代理运行时的模型调用次数上限覆盖",
-        examples=[12],
-    )
-    max_tool_calls_override: int | None = Field(
-        default=None,
-        ge=1,
-        le=2000,
-        description="作为子代理运行时的工具调用次数上限覆盖",
-        examples=[16],
-    )
     workspace_mode: AgentWorkspaceMode = Field(
         default=AgentWorkspaceMode.SHARED,
         description="作为子代理执行时的工作区模式：shared 共享读写，readonly 只读隔离，isolated 独立隔离读写",
@@ -123,7 +109,7 @@ class AgentCreateIn(BaseModel):
     max_output_tokens: OutputTokens | None = Field(
         default_factory=lambda: get_config().AGENT_DEFAULT_MAX_OUTPUT_TOKENS,
         description="单次最大输出 Token 数；null 表示不向供应商指定额度",
-        examples=[4096, None],
+        examples=[None, 8192],
     )
     thinking_mode: ModelThinkingMode = Field(default=ModelThinkingMode.AUTO, description="思考模式", examples=["auto"])
     model_timeout_seconds: ModelTimeout | None = Field(

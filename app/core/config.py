@@ -177,7 +177,12 @@ class BaseConfig(BaseSettings):
     AGENT_MAX_MODEL_TIMEOUT_SECONDS: int = Field(default=3600, gt=0, description="允许设置的单次模型或供应商请求超时秒数上限", examples=[3600])
     AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS: int = Field(default=120, gt=0, description="新建 Agent 或独立 Run 的默认单次工具超时秒数", examples=[120])
     AGENT_MAX_TOOL_TIMEOUT_SECONDS: int = Field(default=3600, gt=0, description="允许设置的单次工具超时秒数上限，具体工具可有更严限制", examples=[3600])
-    AGENT_DEFAULT_MAX_OUTPUT_TOKENS: int = Field(default=4096, gt=0, description="新建 Agent 或独立 Run 默认单次模型输出 Token 上限", examples=[8192])
+    AGENT_DEFAULT_MAX_OUTPUT_TOKENS: int | None = Field(
+        default=None,
+        gt=0,
+        description="新建 Agent 或独立 Run 默认单次模型输出 Token 上限；空值表示遵循模型原生最大输出",
+        examples=[None, 8192],
+    )
     AGENT_MAX_OUTPUT_TOKENS: int = Field(default=65536, gt=0, description="允许设置的单次输出 Token 上限", examples=[65536])
     AGENT_MODEL_CONNECTION_MAX_RETRIES: int = Field(default=1, ge=0, le=3, description="模型返回数据前短暂故障的最多重试次数，0 为禁用", examples=[1])
     AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS: float = Field(
@@ -189,7 +194,7 @@ class BaseConfig(BaseSettings):
     )
 
     SCRIPT_SANDBOX_IMAGE: str = "y-point-script-sandbox:1"
-    SCRIPT_EXECUTION_TIMEOUT_SECONDS: int = Field(default=30, gt=0, description="单次正式脚本执行时限", examples=[120])
+    SCRIPT_EXECUTION_TIMEOUT_SECONDS: int = Field(default=120, gt=0, description="单次正式脚本执行时限", examples=[120])
     SCRIPT_TEST_TIMEOUT_SECONDS: int = Field(default=10, gt=0, description="脚本工具试运行时限", examples=[30])
     SCRIPT_SANDBOX_STORAGE_DIR: str = Field(
         default=".run-private/tool-sandbox",
@@ -210,7 +215,7 @@ class BaseConfig(BaseSettings):
     SANDBOX_NETWORK_DENY_DEFAULT: bool = Field(default=True, description="是否对沙箱实例启用默认拒绝外网策略")
     SANDBOX_OCI_RUNTIME: str = Field(default="", description="可选 OCI 隔离运行时，如 runsc（gVisor）")
     CODE_SANDBOX_IMAGE: str = Field(default="y-point-code-sandbox:1", min_length=1, description="内置 Python 代码执行沙箱镜像名称或摘要")
-    CODE_SANDBOX_TIMEOUT_SECONDS: int = Field(default=60, gt=0, le=600, description="单次内置 Python 代码执行时限（秒）")
+    CODE_SANDBOX_TIMEOUT_SECONDS: int = Field(default=300, gt=0, le=1800, description="单次内置代码与命令行沙箱执行时限（秒）")
     CODE_SANDBOX_MEMORY_MIB: int = Field(default=512, ge=128, le=8192, description="单次代码沙箱内存上限 MiB")
     CODE_SANDBOX_CPUS: float = Field(default=1.0, gt=0, le=8, description="单次代码沙箱 CPU 配额")
     CODE_SANDBOX_MAX_INPUT_BYTES: int = Field(default=50 * 1024 * 1024, ge=1024 * 1024, le=200 * 1024 * 1024, description="单次挂载到 /input 的文件总字节上限")
@@ -284,9 +289,9 @@ class BaseConfig(BaseSettings):
     OTEL_SERVICE_NAME: str = Field(default="y-point", min_length=1, description="OTLP 上报服务名称", examples=["y-point"])
     OTEL_EXPORTER_OTLP_TIMEOUT_SECONDS: int = Field(default=10, ge=1, le=120, description="OTLP/HTTP 导出超时秒数", examples=[10])
 
-    @field_validator("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", mode="before")
+    @field_validator("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", "AGENT_DEFAULT_MAX_OUTPUT_TOKENS", mode="before")
     @classmethod
-    def normalize_optional_model_timeout(cls, value):
+    def normalize_optional_runtime_int(cls, value):
         return None if isinstance(value, str) and not value.strip() else value
 
     @model_validator(mode="after")

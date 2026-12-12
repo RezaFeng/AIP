@@ -661,7 +661,7 @@ async def list_models(
     q: str | None = None,
     page: int = 1,
     page_size: int = 20,
-    default_max_output_tokens: int = 4096,
+    default_max_output_tokens: int | None = None,
     required_max_output_tokens: int | None = None,
     requires_tools: bool = False,
 ) -> ModelPageOut:

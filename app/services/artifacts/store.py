@@ -1459,6 +1459,87 @@ async def list_ready_deliverables_by_runs(db: AsyncSession, run_ids: Sequence[st
     return by_run
 
 
+async def save_deliverable_text(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    owner_id: int,
+    filename: str,
+    text: str,
+    media_type: str = "text/markdown",
+    settings: ArtifactStorageSettings | None = None,
+) -> dict[str, Any]:
+    """将超长子代理输出幂等持久化为 READY 态正式交付物，返回与 list_ready_deliverables_by_runs 一致的句柄字典。"""
+    active = settings if settings is not None else ArtifactStorageSettings()
+    data = text.encode("utf-8")
+    if not data or len(data) > MAX_GENERATED_FILE_BYTES:
+        raise ArtifactValidationError("交付文本为空或超过 10 MiB")
+    publication_key = "delivery-" + hashlib.sha256(f"{run_id}:{filename}".encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(data).hexdigest()
+    existing = await db.scalar(
+        select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key, Artifact.is_deleted == 0)
+    )
+    if existing is not None:
+        return {
+            "artifact_id": existing.id,
+            "filename": existing.filename,
+            "media_type": existing.media_type,
+            "byte_size": int(existing.byte_size or 0),
+            "visibility": existing.visibility or ArtifactVisibility.DELIVERABLE.value,
+        }
+    root = artifact_root(active)
+    key = uuid4().hex
+    remote_attempted = using_s3(active)
+    try:
+        await write_bytes_blob(root, key, data, settings=active)
+        async with db.begin_nested():
+            await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(data), settings=active)
+            now = shanghai_now(naive=True)
+            artifact = Artifact(
+                id=str(uuid4()),
+                owner_id=owner_id,
+                run_id=run_id,
+                publication_key=publication_key,
+                filename=filename,
+                media_type=media_type,
+                byte_size=len(data),
+                sha256=digest,
+                storage_key=key,
+                source=ArtifactOrigin.GENERATED,
+                visibility=ArtifactVisibility.DELIVERABLE.value,
+                state=ArtifactState.READY,
+                expires_at=now + timedelta(days=max(1, active.retention_days)),
+                is_deleted=0,
+                status=1,
+            )
+            db.add(artifact)
+            await db.flush()
+    except IntegrityError:
+        await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted, settings=active)
+        raced = await db.scalar(
+            select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key, Artifact.is_deleted == 0)
+        )
+        if raced is not None:
+            return {
+                "artifact_id": raced.id,
+                "filename": raced.filename,
+                "media_type": raced.media_type,
+                "byte_size": int(raced.byte_size or 0),
+                "visibility": raced.visibility or ArtifactVisibility.DELIVERABLE.value,
+            }
+        raise
+    except BaseException:
+        await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted, settings=active)
+        raise
+    return {
+        "artifact_id": artifact.id,
+        "filename": artifact.filename,
+        "media_type": artifact.media_type,
+        "byte_size": int(artifact.byte_size or 0),
+        "visibility": artifact.visibility or ArtifactVisibility.DELIVERABLE.value,
+    }
+
+
 async def iter_active_artifact_records(
     sessions: async_sessionmaker[AsyncSession],
     *,

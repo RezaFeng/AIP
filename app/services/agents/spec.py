@@ -22,8 +22,6 @@ DEFAULT_DELEGATION_CARD: dict[str, Any] = {
     "non_goals": None,
     "input_hint": None,
     "output_contract": None,
-    "max_model_calls_override": None,
-    "max_tool_calls_override": None,
     "workspace_mode": AgentWorkspaceMode.SHARED.value,
 }
 
@@ -48,22 +46,12 @@ def normalize_delegation_card(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     ws_raw = str(source.get("workspace_mode") or AgentWorkspaceMode.SHARED.value).strip()
     workspace_mode = ws_raw if ws_raw in _VALID_WORKSPACE_MODES else AgentWorkspaceMode.SHARED.value
 
-    max_model_override = source.get("max_model_calls_override")
-    if max_model_override is not None:
-        max_model_override = max(1, min(int(max_model_override), 2000))
-
-    max_tool_override = source.get("max_tool_calls_override")
-    if max_tool_override is not None:
-        max_tool_override = max(1, min(int(max_tool_override), 2000))
-
     return {
         "delegation_mode": delegation_mode,
         "when_to_use": _optional_text(source.get("when_to_use")),
         "non_goals": _optional_text(source.get("non_goals")),
         "input_hint": _optional_text(source.get("input_hint")),
         "output_contract": _optional_text(source.get("output_contract")),
-        "max_model_calls_override": max_model_override,
-        "max_tool_calls_override": max_tool_override,
         "workspace_mode": workspace_mode,
     }
 

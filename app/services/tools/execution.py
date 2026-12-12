@@ -197,11 +197,6 @@ def summarize_tool_call_activity(
         summary = f"向子代理补充：{msg}" if msg else "向子代理补充指令"
     elif tool_name == "cancel_subagent":
         summary = "停止子代理任务"
-    elif tool_name == "read_delivery":
-        summary = "读取子代理完整交付"
-    elif tool_name == "discover_agents":
-        query = _short_label(args.get("query"), 36)
-        summary = f"检索专职智能体「{query}」" if query else "检索专职智能体"
     elif tool_name == "ask_user":
         summary = "向用户发起确认提问"
     else:

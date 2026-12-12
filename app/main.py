@@ -26,7 +26,11 @@ from app.services.mcp.tool_source import register_mcp_tool_source
 from app.services.providers.gateway import register_provider_lifecycle
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.sandbox.sessions import register_sandbox_plugins
-from app.services.sessions.delegation import register_delegation_plugins, set_max_parallel_subagents
+from app.services.sessions.delegation import (
+    register_delegation_plugins,
+    set_delegation_artifact_settings,
+    set_max_parallel_subagents,
+)
 from app.services.sessions.service import register_session_plugins
 from app.services.skills.tool_source import register_skill_tool_sources
 from app.services.tools.approval import register_tool_approval_interrupt_handler
@@ -34,6 +38,7 @@ from app.services.tools.assembly import register_builtin_tool_sources
 
 project_config = get_config()
 set_max_parallel_subagents(project_config.MAX_PARALLEL_SUBAGENTS)
+set_delegation_artifact_settings(project_config.to_artifact_settings())
 
 register_builtin_tool_sources()
 register_artifact_plugins()

@@ -337,6 +337,20 @@ async def snapshot_run_skills(
     )
 
 
+async def copy_run_skills(db: AsyncSession, source_run_id: str, target_run_id: str) -> int:
+    """将源运行已固定的 RunSkill 版本快照完整复制到子运行（初始未激活，按需加载）。"""
+    rows = list((await db.scalars(select(RunSkill).where(RunSkill.run_id == source_run_id, RunSkill.is_deleted == 0))).all())
+    if not rows:
+        return 0
+    db.add_all(
+        [
+            RunSkill(run_id=target_run_id, skill_id=row.skill_id, skill_version=row.skill_version, activated=False, is_deleted=0, status=1)
+            for row in rows
+        ]
+    )
+    return len(rows)
+
+
 async def load_run_mounted_summaries(db: AsyncSession, run_id: str, owner_id: int) -> list[MountedSkillSummary]:
     """L1 极速发现查询：单条标量 OUTER JOIN 仅拉取元数据列，零正文、零 YAML 解析、零存储 IO。"""
     rows = (
