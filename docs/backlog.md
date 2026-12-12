@@ -12,6 +12,7 @@
 - **对话内按需勾选技能与连接器**：当前技能/连接器仍绑定在 AI员工上（已支持每轮 `@AI员工` 动态委派）。若后续后端支持单轮覆盖技能/连接器（issue #7），再开放 `+ → 技能 / 连接器` 勾选。
 - **用户主动停止生成后保留上下文**：见 issue #8（副本 `docs/backend-proposals/cancelled-run-context.md`）。
 - **任务清单项显式关联子代理线程 ID（[issue #69](https://github.com/ExileLine/y-point/issues/69)）**：副本 `docs/backend-proposals/task-list-subagent-link.md`。`PinnedTaskList.tsx` 已预留读取 `item.subagent_thread_id` 并兼容成员名称匹配，待后端实现后即可实现 100% 精准绑定。
+- **多人多AI员工协作群聊（[RezaFeng/AIP#30](https://github.com/RezaFeng/AIP/issues/30)）**：副本 `docs/backend-proposals/collab-space-v2.md`。原型 `02D`（`02.16` ~ `02.21`）已确认定稿，明确单 AI员工细粒度凭据模式（`trigger_user` / `shared_delegated`）、新成员可见公开历史、群自动任务全状态播报（无静默模式）与右侧 4 根标签工作区，待后端实现 `/api/v2/spaces/*` 后开始前端开发。
 - **无标题长回答的增量解析**：如长回答流式渲染出现卡顿，可考虑按块冻结、只重新解析末尾。
 
 ## 连接器（MCP）后端缺口

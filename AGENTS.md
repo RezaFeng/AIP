@@ -1,6 +1,6 @@
 # AGENTS.md
 
-南枢：南方电网内部智能体平台的前端，后端为 [y-point](https://github.com/ExileLine/y-point)（本地在 `../y-point`）。本文件写给参与开发的编码代理：先读必读文档，再遵守下列规则。
+南枢：南方电网内部智能体平台的前端，后端为 [RezaFeng/AIP](https://github.com/RezaFeng/AIP)（基于 y-point，本地在 `../y-point`）。本文件写给参与开发的编码代理：先读必读文档，再遵守下列规则。
 
 ## 必读
 
@@ -17,7 +17,7 @@
 
 ## 重要规则
 
-1. **y-point 只读**：不修改 `../y-point` 的代码。接口不满足实际业务需求时，先确认上游最新代码是否已支持，再向 `ExileLine/y-point` 提交详细 issue（业务场景、现状限制及代码位置、建议的接口与数据结构、兼容与安全考虑），副本放在 `docs/backend-proposals/`。没有推送权限，不提 PR、不 fork。
+1. **y-point 只读**：不修改 `../y-point` 的代码。接口不满足实际业务需求时，先确认后端最新代码是否已支持，再向 `RezaFeng/AIP` 提交详细 issue（业务场景、现状限制及代码位置、建议的接口与数据结构、兼容与安全考虑），副本放在 `docs/backend-proposals/`。不直接修改后端仓库代码、不提 PR。
 2. **后端缺失的能力如实呈现**：原型有而后端没有的元素做静态占位并标注“暂未开放”；整块功能缺失时先问用户；接口参数与需求对不上时，先与用户确认再改。不做假装可用的前端绕行方案。
 3. **工程规范优先于原型**：原型只用作信息结构与内容参考。页面结构复用已有同类页面（如模型管理页：`PageShell` 页头 → `Tabs` → 筛选行 → 内容），使用 shadcn/ui 默认尺寸与 Tailwind CSS v4 语义 token，不照搬原型的像素和自绘控件。
 4. **优先成熟组件**：shadcn/ui（Base UI / `base-nova`）、Animate UI v2、Tailwind CSS v4、assistant-ui、Streamdown、TanStack Table、React Hook Form + Zod、Sonner 与 Lucide Icons。通过 `className` 与语义插槽外层组合定制；替换后外观与交互不得比原实现差，做不到就保留原实现或先问用户。组件选型详见 [docs/ui-standards.md](./docs/ui-standards.md)。
