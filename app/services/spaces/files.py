@@ -203,13 +203,7 @@ async def list_space_files(
         conds.append(func.lower(CollabFile.filename).like(f"%{q.strip().lower()}%"))
 
     rows = list(
-        (
-            await db.scalars(
-                select(CollabFile)
-                .where(*conds)
-                .order_by(CollabFile.version_no.desc(), CollabFile.create_time.desc(), CollabFile.id.desc())
-            )
-        ).all()
+        (await db.scalars(select(CollabFile).where(*conds).order_by(CollabFile.version_no.desc(), CollabFile.create_time.desc(), CollabFile.id.desc()))).all()
     )
     if not rows:
         return []

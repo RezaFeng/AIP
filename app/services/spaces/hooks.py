@@ -188,15 +188,7 @@ async def _space_run_context_provider(
     if run.trigger_message_seq is not None:
         conds.append(CollabMessage.seq < run.trigger_message_seq)
 
-    recent_rows = list(
-        reversed(
-            (
-                await db.scalars(
-                    select(CollabMessage).where(*conds).order_by(CollabMessage.seq.desc()).limit(_CONTEXT_HISTORY_LIMIT)
-                )
-            ).all()
-        )
-    )
+    recent_rows = list(reversed((await db.scalars(select(CollabMessage).where(*conds).order_by(CollabMessage.seq.desc()).limit(_CONTEXT_HISTORY_LIMIT))).all()))
 
     docs: list[ContextDocumentItem] = []
     if space.context_prompt and space.context_prompt.strip():

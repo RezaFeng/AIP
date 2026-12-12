@@ -299,13 +299,7 @@ async def create_space(
 
     member_ids = [uid for uid in body.member_user_ids if uid != actor.id]
     if member_ids:
-        existing_users = set(
-            (
-                await db.scalars(
-                    select(Admin.id).where(Admin.id.in_(member_ids), Admin.is_deleted == 0, Admin.status == 1)
-                )
-            ).all()
-        )
+        existing_users = set((await db.scalars(select(Admin.id).where(Admin.id.in_(member_ids), Admin.is_deleted == 0, Admin.status == 1))).all())
         missing = [uid for uid in member_ids if uid not in existing_users]
         if missing:
             raise CustomException(status_code=404, custom_code=10002, detail=f"邀请的用户不存在或已停用：{missing}")
@@ -397,11 +391,7 @@ async def list_spaces(
     ]
     if archived is not None:
         conds.append(CollabSpace.archived.is_(archived))
-    total = await db.scalar(
-        select(func.count(CollabSpace.id))
-        .join(CollabSpaceMember, CollabSpaceMember.space_id == CollabSpace.id)
-        .where(*conds)
-    )
+    total = await db.scalar(select(func.count(CollabSpace.id)).join(CollabSpaceMember, CollabSpaceMember.space_id == CollabSpace.id).where(*conds))
     rows = (
         await db.execute(
             select(CollabSpace, CollabSpaceMember)
@@ -543,18 +533,14 @@ async def add_space_members(
     require_space_admin(actor_member)
     if space.archived:
         raise CustomException(status_code=409, custom_code=10005, detail="协作空间已归档，无法邀请新成员")
-    users = list(
-        (await db.scalars(select(Admin).where(Admin.id.in_(body.user_ids), Admin.is_deleted == 0, Admin.status == 1))).all()
-    )
+    users = list((await db.scalars(select(Admin).where(Admin.id.in_(body.user_ids), Admin.is_deleted == 0, Admin.status == 1))).all())
     found_ids = {u.id for u in users}
     missing = [uid for uid in body.user_ids if uid not in found_ids]
     if missing:
         raise CustomException(status_code=404, custom_code=10002, detail=f"用户不存在或已停用：{missing}")
     existing = {
         m.user_id: m
-        for m in (
-            await db.scalars(select(CollabSpaceMember).where(CollabSpaceMember.space_id == space_id, CollabSpaceMember.user_id.in_(body.user_ids)))
-        ).all()
+        for m in (await db.scalars(select(CollabSpaceMember).where(CollabSpaceMember.space_id == space_id, CollabSpaceMember.user_id.in_(body.user_ids)))).all()
     }
     now = shanghai_now(naive=True)
     for uid in body.user_ids:
@@ -800,9 +786,7 @@ async def add_space_agent(
         raise CustomException(status_code=409, custom_code=10005, detail="协作空间已归档，无法拉入智能体")
     await _validate_agent_for_space(db, actor_id, body, agent_id=body.agent_id, credential_mode=body.credential_mode)
 
-    existing = await db.scalar(
-        select(CollabSpaceAgent).where(CollabSpaceAgent.space_id == space_id, CollabSpaceAgent.agent_id == body.agent_id)
-    )
+    existing = await db.scalar(select(CollabSpaceAgent).where(CollabSpaceAgent.space_id == space_id, CollabSpaceAgent.agent_id == body.agent_id))
     policy_val = (body.approval_policy or SpaceApprovalPolicy(space.default_approval_policy)).value
     delegated_by = actor_id if body.credential_mode == SpaceCredentialMode.SHARED_DELEGATED else None
     if existing is not None:

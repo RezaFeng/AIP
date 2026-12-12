@@ -317,9 +317,7 @@ async def test_space_automation_schedule_failure_circuit_breaker_and_summary_bad
             for idx in range(2):
                 async with env.sessions.begin() as db:
                     await db.execute(
-                        update(Automation)
-                        .where(Automation.id == auto_id)
-                        .values(next_run_at=shanghai_now(naive=True) - timedelta(seconds=5 - idx))
+                        update(Automation).where(Automation.id == auto_id).values(next_run_at=shanghai_now(naive=True) - timedelta(seconds=5 - idx))
                     )
                 dispatched = await dispatch_due_automations(
                     env.sessions,

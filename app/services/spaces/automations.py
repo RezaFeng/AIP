@@ -417,9 +417,7 @@ def make_space_automation_observer(*, redis_enabled: bool = False):
         archived_files_meta: list[dict] = []
 
         if state == "completed" and event.run_id:
-            child_run_ids = list(
-                (await db.scalars(select(AgentRun.id).where(AgentRun.parent_run_id == event.run_id, AgentRun.is_deleted == 0))).all()
-            )
+            child_run_ids = list((await db.scalars(select(AgentRun.id).where(AgentRun.parent_run_id == event.run_id, AgentRun.is_deleted == 0))).all())
             all_run_ids = [event.run_id, *child_run_ids]
             deliverables_map = await list_ready_deliverables_by_runs(db, all_run_ids)
             deliverables = [item for rid in all_run_ids for item in deliverables_map.get(rid, ())]

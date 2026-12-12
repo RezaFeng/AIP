@@ -1,6 +1,6 @@
 # 架构与核心业务
 
-了解 Y-Point 纯后端平台的 13 个业务域、Pydantic AI 原生执行栈、V2 SSE 协议契约与数据边界。
+了解 Y-Point 纯后端平台的 14 个业务域、Pydantic AI 原生执行栈、V2 SSE 协议契约与数据边界。
 
 [文档总览](README.md) · [项目首页](../README.md)
 
@@ -18,6 +18,7 @@ Y-Point 是纯后端 API + 独立 Worker 仓库，外部前端工作台（如独
 | MCP 与纯 DB 审批 | 基于原生 `pydantic_ai.mcp.MCPToolset` 接入远端 Streamable HTTP MCP 服务；写操作审批与人工提问统一落库 `RunInterrupt`，按 `call_id` 决议恢复（零 HMAC 签名与锁表），支持会话级与自动化 Standing Grant 免审批策略。 |
 | 文件与多模态产物 | 纯 S3 私有对象存储（Compose 默认配套 Apache 2.0 协议 RustFS，亦可直连企业 Ceph RGW / OBS / OSS），零本地持久化磁盘依赖；支持 `Range`/`ETag` 流式下载与文本分段切片读取；图片经原生 `BinaryContent` 注入模型上下文，TXT/PDF/DOCX/XLSX/PPTX 提取文本供模型阅读。 |
 | 自动化调度 | 集群 Leader 定时扫表与 Webhook 回调触发（`once`/`cron`/`interval`/`webhook`），具备无头审批策略、连续失败熔断与站内运行收件箱。 |
+| 多人多 Agent 协作空间 | 基于共享 `_RedisStreamHub` 的统一群聊 SSE、按任务独立 `thread_id` + 过滤群上下文窗口、单员双模凭据（`trigger_user` / `shared_delegated`）、双闸门写操作审批、内核确定性 `private_to_trigger` 隐私隔离与一键公开、群文件版本链及全状态时间线播报的空间自动任务。 |
 | 原生 OTLP 遥测 | 通过 `app/core/telemetry.py` 启用 Pydantic AI 原生 OpenTelemetry 上报（`OTEL_EXPORTER_OTLP_ENDPOINT`），跨 Worker 共享 W3C TraceContext，可选搭配离线 Arize Phoenix（`--profile observability`）在本地 `:6006` 追踪分析。 |
 
 ### 核心业务闭环（V2 原生 SSE + AG-UI 1.0）
@@ -29,12 +30,12 @@ Y-Point 是纯后端 API + 独立 Worker 仓库，外部前端工作台（如独
 
 ## 后端模块与数据边界
 
-后端全部 13 个服务域的依赖方向、单层扁平布局、空白 `__init__.py`、零 `get_config()`、配置默认值一致性及 DAG 无环守卫，以 [test_architecture_imports.py](../tests/test_architecture_imports.py) 为唯一真相源。
+后端全部 14 个服务域的依赖方向、单层扁平布局、空白 `__init__.py`、零 `get_config()`、配置默认值一致性及 DAG 无环守卫，以 [test_architecture_imports.py](../tests/test_architecture_imports.py) 为唯一真相源。
 
 | 模块 | 职责 |
 | --- | --- |
-| `app/api/v2/`、`app/api/health.py`、`app/schemas/` | 薄路由层（13 个 v2 资源路由文件 + 健康探针）与强类型契约（12 个 Schema 文件）；全局仅允许 `GET`/`POST`，所有 JSON 接口显式声明 `response_model`，路由禁止直写 SQLAlchemy 查询或业务 ORM。 |
-| `app/core/` | `config.py`（12-Factor 配置）、`settings.py`（冻结子域配置快照 `AppSettings`）、`concurrency.py`（Redis Lua ZSET + 本地 Semaphore 降级 `DistributedConcurrencyLimiter`）、`telemetry.py`（原生 Pydantic AI OTLP 配置与跨 Worker `run_trace_context`）、`credentials.py`、`security.py`、`http.py`、`middleware.py`、`lifespan.py` 与按 9 域拆分的 `app/core/enums/`（`agent`、`artifact`、`automation`、`common`、`mcp`、`model`、`run`、`skill`、`tool`）。 |
+| `app/api/v2/`、`app/api/health.py`、`app/schemas/` | 薄路由层（14 个 v2 资源路由文件 + 健康探针）与强类型契约（13 个 Schema 文件）；全局仅允许 `GET`/`POST`，所有 JSON 接口显式声明 `response_model`，路由禁止直写 SQLAlchemy 查询或业务 ORM。 |
+| `app/core/` | `config.py`（12-Factor 配置）、`settings.py`（冻结子域配置快照 `AppSettings`）、`concurrency.py`（Redis Lua ZSET + 本地 Semaphore 降级 `DistributedConcurrencyLimiter`）、`telemetry.py`（原生 Pydantic AI OTLP 配置与跨 Worker `run_trace_context`）、`credentials.py`、`security.py`、`http.py`、`middleware.py`、`lifespan.py` 与按 10 域拆分的 `app/core/enums/`（`agent`、`artifact`、`automation`、`common`、`mcp`、`model`、`run`、`skill`、`space`、`tool`）。 |
 | `app/services/auth/`（`identity.py`） | 基础鉴权域（不依赖任何其他业务域）：用户管理、同源 Cookie 会话、API Token 轮换与审计日志。 |
 | `app/services/providers/`（`dialects.py`、`auth.py`、`client_pool.py`、`resilience.py`、`availability.py`、`gateway.py`、`probe.py`、`catalog.py`） | 多模态推理网关与模型目录：`dialects.py` 为零 DB 纯方言叶子；`gateway.py` 委托原生 `OpenAIChatModel` / `OpenAIResponsesModel` / `OpenAIEmbeddingModel` 并集成 `DistributedConcurrencyLimiter` 与熔断/故障转移；`probe.py` 仅做轻量连通性探活；`catalog.py` 管理供应商与逻辑模型 CRUD 及直接 `capabilities` 配置。 |
 | `app/services/agents/`（`service.py`） | 单文件精简智能体域：聚合委派名片规范化（`normalize_delegation_card`）、提示词安全渲染（`render_agent_prompt`）、所有权与可见性 SQL 鉴权，以及 Agent CRUD、系统默认助手与 Skill 绑定健康巡检/升级。 |
@@ -47,8 +48,9 @@ Y-Point 是纯后端 API + 独立 Worker 仓库，外部前端工作台（如独
 | `app/services/mcp/`（`client.py`、`policy.py`、`connections.py`、`bindings.py`、`tool_source.py`） | 5 文件远端 MCP 域：`client.py` 基于原生 `pydantic_ai.mcp.MCPToolset` 实现零 DB 传输与会话复用；`policy.py`、`connections.py`、`bindings.py` 管理连接 CRUD、共享权限、目录同步与审批策略；`tool_source.py` 将授权连接装配进运行工具集。 |
 | `app/services/artifacts/`（`blob.py`、`codecs.py`、`derived.py`、`access.py`、`store.py`、`context.py`） | 6 文件私有产物与多模态上下文域：`blob.py` 实现纯 S3（`boto3`）池化对象存储、`/tmp` 上传暂存、命名空间隔离与 `ensure_s3_bucket` 幂等建桶；`codecs.py` 与 `derived.py` 负责媒体校验、文档文本提取与 L1/L2（S3 CAS）派生缓存；`access.py`、`store.py`、`context.py` 负责配额、下载/切片、交付物发布与原生 `BinaryContent` 上下文注入。 |
 | `app/services/automations/`（`spec.py`、`service.py`、`dispatcher.py`、`tool_source.py`） | 4 文件自动化域：`spec.py` 为零 DB 触发规范与 Webhook 验签叶子；`service.py` 管理规则、Standing Grants 与站内收件箱；`dispatcher.py` 承担集群 Leader 定时派发与 Webhook 受理；`tool_source.py` 仅向交互式主运行暴露受审批保护的自动化管理工具。 |
+| `app/services/spaces/`（`service.py`、`timeline.py`、`streaming.py`、`files.py`、`automations.py`、`hooks.py`） | 6 文件多人多智能体协作空间域：`service.py` 管理空间、成员、入驻智能体与单员凭据委托；`timeline.py` 负责群消息流、结构化 `@` 并发派发与按任务独立 `thread_id`；`streaming.py` 复用 `_RedisStreamHub` 提供按用户过滤的空间 SSE；`files.py` 管理群文件版本链与跨成员访问授权；`automations.py` 承载空间自动任务与全状态播报卡片；`hooks.py` 单向注册跨域运行时扩展钩子。 |
 | `app/worker.py`、`app/ops.py`、`app/services/worker/`（`queue.py`、`lease.py`、`executor.py`、`maintenance.py`、`monitor.py`、`runtime.py`） | 独立 Worker 执行进程、容器运维入口（仅保留 `create-admin`）与 6 文件后台内核：`FOR UPDATE SKIP LOCKED` 公平认领、批量租约续期、集群选主运维循环、心跳监控与两阶段优雅排空。 |
-| `app/models/`、`app/db/`、`migrations/versions/001_initial.py` | 11 个单层扁平领域 ORM 模型（共 31 张业务表）、PostgreSQL/SQLite 异步连接与单一 squashed 基线迁移。 |
+| `app/models/`、`app/db/`、`migrations/versions/001_initial.py` | 12 个单层扁平领域 ORM 模型（共 36 张业务表）、PostgreSQL/SQLite 异步连接与单一 squashed 基线迁移。 |
 
 ## 核心对象与数据关系
 

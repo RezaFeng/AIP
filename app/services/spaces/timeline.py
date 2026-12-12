@@ -262,9 +262,7 @@ async def _serialize_space_runs(
             user_names[int(uid)] = (nick or uname or f"用户#{uid}").strip()
     space_agents = {
         sa.agent_id: sa
-        for sa in (
-            await db.scalars(select(CollabSpaceAgent).where(CollabSpaceAgent.space_id == space_id, CollabSpaceAgent.is_deleted == 0))
-        ).all()
+        for sa in (await db.scalars(select(CollabSpaceAgent).where(CollabSpaceAgent.space_id == space_id, CollabSpaceAgent.is_deleted == 0))).all()
     }
     pending_interrupts: dict[str, tuple[str, str]] = {}
     for rid, iid, kind in (
@@ -580,9 +578,7 @@ async def post_space_message(
             and replied_msg.sender_agent_id == ag.id
             and replied_msg.thread_id
         ):
-            busy = await db.scalar(
-                select(AgentRun.id).where(AgentRun.thread_id == replied_msg.thread_id, AgentRun.state.not_in(TERMINAL_STATES)).limit(1)
-            )
+            busy = await db.scalar(select(AgentRun.id).where(AgentRun.thread_id == replied_msg.thread_id, AgentRun.state.not_in(TERMINAL_STATES)).limit(1))
             if busy is None:
                 task_thread_id = replied_msg.thread_id
                 inherited_private = replied_msg.visibility == SpaceVisibility.PRIVATE_TO_TRIGGER.value
