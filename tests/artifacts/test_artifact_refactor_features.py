@@ -30,7 +30,7 @@ from app.core.password import hash_password
 from app.core.settings import ArtifactStorageSettings
 from app.db.session import get_db_session
 from app.main import app
-from app.models.artifact import Artifact, ArtifactOwnerLock
+from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import Base, shanghai_now
 from app.models.tool import SandboxLease
@@ -62,7 +62,9 @@ from app.services.artifacts.derived import clear_derived_l1_cache, get_or_extrac
 from app.services.artifacts.store import (
     ArtifactConflictError,
     ArtifactQuotaExceededError,
+    _lock_owner_quota,
     delete_owned_artifact,
+    enforce_owner_quota,
     precheck_owner_quota,
     prune_artifacts,
     stage_generated_artifact,
@@ -417,8 +419,11 @@ def test_gc_protects_active_pending_and_sandbox_namespace_and_active_delete_guar
     asyncio.run(exercise())
 
 
-def test_quota_precheck_owner_lock_and_concurrent_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证独立 ArtifactOwnerLock 配额锁、预检拦截与并发 S3 迁移。"""
+def test_quota_precheck_advisory_lock_and_concurrent_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证无 yp_artifact_owner_lock 表时通过 PG 事务级咨询锁（SQLite 无锁串行）与预检强制执行配额，以及并发 S3 迁移。"""
+    assert "yp_artifact_owner_lock" not in Base.metadata.tables
+    assert "yp_artifact_source" not in Base.metadata.tables
+    assert "yp_run_artifact_read" not in Base.metadata.tables
 
     async def exercise() -> None:
         clear_s3_client_cache()
@@ -435,6 +440,53 @@ def test_quota_precheck_owner_lock_and_concurrent_migration(tmp_path: Path, monk
                 run = await create_run(db, 1, input_text="quota-check")
                 claimed = await claim_run(db, run.id)
 
+            # PostgreSQL 方言下 enforce_owner_quota 先执行 pg_advisory_xact_lock 再统计用量（零 yp_artifact_owner_lock 锁表）
+            call_order: list[str] = []
+            executed_sql: list[tuple[str, dict]] = []
+
+            class _PgDialect:
+                name = "postgresql"
+
+            class _PgBind:
+                dialect = _PgDialect()
+
+            class _FakePgSession:
+                def get_bind(self):
+                    return _PgBind()
+
+                async def scalar(self, _stmt):
+                    return 42
+
+                async def execute(self, stmt, params=None):
+                    sql = str(stmt)
+                    if "pg_advisory_xact_lock" in sql:
+                        call_order.append("advisory_lock")
+                        executed_sql.append((sql, dict(params or {})))
+                        return None
+                    call_order.append("usage_query")
+
+                    class _Res:
+                        def one(self):
+                            return (1, 100)
+
+                    return _Res()
+
+            await _lock_owner_quota(_FakePgSession(), 42)  # type: ignore[arg-type]
+            assert len(executed_sql) == 1
+            assert "pg_advisory_xact_lock" in executed_sql[0][0]
+            assert "artifact_quota:" in executed_sql[0][0]
+            assert executed_sql[0][1] == {"owner_id": "42"}
+
+            call_order.clear()
+            await enforce_owner_quota(
+                _FakePgSession(),  # type: ignore[arg-type]
+                42,
+                add_count=1,
+                add_bytes=10,
+                settings=ArtifactStorageSettings(owner_max_files=2, owner_max_bytes=1024),
+            )
+            assert call_order == ["advisory_lock", "usage_query"]
+
             fake = MemoryS3()
             monkeypatch.setattr(blob_module.boto3, "client", lambda *args, **kwargs: fake)
             s3_settings = ArtifactStorageSettings(
@@ -444,7 +496,7 @@ def test_quota_precheck_owner_lock_and_concurrent_migration(tmp_path: Path, monk
                 s3_prefix="y-point/artifacts/",
                 s3_access_key_id="test",
                 s3_secret_access_key="secret",
-                owner_max_files=5,
+                owner_max_files=2,
                 owner_max_bytes=10 * 1024 * 1024,
             )
             big_json = json.dumps({"items": [f"row-{i:04d}" for i in range(400)]}).encode("utf-8")
@@ -458,11 +510,25 @@ def test_quota_precheck_owner_lock_and_concurrent_migration(tmp_path: Path, monk
                 root,
                 settings=s3_settings,
             )
-            # 确认 ArtifactOwnerLock 已创建而非锁 Admin
+            # 无 yp_artifact_owner_lock 仍严格拦截超配额请求
             async with sessions() as db:
-                assert await db.get(ArtifactOwnerLock, 1) is not None
                 with pytest.raises(ArtifactQuotaExceededError):
-                    await precheck_owner_quota(db, 1, add_count=5, add_bytes=0, settings=s3_settings)
+                    await precheck_owner_quota(db, 1, add_count=2, add_bytes=0, settings=s3_settings)
+                with pytest.raises(ArtifactQuotaExceededError):
+                    await enforce_owner_quota(db, 1, add_count=2, add_bytes=0, settings=s3_settings)
+
+            # 第 2 份达上限可成功，第 3 份立即被 enforce_owner_quota 拦截
+            second = await stage_generated_artifact(
+                sessions, run.id, 1, claimed.lease_token, "extra-a.txt", b"aaa", root, settings=s3_settings
+            )
+            with pytest.raises(ArtifactQuotaExceededError):
+                await stage_generated_artifact(
+                    sessions, run.id, 1, claimed.lease_token, "extra-b.txt", b"bbb", root, settings=s3_settings
+                )
+            async with sessions.begin() as db:
+                extra_row = await db.get(Artifact, second.id)
+                assert extra_row is not None
+                extra_row.state = ArtifactState.DELETED
 
             # 并发迁移测试（4 个本地文件并发迁至 S3）
             local_root = tmp_path / "mig-local"

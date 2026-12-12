@@ -103,18 +103,37 @@ def test_purified_backend_architecture_invariants() -> None:
     assert (APP_ROOT / "core" / "concurrency.py").is_file()
     assert (APP_ROOT / "core" / "telemetry.py").is_file()
 
+    # ORM 模型表集合精确收口为 31 张，已删除配额锁/血缘表不得回潮
+    assert len(Base.metadata.tables) == 31, f"ORM 表数量应为 31，实际 {len(Base.metadata.tables)}: {sorted(Base.metadata.tables)}"
+    for removed_table in ("yp_artifact_owner_lock", "yp_artifact_source", "yp_run_artifact_read"):
+        assert removed_table not in Base.metadata.tables, f"已删除表不应存在于 ORM 元数据: {removed_table}"
+
     forbidden_tokens = re.compile(
         r"\b(?:StreamingThinkParser|ToolExecutionGate|ToolExecutionLease|ToolInvocation"
-        r"|AgentRunPublicHistory|graph_interrupt_id|AgentRunSpan|TraceSpan)\b"
+        r"|AgentRunPublicHistory|graph_interrupt_id|AgentRunSpan|TraceSpan"
+        r"|ArtifactOwnerLock|ArtifactSource|RunArtifactRead|ScriptLanguage"
+        r"|run_ephemeral_command|record_run_artifact_read|load_read_source_artifact_ids)\b"
     )
     hits: list[str] = []
+    verified_cap_allowed = {
+        Path("app/models/provider.py"),
+        Path("app/schemas/provider.py"),
+        Path("app/services/providers/availability.py"),
+        Path("app/services/providers/catalog.py"),
+    }
+    verified_cap_bypass: list[str] = []
     for path in sorted(APP_ROOT.rglob("*.py")):
         rel = path.relative_to(REPO_ROOT)
         for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             match = forbidden_tokens.search(line)
             if match:
                 hits.append(f"{rel}:{lineno} -> {match.group(0)}")
+            if "verified_capabilities" in line and rel not in verified_cap_allowed:
+                verified_cap_bypass.append(f"{rel}:{lineno}")
     assert not hits, "生产代码检测到已删除遗留符号:\n" + "\n".join(hits)
+    assert not verified_cap_bypass, (
+        "禁止绕过 effective_capabilities() 直接读取 verified_capabilities:\n" + "\n".join(verified_cap_bypass)
+    )
 
 
 def test_app_never_imports_pydantic_ai_test_models() -> None:

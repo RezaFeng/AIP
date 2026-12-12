@@ -217,10 +217,6 @@ class _InMemorySandboxBackend:
             return None
         return inst
 
-    async def run_ephemeral_command(self, **kwargs) -> tuple[int, bytes, bytes]:
-        del kwargs
-        return 0, b'{"ok":true}', b""
-
     async def aclose(self) -> None:
         for inst in list(self.instances.values()):
             await inst.destroy()
@@ -629,16 +625,9 @@ def test_bwrap_backend_fail_closed_when_full_isolation_unavailable(tmp_path: Pat
     async def scenario() -> None:
         settings = CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "sbx"))
         strict_backend = LocalBwrapBackend(settings)
+        assert not hasattr(strict_backend, "run_ephemeral_command")
         with pytest.raises(SandboxConfigurationError):
             await strict_backend.create_session_sandbox(scope_key="u1:session:fail-closed", ttl_seconds=60)
-        with pytest.raises(SandboxConfigurationError):
-            await strict_backend.run_ephemeral_command(
-                image="y-point-sandbox:1",
-                command=["python", "-c", "print(1)"],
-                files={},
-                stdin_bytes=b"",
-                timeout_seconds=10,
-            )
 
         unsafe_backend = LocalBwrapBackend(settings, allow_unsafe_fallback=True)
         inst = await unsafe_backend.create_session_sandbox(scope_key="u1:session:opt-in", ttl_seconds=60)
@@ -991,25 +980,6 @@ def test_bwrap_aclose_preserves_persistent_workspace_and_validates_sandbox_id(tm
         await backend.aclose()
         assert root_dir.is_dir()
         assert (root_dir / "workspace" / "keep.txt").read_bytes() == b"do-not-delete"
-
-        code, out, err = await backend.run_ephemeral_command(
-            image="y-point-code-sandbox:1",
-            command=["python", "/app/main.py"],
-            files={
-                "main.py": (
-                    b"import pathlib\n"
-                    b"try:\n"
-                    b"  pathlib.Path('/app/hack.txt').write_text('x')\n"
-                    b"  print('WRITABLE')\n"
-                    b"except OSError:\n"
-                    b"  print('RO-OK')\n"
-                )
-            },
-            stdin_bytes=b"",
-            timeout_seconds=10,
-        )
-        assert code == 0, err
-        assert b"RO-OK" in out
 
         reconnected = await backend.connect_session_sandbox(sid)
         assert reconnected is not None

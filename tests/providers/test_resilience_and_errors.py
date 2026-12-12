@@ -679,3 +679,148 @@ def test_half_stream_failure_trips_breaker_and_http_408_402_classification() -> 
         )
 
     asyncio.run(scenario())
+
+
+def test_gateway_stream_cancel_propagates_to_inner_and_never_trips_cooldown_or_failover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[Audit P1-1] 验证 GatewayStreamedResponse.cancel() 透传 cancel() 给内层流，且调用方取消绝不触发熔断冷却或切换备选目标。"""
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+    from dataclasses import dataclass, field
+    from datetime import datetime, timezone
+
+    from pydantic_ai.messages import ModelResponseStreamEvent
+    from pydantic_ai.models import ModelRequestParameters, StreamedResponse
+
+    @dataclass
+    class _CancellableInnerStream(StreamedResponse):
+        _model_name_val: str = "model-901"
+        _timestamp_val: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+        emit_before_wait: bool = False
+        error_on_cancel: Exception | None = None
+        started: asyncio.Event = field(default_factory=asyncio.Event)
+        closed: asyncio.Event = field(default_factory=asyncio.Event)
+        close_calls: int = 0
+
+        @property
+        def model_name(self) -> str:
+            return self._model_name_val
+
+        @property
+        def provider_name(self) -> str:
+            return "openai_chat"
+
+        @property
+        def provider_url(self) -> str:
+            return "https://primary.example/v1"
+
+        @property
+        def timestamp(self) -> datetime:
+            return self._timestamp_val
+
+        async def close_stream(self) -> None:
+            self.close_calls += 1
+            self.closed.set()
+
+        async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
+            self.started.set()
+            if self.emit_before_wait:
+                for event in self._parts_manager.handle_text_delta(vendor_part_id="p0", content="partial "):
+                    yield event
+            await self.closed.wait()
+            if self.error_on_cancel is not None:
+                raise self.error_on_cancel
+
+    async def scenario() -> None:
+        reset_resilience_state()
+        registry = get_resilience_registry()
+        primary = _target(901, 90, "https://primary.example/v1")
+        fallback = _target(902, 91, "https://fallback.example/v1")
+
+        # 场景 1：首字前调用方取消且内层抛出可故障转移异常 -> 透传 cancel()、不冷却、不切备选、不记成功
+        gateway1 = build_chat_model(targets=[primary, fallback])
+        inner1 = _CancellableInnerStream(
+            model_request_parameters=ModelRequestParameters(),
+            emit_before_wait=False,
+            error_on_cancel=httpx.ReadError("cancelled socket closed"),
+        )
+        attempted_ids_1: list[int] = []
+
+        class _Delegate:
+            def __init__(self, target_id: int, inner: _CancellableInnerStream | None) -> None:
+                self._target_id = target_id
+                self._inner = inner
+
+            @asynccontextmanager
+            async def request_stream(self, _messages, _settings, _params):
+                attempted_ids_1.append(self._target_id)
+                assert self._inner is not None
+                yield self._inner
+
+        monkeypatch.setattr(
+            gateway1,
+            "build_delegate_model",
+            lambda t: _Delegate(t.model_id, inner1 if t.model_id == 901 else None),
+        )
+
+        async with model_request_stream(gateway1, [user_msg("cancel before first token")]) as stream:
+            async def _cancel_once_started() -> None:
+                await inner1.started.wait()
+                await stream.cancel()
+
+            canceller = asyncio.create_task(_cancel_once_started())
+            # 取消导致的底层 httpx.ReadError 被 StreamedResponse cancel guard 优雅收口，且不触发熔断或备选切换
+            async for _event in stream:
+                pass
+            await canceller
+
+        assert stream.cancelled is True
+        assert inner1.cancelled is True
+        assert inner1.close_calls == 1
+        assert attempted_ids_1 == [901]
+        assert registry.is_cooling(901) is False
+        assert registry.is_cooling(902) is False
+        assert gateway1.last_served_model_id is None
+
+        # 场景 2：已吐出部分文本后调用方取消（且内层抛 503） -> 同样透传 cancel()、不触发半流熔断、不切备选、不记成功
+        gateway2 = build_chat_model(targets=[primary, fallback])
+        inner2 = _CancellableInnerStream(
+            model_request_parameters=ModelRequestParameters(),
+            emit_before_wait=True,
+            error_on_cancel=ModelHTTPError(status_code=503, model_name="model-901", body="aborted"),
+        )
+        attempted_ids_2: list[int] = []
+
+        class _Delegate2:
+            def __init__(self, target_id: int, inner: _CancellableInnerStream | None) -> None:
+                self._target_id = target_id
+                self._inner = inner
+
+            @asynccontextmanager
+            async def request_stream(self, _messages, _settings, _params):
+                attempted_ids_2.append(self._target_id)
+                assert self._inner is not None
+                yield self._inner
+
+        monkeypatch.setattr(
+            gateway2,
+            "build_delegate_model",
+            lambda t: _Delegate2(t.model_id, inner2 if t.model_id == 901 else None),
+        )
+
+        received_events: list[ModelResponseStreamEvent] = []
+        async with model_request_stream(gateway2, [user_msg("cancel mid-stream")]) as stream2:
+            with pytest.raises((ProviderStatusError, ModelHTTPError)):
+                async for event in stream2:
+                    received_events.append(event)
+                    await stream2.cancel()
+
+        assert len(received_events) >= 1
+        assert inner2.cancelled is True
+        assert inner2.close_calls == 1
+        assert attempted_ids_2 == [901]
+        assert registry.is_cooling(901) is False
+        assert gateway2.last_served_model_id is None
+
+    asyncio.run(scenario())

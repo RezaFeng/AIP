@@ -46,28 +46,48 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
     try:
         inspector = sa.inspect(engine)
         tables = set(inspector.get_table_names())
-        assert {
+        expected_business_tables = {
             "yp_admin",
-            "yp_provider_connection",
-            "yp_model_catalog",
-            "yp_model_default_slot",
             "yp_agent_config",
-            "yp_agent_session",
+            "yp_agent_mcp_connection",
+            "yp_agent_message_attachment",
             "yp_agent_run",
             "yp_agent_run_event",
+            "yp_agent_run_event_seq",
             "yp_agent_run_message",
-            "yp_run_interrupt",
-            "yp_run_step_snapshot",
-            "yp_sandbox_lease",
+            "yp_agent_session",
+            "yp_agent_skill",
             "yp_artifact",
-            "yp_skill",
-            "yp_mcp_connection",
+            "yp_audit_event",
+            "yp_auth_attempt",
+            "yp_auth_session",
             "yp_automation",
+            "yp_automation_dispatch",
             "yp_distributed_lease",
-        } <= tables
+            "yp_mcp_connection",
+            "yp_mcp_connection_share",
+            "yp_mcp_connection_tool",
+            "yp_model_catalog",
+            "yp_model_default_slot",
+            "yp_provider_connection",
+            "yp_run_interrupt",
+            "yp_run_mcp_tool",
+            "yp_run_skill",
+            "yp_run_step_snapshot",
+            "yp_run_worker_heartbeat",
+            "yp_sandbox_lease",
+            "yp_skill",
+            "yp_skill_version",
+        }
+        business_tables = tables - {"alembic_version"}
+        assert len(business_tables) == 31, f"业务表应精确收口为 31 张，实际 {len(business_tables)}: {sorted(business_tables)}"
+        assert business_tables == expected_business_tables, f"业务表集合漂移: {business_tables ^ expected_business_tables}"
 
         # 已彻底删除的过渡/过度设计表不得存在
         dropped_tables = {
+            "yp_artifact_owner_lock",
+            "yp_artifact_source",
+            "yp_run_artifact_read",
             "yp_tool_execution_gate",
             "yp_tool_execution_lease",
             "yp_tool_invocation",
@@ -84,6 +104,11 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_model_call_record",
         }
         assert not (dropped_tables & tables), f"不应存在已删除表: {dropped_tables & tables}"
+
+        # 所有表均不得残留冗余整型时间戳列
+        for table_name in sorted(business_tables):
+            cols = {col["name"] for col in inspector.get_columns(table_name)}
+            assert not ({"create_timestamp", "update_timestamp"} & cols), f"{table_name} 仍含已清理时间戳列"
 
         # 单库事务步骤快照表关键列与索引
         snapshot_cols = {col["name"] for col in inspector.get_columns("yp_run_step_snapshot")}
@@ -110,12 +135,37 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
         interrupt_cols = {col["name"] for col in inspector.get_columns("yp_run_interrupt")}
         assert "graph_interrupt_id" not in interrupt_cols
 
+        admin_cols = {col["name"] for col in inspector.get_columns("yp_admin")}
+        assert not (
+            {
+                "code",
+                "seat",
+                "department",
+                "position",
+                "superior",
+                "login_type",
+                "is_tourist",
+                "creator",
+                "creator_id",
+                "modifier",
+                "modifier_id",
+                "remark",
+            }
+            & admin_cols
+        )
+
         agent_cols = {col["name"] for col in inspector.get_columns("yp_agent_config")}
-        assert not ({"max_model_calls", "max_tool_calls", "max_total_tokens"} & agent_cols)
+        assert not ({"max_model_calls", "max_tool_calls", "max_total_tokens", "published_revision", "prompt_version"} & agent_cols)
 
         run_cols = {col["name"] for col in inspector.get_columns("yp_agent_run")}
-        assert not ({"max_model_calls", "max_tool_calls", "max_total_tokens"} & run_cols)
+        assert not ({"max_model_calls", "max_tool_calls", "max_total_tokens", "prompt_version"} & run_cols)
         assert {"model_call_count", "tool_call_count", "reported_total_tokens"} <= run_cols
+
+        automation_cols = {col["name"] for col in inspector.get_columns("yp_automation")}
+        assert not ({"max_model_calls", "max_tool_calls", "max_total_tokens"} & automation_cols)
+
+        artifact_cols = {col["name"] for col in inspector.get_columns("yp_artifact")}
+        assert "tool_result" not in artifact_cols
     finally:
         engine.dispose()
 

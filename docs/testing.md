@@ -6,7 +6,7 @@
 
 ## 1. 数据库迁移（PostgreSQL / SQLite）
 
-SQLAlchemy ORM 模型在 `app/models/` 下按 11 个单层模块组织，Alembic 保持单一基线迁移 `migrations/versions/001_initial.py`（仅兼容 PostgreSQL 与 SQLite）。步骤快照表 `yp_run_step_snapshot` 位于同一业务库中，无需额外检查点迁移。
+SQLAlchemy ORM 模型在 `app/models/` 下按 11 个单层模块（共 31 张业务表）组织，Alembic 保持单一基线迁移 `migrations/versions/001_initial.py`（仅兼容 PostgreSQL 与 SQLite）。步骤快照表 `yp_run_step_snapshot` 位于同一业务库中，无需额外检查点迁移。
 
 部署或变更模型后的常用迁移校验命令：
 

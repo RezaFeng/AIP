@@ -434,3 +434,85 @@ async def test_run_steps_step_fork_and_unredacted_evaluation_sample(tmp_path: Pa
         assert "13800138000" in sample["reference_answer"]
         assert sample["expected_contains"] == raw_answer[:80]
         assert (await client.post(f"/api/v2/runs/{run_id}/to-evaluation-sample", headers=other_h)).status_code == 404
+
+
+@pytest.mark.anyio
+async def test_complete_run_refusal_summary_reports_real_tool_call_count_and_purged_enums(tmp_path: Path):
+    """[Audit P2] 验证拒绝审批后的终态摘要真实报告 run.tool_call_count，且旧预算失败码与已删枚举彻底移除。"""
+    import app.core.enums.tool as tool_enums
+    from app.core.enums.run import InterruptKind, RunCallFailure, RunEventType
+    from app.models.run import AgentRunMessage
+    from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
+    from app.services.runs.lifecycle import claim_run, complete_run, create_run, fail_run, record_run_usage
+
+    # 已删除的死枚举与脚本枚举不得存在
+    assert not hasattr(tool_enums, "ScriptLanguage")
+    assert not hasattr(tool_enums.ToolKind, "SCRIPT")
+    assert not hasattr(RunEventType, "TOOL_COMPLETED")
+    assert not hasattr(RunCallFailure, "RESULT_UNKNOWN")
+
+    async with v2_test_env(
+        tmp_path,
+        db_name="refusal-summary.db",
+        users=(TestUserSpec(id=1, username="refusal-user", role=UserRole.USER),),
+    ) as env:
+        async with env.sessions.begin() as db:
+            run = await create_run(db, 1, input_text="先查后删")
+            claimed = await claim_run(db, run.id)
+            assert claimed.lease_token is not None
+
+            # 累计真实工具调用次数为 3
+            await record_run_usage(
+                db,
+                run.id,
+                claimed.lease_token,
+                model_calls_delta=2,
+                tool_calls_delta=3,
+                total_tokens_delta=120,
+            )
+            await persist_interrupt(
+                db,
+                run.id,
+                claimed.lease_token,
+                "cp-refuse-1",
+                InterruptKind.TOOL_APPROVAL,
+                {"actions": [{"name": "mcp_delete_row", "call_id": "call-del-1"}]},
+            )
+            await resolve_interrupt(
+                db,
+                run.id,
+                1,
+                "resolve",
+                decisions=[{"call_id": "call-del-1", "decision": "reject"}],
+            )
+
+        async with env.sessions.begin() as db:
+            reclaimed = await claim_run(db, run.id)
+            assert reclaimed.lease_token is not None
+            await complete_run(db, run.id, reclaimed.lease_token, final_text="已根据你的决定跳过删除操作。")
+
+        async with env.sessions() as db:
+            msgs = (
+                await db.scalars(
+                    select(AgentRunMessage)
+                    .where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == "assistant")
+                    .order_by(AgentRunMessage.id)
+                )
+            ).all()
+            assert msgs
+            final_text = msgs[-1].content
+            assert "3 次工具调用已完成；1 项操作已拒绝且未执行。" in final_text
+            assert "外部操作结果未知" not in final_text
+
+        # 已清理的旧预算超限失败码必须被 fail_run 拒绝
+        async with env.sessions.begin() as db:
+            r2 = await create_run(db, 1, input_text="budget-code-check")
+            c2 = await claim_run(db, r2.id)
+            assert c2.lease_token is not None
+            for removed_code in (
+                "model_call_budget_exceeded",
+                "tool_call_budget_exceeded",
+                "token_budget_exceeded",
+            ):
+                with pytest.raises(ValueError, match="不允许的运行故障类别"):
+                    await fail_run(db, r2.id, c2.lease_token, removed_code)

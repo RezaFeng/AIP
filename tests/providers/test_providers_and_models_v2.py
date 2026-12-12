@@ -176,3 +176,371 @@ async def test_provider_model_crud_direct_capabilities_defaults_and_connectivity
         )
         assert del_blocked.status_code == 409
         assert del_blocked.json()["code"] == "MODEL_IN_USE"
+
+
+@pytest.mark.anyio
+async def test_capability_overrides_respected_across_all_six_sites(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """[Audit P1-2] 验证 capability_overrides（vision/tools 开与关）在 6 个消费点全部经 effective_capabilities() 生效。"""
+    import hashlib
+    import io
+    from uuid import uuid4
+
+    from PIL import Image
+    from pydantic_ai import Tool
+
+    from app.core.enums.artifact import ArtifactOrigin, ArtifactState
+    from app.core.enums.model import ModelCapability, ModelKind, ProviderKind
+    from app.core.enums.tool import RecoveryPolicy, ToolEffect
+    from app.core.http import CustomException
+    from app.core.settings import AppSettings, ArtifactStorageSettings
+    from app.models.artifact import Artifact
+    from app.models.auth import Admin
+    from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
+    from app.models.provider import ModelCatalog, ProviderConnection
+    from app.schemas.agent import AgentCreateIn, AgentMcpConnectionIn, AgentUpdateIn
+    from app.schemas.agent_session import SessionCreateIn, SessionRunCreateIn
+    from app.services.agents.service import create_agent_config, update_agent_config
+    from app.services.mcp.tool_source import McpToolSource
+    from app.services.runs.lifecycle import claim_run, create_run
+    from app.services.sandbox.contract import MAX_WORKSPACE_IMAGE_BYTES
+    from app.services.sessions.execution import create_session_run
+    from app.services.sessions.service import create_agent_session
+    from app.services.tools.builtin.workspace import WorkspaceToolSource
+    from app.services.tools.registry import ToolContext, ToolRegistry, ToolSourceContext, ToolSpec
+    from tests.support.artifacts import StaticCodeSandbox
+
+    async with v2_test_env(
+        tmp_path,
+        db_name="capability-overrides.db",
+        users=(TestUserSpec(id=1, username="cap-admin", role=UserRole.ADMIN),),
+    ) as env:
+        art_dir = tmp_path / "cap-artifacts"
+        art_dir.mkdir(mode=0o700)
+        png_buf = io.BytesIO()
+        Image.new("RGB", (8, 8), color=(10, 20, 30)).save(png_buf, format="PNG")
+        png_bytes = png_buf.getvalue()
+        storage_key = uuid4().hex
+        (art_dir / storage_key).write_bytes(png_bytes)
+
+        async with env.sessions.begin() as db:
+            provider = ProviderConnection(
+                name="cap-provider",
+                name_key="cap-provider",
+                kind=ProviderKind.OPENAI_CHAT,
+                base_url="http://127.0.0.1:8001/v1",
+                auth_type="none",
+                creator_id=1,
+                status=1,
+                is_deleted=0,
+            )
+            db.add(provider)
+            await db.flush()
+
+            # 模型 A：未在 verified_capabilities 声明 vision/tools，但通过 capability_overrides 开启
+            model_on = ModelCatalog(
+                provider_id=provider.id,
+                external_id="override-on",
+                display_name="Override ON",
+                model_kind=ModelKind.CHAT,
+                verified_capabilities=[ModelCapability.TEXT.value],
+                capability_overrides={"vision": True, "tools": True},
+                creator_id=1,
+                status=1,
+                is_deleted=0,
+            )
+            # 模型 B：在 verified_capabilities 声明 vision/tools，通过 capability_overrides 同时关闭 tools 与 vision
+            model_off = ModelCatalog(
+                provider_id=provider.id,
+                external_id="override-off",
+                display_name="Override OFF",
+                model_kind=ModelKind.CHAT,
+                verified_capabilities=[
+                    ModelCapability.TEXT.value,
+                    ModelCapability.VISION.value,
+                    ModelCapability.TOOLS.value,
+                ],
+                capability_overrides={"vision": False, "tools": False},
+                creator_id=1,
+                status=1,
+                is_deleted=0,
+            )
+            # 模型 C：保留 tools，仅通过 capability_overrides 关闭 vision（验证 workspace FileSystem.max_media_bytes）
+            model_vision_off = ModelCatalog(
+                provider_id=provider.id,
+                external_id="override-vision-off",
+                display_name="Override Vision OFF",
+                model_kind=ModelKind.CHAT,
+                verified_capabilities=[
+                    ModelCapability.TEXT.value,
+                    ModelCapability.VISION.value,
+                    ModelCapability.TOOLS.value,
+                ],
+                capability_overrides={"vision": False},
+                creator_id=1,
+                status=1,
+                is_deleted=0,
+            )
+            db.add_all([model_on, model_off, model_vision_off])
+            await db.flush()
+
+            conn = McpConnection(
+                owner_id=1,
+                name="cap-mcp",
+                config={"url": "https://mcp.example/v1", "transport": "streamable_http", "auth_type": "none"},
+                enabled=True,
+                status=1,
+                is_deleted=0,
+            )
+            db.add(conn)
+            await db.flush()
+            conn_tool = McpConnectionTool(
+                connection_id=conn.id,
+                remote_name="remote_ping",
+                description="ping",
+                input_schema={"type": "object", "properties": {}},
+                effect=ToolEffect.READ,
+                enabled=True,
+                status=1,
+                is_deleted=0,
+            )
+            db.add(conn_tool)
+
+            img_artifact = Artifact(
+                id=str(uuid4()),
+                owner_id=1,
+                filename="pic.png",
+                media_type="image/png",
+                byte_size=len(png_bytes),
+                sha256=hashlib.sha256(png_bytes).hexdigest(),
+                storage_key=storage_key,
+                source=ArtifactOrigin.UPLOAD,
+                state=ArtifactState.READY,
+                status=1,
+                is_deleted=0,
+            )
+            db.add(img_artifact)
+
+            run = await create_run(
+                db,
+                1,
+                input_text="cap-check",
+                model_id=model_on.id,
+                agent_builtin_capabilities=["code_execution"],
+            )
+            claimed = await claim_run(db, run.id)
+            db.add(
+                RunMcpTool(
+                    run_id=claimed.id,
+                    connection_id=conn.id,
+                    connection_tool_id=conn_tool.id,
+                    remote_name="remote_ping",
+                    display_name="mcp_remote_ping",
+                    description="ping",
+                    input_schema={"type": "object", "properties": {}},
+                    effect=ToolEffect.READ,
+                    requires_approval=False,
+                    status=1,
+                    is_deleted=0,
+                )
+            )
+            await db.flush()
+            model_on_id, model_off_id, model_vision_off_id, conn_id, art_id, run_id = (
+                model_on.id,
+                model_off.id,
+                model_vision_off.id,
+                conn.id,
+                img_artifact.id,
+                claimed.id,
+            )
+
+        sandbox_mgr = StaticCodeSandbox([]).manager()
+        app_settings = AppSettings(artifact=ArtifactStorageSettings(storage_dir=str(art_dir)))
+
+        # 1) WorkspaceToolSource (app/services/tools/builtin/workspace.py)
+        async with env.sessions() as db:
+            m_on = await db.get(ModelCatalog, model_on_id)
+            m_off = await db.get(ModelCatalog, model_off_id)
+            m_vis_off = await db.get(ModelCatalog, model_vision_off_id)
+            run_row = await db.get(type(claimed), run_id)
+            assert m_on is not None and m_off is not None and m_vis_off is not None and run_row is not None
+            ws = WorkspaceToolSource()
+            caps_on = await ws.capabilities(
+                db,
+                run_row,
+                context=ToolSourceContext(
+                    sessions=env.sessions,
+                    settings=app_settings,
+                    sandbox_manager=sandbox_mgr,
+                    model=m_on,
+                ),
+            )
+            caps_off = await ws.capabilities(
+                db,
+                run_row,
+                context=ToolSourceContext(
+                    sessions=env.sessions,
+                    settings=app_settings,
+                    sandbox_manager=sandbox_mgr,
+                    model=m_off,
+                ),
+            )
+            caps_vis_off = await ws.capabilities(
+                db,
+                run_row,
+                context=ToolSourceContext(
+                    sessions=env.sessions,
+                    settings=app_settings,
+                    sandbox_manager=sandbox_mgr,
+                    model=m_vis_off,
+                ),
+            )
+            assert caps_on[1].max_media_bytes == MAX_WORKSPACE_IMAGE_BYTES
+            assert caps_off == ()
+            assert caps_vis_off[1].max_media_bytes == 1
+
+        # 2) ToolRegistry.resolve (app/services/tools/registry.py)
+        seen_registry_vision: list[bool] = []
+
+        def _capture_factory(ctx: ToolContext) -> Tool[object]:
+            seen_registry_vision.append(ctx.supports_vision)
+
+            async def _noop() -> str:
+                return "ok"
+
+            return Tool(_noop, name="cap_probe", takes_ctx=False)
+
+        registry = ToolRegistry()
+        registry.register(
+            ToolSpec(
+                name="cap_probe",
+                factory=_capture_factory,
+                enabled=lambda _r: True,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                require_active_on_resolve=False,
+            )
+        )
+        async with env.sessions() as db:
+            m_on = await db.get(ModelCatalog, model_on_id)
+            m_off = await db.get(ModelCatalog, model_off_id)
+            run_row = await db.get(type(claimed), run_id)
+            assert m_on is not None and m_off is not None and run_row is not None
+            await registry.resolve(db, run_row, env.sessions, model=m_on)
+            await registry.resolve(db, run_row, env.sessions, model=m_off)
+        assert seen_registry_vision == [True, False]
+
+        # 3) McpToolSource.extra_toolsets (app/services/mcp/tool_source.py)
+        seen_mcp_vision: list[bool] = []
+        mcp_src = McpToolSource()
+
+        def _capture_mcp(self, *, supports_vision: bool, **_kwargs):
+            seen_mcp_vision.append(supports_vision)
+            return object()
+
+        monkeypatch.setattr(McpToolSource, "_build_connection_toolset", _capture_mcp)
+        async with env.sessions() as db:
+            m_on = await db.get(ModelCatalog, model_on_id)
+            m_off = await db.get(ModelCatalog, model_off_id)
+            run_row = await db.get(type(claimed), run_id)
+            assert m_on is not None and m_off is not None and run_row is not None
+            await mcp_src.extra_toolsets(
+                db,
+                run_row,
+                context=ToolSourceContext(sessions=env.sessions, settings=app_settings, model=m_on),
+            )
+            await mcp_src.extra_toolsets(
+                db,
+                run_row,
+                context=ToolSourceContext(sessions=env.sessions, settings=app_settings, model=m_off),
+            )
+        assert seen_mcp_vision == [True, False]
+
+        # 4) & 5) Agent create + update validation (app/services/agents/service.py x2)
+        mcp_binding = [AgentMcpConnectionIn(connection_id=conn_id)]
+        async with env.sessions() as db:
+            # 创建：tools 覆写关闭 -> 409
+            with pytest.raises(CustomException) as exc_create:
+                await create_agent_config(
+                    db,
+                    1,
+                    AgentCreateIn(name="Blocked Agent", default_model_id=model_off_id, mcp_connections=mcp_binding),
+                )
+            assert exc_create.value.status_code == 409
+
+            # 创建：tools 覆写开启 -> 成功
+            created_agent = await create_agent_config(
+                db,
+                1,
+                AgentCreateIn(name="Allowed Agent", default_model_id=model_on_id, mcp_connections=mcp_binding),
+            )
+            created_agent_id = int(created_agent["id"])
+            created_agent_ver = int(created_agent["version"])
+
+        async with env.sessions() as db:
+            # 更新：切换到 tools 覆写关闭的模型 -> 409
+            with pytest.raises(CustomException) as exc_upd:
+                await update_agent_config(
+                    db,
+                    created_agent_id,
+                    1,
+                    AgentUpdateIn(default_model_id=model_off_id),
+                    expected_version=created_agent_ver,
+                )
+            assert exc_upd.value.status_code == 409
+
+            # 更新：保持 tools 覆写开启的模型 -> 成功
+            updated_agent = await update_agent_config(
+                db,
+                created_agent_id,
+                1,
+                AgentUpdateIn(description="ok with override"),
+                expected_version=created_agent_ver,
+            )
+            assert updated_agent["description"] == "ok with override"
+
+        # 6) Session execution vision check (app/services/sessions/execution.py)
+        async with env.sessions() as db:
+            sess_off = await create_agent_session(db, SessionCreateIn(model_id=model_off_id, title="vision-off"), 1)
+            sess_on = await create_agent_session(db, SessionCreateIn(model_id=model_on_id, title="vision-on"), 1)
+            sess_off_id, sess_on_id = sess_off.id, sess_on.id
+
+        # vision 覆写关闭 -> 携带图片上下文返回 409
+        async with env.sessions() as db:
+            actor = await db.get(Admin, 1)
+            assert actor is not None
+            with pytest.raises(CustomException) as exc_vis:
+                await create_session_run(
+                    sess_off_id,
+                    SessionRunCreateIn(
+                        input_text="看图",
+                        artifact_ids=[art_id],
+                        context_artifact_ids=[art_id],
+                        request_key=str(uuid4()),
+                    ),
+                    actor,
+                    db,
+                    artifact_settings=app_settings.artifact,
+                )
+            assert exc_vis.value.status_code == 409
+
+        # vision 覆写开启 -> 携带图片上下文成功建 Run
+        async with env.sessions() as db:
+            actor = await db.get(Admin, 1)
+            assert actor is not None
+            vis_run = await create_session_run(
+                sess_on_id,
+                SessionRunCreateIn(
+                    input_text="看图",
+                    artifact_ids=[art_id],
+                    context_artifact_ids=[art_id],
+                    request_key=str(uuid4()),
+                ),
+                actor,
+                db,
+                artifact_settings=app_settings.artifact,
+            )
+            assert vis_run.id

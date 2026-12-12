@@ -48,7 +48,7 @@ Y-Point 是纯后端 API + 独立 Worker 仓库，外部前端工作台（如独
 | `app/services/artifacts/`（`blob.py`、`codecs.py`、`derived.py`、`access.py`、`store.py`、`context.py`） | 6 文件私有产物与多模态上下文域：`blob.py` 抽象本地/S3 字节存储；`codecs.py` 与 `derived.py` 负责媒体校验、文档文本提取与派生缓存；`access.py`、`store.py`、`context.py` 负责配额、下载/切片、交付物发布与原生 `BinaryContent` 上下文注入。 |
 | `app/services/automations/`（`spec.py`、`service.py`、`dispatcher.py`、`tool_source.py`） | 4 文件自动化域：`spec.py` 为零 DB 触发规范与 Webhook 验签叶子；`service.py` 管理规则、Standing Grants 与站内收件箱；`dispatcher.py` 承担集群 Leader 定时派发与 Webhook 受理；`tool_source.py` 仅向交互式主运行暴露受审批保护的自动化管理工具。 |
 | `app/worker.py`、`app/ops.py`、`app/services/worker/`（`queue.py`、`lease.py`、`executor.py`、`maintenance.py`、`monitor.py`、`runtime.py`） | 独立 Worker 执行进程、容器运维入口（`create-admin` / `migrate-s3`）与 6 文件后台内核：`FOR UPDATE SKIP LOCKED` 公平认领、批量租约续期、集群选主运维循环、心跳监控与两阶段优雅排空。 |
-| `app/models/`、`app/db/`、`migrations/versions/001_initial.py` | 11 个单层扁平领域 ORM 模型、PostgreSQL/SQLite 异步连接与单一 squashed 基线迁移。 |
+| `app/models/`、`app/db/`、`migrations/versions/001_initial.py` | 11 个单层扁平领域 ORM 模型（共 31 张业务表）、PostgreSQL/SQLite 异步连接与单一 squashed 基线迁移。 |
 
 ## 核心对象与数据关系
 

@@ -7,7 +7,7 @@
 ## 1. 私有存储、配额与下载契约
 
 - **本地 / S3 双存储后端**：[app/services/artifacts/blob.py](../app/services/artifacts/blob.py) 统一封装本地目录（`ARTIFACT_STORAGE_BACKEND=local`）与 S3 兼容对象存储（`ARTIFACT_STORAGE_BACKEND=s3`）；所有文件正文仅以随机 `storage_key` 存放，绝不按用户文件名建目录，也不把二进制正文写入消息表或 SSE。本地迁移至 S3 可执行 `python -m app.ops migrate-s3`（带 SHA-256 完整性校验）。
-- **配额与过期回收**：按所有者强校验单文件上传上限（`ARTIFACT_UPLOAD_MAX_BYTES`，默认 20 MiB）、累计容量配额（`ARTIFACT_OWNER_MAX_BYTES`，默认 1 GiB）、文件数配额（`ARTIFACT_OWNER_MAX_FILES`，默认 1000）与保留期（`ARTIFACT_RETENTION_DAYS`，默认 30 天）；独立 Worker 定时运维任务负责清理到期文件与孤儿正文。
+- **配额与过期回收**：按所有者强校验单文件上传上限（`ARTIFACT_UPLOAD_MAX_BYTES`，默认 20 MiB）、累计容量配额（`ARTIFACT_OWNER_MAX_BYTES`，默认 1 GiB）、文件数配额（`ARTIFACT_OWNER_MAX_FILES`，默认 1000）与保留期（`ARTIFACT_RETENTION_DAYS`，默认 30 天）；PostgreSQL 侧使用事务级咨询锁（`pg_advisory_xact_lock`）序列化同用户配额扣减，独立 Worker 定时运维任务负责清理到期文件与孤儿正文。
 - **授权流式读取与文本切片**：
   - `GET /api/v2/artifacts/{artifact_id}/content` 逐次复核所有权、状态与有效期，支持 `Range`（`206 Partial Content`）、`ETag`（`304 Not Modified`）与 `disposition=attachment|inline`，响应设置 `X-Content-Type-Options: nosniff` 与 `Cache-Control: private, no-cache`。
   - `GET /api/v2/artifacts/{artifact_id}/slices` 提供 UTF-8 文本与 JSON 文件的分段切片读取（`Cache-Control: private, no-store`）。
@@ -19,8 +19,8 @@
 - **Office 与 PDF 文本提取**：[app/services/artifacts/codecs.py](../app/services/artifacts/codecs.py) 支持对 TXT、Markdown、CSV、JSON、PDF、DOCX、XLSX 与 PPTX 附件提取结构化文本进入模型上下文（受 `ATTACHMENT_CONTEXT_MAX_BYTES` 预算控制）；其中 `.pptx` 会提取页码、正文、表格与演讲者备注，自动跳过隐藏幻灯片，无文本层扫描版 PDF 会给出明确提示以便结合代码沙箱或视觉能力处理。
 - **沙箱只读挂载**：本轮附件与授权历史文件在需要时自动按内容只读水合至沙箱 `/input/` 目录，供 `FileSystem`、`execute_python` 与 `run_command` 直接读取分析。
 
-## 3. 交付物自动发布与血缘追踪
+## 3. 交付物自动发布与关联查询
 
 - **`/workspace/output/` 自动发布**：当启用了可写会话沙箱时，模型只需将最终报告、表格、图表或源码写入 `/workspace/output/`；运行完成前由 [app/services/tools/builtin/workspace.py](../app/services/tools/builtin/workspace.py) 的 `publish_workspace_output_deliverables` 自动扫描合规文件并提交为 `ArtifactState.READY` 正式交付物（写入 `ARTIFACT_PUBLISHED` 事件，触发 SSE `y-point.resource` / `y-point.subagent-resource` 通知前端刷新文件列表）。
 - **子代理超长输出无损落盘**：委派子代理产出超过 16,000 字符的最终回答时，[app/services/sessions/delegation.py](../app/services/sessions/delegation.py) 通过 `save_deliverable_text` 自动将其无损持久化为 `READY` 正式交付物。
-- **查询与来源血缘**：上传附件通过 `yp_agent_message_attachment` 关联用户消息并标记 `included_in_context`；交付物关联助手消息并记录 `context_artifact_ids` 等来源元数据，可通过 `GET /api/v2/runs/{run_id}/artifacts`（支持 `include_children=true`）与 `GET /api/v2/sessions/{session_id}/files` 统一查询。
+- **消息关联与统一查询**：上传附件通过 `yp_agent_message_attachment` 关联用户消息并标记 `included_in_context`；交付物关联助手消息并附带同轮 `context_artifact_ids`，可通过 `GET /api/v2/runs/{run_id}/artifacts`（支持 `include_children=true`）与 `GET /api/v2/sessions/{session_id}/files` 统一查询。
