@@ -28,6 +28,7 @@ from app.models.space import CollabMessage, CollabSpace, CollabSpaceAgent, Colla
 from app.services.agents.service import normalize_delegation_card, register_agent_deleted_listener
 from app.services.artifacts.access import register_artifact_access_provider, register_run_artifact_access_provider
 from app.services.artifacts.store import list_ready_deliverables_by_runs
+from app.services.automations.dispatcher import register_space_automation_launcher, register_space_automation_observer
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
 from app.services.mcp.tool_source import register_mcp_call_listener
 from app.services.runs.hooks import (
@@ -46,6 +47,7 @@ from app.services.runs.hooks import (
 from app.services.runs.lifecycle import RunConflictError
 from app.services.sessions.delegation import SpaceDelegationTarget, register_space_delegation_provider
 from app.services.skills.bindings import list_authorized_agent_skill_summaries
+from app.services.spaces.automations import launch_space_automation_run, make_space_automation_observer
 from app.services.spaces.files import archive_artifact_to_space, check_space_artifacts_access
 from app.services.spaces.service import allocate_space_seq
 from app.services.spaces.streaming import publish_space_event
@@ -544,3 +546,5 @@ def register_space_plugins(*, redis_enabled: bool = False) -> None:
         target_resolver=_space_delegation_target_resolver,
     )
     register_agent_deleted_listener(SPACE_PLUGIN_NAME, _on_agent_deleted)
+    register_space_automation_launcher(launch_space_automation_run)
+    register_space_automation_observer(SPACE_PLUGIN_NAME, make_space_automation_observer(redis_enabled=_space_redis_enabled))

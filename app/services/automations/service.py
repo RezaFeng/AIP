@@ -67,6 +67,7 @@ from app.services.runs.lifecycle import (
     drain_run_notifications,
     queue_run_notification,
     request_cancel,
+    request_cancel_by_system,
 )
 from app.services.tools.approval import build_revoked_policy, serialize_policy_tools
 
@@ -236,6 +237,7 @@ async def serialize_automations_batch(
             AutomationOut(
                 id=item.id,
                 owner_id=item.owner_id,
+                space_id=item.space_id,
                 name=item.name,
                 description=item.description,
                 prompt=item.prompt,
@@ -277,6 +279,7 @@ async def get_owned_automation(db: AsyncSession, automation_id: str, owner_id: i
         select(Automation).where(
             Automation.id == automation_id,
             Automation.owner_id == owner_id,
+            Automation.space_id.is_(None),
             Automation.is_deleted == 0,
         )
     )
@@ -314,7 +317,11 @@ async def create_automation(
 ) -> AutomationCreateOut:
     cfg = settings or AutomationSettings()
     existing_count = await db.scalar(
-        select(func.count(Automation.id)).where(Automation.owner_id == owner_id, Automation.is_deleted == 0)
+        select(func.count(Automation.id)).where(
+            Automation.owner_id == owner_id,
+            Automation.space_id.is_(None),
+            Automation.is_deleted == 0,
+        )
     )
     if int(existing_count or 0) >= cfg.max_per_user:
         raise CustomException(
@@ -400,7 +407,7 @@ async def list_automations(
     page: int = 1,
     page_size: int = 20,
 ) -> AutomationPageOut:
-    conditions = [Automation.owner_id == owner_id, Automation.is_deleted == 0]
+    conditions = [Automation.owner_id == owner_id, Automation.space_id.is_(None), Automation.is_deleted == 0]
     if state is not None:
         conditions.append(Automation.state == state.value)
     if trigger_type is not None:
@@ -756,6 +763,7 @@ def serialize_dispatch(
         pending_interrupt_run_id=pending_interrupt_run_id,
         pending_interrupt_kind=pending_interrupt_kind,
         result_summary=row.result_summary,
+        broadcast_message_seq=row.broadcast_message_seq,
         is_read=bool(row.is_read),
     )
 
@@ -804,9 +812,12 @@ async def _query_inbox_counts(db: AsyncSession, owner_id: int) -> AutomationInbo
                 func.coalesce(func.sum(case((is_unread, 1), else_=0)), 0),
                 func.coalesce(func.sum(case((is_waiting, 1), else_=0)), 0),
                 func.coalesce(func.sum(case((or_(is_unread, is_waiting), 1), else_=0)), 0),
-            ).where(
+            )
+            .join(Automation, Automation.id == AutomationDispatch.automation_id)
+            .where(
                 AutomationDispatch.owner_id == owner_id,
                 AutomationDispatch.is_deleted == 0,
+                Automation.space_id.is_(None),
             )
         )
     ).one()
@@ -864,6 +875,7 @@ async def list_inbox(
     conditions = [
         AutomationDispatch.owner_id == owner_id,
         AutomationDispatch.is_deleted == 0,
+        Automation.space_id.is_(None),
     ]
     if filter_kind == "unread":
         conditions.append(AutomationDispatch.is_read.is_(False))
@@ -876,10 +888,15 @@ async def list_inbox(
             )
         )
 
-    total = await db.scalar(select(func.count(AutomationDispatch.id)).where(*conditions))
+    total = await db.scalar(
+        select(func.count(AutomationDispatch.id))
+        .join(Automation, Automation.id == AutomationDispatch.automation_id)
+        .where(*conditions)
+    )
     rows = (
         await db.scalars(
             select(AutomationDispatch)
+            .join(Automation, Automation.id == AutomationDispatch.automation_id)
             .where(*conditions)
             .order_by(AutomationDispatch.triggered_at.desc(), AutomationDispatch.id.desc())
             .offset((page - 1) * page_size)
@@ -914,12 +931,14 @@ async def mark_dispatch_read(db: AsyncSession, dispatch_id: str, owner_id: int) 
 
 
 async def mark_all_inbox_read(db: AsyncSession, owner_id: int) -> int:
+    personal_auto_ids = select(Automation.id).where(Automation.space_id.is_(None))
     result = await db.execute(
         update(AutomationDispatch)
         .where(
             AutomationDispatch.owner_id == owner_id,
             AutomationDispatch.is_deleted == 0,
             AutomationDispatch.is_read.is_(False),
+            AutomationDispatch.automation_id.in_(personal_auto_ids),
         )
         .values(is_read=True)
         .execution_options(synchronize_session=False)
@@ -935,7 +954,9 @@ class AutomationApprovalPolicyStore:
         if run.automation_id is None:
             return None
         automation = await db.get(Automation, run.automation_id, populate_existing=True)
-        if automation is None or automation.owner_id != run.owner_id or automation.is_deleted != 0:
+        if automation is None or automation.is_deleted != 0:
+            return None
+        if automation.space_id is None and automation.owner_id != run.owner_id:
             return None
         return automation.id, automation.standing_grants, int(automation.standing_grants_version or 1)
 
@@ -949,14 +970,16 @@ class AutomationApprovalPolicyStore:
     ) -> bool:
         if run.automation_id is None or run.automation_id != scope_id:
             return False
+        conds = [
+            Automation.id == scope_id,
+            Automation.is_deleted == 0,
+            Automation.standing_grants_version == expected_version,
+        ]
+        if run.space_id is None:
+            conds.append(Automation.owner_id == run.owner_id)
         result = await db.execute(
             update(Automation)
-            .where(
-                Automation.id == scope_id,
-                Automation.owner_id == run.owner_id,
-                Automation.is_deleted == 0,
-                Automation.standing_grants_version == expected_version,
-            )
+            .where(*conds)
             .values(
                 standing_grants=policy,
                 standing_grants_version=Automation.standing_grants_version + 1,
@@ -964,3 +987,484 @@ class AutomationApprovalPolicyStore:
             .execution_options(synchronize_session=False)
         )
         return result.rowcount == 1
+
+
+# ── 协作空间自动任务领域接口（封装 Automation ORM，供 spaces 域单向复用） ──
+
+
+async def _get_space_automation(db: AsyncSession, space_id: str, automation_id: str) -> Automation:
+    item = await db.scalar(
+        select(Automation).where(
+            Automation.id == automation_id,
+            Automation.space_id == space_id,
+            Automation.is_deleted == 0,
+        )
+    )
+    if item is None:
+        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="空间自动任务不存在")
+    return item
+
+
+async def _cas_update_space_automation(
+    db: AsyncSession,
+    space_id: str,
+    automation_id: str,
+    *,
+    expected_version: int,
+    values: dict[str, Any],
+) -> None:
+    result = await db.execute(
+        update(Automation)
+        .where(
+            Automation.id == automation_id,
+            Automation.space_id == space_id,
+            Automation.is_deleted == 0,
+            Automation.version == expected_version,
+        )
+        .values(**values, version=Automation.version + 1)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        await db.rollback()
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="空间自动任务版本已变化，请刷新后重试")
+
+
+async def count_failed_space_automations(db: AsyncSession, space_ids: Sequence[str]) -> dict[str, int]:
+    """批量统计每个协作空间中处于失败或连续失败熔断暂停状态的自动任务数。"""
+    ids = sorted({sid for sid in space_ids if sid})
+    if not ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(Automation.space_id, func.count(Automation.id))
+            .where(
+                Automation.space_id.in_(ids),
+                Automation.is_deleted == 0,
+                or_(
+                    Automation.pause_reason == AutomationPauseReason.CONSECUTIVE_FAILURES.value,
+                    Automation.last_dispatch_status == AutomationDispatchState.FAILED.value,
+                ),
+            )
+            .group_by(Automation.space_id)
+        )
+    ).all()
+    return {str(sid): int(cnt or 0) for sid, cnt in rows if sid is not None}
+
+
+async def create_space_automation_record(
+    db: AsyncSession,
+    space_id: str,
+    body: AutomationCreateIn,
+    creator_id: int,
+    *,
+    settings: AutomationSettings | None = None,
+) -> AutomationCreateOut:
+    cfg = settings or AutomationSettings()
+    existing_count = await db.scalar(
+        select(func.count(Automation.id)).where(Automation.space_id == space_id, Automation.is_deleted == 0)
+    )
+    if int(existing_count or 0) >= cfg.max_per_user:
+        raise CustomException(
+            status_code=409,
+            error_code="AUTOMATION_QUOTA_EXCEEDED",
+            detail=f"每个协作空间最多创建 {cfg.max_per_user} 条自动任务，请先删除不再使用的规则",
+        )
+    cleaned_name = body.name.strip()
+    cleaned_prompt = body.prompt.strip()
+    if not cleaned_name:
+        raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="自动化名称不能为空")
+    if not cleaned_prompt:
+        raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="执行指令不能为空")
+    if body.model_id is not None:
+        await _validate_target_agent_and_model(db, creator_id, agent_id=None, model_id=body.model_id)
+
+    try:
+        trigger_type, normalized_config, tz = normalize_trigger_spec(
+            body.trigger_type,
+            body.trigger_config,
+            body.timezone,
+            min_interval_seconds=cfg.min_interval_seconds,
+        )
+    except AutomationSpecError as exc:
+        raise CustomException(status_code=422, error_code="INVALID_SCHEDULE", detail=str(exc)) from None
+
+    now = shanghai_now(naive=True)
+    next_run_at = compute_next_run_at(trigger_type, normalized_config, tz, after_dt=now)
+    if trigger_type == AutomationTriggerType.ONCE and next_run_at is None:
+        raise CustomException(status_code=422, error_code="INVALID_SCHEDULE", detail="一次性触发时间必须晚于当前时间")
+
+    automation = Automation(
+        id=str(uuid4()),
+        owner_id=creator_id,
+        space_id=space_id,
+        name=cleaned_name,
+        description=body.description.strip() if body.description and body.description.strip() else None,
+        prompt=cleaned_prompt,
+        agent_id=body.agent_id,
+        model_id=body.model_id,
+        trigger_type=trigger_type.value,
+        trigger_config=normalized_config,
+        timezone=tz,
+        session_mode=body.session_mode.value,
+        source_session_id=None,
+        approval_policy=body.approval_policy.value,
+        standing_grants=None,
+        standing_grants_version=1,
+        state=AutomationState.ACTIVE.value,
+        pause_reason=None,
+        consecutive_failures=0,
+        next_run_at=next_run_at,
+        version=1,
+        is_deleted=0,
+        status=1,
+    )
+    plain_secret: str | None = None
+    if trigger_type == AutomationTriggerType.WEBHOOK:
+        automation.webhook_key = generate_webhook_key()
+        auth_mode = WebhookAuthMode(normalized_config["auth_mode"])
+        plain_secret, secret_values = _build_webhook_secret_values(auth_mode)
+        automation.webhook_secret_hint = secret_values["webhook_secret_hint"]
+        automation.webhook_secret_hash = secret_values["webhook_secret_hash"]
+        automation.webhook_secret_encrypted = secret_values["webhook_secret_encrypted"]
+
+    db.add(automation)
+    audit(db, "space_automation.created", actor_id=creator_id, target_id=body.agent_id, subject=automation.id)
+    await db.commit()
+    await db.refresh(automation)
+    out = await serialize_automation(db, automation)
+    return AutomationCreateOut(**out.model_dump(), webhook_secret=plain_secret)
+
+
+async def list_space_automation_records(
+    db: AsyncSession,
+    space_id: str,
+    *,
+    state: AutomationState | None = None,
+    trigger_type: AutomationTriggerType | None = None,
+    search: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> AutomationPageOut:
+    conditions = [Automation.space_id == space_id, Automation.is_deleted == 0]
+    if state is not None:
+        conditions.append(Automation.state == state.value)
+    if trigger_type is not None:
+        conditions.append(Automation.trigger_type == trigger_type.value)
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        conditions.append(or_(Automation.name.ilike(pattern), Automation.prompt.ilike(pattern)))
+    total = await db.scalar(select(func.count(Automation.id)).where(*conditions))
+    rows = (
+        await db.scalars(
+            select(Automation)
+            .where(*conditions)
+            .order_by(Automation.update_time.desc(), Automation.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).all()
+    return AutomationPageOut(
+        items=await serialize_automations_batch(db, rows),
+        total=int(total or 0),
+        page=page,
+        page_size=page_size,
+    )
+
+
+async def get_space_automation_record(db: AsyncSession, space_id: str, automation_id: str) -> AutomationOut:
+    item = await _get_space_automation(db, space_id, automation_id)
+    return await serialize_automation(db, item)
+
+
+async def update_space_automation_record(
+    db: AsyncSession,
+    space_id: str,
+    automation_id: str,
+    body: AutomationUpdateIn,
+    actor_id: int,
+    *,
+    expected_version: int | None = None,
+    settings: AutomationSettings | None = None,
+) -> AutomationOut:
+    cfg = settings or AutomationSettings()
+    item = await _get_space_automation(db, space_id, automation_id)
+    target_version = item.version if expected_version is None else expected_version
+    if item.version != target_version:
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="空间自动任务版本已变化，请刷新后重试")
+    changes = body.model_dump(exclude_unset=True)
+    if not changes:
+        return await serialize_automation(db, item)
+    target_agent_id = changes["agent_id"] if "agent_id" in changes else item.agent_id
+    target_model_id = changes["model_id"] if "model_id" in changes else item.model_id
+    if "model_id" in changes and target_model_id is not None:
+        await _validate_target_agent_and_model(db, actor_id, agent_id=None, model_id=target_model_id)
+
+    updates: dict[str, Any] = {}
+    if "name" in changes:
+        if not changes["name"] or not str(changes["name"]).strip():
+            raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="自动化名称不能为空")
+        updates["name"] = str(changes["name"]).strip()
+    if "description" in changes:
+        updates["description"] = str(changes["description"]).strip() if changes["description"] and str(changes["description"]).strip() else None
+    if "prompt" in changes:
+        if not changes["prompt"] or not str(changes["prompt"]).strip():
+            raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="执行指令不能为空")
+        updates["prompt"] = str(changes["prompt"]).strip()
+    if "agent_id" in changes:
+        updates["agent_id"] = target_agent_id
+        if target_agent_id != item.agent_id and item.dedicated_session_id is not None:
+            updates["dedicated_session_id"] = None
+    if "model_id" in changes:
+        updates["model_id"] = target_model_id
+    if "session_mode" in changes and changes["session_mode"] is not None:
+        updates["session_mode"] = AutomationSessionMode(changes["session_mode"]).value
+    if "approval_policy" in changes and changes["approval_policy"] is not None:
+        updates["approval_policy"] = AutomationApprovalPolicy(changes["approval_policy"]).value
+
+    schedule_fields_present = any(key in changes for key in ("trigger_type", "trigger_config", "timezone"))
+    if schedule_fields_present:
+        raw_type = changes.get("trigger_type") or item.trigger_type
+        raw_cfg = changes["trigger_config"] if "trigger_config" in changes and changes["trigger_config"] is not None else item.trigger_config
+        raw_tz = changes.get("timezone") or item.timezone
+        try:
+            resolved_type, normalized_cfg, resolved_tz = normalize_trigger_spec(
+                raw_type,
+                raw_cfg,
+                raw_tz,
+                min_interval_seconds=cfg.min_interval_seconds,
+            )
+        except AutomationSpecError as exc:
+            raise CustomException(status_code=422, error_code="INVALID_SCHEDULE", detail=str(exc)) from None
+        if (
+            resolved_type.value != item.trigger_type
+            or normalized_cfg != (item.trigger_config or {})
+            or resolved_tz != item.timezone
+        ):
+            updates["trigger_type"] = resolved_type.value
+            updates["trigger_config"] = normalized_cfg
+            updates["timezone"] = resolved_tz
+            if resolved_type == AutomationTriggerType.WEBHOOK:
+                updates["next_run_at"] = None
+                if not item.webhook_key:
+                    updates["webhook_key"] = generate_webhook_key()
+            else:
+                now = shanghai_now(naive=True)
+                next_at = compute_next_run_at(resolved_type, normalized_cfg, resolved_tz, after_dt=now)
+                if resolved_type == AutomationTriggerType.ONCE and item.state != AutomationState.PAUSED.value and next_at is None:
+                    raise CustomException(status_code=422, error_code="INVALID_SCHEDULE", detail="一次性触发时间必须晚于当前时间")
+                updates["next_run_at"] = next_at if item.state == AutomationState.ACTIVE.value else None
+
+    if not updates:
+        return await serialize_automation(db, item)
+    await _cas_update_space_automation(db, space_id, automation_id, expected_version=target_version, values=updates)
+    audit(db, "space_automation.updated", actor_id=actor_id, target_id=target_agent_id, subject=automation_id)
+    await db.commit()
+    await db.refresh(item)
+    return await serialize_automation(db, item)
+
+
+async def set_space_automation_state(
+    db: AsyncSession,
+    space_id: str,
+    automation_id: str,
+    actor_id: int,
+    *,
+    paused: bool,
+    expected_version: int,
+) -> AutomationOut:
+    item = await _get_space_automation(db, space_id, automation_id)
+    if item.version != expected_version:
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="空间自动任务版本已变化，请刷新后重试")
+    if paused:
+        if item.state == AutomationState.COMPLETED.value:
+            raise CustomException(status_code=409, error_code="AUTOMATION_COMPLETED", detail="已完成的一次性自动化无需暂停")
+        values = {
+            "state": AutomationState.PAUSED.value,
+            "pause_reason": AutomationPauseReason.MANUAL.value,
+            "next_run_at": None,
+        }
+        action = "space_automation.paused"
+    else:
+        now = shanghai_now(naive=True)
+        next_at = compute_next_run_at(item.trigger_type, item.trigger_config or {}, item.timezone, after_dt=now)
+        if item.trigger_type == AutomationTriggerType.ONCE.value and next_at is None:
+            raise CustomException(status_code=409, error_code="SCHEDULE_EXPIRED", detail="一次性触发时间已过，请先更新时间后再启用")
+        values = {
+            "state": AutomationState.ACTIVE.value,
+            "pause_reason": None,
+            "consecutive_failures": 0,
+            "last_dispatch_status": (
+                None if item.last_dispatch_status == AutomationDispatchState.FAILED.value else item.last_dispatch_status
+            ),
+            "next_run_at": next_at,
+        }
+        action = "space_automation.resumed"
+    await _cas_update_space_automation(db, space_id, automation_id, expected_version=expected_version, values=values)
+    audit(db, action, actor_id=actor_id, target_id=item.agent_id, subject=automation_id)
+    await db.commit()
+    await db.refresh(item)
+    return await serialize_automation(db, item)
+
+
+async def pause_space_automations_by_agents(
+    db: AsyncSession,
+    space_id: str,
+    agent_ids: Sequence[int],
+    *,
+    pause_reason: str = AutomationPauseReason.AGENT_DELETED.value,
+) -> int:
+    ids = sorted({int(aid) for aid in agent_ids if aid})
+    if not ids:
+        return 0
+    res = await db.execute(
+        update(Automation)
+        .where(
+            Automation.space_id == space_id,
+            Automation.agent_id.in_(ids),
+            Automation.is_deleted == 0,
+            Automation.state == AutomationState.ACTIVE.value,
+        )
+        .values(
+            state=AutomationState.PAUSED.value,
+            pause_reason=pause_reason,
+            next_run_at=None,
+            version=Automation.version + 1,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return int(res.rowcount or 0)
+
+
+async def delete_space_automation_record(
+    db: AsyncSession,
+    space_id: str,
+    automation_id: str,
+    actor_id: int,
+    *,
+    expected_version: int,
+    redis_enabled: bool = False,
+) -> None:
+    item = await _get_space_automation(db, space_id, automation_id)
+    if item.version != expected_version:
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="空间自动任务版本已变化，请刷新后重试")
+    await _cas_update_space_automation(
+        db,
+        space_id,
+        automation_id,
+        expected_version=expected_version,
+        values={
+            "is_deleted": 1,
+            "state": AutomationState.PAUSED.value,
+            "next_run_at": None,
+            "webhook_secret_hash": None,
+            "webhook_secret_encrypted": None,
+        },
+    )
+    active_run_ids = list(
+        (
+            await db.scalars(
+                select(AgentRun.id).where(
+                    AgentRun.automation_id == automation_id,
+                    AgentRun.state.not_in(TERMINAL_STATES),
+                )
+            )
+        ).all()
+    )
+    for run_id in active_run_ids:
+        updated = await request_cancel_by_system(db, run_id)
+        if updated is not None:
+            queue_run_notification(db, updated.id, terminal=(updated.state in TERMINAL_STATES))
+    audit(db, "space_automation.deleted", actor_id=actor_id, target_id=item.agent_id, subject=automation_id)
+    await db.commit()
+    await drain_run_notifications(db, redis_enabled=redis_enabled)
+
+
+async def list_space_automation_dispatch_records(
+    db: AsyncSession,
+    space_id: str,
+    automation_id: str,
+    *,
+    page: int = 1,
+    page_size: int = 20,
+) -> AutomationDispatchPageOut:
+    item = await _get_space_automation(db, space_id, automation_id)
+    conditions = [AutomationDispatch.automation_id == automation_id, AutomationDispatch.is_deleted == 0]
+    total = await db.scalar(select(func.count(AutomationDispatch.id)).where(*conditions))
+    rows = (
+        await db.scalars(
+            select(AutomationDispatch)
+            .where(*conditions)
+            .order_by(AutomationDispatch.triggered_at.desc(), AutomationDispatch.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).all()
+    return AutomationDispatchPageOut(
+        items=await _serialize_dispatches(db, rows, automation_name_override=item.name),
+        total=int(total or 0),
+        page=page,
+        page_size=page_size,
+    )
+
+
+async def revoke_space_automation_standing_grants(
+    db: AsyncSession,
+    space_id: str,
+    automation_id: str,
+    actor_id: int,
+    *,
+    expected_grants_version: int,
+    tool_id: int | None = None,
+) -> AutomationOut:
+    item = await _get_space_automation(db, space_id, automation_id)
+    if item.standing_grants_version != expected_grants_version:
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="常驻授权版本已变化，请刷新后重试")
+    policy = build_revoked_policy(item.standing_grants, tool_id)
+    result = await db.execute(
+        update(Automation)
+        .where(
+            Automation.id == automation_id,
+            Automation.space_id == space_id,
+            Automation.is_deleted == 0,
+            Automation.standing_grants_version == expected_grants_version,
+        )
+        .values(
+            standing_grants=policy,
+            standing_grants_version=Automation.standing_grants_version + 1,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        await db.rollback()
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="常驻授权版本已变化，请刷新后重试")
+    audit(db, "space_automation.standing_grants_revoked", actor_id=actor_id, target_id=tool_id, subject=automation_id)
+    await db.commit()
+    await db.refresh(item)
+    return await serialize_automation(db, item)
+
+
+async def rotate_space_automation_webhook_secret(
+    db: AsyncSession,
+    space_id: str,
+    automation_id: str,
+    actor_id: int,
+    *,
+    expected_version: int,
+) -> WebhookSecretRotateOut:
+    item = await _get_space_automation(db, space_id, automation_id)
+    if item.trigger_type != AutomationTriggerType.WEBHOOK.value:
+        raise CustomException(status_code=409, error_code="NOT_WEBHOOK_AUTOMATION", detail="仅 Webhook 类型自动化支持生成或轮换回调密钥")
+    if item.version != expected_version:
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="空间自动任务版本已变化，请刷新后重试")
+    auth_mode, _ = webhook_auth_settings(item)
+    plain_secret, secret_values = _build_webhook_secret_values(auth_mode)
+    if not item.webhook_key:
+        secret_values["webhook_key"] = generate_webhook_key()
+    await _cas_update_space_automation(db, space_id, automation_id, expected_version=expected_version, values=secret_values)
+    audit(db, "space_automation.webhook_secret_rotated", actor_id=actor_id, target_id=item.agent_id, subject=automation_id)
+    await db.commit()
+    await db.refresh(item)
+    webhook_out = _serialize_webhook_config(item)
+    if webhook_out is None:
+        raise CustomException(status_code=409, error_code="NOT_WEBHOOK_AUTOMATION", detail="Webhook 接入配置不可用")
+    return WebhookSecretRotateOut(webhook=webhook_out, webhook_secret=plain_secret, version=item.version)

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
 from typing import Any
@@ -76,6 +78,80 @@ from app.services.automations.tool_source import (
 AUTOMATION_PLUGIN_NAME = "automations"
 
 
+@dataclass(frozen=True)
+class SpaceAutomationLaunchSpec:
+    """协作空间自动任务派发规格（向 spaces 域传递纯数据结构，避免反向依赖）。"""
+
+    automation_id: str
+    space_id: str
+    owner_id: int
+    name: str
+    agent_id: int | None
+    model_id: int | None
+    approval_policy: str
+    session_mode: str
+    dedicated_thread_id: str | None
+
+
+@dataclass(frozen=True)
+class SpaceAutomationLifecycleEvent:
+    """协作空间自动任务全状态播报事件（供 spaces 域写入群时间线卡片与推送 SSE）。"""
+
+    space_id: str
+    automation_id: str
+    automation_name: str
+    agent_id: int | None
+    dispatch_id: str
+    dispatch_state: str
+    trigger_source: str
+    run_id: str | None = None
+    broadcast_message_seq: int | None = None
+    result_summary: str | None = None
+    reason_code: str | None = None
+    error_message: str | None = None
+    paused_auto: bool = False
+    pause_reason: str | None = None
+    interrupt_id: str | None = None
+
+
+SpaceAutomationRunLauncher = Callable[
+    [AsyncSession, SpaceAutomationLaunchSpec, Admin, str, str, AppSettings],
+    Awaitable[AgentRun],
+]
+SpaceAutomationObserver = Callable[
+    [AsyncSession, SpaceAutomationLifecycleEvent],
+    Awaitable[int | None],
+]
+
+_SPACE_AUTOMATION_LAUNCHER: SpaceAutomationRunLauncher | None = None
+_SPACE_AUTOMATION_OBSERVERS: dict[str, SpaceAutomationObserver] = {}
+
+
+def register_space_automation_launcher(launcher: SpaceAutomationRunLauncher | None) -> None:
+    global _SPACE_AUTOMATION_LAUNCHER
+    _SPACE_AUTOMATION_LAUNCHER = launcher
+
+
+def register_space_automation_observer(name: str, observer: SpaceAutomationObserver) -> None:
+    _SPACE_AUTOMATION_OBSERVERS[name] = observer
+
+
+def unregister_space_automation_observer(name: str) -> None:
+    _SPACE_AUTOMATION_OBSERVERS.pop(name, None)
+
+
+async def _notify_space_automation_observers(
+    db: AsyncSession,
+    event: SpaceAutomationLifecycleEvent,
+) -> int | None:
+    first_seq: int | None = None
+    for observer in tuple(_SPACE_AUTOMATION_OBSERVERS.values()):
+        seq = await observer(db, event)
+        if first_seq is None and seq is not None:
+            first_seq = int(seq)
+    return first_seq
+
+
 async def _count_active_runs_for_automation(db: AsyncSession, automation_id: str) -> int:
     count = await db.scalar(
         select(func.count(AgentRun.id)).where(
@@ -104,48 +180,70 @@ async def _launch_dispatch_run(
     existing_dedicated = automation.dedicated_session_id if reuse_mode else None
     auto_id = automation.id
     auto_owner_id = automation.owner_id
+    auto_space_id = automation.space_id
     auto_agent_id = automation.agent_id
     auto_model_id = automation.model_id
     auto_name = automation.name
     auto_policy = automation.approval_policy
+    request_key = f"auto:{auto_id}:{slot_key}"[:128]
 
-    async with db.begin_nested():
-        if existing_dedicated:
-            session_id = existing_dedicated
-        else:
-            session = await create_automation_session(
-                db,
-                owner_id=auto_owner_id,
-                agent_id=auto_agent_id,
-                model_id=auto_model_id,
-                title=f"[自动化] {auto_name}",
-                automation_id=auto_id,
-                run_settings=settings.run,
-            )
-            session_id = session.id
-
-        run_body = SessionRunCreateIn(
-            input_text=prompt_text,
-            model_id=auto_model_id,
-            request_key=f"auto:{auto_id}:{slot_key}"[:128],
-        )
-        run = await create_session_run(
-            session_id,
-            run_body,
-            owner,
-            db,
-            commit=False,
-            artifact_settings=settings.artifact,
-            mcp_settings=settings.mcp,
-            run_settings=settings.run,
-            redis_enabled=settings.run.redis_enabled,
+    if auto_space_id is not None:
+        if _SPACE_AUTOMATION_LAUNCHER is None:
+            raise CustomException(status_code=503, error_code="SPACE_LAUNCHER_UNAVAILABLE", detail="协作空间自动任务执行器未注册")
+        spec = SpaceAutomationLaunchSpec(
             automation_id=auto_id,
-            automation_approval_policy=auto_policy,
-            require_explicit_agent=(auto_agent_id is not None),
+            space_id=auto_space_id,
+            owner_id=auto_owner_id,
+            name=auto_name,
+            agent_id=auto_agent_id,
+            model_id=auto_model_id,
+            approval_policy=auto_policy,
+            session_mode=automation.session_mode,
+            dedicated_thread_id=existing_dedicated,
         )
+        async with db.begin_nested():
+            run = await _SPACE_AUTOMATION_LAUNCHER(db, spec, owner, prompt_text, request_key, settings)
+        if reuse_mode and not existing_dedicated:
+            automation.dedicated_session_id = run.thread_id
+        session_id = None
+    else:
+        async with db.begin_nested():
+            if existing_dedicated:
+                session_id = existing_dedicated
+            else:
+                session = await create_automation_session(
+                    db,
+                    owner_id=auto_owner_id,
+                    agent_id=auto_agent_id,
+                    model_id=auto_model_id,
+                    title=f"[自动化] {auto_name}",
+                    automation_id=auto_id,
+                    run_settings=settings.run,
+                )
+                session_id = session.id
 
-    if reuse_mode and not existing_dedicated:
-        automation.dedicated_session_id = session_id
+            run_body = SessionRunCreateIn(
+                input_text=prompt_text,
+                model_id=auto_model_id,
+                request_key=request_key,
+            )
+            run = await create_session_run(
+                session_id,
+                run_body,
+                owner,
+                db,
+                commit=False,
+                artifact_settings=settings.artifact,
+                mcp_settings=settings.mcp,
+                run_settings=settings.run,
+                redis_enabled=settings.run.redis_enabled,
+                automation_id=auto_id,
+                automation_approval_policy=auto_policy,
+                require_explicit_agent=(auto_agent_id is not None),
+            )
+
+        if reuse_mode and not existing_dedicated:
+            automation.dedicated_session_id = session_id
 
     dispatch = AutomationDispatch(
         id=str(uuid4()),
@@ -165,6 +263,22 @@ async def _launch_dispatch_run(
     await db.flush()
     automation.last_triggered_at = now
     automation.last_dispatch_status = AutomationDispatchState.DISPATCHED.value
+    if auto_space_id is not None:
+        seq = await _notify_space_automation_observers(
+            db,
+            SpaceAutomationLifecycleEvent(
+                space_id=auto_space_id,
+                automation_id=auto_id,
+                automation_name=auto_name,
+                agent_id=auto_agent_id,
+                dispatch_id=dispatch.id,
+                dispatch_state=AutomationDispatchState.RUNNING.value,
+                trigger_source=trigger_source.value,
+                run_id=run.id,
+            ),
+        )
+        if seq is not None:
+            dispatch.broadcast_message_seq = seq
     return dispatch
 
 
@@ -198,6 +312,29 @@ async def _record_non_run_dispatch(
     db.add(dispatch)
     automation.last_triggered_at = now
     automation.last_dispatch_status = state.value
+    if automation.space_id is not None:
+        paused_auto = (
+            automation.state == AutomationState.PAUSED.value
+            and automation.pause_reason == AutomationPauseReason.CONSECUTIVE_FAILURES.value
+        )
+        seq = await _notify_space_automation_observers(
+            db,
+            SpaceAutomationLifecycleEvent(
+                space_id=automation.space_id,
+                automation_id=automation.id,
+                automation_name=automation.name,
+                agent_id=automation.agent_id,
+                dispatch_id=dispatch.id,
+                dispatch_state=("paused" if paused_auto else state.value),
+                trigger_source=trigger_source.value,
+                reason_code=reason_code,
+                error_message=error_message[:512],
+                paused_auto=paused_auto,
+                pause_reason=automation.pause_reason,
+            ),
+        )
+        if seq is not None:
+            dispatch.broadcast_message_seq = seq
     return dispatch
 
 
@@ -451,6 +588,71 @@ async def trigger_automation_manual(
     return serialize_dispatch(dispatch, automation_name=auto_name)
 
 
+async def trigger_space_automation_manual(
+    db: AsyncSession,
+    space_id: str,
+    automation_id: str,
+    actor: Admin,
+    *,
+    idempotency_key: str,
+    settings: AppSettings | None = None,
+) -> AutomationDispatchOut:
+    """协作空间自动任务手动试跑（允许任一具备管理权的成员触发）。"""
+    active_settings = settings or AppSettings()
+    automation = await db.scalar(
+        select(Automation).where(
+            Automation.id == automation_id,
+            Automation.space_id == space_id,
+            Automation.is_deleted == 0,
+        )
+    )
+    if automation is None:
+        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="空间自动任务不存在")
+    auto_id = automation.id
+    auto_name = automation.name
+    slot_key = f"manual:{idempotency_key}"
+
+    existing = await db.scalar(
+        select(AutomationDispatch).where(
+            AutomationDispatch.automation_id == auto_id,
+            AutomationDispatch.slot_key == slot_key,
+        )
+    )
+    if existing is not None:
+        return serialize_dispatch(existing, automation_name=auto_name)
+
+    if automation.session_mode == AutomationSessionMode.REUSE.value and await _count_active_runs_for_automation(db, auto_id) > 0:
+        raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属线程仍有未结束的运行，请等待结束后再试跑")
+
+    try:
+        dispatch = await _launch_dispatch_run(
+            db,
+            automation,
+            actor,
+            trigger_source=AutomationDispatchSource.MANUAL,
+            slot_key=slot_key,
+            scheduled_at=None,
+            prompt_text=automation.prompt,
+            settings=active_settings,
+        )
+        await db.commit()
+    except (IntegrityError, RunConflictError) as exc:
+        await db.rollback()
+        existing = await db.scalar(
+            select(AutomationDispatch).where(
+                AutomationDispatch.automation_id == auto_id,
+                AutomationDispatch.slot_key == slot_key,
+            )
+        )
+        if existing is not None:
+            return serialize_dispatch(existing, automation_name=auto_name)
+        if isinstance(exc, RunConflictError):
+            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属线程当前正在运行，请稍后重试") from None
+        raise
+    await notify_worker_wakeup("space_run_created", redis_enabled=active_settings.run.redis_enabled)
+    return serialize_dispatch(dispatch, automation_name=auto_name)
+
+
 async def _check_webhook_rate_limit(
     db: AsyncSession,
     automation_id: str,
@@ -659,6 +861,22 @@ async def _on_interrupt_persisted(db: AsyncSession, interrupt: RunInterrupt) -> 
     automation = await db.get(Automation, run.automation_id)
     if automation is not None:
         automation.last_dispatch_status = AutomationDispatchState.WAITING_APPROVAL.value
+        if automation.space_id is not None:
+            await _notify_space_automation_observers(
+                db,
+                SpaceAutomationLifecycleEvent(
+                    space_id=automation.space_id,
+                    automation_id=automation.id,
+                    automation_name=automation.name,
+                    agent_id=automation.agent_id,
+                    dispatch_id=dispatch.id,
+                    dispatch_state=AutomationDispatchState.WAITING_APPROVAL.value,
+                    trigger_source=dispatch.trigger_source,
+                    run_id=root_run_id,
+                    broadcast_message_seq=dispatch.broadcast_message_seq,
+                    interrupt_id=interrupt.id,
+                ),
+            )
 
 
 async def _reconcile_dispatch_waiting_state(
@@ -738,11 +956,28 @@ def _make_run_state_listener(max_consecutive_failures: int):
                 ):
                     automation.state = AutomationState.COMPLETED.value
                     automation.next_run_at = None
+                if automation.space_id is not None:
+                    await _notify_space_automation_observers(
+                        db,
+                        SpaceAutomationLifecycleEvent(
+                            space_id=automation.space_id,
+                            automation_id=automation.id,
+                            automation_name=automation.name,
+                            agent_id=automation.agent_id,
+                            dispatch_id=dispatch.id,
+                            dispatch_state=AutomationDispatchState.COMPLETED.value,
+                            trigger_source=dispatch.trigger_source,
+                            run_id=run.id,
+                            broadcast_message_seq=dispatch.broadcast_message_seq,
+                            result_summary=dispatch.result_summary,
+                        ),
+                    )
         elif state in (RunState.FAILED.value, RunState.TIMED_OUT.value):
             dispatch.dispatch_state = AutomationDispatchState.FAILED.value
             dispatch.finished_at = now
             dispatch.reason_code = run.failure_code or state
             dispatch.is_read = False
+            paused_auto = False
             if automation is not None:
                 automation.last_dispatch_status = AutomationDispatchState.FAILED.value
                 if dispatch.trigger_source != AutomationDispatchSource.MANUAL.value:
@@ -751,6 +986,26 @@ def _make_run_state_listener(max_consecutive_failures: int):
                         automation.state = AutomationState.PAUSED.value
                         automation.pause_reason = AutomationPauseReason.CONSECUTIVE_FAILURES.value
                         automation.next_run_at = None
+                        paused_auto = True
+                if automation.space_id is not None:
+                    await _notify_space_automation_observers(
+                        db,
+                        SpaceAutomationLifecycleEvent(
+                            space_id=automation.space_id,
+                            automation_id=automation.id,
+                            automation_name=automation.name,
+                            agent_id=automation.agent_id,
+                            dispatch_id=dispatch.id,
+                            dispatch_state=("paused" if paused_auto else AutomationDispatchState.FAILED.value),
+                            trigger_source=dispatch.trigger_source,
+                            run_id=run.id,
+                            broadcast_message_seq=dispatch.broadcast_message_seq,
+                            reason_code=dispatch.reason_code,
+                            error_message=dispatch.error_message,
+                            paused_auto=paused_auto,
+                            pause_reason=automation.pause_reason,
+                        ),
+                    )
         elif state == RunState.CANCELLED.value:
             dispatch.dispatch_state = AutomationDispatchState.CANCELLED.value
             dispatch.finished_at = now

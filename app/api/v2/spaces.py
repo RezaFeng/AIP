@@ -6,11 +6,23 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
+from app.core.enums.automation import AutomationState, AutomationTriggerType
 from app.core.enums.space import SpaceFileSource
 from app.core.http import require_idempotency_key, require_if_match, set_etag
 from app.core.security import get_current_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
+from app.schemas.automation import (
+    AutomationCreateIn,
+    AutomationCreateOut,
+    AutomationDispatchOut,
+    AutomationDispatchPageOut,
+    AutomationOut,
+    AutomationPageOut,
+    AutomationUpdateIn,
+    StandingGrantRevokeIn,
+    WebhookSecretRotateOut,
+)
 from app.schemas.space import (
     SpaceAgentAttachIn,
     SpaceAgentOut,
@@ -31,6 +43,19 @@ from app.schemas.space import (
     SpaceReadOut,
     SpaceRunSummaryOut,
     SpaceUpdateIn,
+)
+from app.services.spaces.automations import (
+    create_space_automation,
+    delete_space_automation,
+    get_space_automation,
+    list_space_automation_dispatches,
+    list_space_automations,
+    pause_space_automation,
+    resume_space_automation,
+    revoke_space_standing_grants,
+    rotate_space_webhook_secret,
+    trigger_space_automation,
+    update_space_automation,
 )
 from app.services.spaces.files import (
     delete_space_file,
@@ -375,3 +400,199 @@ async def publish_space_file_route(
     db: AsyncSession = Depends(get_db_session),
 ) -> SpaceFileOut:
     return await publish_space_file(db, space_id, file_id, actor.id, redis_enabled=get_config().REDIS_ENABLED)
+
+
+# ── 协作空间自动任务（P1） ──
+
+
+@router.get("/{space_id}/automations", response_model=AutomationPageOut, summary="分页查询协作空间自动任务列表")
+async def list_space_automations_route(
+    space_id: str,
+    state: AutomationState | None = Query(default=None, description="按自动任务状态筛选"),
+    trigger_type: AutomationTriggerType | None = Query(default=None, description="按触发器类型筛选"),
+    search: str | None = Query(default=None, max_length=64, description="按名称或指令关键词检索"),
+    page: int = Query(default=1, ge=1, description="页码"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> AutomationPageOut:
+    return await list_space_automations(
+        db,
+        space_id,
+        actor.id,
+        state=state,
+        trigger_type=trigger_type,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post("/{space_id}/automations", response_model=AutomationCreateOut, status_code=201, summary="创建协作空间自动任务")
+async def create_space_automation_route(
+    space_id: str,
+    body: AutomationCreateIn,
+    response: Response,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> AutomationCreateOut:
+    out = await create_space_automation(db, space_id, body, actor, settings=get_config().to_automation_settings())
+    set_etag(response, out.version)
+    return out
+
+
+@router.get("/{space_id}/automations/{automation_id}", response_model=AutomationOut, summary="查看协作空间自动任务详情")
+async def get_space_automation_route(
+    space_id: str,
+    automation_id: str,
+    response: Response,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> AutomationOut:
+    out = await get_space_automation(db, space_id, automation_id, actor.id)
+    set_etag(response, out.version)
+    return out
+
+
+@router.post("/{space_id}/automations/{automation_id}/update", response_model=AutomationOut, summary="更新协作空间自动任务")
+async def update_space_automation_route(
+    space_id: str,
+    automation_id: str,
+    body: AutomationUpdateIn,
+    response: Response,
+    expected_version: int = Depends(require_if_match),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> AutomationOut:
+    out = await update_space_automation(
+        db,
+        space_id,
+        automation_id,
+        body,
+        actor.id,
+        expected_version=expected_version,
+        settings=get_config().to_automation_settings(),
+    )
+    set_etag(response, out.version)
+    return out
+
+
+@router.post("/{space_id}/automations/{automation_id}/pause", response_model=AutomationOut, summary="暂停协作空间自动任务")
+async def pause_space_automation_route(
+    space_id: str,
+    automation_id: str,
+    response: Response,
+    expected_version: int = Depends(require_if_match),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> AutomationOut:
+    out = await pause_space_automation(db, space_id, automation_id, actor.id, expected_version=expected_version)
+    set_etag(response, out.version)
+    return out
+
+
+@router.post("/{space_id}/automations/{automation_id}/resume", response_model=AutomationOut, summary="恢复协作空间自动任务")
+async def resume_space_automation_route(
+    space_id: str,
+    automation_id: str,
+    response: Response,
+    expected_version: int = Depends(require_if_match),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> AutomationOut:
+    out = await resume_space_automation(db, space_id, automation_id, actor.id, expected_version=expected_version)
+    set_etag(response, out.version)
+    return out
+
+
+@router.post("/{space_id}/automations/{automation_id}/delete", status_code=204, response_class=Response, summary="删除协作空间自动任务")
+async def delete_space_automation_route(
+    space_id: str,
+    automation_id: str,
+    expected_version: int = Depends(require_if_match),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Response:
+    await delete_space_automation(
+        db,
+        space_id,
+        automation_id,
+        actor.id,
+        expected_version=expected_version,
+        redis_enabled=get_config().REDIS_ENABLED,
+    )
+    return Response(status_code=204)
+
+
+@router.post("/{space_id}/automations/{automation_id}/trigger", response_model=AutomationDispatchOut, status_code=201, summary="手动立即试跑协作空间自动任务")
+async def trigger_space_automation_route(
+    space_id: str,
+    automation_id: str,
+    idempotency_key: str = Depends(require_idempotency_key),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> AutomationDispatchOut:
+    return await trigger_space_automation(
+        db,
+        space_id,
+        automation_id,
+        actor,
+        idempotency_key=idempotency_key,
+        settings=get_config().to_app_settings(),
+    )
+
+
+@router.get("/{space_id}/automations/{automation_id}/dispatches", response_model=AutomationDispatchPageOut, summary="查看协作空间自动任务派发历史")
+async def list_space_automation_dispatches_route(
+    space_id: str,
+    automation_id: str,
+    page: int = Query(default=1, ge=1, description="页码"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> AutomationDispatchPageOut:
+    return await list_space_automation_dispatches(db, space_id, automation_id, actor.id, page=page, page_size=page_size)
+
+
+@router.post(
+    "/{space_id}/automations/{automation_id}/standing-grants/revoke",
+    response_model=AutomationOut,
+    summary="撤销协作空间自动任务的常驻免审批授权（Standing Grants）",
+)
+async def revoke_space_standing_grants_route(
+    space_id: str,
+    automation_id: str,
+    body: StandingGrantRevokeIn,
+    response: Response,
+    expected_grants_version: int = Depends(require_if_match),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> AutomationOut:
+    out = await revoke_space_standing_grants(
+        db,
+        space_id,
+        automation_id,
+        actor.id,
+        expected_grants_version=expected_grants_version,
+        tool_id=body.tool_id,
+    )
+    set_etag(response, out.standing_grants.version)
+    return out
+
+
+@router.post(
+    "/{space_id}/automations/{automation_id}/webhook/rotate-secret",
+    response_model=WebhookSecretRotateOut,
+    summary="轮换协作空间 Webhook 自动任务密钥",
+)
+async def rotate_space_webhook_secret_route(
+    space_id: str,
+    automation_id: str,
+    response: Response,
+    expected_version: int = Depends(require_if_match),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> WebhookSecretRotateOut:
+    out = await rotate_space_webhook_secret(db, space_id, automation_id, actor.id, expected_version=expected_version)
+    set_etag(response, out.version)
+    return out

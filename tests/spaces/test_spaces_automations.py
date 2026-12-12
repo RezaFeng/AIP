@@ -1,0 +1,359 @@
+# -*- coding: utf-8 -*-
+"""协作空间自动任务（P1）测试：共享托管 Agent 强约束、个人收件箱隔离、全状态时间线播报、产物归档、常驻授权与连续失败熔断。"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import update
+
+from app.core.enums.artifact import ArtifactVisibility
+from app.core.enums.common import UserRole
+from app.core.enums.run import InterruptKind, RunState
+from app.core.settings import AppSettings, AutomationSettings
+from app.models.automation import Automation
+from app.models.base import shanghai_now
+from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
+from app.models.run import AgentRun
+from app.services.artifacts.store import stage_generated_artifact
+from app.services.automations.dispatcher import dispatch_due_automations, register_automation_plugins
+from app.services.harness.engine import execute_text_run
+from app.services.mcp.bindings import mcp_model_tool_name
+from app.services.runs.interrupts import persist_interrupt
+from app.services.runs.lifecycle import claim_run, fail_run
+from tests.support.models import ScriptedChatModel, ai_text
+from tests.support.v2 import TestUserSpec, v2_test_env
+
+_AUTO_USERS = (
+    TestUserSpec(id=1, username="auto-alice", role=UserRole.ADMIN, nickname="Alice"),
+    TestUserSpec(id=2, username="auto-bob", role=UserRole.USER, nickname="Bob"),
+    TestUserSpec(id=3, username="auto-carol", role=UserRole.USER, nickname="Carol"),
+)
+
+
+@pytest.mark.anyio
+async def test_space_automation_lifecycle_broadcasts_artifacts_and_personal_isolation(tmp_path: Path):
+    async with v2_test_env(
+        tmp_path,
+        db_name="spaces-auto-lifecycle.db",
+        users=_AUTO_USERS,
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        client = env.client
+        alice_h = env.auth("auto-alice")
+        bob_h = env.auth("auto-bob")
+        carol_h = env.auth("auto-carol")
+
+        ag_shared = (
+            await client.post(
+                "/api/v2/agents",
+                headers=alice_h,
+                json={"name": "日报共享助手", "system_prompt": "你是日报助手", "default_model_id": 1, "visibility": "public"},
+            )
+        ).json()["id"]
+        ag_trigger = (
+            await client.post(
+                "/api/v2/agents",
+                headers=alice_h,
+                json={"name": "个人凭据助手", "system_prompt": "你是个人助手", "default_model_id": 1, "visibility": "public"},
+            )
+        ).json()["id"]
+
+        # 为共享助手绑定一个由 Alice 持有的可写 MCP 工具，用于验证 Standing Grants 授权与撤销
+        async with env.sessions.begin() as db:
+            conn = McpConnection(
+                owner_id=1,
+                name="Shared Report Publisher",
+                config={"transport": "streamable_http", "url": "http://127.0.0.1:9997/mcp"},
+                encrypted_credentials=None,
+                share_credentials=True,
+                approval_mode="writes",
+                enabled=True,
+                status=1,
+                is_deleted=0,
+            )
+            db.add(conn)
+            await db.flush()
+            conn_id = conn.id
+            db.add(
+                McpConnectionTool(
+                    connection_id=conn_id,
+                    remote_name="publish_report",
+                    description="发布日报到群公告系统",
+                    input_schema={"type": "object", "properties": {}},
+                    effect="write",
+                    enabled=True,
+                    status=1,
+                    is_deleted=0,
+                )
+            )
+            db.add(
+                AgentMcpConnection(
+                    agent_id=ag_shared,
+                    connection_id=conn_id,
+                    status=1,
+                    is_deleted=0,
+                )
+            )
+
+        space_id = (await client.post("/api/v2/spaces", headers=alice_h, json={"title": "自动任务测试群"})).json()["id"]
+        await client.post(f"/api/v2/spaces/{space_id}/members", headers=alice_h, json={"user_ids": [2], "role": "member"})
+        await client.post(f"/api/v2/spaces/{space_id}/members", headers=alice_h, json={"user_ids": [3], "role": "admin"})
+        await client.post(
+            f"/api/v2/spaces/{space_id}/agents",
+            headers=alice_h,
+            json={
+                "agent_id": ag_shared,
+                "credential_mode": "shared_delegated",
+                "access_tier": "controlled_write",
+                "approval_policy": "space_admin",
+            },
+        )
+        await client.post(
+            f"/api/v2/spaces/{space_id}/agents",
+            headers=alice_h,
+            json={"agent_id": ag_trigger, "credential_mode": "trigger_user"},
+        )
+
+        # 1) 绑定 trigger_user Agent 创建空间自动任务 -> 409 拒绝
+        bad_auto = await client.post(
+            f"/api/v2/spaces/{space_id}/automations",
+            headers=alice_h,
+            json={
+                "name": "非法绑定",
+                "prompt": "汇总数据",
+                "agent_id": ag_trigger,
+                "trigger_type": "interval",
+                "trigger_config": {"every_minutes": 60},
+            },
+        )
+        assert bad_auto.status_code == 409
+
+        # 普通成员在 admins_only 策略下无权创建空间自动任务 -> 403
+        assert (
+            await client.post(
+                f"/api/v2/spaces/{space_id}/automations",
+                headers=bob_h,
+                json={
+                    "name": "普通成员尝试创建",
+                    "prompt": "汇总数据",
+                    "agent_id": ag_shared,
+                    "trigger_type": "interval",
+                    "trigger_config": {"every_minutes": 60},
+                },
+            )
+        ).status_code == 403
+
+        # 2) 绑定 shared_delegated Agent 创建空间自动任务 -> 201
+        create_resp = await client.post(
+            f"/api/v2/spaces/{space_id}/automations",
+            headers=alice_h,
+            json={
+                "name": "每日负荷早报",
+                "prompt": "生成今日负荷早报并归档",
+                "agent_id": ag_shared,
+                "trigger_type": "interval",
+                "trigger_config": {"every_minutes": 60},
+                "approval_policy": "wait_approval",
+            },
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        auto = create_resp.json()
+        auto_id = auto["id"]
+        assert auto["space_id"] == space_id
+
+        # 空间自动任务绝不污染个人 /api/v2/automations 与个人 /inbox
+        personal_list = (await client.get("/api/v2/automations", headers=alice_h)).json()
+        assert personal_list["total"] == 0
+
+        # 3) 管理员 Carol 手动触发试跑 -> 群时间线收到 running 播报卡片
+        trig_resp = await client.post(
+            f"/api/v2/spaces/{space_id}/automations/{auto_id}/trigger",
+            headers={**carol_h, "Idempotency-Key": str(uuid4())},
+        )
+        assert trig_resp.status_code == 201, trig_resp.text
+        dispatch = trig_resp.json()
+        assert dispatch["broadcast_message_seq"] is not None
+        run_id = dispatch["run_id"]
+        assert run_id is not None
+
+        # 个人收件箱仍为 0（彻底隔离）
+        personal_inbox = (await client.get("/api/v2/automations/inbox", headers=alice_h)).json()
+        assert personal_inbox["total"] == 0
+
+        # 4) 模拟中断待审批 -> 群时间线收到 waiting_approval 播报卡片（带 interrupt_id），管理员 Carol 批准并授予常驻授权
+        async with env.sessions.begin() as db:
+            claimed = await claim_run(db, run_id)
+            assert claimed.lease_token is not None
+            lease_tok = claimed.lease_token
+            interrupt = await persist_interrupt(
+                db,
+                run_id,
+                lease_tok,
+                "cp-auto-1",
+                InterruptKind.TOOL_APPROVAL,
+                {"actions": [{"call_id": "call-auto-1", "name": mcp_model_tool_name(conn_id, "publish_report"), "arguments": {}}]},
+            )
+            int_id = interrupt.id
+
+        msgs_wait = (await client.get(f"/api/v2/spaces/{space_id}/messages", headers=bob_h)).json()["items"]
+        wait_card = next(m for m in msgs_wait if (m.get("payload") or {}).get("state") == "waiting_approval")
+        assert wait_card["payload"]["interrupt_id"] == int_id
+        assert wait_card["sender_type"] == "automation"
+
+        # 管理员 Carol 审批（带 allow_tools / session scope）
+        res_resp = await client.post(
+            f"/api/v2/runs/{run_id}/interrupts/{int_id}/resolve",
+            headers=carol_h,
+            json={"kind": "tool_approval", "decision": "approve", "scope": "tool"},
+        )
+        assert res_resp.status_code == 200, res_resp.text
+
+        # 验证 Standing Grants 已落盘并支持按版本撤销
+        auto_after_grant = (await client.get(f"/api/v2/spaces/{space_id}/automations/{auto_id}", headers=alice_h)).json()
+        grants_ver = auto_after_grant["standing_grants"]["version"]
+        assert grants_ver >= 2
+
+        revoked = await client.post(
+            f"/api/v2/spaces/{space_id}/automations/{auto_id}/standing-grants/revoke",
+            headers={**carol_h, "If-Match": f'"{grants_ver}"'},
+            json={"tool_id": None},
+        )
+        assert revoked.status_code == 200, revoked.text
+        assert revoked.json()["standing_grants"]["tools"] == []
+
+        # 5) 再发起一次干净试跑，预置 Deliverable 产物并执行完成 -> 群时间线收到 completed 卡片 + 群文件归档为 automation_generated
+        trig2 = await client.post(
+            f"/api/v2/spaces/{space_id}/automations/{auto_id}/trigger",
+            headers={**carol_h, "Idempotency-Key": str(uuid4())},
+        )
+        assert trig2.status_code == 201, trig2.text
+        run2_id = trig2.json()["run_id"]
+        async with env.sessions.begin() as db:
+            claimed2 = await claim_run(db, run2_id)
+            assert claimed2.lease_token is not None
+            lease2 = claimed2.lease_token
+        await stage_generated_artifact(
+            env.sessions,
+            run2_id,
+            1,
+            lease2,
+            "daily-load-report.md",
+            b"# Daily Load Report\nPeak: 42GW",
+            publish_ready=True,
+            visibility=ArtifactVisibility.DELIVERABLE,
+        )
+        async with env.sessions.begin() as db:
+            run_row = await db.get(AgentRun, run2_id)
+            assert run_row is not None
+            run_row.state = RunState.QUEUED
+            run_row.lease_token = None
+            run_row.lease_expires_at = None
+
+        done = await execute_text_run(
+            env.sessions,
+            run2_id,
+            ScriptedChatModel(responses=[ai_text("今日华东区最高负荷 42GW，运行平稳。")]),
+        )
+        assert done.state == RunState.COMPLETED, done.failure_code
+
+        msgs_done = (await client.get(f"/api/v2/spaces/{space_id}/messages", headers=bob_h)).json()["items"]
+        done_card = next(m for m in msgs_done if (m.get("payload") or {}).get("state") == "completed")
+        assert "42GW" in done_card["content"]
+        assert len(done_card["payload"]["files"]) == 1
+
+        space_files = (await client.get(f"/api/v2/spaces/{space_id}/files?source_type=automation_generated", headers=bob_h)).json()
+        assert len(space_files) == 1
+        assert space_files[0]["filename"] == "daily-load-report.md"
+
+
+@pytest.mark.anyio
+async def test_space_automation_schedule_failure_circuit_breaker_and_summary_badge(tmp_path: Path):
+    # 配置连续失败 2 次自动熔断暂停
+    register_automation_plugins(settings=AutomationSettings(max_consecutive_failures=2))
+    try:
+        async with v2_test_env(
+            tmp_path,
+            db_name="spaces-auto-circuit.db",
+            users=_AUTO_USERS,
+            seed_default_model=True,
+            seed_default_agent=True,
+        ) as env:
+            client = env.client
+            alice_h = env.auth("auto-alice")
+
+            ag_id = (
+                await client.post(
+                    "/api/v2/agents",
+                    headers=alice_h,
+                    json={"name": "巡检助手", "system_prompt": "你是巡检助手", "default_model_id": 1, "visibility": "public"},
+                )
+            ).json()["id"]
+            space_id = (await client.post("/api/v2/spaces", headers=alice_h, json={"title": "告警熔断测试群"})).json()["id"]
+            await client.post(
+                f"/api/v2/spaces/{space_id}/agents",
+                headers=alice_h,
+                json={"agent_id": ag_id, "credential_mode": "shared_delegated"},
+            )
+            create_resp = await client.post(
+                f"/api/v2/spaces/{space_id}/automations",
+                headers=alice_h,
+                json={
+                    "name": "定时健康巡检",
+                    "prompt": "执行巡检",
+                    "agent_id": ag_id,
+                    "trigger_type": "interval",
+                    "trigger_config": {"every_minutes": 10},
+                },
+            )
+            assert create_resp.status_code == 201, create_resp.text
+            auto_id = create_resp.json()["id"]
+
+            # 连续两次到期调度均失败 -> 第 2 次触发连续失败自动熔断暂停
+            for idx in range(2):
+                async with env.sessions.begin() as db:
+                    await db.execute(
+                        update(Automation)
+                        .where(Automation.id == auto_id)
+                        .values(next_run_at=shanghai_now(naive=True) - timedelta(seconds=5 - idx))
+                    )
+                dispatched = await dispatch_due_automations(
+                    env.sessions,
+                    settings=AppSettings(automation=AutomationSettings(max_consecutive_failures=2)),
+                )
+                assert dispatched == 1
+                dispatches = (await client.get(f"/api/v2/spaces/{space_id}/automations/{auto_id}/dispatches", headers=alice_h)).json()["items"]
+                latest_run_id = dispatches[0]["run_id"]
+                async with env.sessions.begin() as db:
+                    claimed = await claim_run(db, latest_run_id)
+                    assert claimed.lease_token is not None
+                    await fail_run(db, latest_run_id, claimed.lease_token, failure_code="model_error")
+
+            # 自动任务已熔断暂停，空间摘要 failed_automation_count == 1，群时间线收到 paused 告警卡片
+            auto_now = (await client.get(f"/api/v2/spaces/{space_id}/automations/{auto_id}", headers=alice_h)).json()
+            assert auto_now["state"] == "paused"
+            assert auto_now["pause_reason"] == "consecutive_failures"
+            etag = f'"{auto_now["version"]}"'
+
+            space_detail = (await client.get(f"/api/v2/spaces/{space_id}", headers=alice_h)).json()
+            assert space_detail["failed_automation_count"] == 1
+
+            msgs = (await client.get(f"/api/v2/spaces/{space_id}/messages", headers=alice_h)).json()["items"]
+            assert any((m.get("payload") or {}).get("state") == "paused" and (m.get("payload") or {}).get("paused_auto") is True for m in msgs)
+
+            # 恢复运行后 failed_automation_count 归零
+            resumed = await client.post(
+                f"/api/v2/spaces/{space_id}/automations/{auto_id}/resume",
+                headers={**alice_h, "If-Match": etag},
+            )
+            assert resumed.status_code == 200, resumed.text
+            assert resumed.json()["state"] == "active"
+
+            space_after = (await client.get(f"/api/v2/spaces/{space_id}", headers=alice_h)).json()
+            assert space_after["failed_automation_count"] == 0
+    finally:
+        register_automation_plugins(settings=AutomationSettings())

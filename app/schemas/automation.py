@@ -106,6 +106,7 @@ class AutomationOut(BaseModel):
 
     id: str = Field(description="自动化规则 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     owner_id: int = Field(description="所属用户 ID", examples=[1])
+    space_id: str | None = Field(default=None, description="关联协作空间 ID；空值表示个人自动化规则", examples=[None, "550e8400-e29b-41d4-a716-446655440000"])
     name: str = Field(description="自动化名称", examples=["每日竞品简报"])
     description: str | None = Field(default=None, description="自动化补充说明", examples=["每天上午汇总行业动态"])
     prompt: str = Field(description="执行指令原文", examples=["汇总过去 24 小时重要更新"])
@@ -201,6 +202,7 @@ class AutomationDispatchOut(BaseModel):
         examples=[None],
     )
     result_summary: str | None = Field(default=None, description="助手最终输出摘要", examples=["今日共整理 5 条行业动态..."])
+    broadcast_message_seq: int | None = Field(default=None, description="协作空间时间线关联播报消息序号", examples=[None, 42])
     is_read: bool = Field(description="用户在站内收件箱是否已读", examples=[False])
 
 

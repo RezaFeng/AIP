@@ -42,6 +42,7 @@ from app.schemas.space import (
 )
 from app.services.agents.service import require_available_text_model
 from app.services.auth.identity import audit
+from app.services.automations.service import count_failed_space_automations, pause_space_automations_by_agents
 from app.services.mcp.bindings import agent_mcp_connection_output, validate_agent_mcp_connections
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
@@ -251,6 +252,7 @@ async def _serialize_spaces_batch(
                         mention_me_by_space[msg.space_id] = True
                         break
 
+    failed_automation_counts = await count_failed_space_automations(db, space_ids)
     out: list[SpaceOut] = []
     for space, member in pairs:
         latest = latest_by_space.get(space.id)
@@ -272,7 +274,7 @@ async def _serialize_spaces_batch(
                 has_mention_me=mention_me_by_space.get(space.id, False),
                 pending_approval_count=pending_approval_counts.get(space.id, 0),
                 active_run_count=active_run_counts.get(space.id, 0),
-                failed_automation_count=0,
+                failed_automation_count=failed_automation_counts.get(space.id, 0),
                 member_count=member_counts.get(space.id, 1),
                 agent_count=agent_counts.get(space.id, 0),
                 last_message_preview=preview,
@@ -677,6 +679,8 @@ async def remove_space_member(
     affected_agent_ids = [item.agent_id for item in delegated_agents]
     for item in delegated_agents:
         item.enabled = False
+    if affected_agent_ids:
+        await pause_space_automations_by_agents(db, space_id, affected_agent_ids)
 
     runs_to_cancel = list(
         (
@@ -905,6 +909,7 @@ async def remove_space_agent(
         raise CustomException(status_code=404, custom_code=10002, detail="该智能体不在协作空间中")
     row.removed_at = shanghai_now(naive=True)
     row.enabled = False
+    await pause_space_automations_by_agents(db, space_id, [agent_id])
     active_runs = list(
         (
             await db.scalars(
