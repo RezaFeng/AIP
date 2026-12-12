@@ -13,6 +13,7 @@ import {
   MinusCircle,
   XCircle,
 } from "lucide-react";
+import type { InterruptKind } from "@/lib/api";
 import type { ProcessEntry, ProcessState, TaskItemStatus } from "@/lib/ag-ui";
 import { elapsedLabel } from "@/lib/chat-format";
 import { modelAccessFailures } from "@/lib/model-failures";
@@ -128,6 +129,7 @@ function renderTimelineEntries(entries: ProcessEntry[], active: boolean, nowMs?:
 export default function RunActivity({
   state,
   active = false,
+  interruptKind = null,
   nowMs,
   onProgress,
   defaultExpanded = false,
@@ -136,6 +138,7 @@ export default function RunActivity({
 }: {
   state: ProcessState;
   active?: boolean;
+  interruptKind?: InterruptKind | null;
   nowMs?: number;
   onProgress?: () => void;
   defaultExpanded?: boolean;
@@ -202,15 +205,20 @@ export default function RunActivity({
   const completedSteps = taskItems.filter(item => item.status === "completed").length;
   const currentStep = taskItems.find(item => item.status === "in_progress");
   const failedStep = taskItems.find(item => item.status === "failed");
+  const isDelegationWait = state.status === "interrupted" && interruptKind === "delegation";
   const attention =
-    state.status === "interrupted"
+    (state.status === "interrupted" && !isDelegationWait)
     || state.status === "failed"
     || hasCallAttention
     || Boolean(failedStep);
   const expanded = controlledExpanded ?? choice ?? (defaultExpanded || active || attention);
 
   const label = state.status === "interrupted"
-    ? "等待工具审批"
+    ? interruptKind === "delegation"
+      ? "等待子代理执行"
+      : interruptKind === "user_question"
+        ? "等待你的回复"
+        : "等待工具审批"
     : state.status === "failed"
       ? failedStep?.title || "本轮运行未完成"
       : state.status === "cancelled"
@@ -233,16 +241,18 @@ export default function RunActivity({
       ? `已完成 ${completedCalls} 项活动`
       : "";
 
-  const isSpinningHeader = active && (state.status === "running" || state.status === "queued");
+  const isSpinningHeader = active && (state.status === "running" || state.status === "queued" || isDelegationWait);
   const HeaderIcon = state.status === "failed"
     ? XCircle
-    : state.status === "cancelled" || state.status === "interrupted"
-      ? CircleHelp
-      : isSpinningHeader
-        ? hasTasks
-          ? LoaderCircle
-          : CircleDashed
-        : CheckCircle2;
+    : isDelegationWait
+      ? LoaderCircle
+      : state.status === "cancelled" || state.status === "interrupted"
+        ? CircleHelp
+        : isSpinningHeader
+          ? hasTasks
+            ? LoaderCircle
+            : CircleDashed
+          : CheckCircle2;
 
   const progressKey = `${entries.length}:${completedCalls}:${runningCall?.id ?? ""}:${reasoning ? 1 : 0}:${state.status}:${state.taskList?.revision ?? 0}:${expanded ? 1 : 0}`;
   useEffect(() => {
@@ -268,7 +278,7 @@ export default function RunActivity({
       >
         <HeaderIcon
           size={16}
-          className={isSpinningHeader && hasTasks ? "run-task-icon-in_progress" : undefined}
+          className={isSpinningHeader && (hasTasks || isDelegationWait) ? "run-task-icon-in_progress" : undefined}
           aria-hidden="true"
         />
         <span className="run-activity-title">{label}</span>

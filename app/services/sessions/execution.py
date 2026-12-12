@@ -29,8 +29,9 @@ from app.services.artifacts.context import (
     uploaded_artifacts,
 )
 from app.services.providers.availability import check_model_eligibility, effective_capabilities
-from app.services.runs.lifecycle import RunConflictError, create_run
-from app.services.runs.streaming.bus import notify_worker_wakeup
+from app.services.runs.lifecycle import RunConflictError, create_run, get_event_seq
+from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
+from app.services.sessions.delegation import detach_delegation_for_new_main_run
 from app.services.sessions.service import (
     effective_session_model,
     ensure_main_thread_idle,
@@ -179,7 +180,7 @@ async def create_session_run(
         raise CustomException(status_code=409, custom_code=10005, detail="智能体不可用")
     if session.archived:
         raise CustomException(status_code=409, custom_code=10005, detail="会话已归档，请先取消归档")
-    await ensure_main_thread_idle(db, session)
+    await ensure_main_thread_idle(db, session, allow_detachable_delegation=True)
     if body.expected_session_version is not None and session.version != body.expected_session_version:
         raise session_model_conflict(SessionModelReason.VERSION, "会话版本已变化，请刷新后重试", version=session.version)
 
@@ -277,6 +278,7 @@ async def create_session_run(
         if has_prior is None:
             session_updates["title"] = _auto_title(body.input_text)
 
+    detached_run_id: str | None = None
     try:
         claim = await db.execute(
             update(AgentSession)
@@ -292,6 +294,9 @@ async def create_session_run(
         )
         if claim.rowcount != 1:
             raise RunConflictError("会话已变化")
+        detached = await detach_delegation_for_new_main_run(db, session, owner_id)
+        if detached is not None:
+            detached_run_id = detached.id
         run = await create_run(db, owner_id, **options, run_settings=active_run)
         run.ag_ui_run_id = protocol_run_id
         if protocol_user_message_id is not None:
@@ -306,6 +311,9 @@ async def create_session_run(
             await save_run_attachments(db, run.id, artifacts, context_ids)
         if commit:
             await db.commit()
+            if detached_run_id is not None:
+                detached_seq = await get_event_seq(db, detached_run_id)
+                await notify_run_event(detached_run_id, detached_seq, terminal=True, redis_enabled=redis_enabled)
             await notify_worker_wakeup("session_run_created", redis_enabled=redis_enabled)
         else:
             await db.flush()

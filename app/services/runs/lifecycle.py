@@ -123,7 +123,7 @@ TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED, RunState.CANCE
 ALLOWED_TRANSITIONS = {
     RunState.QUEUED: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
     RunState.RUNNING: frozenset({RunState.INTERRUPTED, RunState.COMPLETED, RunState.FAILED, RunState.CANCEL_REQUESTED, RunState.TIMED_OUT}),
-    RunState.INTERRUPTED: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
+    RunState.INTERRUPTED: frozenset({RunState.RUNNING, RunState.COMPLETED, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
     RunState.CANCEL_REQUESTED: frozenset({RunState.CANCELLED, RunState.FAILED, RunState.TIMED_OUT}),
 }
 
@@ -824,6 +824,46 @@ async def complete_run(
     await _append_delivery(db, completed, final_text)
     for listener in iter_run_state_listeners():
         await listener(db, completed, RunState.COMPLETED, completed_at)
+    return completed
+
+
+async def detach_interrupted_run(
+    db: AsyncSession,
+    run_id: str,
+    *,
+    final_text: str,
+    now: datetime | None = None,
+) -> AgentRun:
+    """将处于 INTERRUPTED（等待子代理）的主运行平滑收尾为 COMPLETED 并释放 active_thread_id，不提交未闭合检查点。"""
+    if not final_text.strip() or len(final_text) > 262144:
+        raise ValueError("交接回复为空或超过长度限制")
+    run = await db.get(AgentRun, run_id)
+    if run is None:
+        raise RunNotFoundError("运行不存在")
+    if run.state != RunState.INTERRUPTED:
+        raise RunConflictError("仅允许对等待中断中的运行执行转后台收尾")
+    completed_at = now or shanghai_now(naive=True)
+    completed = await transition_run_state(
+        db,
+        run,
+        RunState.COMPLETED,
+        now=completed_at,
+        notify_listeners=False,
+    )
+    # 显式清空 checkpoint_id 且不写入 committed_checkpoint_id，由下一轮主运行的 reconcile_checkpoint 自动愈合未闭合工具磁带
+    await db.execute(
+        update(AgentRun)
+        .where(AgentRun.id == completed.id)
+        .values(checkpoint_id=None)
+        .execution_options(synchronize_session=False)
+    )
+    completed.checkpoint_id = None
+    db.add(AgentRunMessage(run_id=run_id, owner_id=completed.owner_id, role=MessageRole.ASSISTANT, content=final_text))
+    await db.flush()
+    await _append_delivery(db, completed, final_text)
+    for listener in iter_run_state_listeners():
+        await listener(db, completed, RunState.COMPLETED, completed_at)
+    queue_run_notification(db, completed.id, terminal=True)
     return completed
 
 

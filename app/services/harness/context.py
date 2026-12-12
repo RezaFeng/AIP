@@ -14,14 +14,14 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, Remove
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
-from sqlalchemy import select
+from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.common import MessageRole
 from app.core.enums.model import UpstreamRetryOperation
 from app.core.enums.observability import SpanKind
-from app.core.enums.run import RunEventType, RunModelFailureReason, RunState
-from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage
+from app.core.enums.run import InterruptKind, InterruptState, RunEventType, RunModelFailureReason, RunState
+from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
 from app.schemas.task_list import TASK_LIST_TOOL_NAME
 from app.services.artifacts.store import list_pending_filenames_by_runs
 from app.services.harness.prompts import (
@@ -703,6 +703,8 @@ class IncompleteRunRecord:
     omitted_older: bool = False
     attachment_messages: tuple[BaseMessage, ...] = ()
     image_blocks: tuple[dict[str, Any], ...] = ()
+    detached_delegation: bool = False
+    assistant_text: str = ""
 
 
 async def _collect_streamed_public_text(db: AsyncSession, run_id: str, remaining: int = 32768) -> tuple[str, str]:
@@ -770,6 +772,8 @@ async def _collect_streamed_public_text(db: AsyncSession, run_id: str, remaining
 
 
 def build_incomplete_status_note(record: IncompleteRunRecord, *, in_tape: bool = False) -> str:
+    if record.detached_delegation:
+        return record.assistant_text or "[上一轮委派的子代理已转为后台继续执行，最新进展见会话共享黑板。]"
     if record.run.state == RunState.CANCELLED and not record.pending_filenames:
         return CANCELLED_CONTEXT_NOTE
     if record.run.state == RunState.CANCELLED:
@@ -812,6 +816,14 @@ async def load_incomplete_runs_since(
     current_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
     if current_id is None:
         return []
+    detached_delegation_exists = exists(
+        select(1).where(
+            RunInterrupt.run_id == AgentRun.id,
+            RunInterrupt.kind == InterruptKind.DELEGATION,
+            RunInterrupt.state == InterruptState.CANCELLED,
+            RunInterrupt.is_deleted == 0,
+        )
+    )
     statement = (
         select(AgentRun, AgentRunMessage)
         .join(AgentRunMessage, AgentRunMessage.run_id == AgentRun.id)
@@ -820,7 +832,14 @@ async def load_incomplete_runs_since(
             AgentRun.agent_id == run.agent_id,
             AgentRun.session_id == run.session_id,
             AgentRun.thread_id == run.thread_id,
-            AgentRun.state.in_(INCOMPLETE_RUN_STATES),
+            or_(
+                AgentRun.state.in_(INCOMPLETE_RUN_STATES),
+                and_(
+                    AgentRun.state == RunState.COMPLETED,
+                    AgentRun.checkpoint_id.is_(None),
+                    detached_delegation_exists,
+                ),
+            ),
             AgentRunMessage.owner_id == run.owner_id,
             AgentRunMessage.role == MessageRole.USER,
             AgentRunMessage.id < current_id,
@@ -842,14 +861,42 @@ async def load_incomplete_runs_since(
     omitted_older = len(raw_rows) > MAX_CANCELLED_CONTEXT_TURNS
     rows = raw_rows[:MAX_CANCELLED_CONTEXT_TURNS]
     run_ids = [inc_run.id for inc_run, _ in rows]
+    detached_run_ids = [inc_run.id for inc_run, _ in rows if inc_run.state == RunState.COMPLETED and inc_run.checkpoint_id is None]
+    detached_answers: dict[str, str] = {}
+    if detached_run_ids:
+        detached_answers = {
+            row.run_id: row.content
+            for row in (
+                await db.execute(
+                    select(AgentRunMessage.run_id, AgentRunMessage.content).where(
+                        AgentRunMessage.run_id.in_(detached_run_ids),
+                        AgentRunMessage.owner_id == run.owner_id,
+                        AgentRunMessage.role == MessageRole.ASSISTANT,
+                        AgentRunMessage.is_deleted == 0,
+                    )
+                )
+            ).all()
+        }
     pending_by_run = await list_pending_filenames_by_runs(db, run.owner_id, run_ids)
     remaining_chars = MAX_CANCELLED_CONTEXT_CHARACTERS if max_characters is None else max_characters
     omission_cost = len(OMITTED_INCOMPLETE_NOTE) + 2
     selected: list[IncompleteRunRecord] = []
     for idx, (inc_run, user_msg) in enumerate(rows):
         pending = tuple(pending_by_run.get(inc_run.id, ()))
-        empty_note_len = len(build_incomplete_status_note(IncompleteRunRecord(inc_run, user_msg, "", "", pending), in_tape=False))
-        text_note_len = len(build_incomplete_status_note(IncompleteRunRecord(inc_run, user_msg, "x", "x", pending), in_tape=False))
+        is_detached = inc_run.state == RunState.COMPLETED and inc_run.checkpoint_id is None
+        detached_text = detached_answers.get(inc_run.id, "") if is_detached else ""
+        empty_note_len = len(
+            build_incomplete_status_note(
+                IncompleteRunRecord(inc_run, user_msg, "", "", pending, detached_delegation=is_detached, assistant_text=detached_text),
+                in_tape=False,
+            )
+        )
+        text_note_len = len(
+            build_incomplete_status_note(
+                IncompleteRunRecord(inc_run, user_msg, "x", "x", pending, detached_delegation=is_detached, assistant_text=detached_text),
+                in_tape=False,
+            )
+        )
         min_note_len = min(empty_note_len, text_note_len)
         max_note_len = max(empty_note_len, text_note_len)
         omission_reserve = omission_cost if (omitted_older or idx < len(rows) - 1) else 0
@@ -864,6 +911,8 @@ async def load_incomplete_runs_since(
             public_text=full_text,
             uncommitted_public_text=tail_text,
             pending_filenames=pending,
+            detached_delegation=is_detached,
+            assistant_text=detached_text,
         )
         actual_note = build_incomplete_status_note(rec, in_tape=False)
         used = len(user_msg.content) + len(actual_note) + (len(full_text) + 2 if full_text else 0)
@@ -952,6 +1001,7 @@ def build_tape_healing_updates(
             if isinstance(msg, AIMessage) and msg.tool_calls:
                 last_tc_ai_idx = idx
                 break
+        tail_record = in_tape[-1]
         if last_tc_ai_idx is not None:
             ai_with_calls = snapshot_messages[last_tc_ai_idx]
             assert isinstance(ai_with_calls, AIMessage)
@@ -963,34 +1013,46 @@ def build_tape_healing_updates(
             for tc in ai_with_calls.tool_calls:
                 tc_id = tc.get("id")
                 if tc_id and tc_id not in closed_ids:
-                    checkpoint_updates.append(
-                        ToolMessage(
-                            content="[该工具调用因上一轮运行中止未完成执行；请先核实沙箱或外部状态后再决定后续操作。]",
-                            tool_call_id=tc_id,
-                            name=str(tc.get("name") or "unknown"),
-                            status="error",
+                    if tail_record.detached_delegation:
+                        checkpoint_updates.append(
+                            ToolMessage(
+                                content="[本轮委派的子代理已转为后台异步继续执行；其最新运行状态与已完成结果会通过会话共享黑板自动同步。]",
+                                tool_call_id=tc_id,
+                                name=str(tc.get("name") or "unknown"),
+                                status="success",
+                            )
                         )
-                    )
-        tail_record = in_tape[-1]
+                    else:
+                        checkpoint_updates.append(
+                            ToolMessage(
+                                content="[该工具调用因上一轮运行中止未完成执行；请先核实沙箱或外部状态后再决定后续操作。]",
+                                tool_call_id=tc_id,
+                                name=str(tc.get("name") or "unknown"),
+                                status="error",
+                            )
+                        )
         last_msg = snapshot_messages[-1]
         healed_ai_id = f"healed:{tail_record.run.id}:assistant"
         if checkpoint_updates or getattr(last_msg, "id", None) != healed_ai_id:
             note = build_incomplete_status_note(tail_record, in_tape=True)
-            streamed = tail_record.uncommitted_public_text.strip()
-            omission_prefix = f"{OMITTED_INCOMPLETE_NOTE}\n\n" if tail_record.omitted_older else ""
-            if checkpoint_updates or isinstance(last_msg, (ToolMessage, HumanMessage)):
-                closing_text = f"{streamed}\n\n{note}" if streamed else note
-                checkpoint_updates.append(AIMessage(content=f"{omission_prefix}{closing_text}", id=healed_ai_id))
-            elif isinstance(last_msg, AIMessage):
-                existing_text = _extract_ai_text(last_msg.content)
-                body = existing_text or streamed
-                merged_text = f"{body}\n\n{note}" if body else note
-                if getattr(last_msg, "id", None):
-                    checkpoint_updates.append(RemoveMessage(id=str(last_msg.id)))
-                checkpoint_updates.append(AIMessage(content=f"{omission_prefix}{merged_text}", id=healed_ai_id))
+            if tail_record.detached_delegation:
+                checkpoint_updates.append(AIMessage(content=note, id=healed_ai_id))
             else:
-                closing_text = f"{streamed}\n\n{note}" if streamed else note
-                checkpoint_updates.append(AIMessage(content=f"{omission_prefix}{closing_text}", id=healed_ai_id))
+                streamed = tail_record.uncommitted_public_text.strip()
+                omission_prefix = f"{OMITTED_INCOMPLETE_NOTE}\n\n" if tail_record.omitted_older else ""
+                if checkpoint_updates or isinstance(last_msg, (ToolMessage, HumanMessage)):
+                    closing_text = f"{streamed}\n\n{note}" if streamed else note
+                    checkpoint_updates.append(AIMessage(content=f"{omission_prefix}{closing_text}", id=healed_ai_id))
+                elif isinstance(last_msg, AIMessage):
+                    existing_text = _extract_ai_text(last_msg.content)
+                    body = existing_text or streamed
+                    merged_text = f"{body}\n\n{note}" if body else note
+                    if getattr(last_msg, "id", None):
+                        checkpoint_updates.append(RemoveMessage(id=str(last_msg.id)))
+                    checkpoint_updates.append(AIMessage(content=f"{omission_prefix}{merged_text}", id=healed_ai_id))
+                else:
+                    closing_text = f"{streamed}\n\n{note}" if streamed else note
+                    checkpoint_updates.append(AIMessage(content=f"{omission_prefix}{closing_text}", id=healed_ai_id))
 
     extra_seed: list[BaseMessage] = []
     for rec in not_in_tape:

@@ -594,7 +594,7 @@ export default function SubagentWorkspace({
                         }}
                       />
                     )}
-                    <RunActivity state={process} active={isTurnActive} defaultExpanded />
+                    <RunActivity state={process} active={isTurnActive} interruptKind={turnInterrupt} defaultExpanded />
                     {answer && (
                       <div className="subagent-turn-answer">
                         <MessageContent text={answer} streaming={isTurnActive} runId={turn.run_id} />
@@ -666,6 +666,7 @@ export default function SubagentWorkspace({
                   <RunActivity
                     state={directSnapshot.process}
                     active={!isTerminalRunState(directRun.state)}
+                    interruptKind={directRun.interrupt_kind}
                     defaultExpanded
                   />
                   {processAnswer(directSnapshot.process) && (

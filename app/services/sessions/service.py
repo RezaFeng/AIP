@@ -10,12 +10,12 @@ from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
-from app.core.enums.run import RunState, SessionModelReason
+from app.core.enums.run import InterruptKind, InterruptState, RunState, SessionModelReason
 from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunMessage
+from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.models.session import AgentSession
 from app.models.tool import AgentTool
 from app.schemas.agent_session import (
@@ -271,29 +271,61 @@ async def ensure_session_idle(db: AsyncSession, session: AgentSession) -> None:
         raise session_model_conflict(SessionModelReason.BUSY, "会话仍有未结束的运行，请等待本轮结束后操作")
 
 
-async def ensure_main_thread_idle(db: AsyncSession, session: AgentSession) -> None:
-    """主对话提交并发边界校验：仅拦截主运行并发及 shared 共享可写子代理并发，放行 isolated/readonly 后台子代理。
+async def ensure_main_thread_idle(
+    db: AsyncSession,
+    session: AgentSession,
+    *,
+    allow_detachable_delegation: bool = False,
+) -> None:
+    """主对话提交并发边界校验：拦截主运行并发及 shared 共享可写子代理并发；放行 isolated/readonly 后台子代理及可自动转后台的 DELEGATION 等待态。
 
     并发边界说明：
-    1. 主线程自身同时最多 1 笔活动主运行（由 parent_run_id IS NULL 校验 + active_thread_id 唯一约束双保险）；
-    2. 若会话存在正在运行的 shared 共享可写工作区子代理，拒绝主运行启动以避免共享 /workspace 写竞争；
-    3. isolated / readonly 后台子代理拥有独立沙箱或只读权限，不阻塞主对话继续多轮交互。
+    1. 若会话存在正在运行的 shared 共享可写工作区子代理，拒绝主运行启动以避免共享 /workspace 写竞争；
+    2. 当 allow_detachable_delegation=True 且唯一活动主运行处于 INTERRUPTED（等待 DELEGATION 中断）时放行，
+       由写事务内的 detach_delegation_for_new_main_run 在 advisory lock 下原子将其子代理升级为 background 并收尾旧主运行；
+    3. 其余活动主运行（RUNNING/QUEUED/等待人工审批或提问）一律返回 409 BUSY。
     """
-    active = await db.scalar(
+    active_shared_child = await db.scalar(
         select(AgentRun.id)
         .where(
             AgentRun.session_id == session.id,
             AgentRun.is_deleted == 0,
+            AgentRun.parent_run_id.is_not(None),
             AgentRun.state.not_in(TERMINAL_STATES),
-            or_(
-                AgentRun.parent_run_id.is_(None),
-                AgentRun.workspace_mode == AgentWorkspaceMode.SHARED.value,
-            ),
+            AgentRun.workspace_mode == AgentWorkspaceMode.SHARED.value,
         )
         .limit(1)
     )
-    if active is not None:
-        raise session_model_conflict(SessionModelReason.BUSY, "当前主对话或共享工作区子代理仍在执行中，请等待本轮结束后发送")
+    if active_shared_child is not None:
+        raise session_model_conflict(SessionModelReason.BUSY, "当前共享工作区子代理仍在执行中，请等待本轮结束后发送")
+
+    active_main = await db.scalar(
+        select(AgentRun)
+        .where(
+            AgentRun.session_id == session.id,
+            AgentRun.is_deleted == 0,
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.state.not_in(TERMINAL_STATES),
+        )
+        .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
+        .limit(1)
+    )
+    if active_main is None:
+        return
+    if allow_detachable_delegation and active_main.state == RunState.INTERRUPTED:
+        has_delegation_interrupt = await db.scalar(
+            select(RunInterrupt.id)
+            .where(
+                RunInterrupt.run_id == active_main.id,
+                RunInterrupt.kind == InterruptKind.DELEGATION,
+                RunInterrupt.state == InterruptState.PENDING,
+                RunInterrupt.is_deleted == 0,
+            )
+            .limit(1)
+        )
+        if has_delegation_interrupt is not None:
+            return
+    raise session_model_conflict(SessionModelReason.BUSY, "当前主对话仍在执行中，请等待本轮结束后发送")
 
 
 async def lock_branch_source(db: AsyncSession, session: AgentSession) -> None:

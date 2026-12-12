@@ -12,7 +12,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool, ToolException
 from langgraph.types import interrupt as graph_interrupt
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -73,6 +73,7 @@ from app.services.runs.lifecycle import (
     RunConflictError,
     build_interrupt_span_end,
     create_run,
+    detach_interrupted_run,
     flush_post_commit_signals,
     get_event_seq,
     list_child_runs,
@@ -413,10 +414,10 @@ def build_delegation_prompt_fragment(
                 "需查阅的 /input 或 /workspace 文件路径、是否允许修改文件及期望篇幅上限；切勿把一句模糊的用户原话直接甩给子代理。"
             ),
             (
-                "- 并行协同与后台异步：默认 wait=\"all\" 等本批全部完成；长耗时并行任务可用 wait=\"any\" 或 wait=\"none\"，"
-                "随后调用 await_subagents 回收结果、send_message_to_subagent(thread_id=...) 跨轮次续接追问、或 cancel_subagent 终止子代理。"
-                "若任务耗时长且用户希望先继续和主控聊其他话题，可传 background=True 派发独立后台子代理（系统自动使用 isolated/readonly 隔离工作区），"
-                "派发后你可直接结束本轮回复告知用户后台已启动；后台完成后其正式交付物与结论会自动同步到主对话与后续上下文。"
+                "- 并行协同与后台异步：默认 wait=\"all\" 等待本批完成（可写子代理默认自动使用 isolated 隔离工作区，"
+                "等待期间用户随时可在主对话框发新消息，系统会自动把运行中的子代理无损转为后台继续执行）；"
+                "长耗时并行任务也可使用 wait=\"any\" / wait=\"none\" 或 background=True 主动后台派发，"
+                "随后按需用 await_subagents 回收结果、send_message_to_subagent(thread_id=...) 跨轮次续接追问、或 cancel_subagent 终止子代理。"
             ),
             (
                 "- 工作区权限与交付汇聚：支持 shared（共享工作区）、readonly（只读隔离）与 isolated"
@@ -516,9 +517,8 @@ def _resolve_child_workspace_mode(
             return requested
         if base_mode == AgentWorkspaceMode.ISOLATED.value:
             return AgentWorkspaceMode.ISOLATED.value
-        if base_mode == AgentWorkspaceMode.SHARED.value and force_isolated_unpinned_writers:
-            return AgentWorkspaceMode.ISOLATED.value
-        return base_mode
+        # 默认统一分配 isolated 独立子工作区，确保用户在等待子代理期间随时可无缝转后台继续主对话而不发生共享 /workspace 写竞争
+        return AgentWorkspaceMode.ISOLATED.value
 
     if requested is not None:
         if requested == AgentWorkspaceMode.SHARED.value and force_isolated_unpinned_writers:
@@ -1963,6 +1963,100 @@ async def reconcile_pending_delegations(db: AsyncSession, *, limit: int = 100) -
         if await _resolve_ready_delegation(db, parent_run_id, now):
             resolved_count += 1
     return resolved_count
+
+
+async def detach_delegation_for_new_main_run(
+    db: AsyncSession,
+    session: AgentSession,
+    owner_id: int,
+) -> AgentRun | None:
+    """在主会话提交新消息时，若当前活跃主运行正等待子代理（DELEGATION 中断），原子将其子代理升级为后台脱钩并平滑收尾旧主运行。
+
+    并发与锁边界说明：
+    1. 复用与 _resolve_ready_delegation 完全一致的 PG 事务级咨询锁键 delegation:{waiting_main.id}，
+       将“用户发新消息触发转后台”与“子代理恰好同时完成唤醒父运行”严格串行化，避免丢失唤醒或双写竞争；
+    2. 先锁 RunInterrupt(PENDING) 并校验所有活跃子代理均为非 shared（isolated/readonly），
+       再批量升级子代理 execution_mode='background'，最后收尾旧主运行，确保 on_delegation_run_state_changed 不会级联取消任何子代理；
+    3. 与调用方 create_session_run 同属一个数据库事务，任一步冲突均整体回滚，无部分状态残留。
+    """
+    waiting_main = await db.scalar(
+        select(AgentRun)
+        .where(
+            AgentRun.session_id == session.id,
+            AgentRun.owner_id == owner_id,
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.is_deleted == 0,
+            AgentRun.state.not_in(TERMINAL_STATES),
+        )
+        .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
+        .limit(1)
+    )
+    if waiting_main is None:
+        return None
+    if waiting_main.state != RunState.INTERRUPTED:
+        raise RunConflictError("当前主对话仍在执行中，请等待本轮结束后发送")
+
+    await _acquire_pg_advisory_lock(db, f"delegation:{waiting_main.id}")
+    await db.refresh(waiting_main)
+    if waiting_main.state != RunState.INTERRUPTED:
+        raise RunConflictError("当前主对话状态已变更，请重试")
+
+    interrupt = await db.scalar(
+        select(RunInterrupt)
+        .where(
+            RunInterrupt.run_id == waiting_main.id,
+            RunInterrupt.kind == InterruptKind.DELEGATION,
+            RunInterrupt.state == InterruptState.PENDING,
+            RunInterrupt.is_deleted == 0,
+        )
+        .with_for_update()
+    )
+    if interrupt is None:
+        raise RunConflictError("当前主对话正在等待人工审批或提问回复，无法自动转后台")
+
+    children = await list_child_runs(db, waiting_main.id, owner_id)
+    active_children = [c for c in children if c.state not in TERMINAL_STATES]
+    if any(c.workspace_mode == AgentWorkspaceMode.SHARED.value for c in active_children):
+        raise RunConflictError("共享工作区子代理执行中，无法转入后台")
+
+    now = shanghai_now(naive=True)
+    if children:
+        await db.execute(
+            update(AgentRun)
+            .where(
+                AgentRun.parent_run_id == waiting_main.id,
+                AgentRun.owner_id == owner_id,
+                AgentRun.is_deleted == 0,
+            )
+            .values(execution_mode=RunExecutionMode.BACKGROUND.value)
+            .execution_options(synchronize_session=False)
+        )
+        for child in children:
+            child.execution_mode = RunExecutionMode.BACKGROUND.value
+
+    interrupt.state = InterruptState.CANCELLED
+    interrupt.resolution = {"decision": "detach", "reason": "user_continued_chat"}
+    interrupt.resolved_at = now
+    queue_trace_span_end(
+        db,
+        build_interrupt_span_end(
+            waiting_main,
+            interrupt,
+            status=SpanStatus.OK.value,
+            attributes={"interrupt.decision": "detach"},
+            now=now,
+        ),
+    )
+
+    if len(active_children) == 1:
+        label = active_children[0].display_name or "子代理任务"
+        handoff_text = f"已将「{label}」转为后台继续执行，继续处理你的新消息。"
+    elif len(active_children) > 1:
+        handoff_text = f"已将 {len(active_children)} 个子代理任务转为后台继续执行，继续处理你的新消息。"
+    else:
+        handoff_text = "已将本轮子代理任务转为后台继续执行，继续处理你的新消息。"
+
+    return await detach_interrupted_run(db, waiting_main.id, final_text=handoff_text, now=now)
 
 
 async def on_delegation_run_state_changed(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:

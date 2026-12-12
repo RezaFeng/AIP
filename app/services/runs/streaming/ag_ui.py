@@ -377,6 +377,11 @@ class RunProjection:
             else:
                 self.pending_steerings.append(steering_payload)
             return self.output
+        if kind == RunEventType.DELIVERY_COMPLETED and not self.open and self.started:
+            self.start()
+            for call_id, tool in list(self.tools.items()):
+                if tool["status"] == "running":
+                    self.activity(call_id, tool["name"], "succeeded")
         if not self.open:
             return []
         if kind == RunEventType.MODEL_STARTED:

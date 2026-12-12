@@ -17,6 +17,7 @@ export type ChatComposerProps = {
   disabled: boolean;
   sending: boolean;
   running: boolean;
+  canSendWhileRunning?: boolean;
   cancelling: boolean;
   uploading: boolean;
   attachments: ComposerAttachment[];
@@ -58,6 +59,7 @@ const ChatComposer = memo(function ChatComposer({
   disabled,
   sending,
   running,
+  canSendWhileRunning = false,
   cancelling,
   uploading,
   attachments,
@@ -88,7 +90,7 @@ const ChatComposer = memo(function ChatComposer({
 
   const maxFiles = limits?.max_files ?? 5;
   const maxBytes = limits?.upload_max_bytes;
-  const canSend = !disabled && !sending && !running && !uploading && value.trim().length > 0;
+  const canSend = !disabled && !sending && (!running || canSendWhileRunning) && !uploading && value.trim().length > 0;
 
   const popoverOpen = !disabled && (trigger !== null || manualOpen);
   const mentionQuery = (trigger?.query ?? "").trim().toLowerCase();
@@ -370,11 +372,12 @@ const ChatComposer = memo(function ChatComposer({
 
             <div className="sessions-composer-actions">
               <span className="sessions-composer-hint">Enter 发送 · Shift + Enter 换行</span>
-              {running ? (
+              {running && (
                 <Button danger size="middle" icon={<Square size={14} />} loading={cancelling} onClick={onCancel}>
                   停止
                 </Button>
-              ) : (
+              )}
+              {(!running || canSendWhileRunning) && (
                 <Button
                   type="primary"
                   size="middle"

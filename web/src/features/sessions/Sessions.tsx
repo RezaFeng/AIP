@@ -471,6 +471,11 @@ export default function Sessions() {
 
   const activeRun = latestRun && !isTerminalRunState(latestRun.state) ? latestRun : null;
   const isWaitingHumanInterrupt = isHumanInterruptWaiting(activeRun?.state, activeRun?.interrupt_kind);
+  const isWaitingDelegation = activeRun?.state === "interrupted" && activeRun?.interrupt_kind === "delegation";
+  const hasSharedActiveSubagent = Object.values(streamSnapshot.subagents).some(
+    (s) => !isTerminalRunState(s.run.state) && s.run.workspace_mode === "shared",
+  );
+  const canContinueWhileDelegating = Boolean(isWaitingDelegation && !hasSharedActiveSubagent);
 
   const liveAnswer = useMemo(() => processAnswer(streamSnapshot.process), [streamSnapshot.process]);
 
@@ -508,7 +513,8 @@ export default function Sessions() {
 
   const handleSend = useCallback(async () => {
     const trimmed = inputValue.trim();
-    if (!trimmed || sending || activeRun) return;
+    if (!trimmed || sending || (activeRun && !canContinueWhileDelegating)) return;
+    const detachingDelegation = Boolean(activeRun && canContinueWhileDelegating);
     setSending(true);
     setError("");
     try {
@@ -568,29 +574,41 @@ export default function Sessions() {
       setMentionedAgents([]);
       followingRef.current = true;
       setFollowing(true);
-      setThread((prev) => ({
-        threadId: currentSession!.id,
-        version: (prev?.version ?? currentVersion) + 1,
-        messages: [...(prev?.messages ?? currentMessages), userMessage],
-        approvalPolicy: prev?.approvalPolicy,
-        messageDetails: {
-          ...(prev?.messageDetails ?? {}),
-          [userMessageId]: {
-            id: 0,
-            run_id: stream.runId,
-            create_time: new Date().toISOString(),
-            mentioned_agents: mentionSnapshot,
-            attachments: attachments.map((item) => ({
-              artifact_id: item.id,
-              filename: item.filename,
-              byte_size: item.byte_size,
-              available: true,
-              included_in_context: item.includedInContext,
-            })),
-            artifacts: [],
+      if (detachingDelegation) {
+        stopStreamRef.current?.();
+        const [freshThread, freshSubagents] = await Promise.all([
+          getAgUiThread(currentSession.id),
+          listSessionSubagents(currentSession.id).catch(() => []),
+        ]);
+        if (activeSessionIdRef.current === currentSession.id) {
+          setThread(freshThread);
+          setSubagentThreads(freshSubagents);
+        }
+      } else {
+        setThread((prev) => ({
+          threadId: currentSession!.id,
+          version: (prev?.version ?? currentVersion) + 1,
+          messages: [...(prev?.messages ?? currentMessages), userMessage],
+          approvalPolicy: prev?.approvalPolicy,
+          messageDetails: {
+            ...(prev?.messageDetails ?? {}),
+            [userMessageId]: {
+              id: 0,
+              run_id: stream.runId,
+              create_time: new Date().toISOString(),
+              mentioned_agents: mentionSnapshot,
+              attachments: attachments.map((item) => ({
+                artifact_id: item.id,
+                filename: item.filename,
+                byte_size: item.byte_size,
+                available: true,
+                included_in_context: item.includedInContext,
+              })),
+              artifacts: [],
+            },
           },
-        },
-      }));
+        }));
+      }
       setLatestRun({
         id: stream.runId,
         session_id: currentSession.id,
@@ -615,6 +633,7 @@ export default function Sessions() {
     inputValue,
     sending,
     activeRun,
+    canContinueWhileDelegating,
     selected,
     thread,
     draftModelId,
@@ -1202,7 +1221,12 @@ export default function Sessions() {
                         <strong>{leadAgentName}</strong>
                         <Tag color="processing">{runStateLabel(activeRun.state, activeRun.interrupt_kind)}</Tag>
                       </div>
-                      <RunActivity state={streamSnapshot.process} active defaultExpanded />
+                      <RunActivity
+                        state={streamSnapshot.process}
+                        active
+                        interruptKind={activeRun.interrupt_kind}
+                        defaultExpanded
+                      />
                       {streamSnapshot.subagentOrder.length > 0 && (
                         <div className="sessions-subagent-group" aria-label="实时子代理协作">
                           {streamSnapshot.subagentOrder.map((childId) => {
@@ -1363,6 +1387,7 @@ export default function Sessions() {
             disabled={Boolean(selected?.archived)}
             sending={sending}
             running={Boolean(activeRun)}
+            canSendWhileRunning={canContinueWhileDelegating}
             cancelling={cancelling}
             uploading={uploading}
             attachments={attachments}
@@ -1373,7 +1398,9 @@ export default function Sessions() {
             placeholder={
               selected?.archived
                 ? "当前对话已归档，请取消归档后再发送消息"
-                : "输入消息，键入 @ 可指定专职智能体协作，Enter 发送…"
+                : canContinueWhileDelegating
+                  ? "子代理正在执行，可直接发送消息继续对话，Enter 发送…"
+                  : "输入消息，键入 @ 可指定专职智能体协作，Enter 发送…"
             }
             onChange={setInputValue}
             onAddMention={handleAddMention}

@@ -135,7 +135,7 @@ const SubagentCard = memo(function SubagentCard({
             <RunInterruptPanel runId={runId} onRefreshRun={onRefreshParent} />
           )}
           {live && live.process.entries.length > 0 && (
-            <RunActivity state={live.process} active={active} defaultExpanded={false} />
+            <RunActivity state={live.process} active={active} interruptKind={interruptKind} defaultExpanded={false} />
           )}
           {summaryReasoning && (
             <details className="run-activity-reasoning">
