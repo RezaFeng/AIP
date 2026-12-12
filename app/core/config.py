@@ -143,11 +143,7 @@ class BaseConfig(BaseSettings):
     SENSITIVE_HEADERS: str = "authorization,cookie,set-cookie,x-api-key,x-webhook-secret,x-webhook-signature"
 
     SQLITE_DATABASE: str = "y_point.db"
-    CHECKPOINT_BACKEND: str = "sqlite"
-    CHECKPOINT_POSTGRES_DSN: str = ""
-    CHECKPOINT_SQLITE_PATH: Path = BASE_DIR / ".run-private" / "checkpoints.sqlite"
-    CHECKPOINT_POOL_MAX_SIZE: int = Field(default=0, ge=0, le=100, description="共享 Checkpointer 连接池上限，0 表示按运行并发自动推导", examples=[0, 12])
-    RUNTIME_RECURSION_LIMIT: int = Field(default=9999, ge=1, description="每次运行或恢复的 LangGraph 最大图步数，非时间限制", examples=[9999])
+    RUNTIME_RECURSION_LIMIT: int = Field(default=9999, ge=1, description="每次运行或恢复的最大步数上限，非时间限制", examples=[9999])
 
     ARTIFACT_STORAGE_DIR: str = ".run-private/artifacts"
     ARTIFACT_RETENTION_DAYS: int = 30
@@ -272,7 +268,13 @@ class BaseConfig(BaseSettings):
     AUTOMATION_MISFIRE_GRACE_SECONDS: int = Field(default=300, ge=30, le=86400, description="周期自动化停机补跑宽限窗口秒数", examples=[300])
     AUTOMATION_ONCE_MISFIRE_GRACE_SECONDS: int = Field(default=86400, ge=60, le=604800, description="一次性定时自动化停机补跑宽限窗口秒数", examples=[86400])
     AUTOMATION_MAX_CONSECUTIVE_FAILURES: int = Field(default=5, ge=1, le=50, description="自动化连续失败自动熔断暂停阈值", examples=[5])
-    AUTOMATION_WEBHOOK_MAX_BODY_BYTES: int = Field(default=256 * 1024, ge=1024, le=4 * 1024 * 1024, description="Inbound Webhook 单次请求体字节上限", examples=[262144])
+    AUTOMATION_WEBHOOK_MAX_BODY_BYTES: int = Field(
+        default=256 * 1024,
+        ge=1024,
+        le=4 * 1024 * 1024,
+        description="Inbound Webhook 单次请求体字节上限",
+        examples=[262144],
+    )
     AUTOMATION_WEBHOOK_MAX_PER_MINUTE: int = Field(default=10, ge=1, le=600, description="单条 Inbound Webhook 每分钟最大触发次数", examples=[10])
     AUTOMATION_WEBHOOK_REPLAY_WINDOW_SECONDS: int = Field(default=300, ge=30, le=3600, description="HMAC-SHA256 签名时间戳防重放窗口秒数", examples=[300])
     AUTOMATION_MAX_CONCURRENT_RUNS: int = Field(default=3, ge=1, le=32, description="fresh 模式下单条自动化允许的最大并行运行数", examples=[3])
@@ -489,9 +491,6 @@ class BaseConfig(BaseSettings):
             script_result_preview_bytes=self.SCRIPT_RESULT_PREVIEW_BYTES,
             session_allow_all=self.MCP_SESSION_ALLOW_ALL,
             force_tool_approval=self.MCP_FORCE_APPROVAL,
-            checkpoint_backend=self.CHECKPOINT_BACKEND,
-            checkpoint_postgres_dsn=self.CHECKPOINT_POSTGRES_DSN,
-            checkpoint_sqlite_path=self.CHECKPOINT_SQLITE_PATH,
             max_parallel_subagents=self.MAX_PARALLEL_SUBAGENTS,
         )
 
@@ -503,7 +502,6 @@ class BaseConfig(BaseSettings):
             lease_seconds=self.WORKER_LEASE_SECONDS,
             lease_renew_seconds=self.WORKER_LEASE_RENEW_SECONDS,
             maintenance_lease_seconds=self.WORKER_MAINTENANCE_LEASE_SECONDS,
-            checkpoint_pool_max_size=self.CHECKPOINT_POOL_MAX_SIZE,
         )
 
     def to_automation_settings(self) -> AutomationSettings:

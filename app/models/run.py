@@ -4,6 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, false
+from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.agent import AgentWorkspaceMode
@@ -127,7 +128,11 @@ class AgentRun(CustomBaseModel):
     failure_code: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="脱敏运行故障类别")
     finished_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="运行进入终态的时间")
     automation_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="触发本次运行的自动化规则 ID；空值表示交互式运行")
-    automation_approval_policy: Mapped[str | None] = mapped_column(String(24), nullable=True, comment="自动化运行提交时固定的审批策略快照（wait_approval / deny_unapproved / auto_approve）")
+    automation_approval_policy: Mapped[str | None] = mapped_column(
+        String(24),
+        nullable=True,
+        comment="自动化运行提交时固定的审批策略快照（wait_approval / deny_unapproved / auto_approve）",
+    )
 
 
 class AgentRunEvent(CustomBaseModel):
@@ -150,7 +155,11 @@ class AgentRunEvent(CustomBaseModel):
     content: Mapped[str | None] = mapped_column(Text, nullable=True, comment="可公开的模型文本增量")
     tool_call_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="服务端生成的工具调用关联 ID")
     tool_name: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="已授权工具名称")
-    details: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="公开事件的版本化结构数据（工具入参与输出均经脱敏和截断，不含明文凭据或私有思考）")
+    details: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
+        comment="公开事件的版本化结构数据（工具入参与输出均经脱敏和截断，不含明文凭据或私有思考）",
+    )
     artifact_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="已发布生成产物 ID")
 
 
@@ -240,7 +249,7 @@ class RunInterrupt(CustomBaseModel):
     run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属运行 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="中断所属用户 ID")
     checkpoint_id: Mapped[str] = mapped_column(String(128), nullable=False, comment="中断对应的检查点 ID")
-    graph_interrupt_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="LangGraph 原生中断 ID")
+    graph_interrupt_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="运行时中断关联 ID")
     ag_ui_run_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="中断恢复请求的新 AG-UI 协议运行 ID")
     kind: Mapped[str] = mapped_column(
         String(24),
@@ -318,3 +327,47 @@ class DistributedLease(CustomBaseModel):
     holder_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="当前持有租约的实例 ID")
     acquired_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, comment="租约获取时间")
     expires_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, index=True, comment="租约到期时间")
+
+
+class RunStepSnapshot(CustomBaseModel):
+    """单库 ACID 运行步骤快照表（取代双库检查点，与 AgentRun / RunInterrupt / Span 同事务提交）。"""
+
+    __table_name__ = "run_step_snapshot"
+    __table_args__ = (
+        Index("ix_yp_run_step_snapshot_thread_created_id", "thread_id", "create_time", "id"),
+        Index("ix_yp_run_step_snapshot_run_step", "run_id", "step_index"),
+        {
+            "comment": "智能体运行单库事务步骤快照表",
+        },
+    )
+
+    __enable_auto_id__ = False
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="步骤快照 ID（即检查点 ID）")
+    thread_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True, comment="所属对话或运行线程 ID")
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True, comment="所属运行 ID")
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="快照所属用户 ID")
+    parent_checkpoint_id: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="前驱步骤快照 ID")
+    node_name: Mapped[str] = mapped_column(String(32), nullable=False, comment="产出该快照的运行节点名")
+    step_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="运行内单调步骤序号")
+    messages_json: Mapped[str] = mapped_column(
+        Text().with_variant(LONGTEXT(), "mysql"),
+        nullable=False,
+        comment="Pydantic AI ModelMessagesTypeAdapter 序列化的完整消息历史 JSON",
+    )
+    state_json: Mapped[dict] = mapped_column(
+        JSON,
+        nullable=False,
+        default=dict,
+        comment="步骤运行状态快照（摘要、延迟工具、技能状态、任务清单与防死循环状态）",
+    )
+    pending_interrupt_json: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
+        comment="待恢复中断结构化载荷（非空表示运行挂起于此检查点）",
+    )
+    metadata_json: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
+        comment="步骤快照扩展元信息",
+    )

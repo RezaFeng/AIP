@@ -30,12 +30,12 @@ def _parse_otlp_headers(raw: str) -> dict[str, str]:
     return headers
 
 
-def _parse_hex_id(value: str | None) -> int:
+def _parse_hex_id(value: str | None, *, max_bits: int = 128) -> int:
     if not value:
         return 0
     try:
         parsed = int(value, 16)
-        return parsed if parsed > 0 else 0
+        return parsed if 0 < parsed < (1 << max_bits) else 0
     except ValueError:
         return 0
 
@@ -90,6 +90,10 @@ class OtelRunTraceObserver:
             logger.warning("初始化 OTLP 导出器失败，已自动降级为 Noop: {}", type(exc).__name__)
             self._processor = None
 
+    @property
+    def is_enabled(self) -> bool:
+        return self._processor is not None
+
     def _export_readable_span(
         self,
         *,
@@ -105,8 +109,8 @@ class OtelRunTraceObserver:
     ) -> None:
         if self._processor is None or self._readable_span_cls is None or self._span_context_cls is None:
             return
-        trace_id_int = _parse_hex_id(trace_id)
-        span_id_int = _parse_hex_id(span_id)
+        trace_id_int = _parse_hex_id(trace_id, max_bits=128)
+        span_id_int = _parse_hex_id(span_id, max_bits=64)
         if trace_id_int <= 0 or span_id_int <= 0:
             return
         sampled = self._trace_flags_cls(self._trace_flags_cls.SAMPLED)
@@ -116,12 +120,12 @@ class OtelRunTraceObserver:
             is_remote=False,
             trace_flags=sampled,
         )
-        parent_id_int = _parse_hex_id(parent_span_id)
+        parent_id_int = _parse_hex_id(parent_span_id, max_bits=64)
         parent_ctx = (
             self._span_context_cls(
                 trace_id=trace_id_int,
                 span_id=parent_id_int,
-                is_remote=False,
+                is_remote=True,
                 trace_flags=sampled,
             )
             if parent_id_int > 0
@@ -161,11 +165,11 @@ class OtelRunTraceObserver:
             return
         started = self._active_starts.pop(span.id, None)
         try:
-            trace_id = started.trace_id if started is not None else span.trace_id
-            span_id = started.span_id if started is not None else span.span_id
+            trace_id = (started.trace_id or span.trace_id) if started is not None else span.trace_id
+            span_id = (started.span_id or span.span_id) if started is not None else span.span_id
             if not trace_id or not span_id:
                 return
-            parent_span_id = started.parent_span_id if started is not None else span.parent_span_id
+            parent_span_id = (started.parent_span_id or span.parent_span_id) if started is not None else span.parent_span_id
             span_kind = started.span_kind if started is not None else (span.span_kind or "")
             name = started.name if started is not None else (span.name or span_kind or "span")
             start_ms = started.started_at_ms if started is not None else (span.started_at_ms or span.ended_at_ms or 0)

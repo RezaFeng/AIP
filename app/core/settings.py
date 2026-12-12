@@ -101,9 +101,6 @@ class RunRuntimeSettings:
     script_result_preview_bytes: int = 32768
     session_allow_all: bool = True
     force_tool_approval: bool = False
-    checkpoint_backend: str = "sqlite"
-    checkpoint_postgres_dsn: str = ""
-    checkpoint_sqlite_path: Path = BASE_DIR / ".run-private" / "checkpoints.sqlite"
     max_parallel_subagents: int = 4
 
     @property
@@ -120,12 +117,6 @@ class WorkerSettings:
     lease_seconds: int = 30
     lease_renew_seconds: float = 10.0
     maintenance_lease_seconds: int = 30
-    checkpoint_pool_max_size: int = 0
-
-    def effective_checkpoint_pool_max_size(self) -> int:
-        if self.checkpoint_pool_max_size > 0:
-            return self.checkpoint_pool_max_size
-        return min(max(self.run_concurrency, 4), 20)
 
 
 @dataclass(frozen=True, slots=True)

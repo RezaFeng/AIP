@@ -17,6 +17,7 @@ from app.models.run import (
     DistributedLease,
     RunArtifactRead,
     RunInterrupt,
+    RunStepSnapshot,
     RunWorkerHeartbeat,
 )
 from app.models.session import AgentSession
@@ -58,6 +59,7 @@ __all__ = [
     "RunInterrupt",
     "RunMcpTool",
     "RunSkill",
+    "RunStepSnapshot",
     "RunTool",
     "RunWorkerHeartbeat",
     "Skill",
