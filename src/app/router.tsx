@@ -37,7 +37,16 @@ export const router = createBrowserRouter([
           { path: ':agentId/:sessionId', element: null },
         ],
       },
-      { path: 'automation', element: <PendingPage title="自动任务" /> },
+      {
+        path: 'automation',
+        lazy: async () => ({
+          Component: (await import('@/features/automations/AutomationsPage')).AutomationsPage,
+        }),
+        children: [
+          { index: true, element: null },
+          { path: ':automationId', element: null },
+        ],
+      },
       {
         path: 'extensions/:tab?',
         lazy: async () => ({

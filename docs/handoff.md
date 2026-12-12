@@ -1,8 +1,18 @@
-# 交接记录（2026-12-12 更新）
+# 交接记录（2026-12-13 更新）
 
 南枢前端（`nashu-aip`）对接 y-point 后端。决策与术语见 `GLOSSARY.md`、`docs/adr/`、`docs/backlog.md`。
 
-## 〇、当前状态（2026-12-12：对话页多智能体编排与协作成员工作区）
+## 〇、当前状态（2026-12-13：自动任务页面功能）
+
+已完成高度解耦的自动任务模块（对接 Pencil `03.01`~`03.03` 与 y-point v2 `/api/v2/automations/*` 全部接口，已通过 `prettier` / `typecheck` / `lint` / `build` 与 Playwright 契约/全态视觉 E2E 校验，**待用户验收**）：
+
+- **独立 API 与自治模块**：新增 `src/api/automations.ts`（封装列表/详情/新建/更新/暂停/恢复/删除/手动试跑/运行记录/日程预览/Webhook 密钥轮换/常驻授权撤销/站内收件箱与已读接口，严格区分 `automation.version` 与 `standing_grants.version` 乐观锁头及 `Idempotency-Key`）及 `src/features/automations/*`；仅修改 `src/app/router.tsx` 接入 `/automation` 与 `/automation/:automationId`，不触碰对话、拓展、模型管理、外壳与样式模块。
+- **主从分栏与完整治理交互**：桌面端左侧 `任务列表` / `运行收件箱` 双页签 + 状态/触发类型/关键词筛选，点击任务右侧并排停靠详情面板（窄屏自动切换 `Sheet` 抽屉）；规则页支持 `cron`（每天/工作日/每周/每月/自定义 Cron）、`interval`、`once`、`webhook` 四类触发器、`POST /automations/schedule-preview` 实时中文预览、目标 AI员工与模型覆写、执行位置（`fresh`/`reuse`）、无人值守审批策略、一次性 Webhook 密钥弹窗与轮换、常驻免审批工具逐项/全部撤销，以及熔断/AI员工删除/待审批异常提示；原型中后端暂未支持的“关联个人项目 / 关联协作空间”以禁用态 + `暂未开放` 占位；运行记录与收件箱支持自动轮询、单条/全部已读及直达 `/chat/:sessionId` 审批或查看结果。
+- **回归脚本**：`/tmp/pw/automations-e2e.mjs`（覆盖全部契约断言、乐观锁/幂等头、0 控制台报错与 1440px/390px 截图验收；本机运行中的 Docker y-point 管理员密码与文档默认测试账号不同，故以同构 v2 状态机契约验收，待用户使用本机账号登录实测联调）。
+
+---
+
+### 2026-12-12：对话页多智能体编排与协作成员工作区
 
 已完成对话页多智能体编排可视化与交互功能（全部通过 `prettier` / `typecheck` / `lint` / `build` 与 Playwright E2E 验证，**待用户验收**）：
 
