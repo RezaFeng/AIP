@@ -9,7 +9,7 @@ from uuid import uuid4
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 import pytest
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.custom_exception import CustomException
 from app.core.enums.observability import SpanKind, SpanStatus
@@ -39,6 +39,7 @@ from app.services.observability.recorder import (
 )
 from app.services.observability.spec import (
     REDACTED_PLACEHOLDER,
+    anonymize_global_tool_name,
     build_otel_span_attributes,
     format_sanitized_jsonl_line,
     percentile_ms,
@@ -46,6 +47,7 @@ from app.services.observability.spec import (
     safe_rate,
 )
 from app.services.runs.hooks import (
+    TraceSpanBatchCheckpoint,
     TraceSpanEnd,
     TraceSpanStart,
     emit_span_end,
@@ -55,43 +57,63 @@ from app.services.runs.hooks import (
     new_trace_id,
     now_ms,
     register_run_trace_observer,
+    run_root_span_id,
+    run_span_record_id,
     unregister_run_trace_observer,
 )
 from app.services.runs.lifecycle import create_run
 from app.services.sessions.service import fork_run_step_to_session
+from tests.support.v2 import create_test_sqlite_engine
 
 
 async def _make_session_factory(tmp_path: Path) -> tuple[async_sessionmaker, object]:
     db_file = tmp_path / "obs_test.sqlite"
-    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+    engine = create_test_sqlite_engine(db_file)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     return async_sessionmaker(engine, expire_on_commit=False), engine
 
 
 def test_spec_redaction_and_metrics() -> None:
+    long_text = "A" * 3000
     payload = {
         "authorization": "Bearer super-secret-jwt-token",
         "api_key": "sk-1234567890abcdef1234",
+        "apiKey": "camel-secret-value",
+        "private-key": "kebab-secret-value",
         "input_tokens": 120,
         "total_tokens": 250,
+        "tokens_before": 98000,
+        "tokens_after": 24000,
+        "trigger_tokens": 90000,
         "note": "use Bearer abcdefgh12345678 and sk-abcdefghijklmnop",
+        "json_blob": json.dumps({"nestedSecret": "top-secret-val", "ok": 1}),
         "nested": {"password": "p@ss", "ok": "hello"},
+        "long_body": long_text,
     }
     redacted = redact_observability_value(payload)
     assert redacted["authorization"] == REDACTED_PLACEHOLDER
     assert redacted["api_key"] == REDACTED_PLACEHOLDER
+    assert redacted["apiKey"] == REDACTED_PLACEHOLDER
+    assert redacted["private-key"] == REDACTED_PLACEHOLDER
     assert redacted["input_tokens"] == 120
     assert redacted["total_tokens"] == 250
+    assert redacted["tokens_before"] == 98000
+    assert redacted["tokens_after"] == 24000
+    assert redacted["trigger_tokens"] == 90000
     assert "abcdefgh12345678" not in redacted["note"]
     assert "sk-abcdefghijklmnop" not in redacted["note"]
+    assert "top-secret-val" not in redacted["json_blob"]
     assert redacted["nested"]["password"] == REDACTED_PLACEHOLDER
     assert redacted["nested"]["ok"] == "hello"
 
+    # JSONL 导出必须无截断保留完整正文，同时彻底脱敏凭据
     line = format_sanitized_jsonl_line(payload)
     parsed = json.loads(line)
     assert parsed["api_key"] == REDACTED_PLACEHOLDER
     assert parsed["total_tokens"] == 250
+    assert parsed["tokens_before"] == 98000
+    assert parsed["long_body"] == long_text
 
     assert percentile_ms([], 95) is None
     assert percentile_ms([100], 95) == 100.0
@@ -101,8 +123,9 @@ def test_spec_redaction_and_metrics() -> None:
     assert safe_rate(1, 4) == 0.25
 
 
-def test_spec_otel_attributes_capture_content_toggle() -> None:
+def test_spec_otel_attributes_and_global_tool_anonymization() -> None:
     span_data = {
+        "trace_id": "0af7651916cd43dd8448eb211c80319c",
         "span_kind": SpanKind.MODEL.value,
         "name": "model.step.1",
         "run_id": "run-1",
@@ -116,30 +139,37 @@ def test_spec_otel_attributes_capture_content_toggle() -> None:
         "total_tokens": 150,
         "ttft_ms": 180,
         "attributes": {
-            "prompt": "secret user prompt",
+            "action_summary": "sensitive preview skipped in OTel",
             "api_key": "sk-secret1234567890",
             "finish_reason": "stop",
         },
     }
-    no_content = build_otel_span_attributes(span_data, capture_content=False)
-    assert no_content["gen_ai.operation.name"] == "chat"
-    assert no_content["openinference.span.kind"] == "LLM"
-    assert no_content["gen_ai.usage.input_tokens"] == 100
-    assert no_content["gen_ai.usage.cache_read.input_tokens"] == 20
-    assert no_content["gen_ai.usage.reasoning_tokens"] == 10
-    assert no_content["ypoint.attr.finish_reason"] == "stop"
-    assert "ypoint.attr.prompt" not in no_content
-    assert "ypoint.attr.api_key" not in no_content
+    attrs = build_otel_span_attributes(span_data)
+    assert attrs["gen_ai.system"] == "y-point"
+    assert attrs["ypoint.trace_id"] == "0af7651916cd43dd8448eb211c80319c"
+    assert attrs["gen_ai.operation.name"] == "chat"
+    assert attrs["openinference.span.kind"] == "LLM"
+    assert attrs["gen_ai.usage.input_tokens"] == 100
+    assert attrs["gen_ai.usage.cache_read.input_tokens"] == 20
+    assert attrs["gen_ai.usage.reasoning_tokens"] == 10
+    assert attrs["ypoint.attr.finish_reason"] == "stop"
+    assert "ypoint.attr.action_summary" not in attrs
+    assert "ypoint.attr.api_key" not in attrs
 
-    with_content = build_otel_span_attributes(span_data, capture_content=True)
-    assert with_content["ypoint.attr.prompt"] == "secret user prompt"
+    guard_attrs = build_otel_span_attributes({"span_kind": SpanKind.GUARD.value, "name": "guard.doom_loop"})
+    assert "gen_ai.system" not in guard_attrs
+
+    assert anonymize_global_tool_name("execute_python", "tool") == "execute_python"
+    assert anonymize_global_tool_name("mcp__corp_crm__query", "mcp") == "mcp_tool"
+    assert anonymize_global_tool_name("skill__finance_audit", "skill") == "skill_tool"
+    assert anonymize_global_tool_name("my_private_script", "tool") == "custom_script"
 
 
 def test_db_observer_persistence_fail_open_and_prune(tmp_path: Path) -> None:
     async def scenario() -> None:
         sessions, engine = await _make_session_factory(tmp_path)
         try:
-            observer = DbRunTraceObserver(sessions, enabled=True)
+            observer = DbRunTraceObserver(sessions)
             rec_id = str(uuid4())
             trace_id = new_trace_id()
             span_id = new_span_id()
@@ -173,15 +203,49 @@ def test_db_observer_persistence_fail_open_and_prune(tmp_path: Path) -> None:
                     attributes={"finish_reason": "error"},
                 )
             )
-            # Checkpoint-only follow-up update must NOT overwrite status=error
-            await observer.on_span_end(
-                TraceSpanEnd(
-                    id=rec_id,
+            # Batch checkpoint backfill must NOT overwrite status=error
+            await observer.on_spans_checkpointed(
+                TraceSpanBatchCheckpoint(
                     run_id="run-obs-1",
+                    span_record_ids=(rec_id,),
                     checkpoint_id="cp-step-1",
-                    forkable=True,
+                    forkable_ids=frozenset({rec_id}),
                 )
             )
+
+            # Resumable RUN span upsert preserves original started_at_ms
+            root_rec_id = run_span_record_id("run-obs-1")
+            root_sid = run_root_span_id("run-obs-1")
+            await observer.on_span_start(
+                TraceSpanStart(
+                    id=root_rec_id,
+                    trace_id=trace_id,
+                    span_id=root_sid,
+                    run_id="run-obs-1",
+                    owner_id=1,
+                    span_kind=SpanKind.RUN.value,
+                    name="agent.run",
+                    started_at_ms=started - 100,
+                )
+            )
+            await observer.on_span_start(
+                TraceSpanStart(
+                    id=root_rec_id,
+                    trace_id=trace_id,
+                    span_id=root_sid,
+                    run_id="run-obs-1",
+                    owner_id=1,
+                    span_kind=SpanKind.RUN.value,
+                    name="agent.run",
+                    started_at_ms=started + 1000,
+                    attributes={"resume": True},
+                )
+            )
+            async with sessions() as db:
+                root_row = await db.get(AgentRunSpan, root_rec_id)
+                assert root_row is not None
+                assert root_row.started_at_ms == started - 100
+                assert (root_row.attributes or {}).get("resume") is True
 
             async with sessions() as db:
                 row = await db.get(AgentRunSpan, rec_id)
@@ -224,6 +288,12 @@ def test_db_observer_persistence_fail_open_and_prune(tmp_path: Path) -> None:
                 async def on_span_end(self, span: TraceSpanEnd) -> None:
                     raise RuntimeError("boom end")
 
+                async def on_instant_span(self, span: TraceSpanStart, *, status: str, failure_code: str | None = None) -> None:
+                    raise RuntimeError("boom instant")
+
+                async def on_spans_checkpointed(self, batch: TraceSpanBatchCheckpoint) -> None:
+                    raise RuntimeError("boom checkpointed")
+
                 async def flush(self) -> None:
                     raise RuntimeError("boom flush")
 
@@ -263,7 +333,6 @@ def test_otel_observer_noop_and_plugin_registration(tmp_path: Path) -> None:
         sessions, engine = await _make_session_factory(tmp_path)
         try:
             obs = OtelRunTraceObserver(ObservabilitySettings(enabled=True, otlp_endpoint=""))
-            assert obs.is_enabled is False
             await obs.on_span_start(
                 TraceSpanStart(
                     id=str(uuid4()),
@@ -280,6 +349,52 @@ def test_otel_observer_noop_and_plugin_registration(tmp_path: Path) -> None:
                 TraceSpanEnd(id=str(uuid4()), run_id="r1", status=SpanStatus.OK.value, ended_at_ms=now_ms())
             )
             await obs.flush()
+
+            # Verify explicit W3C SpanContext + cross-process TraceSpanEnd reconstruction
+            exported: list[dict] = []
+
+            class _FakeProcessor:
+                def on_end(self, span) -> None:
+                    exported.append(span)
+
+                def force_flush(self) -> bool:
+                    return True
+
+                def shutdown(self) -> None:
+                    return None
+
+            class _FakeTraceFlags(int):
+                SAMPLED = 1
+
+            obs._processor = _FakeProcessor()
+            obs._readable_span_cls = lambda **kwargs: kwargs
+            obs._span_context_cls = lambda **kwargs: kwargs
+            obs._trace_flags_cls = _FakeTraceFlags
+            obs._span_kind_internal = "INTERNAL"
+            obs._status_cls = lambda code, desc=None: {"code": code, "desc": desc}
+            obs._status_code_cls = type("_SC", (), {"OK": "OK", "ERROR": "ERROR", "UNSET": "UNSET"})
+
+            tid = "0af7651916cd43dd8448eb211c80319c"
+            sid = "b7ad6b7169203331"
+            psid = "1111111111111111"
+            await obs.on_span_end(
+                TraceSpanEnd(
+                    id="cross-proc-interrupt",
+                    run_id="run-1",
+                    status=SpanStatus.OK.value,
+                    started_at_ms=1000,
+                    ended_at_ms=1500,
+                    trace_id=tid,
+                    span_id=sid,
+                    parent_span_id=psid,
+                    span_kind=SpanKind.INTERRUPT.value,
+                    name="interrupt.tool_approval",
+                )
+            )
+            assert len(exported) == 1
+            assert exported[0]["context"]["trace_id"] == int(tid, 16)
+            assert exported[0]["context"]["span_id"] == int(sid, 16)
+            assert exported[0]["parent"]["span_id"] == int(psid, 16)
 
             register_observability_plugins(sessions, settings=ObservabilitySettings(enabled=True))
             register_observability_plugins(sessions, settings=ObservabilitySettings(enabled=False))
@@ -321,7 +436,7 @@ def test_fork_checkpoint_state_intermediate_and_step_fork(tmp_path: Path) -> Non
                     "configurable": {"thread_id": source_thread_id},
                     "metadata": {"run_id": source_run_id},
                 }
-                # Seed step 1: user message + AI answer + tool result + trailing incomplete AI tool call
+                # Seed step 1: user message + AI answer + mixed control+action tool calls with only control answered
                 updated = await graph.aupdate_state(
                     cfg,
                     {
@@ -330,8 +445,12 @@ def test_fork_checkpoint_state_intermediate_and_step_fork(tmp_path: Path) -> Non
                             AIMessage(content="First step summary"),
                             AIMessage(
                                 content="",
-                                tool_calls=[{"id": "call_1", "name": "calc", "args": {"x": 1}}],
+                                tool_calls=[
+                                    {"id": "call_ctrl", "name": "update_task_list", "args": {}},
+                                    {"id": "call_act", "name": "calc", "args": {"x": 1}},
+                                ],
                             ),
+                            ToolMessage(content="tasks updated", tool_call_id="call_ctrl", name="update_task_list"),
                         ],
                         "summary": "prior summary",
                         "active_skill_state": {"run_id": source_run_id, "allowed_tools": None},

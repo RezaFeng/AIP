@@ -11,10 +11,8 @@ class AgentRunSpan(CustomBaseModel):
     __table_name__ = "agent_run_span"
     __table_args__ = (
         Index("ix_yp_run_span_run_started", "run_id", "started_at_ms"),
-        Index("ix_yp_run_span_trace_started", "trace_id", "started_at_ms"),
-        Index("ix_yp_run_span_owner_kind_started", "owner_id", "span_kind", "started_at_ms"),
-        Index("ix_yp_run_span_kind_started", "span_kind", "started_at_ms"),
-        Index("ix_yp_run_span_run_checkpoint", "run_id", "checkpoint_id"),
+        Index("ix_yp_run_span_owner_started", "owner_id", "started_at_ms"),
+        Index("ix_yp_run_span_started", "started_at_ms"),
         {
             "comment": "智能体运行追踪 Span 表",
         },

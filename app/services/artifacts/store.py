@@ -738,6 +738,65 @@ async def list_run_generated_artifacts(
     return [_serialize_artifact_detail(detail) for detail in details]
 
 
+async def list_runs_trajectory_artifacts(
+    db: AsyncSession,
+    run_ids: Sequence[str],
+    owner_id: int,
+    *,
+    producer_names: Mapping[str, str | None] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """批量加载多条运行的可观测性轨迹产物（单次查询，保留 visibility/tool_result/producer_name）。"""
+    unique_ids = list(dict.fromkeys(rid for rid in run_ids if rid))
+    if not unique_ids:
+        return {}
+    now = shanghai_now(naive=True)
+    rows = list(
+        (
+            await db.scalars(
+                select(Artifact)
+                .where(
+                    Artifact.run_id.in_(unique_ids),
+                    Artifact.owner_id == owner_id,
+                    Artifact.source == ArtifactOrigin.GENERATED,
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.status == 1,
+                    Artifact.is_deleted == 0,
+                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+                )
+                .order_by(Artifact.create_time, Artifact.id)
+            )
+        ).all()
+    )
+    if not rows:
+        return {}
+    allowed_ids = await filter_accessible_artifacts(
+        db,
+        owner_id,
+        rows,
+        check_run=False,
+        check_result_source=True,
+        check_validity=False,
+    )
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in rows:
+        if item.id not in allowed_ids or item.run_id is None:
+            continue
+        rid = str(item.run_id)
+        grouped.setdefault(rid, []).append(
+            {
+                "artifact_id": str(item.id),
+                "filename": str(item.filename or ""),
+                "media_type": item.media_type,
+                "byte_size": int(item.byte_size) if item.byte_size is not None else None,
+                "run_id": rid,
+                "visibility": item.visibility,
+                "tool_result": dict(item.tool_result) if isinstance(item.tool_result, dict) else None,
+                "producer_name": producer_names.get(rid) if producer_names is not None else None,
+            }
+        )
+    return grouped
+
+
 async def read_artifact_detail(db: AsyncSession, artifact_id: str, owner_id: int) -> dict[str, Any]:
     try:
         detail = await get_artifact_detail(db, artifact_id, owner_id)

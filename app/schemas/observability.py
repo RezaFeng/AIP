@@ -3,15 +3,16 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
+from app.core.enums.artifact import ArtifactVisibility
+from app.core.enums.observability import SpanStatus
+from app.core.enums.run import RunState, RunTriggerSource
 from app.core.http import UtcDatetime
 
 
 class TraceSummaryOut(BaseModel):
     """单次智能体运行追踪概要。"""
-
-    model_config = ConfigDict(from_attributes=True)
 
     run_id: str = Field(description="运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     trace_id: str | None = Field(default=None, description="W3C 分布式追踪 Trace ID", examples=["0af7651916cd43dd8448eb211c80319c"])
@@ -22,8 +23,8 @@ class TraceSummaryOut(BaseModel):
     display_name: str | None = Field(default=None, description="运行时展示名称（如子代理角色名）", examples=[None])
     parent_run_id: str | None = Field(default=None, description="父运行 ID，主运行为空", examples=[None])
     automation_id: str | None = Field(default=None, description="触发本次运行的自动化规则 ID", examples=[None])
-    trigger_source: str = Field(description="运行发起源（user/delegation/user_direct/automation）", examples=["user"])
-    state: str = Field(description="运行当前状态", examples=["completed"])
+    trigger_source: RunTriggerSource = Field(description="运行发起源（user/delegation/user_direct）", examples=["user"])
+    state: RunState = Field(description="运行当前状态", examples=["completed"])
     failure_code: str | None = Field(default=None, description="脱敏故障类别编码", examples=[None])
     model_id: int | None = Field(default=None, description="使用的模型目录 ID", examples=[1])
     model_name: str | None = Field(default=None, description="使用的模型展示名称", examples=["Qwen3"])
@@ -40,7 +41,6 @@ class TraceSummaryOut(BaseModel):
     reasoning_tokens: int | None = Field(default=None, ge=0, description="累计推理思考 Token 数", examples=[128])
     total_tokens: int | None = Field(default=None, ge=0, description="累计总 Token 数", examples=[1650])
     has_interrupts: bool = Field(default=False, description="本次运行是否触发过人工中断或审批", examples=[False])
-    event_seq: int = Field(default=0, ge=0, description="最新运行事件序号", examples=[18])
     create_time: UtcDatetime = Field(description="运行创建时间（UTC）", examples=["2026-12-11T10:00:00Z"])
 
 
@@ -56,8 +56,6 @@ class TraceListPageOut(BaseModel):
 class SpanOut(BaseModel):
     """单个追踪 Span 节点详情。"""
 
-    model_config = ConfigDict(from_attributes=True)
-
     id: str = Field(description="Span 记录主键 ID", examples=["770e8400-e29b-41d4-a716-446655440000"])
     trace_id: str = Field(description="W3C 分布式追踪 Trace ID", examples=["0af7651916cd43dd8448eb211c80319c"])
     span_id: str = Field(description="W3C Span ID", examples=["b7ad6b7169203331"])
@@ -67,7 +65,7 @@ class SpanOut(BaseModel):
     span_kind: str = Field(description="Span 语义类别（run/model/tool/compaction/guard/interrupt/subagent）", examples=["model"])
     name: str = Field(description="Span 展示名称", examples=["model.step.1"])
     step_index: int | None = Field(default=None, description="图执行步骤序号", examples=[1])
-    status: str = Field(description="Span 执行状态（running/ok/error/cancelled/interrupted）", examples=["ok"])
+    status: SpanStatus = Field(description="Span 执行状态（running/ok/error/cancelled/interrupted）", examples=["ok"])
     failure_code: str | None = Field(default=None, description="脱敏故障类别编码", examples=[None])
     started_at_ms: int = Field(description="开始时间戳（毫秒）", examples=[1765447200000])
     ended_at_ms: int | None = Field(default=None, description="结束时间戳（毫秒）", examples=[1765447201200])
@@ -85,8 +83,6 @@ class SpanOut(BaseModel):
     call_kind: str | None = Field(default=None, description="调用资源类型（tool/mcp/skill/plan）", examples=[None])
     checkpoint_id: str | None = Field(default=None, description="关联检查点 ID", examples=["cp-step-1"])
     forkable: bool = Field(default=False, description="该步骤是否允许分叉回放", examples=[True])
-    start_event_seq: int | None = Field(default=None, description="关联运行事件起始序号", examples=[1])
-    end_event_seq: int | None = Field(default=None, description="关联运行事件结束序号", examples=[5])
     attributes: dict[str, Any] | None = Field(default=None, description="脱敏扩展属性载荷", examples=[{"step": 1}])
 
 
@@ -105,8 +101,10 @@ class TrajectoryArtifactOut(BaseModel):
     filename: str = Field(description="产物文件名", examples=["analysis.csv"])
     media_type: str | None = Field(default=None, description="媒体类型", examples=["text/csv"])
     byte_size: int | None = Field(default=None, ge=0, description="文件字节数", examples=[2048])
-    available: bool = Field(default=True, description="产物当前是否可访问", examples=[True])
     run_id: str = Field(description="生成该产物的运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    visibility: ArtifactVisibility = Field(default=ArtifactVisibility.DELIVERABLE, description="产物可见性（deliverable 交付物或 internal 内部产物）", examples=["deliverable"])
+    tool_result: dict[str, Any] | None = Field(default=None, description="工具溢出结果元数据（非工具结果产物为空）", examples=[None])
+    producer_name: str | None = Field(default=None, description="产物来源执行者名称（如委派子代理名称）", examples=[None])
 
 
 class TrajectoryInterruptOut(BaseModel):
@@ -148,8 +146,7 @@ class RunTrajectoryOut(BaseModel):
     subagents: list[SubagentTrajectoryOut] = Field(default_factory=list, description="关联委派子代理轨迹列表", examples=[[]])
     interrupts: list[TrajectoryInterruptOut] = Field(default_factory=list, description="关联人工中断与审批列表", examples=[[]])
     artifacts: list[TrajectoryArtifactOut] = Field(default_factory=list, description="主运行生成的产物列表", examples=[[]])
-    can_export: bool = Field(default=True, description="是否允许导出脱敏 JSONL 轨迹", examples=[True])
-    can_fork_run: bool = Field(default=False, description="是否允许从该运行终态检查点直接分叉会话", examples=[True])
+    can_fork_run: bool = Field(default=False, description="是否允许从该运行或其可分叉步骤创建新会话", examples=[True])
 
 
 class TrajectoryEvalSampleOut(BaseModel):
@@ -178,6 +175,7 @@ class ModelMetricRowOut(BaseModel):
     model_id: int | None = Field(default=None, description="模型目录 ID", examples=[1])
     model_name: str = Field(description="模型展示名称", examples=["Qwen3"])
     call_count: int = Field(default=0, ge=0, description="模型调用总次数", examples=[64])
+    input_tokens: int = Field(default=0, ge=0, description="模型累计输入 Token 数", examples=[68000])
     total_tokens: int = Field(default=0, ge=0, description="模型累计总 Token 数", examples=[92000])
     cached_input_tokens: int = Field(default=0, ge=0, description="模型累计缓存命中输入 Token 数", examples=[31000])
     avg_ttft_ms: float | None = Field(default=None, ge=0, description="平均首字延迟（毫秒）", examples=[380.2])

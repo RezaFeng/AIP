@@ -889,10 +889,16 @@ def test_observability_stays_pure_and_encapsulated() -> None:
     assert not subdirs, f"app/services/observability/ 禁止子目录: {subdirs}"
     _assert_empty_init(obs_dir / "__init__.py")
     files = {p.name for p in obs_dir.glob("*.py")}
-    allowed = {"__init__.py", "spec.py", "recorder.py", "otel.py", "replay.py", "metrics.py"}
-    required = {"__init__.py", "spec.py", "recorder.py", "otel.py"}
-    assert required <= files, f"app/services/observability/ 缺少核心模块: {required - files}"
-    assert files <= allowed, f"app/services/observability/ 存在未登记模块: {files - allowed}"
+    expected = {"__init__.py", "spec.py", "recorder.py", "otel.py", "replay.py", "metrics.py"}
+    assert files == expected, f"app/services/observability/ 模块集合漂移: actual={sorted(files)} expected={sorted(expected)}"
+
+    redaction_path = APP_ROOT / "core" / "redaction.py"
+    redaction_hits = [
+        f"app/core/redaction.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(redaction_path)
+        if mod.startswith("app.") or mod.split(".")[0] not in {"collections", "json", "re", "typing"}
+    ]
+    assert not redaction_hits, "app/core/redaction.py 必须保持纯标准库实现:\n" + "\n".join(redaction_hits)
 
     spec_path = obs_dir / "spec.py"
     spec_forbidden = ("sqlalchemy", "app.models", "app.services")

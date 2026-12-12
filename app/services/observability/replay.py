@@ -1,15 +1,18 @@
 # -*- coding: utf-8 -*-
 """可观测性端到端轨迹回放、脱敏 JSONL 导出、步骤级检查点分叉与评测样本提取服务。"""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
 
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.common import MessageRole
+from app.core.enums.observability import SpanStatus
 from app.core.enums.run import RunState
+from app.core.redaction import redact_value
 from app.core.settings import RunRuntimeSettings
 from app.models.base import shanghai_datetime
 from app.models.observability import AgentRunSpan
@@ -25,9 +28,10 @@ from app.schemas.observability import (
     TrajectoryFrameOut,
     TrajectoryInterruptOut,
 )
-from app.services.artifacts.store import list_run_generated_artifacts
+from app.services.artifacts.store import list_runs_trajectory_artifacts
 from app.services.observability.metrics import build_trace_summaries
-from app.services.observability.spec import format_sanitized_jsonl_line, redact_observability_value
+from app.services.observability.spec import REDACTED_PLACEHOLDER, format_sanitized_jsonl_line, redact_observability_value
+from app.services.runs.lifecycle import TERMINAL_STATES, list_child_runs
 from app.services.runs.streaming.ag_ui import load_projection
 from app.services.runs.streaming.sse import can_read_run, get_authorized_run
 from app.services.sessions.service import fork_run_step_to_session
@@ -45,12 +49,17 @@ def _datetime_to_ms(value: datetime | None) -> int:
 async def _load_run_frames(db: AsyncSession, run: AgentRun, *, fallback_ts_ms: int) -> list[TrajectoryFrameOut]:
     _, raw_frames = await load_projection(db, run)
     result: list[TrajectoryFrameOut] = []
+    last_ts = max(0, fallback_ts_ms)
     for item in raw_frames:
         event = item.get("event") if isinstance(item, dict) else {}
         if not isinstance(event, dict):
             event = {}
         raw_ts = event.get("timestamp")
-        ts_ms = int(raw_ts) if isinstance(raw_ts, (int, float)) and raw_ts > 0 else fallback_ts_ms
+        ts_ms = int(raw_ts) if isinstance(raw_ts, (int, float)) and raw_ts > 0 else last_ts
+        if ts_ms < last_ts:
+            ts_ms = last_ts
+        else:
+            last_ts = ts_ms
         result.append(
             TrajectoryFrameOut(
                 sequence=int(item.get("sequence", len(result) + 1)),
@@ -61,32 +70,8 @@ async def _load_run_frames(db: AsyncSession, run: AgentRun, *, fallback_ts_ms: i
     return result
 
 
-async def _load_run_artifacts(db: AsyncSession, run_id: str, actor_id: int) -> list[TrajectoryArtifactOut]:
-    try:
-        raw_items = await list_run_generated_artifacts(db, run_id, actor_id)
-    except CustomException:
-        return []
-    artifacts: list[TrajectoryArtifactOut] = []
-    for item in raw_items:
-        artifacts.append(
-            TrajectoryArtifactOut(
-                artifact_id=str(item["id"]),
-                filename=str(item.get("filename") or ""),
-                media_type=item.get("media_type"),
-                byte_size=int(item["byte_size"]) if item.get("byte_size") is not None else None,
-                available=True,
-                run_id=str(item.get("run_id") or run_id),
-            )
-        )
-    return artifacts
-
-
 def _span_to_out(span: AgentRunSpan) -> SpanOut:
-    sanitized_attrs = (
-        redact_observability_value(span.attributes)
-        if isinstance(span.attributes, dict)
-        else None
-    )
+    # attributes 已在 recorder.py 写入落库前完成脱敏，此处直接信任库内数据不再二次深拷贝脱敏
     return SpanOut(
         id=span.id,
         trace_id=span.trace_id,
@@ -97,7 +82,7 @@ def _span_to_out(span: AgentRunSpan) -> SpanOut:
         span_kind=str(span.span_kind),
         name=span.name,
         step_index=span.step_index,
-        status=str(span.status),
+        status=SpanStatus(span.status),
         failure_code=span.failure_code,
         started_at_ms=int(span.started_at_ms),
         ended_at_ms=int(span.ended_at_ms) if span.ended_at_ms is not None else None,
@@ -115,9 +100,7 @@ def _span_to_out(span: AgentRunSpan) -> SpanOut:
         call_kind=span.call_kind,
         checkpoint_id=span.checkpoint_id,
         forkable=bool(span.forkable),
-        start_event_seq=span.start_event_seq,
-        end_event_seq=span.end_event_seq,
-        attributes=sanitized_attrs if isinstance(sanitized_attrs, dict) else None,
+        attributes=span.attributes if isinstance(span.attributes, dict) else None,
     )
 
 
@@ -126,6 +109,7 @@ def _compute_timeline_bounds(
     spans: Sequence[SpanOut],
     frames: Sequence[TrajectoryFrameOut],
     subagents: Sequence[SubagentTrajectoryOut],
+    interrupts: Sequence[TrajectoryInterruptOut],
 ) -> tuple[int, int]:
     timestamps: list[int] = []
     for sp in spans:
@@ -142,6 +126,14 @@ def _compute_timeline_bounds(
         for frame in sub.frames:
             if frame.ts_ms > 0:
                 timestamps.append(frame.ts_ms)
+    for intr in interrupts:
+        created_ms = _datetime_to_ms(intr.created_at)
+        if created_ms > 0:
+            timestamps.append(created_ms)
+        if intr.resolved_at is not None:
+            resolved_ms = _datetime_to_ms(intr.resolved_at)
+            if resolved_ms > 0:
+                timestamps.append(resolved_ms)
 
     if not timestamps:
         start_ms = _datetime_to_ms(run.create_time)
@@ -164,82 +156,71 @@ def _suggest_expected_contains(reference_answer: str | None) -> str | None:
     return cleaned_all[:80] if cleaned_all else None
 
 
-async def load_run_trajectory(
+async def _load_trajectory_core(
     db: AsyncSession,
     run_id: str,
     actor_id: int,
     *,
     include_subagents: bool = True,
-    run_settings: RunRuntimeSettings | None = None,
-) -> RunTrajectoryOut:
-    """加载单次运行的完整端到端轨迹（严格仅限所有者，严禁管理员越权）。"""
-    del run_settings
+    include_artifacts: bool = True,
+    truncate_system_prompt: bool = True,
+) -> tuple[
+    AgentRun,
+    list[AgentRun],
+    dict[str, object],
+    list[SpanOut],
+    list[TrajectoryFrameOut],
+    list[SubagentTrajectoryOut],
+    list[TrajectoryInterruptOut],
+    list[TrajectoryArtifactOut],
+    str | None,
+    str | None,
+    int | None,
+    tuple[int, int],
+]:
     run = await get_authorized_run(db, run_id, actor_id)
 
     children: list[AgentRun] = []
     if include_subagents:
-        raw_children = (
-            await db.scalars(
-                select(AgentRun)
-                .where(
-                    AgentRun.parent_run_id == run.id,
-                    AgentRun.owner_id == actor_id,
-                    AgentRun.is_deleted == 0,
-                )
-                .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
-            )
-        ).all()
+        raw_children = await list_child_runs(db, run.id, actor_id)
         for child in raw_children:
             if await can_read_run(db, child, actor_id):
                 children.append(child)
 
     all_runs = [run, *children]
-    summaries = await build_trace_summaries(db, all_runs, actor_id=actor_id)
-    summary_by_id = {item.run_id: item for item in summaries}
     all_run_ids = [r.id for r in all_runs]
 
-    span_rows = (
-        await db.scalars(
-            select(AgentRunSpan)
-            .where(
-                AgentRunSpan.run_id.in_(all_run_ids),
-                AgentRunSpan.owner_id == actor_id,
+    # 1. 一次加载全部 Span、Interrupt、ModelCatalog（零重复查询）
+    span_rows = list(
+        (
+            await db.scalars(
+                select(AgentRunSpan)
+                .where(
+                    AgentRunSpan.run_id.in_(all_run_ids),
+                    AgentRunSpan.owner_id == actor_id,
+                )
+                .order_by(
+                    AgentRunSpan.started_at_ms.asc(),
+                    AgentRunSpan.step_index.asc(),
+                    AgentRunSpan.id.asc(),
+                )
             )
-            .order_by(
-                AgentRunSpan.started_at_ms.asc(),
-                AgentRunSpan.step_index.asc(),
-                AgentRunSpan.id.asc(),
-            )
-        )
-    ).all()
+        ).all()
+    )
     spans = [_span_to_out(row) for row in span_rows]
 
-    main_fallback_ms = _datetime_to_ms(run.create_time)
-    main_frames = await _load_run_frames(db, run, fallback_ts_ms=main_fallback_ms)
-    main_artifacts = await _load_run_artifacts(db, run.id, actor_id)
-
-    subagent_trajectories: list[SubagentTrajectoryOut] = []
-    for child in children:
-        child_frames = await _load_run_frames(db, child, fallback_ts_ms=_datetime_to_ms(child.create_time))
-        child_artifacts = await _load_run_artifacts(db, child.id, actor_id)
-        subagent_trajectories.append(
-            SubagentTrajectoryOut(
-                run=summary_by_id[child.id],
-                frames=child_frames,
-                artifacts=child_artifacts,
+    interrupt_rows = list(
+        (
+            await db.scalars(
+                select(RunInterrupt)
+                .where(
+                    RunInterrupt.run_id.in_(all_run_ids),
+                    RunInterrupt.owner_id == actor_id,
+                )
+                .order_by(RunInterrupt.create_time.asc(), RunInterrupt.id.asc())
             )
-        )
-
-    interrupt_rows = (
-        await db.scalars(
-            select(RunInterrupt)
-            .where(
-                RunInterrupt.run_id.in_(all_run_ids),
-                RunInterrupt.owner_id == actor_id,
-            )
-            .order_by(RunInterrupt.create_time.asc(), RunInterrupt.id.asc())
-        )
-    ).all()
+        ).all()
+    )
     interrupts = [
         TrajectoryInterruptOut(
             id=row.id,
@@ -253,6 +234,80 @@ async def load_run_trajectory(
         )
         for row in interrupt_rows
     ]
+    interrupt_run_ids = {row.run_id for row in interrupt_rows}
+
+    model_ids = sorted({r.model_id for r in all_runs if r.model_id is not None})
+    model_names: dict[int, str] = {}
+    context_window: int | None = None
+    if model_ids:
+        model_rows = (
+            await db.execute(
+                select(ModelCatalog.id, ModelCatalog.display_name, ModelCatalog.context_window).where(
+                    ModelCatalog.id.in_(model_ids)
+                )
+            )
+        ).all()
+        for mrow in model_rows:
+            model_names[int(mrow.id)] = str(mrow.display_name)
+            if run.model_id is not None and int(mrow.id) == int(run.model_id):
+                context_window = mrow.context_window
+
+    subagent_counts = {run.id: len(children)} if include_subagents else None
+    summaries = await build_trace_summaries(
+        db,
+        all_runs,
+        actor_id=actor_id,
+        preloaded_spans=span_rows,
+        preloaded_interrupt_run_ids=interrupt_run_ids,
+        preloaded_subagent_counts=subagent_counts,
+        preloaded_model_names=model_names,
+    )
+    summary_by_id = {item.run_id: item for item in summaries}
+
+    # 2. 一次批量加载全部运行产物（含 visibility / tool_result / producer_name）
+    artifacts_by_run: dict[str, list[TrajectoryArtifactOut]] = {}
+    if include_artifacts:
+        producer_names: dict[str, str | None] = {}
+        for child in children:
+            child_summary = summary_by_id.get(child.id)
+            producer_names[child.id] = (
+                child.display_name
+                or (child_summary.agent_name if child_summary is not None else None)
+            )
+        raw_artifacts = await list_runs_trajectory_artifacts(
+            db,
+            all_run_ids,
+            actor_id,
+            producer_names=producer_names,
+        )
+        for rid, items in raw_artifacts.items():
+            artifacts_by_run[rid] = [
+                TrajectoryArtifactOut(
+                    artifact_id=item["artifact_id"],
+                    filename=item["filename"],
+                    media_type=item["media_type"],
+                    byte_size=item["byte_size"],
+                    run_id=item["run_id"],
+                    visibility=ArtifactVisibility(item["visibility"]),
+                    tool_result=item["tool_result"],
+                    producer_name=item["producer_name"],
+                )
+                for item in items
+            ]
+
+    main_frames = await _load_run_frames(db, run, fallback_ts_ms=_datetime_to_ms(run.create_time))
+    main_artifacts = artifacts_by_run.get(run.id, [])
+
+    subagent_trajectories: list[SubagentTrajectoryOut] = []
+    for child in children:
+        child_frames = await _load_run_frames(db, child, fallback_ts_ms=_datetime_to_ms(child.create_time))
+        subagent_trajectories.append(
+            SubagentTrajectoryOut(
+                run=summary_by_id[child.id],
+                frames=child_frames,
+                artifacts=artifacts_by_run.get(child.id, []),
+            )
+        )
 
     user_msg = await db.scalar(
         select(AgentRunMessage).where(
@@ -266,31 +321,74 @@ async def load_run_trajectory(
 
     system_prompt_preview: str | None = None
     if run.agent_system_prompt:
-        redacted_prompt = redact_observability_value(run.agent_system_prompt, max_str_len=2000)
+        if truncate_system_prompt:
+            redacted_prompt = redact_observability_value(run.agent_system_prompt, max_str_len=2000)
+        else:
+            redacted_prompt = redact_value(
+                run.agent_system_prompt,
+                placeholder=REDACTED_PLACEHOLDER,
+                max_str_len=None,
+                max_list_items=None,
+            )
         system_prompt_preview = str(redacted_prompt) if redacted_prompt is not None else None
 
-    context_window: int | None = None
-    if run.model_id is not None:
-        model = await db.get(ModelCatalog, run.model_id)
-        if model is not None:
-            context_window = model.context_window
-
-    timeline_start_ms, timeline_end_ms = _compute_timeline_bounds(
+    bounds = _compute_timeline_bounds(run, spans, main_frames, subagent_trajectories, interrupts)
+    return (
         run,
+        children,
+        summary_by_id,
         spans,
         main_frames,
         subagent_trajectories,
+        interrupts,
+        main_artifacts,
+        input_text,
+        system_prompt_preview,
+        context_window,
+        bounds,
     )
 
+
+async def load_run_trajectory(
+    db: AsyncSession,
+    run_id: str,
+    actor_id: int,
+    *,
+    include_subagents: bool = True,
+) -> RunTrajectoryOut:
+    """加载单次运行的完整端到端轨迹（严格仅限所有者，严禁管理员越权）。"""
+    (
+        run,
+        _children,
+        summary_by_id,
+        spans,
+        main_frames,
+        subagent_trajectories,
+        interrupts,
+        main_artifacts,
+        input_text,
+        system_prompt_preview,
+        context_window,
+        (timeline_start_ms, timeline_end_ms),
+    ) = await _load_trajectory_core(
+        db,
+        run_id,
+        actor_id,
+        include_subagents=include_subagents,
+        include_artifacts=True,
+        truncate_system_prompt=True,
+    )
+
+    has_forkable_step = any(sp.run_id == run.id and sp.forkable and bool(sp.checkpoint_id) for sp in spans)
     can_fork_run = bool(
         run.parent_run_id is None
-        and run.state == RunState.COMPLETED
-        and run.checkpoint_id
         and run.session_id
+        and run.state in TERMINAL_STATES
+        and ((run.state == RunState.COMPLETED and bool(run.checkpoint_id)) or has_forkable_step)
     )
 
     return RunTrajectoryOut(
-        run=summary_by_id[run.id],
+        run=summary_by_id[run.id],  # type: ignore[arg-type]
         input_text=input_text,
         system_prompt_preview=system_prompt_preview,
         agent_config_version=run.agent_config_version,
@@ -305,7 +403,6 @@ async def load_run_trajectory(
         subagents=subagent_trajectories,
         interrupts=interrupts,
         artifacts=main_artifacts,
-        can_export=True,
         can_fork_run=can_fork_run,
     )
 
@@ -316,77 +413,89 @@ async def export_sanitized_trajectory_jsonl(
     actor_id: int,
     *,
     include_subagents: bool = True,
-) -> tuple[str, str]:
-    """将单次运行轨迹脱敏并导出为 DSH 风格 NDJSON 文本与下载文件名（严格仅限所有者）。"""
-    trajectory = await load_run_trajectory(
+) -> tuple[Iterator[bytes], str]:
+    """将单次运行轨迹无截断脱敏并流式导出为 DSH 风格 NDJSON 字节流与下载文件名（严格仅限所有者）。"""
+    (
+        run,
+        _children,
+        summary_by_id,
+        spans,
+        main_frames,
+        subagent_trajectories,
+        interrupts,
+        _main_artifacts,
+        input_text,
+        system_prompt_full,
+        _context_window,
+        (timeline_start_ms, timeline_end_ms),
+    ) = await _load_trajectory_core(
         db,
         run_id,
         actor_id,
         include_subagents=include_subagents,
+        include_artifacts=False,
+        truncate_system_prompt=False,
     )
+    run_summary = summary_by_id[run.id]
     exported_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    lines: list[str] = [
-        format_sanitized_jsonl_line(
+
+    def _iter_lines() -> Iterator[bytes]:
+        header = format_sanitized_jsonl_line(
             {
                 "record_type": "trajectory_header",
                 "schema_version": 1,
                 "exported_at": exported_at,
-                "run": trajectory.run.model_dump(mode="json"),
-                "input_text": trajectory.input_text,
-                "system_prompt_preview": trajectory.system_prompt_preview,
-                "timeline_start_ms": trajectory.timeline_start_ms,
-                "timeline_end_ms": trajectory.timeline_end_ms,
-                "subagent_count": len(trajectory.subagents),
+                "run": run_summary.model_dump(mode="json"),  # type: ignore[union-attr]
+                "input_text": input_text,
+                "system_prompt_preview": system_prompt_full,
+                "timeline_start_ms": timeline_start_ms,
+                "timeline_end_ms": timeline_end_ms,
+                "subagent_count": len(subagent_trajectories),
             }
         )
-    ]
+        yield (header + "\n").encode("utf-8")
 
-    for span in trajectory.spans:
-        lines.append(
-            format_sanitized_jsonl_line(
+        for span in spans:
+            line = format_sanitized_jsonl_line(
                 {
                     "record_type": "span",
                     **span.model_dump(mode="json"),
                 }
             )
-        )
+            yield (line + "\n").encode("utf-8")
 
-    for interrupt in trajectory.interrupts:
-        lines.append(
-            format_sanitized_jsonl_line(
+        for interrupt in interrupts:
+            line = format_sanitized_jsonl_line(
                 {
                     "record_type": "interrupt",
                     **interrupt.model_dump(mode="json"),
                 }
             )
-        )
+            yield (line + "\n").encode("utf-8")
 
-    for frame in trajectory.frames:
-        lines.append(
-            format_sanitized_jsonl_line(
+        for frame in main_frames:
+            line = format_sanitized_jsonl_line(
                 {
                     "record_type": "frame",
-                    "run_id": trajectory.run.run_id,
+                    "run_id": run.id,
                     **frame.model_dump(mode="json"),
                 }
             )
-        )
+            yield (line + "\n").encode("utf-8")
 
-    for sub in trajectory.subagents:
-        for frame in sub.frames:
-            lines.append(
-                format_sanitized_jsonl_line(
+        for sub in subagent_trajectories:
+            for frame in sub.frames:
+                line = format_sanitized_jsonl_line(
                     {
                         "record_type": "subagent_frame",
                         "run_id": sub.run.run_id,
                         **frame.model_dump(mode="json"),
                     }
                 )
-            )
+                yield (line + "\n").encode("utf-8")
 
-    content = "\n".join(lines) + "\n"
     filename = f"yp-trajectory-{run_id[:8]}.jsonl"
-    return content, filename
+    return _iter_lines(), filename
 
 
 async def fork_run_step(
@@ -398,13 +507,13 @@ async def fork_run_step(
     *,
     run_settings: RunRuntimeSettings | None = None,
 ) -> tuple[SessionOut, bool]:
-    """从指定步骤 Span 关联的检查点分叉出新会话（严格仅限所有者）。"""
+    """从指定步骤 Span 主键关联的检查点分叉出新会话（严格仅限所有者）。"""
     run = await get_authorized_run(db, run_id, actor_id)
     span = await db.scalar(
         select(AgentRunSpan).where(
+            AgentRunSpan.id == span_id,
             AgentRunSpan.run_id == run.id,
             AgentRunSpan.owner_id == actor_id,
-            or_(AgentRunSpan.id == span_id, AgentRunSpan.span_id == span_id),
         )
     )
     if span is None:
@@ -431,15 +540,17 @@ async def extract_evaluation_sample(
     run_id: str,
     actor_id: int,
 ) -> TrajectoryEvalSampleOut:
-    """从单次运行提取用户输入与助手回答，生成 Agent Studio 提示词评测样本（严格仅限所有者）。"""
+    """从单次运行提取脱敏后的用户输入与助手回答，生成 Agent Studio 提示词评测样本（严格仅限所有者）。"""
     run = await get_authorized_run(db, run_id, actor_id)
     messages = (
         await db.scalars(
-            select(AgentRunMessage).where(
+            select(AgentRunMessage)
+            .where(
                 AgentRunMessage.run_id == run.id,
                 AgentRunMessage.owner_id == actor_id,
                 AgentRunMessage.is_deleted == 0,
             )
+            .order_by(AgentRunMessage.id.asc())
         )
     ).all()
 
@@ -451,11 +562,19 @@ async def extract_evaluation_sample(
         elif msg.role == MessageRole.ASSISTANT.value:
             assistant_content = msg.content
 
-    question = (user_content or "").strip()
-    if not question:
+    raw_question = (user_content or "").strip()
+    if not raw_question:
         raise CustomException(status_code=409, custom_code=10005, detail="该运行缺少用户输入内容，无法提取评测样本")
 
-    reference_answer = assistant_content.strip() if assistant_content and assistant_content.strip() else None
+    question = str(
+        redact_value(raw_question, placeholder=REDACTED_PLACEHOLDER, max_str_len=None, max_list_items=None)
+    )
+    raw_ref = assistant_content.strip() if assistant_content and assistant_content.strip() else None
+    reference_answer = (
+        str(redact_value(raw_ref, placeholder=REDACTED_PLACEHOLDER, max_str_len=None, max_list_items=None))
+        if raw_ref is not None
+        else None
+    )
     return TrajectoryEvalSampleOut(
         agent_id=run.agent_id,
         source_run_id=run.id,

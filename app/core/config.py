@@ -283,7 +283,6 @@ class BaseConfig(BaseSettings):
     OBSERVABILITY_OTLP_ENDPOINT: str = Field(default="", description="可选 OTLP/HTTP 追踪导出端点 URL，留空则仅落库", examples=[""])
     OBSERVABILITY_OTLP_HEADERS: str = Field(default="", description="可选 OTLP/HTTP 请求头（逗号分隔 key=value）", examples=[""])
     OBSERVABILITY_OTLP_SERVICE_NAME: str = Field(default="y-point", min_length=1, description="OTLP 上报服务名称", examples=["y-point"])
-    OBSERVABILITY_OTLP_CAPTURE_CONTENT: bool = Field(default=False, description="是否允许在 OTLP Span 中附带脱敏正文内容", examples=[False])
     OBSERVABILITY_OTLP_TIMEOUT_SECONDS: int = Field(default=10, ge=1, le=120, description="OTLP/HTTP 导出超时秒数", examples=[10])
 
     @field_validator("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", mode="before")
@@ -529,7 +528,6 @@ class BaseConfig(BaseSettings):
             otlp_endpoint=self.OBSERVABILITY_OTLP_ENDPOINT,
             otlp_headers=self.OBSERVABILITY_OTLP_HEADERS,
             otlp_service_name=self.OBSERVABILITY_OTLP_SERVICE_NAME,
-            otlp_capture_content=self.OBSERVABILITY_OTLP_CAPTURE_CONTENT,
             otlp_timeout_seconds=self.OBSERVABILITY_OTLP_TIMEOUT_SECONDS,
         )
 

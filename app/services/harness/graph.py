@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.automation import AutomationApprovalPolicy
 from app.core.enums.model import ModelOutputLimitReason, UpstreamRetryOperation
 from app.core.enums.observability import SpanKind, SpanStatus
-from app.core.enums.run import InterruptKind
+from app.core.enums.run import InterruptKind, RunRuntimeFailureReason, RunTimeoutReason
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS, AppSettings, RunRuntimeSettings
 from app.models.run import AgentRun, RunInterrupt
 from app.schemas.ask_user import AskUserQuestionIn
@@ -42,6 +42,7 @@ from app.services.harness.context import (
     prepare_step_context,
 )
 from app.services.harness.prompts import build_system_prompt
+from app.services.providers.dialects import classify_model_failure
 from app.services.providers.gateway import (
     ModelRetryWindowExpired,
     invoke_with_provider_retry,
@@ -49,13 +50,13 @@ from app.services.providers.gateway import (
     reported_model_usage,
 )
 from app.services.runs.hooks import (
-    TraceSpanEnd,
+    RunTraceScope,
+    SpanHandle,
     TraceSpanStart,
-    emit_span_end,
-    emit_span_start,
+    emit_instant_span,
     new_span_id,
-    new_trace_id,
     now_ms,
+    trace_span,
 )
 from app.services.runs.lifecycle import (
     TokenBudgetExceeded,
@@ -295,15 +296,10 @@ class RunContext:
     owner_id: int | None
     lease_token: str
     thread_id: str
-    session_id: str | None = None
-    agent_id: int | None = None
     provider_id: int | None = None
-    trace_id: str = ""
-    root_span_id: str | None = None
-    parent_run_id: str | None = None
-    automation_id: str | None = None
     model_id: int | None = None
     model_name: str | None = None
+    trace_scope: RunTraceScope | None = None
     budgets: RunBudgets = field(default_factory=lambda: RunBudgets(tool_timeout_seconds=120))
     authorization: RunAuthorizationSnapshot = field(default_factory=RunAuthorizationSnapshot)
     settings: AppSettings = field(default_factory=AppSettings)
@@ -420,8 +416,29 @@ async def fork_checkpoint_state(
         values = snapshot.values or {}
         messages = list(values.get("messages") or [])
         if allow_intermediate:
-            while messages and isinstance(messages[-1], AIMessage) and getattr(messages[-1], "tool_calls", None):
-                messages.pop()
+            # 剥离尾部未完整闭合的 (AIMessage(tool_calls) + 部分 ToolMessage) 组，防止混合 control+action 断点破坏消息序列
+            while messages:
+                if isinstance(messages[-1], AIMessage) and getattr(messages[-1], "tool_calls", None):
+                    messages.pop()
+                    continue
+                if isinstance(messages[-1], ToolMessage):
+                    idx = len(messages) - 1
+                    answered_ids: set[str] = set()
+                    while idx >= 0 and isinstance(messages[idx], ToolMessage):
+                        tc_id = getattr(messages[idx], "tool_call_id", None)
+                        if isinstance(tc_id, str) and tc_id:
+                            answered_ids.add(tc_id)
+                        idx -= 1
+                    if idx >= 0 and isinstance(messages[idx], AIMessage) and getattr(messages[idx], "tool_calls", None):
+                        expected_ids = {
+                            str(call.get("id"))
+                            for call in (messages[idx].tool_calls or ())
+                            if isinstance(call, Mapping) and call.get("id")
+                        }
+                        if expected_ids and not expected_ids.issubset(answered_ids):
+                            del messages[idx:]
+                            continue
+                break
         state_payload: dict[str, Any] = {
             "messages": messages,
             "summary": values.get("summary") or "",
@@ -495,6 +512,22 @@ def check_model_output(message: AIMessage) -> None:
         raise ModelOutputLimitExceeded("模型输出额度耗尽，请调整智能体单次最大输出 Token")
 
 
+def _map_model_span_error(exc: Exception, handle: SpanHandle) -> None:
+    if isinstance(exc, ModelProviderTimeout):
+        handle.failure_code = RunTimeoutReason.PROVIDER.value
+    elif isinstance(exc, ModelExecutionTimeout):
+        handle.failure_code = RunTimeoutReason.MODEL.value
+    elif isinstance(exc, TokenBudgetExceeded):
+        handle.failure_code = "token_budget_exceeded"
+    elif isinstance(exc, TokenUsageUnavailableError):
+        handle.failure_code = "token_usage_unavailable"
+    elif isinstance(exc, ModelOutputLimitExceeded):
+        handle.failure_code = "output_limit"
+    else:
+        reason, _ = classify_model_failure(exc)
+        handle.failure_code = reason.value if hasattr(reason, "value") else str(reason or RunRuntimeFailureReason.TOOL.value)
+
+
 async def invoke_step_model(
     *,
     model: BaseChatModel,
@@ -503,179 +536,109 @@ async def invoke_step_model(
     prepared: PreparedModelInput,
     runnable_config: RunnableConfig,
     step_index: int | None = None,
-    on_span_finished: Callable[[str, dict[str, Any], int], None] | None = None,
+    on_span_recorded: Callable[[str], None] | None = None,
 ) -> AIMessage:
     input_messages: list[BaseMessage] = ([prepared.system_message] if prepared.system_message is not None else []) + list(prepared.messages)
     bound_model = model.bind_tools(prepared.tools) if prepared.tools else model
-    context_tokens = count_context_tokens(input_messages, tools=prepared.tools)
+    context_tokens = prepared.estimated_input_tokens or count_context_tokens(input_messages, tools=prepared.tools)
 
     async def invoke() -> AIMessage:
         return await bound_model.ainvoke(input_messages)
 
     on_start = build_model_call_reserver(context.run_id, context.lease_token)
     started = time.perf_counter()
-    started_at_ms = now_ms()
-    model_span_record_id = str(uuid4())
     timeout_seconds = context.budgets.model_timeout_seconds
-    await emit_span_start(
-        TraceSpanStart(
-            id=model_span_record_id,
-            trace_id=context.trace_id or new_trace_id(),
-            span_id=new_span_id(),
-            parent_span_id=context.root_span_id,
-            run_id=context.run_id,
-            parent_run_id=context.parent_run_id,
-            session_id=context.session_id,
-            owner_id=context.owner_id or 0,
-            agent_id=context.agent_id,
-            automation_id=context.automation_id,
-            span_kind=SpanKind.MODEL.value,
-            name=f"model.step.{step_index}" if step_index is not None else "model.invoke",
-            step_index=step_index,
-            model_id=context.model_id,
-            provider_id=context.provider_id,
-            model_name=context.model_name,
-            started_at_ms=started_at_ms,
-            attributes={"context_tokens": context_tokens},
-        )
-    )
-    logger.info("模型调用开始 run_id={} timeout_seconds={}", context.run_id, timeout_seconds)
-    model_deadline = asyncio.timeout(timeout_seconds)
-    try:
-        async with model_deadline:
-            response = await invoke_with_provider_retry(
-                invoke,
-                sessions,
-                deadline=model_deadline.when(),
-                max_retries=context.settings.run.model_retry_max_attempts,
-                retry_delay_seconds=context.settings.run.model_retry_delay_seconds,
-                log_context=f"run_id={context.run_id}",
-                on_attempt_start=on_start,
-                config=runnable_config,
+    async with trace_span(
+        context.trace_scope,
+        kind=SpanKind.MODEL.value,
+        name=f"model.step.{step_index}" if step_index is not None else "model.invoke",
+        step_index=step_index,
+        model_id=context.model_id,
+        provider_id=context.provider_id,
+        model_name=context.model_name,
+        attributes={"context_tokens": context_tokens},
+        error_mapper=_map_model_span_error,
+    ) as model_span:
+        logger.info("模型调用开始 run_id={} timeout_seconds={}", context.run_id, timeout_seconds)
+        model_deadline = asyncio.timeout(timeout_seconds)
+        try:
+            async with model_deadline:
+                response = await invoke_with_provider_retry(
+                    invoke,
+                    sessions,
+                    deadline=model_deadline.when(),
+                    max_retries=context.settings.run.model_retry_max_attempts,
+                    retry_delay_seconds=context.settings.run.model_retry_delay_seconds,
+                    log_context=f"run_id={context.run_id}",
+                    on_attempt_start=on_start,
+                    config=runnable_config,
+                )
+            logger.info(
+                "模型调用完成 run_id={} timeout_seconds={} elapsed_ms={}",
+                context.run_id,
+                timeout_seconds,
+                round((time.perf_counter() - started) * 1000),
             )
-        logger.info(
-            "模型调用完成 run_id={} timeout_seconds={} elapsed_ms={}",
-            context.run_id,
-            timeout_seconds,
-            round((time.perf_counter() - started) * 1000),
-        )
-    except TimeoutError as exc:
-        elapsed_ms = round((time.perf_counter() - started) * 1000)
-        failure_code = "provider_timeout" if (not model_deadline.expired() and not isinstance(exc, ModelRetryWindowExpired)) else "model_execution_timeout"
-        await emit_span_end(
-            TraceSpanEnd(
-                id=model_span_record_id,
-                run_id=context.run_id,
-                status=SpanStatus.ERROR.value,
-                ended_at_ms=now_ms(),
-                duration_ms=elapsed_ms,
-                failure_code=failure_code,
-            )
-        )
-        if not model_deadline.expired() and not isinstance(exc, ModelRetryWindowExpired):
+        except TimeoutError as exc:
+            elapsed_ms = round((time.perf_counter() - started) * 1000)
+            if not model_deadline.expired() and not isinstance(exc, ModelRetryWindowExpired):
+                logger.warning(
+                    "模型上游读取超时 run_id={} timeout_seconds={} elapsed_ms={} cause_types={}",
+                    context.run_id,
+                    timeout_seconds,
+                    elapsed_ms,
+                    _exception_cause_types(exc),
+                )
+                raise ModelProviderTimeout("模型上游读取超时") from exc
             logger.warning(
-                "模型上游读取超时 run_id={} timeout_seconds={} elapsed_ms={} cause_types={}",
+                "模型调用超时 run_id={} timeout_seconds={} elapsed_ms={}",
                 context.run_id,
                 timeout_seconds,
                 elapsed_ms,
+            )
+            raise ModelExecutionTimeout("单次模型调用超过时限") from exc
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - started) * 1000)
+            logger.warning(
+                "模型调用失败 run_id={} timeout_seconds={} elapsed_ms={} error_type={} cause_types={}",
+                context.run_id,
+                timeout_seconds,
+                elapsed_ms,
+                type(exc).__name__,
                 _exception_cause_types(exc),
             )
-            raise ModelProviderTimeout("模型上游读取超时") from exc
-        logger.warning(
-            "模型调用超时 run_id={} timeout_seconds={} elapsed_ms={}",
-            context.run_id,
-            timeout_seconds,
-            elapsed_ms,
-        )
-        raise ModelExecutionTimeout("单次模型调用超过时限") from exc
-    except Exception as exc:
-        elapsed_ms = round((time.perf_counter() - started) * 1000)
-        await emit_span_end(
-            TraceSpanEnd(
-                id=model_span_record_id,
-                run_id=context.run_id,
-                status=SpanStatus.ERROR.value,
-                ended_at_ms=now_ms(),
-                duration_ms=elapsed_ms,
-                failure_code=type(exc).__name__[:64],
-            )
-        )
-        logger.warning(
-            "模型调用失败 run_id={} timeout_seconds={} elapsed_ms={} error_type={} cause_types={}",
-            context.run_id,
-            timeout_seconds,
-            elapsed_ms,
-            type(exc).__name__,
-            _exception_cause_types(exc),
-        )
-        raise
+            raise
 
-    aliases = {
-        name: target
-        for name, target in context.authorization.tool_aliases.items()
-        if target in context.authorization.allowed_names and name not in context.authorization.allowed_names
-    }
-    if isinstance(response, AIMessage) and response.tool_calls and aliases:
-        normalized = [{**call, "name": aliases.get(call["name"], call["name"])} for call in response.tool_calls]
-        response = response.model_copy(update={"tool_calls": normalized})
-    detailed = reported_detailed_usage(response)
-    resp_meta = getattr(response, "response_metadata", None) or {}
-    finish_reason = resp_meta.get("finish_reason") or resp_meta.get("stop_reason") or resp_meta.get("stopReason")
-    duration_ms = round((time.perf_counter() - started) * 1000)
-    try:
+        aliases = {
+            name: target
+            for name, target in context.authorization.tool_aliases.items()
+            if target in context.authorization.allowed_names and name not in context.authorization.allowed_names
+        }
+        if isinstance(response, AIMessage) and response.tool_calls and aliases:
+            normalized = [{**call, "name": aliases.get(call["name"], call["name"])} for call in response.tool_calls]
+            response = response.model_copy(update={"tool_calls": normalized})
+        detailed = reported_detailed_usage(response)
+        resp_meta = getattr(response, "response_metadata", None) or {}
+        finish_reason = resp_meta.get("finish_reason") or resp_meta.get("stop_reason") or resp_meta.get("stopReason")
+        model_span.ttft_ms = detailed["ttft_ms"]
+        model_span.model_id = detailed["served_model_id"] if detailed["served_model_id"] is not None else context.model_id
+        model_span.provider_id = detailed["served_provider_id"] if detailed["served_provider_id"] is not None else context.provider_id
+        model_span.model_name = detailed["model_name"] or context.model_name
+        model_span.input_tokens = detailed["input_tokens"]
+        model_span.output_tokens = detailed["output_tokens"]
+        model_span.cached_input_tokens = detailed["cached_input_tokens"]
+        model_span.reasoning_tokens = detailed["reasoning_tokens"]
+        model_span.total_tokens = detailed["total_tokens"]
+        model_span.attributes = {
+            "finish_reason": str(finish_reason) if finish_reason is not None else None,
+            "context_tokens": context_tokens,
+            "tool_call_count": len(response.tool_calls or ()) if isinstance(response, AIMessage) else 0,
+        }
         await account_model_response(response, sessions, context.run_id, context.lease_token, context.budgets.max_total_tokens)
         check_model_output(response)
-    except Exception as exc:
-        await emit_span_end(
-            TraceSpanEnd(
-                id=model_span_record_id,
-                run_id=context.run_id,
-                status=SpanStatus.ERROR.value,
-                ended_at_ms=now_ms(),
-                duration_ms=duration_ms,
-                failure_code=type(exc).__name__[:64],
-                ttft_ms=detailed["ttft_ms"],
-                model_id=detailed["served_model_id"] if detailed["served_model_id"] is not None else context.model_id,
-                provider_id=detailed["served_provider_id"] if detailed["served_provider_id"] is not None else context.provider_id,
-                model_name=detailed["model_name"] or context.model_name,
-                input_tokens=detailed["input_tokens"],
-                output_tokens=detailed["output_tokens"],
-                cached_input_tokens=detailed["cached_input_tokens"],
-                reasoning_tokens=detailed["reasoning_tokens"],
-                total_tokens=detailed["total_tokens"],
-                attributes={
-                    "finish_reason": str(finish_reason) if finish_reason is not None else None,
-                    "context_tokens": context_tokens,
-                },
-            )
-        )
-        raise
-    await emit_span_end(
-        TraceSpanEnd(
-            id=model_span_record_id,
-            run_id=context.run_id,
-            status=SpanStatus.OK.value,
-            ended_at_ms=now_ms(),
-            duration_ms=duration_ms,
-            ttft_ms=detailed["ttft_ms"],
-            model_id=detailed["served_model_id"] if detailed["served_model_id"] is not None else context.model_id,
-            provider_id=detailed["served_provider_id"] if detailed["served_provider_id"] is not None else context.provider_id,
-            model_name=detailed["model_name"] or context.model_name,
-            input_tokens=detailed["input_tokens"],
-            output_tokens=detailed["output_tokens"],
-            cached_input_tokens=detailed["cached_input_tokens"],
-            reasoning_tokens=detailed["reasoning_tokens"],
-            total_tokens=detailed["total_tokens"],
-            attributes={
-                "finish_reason": str(finish_reason) if finish_reason is not None else None,
-                "context_tokens": context_tokens,
-                "tool_call_count": len(response.tool_calls or ()) if isinstance(response, AIMessage) else 0,
-            },
-        )
-    )
-    if on_span_finished is not None:
-        on_span_finished(model_span_record_id, detailed, duration_ms)
-    return response
+        if on_span_recorded is not None:
+            on_span_recorded(model_span.record_id)
+        return response
 
 
 class HarnessToolScheduler:
@@ -759,8 +722,7 @@ class HarnessToolScheduler:
                 action_batch_size=0,
                 control_plane=True,
                 task_id=None,
-                trace_id=self.context.trace_id or None,
-                parent_span_id=self.context.root_span_id,
+                trace_scope=self.context.trace_scope,
                 on_tool_span=self.on_tool_span,
             )
             out_messages.append(msg)
@@ -885,8 +847,7 @@ class HarnessToolScheduler:
                 action_batch_size=len(calls),
                 control_plane=False,
                 task_id=current_task_id,
-                trace_id=self.context.trace_id or None,
-                parent_span_id=self.context.root_span_id,
+                trace_scope=self.context.trace_scope,
                 on_tool_span=self.on_tool_span,
             )
 
@@ -911,38 +872,29 @@ class HarnessToolScheduler:
         strikes = int(state.get("stall_strikes") or 0)
         loop_reason = _detect_doom_loop_streak(recent_sigs)
         if loop_reason is not None:
-            guard_record_id = str(uuid4())
-            guard_ts = now_ms()
             terminated = strikes >= 1
-            await emit_span_start(
-                TraceSpanStart(
-                    id=guard_record_id,
-                    trace_id=self.context.trace_id or new_trace_id(),
-                    span_id=new_span_id(),
-                    parent_span_id=self.context.root_span_id,
-                    run_id=self.run_id,
-                    parent_run_id=self.context.parent_run_id,
-                    session_id=self.context.session_id,
-                    owner_id=self.owner_id or 0,
-                    agent_id=self.context.agent_id,
-                    automation_id=self.context.automation_id,
-                    span_kind=SpanKind.GUARD.value,
-                    name="guard.doom_loop",
-                    started_at_ms=guard_ts,
-                    attributes={"reason": loop_reason, "strikes": strikes + 1, "terminated": terminated},
-                )
-            )
-            await emit_span_end(
-                TraceSpanEnd(
-                    id=guard_record_id,
-                    run_id=self.run_id,
+            if self.context.trace_scope is not None:
+                scope = self.context.trace_scope
+                await emit_instant_span(
+                    TraceSpanStart(
+                        id=str(uuid4()),
+                        trace_id=scope.trace_id,
+                        span_id=new_span_id(),
+                        parent_span_id=scope.parent_span_id,
+                        run_id=scope.run_id,
+                        parent_run_id=scope.parent_run_id,
+                        session_id=scope.session_id,
+                        owner_id=scope.owner_id,
+                        agent_id=scope.agent_id,
+                        automation_id=scope.automation_id,
+                        span_kind=SpanKind.GUARD.value,
+                        name="guard.doom_loop",
+                        started_at_ms=now_ms(),
+                        attributes={"reason": loop_reason, "strikes": strikes + 1, "terminated": terminated},
+                    ),
                     status=SpanStatus.ERROR.value if terminated else SpanStatus.OK.value,
-                    ended_at_ms=guard_ts,
-                    duration_ms=0,
                     failure_code="doom_loop_detected" if terminated else None,
-                    attributes={"reason": loop_reason, "strikes": strikes + 1, "terminated": terminated},
                 )
-            )
             if terminated:
                 raise DoomLoopDetectedError(f"检测到死循环停滞，已终止执行：{loop_reason}")
             strikes += 1
@@ -1042,13 +994,7 @@ class HarnessRuntimeAdapter:
                 tool_specs=tool_specs,
                 allowed_names=allowed_names,
                 summarizer=summarizer,
-                trace_id=tool_scheduler.context.trace_id or None,
-                parent_span_id=tool_scheduler.context.root_span_id,
-                owner_id=tool_scheduler.context.owner_id,
-                session_id=tool_scheduler.context.session_id,
-                agent_id=tool_scheduler.context.agent_id,
-                parent_run_id=tool_scheduler.context.parent_run_id,
-                automation_id=tool_scheduler.context.automation_id,
+                trace_scope=tool_scheduler.context.trace_scope,
             )
             ai_message = await model_caller(prepared, config)
             if seen_steer_ids and run_config.lease_token:
@@ -1076,38 +1022,15 @@ class HarnessRuntimeAdapter:
             retries = int(state.get("completion_guard_retries") or 0) + 1
             if completion_guard is None:
                 return {"completion_guard_retries": retries}
-            guard_record_id = str(uuid4())
-            guard_started = time.perf_counter()
-            await emit_span_start(
-                TraceSpanStart(
-                    id=guard_record_id,
-                    trace_id=tool_scheduler.context.trace_id or new_trace_id(),
-                    span_id=new_span_id(),
-                    parent_span_id=tool_scheduler.context.root_span_id,
-                    run_id=run_config.run_id,
-                    parent_run_id=tool_scheduler.context.parent_run_id,
-                    session_id=tool_scheduler.context.session_id,
-                    owner_id=run_config.owner_id,
-                    agent_id=tool_scheduler.context.agent_id,
-                    automation_id=tool_scheduler.context.automation_id,
-                    span_kind=SpanKind.GUARD.value,
-                    name="guard.completion",
-                    started_at_ms=now_ms(),
-                    attributes={"retries": retries},
-                )
-            )
-            correction = await completion_guard()
-            triggered = bool(correction and correction.strip())
-            await emit_span_end(
-                TraceSpanEnd(
-                    id=guard_record_id,
-                    run_id=run_config.run_id,
-                    status=SpanStatus.OK.value,
-                    ended_at_ms=now_ms(),
-                    duration_ms=round((time.perf_counter() - guard_started) * 1000),
-                    attributes={"retries": retries, "triggered": triggered},
-                )
-            )
+            async with trace_span(
+                tool_scheduler.context.trace_scope,
+                kind=SpanKind.GUARD.value,
+                name="guard.completion",
+                attributes={"retries": retries},
+            ) as guard_span:
+                correction = await completion_guard()
+                triggered = bool(correction and correction.strip())
+                guard_span.attributes = {"retries": retries, "triggered": triggered}
             if triggered:
                 assert correction is not None
                 return {
@@ -1174,7 +1097,7 @@ class HarnessRuntimeAdapter:
         return False
 
     async def events(self, invocation: dict | Command) -> AsyncIterator[tuple[str, Any]]:
-        async for event in self.agent.astream(invocation, self.config, stream_mode=["messages", "updates"]):
+        async for event in self.agent.astream(invocation, self.config, stream_mode=["messages", "updates", "checkpoints"]):
             yield event
 
 

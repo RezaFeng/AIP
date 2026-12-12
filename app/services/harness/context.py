@@ -1,13 +1,11 @@
 import asyncio
 import json
 import math
-import time
 import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
-from uuid import uuid4
 
 from httpx import TimeoutException as HttpTimeoutError
 from langchain_core.exceptions import ContextOverflowError
@@ -21,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.common import MessageRole
 from app.core.enums.model import UpstreamRetryOperation
-from app.core.enums.observability import SpanKind, SpanStatus
+from app.core.enums.observability import SpanKind
 from app.core.enums.run import RunEventType, RunModelFailureReason, RunState
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage
 from app.schemas.task_list import TASK_LIST_TOOL_NAME
@@ -34,15 +32,7 @@ from app.services.harness.prompts import (
 )
 from app.services.providers.dialects import ProviderTimeoutError, classify_model_failure, is_model_context_overflow
 from app.services.providers.gateway import ModelRetryWindowExpired, invoke_with_provider_retry
-from app.services.runs.hooks import (
-    TraceSpanEnd,
-    TraceSpanStart,
-    emit_span_end,
-    emit_span_start,
-    new_span_id,
-    new_trace_id,
-    now_ms,
-)
+from app.services.runs.hooks import RunTraceScope, trace_span
 from app.services.tools.approval import denied_tool_names
 from app.services.runs.lifecycle import ModelCallBudgetExceeded, RunConflictError, TokenBudgetExceeded, get_event_seq
 from app.services.tools.registry import ToolSpec, selected_deferred_tools
@@ -82,6 +72,7 @@ class PreparedModelInput:
     messages: list[BaseMessage]
     system_message: SystemMessage | None
     tools: list[BaseTool]
+    estimated_input_tokens: int = 0
 
     def override(
         self,
@@ -89,11 +80,15 @@ class PreparedModelInput:
         messages: list[BaseMessage] | None = None,
         system_message: SystemMessage | None = None,
         tools: list[BaseTool] | None = None,
+        estimated_input_tokens: int | None = None,
     ) -> "PreparedModelInput":
         return PreparedModelInput(
             messages=self.messages if messages is None else messages,
             system_message=self.system_message if system_message is None else system_message,
             tools=self.tools if tools is None else tools,
+            estimated_input_tokens=(
+                self.estimated_input_tokens if estimated_input_tokens is None else estimated_input_tokens
+            ),
         )
 
 
@@ -575,13 +570,7 @@ async def prepare_step_context(
     tool_specs: Mapping[str, ToolSpec],
     allowed_names: frozenset[str],
     summarizer: Callable[[list[BaseMessage]], Awaitable[str]] | None,
-    trace_id: str | None = None,
-    parent_span_id: str | None = None,
-    owner_id: int | None = None,
-    session_id: str | None = None,
-    agent_id: int | None = None,
-    parent_run_id: str | None = None,
-    automation_id: str | None = None,
+    trace_scope: RunTraceScope | None = None,
     step_index: int | None = None,
 ) -> tuple[PreparedModelInput, list[RemoveMessage], str | None]:
     availability_checks = [
@@ -656,81 +645,50 @@ async def prepare_step_context(
                 if suffix_budget["fits"] is not False:
                     prefix = working_messages[:split_idx]
                     summary_seed = ([HumanMessage(content=f"已有历史摘要：\n{rolling_summary}")] if rolling_summary else []) + list(prefix)
-                    compaction_record_id = str(uuid4())
-                    compaction_started = time.perf_counter()
-                    await emit_span_start(
-                        TraceSpanStart(
-                            id=compaction_record_id,
-                            trace_id=trace_id or new_trace_id(),
-                            span_id=new_span_id(),
-                            parent_span_id=parent_span_id,
-                            run_id=run_id,
-                            parent_run_id=parent_run_id,
-                            session_id=session_id,
-                            owner_id=owner_id or 0,
-                            agent_id=agent_id,
-                            automation_id=automation_id,
-                            span_kind=SpanKind.COMPACTION.value,
-                            name="context.compaction",
-                            step_index=step_index,
-                            started_at_ms=now_ms(),
-                            attributes={
-                                "messages_compacted": len(prefix),
-                                "tokens_before": tokens_before,
-                                "trigger_tokens": compaction_trigger_tokens,
-                            },
-                        )
-                    )
-                    try:
+                    async with trace_span(
+                        trace_scope,
+                        kind=SpanKind.COMPACTION.value,
+                        name="context.compaction",
+                        step_index=step_index,
+                        attributes={
+                            "messages_compacted": len(prefix),
+                            "tokens_before": tokens_before,
+                            "trigger_tokens": compaction_trigger_tokens,
+                        },
+                    ) as compaction_span:
                         updated_summary = await summarizer(summary_seed)
-                    except BaseException as exc:
-                        await emit_span_end(
-                            TraceSpanEnd(
-                                id=compaction_record_id,
-                                run_id=run_id,
-                                status=SpanStatus.ERROR.value,
-                                ended_at_ms=now_ms(),
-                                duration_ms=round((time.perf_counter() - compaction_started) * 1000),
-                                failure_code=type(exc).__name__[:64],
-                            )
+                        for msg in prefix:
+                            if getattr(msg, "id", None):
+                                removals.append(RemoveMessage(id=msg.id))
+                        working_messages = working_messages[split_idx:]
+                        final_messages = compose_messages(working_messages, updated_summary)
+                        tokens_after = count_context_tokens(
+                            ([system_message] if system_message else []) + final_messages,
+                            tools=visible_tools,
                         )
-                        raise
-                    for msg in prefix:
-                        if getattr(msg, "id", None):
-                            removals.append(RemoveMessage(id=msg.id))
-                    working_messages = working_messages[split_idx:]
-                    final_messages = compose_messages(working_messages, updated_summary)
-                    tokens_after = count_context_tokens(
-                        ([system_message] if system_message else []) + final_messages,
-                        tools=visible_tools,
-                    )
-                    await emit_span_end(
-                        TraceSpanEnd(
-                            id=compaction_record_id,
-                            run_id=run_id,
-                            status=SpanStatus.OK.value,
-                            ended_at_ms=now_ms(),
-                            duration_ms=round((time.perf_counter() - compaction_started) * 1000),
-                            attributes={
-                                "messages_compacted": len(prefix),
-                                "tokens_before": tokens_before,
-                                "tokens_after": tokens_after,
-                            },
-                        )
-                    )
-
-    prepared = PreparedModelInput(messages=final_messages, system_message=system_message, tools=visible_tools)
+                        compaction_span.attributes = {
+                            "messages_compacted": len(prefix),
+                            "tokens_before": tokens_before,
+                            "tokens_after": tokens_after,
+                        }
 
     budget = estimate_context_budget(
-        prepared.messages,
-        prepared.system_message,
-        prepared.tools,
+        final_messages,
+        system_message,
+        visible_tools,
         context_window=context_window,
         output_reserve=output_reserve,
         input_limit=request_input_budget,
     )
     if budget["fits"] is False:
         raise ContextOverflowError("完整模型请求超过输入预算")
+
+    prepared = PreparedModelInput(
+        messages=final_messages,
+        system_message=system_message,
+        tools=visible_tools,
+        estimated_input_tokens=int(budget.get("estimated_input_tokens") or 0),
+    )
 
     return prepared, removals, updated_summary
 

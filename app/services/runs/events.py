@@ -151,8 +151,6 @@ async def append_tool_event(
     output_truncated: bool = False,
     result_artifact_id: str | None = None,
     ts_ms: int | None = None,
-    duration_ms: int | None = None,
-    checkpoint_id: str | None = None,
 ) -> AgentRunEvent:
     if event_type not in {RunEventType.TOOL_STARTED, RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED}:
         raise ValueError("不允许的工具事件类型")
@@ -179,8 +177,6 @@ async def append_tool_event(
         or output_preview
         or result_artifact_id
         or ts_ms is not None
-        or duration_ms is not None
-        or checkpoint_id is not None
     ):
         details = {
             "version": 1,
@@ -204,10 +200,6 @@ async def append_tool_event(
             details["result_artifact_id"] = result_artifact_id
         if ts_ms is not None:
             details["ts_ms"] = ts_ms
-        if duration_ms is not None:
-            details["duration_ms"] = duration_ms
-        if checkpoint_id is not None:
-            details["checkpoint_id"] = checkpoint_id
     return await append_running_event(
         db,
         run_id,
@@ -261,9 +253,6 @@ async def append_model_boundary(
     *,
     finished: bool = False,
     ts_ms: int | None = None,
-    duration_ms: int | None = None,
-    usage: dict | None = None,
-    checkpoint_id: str | None = None,
 ) -> AgentRunEvent:
     details: dict = {
         "version": 1,
@@ -271,12 +260,6 @@ async def append_model_boundary(
     }
     if ts_ms is not None:
         details["ts_ms"] = ts_ms
-    if duration_ms is not None:
-        details["duration_ms"] = duration_ms
-    if usage is not None:
-        details["usage"] = usage
-    if checkpoint_id is not None:
-        details["checkpoint_id"] = checkpoint_id
     return await append_running_event(
         db,
         run_id,
@@ -404,9 +387,6 @@ class RunEventBuffer:
         finish_segment_id: str | None = None,
         allow_cancel_requested: bool = False,
         ts_ms: int | None = None,
-        duration_ms: int | None = None,
-        usage: dict | None = None,
-        checkpoint_id: str | None = None,
     ) -> int | None:
         await self.flush_live()
         drafts: list[RunningEventDraft] = []
@@ -463,12 +443,6 @@ class RunEventBuffer:
             }
             if ts_ms is not None:
                 finish_details["ts_ms"] = ts_ms
-            if duration_ms is not None:
-                finish_details["duration_ms"] = duration_ms
-            if usage is not None:
-                finish_details["usage"] = usage
-            if checkpoint_id is not None:
-                finish_details["checkpoint_id"] = checkpoint_id
             drafts.append(
                 RunningEventDraft(
                     event_type=RunEventType.MODEL_FINISHED,

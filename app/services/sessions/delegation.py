@@ -21,6 +21,7 @@ from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability, ModelThinkingMode
+from app.core.enums.observability import SpanStatus
 from app.core.enums.run import (
     InterruptKind,
     InterruptState,
@@ -70,12 +71,14 @@ from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     PostCommitSignals,
     RunConflictError,
+    build_interrupt_span_end,
     create_run,
     flush_post_commit_signals,
     get_event_seq,
     list_child_runs,
     pop_post_commit_signals,
     queue_run_notification,
+    queue_trace_span_end,
     queue_worker_wakeup,
     request_cancel,
 )
@@ -1912,6 +1915,22 @@ async def _resolve_ready_delegation(db: AsyncSession, parent_run_id: str, now: d
     }
     interrupt.resolved_at = now
     await db.flush()
+    parent_run = await db.get(AgentRun, parent_run_id)
+    queue_trace_span_end(
+        db,
+        build_interrupt_span_end(
+            parent_run,
+            interrupt,
+            status=SpanStatus.OK.value,
+            attributes={
+                "interrupt_id": interrupt.id,
+                "kind": str(interrupt.kind),
+                "decision": "resolve",
+                "state": InterruptState.RESOLVED.value,
+            },
+            now=now,
+        ),
+    )
     queue_run_notification(db, parent_run_id)
     queue_worker_wakeup(db, "delegation_resolved")
     return True

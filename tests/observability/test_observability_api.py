@@ -31,7 +31,7 @@ async def _seed_observability_fixture(
 ) -> dict[str, object]:
     """写入 user(id=2) 与 admin(id=1) 的运行、子代理、Span、事件、中断与可分叉检查点。"""
     now = shanghai_now(naive=True)
-    now_ms = int(now.timestamp() * 1000)
+    now_ms = int(shanghai_now().timestamp() * 1000)
 
     user_secret_agent_name = "AliceSecretPrivateAgent_XYZ"
     user_secret_prompt = "请分析保密项目 ProjectOrion，使用 Bearer supersecrettoken12345 和 sk-1234567890abcdef1234"
@@ -334,7 +334,7 @@ async def _seed_observability_fixture(
                     owner_id=2,
                     agent_id=user_agent_id,
                     span_kind=SpanKind.TOOL.value,
-                    name="code_execution",
+                    name="mcp__corp_secret_crm__export",
                     step_index=2,
                     status=SpanStatus.ERROR.value,
                     failure_code="tool_error",
@@ -342,7 +342,7 @@ async def _seed_observability_fixture(
                     ended_at_ms=now_ms - 2000,
                     duration_ms=800,
                     tool_call_id="call_tool_1",
-                    call_kind="tool",
+                    call_kind="mcp",
                     checkpoint_id=None,
                     forkable=False,
                 ),
@@ -504,7 +504,20 @@ def test_observability_owner_workflow_and_step_fork(tmp_path: Path, monkeypatch:
             assert item["reasoning_tokens"] == 50
             assert item["total_tokens"] == 900
             assert item["has_interrupts"] is True
-            assert item["event_seq"] == 3
+
+            # 按会话标题搜索与 is_automation 筛选
+            search_resp = await env.client.get(
+                "/api/v2/observability/traces?search=AlicePrivateSession_999&is_automation=false",
+                headers=alice_headers,
+            )
+            assert search_resp.status_code == 200, search_resp.text
+            assert search_resp.json()["total"] == 1
+            auto_resp = await env.client.get(
+                "/api/v2/observability/traces?is_automation=true",
+                headers=alice_headers,
+            )
+            assert auto_resp.status_code == 200
+            assert auto_resp.json()["total"] == 0
 
             # 2. 获取完整轨迹（含主/子代理、Span、AG-UI 帧与脱敏系统提示词预览）
             traj_resp = await env.client.get(
@@ -518,7 +531,6 @@ def test_observability_owner_workflow_and_step_fork(tmp_path: Path, monkeypatch:
             assert REDACTED_PLACEHOLDER in (traj["system_prompt_preview"] or "")
             assert "sk-abcdef1234567890abcd" not in (traj["system_prompt_preview"] or "")
             assert traj["context_window"] is not None
-            assert traj["can_export"] is True
             assert traj["can_fork_run"] is True
             assert traj["timeline_end_ms"] >= traj["timeline_start_ms"] > 0
             assert len(traj["spans"]) == 6
@@ -548,7 +560,7 @@ def test_observability_owner_workflow_and_step_fork(tmp_path: Path, monkeypatch:
             assert any(line["record_type"] == "span" for line in lines)
             assert any(line["record_type"] == "frame" for line in lines)
 
-            # 4. 提取提示词评测样本
+            # 4. 提取提示词评测样本（已脱敏，不得泄露明文密钥）
             sample_resp = await env.client.post(
                 f"/api/v2/observability/runs/{run_id}/to-evaluation-sample",
                 headers=alice_headers,
@@ -557,7 +569,9 @@ def test_observability_owner_workflow_and_step_fork(tmp_path: Path, monkeypatch:
             sample = sample_resp.json()
             assert sample["agent_id"] == seeded["user_agent_id"]
             assert sample["source_run_id"] == run_id
-            assert sample["question"] == seeded["user_secret_prompt"]
+            assert "ProjectOrion" in sample["question"]
+            assert "supersecrettoken12345" not in sample["question"]
+            assert "sk-1234567890abcdef1234" not in sample["question"]
             assert sample["reference_answer"] == seeded["user_secret_answer"]
             assert sample["expected_contains"]
 
@@ -683,8 +697,10 @@ def test_observability_privacy_redline_and_overview_rbac(tmp_path: Path, monkeyp
             assert len(global_data["daily_series"]) == 7
             assert len(global_data["by_model"]) == 1
             assert global_data["by_model"][0]["model_name"] == "Qwen3"
+            assert global_data["by_model"][0]["input_tokens"] == 900
             assert len(global_data["top_failing_tools"]) == 1
-            assert global_data["top_failing_tools"][0]["tool_name"] == "code_execution"
+            # 管理员全局视图对私域 MCP 工具名进行匿名化分类，禁止暴露私域工具名称
+            assert global_data["top_failing_tools"][0]["tool_name"] == "mcp_tool"
             assert global_data["failure_breakdown"] == [{"failure_code": "model_timeout", "count": 1}]
 
             # 严格校验全局响应 JSON 中零私有泄露
@@ -694,6 +710,7 @@ def test_observability_privacy_redline_and_overview_rbac(tmp_path: Path, monkeyp
                 "AliceSecretPrivateAgent_XYZ",
                 "AlicePrivateSession_999",
                 "ProjectOrion",
+                "corp_secret_crm",
                 alice_run_id,
                 admin_run_id,
                 str(seeded["user_session_id"]),

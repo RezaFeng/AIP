@@ -152,7 +152,6 @@ class ObservabilitySettings:
     otlp_endpoint: str = ""
     otlp_headers: str = ""
     otlp_service_name: str = "y-point"
-    otlp_capture_content: bool = False
     otlp_timeout_seconds: int = 10
 
 

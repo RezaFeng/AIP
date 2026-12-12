@@ -5,9 +5,11 @@ from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Response
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
+from app.core.enums.run import RunState, RunTriggerSource
 from app.core.http import require_idempotency_key, set_etag
 from app.core.security import get_current_user
 from app.db.session import get_db_session
@@ -36,14 +38,15 @@ async def list_traces_route(
     agent_id: int | None = Query(default=None, ge=1, description="按智能体 ID 筛选"),
     model_id: int | None = Query(default=None, ge=1, description="按模型 ID 筛选"),
     automation_id: str | None = Query(default=None, max_length=36, description="按自动化规则 ID 筛选"),
-    state: str | None = Query(default=None, max_length=32, description="按运行状态筛选"),
-    trigger_source: str | None = Query(default=None, max_length=16, description="按发起源筛选"),
+    is_automation: bool | None = Query(default=None, description="是否仅看自动化触发的运行"),
+    state: RunState | None = Query(default=None, description="按运行状态筛选"),
+    trigger_source: RunTriggerSource | None = Query(default=None, description="按发起源筛选"),
     failure_code: str | None = Query(default=None, max_length=64, description="按脱敏故障码筛选"),
     since: datetime | None = Query(default=None, description="起始时间（ISO 8601）"),
     until: datetime | None = Query(default=None, description="截止时间（ISO 8601）"),
     min_duration_ms: int | None = Query(default=None, ge=0, description="最小耗时阈值（毫秒）"),
     include_subagents: bool = Query(default=False, description="是否包含委派子运行"),
-    search: str | None = Query(default=None, max_length=128, description="按运行 ID、Trace ID、智能体或输入正文检索"),
+    search: str | None = Query(default=None, max_length=128, description="按运行 ID、Trace ID、会话标题、智能体或输入正文检索"),
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页条数"),
     actor: Admin = Depends(get_current_user),
@@ -56,6 +59,7 @@ async def list_traces_route(
         agent_id=agent_id,
         model_id=model_id,
         automation_id=automation_id,
+        is_automation=is_automation,
         state=state,
         trigger_source=trigger_source,
         failure_code=failure_code,
@@ -81,13 +85,12 @@ async def get_run_trajectory_route(
         run_id,
         actor.id,
         include_subagents=include_subagents,
-        run_settings=get_config().to_run_runtime_settings(),
     )
 
 
 @router.get(
     "/runs/{run_id}/trajectory/export",
-    response_class=Response,
+    response_class=StreamingResponse,
     summary="导出脱敏后的 NDJSON 格式运行轨迹文件",
 )
 async def export_run_trajectory_route(
@@ -95,15 +98,15 @@ async def export_run_trajectory_route(
     include_subagents: bool = Query(default=True, description="是否包含委派子代理轨迹"),
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
-) -> Response:
-    payload, filename = await export_sanitized_trajectory_jsonl(
+) -> StreamingResponse:
+    chunks, filename = await export_sanitized_trajectory_jsonl(
         db,
         run_id,
         actor.id,
         include_subagents=include_subagents,
     )
-    return Response(
-        content=payload.encode("utf-8"),
+    return StreamingResponse(
+        chunks,
         media_type="application/x-ndjson",
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
@@ -163,7 +166,8 @@ async def get_observability_overview_route(
     otlp_enabled = bool(get_config().OBSERVABILITY_OTLP_ENDPOINT.strip())
     return await get_observability_overview(
         db,
-        actor,
+        actor_id=actor.id,
+        actor_role=str(actor.role),
         scope=scope,
         window_days=window_days,
         agent_id=agent_id,

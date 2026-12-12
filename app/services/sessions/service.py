@@ -220,6 +220,46 @@ async def get_visible_session(
     return session
 
 
+async def get_visible_session_titles(
+    db: AsyncSession,
+    session_ids: Sequence[str],
+    owner_id: int,
+) -> dict[str, str | None]:
+    """批量查询当前用户可见会话的标题映射（零 N+1）。"""
+    unique_ids = list(dict.fromkeys(sid for sid in session_ids if sid))
+    if not unique_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(AgentSession.id, AgentSession.title, AgentSession.agent_id).where(
+                AgentSession.id.in_(unique_ids),
+                AgentSession.owner_id == owner_id,
+                AgentSession.is_deleted == 0,
+            )
+        )
+    ).all()
+    agent_ids = sorted({int(r.agent_id) for r in rows if r.agent_id is not None})
+    readable_agents: set[int] = set()
+    for aid in agent_ids:
+        if await can_read_agent_history(db, aid, owner_id):
+            readable_agents.add(aid)
+    titles: dict[str, str | None] = {}
+    for row in rows:
+        if row.agent_id is None or int(row.agent_id) in readable_agents:
+            titles[str(row.id)] = row.title
+    return titles
+
+
+def session_title_matches_clause(session_id_column, owner_id: int, query: str):
+    """返回匹配当前用户可见会话标题的 SQLAlchemy EXISTS 条件，保持 AgentSession 模型封装在 sessions 域内。"""
+    return select(1).where(
+        AgentSession.id == session_id_column,
+        AgentSession.owner_id == owner_id,
+        AgentSession.is_deleted == 0,
+        AgentSession.title.contains(query, autoescape=True),
+    ).exists()
+
+
 async def ensure_session_idle(db: AsyncSession, session: AgentSession) -> None:
     """整会话级空闲校验：用于归档、删除会话与切换模型，要求主运行与全部子代理均已终态。"""
     active = await db.scalar(
@@ -783,22 +823,41 @@ async def fork_run_to_session(
     )
 
 
-async def _collect_visible_branch_history(
+async def _validate_branch_target(
     db: AsyncSession,
     source: AgentSession,
     run: AgentRun,
+    owner_id: int,
+    *,
+    run_settings: RunRuntimeSettings | None = None,
+) -> AgentConfig | None:
+    agent: AgentConfig | None = None
+    if source.agent_id is not None:
+        agent = await db.get(AgentConfig, source.agent_id)
+        if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_invoke_agent(db, source.agent_id, owner_id):
+            raise branch_conflict("来源智能体已不可用")
+        if run.agent_config_version != agent.version or run.model_id is None:
+            raise branch_conflict("来源运行的智能体配置版本已失效")
+    await validate_session_model(db, agent, run.model_id, run_settings=run_settings)
+    return agent
+
+
+async def _load_prior_branch_history(
+    db: AsyncSession,
+    source: AgentSession,
+    *,
+    cutoff_message_id: int,
+    include_cutoff: bool,
+    require_completed: bool,
+    extra_check_run_ids: Sequence[str] = (),
 ) -> list[dict]:
-    cutoff = await db.scalar(
-        select(AgentRunMessage.id).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER)
-    )
-    if cutoff is None or not run.checkpoint_id or run.state != RunState.COMPLETED:
-        raise branch_conflict("只能从有终态检查点的已完成回复创建分支")
     inherited = list(
         await db.scalar(
             select(AgentSession.branch_messages).where(AgentSession.id == source.id, AgentSession.owner_id == source.owner_id)
         )
         or []
     )
+    cutoff_cond = AgentRunMessage.id <= cutoff_message_id if include_cutoff else AgentRunMessage.id < cutoff_message_id
     run_rows = (
         await db.execute(
             select(AgentRun.id, AgentRun.state)
@@ -808,40 +867,107 @@ async def _collect_visible_branch_history(
                 AgentRun.owner_id == source.owner_id,
                 AgentRun.parent_run_id.is_(None),
                 AgentRunMessage.role == MessageRole.USER,
-                AgentRunMessage.id <= cutoff,
+                AgentRunMessage.is_deleted == 0,
+                cutoff_cond,
             )
             .order_by(AgentRunMessage.id)
             .limit(MAX_HANDOFF_TURNS + 1),
         )
     ).all()
-    if len(inherited) // 2 + len(run_rows) > MAX_HANDOFF_TURNS:
+    extra_turns = 0 if include_cutoff else 1
+    if len(inherited) // 2 + len(run_rows) + extra_turns > MAX_HANDOFF_TURNS:
         raise branch_conflict("来源历史超过可完整继承的轮数")
-    if any(row.state != RunState.COMPLETED for row in run_rows):
+    if require_completed and any(row.state != RunState.COMPLETED for row in run_rows):
         raise branch_conflict("来源历史包含未完成运行，无法创建分支")
     ids = [row.id for row in run_rows]
-    if await has_unverified_write_invocations(db, ids):
+    check_ids = [*ids, *extra_check_run_ids]
+    if check_ids and await has_unverified_write_invocations(db, check_ids):
         raise branch_conflict("来源历史包含结果未知的外部操作，无法安全创建分支")
-    msg_rows = list(
-        await db.scalars(
-            select(AgentRunMessage)
-            .where(
-                AgentRunMessage.run_id.in_(ids),
-                AgentRunMessage.owner_id == source.owner_id,
-                AgentRunMessage.is_deleted == 0,
+    history = list(inherited)
+    if ids:
+        msg_rows = list(
+            await db.scalars(
+                select(AgentRunMessage)
+                .where(
+                    AgentRunMessage.run_id.in_(ids),
+                    AgentRunMessage.owner_id == source.owner_id,
+                    AgentRunMessage.is_deleted == 0,
+                )
+                .order_by(AgentRunMessage.id)
             )
-            .order_by(AgentRunMessage.id)
+        )
+        for row in msg_rows:
+            history.append(
+                {
+                    "id": str(uuid4()),
+                    "role": row.role,
+                    "content": row.content,
+                }
+            )
+    return history
+
+
+async def _persist_branch_session(
+    db: AsyncSession,
+    *,
+    branch_id: str,
+    new_thread_id: str,
+    source: AgentSession,
+    run: AgentRun,
+    owner_id: int,
+    title: str,
+    source_checkpoint_id: str,
+    seeded_checkpoint_id: str | None,
+    history: list[dict],
+    audit_action: str,
+    agent: AgentConfig | None,
+    run_settings: RunRuntimeSettings | None = None,
+) -> SessionOut:
+    branch = AgentSession(
+        id=branch_id,
+        thread_id=new_thread_id,
+        agent_id=source.agent_id,
+        owner_id=owner_id,
+        model_id=run.model_id,
+        title=title[:128],
+        source_session_id=source.id,
+        source_checkpoint_id=source_checkpoint_id,
+        source_run_id=run.id,
+        committed_checkpoint_id=seeded_checkpoint_id,
+        branch_messages=history,
+    )
+    db.add(branch)
+    audit(db, audit_action, actor_id=owner_id, target_id=source.agent_id, subject=branch_id)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise branch_conflict("分支创建标识已被使用") from None
+    await db.refresh(branch)
+    return await serialize_session_out(db, branch, agent=agent, run_settings=run_settings)
+
+
+async def _collect_visible_branch_history(
+    db: AsyncSession,
+    source: AgentSession,
+    run: AgentRun,
+) -> list[dict]:
+    cutoff = await db.scalar(
+        select(AgentRunMessage.id).where(
+            AgentRunMessage.run_id == run.id,
+            AgentRunMessage.role == MessageRole.USER,
+            AgentRunMessage.is_deleted == 0,
         )
     )
-    history = list(inherited)
-    for row in msg_rows:
-        history.append(
-            {
-                "id": str(uuid4()),
-                "role": row.role,
-                "content": row.content,
-            }
-        )
-    return history
+    if cutoff is None or not run.checkpoint_id or run.state != RunState.COMPLETED:
+        raise branch_conflict("只能从有终态检查点的已完成回复创建分支")
+    return await _load_prior_branch_history(
+        db,
+        source,
+        cutoff_message_id=int(cutoff),
+        include_cutoff=True,
+        require_completed=True,
+    )
 
 
 async def create_session_branch(
@@ -865,15 +991,7 @@ async def create_session_branch(
         if (existing.owner_id, existing.source_session_id, existing.source_run_id, existing.is_deleted) != (owner_id, session_id, run_id, 0):
             raise branch_conflict("分支创建标识已被使用")
         return await serialize_session_out(db, existing, run_settings=run_settings), False
-    agent: AgentConfig | None = None
-    if source.agent_id is not None:
-        agent = await db.get(AgentConfig, source.agent_id)
-        if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_invoke_agent(db, source.agent_id, owner_id):
-            raise branch_conflict("来源智能体已不可用")
-        if run.agent_config_version != agent.version or run.model_id is None:
-            raise branch_conflict("来源运行的智能体配置版本已失效")
-    target_model_id = run.model_id
-    await validate_session_model(db, agent, target_model_id, run_settings=run_settings)
+    agent = await _validate_branch_target(db, source, run, owner_id, run_settings=run_settings)
     history = await _collect_visible_branch_history(db, source, run)
     new_thread_id = str(uuid4())
     try:
@@ -886,28 +1004,22 @@ async def create_session_branch(
         )
     except Exception as exc:
         raise branch_conflict("无法读取或克隆来源检查点，请核对检查点存储") from exc
-    branch = AgentSession(
-        id=branch_id,
-        thread_id=new_thread_id,
-        agent_id=source.agent_id,
+    out = await _persist_branch_session(
+        db,
+        branch_id=branch_id,
+        new_thread_id=new_thread_id,
+        source=source,
+        run=run,
         owner_id=owner_id,
-        model_id=target_model_id,
         title=f"{source.title[:123]} · 分支",
-        source_session_id=session_id,
         source_checkpoint_id=run.checkpoint_id,
-        source_run_id=run.id,
-        committed_checkpoint_id=seeded_checkpoint_id,
-        branch_messages=history,
+        seeded_checkpoint_id=seeded_checkpoint_id,
+        history=history,
+        audit_action="session.branched",
+        agent=agent,
+        run_settings=run_settings,
     )
-    db.add(branch)
-    audit(db, "session.branched", actor_id=owner_id, target_id=source.agent_id, subject=branch_id)
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
-        raise branch_conflict("分支创建标识已被使用") from None
-    await db.refresh(branch)
-    return await serialize_session_out(db, branch, agent=agent, run_settings=run_settings), True
+    return out, True
 
 
 async def fork_run_step_to_session(
@@ -920,13 +1032,15 @@ async def fork_run_step_to_session(
     step_label: str | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> tuple[SessionOut, bool]:
-    """从单次主运行的任意中间或终态步骤检查点分叉出独立新会话（严格仅限所有者）。"""
+    """从单次已到达终态的主运行的任意中间或终态步骤检查点分叉出独立新会话（严格仅限所有者）。"""
     clean_cp = (checkpoint_id or "").strip()
     if not clean_cp or len(clean_cp) > 128:
         raise branch_conflict("无效的步骤检查点标识")
     run = await db.get(AgentRun, run_id)
     if run is None or run.owner_id != owner_id or run.is_deleted != 0 or not run.session_id or run.parent_run_id is not None:
-        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="来源运行不存在")
+        raise CustomException(status_code=404, custom_code=10002, detail="来源运行不存在")
+    if run.state not in TERMINAL_STATES:
+        raise branch_conflict("运行尚未结束，请等待到达终态后再从步骤分叉")
     source = await get_visible_session(db, run.session_id, owner_id)
     await lock_branch_source(db, source)
     try:
@@ -946,47 +1060,25 @@ async def fork_run_step_to_session(
             raise branch_conflict("分支创建标识已被使用")
         return await serialize_session_out(db, existing, run_settings=run_settings), False
 
-    agent: AgentConfig | None = None
-    if source.agent_id is not None:
-        agent = await db.get(AgentConfig, source.agent_id)
-        if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_invoke_agent(db, source.agent_id, owner_id):
-            raise branch_conflict("来源智能体已不可用")
-        if run.agent_config_version != agent.version or run.model_id is None:
-            raise branch_conflict("来源运行的智能体配置版本已失效")
-    target_model_id = run.model_id
-    await validate_session_model(db, agent, target_model_id, run_settings=run_settings)
-
-    cutoff = await db.scalar(
-        select(AgentRunMessage.id).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER)
+    agent = await _validate_branch_target(db, source, run, owner_id, run_settings=run_settings)
+    current_user_msg = await db.scalar(
+        select(AgentRunMessage).where(
+            AgentRunMessage.run_id == run.id,
+            AgentRunMessage.owner_id == source.owner_id,
+            AgentRunMessage.role == MessageRole.USER,
+            AgentRunMessage.is_deleted == 0,
+        )
     )
-    if cutoff is None:
+    if current_user_msg is None:
         raise branch_conflict("来源运行缺少用户输入记录，无法分叉")
-    inherited = list(
-        await db.scalar(
-            select(AgentSession.branch_messages).where(AgentSession.id == source.id, AgentSession.owner_id == source.owner_id)
-        )
-        or []
+    history = await _load_prior_branch_history(
+        db,
+        source,
+        cutoff_message_id=int(current_user_msg.id),
+        include_cutoff=False,
+        require_completed=False,
+        extra_check_run_ids=(run.id,),
     )
-    prior_rows = (
-        await db.execute(
-            select(AgentRun.id, AgentRun.state)
-            .join(AgentRunMessage, AgentRunMessage.run_id == AgentRun.id)
-            .where(
-                AgentRun.session_id == source.id,
-                AgentRun.owner_id == source.owner_id,
-                AgentRun.parent_run_id.is_(None),
-                AgentRunMessage.role == MessageRole.USER,
-                AgentRunMessage.id < cutoff,
-            )
-            .order_by(AgentRunMessage.id)
-            .limit(MAX_HANDOFF_TURNS + 1),
-        )
-    ).all()
-    if len(inherited) // 2 + len(prior_rows) + 1 > MAX_HANDOFF_TURNS:
-        raise branch_conflict("来源历史超过可完整继承的轮数")
-    check_ids = [row.id for row in prior_rows] + [run.id]
-    if await has_unverified_write_invocations(db, check_ids):
-        raise branch_conflict("来源历史包含结果未知的外部操作，无法安全创建分支")
 
     new_thread_id = str(uuid4())
     try:
@@ -1001,32 +1093,7 @@ async def fork_run_step_to_session(
     except Exception as exc:
         raise branch_conflict("无法读取或克隆来源步骤检查点，请确认检查点可用且无未决中断") from exc
 
-    history = list(inherited)
-    prior_ids = [row.id for row in prior_rows]
-    if prior_ids:
-        prior_msgs = list(
-            await db.scalars(
-                select(AgentRunMessage)
-                .where(
-                    AgentRunMessage.run_id.in_(prior_ids),
-                    AgentRunMessage.owner_id == source.owner_id,
-                    AgentRunMessage.is_deleted == 0,
-                )
-                .order_by(AgentRunMessage.id)
-            )
-        )
-        for row in prior_msgs:
-            history.append({"id": str(uuid4()), "role": row.role, "content": row.content})
-    current_user_msg = await db.scalar(
-        select(AgentRunMessage).where(
-            AgentRunMessage.run_id == run.id,
-            AgentRunMessage.owner_id == source.owner_id,
-            AgentRunMessage.role == MessageRole.USER,
-            AgentRunMessage.is_deleted == 0,
-        )
-    )
-    if current_user_msg is not None:
-        history.append({"id": str(uuid4()), "role": MessageRole.USER.value, "content": current_user_msg.content})
+    history.append({"id": str(uuid4()), "role": MessageRole.USER.value, "content": current_user_msg.content})
     if forked_messages:
         last_msg = forked_messages[-1]
         if getattr(last_msg, "type", None) == "ai" and not getattr(last_msg, "tool_calls", None):
@@ -1038,28 +1105,22 @@ async def fork_run_step_to_session(
 
     clean_label = (step_label or "").strip()
     title = f"{source.title[:100]} · {clean_label[:22]}" if clean_label else f"{source.title[:120]} · 步骤分支"
-    branch = AgentSession(
-        id=branch_id,
-        thread_id=new_thread_id,
-        agent_id=source.agent_id,
+    out = await _persist_branch_session(
+        db,
+        branch_id=branch_id,
+        new_thread_id=new_thread_id,
+        source=source,
+        run=run,
         owner_id=owner_id,
-        model_id=target_model_id,
-        title=title[:128],
-        source_session_id=source.id,
+        title=title,
         source_checkpoint_id=clean_cp,
-        source_run_id=run.id,
-        committed_checkpoint_id=seeded_checkpoint_id,
-        branch_messages=history,
+        seeded_checkpoint_id=seeded_checkpoint_id,
+        history=history,
+        audit_action="session.step_branched",
+        agent=agent,
+        run_settings=run_settings,
     )
-    db.add(branch)
-    audit(db, "session.step_branched", actor_id=owner_id, target_id=source.agent_id, subject=branch_id)
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
-        raise branch_conflict("分支创建标识已被使用") from None
-    await db.refresh(branch)
-    return await serialize_session_out(db, branch, agent=agent, run_settings=run_settings), True
+    return out, True
 
 
 async def validate_session_attachments(

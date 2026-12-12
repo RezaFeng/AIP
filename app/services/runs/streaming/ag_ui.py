@@ -317,9 +317,13 @@ class RunProjection:
     def feed(self, source: AgentRunEvent, *, skip_chunks: int = 0) -> list[dict]:
         self.output = []
         self.source_sequence = source.sequence
-        localized = shanghai_datetime(source.create_time)
-        self.timestamp = int(localized.timestamp() * 1000) if localized is not None else 0
         details = source.details or {}
+        ts_ms = details.get("ts_ms")
+        if isinstance(ts_ms, int) and ts_ms > 0:
+            self.timestamp = ts_ms
+        else:
+            localized = shanghai_datetime(source.create_time)
+            self.timestamp = int(localized.timestamp() * 1000) if localized is not None else 0
         kind = source.event_type
         if kind == RunEventType.STATE:
             if source.state in (RunState.QUEUED, RunState.RUNNING):

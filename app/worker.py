@@ -92,7 +92,6 @@ register_mcp_tool_source()
 register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
 register_automation_plugins()
-register_observability_plugins(AsyncSessionLocal)
 
 
 def _build_maintenance_tasks(

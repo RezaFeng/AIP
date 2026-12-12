@@ -22,9 +22,8 @@ from app.services.agents.service import ensure_system_default_agent, register_ag
 from app.services.artifacts.store import register_artifact_plugins
 from app.services.automations.dispatcher import register_automation_plugins
 from app.services.mcp.tool_source import register_mcp_tool_source
-from app.services.observability.recorder import register_observability_plugins
+from app.services.observability.recorder import register_observability_plugins, shutdown_observability_plugins
 from app.services.providers.gateway import register_provider_lifecycle
-from app.services.runs.hooks import flush_trace_observers
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.sandbox.sessions import register_sandbox_plugins
 from app.services.sessions.delegation import register_delegation_plugins, set_max_parallel_subagents
@@ -47,9 +46,16 @@ register_mcp_tool_source()
 register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
 register_automation_plugins(settings=project_config.to_automation_settings())
-register_observability_plugins(AsyncSessionLocal, settings=project_config.to_observability_settings())
 register_provider_lifecycle()
-register_shutdown_hook("flush_trace_observers", flush_trace_observers)
+register_shutdown_hook("shutdown_observability_plugins", shutdown_observability_plugins)
+
+
+async def _register_observability_runtime() -> None:
+    """应用启动阶段注册可观测性追踪观察器，避免导入模块时启动后台导出线程。"""
+    register_observability_plugins(AsyncSessionLocal, settings=project_config.to_observability_settings())
+
+
+register_startup_hook("register_observability_runtime", _register_observability_runtime)
 
 
 async def _bootstrap_system_default_agent() -> None:
