@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from loguru import logger
-from pydantic import Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from urllib.parse import quote_plus
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -17,7 +17,6 @@ from app.core.settings import (
     CodeSandboxSettings,
     McpSettings,
     RunRuntimeSettings,
-    ScriptSandboxSettings,
     TelemetrySettings,
     WorkerSettings,
 )
@@ -33,12 +32,7 @@ class Environment(str, Enum):
 BASE_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_ENV = Environment.DEVELOPMENT.value
 ENV_FILE_ENV_VAR = "ENV_FILE"
-ENV_FILE_MAP = {
-    Environment.DEVELOPMENT.value: ".env.development",
-    Environment.TEST.value: ".env.test",
-    Environment.STAGING.value: ".env.staging",
-    Environment.PRODUCTION.value: ".env.production",
-}
+_VALID_ENVS = frozenset(item.value for item in Environment)
 
 
 def normalize_env(env: Optional[str]) -> str:
@@ -56,11 +50,12 @@ def normalize_env(env: Optional[str]) -> str:
     return mapping.get(value, value or DEFAULT_ENV)
 
 
-def resolve_env_files(env_name: str) -> List[Path]:
-    if env_name not in ENV_FILE_MAP:
-        raise ValueError(f"Unsupported ENV: {env_name}")
-
-    paths: List[Path] = []
+def resolve_env_files(env_name: Optional[str] = None) -> List[Path]:
+    """按 12-Factor 规则解析环境文件：优先显式 ENV_FILE，其次仓库根目录 .env，不存在则使用纯环境变量与默认值。"""
+    if env_name is not None:
+        normalized = normalize_env(env_name)
+        if normalized not in _VALID_ENVS:
+            raise ValueError(f"Unsupported ENV: {env_name}")
 
     explicit = os.getenv(ENV_FILE_ENV_VAR)
     if explicit:
@@ -68,27 +63,13 @@ def resolve_env_files(env_name: str) -> List[Path]:
         if not explicit_path.is_absolute():
             explicit_path = BASE_DIR / explicit_path
         if explicit_path.exists():
-            paths.append(explicit_path)
-        else:
-            raise FileNotFoundError(f"{ENV_FILE_ENV_VAR} 指定的文件不存在: {explicit_path}")
+            return [explicit_path]
+        raise FileNotFoundError(f"{ENV_FILE_ENV_VAR} 指定的文件不存在: {explicit_path}")
 
     base_env = BASE_DIR / ".env"
     if base_env.exists():
-        paths.append(base_env)
-
-    env_specific = BASE_DIR / ENV_FILE_MAP[env_name]
-    if env_specific.exists():
-        paths.append(env_specific)
-
-    if env_name == Environment.DEVELOPMENT.value:
-        local_env = BASE_DIR / ".env.development.local"
-        if local_env.exists():
-            paths.append(local_env)
-
-    if paths:
-        return paths
-
-    raise FileNotFoundError(f"未找到配置文件，请创建 {ENV_FILE_MAP.get(env_name)} 或设置 {ENV_FILE_ENV_VAR}")
+        return [base_env]
+    return []
 
 
 BASE_SETTINGS_CONFIG = SettingsConfigDict(env_file_encoding="utf-8", case_sensitive=False, extra="ignore")
@@ -98,15 +79,15 @@ class BaseConfig(BaseSettings):
     model_config = BASE_SETTINGS_CONFIG
 
     DOCS_TITLE: str = "y-point"
-    DOCS_DESCRIPTION: str = "description"
-    DOCS_SUMMARY: str = "I hope every day is fulfilling, and everything follows best practices."
+    DOCS_DESCRIPTION: str = "Y-Point Agent 后端 API"
+    DOCS_SUMMARY: str = "Y-Point Pydantic AI Agent 后端服务"
     DOCS_VERSION: str = "2.0.0"
     DOCS_OPENAPI_URL: str = "/api/v2/openapi.json"
     DOCS_ENABLE: bool = True
 
-    APP_NAME: str = "yangyuexiong"
+    APP_NAME: str = "y-point"
     ENV: str = "development"
-    DB_BACKEND: str = "sqlite"
+    DB_BACKEND: str = "postgresql"
     SECRET_KEY: str = "change-me"
     CREDENTIAL_ENCRYPTION_KEY: str = ""
     DEBUG: bool = True
@@ -118,17 +99,11 @@ class BaseConfig(BaseSettings):
     ALLOW_METHODS: list[str] = ["GET", "POST", "OPTIONS", "HEAD"]
     ALLOW_HEADERS: list[str] = ["*"]
 
-    MYSQL_HOSTNAME: str = "127.0.0.1"
-    MYSQL_USERNAME: str = "root"
-    MYSQL_PASSWORD: str = "password"
-    MYSQL_PORT: int = 3306
-    MYSQL_DATABASE: str = "y_point"
-
     POSTGRESQL_HOSTNAME: str = "127.0.0.1"
-    POSTGRESQL_USERNAME: str = "postgres"
-    POSTGRESQL_PASSWORD: str = "password"
+    POSTGRESQL_USERNAME: str = Field(default="postgres", validation_alias=AliasChoices("POSTGRESQL_USERNAME", "POSTGRES_USER"))
+    POSTGRESQL_PASSWORD: str = Field(default="password", validation_alias=AliasChoices("POSTGRESQL_PASSWORD", "POSTGRES_PASSWORD"))
     POSTGRESQL_PORT: int = 5432
-    POSTGRESQL_DATABASE: str = "y_point"
+    POSTGRESQL_DATABASE: str = Field(default="y_point", validation_alias=AliasChoices("POSTGRESQL_DATABASE", "POSTGRES_DB"))
 
     REDIS_HOST: str = "127.0.0.1"
     REDIS_ENABLED: bool = False
@@ -164,7 +139,6 @@ class BaseConfig(BaseSettings):
     WORKER_LOG_STDOUT: bool = Field(default=False, description="容器部署直接输出标准流，由容器日志驱动控制容量", examples=[True])
     WORKER_HEALTH_FILE: str = Field(default="", description="当前 worker 心跳标识文件，留空不写入，容器探针逐进程核对", examples=["/tmp/y-point-worker-id"])
     WORKER_RUN_CONCURRENCY: int = Field(default=10, ge=1, description="单个 Worker 同时执行的对话运行上限", examples=[4, 1])
-    WORKER_EVAL_CONCURRENCY: int = Field(default=2, ge=1, le=16, description="单个 Worker 异步评测作业并发上限", examples=[2])
     WORKER_DRAIN_SECONDS: int = Field(default=60, ge=1, le=600, description="Worker 收到停机信号后等待存量任务自然排空的秒数", examples=[60])
     WORKER_LEASE_SECONDS: int = Field(default=30, ge=10, le=300, description="单个运行租约有效期（秒）", examples=[30])
     WORKER_LEASE_RENEW_SECONDS: float = Field(default=10.0, gt=0, description="Worker 集中批量续租周期（秒）", examples=[10.0])
@@ -193,18 +167,12 @@ class BaseConfig(BaseSettings):
         examples=[1],
     )
 
-    SCRIPT_SANDBOX_IMAGE: str = "y-point-script-sandbox:1"
-    SCRIPT_EXECUTION_TIMEOUT_SECONDS: int = Field(default=120, gt=0, description="单次正式脚本执行时限", examples=[120])
-    SCRIPT_TEST_TIMEOUT_SECONDS: int = Field(default=10, gt=0, description="脚本工具试运行时限", examples=[30])
-    SCRIPT_SANDBOX_STORAGE_DIR: str = Field(
+    SANDBOX_STORAGE_DIR: str = Field(
         default=".run-private/tool-sandbox",
         min_length=1,
         description="沙箱临时工作目录（用于本地 bwrap 与技能包缓存）",
-        examples=["/srv/y-point/data/tool-sandbox"],
+        examples=["/tmp/y-point-sandbox"],
     )
-
-    SCRIPT_SANDBOX_MEMORY_MIB: int = Field(default=128, ge=32, le=4096, description="单个脚本容器内存上限 MiB", examples=[256])
-    SCRIPT_SANDBOX_CPUS: float = Field(default=1, gt=0, le=4, description="单个脚本容器 CPU 配额", examples=[1])
 
     CODE_SANDBOX_ENABLED: bool = Field(default=True, description="是否全局允许模型调用内置代码与命令行沙箱")
     SANDBOX_BACKEND: str = Field(default="auto", description="沙箱驱动模式：auto / opensandbox / bwrap")
@@ -233,9 +201,7 @@ class BaseConfig(BaseSettings):
     MCP_FORCE_APPROVAL: bool = Field(default=False, description="部署强制所有 MCP 调用审批，不允许连接或工具覆盖", examples=[False])
     MCP_RESULT_MAX_BYTES: int = Field(default=8 * 1024 * 1024, ge=1024, le=10 * 1024 * 1024, description="MCP 解码后单次响应序列化预算", examples=[8388608])
     MCP_RESULT_PREVIEW_BYTES: int = Field(default=32768, ge=1024, le=65536, description="MCP 模型可见预览正文预算，不包含有界元数据", examples=[32768])
-    MCP_RESULT_MAX_PER_RUN: int = Field(default=20, ge=1, le=100, description="单 Run 可保存的 MCP 与脚本大结果总数（沿用原配置键）", examples=[20])
-    SCRIPT_RESULT_MAX_BYTES: int = Field(default=64 * 1024, ge=1024, le=256 * 1024, description="脚本 JSON 序列化后的留存预算", examples=[65536])
-    SCRIPT_RESULT_PREVIEW_BYTES: int = Field(default=32768, ge=1024, le=65536, description="脚本模型可见预览正文预算", examples=[32768])
+    MCP_RESULT_MAX_PER_RUN: int = Field(default=20, ge=1, le=100, description="单 Run 可保存的 MCP 大结果总数", examples=[20])
     MCP_SESSION_IDLE_SECONDS: int = Field(default=300, ge=5, le=3600, description="Run MCP 会话空闲时限，不包含人工审批等待")
     MCP_SESSION_MAX_SECONDS: int = Field(default=3600, ge=10, le=86400, description="Run MCP 会话累计有效存活时限，不包含人工审批等待")
     MCP_SESSION_MAX_PER_RUN: int = Field(default=8, ge=1, le=64, description="单 Run 同时拥有的 MCP 会话上限")
@@ -344,26 +310,6 @@ class BaseConfig(BaseSettings):
         return f"redis://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}"
 
     @property
-    def mysql_url(self) -> str:
-        return "mysql://{}:{}@{}:{}/{}".format(
-            self.MYSQL_USERNAME,
-            quote_plus(self.MYSQL_PASSWORD),
-            self.MYSQL_HOSTNAME,
-            self.MYSQL_PORT,
-            self.MYSQL_DATABASE,
-        )
-
-    @property
-    def mysql_async_url(self) -> str:
-        return "mysql+asyncmy://{}:{}@{}:{}/{}".format(
-            self.MYSQL_USERNAME,
-            quote_plus(self.MYSQL_PASSWORD),
-            self.MYSQL_HOSTNAME,
-            self.MYSQL_PORT,
-            self.MYSQL_DATABASE,
-        )
-
-    @property
     def pg_url(self) -> str:
         return "postgres://{}:{}@{}:{}/{}".format(
             self.POSTGRESQL_USERNAME,
@@ -394,10 +340,7 @@ class BaseConfig(BaseSettings):
 
     @property
     def database_url(self) -> str:
-
-        backend = (self.DB_BACKEND or "mysql").lower()
-        if backend == "mysql":
-            return self.mysql_async_url
+        backend = (self.DB_BACKEND or "postgresql").lower()
         if backend in {"postgres", "postgresql"}:
             return self.pg_async_url
         if backend == "sqlite":
@@ -423,18 +366,6 @@ class BaseConfig(BaseSettings):
             is_dev=self.IS_DEV,
         )
 
-    def to_script_sandbox_settings(self) -> ScriptSandboxSettings:
-        return ScriptSandboxSettings(
-            image=self.SCRIPT_SANDBOX_IMAGE,
-            storage_dir=self.SCRIPT_SANDBOX_STORAGE_DIR,
-            memory_mib=self.SCRIPT_SANDBOX_MEMORY_MIB,
-            cpus=self.SCRIPT_SANDBOX_CPUS,
-            execution_timeout_seconds=self.SCRIPT_EXECUTION_TIMEOUT_SECONDS,
-            test_timeout_seconds=self.SCRIPT_TEST_TIMEOUT_SECONDS,
-            resource_grace_seconds=self.TOOL_RESOURCE_GRACE_SECONDS,
-            resource_reconcile_seconds=self.TOOL_RESOURCE_RECONCILE_SECONDS,
-        )
-
     def to_code_sandbox_settings(self) -> CodeSandboxSettings:
         return CodeSandboxSettings(
             enabled=self.CODE_SANDBOX_ENABLED,
@@ -449,7 +380,9 @@ class BaseConfig(BaseSettings):
             idle_ttl_seconds=self.SANDBOX_IDLE_TTL_SECONDS,
             warm_pool_max_idle=self.SANDBOX_WARM_POOL_MAX_IDLE,
             enable_network_deny_policy=self.SANDBOX_NETWORK_DENY_DEFAULT,
-            storage_dir=self.SCRIPT_SANDBOX_STORAGE_DIR,
+            storage_dir=self.SANDBOX_STORAGE_DIR,
+            resource_grace_seconds=self.TOOL_RESOURCE_GRACE_SECONDS,
+            resource_reconcile_seconds=self.TOOL_RESOURCE_RECONCILE_SECONDS,
         )
 
     def to_mcp_settings(self) -> McpSettings:
@@ -488,8 +421,6 @@ class BaseConfig(BaseSettings):
             tool_call_global_limit=self.TOOL_CALL_GLOBAL_LIMIT,
             tool_call_user_limit=self.TOOL_CALL_USER_LIMIT,
             tool_call_run_limit=self.TOOL_CALL_RUN_LIMIT,
-            script_result_max_bytes=self.SCRIPT_RESULT_MAX_BYTES,
-            script_result_preview_bytes=self.SCRIPT_RESULT_PREVIEW_BYTES,
             session_allow_all=self.MCP_SESSION_ALLOW_ALL,
             force_tool_approval=self.MCP_FORCE_APPROVAL,
             max_parallel_subagents=self.MAX_PARALLEL_SUBAGENTS,
@@ -498,7 +429,6 @@ class BaseConfig(BaseSettings):
     def to_worker_settings(self) -> WorkerSettings:
         return WorkerSettings(
             run_concurrency=self.WORKER_RUN_CONCURRENCY,
-            eval_concurrency=self.WORKER_EVAL_CONCURRENCY,
             drain_seconds=self.WORKER_DRAIN_SECONDS,
             lease_seconds=self.WORKER_LEASE_SECONDS,
             lease_renew_seconds=self.WORKER_LEASE_RENEW_SECONDS,
@@ -532,7 +462,6 @@ class BaseConfig(BaseSettings):
         return AppSettings(
             run=self.to_run_runtime_settings(),
             artifact=self.to_artifact_settings(),
-            script_sandbox=self.to_script_sandbox_settings(),
             code_sandbox=self.to_code_sandbox_settings(),
             mcp=self.to_mcp_settings(),
             worker=self.to_worker_settings(),
@@ -543,20 +472,20 @@ class BaseConfig(BaseSettings):
 
 @lru_cache
 def get_config(env: Optional[str] = None) -> BaseConfig:
-    fast_api_env = normalize_env(env or os.getenv("FAST_API_ENV", DEFAULT_ENV))
-    env_files = resolve_env_files(fast_api_env)
-    logger.info(f"加载配置: env={fast_api_env}, files={[str(p) for p in env_files]}")
-    conf = BaseConfig(_env_file=[str(p) for p in env_files])
-    if conf.ENV_NAME != fast_api_env:
-        logger.warning(f"ENV 不一致：FAST_API_ENV={fast_api_env}, 配置 ENV={conf.ENV_NAME}")
+    env_files = resolve_env_files(env)
+    conf = BaseConfig(_env_file=[str(p) for p in env_files] if env_files else None)
+    requested = env or os.getenv("FAST_API_ENV")
+    if requested:
+        normalized = normalize_env(requested)
+        if normalized not in _VALID_ENVS:
+            raise ValueError(f"Unsupported ENV: {requested}")
+        if conf.ENV_NAME != normalized:
+            logger.warning("ENV 不一致：请求环境={}, 配置 ENV={}", normalized, conf.ENV_NAME)
+    logger.info("加载配置: env={}, files={}", conf.ENV_NAME, [str(p) for p in env_files])
     return conf
 
 
 if __name__ == "__main__":
-    dev_config = get_config("development")
-    print(dev_config.model_dump())
-    print(dev_config.APP_NAME)
-    print(dev_config.MYSQL_HOSTNAME)
-
-    pro_config = get_config("production")
-    print(pro_config.model_dump())
+    cfg = get_config()
+    print(cfg.model_dump())
+    print(cfg.APP_NAME, cfg.DB_BACKEND)

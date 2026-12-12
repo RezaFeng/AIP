@@ -40,7 +40,7 @@ async def try_acquire_or_renew_lease(
     *,
     ttl_seconds: int = 30,
 ) -> bool:
-    """全方言兼容的数据库 CAS 分布式租约获取/续期原语（支持 PG/MySQL/SQLite）。"""
+    """全方言兼容的数据库 CAS 分布式租约获取/续期原语（支持 PostgreSQL/SQLite）。"""
     if not lease_key or not holder_id or ttl_seconds <= 0:
         raise ValueError("无效的分布式租约参数")
     now = shanghai_now(naive=True)

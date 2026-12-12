@@ -1,0 +1,51 @@
+# 本地开发覆盖文件：仅构建 runtime-base 依赖层，并实时只读挂载仓库源码。
+# 用法：docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
+
+x-local-server: &local-server
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
+    target: runtime-base
+    args:
+      YPOINT_DEPS_HASH: ${YPOINT_SERVER_DEPS_HASH:-}
+  volumes:
+    - type: bind
+      source: ../app
+      target: /app/app
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ../migrations
+      target: /app/migrations
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ../sandbox
+      target: /app/sandbox
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ../docker
+      target: /app/docker
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ../alembic.ini
+      target: /app/alembic.ini
+      read_only: true
+      bind:
+        create_host_path: false
+
+services:
+  migrate:
+    <<: *local-server
+
+  api:
+    <<: *local-server
+
+  worker:
+    <<: *local-server

@@ -245,8 +245,6 @@ def effective_tool_timeout(
         return min(agent_timeout, timeout_cap(active))
     if kind == ToolKind.MCP:
         return min(agent_timeout, active.mcp.call_timeout_seconds)
-    if kind == ToolKind.SCRIPT:
-        return min(agent_timeout, active.script_sandbox.execution_timeout_seconds)
     return agent_timeout
 
 

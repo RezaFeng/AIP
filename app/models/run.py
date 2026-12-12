@@ -4,7 +4,6 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, false
-from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.agent import AgentWorkspaceMode
@@ -329,7 +328,7 @@ class RunStepSnapshot(CustomBaseModel):
     node_name: Mapped[str] = mapped_column(String(32), nullable=False, comment="产出该快照的运行节点名")
     step_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="运行内单调步骤序号")
     messages_json: Mapped[str] = mapped_column(
-        Text().with_variant(LONGTEXT(), "mysql"),
+        Text,
         nullable=False,
         comment="Pydantic AI ModelMessagesTypeAdapter 序列化的完整消息历史 JSON",
     )

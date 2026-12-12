@@ -29,19 +29,6 @@ class ArtifactStorageSettings:
 
 
 @dataclass(frozen=True, slots=True)
-class ScriptSandboxSettings:
-
-    image: str = "y-point-script-sandbox:1"
-    storage_dir: str = ".run-private/tool-sandbox"
-    memory_mib: int = 128
-    cpus: float = 1.0
-    execution_timeout_seconds: int = 120
-    test_timeout_seconds: int = 10
-    resource_grace_seconds: int = 300
-    resource_reconcile_seconds: int = 60
-
-
-@dataclass(frozen=True, slots=True)
 class CodeSandboxSettings:
     enabled: bool = True
     backend: str = "auto"
@@ -56,6 +43,8 @@ class CodeSandboxSettings:
     warm_pool_max_idle: int = 1
     enable_network_deny_policy: bool = True
     storage_dir: str = ".run-private/tool-sandbox"
+    resource_grace_seconds: int = 300
+    resource_reconcile_seconds: int = 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,8 +85,6 @@ class RunRuntimeSettings:
     tool_call_global_limit: int = 16
     tool_call_user_limit: int = 4
     tool_call_run_limit: int = 2
-    script_result_max_bytes: int = 64 * 1024
-    script_result_preview_bytes: int = 32768
     session_allow_all: bool = True
     force_tool_approval: bool = False
     max_parallel_subagents: int = 4
@@ -111,7 +98,6 @@ class RunRuntimeSettings:
 class WorkerSettings:
 
     run_concurrency: int = 10
-    eval_concurrency: int = 2
     drain_seconds: int = 60
     lease_seconds: int = 30
     lease_renew_seconds: float = 10.0
@@ -148,7 +134,6 @@ class AppSettings:
 
     run: RunRuntimeSettings = field(default_factory=RunRuntimeSettings)
     artifact: ArtifactStorageSettings = field(default_factory=ArtifactStorageSettings)
-    script_sandbox: ScriptSandboxSettings = field(default_factory=ScriptSandboxSettings)
     code_sandbox: CodeSandboxSettings = field(default_factory=CodeSandboxSettings)
     mcp: McpSettings = field(default_factory=McpSettings)
     worker: WorkerSettings = field(default_factory=WorkerSettings)

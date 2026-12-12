@@ -1,0 +1,216 @@
+name: ${COMPOSE_PROJECT_NAME:-y-point}
+
+# 标准 Docker Compose 部署（配合仓库根目录 .env 直接启动）：
+#   cp .env.example .env
+#   docker compose -f docker/docker-compose.yml up -d
+# 可选 Profile：
+#   --profile sandbox        启动独立 OpenSandbox 容器沙箱服务
+#   --profile observability  启动离线 Arize Phoenix OTLP 追踪看板
+# 本地热挂载覆盖：
+#   docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
+
+x-logging: &logging
+  driver: local
+  options:
+    max-size: "${YPOINT_LOG_MAX_SIZE:-20m}"
+    max-file: "${YPOINT_LOG_MAX_FILES:-5}"
+    compress: "true"
+
+x-server: &server
+  image: ${YPOINT_SERVER_IMAGE:-y-point-server:local}
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
+  init: true
+  user: "${YPOINT_UID:-10001}:${YPOINT_GID:-10001}"
+  env_file:
+    - path: ../.env
+      required: false
+  environment:
+    DB_BACKEND: postgresql
+    POSTGRESQL_HOSTNAME: ${YPOINT_DOCKER_DB_HOST:-db}
+    POSTGRESQL_PORT: ${YPOINT_DOCKER_DB_PORT:-5432}
+    REDIS_ENABLED: "true"
+    REDIS_HOST: ${YPOINT_DOCKER_REDIS_HOST:-redis}
+    REDIS_PORT: ${YPOINT_DOCKER_REDIS_PORT:-6379}
+    WORKER_LOG_STDOUT: "true"
+    WORKER_HEALTH_FILE: /tmp/y-point-worker-id
+    ARTIFACT_STORAGE_DIR: /data/artifacts
+    SANDBOX_STORAGE_DIR: /tmp/y-point-sandbox
+  volumes:
+    - ypoint-data:/data
+  read_only: true
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,size=512m,mode=1777
+  cap_drop: [ ALL ]
+  security_opt: [ no-new-privileges:true ]
+  pids_limit: 256
+  mem_limit: ${YPOINT_SERVER_MEMORY:-2g}
+  cpus: ${YPOINT_SERVER_CPUS:-2.0}
+  stop_grace_period: 90s
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  logging: *logging
+  networks: [ backend ]
+
+services:
+  db:
+    image: ${YPOINT_POSTGRES_IMAGE:-postgres:16}
+    env_file:
+      - path: ../.env
+        required: false
+    ports:
+      - "127.0.0.1:${YPOINT_DB_PORT:-15432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER:-postgres}" -d "$${POSTGRES_DB:-y_point}"' ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    command: [ postgres, -c, log_destination=stderr, -c, logging_collector=off, -c, log_statement=none ]
+    restart: unless-stopped
+    stop_grace_period: 60s
+    shm_size: 128m
+    mem_limit: ${YPOINT_DB_MEMORY:-1g}
+    cpus: ${YPOINT_DB_CPUS:-1.0}
+    logging: *logging
+    networks: [ backend ]
+
+  redis:
+    image: ${YPOINT_REDIS_IMAGE:-redis:7.4-alpine}
+    user: redis
+    init: true
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      REDIS_MAXMEMORY: ${YPOINT_REDIS_MAXMEMORY:-256mb}
+    command: [ /bin/sh, /usr/local/bin/y-point-redis-entrypoint.sh ]
+    volumes:
+      - redis-data:/data
+      - type: bind
+        source: ../docker/redis-entrypoint.sh
+        target: /usr/local/bin/y-point-redis-entrypoint.sh
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777
+    cap_drop: [ ALL ]
+    security_opt: [ no-new-privileges:true ]
+    healthcheck:
+      test: [ CMD-SHELL, 'test "$$(REDISCLI_AUTH="$${REDISCLI_AUTH:-$$REDIS_PWD}" redis-cli --raw ping)" = PONG' ]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+    stop_grace_period: 30s
+    pids_limit: 64
+    mem_limit: ${YPOINT_REDIS_MEMORY:-512m}
+    cpus: ${YPOINT_REDIS_CPUS:-1.0}
+    logging: *logging
+    networks: [ backend ]
+
+  migrate:
+    <<: *server
+    command: [ alembic, upgrade, head ]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *server
+    command: [ uvicorn, app.main:app, --host, 0.0.0.0, --port, "8000", --workers, "1", --proxy-headers, --forwarded-allow-ips, "*", --no-access-log, --timeout-graceful-shutdown, "60" ]
+    ports:
+      - "${YPOINT_BIND_IP:-127.0.0.1}:${YPOINT_HTTP_PORT:-18080}:8000"
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: [ CMD, python, /app/docker/healthcheck.py, api ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  worker:
+    <<: *server
+    command: [ python, -m, app.worker ]
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: [ CMD, python, /app/docker/healthcheck.py, worker ]
+      interval: 15s
+      timeout: 8s
+      retries: 4
+      start_period: 45s
+
+  sandbox:
+    profiles: [ "sandbox" ]
+    image: ${YPOINT_OPENSANDBOX_SERVER_IMAGE:-opensandbox/server:release-1.3.0}
+    init: true
+    group_add:
+      - "${YPOINT_DOCKER_GID:-0}"
+    volumes:
+      - type: bind
+        source: ${YPOINT_DOCKER_SOCKET:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${OPENSANDBOX_CONFIG:-../docker/opensandbox.toml.example}
+        target: /etc/opensandbox/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${YPOINT_SANDBOX_PORT:-18090}:8090"
+    healthcheck:
+      test: [ CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)" ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: ${YPOINT_SANDBOX_SERVER_MEMORY:-512m}
+    cpus: ${YPOINT_SANDBOX_SERVER_CPUS:-1.0}
+    logging: *logging
+    networks: [ backend ]
+
+  phoenix:
+    profiles: [ "observability" ]
+    image: ${YPOINT_PHOENIX_IMAGE:-arizephoenix/phoenix:latest}
+    ports:
+      - "${YPOINT_BIND_IP:-127.0.0.1}:${YPOINT_PHOENIX_PORT:-6006}:6006"
+    environment:
+      PHOENIX_WORKING_DIR: /phoenix
+    volumes:
+      - phoenix-data:/phoenix
+    restart: unless-stopped
+    mem_limit: ${YPOINT_PHOENIX_MEMORY:-1g}
+    cpus: ${YPOINT_PHOENIX_CPUS:-1.0}
+    logging: *logging
+    networks: [ backend ]
+
+networks:
+  backend:
+
+volumes:
+  postgres-data:
+  redis-data:
+  ypoint-data:
+  phoenix-data:

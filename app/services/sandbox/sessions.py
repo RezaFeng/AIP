@@ -78,7 +78,6 @@ def resolve_default_sandbox_backend(settings: AppSettings) -> SandboxBackend:
         return OpenSandboxBackend(
             settings.code_sandbox,
             redis_enabled=settings.run.redis_enabled,
-            script_image=settings.script_sandbox.image,
         )
     return LocalBwrapBackend(settings.code_sandbox)
 
@@ -90,7 +89,6 @@ def _backend_cache_key(settings: AppSettings) -> tuple[object, ...]:
         cs.service_url.strip(),
         cs.service_api_key,
         cs.image,
-        settings.script_sandbox.image,
         cs.storage_dir,
         cs.idle_ttl_seconds,
         cs.warm_pool_max_idle,

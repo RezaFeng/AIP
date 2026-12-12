@@ -162,7 +162,7 @@ def _build_maintenance_tasks(
             logger.info("已到期派发 {} 次自动化运行", dispatched)
 
     async def _maintain_local_dirs() -> None:
-        local = await prune_local_tool_directories(AsyncSessionLocal, settings=settings.script_sandbox)
+        local = await prune_local_tool_directories(AsyncSessionLocal, settings=settings.code_sandbox)
         if local["directories"]:
             logger.info("本地工具临时目录清理完成：{}", local["directories"])
 
@@ -188,7 +188,7 @@ def _build_maintenance_tasks(
         MaintenanceTask(
             name="sandboxes_hibernate",
             scope="cluster",
-            interval_seconds=float(settings.script_sandbox.resource_reconcile_seconds),
+            interval_seconds=float(settings.code_sandbox.resource_reconcile_seconds),
             timeout_seconds=60.0,
             handler=_maintain_sandboxes,
         ),
@@ -210,7 +210,7 @@ def _build_maintenance_tasks(
         MaintenanceTask(
             name="local_tool_directories",
             scope="local",
-            interval_seconds=float(settings.script_sandbox.resource_reconcile_seconds),
+            interval_seconds=float(settings.code_sandbox.resource_reconcile_seconds),
             timeout_seconds=60.0,
             handler=_maintain_local_dirs,
         ),

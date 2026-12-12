@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""容器内统一运维入口（python -m app.ops <create-admin | sandbox-images | migrate-s3>）。"""
+"""容器内统一运维入口（python -m app.ops <create-admin | migrate-s3>）。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import argparse
 import asyncio
 from getpass import getpass
 import hashlib
-import json
 from pathlib import Path
 
 from sqlalchemy import func, select
@@ -15,11 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.enums.common import UserRole
-from app.core.enums.run import RunState
 from app.core.settings import ArtifactStorageSettings
 from app.db.session import AsyncSessionLocal, close_db
 from app.models.auth import Admin
-from app.models.run import AgentRun
 from app.services.artifacts.blob import (
     BlobIntegrityError,
     BlobNotFoundError,
@@ -55,39 +52,6 @@ async def create_first_admin(username: str, mail: str | None, password: str) -> 
         audit(db, "user.bootstrap_admin", actor_id=admin.id, target_id=admin.id)
         await db.commit()
         print(f"管理员已创建：{admin.id} ({admin.username})")
-
-
-# ── sandbox-images ──
-
-
-def _resolve_image_id(tag: str, overrides: dict[str, str]) -> str:
-    identifier = overrides.get(tag, tag).strip()
-    if not identifier:
-        raise ValueError("配置沙箱镜像 ID 无效")
-    return identifier
-
-
-async def image_references(sessions: async_sessionmaker, *, image_ids: dict[str, str] | None = None) -> dict:
-    """收集当前配置仍在引用的沙箱镜像快照，防止误删。"""
-    overrides = image_ids or {}
-    current = _resolve_image_id(get_config().SCRIPT_SANDBOX_IMAGE, overrides)
-    images = {
-        current: ["deployment-config"],
-    }
-    async with sessions() as db:
-        busy_run = await db.scalar(
-            select(AgentRun.id)
-            .where(AgentRun.state.in_((RunState.QUEUED, RunState.RUNNING, RunState.INTERRUPTED, RunState.CANCEL_REQUESTED)))
-            .limit(1),
-        )
-    return {
-        "version": 2,
-        "unbound_details": [],
-        "images": images,
-        "unresolved": 0,
-        "unresolved_details": [],
-        "busy": busy_run is not None,
-    }
 
 
 # ── migrate-s3 ──
@@ -214,22 +178,6 @@ def _cmd_create_admin(args: argparse.Namespace, parser: argparse.ArgumentParser)
     asyncio.run(_run())
 
 
-def _cmd_sandbox_images(args: argparse.Namespace) -> None:
-    overrides: dict[str, str] = {}
-    for entry in args.image_id:
-        if "=" in entry:
-            tag, digest = entry.split("=", 1)
-            overrides[tag] = digest
-
-    async def _collect() -> dict:
-        try:
-            return await image_references(AsyncSessionLocal, image_ids=overrides)
-        finally:
-            await close_db()
-
-    print(json.dumps(asyncio.run(_collect()), ensure_ascii=False))
-
-
 def _cmd_migrate_s3(args: argparse.Namespace) -> None:
     async def _run() -> None:
         settings = get_config().to_artifact_settings()
@@ -256,9 +204,6 @@ def main(argv: list[str] | None = None) -> None:
     admin_p.add_argument("username")
     admin_p.add_argument("--mail")
 
-    img_p = subparsers.add_parser("sandbox-images", help="输出当前数据库仍在引用的沙箱镜像快照")
-    img_p.add_argument("--image-id", action="append", default=[])
-
     s3_p = subparsers.add_parser("migrate-s3", help="验证并并发复制当前业务库中有效的本地文件至 S3")
     s3_p.add_argument("--batch-size", type=int, default=100, help="每批读取的文件元数据数量，1 至 1000")
     s3_p.add_argument("--concurrency", type=int, default=8, help="并发上传协程数，1 至 32")
@@ -266,8 +211,6 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.command == "create-admin":
         _cmd_create_admin(args, parser)
-    elif args.command == "sandbox-images":
-        _cmd_sandbox_images(args)
     elif args.command == "migrate-s3":
         _cmd_migrate_s3(args)
 

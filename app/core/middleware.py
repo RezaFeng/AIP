@@ -7,8 +7,8 @@ import json
 import time
 from typing import Iterable, Optional, Union
 from urllib.parse import parse_qs, parse_qsl, urlencode
+from uuid import uuid4
 
-import shortuuid
 from loguru import logger
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -259,7 +259,7 @@ class RequestLoggingMiddleware:
         method = scope.get("method", "")
         query_string = scope.get("query_string", b"").decode(errors="replace")
         client = scope.get("client")
-        request_id = headers.get("x-request-id") or headers.get("x-log-uuid") or shortuuid.uuid()
+        request_id = headers.get("x-request-id") or headers.get("x-log-uuid") or uuid4().hex[:12]
         scope.setdefault("state", {})["request_id"] = request_id
 
         body = b""

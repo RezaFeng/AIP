@@ -669,7 +669,7 @@ async def load_run_mounted_skill_dirs(
             db,
             skill.owner_id,
             version,
-            sandbox_storage_dir=active_settings.script_sandbox.storage_dir,
+            sandbox_storage_dir=active_settings.code_sandbox.storage_dir,
             artifact_settings=active_settings.artifact,
         )
     return result
@@ -709,7 +709,7 @@ async def load_sandbox_skill_manifest(
                         fetch_db,
                         _owner_id,
                         _version,
-                        sandbox_storage_dir=active_settings.script_sandbox.storage_dir,
+                        sandbox_storage_dir=active_settings.code_sandbox.storage_dir,
                         artifact_settings=active_settings.artifact,
                     )
                 return await asyncio.to_thread(read_cached_file_bytes, pkg_dir, _rel)

@@ -71,20 +71,6 @@ async def get_event_seqs(db: AsyncSession, run_ids: Sequence[str]) -> dict[str, 
 async def allocate_event_sequences(db: AsyncSession, run_id: str, count: int = 1) -> int:
     if count < 1:
         raise ValueError("事件序号分配数量必须大于零")
-    dialect = db.get_bind().dialect.name
-    if dialect == "mysql":
-        current = await db.scalar(
-            select(AgentRunEventSequence.latest_seq).where(AgentRunEventSequence.run_id == run_id).with_for_update(),
-        )
-        if current is None:
-            raise RunConflictError("运行事件序列不存在")
-        await db.execute(
-            update(AgentRunEventSequence)
-            .where(AgentRunEventSequence.run_id == run_id)
-            .values(latest_seq=current + count)
-            .execution_options(synchronize_session=False),
-        )
-        return int(current) + 1
     end_seq = await db.scalar(
         update(AgentRunEventSequence)
         .where(AgentRunEventSequence.run_id == run_id)

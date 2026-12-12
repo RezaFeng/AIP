@@ -15,6 +15,6 @@ jobs:
       - name: Install Python dependencies
         run: uv sync --locked
       - name: Run Ruff static checks
-        run: uvx ruff check app ypoint_cli migrations tests scripts sandbox local_run.py
+        run: uvx ruff check app docker/preflight.py docker/healthcheck.py migrations tests sandbox
       - name: Run architecture, config SSOT, doc pointer, and metadata gates
         run: uv run pytest -q tests/test_architecture_imports.py

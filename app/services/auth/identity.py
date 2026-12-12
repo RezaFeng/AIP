@@ -7,7 +7,6 @@ from hmac import compare_digest
 from uuid import uuid4
 
 from sqlalchemy import func, or_, select, update
-from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -97,8 +96,6 @@ async def record_login_failure(db: AsyncSession, identifier: str, client_ip: str
         dialect = db.bind.dialect.name
         if dialect == "postgresql":
             statement = postgres_insert(table).values(**values).on_conflict_do_nothing(index_elements=[table.c.id])
-        elif dialect == "mysql":
-            statement = mysql_insert(table).values(**values).on_duplicate_key_update(failures=table.c.failures)
         else:
             statement = sqlite_insert(table).values(**values).on_conflict_do_nothing(index_elements=[table.c.id])
         await db.execute(statement)

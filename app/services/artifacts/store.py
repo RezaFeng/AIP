@@ -165,7 +165,7 @@ async def precheck_owner_quota(
 
 
 async def _lock_owner_quota(db: AsyncSession, owner_id: int) -> None:
-    """锁定独立 yp_artifact_owner_lock 行，不争抢 Admin 主表行锁；兼容 SQLite/MySQL/PostgreSQL。"""
+    """锁定独立 yp_artifact_owner_lock 行，不争抢 Admin 主表行锁；兼容 PostgreSQL/SQLite。"""
     locked = await db.scalar(select(ArtifactOwnerLock.owner_id).where(ArtifactOwnerLock.owner_id == owner_id).with_for_update())
     if locked is not None:
         return

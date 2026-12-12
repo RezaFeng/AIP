@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.run import RunCallFailure
 from app.core.enums.tool import SandboxLeaseState
-from app.core.settings import SKILL_PACKAGE_CACHE_SUBDIR, ScriptSandboxSettings, resolve_sandbox_root
+from app.core.settings import SKILL_PACKAGE_CACHE_SUBDIR, CodeSandboxSettings, resolve_sandbox_root
 from app.models.tool import SandboxLease
 
 MAX_OUTPUT_BYTES = 64 * 1024
@@ -55,9 +55,9 @@ def _prune_directories(
     *,
     active_sandbox_ids: set[str],
     cutoff: float,
-    settings: ScriptSandboxSettings | None = None,
+    settings: CodeSandboxSettings | None = None,
 ) -> int:
-    active = settings or ScriptSandboxSettings()
+    active = settings or CodeSandboxSettings()
     removed = 0
     sandbox_root = resolve_sandbox_root(active.storage_dir)
 
@@ -95,10 +95,10 @@ def _prune_directories(
 async def prune_local_tool_directories(
     sessions: async_sessionmaker[AsyncSession],
     *,
-    settings: ScriptSandboxSettings | None = None,
+    settings: CodeSandboxSettings | None = None,
 ) -> dict:
     """进程本地维护：清理本节点过期技能包缓存与崩溃残留的孤儿 bwrap 实例目录。"""
-    active = settings or ScriptSandboxSettings()
+    active = settings or CodeSandboxSettings()
     cutoff = time.time() - active.resource_grace_seconds
     async with sessions() as db:
         active_sandbox_ids = set(

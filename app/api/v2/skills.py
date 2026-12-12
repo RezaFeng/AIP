@@ -241,7 +241,7 @@ async def get_skill_version_file_route(
         version_number,
         actor.id,
         artifact_settings=app_settings.artifact,
-        sandbox_storage_dir=app_settings.script_sandbox.storage_dir,
+        sandbox_storage_dir=app_settings.code_sandbox.storage_dir,
     )
     disposition = "attachment" if download or not entry.get("is_text") else "inline"
     headers = {

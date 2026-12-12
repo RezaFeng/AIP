@@ -59,7 +59,7 @@ class DatabaseRunQueue:
     def _supports_skip_locked(db: AsyncSession) -> bool:
         bind = db.get_bind()
         dialect = bind.dialect.name if bind is not None else ""
-        return dialect in {"postgresql", "mysql", "mariadb"}
+        return dialect == "postgresql"
 
     @staticmethod
     async def _acquire_pg_subagent_locks(db: AsyncSession, parent_ids: Sequence[str]) -> None:

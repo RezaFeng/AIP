@@ -521,7 +521,6 @@ class OpenSandboxBackend:
         settings: CodeSandboxSettings,
         *,
         redis_enabled: bool = False,
-        script_image: str = "",
     ) -> None:
         self._settings = settings
         self._redis_enabled = redis_enabled
@@ -532,10 +531,9 @@ class OpenSandboxBackend:
             protocol=protocol,
             request_timeout=timedelta(seconds=60),
         )
-        # 仅对主代码沙箱与当前脚本沙箱两个主镜像启用常驻预热池，历史固定镜像直连按需创建
-        self._primary_pool_images = frozenset(
-            img for img in (settings.image.strip(), script_image.strip()) if img
-        )
+        # 仅对主代码沙箱镜像启用常驻预热池
+        primary = settings.image.strip()
+        self._primary_pool_images = frozenset((primary,)) if primary else frozenset()
         self._pools: dict[tuple[str, str, str], SandboxPoolAsync] = {}
         self._pool_is_in_memory: dict[tuple[str, str, str], bool] = {}
         self._pool_init_lock = asyncio.Lock()

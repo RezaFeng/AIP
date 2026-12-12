@@ -375,10 +375,9 @@ class WorkerRuntime:
                     job_pools.append(pool)
 
                 logger.info(
-                    "执行器已启动 worker_id={} run_concurrency={} eval_concurrency={}",
+                    "执行器已启动 worker_id={} run_concurrency={}",
                     self.worker_id,
                     self._settings.worker.run_concurrency,
-                    self._settings.worker.eval_concurrency,
                 )
                 try:
                     await self._dispatch_runs_loop(run_channel, lease_manager)

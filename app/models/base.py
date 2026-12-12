@@ -9,8 +9,8 @@ import time
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
-import pytz
 from sqlalchemy import BigInteger, DateTime, Integer, event
 from sqlalchemy.orm import DeclarativeBase, Mapped, declared_attr, mapped_column
 from sqlalchemy.types import TypeDecorator
@@ -20,7 +20,7 @@ class Base(DeclarativeBase):
     pass
 
 
-TZ = pytz.timezone("Asia/Shanghai")
+TZ = ZoneInfo("Asia/Shanghai")
 
 
 def camel_to_snake(name: str) -> str:
@@ -42,7 +42,7 @@ def shanghai_datetime(value: Optional[datetime], *, naive: bool = False) -> Opti
     if value is None:
         return None
     if value.tzinfo is None:
-        localized_value = TZ.localize(value)
+        localized_value = value.replace(tzinfo=TZ)
     else:
         localized_value = value.astimezone(TZ)
     if naive:
