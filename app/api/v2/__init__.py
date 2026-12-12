@@ -14,6 +14,7 @@ from app.api.v2.providers import router as providers_router
 from app.api.v2.runs import router as runs_router
 from app.api.v2.sessions import router as sessions_router
 from app.api.v2.skills import router as skills_router
+from app.api.v2.spaces import router as spaces_router
 from app.api.v2.users import router as users_router
 
 api_router = APIRouter(prefix="/v2")
@@ -26,6 +27,7 @@ api_router.include_router(models_router)
 api_router.include_router(agents_router)
 api_router.include_router(automations_router)
 api_router.include_router(sessions_router)
+api_router.include_router(spaces_router)
 api_router.include_router(runs_router)
 api_router.include_router(artifacts_router)
 api_router.include_router(skills_router)

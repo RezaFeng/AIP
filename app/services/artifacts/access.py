@@ -26,7 +26,9 @@ from app.services.artifacts.codecs import (
 MAX_EXTRA_INPUT_ARTIFACTS = 10
 
 ArtifactAccessProvider = Callable[[AsyncSession, int, Sequence[str]], Awaitable[set[str]]]
+RunArtifactAccessProvider = Callable[[AsyncSession, AgentRun, int], Awaitable[bool | None]]
 _ARTIFACT_ACCESS_PROVIDERS: dict[str, ArtifactAccessProvider] = {}
+_RUN_ARTIFACT_ACCESS_PROVIDERS: dict[str, RunArtifactAccessProvider] = {}
 
 
 def register_artifact_access_provider(name: str, provider: ArtifactAccessProvider) -> None:
@@ -35,6 +37,14 @@ def register_artifact_access_provider(name: str, provider: ArtifactAccessProvide
 
 def unregister_artifact_access_provider(name: str) -> None:
     _ARTIFACT_ACCESS_PROVIDERS.pop(name, None)
+
+
+def register_run_artifact_access_provider(name: str, provider: RunArtifactAccessProvider) -> None:
+    _RUN_ARTIFACT_ACCESS_PROVIDERS[name] = provider
+
+
+def unregister_run_artifact_access_provider(name: str) -> None:
+    _RUN_ARTIFACT_ACCESS_PROVIDERS.pop(name, None)
 
 
 async def _can_read_run_agent(db: AsyncSession, agent_id: int | None, actor_id: int) -> bool:
@@ -51,7 +61,11 @@ async def _can_read_run_agent(db: AsyncSession, agent_id: int | None, actor_id: 
 async def can_read_artifact_run(db: AsyncSession, run: AgentRun | None, actor_id: int) -> bool:
     if run is None or run.is_deleted:
         return False
-    return await _can_read_run_agent(db, run.agent_id, actor_id)
+    for provider in tuple(_RUN_ARTIFACT_ACCESS_PROVIDERS.values()):
+        decision = await provider(db, run, actor_id)
+        if decision is not None:
+            return bool(decision)
+    return run.owner_id == actor_id and await _can_read_run_agent(db, run.agent_id, actor_id)
 
 
 async def _visible_run_ids(db: AsyncSession, runs_by_id: Mapping[str, AgentRun], actor_id: int | None = None) -> set[str]:
@@ -106,6 +120,18 @@ async def filter_accessible_artifacts(
         for provider in tuple(_ARTIFACT_ACCESS_PROVIDERS.values()):
             allowed.update(await provider(db, owner_id, cross_ids))
 
+    if cross_owner_candidates and _RUN_ARTIFACT_ACCESS_PROVIDERS:
+        remaining_run_ids = sorted({item.run_id for item in cross_owner_candidates if item.id not in allowed and item.run_id is not None})
+        if remaining_run_ids:
+            cross_runs = (await db.scalars(select(AgentRun).where(AgentRun.id.in_(remaining_run_ids)))).all()
+            readable_cross_runs: set[str] = set()
+            for cr in cross_runs:
+                if await can_read_artifact_run(db, cr, owner_id):
+                    readable_cross_runs.add(cr.id)
+            for item in cross_owner_candidates:
+                if item.run_id is not None and item.run_id in readable_cross_runs:
+                    allowed.add(item.id)
+
     if not candidates:
         return allowed
 
@@ -144,6 +170,23 @@ async def get_owned_artifact(
     if artifact.id not in allowed:
         raise ArtifactNotFoundError("文件不存在")
     return artifact
+
+
+async def load_accessible_artifacts_by_ids(
+    db: AsyncSession,
+    actor_id: int,
+    artifact_ids: Sequence[str],
+) -> list[Artifact]:
+    """按输入顺序返回当前用户有权读取的全部有效 Artifact（含本人上传与已授权空间群文件）。"""
+    ordered = list(dict.fromkeys(aid for aid in artifact_ids if aid))
+    if not ordered:
+        return []
+    rows = list((await db.scalars(select(Artifact).where(Artifact.id.in_(ordered)))).all())
+    allowed = await filter_accessible_artifacts(db, actor_id, rows, check_run=False, check_validity=True)
+    by_id = {item.id: item for item in rows if item.id in allowed}
+    if len(by_id) != len(ordered):
+        raise ArtifactNotFoundError("存在不存在或无权引用的文件")
+    return [by_id[aid] for aid in ordered]
 
 
 # ── 会话作用域与沙箱输入解析 ──

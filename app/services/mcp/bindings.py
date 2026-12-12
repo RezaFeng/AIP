@@ -511,3 +511,18 @@ async def load_run_mcp_tool(
     if row is None:
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具授权已失效")
     return await _validate_run_mcp_tool(db, row, actor_id, run=run, settings=settings)
+
+
+async def has_non_public_shared_run_mcp_connection(db: AsyncSession, run_id: str) -> bool:
+    """检查本次运行已快照的 MCP 工具中是否包含未开启公开共享凭据（share_credentials=False）的连接。"""
+    hit = await db.scalar(
+        select(RunMcpTool.id)
+        .join(McpConnection, McpConnection.id == RunMcpTool.connection_id)
+        .where(
+            RunMcpTool.run_id == run_id,
+            RunMcpTool.is_deleted == 0,
+            McpConnection.share_credentials.is_(False),
+        )
+        .limit(1)
+    )
+    return hit is not None

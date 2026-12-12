@@ -33,6 +33,7 @@ from app.services.sessions.delegation import (
 )
 from app.services.sessions.service import register_session_plugins
 from app.services.skills.tool_source import register_skill_tool_sources
+from app.services.spaces.hooks import register_space_plugins
 from app.services.tools.approval import register_tool_approval_interrupt_handler
 from app.services.tools.assembly import register_builtin_tool_sources
 
@@ -50,6 +51,7 @@ register_mcp_tool_source()
 register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
 register_automation_plugins(settings=project_config.to_automation_settings())
+register_space_plugins(redis_enabled=project_config.REDIS_ENABLED)
 register_provider_lifecycle()
 register_shutdown_hook("shutdown_telemetry", shutdown_telemetry)
 

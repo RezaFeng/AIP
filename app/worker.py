@@ -73,6 +73,7 @@ from app.services.sessions.delegation import (
 )
 from app.services.sessions.service import register_session_plugins
 from app.services.skills.tool_source import register_skill_tool_sources
+from app.services.spaces.hooks import register_space_plugins
 from app.services.tools.approval import register_tool_approval_interrupt_handler
 from app.services.tools.assembly import make_worker_tool_resolver, register_builtin_tool_sources
 from app.services.worker.maintenance import MaintenanceTask, reconcile_and_recover_expired_runs
@@ -89,6 +90,7 @@ register_mcp_tool_source()
 register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
 register_automation_plugins()
+register_space_plugins()
 
 
 def _build_maintenance_tasks(
@@ -225,6 +227,7 @@ async def _serve(
     set_max_parallel_subagents(app_settings.run.max_parallel_subagents)
     set_delegation_artifact_settings(app_settings.artifact)
     register_automation_plugins(settings=app_settings.automation)
+    register_space_plugins(redis_enabled=app_settings.run.redis_enabled)
     configure_telemetry(app_settings.telemetry)
     loop = asyncio.get_running_loop()
     terminating_signal: int | None = None

@@ -316,7 +316,7 @@ async def list_run_artifacts_detail(
     include_children: bool = False,
 ) -> list[ArtifactDetail]:
     run = await db.get(AgentRun, run_id)
-    if run is None or run.owner_id != owner_id or not await can_read_artifact_run(db, run, owner_id):
+    if run is None or not await can_read_artifact_run(db, run, owner_id):
         raise ArtifactNotFoundError("运行不存在")
     now = shanghai_now(naive=True)
     items = list(
@@ -325,7 +325,7 @@ async def list_run_artifacts_detail(
                 select(Artifact)
                 .where(
                     Artifact.run_id == run_id,
-                    Artifact.owner_id == owner_id,
+                    Artifact.owner_id == run.owner_id,
                     Artifact.source == ArtifactOrigin.GENERATED,
                     Artifact.state == ArtifactState.READY,
                     Artifact.status == 1,
@@ -345,7 +345,7 @@ async def list_run_artifacts_detail(
                     select(AgentRun)
                     .where(
                         AgentRun.parent_run_id == run_id,
-                        AgentRun.owner_id == owner_id,
+                        AgentRun.owner_id == run.owner_id,
                         AgentRun.is_deleted == 0,
                     )
                     .order_by(AgentRun.create_time, AgentRun.id)
@@ -360,7 +360,7 @@ async def list_run_artifacts_detail(
                         select(Artifact)
                         .where(
                             Artifact.run_id.in_(child_runs_by_id),
-                            Artifact.owner_id == owner_id,
+                            Artifact.owner_id == run.owner_id,
                             Artifact.source == ArtifactOrigin.GENERATED,
                             Artifact.state == ArtifactState.READY,
                             Artifact.visibility == ArtifactVisibility.DELIVERABLE,

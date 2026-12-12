@@ -1,0 +1,377 @@
+# -*- coding: utf-8 -*-
+"""多人多智能体协作空间薄路由（v2，纯 GET/POST 强类型契约）。"""
+
+from fastapi import APIRouter, Depends, File, Header, Query, Request, Response, UploadFile
+from fastapi.responses import StreamingResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import get_config
+from app.core.enums.space import SpaceFileSource
+from app.core.http import require_idempotency_key, require_if_match, set_etag
+from app.core.security import get_current_user
+from app.db.session import get_db_session
+from app.models.auth import Admin
+from app.schemas.space import (
+    SpaceAgentAttachIn,
+    SpaceAgentOut,
+    SpaceAgentUpdateIn,
+    SpaceCreateIn,
+    SpaceFileOut,
+    SpaceMemberAddIn,
+    SpaceMemberOut,
+    SpaceMemberUpdateIn,
+    SpaceMessageCreateIn,
+    SpaceMessageCreateOut,
+    SpaceMessageOut,
+    SpaceMessagePublishIn,
+    SpaceMessagesPageOut,
+    SpaceOut,
+    SpacePageOut,
+    SpaceReadIn,
+    SpaceReadOut,
+    SpaceRunSummaryOut,
+    SpaceUpdateIn,
+)
+from app.services.spaces.files import (
+    delete_space_file,
+    list_space_file_versions,
+    list_space_files,
+    publish_space_file,
+    upload_space_files,
+)
+from app.services.spaces.service import (
+    add_space_agent,
+    add_space_members,
+    create_space,
+    delete_space,
+    get_space,
+    list_space_agents,
+    list_space_members,
+    list_spaces,
+    mark_space_read,
+    remove_space_agent,
+    remove_space_member,
+    update_space,
+    update_space_agent,
+    update_space_member_role,
+)
+from app.services.spaces.streaming import build_space_event_stream
+from app.services.spaces.timeline import (
+    list_space_messages,
+    list_space_runs,
+    post_space_message,
+    publish_space_message,
+    serialize_space_messages,
+    withdraw_space_message,
+)
+
+router = APIRouter(prefix="/spaces", tags=["spaces"])
+
+
+@router.post("", response_model=SpaceOut, status_code=201, summary="创建多人多 Agent 协作空间")
+async def create_space_route(
+    body: SpaceCreateIn,
+    response: Response,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SpaceOut:
+    out = await create_space(db, actor, body, redis_enabled=get_config().REDIS_ENABLED)
+    set_etag(response, out.version)
+    return out
+
+
+@router.get("", response_model=SpacePageOut, summary="分页查询当前用户所在的协作空间")
+async def list_spaces_route(
+    archived: bool | None = Query(default=False, description="按归档状态筛选；留空返回全部"),
+    page: int = Query(default=1, ge=1, description="页码"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SpacePageOut:
+    return await list_spaces(db, actor.id, archived=archived, page=page, page_size=page_size)
+
+
+@router.get("/{space_id}", response_model=SpaceOut, summary="查看协作空间详情")
+async def get_space_route(
+    space_id: str,
+    response: Response,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SpaceOut:
+    out = await get_space(db, space_id, actor.id)
+    set_etag(response, out.version)
+    return out
+
+
+@router.post("/{space_id}/update", response_model=SpaceOut, summary="更新协作空间配置")
+async def update_space_route(
+    space_id: str,
+    body: SpaceUpdateIn,
+    response: Response,
+    expected_version: int = Depends(require_if_match),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SpaceOut:
+    out = await update_space(
+        db,
+        space_id,
+        actor.id,
+        body,
+        expected_version=expected_version,
+        redis_enabled=get_config().REDIS_ENABLED,
+    )
+    set_etag(response, out.version)
+    return out
+
+
+@router.post("/{space_id}/delete", status_code=204, response_class=Response, summary="解散协作空间（仅群主）")
+async def delete_space_route(
+    space_id: str,
+    expected_version: int = Depends(require_if_match),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Response:
+    await delete_space(db, space_id, actor.id, expected_version=expected_version, redis_enabled=get_config().REDIS_ENABLED)
+    return Response(status_code=204)
+
+
+@router.post("/{space_id}/read", response_model=SpaceReadOut, summary="上报当前用户已读消息游标")
+async def mark_space_read_route(
+    space_id: str,
+    body: SpaceReadIn,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SpaceReadOut:
+    return await mark_space_read(db, space_id, actor.id, body.last_read_seq)
+
+
+@router.get("/{space_id}/members", response_model=list[SpaceMemberOut], summary="查看空间真人成员列表")
+async def list_space_members_route(
+    space_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> list[SpaceMemberOut]:
+    return await list_space_members(db, space_id, actor.id)
+
+
+@router.post("/{space_id}/members", response_model=list[SpaceMemberOut], status_code=201, summary="邀请成员加入协作空间")
+async def add_space_members_route(
+    space_id: str,
+    body: SpaceMemberAddIn,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> list[SpaceMemberOut]:
+    return await add_space_members(db, space_id, actor.id, body, redis_enabled=get_config().REDIS_ENABLED)
+
+
+@router.post("/{space_id}/members/{user_id}/update", response_model=SpaceMemberOut, summary="调整空间成员角色或转让群主")
+async def update_space_member_route(
+    space_id: str,
+    user_id: int,
+    body: SpaceMemberUpdateIn,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SpaceMemberOut:
+    return await update_space_member_role(db, space_id, user_id, actor.id, body, redis_enabled=get_config().REDIS_ENABLED)
+
+
+@router.post("/{space_id}/members/{user_id}/remove", status_code=204, response_class=Response, summary="移出空间成员并级联校验凭据委托")
+async def remove_space_member_route(
+    space_id: str,
+    user_id: int,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Response:
+    await remove_space_member(db, space_id, user_id, actor.id, redis_enabled=get_config().REDIS_ENABLED)
+    return Response(status_code=204)
+
+
+@router.get("/{space_id}/agents", response_model=list[SpaceAgentOut], summary="查看群内入驻智能体及单员权限健康态")
+async def list_space_agents_route(
+    space_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> list[SpaceAgentOut]:
+    return await list_space_agents(db, space_id, actor.id)
+
+
+@router.post("/{space_id}/agents", response_model=SpaceAgentOut, status_code=201, summary="拉入智能体并配置单员细粒度权限")
+async def add_space_agent_route(
+    space_id: str,
+    body: SpaceAgentAttachIn,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SpaceAgentOut:
+    return await add_space_agent(db, space_id, actor.id, body, redis_enabled=get_config().REDIS_ENABLED)
+
+
+@router.post("/{space_id}/agents/{agent_id}/update", response_model=SpaceAgentOut, summary="调整单个群内智能体的凭据与审批策略")
+async def update_space_agent_route(
+    space_id: str,
+    agent_id: int,
+    body: SpaceAgentUpdateIn,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SpaceAgentOut:
+    return await update_space_agent(db, space_id, agent_id, actor.id, body, redis_enabled=get_config().REDIS_ENABLED)
+
+
+@router.post("/{space_id}/agents/{agent_id}/remove", status_code=204, response_class=Response, summary="移出群内智能体并终止在途任务")
+async def remove_space_agent_route(
+    space_id: str,
+    agent_id: int,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Response:
+    await remove_space_agent(db, space_id, agent_id, actor.id, redis_enabled=get_config().REDIS_ENABLED)
+    return Response(status_code=204)
+
+
+@router.get("/{space_id}/messages", response_model=SpaceMessagesPageOut, summary="按 seq 游标分页读取空间消息")
+async def list_space_messages_route(
+    space_id: str,
+    before_seq: int | None = Query(default=None, gt=0, description="向上拉取早于该序号的历史消息"),
+    after_seq: int | None = Query(default=None, ge=0, description="向下拉取晚于该序号的增量消息"),
+    limit: int = Query(default=50, ge=1, le=100, description="单页最大条数"),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SpaceMessagesPageOut:
+    return await list_space_messages(db, space_id, actor.id, before_seq=before_seq, after_seq=after_seq, limit=limit)
+
+
+@router.post("/{space_id}/messages", response_model=SpaceMessageCreateOut, status_code=201, summary="发送群消息并并发唤醒 @ 智能体")
+async def post_space_message_route(
+    space_id: str,
+    body: SpaceMessageCreateIn,
+    idempotency_key: str = Depends(require_idempotency_key),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SpaceMessageCreateOut:
+    cfg = get_config()
+    return await post_space_message(
+        db,
+        space_id,
+        actor,
+        body,
+        idempotency_key=idempotency_key,
+        artifact_settings=cfg.to_artifact_settings(),
+        mcp_settings=cfg.to_mcp_settings(),
+        run_settings=cfg.to_run_runtime_settings(),
+        redis_enabled=cfg.REDIS_ENABLED,
+    )
+
+
+@router.post("/{space_id}/messages/{message_id}/withdraw", response_model=SpaceMessageOut, summary="撤回群消息")
+async def withdraw_space_message_route(
+    space_id: str,
+    message_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SpaceMessageOut:
+    return await withdraw_space_message(db, space_id, message_id, actor.id, redis_enabled=get_config().REDIS_ENABLED)
+
+
+@router.post("/{space_id}/messages/{message_id}/publish", response_model=SpaceMessageOut, summary="将私密回复一键公开至全群")
+async def publish_space_message_route(
+    space_id: str,
+    message_id: str,
+    body: SpaceMessagePublishIn = SpaceMessagePublishIn(),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SpaceMessageOut:
+    return await publish_space_message(db, space_id, message_id, actor.id, body, redis_enabled=get_config().REDIS_ENABLED)
+
+
+@router.get("/{space_id}/events", response_class=StreamingResponse, summary="订阅协作空间统一实时 SSE 事件流")
+async def stream_space_events_route(
+    space_id: str,
+    request: Request,
+    after_seq: int = Query(default=0, ge=0, description="起始重放消息序号"),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> StreamingResponse:
+    return await build_space_event_stream(
+        space_id,
+        request,
+        actor,
+        db,
+        after_seq=after_seq,
+        last_event_id=last_event_id,
+        serialize_messages_fn=serialize_space_messages,
+        list_active_runs_fn=lambda session, sid, uid: list_space_runs(session, sid, uid, active_only=True),
+        redis_enabled=get_config().REDIS_ENABLED,
+    )
+
+
+@router.get("/{space_id}/runs", response_model=list[SpaceRunSummaryOut], summary="查看协作空间任务总览（按关注优先级排序）")
+async def list_space_runs_route(
+    space_id: str,
+    active_only: bool = Query(default=False, description="是否仅返回未结束的活跃任务"),
+    limit: int = Query(default=50, ge=1, le=100, description="返回最大任务数"),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> list[SpaceRunSummaryOut]:
+    return await list_space_runs(db, space_id, actor.id, active_only=active_only, limit=limit)
+
+
+@router.get("/{space_id}/files", response_model=list[SpaceFileOut], summary="查看协作空间群文件总览（按文件名收敛最新版）")
+async def list_space_files_route(
+    space_id: str,
+    source_type: SpaceFileSource | None = Query(default=None, description="按文件来源筛选"),
+    q: str | None = Query(default=None, max_length=64, description="按文件名关键词检索"),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> list[SpaceFileOut]:
+    return await list_space_files(db, space_id, actor.id, source_type=source_type, q=q)
+
+
+@router.get("/{space_id}/files/{file_id}/versions", response_model=list[SpaceFileOut], summary="查看同名群文件的完整版本演进链")
+async def list_space_file_versions_route(
+    space_id: str,
+    file_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> list[SpaceFileOut]:
+    return await list_space_file_versions(db, space_id, file_id, actor.id)
+
+
+@router.post("/{space_id}/files/upload", response_model=list[SpaceFileOut], status_code=201, summary="直传文件至协作空间群文件库")
+async def upload_space_files_route(
+    space_id: str,
+    request: Request,
+    files: list[UploadFile] = File(description="待上传文件，最多 5 个"),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> list[SpaceFileOut]:
+    cfg = get_config()
+    return await upload_space_files(
+        db,
+        space_id,
+        files,
+        actor,
+        content_length=request.headers.get("content-length"),
+        settings=cfg.to_artifact_settings(),
+        redis_enabled=cfg.REDIS_ENABLED,
+    )
+
+
+@router.post("/{space_id}/files/{file_id}/delete", status_code=204, response_class=Response, summary="移除协作空间群文件")
+async def delete_space_file_route(
+    space_id: str,
+    file_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Response:
+    await delete_space_file(db, space_id, file_id, actor.id, redis_enabled=get_config().REDIS_ENABLED)
+    return Response(status_code=204)
+
+
+@router.post("/{space_id}/files/{file_id}/publish", response_model=SpaceFileOut, summary="将私密群文件一键公开至全群")
+async def publish_space_file_route(
+    space_id: str,
+    file_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SpaceFileOut:
+    return await publish_space_file(db, space_id, file_id, actor.id, redis_enabled=get_config().REDIS_ENABLED)
