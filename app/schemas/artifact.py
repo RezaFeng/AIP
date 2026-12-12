@@ -22,7 +22,11 @@ class ArtifactOut(BaseModel):
     byte_size: int = Field(description="文件字节数", examples=[2048])
     sha256: str = Field(description="文件 SHA-256 摘要", examples=["a" * 64])
     source: ArtifactOrigin = Field(description="文件来源", examples=["upload"])
-    visibility: ArtifactVisibility = Field(default=ArtifactVisibility.DELIVERABLE, description="产物可见范围（deliverable 正式交付或 internal 内部交接）", examples=["deliverable"])
+    visibility: ArtifactVisibility = Field(
+        default=ArtifactVisibility.DELIVERABLE,
+        description="产物可见范围（deliverable 正式交付或 internal 内部交接）",
+        examples=["deliverable"],
+    )
     state: ArtifactState = Field(description="文件状态", examples=["ready"])
     run_id: str | None = Field(default=None, description="关联的运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     producer_name: str | None = Field(default=None, description="实际产出该文件的子代理名称（主运行直接产出为空）", examples=["产品经理", None])
@@ -64,7 +68,11 @@ class GeneratedArtifactReferenceOut(BaseModel):
     filename: str = Field(description="产物文件名", examples=["报告.docx"])
     media_type: str = Field(description="服务端核验后的文件类型", examples=["application/vnd.openxmlformats-officedocument.wordprocessingml.document"])
     byte_size: int = Field(description="文件字节数", examples=[2048])
-    visibility: ArtifactVisibility = Field(default=ArtifactVisibility.DELIVERABLE, description="产物可见范围（deliverable 正式交付或 internal 内部交接）", examples=["deliverable"])
+    visibility: ArtifactVisibility = Field(
+        default=ArtifactVisibility.DELIVERABLE,
+        description="产物可见范围（deliverable 正式交付或 internal 内部交接）",
+        examples=["deliverable"],
+    )
     producer_run_id: str | None = Field(default=None, description="实际产出该文件的运行 ID", examples=["550e8400-e29b-41d4-a716-446655440001"])
     producer_name: str | None = Field(default=None, description="实际产出该文件的子代理名称（主控本人产出为空）", examples=["产品经理", None])
     producer_thread_id: str | None = Field(default=None, description="产出该文件的子代理线程 ID", examples=["550e8400-e29b-41d4-a716-446655440099", None])

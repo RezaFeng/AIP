@@ -162,9 +162,21 @@ class SubagentRunSummaryOut(BaseModel):
     agent_id: int | None = Field(default=None, description="专职 Agent ID；临时动态子代理为空", examples=[2, None])
     agent_name: str | None = Field(default=None, description="专职 Agent 名称或临时子代理角色名", examples=["法务审查专家"])
     display_name: str | None = Field(default=None, description="委派任务标题或角色展示名", examples=["审查合同条款"])
-    workspace_mode: AgentWorkspaceMode = Field(default=AgentWorkspaceMode.SHARED, description="子代理工作区隔离模式（shared/readonly/isolated）", examples=["isolated"])
-    trigger_source: RunTriggerSource = Field(default=RunTriggerSource.DELEGATION, description="子代理轮次发起源（delegation 主控委派或 user_direct 用户直聊）", examples=["delegation"])
-    execution_mode: RunExecutionMode = Field(default=RunExecutionMode.SYNC, description="子代理执行模式（sync 同步或 background 后台异步）", examples=["sync"])
+    workspace_mode: AgentWorkspaceMode = Field(
+        default=AgentWorkspaceMode.SHARED,
+        description="子代理工作区隔离模式（shared/readonly/isolated）",
+        examples=["isolated"],
+    )
+    trigger_source: RunTriggerSource = Field(
+        default=RunTriggerSource.DELEGATION,
+        description="子代理轮次发起源（delegation 主控委派或 user_direct 用户直聊）",
+        examples=["delegation"],
+    )
+    execution_mode: RunExecutionMode = Field(
+        default=RunExecutionMode.SYNC,
+        description="子代理执行模式（sync 同步或 background 后台异步）",
+        examples=["sync"],
+    )
     state: RunState = Field(description="子运行当前状态", examples=["completed"])
     failure_code: str | None = Field(default=None, description="脱敏故障类别", examples=[None])
     interrupt_kind: InterruptKind | None = Field(default=None, description="挂起中的中断类型", examples=[None])
@@ -184,7 +196,11 @@ class SubagentThreadSummaryOut(BaseModel):
     agent_id: int | None = Field(default=None, description="专职 Agent ID；临时子代理为空", examples=[2, None])
     agent_name: str | None = Field(default=None, description="专职 Agent 名称或临时角色名", examples=["法务审查专家"])
     display_name: str | None = Field(default=None, description="子代理任务标题或角色展示名", examples=["审查合同条款"])
-    workspace_mode: AgentWorkspaceMode = Field(default=AgentWorkspaceMode.SHARED, description="子代理工作区隔离模式（shared/readonly/isolated）", examples=["isolated"])
+    workspace_mode: AgentWorkspaceMode = Field(
+        default=AgentWorkspaceMode.SHARED,
+        description="子代理工作区隔离模式（shared/readonly/isolated）",
+        examples=["isolated"],
+    )
     latest_run_id: str = Field(description="该线程最近一次子运行 ID", examples=["550e8400-e29b-41d4-a716-446655440002"])
     latest_state: RunState = Field(description="该线程最近一次子运行状态", examples=["completed"])
     latest_failure_code: str | None = Field(default=None, description="最近一次子运行的脱敏故障类别", examples=[None])
@@ -193,9 +209,17 @@ class SubagentThreadSummaryOut(BaseModel):
     turn_count: int = Field(default=1, ge=1, description="该子代理线程总轮次数", examples=[2])
     user_turn_count: int = Field(default=0, ge=0, description="用户直接在该子代理线程补充对话的轮次数", examples=[1])
     latest_trigger_source: RunTriggerSource = Field(default=RunTriggerSource.DELEGATION, description="最近一轮的发起源", examples=["delegation"])
-    execution_mode: RunExecutionMode = Field(default=RunExecutionMode.SYNC, description="最近一轮的执行模式（sync 同步或 background 后台异步）", examples=["sync"])
+    execution_mode: RunExecutionMode = Field(
+        default=RunExecutionMode.SYNC,
+        description="最近一轮的执行模式（sync 同步或 background 后台异步）",
+        examples=["sync"],
+    )
     pending_main_sync_count: int = Field(default=0, ge=0, description="尚未被主对话上下文读取的新增异步完成轮次数（含用户直聊与后台异步）", examples=[1])
-    latest_deliverables: list[GeneratedArtifactReferenceOut] = Field(default_factory=list, description="该子代理线程最新或未读的正式交付产物列表", examples=[[]])
+    latest_deliverables: list[GeneratedArtifactReferenceOut] = Field(
+        default_factory=list,
+        description="该子代理线程最新或未读的正式交付产物列表",
+        examples=[[]],
+    )
     latest_answer: str = Field(default="", description="最近一轮可见答复摘要", examples=["已完成条款核查。"])
     created_at: UtcDatetime = Field(description="子代理线程创建时间（UTC）", examples=["2026-10-26T14:00:00Z"])
     updated_at: UtcDatetime = Field(description="子代理线程最近更新时间（UTC）", examples=["2026-10-26T14:01:00Z"])
@@ -207,7 +231,11 @@ class SubagentThreadTurnOut(BaseModel):
 
     run_id: str = Field(description="本轮子运行 ID", examples=["550e8400-e29b-41d4-a716-446655440001"])
     parent_run_id: str | None = Field(default=None, description="关联的主运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    trigger_source: RunTriggerSource = Field(default=RunTriggerSource.DELEGATION, description="本轮发起源（delegation 或 user_direct）", examples=["delegation"])
+    trigger_source: RunTriggerSource = Field(
+        default=RunTriggerSource.DELEGATION,
+        description="本轮发起源（delegation 或 user_direct）",
+        examples=["delegation"],
+    )
     state: RunState = Field(description="本轮子运行状态", examples=["completed"])
     failure_code: str | None = Field(default=None, description="脱敏故障类别", examples=[None])
     interrupt_kind: InterruptKind | None = Field(default=None, description="当前挂起的人工中断类型", examples=[None])
@@ -233,10 +261,18 @@ class SubagentThreadDetailOut(BaseModel):
     agent_id: int | None = Field(default=None, description="专职 Agent ID；临时子代理为空", examples=[2, None])
     agent_name: str | None = Field(default=None, description="专职 Agent 名称或临时角色名", examples=["法务审查专家"])
     display_name: str | None = Field(default=None, description="子代理任务标题或角色展示名", examples=["审查合同条款"])
-    workspace_mode: AgentWorkspaceMode = Field(default=AgentWorkspaceMode.SHARED, description="子代理工作区隔离模式（shared/readonly/isolated）", examples=["isolated"])
+    workspace_mode: AgentWorkspaceMode = Field(
+        default=AgentWorkspaceMode.SHARED,
+        description="子代理工作区隔离模式（shared/readonly/isolated）",
+        examples=["isolated"],
+    )
     latest_state: RunState = Field(description="子代理最近一轮状态", examples=["completed"])
     latest_run_id: str = Field(description="子代理最近一轮运行 ID", examples=["550e8400-e29b-41d4-a716-446655440002"])
-    execution_mode: RunExecutionMode = Field(default=RunExecutionMode.SYNC, description="最近一轮的执行模式（sync 同步或 background 后台异步）", examples=["sync"])
+    execution_mode: RunExecutionMode = Field(
+        default=RunExecutionMode.SYNC,
+        description="最近一轮的执行模式（sync 同步或 background 后台异步）",
+        examples=["sync"],
+    )
     pending_main_sync_count: int = Field(default=0, ge=0, description="尚未被主对话上下文读取的新增异步完成轮次数", examples=[0])
     interrupt_kind: InterruptKind | None = Field(default=None, description="最近一轮挂起中的人工中断类型", examples=[None])
     pending_interrupt_id: str | None = Field(default=None, description="最近一轮挂起中的人工中断 ID", examples=[None])
@@ -316,6 +352,10 @@ class SessionFileOut(BaseModel):
     available: bool = Field(default=True, description="当前是否可供预览和下载", examples=[True])
     run_id: str | None = Field(default=None, description="产出或关联该文件的运行 ID", examples=["550e8400-e29b-41d4-a716-446655440001"])
     producer_name: str | None = Field(default=None, description="产出者或上传者名称（如 主控助手、产品经理、用户上传）", examples=["产品经理"])
-    producer_thread_id: str | None = Field(default=None, description="子代理线程 ID（主控或上传附件为空）", examples=["550e8400-e29b-41d4-a716-446655440099", None])
+    producer_thread_id: str | None = Field(
+        default=None,
+        description="子代理线程 ID（主控或上传附件为空）",
+        examples=["550e8400-e29b-41d4-a716-446655440099", None],
+    )
     version_count: int = Field(default=1, ge=1, description="本会话中同名文件的历史版本总数", examples=[2])
     created_at: UtcDatetime = Field(description="最新版本创建时间（UTC）", examples=["2026-12-12T04:00:00Z"])

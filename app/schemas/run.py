@@ -23,7 +23,11 @@ class RunOut(BaseModel):
     parent_run_id: str | None = Field(default=None, description="发起委派的父运行 ID", examples=[None])
     display_name: str | None = Field(default=None, description="运行时展示名称（如子代理角色或任务名）", examples=[None])
     run_kind: Literal["main", "subagent"] = Field(default="main", description="运行角色：main 主运行或 subagent 委派子代理", examples=["main"])
-    trigger_source: RunTriggerSource = Field(default=RunTriggerSource.USER, description="运行发起源：user 主会话输入、delegation 主控委派、user_direct 用户直聊子代理", examples=["user"])
+    trigger_source: RunTriggerSource = Field(
+        default=RunTriggerSource.USER,
+        description="运行发起源：user 主会话输入、delegation 主控委派、user_direct 用户直聊子代理",
+        examples=["user"],
+    )
     execution_mode: RunExecutionMode = Field(default=RunExecutionMode.SYNC, description="执行编排模式（sync 同步或 background 后台异步）", examples=["sync"])
     interrupt_kind: InterruptKind | None = Field(default=None, description="当前挂起的中断类型；非中断态为空", examples=[None])
     pending_interrupt_id: str | None = Field(default=None, description="当前挂起的中断 ID；非中断态为空", examples=[None])

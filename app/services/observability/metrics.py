@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """可观测性追踪分页检索与个人/全局匿名化聚合指标服务。"""
 
-from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone

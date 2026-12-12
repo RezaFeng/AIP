@@ -32,7 +32,7 @@ Tool 与 MCP 连接的 HTTP 接口及校验 Schema 以 [app/api/v2/tools.py](../
 
 ### 逐项审批与拒绝后继续
 
-审批以单次工具调用粒度通过 LangGraph `interrupt()` 挂起，动作绑定 `call_id` 与紧凑 JSON 参数哈希（[app/services/tools/approval.py](../app/services/tools/approval.py)）。拒绝本次调用后可将拒绝原因回传模型继续决策，或由用户终止整轮。
+审批以单次工具调用粒度在工具执行前非重放挂起并同事务落盘 `RunStepSnapshot` 与 `RunInterrupt`，动作绑定 `call_id` 与紧凑 JSON 参数哈希（[app/services/tools/approval.py](../app/services/tools/approval.py)）。拒绝本次调用后可将拒绝原因回传模型继续决策，或由用户终止整轮。
 
 ### 对话内放行与撤销
 

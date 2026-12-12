@@ -55,7 +55,7 @@ uv run alembic upgrade head
 uv run uvicorn app.main:app --reload
 ```
 
-对话运行还需要单独启动 worker；API 进程只接收请求并读取结果。SQLite 检查点默认保存在 `.run-private/checkpoints.sqlite`，重启 worker 时应继续使用原文件，以保留已有会话上下文。
+对话运行还需要单独启动 worker；API 进程只接收请求并读取结果。运行步骤快照（`yp_run_step_snapshot`）直接随业务表保存在同一数据库中，重启 worker 即可无缝恢复已有会话上下文。
 
 Worker 的标准输出、错误输出及继承标准流的子进程输出统一写入项目根目录的 `.logs/worker.log`，因此通过 `uv run yp dev`（或 `yp dev`、`make dev`）启动的终端只显示 API 和前端日志。日志默认限制为 50 MiB（52,428,800 字节），超限时在原文件中清理最早内容，通常保留约 45 MiB 的最新日志后继续写入，不生成备份日志；启动时也会收缩已有超限文件。可用 `tail -f .logs/worker.log` 查看执行日志。生产环境可在 `.env.production` 或进程环境中设置 `WORKER_LOG_FILE=/path/to/worker.log`、`WORKER_LOG_MAX_BYTES=52428800`；容量必须为正整数字节数，相对路径按项目根目录解析，目录会自动创建。修改后重启 worker 生效，开发启动器的正常停止流程会刷新并收尾日志。
 

@@ -2,7 +2,7 @@
 
 首次部署和一键脚本操作见 **[部署手册](deployment-guide.md)**；本文说明文件职责、配置和设计边界。逐步学习提要见 [Docker 部署逐步讲解](deployment-walkthrough.md#部署文件与执行过程)。
 
-本方案把前端 Nginx、API、worker、PostgreSQL、Redis 拆成独立服务，用同一套 Compose 在单机交付。前后端独立构建与升级，首次部署可以放在同一台机器；不把 Vite、API、worker 塞进一个容器。默认 PostgreSQL 16 同时保存业务表和独立的 LangGraph 检查点表，原始文件及工具目录单独持久化。默认部署启用 Redis 连接池并提供独立 Redis 服务；Run 队列、租约和 worker 心跳仍使用业务数据库，未改用 Redis/Celery，也不引入 supervisor。
+本方案把前端 Nginx、API、worker、PostgreSQL、Redis 拆成独立服务，用同一套 Compose 在单机交付。前后端独立构建与升级，首次部署可以放在同一台机器；不把 Vite、API、worker 塞进一个容器。默认 PostgreSQL 16 统一保存全部业务表与单库运行步骤快照表（`yp_run_step_snapshot`），原始文件及工具目录单独持久化。默认部署启用 Redis 连接池并提供独立 Redis 服务；Run 队列、租约和 worker 心跳仍使用业务数据库，未改用 Redis/Celery，也不引入 supervisor。
 
 本文说明 Docker 部署拓扑、配置、升级与运维边界，使用入口见[部署手册](deployment-guide.md)。
 
@@ -255,7 +255,7 @@ docker system df
 
 ## 迁移、升级、备份与恢复
 
-业务结构由 Alembic 管理，四张 LangGraph 检查点自管表不参与业务自动迁移差异。使用 `alembic heads` 查询当前代码的迁移目标，使用 `alembic current` 查询目标库版本；不要将历史文档中的版本号当作当前 head。Alembic 已列入运行依赖；镜像按锁文件安装 `--no-dev`，不依赖容器启动时下载软件。首次启动等待数据库健康后，单独执行一次 migrate；迁移失败会阻止 API/worker 启动。
+业务结构与运行步骤快照表均由 Alembic 统一管理。使用 `alembic heads` 查询当前代码的迁移目标，使用 `alembic current` 查询目标库版本；不要将历史文档中的版本号当作当前 head。Alembic 已列入运行依赖；镜像按锁文件安装 `--no-dev`，不依赖容器启动时下载软件。首次启动等待数据库健康后，单独执行一次 migrate；迁移失败会阻止 API/worker 启动。
 
 每次升级先备份，并在维护窗口停止写入，再执行：
 
@@ -268,9 +268,9 @@ python3 -m ypoint_cli compose -- up -d --force-recreate --wait api worker web
 python3 -m ypoint_cli compose -- exec api alembic check
 ```
 
-使用脚本沙箱的部署在上述每次 Compose 调用都带 `--sandbox`。数据库迁移与检查点库不是一个跨库事务；这里放在同一 PostgreSQL 实例只简化备份，不改变业务补偿规则。
+使用脚本沙箱的部署在上述每次 Compose 调用都带 `--sandbox`。步骤快照与业务表位于同一 PostgreSQL 数据库中并同事务提交。
 
-备份必须同时覆盖 PostgreSQL（包含业务与 LangGraph 检查点表）、`data/` 下私有正文/依赖、四个私有 env 文件（含 `redis.env`）和 Redis 数据卷、供应商 Fernet 密钥及启用 HTTPS 时的证书。停止 API/worker 写入后，`pg_dump -Fc` 导出并同步备份文件目录；备份保存到本机以外的受限位置并加密。示例导出目标需先创建，避免把备份写进镜像或 stdout 日志：
+备份必须同时覆盖 PostgreSQL（包含全部业务表与运行步骤快照表）、`data/` 下私有正文/依赖、四个私有 env 文件（含 `redis.env`）和 Redis 数据卷、供应商 Fernet 密钥及启用 HTTPS 时的证书。停止 API/worker 写入后，`pg_dump -Fc` 导出并同步备份文件目录；备份保存到本机以外的受限位置并加密。示例导出目标需先创建，避免把备份写进镜像或 stdout 日志：
 
 ```bash
 mkdir -p .deployment/local/backups

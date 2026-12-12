@@ -77,7 +77,11 @@ class ProviderUpdateIn(BaseModel):
     auth_type: ProviderAuthType | None = Field(default=None, description="认证策略", examples=["api_key_header"])
     auth_config: dict[str, Any] | None = Field(default=None, description="非敏感认证配置与动态透传头映射", examples=[{"header_name": "X-Api-Key"}])
     api_key: SecretStr | None = Field(default=None, description="接口主密钥；省略保留，传 null 清除", examples=["sk-new-token"])
-    custom_headers: dict[str, SecretStr] | None = Field(default=None, description="敏感自定义请求头；省略保留，传 null 清除", examples=[{"X-Auth-Token": "new-secret"}])
+    custom_headers: dict[str, SecretStr] | None = Field(
+        default=None,
+        description="敏感自定义请求头；省略保留，传 null 清除",
+        examples=[{"X-Auth-Token": "new-secret"}],
+    )
     access_key: SecretStr | None = Field(default=None, description="HMAC/AK-SK Access Key；省略保留，传 null 清除", examples=["ak-new"])
     secret_key: SecretStr | None = Field(default=None, description="HMAC/AK-SK Secret Key；省略保留，传 null 清除", examples=["sk-new"])
     client_id: SecretStr | None = Field(default=None, description="OAuth2 客户端 ID；省略保留，传 null 清除", examples=["client-new"])

@@ -102,7 +102,11 @@ class TrajectoryArtifactOut(BaseModel):
     media_type: str | None = Field(default=None, description="媒体类型", examples=["text/csv"])
     byte_size: int | None = Field(default=None, ge=0, description="文件字节数", examples=[2048])
     run_id: str = Field(description="生成该产物的运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    visibility: ArtifactVisibility = Field(default=ArtifactVisibility.DELIVERABLE, description="产物可见性（deliverable 交付物或 internal 内部产物）", examples=["deliverable"])
+    visibility: ArtifactVisibility = Field(
+        default=ArtifactVisibility.DELIVERABLE,
+        description="产物可见性（deliverable 交付物或 internal 内部产物）",
+        examples=["deliverable"],
+    )
     tool_result: dict[str, Any] | None = Field(default=None, description="工具溢出结果元数据（非工具结果产物为空）", examples=[None])
     producer_name: str | None = Field(default=None, description="产物来源执行者名称（如委派子代理名称）", examples=[None])
 

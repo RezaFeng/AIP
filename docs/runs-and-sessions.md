@@ -7,7 +7,7 @@
 ## Run 与 Checkpoint 边界
 
 - 同一线程同时仅允许一个非终态 Run（由 `active_thread_id` 唯一约束保证，并发冲突返回 409）。状态跃迁、租约续期、幂等提交与终态不变量见 [运行时契约](m3-runtime-contract.md)。
-- 业务数据库与 LangGraph Checkpointer 独立持久化；`AgentSession.committed_checkpoint_id` 记录已闭合的检查点指针，中断/失败后的悬空工具调用自愈流程见 [Agent Harness 规范](agent-harness-spec-261209.md)。
+- 运行步骤快照（`yp_run_step_snapshot`）与业务表同库同事务持久化；`AgentSession.committed_checkpoint_id` 记录已闭合的检查点指针，中断/失败后的未闭合工具调用收尾流程见 [Agent Harness 规范](agent-harness-spec-261209.md)。
 
 ### 会话内模型切换
 
@@ -15,7 +15,7 @@
 
 ### 从历史回复创建会话分支
 
-允许从任意带终态检查点的已完成回复创建独立新会话分支（实现见 [app/services/sessions/service.py](../app/services/sessions/service.py) 与 [app/services/harness/graph.py](../app/services/harness/graph.py)）。建分支时经 `fork_checkpoint_state` 完整克隆消息、摘要、技能激活态与延迟工具选择至新线程，并隔离后续消息、产物与沙箱工作区；非所有者或未授权 Agent 无法分支。
+允许从任意带终态检查点的已完成回复创建独立新会话分支（实现见 [app/services/sessions/service.py](../app/services/sessions/service.py) 与 [app/services/harness/loop.py](../app/services/harness/loop.py)）。建分支时经 `fork_checkpoint_state` 在同一数据库事务内完整克隆消息、摘要、技能激活态与延迟工具选择至新线程，并隔离后续消息、产物与沙箱工作区；非所有者或未授权 Agent 无法分支。
 
 ### 对话产物内容预览
 
@@ -23,4 +23,4 @@
 
 ### 主动取消后的继续对话
 
-运行中取消先进入 `cancel_requested`，由 worker 停止模型/工具任务并保护已公开流式分片落库后确认 `cancelled`。后续新提问在通过归属与副作用审计后，通过 `reconcile_checkpoint` 与 `build_tape_healing_updates` 对原磁带悬空调用补齐错误 `ToolMessage` 与状态闭合消息，保留已公开正文上下文而不重放已发出的外部写操作。
+运行中取消先进入 `cancel_requested`，由 worker 停止模型/工具任务并保护已公开流式分片落库后确认 `cancelled`。后续新提问在通过归属与副作用审计后，通过 `reconcile_checkpoint` 与 `close_partial_snapshot_messages` / `build_incomplete_run_messages` 对原磁带悬空调用补齐失败 `ToolReturnPart` 并保留已公开正文上下文，不重放已发出的外部写操作。

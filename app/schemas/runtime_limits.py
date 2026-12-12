@@ -5,7 +5,7 @@
 
 """运行参数的动态校验与可向已登录用户公开的配置。"""
 
-from typing import Annotated, Any
+from typing import Annotated
 
 from pydantic import AfterValidator, BaseModel, Field
 

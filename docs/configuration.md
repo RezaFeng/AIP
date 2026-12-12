@@ -15,5 +15,5 @@
 
 - **可空单次模型超时**：`max_model_timeout_seconds` / `AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS` 为 `null` 时表示不启用平台单次模型倒计时，继续受供应商 SDK 与网络超时限制；显式整数不得超过部署上限。
 - **可空最大输出额度**：Agent `max_output_tokens=null` 时请求不强制发送固定输出上限，上下文引擎仍会按模型窗口预留生成空间，触发两级上下文裁剪（详见 [Agent Harness 规范](agent-harness-spec-261209.md)）。
-- **独立数据库与检查点**：业务数据库（SQLite / MySQL / PostgreSQL）与 LangGraph Checkpointer（`CHECKPOINT_BACKEND=sqlite|postgres`）独立配置，不共享同一事务，切换后端前须处理未完成 Run 与在途线程。
+- **单库事务步骤快照**：业务数据库（SQLite / MySQL / PostgreSQL）直接通过 `yp_run_step_snapshot` 保存多轮运行步骤快照并与业务状态同事务提交，无需额外配置独立检查点后端。
 - **部署与沙箱参数**：Docker 私有环境文件、沙箱镜像与资源限额见 [部署参考](deployment.md) 与 [独立沙箱架构规范](sandbox-architecture-spec-261209.md)。

@@ -4,7 +4,7 @@
 
 - 业务 `run_id` 标识一次用户提交及其业务终态；AG-UI 协议 `runId` 标识一次执行尝试，审批恢复生成新协议 ID 并继续原业务 Run。网络重试保持完整输入、协议 `runId` 和消息 ID 以返回原 Run；终态后重新执行任务须创建新身份，不能把失败 Run 改回排队。
 - `thread_id` 标识跨轮检查点上下文，同一所有者可复用；同一线程同时只能有一个非终态 Run。业务库以可空且唯一的 `active_thread_id` 占用活动线程，创建 Run 时写入，进入终态时在状态事务中清空；并发提交冲突返回 409。
-- `checkpoint_id` 是 LangGraph 已持久化状态的版本，不是公开游标。检查点只由 worker 访问，不向 API 或 SSE 返回。
+- `checkpoint_id` 是业务库 `yp_run_step_snapshot` 中已持久化步骤快照的版本标识，不是公开游标，不向 API 或 SSE 暴露内部状态。
 - 运行使用提交时固定的模型、预算和工具开关；领取及工具调用仍须重新检查当前用户、模型和资源权限。
 
 ## 状态转换
@@ -25,9 +25,9 @@
 1. 创建事务同时写入 Run、用户 Message 与序号为 1 的 `queued` Event；提交后 worker 才能发现任务。
    AG-UI 将协议 `runId` 映射为内部 `request_key=ag-ui:<runId>`，同一所有者的提交键有唯一约束；并发提交撞上约束时，API 回滚并按提交键重新核对输入与配置，完全一致才返回已有 Run，否则返回 409。无匹配提交键的其他约束失败不会被当作幂等成功。
 2. 领取事务写入租约、`running` 状态与事件。工具计数和 `tool_started` 同事务；工具结束单独写 `tool_completed` 或 `tool_failed`。取消或崩溃后允许只存在开始事件。
-3. LangGraph Checkpoint 保存完整运行时状态；业务库只记录对应的 `checkpoint_id`。中断（`tool_approval` / `user_question`）的检查点先持久化，再由 `app/services/runs/interrupts.py` 经策略注册表写入 `RunInterrupt`（含 `graph_interrupt_id`）与 `interrupted` 状态。
-4. 完成事务同时写入最终 assistant Message、`completed` 状态与事件。检查点和业务库不能跨库原子提交；若检查点已完成而业务事务未提交，仅在归属标记匹配、`tool_count=0`、图无待执行步骤且末尾为非空最终回答时补偿。
-5. 检查点缺失、提前前进或审批摘要不匹配时停止继续执行，并记录脱敏 `checkpoint_mismatch`。纯预响应失败/超时（无工具调用、无任务清单且无公开正文）由 `reconcile_checkpoint` 回退至 `committed_checkpoint_id` 或首轮空起点干净重试；已推进工具步骤、任务清单或用户主动取消的轮次通过 `build_tape_healing_updates` 对悬空 `tool_calls` 补齐错误 `ToolMessage` 与状态收尾 `AIMessage` 后在原 `thread_id` 磁带原地自愈续跑，不重放已执行外部写调用。
+3. 单库步骤快照表 `yp_run_step_snapshot`（`RunStepSnapshot`）保存完整运行消息历史与状态，并在同一数据库事务内写入 `AgentRun.checkpoint_id`；中断（`tool_approval` / `user_question` / `delegation`）挂起时在单次事务内同时落盘快照（含 `pending_interrupt_json`）与 `RunInterrupt` 记录及 `interrupted` 状态。
+4. 完成事务同时写入最终步骤快照（`node_name="completed"`）、最终 assistant Message、`completed` 状态与事件；若 Worker 异常宕机且已有可证明无未决工具调用的已完成快照，由维护任务基于单库快照补偿。
+5. 检查点缺失、提前前进或审批摘要不匹配时停止继续执行，并记录脱敏 `checkpoint_mismatch`。未正常结束的轮次由 `reconcile_checkpoint`（`app/services/harness/engine.py`）结合 `close_partial_snapshot_messages` 与 `build_incomplete_run_messages` 对尾部悬空工具调用补齐失败 `ToolReturnPart` 并注入已公开正文后原地续跑，不重放已执行外部写调用。
 
 ## 事件协议
 
@@ -45,11 +45,11 @@
 - 运行中取消先进入 `cancel_requested`，由 worker 取消协程后确认终态；阻塞的外部工具必须自行支持取消或受单次工具时限约束。若取消与超时终态竞争，执行器遇到版本冲突后有限次重读：已提交的取消请求优先被确认，已提交的超时终态不被后到取消改写；每次状态转换只追加一个连续序号的事件。
 - Tool Registry 声明启用条件、读写属性、恢复策略和是否审批；执行器统一计数并记录脱敏事件。会话及工作区文件统一通过 `list_session_files` 与分页 `read_session_file`（见 [session_files.py](../app/services/tools/builtin/session_files.py)）只读访问，每次执行均核对租约、作用域、可见性与摘要。
 - 平台内置工具的 `ToolRegistry.register` 要求写操作经过审批，或采用暂存且幂等的交付方式。用户 MCP Tool 由固定版本工具链装配，普通写可使用 `manual` 并按有效审批策略执行一次；声明 `idempotent` 时另需逐版本契约验收。执行许可与恢复能力分别判断，结果未知不自动重放，检查点恢复不授予外部写操作的重试许可。
-- `RuntimeRunConfig` 固定本次 Run 的归属、线程、模型和工具名；`HarnessRuntimeAdapter`（`app/services/harness/graph.py`）负责原生 LangGraph `StateGraph(HarnessState)` 图的创建、状态读取与事件流。平台执行器负责数据库事务、授权、取消、超时和恢复决策。
+- `RuntimeRunConfig` 固定本次 Run 的归属、线程、模型和工具名；`run_harness_loop`（`app/services/harness/loop.py`）负责显式异步主循环（`model` / `control` / `action` / `guard`）、非重放中断挂起与单库步骤快照读写。平台执行器负责数据库事务、授权、取消、超时和恢复决策。
 
 ## 部署边界
 
-`CHECKPOINT_BACKEND=sqlite` 保留私有文件检查点；`postgres` 使用独立 DSN 和 LangGraph 官方 PostgreSQL Checkpointer，业务数据库可以独立选择 SQLite、MySQL 或 PostgreSQL。worker 启动时初始化检查点表；全局检查点读取故障会阻止本轮过期租约回收，避免未完成补偿就判定 `lease_expired`。SQLite 与 PostgreSQL 检查点不会自动互迁，切换前须处理未完成 Run 和已有线程。生产仍需验证账户最小权限、TLS、备份恢复、保留清理、真实模型长任务与多 worker 故障。生产数据库与对象存储的真实故障验收单独记录，不由本地测试代替。
+步骤快照（`yp_run_step_snapshot`）与业务表统一存储在单一业务数据库（SQLite / MySQL / PostgreSQL）并由 Alembic 迁移管理，不再需要独立检查点数据库配置。生产仍需验证账户最小权限、TLS、备份恢复、保留清理、真实模型长任务与多 worker 故障。生产数据库与对象存储的真实故障验收单独记录，不由本地测试代替。
 
 ## 检查点不一致核对与恢复
 
@@ -70,7 +70,7 @@
 
 Skill 渐进加载统一由 `load_skill` 与 `search_skills` 承担（见 [tool_source.py](../app/services/skills/tool_source.py)），按当前用户权限与 `RunSkill` 固定版本快照读取 `SKILL.md` 与包内文本文件；经 `load_skill` 激活后的 Skill 静态资产按内容哈希差量水合至独立只读沙箱目录 `/skills/<skill_name>/`。
 
-失败或取消后的续聊由 `reconcile_checkpoint`（[engine.py](../app/services/harness/engine.py)）结合 `load_incomplete_runs_since` 与 `build_tape_healing_updates`（[context.py](../app/services/harness/context.py)）统一处理：纯预响应失败无悬空调用时安全回退至已确认检查点或首轮空起点，已执行工具步骤或主动取消的轮次则对悬空 `tool_calls` 补齐错误 `ToolMessage` 与状态收尾 `AIMessage` 原地自愈，不重放已有外部写操作；历史耗时、Token 和失败记录保留。
+失败或取消后的续聊由 `reconcile_checkpoint`（[engine.py](../app/services/harness/engine.py)）结合 `load_incomplete_runs_since`、`close_partial_snapshot_messages` 与 `build_incomplete_run_messages`（[context.py](../app/services/harness/context.py)）统一处理：对悬空工具调用补齐失败 `ToolReturnPart` 并注入已公开正文后原地续跑，不重放已有外部写操作；历史耗时、Token 和失败记录保留。
 
 ### 主动取消后的文字上下文
 

@@ -5,12 +5,10 @@
 import asyncio
 from collections.abc import Collection, Sequence
 import hashlib
-import os
 from pathlib import Path, PurePosixPath
 import re
 import tempfile
 from typing import Any
-from uuid import uuid4
 from weakref import WeakValueDictionary
 import zipfile
 

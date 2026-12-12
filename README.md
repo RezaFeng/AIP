@@ -108,11 +108,10 @@ yp verify-deployment -h  # 已有部署的检查参数
 flowchart LR
     Browser["React 工作台"] <-->|HTTP / SSE| Web["Nginx 或 Vite 开发代理"]
     Web <--> API["FastAPI · 认证、资源、AG-UI 与运行查询"]
-    API <--> DB[("业务数据库 · 队列、会话、Workflow、Run 与事件")]
-    Worker["独立 Worker · 领取任务、执行 Agent、构建索引"] <--> DB
+    API <--> DB[("业务数据库 · 队列、会话、Run、步骤快照与事件")]
+    Worker["独立 Worker · 领取任务、执行 Agent、运行评测"] <--> DB
     Worker --> Models["模型供应商 / 本地模型"]
     Worker --> Tools["Tool 沙箱 / MCP / Skill"]
-    Worker <--> Checkpoints[("LangGraph 检查点")]
     API --> Files[("私有文件存储")]
     Worker --> Files
     API -.-> Redis[("Redis · 可选缓存基础设施")]
@@ -121,9 +120,9 @@ flowchart LR
 
 API 校验身份和资源权限，并在业务数据库中保存请求、排队状态和事件。Worker 通过数据库租约领取任务，执行时持续记录状态。浏览器可在断线后通过快照和 SSE 游标继续观察，已完成消息和文件引用从服务端历史读取。
 
-默认 Docker 部署使用 PostgreSQL，本地开发默认使用 SQLite，业务数据库也支持 MySQL。LangGraph 检查点独立配置，保存多轮执行状态。私有文件正文在本地目录或 S3，下载和预览逐次授权。默认 Docker 部署同时提供启用认证和持久化的 Redis，Run 队列由业务数据库维护。
+默认 Docker 部署使用 PostgreSQL，本地开发默认使用 SQLite，业务数据库也支持 MySQL。多轮运行步骤快照（`yp_run_step_snapshot`）与业务表同库同事务原子提交，无需额外检查点数据库。私有文件正文在本地目录或 S3，下载和预览逐次授权。默认 Docker 部署同时提供启用认证和持久化的 Redis，Run 队列由业务数据库维护。
 
-主要技术：Python 3.12+、FastAPI、SQLAlchemy / Alembic、LangGraph、React、TypeScript、Ant Design、Vite。模块职责与数据边界见 [架构文档](docs/architecture.md)。
+主要技术：Python 3.12+、FastAPI、SQLAlchemy / Alembic、Pydantic AI（`pydantic-ai-slim` / `pydantic-evals`）、React、TypeScript、Ant Design、Vite。模块职责与数据边界见 [架构文档](docs/architecture.md)。
 
 ## 文档导航
 
