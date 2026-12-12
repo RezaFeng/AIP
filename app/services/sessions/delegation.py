@@ -787,7 +787,11 @@ async def reconcile_pending_delegations(db: AsyncSession, *, limit: int = 100) -
         .group_by(RunInterrupt.run_id).order_by(func.min(RunInterrupt.create_time), func.min(RunInterrupt.id)).limit(limit)
     )).all())
     now = shanghai_now(naive=True)
-    return sum(1 for pid in parent_ids if await _resolve_ready_delegation(db, pid, now)) if parent_ids else 0
+    resolved = 0
+    for pid in parent_ids:
+        if await _resolve_ready_delegation(db, pid, now):
+            resolved += 1
+    return resolved
 
 
 async def detach_delegation_for_new_main_run(db: AsyncSession, session: AgentSession, owner_id: int) -> AgentRun | None:
