@@ -48,9 +48,22 @@ export function useWorkspaceTabs() {
 
   const openPreview = useCallback((file: FileRef) => {
     const key = `${FILE_PREFIX}${file.artifact_id}`;
-    setDynamicTabs((tabs) =>
-      tabs.some((t) => t.key === key) ? tabs : [...tabs, { kind: 'file', key, file }],
-    );
+    setDynamicTabs((tabs) => {
+      if (tabs.some((t) => t.key === key)) {
+        return tabs.map((t) => (t.key === key && t.kind === 'file' ? { ...t, file } : t));
+      }
+      const sameNameIdx = tabs.findIndex(
+        (t) =>
+          t.kind === 'file' &&
+          t.file.filename === file.filename &&
+          !file.included_in_context &&
+          !t.file.included_in_context,
+      );
+      if (sameNameIdx !== -1) {
+        return tabs.map((t, idx) => (idx === sameNameIdx ? { kind: 'file', key, file } : t));
+      }
+      return [...tabs, { kind: 'file', key, file }];
+    });
     setActive(key);
     setOpen(true);
   }, []);
@@ -116,6 +129,8 @@ interface Props {
   fileCount: number;
   subagentCount: number;
   subagentsByThreadId: ReadonlyMap<string, SubagentThreadView>;
+  latestGeneratedByName?: ReadonlyMap<string, FileRef>;
+  uploadIds?: ReadonlySet<string>;
   onDownload: (file: FileRef) => void;
 }
 
@@ -127,6 +142,8 @@ export function Workspace({
   fileCount,
   subagentCount,
   subagentsByThreadId,
+  latestGeneratedByName,
+  uploadIds,
   onDownload,
 }: Props) {
   useEffect(() => {
@@ -167,10 +184,13 @@ export function Workspace({
     },
     ...tabs.dynamicTabs.map((tab) => {
       if (tab.kind === 'file') {
+        const resolvedFile = !uploadIds?.has(tab.file.artifact_id)
+          ? (latestGeneratedByName?.get(tab.file.filename) ?? tab.file)
+          : tab.file;
         return {
           key: tab.key,
-          label: tab.file.filename,
-          icon: <FileTypeIcon name={tab.file.filename} />,
+          label: resolvedFile.filename,
+          icon: <FileTypeIcon name={resolvedFile.filename} />,
           closable: true,
           content: (
             <Suspense
@@ -180,7 +200,11 @@ export function Workspace({
                 </div>
               }
             >
-              <FilePreview file={tab.file} onDownload={onDownload} />
+              <FilePreview
+                key={resolvedFile.artifact_id}
+                file={resolvedFile}
+                onDownload={onDownload}
+              />
             </Suspense>
           ),
         };

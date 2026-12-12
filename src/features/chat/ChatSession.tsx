@@ -271,6 +271,21 @@ function ChatConversation({
         : uniqueFiles(history.flatMap((t) => t.reply.artifacts)),
     [history, sessionFilesQuery.data],
   );
+  const latestGeneratedByName = useMemo(
+    () => new Map(generated.map((f) => [f.filename, f])),
+    [generated],
+  );
+  const uploadIds = useMemo(() => new Set(uploads.map((f) => f.artifact_id)), [uploads]);
+  const activeResolvedFileId = useMemo(() => {
+    if (!tabs.activeFileId) return undefined;
+    const activeTab = tabs.dynamicTabs.find(
+      (t) => t.kind === 'file' && t.file.artifact_id === tabs.activeFileId,
+    );
+    if (!activeTab || activeTab.kind !== 'file' || uploadIds.has(activeTab.file.artifact_id)) {
+      return tabs.activeFileId;
+    }
+    return latestGeneratedByName.get(activeTab.file.filename)?.artifact_id ?? tabs.activeFileId;
+  }, [latestGeneratedByName, tabs.activeFileId, tabs.dynamicTabs, uploadIds]);
 
   const changeModel = useCallback(
     async (modelId: number) => {
@@ -544,12 +559,14 @@ function ChatConversation({
       fileCount={uploads.length + generated.length}
       subagentCount={mergedSubagents.length}
       subagentsByThreadId={subagentsByThreadId}
+      latestGeneratedByName={latestGeneratedByName}
+      uploadIds={uploadIds}
       files={
         <SessionFiles
           title={effectiveSession?.title ?? activeDraft?.title ?? ''}
           uploads={uploads}
           generated={generated}
-          selectedId={tabs.activeFileId}
+          selectedId={activeResolvedFileId}
           refreshing={sessionFilesQuery.isFetching}
           onRefresh={() => effectiveSession && void cache.refreshFiles(effectiveSession.id)}
           onPreview={actions.previewFile}

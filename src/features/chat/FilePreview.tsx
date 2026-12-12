@@ -108,7 +108,7 @@ export function FilePreview({ file, onDownload }: Props) {
     <div ref={stage} className="relative h-full min-h-0 overflow-hidden bg-[var(--nw-canvas-bg)]">
       {source.data.text === undefined ? (
         <DocumentView
-          key={attempt}
+          key={`${file.artifact_id}-${attempt}`}
           source={source.data.blob}
           file={file}
           stage={stage}

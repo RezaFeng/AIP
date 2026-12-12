@@ -45,12 +45,20 @@ async function watchBackgroundRun(
   let consecutiveErrors = 0;
 
   while (!signal.aborted && consecutiveErrors <= MAX_RECONNECT_ATTEMPTS) {
+    let hadError = false;
+    const startedAt = Date.now();
     try {
       for await (const event of runApi.observe(runId, cursor, signal, false)) {
         if (signal.aborted) return;
         consecutiveErrors = 0;
         if (event.kind === 'frame') {
           if (event.frame.sequence > cursor) cursor = event.frame.sequence;
+          if (
+            event.frame.event.type === EventType.CUSTOM &&
+            event.frame.event.name === 'y-point.artifact.available'
+          ) {
+            callbacks.onResource();
+          }
           if (isTerminalFrame(event.frame)) {
             await callbacks.onTerminal();
             return;
@@ -82,6 +90,7 @@ async function watchBackgroundRun(
       if (error instanceof ApiError && DENIED_STATUSES.has(error.status)) {
         return;
       }
+      hadError = true;
     }
 
     if (signal.aborted) return;
@@ -94,6 +103,13 @@ async function watchBackgroundRun(
     if (latest?.state && latest.state !== lastState) {
       lastState = latest.state;
       callbacks.onStateChange();
+    }
+
+    const lastedMs = Date.now() - startedAt;
+    if (!hadError && lastedMs >= 5_000) {
+      consecutiveErrors = 0;
+      await sleepWithAbort(1_500, signal);
+      continue;
     }
 
     consecutiveErrors += 1;
@@ -176,6 +192,7 @@ export function useBackgroundSubagents(
         },
         onResource: () => {
           void cache.refreshFiles(sessionId);
+          void cache.refreshSession(sessionId);
         },
       }).finally(() => {
         if (watchers.get(runId) === abort) {
