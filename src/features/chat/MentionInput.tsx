@@ -1,5 +1,5 @@
 import { ComposerPrimitive, useAui, useAuiState } from '@assistant-ui/react';
-import { BookOpen, Bot } from 'lucide-react';
+import { BookOpen, Bot, User } from 'lucide-react';
 import {
   useCallback,
   useEffect,
@@ -66,8 +66,25 @@ export function toggleInlineToken(text: string, token: string, enable: boolean):
   return `${prefix}${token} `;
 }
 
-function buildTokenRegex(employees: Agent[], skills: SkillSummary[]): RegExp | null {
-  const tokens = [...employees.map((e) => `@${e.name}`), ...skills.map((s) => `/${s.name}`)]
+export interface MentionMember {
+  id: number;
+  name: string;
+  department?: string | null;
+}
+
+const EMPTY_MEMBERS: MentionMember[] = [];
+const EMPTY_IDS: number[] = [];
+
+function buildTokenRegex(
+  employees: Agent[],
+  skills: SkillSummary[],
+  members: MentionMember[],
+): RegExp | null {
+  const tokens = [
+    ...employees.map((e) => `@${e.name}`),
+    ...members.map((m) => `@${m.name}`),
+    ...skills.map((s) => `/${s.name}`),
+  ]
     .filter((t) => t.length > 1)
     .sort((a, b) => b.length - a.length);
   if (tokens.length === 0) return null;
@@ -78,12 +95,15 @@ function parseReferencedIds(
   text: string,
   employees: Agent[],
   skills: SkillSummary[],
-): { mentionedIds: number[]; skillIds: number[] } {
-  const regex = buildTokenRegex(employees, skills);
-  if (!regex || !text) return { mentionedIds: [], skillIds: [] };
+  members: MentionMember[],
+): { mentionedIds: number[]; mentionedUserIds: number[]; skillIds: number[] } {
+  const regex = buildTokenRegex(employees, skills, members);
+  if (!regex || !text) return { mentionedIds: [], mentionedUserIds: [], skillIds: [] };
   const agentByToken = new Map(employees.map((e) => [`@${e.name}`, e.id]));
+  const memberByToken = new Map(members.map((m) => [`@${m.name}`, m.id]));
   const skillByToken = new Map(skills.map((s) => [`/${s.name}`, s.id]));
   const mentionedIds: number[] = [];
+  const mentionedUserIds: number[] = [];
   const skillIds: number[] = [];
   for (const match of text.matchAll(regex)) {
     const token = match[0];
@@ -92,12 +112,17 @@ function parseReferencedIds(
       mentionedIds.push(agentId);
       continue;
     }
+    const memberId = memberByToken.get(token);
+    if (memberId !== undefined && !mentionedUserIds.includes(memberId)) {
+      mentionedUserIds.push(memberId);
+      continue;
+    }
     const skillId = skillByToken.get(token);
     if (skillId !== undefined && !skillIds.includes(skillId)) {
       skillIds.push(skillId);
     }
   }
-  return { mentionedIds, skillIds };
+  return { mentionedIds, mentionedUserIds, skillIds };
 }
 
 function sameIds(a: number[], b: number[]): boolean {
@@ -110,6 +135,9 @@ interface Props {
   employees: Agent[];
   mentionedAgentIds: number[];
   onMentionIdsChange: (ids: number[]) => void;
+  members?: MentionMember[];
+  mentionedUserIds?: number[];
+  onMentionUserIdsChange?: (ids: number[]) => void;
   skills: SkillSummary[];
   selectedSkillIds: number[];
   onSkillIdsChange: (ids: number[]) => void;
@@ -118,8 +146,8 @@ interface Props {
 
 /**
  * 对话输入框：
- * - 在输入框内以主题色内联高亮已选 `@AI员工` 与 `/技能`，不再堆叠外置胶囊栏；
- * - 键入 `@` 自动联想 AI员工、键入 `/` 自动联想技能，支持键盘 `↑`/`↓`/`Enter`/`Tab`/`Esc`。
+ * - 在输入框内以主题色内联高亮已选 `@AI员工`、`@同事` 与 `/技能`，不再堆叠外置胶囊栏；
+ * - 键入 `@` 自动联想 AI员工（协作群同时联想同事）、键入 `/` 自动联想技能，支持键盘 `↑`/`↓`/`Enter`/`Tab`/`Esc`。
  */
 export function ComposerMentionInput({
   autoFocus,
@@ -127,6 +155,9 @@ export function ComposerMentionInput({
   employees,
   mentionedAgentIds,
   onMentionIdsChange,
+  members = EMPTY_MEMBERS,
+  mentionedUserIds = EMPTY_IDS,
+  onMentionUserIdsChange,
   skills,
   selectedSkillIds,
   onSkillIdsChange,
@@ -151,22 +182,35 @@ export function ComposerMentionInput({
     if (next !== current) aui.composer().setText(next);
   }, [aui, employees, initialMentionId]);
 
-  // 文本内容变化时反向同步 mentionedAgentIds 与 selectedSkillIds（删除文本即取消挂载）
+  // 文本内容变化时反向同步 mentionedAgentIds、mentionedUserIds 与 selectedSkillIds
   useEffect(() => {
-    const { mentionedIds, skillIds } = parseReferencedIds(composerText, employees, skills);
+    const {
+      mentionedIds,
+      mentionedUserIds: nextUserIds,
+      skillIds,
+    } = parseReferencedIds(composerText, employees, skills, members);
     if (!sameIds(mentionedIds, mentionedAgentIds)) onMentionIdsChange(mentionedIds);
+    if (onMentionUserIdsChange && !sameIds(nextUserIds, mentionedUserIds)) {
+      onMentionUserIdsChange(nextUserIds);
+    }
     if (!sameIds(skillIds, selectedSkillIds)) onSkillIdsChange(skillIds);
   }, [
     composerText,
     employees,
+    members,
     skills,
     mentionedAgentIds,
+    mentionedUserIds,
     selectedSkillIds,
     onMentionIdsChange,
+    onMentionUserIdsChange,
     onSkillIdsChange,
   ]);
 
-  const tokenRegex = useMemo(() => buildTokenRegex(employees, skills), [employees, skills]);
+  const tokenRegex = useMemo(
+    () => buildTokenRegex(employees, skills, members),
+    [employees, skills, members],
+  );
   const segments = useMemo(() => {
     if (!composerText) return [];
     if (!tokenRegex) return [{ text: composerText, highlighted: false }];
@@ -190,21 +234,38 @@ export function ComposerMentionInput({
   const options = useMemo(() => {
     if (!trigger) return [];
     if (trigger.kind === 'agent') {
-      const list = query
+      const agentList = query
         ? employees.filter(
             (a) =>
               a.name.toLowerCase().includes(query) ||
               (a.description ?? '').toLowerCase().includes(query),
           )
         : employees;
-      return list.map((a) => ({
-        kind: 'agent' as const,
-        id: a.id,
-        name: a.name,
-        description: a.description ?? undefined,
-        token: `@${a.name}`,
-        selected: mentionedAgentIds.includes(a.id),
-      }));
+      const memberList = query
+        ? members.filter(
+            (m) =>
+              m.name.toLowerCase().includes(query) ||
+              (m.department ?? '').toLowerCase().includes(query),
+          )
+        : members;
+      return [
+        ...agentList.map((a) => ({
+          kind: 'agent' as const,
+          id: a.id,
+          name: a.name,
+          description: a.description ?? undefined,
+          token: `@${a.name}`,
+          selected: mentionedAgentIds.includes(a.id),
+        })),
+        ...memberList.map((m) => ({
+          kind: 'member' as const,
+          id: m.id,
+          name: m.name,
+          description: m.department ?? undefined,
+          token: `@${m.name}`,
+          selected: mentionedUserIds.includes(m.id),
+        })),
+      ];
     }
     const list = query
       ? skills.filter(
@@ -221,7 +282,16 @@ export function ComposerMentionInput({
       token: `/${s.name}`,
       selected: selectedSkillIds.includes(s.id),
     }));
-  }, [employees, mentionedAgentIds, query, selectedSkillIds, skills, trigger]);
+  }, [
+    employees,
+    members,
+    mentionedAgentIds,
+    mentionedUserIds,
+    query,
+    selectedSkillIds,
+    skills,
+    trigger,
+  ]);
 
   const safeIndex = options.length > 0 ? Math.min(activeIndex, options.length - 1) : 0;
   const open = trigger !== null;
@@ -351,6 +421,8 @@ export function ComposerMentionInput({
                       <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-md bg-[var(--nw-primary-subtle)] text-primary">
                         {option.kind === 'agent' ? (
                           <Bot className="size-4" />
+                        ) : option.kind === 'member' ? (
+                          <User className="size-4" />
                         ) : (
                           <BookOpen className="size-4" />
                         )}

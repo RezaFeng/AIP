@@ -1,5 +1,5 @@
 import { HelpCircle, ShieldAlert } from 'lucide-react';
-import { useId, useState } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import { toast } from 'sonner';
 import type { ApprovalScope } from '@/api/chat';
 import { Button } from '@/components/ui/button';
@@ -71,22 +71,42 @@ function confirmLabel(allowed: number, total: number) {
 export function ApprovalCard({
   approval,
   onDecide,
+  headerBadge,
+  identityNote,
+  readOnlyMessage,
 }: {
   approval: Approval;
   onDecide?: (decision: ApprovalDecision) => Promise<void>;
+  headerBadge?: ReactNode;
+  identityNote?: string;
+  readOnlyMessage?: string;
 }) {
   if (approval.kind === 'user_question' && approval.question) {
     return <QuestionCard approval={approval} onDecide={onDecide} />;
   }
-  return <ToolApprovalCard approval={approval} onDecide={onDecide} />;
+  return (
+    <ToolApprovalCard
+      approval={approval}
+      onDecide={onDecide}
+      headerBadge={headerBadge}
+      identityNote={identityNote}
+      readOnlyMessage={readOnlyMessage}
+    />
+  );
 }
 
 function ToolApprovalCard({
   approval,
   onDecide,
+  headerBadge,
+  identityNote,
+  readOnlyMessage,
 }: {
   approval: Approval;
   onDecide?: (decision: ApprovalDecision) => Promise<void>;
+  headerBadge?: ReactNode;
+  identityNote?: string;
+  readOnlyMessage?: string;
 }) {
   const titleId = useId();
   const { decide: contextDecide } = useChatActions();
@@ -152,12 +172,13 @@ function ToolApprovalCard({
         >
           <ShieldAlert className="size-4" />
         </span>
-        <div className="flex min-w-0 flex-col">
+        <div className="flex min-w-0 flex-1 flex-col">
           <p id={titleId} className="truncate text-sm font-medium text-foreground">
             {title}
           </p>
-          <p className="text-xs text-muted-foreground">{subtitle}</p>
+          <p className="text-xs text-muted-foreground">{identityNote || subtitle}</p>
         </div>
+        {headerBadge && <div className="shrink-0">{headerBadge}</div>}
       </div>
 
       {itemized ? (
@@ -205,7 +226,7 @@ function ToolApprovalCard({
         )
       )}
 
-      {showScopes && (
+      {!readOnlyMessage && showScopes && (
         <div className="flex flex-wrap items-center gap-1.5">
           {approval.allowedScopes.map((item) => (
             <button
@@ -226,51 +247,26 @@ function ToolApprovalCard({
         </div>
       )}
 
-      <div className="flex min-h-8 flex-wrap items-center justify-end gap-2">
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="rounded-full text-muted-foreground hover:text-foreground"
-          disabled={Boolean(pending)}
-          loading={pending === 'stop'}
-          onClick={() => void submit('stop', { kind: 'tool_approval', decision: 'stop' })}
-        >
-          停止本轮
-        </Button>
+      {readOnlyMessage ? (
+        <div className="flex items-center justify-end text-xs font-medium text-[var(--nw-warning-strong)]">
+          {readOnlyMessage}
+        </div>
+      ) : (
+        <div className="flex min-h-8 flex-wrap items-center justify-end gap-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="rounded-full text-muted-foreground hover:text-foreground"
+            disabled={Boolean(pending)}
+            loading={pending === 'stop'}
+            onClick={() => void submit('stop', { kind: 'tool_approval', decision: 'stop' })}
+          >
+            停止本轮
+          </Button>
 
-        {!itemized ? (
-          <>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="rounded-full text-muted-foreground hover:text-foreground"
-              disabled={Boolean(pending)}
-              loading={pending === 'reject'}
-              onClick={() =>
-                void submit('reject', { kind: 'tool_approval', decision: 'reject_continue' })
-              }
-            >
-              拒绝并继续
-            </Button>
-            <Button
-              type="button"
-              variant="default"
-              size="sm"
-              className="rounded-full px-4"
-              disabled={Boolean(pending)}
-              loading={pending === 'confirm'}
-              onClick={() =>
-                void submit('confirm', { kind: 'tool_approval', decision: 'approve', scope })
-              }
-            >
-              允许执行
-            </Button>
-          </>
-        ) : (
-          <>
-            {allowed.size > 0 && (
+          {!itemized ? (
+            <>
               <Button
                 type="button"
                 variant="ghost"
@@ -282,23 +278,54 @@ function ToolApprovalCard({
                   void submit('reject', { kind: 'tool_approval', decision: 'reject_continue' })
                 }
               >
-                全部拒绝
+                拒绝并继续
               </Button>
-            )}
-            <Button
-              type="button"
-              variant="default"
-              size="sm"
-              className="rounded-full px-4"
-              disabled={Boolean(pending)}
-              loading={pending === 'confirm'}
-              onClick={() => void confirmItemized()}
-            >
-              {confirmLabel(allowed.size, approval.actions.length)}
-            </Button>
-          </>
-        )}
-      </div>
+              <Button
+                type="button"
+                variant="default"
+                size="sm"
+                className="rounded-full px-4"
+                disabled={Boolean(pending)}
+                loading={pending === 'confirm'}
+                onClick={() =>
+                  void submit('confirm', { kind: 'tool_approval', decision: 'approve', scope })
+                }
+              >
+                允许执行
+              </Button>
+            </>
+          ) : (
+            <>
+              {allowed.size > 0 && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="rounded-full text-muted-foreground hover:text-foreground"
+                  disabled={Boolean(pending)}
+                  loading={pending === 'reject'}
+                  onClick={() =>
+                    void submit('reject', { kind: 'tool_approval', decision: 'reject_continue' })
+                  }
+                >
+                  全部拒绝
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="default"
+                size="sm"
+                className="rounded-full px-4"
+                disabled={Boolean(pending)}
+                loading={pending === 'confirm'}
+                onClick={() => void confirmItemized()}
+              >
+                {confirmLabel(allowed.size, approval.actions.length)}
+              </Button>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }

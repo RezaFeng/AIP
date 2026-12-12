@@ -31,6 +31,8 @@ export const router = createBrowserRouter([
         lazy: async () => ({ Component: (await import('@/features/chat/ChatPage')).ChatPage }),
         children: [
           { index: true, element: null },
+          { path: 'spaces', element: null },
+          { path: 'spaces/:spaceId', element: null },
           { path: ':sessionId', element: null },
           { path: ':agentId/:sessionId', element: null },
         ],

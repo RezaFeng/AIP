@@ -1,0 +1,372 @@
+import { Bot, Plus, Users, X } from 'lucide-react';
+import { useState } from 'react';
+import { useNavigate } from 'react-router';
+import { toast } from 'sonner';
+import { spaceApi, type SpaceApprovalPolicy, type SpaceCredentialMode } from '@/api/spaces';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { Switch } from '@/components/ui/switch';
+import { Textarea } from '@/components/ui/textarea';
+import { cn } from '@/lib/utils';
+import { useChatAgents, useSessionModels } from '../queries';
+import { useSpaceCache } from './queries';
+
+interface SelectedAgentConfig {
+  agentId: number;
+  name: string;
+  credentialMode: SpaceCredentialMode;
+}
+
+const APPROVAL_POLICY_LABELS: Record<SpaceApprovalPolicy, string> = {
+  trigger_user: '发起人或管理员',
+  space_admin: '仅群主与管理员',
+  agent_owner: 'AI员工所有者',
+};
+
+const CREDENTIAL_MODE_LABELS: Record<SpaceCredentialMode, string> = {
+  shared_delegated: '我授权共用',
+  trigger_user: '按发起人权限',
+};
+
+interface Props {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}
+
+/** 新建协作群弹窗：支持群背景、单 AI员工细粒度执行权限、邀请同事与群治理策略。 */
+export function CreateSpaceDialog({ open, onOpenChange }: Props) {
+  const navigate = useNavigate();
+  const cache = useSpaceCache();
+  const { data: employees = [] } = useChatAgents();
+  const { data: models = [] } = useSessionModels();
+  const selectableModels = models.filter((m) => m.selectable);
+
+  const [title, setTitle] = useState('');
+  const [contextPrompt, setContextPrompt] = useState('');
+  const [selectedAgents, setSelectedAgents] = useState<SelectedAgentConfig[]>([]);
+  const [memberInput, setMemberInput] = useState('');
+  const [invitedMembers, setInvitedMembers] = useState<string[]>([]);
+  const [modelId, setModelId] = useState<string>('default');
+  const [approvalPolicy, setApprovalPolicy] = useState<SpaceApprovalPolicy>('trigger_user');
+  const [adminsOnlyAutomation, setAdminsOnlyAutomation] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+
+  const availableAgents = employees.filter(
+    (emp) => !selectedAgents.some((item) => item.agentId === emp.id),
+  );
+
+  const addAgent = (agentId: number, name: string) => {
+    setSelectedAgents((prev) => [...prev, { agentId, name, credentialMode: 'trigger_user' }]);
+  };
+
+  const updateAgentMode = (agentId: number, credentialMode: SpaceCredentialMode) => {
+    setSelectedAgents((prev) =>
+      prev.map((item) => (item.agentId === agentId ? { ...item, credentialMode } : item)),
+    );
+  };
+
+  const removeAgent = (agentId: number) => {
+    setSelectedAgents((prev) => prev.filter((item) => item.agentId !== agentId));
+  };
+
+  const addMember = () => {
+    const trimmed = memberInput.trim();
+    if (!trimmed) return;
+    if (!invitedMembers.includes(trimmed)) {
+      setInvitedMembers((prev) => [...prev, trimmed]);
+    }
+    setMemberInput('');
+  };
+
+  const reset = () => {
+    setTitle('');
+    setContextPrompt('');
+    setSelectedAgents([]);
+    setMemberInput('');
+    setInvitedMembers([]);
+    setModelId('default');
+    setApprovalPolicy('trigger_user');
+    setAdminsOnlyAutomation(true);
+  };
+
+  const handleSubmit = async () => {
+    const cleanTitle = title.trim();
+    if (!cleanTitle) {
+      toast.warning('请输入协作群名称');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const created = await spaceApi.create({
+        title: cleanTitle,
+        context_prompt: contextPrompt.trim() || undefined,
+        default_model_id: modelId === 'default' ? null : Number(modelId),
+        default_approval_policy: approvalPolicy,
+        automation_manage_policy: adminsOnlyAutomation ? 'admins_only' : 'all_members',
+        member_user_ids: [],
+        agents: selectedAgents.map((item) => ({
+          agent_id: item.agentId,
+          credential_mode: item.credentialMode,
+        })),
+      });
+      await cache.refreshList();
+      reset();
+      onOpenChange(false);
+      toast.success('已创建协作群');
+      void navigate(`/chat/spaces/${created.id}`);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '创建协作群失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-[560px]">
+        <DialogHeader>
+          <DialogTitle>新建协作群</DialogTitle>
+        </DialogHeader>
+
+        <div className="flex max-h-[68vh] flex-col gap-4 overflow-y-auto py-1 pr-1">
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="space-title">协作群名称</Label>
+            <Input
+              id="space-title"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="例如：番禺片区春检协同群"
+              maxLength={128}
+            />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="space-context">协作背景与目标</Label>
+            <Textarea
+              id="space-context"
+              value={contextPrompt}
+              onChange={(e) => setContextPrompt(e.target.value)}
+              placeholder="描述协作范围、关键关注指标与业务背景"
+              rows={3}
+            />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <Label>群内 AI员工</Label>
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      disabled={availableAgents.length === 0}
+                      className="gap-1 text-primary hover:text-primary"
+                    />
+                  }
+                >
+                  <Plus className="size-3.5" />
+                  添加 AI员工
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="max-h-60 w-56">
+                  {availableAgents.map((emp) => (
+                    <DropdownMenuItem key={emp.id} onClick={() => addAgent(emp.id, emp.name)}>
+                      <Bot className="size-4 text-primary" />
+                      <span className="truncate">{emp.name}</span>
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+
+            <div className="flex flex-col gap-2 rounded-lg border border-border bg-[var(--nw-surface-muted)] p-2">
+              {selectedAgents.length === 0 ? (
+                <div className="py-2 text-center text-xs text-muted-foreground">
+                  暂未添加 AI员工
+                </div>
+              ) : (
+                selectedAgents.map((item) => (
+                  <div
+                    key={item.agentId}
+                    className="flex items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-1.5"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Bot className="size-3.5 shrink-0 text-primary" />
+                      <span className="truncate text-xs font-medium text-foreground">
+                        {item.name}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Select
+                        value={item.credentialMode}
+                        onValueChange={(val) =>
+                          val && updateAgentMode(item.agentId, val as SpaceCredentialMode)
+                        }
+                      >
+                        <SelectTrigger
+                          size="sm"
+                          aria-label={`${item.name} 执行权限`}
+                          className={cn(
+                            'h-6 gap-1 rounded-md border px-2 text-xs font-medium shadow-none',
+                            item.credentialMode === 'shared_delegated'
+                              ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
+                              : 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]',
+                          )}
+                        >
+                          <SelectValue>{CREDENTIAL_MODE_LABELS[item.credentialMode]}</SelectValue>
+                        </SelectTrigger>
+                        <SelectContent align="end">
+                          <SelectItem value="shared_delegated">我授权共用</SelectItem>
+                          <SelectItem value="trigger_user">按发起人权限</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={`移除 ${item.name}`}
+                        onClick={() => removeAgent(item.agentId)}
+                        className="size-6 text-muted-foreground hover:text-foreground"
+                      >
+                        <X className="size-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="space-member-input">邀请同事</Label>
+            <div className="flex items-center gap-2">
+              <Input
+                id="space-member-input"
+                value={memberInput}
+                onChange={(e) => setMemberInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    addMember();
+                  }
+                }}
+                placeholder="输入同事账号或姓名后回车添加"
+              />
+              <Button type="button" variant="outline" size="sm" onClick={addMember}>
+                <Users className="size-3.5" />
+                添加
+              </Button>
+            </div>
+            {invitedMembers.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {invitedMembers.map((name) => (
+                  <Badge
+                    key={name}
+                    variant="outline"
+                    className="gap-1 bg-muted font-normal text-foreground"
+                  >
+                    <span>{name}</span>
+                    <button
+                      type="button"
+                      aria-label={`移除 ${name}`}
+                      onClick={() =>
+                        setInvitedMembers((prev) => prev.filter((item) => item !== name))
+                      }
+                      className="cursor-pointer text-muted-foreground hover:text-foreground"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  </Badge>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <Label>默认模型</Label>
+              <Select value={modelId} onValueChange={(v) => v && setModelId(v)}>
+                <SelectTrigger className="w-full">
+                  <SelectValue>
+                    {modelId === 'default'
+                      ? '沿用平台默认'
+                      : (selectableModels.find((m) => String(m.id) === modelId)?.display_name ??
+                        '沿用平台默认')}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="default">沿用平台默认</SelectItem>
+                  {selectableModels.map((m) => (
+                    <SelectItem key={m.id} value={String(m.id)}>
+                      {m.display_name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <Label>工具审批归属</Label>
+              <Select
+                value={approvalPolicy}
+                onValueChange={(v) => v && setApprovalPolicy(v as SpaceApprovalPolicy)}
+              >
+                <SelectTrigger className="w-full">
+                  <SelectValue>{APPROVAL_POLICY_LABELS[approvalPolicy]}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="trigger_user">发起人或管理员</SelectItem>
+                  <SelectItem value="space_admin">仅群主与管理员</SelectItem>
+                  <SelectItem value="agent_owner">AI员工所有者</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-[var(--nw-surface-muted)] px-3 py-2.5">
+            <Label htmlFor="space-auto-admin" className="cursor-pointer text-xs font-normal">
+              仅群主与管理员可管理群自动任务
+            </Label>
+            <Switch
+              id="space-auto-admin"
+              checked={adminsOnlyAutomation}
+              onCheckedChange={setAdminsOnlyAutomation}
+            />
+          </div>
+        </div>
+
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+            取消
+          </Button>
+          <Button type="button" loading={submitting} onClick={() => void handleSubmit()}>
+            创建协作群
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

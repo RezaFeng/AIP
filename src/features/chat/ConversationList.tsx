@@ -9,8 +9,7 @@ import {
   SquarePen,
 } from 'lucide-react';
 import { Fragment, useState } from 'react';
-import { useNavigate, useParams } from 'react-router';
-import { toast } from 'sonner';
+import { useLocation, useNavigate, useParams } from 'react-router';
 import type { Session } from '@/api/chat';
 import { EmptyState } from '@/components/EmptyState';
 import { SearchInput } from '@/components/SearchInput';
@@ -27,6 +26,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { matchesKeyword } from '@/utils/search';
+import { SpaceList } from './collab/SpaceList';
 import { useConversationMenu } from './conversationActions';
 import { useLiveRuns } from './liveRuns';
 import { useConversations } from './queries';
@@ -42,6 +42,14 @@ function timeGroup(updateTime: string) {
 }
 
 export function ConversationList() {
+  const { pathname } = useLocation();
+  if (pathname === '/chat/spaces' || pathname.startsWith('/chat/spaces/')) {
+    return <SpaceList />;
+  }
+  return <PersonalConversationList />;
+}
+
+function PersonalConversationList() {
   const navigate = useNavigate();
   const { sessionId } = useParams();
   const [archived, setArchived] = useState(false);
@@ -92,7 +100,7 @@ export function ConversationList() {
             size="sm"
             value="personal"
             aria-label="对话范围"
-            onChange={(next) => next !== 'personal' && toast.info('协作对话暂未开放')}
+            onChange={(next) => next === 'team' && void navigate('/chat/spaces')}
             options={[
               { value: 'personal', label: '个人' },
               { value: 'team', label: '协作' },

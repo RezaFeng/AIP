@@ -21,6 +21,7 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { ChatWorkspace } from './ChatSession';
+import { SpaceView } from './collab/SpaceView';
 import { ConversationList } from './ConversationList';
 
 const MIN_WIDTH = 220;
@@ -54,6 +55,7 @@ export function ChatPage() {
   const toggleConversations = useUiStore((s) => s.toggleConversations);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const { pathname } = useLocation();
+  const isCollab = pathname === '/chat/spaces' || pathname.startsWith('/chat/spaces/');
   const [lastPath, setLastPath] = useState(pathname);
   const containerRef = useRef<HTMLDivElement>(null);
   const drawerLayout = useMemo(() => ({ openConversations: () => setDrawerOpen(true) }), []);
@@ -70,7 +72,7 @@ export function ChatPage() {
     return (
       <ChatLayoutContext.Provider value={drawerLayout}>
         <div className="relative h-full min-h-0 overflow-hidden">
-          <ChatWorkspace />
+          {isCollab ? <SpaceView /> : <ChatWorkspace />}
         </div>
         <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
           <SheetContent
@@ -98,7 +100,7 @@ export function ChatPage() {
           onWidthCommit={(next) => resizeChatPanel('conversations', next)}
         />
         <div className="relative h-full min-h-0 min-w-0 flex-1 overflow-hidden">
-          <ChatWorkspace />
+          {isCollab ? <SpaceView /> : <ChatWorkspace />}
         </div>
       </div>
     </ChatLayoutContext.Provider>

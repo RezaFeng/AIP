@@ -70,6 +70,9 @@
   --nw-error: #dc2626;
   --nw-error-bg: #fef2f2;
   --nw-error-border: #fecaca;
+  --nw-private: #7050d8;
+  --nw-private-bg: #f5f3ff;
+  --nw-private-border: #ddd6fe;
 }
 
 @theme inline {

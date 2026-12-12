@@ -1,0 +1,203 @@
+import { Bot, ChevronRight, RefreshCw } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { terminalStates } from '@/api/chat';
+import type { SpaceRunSummary } from '@/api/spaces';
+import { EmptyState } from '@/components/EmptyState';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
+import { formatTime } from '@/utils/format';
+import { formatDuration } from '../format';
+import {
+  isHumanInterrupt,
+  subagentStateLabel,
+  subagentStateTone,
+  TONE_BADGE_CLASS,
+  TONE_DOT_CLASS,
+  workspaceModeLabel,
+  type SubagentTone,
+} from '../subagentStatus';
+
+type TaskFilter = 'all' | 'approval' | 'running' | 'completed';
+
+interface Props {
+  runs: SpaceRunSummary[];
+  refreshing?: boolean;
+  onRefresh: () => void;
+  onOpenTask: (runId: string, title: string, tone: SubagentTone) => void;
+}
+
+/** 协作群右侧「任务」根标签：按待确认 > 运行中 > 异常 > 已完成聚合展示全部并发 AI员工任务。 */
+export function SpaceTasksPanel({ runs, refreshing, onRefresh, onOpenTask }: Props) {
+  const [filter, setFilter] = useState<TaskFilter>('all');
+
+  const counts = useMemo(() => {
+    let approval = 0;
+    let running = 0;
+    let completed = 0;
+    for (const run of runs) {
+      if (isHumanInterrupt(run.state, run.interrupt_kind)) approval += 1;
+      else if (!terminalStates.has(run.state)) running += 1;
+      else if (run.state === 'completed') completed += 1;
+    }
+    return { all: runs.length, approval, running, completed };
+  }, [runs]);
+
+  const visible = useMemo(() => {
+    if (filter === 'all') return runs;
+    return runs.filter((run) => {
+      if (filter === 'approval') return isHumanInterrupt(run.state, run.interrupt_kind);
+      if (filter === 'running') {
+        return !terminalStates.has(run.state) && !isHumanInterrupt(run.state, run.interrupt_kind);
+      }
+      return run.state === 'completed';
+    });
+  }, [filter, runs]);
+
+  const filterItems: Array<{ key: TaskFilter; label: string }> = [
+    { key: 'all', label: `全部 ${counts.all}` },
+    { key: 'approval', label: `待确认 ${counts.approval}` },
+    { key: 'running', label: `运行中 ${counts.running}` },
+    { key: 'completed', label: `已完成 ${counts.completed}` },
+  ];
+
+  return (
+    <div className="relative flex h-full min-h-0 flex-col overflow-hidden">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {filterItems.map((item) => {
+            const active = filter === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => setFilter(item.key)}
+                className={cn(
+                  'cursor-pointer rounded-md px-2 py-1 text-xs transition-colors',
+                  active
+                    ? 'bg-[var(--nw-primary-subtle)] font-medium text-[var(--nw-type-accent)]'
+                    : 'bg-muted text-muted-foreground hover:text-foreground',
+                )}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          onClick={onRefresh}
+          aria-label="刷新任务"
+          className="text-muted-foreground hover:text-foreground"
+        >
+          <RefreshCw
+            className={cn('size-3.5', refreshing && 'animate-spin motion-reduce:animate-none')}
+          />
+        </Button>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto p-3">
+        {visible.length === 0 ? (
+          <EmptyState
+            compact
+            title="暂无任务"
+            description="在群聊中 @AI员工 后将在此显示任务状态"
+          />
+        ) : (
+          <div className="flex flex-col gap-3">
+            {visible.map((run) => {
+              const tone = subagentStateTone(run.state, run.interrupt_kind);
+              const needsApproval = isHumanInterrupt(run.state, run.interrupt_kind);
+              const actionText = needsApproval
+                ? '进入审批'
+                : !terminalStates.has(run.state)
+                  ? '打开标签页'
+                  : '查看对话';
+              const metaParts = [
+                run.agent_name,
+                run.trigger_label ||
+                  (run.triggered_by_name ? `${run.triggered_by_name}发起` : '自动任务触发'),
+                run.execution_mode === 'background'
+                  ? '后台运行'
+                  : workspaceModeLabel(run.workspace_mode),
+              ];
+              const footLeft = needsApproval
+                ? `${formatTime(run.updated_at)} · 已生成草稿 ${run.deliverable_count} 份`
+                : !terminalStates.has(run.state)
+                  ? `已调用 ${run.call_count} 项能力`
+                  : `${run.elapsed_ms ? `用时 ${formatDuration(run.elapsed_ms)} · ` : ''}${run.deliverable_count} 份交付物`;
+
+              return (
+                <button
+                  key={run.run_id}
+                  type="button"
+                  onClick={() => onOpenTask(run.run_id, run.title, tone)}
+                  className={cn(
+                    'flex w-full cursor-pointer flex-col gap-2 rounded-xl border p-3 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    tone === 'warning'
+                      ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)]/50 hover:bg-[var(--nw-warning-bg)]'
+                      : tone === 'running'
+                        ? 'border-[var(--nw-primary-border)] bg-card hover:bg-[var(--nw-primary-subtle)]/30'
+                        : 'border-border bg-card hover:bg-muted/40',
+                  )}
+                >
+                  <div className="flex w-full items-start justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className={cn(
+                          'inline-flex size-7 shrink-0 items-center justify-center rounded-lg border',
+                          TONE_BADGE_CLASS[tone],
+                        )}
+                      >
+                        <Bot className="size-3.5" />
+                      </span>
+                      <div className="flex min-w-0 flex-col">
+                        <span className="truncate text-sm font-semibold text-foreground">
+                          {run.title}
+                        </span>
+                        <span className="truncate text-xs text-muted-foreground">
+                          {metaParts.join(' · ')}
+                        </span>
+                      </div>
+                    </div>
+
+                    <Badge
+                      variant="outline"
+                      className={cn('shrink-0 gap-1.5 font-medium', TONE_BADGE_CLASS[tone])}
+                    >
+                      <span className={cn('size-1.5 rounded-full', TONE_DOT_CLASS[tone])} />
+                      {subagentStateLabel(run.state, run.interrupt_kind)}
+                    </Badge>
+                  </div>
+
+                  {run.summary && (
+                    <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+                      {run.summary}
+                    </p>
+                  )}
+
+                  <div className="flex w-full items-center justify-between gap-2 text-xs">
+                    <span className="text-[var(--nw-text-tertiary)]">{footLeft}</span>
+                    <span
+                      className={cn(
+                        'inline-flex items-center gap-0.5 font-medium',
+                        tone === 'warning'
+                          ? 'text-[var(--nw-warning-strong)]'
+                          : 'text-[var(--nw-type-accent)]',
+                      )}
+                    >
+                      {actionText}
+                      <ChevronRight className="size-3.5" />
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
