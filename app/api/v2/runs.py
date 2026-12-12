@@ -46,7 +46,7 @@ from app.services.runs.queries import (
 )
 from app.services.runs.replay import extract_evaluation_sample, list_run_steps
 from app.services.runs.streaming.sse import build_run_stream, get_authorized_run
-from app.services.sessions.service import fork_run_step_from_snapshot, fork_run_to_session
+from app.services.sessions.service import fork_run_step_from_snapshot
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -135,26 +135,6 @@ async def steer_run_route(
         pending_count=len(run.pending_steering_messages or ()),
         state=run.state,
     )
-
-
-@router.post("/{run_id}/fork", response_model=SessionOut, status_code=201, summary="从指定运行检查点分叉出新会话")
-async def fork_run_route(
-    run_id: str,
-    response: Response,
-    idempotency_key: str = Depends(require_idempotency_key),
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> SessionOut:
-    out, created = await fork_run_to_session(
-        db,
-        run_id,
-        idempotency_key,
-        actor.id,
-        run_settings=get_config().to_run_runtime_settings(),
-    )
-    response.status_code = 201 if created else 200
-    set_etag(response, out.version)
-    return out
 
 
 @router.get("/{run_id}/steps", response_model=RunStepListOut, summary="查看单次运行的步骤快照列表")

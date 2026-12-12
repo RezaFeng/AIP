@@ -2,8 +2,6 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-import hashlib
-import json
 import random
 import time
 from typing import Any
@@ -22,6 +20,7 @@ from pydantic_ai import (
 )
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    CompactionThreshold,
     OutputContext,
     ToolSearch,
     WrapOutputProcessHandler,
@@ -39,16 +38,22 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai_harness import (
+    ClampOversizedMessages,
+    DeduplicateFileReads,
+    DetectLoops,
+    SummarizingCompaction,
+)
+from pydantic_ai_harness.compaction import TieredCompaction
+from pydantic_ai_harness.detect_loops import DetectedLoop, LoopDetectedError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.automation import AutomationApprovalPolicy
-from app.core.enums.model import ModelOutputLimitReason, UpstreamRetryOperation
+from app.core.enums.model import ModelOutputLimitReason
 from app.core.enums.run import InterruptKind
 from app.core.settings import AppSettings
 from app.core.telemetry import run_trace_context
 from app.models.run import AgentRun, RunInterrupt
-from app.schemas.ask_user import AskUserQuestionIn
-from app.schemas.task_list import active_task_id
 from app.services.harness.context import (
     HarnessState as HarnessState,
     ModelExecutionTimeout,
@@ -58,37 +63,33 @@ from app.services.harness.context import (
     fork_checkpoint_state as fork_checkpoint_state,
     load_latest_thread_snapshot as load_latest_thread_snapshot,
     load_step_snapshot as load_step_snapshot,
-    prepare_step_context,
+    sanitize_messages_for_model,
     save_step_snapshot as save_step_snapshot,
     serialize_messages as serialize_messages,
 )
-from app.services.harness.prompts import build_system_prompt
+from app.services.harness.prompts import append_deferred_tools_reminder, build_system_prompt
 from app.services.providers.dialects import ModelRetryWindowExpired
-from app.services.providers.gateway import MODEL_RETRY_WINDOW_SECONDS, model_retry_hint, reported_model_usage
-from app.services.runs.lifecycle import TokenBudgetExceeded, ack_run_steering, peek_run_steering, record_model_tokens, reserve_model_call
+from app.services.providers.gateway import MODEL_RETRY_WINDOW_SECONDS, model_retry_hint
+from app.services.runs.interrupts import build_native_ask_user_result
+from app.services.runs.lifecycle import ack_run_steering, peek_run_steering, record_run_usage
 from app.services.runs.streaming.ag_ui import AGUIEventBridge
 from app.services.tools.approval import allowed_session_tools, approval_preview, is_automation_auto_approved
 from app.services.tools.assembly import make_cjk_tool_search
-from app.services.tools.call_runner import record_deferred_tool_completed, run_governed_tool_call
+from app.services.tools.call_runner import run_governed_tool_call
 from app.services.tools.registry import ControlStateContext, ResolvedToolset, format_deferred_resume_result
 
-_DOOM_REPEAT, _DOOM_FAILING, _DOOM_LIMIT = 3, 4, 16
 _REJECTED_TOOL_MESSAGE = "用户已拒绝该操作；该工具未执行，请根据已完成的结果继续或向用户说明。"
 _DENY_UNAPPROVED_MESSAGE = (
     "当前自动化配置为严格无人工审批模式（deny_unapproved），未预先授予常驻放行权限的写操作已自动拦截；"
     "请勿重试该写操作，直接基于已有只读信息汇总结果。"
 )
-
-
-class TokenUsageUnavailableError(Exception):
-    pass
+_IN_RESPONSE_LOOP_PATTERNS = frozenset(
+    {"repeated_thinking", "repeated_stream_text", "repeated_tool_args", "repeated_parallel_call"}
+)
+_CLAMP_MAX_PART_TOKENS = 50_000
 
 
 class ModelOutputLimitExceeded(Exception):
-    pass
-
-
-class DoomLoopDetectedError(Exception):
     pass
 
 
@@ -105,85 +106,11 @@ class LoopOutcome:
     paused_interrupt: dict[str, Any] | None = None
 
 
-def is_tool_return_error(part: ToolReturnPart) -> bool:
-    return part.outcome != "success" or (isinstance(part.metadata, dict) and bool(part.metadata.get("is_error")))
-
-
-def build_model_call_reserver(run_id: str, lease_token: str) -> Callable[[AsyncSession, UpstreamRetryOperation], Awaitable[None]]:
-    async def on_attempt_start(db: AsyncSession, _operation: UpstreamRetryOperation) -> None:
-        await reserve_model_call(db, run_id, lease_token)
-
-    return on_attempt_start
-
-
-async def account_model_response(
-    response: ModelResponse,
-    sessions: async_sessionmaker[AsyncSession],
-    run_id: str,
-    lease_token: str,
-    max_total_tokens: int | None,
-) -> None:
-    tokens, _, _ = reported_model_usage(response)
-    exceeded = False
-    if tokens is not None:
-        async with sessions.begin() as db:
-            exceeded = await record_model_tokens(db, run_id, lease_token, tokens)
-    if tokens is None and max_total_tokens is not None:
-        raise TokenUsageUnavailableError("上游未报告完整 Token 用量")
-    if exceeded:
-        raise TokenBudgetExceeded("总 Token 用量已超过上限")
-
-
 def check_model_output(response: ModelResponse) -> None:
     details = response.provider_details or {}
     reason = details.get("finish_reason") or details.get("stop_reason") or details.get("stopReason") or response.finish_reason
     if isinstance(reason, str) and reason.casefold() in set(ModelOutputLimitReason):
         raise ModelOutputLimitExceeded("模型输出额度耗尽，请调整智能体单次最大输出 Token")
-
-
-def _same_sig(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
-    return a.get("output_hash") is not None and (a.get("tool"), a.get("args_hash"), a.get("output_hash")) == (
-        b.get("tool"),
-        b.get("args_hash"),
-        b.get("output_hash"),
-    )
-
-
-def _tool_sig(call: ToolCallPart, *, is_error: bool, output_text: Any = "") -> dict[str, Any]:
-    raw_args = json.dumps(call.args_as_dict(), sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
-    raw_out = output_text if isinstance(output_text, str) else json.dumps(output_text, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
-    return {
-        "tool": str(call.tool_name or ""),
-        "args_hash": hashlib.sha256(raw_args.encode("utf-8")).hexdigest(),
-        "output_hash": hashlib.sha256(raw_out.strip().encode("utf-8")).hexdigest(),
-        "is_error": bool(is_error),
-    }
-
-
-def _detect_doom_loop_streak(history: Sequence[dict[str, Any]]) -> str | None:
-    if not history:
-        return None
-    last = history[-1]
-    same = 0
-    for entry in reversed(history):
-        if not _same_sig(entry, last):
-            break
-        same += 1
-    if same >= _DOOM_REPEAT:
-        return f"连续 {same} 次以完全相同参数与相同结果重复调用 {last.get('tool')}"
-    if len(history) >= 6:
-        w = history[-6:]
-        if not _same_sig(w[0], w[1]) and _same_sig(w[2], w[0]) and _same_sig(w[4], w[0]) and _same_sig(w[3], w[1]) and _same_sig(w[5], w[1]):
-            return f"检测到 {w[0].get('tool')} 与 {w[1].get('tool')} 连续 3 个周期零进展往复空转"
-    if last.get("is_error"):
-        failing = 0
-        for entry in reversed(history):
-            if not (entry.get("is_error") and entry.get("tool") == last.get("tool")):
-                break
-            failing += 1
-        if failing >= _DOOM_FAILING:
-            return f"工具 {last.get('tool')} 连续 {failing} 次调用均以错误失败"
-    return None
 
 
 def _cause_types(error: BaseException) -> list[str]:
@@ -220,6 +147,51 @@ def _build_approval_actions(calls: Sequence[ToolCallPart]) -> list[dict[str, Any
     return actions
 
 
+def _workspace_file_key(call: ToolCallPart) -> str | None:
+    """为原生 DeduplicateFileReads 生成稳定文件读取键（区分不同行号切片，避免误清有效片段）。"""
+    if call.tool_name == "read_file":
+        args = call.args_as_dict()
+        path = args.get("path")
+        if isinstance(path, str) and path.strip():
+            return f"read_file:{path.strip()}:{args.get('offset')}:{args.get('limit')}"
+    elif call.tool_name == "read_skill_file":
+        args = call.args_as_dict()
+        skill, path = args.get("skill_name"), args.get("path")
+        if isinstance(skill, str) and isinstance(path, str) and skill.strip() and path.strip():
+            return f"read_skill_file:{skill.strip()}:{path.strip()}"
+    return None
+
+
+def _make_loop_capability() -> DetectLoops[Any]:
+    """原生 DetectLoops：首次检测到死循环时温和纠偏，二次持续停滞抛出 LoopDetectedError 终止运行。"""
+    strikes = 0
+
+    def _on_loop(ctx: AgentRunContext[Any], loop: DetectedLoop) -> None:
+        nonlocal strikes
+        strikes += 1
+        if strikes >= 2:
+            raise LoopDetectedError(loop)
+        if loop.pattern in _IN_RESPONSE_LOOP_PATTERNS:
+            raise ModelRetry(f"[系统防死循环提醒] {loop.message}")
+        ctx.enqueue(
+            UserPromptPart(
+                content=(
+                    f"[系统防死循环提醒] {loop.message} "
+                    "请立即停止重复相同调用，更换思路、排查路径或直接汇总已确认事实与受阻原因。"
+                )
+            )
+        )
+
+    return DetectLoops(
+        window=10,
+        repeated_call_threshold=4,
+        repeated_result_threshold=3,
+        alternating_calls_threshold=3,
+        repeated_text_threshold=3,
+        action=_on_loop,
+    )
+
+
 @dataclass(slots=True)
 class HarnessDeps:
     run_config: RuntimeRunConfig
@@ -231,10 +203,9 @@ class HarnessDeps:
     settings: AppSettings
     tool_timeout_seconds: int
     model_timeout_seconds: int | None = None
-    max_total_tokens: int | None = None
+    summary_model: Model | None = None
     ag_ui_thread_id: str = ""
     protocol_run_id: str = ""
-    summarizer: Callable[[list[ModelMessage]], Awaitable[str]] | None = None
     completion_guard: Callable[[], Awaitable[str | None]] | None = None
     on_checkpoint: Callable[[str, int], None] | None = None
     active_bridge: AGUIEventBridge | None = None
@@ -249,8 +220,6 @@ class HarnessDeps:
     current_step_deadline: float | None = None
     pending_steering_messages: list[ModelRequest] = field(default_factory=list)
     pending_steer_ids: list[str] = field(default_factory=list)
-    pending_compaction: tuple[int, str] | None = None
-    pending_doom_loop_warning: ModelRequest | None = None
     unavailable_tools: set[str] = field(default_factory=set)
     _approval_batch: tuple[int, frozenset[str], frozenset[str]] | None = None
     _approval_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -291,7 +260,7 @@ class HarnessDeps:
 
 
 class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
-    """工具可见性过滤、/steer 注入、上下文压缩预算、首包前重试与模型记账能力。"""
+    """工具可见性过滤、/steer 注入、跨轮思考清理、首包前重试与输出校验能力。"""
 
     async def prepare_tools(self, ctx: AgentRunContext[HarnessDeps], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         deps, specs = ctx.deps, ctx.deps.resolved_toolset.tool_specs
@@ -331,37 +300,18 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             for item in pending_steers
             if f"steer:{item['id']}" not in existing_ids
         ]
-        effective = [
-            *request_context.messages,
-            *([deps.pending_doom_loop_warning] if deps.pending_doom_loop_warning is not None else []),
-            *deps.pending_steering_messages,
-        ]
+        effective = [*request_context.messages, *deps.pending_steering_messages]
+        sanitized = sanitize_messages_for_model(effective)
         unloaded = tuple(
             n for n in sorted(tb.deferred_tool_names) if n not in ctx.discovered_tool_names and n not in deps.unavailable_tools and n in deps.allowed_names
         )
-        prepared, compacted_prefix, updated_summary = await prepare_step_context(
-            {**deps.state.to_state_json(), "messages": effective},
-            system_prompt_text=deps.static_system_prompt,
-            context_window=cfg.context_window,
-            max_output_tokens=cfg.max_output_tokens,
-            request_input_budget=cfg.request_input_budget(),
-            compaction_input_budget=cfg.compaction_input_budget(),
-            compaction_trigger_tokens=cfg.compaction_summarization_limits()[0],
-            visible_tools=request_context.model_request_parameters.function_tools,
-            unloaded_deferred_tools=unloaded,
-            summarizer=deps.summarizer,
-        )
-        deps.pending_compaction = (compacted_prefix, updated_summary) if updated_summary is not None else None
+        wire = append_deferred_tools_reminder(sanitized, unloaded)
         deps.current_step_retry_until = asyncio.get_running_loop().time() + MODEL_RETRY_WINDOW_SECONDS
-        wire: list[ModelMessage] = ([prepared.system_message] if prepared.system_message is not None else []) + list(prepared.messages)
         return replace(request_context, messages=_coalesce_request_metadata(wire))
 
     async def prepare_model_request(self, ctx: AgentRunContext[HarnessDeps], request_context: ModelRequestContext) -> ModelRequestContext:
-        deps = ctx.deps
-        if request_context.attempt > 1 and asyncio.get_running_loop().time() >= deps.current_step_retry_until:
+        if request_context.attempt > 1 and asyncio.get_running_loop().time() >= ctx.deps.current_step_retry_until:
             raise ModelRetryWindowExpired("模型重试窗口已过期")
-        async with deps.sessions.begin() as db:
-            await reserve_model_call(db, deps.run_config.run_id, deps.lease_token)
         return request_context
 
     async def on_model_request_error(
@@ -402,7 +352,6 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                 response,
                 parts=[replace(p, tool_name=aliases.get(p.tool_name, p.tool_name)) if isinstance(p, ToolCallPart) else p for p in response.parts],
             )
-        await account_model_response(response, deps.sessions, deps.run_config.run_id, deps.lease_token, deps.max_total_tokens)
         check_model_output(response)
         return response
 
@@ -480,7 +429,6 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
             batch_size=len(all_calls),
             action_batch_size=0 if is_control else len(action_calls),
             control_plane=is_control,
-            task_id=None if is_control else active_task_id(deps.state.task_list),
             step_index=deps.current_model_step,
         )
         if is_control and spec is not None and spec.extract_control_state is not None and not isinstance(result, ToolDenied):
@@ -535,20 +483,12 @@ async def _build_deferred_tool_results(interrupt: RunInterrupt, pending_json: Ma
         dc = pending_json.get("deferred_call")
         if not isinstance(dc, Mapping) or not dc.get("tool_call_id"):
             raise ValueError("延迟恢复中断缺少工具调用标识")
-        call_id, tool_name = str(dc["tool_call_id"]), str(dc.get("tool_name") or "")
-        result_text = format_deferred_resume_result(kind, interrupt.payload or {}, interrupt.resolution or {})
-        await record_deferred_tool_completed(
-            sessions=deps.sessions,
-            run_id=deps.run_config.run_id,
-            lease_token=deps.lease_token,
-            call_id=call_id,
-            tool_name=tool_name,
-            content=result_text,
-            spec=deps.resolved_toolset.tool_specs.get(tool_name),
-            task_id=active_task_id(deps.state.task_list),
-            settings=deps.settings,
-        )
-        return DeferredToolResults(calls={call_id: result_text})
+        call_id = str(dc["tool_call_id"])
+        if kind == InterruptKind.USER_QUESTION:
+            result = build_native_ask_user_result(interrupt.payload or {}, interrupt.resolution or {})
+        else:
+            result = format_deferred_resume_result(kind, interrupt.payload or {}, interrupt.resolution or {})
+        return DeferredToolResults(calls={call_id: result})
     raise ValueError(f"不支持的中断恢复类型：{kind}")
 
 
@@ -564,42 +504,20 @@ def _build_paused_interrupt(requests: DeferredToolRequests) -> dict[str, Any]:
     if requests.calls:
         tc = requests.calls[0]
         meta = requests.metadata.get(tc.tool_call_id) or {}
+        if requests.kind(tc.tool_call_id) == "question":
+            raw_payload: dict[str, Any] = {
+                "questions": list(meta.get("questions") or ()),
+                "request_id": meta.get("request_id") or tc.tool_call_id,
+            }
+            return {
+                "kind": InterruptKind.USER_QUESTION.value,
+                "raw_payload": raw_payload,
+                "deferred_call": {"tool_call_id": tc.tool_call_id, "tool_name": tc.tool_name},
+            }
         kind = InterruptKind(str(meta.get("interrupt_kind") or ""))
         raw_payload = {k: v for k, v in (meta.get("payload") or {}).items() if k != "kind"}
-        if kind == InterruptKind.USER_QUESTION:
-            raw_payload = AskUserQuestionIn.model_validate(raw_payload).model_dump(mode="json")
         return {"kind": kind.value, "raw_payload": raw_payload, "deferred_call": {"tool_call_id": tc.tool_call_id, "tool_name": tc.tool_name}}
     raise ValueError("延迟工具请求不包含待审批或待外部响应的调用")
-
-
-def _check_doom_loop(deps: HarnessDeps, call_by_id: Mapping[str, ToolCallPart], action_returns: Sequence[ToolReturnPart]) -> ModelRequest | None:
-    state = deps.state
-    batch_sigs = [
-        _tool_sig(call_by_id[p.tool_call_id], is_error=is_tool_return_error(p), output_text=p.content)
-        for p in action_returns
-        if p.tool_call_id in call_by_id
-    ]
-    if not batch_sigs:
-        return None
-    state.recent_tool_signatures = [*state.recent_tool_signatures, *batch_sigs][-_DOOM_LIMIT:]
-    if (loop_reason := _detect_doom_loop_streak(state.recent_tool_signatures)) is None:
-        state.stall_strikes = 0
-        return None
-    if state.stall_strikes >= 1:
-        raise DoomLoopDetectedError(f"检测到死循环停滞，已终止执行：{loop_reason}")
-    state.stall_strikes += 1
-    msg_id = f"doom-loop-strike-{state.stall_strikes}-{deps.run_config.run_id}-{len(state.recent_tool_signatures)}"
-    return ModelRequest(
-        parts=[
-            UserPromptPart(
-                content=(
-                    f"[系统防死循环提醒] {loop_reason}，当前方向未产生有效推进。"
-                    "请立即停止重复相同调用，更换工具、排查路径/参数，或直接汇总已确认事实与受阻原因。"
-                )
-            )
-        ],
-        metadata={"msg_id": msg_id, "is_system_guard": True, "is_doom_loop_warning": True},
-    )
 
 
 async def run_harness_loop(
@@ -613,16 +531,32 @@ async def run_harness_loop(
     publish_reasoning: bool = True,
     on_model_step: Callable[[], int] | None = None,
 ) -> LoopOutcome:
-    """基于 pydantic_ai.Agent.iter() + AbstractCapability + 标准 AGUIEventStream 的单库事务 Harness 主循环。"""
+    """基于 pydantic_ai.Agent.iter() + 原生 Harness 能力（Compaction / DetectLoops / Planning / AskUser）的主循环。"""
     cfg, state, tb = deps.run_config, deps.state, deps.resolved_toolset
+    trigger_tokens, target_tokens = cfg.compaction_thresholds()
     extra_caps = tuple(getattr(tb, "capabilities", ()) or ())
     extra_toolsets = tuple(getattr(tb, "extra_toolsets", ()) or ())
-    capabilities: list[AbstractCapability[Any]] = [*extra_caps, ContextAndSteeringCapability(), ToolGovernanceCapability()]
+    capabilities: list[AbstractCapability[Any]] = [
+        *extra_caps,
+        ClampOversizedMessages(max_part_tokens=_CLAMP_MAX_PART_TOKENS),
+        CompactionThreshold(tokens=trigger_tokens),
+        TieredCompaction(
+            tiers=[
+                DeduplicateFileReads(file_key=_workspace_file_key),
+                SummarizingCompaction(model=deps.summary_model, keep_messages=12, incremental=True),
+            ],
+            target_tokens=target_tokens,
+        ),
+        _make_loop_capability(),
+        ContextAndSteeringCapability(),
+        ToolGovernanceCapability(),
+    ]
     if tb.deferred_tool_names:
         capabilities.append(ToolSearch(strategy=make_cjk_tool_search(tb.tool_specs), max_results=10))
     agent = Agent(
         model,
         deps_type=HarnessDeps,
+        instructions=deps.static_system_prompt,
         output_type=[str, DeferredToolRequests, None],
         toolsets=[tb.toolset, *extra_toolsets],
         capabilities=capabilities,
@@ -644,13 +578,37 @@ async def run_harness_loop(
     deps.active_bridge = bridge
     last_cp_id, step_index, loop_iterations, snapshot_meta = parent_checkpoint_id, initial_step_index, 0, cfg.snapshot_metadata()
     max_iterations = max(1, int(cfg.recursion_limit))
+    recorded_usage = [0, 0, 0]  # [requests, tool_calls, total_tokens]
 
-    async def _commit_snapshot(node_name: str, *, ack_steer_ids: Sequence[str] = ()) -> str:
+    async def _flush_usage(db: AsyncSession, usage: Any) -> None:
+        if usage is None:
+            return
+        req_total = int(getattr(usage, "requests", 0) or 0)
+        tool_total = int(getattr(usage, "tool_calls", 0) or 0)
+        tok_total = int(getattr(usage, "total_tokens", 0) or 0)
+        d_req = max(0, req_total - recorded_usage[0])
+        d_tool = max(0, tool_total - recorded_usage[1])
+        d_tok = max(0, tok_total - recorded_usage[2])
+        if d_req or d_tool or d_tok:
+            await record_run_usage(
+                db,
+                cfg.run_id,
+                deps.lease_token,
+                model_calls_delta=d_req,
+                tool_calls_delta=d_tool,
+                total_tokens_delta=d_tok,
+            )
+            recorded_usage[0] += d_req
+            recorded_usage[1] += d_tool
+            recorded_usage[2] += d_tok
+
+    async def _commit_snapshot(node_name: str, *, usage: Any = None, ack_steer_ids: Sequence[str] = ()) -> str:
         nonlocal last_cp_id, step_index
         step_index += 1
         async with deps.sessions.begin() as db:
             if ack_steer_ids and cfg.lease_token:
                 await ack_run_steering(db, cfg.run_id, cfg.lease_token, ack_steer_ids)
+            await _flush_usage(db, usage)
             snap = await save_step_snapshot(
                 db,
                 thread_id=cfg.thread_id,
@@ -671,6 +629,7 @@ async def run_harness_loop(
     await bridge.start()
     close_err: Exception | None = None
     close_cancelled = False
+    active_usage: Any = None
     trace_metadata = {
         "run_id": cfg.run_id,
         "session_id": cfg.session_id,
@@ -690,6 +649,7 @@ async def run_harness_loop(
                 metadata=trace_metadata,
             ) as agent_run:
                 async for node in agent_run:
+                    active_usage = agent_run.usage
                     if Agent.is_model_request_node(node):
                         loop_iterations += 1
                         if loop_iterations > max_iterations:
@@ -726,46 +686,37 @@ async def run_harness_loop(
                             deps.current_step_deadline = None
 
                         history = agent_run.ctx.state.message_history
-                        injected = [*([deps.pending_doom_loop_warning] if deps.pending_doom_loop_warning is not None else []), *deps.pending_steering_messages]
-                        deps.pending_doom_loop_warning, deps.pending_steering_messages = None, []
+                        injected = list(deps.pending_steering_messages)
+                        deps.pending_steering_messages = []
                         if injected and history:
                             history[-1:-1] = injected
-                        if deps.pending_compaction is not None:
-                            compacted_prefix, updated_summary = deps.pending_compaction
-                            deps.pending_compaction = None
-                            if compacted_prefix > 0:
-                                del history[:compacted_prefix]
-                            state.summary = updated_summary
                         state.messages = list(history)
                         seen_steer_ids, deps.pending_steer_ids = list(deps.pending_steer_ids), []
-                        await _commit_snapshot("model", ack_steer_ids=seen_steer_ids)
+                        active_usage = agent_run.usage
+                        await _commit_snapshot("model", usage=active_usage, ack_steer_ids=seen_steer_ids)
                         bridge.reset_step_text()
 
                     elif Agent.is_call_tools_node(node):
                         async with node.stream(agent_run.ctx) as tool_stream:
                             async for ev in tool_stream:
                                 await bridge.push(ev)
+                        active_usage = agent_run.usage
                         next_node = node._next_node
                         if not Agent.is_model_request_node(next_node):
                             continue
                         if not node.model_response.tool_calls:
                             state.messages = [*agent_run.ctx.state.message_history, next_node.request]
-                            await _commit_snapshot("guard")
+                            await _commit_snapshot("guard", usage=active_usage)
                             continue
                         loop_iterations += 1
                         if loop_iterations > max_iterations:
                             raise StepLimitExceededError("达到单次运行最大步数上限")
-                        call_by_id = {tc.tool_call_id: tc for tc in node.model_response.tool_calls}
                         action_returns = [p for p in next_node.request.parts if isinstance(p, ToolReturnPart) and not deps.is_control_tool(p.tool_name)]
-                        doom_warning: ModelRequest | None = None
-                        if action_returns:
-                            state.steps_since_task_update += 1
-                            doom_warning = _check_doom_loop(deps, call_by_id, action_returns)
-                            deps.pending_doom_loop_warning = doom_warning
-                        state.messages = [*agent_run.ctx.state.message_history, next_node.request, *([doom_warning] if doom_warning is not None else [])]
-                        await _commit_snapshot("action" if action_returns else "control")
+                        state.messages = [*agent_run.ctx.state.message_history, next_node.request]
+                        await _commit_snapshot("action" if action_returns else "control", usage=active_usage)
 
                     elif Agent.is_end_node(node):
+                        active_usage = agent_run.usage
                         state.messages = list(agent_run.all_messages())
                         if isinstance(node.data.output, DeferredToolRequests):
                             return LoopOutcome(
@@ -783,6 +734,10 @@ async def run_harness_loop(
         close_err = exc
         raise
     finally:
+        with suppress(asyncio.CancelledError, Exception):
+            if active_usage is not None:
+                async with deps.sessions.begin() as db:
+                    await _flush_usage(db, active_usage)
         with suppress(asyncio.CancelledError, Exception):
             await asyncio.shield(bridge.close(error=close_err, cancelled=close_cancelled))
 

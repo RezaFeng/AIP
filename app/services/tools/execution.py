@@ -217,7 +217,7 @@ def summarize_tool_call_activity(
         summary = f"向子代理补充：{msg}" if msg else "向子代理补充指令"
     elif tool_name == "cancel_subagent":
         summary = "停止子代理任务"
-    elif tool_name == "ask_user":
+    elif tool_name == "ask_user_question":
         summary = "向用户发起确认提问"
     else:
         base = (display_name or tool_name or "调用工具").strip()

@@ -14,7 +14,6 @@ from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.services.agents.access import can_access_run_agent
-from app.services.runs.hooks import iter_run_access_guards
 from app.services.runs.lifecycle import (
     PostCommitSignals,
     RunConflictError,
@@ -151,7 +150,6 @@ class BatchLeaseManager:
     async def _check_access_batch(self, entries: list[TrackedRun]) -> list[TrackedRun]:
         owner_ids = sorted({entry.owner_id for entry in entries})
         model_ids = sorted({entry.model_id for entry in entries if entry.model_id is not None})
-        access_guards = iter_run_access_guards()
         revoked: list[TrackedRun] = []
         try:
             async with self._sessions() as db:
@@ -184,12 +182,6 @@ class BatchLeaseManager:
                         ).all()
                     )
                 agent_cache: dict[tuple[int | None, int], bool] = {}
-                runs_by_id: dict[str, AgentRun] = {}
-                if access_guards:
-                    run_rows = (
-                        await db.scalars(select(AgentRun).where(AgentRun.id.in_([entry.run_id for entry in entries])))
-                    ).all()
-                    runs_by_id = {row.id: row for row in run_rows}
 
                 for entry in entries:
                     if entry.owner_id not in valid_owners:
@@ -206,18 +198,6 @@ class BatchLeaseManager:
                     if not allowed_agent:
                         revoked.append(entry)
                         continue
-                    if access_guards:
-                        run_row = runs_by_id.get(entry.run_id)
-                        if run_row is None:
-                            revoked.append(entry)
-                            continue
-                        denied = False
-                        for guard in access_guards:
-                            if not await guard(db, run_row, entry.owner_id):
-                                denied = True
-                                break
-                        if denied:
-                            revoked.append(entry)
         except Exception as exc:
             logger.warning("批量权限与模型状态核对失败 error_type={}", type(exc).__name__)
         return revoked

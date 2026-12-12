@@ -156,10 +156,8 @@ async def create_session_run(
     automation_id: str | None = None,
     automation_approval_policy: str | None = None,
     require_explicit_agent: bool = False,
-    budget_overrides: dict[str, int | None] | None = None,
 ) -> AgentRun:
     """无全局排他锁地完成附件 I/O 预检、@ 专职智能体校验与乐观 CAS 提交建 Run（全量统一走系统默认主控管道）。"""
-    del budget_overrides
     owner_id = actor.id
     session = await get_visible_session(db, session_id, owner_id)
     context_ids = set(body.context_artifact_ids)

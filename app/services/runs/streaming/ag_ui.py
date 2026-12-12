@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
 from datetime import datetime
 import time
@@ -11,7 +11,6 @@ from ag_ui.core import (
     Event,
     EventType,
     Interrupt,
-    Message,
     RunAgentInput,
     RunErrorEvent,
     RunFinishedCancelledOutcome,
@@ -54,7 +53,6 @@ from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, queue
 from app.services.runs.streaming.bus import publish_ag_ui_frame
 
 EVENT_ADAPTER = TypeAdapter(Event)
-MESSAGE_ADAPTER = TypeAdapter(Message)
 _COALESCE_EVENT_TYPES = frozenset(
     {
         EventType.TEXT_MESSAGE_CONTENT.value,
@@ -80,12 +78,15 @@ def build_ag_ui_interrupt(interrupt: RunInterrupt) -> Interrupt:
     kind = InterruptKind(str(interrupt.kind or InterruptKind.TOOL_APPROVAL.value))
     if kind == InterruptKind.USER_QUESTION:
         question = payload.get("question")
+        meta: dict[str, Any] = {"kind": InterruptKind.USER_QUESTION.value, "question": question}
+        if isinstance(payload.get("questions"), list):
+            meta["questions"] = payload["questions"]
         return Interrupt(
             id=interrupt.id,
             reason=InterruptKind.USER_QUESTION.value,
             message=(question or {}).get("question") or "请回答以下问题以继续",
             expires_at=expires_at,
-            metadata={"kind": InterruptKind.USER_QUESTION.value, "question": question},
+            metadata=meta,
         )
     if kind == InterruptKind.DELEGATION:
         return Interrupt(
@@ -300,47 +301,6 @@ async def load_ag_ui_frames(
             break
         rows = await replay_ag_ui_events(db, run_id, after=cursor, limit=500, through=through)
     return frames
-
-
-def ag_ui_messages_from_frames(frames: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """从标准 AG-UI 1.0 事件帧还原标准 Message 列表（assistant / reasoning / tool）。"""
-    messages: dict[str, dict[str, Any]] = {}
-    calls: dict[str, dict[str, Any]] = {}
-    for frame in frames:
-        ev = frame.get("event") if isinstance(frame, Mapping) else None
-        if not isinstance(ev, Mapping):
-            continue
-        kind = ev.get("type")
-        msg_id = ev.get("messageId")
-        if kind in (EventType.TEXT_MESSAGE_START.value, EventType.REASONING_MESSAGE_START.value) and isinstance(msg_id, str):
-            messages[msg_id] = {
-                "id": msg_id,
-                "role": "reasoning" if kind == EventType.REASONING_MESSAGE_START.value else "assistant",
-                "content": "",
-            }
-        elif kind in (EventType.TEXT_MESSAGE_CONTENT.value, EventType.REASONING_MESSAGE_CONTENT.value) and isinstance(msg_id, str):
-            if msg_id in messages:
-                messages[msg_id]["content"] += str(ev.get("delta") or "")
-        elif kind == EventType.TOOL_CALL_START.value:
-            call_id = str(ev.get("toolCallId") or "")
-            parent_id = str(ev.get("parentMessageId") or "")
-            if call_id:
-                call = {"id": call_id, "type": "function", "function": {"name": str(ev.get("toolCallName") or ""), "arguments": ""}}
-                calls[call_id] = call
-                if parent_id:
-                    messages.setdefault(parent_id, {"id": parent_id, "role": "assistant", "content": ""}).setdefault("toolCalls", []).append(call)
-        elif kind == EventType.TOOL_CALL_ARGS.value:
-            call_id = str(ev.get("toolCallId") or "")
-            if call_id in calls:
-                calls[call_id]["function"]["arguments"] += str(ev.get("delta") or "")
-        elif kind == EventType.TOOL_CALL_RESULT.value and isinstance(msg_id, str):
-            messages[msg_id] = {
-                "id": msg_id,
-                "role": "tool",
-                "toolCallId": str(ev.get("toolCallId") or ""),
-                "content": str(ev.get("content") or ""),
-            }
-    return [MESSAGE_ADAPTER.validate_python(m).model_dump(mode="json", by_alias=True, exclude_none=True) for m in messages.values()]
 
 
 async def _latest_ag_ui_context(db: AsyncSession, run: AgentRun) -> tuple[str, bool, str | None, str]:

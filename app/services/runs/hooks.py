@@ -31,10 +31,6 @@ class InterruptResolvedListener(Protocol):
     async def __call__(self, db: AsyncSession, run: AgentRun, interrupt: RunInterrupt) -> None: ...
 
 
-class RunAccessGuard(Protocol):
-    async def __call__(self, db: AsyncSession, run: AgentRun, actor_id: int) -> bool: ...
-
-
 class RunCompletionGuard(Protocol):
     async def __call__(self, db: AsyncSession, run: AgentRun) -> str | None: ...
 
@@ -110,7 +106,6 @@ _RUN_STATE_LISTENERS: dict[str, RunStateListener] = {}
 _RUN_DISPATCH_FILTERS: dict[str, RunDispatchFilter] = {}
 _INTERRUPT_PERSISTED_LISTENERS: dict[str, InterruptPersistedListener] = {}
 _INTERRUPT_RESOLVED_LISTENERS: dict[str, InterruptResolvedListener] = {}
-_RUN_ACCESS_GUARDS: dict[str, RunAccessGuard] = {}
 _RUN_COMPLETION_GUARDS: dict[str, RunCompletionGuard] = {}
 _RUN_COMPLETION_HOOKS: dict[str, RunCompletionHook] = {}
 _RUN_CONTEXT_PROVIDERS: dict[str, RunContextProvider] = {}
@@ -171,14 +166,6 @@ def unregister_interrupt_resolved_listener(name: str) -> None:
 
 def iter_interrupt_resolved_listeners() -> tuple[InterruptResolvedListener, ...]:
     return tuple(_INTERRUPT_RESOLVED_LISTENERS.values())
-
-
-def register_run_access_guard(name: str, guard: RunAccessGuard) -> None:
-    _RUN_ACCESS_GUARDS[name] = guard
-
-
-def iter_run_access_guards() -> tuple[RunAccessGuard, ...]:
-    return tuple(_RUN_ACCESS_GUARDS.values())
 
 
 def register_run_completion_guard(name: str, guard: RunCompletionGuard) -> None:

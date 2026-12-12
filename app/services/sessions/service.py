@@ -1,4 +1,3 @@
-from collections.abc import Sequence
 from contextlib import suppress
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -10,36 +9,24 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
-from app.core.enums.model import ModelCapability
 from app.core.enums.run import InterruptKind, InterruptState, RunState, SessionModelReason
-from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
+from app.core.settings import AppSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
-from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
 from app.models.session import AgentSession
 from app.schemas.agent_session import (
-    SessionAgentOptionOut,
-    SessionAttachmentValidateOut,
-    SessionBranchIn,
     SessionCreateIn,
-    SessionModelOptionOut,
     SessionOut,
     SessionPageOut,
     SessionUpdateIn,
 )
-from app.services.agents.access import accessible_agent_filter, can_invoke_agent, can_read_agent_history
+from app.services.agents.access import can_invoke_agent, can_read_agent_history
 from app.services.agents.service import ensure_system_default_agent
-from app.services.artifacts.codecs import ArtifactConflictError, ArtifactError, ArtifactNotFoundError, ArtifactTooLargeError
-from app.services.artifacts.context import check_context_files, uploaded_artifacts
 from app.services.auth.identity import audit
 from app.services.harness.loop import fork_checkpoint_state
 from app.services.mcp.bindings import has_active_agent_mcp_bindings
-from app.services.providers.availability import (
-    check_model_eligibility,
-    effective_capabilities,
-    list_eligible_text_models,
-)
+from app.services.providers.availability import check_model_eligibility, list_eligible_text_models
 from app.services.runs.hooks import register_checkpoint_pointer_store
 from app.services.runs.lifecycle import TERMINAL_STATES
 from app.services.sandbox.sessions import destroy_scope_sandbox
@@ -198,46 +185,6 @@ async def get_visible_session(
     return session
 
 
-async def get_visible_session_titles(
-    db: AsyncSession,
-    session_ids: Sequence[str],
-    owner_id: int,
-) -> dict[str, str | None]:
-    """批量查询当前用户可见会话的标题映射（零 N+1）。"""
-    unique_ids = list(dict.fromkeys(sid for sid in session_ids if sid))
-    if not unique_ids:
-        return {}
-    rows = (
-        await db.execute(
-            select(AgentSession.id, AgentSession.title, AgentSession.agent_id).where(
-                AgentSession.id.in_(unique_ids),
-                AgentSession.owner_id == owner_id,
-                AgentSession.is_deleted == 0,
-            )
-        )
-    ).all()
-    agent_ids = sorted({int(r.agent_id) for r in rows if r.agent_id is not None})
-    readable_agents: set[int] = set()
-    for aid in agent_ids:
-        if await can_read_agent_history(db, aid, owner_id):
-            readable_agents.add(aid)
-    titles: dict[str, str | None] = {}
-    for row in rows:
-        if row.agent_id is None or int(row.agent_id) in readable_agents:
-            titles[str(row.id)] = row.title
-    return titles
-
-
-def session_title_matches_clause(session_id_column, owner_id: int, query: str):
-    """返回匹配当前用户可见会话标题的 SQLAlchemy EXISTS 条件，保持 AgentSession 模型封装在 sessions 域内。"""
-    return select(1).where(
-        AgentSession.id == session_id_column,
-        AgentSession.owner_id == owner_id,
-        AgentSession.is_deleted == 0,
-        AgentSession.title.contains(query, autoescape=True),
-    ).exists()
-
-
 async def ensure_session_idle(db: AsyncSession, session: AgentSession) -> None:
     """整会话级空闲校验：用于归档、删除会话与切换模型，要求主运行与全部子代理均已终态。"""
     active = await db.scalar(
@@ -375,137 +322,6 @@ async def validate_session_model(
         raise session_model_conflict(*issue)
     assert model is not None
     return model
-
-
-async def list_general_model_options(
-    db: AsyncSession,
-    *,
-    run_settings: RunRuntimeSettings | None = None,
-) -> list[SessionModelOptionOut]:
-    active_run = run_settings or RunRuntimeSettings()
-    rows = (
-        await db.execute(
-            select(ModelCatalog, ProviderConnection)
-            .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
-            .where(ModelCatalog.is_deleted == 0, ProviderConnection.is_deleted == 0)
-            .order_by(ModelCatalog.id)
-        )
-    ).all()
-    result: list[SessionModelOptionOut] = []
-    for model, provider in rows:
-        eff_caps = effective_capabilities(model)
-        if ModelCapability.TEXT not in eff_caps and not model.availability_failure:
-            continue
-        issue = check_model_eligibility(
-            model,
-            provider,
-            max_output_tokens=active_run.agent_default_max_output_tokens,
-            thinking_mode=None,
-            requires_tools=False,
-        )
-        result.append(
-            SessionModelOptionOut(
-                id=model.id,
-                display_name=model.display_name,
-                provider_name=provider.name,
-                verified_capabilities=eff_caps,
-                context_window=model.context_window,
-                selectable=issue is None,
-                reason=issue[0] if issue else None,
-                notice=issue[1] if issue else None,
-            ),
-        )
-    result.sort(key=lambda item: (item.provider_name, item.id))
-    return result
-
-
-async def session_model_options(
-    db: AsyncSession,
-    agent: AgentConfig | None,
-    *,
-    run_settings: RunRuntimeSettings | None = None,
-) -> list[SessionModelOptionOut]:
-    if agent is None:
-        return await list_general_model_options(db, run_settings=run_settings)
-    rows = (
-        await db.execute(
-            select(ModelCatalog, ProviderConnection)
-            .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
-            .where(ModelCatalog.is_deleted == 0, ProviderConnection.is_deleted == 0)
-            .order_by(ModelCatalog.id)
-        )
-    ).all()
-    needs_tools = await requires_tools(db, agent.id)
-    result = []
-    for model, provider in rows:
-        eff_caps = effective_capabilities(model)
-        if ModelCapability.TEXT not in eff_caps and not model.availability_failure:
-            continue
-        issue = check_model_eligibility(
-            model,
-            provider,
-            max_output_tokens=agent.max_output_tokens,
-            thinking_mode=agent.thinking_mode,
-            requires_tools=needs_tools,
-        )
-        result.append(
-            SessionModelOptionOut(
-                id=model.id,
-                display_name=model.display_name,
-                provider_name=provider.name,
-                verified_capabilities=eff_caps,
-                context_window=model.context_window,
-                selectable=issue is None,
-                reason=issue[0] if issue else None,
-                notice=issue[1] if issue else None,
-            ),
-        )
-    result.sort(key=lambda item: (item.provider_name, item.id))
-    return result
-
-
-async def list_available_chat_agents(
-    db: AsyncSession,
-    owner_id: int,
-    *,
-    user_role: str | None = None,
-) -> list[SessionAgentOptionOut]:
-    resolved_role = user_role
-    if resolved_role is None:
-        resolved_role = await db.scalar(select(Admin.role).where(Admin.id == owner_id, Admin.is_deleted == 0).limit(1))
-    rows = (
-        await db.execute(
-            select(AgentConfig, ModelCatalog, ProviderConnection)
-            .outerjoin(ModelCatalog, ModelCatalog.id == AgentConfig.default_model_id)
-            .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
-            .where(
-                accessible_agent_filter(owner_id),
-                AgentConfig.is_system_default.is_(False),
-            )
-            .order_by(AgentConfig.name, AgentConfig.id)
-        )
-    ).all()
-    items: list[SessionAgentOptionOut] = []
-    for agent, model, provider in rows:
-        issue = check_model_eligibility(
-            model,
-            provider,
-            max_output_tokens=agent.max_output_tokens,
-            thinking_mode=agent.thinking_mode,
-            requires_tools=False,
-        )
-        items.append(
-            SessionAgentOptionOut(
-                id=agent.id,
-                name=agent.name,
-                description=agent.description,
-                enabled=agent.enabled,
-                selectable=issue is None,
-                reason=issue[0] if issue else None,
-                notice=issue[1] if issue else None,
-            )
-        )
-    return items
 
 
 async def serialize_session_out(
@@ -803,34 +619,6 @@ async def delete_agent_session(
             )
 
 
-async def fork_run_to_session(
-    db: AsyncSession,
-    run_id: str,
-    idempotency_key: str,
-    owner_id: int,
-    *,
-    run_settings: RunRuntimeSettings | None = None,
-) -> tuple[SessionOut, bool]:
-    """直接由 run_id 分叉出新会话（使用 Idempotency-Key 派生稳定 branch UUID 实现重试幂等）。"""
-    from uuid import NAMESPACE_URL, UUID, uuid5
-
-    run = await db.get(AgentRun, run_id)
-    if run is None or run.owner_id != owner_id or run.is_deleted != 0 or not run.session_id:
-        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="运行不存在")
-    try:
-        branch_uuid = UUID(idempotency_key)
-    except ValueError:
-        branch_uuid = uuid5(NAMESPACE_URL, f"yp-fork:{owner_id}:{run_id}:{idempotency_key}")
-    return await create_session_branch(
-        db,
-        run.session_id,
-        run_id,
-        SessionBranchIn(branch_id=branch_uuid),
-        owner_id,
-        run_settings=run_settings,
-    )
-
-
 async def _validate_branch_target(
     db: AsyncSession,
     source: AgentSession,
@@ -949,82 +737,6 @@ async def _persist_branch_session(
         raise branch_conflict("分支创建标识已被使用") from None
     await db.refresh(branch)
     return await serialize_session_out(db, branch, agent=agent, run_settings=run_settings)
-
-
-async def _collect_visible_branch_history(
-    db: AsyncSession,
-    source: AgentSession,
-    run: AgentRun,
-) -> list[dict]:
-    cutoff = await db.scalar(
-        select(AgentRunMessage.id).where(
-            AgentRunMessage.run_id == run.id,
-            AgentRunMessage.role == MessageRole.USER,
-            AgentRunMessage.is_deleted == 0,
-        )
-    )
-    if cutoff is None or not run.checkpoint_id or run.state != RunState.COMPLETED:
-        raise branch_conflict("只能从有终态检查点的已完成回复创建分支")
-    return await _load_prior_branch_history(
-        db,
-        source,
-        cutoff_message_id=int(cutoff),
-        include_cutoff=True,
-        require_completed=True,
-    )
-
-
-async def create_session_branch(
-    db: AsyncSession,
-    session_id: str,
-    run_id: str,
-    body: SessionBranchIn,
-    owner_id: int,
-    *,
-    run_settings: RunRuntimeSettings | None = None,
-) -> tuple[SessionOut, bool]:
-    """从任意已完成主运行检查点克隆完整状态创建独立分支会话（支持通用与指定 Agent 对话）。"""
-    source = await get_visible_session(db, session_id, owner_id)
-    run = await db.get(AgentRun, run_id)
-    if run is None or run.parent_run_id is not None or (run.owner_id, run.session_id) != (owner_id, session_id):
-        raise CustomException(status_code=404, custom_code=10002, detail="来源运行不存在")
-    await lock_branch_source(db, source)
-    branch_id = str(body.branch_id)
-    existing = await db.get(AgentSession, branch_id, with_for_update=True)
-    if existing is not None:
-        if (existing.owner_id, existing.source_session_id, existing.source_run_id, existing.is_deleted) != (owner_id, session_id, run_id, 0):
-            raise branch_conflict("分支创建标识已被使用")
-        return await serialize_session_out(db, existing, run_settings=run_settings), False
-    agent = await _validate_branch_target(db, source, run, owner_id, run_settings=run_settings)
-    history = await _collect_visible_branch_history(db, source, run)
-    new_thread_id = str(uuid4())
-    try:
-        seeded_checkpoint_id, _ = await fork_checkpoint_state(
-            db,
-            run.thread_id,
-            run.checkpoint_id,
-            new_thread_id,
-            owner_id=owner_id,
-            expected_run_id=run.id,
-        )
-    except Exception as exc:
-        raise branch_conflict("无法读取或克隆来源检查点，请核对检查点存储") from exc
-    out = await _persist_branch_session(
-        db,
-        branch_id=branch_id,
-        new_thread_id=new_thread_id,
-        source=source,
-        run=run,
-        owner_id=owner_id,
-        title=f"{source.title[:123]} · 分支",
-        source_checkpoint_id=run.checkpoint_id,
-        seeded_checkpoint_id=seeded_checkpoint_id,
-        history=history,
-        audit_action="session.branched",
-        agent=agent,
-        run_settings=run_settings,
-    )
-    return out, True
 
 
 async def fork_run_step_to_session(
@@ -1156,43 +868,4 @@ async def fork_run_step_from_snapshot(
         actor_id,
         step_label=f"{snapshot.node_name} #{snapshot.step_index}",
         run_settings=run_settings,
-    )
-
-
-async def validate_session_attachments(
-    db: AsyncSession,
-    session_id: str,
-    owner_id: int,
-    *,
-    artifact_ids: list[str],
-    context_artifact_ids: list[str],
-    artifact_settings: ArtifactStorageSettings | None = None,
-) -> SessionAttachmentValidateOut:
-    """按当前会话生效模型校验本轮附件及模型上下文配额。"""
-    session = await get_visible_session(db, session_id, owner_id)
-    agent = await get_usable_agent(db, session.agent_id, owner_id)
-    model_id = await effective_session_model(db, session, agent)
-    model = await db.get(ModelCatalog, model_id) if model_id is not None else None
-    if model is None:
-        raise CustomException(status_code=409, custom_code=10005, detail="当前会话尚未配置可用模型")
-    try:
-        artifacts = await uploaded_artifacts(db, owner_id, artifact_ids)
-        context_bytes = await check_context_files(
-            artifacts,
-            set(context_artifact_ids),
-            supports_vision=ModelCapability.VISION in (model.verified_capabilities or []),
-            settings=artifact_settings,
-        )
-    except ArtifactNotFoundError as exc:
-        raise CustomException(status_code=404, custom_code=10002, detail=str(exc)) from None
-    except ArtifactConflictError as exc:
-        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
-    except ArtifactTooLargeError as exc:
-        raise CustomException(status_code=413, custom_code=10005, detail=str(exc)) from None
-    except ArtifactError as exc:
-        raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
-    return SessionAttachmentValidateOut(
-        valid=True,
-        artifact_count=len(artifacts),
-        context_bytes=context_bytes,
     )

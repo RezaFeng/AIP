@@ -6,12 +6,10 @@ from ag_ui.core import EventType
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType, RunState
-from app.core.enums.skill import SkillActivityPhase
+from app.core.enums.run import RunEventType, RunState
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent
-from app.schemas.task_list import TASK_LIST_TOOL_NAME
-from app.services.runs.lifecycle import RunConflictError, allocate_event_sequences, get_owned_run
+from app.services.runs.lifecycle import RunConflictError, allocate_event_sequences
 
 STANDARD_AG_UI_EVENT_TYPES: frozenset[str] = frozenset(item.value for item in EventType)
 
@@ -24,33 +22,6 @@ class RunningEventDraft:
     tool_name: str | None = None
     failure_code: str | None = None
     details: dict | None = None
-
-
-def resolve_public_call_identity(tool_name: str | None, details: dict | None = None) -> tuple[RunCallKind, str]:
-    meta = details or {}
-    recorded_kind = meta.get("call_kind")
-    kind = RunCallKind(recorded_kind) if recorded_kind in set(RunCallKind) else RunCallKind.TOOL
-    recorded_name = meta.get("display_name")
-    name = recorded_name if isinstance(recorded_name, str) and recorded_name else (tool_name or "未命名工具")
-    return kind, name
-
-
-async def replay_events(
-    db: AsyncSession,
-    run_id: str,
-    owner_id: int,
-    *,
-    after: int = 0,
-    limit: int = 100,
-    through: int | None = None,
-) -> list[AgentRunEvent]:
-    if after < 0 or not 1 <= limit <= 200 or (through is not None and through < 0):
-        raise ValueError("无效的事件游标或数量")
-    await get_owned_run(db, run_id, owner_id)
-    statement = select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence > after)
-    if through is not None:
-        statement = statement.where(AgentRunEvent.sequence <= through)
-    return list((await db.scalars(statement.order_by(AgentRunEvent.sequence).limit(limit))).all())
 
 
 async def replay_ag_ui_events(
@@ -71,6 +42,25 @@ async def replay_ag_ui_events(
     if through is not None:
         statement = statement.where(AgentRunEvent.sequence <= through)
     return list((await db.scalars(statement.order_by(AgentRunEvent.sequence).limit(limit))).all())
+
+
+async def replay_published_artifact_events(
+    db: AsyncSession,
+    run_id: str,
+    *,
+    after: int = 0,
+) -> list[AgentRunEvent]:
+    """查询指定运行在游标之后已发布的交付产物事件（驱动 SSE y-point.resource / y-point.subagent-resource）。"""
+    statement = (
+        select(AgentRunEvent)
+        .where(
+            AgentRunEvent.run_id == run_id,
+            AgentRunEvent.sequence > after,
+            AgentRunEvent.event_type == RunEventType.ARTIFACT_PUBLISHED,
+        )
+        .order_by(AgentRunEvent.sequence)
+    )
+    return list((await db.scalars(statement)).all())
 
 
 async def append_running_events(
@@ -219,87 +209,6 @@ async def append_system_ag_ui_events(
     return rows
 
 
-async def append_text_delta(db: AsyncSession, run_id: str, lease_token: str, content: str) -> AgentRunEvent:
-    if not content or len(content) > 2048:
-        raise ValueError("文本片段为空或超过长度限制")
-    return await append_running_event(db, run_id, lease_token, RunEventType.TEXT_DELTA, content=content)
-
-
-async def append_reasoning_delta(db: AsyncSession, run_id: str, lease_token: str, content: str) -> AgentRunEvent:
-    if not content or len(content) > 2048:
-        raise ValueError("思考片段为空或超过长度限制")
-    return await append_running_event(db, run_id, lease_token, RunEventType.REASONING_DELTA, content=content)
-
-
-async def append_tool_event(
-    db: AsyncSession,
-    run_id: str,
-    lease_token: str,
-    event_type: str,
-    tool_call_id: str,
-    tool_name: str,
-    *,
-    failure_code: RunCallFailure | None = None,
-    skill_phase: SkillActivityPhase | None = None,
-    call_kind: RunCallKind | None = None,
-    display_name: str | None = None,
-    task_id: str | None = None,
-    action_summary: str | None = None,
-    input_preview: str | None = None,
-    input_truncated: bool = False,
-    output_preview: str | None = None,
-    output_truncated: bool = False,
-    result_artifact_id: str | None = None,
-    ts_ms: int | None = None,
-) -> AgentRunEvent:
-    if event_type not in {RunEventType.TOOL_STARTED, RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED}:
-        raise ValueError("不允许的工具事件类型")
-    if len(tool_call_id) != 36 or not tool_name or len(tool_name) > 128:
-        raise ValueError("无效的工具调用关联 ID 或工具名称")
-    if failure_code is not None and (event_type != RunEventType.TOOL_FAILED or failure_code not in set(RunCallFailure)):
-        raise ValueError("不允许的工具失败原因")
-    if skill_phase is not None and skill_phase not in set(SkillActivityPhase):
-        raise ValueError("无效的技能公开阶段")
-    if call_kind is not None and call_kind not in set(RunCallKind) or display_name is not None and not 1 <= len(display_name) <= 512:
-        raise ValueError("无效的工具公开类型或名称")
-    if task_id is not None and not 1 <= len(task_id) <= 32:
-        raise ValueError("无效的工具步骤标识")
-    if result_artifact_id is not None and not 1 <= len(result_artifact_id) <= 36:
-        raise ValueError("无效的工具结果产物标识")
-    details: dict | None = None
-    if any(
-        val is not None and val != ""
-        for val in (skill_phase, call_kind, display_name, task_id, action_summary, input_preview, output_preview, result_artifact_id, ts_ms)
-    ):
-        details = {"version": 1, "skill_phase": skill_phase, "call_kind": call_kind, "display_name": display_name}
-        if task_id is not None:
-            details["task_id"] = task_id
-        if action_summary:
-            details["action_summary"] = action_summary[:256]
-        if input_preview:
-            details["input_preview"] = input_preview[:4096]
-            if input_truncated:
-                details["input_truncated"] = True
-        if output_preview:
-            details["output_preview"] = output_preview[:4096]
-            if output_truncated:
-                details["output_truncated"] = True
-        if result_artifact_id:
-            details["result_artifact_id"] = result_artifact_id
-        if ts_ms is not None:
-            details["ts_ms"] = ts_ms
-    return await append_running_event(
-        db,
-        run_id,
-        lease_token,
-        event_type,
-        tool_call_id=tool_call_id,
-        tool_name=tool_name,
-        failure_code=failure_code,
-        details=details,
-    )
-
-
 async def persist_run_task_list(
     db: AsyncSession,
     run_id: str,
@@ -328,6 +237,6 @@ async def persist_run_task_list(
         lease_token,
         RunEventType.TASK_LIST_UPDATED,
         tool_call_id=tool_call_id,
-        tool_name=TASK_LIST_TOOL_NAME,
+        tool_name="write_plan",
         details=snapshot,
     )

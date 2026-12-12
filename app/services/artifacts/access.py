@@ -22,7 +22,6 @@ from app.services.artifacts.codecs import (
     ArtifactNotFoundError,
     artifact_read_max_bytes,
 )
-from app.services.runs.hooks import iter_run_access_guards
 
 MAX_EXTRA_INPUT_ARTIFACTS = 10
 
@@ -30,12 +29,7 @@ MAX_EXTRA_INPUT_ARTIFACTS = 10
 async def can_read_artifact_run(db: AsyncSession, run: AgentRun | None, actor_id: int) -> bool:
     if run is None or run.is_deleted:
         return False
-    if not await can_access_run_agent(db, run.agent_id, actor_id):
-        return False
-    for guard in iter_run_access_guards():
-        if not await guard(db, run, actor_id):
-            return False
-    return True
+    return await can_access_run_agent(db, run.agent_id, actor_id)
 
 
 async def _visible_run_ids(db: AsyncSession, runs_by_id: Mapping[str, AgentRun], actor_id: int | None = None) -> set[str]:
@@ -43,7 +37,6 @@ async def _visible_run_ids(db: AsyncSession, runs_by_id: Mapping[str, AgentRun],
         return set()
     agent_access_cache: dict[tuple[int, int | None], bool] = {}
     visible: set[str] = set()
-    guards = iter_run_access_guards()
     for rid, owner_run in runs_by_id.items():
         if owner_run is None or owner_run.is_deleted:
             continue
@@ -53,14 +46,7 @@ async def _visible_run_ids(db: AsyncSession, runs_by_id: Mapping[str, AgentRun],
         if allowed is None:
             allowed = await can_access_run_agent(db, owner_run.agent_id, effective_actor)
             agent_access_cache[cache_key] = allowed
-        if not allowed:
-            continue
-        guard_ok = True
-        for guard in guards:
-            if not await guard(db, owner_run, effective_actor):
-                guard_ok = False
-                break
-        if guard_ok:
+        if allowed:
             visible.add(rid)
     return visible
 
@@ -159,9 +145,7 @@ def safe_input_filename(raw_name: str, used: set[str]) -> str:
 
 
 async def session_file_run_scope(db: AsyncSession, run: AgentRun):
-    for guard in iter_run_access_guards():
-        if not await guard(db, run, run.owner_id):
-            raise ValueError("交付资料的访问权限已变化")
+    del db
     if run.session_id is not None:
         return and_(AgentRun.session_id == run.session_id, AgentRun.is_deleted == 0)
     return and_(AgentRun.id == run.id, AgentRun.is_deleted == 0)

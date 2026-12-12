@@ -51,18 +51,6 @@ class LeaseMonitorError(Exception):
     pass
 
 
-class ModelCallBudgetExceeded(Exception):
-    pass
-
-
-class TokenBudgetExceeded(Exception):
-    pass
-
-
-class ToolCallBudgetExceeded(Exception):
-    pass
-
-
 async def get_event_seq(db: AsyncSession, run_id: str) -> int:
     latest = await db.scalar(select(AgentRunEventSequence.latest_seq).where(AgentRunEventSequence.run_id == run_id))
     return int(latest) if latest is not None else 0
@@ -144,9 +132,6 @@ async def create_run(
     model_timeout_seconds: int | None | EllipsisType = ...,
     tool_timeout_seconds: int | None = None,
     max_queue_wait_seconds: int | None = None,
-    max_model_calls: int | None = None,
-    max_total_tokens: int | None = None,
-    max_tool_calls: int | None = None,
     require_mcp_approval: bool = False,
     automation_id: str | None = None,
     automation_approval_policy: str | None = None,
@@ -190,12 +175,6 @@ async def create_run(
         agent_max_output_tokens = active_run.agent_default_max_output_tokens
     if max_queue_wait_seconds is not None and not 1 <= max_queue_wait_seconds <= 86400:
         raise ValueError("排队等待秒数必须在 1 到 86400 之间")
-    if max_model_calls is not None and not 1 <= max_model_calls <= 2000:
-        raise ValueError("模型调用次数上限必须在 1 到 2000 之间")
-    if max_total_tokens is not None and not 1 <= max_total_tokens <= 10_000_000:
-        raise ValueError("总 Token 上限必须在 1 到 10000000 之间")
-    if max_tool_calls is not None and not 1 <= max_tool_calls <= 2000:
-        raise ValueError("工具调用次数上限必须在 1 到 2000 之间")
     if request_key is not None:
         existing = await db.scalar(select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.request_key == request_key))
         if existing is not None:
@@ -216,9 +195,6 @@ async def create_run(
                 or existing.model_timeout_seconds != model_timeout_seconds
                 or existing.tool_timeout_seconds != tool_timeout_seconds
                 or existing.max_queue_wait_seconds != max_queue_wait_seconds
-                or existing.max_model_calls != max_model_calls
-                or existing.max_total_tokens != max_total_tokens
-                or existing.max_tool_calls != max_tool_calls
                 or existing.require_mcp_approval != require_mcp_approval
                 or thread_id is not None
                 and existing.thread_id != thread_id
@@ -294,11 +270,8 @@ async def create_run(
         create_time=now,
         state=RunState.QUEUED,
         version=0,
-        max_model_calls=max_model_calls,
         model_call_count=0,
-        max_total_tokens=max_total_tokens,
         reported_total_tokens=0,
-        max_tool_calls=max_tool_calls,
         require_mcp_approval=require_mcp_approval,
         tool_call_count=0,
         automation_id=automation_id,
@@ -314,92 +287,36 @@ async def create_run(
     return run
 
 
-async def reserve_model_call(db: AsyncSession, run_id: str, lease_token: str) -> None:
+async def record_run_usage(
+    db: AsyncSession,
+    run_id: str,
+    lease_token: str,
+    *,
+    model_calls_delta: int = 0,
+    tool_calls_delta: int = 0,
+    total_tokens_delta: int = 0,
+) -> None:
+    """在步骤快照或终态落盘同一事务内轻量累加只读统计计数（零按调用数据库锁）。"""
+    if model_calls_delta <= 0 and tool_calls_delta <= 0 and total_tokens_delta <= 0:
+        return
     now = shanghai_now(naive=True)
-    statement = (
+    values: dict = {}
+    if model_calls_delta > 0:
+        values["model_call_count"] = AgentRun.model_call_count + model_calls_delta
+    if tool_calls_delta > 0:
+        values["tool_call_count"] = AgentRun.tool_call_count + tool_calls_delta
+    if total_tokens_delta > 0:
+        values["reported_total_tokens"] = AgentRun.reported_total_tokens + total_tokens_delta
+    await db.execute(
         update(AgentRun)
         .where(
             AgentRun.id == run_id,
-            AgentRun.state == RunState.RUNNING,
             AgentRun.lease_token == lease_token,
             AgentRun.lease_expires_at > now,
-            or_(AgentRun.max_model_calls.is_(None), AgentRun.model_call_count < AgentRun.max_model_calls),
-            or_(AgentRun.max_total_tokens.is_(None), AgentRun.reported_total_tokens < AgentRun.max_total_tokens),
         )
-        .values(model_call_count=AgentRun.model_call_count + 1)
+        .values(**values)
+        .execution_options(synchronize_session=False)
     )
-    result = await db.execute(statement.execution_options(synchronize_session=False))
-    if result.rowcount == 1:
-        return
-    run = await db.get(AgentRun, run_id)
-    if (
-        run is not None
-        and run.state == RunState.RUNNING
-        and run.lease_token == lease_token
-        and run.lease_expires_at is not None
-        and run.lease_expires_at > now
-        and run.max_total_tokens is not None
-        and run.reported_total_tokens >= run.max_total_tokens
-    ):
-        raise TokenBudgetExceeded("总 Token 用量已达上限")
-    if (
-        run is not None
-        and run.state == RunState.RUNNING
-        and run.lease_token == lease_token
-        and run.lease_expires_at is not None
-        and run.lease_expires_at > now
-        and run.max_model_calls is not None
-        and run.model_call_count >= run.max_model_calls
-    ):
-        raise ModelCallBudgetExceeded("模型调用次数已达上限")
-    raise RunConflictError("执行器租约已失效")
-
-
-async def record_model_tokens(db: AsyncSession, run_id: str, lease_token: str, tokens: int) -> bool:
-    if type(tokens) is not int or tokens < 0:
-        raise ValueError("无效的上游 Token 用量")
-    now = shanghai_now(naive=True)
-    statement = (
-        update(AgentRun)
-        .where(AgentRun.id == run_id, AgentRun.state == RunState.RUNNING, AgentRun.lease_token == lease_token, AgentRun.lease_expires_at > now)
-        .values(reported_total_tokens=AgentRun.reported_total_tokens + tokens)
-    )
-    result = await db.execute(statement.execution_options(synchronize_session=False))
-    if result.rowcount != 1:
-        raise RunConflictError("执行器租约已失效")
-    run = await db.get(AgentRun, run_id)
-    await db.refresh(run)
-    return run.max_total_tokens is not None and run.reported_total_tokens > run.max_total_tokens
-
-
-async def reserve_tool_call(db: AsyncSession, run_id: str, lease_token: str) -> None:
-    now = shanghai_now(naive=True)
-    statement = (
-        update(AgentRun)
-        .where(
-            AgentRun.id == run_id,
-            AgentRun.state == RunState.RUNNING,
-            AgentRun.lease_token == lease_token,
-            AgentRun.lease_expires_at > now,
-            or_(AgentRun.max_tool_calls.is_(None), AgentRun.tool_call_count < AgentRun.max_tool_calls),
-        )
-        .values(tool_call_count=AgentRun.tool_call_count + 1)
-    )
-    result = await db.execute(statement.execution_options(synchronize_session=False))
-    if result.rowcount == 1:
-        return
-    run = await db.get(AgentRun, run_id)
-    if (
-        run is not None
-        and run.state == RunState.RUNNING
-        and run.lease_token == lease_token
-        and run.lease_expires_at is not None
-        and run.lease_expires_at > now
-        and run.max_tool_calls is not None
-        and run.tool_call_count >= run.max_tool_calls
-    ):
-        raise ToolCallBudgetExceeded("工具调用次数已达上限")
-    raise RunConflictError("执行器租约已失效")
 
 
 async def get_owned_run(db: AsyncSession, run_id: str, owner_id: int) -> AgentRun:

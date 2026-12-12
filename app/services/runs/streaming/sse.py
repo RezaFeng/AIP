@@ -15,8 +15,7 @@ from app.models.auth import Admin, AuthSession
 from app.models.run import AgentRun, RunInterrupt
 from app.schemas.run import RunOut
 from app.services.agents.access import can_access_run_agent
-from app.services.runs.events import replay_ag_ui_events
-from app.services.runs.hooks import iter_run_access_guards
+from app.services.runs.events import replay_ag_ui_events, replay_published_artifact_events
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     RunNotFoundError,
@@ -30,12 +29,7 @@ from app.services.runs.streaming.bus import LiveStreamSubscription, current_stre
 
 
 async def can_read_run(db: AsyncSession, run: AgentRun, actor_id: int) -> bool:
-    if not await can_access_run_agent(db, run.agent_id, actor_id):
-        return False
-    for guard in iter_run_access_guards():
-        if not await guard(db, run, actor_id):
-            return False
-    return True
+    return await can_access_run_agent(db, run.agent_id, actor_id)
 
 
 async def get_authorized_run(db: AsyncSession, run_id: str, owner_id: int) -> AgentRun:
@@ -77,7 +71,13 @@ class RunStreamTracker:
     cursor: int
     last_state: str | None = None
     last_interrupt_kind: str | None = None
+    last_task_rev: int | None = None
+    seen_resource_seq: int = 0
     terminal_drained: bool = False
+
+
+def _task_list_revision(run: AgentRun) -> int | None:
+    return int(run.task_list.get("revision") or 0) if isinstance(run.task_list, dict) else None
 
 
 async def sync_tracker_events(
@@ -86,9 +86,10 @@ async def sync_tracker_events(
     run: AgentRun,
     *,
     latest_seq: int | None = None,
-) -> tuple[list[dict], bool]:
-    """从 AgentRunEvent 增量重放游标之后的标准 AG-UI 1.0 事件帧（零投影、零切片）。"""
+) -> tuple[list[dict], list[str], bool]:
+    """从 AgentRunEvent 增量重放游标之后的标准 AG-UI 1.0 事件帧及已发布产物通知。"""
     frames: list[dict] = []
+    published_artifact_ids: list[str] = []
     had_activity = False
     resolved_seq = latest_seq if latest_seq is not None else await get_event_seq(db, tracker.run_id)
     if resolved_seq > tracker.cursor:
@@ -103,11 +104,19 @@ async def sync_tracker_events(
                     frames.append({"sequence": row.sequence, "event": row.details})
             if len(rows) < 200:
                 break
+    if resolved_seq > tracker.seen_resource_seq:
+        art_rows = await replay_published_artifact_events(db, tracker.run_id, after=tracker.seen_resource_seq)
+        for art_row in art_rows:
+            tracker.seen_resource_seq = art_row.sequence
+            if art_row.artifact_id:
+                published_artifact_ids.append(art_row.artifact_id)
+                had_activity = True
+        tracker.seen_resource_seq = max(tracker.seen_resource_seq, resolved_seq)
     if run.state in TERMINAL_STATES:
         latest_after = await get_event_seq(db, tracker.run_id)
         if resolved_seq >= latest_after:
             tracker.terminal_drained = True
-    return frames, had_activity
+    return frames, published_artifact_ids, had_activity
 
 
 def _is_delegation_interrupt_finish(event: dict) -> bool:
@@ -122,20 +131,20 @@ def _is_delegation_interrupt_finish(event: dict) -> bool:
     )
 
 
-async def _pending_interrupt_kinds(db: AsyncSession, run_ids: list[str]) -> dict[str, str]:
+async def _pending_interrupt_meta(db: AsyncSession, run_ids: list[str]) -> dict[str, tuple[str, str]]:
     if not run_ids:
         return {}
     rows = (
         await db.execute(
-            select(RunInterrupt.run_id, RunInterrupt.kind)
+            select(RunInterrupt.run_id, RunInterrupt.id, RunInterrupt.kind)
             .where(RunInterrupt.run_id.in_(run_ids), RunInterrupt.state == InterruptState.PENDING)
             .order_by(RunInterrupt.id.desc())
         )
     ).all()
-    kinds: dict[str, str] = {}
-    for rid, kind in rows:
-        kinds.setdefault(rid, kind)
-    return kinds
+    meta: dict[str, tuple[str, str]] = {}
+    for rid, iid, kind in rows:
+        meta.setdefault(rid, (iid, kind))
+    return meta
 
 
 def _drain_live_frames(tracker: RunStreamTracker, incoming: list[dict]) -> tuple[list[dict], bool]:
@@ -178,7 +187,7 @@ async def build_run_stream(
     if after > current_seq:
         raise CustomException(status_code=400, custom_code=10006, detail="AG-UI 游标超过当前运行事件数")
 
-    tracker = RunStreamTracker(run_id=run_id, cursor=after)
+    tracker = RunStreamTracker(run_id=run_id, cursor=after, seen_resource_seq=after)
     session_id = request.state.auth_session_id
     token_version = request.state.auth_token_version
     token_expires_at = request.state.auth_token_expires_at
@@ -254,12 +263,41 @@ async def build_run_stream(
                         child_runs = await list_child_runs(db, run_id, owner_id) if multiplex_children else []
                         all_ids = [run_id, *(c.id for c in child_runs if c.id not in completed_child_ids)]
                         seqs = await get_event_seqs(db, all_ids)
-                        interrupted_cids = [c.id for c in child_runs if c.state == RunState.INTERRUPTED and c.id not in completed_child_ids]
-                        interrupt_kinds = await _pending_interrupt_kinds(db, interrupted_cids)
+                        interrupted_ids = [
+                            *([] if current_run.state != RunState.INTERRUPTED else [run_id]),
+                            *(c.id for c in child_runs if c.state == RunState.INTERRUPTED and c.id not in completed_child_ids),
+                        ]
+                        interrupt_meta = await _pending_interrupt_meta(db, interrupted_ids)
 
-                        pg_frames, pg_activity = await sync_tracker_events(db, tracker, current_run, latest_seq=seqs.get(run_id, 0))
+                        main_iid, main_kind = interrupt_meta.get(run_id, (None, None))
+                        main_task_rev = _task_list_revision(current_run)
+                        if (
+                            tracker.last_state != current_run.state
+                            or tracker.last_interrupt_kind != main_kind
+                            or tracker.last_task_rev != main_task_rev
+                        ):
+                            outgoing.append(
+                                (
+                                    "y-point.run-state",
+                                    RunOut.from_run(
+                                        current_run,
+                                        seqs.get(run_id, 0),
+                                        interrupt_kind=main_kind,
+                                        pending_interrupt_id=main_iid,
+                                    ).model_dump(mode="json"),
+                                )
+                            )
+                            tracker.last_state, tracker.last_interrupt_kind, tracker.last_task_rev = (
+                                current_run.state,
+                                main_kind,
+                                main_task_rev,
+                            )
+                            had_activity = True
+
+                        pg_frames, pg_artifacts, pg_activity = await sync_tracker_events(db, tracker, current_run, latest_seq=seqs.get(run_id, 0))
                         had_activity = had_activity or pg_activity
                         outgoing.extend(("protocol", frame) for frame in pg_frames)
+                        outgoing.extend(("y-point.resource", {"artifactId": aid}) for aid in pg_artifacts)
 
                         for child in child_runs if multiplex_children else ():
                             cid = child.id
@@ -279,21 +317,37 @@ async def build_run_stream(
                                     c_key = run_stream_key(cid)
                                     c_tail = await current_stream_tail(c_key, redis_enabled=redis_enabled)
                                     await subscription.add_stream(c_key, last_id=c_tail)
-                            c_kind = interrupt_kinds.get(cid)
-                            if ctracker.last_state != child.state or ctracker.last_interrupt_kind != c_kind:
+                            c_iid, c_kind = interrupt_meta.get(cid, (None, None))
+                            c_task_rev = _task_list_revision(child)
+                            if (
+                                ctracker.last_state != child.state
+                                or ctracker.last_interrupt_kind != c_kind
+                                or ctracker.last_task_rev != c_task_rev
+                            ):
                                 outgoing.append(
                                     (
                                         "y-point.subagent-state",
-                                        RunOut.from_run(child, seqs.get(cid, 0), interrupt_kind=c_kind).model_dump(mode="json"),
+                                        RunOut.from_run(
+                                            child,
+                                            seqs.get(cid, 0),
+                                            interrupt_kind=c_kind,
+                                            pending_interrupt_id=c_iid,
+                                        ).model_dump(mode="json"),
                                     )
                                 )
-                                ctracker.last_state, ctracker.last_interrupt_kind, had_activity = child.state, c_kind, True
-                            c_frames, c_activity = await sync_tracker_events(db, ctracker, child, latest_seq=seqs.get(cid, 0))
+                                ctracker.last_state, ctracker.last_interrupt_kind, ctracker.last_task_rev, had_activity = (
+                                    child.state,
+                                    c_kind,
+                                    c_task_rev,
+                                    True,
+                                )
+                            c_frames, c_artifacts, c_activity = await sync_tracker_events(db, ctracker, child, latest_seq=seqs.get(cid, 0))
                             had_activity = had_activity or c_activity
                             outgoing.extend(
                                 ("y-point.subagent-frame", {"runId": cid, "sequence": f["sequence"], "event": f["event"]})
                                 for f in c_frames
                             )
+                            outgoing.extend(("y-point.subagent-resource", {"runId": cid, "artifactId": aid}) for aid in c_artifacts)
                             if child.state in TERMINAL_STATES and ctracker.terminal_drained:
                                 child_trackers.pop(cid, None)
                                 child_live_frames.pop(cid, None)
@@ -337,7 +391,9 @@ async def build_run_stream(
                     await db.rollback()
                     if need_pg_sync:
                         continue
-                    stream_items = await subscription.read(timeout=min(1.0, max(0.05, 10.0 - (now - last_heartbeat)), max(0.05, 60.0 - (now - last_activity))))
+                    stream_items = await subscription.read(
+                        timeout=min(1.0, max(0.05, 10.0 - (now - last_heartbeat)), max(0.05, 60.0 - (now - last_activity)))
+                    )
                     if not stream_items:
                         if time.monotonic() - last_pg_poll_at >= 2.0:
                             need_pg_sync = True

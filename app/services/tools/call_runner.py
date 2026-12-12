@@ -18,7 +18,7 @@ from app.core.enums.tool import ToolEffect, ToolFeedbackFailure
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.agents.access import can_access_run_agent
-from app.services.runs.lifecycle import RunConflictError, reserve_tool_call
+from app.services.runs.lifecycle import RunConflictError
 from app.services.tools.approval import revoke_session_tool_grant
 from app.services.tools.execution import (
     RemoteCallTimeoutError,
@@ -99,22 +99,6 @@ def tool_error_content(exc: Exception, failure_code: RunCallFailure) -> str:
         },
         ensure_ascii=False,
     )
-
-
-async def record_deferred_tool_completed(
-    *,
-    sessions: async_sessionmaker[AsyncSession],
-    run_id: str,
-    lease_token: str,
-    call_id: str,
-    tool_name: str,
-    content: Any,
-    spec: ToolSpec | None = None,
-    task_id: str | None = None,
-    settings: AppSettings | None = None,
-) -> None:
-    """延迟工具完成结果已由 AG-UI TOOL_CALL_RESULT 单一路径承载，不再双写旧 TOOL_COMPLETED 事件。"""
-    del sessions, run_id, lease_token, call_id, tool_name, content, spec, task_id, settings
 
 
 async def run_governed_tool_call(
@@ -279,8 +263,6 @@ async def _execute_governed_call(
             if auth.call_timeout is not None:
                 call_timeout = auth.call_timeout
             verified_snapshot = auth.verified_snapshot
-        if not control_plane and (spec is None or spec.consumes_tool_budget):
-            await reserve_tool_call(db, run_id, lease_token)
 
     try:
         if args_error is not None:

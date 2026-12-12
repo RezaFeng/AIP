@@ -153,19 +153,6 @@ class InterruptOut(BaseModel):
     created_at: UtcDatetime | None = Field(default=None, validation_alias="create_time", description="中断创建时间（UTC）", examples=["2026-10-22T14:00:00Z"])
 
 
-class AgUiCapabilitiesOut(BaseModel):
-    """AG-UI 1.0 协议能力声明。"""
-
-    model_config = ConfigDict(extra="allow")
-
-    protocolVersion: str = Field(default="1.0", description="AG-UI 协议版本", examples=["1.0"])
-    transport: dict[str, Any] = Field(default_factory=dict, description="传输层能力声明", examples=[{"streaming": True}])
-    tools: dict[str, Any] = Field(default_factory=dict, description="工具调用能力声明", examples=[{"supported": True}])
-    reasoning: dict[str, Any] = Field(default_factory=dict, description="思考流能力声明", examples=[{"supported": True}])
-    humanInTheLoop: dict[str, Any] = Field(default_factory=dict, description="人工中断能力声明", examples=[{"supported": True}])
-    custom: dict[str, Any] = Field(default_factory=dict, description="Y-Point 扩展能力声明", examples=[{}])
-
-
 class RunStepOut(BaseModel):
     """单次运行的步骤快照摘要。"""
 

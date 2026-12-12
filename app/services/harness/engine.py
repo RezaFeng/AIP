@@ -13,8 +13,10 @@ from pydantic_ai.exceptions import (
     ModelTimeoutError,
     OutputTokenLimitExceeded,
 )
-from pydantic_ai.messages import BinaryContent, ImageUrl, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
+from pydantic_ai.messages import BinaryContent, ImageUrl, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models import Model
+from pydantic_ai_harness import Planning
+from pydantic_ai_harness.detect_loops import LoopDetectedError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -44,24 +46,17 @@ from app.services.harness.context import (
     ModelExecutionTimeout,
     ModelProviderTimeout,
     RuntimeRunConfig,
-    SummaryModelError,
     build_user_prompt_content,
     load_latest_thread_snapshot,
     load_step_snapshot,
     persist_closed_interrupted_snapshot,
     save_step_snapshot,
-    summarize_history,
 )
 from app.services.harness.loop import (
-    DoomLoopDetectedError,
     HarnessDeps,
     LoopOutcome,
     ModelOutputLimitExceeded,
     StepLimitExceededError,
-    TokenUsageUnavailableError,
-    account_model_response,
-    build_model_call_reserver,
-    check_model_output,
     run_harness_loop,
 )
 from app.services.harness.prompts import UntrustedDocument, build_untrusted_context_message
@@ -80,7 +75,6 @@ from app.services.providers.gateway import RequestContext, build_chat_model
 from app.services.runs.events import persist_run_task_list
 from app.services.runs.hooks import (
     RunContextUnavailableError,
-    iter_run_access_guards,
     iter_run_completion_guards,
     iter_run_context_providers,
     new_trace_id,
@@ -90,11 +84,8 @@ from app.services.runs.interrupts import get_interrupt_handler, persist_interrup
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     LeaseMonitorError,
-    ModelCallBudgetExceeded,
     PostCommitSignals,
     RunConflictError,
-    TokenBudgetExceeded,
-    ToolCallBudgetExceeded,
     acknowledge_cancel,
     claim_run,
     complete_run,
@@ -108,7 +99,8 @@ from app.services.runs.lifecycle import (
 from app.services.runs.streaming.ag_ui import AGUIEventBridge
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.tools.approval import allowed_session_tools
-from app.services.tools.assembly import resolve_run_toolset
+from app.services.tools.assembly import RunPlanStore, resolve_run_toolset
+from app.services.tools.builtin.workspace import publish_workspace_output_deliverables
 from app.services.tools.call_runner import ToolExecutionTimeoutError
 from app.services.tools.execution import ToolCapacityError, ToolExecutionError
 from app.services.tools.registry import ResolvedToolset, RunSessionCloseAware, ToolResolver, ToolSpec
@@ -171,7 +163,7 @@ class RunExecutionContext:
         return self.resolved_toolset.tool_specs
 
     def publish_text_live(self) -> bool:
-        return self.run.max_total_tokens is None
+        return True
 
     def current_partial_text(self) -> str:
         bridge: AGUIEventBridge | None = self.active_deps.active_bridge if self.active_deps is not None else None
@@ -194,14 +186,9 @@ class _ExceptionPolicy:
 
 EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
     _ExceptionPolicy((ProviderContextOverflowError, ModelContextWindowExceededError), RunModelFailureReason.CONTEXT),
-    _ExceptionPolicy(ModelCallBudgetExceeded, "model_call_budget_exceeded"),
     _ExceptionPolicy((ModelOutputLimitExceeded, OutputTokenLimitExceeded), RunModelFailureReason.OUTPUT_LIMIT),
     _ExceptionPolicy(StepLimitExceededError, RunRuntimeFailureReason.GRAPH_STEP_LIMIT),
-    _ExceptionPolicy(DoomLoopDetectedError, RunRuntimeFailureReason.DOOM_LOOP),
-    _ExceptionPolicy(SummaryModelError, RunModelFailureReason.SUMMARY),
-    _ExceptionPolicy(TokenBudgetExceeded, "token_budget_exceeded"),
-    _ExceptionPolicy(TokenUsageUnavailableError, "token_usage_unavailable"),
-    _ExceptionPolicy(ToolCallBudgetExceeded, "tool_call_budget_exceeded"),
+    _ExceptionPolicy(LoopDetectedError, RunRuntimeFailureReason.DOOM_LOOP),
     _ExceptionPolicy(ToolCapacityError, RunRuntimeFailureReason.TOOL_CAPACITY),
     _ExceptionPolicy(ToolExecutionError, RunRuntimeFailureReason.TOOL),
     _ExceptionPolicy(ToolExecutionTimeoutError, RunTimeoutReason.TOOL),
@@ -381,9 +368,6 @@ async def prepare_run_context(
                     return await fail_run(db, run_id, lease_token, "attachment_unavailable")
                 context_contributions = []
                 try:
-                    for guard in iter_run_access_guards():
-                        if not await guard(db, run, run.owner_id):
-                            return await fail_run(db, run_id, lease_token, RunRuntimeFailureReason.DELEGATION_UNAVAILABLE)
                     for provider in iter_run_context_providers():
                         context_contributions.extend(await provider(db, run, catalog_model=catalog_model, resume=resume))
                 except RunContextUnavailableError as exc:
@@ -561,7 +545,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
 
     base_state = HarnessState.from_snapshot(snapshot) if snapshot is not None else HarnessState()
     parent_checkpoint_id = snapshot.id if snapshot is not None else None
-    prior_task_list = (prior_run.task_list or base_state.task_list) if prior_run is not None else base_state.task_list
+    prior_task_list = prior_run.task_list if prior_run is not None else None
     prior_state = prior_run.state if prior_run is not None else RunState.COMPLETED
     inherited_task_list = prepare_inherited_task_list(prior_task_list, prior_state)
     if inherited_task_list is not None:
@@ -571,15 +555,14 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
             async with ctx.sessions.begin() as db:
                 await persist_run_task_list(db, ctx.run_id, ctx.lease_token, inherited_task_list)
             await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
+        for cap in ctx.resolved_toolset.capabilities:
+            if isinstance(cap, Planning) and isinstance(cap.store, RunPlanStore):
+                cap.store.hydrate_snapshot(inherited_task_list)
 
     base_state.messages.extend(ctx.context_messages)
     base_state.messages.append(ModelRequest(parts=[UserPromptPart(content=ctx.input_content)]))
     base_state.active_skill_state = {"run_id": ctx.run_id, "allowed_tools": None}
-    base_state.task_list = inherited_task_list
-    base_state.steps_since_task_update = 0
     base_state.completion_guard_retries = 0
-    base_state.recent_tool_signatures = []
-    base_state.stall_strikes = 0
     ctx.active_state, ctx.last_checkpoint_id, ctx.last_step_index = base_state, parent_checkpoint_id, 0
     return PreparedExecution(state=base_state, parent_checkpoint_id=parent_checkpoint_id, step_index=0, resume_interrupt=None)
 
@@ -689,7 +672,6 @@ async def run_loop(
     ctx: RunExecutionContext,
     prepared: PreparedExecution,
     *,
-    summarizer: Callable[[list[ModelMessage]], Awaitable[str]] | None = None,
     completion_guard: Callable[[], Awaitable[str | None]] | None = None,
     lease_watcher: LeaseWatcher | None = None,
 ) -> LoopOutcome | AgentRun:
@@ -718,10 +700,9 @@ async def run_loop(
         settings=ctx.settings,
         tool_timeout_seconds=ctx.run.tool_timeout_seconds,
         model_timeout_seconds=ctx.run.model_timeout_seconds,
-        max_total_tokens=ctx.run.max_total_tokens,
+        summary_model=ctx.summary_model,
         ag_ui_thread_id=ctx.run.session_id or ctx.run.id,
         protocol_run_id=protocol_run_id,
-        summarizer=summarizer,
         completion_guard=completion_guard,
         on_checkpoint=_on_checkpoint,
     )
@@ -800,6 +781,17 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             step_index=outcome.step_index,
             metadata=ctx.runtime_config.snapshot_metadata(),
         )
+    # 在完成运行及释放沙箱前自动将 /workspace/output/ 下的交付物发布为 READY Artifact
+    published = await publish_workspace_output_deliverables(
+        ctx.sessions,
+        ctx.run,
+        ctx.lease_token,
+        ctx.resolved_toolset.capabilities,
+        settings=ctx.settings,
+    )
+    if published:
+        await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
+
     final_result: AgentRun | None = None
     signals = PostCommitSignals()
     async with ctx.sessions.begin() as db:
@@ -865,25 +857,6 @@ async def execute_text_run(
     if isinstance(ctx, AgentRun):
         return ctx
     try:
-        async def summarize_step_history(messages: list[ModelMessage]) -> str:
-            on_start = build_model_call_reserver(ctx.run_id, ctx.lease_token)
-
-            async def on_summary_response(response: ModelResponse) -> None:
-                await account_model_response(response, ctx.sessions, ctx.run_id, ctx.lease_token, ctx.run.max_total_tokens)
-                check_model_output(response)
-
-            return await summarize_history(
-                model=ctx.summary_model or ctx.model,
-                sessions=ctx.sessions,
-                run_id=ctx.run_id,
-                model_timeout_seconds=ctx.run.model_timeout_seconds,
-                max_retries=ctx.settings.run.model_retry_max_attempts,
-                retry_delay_seconds=ctx.settings.run.model_retry_delay_seconds,
-                messages=messages,
-                on_attempt_start=on_start,
-                on_response=on_summary_response,
-            )
-
         completion_guards = iter_run_completion_guards()
 
         async def check_completion_guards() -> str | None:
@@ -902,7 +875,6 @@ async def execute_text_run(
         outcome = await run_loop(
             ctx,
             prepared,
-            summarizer=summarize_step_history,
             completion_guard=check_completion_guards if completion_guards else None,
             lease_watcher=lease_watcher,
         )

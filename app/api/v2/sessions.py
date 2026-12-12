@@ -12,8 +12,6 @@ from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.agent_session import (
     SessionApprovalPolicyOut,
-    SessionAttachmentCheckIn,
-    SessionAttachmentValidateOut,
     SessionCreateIn,
     SessionFileOut,
     SessionMessagesPageOut,
@@ -42,7 +40,6 @@ from app.services.sessions.service import (
     revoke_agent_session_grants,
     serialize_session_out,
     update_agent_session,
-    validate_session_attachments,
 )
 from app.services.tools.approval import session_policy_output
 
@@ -259,23 +256,6 @@ async def submit_session_subagent_run_route(
         return result
     set_etag(response, result.version)
     return result
-
-
-@router.post("/{session_id}/attachments/validate", response_model=SessionAttachmentValidateOut, summary="按会话生效模型校验本轮附件配额")
-async def validate_session_attachments_route(
-    session_id: str,
-    body: SessionAttachmentCheckIn,
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> SessionAttachmentValidateOut:
-    return await validate_session_attachments(
-        db,
-        session_id,
-        actor.id,
-        artifact_ids=body.artifact_ids,
-        context_artifact_ids=body.context_artifact_ids,
-        artifact_settings=get_config().to_artifact_settings(),
-    )
 
 
 @router.get("/{session_id}/approval-grants", response_model=SessionApprovalPolicyOut, summary="查看会话级免审批工具授权策略")

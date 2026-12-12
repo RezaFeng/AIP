@@ -2,15 +2,13 @@
 """统一对话会话、原生提交与消息游标分页接口契约（v2）。"""
 
 from typing import Annotated, Any
-from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, model_validator
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactVisibility
 from app.core.enums.common import MessageRole
-from app.core.enums.model import ModelCapability
-from app.core.enums.run import InterruptKind, RunExecutionMode, RunState, RunTriggerSource, SessionModelReason
+from app.core.enums.run import InterruptKind, RunExecutionMode, RunState, RunTriggerSource
 from app.core.enums.tool import SessionApprovalMode
 from app.core.http import UtcDatetime
 from app.schemas.artifact import ArtifactId, ArtifactReferenceOut, GeneratedArtifactReferenceOut
@@ -25,12 +23,6 @@ class SessionCreateIn(BaseModel):
 
     model_id: PositiveId | None = Field(default=None, description="对话初始模型 ID；省略时跟随平台默认主控智能体或平台默认模型", examples=[1, None])
     title: SessionTitle = Field(default="新对话", description="会话标题", examples=["产品需求讨论"])
-
-
-class SessionBranchIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    branch_id: UUID = Field(description="分支会话 UUID", examples=["550e8400-e29b-41d4-a716-446655440000"])
 
 
 class SessionUpdateIn(BaseModel):
@@ -72,27 +64,6 @@ class SessionOut(BaseModel):
     approval_policy: SessionApprovalPolicyOut = Field(default_factory=SessionApprovalPolicyOut, description="当前会话 MCP 放行策略", examples=[{}])
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-10-26T14:00:00Z"])
     updated_at: UtcDatetime = Field(validation_alias="update_time", description="更新时间（UTC）", examples=["2026-10-26T14:00:00Z"])
-
-
-class SessionAgentOptionOut(BaseModel):
-    id: int = Field(description="智能体 ID", examples=[1])
-    name: str = Field(description="智能体名称", examples=["财务助手"])
-    description: str | None = Field(default=None, description="智能体描述", examples=["负责财务合规审核"])
-    enabled: bool = Field(default=True, description="是否启用", examples=[True])
-    selectable: bool = Field(default=True, description="默认模型与供应商当前是否可执行", examples=[True])
-    reason: SessionModelReason | None = Field(default=None, description="不可选原因码", examples=[None])
-    notice: str | None = Field(default=None, description="不可选原因说明", examples=[None])
-
-
-class SessionModelOptionOut(BaseModel):
-    id: int = Field(description="模型 ID", examples=[1])
-    display_name: str = Field(description="模型名称", examples=["本地对话模型"])
-    provider_name: str = Field(description="供应商名称", examples=["本地 vLLM"])
-    verified_capabilities: list[ModelCapability] = Field(description="已验证的模型能力", examples=[["text", "tools"]])
-    context_window: int | None = Field(description="模型上下文窗口", examples=[32768])
-    selectable: bool = Field(description="是否满足当前对话的能力、窗口与预算要求", examples=[True])
-    reason: SessionModelReason | None = Field(default=None, description="不可选原因码", examples=[None])
-    notice: str | None = Field(default=None, description="不可选原因说明", examples=[None])
 
 
 class SessionPageOut(BaseModel):
@@ -317,27 +288,6 @@ class SessionMessagesPageOut(BaseModel):
     inherited_message_count: int = Field(default=0, ge=0, description="从父会话继承的历史消息条数", examples=[0])
     session_version: int = Field(ge=1, description="当前会话版本号", examples=[1])
     approval_policy: SessionApprovalPolicyOut = Field(default_factory=SessionApprovalPolicyOut, description="当前会话 MCP 放行策略", examples=[{}])
-
-
-class SessionAttachmentCheckIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    artifact_ids: list[ArtifactId] = Field(max_length=5, description="已上传的消息附件 ID", examples=[[]])
-    context_artifact_ids: list[ArtifactId] = Field(max_length=5, description="进入模型上下文的附件 ID", examples=[[]])
-
-    @model_validator(mode="after")
-    def _validate_subset(self) -> "SessionAttachmentCheckIn":
-        if len(set(self.artifact_ids)) != len(self.artifact_ids):
-            raise ValueError("消息附件不可重复")
-        context_set = set(self.context_artifact_ids)
-        if len(context_set) != len(self.context_artifact_ids) or not context_set <= set(self.artifact_ids):
-            raise ValueError("上下文文件须属于消息附件且不可重复")
-        return self
-
-
-class SessionAttachmentValidateOut(BaseModel):
-    valid: bool = Field(description="附件是否满足当前会话模型上下文限制", examples=[True])
-    context_bytes: int = Field(ge=0, description="进入模型上下文的总字节数", examples=[1024])
 
 
 class SessionFileOut(BaseModel):

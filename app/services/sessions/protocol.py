@@ -1,36 +1,23 @@
-from uuid import UUID
-
-from ag_ui.core import AgentCapabilities, RunAgentInput
 from fastapi import Request
-
 from fastapi.responses import StreamingResponse
-from pydantic import ValidationError
-from sqlalchemy import String, cast, func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.run import (
-    AgUiConflictReason,
     InterruptKind,
     InterruptState,
     RunExecutionMode,
     RunState,
     RunTriggerSource,
-    SessionSubmissionReason,
 )
-from app.core.enums.tool import SessionApprovalScope
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import (
-    AgentRun,
-    AgentRunEventSequence,
-    AgentRunMessage,
-    RunInterrupt,
-)
+from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.models.session import AgentSession
 from app.schemas.agent_session import (
     SessionApprovalPolicyOut,
@@ -49,26 +36,14 @@ from app.schemas.run import RunOut
 from app.services.agents.access import can_access_run_agent
 from app.services.artifacts.context import load_message_artifacts, load_message_attachments
 from app.services.artifacts.store import list_session_files_overview
-from app.services.runs.interrupts import resolve_interrupt
-from app.services.runs.lifecycle import (
-    TERMINAL_STATES,
-    RunConflictError,
-    drain_run_notifications,
-    get_event_seq,
-    get_event_seqs,
-)
+from app.services.runs.lifecycle import TERMINAL_STATES, drain_run_notifications, get_event_seq, get_event_seqs
 from app.services.runs.queries import load_run_presentation
-from app.services.runs.streaming.ag_ui import ag_ui_messages_from_frames, load_ag_ui_frames
+from app.services.runs.streaming.ag_ui import load_ag_ui_frames
 from app.services.runs.streaming.bus import notify_run_event
-from app.services.runs.streaming.sse import build_run_stream, get_authorized_run
+from app.services.runs.streaming.sse import build_run_stream
 from app.services.sessions.delegation import compute_unseen_async_runs_for_main, create_user_subagent_run
 from app.services.sessions.execution import create_session_run
-from app.services.sessions.service import get_visible_session
 from app.services.tools.approval import session_policy_output
-
-
-def protocol_conflict(detail: str, *, reason: str = AgUiConflictReason.PROTOCOL_INPUT) -> CustomException:
-    return CustomException(status_code=409, custom_code=10005, detail=detail, data={"reason": reason})
 
 
 async def inherited_messages(db: AsyncSession, session_id: str, owner_id: int) -> list[dict]:
@@ -80,73 +55,6 @@ async def inherited_messages(db: AsyncSession, session_id: str, owner_id: int) -
         )
     )
     return list(messages or [])
-
-
-async def public_history(
-    db: AsyncSession,
-    session_id: str,
-    owner_id: int,
-    *,
-    through_message_id: int | None = None,
-    event_through: tuple[str, int] | None = None,
-    prefix: list[dict] | None = None,
-) -> list[dict]:
-    """基于已持久化的标准 AG-UI 1.0 事件流重建会话顶层主运行公开消息历史。"""
-    history = list(prefix) if prefix is not None else await inherited_messages(db, session_id, owner_id)
-    query = (
-        select(AgentRunMessage, AgentRun, AgentRunEventSequence.latest_seq)
-        .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
-        .outerjoin(AgentRunEventSequence, AgentRunEventSequence.run_id == AgentRun.id)
-        .where(
-            AgentRun.session_id == session_id,
-            AgentRun.owner_id == owner_id,
-            AgentRun.parent_run_id.is_(None),
-            AgentRun.is_deleted == 0,
-            AgentRunMessage.owner_id == owner_id,
-            AgentRunMessage.role == MessageRole.USER,
-        )
-        .order_by(AgentRunMessage.id)
-    )
-    if through_message_id is not None:
-        query = query.where(AgentRunMessage.id <= through_message_id)
-    for user_message, run, latest_seq in (await db.execute(query)).all():
-        history.append(
-            {
-                "id": user_message.ag_ui_message_id or str(user_message.id),
-                "role": "user",
-                "content": user_message.content,
-            }
-        )
-        run_seq = int(latest_seq) if latest_seq is not None else 0
-        through = event_through[1] if event_through and event_through[0] == run.id else run_seq
-        frames = await load_ag_ui_frames(db, run.id, through=through)
-        history.extend(ag_ui_messages_from_frames(frames))
-    return history
-
-
-async def public_message_id_exists(db: AsyncSession, session_id: str, owner_id: int, message_id: str) -> bool:
-    query = (
-        select(AgentRunMessage.id)
-        .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
-        .where(
-            AgentRun.session_id == session_id,
-            AgentRun.owner_id == owner_id,
-            AgentRun.parent_run_id.is_(None),
-            func.coalesce(AgentRunMessage.ag_ui_message_id, cast(AgentRunMessage.id, String)) == message_id,
-        )
-    )
-    if await db.scalar(query.limit(1)) is not None:
-        return True
-    if any(item["id"] == message_id for item in await inherited_messages(db, session_id, owner_id)):
-        return True
-    try:
-        identifier = UUID(message_id)
-    except ValueError:
-        return False
-    if identifier.version != 5 or str(identifier) != message_id:
-        return False
-    messages = await public_history(db, session_id, owner_id)
-    return any(message["id"] == message_id for message in messages)
 
 
 async def _load_subagents_by_parent(
@@ -808,251 +716,3 @@ async def submit_subagent_run(
         response.headers["X-Y-Point-After"] = "0"
         return response
     return RunOut.from_run(run, event_seq)
-
-
-async def load_ag_ui_thread_history(
-    db: AsyncSession,
-    session: AgentSession,
-    owner_id: int,
-    *,
-    before_message_id: int | None = None,
-    limit: int | None = None,
-    run_settings: RunRuntimeSettings | None = None,
-) -> dict:
-    prefix = await inherited_messages(db, session.id, owner_id) if session.source_run_id else []
-    messages = await public_history(db, session.id, owner_id, prefix=prefix)
-    details = await load_session_message_details(
-        db,
-        session.id,
-        owner_id,
-        before_message_id=before_message_id,
-        limit=limit,
-    )
-    if db.in_transaction():
-        await db.commit()
-    return {
-        "inheritedMessageCount": len(prefix),
-        "threadId": session.id,
-        "version": session.version,
-        "approvalPolicy": session_policy_output(session, run_settings=run_settings),
-        "messages": messages,
-        "messageDetails": details,
-    }
-
-
-def ag_ui_capabilities() -> dict:
-    data = AgentCapabilities.model_validate(
-        {
-            "protocolVersion": "1.0",
-            "humanInTheLoop": {
-                "supported": True,
-                "approvals": True,
-                "interrupts": True,
-                "approveWithEdits": False,
-            },
-            "transport": {
-                "streaming": True,
-                "websocket": False,
-                "resumable": True,
-            },
-            "reasoning": {
-                "supported": True,
-                "streaming": True,
-                "encrypted": False,
-            },
-            "tools": {
-                "supported": True,
-                "parallelCalls": True,
-                "clientProvided": False,
-            },
-            "custom": {
-                "yPoint": {
-                    "version": 2,
-                    "subagentMultiplex": True,
-                    "approvalScopes": list(SessionApprovalScope),
-                },
-            },
-        },
-    )
-    return data.model_dump(mode="json", by_alias=True, exclude_none=True)
-
-
-async def submit_ag_ui_input(
-    body: RunAgentInput,
-    request: Request,
-    actor: Admin,
-    db: AsyncSession,
-    *,
-    artifact_settings: ArtifactStorageSettings | None = None,
-    mcp_settings: McpSettings | None = None,
-    run_settings: RunRuntimeSettings | None = None,
-    redis_enabled: bool = False,
-) -> StreamingResponse:
-    if body.protocol_version not in (None, "1.0"):
-        raise protocol_conflict("当前只支持 AG-UI 1.0")
-    if not 1 <= len(body.run_id) <= 96 or body.parent_run_id or body.tools or body.context or body.state not in (None, {}):
-        raise protocol_conflict("当前入口不接受子运行、客户端工具、上下文或非空状态")
-    await get_visible_session(db, body.thread_id, actor.id)
-    if body.resume:
-        return await resume_ag_ui_interrupt(
-            body,
-            request,
-            actor,
-            db,
-            run_settings=run_settings,
-            redis_enabled=redis_enabled,
-        )
-    if not body.messages or body.messages[-1].role != MessageRole.USER or not isinstance(body.messages[-1].content, str):
-        raise protocol_conflict("消息必须以一条纯文本用户消息结尾")
-    request_key = f"ag-ui:{body.run_id}"
-    existing = await db.scalar(select(AgentRun).where(AgentRun.owner_id == actor.id, AgentRun.request_key == request_key))
-    if existing is not None and existing.session_id != body.thread_id:
-        raise protocol_conflict("runId 已用于另一会话", reason=SessionSubmissionReason.REQUEST_CONFLICT)
-    props = body.forwarded_props or {}
-    if not isinstance(props, dict) or set(props) - {
-        "model_id",
-        "expected_session_version",
-        "artifact_ids",
-        "context_artifact_ids",
-        "require_mcp_approval",
-        "skill_ids",
-        "mentioned_agent_ids",
-    }:
-        raise protocol_conflict("forwardedProps 仅接受预期模型、会话版本、附件、临时技能、指定智能体和 MCP 审批收紧选项")
-    try:
-        draft = SessionRunCreateIn(input_text=body.messages[-1].content, request_key=request_key, **props)
-    except ValidationError:
-        raise CustomException(status_code=400, custom_code=10006, detail="会话输入或附件选项无效") from None
-    message_id = body.messages[-1].id
-    if not 1 <= len(message_id) <= 128:
-        raise protocol_conflict("用户消息 ID 为空或过长", reason=AgUiConflictReason.MESSAGE_ID_CONFLICT)
-    duplicate_id = False if existing is not None else await public_message_id_exists(db, body.thread_id, actor.id, message_id)
-    if duplicate_id:
-        raise protocol_conflict("用户消息 ID 与历史重复", reason=AgUiConflictReason.MESSAGE_ID_CONFLICT)
-    if existing is not None:
-        user_message = await db.scalar(
-            select(AgentRunMessage).where(AgentRunMessage.run_id == existing.id, AgentRunMessage.role == MessageRole.USER)
-        )
-        if user_message is None or user_message.ag_ui_message_id != body.messages[-1].id:
-            raise protocol_conflict("幂等重试的用户消息 ID 已变化", reason=SessionSubmissionReason.REQUEST_CONFLICT)
-    run = await create_session_run(
-        body.thread_id,
-        draft,
-        actor,
-        db,
-        commit=True,
-        protocol_run_id=body.run_id,
-        protocol_user_message_id=body.messages[-1].id,
-        artifact_settings=artifact_settings,
-        mcp_settings=mcp_settings,
-        run_settings=run_settings,
-        redis_enabled=redis_enabled,
-    )
-    business_run_id = run.id
-    response = await build_run_stream(
-        business_run_id,
-        request,
-        actor,
-        db,
-        stop_at_interrupt=True,
-        include_children=True,
-        redis_enabled=redis_enabled,
-    )
-    response.headers["X-Y-Point-Run-ID"] = business_run_id
-    response.headers["X-Y-Point-After"] = "0"
-    return response
-
-
-async def resume_ag_ui_interrupt(
-    body: RunAgentInput,
-    request: Request,
-    actor: Admin,
-    db: AsyncSession,
-    *,
-    run_settings: RunRuntimeSettings | None = None,
-    redis_enabled: bool = False,
-) -> StreamingResponse:
-    if len(body.resume) != 1 or body.forwarded_props:
-        raise protocol_conflict("审批恢复仅接受一条 resume，且不接受 forwardedProps")
-    entry = body.resume[0]
-    interrupt = await db.get(RunInterrupt, entry.interrupt_id)
-    if interrupt is None or interrupt.owner_id != actor.id:
-        raise CustomException(status_code=404, custom_code=10002, detail="中断不存在")
-    if interrupt.kind == InterruptKind.DELEGATION:
-        raise protocol_conflict("子代理委派中断由系统自动唤醒，不支持手动恢复")
-    run = await get_authorized_run(db, interrupt.run_id, actor.id)
-    if run.session_id != body.thread_id or run.parent_run_id is not None:
-        raise protocol_conflict("中断不属于当前会话主运行")
-    payload = entry.payload if isinstance(entry.payload, dict) else {}
-    if entry.payload is not None and not isinstance(entry.payload, dict):
-        raise protocol_conflict("中断 payload 必须是 JSON 对象")
-    if "approved" in payload:
-        if not isinstance(payload["approved"], bool):
-            raise protocol_conflict("标准 AG-UI 审批 payload 的 approved 必须为布尔值")
-        decision = "reject" if entry.status == "cancelled" or not payload["approved"] else "approve"
-    else:
-        if set(payload) - {"decision", "decisions", "scope", "answer"}:
-            raise protocol_conflict("中断 payload 仅接受标准 approved 或 decision/decisions/answer/scope")
-        decision = "reject" if entry.status == "cancelled" else payload.get("decision")
-    if decision not in ("approve", "reject", "reject_continue", "stop", "resolve", "answer"):
-        raise protocol_conflict("恢复时必须明确中断决定")
-    try:
-        scope = SessionApprovalScope(payload.get("scope", SessionApprovalScope.ONCE))
-    except (ValueError, TypeError):
-        raise protocol_conflict("无效的会话放行范围") from None
-    frames = await load_ag_ui_frames(db, run.id)
-    if (
-        body.run_id == run.ag_ui_run_id
-        or any(frame["event"].get("type") == "RUN_STARTED" and frame["event"].get("runId") == body.run_id for frame in frames)
-        and interrupt.ag_ui_run_id != body.run_id
-    ):
-        raise protocol_conflict("恢复必须使用新的 runId")
-    cursor = next(
-        (
-            frame["sequence"]
-            for frame in frames
-            if frame["event"].get("type") == "RUN_FINISHED"
-            and frame["event"].get("outcome", {}).get("type") == "interrupt"
-            and any(item.get("id") == interrupt.id for item in (frame["event"]["outcome"].get("interrupts") or ()))
-        ),
-        None,
-    )
-    if cursor is None:
-        raise protocol_conflict("运行中断尚未持久化")
-    pending = interrupt.state == InterruptState.PENDING
-    if pending or interrupt.ag_ui_run_id == body.run_id:
-        try:
-            await resolve_interrupt(
-                db,
-                run.id,
-                actor.id,
-                decision,
-                expected_interrupt_id=interrupt.id,
-                decisions=payload.get("decisions"),
-                answer=payload.get("answer"),
-                scope=scope,
-                protocol_run_id=body.run_id,
-                run_settings=run_settings,
-            )
-        except (RunConflictError, ValueError):
-            raise protocol_conflict("中断已变化或提交参数无效，请刷新后重试") from None
-        latest_seq = await get_event_seq(db, run.id)
-        await db.commit()
-        await notify_run_event(run.id, latest_seq, redis_enabled=redis_enabled)
-        await drain_run_notifications(db, redis_enabled=redis_enabled)
-    else:
-        raise protocol_conflict("审批已由另一请求决定")
-    business_run_id = run.id
-    response = await build_run_stream(
-        business_run_id,
-        request,
-        actor,
-        db,
-        after=cursor,
-        stop_at_interrupt=True,
-        include_children=True,
-        redis_enabled=redis_enabled,
-    )
-    response.headers["X-Y-Point-Run-ID"] = business_run_id
-    response.headers["X-Y-Point-After"] = str(cursor)
-    return response
