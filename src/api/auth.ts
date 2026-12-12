@@ -4,6 +4,13 @@ import type { components } from './schema.generated';
 export type UserRole = components['schemas']['UserRole'];
 export type CurrentUser = components['schemas']['UserOut'];
 export type BrowserSession = components['schemas']['BrowserSessionOut'];
+export type SetupStatus = components['schemas']['SetupStatusOut'];
+export type SetupAdminInput = components['schemas']['SetupAdminIn'];
+
+export const fetchSetupStatus = () => request<SetupStatus>('/auth/setup', {}, false);
+
+export const setupFirstAdmin = (input: SetupAdminInput) =>
+  request<CurrentUser>('/auth/setup', { method: 'POST', json: input }, false);
 
 export async function login(identifier: string, password: string): Promise<BrowserSession> {
   const session = await request<BrowserSession>(
