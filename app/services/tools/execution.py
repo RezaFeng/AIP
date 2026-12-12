@@ -89,26 +89,6 @@ def build_tool_event_preview(
     return text, False
 
 
-def extract_stored_result_artifact_id(raw_content: Any) -> str | None:
-    """从工具返回内容中提取 delivery=stored 的产物 ID。"""
-    payload: Any = None
-    if isinstance(raw_content, dict):
-        payload = raw_content
-    elif isinstance(raw_content, str):
-        stripped = raw_content.lstrip()
-        if stripped.startswith("{") and len(raw_content) <= 64 * 1024:
-            try:
-                payload = json.loads(raw_content)
-            except (ValueError, TypeError):
-                return None
-    if not isinstance(payload, dict) or payload.get("delivery") != "stored":
-        return None
-    artifact_id = payload.get("artifact_id")
-    if isinstance(artifact_id, str) and 1 <= len(artifact_id) <= 36:
-        return artifact_id
-    return None
-
-
 def _short_label(value: Any, limit: int = 48) -> str:
     if not isinstance(value, str):
         return ""
@@ -177,8 +157,6 @@ def summarize_tool_call_activity(
     elif tool_name == "read_session_file":
         target = _short_label(args.get("filename") or args.get("artifact_id"), 36)
         summary = f"读取会话文件 {target}" if target else "读取会话文件"
-    elif tool_name == "read_tool_result":
-        summary = "读取完整工具结果"
     elif tool_name == "execute_python":
         summary = "运行 Python 代码"
     elif tool_name in ("run_command", "execute_bash"):

@@ -33,7 +33,6 @@ from app.services.tools.execution import (
     ToolLeaseKind,
     build_tool_event_preview,
     effective_tool_timeout,
-    extract_stored_result_artifact_id,
     is_confirmed_tool_error,
     record_tool_execution_metric,
     redact_sensitive_value,
@@ -511,7 +510,6 @@ async def _execute_governed_call(
         artifact_display = result_artifact.get("display_name")
         if isinstance(artifact_display, str) and artifact_display.strip():
             display_name = artifact_display.strip()
-    result_artifact_id = extract_stored_result_artifact_id(result_content)
     output_preview, output_truncated = build_tool_event_preview(result_content)
     done_ended_ms = _now_ms()
     done_duration_ms = round((time.perf_counter() - exec_started) * 1000)
@@ -544,7 +542,6 @@ async def _execute_governed_call(
             action_summary=action_summary,
             output_preview=output_preview,
             output_truncated=output_truncated,
-            result_artifact_id=result_artifact_id,
             failure_code=done_failure,
             ts_ms=done_ended_ms,
         )

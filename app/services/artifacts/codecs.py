@@ -1,22 +1,17 @@
 # -*- coding: utf-8 -*-
-"""纯零数据库内容编解码引擎：SSOT 格式注册表、魔数/结构校验、clamd 查毒、渐进披露提取、动态视觉缩放与安全预览。"""
+"""纯零数据库内容编解码引擎：SSOT 格式注册表、魔数/结构校验、渐进披露提取与动态视觉缩放。"""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
-import csv
 from dataclasses import dataclass, field
 from enum import StrEnum
-import html
 from html.parser import HTMLParser
 import io
-import json
 import os
 from pathlib import Path
 import posixpath
-import shutil
-import socket
 import stat
 import struct
 from typing import Any
@@ -25,7 +20,6 @@ from xml.etree import ElementTree as ET
 import zipfile
 import zlib
 
-import bleach
 from docx import Document
 from docx.table import Table
 from docx.text.paragraph import Paragraph
@@ -33,7 +27,6 @@ from openpyxl import load_workbook
 from PIL import Image, UnidentifiedImageError
 import pymupdf
 
-from app.core.enums.artifact import ArtifactPreviewKind
 from app.core.settings import ArtifactStorageSettings
 
 # ── 统一领域异常体系（零 HTTP 框架耦合） ──
@@ -70,7 +63,6 @@ class ArtifactUnsupportedMediaError(ArtifactValidationError):
 # ── 核心常量与版本 ──
 
 CODEC_VERSION = 4
-PREVIEW_CODEC_VERSION = 3
 VISION_CODEC_VERSION = 1
 
 MAX_FILES = 5
@@ -85,15 +77,6 @@ MAX_OFFICE_ENTRIES = 1000
 DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 PPTX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-
-# ── 预览预算 ──
-
-MAX_PREVIEW_CHARS = 100_000
-MAX_PREVIEW_ROWS = 200
-MAX_PREVIEW_COLUMNS = 50
-MAX_PREVIEW_CELLS = 5_000
-MAX_PREVIEW_SHEETS = 5
-MAX_PREVIEW_PAGES = 20
 
 # ── 渐进披露提取边界 ──
 
@@ -113,35 +96,6 @@ RELATIONSHIP_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relatio
 PPTX_NS = {"p": PRESENTATION_NS, "a": DRAWING_NS}
 EXCLUDED_PLACEHOLDERS = frozenset({"dt", "ftr", "hdr", "sldNum"})
 
-HTML_TAGS = frozenset(
-    {
-        "p",
-        "br",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "strong",
-        "em",
-        "blockquote",
-        "ul",
-        "ol",
-        "li",
-        "pre",
-        "code",
-        "table",
-        "thead",
-        "tbody",
-        "tr",
-        "th",
-        "td",
-        "hr",
-        "a",
-    }
-)
-
 
 # ── SSOT 媒体格式注册表 ──
 
@@ -154,34 +108,33 @@ class MediaFormatSpec:
     allow_generated: bool
     validator_kind: str  # "utf8_text" | "pdf" | "image" | "office_zip"
     context_mode: str  # "text" | "image" | "none"
-    preview_kind: ArtifactPreviewKind | None
     office_required_entry: str | None = None
     pillow_format: str | None = None
 
 
 _FORMAT_SPECS: tuple[MediaFormatSpec, ...] = (
-    MediaFormatSpec(".txt", "text/plain", True, True, "utf8_text", "text", ArtifactPreviewKind.TEXT),
-    MediaFormatSpec(".md", "text/markdown", True, True, "utf8_text", "text", ArtifactPreviewKind.MARKDOWN),
-    MediaFormatSpec(".csv", "text/csv", True, True, "utf8_text", "text", ArtifactPreviewKind.SHEETS),
-    MediaFormatSpec(".tsv", "text/tab-separated-values", True, True, "utf8_text", "text", ArtifactPreviewKind.SHEETS),
-    MediaFormatSpec(".json", "application/json", True, True, "utf8_text", "text", ArtifactPreviewKind.TEXT),
-    MediaFormatSpec(".yaml", "application/yaml", True, True, "utf8_text", "text", ArtifactPreviewKind.TEXT),
-    MediaFormatSpec(".yml", "application/yaml", True, True, "utf8_text", "text", ArtifactPreviewKind.TEXT),
-    MediaFormatSpec(".xml", "application/xml", True, True, "utf8_text", "text", ArtifactPreviewKind.TEXT),
-    MediaFormatSpec(".html", "text/html", False, True, "utf8_text", "text", ArtifactPreviewKind.HTML),
-    MediaFormatSpec(".svg", "image/svg+xml", False, True, "utf8_text", "text", None),
-    MediaFormatSpec(".sql", "application/sql", False, True, "utf8_text", "text", ArtifactPreviewKind.TEXT),
-    MediaFormatSpec(".py", "text/x-python", False, True, "utf8_text", "text", ArtifactPreviewKind.TEXT),
-    MediaFormatSpec(".js", "text/javascript", False, True, "utf8_text", "text", ArtifactPreviewKind.TEXT),
-    MediaFormatSpec(".ts", "text/typescript", False, True, "utf8_text", "text", ArtifactPreviewKind.TEXT),
-    MediaFormatSpec(".pdf", "application/pdf", True, True, "pdf", "text", ArtifactPreviewKind.HTML),
-    MediaFormatSpec(".docx", DOCX_MEDIA_TYPE, True, True, "office_zip", "text", ArtifactPreviewKind.HTML, office_required_entry="word/document.xml"),
-    MediaFormatSpec(".xlsx", XLSX_MEDIA_TYPE, True, True, "office_zip", "text", ArtifactPreviewKind.SHEETS, office_required_entry="xl/workbook.xml"),
-    MediaFormatSpec(".pptx", PPTX_MEDIA_TYPE, True, True, "office_zip", "text", ArtifactPreviewKind.HTML, office_required_entry="ppt/presentation.xml"),
-    MediaFormatSpec(".png", "image/png", True, True, "image", "image", None, pillow_format="PNG"),
-    MediaFormatSpec(".jpg", "image/jpeg", True, True, "image", "image", None, pillow_format="JPEG"),
-    MediaFormatSpec(".jpeg", "image/jpeg", True, True, "image", "image", None, pillow_format="JPEG"),
-    MediaFormatSpec(".webp", "image/webp", True, True, "image", "image", None, pillow_format="WEBP"),
+    MediaFormatSpec(".txt", "text/plain", True, True, "utf8_text", "text"),
+    MediaFormatSpec(".md", "text/markdown", True, True, "utf8_text", "text"),
+    MediaFormatSpec(".csv", "text/csv", True, True, "utf8_text", "text"),
+    MediaFormatSpec(".tsv", "text/tab-separated-values", True, True, "utf8_text", "text"),
+    MediaFormatSpec(".json", "application/json", True, True, "utf8_text", "text"),
+    MediaFormatSpec(".yaml", "application/yaml", True, True, "utf8_text", "text"),
+    MediaFormatSpec(".yml", "application/yaml", True, True, "utf8_text", "text"),
+    MediaFormatSpec(".xml", "application/xml", True, True, "utf8_text", "text"),
+    MediaFormatSpec(".html", "text/html", False, True, "utf8_text", "text"),
+    MediaFormatSpec(".svg", "image/svg+xml", False, True, "utf8_text", "text"),
+    MediaFormatSpec(".sql", "application/sql", False, True, "utf8_text", "text"),
+    MediaFormatSpec(".py", "text/x-python", False, True, "utf8_text", "text"),
+    MediaFormatSpec(".js", "text/javascript", False, True, "utf8_text", "text"),
+    MediaFormatSpec(".ts", "text/typescript", False, True, "utf8_text", "text"),
+    MediaFormatSpec(".pdf", "application/pdf", True, True, "pdf", "text"),
+    MediaFormatSpec(".docx", DOCX_MEDIA_TYPE, True, True, "office_zip", "text", office_required_entry="word/document.xml"),
+    MediaFormatSpec(".xlsx", XLSX_MEDIA_TYPE, True, True, "office_zip", "text", office_required_entry="xl/workbook.xml"),
+    MediaFormatSpec(".pptx", PPTX_MEDIA_TYPE, True, True, "office_zip", "text", office_required_entry="ppt/presentation.xml"),
+    MediaFormatSpec(".png", "image/png", True, True, "image", "image", pillow_format="PNG"),
+    MediaFormatSpec(".jpg", "image/jpeg", True, True, "image", "image", pillow_format="JPEG"),
+    MediaFormatSpec(".jpeg", "image/jpeg", True, True, "image", "image", pillow_format="JPEG"),
+    MediaFormatSpec(".webp", "image/webp", True, True, "image", "image", pillow_format="WEBP"),
 )
 
 MEDIA_FORMAT_REGISTRY: dict[str, MediaFormatSpec] = {spec.extension: spec for spec in _FORMAT_SPECS}
@@ -198,7 +151,6 @@ CONTEXT_MEDIA_TYPES: frozenset[str] = frozenset(
 )
 IMAGE_CONTEXT_MEDIA_TYPES: frozenset[str] = frozenset(spec.media_type for spec in _FORMAT_SPECS if spec.context_mode == "image")
 GENERATED_CONTEXT_MEDIA_TYPES: frozenset[str] = frozenset(spec.media_type for spec in _FORMAT_SPECS if spec.context_mode == "text")
-PREVIEW_MEDIA_TYPES: frozenset[str] = frozenset(spec.media_type for spec in _FORMAT_SPECS if spec.preview_kind is not None)
 
 
 def upload_max_bytes(settings: ArtifactStorageSettings | None = None) -> int:
@@ -304,56 +256,6 @@ class ExtractedDocument:
             outline=str(data.get("outline") or ""),
             warnings=tuple(str(w) for w in (data.get("warnings") or ())),
             metadata=dict(data.get("metadata") or {}),
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class PreviewSheet:
-    name: str
-    rows: list[list[str]]
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"name": self.name, "rows": [list(r) for r in self.rows]}
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> PreviewSheet:
-        return cls(name=str(data["name"]), rows=[[str(c) for c in row] for row in (data.get("rows") or ())])
-
-
-@dataclass(frozen=True, slots=True)
-class PreviewDocument:
-    artifact_id: str
-    filename: str
-    media_type: str
-    kind: ArtifactPreviewKind
-    content: str = ""
-    sheets: tuple[PreviewSheet, ...] = ()
-    truncated: bool = False
-    notice: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "artifact_id": self.artifact_id,
-            "filename": self.filename,
-            "media_type": self.media_type,
-            "kind": self.kind.value if isinstance(self.kind, ArtifactPreviewKind) else str(self.kind),
-            "content": self.content,
-            "sheets": [sheet.to_dict() for sheet in self.sheets],
-            "truncated": self.truncated,
-            "notice": self.notice,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any], *, artifact_id: str | None = None, filename: str | None = None) -> PreviewDocument:
-        return cls(
-            artifact_id=artifact_id if artifact_id is not None else str(data["artifact_id"]),
-            filename=filename if filename is not None else str(data["filename"]),
-            media_type=str(data["media_type"]),
-            kind=ArtifactPreviewKind(data["kind"]),
-            content=str(data.get("content") or ""),
-            sheets=tuple(PreviewSheet.from_dict(s) for s in (data.get("sheets") or ())),
-            truncated=bool(data.get("truncated", False)),
-            notice=data.get("notice"),
         )
 
 
@@ -478,89 +380,6 @@ def validate_file(path: Path, filename: str, *, generated: bool = False, allow_c
     else:
         raise ArtifactValidationError("不支持的文件格式")
     return spec.media_type
-
-
-# ── 恶意内容扫描（优先 clamd INSTREAM，回退 clamdscan / clamscan） ──
-
-
-def _scan_with_clamd_sync(path: Path) -> bool | None:
-    """尝试通过常驻 clamd Unix socket 或 TCP INSTREAM 扫描；不可连接返回 None，发现恶意抛异常，安全返回 True。"""
-    sock: socket.socket | None = None
-    host = os.getenv("CLAMD_HOST", "").strip()
-    port_raw = os.getenv("CLAMD_PORT", "").strip()
-    try:
-        if host:
-            port = int(port_raw) if port_raw.isdecimal() else 3310
-            sock = socket.create_connection((host, port), timeout=10)
-        else:
-            for candidate in (os.getenv("CLAMD_SOCKET", "").strip(), "/run/clamav/clamd.ctl", "/var/run/clamav/clamd.ctl"):
-                if candidate and Path(candidate).exists():
-                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    s.settimeout(10)
-                    s.connect(candidate)
-                    sock = s
-                    break
-        if sock is None:
-            return None
-        sock.sendall(b"zINSTREAM\0")
-        with path.open("rb") as stream:
-            while chunk := stream.read(64 * 1024):
-                sock.sendall(struct.pack("!I", len(chunk)))
-                sock.sendall(chunk)
-        sock.sendall(struct.pack("!I", 0))
-        reply = b""
-        while True:
-            part = sock.recv(4096)
-            if not part:
-                break
-            reply += part
-            if b"\0" in reply or b"\n" in reply:
-                break
-        text = reply.decode("utf-8", errors="replace").strip("\x00\r\n ")
-        if text.endswith("OK"):
-            return True
-        if "FOUND" in text:
-            raise ArtifactValidationError("文件未通过恶意内容扫描")
-        raise ArtifactValidationError("文件扫描失败")
-    except ArtifactValidationError:
-        raise
-    except OSError:
-        return None
-    finally:
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
-
-
-async def scan_file(path: Path, *, settings: ArtifactStorageSettings | None = None) -> None:
-    if not (settings if settings is not None else ArtifactStorageSettings()).require_malware_scan:
-        return
-    clamd_ok = await asyncio.to_thread(_scan_with_clamd_sync, path)
-    if clamd_ok:
-        return
-    scanner = shutil.which("clamdscan") or shutil.which("clamscan")
-    if scanner is None:
-        raise ArtifactValidationError("文件扫描器不可用")
-    try:
-        process = await asyncio.create_subprocess_exec(
-            scanner,
-            "--no-summary",
-            str(path),
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-    except OSError:
-        raise ArtifactValidationError("文件扫描器不可用") from None
-    try:
-        code = await asyncio.wait_for(process.wait(), timeout=30)
-    except TimeoutError:
-        process.kill()
-        await process.wait()
-        raise ArtifactValidationError("文件扫描超时") from None
-    if code != 0:
-        raise ArtifactValidationError("文件未通过恶意内容扫描" if code == 1 else "文件扫描失败")
 
 
 # ── PPTX 统一解析器 ──
@@ -1328,190 +1147,3 @@ def normalize_image_for_vision(
         if output.tell() > max_bytes:
             raise ArtifactTooLargeError("图片编码超过限制")
         return out_media, output.getvalue()
-
-
-# ── 安全只读 UI 预览渲染 ──
-
-
-class _PreviewBudget:
-    def __init__(self) -> None:
-        self.remaining = MAX_PREVIEW_CHARS
-        self.cells = 0
-        self.truncated = False
-
-    def take(self, value: str) -> str:
-        if len(value) > self.remaining:
-            self.truncated = True
-        result = value[: self.remaining]
-        self.remaining -= len(result)
-        return result
-
-    def rows(self, source: Iterable[Iterable[Any]]) -> list[list[str]]:
-        result: list[list[str]] = []
-        for index, raw_row in enumerate(source):
-            if index >= MAX_PREVIEW_ROWS or self.cells >= MAX_PREVIEW_CELLS or self.remaining <= 0:
-                self.truncated = True
-                break
-            row = list(raw_row)
-            if len(row) > MAX_PREVIEW_COLUMNS:
-                self.truncated = True
-            values: list[str] = []
-            for value in row[:MAX_PREVIEW_COLUMNS]:
-                if self.cells >= MAX_PREVIEW_CELLS or self.remaining <= 0:
-                    self.truncated = True
-                    break
-                values.append(self.take("" if value is None else str(value)))
-                self.cells += 1
-            result.append(values)
-        return result
-
-
-def _html_table(rows: list[list[str]]) -> str:
-    return "<table><tbody>" + "".join("<tr>" + "".join(f"<td>{html.escape(cell)}</td>" for cell in row) + "</tr>" for row in rows) + "</tbody></table>"
-
-
-def _document_html(content: bytes, budget: _PreviewBudget) -> str:
-    parts: list[str] = []
-    for index, block in enumerate(_iter_docx_blocks(content)):
-        if index >= 5000 or budget.remaining <= 0:
-            budget.truncated = True
-            break
-        if isinstance(block, Paragraph):
-            style = block.style.name if block.style else ""
-            tag = "p"
-            if style == "Title":
-                tag = "h1"
-            elif style.startswith("Heading ") and style[-1:] in "123456":
-                tag = f"h{style[-1]}"
-            text = html.escape(budget.take(block.text)).replace("\n", "<br>")
-            if style.startswith("List"):
-                text = "• " + text
-            parts.append(f"<{tag}>{text}</{tag}>")
-        elif isinstance(block, Table):
-            if len(block.columns) > MAX_PREVIEW_COLUMNS:
-                budget.truncated = True
-            rows = ([cell.text for cell in row.cells[:MAX_PREVIEW_COLUMNS]] for row in block.rows)
-            parts.append(_html_table(budget.rows(rows)))
-    return "".join(parts)
-
-
-def _pdf_html(content: bytes, budget: _PreviewBudget) -> str:
-    with _open_pdf_document(content) as doc:
-        if doc.page_count > MAX_PREVIEW_PAGES:
-            budget.truncated = True
-        parts: list[str] = []
-        for index in range(min(doc.page_count, MAX_PREVIEW_PAGES)):
-            if budget.remaining <= 0:
-                budget.truncated = True
-                break
-            page = doc.load_page(index)
-            extracted = (page.get_text("text") or "").strip()
-            value = budget.take(extracted or "本页未检测到可提取文字（可能为扫描件或纯图片），请下载原件查看。")
-            parts.append(f"<h2>第 {index + 1} 页</h2><pre>{html.escape(value)}</pre>")
-        return "".join(parts)
-
-
-def _presentation_html(content: bytes, budget: _PreviewBudget) -> str:
-    parsed = parse_pptx_slides(content)
-    pages: dict[int, list[dict[str, Any]]] = {}
-    for block in parsed.blocks:
-        pages.setdefault(block["page"], []).append(block)
-    if len(pages) > MAX_PREVIEW_PAGES:
-        budget.truncated = True
-    parts: list[str] = []
-    for page, blocks in list(pages.items())[:MAX_PREVIEW_PAGES]:
-        if budget.remaining <= 0:
-            budget.truncated = True
-            break
-        title = blocks[0]["source_locator"]["slide_title"]
-        parts.append(f'<section class="presentation-slide"><h2>{html.escape(budget.take(f"第 {page} 页 · {title}"))}</h2>')
-        notes = False
-        for block in blocks:
-            if budget.remaining <= 0:
-                budget.truncated = True
-                break
-            role = block["source_locator"]["role"]
-            if role == SlideContentRole.NOTES and not notes:
-                parts.append("<h3>演讲者备注</h3>")
-                notes = True
-            if role == SlideContentRole.HEADING:
-                continue
-            value = html.escape(budget.take(parsed.text[block["start"] : block["end"]]))
-            parts.append(f"<pre>{value}</pre>")
-        parts.append("</section>")
-    return "".join(parts)
-
-
-def build_artifact_preview(artifact_id: str, filename: str, media_type: str, content: bytes) -> PreviewDocument:
-    """根据已核验媒体类型生成有界只读预览；零外部资源、不执行脚本或公式。"""
-    if media_type not in PREVIEW_MEDIA_TYPES:
-        raise ArtifactUnsupportedMediaError("不支持的预览类型")
-    budget = _PreviewBudget()
-    kind = ArtifactPreviewKind.TEXT
-    text_content = ""
-    sheets: list[PreviewSheet] = []
-    notice: str | None = None
-
-    if media_type == DOCX_MEDIA_TYPE:
-        kind = ArtifactPreviewKind.HTML
-        text_content = _document_html(content, budget)
-        notice = "DOCX 内容预览保留正文与表格；图片、页眉页脚及精细版式请下载原件查看。"
-    elif media_type == PPTX_MEDIA_TYPE:
-        kind = ArtifactPreviewKind.HTML
-        text_content = _presentation_html(content, budget)
-        notice = "PPTX 按页展示可见文字、表格行列和演讲者备注；隐藏页与隐藏对象不展示。图片、图表、动画及原始版式请下载原件查看。"
-    elif media_type == "application/pdf":
-        kind = ArtifactPreviewKind.HTML
-        text_content = _pdf_html(content, budget)
-        notice = "PDF 文字内容预览；扫描页、图片和原始版式请下载原件查看。"
-    elif media_type == XLSX_MEDIA_TYPE:
-        _validate_office_zip_stream(content, required_entry="xl/workbook.xml")
-        workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=False, keep_links=False)
-        try:
-            kind = ArtifactPreviewKind.SHEETS
-            if len(workbook.worksheets) > MAX_PREVIEW_SHEETS:
-                budget.truncated = True
-            for sheet in workbook.worksheets[:MAX_PREVIEW_SHEETS]:
-                if (sheet.max_row and sheet.max_row > MAX_PREVIEW_ROWS) or (sheet.max_column and sheet.max_column > MAX_PREVIEW_COLUMNS):
-                    budget.truncated = True
-                source = sheet.iter_rows(
-                    max_row=min(sheet.max_row or MAX_PREVIEW_ROWS + 1, MAX_PREVIEW_ROWS + 1),
-                    max_col=min(sheet.max_column or MAX_PREVIEW_COLUMNS, MAX_PREVIEW_COLUMNS),
-                    values_only=True,
-                )
-                sheets.append(PreviewSheet(name=sheet.title, rows=budget.rows(source)))
-            notice = "表格仅展示单元格内容，不计算公式或加载外部链接；样式与图表请下载原件查看。"
-        finally:
-            workbook.close()
-    else:
-        text = content.decode("utf-8-sig")
-        if media_type in {"text/csv", "text/tab-separated-values"}:
-            kind = ArtifactPreviewKind.SHEETS
-            delimiter = "\t" if media_type == "text/tab-separated-values" else ","
-            rows = budget.rows(csv.reader(io.StringIO(text), delimiter=delimiter, strict=True))
-            sheets = [PreviewSheet(name="TSV" if delimiter == "\t" else "CSV", rows=rows)]
-        elif media_type == "application/json":
-            if len(text) <= MAX_PREVIEW_CHARS:
-                text = json.dumps(json.loads(text), ensure_ascii=False, indent=2)
-            text_content = budget.take(text)
-        elif media_type == "text/html":
-            kind = ArtifactPreviewKind.HTML
-            text_content = bleach.clean(budget.take(text), tags=HTML_TAGS, attributes={}, strip=True)
-            notice = "HTML 使用只读隔离预览，不执行脚本或加载外部资源。"
-        elif media_type == "text/markdown":
-            kind = ArtifactPreviewKind.MARKDOWN
-            text_content = budget.take(text)
-        else:
-            kind = ArtifactPreviewKind.TEXT
-            text_content = budget.take(text)
-
-    return PreviewDocument(
-        artifact_id=artifact_id,
-        filename=filename,
-        media_type=media_type,
-        kind=kind,
-        content=text_content,
-        sheets=tuple(sheets),
-        truncated=budget.truncated,
-        notice=notice,
-    )

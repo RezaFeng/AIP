@@ -15,7 +15,6 @@ class ArtifactStorageSettings:
     retention_days: int = 30
     owner_max_bytes: int = 1024 * 1024 * 1024
     owner_max_files: int = 1000
-    require_malware_scan: bool = False
     storage_backend: str = "local"
     s3_bucket: str = ""
     s3_prefix: str = "y-point/artifacts/"

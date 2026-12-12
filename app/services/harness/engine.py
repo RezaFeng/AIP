@@ -370,7 +370,7 @@ async def prepare_run_context(
                     agent = await db.get(AgentConfig, run.agent_id)
                     if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_access_run_agent(db, run.agent_id, run.owner_id):
                         return await fail_run(db, run_id, lease_token, "agent_access_revoked")
-                image_blocks: list[dict[str, Any]] = []
+                image_blocks: list[str | BinaryContent] = []
                 try:
                     attachment_text = await load_model_attachment_context(db, run_id, run.owner_id, settings=active_settings.artifact)
                     if not resume:

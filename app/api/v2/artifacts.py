@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""私有文件上传、查询、下载、预览、通用文本切片与删除路由（v2）。"""
+"""私有文件上传、查询、下载、通用文本切片与删除路由（v2）。"""
 
 from urllib.parse import quote
 
@@ -12,12 +12,11 @@ from app.core.enums.artifact import ArtifactOrigin
 from app.core.security import get_current_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
-from app.schemas.artifact import ArtifactOut, ArtifactPageOut, ArtifactPreviewOut, ArtifactSliceOut
+from app.schemas.artifact import ArtifactOut, ArtifactPageOut, ArtifactSliceOut
 from app.services.artifacts.store import (
     delete_user_artifact,
     list_user_artifacts,
     open_owned_artifact_download,
-    preview_owned_artifact,
     read_artifact_detail,
     read_artifact_slice,
     upload_user_artifacts,
@@ -100,19 +99,6 @@ async def download_artifact_route(
         headers["Content-Range"] = f"bytes {stream.range_start}-{stream.range_end}/{stream.total_size}"
         status_code = 206
     return StreamingResponse(stream.chunks, status_code=status_code, media_type=result.artifact.media_type, headers=headers)
-
-
-@router.get("/{artifact_id}/preview", response_model=ArtifactPreviewOut, summary="安全只读预览私有文档内容")
-async def preview_artifact_route(
-    artifact_id: str,
-    response: Response,
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> ArtifactPreviewOut:
-    preview = await preview_owned_artifact(db, artifact_id, actor.id, settings=get_config().to_artifact_settings())
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    return preview
 
 
 @router.get("/{artifact_id}/slices", response_model=ArtifactSliceOut, summary="通用分段切片读取 UTF-8 文本或 JSON 文件")

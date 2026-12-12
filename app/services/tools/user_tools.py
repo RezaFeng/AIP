@@ -39,7 +39,6 @@ from app.models.run import AgentRun
 from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
 from app.services.auth.identity import audit
 from app.services.runs.lifecycle import request_cancel
-from app.services.tools.builtin.tool_results import deliver_script_result
 from app.services.tools.execution import (
     ScriptInputToolError,
     ToolArgumentsError,
@@ -789,13 +788,7 @@ class ScriptToolSource:
                         ensure_ascii=False,
                     ),
                 ) from None
-            return await deliver_script_result(
-                output,
-                tool_ctx,
-                tool_id=selected.id,
-                tool_name=tool_name,
-                call_id=runtime.tool_call_id,
-            )
+            return output.encode(errors="backslashreplace").decode()
 
         return invoke
 
@@ -1224,28 +1217,3 @@ async def list_authorized_agent_tool_summaries(
         if len(bucket) < limit_per_agent:
             bucket.append(f"{display_name or tool_name}: {(tool_desc or '')[:100]}")
     return summaries
-
-
-async def can_access_script_result_source(db: AsyncSession, owner_id: int, tool_id: object) -> bool:
-    if type(tool_id) is not int:
-        return False
-    script = await db.get(UserTool, tool_id, populate_existing=True)
-    return script is not None and (
-        script.owner_id == owner_id or (script.visibility == Visibility.PUBLIC and script.status == 1 and script.is_deleted == 0 and script.enabled)
-    )
-
-
-async def filter_accessible_script_result_sources(db: AsyncSession, owner_id: int, tool_ids: Sequence[object]) -> set[object]:
-    int_ids = [tid for tid in tool_ids if type(tid) is int]
-    if not int_ids:
-        return set()
-    rows = (
-        await db.scalars(
-            select(UserTool).where(UserTool.id.in_(int_ids)).execution_options(populate_existing=True)
-        )
-    ).all()
-    return {
-        script.id
-        for script in rows
-        if script.owner_id == owner_id or (script.visibility == Visibility.PUBLIC and script.status == 1 and script.is_deleted == 0 and script.enabled)
-    }

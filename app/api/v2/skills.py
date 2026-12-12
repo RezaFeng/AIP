@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """Skill 不可变包仓库、版本子资源与包内只读浏览路由（v2）。"""
 
-import asyncio
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
@@ -15,9 +14,7 @@ from app.core.http import require_if_match, set_etag
 from app.core.security import get_current_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
-from app.schemas.artifact import ArtifactPreviewOut, ArtifactPreviewSheet
 from app.schemas.skill import SkillOut, SkillPageOut, SkillUpdateIn, SkillVersionDetailOut, SkillVersionPageOut
-from app.services.artifacts.codecs import PREVIEW_MEDIA_TYPES, build_artifact_preview
 from app.services.skills.package import MAX_PACKAGE_BYTES, build_starter_template_zip
 from app.services.skills.registry import (
     build_skill_export_zip,
@@ -253,44 +250,3 @@ async def get_skill_version_file_route(
         "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(PurePosixPath(path).name)}",
     }
     return Response(raw, media_type="text/plain" if entry.get("is_text") else entry["media_type"], headers=headers)
-
-
-@router.get("/{skill_id}/versions/{version}/files/preview", response_model=ArtifactPreviewOut, summary="隔离预览指定版本包内文档资源")
-async def preview_skill_version_file_route(
-    skill_id: int,
-    version: str,
-    response: Response,
-    path: str = Query(max_length=255, description="包内相对逻辑路径"),
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> ArtifactPreviewOut:
-    version_number = parse_skill_version_ref(version)
-    app_settings = get_config().to_app_settings()
-    raw, entry = await read_skill_file_payload(
-        db,
-        skill_id,
-        path,
-        version_number,
-        actor.id,
-        artifact_settings=app_settings.artifact,
-        sandbox_storage_dir=app_settings.script_sandbox.storage_dir,
-    )
-    media_type = "text/plain" if entry.get("is_text") else entry["media_type"]
-    if media_type not in PREVIEW_MEDIA_TYPES:
-        raise CustomException(status_code=415, custom_code=10006, detail="该资源暂不支持内容预览，请下载原件查看")
-    try:
-        doc = await asyncio.to_thread(build_artifact_preview, "skill-resource", PurePosixPath(path).name, media_type, raw)
-    except Exception:
-        raise CustomException(status_code=422, custom_code=10006, detail="资源无法预览，请下载原件查看") from None
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    return ArtifactPreviewOut(
-        artifact_id=doc.artifact_id,
-        filename=doc.filename,
-        media_type=doc.media_type,
-        kind=doc.kind,
-        content=doc.content,
-        sheets=[ArtifactPreviewSheet(name=sheet.name, rows=sheet.rows) for sheet in doc.sheets],
-        truncated=doc.truncated,
-        notice=doc.notice,
-    )

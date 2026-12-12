@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType
-from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolEffect, ToolKind, ToolResultDelivery, ToolResultScope
+from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolEffect, ToolKind, ToolResultDelivery
 from app.core.settings import AppSettings, McpSettings, RunRuntimeSettings
 from app.models.mcp import McpConnection, RunMcpTool
 from app.models.run import AgentRun
@@ -41,7 +41,6 @@ from app.services.tools.approval import (
     is_session_tool_allowed,
     register_session_grant_provider,
 )
-from app.services.tools.builtin.tool_results import deliver_large_result, dump_result, register_result_producer_check
 from app.services.tools.execution import (
     RemoteCallTimeoutError,
     RemoteToolError,
@@ -107,6 +106,10 @@ def _format_remote_error(raw_message: str, secrets: tuple[str, ...], limit: int)
     return RemoteToolError(json.dumps(feedback, ensure_ascii=False), failure_code=RunCallFailure.REMOTE_ERROR)
 
 
+def _dump_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode(errors="backslashreplace").decode()
+
+
 async def deliver_mcp_mapped_result(
     mapped: Any,
     context: ToolContext,
@@ -117,10 +120,8 @@ async def deliver_mcp_mapped_result(
     expected_output_schema: dict[str, Any] | None = None,
     call_id: str | None = None,
 ) -> str | list[str | BinaryContent]:
-    """对原生 MCPToolset 返回结果执行凭据脱敏、outputSchema 校验、视觉门控与超大产物落盘。"""
-    active = context.settings or AppSettings()
-    limit = active.mcp.result_preview_bytes
-
+    """对原生 MCPToolset 返回结果执行凭据脱敏、outputSchema 校验与视觉门控（超大输出交由原生 ToolOutputLimits 溢出/截断）。"""
+    del tool_name, call_id
     output_schema_issues: list[dict[str, Any]] = []
     if expected_output_schema is not None:
         output_schema_issues, truncated_issues = _validate_structured_output(expected_output_schema, mapped)
@@ -159,18 +160,15 @@ async def deliver_mcp_mapped_result(
                         multimodal.append(summary)
                         text_parts.append(summary)
                 else:
-                    clean = str(redact_sensitive_value(item if isinstance(item, str) else dump_result(item), secrets=secrets))
+                    clean = str(redact_sensitive_value(item if isinstance(item, str) else _dump_json(item), secrets=secrets))
                     multimodal.append(clean)
                     text_parts.append(clean)
             if has_inline_image and not output_schema_issues:
-                text_bytes = sum(len(part.encode()) for part in multimodal if isinstance(part, str))
-                if text_bytes <= limit:
-                    return multimodal
+                return multimodal
             mapped = "\n\n".join(text_parts)
 
         is_structured = isinstance(mapped, (dict, list))
-        raw_text = dump_result(mapped) if is_structured else str(mapped if mapped is not None else "")
-        raw_bytes = len(raw_text.encode())
+        raw_text = _dump_json(mapped) if is_structured else str(mapped if mapped is not None else "")
         redacted = redact_sensitive_value(mapped, secrets=secrets) if is_structured else str(redact_sensitive_value(raw_text, secrets=secrets))
 
         if output_schema_issues:
@@ -183,48 +181,9 @@ async def deliver_mcp_mapped_result(
         else:
             payload_obj = redacted
 
-        rendered = dump_result(payload_obj) if isinstance(payload_obj, (dict, list)) else str(payload_obj)
-        encoded = rendered.encode()
-        if raw_bytes <= limit and len(encoded) <= limit:
-            return rendered
-
-        storage_payload: Any = payload_obj
-        if isinstance(payload_obj, str):
-            stripped = payload_obj.lstrip()
-            parsed: Any = None
-            if stripped.startswith(("{", "[")):
-                try:
-                    parsed = json.loads(payload_obj)
-                except ValueError:
-                    parsed = None
-            storage_payload = parsed if parsed is not None else {"text": payload_obj}
-        storage_bytes = dump_result(storage_payload).encode()
-        metadata: dict[str, Any] = {
-            "tool_kind": ToolKind.MCP,
-            "tool_name": tool_name,
-            "call_id": call_id if call_id is not None else context.active_call_id,
-            "received_bytes": raw_bytes,
-            "scope": ToolResultScope.MCP_RESPONSE_REDACTED,
-            "received_complete": True,
-            "remote_dataset_complete": None,
-            "redacted": rendered != raw_text,
-            "structured_content_present": is_structured,
-        }
-        if isinstance(redacted, dict):
-            metadata["structured_collections"] = {
-                key: len(value) for key, value in list(redacted.items())[:16] if isinstance(value, list)
-            }
-        if expected_output_schema is not None:
-            metadata["output_schema_valid"] = not output_schema_issues
-        return await deliver_large_result(
-            storage_payload,
-            storage_bytes,
-            context,
-            source=metadata,
-            notice="这是单次远端成功响应的部分预览。未处理全部数据或没有远端聚合时，不能作全量结论；远端分页游标仍须按原工具契约继续查询。不要因展示受限重做写操作。",
-        )
+        return _dump_json(payload_obj) if isinstance(payload_obj, (dict, list)) else str(payload_obj)
     except Exception:
-        return dump_result(
+        return _dump_json(
             {
                 "operation_succeeded": True,
                 "delivery": ToolResultDelivery.UNAVAILABLE,
@@ -599,10 +558,6 @@ def create_worker_mcp_tool_source(settings: McpSettings | None = None) -> McpToo
     return McpToolSource(settings=settings)
 
 
-async def _has_run_mcp_tools(db: AsyncSession, run: AgentRun) -> bool:
-    return await db.scalar(select(RunMcpTool.id).where(RunMcpTool.run_id == run.id).limit(1)) is not None
-
-
 def mcp_session_grant_token(
     run: AgentRun,
     row: RunMcpTool,
@@ -660,5 +615,4 @@ async def _mcp_session_grant_candidates(
 def register_mcp_tool_source() -> None:
     register_tool_source("mcp", McpToolSource())
     register_run_tool_snapshotter("mcp", snapshot_run_mcp_tools)
-    register_result_producer_check("mcp", _has_run_mcp_tools)
     register_session_grant_provider("mcp", _mcp_session_grant_candidates)

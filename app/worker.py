@@ -42,7 +42,6 @@ if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import AsyncSessionLocal, close_db
 from app.services.agents.prompt_history import claim_next_evaluation, execute_claimed_evaluation
-from app.services.agents.service import register_agent_plugins
 from app.services.artifacts.store import artifact_root, prune_artifacts, register_artifact_plugins
 from app.services.automations.dispatcher import (
     dispatch_due_automations,
@@ -81,7 +80,6 @@ from app.services.worker.monitor import prune_worker_heartbeats
 from app.services.worker.runtime import JobSpec, WorkerRuntime, run_worker_once
 
 register_builtin_tool_sources()
-register_agent_plugins()
 register_artifact_plugins()
 register_sandbox_plugins()
 register_session_plugins()

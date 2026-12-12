@@ -390,6 +390,10 @@ class SandboxWorkspaceCapability(AbstractCapability[Any]):
     def __init__(self, workspace: Workspace) -> None:
         self._workspace = workspace
 
+    @property
+    def is_writable(self) -> bool:
+        return not isinstance(self._workspace, ReadOnlyWorkspace)
+
     def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> Workspace:
         del ctx, ref
         return self._workspace

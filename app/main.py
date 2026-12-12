@@ -19,7 +19,7 @@ from app.core.middleware import ArtifactUploadLimitMiddleware, MyMiddleware
 from app.core.telemetry import configure_telemetry, shutdown_telemetry
 from app.db.session import AsyncSessionLocal
 from app.schemas.runtime_limits import HealthLiveOut
-from app.services.agents.service import ensure_system_default_agent, register_agent_plugins
+from app.services.agents.service import ensure_system_default_agent
 from app.services.artifacts.store import register_artifact_plugins
 from app.services.automations.dispatcher import register_automation_plugins
 from app.services.mcp.tool_source import register_mcp_tool_source
@@ -36,7 +36,6 @@ project_config = get_config()
 set_max_parallel_subagents(project_config.MAX_PARALLEL_SUBAGENTS)
 
 register_builtin_tool_sources()
-register_agent_plugins()
 register_artifact_plugins()
 register_sandbox_plugins()
 register_session_plugins()

@@ -6,6 +6,7 @@ from typing import Any
 from pydantic_ai.capabilities import AbstractCapability, ToolSearchFunc
 from pydantic_ai.tools import RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate, WorkspaceOverflowStore
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.run import RunCallKind
@@ -13,13 +14,12 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind, ToolSchema
 from app.core.settings import AppSettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
-from app.services.artifacts.access import register_batch_result_source_authorizer, register_result_source_authorizer
 from app.services.sandbox.sessions import SandboxSessionManager
+from app.services.sandbox.workspace import SandboxWorkspaceCapability
 from app.services.tools.builtin.ask_user import AskUserToolSource, register_ask_user_resume_formatter
 from app.services.tools.builtin.code_execution import CodeExecutionToolSource
 from app.services.tools.builtin.session_files import SessionFileToolSource
 from app.services.tools.builtin.task_list import TaskListToolSource
-from app.services.tools.builtin.tool_results import ToolResultReaderSource
 from app.services.tools.builtin.workspace import WorkspaceToolSource
 from app.services.tools.registry import (
     RESERVED_TOOL_NAMES,
@@ -42,8 +42,6 @@ from app.services.tools.registry import (
 )
 from app.services.tools.user_tools import (
     ScriptToolSource,
-    can_access_script_result_source,
-    filter_accessible_script_result_sources,
     load_run_tools,
     model_tool_name,
     tool_display_name,
@@ -51,6 +49,37 @@ from app.services.tools.user_tools import (
 )
 
 STATIC_DYNAMIC_TOOL_THRESHOLD = 20
+TOOL_OUTPUT_SPILL_OVER_CHARS = 16_000
+TOOL_OUTPUT_SPILL_PREVIEW_CHARS = 2_000
+
+
+class _TruncateOnlyToolOutputLimits(ToolOutputLimits[Any]):
+    """无独立可写工作区时仅做有界截断，不向模型暴露无底层存储支撑的 read_tool_result 工具。"""
+
+    def get_toolset(self) -> None:
+        return None
+
+
+def _build_tool_output_limits(capabilities: Sequence[AbstractCapability[Any]]) -> ToolOutputLimits[Any]:
+    has_writable_workspace = any(
+        isinstance(cap, SandboxWorkspaceCapability) and cap.is_writable for cap in capabilities
+    )
+    if has_writable_workspace:
+        return ToolOutputLimits(
+            bands=[
+                Band(
+                    over=TOOL_OUTPUT_SPILL_OVER_CHARS,
+                    action=Spill(
+                        preview_chars=TOOL_OUTPUT_SPILL_PREVIEW_CHARS,
+                        then=Truncate(max_chars=TOOL_OUTPUT_SPILL_OVER_CHARS),
+                    ),
+                )
+            ],
+            store=WorkspaceOverflowStore(),
+        )
+    return _TruncateOnlyToolOutputLimits(
+        bands=[Band(over=TOOL_OUTPUT_SPILL_OVER_CHARS, action=Truncate(max_chars=TOOL_OUTPUT_SPILL_OVER_CHARS))],
+    )
 
 TOOL_SEARCH_CATALOG_ENTRY = ToolCatalogEntry(
     model_name="search_tools",
@@ -101,15 +130,12 @@ def make_cjk_tool_search(tool_specs: Mapping[str, ToolSpec]) -> ToolSearchFunc[A
 def register_builtin_tool_sources() -> None:
     register_builtin_tool_source("session_files", SessionFileToolSource())
     register_builtin_tool_source("workspace_files", WorkspaceToolSource())
-    register_builtin_tool_source("tool_results", ToolResultReaderSource())
     register_catalog_entry(TOOL_SEARCH_CATALOG_ENTRY)
     register_builtin_tool_source("task_list", TaskListToolSource())
     register_builtin_tool_source("ask_user", AskUserToolSource())
     register_ask_user_resume_formatter()
     register_builtin_tool_source("code_execution", CodeExecutionToolSource())
     register_builtin_tool_source("script_tools", ScriptToolSource())
-    register_result_source_authorizer("tool_id", can_access_script_result_source)
-    register_batch_result_source_authorizer("tool_id", filter_accessible_script_result_sources)
 
 
 def _fallback_tool_spec(tool_obj: Tool[Any], *, requires_approval: bool = False) -> ToolSpec:
@@ -233,10 +259,13 @@ def finalize_resolved_toolset(
             primary_alias = spec.alias_names[0]
             if spec.name in existing_names and primary_alias not in existing_names and primary_alias not in aliases:
                 aliases[primary_alias] = spec.name
+    final_capabilities = list(capabilities)
+    if not any(isinstance(cap, ToolOutputLimits) for cap in final_capabilities):
+        final_capabilities.append(_build_tool_output_limits(final_capabilities))
     return ResolvedToolset(
         toolset=toolset,
         extra_toolsets=tuple(extra_toolsets),
-        capabilities=tuple(capabilities),
+        capabilities=tuple(final_capabilities),
         tools=final_tools,
         tool_specs=resolved_specs,
         interrupt_on=interrupt_on,

@@ -21,7 +21,7 @@ from app.core.enums.common import Visibility
 from app.core.settings import ArtifactStorageSettings
 from app.models.skill import Skill, SkillVersion
 from app.schemas.skill import SkillUpdateIn
-from app.services.artifacts.codecs import ArtifactValidationError, scan_file, validate_file
+from app.services.artifacts.codecs import ArtifactValidationError, validate_file
 from app.services.artifacts.store import (
     StagedPackageArtifact,
     cleanup_revoked_blobs,
@@ -242,10 +242,9 @@ async def _validate_package_entries(
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> list[dict[str, Any]]:
-    """逐项校验包内二进制格式与可选恶意内容扫描，返回补全 MIME 的最终清单。"""
-    active = artifact_settings if artifact_settings is not None else ArtifactStorageSettings()
-    need_temp = active.require_malware_scan or any(not entry["is_text"] for entry in parsed.manifest)
-    if not need_temp:
+    """逐项校验包内二进制格式，返回补全 MIME 的最终清单。"""
+    del artifact_settings
+    if not any(not entry["is_text"] for entry in parsed.manifest):
         return [dict(entry) for entry in parsed.manifest]
 
     updated_manifest: list[dict[str, Any]] = []
@@ -254,14 +253,11 @@ async def _validate_package_entries(
         for idx, entry in enumerate(parsed.manifest):
             item = dict(entry)
             raw = parsed.files[item["path"]]
-            if not item["is_text"] or active.require_malware_scan:
+            if not item["is_text"]:
                 filename = PurePosixPath(item["path"]).name
                 probe = tmp_root / f"{idx}_{filename}"
                 probe.write_bytes(raw)
-                if not item["is_text"]:
-                    item["media_type"] = await asyncio.to_thread(validate_file, probe, filename)
-                if active.require_malware_scan:
-                    await scan_file(probe, settings=active)
+                item["media_type"] = await asyncio.to_thread(validate_file, probe, filename)
             updated_manifest.append(item)
     return updated_manifest
 

@@ -24,13 +24,10 @@ from app.services.artifacts.blob import (
 from app.services.artifacts.codecs import (
     CODEC_VERSION,
     MAX_IMAGE_BYTES,
-    PREVIEW_CODEC_VERSION,
     UTF8_TEXT_MEDIA_TYPES,
     VISION_CODEC_VERSION,
     ExtractedDocument,
-    PreviewDocument,
     artifact_read_max_bytes,
-    build_artifact_preview,
     extract_document_async,
     get_document_ocr_hook,
     normalize_image_for_vision,
@@ -155,72 +152,6 @@ async def get_or_extract_document(
     return doc
 
 
-async def get_or_build_preview(
-    root: Path,
-    storage_key: str,
-    *,
-    artifact_id: str,
-    filename: str,
-    expected_sha256: str,
-    expected_size: int,
-    media_type: str,
-    max_bytes: int,
-    settings: ArtifactStorageSettings | None = None,
-) -> PreviewDocument:
-    """预览逐次核验 SHA-256 完整性，并通过 L1/L2 派生缓存避免重复解析 Office/PDF。"""
-    active = settings if settings is not None else ArtifactStorageSettings()
-    await verify_blob_integrity(
-        root,
-        storage_key,
-        expected_sha256=expected_sha256,
-        expected_size=expected_size,
-        max_bytes=max_bytes,
-        namespace=DEFAULT_BLOB_NAMESPACE,
-        settings=active,
-    )
-
-    l1_key = ("preview", expected_sha256, media_type, PREVIEW_CODEC_VERSION)
-    cached = _L1_CACHE.get(l1_key)
-    if isinstance(cached, PreviewDocument):
-        return PreviewDocument(
-            artifact_id=artifact_id,
-            filename=filename,
-            media_type=cached.media_type,
-            kind=cached.kind,
-            content=cached.content,
-            sheets=cached.sheets,
-            truncated=cached.truncated,
-            notice=cached.notice,
-        )
-
-    media_hash = hashlib.sha256(media_type.encode("utf-8")).hexdigest()[:12]
-    suffix = f"preview-{media_hash}.v{PREVIEW_CODEC_VERSION}.json"
-    raw_l2 = await read_derived_bytes(root, expected_sha256, suffix, max_bytes=_L2_MAX_BYTES, settings=active)
-    if raw_l2 is not None:
-        try:
-            doc = PreviewDocument.from_dict(json.loads(raw_l2.decode("utf-8")), artifact_id=artifact_id, filename=filename)
-            _L1_CACHE.put(l1_key, doc, len(raw_l2))
-            return doc
-        except (ValueError, KeyError, UnicodeError):
-            pass
-
-    content = await read_blob(
-        root,
-        storage_key,
-        max_bytes=max_bytes,
-        expected_sha256=expected_sha256,
-        expected_size=expected_size,
-        namespace=DEFAULT_BLOB_NAMESPACE,
-        settings=active,
-    )
-    doc = await asyncio.to_thread(build_artifact_preview, artifact_id, filename, media_type, content)
-    serialized = json.dumps(doc.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    _L1_CACHE.put(l1_key, doc, len(serialized))
-    if len(serialized) <= _L2_MAX_BYTES:
-        await write_derived_bytes(root, expected_sha256, suffix, serialized, settings=active)
-    return doc
-
-
 async def read_paginated_text(
     root: Path,
     storage_key: str,
@@ -233,7 +164,7 @@ async def read_paginated_text(
     max_bytes: int,
     settings: ArtifactStorageSettings | None = None,
 ) -> PaginatedTextSlice:
-    """面向 read_session_file 与 read_tool_result 的 O(1) 缓存分页引擎（每次均做 C 级防篡改核验）。"""
+    """面向 read_session_file 与切片接口的 O(1) 缓存分页引擎（每次均做 C 级防篡改核验）。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     resolved_root = root if root is not None else artifact_root(active)
     if media_type in UTF8_TEXT_MEDIA_TYPES:

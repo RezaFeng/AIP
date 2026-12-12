@@ -10,7 +10,6 @@ logger.remove()
 logger.add(sys.stderr, level="WARNING")
 
 from app.core.config import get_config  # noqa: E402
-from app.services.agents.service import register_agent_plugins  # noqa: E402
 from app.services.artifacts.store import register_artifact_plugins  # noqa: E402
 from app.services.mcp.tool_source import register_mcp_tool_source  # noqa: E402
 from app.services.sandbox.sessions import register_sandbox_plugins  # noqa: E402
@@ -40,7 +39,6 @@ def _fast_bcrypt_gensalt(rounds: int = 4, prefix: bytes = b"2b") -> bytes:
 bcrypt.gensalt = _fast_bcrypt_gensalt
 
 register_builtin_tool_sources()
-register_agent_plugins()
 register_artifact_plugins()
 register_sandbox_plugins()
 register_session_plugins()

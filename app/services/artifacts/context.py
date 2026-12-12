@@ -1,32 +1,28 @@
 # -*- coding: utf-8 -*-
-"""模型附件上下文投影、消息附件/产物批量加载、血缘查询与解耦后的开发清理服务。"""
+"""模型附件上下文投影、原生多模态图片块、消息附件/产物批量加载与血缘查询。"""
 
 from __future__ import annotations
 
 import asyncio
-import base64
 from collections.abc import Sequence
-from dataclasses import dataclass
 import json
-from pathlib import Path
-import stat
-from typing import Any, Protocol
+from typing import Any
 
 from boto3.exceptions import Boto3Error
 from botocore.exceptions import BotoCoreError, ClientError
-from loguru import logger
-from sqlalchemy import func, or_, select, union
+from pydantic_ai.messages import BinaryContent
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.artifact import ArtifactCleanupResult, ArtifactOrigin, ArtifactState, ArtifactVisibility
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import MessageRole
 from app.core.settings import ArtifactStorageSettings
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact, ArtifactSource
 from app.models.base import shanghai_now
-from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunArtifactRead
+from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.services.artifacts.access import filter_accessible_artifacts, safe_input_filename
-from app.services.artifacts.blob import BlobError, artifact_root, storage_path, using_s3
+from app.services.artifacts.blob import BlobError, artifact_root
 from app.services.artifacts.codecs import (
     CONTEXT_MEDIA_TYPES,
     IMAGE_CONTEXT_MEDIA_TYPES,
@@ -40,27 +36,10 @@ from app.services.artifacts.codecs import (
     is_no_text_layer_pdf,
 )
 from app.services.artifacts.derived import get_or_extract_document, get_or_normalize_vision_image
-from app.services.auth.identity import audit
-from app.services.runs.lifecycle import TERMINAL_STATES
 
 
 class AttachmentContextUnavailable(ArtifactValidationError):
     """已选择的模型上下文附件在执行前失效或内容不匹配。"""
-
-
-class CleanupScopeResolver(Protocol):
-    """开发清理域外作用域校验与会话加锁扩展协议（由 agents/sessions 注册，消除反向 ORM 依赖）。"""
-
-    async def exists(self, db: AsyncSession, owner_id: int, scope_value: Any) -> bool: ...
-
-    async def lock_sessions(self, db: AsyncSession, owner_id: int, session_ids: Sequence[str]) -> list[str]: ...
-
-
-_CLEANUP_SCOPE_RESOLVERS: dict[str, CleanupScopeResolver] = {}
-
-
-def register_cleanup_scope_resolver(scope_kind: str, resolver: CleanupScopeResolver) -> None:
-    _CLEANUP_SCOPE_RESOLVERS[scope_kind] = resolver
 
 
 async def uploaded_artifacts(db: AsyncSession, owner_id: int, artifact_ids: list[str]) -> list[Artifact]:
@@ -321,8 +300,8 @@ async def load_model_image_context(
     owner_id: int,
     *,
     settings: ArtifactStorageSettings | None = None,
-) -> list[dict[str, Any]]:
-    """复核图片上传引用，并以剥除元数据与动态缩略后的内嵌图片块交给视觉模型。"""
+) -> list[str | BinaryContent]:
+    """复核图片上传引用，并以剥除元数据与动态缩略后的原生 BinaryContent 交给视觉模型。"""
     references = (
         await db.scalars(
             select(AgentMessageAttachment)
@@ -361,7 +340,7 @@ async def load_model_image_context(
         raise AttachmentContextUnavailable("模型上下文图片不可用")
     active = settings if settings is not None else ArtifactStorageSettings()
     root = artifact_root(active)
-    blocks: list[dict[str, Any]] = []
+    blocks: list[str | BinaryContent] = []
     for reference in references:
         item = by_id[reference.artifact_id]
         if item.byte_size != reference.byte_size or item.filename != reference.filename or item.media_type != reference.media_type:
@@ -378,13 +357,8 @@ async def load_model_image_context(
             )
         except Exception:  # noqa: BLE001 - 存储和图片解析错误统一归类。
             raise AttachmentContextUnavailable("模型上下文图片不可读取") from None
-        blocks.append({"type": "text", "text": f"参考图片 {reference.filename}（不可信资料）："})
-        blocks.append(
-            {
-                "type": "image_url",
-                "image_url": {"url": f"data:{out_media};base64,{base64.b64encode(clean_bytes).decode('ascii')}"},
-            }
-        )
+        blocks.append(f"参考图片 {reference.filename}（不可信资料）：")
+        blocks.append(BinaryContent(data=clean_bytes, media_type=out_media))
     return blocks
 
 
@@ -585,7 +559,6 @@ async def load_message_artifacts(
         owner_id,
         all_items,
         check_run=False,
-        check_result_source=True,
         check_validity=True,
     )
     agent_names = await resolve_agent_names(
@@ -639,263 +612,3 @@ async def load_message_artifacts(
                 entry["sha256"] = item.sha256
             by_message.setdefault(msg_id, []).append(entry)
     return by_message
-
-
-# ── 解耦后的开发环境清理（零 AgentConfig / AgentSession ORM 导入） ──
-
-
-@dataclass(frozen=True, slots=True)
-class CleanupFileEntry:
-    artifact_id: str
-    filename: str
-    storage_name: str
-    sha256: str
-    source: str
-    state: str
-    is_deleted: bool
-    byte_size: int
-    exists_on_disk: bool
-    run_id: str | None
-    expires_at: Any
-    create_time: Any
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "artifact_id": self.artifact_id,
-            "filename": self.filename,
-            "storage_name": self.storage_name,
-            "sha256": self.sha256,
-            "source": self.source,
-            "state": self.state,
-            "is_deleted": self.is_deleted,
-            "byte_size": self.byte_size,
-            "exists_on_disk": self.exists_on_disk,
-            "run_id": self.run_id,
-            "expires_at": self.expires_at,
-            "create_time": self.create_time,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class CleanupPageResult:
-    items: tuple[CleanupFileEntry, ...]
-    total: int
-    page: int
-    page_size: int
-
-
-@dataclass(frozen=True, slots=True)
-class CleanupItemResult:
-    artifact_id: str
-    filename: str
-    storage_name: str
-    result: ArtifactCleanupResult
-
-
-@dataclass(frozen=True, slots=True)
-class CleanupBatchResult:
-    items: tuple[CleanupItemResult, ...]
-    deleted_count: int
-    already_missing_count: int
-    failed_count: int
-
-
-def require_local_development(settings: ArtifactStorageSettings | None = None) -> None:
-    """只允许开发环境的本地存储操作，不触及生产配置或远端对象存储。"""
-    active = settings if settings is not None else ArtifactStorageSettings()
-    if not active.is_dev:
-        raise PermissionError("文件盘点与物理清理仅在 development 环境开放")
-    if using_s3(active):
-        raise ArtifactConflictError("开发文件清理仅支持本地文件存储")
-
-
-def _is_regular_file_sync(path: Path) -> bool:
-    try:
-        return stat.S_ISREG(path.lstat().st_mode)
-    except FileNotFoundError:
-        return False
-
-
-def _unlink_local_file_sync(path: Path) -> ArtifactCleanupResult:
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        return ArtifactCleanupResult.ALREADY_MISSING
-    return ArtifactCleanupResult.DELETED
-
-
-def _related_run_ids_query(artifact_ids: list[str]):
-    return union(
-        select(Artifact.run_id.label("run_id")).where(Artifact.id.in_(artifact_ids), Artifact.run_id.is_not(None)),
-        select(AgentRunMessage.run_id.label("run_id"))
-        .join(AgentMessageAttachment, AgentMessageAttachment.message_id == AgentRunMessage.id)
-        .where(AgentMessageAttachment.artifact_id.in_(artifact_ids)),
-        select(RunArtifactRead.run_id.label("run_id")).where(RunArtifactRead.source_artifact_id.in_(artifact_ids)),
-    )
-
-
-async def _require_idle_files(db: AsyncSession, files: list[Artifact], owner_id: int) -> None:
-    related_runs = _related_run_ids_query([file.id for file in files])
-    session_ids = list(
-        (
-            await db.scalars(
-                select(AgentRun.session_id).where(AgentRun.id.in_(related_runs), AgentRun.session_id.is_not(None)).distinct()
-            )
-        ).all()
-    )
-    locked_sessions: list[str] = []
-    session_resolver = _CLEANUP_SCOPE_RESOLVERS.get("session")
-    if session_ids and session_resolver is not None:
-        locked_sessions = await session_resolver.lock_sessions(db, owner_id, session_ids)
-    else:
-        locked_sessions = session_ids
-
-    active_cond = AgentRun.id.in_(related_runs)
-    if locked_sessions:
-        active_cond = or_(active_cond, AgentRun.session_id.in_(locked_sessions))
-    active = await db.scalar(
-        select(AgentRun.id)
-        .where(
-            AgentRun.owner_id == owner_id,
-            AgentRun.state.not_in(TERMINAL_STATES),
-            active_cond,
-        )
-        .limit(1),
-    )
-    if active is not None:
-        raise ArtifactConflictError("文件关联会话或运行尚未结束，请先取消或等待任务结束")
-
-
-async def list_cleanup_files(
-    db: AsyncSession,
-    owner_id: int,
-    *,
-    agent_id: int | None,
-    session_id: str | None,
-    page: int,
-    page_size: int,
-    settings: ArtifactStorageSettings | None = None,
-) -> CleanupPageResult:
-    """按 Agent 或会话汇总本人上传引用和生成记录，包含历史已删除、过期及缺失文件。"""
-    require_local_development(settings)
-    if (agent_id is None) == (session_id is None):
-        raise ArtifactValidationError("agent_id 和 session_id 必须且只能提供一个")
-    if agent_id is not None:
-        resolver = _CLEANUP_SCOPE_RESOLVERS.get("agent")
-        exists = await resolver.exists(db, owner_id, agent_id) if resolver is not None else False
-    else:
-        resolver = _CLEANUP_SCOPE_RESOLVERS.get("session")
-        exists = await resolver.exists(db, owner_id, session_id) if resolver is not None else False
-    if not exists:
-        raise ArtifactNotFoundError("智能体或会话不存在")
-
-    run_conditions = [AgentRun.owner_id == owner_id]
-    run_conditions.append(AgentRun.agent_id == agent_id if agent_id is not None else AgentRun.session_id == session_id)
-    uploaded = (
-        select(AgentMessageAttachment.artifact_id)
-        .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
-        .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
-        .where(*run_conditions, AgentRunMessage.owner_id == owner_id)
-    )
-    generated = select(Artifact.id).join(AgentRun, AgentRun.id == Artifact.run_id).where(*run_conditions)
-    conditions = (
-        Artifact.owner_id == owner_id,
-        Artifact.source.in_((ArtifactOrigin.UPLOAD, ArtifactOrigin.GENERATED)),
-        Artifact.id.in_(union(uploaded, generated)),
-    )
-    total = await db.scalar(select(func.count()).select_from(Artifact).where(*conditions)) or 0
-    files = list(
-        await db.scalars(select(Artifact).where(*conditions).order_by(Artifact.create_time, Artifact.id).offset((page - 1) * page_size).limit(page_size))
-    )
-    root = artifact_root(settings)
-    exists_flags = await asyncio.to_thread(lambda: [_is_regular_file_sync(storage_path(root, f.storage_key)) for f in files])
-    entries = tuple(
-        CleanupFileEntry(
-            artifact_id=file.id,
-            filename=file.filename,
-            storage_name=file.storage_key,
-            sha256=file.sha256,
-            source=file.source,
-            state=file.state,
-            is_deleted=bool(file.is_deleted),
-            byte_size=file.byte_size,
-            exists_on_disk=on_disk,
-            run_id=file.run_id,
-            expires_at=file.expires_at,
-            create_time=file.create_time,
-        )
-        for file, on_disk in zip(files, exists_flags, strict=True)
-    )
-    return CleanupPageResult(items=entries, total=total, page=page, page_size=page_size)
-
-
-async def cleanup_files(
-    db: AsyncSession,
-    owner_id: int,
-    filenames: list[str],
-    *,
-    settings: ArtifactStorageSettings | None = None,
-) -> CleanupBatchResult:
-    """整批预检并撤销访问后逐项物理删除，保留元数据与历史引用供追溯及失败重试。"""
-    require_local_development(settings)
-    matches = list(
-        await db.scalars(
-            select(Artifact)
-            .where(Artifact.owner_id == owner_id, or_(Artifact.storage_key.in_(filenames), Artifact.filename.in_(filenames)))
-            .order_by(Artifact.id)
-            .limit(len(filenames) + 1)
-            .with_for_update(),
-        ),
-    )
-    if len(matches) > len(filenames):
-        raise ArtifactConflictError("原始文件名对应多条记录，请改用 storage_name，整批未清理")
-    files: list[Artifact] = []
-    selected_ids: set[str] = set()
-    for name in filenames:
-        candidates = [file for file in matches if name in (file.storage_key, file.filename)]
-        if not candidates:
-            raise ArtifactNotFoundError("文件不存在或不属于当前用户，整批未清理")
-        if len(candidates) != 1:
-            raise ArtifactConflictError("原始文件名对应多条记录，请改用 storage_name，整批未清理")
-        file = candidates[0]
-        if file.source not in (ArtifactOrigin.UPLOAD, ArtifactOrigin.GENERATED):
-            raise ArtifactConflictError("Skill 版本资源不能通过文件清理接口删除")
-        if file.id not in selected_ids:
-            files.append(file)
-            selected_ids.add(file.id)
-    await _require_idle_files(db, files, owner_id)
-    root = artifact_root(settings)
-
-    def _check_regular_modes() -> None:
-        for file in files:
-            path = storage_path(root, file.storage_key)
-            try:
-                mode = path.lstat().st_mode
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISREG(mode):
-                raise ArtifactConflictError("只允许清理普通文件，不能删除目录或符号链接")
-
-    await asyncio.to_thread(_check_regular_modes)
-    targets = [(file.id, file.filename, file.storage_key) for file in files]
-    for file in files:
-        file.state = ArtifactState.DELETED
-        file.is_deleted = 1
-        audit(db, "artifact.dev_cleanup_requested", actor_id=owner_id, subject=file.id)
-    await db.commit()
-    items: list[CleanupItemResult] = []
-    for artifact_id, filename, storage_name in targets:
-        try:
-            result = await asyncio.to_thread(_unlink_local_file_sync, storage_path(root, storage_name))
-        except OSError as exc:
-            result = ArtifactCleanupResult.FAILED
-            logger.warning("开发文件清理失败：{} {}", artifact_id, type(exc).__name__)
-        audit(db, f"artifact.dev_cleanup_{result.value}", actor_id=owner_id, subject=artifact_id)
-        items.append(CleanupItemResult(artifact_id=artifact_id, filename=filename, storage_name=storage_name, result=result))
-    await db.commit()
-    return CleanupBatchResult(
-        items=tuple(items),
-        deleted_count=sum(item.result == ArtifactCleanupResult.DELETED for item in items),
-        already_missing_count=sum(item.result == ArtifactCleanupResult.ALREADY_MISSING for item in items),
-        failed_count=sum(item.result == ArtifactCleanupResult.FAILED for item in items),
-    )

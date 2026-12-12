@@ -149,7 +149,6 @@ class BaseConfig(BaseSettings):
     ARTIFACT_RETENTION_DAYS: int = 30
     ARTIFACT_OWNER_MAX_BYTES: int = 1024 * 1024 * 1024
     ARTIFACT_OWNER_MAX_FILES: int = 1000
-    ARTIFACT_REQUIRE_MALWARE_SCAN: bool = False
     ARTIFACT_STORAGE_BACKEND: str = "local"
     ARTIFACT_S3_BUCKET: str = ""
     ARTIFACT_S3_PREFIX: str = "y-point/artifacts/"
@@ -406,7 +405,6 @@ class BaseConfig(BaseSettings):
             retention_days=self.ARTIFACT_RETENTION_DAYS,
             owner_max_bytes=self.ARTIFACT_OWNER_MAX_BYTES,
             owner_max_files=self.ARTIFACT_OWNER_MAX_FILES,
-            require_malware_scan=self.ARTIFACT_REQUIRE_MALWARE_SCAN,
             storage_backend=self.ARTIFACT_STORAGE_BACKEND,
             s3_bucket=self.ARTIFACT_S3_BUCKET,
             s3_prefix=self.ARTIFACT_S3_PREFIX,

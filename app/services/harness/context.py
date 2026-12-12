@@ -1,5 +1,4 @@
 import asyncio
-import base64
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -371,28 +370,11 @@ class PreparedModelInput:
     estimated_input_tokens: int = 0
 
 
-def build_user_prompt_content(text: str, image_blocks: Sequence[Mapping[str, Any]] = ()) -> str | list[str | BinaryContent | ImageUrl]:
-    """将文本输入与图片块转为 Pydantic AI UserPromptPart 内容。"""
+def build_user_prompt_content(text: str, image_blocks: Sequence[str | BinaryContent | ImageUrl] = ()) -> str | list[str | BinaryContent | ImageUrl]:
+    """将文本输入与原生多模态块组合为 Pydantic AI UserPromptPart 内容。"""
     if not image_blocks:
         return text
-    parts: list[str | BinaryContent | ImageUrl] = [text]
-    for block in image_blocks:
-        btype = block.get("type")
-        if btype == "text" and (piece := str(block.get("text") or "")):
-            parts.append(piece)
-        elif btype == "image_url" and isinstance(block.get("image_url"), Mapping) and isinstance(url := block["image_url"].get("url"), str) and url:
-            if url.startswith("data:") and ";base64," in url:
-                header, b64 = url.split(";base64,", 1)
-                parts.append(BinaryContent(data=base64.b64decode(b64), media_type=header[5:] or "image/png"))
-            else:
-                parts.append(ImageUrl(url=url))
-        elif btype == "image":
-            b64 = block.get("base64") or block.get("data")
-            if isinstance(b64, str) and b64:
-                parts.append(BinaryContent(data=base64.b64decode(b64), media_type=str(block.get("mime_type") or "image/png")))
-            elif isinstance(block.get("url"), str) and block["url"]:
-                parts.append(ImageUrl(url=str(block["url"])))
-    return parts if len(parts) > 1 else text
+    return [text, *image_blocks]
 
 
 def _tool_definition_parts(tool: ToolSchemaInput) -> tuple[str, str, dict[str, Any]]:
@@ -430,7 +412,7 @@ def _content_text_and_images(content: Any, *, image_placeholder: str | None = No
         for item in content:
             if isinstance(item, str):
                 texts.append(item)
-            elif isinstance(item, (BinaryContent, ImageUrl)) or (isinstance(item, Mapping) and item.get("type") in {"image", "image_url"}):
+            elif isinstance(item, (BinaryContent, ImageUrl)):
                 images += 1
                 if image_placeholder:
                     texts.append(image_placeholder)
@@ -617,7 +599,7 @@ def mask_old_tool_observations(
             elif len(text) > max_unmasked_chars:
                 art_ref = f" artifact_id={parsed['artifact_id']}" if parsed and isinstance(parsed.get("artifact_id"), str) else ""
                 raw_hint = pmeta.get("reload_hint") if pmeta else None
-                hint = raw_hint if isinstance(raw_hint, str) and raw_hint.strip() else "如需回看完整正文可调用 read_tool_result 或读取对应文件。"
+                hint = raw_hint if isinstance(raw_hint, str) and raw_hint.strip() else "如需回看完整正文可调用 read_file 读取对应文件。"
                 preview = text[:240].replace("\n", " ")
                 note = f"[已折叠较早工具 {label} 原始输出（原长 {len(text)} 字符{art_ref}）；{hint}摘要前缀：{preview}...]"
                 new_parts[pi], changed = replace(part, content=note), True

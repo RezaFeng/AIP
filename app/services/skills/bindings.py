@@ -605,19 +605,6 @@ async def activate_run_skill(db: AsyncSession, run_id: str, skill_id: int, skill
         return True
 
 
-async def can_access_skill_result_source(db: AsyncSession, owner_id: int, skill_id: Any) -> bool:
-    """供 artifacts 域注册回调使用的实时 Skill 授权检查，避免 artifacts 导入 Skill 模型。"""
-    if type(skill_id) is not int:
-        return False
-    skill = await db.get(Skill, skill_id, populate_existing=True)
-    return (
-        skill is not None
-        and skill.is_deleted == 0
-        and skill.enabled
-        and (skill.owner_id == owner_id or skill.visibility == Visibility.PUBLIC)
-    )
-
-
 async def load_sandbox_skill_manifest(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,

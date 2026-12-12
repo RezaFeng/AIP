@@ -32,7 +32,7 @@ from app.schemas.agent_session import (
 from app.services.agents.access import accessible_agent_filter, can_invoke_agent, can_read_agent_history
 from app.services.agents.service import ensure_system_default_agent
 from app.services.artifacts.codecs import ArtifactConflictError, ArtifactError, ArtifactNotFoundError, ArtifactTooLargeError
-from app.services.artifacts.context import check_context_files, register_cleanup_scope_resolver, uploaded_artifacts
+from app.services.artifacts.context import check_context_files, uploaded_artifacts
 from app.services.auth.identity import audit
 from app.services.harness.loop import fork_checkpoint_state
 from app.services.mcp.bindings import has_active_agent_mcp_bindings
@@ -154,30 +154,9 @@ class _SessionApprovalPolicyStore:
         return result.rowcount == 1
 
 
-class _SessionCleanupScopeResolver:
-    async def exists(self, db: AsyncSession, owner_id: int, scope_value: object) -> bool:
-        if not isinstance(scope_value, str):
-            return False
-        found = await db.scalar(select(AgentSession.id).where(AgentSession.id == scope_value, AgentSession.owner_id == owner_id))
-        return found is not None
-
-    async def lock_sessions(self, db: AsyncSession, owner_id: int, session_ids: Sequence[str]) -> list[str]:
-        if not session_ids:
-            return []
-        return list(
-            await db.scalars(
-                select(AgentSession.id)
-                .where(AgentSession.id.in_(session_ids), AgentSession.owner_id == owner_id)
-                .order_by(AgentSession.id)
-                .with_for_update()
-            )
-        )
-
-
 def register_session_plugins() -> None:
     register_checkpoint_pointer_store(SESSION_PLUGIN_NAME, _SessionCheckpointPointerStore())
     register_approval_policy_store(SESSION_PLUGIN_NAME, _SessionApprovalPolicyStore())
-    register_cleanup_scope_resolver("session", _SessionCleanupScopeResolver())
 
 
 def session_model_conflict(reason: SessionModelReason, detail: str, *, version: int | None = None) -> CustomException:

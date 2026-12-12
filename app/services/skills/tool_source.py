@@ -18,13 +18,11 @@ from app.core.enums.run import RunCallKind
 from app.core.enums.skill import SkillActivityPhase
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ScriptLanguage, ToolEffect, ToolFeedbackFailure, ToolKind
 from app.models.run import AgentRun
-from app.services.artifacts.access import register_result_source_authorizer
 from app.services.sandbox.script_runner import ScriptInputRejected, run_script
 from app.services.sandbox.sessions import register_sandbox_skill_package_loader
 from app.services.skills.bindings import (
     MountedSkillSummary,
     activate_run_skill,
-    can_access_skill_result_source,
     has_accessible_skill_scripts,
     has_unmounted_visible_skills,
     list_run_mounted_skill_ids,
@@ -39,7 +37,6 @@ from app.services.skills.package import (
     read_cached_file_bytes,
 )
 from app.services.skills.registry import ensure_version_package_dir, search_visible_skills
-from app.services.tools.builtin.tool_results import deliver_script_result, register_result_producer_check
 from app.services.tools.execution import ScriptInputToolError, effective_tool_timeout
 from app.services.tools.registry import (
     ControlStateContext,
@@ -481,7 +478,6 @@ class SkillScriptRunnerToolSource:
                 if not is_executable_script_path(clean_path):
                     raise ModelRetry("仅可执行 Skill 包内 scripts/ 下的 Python 或 Bash 脚本")
 
-                runtime = ctx.runtime
                 async with ctx.sessions() as current_db:
                     current = await ctx.require_active(current_db, enabled=lambda item: item.id == ctx.run_id)
                     timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=ToolKind.SCRIPT, settings=ctx.settings)
@@ -529,14 +525,7 @@ class SkillScriptRunnerToolSource:
                             ensure_ascii=False,
                         ),
                     ) from None
-                delivered = await deliver_script_result(
-                    output,
-                    ctx.with_call_id(runtime.tool_call_id),
-                    tool_id=None,
-                    tool_name="run_skill_script",
-                    call_id=runtime.tool_call_id,
-                    extra_source={"skill_id": resolved.skill_id},
-                )
+                delivered = output.encode(errors="backslashreplace").decode()
                 return ToolReturn(
                     return_value=delivered,
                     metadata={
@@ -576,13 +565,7 @@ class SkillScriptRunnerToolSource:
         )
 
 
-async def _has_run_skill_scripts(db: AsyncSession, run: AgentRun) -> bool:
-    return await has_accessible_skill_scripts(db, run.id, run.owner_id)
-
-
 def register_skill_tool_sources() -> None:
     register_tool_source("skills", SkillToolSource())
     register_tool_source("skill_script_runner", SkillScriptRunnerToolSource())
     register_sandbox_skill_package_loader(load_sandbox_skill_manifest)
-    register_result_producer_check("skill_scripts", _has_run_skill_scripts)
-    register_result_source_authorizer("skill_id", can_access_skill_result_source)

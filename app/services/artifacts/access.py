@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
-"""产物授权、零 N+1 批量过滤、可插拔来源策略注册表、会话文件可见性与沙箱输入解析。"""
+"""产物授权、零 N+1 批量过滤、会话文件可见性与沙箱输入解析。"""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence, Set as AbstractSet
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from pathlib import Path
-from typing import Any
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -13,7 +12,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.run import RunState
-from app.core.enums.tool import ToolKind
 from app.core.settings import ArtifactStorageSettings
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
@@ -27,20 +25,6 @@ from app.services.artifacts.codecs import (
 from app.services.runs.hooks import iter_run_access_guards
 
 MAX_EXTRA_INPUT_ARTIFACTS = 10
-
-ResultSourceAuthorizer = Callable[[AsyncSession, int, Any], Awaitable[bool]]
-BatchResultSourceAuthorizer = Callable[[AsyncSession, int, Sequence[Any]], Awaitable[set[Any]]]
-
-_RESULT_SOURCE_AUTHORIZERS: dict[str, ResultSourceAuthorizer] = {}
-_BATCH_RESULT_SOURCE_AUTHORIZERS: dict[str, BatchResultSourceAuthorizer] = {}
-
-
-def register_result_source_authorizer(source_key: str, authorizer: ResultSourceAuthorizer) -> None:
-    _RESULT_SOURCE_AUTHORIZERS[source_key] = authorizer
-
-
-def register_batch_result_source_authorizer(source_key: str, authorizer: BatchResultSourceAuthorizer) -> None:
-    _BATCH_RESULT_SOURCE_AUTHORIZERS[source_key] = authorizer
 
 
 async def can_read_artifact_run(db: AsyncSession, run: AgentRun | None, actor_id: int) -> bool:
@@ -81,29 +65,15 @@ async def _visible_run_ids(db: AsyncSession, runs_by_id: Mapping[str, AgentRun],
     return visible
 
 
-async def can_access_result_source(db: AsyncSession, run_id: str | None, owner_id: int, source: dict[str, Any]) -> bool:
-    if source.get("tool_kind") != ToolKind.SCRIPT:
-        return True
-    run = await db.get(AgentRun, run_id) if run_id is not None else None
-    if run is None or run.owner_id != owner_id or not await can_access_run_agent(db, run.agent_id, owner_id):
-        return False
-    for key, authorizer in tuple(_RESULT_SOURCE_AUTHORIZERS.items()):
-        value = source.get(key)
-        if value is not None:
-            return await authorizer(db, owner_id, value)
-    return False
-
-
 async def filter_accessible_artifacts(
     db: AsyncSession,
     owner_id: int,
     artifacts: Sequence[Artifact],
     *,
     check_run: bool = True,
-    check_result_source: bool = True,
     check_validity: bool = True,
 ) -> set[str]:
-    """零 N+1 批量鉴权：1 次加载关联 Run + 去重 Agent/Guard 校验 + 批量来源策略校验。"""
+    """零 N+1 批量鉴权：1 次加载关联 Run + 去重 Agent/Guard 校验。"""
     if not artifacts:
         return set()
     now = shanghai_now(naive=True)
@@ -124,76 +94,17 @@ async def filter_accessible_artifacts(
 
     run_ids = sorted({item.run_id for item in candidates if item.run_id is not None})
     runs_by_id: dict[str, AgentRun] = {}
-    if run_ids and (check_run or check_result_source):
+    if run_ids and check_run:
         runs = (await db.scalars(select(AgentRun).where(AgentRun.id.in_(run_ids)))).all()
         runs_by_id = {r.id: r for r in runs}
 
     visible_runs = await _visible_run_ids(db, runs_by_id, actor_id=owner_id) if (check_run and runs_by_id) else set(runs_by_id)
-
-    # 为脚本类 tool_result 预校验 Run 所属及 Agent 可见性（不重复查库）
-    script_run_agent_cache: dict[tuple[int, int | None], bool] = {}
-
-    async def _script_run_ok(run_id: str | None) -> bool:
-        if run_id is None:
-            return False
-        run = runs_by_id.get(run_id)
-        if run is None or run.owner_id != owner_id:
-            return False
-        ck = (owner_id, run.agent_id)
-        ok = script_run_agent_cache.get(ck)
-        if ok is None:
-            ok = await can_access_run_agent(db, run.agent_id, owner_id)
-            script_run_agent_cache[ck] = ok
-        return ok
-
-    # 收集需要批量校验的来源键
-    source_values_by_key: dict[str, list[Any]] = {}
-    script_items: list[tuple[Artifact, str | None, Any]] = []
-    pre_allowed: set[str] = set()
-    registered_keys = tuple(_RESULT_SOURCE_AUTHORIZERS.keys())
-
+    allowed: set[str] = set()
     for item in candidates:
-        if check_run and item.run_id is not None:
-            run = runs_by_id.get(item.run_id)
-            if run is not None and item.run_id not in visible_runs:
-                continue
-        if not check_result_source or item.tool_result is None or item.tool_result.get("tool_kind") != ToolKind.SCRIPT:
-            pre_allowed.add(item.id)
+        if check_run and item.run_id is not None and item.run_id in runs_by_id and item.run_id not in visible_runs:
             continue
-        if not await _script_run_ok(item.run_id):
-            continue
-        matched_key: str | None = None
-        matched_val: Any = None
-        for key in registered_keys:
-            val = item.tool_result.get(key)
-            if val is not None:
-                matched_key = key
-                matched_val = val
-                break
-        if matched_key is None:
-            continue
-        source_values_by_key.setdefault(matched_key, []).append(matched_val)
-        script_items.append((item, matched_key, matched_val))
-
-    allowed_values_by_key: dict[str, set[Any]] = {}
-    for key, values in source_values_by_key.items():
-        unique_values = list(dict.fromkeys(values))
-        batch_auth = _BATCH_RESULT_SOURCE_AUTHORIZERS.get(key)
-        if batch_auth is not None:
-            allowed_values_by_key[key] = await batch_auth(db, owner_id, unique_values)
-        else:
-            single_auth = _RESULT_SOURCE_AUTHORIZERS.get(key)
-            allowed_set: set[Any] = set()
-            if single_auth is not None:
-                for val in unique_values:
-                    if await single_auth(db, owner_id, val):
-                        allowed_set.add(val)
-            allowed_values_by_key[key] = allowed_set
-
-    for item, matched_key, matched_val in script_items:
-        if matched_key is not None and matched_val in allowed_values_by_key.get(matched_key, set()):
-            pre_allowed.add(item.id)
-    return pre_allowed
+        allowed.add(item.id)
+    return allowed
 
 
 async def get_owned_artifact(
@@ -201,7 +112,6 @@ async def get_owned_artifact(
     artifact_id: str,
     owner_id: int,
     *,
-    check_result_source: bool = True,
     check_run: bool = True,
 ) -> Artifact:
     """将不存在、过期、无权及跨用户文件统一隐藏为 ArtifactNotFoundError。"""
@@ -213,7 +123,6 @@ async def get_owned_artifact(
         owner_id,
         [artifact],
         check_run=check_run,
-        check_result_source=check_result_source,
         check_validity=True,
     )
     if artifact.id not in allowed:
@@ -302,8 +211,6 @@ async def find_readable_session_file(
     if generated_row is not None:
         generated, owner_run = generated_row
         if not await can_read_artifact_run(db, owner_run, owner_run.owner_id):
-            return None
-        if generated.tool_result is not None and not await can_access_result_source(db, generated.run_id, run.owner_id, generated.tool_result):
             return None
         return generated
     uploaded = (
@@ -397,7 +304,6 @@ async def _find_readable_session_files_batch(
         owner_id,
         visible_generated,
         check_run=False,
-        check_result_source=True,
         check_validity=False,
     )
     found: dict[str, Artifact] = {}
@@ -473,7 +379,6 @@ async def list_scoped_session_files(
         owner_id,
         visible_generated,
         check_run=False,
-        check_result_source=True,
         check_validity=False,
     )
     candidates: dict[str, Artifact] = {}
@@ -654,7 +559,6 @@ async def resolve_sandbox_input_artifacts(
             run.owner_id,
             valid_tool_results,
             check_run=False,
-            check_result_source=True,
             check_validity=False,
         )
         for item in valid_tool_results:

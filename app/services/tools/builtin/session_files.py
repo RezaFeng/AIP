@@ -238,8 +238,7 @@ def read_session_file_tool(context: ToolContext) -> Tool[Any]:
         description=(
             "按字符偏移分页读取 list_session_files 或上下文元信息提供的上传附件或已生成交付物文本正文（支持 UTF-8 文本及常见 Office/PDF 文档正文抽取）。\n"
             "返回 JSON 包含 total_chars、offset、end_offset、has_more、next_offset 与 content；如 has_more 为 True，可按 next_offset 继续分页读取。\n"
-            "职责边界：严禁猜测不存在的 artifact_id；读取沙箱 /workspace 文本文件请用 read_file，"
-            "读取返回了 delivery=stored 的超大 MCP/脚本工具输出请用 read_tool_result。"
+            "职责边界：严禁猜测不存在的 artifact_id；读取沙箱 /workspace 文本文件及溢出的工具输出文件请用 read_file。"
         ),
         handler=read_session_file,
         args_model=_ReadSessionFileArgs,
