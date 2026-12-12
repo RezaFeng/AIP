@@ -221,8 +221,8 @@ const ThreadRoot: FC<{
       >
         <div
           className={cn(
-            'mx-auto flex w-full max-w-[calc(var(--thread-max-width)+48px)] flex-1 flex-col px-3 pt-6 md:px-6',
-            isEmpty && 'justify-center',
+            'mx-auto flex w-full max-w-[calc(var(--thread-max-width)+48px)] flex-1 flex-col px-3 md:px-6',
+            isEmpty ? 'justify-center pt-4 pb-20 sm:pb-28 md:pb-36' : 'pt-6',
           )}
         >
           {Welcome && (
