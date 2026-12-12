@@ -56,14 +56,6 @@ class RecoveryPolicy(StrEnum):
     MANUAL = "manual"
 
 
-class ToolInvocationState(StrEnum):
-
-    RUNNING = "running"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    UNKNOWN = "unknown"
-
-
 class ToolFeedbackFailure(StrEnum):
 
     INVALID_ARGUMENTS = "invalid_tool_arguments"

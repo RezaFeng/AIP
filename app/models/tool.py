@@ -77,43 +77,6 @@ class RunTool(CustomBaseModel):
     approval_policy: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="本轮有效的审批策略快照")
 
 
-class ToolInvocation(CustomBaseModel):
-    __table_name__ = "tool_invocation"
-    __table_args__ = (
-        UniqueConstraint("run_id", "call_id", name="uq_yp_tool_invocation_call"),
-        {"comment": "工具调用审计记录"},
-    )
-
-    run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属运行 ID")
-    call_id: Mapped[str] = mapped_column(String(36), nullable=False, comment="单次工具调用唯一标识")
-    tool_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="脚本工具 ID（非脚本工具为空）")
-    tool_version: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="脚本工具版本号")
-    mcp_connection_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="MCP 连接 ID（非 MCP 工具为空）")
-    mcp_tool_name: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="MCP 远端工具名称")
-    state: Mapped[str] = mapped_column(String(24), nullable=False, comment="调用执行审计状态")
-    arguments_hash: Mapped[str] = mapped_column(String(64), nullable=False, comment="脱敏调用参数紧凑 JSON 摘要")
-    failure_code: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="受控脱敏失败原因码")
-
-
-class ToolExecutionGate(CustomBaseModel):
-    __table_name__ = "tool_execution_gate"
-    __table_args__ = ({"comment": "工具并发容量判定闸门"},)
-    __enable_audit_columns__ = False
-
-    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="容量闸门串行化修订号")
-
-
-class ToolExecutionLease(CustomBaseModel):
-    __table_name__ = "tool_execution_lease"
-    __table_args__ = ({"comment": "工具调用与依赖准备资源租约"},)
-
-    token: Mapped[str] = mapped_column(String(36), nullable=False, unique=True, comment="资源并发租约唯一令牌")
-    kind: Mapped[str] = mapped_column(String(24), nullable=False, index=True, comment="租约资源类型")
-    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="占用租约的用户 ID")
-    run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联运行 ID")
-    expires_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, index=True, comment="租约自动过期时间")
-
-
 class SandboxLease(CustomBaseModel):
     __table_name__ = "sandbox_lease"
     __table_args__ = (

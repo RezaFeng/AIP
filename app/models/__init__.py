@@ -13,7 +13,6 @@ from app.models.run import (
     AgentRunEvent,
     AgentRunEventSequence,
     AgentRunMessage,
-    AgentRunPublicHistory,
     DistributedLease,
     RunArtifactRead,
     RunInterrupt,
@@ -22,7 +21,7 @@ from app.models.run import (
 )
 from app.models.session import AgentSession
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
-from app.models.tool import AgentTool, RunTool, ToolExecutionGate, ToolExecutionLease, ToolInvocation, UserTool, UserToolVersion
+from app.models.tool import AgentTool, RunTool, SandboxLease, UserTool, UserToolVersion
 
 __all__ = [
     "Admin",
@@ -34,7 +33,6 @@ __all__ = [
     "AgentRunEvent",
     "AgentRunEventSequence",
     "AgentRunMessage",
-    "AgentRunPublicHistory",
     "AgentRunSpan",
     "AgentSession",
     "AgentSkill",
@@ -62,11 +60,9 @@ __all__ = [
     "RunStepSnapshot",
     "RunTool",
     "RunWorkerHeartbeat",
+    "SandboxLease",
     "Skill",
     "SkillVersion",
-    "ToolExecutionGate",
-    "ToolExecutionLease",
-    "ToolInvocation",
     "UserTool",
     "UserToolVersion",
 ]

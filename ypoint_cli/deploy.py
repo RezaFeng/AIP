@@ -3,7 +3,7 @@
 # @Author  : yangyuexiong
 # @File    : deploy.py
 
-"""一键完成 Docker 部署检查、初始化、构建和健康等待，复用统一配置模块的私有配置与环境选择。"""
+"""一键完成后端 Docker 部署检查、初始化、构建和健康等待，复用统一配置模块的私有配置与环境选择。"""
 
 import argparse
 import hashlib
@@ -22,7 +22,6 @@ from ypoint_cli import deployment
 ROOT = Path(__file__).resolve().parents[1]
 DEPS_HASH_LABEL = "io.ypoint.deps.sha256"
 SERVER_LOCAL_INPUTS = ("Dockerfile", "pyproject.toml", "uv.lock")
-WEB_LOCAL_INPUTS = ("web/Dockerfile",)
 SCRIPT_SANDBOX_INPUTS = ("Dockerfile.sandbox", "sandbox/requirements.txt")
 CODE_SANDBOX_INPUTS = (
     "Dockerfile.code-sandbox",
@@ -63,39 +62,6 @@ def image_matches_fingerprint(image: str, expected_hash: str, *, root: Path = RO
         capture_output=True,
     )
     return result.returncode == 0 and result.stdout.strip() == expected_hash
-
-
-def ensure_local_web_dist(root: Path, *, force: bool = False) -> bool:
-    web_dir = root / "web"
-    dist_index = web_dir / "dist/index.html"
-    inputs = [
-        path
-        for path in (
-            web_dir / "package.json",
-            web_dir / "package-lock.json",
-            web_dir / "index.html",
-            web_dir / "vite.config.ts",
-            *sorted(web_dir.glob("tsconfig*.json")),
-        )
-        if path.is_file()
-    ]
-    for directory in (web_dir / "src", web_dir / "public"):
-        if directory.is_dir():
-            inputs.extend(path for path in directory.rglob("*") if path.is_file())
-    if not force and dist_index.is_file():
-        dist_mtime = dist_index.stat().st_mtime_ns
-        if all(path.stat().st_mtime_ns <= dist_mtime for path in inputs):
-            return False
-    if shutil.which("npm") is None:
-        raise RuntimeError("local 模式需要宿主机安装 Node.js/npm 以构建 web/dist，或先构建 web/dist 后使用 --skip-build")
-    lockfile = web_dir / "package-lock.json"
-    marker = web_dir / "node_modules/.package-lock.json"
-    if not (web_dir / "node_modules").is_dir() or (
-        lockfile.is_file() and (not marker.is_file() or lockfile.stat().st_mtime_ns > marker.stat().st_mtime_ns)
-    ):
-        run(["npm", "--prefix", str(web_dir), "ci", "--no-audit", "--no-fund"], root=root)
-    run(["npm", "--prefix", str(web_dir), "run", "build"], root=root)
-    return True
 
 
 def retain_sandbox_image(image: str, *, allow_missing: bool = False, root: Path = ROOT) -> None:
@@ -262,13 +228,6 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
     parser.add_argument("--directory", type=Path, help="私有部署目录，默认项目内 .deployment/<environment>")
     parser.add_argument("--bind-ip", type=IPv4Address, help="宿主 IPv4 地址；新配置默认 127.0.0.1，服务器可指定内网 IP")
     parser.add_argument("--http-port", type=int, help="新配置默认 18080；显式传入会更新已保存的端口")
-    parser.add_argument("--https-port", type=int, help="新配置默认 18443；显式传入会更新已保存的端口")
-    protocol = parser.add_mutually_exclusive_group()
-    protocol.add_argument("--http", dest="https", action="store_false", help="显式使用 HTTP，无需证书")
-    protocol.add_argument("--https", dest="https", action="store_true", help="显式启用 HTTPS，local 可生成自签证书")
-    parser.set_defaults(https=None)
-    parser.add_argument("--tls-cert", type=Path, help="HTTPS 证书文件路径，需与 --tls-key 同时提供")
-    parser.add_argument("--tls-key", type=Path, help="HTTPS 私钥文件路径，需与 --tls-cert 同时提供")
     parser.add_argument("--sandbox", action="store_true", help="显式启用受信任本机 Docker 脚本沙箱，构建镜像并在部署健康后默认清理无引用的历史标签")
     cleanup = parser.add_mutually_exclusive_group()
     cleanup.add_argument(
@@ -284,8 +243,8 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
     )
     parser.set_defaults(prune_sandbox_images=None)
     build_mode = parser.add_mutually_exclusive_group()
-    build_mode.add_argument("--skip-build", action="store_true", help="复用已有镜像与前端产物；跳过应用、沙箱镜像与 web/dist 构建")
-    build_mode.add_argument("--force-build", action="store_true", help="忽略依赖指纹缓存，强制重新构建镜像与前端产物")
+    build_mode.add_argument("--skip-build", action="store_true", help="复用已有镜像；跳过应用与沙箱镜像构建")
+    build_mode.add_argument("--force-build", action="store_true", help="忽略依赖指纹缓存，强制重新构建镜像")
     parser.add_argument("--wait-timeout", type=positive_integer, default=180, help="健康等待秒数，默认 180")
     parser.add_argument("--create-admin", metavar="USERNAME", help="服务就绪后交互创建首位管理员；仅首次部署需要")
     args = parser.parse_args(argv)
@@ -301,14 +260,9 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
     directory = (args.directory or root / ".deployment" / args.environment).expanduser().resolve()
     common = ["--environment", args.environment, "--directory", str(directory)]
     initialize = ["init", *common]
-    if args.https is not None:
-        initialize.append("--https" if args.https else "--http")
     for flag, value in (
         ("--bind-ip", args.bind_ip),
         ("--http-port", args.http_port),
-        ("--https-port", args.https_port),
-        ("--tls-cert", args.tls_cert.expanduser().resolve() if args.tls_cert else None),
-        ("--tls-key", args.tls_key.expanduser().resolve() if args.tls_key else None),
     ):
         if value is not None:
             initialize.extend([flag, str(value)])
@@ -358,23 +312,19 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
         server_rebuilt = False
         if not args.skip_build:
             if args.environment == "local":
-                ensure_local_web_dist(root, force=args.force_build)
                 server_image = config["services"]["api"].get("image", "y-point-server:local")
-                web_image = config["services"]["web"].get("image", "y-point-web:local")
                 server_hash = dependency_fingerprint(root, SERVER_LOCAL_INPUTS)
-                web_hash = dependency_fingerprint(root, WEB_LOCAL_INPUTS)
                 need_server = args.force_build or not image_matches_fingerprint(server_image, server_hash, root=root)
-                need_web = args.force_build or not image_matches_fingerprint(web_image, web_hash, root=root)
-                if need_server or need_web:
+                if need_server:
                     execute(
                         [*compose, "build"],
-                        env={"YPOINT_SERVER_DEPS_HASH": server_hash, "YPOINT_WEB_DEPS_HASH": web_hash},
+                        env={"YPOINT_SERVER_DEPS_HASH": server_hash},
                     )
-                    server_rebuilt = need_server
+                    server_rebuilt = True
             else:
                 execute([*compose, "build"])
                 server_rebuilt = True
-        print("[4/5] 启动数据库、Redis、独立沙箱服务、迁移、API、worker 和 Web，等待健康检查", flush=True)
+        print("[4/5] 启动数据库、Redis、独立沙箱服务、迁移、API 与 worker，等待健康检查", flush=True)
         already_running = False
         if args.environment == "local" and not server_rebuilt:
             already_running = bool(execute([*compose, "ps", "-q", "--status", "running", "api", "worker"], capture=True).split())
@@ -386,7 +336,7 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
         execute([*compose, "ps"])
     except subprocess.CalledProcessError as error:
         print(f"部署中止：命令退出码 {error.returncode}；已保留配置、数据和容器，便于修复后重新执行。", file=sys.stderr)
-        print(f"查看日志：{shlex.join([*compose, 'logs', '--tail', '100', 'api', 'worker', 'sandbox', 'web', 'db', 'redis'])}", file=sys.stderr)
+        print(f"查看日志：{shlex.join([*compose, 'logs', '--tail', '100', 'api', 'worker', 'sandbox', 'db', 'redis'])}", file=sys.stderr)
         raise SystemExit(error.returncode) from error
 
     if should_prune:
@@ -400,16 +350,14 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
                 raise RuntimeError(str(error)) from error
             print(f"服务已部署，沙箱镜像自动清理未完成：{error}。可能已有部分标签移除，可用 yp sandbox-images 核对后重试。", file=sys.stderr)
 
-    web = config["services"]["web"]
-    https = web["environment"].get("YPOINT_HTTPS_ENABLED") == "true"
-    target = 8443 if https else 8080
-    port = next(port for port in web["ports"] if port["target"] == target)
+    api = config["services"]["api"]
+    port = next(port for port in api["ports"] if port["target"] == 8000)
     host = port.get("host_ip", "0.0.0.0")
     if host in {"0.0.0.0", "::"}:
         host = "<服务器IP>"
     elif ":" in host:
         host = f"[{host}]"
-    print(f"\n部署完成。访问：{'https' if https else 'http'}://{host}:{port['published']}")
+    print(f"\n部署完成。API 地址：http://{host}:{port['published']}")
     print(f"私有配置与数据目录：{directory}")
     print(f"查看日志：{shlex.join([*compose, 'logs', '--follow', '--tail', '100'])}")
     admin = [*compose, "exec", "api", "python", "-m", "app.ops", "create-admin", args.create_admin or "admin"]

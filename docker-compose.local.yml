@@ -44,22 +44,3 @@ services:
 
   worker:
     <<: *local-server
-
-  web:
-    build:
-      target: runtime-base
-      args:
-        YPOINT_DEPS_HASH: ${YPOINT_WEB_DEPS_HASH:-}
-    volumes:
-      - type: bind
-        source: ./web/dist
-        target: /usr/share/nginx/html
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./deploy/nginx
-        target: /opt/y-point
-        read_only: true
-        bind:
-          create_host_path: false

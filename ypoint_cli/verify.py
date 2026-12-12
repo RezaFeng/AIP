@@ -3,46 +3,32 @@
 # @Author  : yangyuexiong
 # @File    : verify.py
 
-"""验证已启动的隔离 Docker 部署，不创建账号、不提交模型任务、不修改业务数据。"""
+"""验证已启动的隔离 Docker 后端部署，不创建账号、不提交模型任务、不修改业务数据。"""
 
 import argparse
 import json
-import ssl
 import subprocess
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class NoRedirect(HTTPRedirectHandler):
-    """保留 HTTP 重定向响应供验证，不跳到系统尚未信任的本机证书。"""
-
-    def redirect_request(self, request, fp, code, message, headers, new_url):
-        """阻止 urllib 自动跟随跳转。"""
-        return None
-
-
 def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
-    """按部署协议核对页面、API、worker、持久化挂载和可选的真实 Docker 沙箱。"""
+    """核对 API、worker、持久化挂载和可选的真实 Docker 沙箱。"""
     parser = argparse.ArgumentParser(prog="yp verify-deployment", description=__doc__)
     parser.add_argument("--environment", choices=("local", "staging", "production"), default="local", help="要检查的部署环境，默认 local")
     parser.add_argument("--directory", type=Path, help="私有部署目录，默认 .deployment/<environment>")
     parser.add_argument("--sandbox", action="store_true", help="使用 OpenSandbox 沙箱覆盖配置，并检查 API/Worker 的隔离脚本执行能力")
-    parser.add_argument("--restart", action="store_true", help="重新创建 API 并验证代理重新发现；仅在无活跃任务的隔离部署执行")
+    parser.add_argument("--restart", action="store_true", help="重新创建 API 并验证服务恢复；仅在无活跃任务的隔离部署执行")
     args = parser.parse_args(argv)
     directory = (args.directory or root / ".deployment" / args.environment).expanduser().resolve()
-    # 与部署入口使用同一套配置解析，兼容旧版只支持 HTTPS 的部署文件。
-    from ypoint_cli.deployment import compose_command, configured_https, read_private_values
+    from ypoint_cli.deployment import compose_command, read_private_values
 
     values = read_private_values(directory / "compose.env")
-    https_enabled = configured_https(values)
-    context = ssl.create_default_context(cafile=str(directory / "tls/tls.crt")) if https_enabled else None
-    https = f"https://localhost:{values['YPOINT_HTTPS_PORT']}"
-    http = f"http://localhost:{values['YPOINT_HTTP_PORT']}"
-    base_url = https if https_enabled else http
+    base_url = f"http://localhost:{values['YPOINT_HTTP_PORT']}"
     command = compose_command(args.environment, directory, sandbox=args.sandbox, root=root)
 
     def compose(*arguments: str) -> str:
@@ -53,36 +39,26 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
         return result.stdout
 
     def check(path: str, status: int = 200) -> tuple[bytes, object]:
-        """核对所选协议的响应；HTTPS 模式使用本环境证书，不关闭证书校验。"""
+        """核对后端 HTTP 响应状态与头信息。"""
         try:
-            response = urlopen(Request(base_url + path), context=context, timeout=10)
+            response = urlopen(Request(base_url + path), timeout=10)
         except HTTPError as error:
             response = error
         with response:
             assert response.status == status, f"HTTP {response.status}: {path}"
             return response.read(), response.headers
 
-    if https_enabled:
-        try:
-            build_opener(NoRedirect).open(http + "/agents", timeout=10)
-            raise AssertionError("HTTP 未重定向到 HTTPS")
-        except HTTPError as error:
-            assert error.code == 308
-            assert error.headers["Location"] == https + "/agents"
-    for path in ("/", "/agents", "/agents/1/sessions"):
-        body, headers = check(path)
-        assert b'<div id="root">' in body and "no-cache" in headers["Cache-Control"]
+    body, _ = check("/")
+    assert json.loads(body)["status"] == "ok"
     body, headers = check("/health/live")
     assert json.loads(body)["status"] == "ok"
     request_id = headers["X-Request-ID"]
-    assert request_id and headers["X-Content-Type-Options"] == "nosniff"
+    assert request_id
     body, _ = check("/health/ready")
     assert json.loads(body)["worker_available"] is True
-    body, _ = check("/api/v2/not-a-real-route", 404)
-    assert b'<div id="root">' not in body
-    check("/assets/not-a-real-asset.js", 404)
-    print(f"{'HTTPS 与 HTTP 跳转' if https_enabled else 'HTTP（无证书）'}、SPA、API、worker 和错误路由通过。")
-    for service in ("api", "worker", "web", "db", "redis"):
+    check("/api/v2/not-a-real-route", 404)
+    print("后端 HTTP API、健康探针、worker 和错误路由通过。")
+    for service in ("api", "worker", "db", "redis"):
         identifier = compose("ps", "-q", service).strip()
         result = subprocess.run(
             ["docker", "inspect", "--format", "{{json .HostConfig.LogConfig}}", identifier],
@@ -115,11 +91,10 @@ asyncio.run(check_redis())
     compose("exec", "-T", "api", "alembic", "check")
     compose("exec", "-T", "worker", "python", "/app/deploy/healthcheck.py", "worker")
     compose("exec", "-T", "worker", "python", "-c", "from pathlib import Path; assert not Path('/app/.logs/worker.log').exists()")
-    logs = compose("logs", "--no-color", "--since", "5m", "api", "web")
+    logs = compose("logs", "--no-color", "--since", "5m", "api")
     assert request_id in logs
     runtime = """
 import subprocess
-from PIL import Image
 font = subprocess.check_output(['fc-match', 'sans:lang=zh-cn'], text=True)
 assert 'Noto' in font
 """
@@ -170,7 +145,7 @@ asyncio.run(exercise())
                 time.sleep(2)
         compose("exec", "-T", "api", "python", "-c", f"from pathlib import Path; assert Path({str(marker)!r}).read_text() == 'persistent'")
         marker.unlink()
-        print("API 容器重新创建后，Nginx 重新发现和持久化文件访问通过。")
+        print("API 容器重新创建后服务恢复和持久化文件访问通过。")
     print("部署检查通过；本检查不证明真实模型、业务审查质量、完整 SSE 会话或目标环境容量。")
 
 

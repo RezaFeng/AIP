@@ -3,24 +3,23 @@
 # @Author  : yangyuexiong
 # @File    : dev.py
 
-"""同时运行 API、执行器和前端开发服务。"""
+"""同时运行 API 与 Worker 后端开发服务。"""
 
-import os
 import fcntl
 import json
+import os
 import shutil
 import signal
 import socket
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
 
 ROOT = Path(__file__).resolve().parents[1]
 API_PORT = 7769
-WEB_PORT = 5173
 
 
 def process_start_time(pid: int) -> str | None:
@@ -93,25 +92,17 @@ def port_available(port: int) -> bool:
     return True
 
 
-def check_prerequisites(*, root: Path = ROOT) -> int:
-    """检查依赖和端口，并返回可用的前端端口。"""
-    for command in ("uv", "npm"):
-        if shutil.which(command) is None:
-            raise RuntimeError(f"Missing {command} in PATH")
-
-    if not (root / "web/node_modules/.bin/vite").exists():
-        raise RuntimeError("Missing web dependencies; run npm install in web/")
+def check_prerequisites(*, root: Path = ROOT) -> None:
+    """检查 uv 依赖和 API 端口可用性。"""
+    del root
+    if shutil.which("uv") is None:
+        raise RuntimeError("Missing uv in PATH")
 
     if not port_available(API_PORT):
         raise RuntimeError(
             f"API port {API_PORT} is already in use by a service outside this launcher's management; "
             f"stop it and retry (inspect with: lsof -nP -iTCP:{API_PORT} -sTCP:LISTEN)"
         )
-
-    for port in range(WEB_PORT, WEB_PORT + 20):
-        if port_available(port):
-            return port
-    raise RuntimeError(f"No available web port from {WEB_PORT} to {WEB_PORT + 19}")
 
 
 def stop_processes(processes: list[subprocess.Popen], grace_seconds: float = 5) -> None:
@@ -153,19 +144,16 @@ def stop_processes(processes: list[subprocess.Popen], grace_seconds: float = 5) 
 
 
 def run_services(*, root: Path = ROOT) -> int:
-    """启动并监控三个开发服务，退出时清理子进程。"""
+    """启动并监控 API 与 Worker 两个开发服务，退出时清理子进程。"""
     try:
-        web_port = check_prerequisites(root=root)
+        check_prerequisites(root=root)
     except RuntimeError as exc:
         print(f"dev: {exc}", file=sys.stderr)
         return 1
 
-    web_env = os.environ.copy()
-    web_env["API_PROXY_TARGET"] = f"http://127.0.0.1:{API_PORT}"
     services = (
-        ("api", ["uv", "run", "python", "local_run.py"], root, None),
-        ("worker", ["uv", "run", "python", "-m", "app.worker"], root, None),
-        ("web", ["npm", "run", "dev", "--", "--port", str(web_port), "--strictPort"], root / "web", web_env),
+        ("api", ["uv", "run", "python", "local_run.py"], root),
+        ("worker", ["uv", "run", "python", "-m", "app.worker"], root),
     )
     processes: list[subprocess.Popen] = []
     stopped_by_signal = None
@@ -178,16 +166,16 @@ def run_services(*, root: Path = ROOT) -> int:
     previous_int = signal.signal(signal.SIGINT, request_stop)
     previous_term = signal.signal(signal.SIGTERM, request_stop)
     try:
-        for name, command, cwd, env in services:
+        for name, command, cwd in services:
             if stopped_by_signal is not None:
                 break
-            process = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True)
+            process = subprocess.Popen(command, cwd=cwd, start_new_session=True)
             processes.append(process)
             print(f"dev: started {name} (pid {process.pid})", flush=True)
 
         if stopped_by_signal is None:
-            print(f"dev: web http://127.0.0.1:{web_port} | API http://127.0.0.1:{API_PORT}", flush=True)
-            print("dev: press Ctrl-C to stop all three services", flush=True)
+            print(f"dev: API http://127.0.0.1:{API_PORT} (OpenAPI /docs)", flush=True)
+            print("dev: press Ctrl-C to stop both services", flush=True)
         while stopped_by_signal is None:
             for name, process in zip((item[0] for item in services), processes):
                 return_code = process.poll()

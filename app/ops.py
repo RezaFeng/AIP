@@ -20,9 +20,8 @@ from app.core.enums.tool import ToolEnvironmentState, ToolKind
 from app.core.settings import ArtifactStorageSettings
 from app.db.session import AsyncSessionLocal, close_db
 from app.models.auth import Admin
-from app.models.base import shanghai_now
 from app.models.run import AgentRun
-from app.models.tool import RunTool, ToolExecutionLease, UserTool, UserToolVersion
+from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.artifacts.blob import (
     BlobIntegrityError,
     BlobNotFoundError,
@@ -110,14 +109,13 @@ async def image_references(sessions: async_sessionmaker, *, image_ids: dict[str,
             .where(AgentRun.state.in_((RunState.QUEUED, RunState.RUNNING, RunState.INTERRUPTED, RunState.CANCEL_REQUESTED)))
             .limit(1),
         )
-        busy_lease = await db.scalar(select(ToolExecutionLease.id).where(ToolExecutionLease.expires_at > shanghai_now(naive=True)).limit(1))
     return {
         "version": 2,
         "unbound_details": unbound_details,
         "images": images,
         "unresolved": unresolved,
         "unresolved_details": unresolved_details,
-        "busy": busy_run is not None or busy_lease is not None,
+        "busy": busy_run is not None,
     }
 
 

@@ -60,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
         root = Path.cwd() if help_only else project_root(args.project_dir)
         if args.command == "dev":
             dev_parser = argparse.ArgumentParser(
-                prog="yp dev", description="启动并管理本项目的 API、Worker 和 Web；Ctrl-C 停止三项服务，重复启动会接管旧开发服务。"
+                prog="yp dev", description="启动并管理本项目的 API 与 Worker；Ctrl-C 停止两项服务，重复启动会接管旧开发服务。"
             )
             dev_parser.parse_args(args.arguments)
             from ypoint_cli.dev import main as run_dev

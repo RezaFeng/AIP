@@ -15,34 +15,19 @@ name: ${COMPOSE_PROJECT_NAME:-y-point-local}
 # networks: [backend]  接入项目内部网络
 
 # api
-# --proxy-headers：读取代理传来的客户端地址、原始协议等信息
-# --forwarded-allow-ips "*"  信任所有能连接到该 API 的来源提供的代理信息；当前配置配合 API 不发布宿主端口使用
+# 端口映射：默认 127.0.0.1:18080 -> API 容器 8000（TLS/域名反代由外部接入层负责）
+# --proxy-headers：读取外部反代传来的客户端地址、原始协议等信息
+# --forwarded-allow-ips "*"：配合外部接入层传递代理头
 # --no-access-log：关闭 Uvicorn 自带的访问日志
-# --timeout-graceful-shutdown 60  正常关闭时，最多等待 60 秒完成正在处理的请求和任务
-# test  在容器内执行指定检查命令，API 的健康检查
-# interval: 10s  检查间隔为 10 秒
-# timeout: 5s  单次检查超过 5 秒视为失败
-# retries: 6  连续失败达到 6 次后标记为不健康
-# start_period: 30s  启动宽限期，期间的检查失败不计入失败次数
+# --timeout-graceful-shutdown 60：正常关闭时，最多等待 60 秒完成正在处理的请求和任务
+# test：在容器内执行 API 的健康检查
+# interval: 10s / timeout: 5s / retries: 6 / start_period: 30s
 
 # worker
-# 调用 healthcheck.py，但传入的是 worker。
-# 这时检查逻辑会：
-# 1. 读取本容器登记的 worker ID。
-# 2. 在数据库中查找对应的心跳。
-# 3. 判断心跳是否过期，或者该 worker 是否已经停止。
+# 调用 healthcheck.py，传入 worker，核对数据库中的本容器心跳。
 
-# web
-# 端口映射
-# 使用当前默认值时，就是：
-# 127.0.0.1:18080 → Nginx 容器的 8080
-# 本机浏览器默认访问：http://localhost:18080
-# 启用 HTTPS 后，docker-compose.https.yml 额外映射：
-# 127.0.0.1:18443 → Nginx 容器的 8443
-# 浏览器改用 https://localhost:18443，并通过 target: /run/tls 挂载证书目录
 # service_completed_successfully：一次性任务成功执行完毕
 # service_healthy：持续运行的服务通过健康检查
-
 # 声明了一个网络：backend
 
 
@@ -161,6 +146,8 @@ services:
   api:
     <<: *server
     command: [ uvicorn, app.main:app, --host, 0.0.0.0, --port, "8000", --workers, "1", --proxy-headers, --forwarded-allow-ips, "*", --no-access-log, --timeout-graceful-shutdown, "60" ]
+    ports:
+      - "${YPOINT_BIND_IP:-127.0.0.1}:${YPOINT_HTTP_PORT:-18080}:8000"
     restart: unless-stopped
     depends_on:
       migrate:
@@ -189,38 +176,6 @@ services:
       timeout: 8s
       retries: 4
       start_period: 45s
-
-  web:
-    image: ${YPOINT_WEB_IMAGE:-y-point-web:local}
-    build:
-      context: .
-      dockerfile: web/Dockerfile
-    init: true
-    user: "${YPOINT_UID:-10001}:${YPOINT_GID:-10001}"
-    environment:
-      YPOINT_HTTPS_ENABLED: "false"
-    ports:
-      - "${YPOINT_BIND_IP:-127.0.0.1}:${YPOINT_HTTP_PORT:-18080}:8080"
-    read_only: true
-    tmpfs:
-      - /tmp:rw,nosuid,nodev,size=128m,mode=1777
-    cap_drop: [ ALL ]
-    security_opt: [ no-new-privileges:true ]
-    pids_limit: 128
-    mem_limit: ${YPOINT_WEB_MEMORY:-256m}
-    cpus: ${YPOINT_WEB_CPUS:-1.0}
-    restart: unless-stopped
-    depends_on:
-      api:
-        condition: service_healthy
-    healthcheck:
-      test: [ CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8080/healthz ]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-    stop_grace_period: 30s
-    logging: *logging
-    networks: [ backend ]
 
 networks:
   backend:

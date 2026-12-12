@@ -214,24 +214,6 @@ class AgentMessageAttachment(CustomBaseModel):
     included_in_context: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="是否将文本内容送入本轮模型上下文")
 
 
-class AgentRunPublicHistory(CustomBaseModel):
-    __table_name__ = "agent_run_public_history"
-    __table_args__ = (
-        {
-            "comment": "运行公开消息投影缓存",
-        },
-    )
-
-    __enable_auto_id__ = False
-
-    __enable_audit_columns__ = False
-
-    run_id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="所属业务 Run")
-    event_seq: Mapped[int] = mapped_column(Integer, nullable=False, comment="公开消息覆盖的源事件上界")
-    projection_version: Mapped[int] = mapped_column(Integer, nullable=False, comment="公开投影实现版本")
-    messages: Mapped[list] = mapped_column(JSON, nullable=False, comment="仅从公开事件投影得到的协议消息")
-
-
 class RunInterrupt(CustomBaseModel):
     __table_name__ = "run_interrupt"
     __table_args__ = (
@@ -249,7 +231,6 @@ class RunInterrupt(CustomBaseModel):
     run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属运行 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="中断所属用户 ID")
     checkpoint_id: Mapped[str] = mapped_column(String(128), nullable=False, comment="中断对应的检查点 ID")
-    graph_interrupt_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="运行时中断关联 ID")
     ag_ui_run_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="中断恢复请求的新 AG-UI 协议运行 ID")
     kind: Mapped[str] = mapped_column(
         String(24),
