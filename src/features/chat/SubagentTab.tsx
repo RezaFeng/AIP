@@ -1,13 +1,28 @@
+import { spring, useShouldReduceMotion, useTempoTransition } from '@animate-ui/react/utils/motion';
+import {
+  AssistantRuntimeProvider,
+  useAui,
+  useAuiState,
+  useExternalStoreRuntime,
+} from '@assistant-ui/react';
 import { useQuery } from '@tanstack/react-query';
-import { AlertCircle, ArrowLeft, Bot, Paperclip, RefreshCw, Send, Square, X } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { AlertCircle, ArrowLeft, Paperclip, SquareIcon } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+} from 'react';
 import { toast } from 'sonner';
 import {
-  artifactApi,
   runApi,
   sessionApi,
   terminalStates,
-  type Artifact,
   type FileRef,
   type InterruptKind,
   type RunState,
@@ -15,20 +30,18 @@ import {
   type RunStreamEvent,
   type SubagentThreadTurn,
 } from '@/api/chat';
-import { EmptyState } from '@/components/EmptyState';
+import { Thread, type ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
+import { TooltipIconButton } from '@/components/assistant-ui/elements/tooltip-icon-button';
 import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Skeleton } from '@/components/ui/skeleton';
-import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useUiStore } from '@/layouts/uiStore';
 import { cn } from '@/lib/utils';
-import { formatTime } from '@/utils/format';
 import { ApprovalCard } from './ApprovalCard';
-import { FileChips } from './FileChip';
-import { failureLabel } from './labels';
-import { Markdown } from './Markdown';
+import { ChatActionsContext, useChatActions, type ChatActions } from './chatContext';
+import { ACCEPT, MAX_FILES } from './Composer';
+import { YPointAssistantMessage, YPointUserMessage } from './MessageList';
 import { useChatCache, useSubagentDetail } from './queries';
 import {
   answerOf,
@@ -38,20 +51,28 @@ import {
   emptyReply,
   isTerminalFrame,
   replyFromTurnFrames,
+  type Approval,
   type Reply,
   type SubagentReply,
+  type Turn,
 } from './reply';
-import { RunProcess } from './RunProcess';
+import { ScrollToBottom } from './ScrollToBottom';
 import {
   isHumanInterrupt,
   subagentStateLabel,
   subagentStateTone,
   TONE_BADGE_CLASS,
   TONE_DOT_CLASS,
-  triggerSourceLabel,
   workspaceModeLabel,
 } from './subagentStatus';
 import { resolveInterrupt, type ApprovalDecision } from './submit';
+import {
+  buildChatEntries,
+  convertChatEntry,
+  createYPointAttachmentAdapter,
+  extractAppendPayload,
+  type ChatEntry,
+} from './yPointRuntime';
 
 interface Props {
   sessionId: string;
@@ -65,26 +86,39 @@ interface Props {
 
 interface QueuedMessage {
   text: string;
-  attachments: Artifact[];
+  files: { id: string; inContext: boolean }[];
+  attachments: FileRef[];
 }
 
 interface OptimisticTurn {
   runId: string;
   text: string;
-  attachments: Artifact[];
+  attachments: FileRef[];
   createdAt: string;
 }
 
-function artifactToFileRef(item: Artifact): FileRef {
-  return {
-    artifact_id: item.id,
-    filename: item.filename,
-    media_type: item.media_type,
-    byte_size: item.byte_size,
-    available: true,
-    included_in_context: true,
-  };
+interface SubagentSlotState {
+  running: boolean;
+  canSteer: boolean;
+  cancelling: boolean;
+  disabled: boolean;
+  pendingApproval?: Approval;
+  queued: QueuedMessage | null;
+  onCancelRun: () => void;
+  onClearQueue: () => void;
+  onDecideInterrupt: (decision: ApprovalDecision) => Promise<void>;
 }
+
+const SubagentSlotContext = createContext<SubagentSlotState>({
+  running: false,
+  canSteer: false,
+  cancelling: false,
+  disabled: false,
+  queued: null,
+  onCancelRun: () => undefined,
+  onClearQueue: () => undefined,
+  onDecideInterrupt: async () => undefined,
+});
 
 function toFileRefs(
   items: Array<{
@@ -107,6 +141,7 @@ function toFileRefs(
 }
 
 function liveSubagentToReply(sub: SubagentReply): Reply {
+  const answerStepId = sub.answer ? `live-a-${sub.id}` : null;
   return {
     runId: sub.id,
     state: sub.state,
@@ -117,8 +152,9 @@ function liveSubagentToReply(sub: SubagentReply): Reply {
         ? [{ kind: 'reasoning' as const, id: `r-${sub.id}`, text: sub.reasoning }]
         : []),
       ...sub.calls.map((call) => ({ kind: 'call' as const, id: call.toolCallId, call })),
+      ...(answerStepId ? [{ kind: 'text' as const, id: answerStepId, text: sub.answer }] : []),
     ],
-    answerId: null,
+    answerId: answerStepId,
     artifacts: sub.artifacts,
     subagents: [],
     elapsedMs: sub.elapsedMs,
@@ -126,31 +162,158 @@ function liveSubagentToReply(sub: SubagentReply): Reply {
   };
 }
 
-/** 独立子智能体中断处置：拉取挂起中断并直接复用主对话 ApprovalCard。 */
-function SubagentInterruptBox({ runId, onResolved }: { runId: string; onResolved: () => void }) {
-  const { data: approval, isPending } = useQuery({
-    queryKey: ['subagent-pending-interrupt', runId],
-    queryFn: ({ signal }) =>
-      runApi
-        .interrupts(runId, 'pending', signal)
-        .then((items) => (items[0] ? (approvalFromInterrupt(items[0]) ?? null) : null)),
-  });
-
-  const handleDecide = useCallback(
-    async (decision: ApprovalDecision) => {
-      if (!approval) return;
-      await resolveInterrupt(runId, approval.id, decision);
-      onResolved();
+function turnFromSubagentTurn(turn: SubagentThreadTurn): Turn {
+  let reply = replyFromTurnFrames(turn);
+  const bodyText = turn.answer || turn.partial_content || '';
+  if (bodyText && !answerOf(reply)) {
+    const id = `sub-a-${turn.run_id}`;
+    reply = {
+      ...reply,
+      steps: [...reply.steps, { kind: 'text', id, text: bodyText }],
+      answerId: id,
+    };
+  }
+  reply = {
+    ...reply,
+    finishedAt: turn.finished_at ?? turn.created_at ?? undefined,
+  };
+  return {
+    runId: turn.run_id,
+    question: {
+      id: `sub-q-${turn.run_id}`,
+      content: turn.input_text || '',
+      attachments: toFileRefs(turn.attachments ?? []),
+      mentionedAgents: [],
+      createTime: turn.created_at ?? '',
+      delegation: turn.trigger_source === 'delegation',
     },
-    [approval, onResolved, runId],
-  );
-
-  if (isPending) return <Skeleton className="h-24 w-full rounded-xl" />;
-  if (!approval) return null;
-  return <ApprovalCard approval={approval} onDecide={handleDecide} />;
+    reply,
+  };
 }
 
-/** 工作区中的单个协作成员独立标签页：查看完整多轮过程、处理审批并直接补充上下文。 */
+function SubagentScrollToBottom() {
+  const { running } = useContext(SubagentSlotContext);
+  return <ScrollToBottom hasNew={running} />;
+}
+
+function SubagentComposerTop() {
+  const { pendingApproval, queued, onClearQueue, onDecideInterrupt } =
+    useContext(SubagentSlotContext);
+  const reduce = useShouldReduceMotion();
+  const popTransition = useTempoTransition(spring.pop);
+
+  return (
+    <>
+      <AnimatePresence initial={false}>
+        {pendingApproval && (
+          <motion.div
+            key={pendingApproval.id}
+            initial={reduce ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.985 }}
+            animate={reduce ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
+            exit={reduce ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.985 }}
+            transition={popTransition}
+            className="relative z-10 mb-2 origin-bottom"
+          >
+            <ApprovalCard approval={pendingApproval} onDecide={onDecideInterrupt} />
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {queued && (
+        <div
+          role="status"
+          className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-3 py-2 text-xs text-[var(--nw-type-accent)]"
+        >
+          <span className="min-w-0 flex-1 truncate" title={queued.text}>
+            已排队，待主控本轮汇总完成后自动发送：{queued.text}
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onClick={onClearQueue}
+            className="shrink-0"
+          >
+            取消
+          </Button>
+        </div>
+      )}
+    </>
+  );
+}
+
+/** 子智能体对话框左侧操作区：仅保留上传附件按钮，样式与主对话保持一致。 */
+function SubagentComposerStart() {
+  const aui = useAui();
+  const attachmentCount = useAuiState((s) => s.composer.attachments.length);
+  const { canSteer, disabled } = useContext(SubagentSlotContext);
+  const pickerRef = useRef<HTMLInputElement>(null);
+
+  if (canSteer) return null;
+
+  const pick = (event: ChangeEvent<HTMLInputElement>) => {
+    const list = Array.from(event.target.files ?? []);
+    event.target.value = '';
+    if (!list.length) return;
+    const room = MAX_FILES - attachmentCount;
+    if (list.length > room) toast.warning(`最多添加 ${MAX_FILES} 个附件`);
+    list.slice(0, Math.max(room, 0)).forEach((file) => {
+      void aui.composer().addAttachment(file);
+    });
+  };
+
+  return (
+    <>
+      <input ref={pickerRef} type="file" accept={ACCEPT} multiple hidden onChange={pick} />
+      <TooltipIconButton
+        tooltip="上传附件"
+        side="top"
+        type="button"
+        variant="secondary"
+        size="icon-sm"
+        disabled={disabled}
+        aria-label="上传附件"
+        onClick={() => pickerRef.current?.click()}
+        className="shrink-0 rounded-full"
+      >
+        <Paperclip className="size-4" />
+      </TooltipIconButton>
+    </>
+  );
+}
+
+/** 运行中在发送按钮旁提供同款圆形停止按钮，支持随时停止或中途补充引导。 */
+function SubagentComposerEnd() {
+  const { canSteer, cancelling, onCancelRun } = useContext(SubagentSlotContext);
+  if (!canSteer) return null;
+  return (
+    <TooltipIconButton
+      tooltip="停止生成"
+      side="top"
+      type="button"
+      variant="outline"
+      size="icon-sm"
+      loading={cancelling}
+      aria-label="停止生成"
+      onClick={onCancelRun}
+      className="shrink-0 rounded-full border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] text-[var(--nw-error)] hover:bg-[var(--nw-error-bg)] hover:text-[var(--nw-error)]"
+    >
+      {!cancelling && <SquareIcon className="size-3.5 fill-current" />}
+    </TooltipIconButton>
+  );
+}
+
+/** 模块级稳定引用，防止 Thread 消息子树随父组件重渲染卸载重挂。 */
+const SUBAGENT_THREAD_COMPONENTS: ThreadComponents = {
+  UserMessage: YPointUserMessage,
+  AssistantMessage: YPointAssistantMessage,
+  ScrollToBottom: SubagentScrollToBottom,
+  ComposerTop: SubagentComposerTop,
+  ComposerActionStart: SubagentComposerStart,
+  ComposerActionEnd: SubagentComposerEnd,
+};
+
+/** 工作区中的单个协作成员独立标签页：复用主对话 Thread 与消息/输入框体系，支持直聊与中途引导。 */
 export function SubagentTab({
   sessionId,
   threadId,
@@ -160,24 +323,21 @@ export function SubagentTab({
   liveSubagent,
   onBack,
 }: Props) {
+  const parentActions = useChatActions();
   const cache = useChatCache();
   const detailQuery = useSubagentDetail(sessionId, threadId, true);
   const detail = detailQuery.data;
 
-  const [inputValue, setInputValue] = useState('');
-  const [attachments, setAttachments] = useState<Artifact[]>([]);
-  const [uploading, setUploading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [queued, setQueued] = useState<QueuedMessage | null>(null);
-  const [expandedPrompts, setExpandedPrompts] = useState<Record<string, boolean>>({});
   const [directReply, setDirectReply] = useState<Reply | null>(null);
   const [optimisticTurn, setOptimisticTurn] = useState<OptimisticTurn | null>(null);
+  const [entryCache] = useState(() => new WeakMap<Turn, readonly [ChatEntry, ChatEntry]>());
+  const [attachmentAdapter] = useState(() => createYPointAttachmentAdapter());
 
   const streamAbortRef = useRef<AbortController | null>(null);
   const attachedRunIdRef = useRef<string | null>(null);
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const stopDirectStream = useCallback(() => {
     streamAbortRef.current?.abort();
@@ -195,7 +355,6 @@ export function SubagentTab({
     ]);
   }, [cache, sessionId, threadId]);
 
-  // 主控多路复用流中该子代理状态变化时静默刷新详情
   const liveStateKey = liveSubagent ? `${liveSubagent.id}:${liveSubagent.state}` : '';
   useEffect(() => {
     if (!liveStateKey) return;
@@ -294,7 +453,6 @@ export function SubagentTab({
     [cache, sessionId, stopDirectStream, threadId],
   );
 
-  // 打开标签页时，若该子智能体处于直聊运行中（非主控多路复用流），自动重连观察流
   useEffect(() => {
     if (
       !detail ||
@@ -322,33 +480,58 @@ export function SubagentTab({
   const activeInterrupt: InterruptKind | null =
     directActive?.interruptKind ?? liveSubagent?.interruptKind ?? detail?.interrupt_kind ?? null;
 
+  const isRunning = !terminalStates.has(activeState);
   const canSteer = Boolean(activeRunId && activeState !== 'cancel_requested');
   const effectiveMainActive = mainRunActive || Boolean(detail?.main_run_active);
+  const needsHuman = Boolean(activeRunId && isHumanInterrupt(activeState, activeInterrupt));
+
+  const interruptQuery = useQuery({
+    queryKey: ['subagent-pending-interrupt', activeRunId ?? ''],
+    enabled: needsHuman && Boolean(activeRunId),
+    queryFn: ({ signal }) =>
+      runApi
+        .interrupts(activeRunId!, 'pending', signal)
+        .then((items) => (items[0] ? (approvalFromInterrupt(items[0]) ?? null) : null)),
+  });
+
+  const pendingApproval = needsHuman
+    ? (directActive?.approval ?? interruptQuery.data ?? undefined)
+    : undefined;
+
+  const handleDecideInterrupt = useCallback(
+    async (decision: ApprovalDecision) => {
+      if (!activeRunId || !pendingApproval) return;
+      await resolveInterrupt(activeRunId, pendingApproval.id, decision);
+      refreshAll();
+      if (!liveSubagent) void followDirectStream(activeRunId);
+    },
+    [activeRunId, followDirectStream, liveSubagent, pendingApproval, refreshAll],
+  );
 
   const dispatchDirectTurn = useCallback(
-    async (text: string, files: Artifact[]) => {
+    async (
+      text: string,
+      files: { id: string; inContext: boolean }[],
+      optimisticFiles: FileRef[],
+    ) => {
       setSubmitting(true);
       try {
         const stream = await sessionApi.submitSubagentRun(sessionId, threadId, {
           input_text: text,
           require_mcp_approval: useUiStore.getState().confirmTools,
           artifact_ids: files.map((f) => f.id),
-          context_artifact_ids: files.map((f) => f.id),
+          context_artifact_ids: files.filter((f) => f.inContext).map((f) => f.id),
         });
         setOptimisticTurn({
           runId: stream.runId,
           text,
-          attachments: files,
+          attachments: optimisticFiles,
           createdAt: new Date().toISOString(),
         });
         void followDirectStream(stream.runId, stream);
-        requestAnimationFrame(() => {
-          if (bodyRef.current) {
-            bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
-          }
-        });
       } catch (error) {
         toast.error(error instanceof Error ? error.message : '发送补充信息失败');
+        throw error;
       } finally {
         setSubmitting(false);
       }
@@ -356,76 +539,17 @@ export function SubagentTab({
     [followDirectStream, sessionId, threadId],
   );
 
-  // 主控汇总结束且成员空闲后自动发出排队消息
   useEffect(() => {
     if (!queued || sessionArchived || effectiveMainActive || canSteer || submitting) return;
     const pending = queued;
     const timer = setTimeout(() => {
       setQueued(null);
-      void dispatchDirectTurn(pending.text, pending.attachments);
+      void dispatchDirectTurn(pending.text, pending.files, pending.attachments);
     }, 0);
     return () => clearTimeout(timer);
   }, [canSteer, dispatchDirectTurn, effectiveMainActive, queued, sessionArchived, submitting]);
 
-  const handleUploadFile = async (file: File) => {
-    setUploading(true);
-    try {
-      const [uploaded] = await artifactApi.upload([file]);
-      if (uploaded) setAttachments((prev) => [...prev, uploaded]);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '上传附件失败');
-    } finally {
-      setUploading(false);
-    }
-  };
-
-  const handleSend = async () => {
-    const trimmed = inputValue.trim();
-    if ((!trimmed && attachments.length === 0) || submitting || sessionArchived) return;
-
-    if (canSteer && activeRunId) {
-      if (!trimmed) {
-        toast.info('运行中补充信息请输入文字内容');
-        return;
-      }
-      setSubmitting(true);
-      try {
-        await runApi.steer(activeRunId, trimmed);
-        setInputValue('');
-        toast.success('已补充引导给运行中的 AI员工');
-        void cache.refreshSubagentDetail(sessionId, threadId);
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : '发送补充引导失败');
-      } finally {
-        setSubmitting(false);
-      }
-      return;
-    }
-
-    const contentToSend = trimmed || '请查看我上传的附件并继续处理。';
-    const filesToSend = attachments;
-
-    if (effectiveMainActive) {
-      setQueued((prev) =>
-        prev
-          ? {
-              text: `${prev.text}\n${contentToSend}`,
-              attachments: [...prev.attachments, ...filesToSend],
-            }
-          : { text: contentToSend, attachments: filesToSend },
-      );
-      setInputValue('');
-      setAttachments([]);
-      toast.info('已加入排队，主控本轮汇总完成后将自动发送');
-      return;
-    }
-
-    setInputValue('');
-    setAttachments([]);
-    await dispatchDirectTurn(contentToSend, filesToSend);
-  };
-
-  const handleCancel = async () => {
+  const handleCancel = useCallback(async () => {
     if (!activeRunId || cancelling) return;
     setCancelling(true);
     try {
@@ -436,25 +560,129 @@ export function SubagentTab({
     } finally {
       setCancelling(false);
     }
-  };
+  }, [activeRunId, cancelling, refreshAll]);
 
-  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-      event.preventDefault();
-      void handleSend();
+  const turns = useMemo<Turn[]>(() => {
+    const base = (detail?.turns ?? []).map(turnFromSubagentTurn);
+    if (optimisticTurn && !base.some((t) => t.runId === optimisticTurn.runId)) {
+      base.push({
+        runId: optimisticTurn.runId,
+        question: {
+          id: `sub-q-${optimisticTurn.runId}`,
+          content: optimisticTurn.text,
+          attachments: optimisticTurn.attachments,
+          mentionedAgents: [],
+          createTime: optimisticTurn.createdAt,
+        },
+        reply: directReply ?? emptyReply(optimisticTurn.runId),
+      });
     }
-  };
+    return base;
+  }, [detail?.turns, directReply, optimisticTurn]);
+
+  const liveOverlay = useMemo<Reply | undefined>(() => {
+    if (directReply) return directReply;
+    if (liveSubagent) return liveSubagentToReply(liveSubagent);
+    return undefined;
+  }, [directReply, liveSubagent]);
+
+  const messages = useMemo(
+    () => buildChatEntries(turns, liveOverlay, entryCache),
+    [turns, liveOverlay, entryCache],
+  );
+
+  const canSteerRef = useRef(canSteer);
+  const activeRunIdRef = useRef(activeRunId);
+  const mainActiveRef = useRef(effectiveMainActive);
+  useEffect(() => {
+    canSteerRef.current = canSteer;
+    activeRunIdRef.current = activeRunId;
+    mainActiveRef.current = effectiveMainActive;
+  }, [activeRunId, canSteer, effectiveMainActive]);
+
+  const runtime = useExternalStoreRuntime<ChatEntry>({
+    isLoading: detailQuery.isPending && !detail,
+    isRunning: false,
+    isDisabled: sessionArchived,
+    isSendDisabled: sessionArchived || submitting,
+    messages,
+    convertMessage: convertChatEntry,
+    adapters: { attachments: attachmentAdapter },
+    onNew: async (msg) => {
+      const { input, attachments: optimisticFiles } = extractAppendPayload(msg, undefined, [], []);
+      attachmentAdapter.reset();
+
+      if (canSteerRef.current && activeRunIdRef.current) {
+        setSubmitting(true);
+        try {
+          await runApi.steer(activeRunIdRef.current, input.text);
+          toast.success('已补充引导给运行中的 AI员工');
+          void cache.refreshSubagentDetail(sessionId, threadId);
+        } catch (error) {
+          toast.error(error instanceof Error ? error.message : '发送补充引导失败');
+          throw error;
+        } finally {
+          setSubmitting(false);
+        }
+        return;
+      }
+
+      if (mainActiveRef.current) {
+        setQueued((prev) =>
+          prev
+            ? {
+                text: `${prev.text}\n${input.text}`,
+                files: [...prev.files, ...input.files],
+                attachments: [...prev.attachments, ...optimisticFiles],
+              }
+            : { text: input.text, files: input.files, attachments: optimisticFiles },
+        );
+        toast.info('已加入排队，主控本轮汇总完成后将自动发送');
+        return;
+      }
+
+      await dispatchDirectTurn(input.text, input.files, optimisticFiles);
+    },
+  });
 
   const title = detail?.display_name || detail?.agent_name || fallbackTitle;
   const roleName =
     detail?.agent_name && detail.agent_name !== title ? detail.agent_name : undefined;
   const tone = subagentStateTone(activeState, activeInterrupt);
-  const showOptimistic = Boolean(
-    optimisticTurn && !(detail?.turns ?? []).some((t) => t.run_id === optimisticTurn.runId),
+
+  const subActions = useMemo<ChatActions>(
+    () => ({
+      ...parentActions,
+      agentName: detail?.agent_name || title,
+      decide: handleDecideInterrupt,
+    }),
+    [detail?.agent_name, handleDecideInterrupt, parentActions, title],
   );
 
-  const composerDisabled = sessionArchived;
-  const sendLabel = canSteer ? '补充发送' : effectiveMainActive ? '排队发送' : '发送';
+  const slotState = useMemo<SubagentSlotState>(
+    () => ({
+      running: isRunning,
+      canSteer,
+      cancelling,
+      disabled: sessionArchived,
+      pendingApproval,
+      queued,
+      onCancelRun: () => void handleCancel(),
+      onClearQueue: () => setQueued(null),
+      onDecideInterrupt: handleDecideInterrupt,
+    }),
+    [
+      canSteer,
+      cancelling,
+      handleCancel,
+      handleDecideInterrupt,
+      isRunning,
+      pendingApproval,
+      queued,
+      sessionArchived,
+    ],
+  );
+
   const placeholder = sessionArchived
     ? '当前对话已归档，取消归档后可继续沟通'
     : canSteer
@@ -463,426 +691,83 @@ export function SubagentTab({
         ? '主控正在汇总，发送后将自动排队并在汇总后继续…'
         : `继续向「${title}」补充上下文或提问，Enter 发送…`;
 
-  const turnReplies = useMemo(() => {
-    const map = new Map<string, Reply>();
-    for (const turn of detail?.turns ?? []) {
-      map.set(turn.run_id, replyFromTurnFrames(turn));
-    }
-    return map;
-  }, [detail?.turns]);
-
   return (
-    <div className="flex h-full flex-col bg-background">
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  onClick={onBack}
-                  aria-label="返回协作成员列表"
-                />
-              }
-            >
-              <ArrowLeft className="size-3.5" />
-            </TooltipTrigger>
-            <TooltipContent>返回协作成员列表</TooltipContent>
-          </Tooltip>
-          <span className="truncate text-sm font-semibold text-foreground" title={title}>
-            {title}
-          </span>
-          {roleName && (
-            <span className="hidden truncate text-xs text-muted-foreground sm:inline">
-              · {roleName}
-            </span>
-          )}
-          {detail?.workspace_mode && (
-            <Badge variant="secondary" className="shrink-0 font-normal">
-              {workspaceModeLabel(detail.workspace_mode)}
-            </Badge>
-          )}
-          <Badge
-            variant="outline"
-            className={cn('shrink-0 gap-1.5 font-normal', TONE_BADGE_CLASS[tone])}
+    <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background">
+      <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                onClick={onBack}
+                aria-label="返回协作成员列表"
+              />
+            }
           >
-            <span
-              aria-hidden="true"
-              className={cn(
-                'size-1.5 rounded-full',
-                TONE_DOT_CLASS[tone],
-                (tone === 'running' || tone === 'warning') &&
-                  'animate-pulse motion-reduce:animate-none',
-              )}
-            />
-            {subagentStateLabel(activeState, activeInterrupt)}
-          </Badge>
-        </div>
-
-        <span className="hidden shrink-0 items-center gap-1 text-xs text-[var(--nw-success)] md:inline-flex">
-          <RefreshCw className="size-3" />
-          自动同步至主对话
+            <ArrowLeft className="size-3.5" />
+          </TooltipTrigger>
+          <TooltipContent>返回协作成员列表</TooltipContent>
+        </Tooltip>
+        <span className="min-w-0 truncate text-sm font-semibold text-foreground" title={title}>
+          {title}
         </span>
+        {roleName && (
+          <span className="hidden truncate text-xs text-muted-foreground sm:inline">
+            · {roleName}
+          </span>
+        )}
+        {detail?.workspace_mode && (
+          <Badge variant="secondary" className="shrink-0 font-normal">
+            {workspaceModeLabel(detail.workspace_mode)}
+          </Badge>
+        )}
+        <Badge
+          variant="outline"
+          className={cn('shrink-0 gap-1.5 font-normal', TONE_BADGE_CLASS[tone])}
+        >
+          <span
+            aria-hidden="true"
+            className={cn(
+              'size-1.5 rounded-full',
+              TONE_DOT_CLASS[tone],
+              (tone === 'running' || tone === 'warning') &&
+                'animate-pulse motion-reduce:animate-none',
+            )}
+          />
+          {subagentStateLabel(activeState, activeInterrupt)}
+        </Badge>
       </div>
 
-      <div ref={bodyRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
-        {detailQuery.error && (
+      {detailQuery.error && (
+        <div className="shrink-0 px-4 pt-3">
           <Alert
             variant="destructive"
-            className="mb-3 border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]"
+            className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]"
           >
             <AlertCircle />
             <AlertTitle>
               {detailQuery.error instanceof Error ? detailQuery.error.message : '加载协作记录失败'}
             </AlertTitle>
           </Alert>
-        )}
-
-        {detailQuery.isPending && !detail ? (
-          <div className="flex flex-col gap-3">
-            <Skeleton className="h-16 w-full rounded-lg" />
-            <Skeleton className="h-28 w-full rounded-lg" />
-            <Skeleton className="h-20 w-4/5 rounded-lg" />
-          </div>
-        ) : !detail ? (
-          <EmptyState compact description="暂无该协作成员的对话记录" />
-        ) : (
-          <div className="flex flex-col gap-4">
-            {(detail.turns ?? []).map((turn) => (
-              <SubagentTurnSection
-                key={turn.run_id}
-                turn={turn}
-                agentName={detail.agent_name || title}
-                baseReply={turnReplies.get(turn.run_id)}
-                directReply={directReply?.runId === turn.run_id ? directReply : undefined}
-                liveSubagent={liveSubagent?.id === turn.run_id ? liveSubagent : undefined}
-                promptExpanded={Boolean(expandedPrompts[turn.run_id])}
-                onTogglePrompt={() =>
-                  setExpandedPrompts((prev) => ({
-                    ...prev,
-                    [turn.run_id]: !prev[turn.run_id],
-                  }))
-                }
-                onInterruptResolved={() => {
-                  refreshAll();
-                  if (!liveSubagent) void followDirectStream(turn.run_id);
-                }}
-              />
-            ))}
-
-            {showOptimistic && optimisticTurn && (
-              <section className="flex flex-col gap-3">
-                <div className="flex flex-col gap-2 rounded-lg bg-[var(--nw-primary-subtle)] px-3.5 py-2.5">
-                  <div className="flex items-center gap-2 text-xs">
-                    <Badge
-                      variant="outline"
-                      className="border-[var(--nw-primary-border)] bg-background/80 font-normal text-[var(--nw-type-accent)]"
-                    >
-                      {triggerSourceLabel('user_direct')}
-                    </Badge>
-                    <time className="text-[var(--nw-text-tertiary)]">
-                      {formatTime(optimisticTurn.createdAt)}
-                    </time>
-                  </div>
-                  <p className="text-sm leading-relaxed whitespace-pre-wrap text-foreground">
-                    {optimisticTurn.text}
-                  </p>
-                  {optimisticTurn.attachments.length > 0 && (
-                    <FileChips files={optimisticTurn.attachments.map(artifactToFileRef)} />
-                  )}
-                </div>
-
-                {directReply && (
-                  <div className="flex flex-col gap-2">
-                    <div className="flex items-center gap-2">
-                      <Bot className="size-3.5 text-primary" />
-                      <span className="text-xs font-semibold text-foreground">
-                        {detail.agent_name || title}
-                      </span>
-                      <Badge
-                        variant="outline"
-                        className={cn(
-                          'gap-1 font-normal',
-                          TONE_BADGE_CLASS[
-                            subagentStateTone(directReply.state, directReply.interruptKind)
-                          ],
-                        )}
-                      >
-                        {subagentStateLabel(directReply.state, directReply.interruptKind)}
-                      </Badge>
-                    </div>
-                    <RunProcess reply={directReply} />
-                    {answerOf(directReply) && (
-                      <Markdown
-                        content={answerOf(directReply)}
-                        streaming={!terminalStates.has(directReply.state)}
-                      />
-                    )}
-                  </div>
-                )}
-              </section>
-            )}
-          </div>
-        )}
-      </div>
-
-      <footer className="flex shrink-0 flex-col gap-2 border-t border-border bg-background p-3">
-        {queued && (
-          <div
-            role="status"
-            className="flex items-center justify-between gap-2 rounded-lg border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-3 py-1.5 text-xs text-[var(--nw-type-accent)]"
-          >
-            <span className="min-w-0 flex-1 truncate" title={queued.text}>
-              已排队，待主控本轮汇总完成后自动发送：{queued.text}
-            </span>
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              onClick={() => setQueued(null)}
-              className="shrink-0"
-            >
-              取消
-            </Button>
-          </div>
-        )}
-
-        <div className="flex flex-col gap-2 rounded-xl border border-[var(--nw-primary-border)] bg-background p-2.5 focus-within:ring-2 focus-within:ring-ring/20">
-          {attachments.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              {attachments.map((file) => (
-                <Badge key={file.id} variant="secondary" className="gap-1 pr-1 font-normal">
-                  <span className="max-w-[160px] truncate">{file.filename}</span>
-                  <button
-                    type="button"
-                    aria-label={`移除 ${file.filename}`}
-                    onClick={() =>
-                      setAttachments((prev) => prev.filter((item) => item.id !== file.id))
-                    }
-                    className="cursor-pointer rounded-xs p-0.5 hover:bg-accent"
-                  >
-                    <X className="size-3" />
-                  </button>
-                </Badge>
-              ))}
-            </div>
-          )}
-
-          <Textarea
-            value={inputValue}
-            disabled={composerDisabled}
-            placeholder={placeholder}
-            rows={2}
-            onChange={(event) => setInputValue(event.target.value)}
-            onKeyDown={handleKeyDown}
-            aria-label="向协作成员补充上下文"
-            className="min-h-10 resize-none border-0 bg-transparent p-0 text-sm shadow-none focus-visible:ring-0"
-          />
-
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1">
-              <input
-                ref={fileInputRef}
-                type="file"
-                hidden
-                onChange={(event) => {
-                  const file = event.target.files?.[0];
-                  event.target.value = '';
-                  if (file) void handleUploadFile(file);
-                }}
-              />
-              {!canSteer && (
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        loading={uploading}
-                        disabled={composerDisabled}
-                        aria-label="上传附件给当前协作成员"
-                        onClick={() => fileInputRef.current?.click()}
-                      />
-                    }
-                  >
-                    {!uploading && <Paperclip className="size-4" />}
-                  </TooltipTrigger>
-                  <TooltipContent>上传补充材料</TooltipContent>
-                </Tooltip>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
-              {canSteer && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  loading={cancelling}
-                  onClick={() => void handleCancel()}
-                  className="h-7 gap-1 border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] px-2.5 text-xs text-[var(--nw-error)] hover:bg-[var(--nw-error-bg)]"
-                >
-                  {!cancelling && <Square className="size-3" />}
-                  停止
-                </Button>
-              )}
-              <Button
-                type="button"
-                size="sm"
-                loading={submitting}
-                disabled={composerDisabled || (!inputValue.trim() && attachments.length === 0)}
-                onClick={() => void handleSend()}
-                className="h-7 gap-1 px-3 text-xs"
-              >
-                {!submitting && <Send className="size-3" />}
-                {sendLabel}
-              </Button>
-            </div>
-          </div>
-        </div>
-      </footer>
-    </div>
-  );
-}
-
-function SubagentTurnSection({
-  turn,
-  agentName,
-  baseReply,
-  directReply,
-  liveSubagent,
-  promptExpanded,
-  onTogglePrompt,
-  onInterruptResolved,
-}: {
-  turn: SubagentThreadTurn;
-  agentName: string;
-  baseReply?: Reply;
-  directReply?: Reply;
-  liveSubagent?: SubagentReply;
-  promptExpanded: boolean;
-  onTogglePrompt: () => void;
-  onInterruptResolved: () => void;
-}) {
-  const turnState: RunState = directReply?.state ?? liveSubagent?.state ?? turn.state;
-  const turnInterrupt: InterruptKind | null =
-    directReply?.interruptKind ?? liveSubagent?.interruptKind ?? turn.interrupt_kind ?? null;
-  const active = !terminalStates.has(turnState);
-  const needsHuman = isHumanInterrupt(turnState, turnInterrupt);
-  const tone = subagentStateTone(turnState, turnInterrupt);
-
-  const processReply = directReply
-    ? directReply
-    : liveSubagent
-      ? liveSubagentToReply(liveSubagent)
-      : baseReply;
-
-  const answer = directReply
-    ? answerOf(directReply) || turn.answer
-    : liveSubagent
-      ? liveSubagent.answer || turn.answer
-      : turn.answer || turn.partial_content || '';
-
-  const isDelegation = turn.trigger_source === 'delegation';
-  const isLongDelegation =
-    isDelegation &&
-    Boolean(turn.input_text) &&
-    (turn.input_text.length > 180 || turn.input_text.split('\n').length > 4);
-
-  const inputFiles = toFileRefs(turn.attachments ?? []);
-  const outputFiles = toFileRefs(turn.artifacts ?? []);
-
-  return (
-    <section className="flex flex-col gap-3">
-      {(turn.input_text || inputFiles.length > 0) && (
-        <div
-          className={cn(
-            'flex flex-col gap-2 rounded-lg px-3.5 py-2.5',
-            isDelegation
-              ? 'border border-border bg-[var(--nw-surface-muted)]'
-              : 'bg-[var(--nw-primary-subtle)]',
-          )}
-        >
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2">
-              <Badge
-                variant="outline"
-                className={cn(
-                  'font-normal',
-                  isDelegation
-                    ? 'border-border bg-background text-muted-foreground'
-                    : 'border-[var(--nw-primary-border)] bg-background/80 text-[var(--nw-type-accent)]',
-                )}
-              >
-                {triggerSourceLabel(turn.trigger_source)}
-              </Badge>
-              {turn.created_at && (
-                <time className="text-[var(--nw-text-tertiary)]">
-                  {formatTime(turn.created_at)}
-                </time>
-              )}
-            </div>
-            {isLongDelegation && (
-              <button
-                type="button"
-                onClick={onTogglePrompt}
-                className="cursor-pointer text-xs font-medium text-primary hover:underline"
-              >
-                {promptExpanded ? '收起委派指令' : '展开完整委派指令'}
-              </button>
-            )}
-          </div>
-          {turn.input_text && (
-            <p
-              className={cn(
-                'text-xs leading-relaxed whitespace-pre-wrap',
-                isDelegation ? 'text-muted-foreground' : 'text-sm text-foreground',
-                isLongDelegation && !promptExpanded && 'line-clamp-3',
-              )}
-            >
-              {turn.input_text}
-            </p>
-          )}
-          {inputFiles.length > 0 && <FileChips files={inputFiles} />}
         </div>
       )}
 
-      <div className="flex flex-col gap-2.5">
-        <div className="flex items-center gap-2">
-          <Bot className="size-3.5 text-primary" />
-          <span className="text-xs font-semibold text-foreground">{agentName}</span>
-          <Badge variant="outline" className={cn('gap-1.5 font-normal', TONE_BADGE_CLASS[tone])}>
-            <span
-              aria-hidden="true"
-              className={cn('size-1.5 rounded-full', TONE_DOT_CLASS[tone])}
-            />
-            {subagentStateLabel(turnState, turnInterrupt)}
-          </Badge>
-        </div>
-
-        {needsHuman && (
-          <SubagentInterruptBox runId={turn.run_id} onResolved={onInterruptResolved} />
-        )}
-
-        {processReply && <RunProcess reply={processReply} />}
-
-        {answer && <Markdown content={answer} streaming={active} />}
-
-        {turn.failure_code && (
-          <Alert
-            variant="destructive"
-            className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]"
-          >
-            <AlertCircle />
-            <AlertTitle>{failureLabel(turn.failure_code)}</AlertTitle>
-          </Alert>
-        )}
-
-        {outputFiles.length > 0 && <FileChips files={outputFiles} />}
+      <div className="relative min-h-0 flex-1 overflow-hidden">
+        <AssistantRuntimeProvider runtime={runtime}>
+          <ChatActionsContext.Provider value={subActions}>
+            <SubagentSlotContext.Provider value={slotState}>
+              <Thread
+                turnAnchor="bottom"
+                autoFocus={false}
+                placeholder={placeholder}
+                components={SUBAGENT_THREAD_COMPONENTS}
+              />
+            </SubagentSlotContext.Provider>
+          </ChatActionsContext.Provider>
+        </AssistantRuntimeProvider>
       </div>
-    </section>
+    </div>
   );
 }

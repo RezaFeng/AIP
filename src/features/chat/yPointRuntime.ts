@@ -22,7 +22,8 @@ import { useLiveRuns } from './liveRuns';
 import { answerOf, processSteps, type Reply, type Turn } from './reply';
 import type { ChatInput } from './submit';
 
-type ChatEntry = { kind: 'user'; turn: Turn } | { kind: 'assistant'; turn: Turn; reply: Reply };
+export type ChatEntry =
+  { kind: 'user'; turn: Turn } | { kind: 'assistant'; turn: Turn; reply: Reply };
 
 export interface ProcessPartData {
   reply: Reply;
@@ -48,7 +49,7 @@ function attachmentTypeOf(file: File): PendingAttachment['type'] {
   return 'file';
 }
 
-function createYPointAttachmentAdapter(maxFiles = MAX_FILES): YPointAttachmentAdapter {
+export function createYPointAttachmentAdapter(maxFiles = MAX_FILES): YPointAttachmentAdapter {
   const uploaded = new Map<string, Artifact>();
   const activeIds = new Set<string>();
 
@@ -123,7 +124,7 @@ function createYPointAttachmentAdapter(maxFiles = MAX_FILES): YPointAttachmentAd
  * 构建供 assistant-ui 消费的扁平消息序列：
  * 已完成的历史轮次通过 WeakMap 按 Turn 引用缓存，流式 50ms 刷新时只重算正在生成的那一轮。
  */
-function buildChatEntries(
+export function buildChatEntries(
   turns: Turn[],
   liveReply: Reply | undefined,
   cache?: WeakMap<Turn, readonly [ChatEntry, ChatEntry]>,
@@ -157,7 +158,7 @@ function buildChatEntries(
 }
 
 /** 将 y-point 的提问/回答条目映射为 assistant-ui ThreadMessageLike。 */
-function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
+export function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
   if (entry.kind === 'user') {
     const { turn } = entry;
     const createdAt = turn.question.createTime ? new Date(turn.question.createTime) : undefined;
@@ -222,7 +223,7 @@ function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
 }
 
 /** 一次遍历提取提交参数与乐观展示所需的附件列表。 */
-function extractAppendPayload(
+export function extractAppendPayload(
   msg: Pick<AppendMessage, 'content' | 'attachments'>,
   modelId: number | undefined,
   mentionedAgentIds: number[],

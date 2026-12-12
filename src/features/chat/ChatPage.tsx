@@ -69,7 +69,7 @@ export function ChatPage() {
   if (!isLaptopUp) {
     return (
       <ChatLayoutContext.Provider value={drawerLayout}>
-        <div className="h-full min-h-0 overflow-hidden">
+        <div className="relative h-full min-h-0 overflow-hidden">
           <ChatWorkspace />
         </div>
         <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
@@ -90,14 +90,14 @@ export function ChatPage() {
   // 会话列表由侧栏“对话”菜单项上的按钮收起；收起后对话头部也提供展开入口
   return (
     <ChatLayoutContext.Provider value={conversationsHidden ? hiddenLayout : EMPTY_LAYOUT}>
-      <div ref={containerRef} className="flex h-full min-h-0 w-full overflow-hidden">
+      <div ref={containerRef} className="relative flex h-full min-h-0 w-full overflow-hidden">
         <DesktopConversationsDrawer
           hidden={conversationsHidden}
           storedWidth={conversationsWidth}
           containerRef={containerRef}
           onWidthCommit={(next) => resizeChatPanel('conversations', next)}
         />
-        <div className="h-full min-h-0 min-w-0 flex-1 overflow-hidden">
+        <div className="relative h-full min-h-0 min-w-0 flex-1 overflow-hidden">
           <ChatWorkspace />
         </div>
       </div>

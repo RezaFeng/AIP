@@ -75,7 +75,7 @@ export function SubagentList({
   ].filter(Boolean);
 
   return (
-    <div className="flex h-full flex-col bg-background">
+    <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background">
       <div className="flex items-center gap-2 border-b border-border px-3 py-2">
         <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground tabular-nums">
           {summaryParts.length > 0 ? summaryParts.join(' · ') : '暂无协作成员'}
@@ -198,11 +198,6 @@ export function SubagentList({
           <EmptyState compact description="主控委派的协作 AI员工会显示在这里" />
         )}
       </div>
-
-      <footer className="flex items-center justify-between border-t border-border px-3 py-2 text-xs text-[var(--nw-text-tertiary)]">
-        <span className="tabular-nums">{threads.length} 位协作 AI员工</span>
-        <span>补充对话自动同步主对话</span>
-      </footer>
     </div>
   );
 }

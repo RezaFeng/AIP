@@ -206,7 +206,7 @@ export function Workspace({
   return (
     <aside
       aria-label="对话工作区"
-      className="flex h-full flex-col border-l border-border bg-background"
+      className="relative flex h-full min-h-0 flex-col overflow-hidden border-l border-border bg-background"
     >
       <header className="flex h-11 shrink-0 items-center gap-1 border-b border-border bg-[var(--nw-surface-muted)] px-2">
         <div
@@ -289,7 +289,7 @@ export function Workspace({
         </Tooltip>
       </header>
 
-      <div className="min-h-0 flex-1">{activeItem?.content}</div>
+      <div className="relative min-h-0 flex-1 overflow-hidden">{activeItem?.content}</div>
     </aside>
   );
 }

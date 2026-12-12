@@ -8,9 +8,10 @@
 
 - **OpenAPI 类型与 API 封装**：重新执行 `pnpm gen:api` 对齐 y-point `72d9625`，在 `src/api/chat.ts` 接入 `GET /sessions/{id}/subagents`、`GET /sessions/{id}/subagents/{thread_id}`、`POST /sessions/{id}/subagents/{thread_id}/runs` 与 `POST /runs/{id}/steer`，适配新版 `RunOut` / `SubagentRunSummaryOut` 与 `y-point.steering` 帧。
 - **右上角协作成员入口**：`ChatHeader.tsx` 新增 `Bot` 图标 + 数量 + 聚合状态点胶囊（按最高优先级着色：琥珀待确认 > 主蓝运行中 > 红异常 > 绿已完成），点击展开右侧工作区抽屉。
-- **右侧统一多标签工作区**：`Workspace.tsx` 统一管理 `协作成员`、`文件` 两个根标签以及已打开的文件预览与协作成员独立可关闭标签页；`SubagentList.tsx` 按优先级列出协作成员与实时状态；`SubagentTab.tsx` 完整呈现多轮对话（主控委派折叠指令、执行过程、交付物预览、就地审批复用 `ApprovalCard`），支持运行中 `steer` 补充引导、`cancel` 停止、主控汇总期自动排队及空闲直聊与附件上传。
+- **右侧统一多标签工作区**：`Workspace.tsx` 统一管理 `协作成员`、`文件` 两个根标签（不可关闭）以及已打开的文件预览与协作成员独立可关闭标签页；`SubagentList.tsx` 按优先级列出协作成员与实时状态（无底部说明小字）；`SubagentTab.tsx` 复用 `assistant-ui` 的 `AssistantRuntimeProvider` + `Thread` + `YPointUserMessage` / `YPointAssistantMessage` 与主对话保持完全一致的对话与输入框视觉（左侧仅保留上传附件按钮，移除 `@AI员工` / 模型切换与顶部“自动同步”标记），完整支持主控委派折叠指令、执行过程、交付物预览、就地审批（`ApprovalCard`）、运行中 `steer` 补充引导、`cancel` 停止、主控汇总期自动排队及空闲直聊。
+- **整页滚动溢出修复**：为 `ChatPage.tsx`、`Workspace.tsx`、`SessionFiles.tsx`、`SubagentList.tsx` 补全 `relative min-h-0 overflow-hidden` 定位/裁剪边界，避免运行态动画或代码/Markdown 块在 `SidebarInset` 上触发整页滚动与底部大块留白。
 - **任务清单与运行过程直达**：`PinnedTaskList.tsx` 与 `RunProcess.tsx` 支持直接点击协作成员跳转至对应独立标签页并高亮查看中状态；任务项显式 `subagent_thread_id` 关联缺口已向 y-point 提交 [issue #69](https://github.com/ExileLine/y-point/issues/69)（副本 `docs/backend-proposals/task-list-subagent-link.md`），当前兼容按成员名称匹配及任务清单标题栏快捷入口。
-- **回归脚本**：`/tmp/pw/multi-agent-e2e.mjs`（验证右上角状态入口、抽屉列表、标签页切换、委派指令折叠、运行中 `steer`、任务清单跳转与直聊补充）。
+- **回归脚本**：`/tmp/pw/multi-agent-e2e.mjs`（验证右上角状态入口、抽屉列表、标签页切换、委派指令折叠、运行中 `steer`、任务清单跳转、直聊补充与 `SidebarInset` 零溢出滚动回归）。
 
 ---
 

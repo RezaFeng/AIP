@@ -41,7 +41,7 @@ export function SessionFiles(props: Props) {
   const count = new Set([...uploads, ...generated].map((f) => f.artifact_id)).size;
 
   return (
-    <div className="flex h-full flex-col bg-background">
+    <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background">
       <div className="flex items-center gap-2 border-b border-border px-3 py-2">
         <span
           className="min-w-0 flex-1 truncate text-xs text-muted-foreground"

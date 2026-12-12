@@ -119,6 +119,8 @@ export interface Question {
   attachments: FileRef[];
   mentionedAgents: MentionedAgent[];
   createTime: string;
+  /** 子智能体线程内由主控委派发起的首轮指令。 */
+  delegation?: boolean;
 }
 
 export interface Turn {

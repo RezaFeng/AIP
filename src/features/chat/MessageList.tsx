@@ -8,7 +8,7 @@ import {
   ThumbsDown,
   ThumbsUp,
 } from 'lucide-react';
-import { memo } from 'react';
+import { memo, useState } from 'react';
 import { toast } from 'sonner';
 import { terminalStates } from '@/api/chat';
 import { CopyActionButton } from '@/components/CopyActionButton';
@@ -16,6 +16,7 @@ import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { useChatActions } from './chatContext';
 import { FileChips } from './FileChip';
@@ -31,6 +32,11 @@ import type { ArtifactsPartData, NoticePartData, ProcessPartData } from './yPoin
 export const YPointUserMessage = memo(function YPointUserMessage() {
   const turn = useAuiState((s) => s.message.metadata.custom?.turn as Turn | undefined);
   const index = useAuiState((s) => s.message.index);
+  const [expanded, setExpanded] = useState(false);
+
+  const isDelegation = Boolean(turn?.question.delegation);
+  const content = turn?.question.content ?? '';
+  const isLongDelegation = isDelegation && (content.length > 180 || content.split('\n').length > 4);
 
   return (
     <MessagePrimitive.Root
@@ -38,8 +44,16 @@ export const YPointUserMessage = memo(function YPointUserMessage() {
       data-turn-index={Math.floor(index / 2)}
       className="group flex scroll-mt-6 flex-col items-end gap-2"
     >
-      {turn && turn.question.mentionedAgents.length > 0 && (
+      {turn && (isDelegation || turn.question.mentionedAgents.length > 0) && (
         <div className="flex max-w-[88%] flex-wrap justify-end gap-1.5 md:max-w-[80%]">
+          {isDelegation && (
+            <Badge
+              variant="outline"
+              className="border-border bg-muted font-normal text-muted-foreground"
+            >
+              主控委派
+            </Badge>
+          )}
           {turn.question.mentionedAgents.map((agent) => (
             <Badge
               key={agent.id}
@@ -57,7 +71,18 @@ export const YPointUserMessage = memo(function YPointUserMessage() {
         </div>
       )}
       <div className="max-w-[88%] rounded-2xl rounded-br-xs bg-[var(--nw-primary-subtle)] px-4 py-2 text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground md:max-w-[80%]">
-        <MessagePrimitive.Parts />
+        <div className={cn(isLongDelegation && !expanded && 'line-clamp-3')}>
+          <MessagePrimitive.Parts />
+        </div>
+        {isLongDelegation && (
+          <button
+            type="button"
+            onClick={() => setExpanded((prev) => !prev)}
+            className="mt-1.5 block cursor-pointer text-xs font-medium text-primary hover:underline"
+          >
+            {expanded ? '收起委派指令' : '展开完整委派指令'}
+          </button>
+        )}
       </div>
       {turn && <QuestionActions turn={turn} />}
     </MessagePrimitive.Root>
@@ -136,6 +161,8 @@ const ACTION_BUTTON_CLASS = 'size-7 text-muted-foreground hover:text-foreground'
 
 /** 提问的操作：发送时间、复制、编辑后重新发送。 */
 const QuestionActions = memo(function QuestionActions({ turn }: { turn: Turn }) {
+  const canEdit = useAuiState((s) => s.thread.capabilities.edit);
+
   return (
     <ActionBarPrimitive.Root
       hideWhenRunning
@@ -148,30 +175,33 @@ const QuestionActions = memo(function QuestionActions({ turn }: { turn: Turn }) 
       )}
       <div className="flex items-center gap-1">
         <CopyActionButton text={turn.question.content} />
-        <Tooltip>
-          <ActionBarPrimitive.Edit asChild>
-            <TooltipTrigger
-              render={
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label="编辑后重新发送"
-                  className={ACTION_BUTTON_CLASS}
-                />
-              }
-            >
-              <PencilLine className="size-3.5" />
-            </TooltipTrigger>
-          </ActionBarPrimitive.Edit>
-          <TooltipContent>编辑后重新发送</TooltipContent>
-        </Tooltip>
+        {canEdit && (
+          <Tooltip>
+            <ActionBarPrimitive.Edit asChild>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="编辑后重新发送"
+                    className={ACTION_BUTTON_CLASS}
+                  />
+                }
+              >
+                <PencilLine className="size-3.5" />
+              </TooltipTrigger>
+            </ActionBarPrimitive.Edit>
+            <TooltipContent>编辑后重新发送</TooltipContent>
+          </Tooltip>
+        )}
       </div>
     </ActionBarPrimitive.Root>
   );
 });
 
 const AnswerActions = memo(function AnswerActions({ reply }: { reply: Reply }) {
+  const canReload = useAuiState((s) => s.thread.capabilities.reload);
   const feedback = () => toast.info('回答反馈暂未开放');
 
   return (
@@ -181,24 +211,26 @@ const AnswerActions = memo(function AnswerActions({ reply }: { reply: Reply }) {
     >
       <div className="flex items-center gap-1">
         <CopyActionButton text={answerOf(reply)} />
-        <Tooltip>
-          <ActionBarPrimitive.Reload asChild>
-            <TooltipTrigger
-              render={
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label="重新生成"
-                  className={ACTION_BUTTON_CLASS}
-                />
-              }
-            >
-              <RotateCw className="size-3.5" />
-            </TooltipTrigger>
-          </ActionBarPrimitive.Reload>
-          <TooltipContent>重新生成</TooltipContent>
-        </Tooltip>
+        {canReload && (
+          <Tooltip>
+            <ActionBarPrimitive.Reload asChild>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="重新生成"
+                    className={ACTION_BUTTON_CLASS}
+                  />
+                }
+              >
+                <RotateCw className="size-3.5" />
+              </TooltipTrigger>
+            </ActionBarPrimitive.Reload>
+            <TooltipContent>重新生成</TooltipContent>
+          </Tooltip>
+        )}
         <Tooltip>
           <TooltipTrigger
             render={
