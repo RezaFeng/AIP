@@ -2,7 +2,8 @@ from collections.abc import Sequence
 from contextlib import suppress
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from sqlalchemy import func, or_, select, update
+from pydantic_ai.messages import ModelResponse
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -33,7 +34,7 @@ from app.services.agents.service import ensure_system_default_agent
 from app.services.artifacts.codecs import ArtifactConflictError, ArtifactError, ArtifactNotFoundError, ArtifactTooLargeError
 from app.services.artifacts.context import check_context_files, register_cleanup_scope_resolver, uploaded_artifacts
 from app.services.auth.identity import audit
-from app.services.harness.graph import fork_checkpoint_state
+from app.services.harness.loop import fork_checkpoint_state
 from app.services.mcp.bindings import has_active_agent_mcp_bindings
 from app.services.providers.availability import (
     check_model_eligibility,
@@ -1028,11 +1029,12 @@ async def create_session_branch(
     new_thread_id = str(uuid4())
     try:
         seeded_checkpoint_id, _ = await fork_checkpoint_state(
+            db,
             run.thread_id,
             run.checkpoint_id,
             new_thread_id,
+            owner_id=owner_id,
             expected_run_id=run.id,
-            settings=run_settings,
         )
     except Exception as exc:
         raise branch_conflict("无法读取或克隆来源检查点，请核对检查点存储") from exc
@@ -1115,12 +1117,13 @@ async def fork_run_step_to_session(
     new_thread_id = str(uuid4())
     try:
         seeded_checkpoint_id, forked_messages = await fork_checkpoint_state(
+            db,
             run.thread_id,
             clean_cp,
             new_thread_id,
+            owner_id=owner_id,
             expected_run_id=run.id,
             allow_intermediate=True,
-            settings=run_settings,
         )
     except Exception as exc:
         raise branch_conflict("无法读取或克隆来源步骤检查点，请确认检查点可用且无未决中断") from exc
@@ -1128,10 +1131,8 @@ async def fork_run_step_to_session(
     history.append({"id": str(uuid4()), "role": MessageRole.USER.value, "content": current_user_msg.content})
     if forked_messages:
         last_msg = forked_messages[-1]
-        if getattr(last_msg, "type", None) == "ai" and not getattr(last_msg, "tool_calls", None):
-            raw_text = getattr(last_msg, "text", None)
-            if not isinstance(raw_text, str):
-                raw_text = last_msg.content if isinstance(getattr(last_msg, "content", None), str) else ""
+        if isinstance(last_msg, ModelResponse) and not last_msg.tool_calls:
+            raw_text = last_msg.text or ""
             if raw_text.strip():
                 history.append({"id": str(uuid4()), "role": MessageRole.ASSISTANT.value, "content": raw_text})
 

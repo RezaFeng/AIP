@@ -95,8 +95,6 @@ register_automation_plugins()
 
 
 def _build_maintenance_tasks(
-    checkpoint_path: Path,
-    checkpointer,
     *,
     settings: AppSettings,
     mcp_source,
@@ -108,9 +106,6 @@ def _build_maintenance_tasks(
     async def _maintain_runs() -> None:
         reconciled, recovered = await reconcile_and_recover_expired_runs(
             AsyncSessionLocal,
-            checkpoint_path,
-            checkpointer=checkpointer,
-            settings=settings.run,
             artifact_settings=settings.artifact,
             redis_enabled=redis_enabled,
         )
@@ -123,7 +118,7 @@ def _build_maintenance_tasks(
         if signals:
             await flush_post_commit_signals(AsyncSessionLocal, signals, redis_enabled=redis_enabled)
         if reconciled:
-            logger.info("已从检查点补偿 {} 个已完成运行", reconciled)
+            logger.info("已从步骤快照补偿 {} 个已完成运行", reconciled)
         if recovered:
             logger.warning("已回收 {} 个过期运行", recovered)
         if delegations_resolved:
@@ -235,7 +230,6 @@ def _build_maintenance_tasks(
 
 
 async def _serve(
-    checkpoint_path: Path,
     *,
     once: bool,
     idle_seconds: float,
@@ -280,29 +274,24 @@ async def _serve(
         shutdown_provider_gateway,
         flush_trace_observers,
     )
-
-    def _maintenance_factory(cp) -> list[MaintenanceTask]:
-        return _build_maintenance_tasks(
-            checkpoint_path,
-            cp,
-            settings=app_settings,
-            mcp_source=mcp_source,
-            sandbox_manager=sandbox_manager,
-            root=root,
-        )
+    maintenance_tasks = _build_maintenance_tasks(
+        settings=app_settings,
+        mcp_source=mcp_source,
+        sandbox_manager=sandbox_manager,
+        root=root,
+    )
 
     runtime: WorkerRuntime | None = None
     if not once:
         runtime = WorkerRuntime(
             AsyncSessionLocal,
-            checkpoint_path,
             settings=app_settings,
             resolve_tools=resolve_tools,
             idle_seconds=idle_seconds,
             heartbeat_seconds=heartbeat_seconds,
             health_file=health_file,
             job_specs=job_specs,
-            maintenance_factory=_maintenance_factory,
+            maintenance_tasks=maintenance_tasks,
             on_shutdown=shutdown_hooks,
         )
 
@@ -326,10 +315,9 @@ async def _serve(
         if once:
             await run_worker_once(
                 AsyncSessionLocal,
-                checkpoint_path,
                 settings=app_settings,
                 resolve_tools=resolve_tools,
-                maintenance_factory=_maintenance_factory,
+                maintenance_tasks=maintenance_tasks,
                 job_specs=job_specs,
                 on_shutdown=shutdown_hooks,
             )
@@ -351,19 +339,12 @@ async def _serve(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="运行 Y-Point 独立异步任务执行器")
-    parser.add_argument(
-        "--checkpoint-db",
-        type=Path,
-        default=get_config().CHECKPOINT_SQLITE_PATH,
-        help="SQLite 私有检查点文件，默认使用 CHECKPOINT_SQLITE_PATH",
-    )
     parser.add_argument("--once", action="store_true", help="只扫描并处理一轮")
     parser.add_argument("--idle-seconds", type=float, default=2, help="无任务时的轮询间隔秒数")
     parser.add_argument("--heartbeat-seconds", type=float, default=5, help="执行器写入存活心跳的间隔秒数")
     args = parser.parse_args()
     asyncio.run(
         _serve(
-            args.checkpoint_db,
             once=args.once,
             idle_seconds=args.idle_seconds,
             heartbeat_seconds=args.heartbeat_seconds,

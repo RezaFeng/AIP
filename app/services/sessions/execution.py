@@ -35,7 +35,6 @@ from app.services.sessions.delegation import detach_delegation_for_new_main_run
 from app.services.sessions.service import (
     effective_session_model,
     ensure_main_thread_idle,
-    ensure_session_idle,
     get_visible_session,
     session_model_conflict,
     validate_session_model,
