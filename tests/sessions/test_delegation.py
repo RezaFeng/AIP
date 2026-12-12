@@ -21,7 +21,7 @@ from app.models.run import AgentRun, RunInterrupt
 from app.models.skill import RunSkill
 from app.models.tool import SandboxLease
 from app.services.agents.service import ensure_system_default_agent
-from app.services.artifacts.blob import storage_path
+from app.services.artifacts.blob import read_blob
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import RunConflictError, claim_run, complete_run, create_run, drain_run_notifications
 from app.services.sandbox.sessions import SandboxSessionManager, destroy_scope_sandbox, resolve_sandbox_scope
@@ -159,10 +159,8 @@ def test_first_class_subagent_parity_readonly_code_exec_isolated_scope_and_clean
 
     async def exercise() -> None:
         sandbox_root = tmp_path / "bwrap-root"
-        art_root = tmp_path / "art-root"
-        art_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         settings = AppSettings(
-            artifact=ArtifactStorageSettings(storage_dir=str(art_root)),
+            artifact=ArtifactStorageSettings(),
             code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sandbox_root)),
         )
         async with environment(tmp_path) as (sessions, client, headers):
@@ -384,9 +382,7 @@ def test_first_class_subagent_parity_readonly_code_exec_isolated_scope_and_clean
 @pytest.mark.e2e
 def test_long_horizon_background_await_send_message_cancel_and_lossless_16k_artifact(tmp_path: Path) -> None:
     """验证无 4096 静默截断、background=True、await_subagents(any/all)、>16k 无损持久化交付物、线程续接记忆与后台独立存活。"""
-    art_root = tmp_path / "deleg-artifacts"
-    art_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    art_settings = ArtifactStorageSettings(storage_dir=str(art_root))
+    art_settings = ArtifactStorageSettings()
 
     async def exercise() -> None:
         set_delegation_artifact_settings(art_settings)
@@ -483,7 +479,8 @@ def test_long_horizon_background_await_send_message_cancel_and_lossless_16k_arti
                     assert art_row is not None
                     assert art_row.state == ArtifactState.READY
                     assert art_row.visibility == ArtifactVisibility.DELIVERABLE.value
-                    assert storage_path(art_root, art_row.storage_key).read_text(encoding="utf-8") == oversized_answer
+                    raw_out = await read_blob(art_row.storage_key, max_bytes=10 * 1024 * 1024, settings=art_settings)
+                    assert raw_out.decode("utf-8") == oversized_answer
 
                 # 父运行恢复：cancel_subagent(child_b) + send_message_to_subagent(child_a, background=False 同步等待)
                 resumed_model = ScriptedChatModel(

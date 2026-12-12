@@ -14,9 +14,10 @@
 
 ## 准备开发环境
 
-按 [本地开发](docs/local-development.md) 安装 Python 依赖、准备 `.env`、升级数据库并创建首位管理员，再分别启动 API 与独立 Worker：
+按 [本地开发](docs/local-development.md) 拉起基础依赖（含 RustFS S3 对象存储）、安装 Python 依赖、准备 `.env`、升级数据库并创建首位管理员，再分别启动 API 与独立 Worker：
 
 ```bash
+docker compose -f docker/docker-compose.yml up -d db redis rustfs
 uv sync --locked --group dev
 uv run alembic upgrade head
 uv run python -m app.ops create-admin admin
@@ -25,7 +26,7 @@ uv run uvicorn app.main:app --host 0.0.0.0 --port 7769 --reload
 uv run python -m app.worker
 ```
 
-如需在容器中调试完整 PostgreSQL + Redis（及可选 OpenSandbox / Phoenix）拓扑，可使用本地源码热挂载覆盖：
+如需在容器中调试完整 PostgreSQL + Redis + RustFS（及可选 OpenSandbox / Phoenix）拓扑，可使用本地源码热挂载覆盖：
 
 ```bash
 docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
@@ -42,7 +43,7 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml u
 | `migrations` | Alembic 迁移脚本（单一基线 `migrations/versions/001_initial.py`）与结构对比。 |
 | `docker` | 全部容器资产：`docker/Dockerfile`、`docker/Dockerfile.code-sandbox`、`docker/docker-compose.yml`、`docker/docker-compose.local.yml` 以及入口/探针/预检脚本与 `docker/opensandbox.toml.example`。 |
 | `sandbox` | 代码沙箱 Python 依赖、字体配置与辅助脚本（供 `docker/Dockerfile.code-sandbox` 构建）。 |
-| `tests` | 分层测试套件、架构守卫（`tests/test_architecture_imports.py`）与公共夹具（`tests/support/v2.py`）。 |
+| `tests` | 分层测试套件、架构守卫（`tests/test_architecture_imports.py`）、离线内存 S3 桩（`tests/support/s3.py`）与公共夹具（`tests/support/v2.py`）。 |
 | `docs` | 架构说明、部署与开发指南、专题契约及 `docs/adr/` 架构决策记录。 |
 
 ## 代码约定

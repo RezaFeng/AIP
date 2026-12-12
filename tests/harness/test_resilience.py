@@ -24,6 +24,7 @@ from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.session import AgentSession
+from app.services.artifacts.blob import write_bytes_blob
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import create_run, request_cancel
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
@@ -49,12 +50,10 @@ pytestmark = pytest.mark.slow
 
 
 def _make_settings(tmp_path: Path) -> AppSettings:
-    art_dir = tmp_path / "artifacts"
-    art_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     sandbox_dir = tmp_path / "sandbox"
     sandbox_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     return AppSettings(
-        artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
+        artifact=ArtifactStorageSettings(),
         code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sandbox_dir)),
     )
 
@@ -297,7 +296,7 @@ async def test_pre_stream_model_error_and_attachments_preserved_on_continue(tmp_
     try:
         doc_bytes = "# 合同摘录\n第三条：违约金为合同总额5%。\n".encode("utf-8")
         doc_key = "c" * 32
-        (Path(settings.artifact.storage_dir) / doc_key).write_bytes(doc_bytes)
+        await write_bytes_blob(doc_key, doc_bytes, settings=settings.artifact)
         async with sessions.begin() as db:
             db.add(Admin(id=1, username="tester", password="x", role=UserRole.ADMIN))
             db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))

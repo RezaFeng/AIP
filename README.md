@@ -33,7 +33,7 @@ cp .env.example .env
 docker compose -f docker/docker-compose.yml up -d
 ```
 
-> 容器启动预检（`docker/preflight.py`）要求 `.env` 中设置 `ENV=production`（或 `staging`）、`DEBUG=False`，以及至少 32 字符的 `SECRET_KEY` 和有效的 Fernet `CREDENTIAL_ENCRYPTION_KEY`。密钥生成与生产参数核对见 [部署手册](docs/deployment-guide.md)。
+> 容器启动预检（`docker/preflight.py`）要求 `.env` 中设置 `ENV=production`（或 `staging`）、`DEBUG=False`，以及至少 32 字符的 `SECRET_KEY`、有效的 Fernet `CREDENTIAL_ENCRYPTION_KEY` 与非默认的 S3 对象存储凭据（禁止在生产保留示例值 `rustfsadmin`），并在首次启动时自动创建配置的 S3 存储桶。密钥生成与生产参数核对见 [部署手册](docs/deployment-guide.md)。
 
 服务健康后初始化首位管理员账号（仅首次部署执行）：
 
@@ -41,7 +41,7 @@ docker compose -f docker/docker-compose.yml up -d
 docker compose -f docker/docker-compose.yml exec api python -m app.ops create-admin admin
 ```
 
-默认 API 监听 `http://127.0.0.1:18080`（健康探针 `/health/live`、`/health/ready`，开启 `DOCS_ENABLE=True` 时可访问 `/docs`）。
+默认 API 监听 `http://127.0.0.1:18080`（健康探针 `/health/live`、`/health/ready`，开启 `DOCS_ENABLE=True` 时可访问 `/docs`）；默认配套启动的 RustFS 对象存储监听 `127.0.0.1:9000`（S3 API）与 `127.0.0.1:9001`（Web 控制台），也可在 `.env` 直接切换为企业外部 Ceph RGW / OBS / OSS 等 S3 兼容存储。
 
 ### 可选 Compose 扩展
 
@@ -58,11 +58,12 @@ docker compose -f docker/docker-compose.yml --profile observability up -d
 docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
 ```
 
-### 无 Docker 本地后端开发
+### 本地后端开发（配套 RustFS 对象存储）
 
-需要 Python 3.12+ 与 `uv`。准备 `.env`（本地开发可设 `DB_BACKEND=sqlite`）并完成迁移后，在两个终端分别启动 API 与独立 Worker：
+需要 Python 3.12+ 与 `uv`。所有产物与沙箱休眠快照统一写入 S3 对象存储（无本地磁盘模式）；先通过 Compose 拉起基础依赖（含 RustFS，本地测试仅需 `rustfs` 时也可按需精简），再准备 `.env`、完成迁移并在两个终端分别启动 API 与独立 Worker：
 
 ```bash
+docker compose -f docker/docker-compose.yml up -d db redis rustfs
 uv sync --locked --group dev
 uv run alembic upgrade head
 uv run python -m app.ops create-admin admin
@@ -85,15 +86,15 @@ flowchart LR
     Worker["独立 Worker · 队列认领、Agent.iter() 执行与自动化调度"] <--> DB
     Worker --> Models["模型网关 · OpenAI Chat / Responses / Embedding / Rerank"]
     Worker --> Sandbox["沙箱与工具 · bwrap / OpenSandbox、Skills、MCP"]
-    API --> Storage[("私有产物存储 · 本地目录 / S3")]
+    API --> Storage[("纯 S3 对象存储 · RustFS / Ceph RGW / OBS / OSS")]
     Worker --> Storage
-    API -.-> Redis[("Redis · SSE 唤醒、分布式限流与沙箱预热池")]
+    API -.-> Redis[("Redis · O(1) SSE Pub/Sub 多路复用、分布式限流与沙箱预热池")]
     Worker -.-> Redis
     Worker -.->|"可选 OTLP/HTTP"| Phoenix["离线 Arize Phoenix (:6006)"]
 ```
 
-- **数据层**：生产仅支持 PostgreSQL，本地开发与测试支持 SQLite；Alembic 保持单一基线迁移 `migrations/versions/001_initial.py`；运行步骤快照（`yp_run_step_snapshot`）与业务表同库同事务原子提交，无独立检查点数据库。
-- **协议层**：`POST /api/v2/sessions/{session_id}/runs` 与 `GET /api/v2/runs/{run_id}/stream` 直接输出标准 `@ag-ui/core` 1.0 事件帧及 Y-Point 生命周期/子代理/产物信封事件，所有 v2 接口仅使用 `GET` 与 `POST`。
+- **数据与对象存储层**：生产仅支持 PostgreSQL，本地开发与测试支持 SQLite；Alembic 保持单一基线迁移 `migrations/versions/001_initial.py`；运行步骤快照（`yp_run_step_snapshot`）与业务表同库同事务原子提交。全部上传附件、交付产物、Skill 不可变包、派生缓存与沙箱休眠快照采用 **纯 S3 对象存储**（Compose 默认内置 Apache 2.0 协议的 **RustFS** `rustfs/rustfs:latest`，并可零改造切换至外部 Ceph RGW / OBS / OSS）。
+- **协议与高并发流式层**：`POST /api/v2/sessions/{session_id}/runs` 与 `GET /api/v2/runs/{run_id}/stream` 直接输出标准 `@ag-ui/core` 1.0 事件帧及 Y-Point 生命周期/子代理/产物信封事件，所有 v2 接口仅使用 `GET` 与 `POST`；多实例部署下通过进程级共享 Redis Pub/Sub 通道（每 API 进程仅占 **O(1)** 条连接）实现万级并发 SSE 实时唤醒，并配合 30 秒周期 DB 鉴权复核与零数据库内存 JWT 过期即断。
 - **核心技术栈**：Python 3.12+、FastAPI、SQLAlchemy 2 Async / Alembic、Pydantic AI 2.81.0（`pydantic-ai-slim` / `pydantic-evals`）、`pydantic-ai-harness` 0.81.0、OpenSandbox 1.3+、OpenTelemetry OTLP。
 
 ## 文档导航

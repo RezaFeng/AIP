@@ -4,10 +4,12 @@
 
 私有文件上传、元数据查询、流式下载、分段切片读取与删除接口以 [app/api/v2/artifacts.py](../app/api/v2/artifacts.py) 和 [app/schemas/artifact.py](../app/schemas/artifact.py) 为唯一真相源；6 个平铺领域模块位于 [app/services/artifacts/](../app/services/artifacts/)（`blob.py`、`codecs.py`、`derived.py`、`access.py`、`store.py`、`context.py`），存储参数定义见 [app/core/config.py](../app/core/config.py)。
 
-## 1. 私有存储、配额与下载契约
+## 1. 纯 S3 私有对象存储、配额与下载契约
 
-- **本地 / S3 双存储后端**：[app/services/artifacts/blob.py](../app/services/artifacts/blob.py) 统一封装本地目录（`ARTIFACT_STORAGE_BACKEND=local`）与 S3 兼容对象存储（`ARTIFACT_STORAGE_BACKEND=s3`）；所有文件正文仅以随机 `storage_key` 存放，绝不按用户文件名建目录，也不把二进制正文写入消息表或 SSE。本地迁移至 S3 可执行 `python -m app.ops migrate-s3`（带 SHA-256 完整性校验）。
-- **配额与过期回收**：按所有者强校验单文件上传上限（`ARTIFACT_UPLOAD_MAX_BYTES`，默认 20 MiB）、累计容量配额（`ARTIFACT_OWNER_MAX_BYTES`，默认 1 GiB）、文件数配额（`ARTIFACT_OWNER_MAX_FILES`，默认 1000）与保留期（`ARTIFACT_RETENTION_DAYS`，默认 30 天）；PostgreSQL 侧使用事务级咨询锁（`pg_advisory_xact_lock`）序列化同用户配额扣减，独立 Worker 定时运维任务负责清理到期文件与孤儿正文。
+- **100% 纯 S3 对象存储（零本地持久化盘）**：[app/services/artifacts/blob.py](../app/services/artifacts/blob.py) 统一基于进程级池化 `boto3` 客户端直连 S3 兼容对象存储（`docker/docker-compose.yml` 默认内置 Apache 2.0 协议的 **RustFS** `rustfs/rustfs:latest`，提供 `9000` S3 API 与 `9001` Web 控制台；生产可直接通过 `.env` 切换为企业外部 Ceph RGW / 华为云 OBS / 阿里云 OSS 等 S3 兼容服务）。所有文件正文按命名空间（`artifacts`、`sandbox_snapshots`、`derived`）与随机 32 位十六进制 `storage_key` 存放，绝不按用户文件名建目录，也不把二进制正文写入消息表或 SSE；流式上传仅在 `/tmp` 短期暂存校验，上传 S3 后在 `finally` 中立即清理。
+- **自动建桶与跨实例共享**：`ensure_s3_bucket` 在容器启动预检（`docker/preflight.py`）时幂等检查并自动创建配置的 `ARTIFACT_S3_BUCKET`，确保全新 RustFS 容器开箱即用，同时消除 API 与多 Worker 节点间的本地卷同步难题，彻底支持水平扩容。
+- **L1/L2 派生缓存**：[app/services/artifacts/derived.py](../app/services/artifacts/derived.py) 维护进程内字节预算 LRU（L1）与 S3 `derived/` 命名空间内容寻址缓存（L2 CAS），并在每次命中前基于 S3 `HeadObject` ETag 缓存快路径执行完整性防篡改核验。
+- **配额与过期回收**：按所有者强校验单文件上传上限（`ARTIFACT_UPLOAD_MAX_BYTES`，默认 20 MiB）、累计容量配额（`ARTIFACT_OWNER_MAX_BYTES`，默认 1 GiB）、文件数配额（`ARTIFACT_OWNER_MAX_FILES`，默认 1000）与保留期（`ARTIFACT_RETENTION_DAYS`，默认 30 天）；PostgreSQL 侧使用事务级咨询锁（`pg_advisory_xact_lock`）序列化同用户配额扣减，独立 Worker 定时运维任务分页扫描 S3 清理到期文件与各命名空间孤儿对象。
 - **授权流式读取与文本切片**：
   - `GET /api/v2/artifacts/{artifact_id}/content` 逐次复核所有权、状态与有效期，支持 `Range`（`206 Partial Content`）、`ETag`（`304 Not Modified`）与 `disposition=attachment|inline`，响应设置 `X-Content-Type-Options: nosniff` 与 `Cache-Control: private, no-cache`。
   - `GET /api/v2/artifacts/{artifact_id}/slices` 提供 UTF-8 文本与 JSON 文件的分段切片读取（`Cache-Control: private, no-store`）。

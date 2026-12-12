@@ -184,7 +184,6 @@ async def test_user_question_interrupt_list_get_and_resolve(tmp_path: Path):
 @pytest.mark.anyio
 async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ):
     """验证 GET /api/v2/runs/{id}/stream?include_children=true 输出完整 nashu-aip SSE 线契约与 Last-Event-ID 续传。"""
     async with v2_test_env(
@@ -193,8 +192,6 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
         users=_RUNS_USERS,
         seed_default_model=True,
         seed_default_agent=True,
-        monkeypatch=monkeypatch,
-        local_artifacts=True,
     ) as env:
         sessions = env.sessions
         client = env.client
@@ -208,7 +205,6 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
             )
         ).json()["id"]
 
-        blob_root = tmp_path / "artifacts-store"
         async with sessions.begin() as db:
             parent = await claim_run(db, parent_id)
             assert parent.lease_token is not None
@@ -235,7 +231,6 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
             child_lease,
             "chart.md",
             b"# Chart Analysis",
-            blob_root,
             publish_ready=True,
             visibility=ArtifactVisibility.DELIVERABLE,
         )
@@ -246,7 +241,6 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
             parent_lease,
             "summary.md",
             b"# Summary Report",
-            blob_root,
             publish_ready=True,
             visibility=ArtifactVisibility.DELIVERABLE,
         )

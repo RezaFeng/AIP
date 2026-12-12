@@ -203,6 +203,7 @@ async def test_capability_overrides_respected_across_all_six_sites(
     from app.schemas.agent import AgentCreateIn, AgentMcpConnectionIn, AgentUpdateIn
     from app.schemas.agent_session import SessionCreateIn, SessionRunCreateIn
     from app.services.agents.service import create_agent_config, update_agent_config
+    from app.services.artifacts.blob import write_bytes_blob
     from app.services.mcp.tool_source import McpToolSource
     from app.services.runs.lifecycle import claim_run, create_run
     from app.services.sandbox.contract import MAX_WORKSPACE_IMAGE_BYTES
@@ -217,13 +218,11 @@ async def test_capability_overrides_respected_across_all_six_sites(
         db_name="capability-overrides.db",
         users=(TestUserSpec(id=1, username="cap-admin", role=UserRole.ADMIN),),
     ) as env:
-        art_dir = tmp_path / "cap-artifacts"
-        art_dir.mkdir(mode=0o700)
         png_buf = io.BytesIO()
         Image.new("RGB", (8, 8), color=(10, 20, 30)).save(png_buf, format="PNG")
         png_bytes = png_buf.getvalue()
         storage_key = uuid4().hex
-        (art_dir / storage_key).write_bytes(png_bytes)
+        await write_bytes_blob(storage_key, png_bytes)
 
         async with env.sessions.begin() as db:
             provider = ProviderConnection(
@@ -357,7 +356,7 @@ async def test_capability_overrides_respected_across_all_six_sites(
             )
 
         sandbox_mgr = StaticCodeSandbox([]).manager()
-        app_settings = AppSettings(artifact=ArtifactStorageSettings(storage_dir=str(art_dir)))
+        app_settings = AppSettings(artifact=ArtifactStorageSettings())
 
         # 1) WorkspaceToolSource (app/services/tools/builtin/workspace.py)
         async with env.sessions() as db:

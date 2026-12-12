@@ -17,7 +17,7 @@ from app.core.settings import ArtifactStorageSettings
 from app.models.artifact import Artifact
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage
-from app.services.artifacts.blob import storage_path
+from app.services.artifacts.blob import read_blob
 from app.services.harness.engine import execute_text_run
 from app.services.runs.events import append_ag_ui_events
 from app.services.runs.lifecycle import claim_run, complete_run, create_run, enqueue_run_steering
@@ -544,9 +544,8 @@ async def test_lead_run_auto_receives_session_subagent_context(tmp_path: Path) -
 @pytest.mark.anyio
 async def test_subagent_delta_context_persists_lossless_deliverable_when_over_16k(tmp_path: Path) -> None:
     """超 16,000 字符的子代理异步输出自动无损落盘为 READY 交付物，主控上下文内联首尾节选并附带 artifact_id。"""
-    art_root = tmp_path / "delta-artifacts"
-    art_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    set_delegation_artifact_settings(ArtifactStorageSettings(storage_dir=str(art_root)))
+    art_settings = ArtifactStorageSettings()
+    set_delegation_artifact_settings(art_settings)
     try:
         async with _env(tmp_path) as env:
             client = env.client
@@ -636,6 +635,7 @@ async def test_subagent_delta_context_persists_lossless_deliverable_when_over_16
                 assert art.state == ArtifactState.READY
                 assert art.visibility == ArtifactVisibility.DELIVERABLE.value
                 assert art.id in doc.content
-                assert storage_path(art_root, art.storage_key).read_text(encoding="utf-8") == oversized_answer
+                raw_out = await read_blob(art.storage_key, max_bytes=10 * 1024 * 1024, settings=art_settings)
+                assert raw_out.decode("utf-8") == oversized_answer
     finally:
         set_delegation_artifact_settings(None)

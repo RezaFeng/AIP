@@ -112,7 +112,9 @@ def test_purified_backend_architecture_invariants() -> None:
         r"\b(?:StreamingThinkParser|ToolExecutionGate|ToolExecutionLease|ToolInvocation"
         r"|AgentRunPublicHistory|graph_interrupt_id|AgentRunSpan|TraceSpan"
         r"|ArtifactOwnerLock|ArtifactSource|RunArtifactRead|ScriptLanguage"
-        r"|run_ephemeral_command|record_run_artifact_read|load_read_source_artifact_ids)\b"
+        r"|run_ephemeral_command|record_run_artifact_read|load_read_source_artifact_ids"
+        r"|using_s3|artifact_root|ARTIFACT_STORAGE_DIR|ARTIFACT_STORAGE_BACKEND"
+        r"|migrate_local_artifacts_to_s3|prune_local_derived_cache)\b"
     )
     hits: list[str] = []
     verified_cap_allowed = {

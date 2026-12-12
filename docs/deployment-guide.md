@@ -14,9 +14,9 @@
 | --- | --- |
 | `docker/Dockerfile` | 精简 API / Worker 统一后端镜像（Python 3.12 + `uv.lock` 生产依赖含 OTLP，仅含 `ca-certificates` 与 `libstdc++6`，运行用户 `10001:10001`）。 |
 | `docker/Dockerfile.code-sandbox` | 唯一代码执行沙箱镜像（预装 CJK/公文字体、办公与 PDF 库、`ripgrep` 与 `sandbox/yp_fs.py`）。 |
-| `docker/docker-compose.yml` | 主编排文件：包含 `db`（PostgreSQL 16）、`redis`（Redis 7.4）、`migrate`、`api`、`worker`，以及可选 `--profile sandbox`（OpenSandbox 控制面）与 `--profile observability`（离线 Arize Phoenix）。 |
+| `docker/docker-compose.yml` | 主编排文件：包含 `db`（PostgreSQL 16）、`redis`（Redis 7.4）、`rustfs`（RustFS S3 对象存储，Apache 2.0，端口 `9000` S3 API / `9001` Console）、`migrate`、`api`、`worker`，以及可选 `--profile sandbox`（OpenSandbox 控制面）与 `--profile observability`（离线 Arize Phoenix）。 |
 | `docker/docker-compose.local.yml` | 本地开发热挂载覆盖文件：仅构建 `runtime-base` 依赖层并只读挂载 `app`、`migrations`、`sandbox`、`docker` 与 `alembic.ini`。 |
-| `docker/entrypoint.sh`、`docker/preflight.py` | 容器启动前自动执行安全预检并校验持久化目录可写性。 |
+| `docker/entrypoint.sh`、`docker/preflight.py` | 容器启动前自动执行安全预检：校验密钥强度与纯 S3 凭据（拒绝生产默认 `rustfsadmin`），并幂等自动创建 S3 存储桶。 |
 | `docker/healthcheck.py` | `api`（校验 `/health/live`）与 `worker`（逐进程核对数据库心跳）探针。 |
 | `docker/redis-entrypoint.sh` | 从环境变量动态生成 Redis tmpfs 配置（开启 AOF、拒绝命令行明文密码）。 |
 | `docker/opensandbox.toml.example` | OpenSandbox 控制面配置模板（供 `--profile sandbox` 使用）。 |
@@ -47,6 +47,13 @@ POSTGRES_PASSWORD=<数据库强密码>
 POSTGRES_DB=y_point
 REDIS_PWD=<Redis强密码>
 
+# 纯 S3 对象存储凭据（默认同时被配套 rustfs 容器与后端读取；生产禁止保留默认 rustfsadmin）
+ARTIFACT_S3_BUCKET=y-point
+ARTIFACT_S3_ACCESS_KEY_ID=<独立S3访问键>
+ARTIFACT_S3_SECRET_ACCESS_KEY=<独立S3密钥>
+# 如需切换为外部企业 Ceph RGW / OBS / OSS（而非配套 rustfs 容器），额外设置：
+# DOCKER_ARTIFACT_S3_ENDPOINT_URL=https://s3.example.internal
+
 # 如需内网其他机器直接访问，修改监听地址与端口（默认 127.0.0.1:18080）
 YPOINT_BIND_IP=0.0.0.0
 YPOINT_HTTP_PORT=18080
@@ -68,7 +75,7 @@ docker compose -f docker/docker-compose.yml up -d
 docker compose -f docker/docker-compose.yml ps
 ```
 
-启动顺序：`db` 健康 -> `migrate` 执行 `alembic upgrade head`（单一基线 `migrations/versions/001_initial.py`）并退出 0 -> `redis` 健康 -> `api` 与 `worker` 就绪。
+启动顺序：`db` 与 `rustfs` 健康 -> `migrate` 执行预检（自动确保 S3 桶存在）并运行 `alembic upgrade head`（单一基线 `migrations/versions/001_initial.py`）后退出 0 -> `redis` 健康 -> `api` 与 `worker` 就绪。RustFS 默认同时在 `127.0.0.1:9000`（S3 API）与 `127.0.0.1:9001`（Web Console）提供服务。
 
 ## 3. 创建首位管理员
 
@@ -153,20 +160,21 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml r
 - 外部网关终止 HTTPS 时，在 `.env` 保持 `STREAM_COOKIE_SECURE=True`（生产默认）；内网纯 HTTP 时按需设置 `STREAM_COOKIE_SECURE=False`。
 - `api` 容器自带 CORS 配置（`ALLOW_ORIGINS`、`ALLOW_CREDENTIALS`），与独立前端 `nashu-aip` 跨域联调时按需在 `.env` 收敛允许来源。
 
-## 6. 存储、S3 迁移与日常运维
+## 6. 纯 S3 存储、外部对象存储切换与日常运维
 
-- **持久化数据卷**：`postgres-data`（数据库与 `yp_run_step_snapshot`）、`redis-data`（Redis AOF）、`ypoint-data`（挂在容器 `/data`，保存私有产物 `/data/artifacts`）、`phoenix-data`（Phoenix 本地数据）。
-- **私有产物迁移至 S3**：在 `.env` 配置 `ARTIFACT_STORAGE_BACKEND=s3` 及 S3 桶信息后，可在容器内执行完整性校验上传：
-  ```bash
-  docker compose -f docker/docker-compose.yml exec api python -m app.ops migrate-s3
-  ```
+- **持久化数据卷**：`postgres-data`（PostgreSQL 业务库与 `yp_run_step_snapshot`）、`redis-data`（Redis AOF）、`rustfs-data`（配套 RustFS 对象存储数据卷，保存全部产物、Skill 不可变包、派生缓存与沙箱休眠快照）、`phoenix-data`（Phoenix 本地数据）。业务容器 `api` 与 `worker` 全程以只读根文件系统（`read_only: true`）无状态运行，无本地持久化产物卷，支持直接多副本水平扩容。
+- **切换至外部企业 S3（Ceph RGW / 华为云 OBS / 阿里云 OSS 等）**：
+  1. 在 `.env` 中设置 `DOCKER_ARTIFACT_S3_ENDPOINT_URL`（以及宿主机访问用的 `ARTIFACT_S3_ENDPOINT_URL`）、`ARTIFACT_S3_BUCKET`、`ARTIFACT_S3_REGION`、`ARTIFACT_S3_ACCESS_KEY_ID`、`ARTIFACT_S3_SECRET_ACCESS_KEY`；
+  2. `docker/preflight.py` 会在容器启动前自动校验 S3 连通性并幂等确保目标桶存在；
+  3. 如不再需要内置 RustFS，可在部署时只启动外部依赖对应的业务服务或对接企业现有对象存储集群。
+- **高并发 SSE 水平扩容说明**：`api` 容器启用 `REDIS_ENABLED=true` 后，每进程仅复用 **1 条** 共享 Redis Pub/Sub 连接（`yp:stream:notify`）多路唤醒所有并发 SSE 客户端，并将数据库鉴权复核周期收敛至 30 秒（配合零 DB 内存 JWT 过期即断），可直接横向扩展多台 `api` 承载万级长连接。
 - **日常命令**：
   ```bash
   # 查看状态与近期日志（容器默认按 20m x 5 压缩轮转）
   docker compose -f docker/docker-compose.yml ps
   docker compose -f docker/docker-compose.yml logs --tail 100 -f api worker
 
-  # 更新镜像并自动执行数据库迁移（停机维护窗口前务必先备份数据库卷、ypoint-data 与 .env）
+  # 更新镜像并自动执行数据库迁移（停机维护窗口前务必先备份 postgres-data、rustfs-data 与 .env）
   docker compose -f docker/docker-compose.yml build
   docker compose -f docker/docker-compose.yml up -d
 
@@ -178,8 +186,9 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml r
 
 | 现象 | 检查与处理 |
 | --- | --- |
-| `migrate` / `api` / `worker` 启动即退出 | 执行 `docker compose -f docker/docker-compose.yml logs migrate api` 查看 `docker/preflight.py` 报错，确认 `ENV=production`（或 `staging`）、`DEBUG=False`、`SECRET_KEY >= 32` 且 `CREDENTIAL_ENCRYPTION_KEY` 为合法 Fernet 密钥。 |
+| `migrate` / `api` / `worker` 启动即退出 | 执行 `docker compose -f docker/docker-compose.yml logs migrate api` 查看 `docker/preflight.py` 报错，确认 `ENV=production`（或 `staging`）、`DEBUG=False`、`SECRET_KEY >= 32`、`CREDENTIAL_ENCRYPTION_KEY` 为合法 Fernet 密钥，且 `ARTIFACT_S3_ACCESS_KEY_ID` / `ARTIFACT_S3_SECRET_ACCESS_KEY` 已替换为非 `rustfsadmin` 的强凭据。 |
+| `rustfs` 不健康或对象读写失败 | 查看 `docker compose -f docker/docker-compose.yml logs rustfs` 核对 `http://127.0.0.1:9000/health/ready`，并确认 `.env` 中 `ARTIFACT_S3_ACCESS_KEY_ID` / `ARTIFACT_S3_SECRET_ACCESS_KEY` 在初始化 `rustfs-data` 卷后保持一致。 |
 | `redis` 容器不健康或报错密码非法 | 核对 `.env` 中 `REDIS_PWD` 仅含字母、数字、下划线或短横线，且不要在初始化卷后随意改动导致前后端不匹配。 |
-| `/health/ready` 返回 503 | 查看 `worker` 日志确认进程正常心跳且未因数据库或 Redis 连接异常退出。 |
+| `/health/ready` 返回 503 | 查看 `worker` 日志确认进程正常心跳且未因数据库、Redis 或 S3 连接异常退出。 |
 | 独立沙箱不可用 | 确认启动命令携带 `--profile sandbox`，已构建 `y-point-code-sandbox:1` 镜像，`.env` 中 `SANDBOX_SERVICE_URL=http://sandbox:8090` 与 `opensandbox.toml` 密钥一致，且 `YPOINT_DOCKER_GID` 拥有宿主机 Docker socket 访问权。 |
 | Phoenix 看不到 Trace | 确认启动携带 `--profile observability` 且 `.env` 已配置 `OTEL_EXPORTER_OTLP_ENDPOINT=http://phoenix:6006/v1/traces` 并重启 `api` 与 `worker`。 |

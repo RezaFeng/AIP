@@ -14,7 +14,7 @@ from app.core.enums.run import RunEventType
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.models.artifact import Artifact
 from app.models.run import AgentRun, AgentRunEvent
-from app.services.artifacts.blob import storage_path
+from app.services.artifacts.blob import read_blob
 from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
@@ -230,11 +230,9 @@ async def test_workspace_output_auto_publishes_deliverables_and_skips_readonly(t
             assert run.lease_token is not None
             lease = run.lease_token
 
-        art_root = tmp_path / "artifacts-store"
-        art_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         sandbox_root = tmp_path / "sandbox-store"
         settings = AppSettings(
-            artifact=ArtifactStorageSettings(storage_dir=str(art_root)),
+            artifact=ArtifactStorageSettings(),
             code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sandbox_root)),
         )
         manager = SandboxSessionManager(settings=settings)
@@ -265,7 +263,10 @@ async def test_workspace_output_auto_publishes_deliverables_and_skips_readonly(t
                 assert plan_row is not None
                 assert plan_row.state == ArtifactState.READY
                 assert plan_row.visibility == ArtifactVisibility.DELIVERABLE.value
-                assert storage_path(art_root, plan_row.storage_key).read_bytes() == b"# Plan v2\nFinal deliverable."
+                assert (
+                    await read_blob(plan_row.storage_key, max_bytes=1024 * 1024, settings=settings.artifact)
+                    == b"# Plan v2\nFinal deliverable."
+                )
 
                 pub_events = list(
                     (

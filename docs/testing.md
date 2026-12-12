@@ -51,7 +51,7 @@ uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrati
 
 测试基础设施说明：
 
-- `tests/conftest.py` 自动启用隔离 SQLite、低成本测试 bcrypt 轮次与精简测试日志。
+- `tests/conftest.py` 自动启用隔离 SQLite、低成本测试 bcrypt 轮次、精简测试日志，并基于 `tests/support/s3.py`（`InMemoryS3Client`）按用例注入全新离线内存 S3 客户端（清空进程级 S3/L1 缓存并真实覆盖 `boto3` S3 代码路径，全套 `pytest` 100% 离线运行，无需启动外部 RustFS）。
 - HTTP / 数据库集成测试统一复用 `tests/support/v2.py` 公共夹具（会话级模板库拷贝、标准用户与鉴权封装），避免在各测试文件中重复搭建建库登录样板。
 - 重型多步或跨边界测试必须标记 `@pytest.mark.slow` 或 `@pytest.mark.e2e`（标记定义见 `pyproject.toml`）。
 
@@ -64,11 +64,12 @@ uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrati
 | 架构依赖方向、配置 SSOT、文档指针、中文元数据 | `tests/test_architecture_imports.py` |
 | API v2 全局契约与错误协议 | `tests/test_api_v2_contracts.py` |
 | 认证、用户与 Agent 管理 | `tests/auth/`、`tests/agents/` |
-| 私有产物存储、流式下载、切片与多模态上下文 | `tests/artifacts/` |
+| 私有产物纯 S3 存储、`ensure_s3_bucket`、流式下载、切片与多模态上下文 | `tests/artifacts/` |
+| 部署编排（含 `rustfs`）、`docker/preflight.py` S3 预检、`app/ops.py` 与 12-Factor 配置 | `tests/ops/` |
 | Harness 执行循环、分级压缩、循环检测、Planning 与 AskUser | `tests/harness/` |
 | 原生 MCPToolset 连接、共享授权与调用治理 | `tests/mcp/` |
 | 供应商网关、分布式并发限流、熔断与轻探活 | `tests/providers/` |
-| Run 生命周期、V2 SSE / AG-UI 1.0 流、步骤快照与评测样本 | `tests/runs/` |
+| Run 生命周期、V2 SSE / AG-UI 1.0 流、O(1) Pub/Sub 多路复用与 30s 鉴权复核、步骤快照与评测样本 | `tests/runs/` |
 | 双模沙箱、WorkspaceBackend 权限分级与 `/workspace/output/` 交付 | `tests/sandbox/` |
 | 会话生命周期、多 Worker 子代理委派与后台异步执行 | `tests/sessions/` |
 | Skill 不可变包与原生 `pydantic_ai_harness.Skills` 加载 | `tests/skills/` |

@@ -153,22 +153,15 @@ async def v2_test_env(
     seed: Callable[[AsyncSession], Awaitable[None] | None] | None = None,
     login_users: bool = True,
     monkeypatch: pytest.MonkeyPatch | None = None,
-    local_artifacts: bool = False,
     sandbox_storage: bool = False,
 ) -> AsyncIterator[V2TestEnv]:
     """构建隔离 SQLite、ASGI 客户端与测试用户的公共 API v2 测试环境。"""
-    if local_artifacts or sandbox_storage:
-        assert monkeypatch is not None, "启用 local_artifacts 或 sandbox_storage 时必须传入 monkeypatch"
+    if sandbox_storage:
+        assert monkeypatch is not None, "启用 sandbox_storage 时必须传入 monkeypatch"
         cfg = get_config()
-        if local_artifacts:
-            storage_dir = tmp_path / "artifacts-store"
-            storage_dir.mkdir(mode=0o700, exist_ok=True)
-            monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_DIR", str(storage_dir))
-            monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_BACKEND", "local")
-        if sandbox_storage:
-            sandbox_dir = tmp_path / "sandbox-store"
-            sandbox_dir.mkdir(mode=0o700, exist_ok=True)
-            monkeypatch.setattr(cfg, "SANDBOX_STORAGE_DIR", str(sandbox_dir))
+        sandbox_dir = tmp_path / "sandbox-store"
+        sandbox_dir.mkdir(mode=0o700, exist_ok=True)
+        monkeypatch.setattr(cfg, "SANDBOX_STORAGE_DIR", str(sandbox_dir))
 
     engine = create_test_sqlite_engine(tmp_path / db_name)
     sessions = async_sessionmaker(engine, expire_on_commit=False)

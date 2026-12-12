@@ -31,7 +31,7 @@ from app.models.base import CustomBaseModel, shanghai_now
 from app.models.run import AgentRun
 from app.models.session import AgentSession
 from app.models.tool import SandboxLease
-from app.services.artifacts.blob import SANDBOX_BLOB_NAMESPACE, storage_path
+from app.services.artifacts.blob import SANDBOX_BLOB_NAMESPACE, read_blob
 from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from app.services.sandbox.bwrap import LocalBwrapBackend
 from app.services.sandbox.contract import (
@@ -224,11 +224,8 @@ class _InMemorySandboxBackend:
 
 async def _setup_db(tmp_path: Path):
     db_path = tmp_path / "opensandbox.db"
-    art_dir = tmp_path / "artifacts"
     sbx_dir = tmp_path / "sandbox"
-    for d in (art_dir, sbx_dir):
-        d.mkdir(parents=True, exist_ok=True)
-    os.chmod(art_dir, 0o700)
+    sbx_dir.mkdir(parents=True, exist_ok=True)
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as conn:
@@ -238,7 +235,7 @@ async def _setup_db(tmp_path: Path):
         db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
         db.add(AgentSession(id="s-conv", owner_id=1, agent_id=1, thread_id="t-conv", title="multi-turn"))
     settings = AppSettings(
-        artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
+        artifact=ArtifactStorageSettings(),
         code_sandbox=CodeSandboxSettings(
             backend="opensandbox",
             service_url="http://sandbox:8090",
@@ -246,7 +243,7 @@ async def _setup_db(tmp_path: Path):
             storage_dir=str(sbx_dir),
         ),
     )
-    return engine, sessions, settings, art_dir
+    return engine, sessions, settings
 
 
 async def _new_claimed_run(sessions, session_id: str, prompt: str):
@@ -271,7 +268,7 @@ def test_conversation_sandbox_cross_turn_reuse_workspace_and_hibernation_restore
     """验证多轮复用到同一会话沙箱、原生 WorkspaceBackend + /workspace/output 自动发布与休眠快照恢复。"""
 
     async def scenario() -> None:
-        engine, sessions, settings, art_dir = await _setup_db(tmp_path)
+        engine, sessions, settings = await _setup_db(tmp_path)
         backend = _InMemorySandboxBackend()
         manager = SandboxSessionManager(backend=backend, settings=settings)
         try:
@@ -353,7 +350,13 @@ def test_conversation_sandbox_cross_turn_reuse_workspace_and_hibernation_restore
                 assert lease.state == SandboxLeaseState.HIBERNATED
                 assert lease.sandbox_id is None
                 assert lease.snapshot_storage_key is not None
-                assert storage_path(art_dir, lease.snapshot_storage_key, namespace=SANDBOX_BLOB_NAMESPACE).is_file()
+                snap_bytes = await read_blob(
+                    lease.snapshot_storage_key,
+                    max_bytes=10 * 1024 * 1024,
+                    namespace=SANDBOX_BLOB_NAMESPACE,
+                    settings=settings.artifact,
+                )
+                assert len(snap_bytes) > 0
 
             run3 = await _new_claimed_run(sessions, "s-conv", "turn 3 after hibernation")
             ws_backend3 = SandboxWorkspaceBackend(manager=manager, sessions=sessions, run=run3, settings=settings)
@@ -555,7 +558,7 @@ def test_opensandbox_connect_distinguishes_missing_vs_transient_error(monkeypatc
 
 def test_sandbox_manager_caches_run_handle_and_throttles_renew(tmp_path: Path) -> None:
     async def scenario() -> None:
-        engine, sessions, settings, _art_dir = await _setup_db(tmp_path)
+        engine, sessions, settings = await _setup_db(tmp_path)
         backend = _InMemorySandboxBackend()
         manager = SandboxSessionManager(backend=backend, settings=settings)
         try:
@@ -727,7 +730,7 @@ def test_hibernate_cas_state_and_scope_lock_refcount_cleanup(tmp_path: Path) -> 
     """休眠执行原子 ACTIVE->HIBERNATING->HIBERNATED 状态迁移，且进程内租约锁释放后自动清理无泄漏。"""
 
     async def scenario() -> None:
-        engine, sessions, settings, _art_dir = await _setup_db(tmp_path)
+        engine, sessions, settings = await _setup_db(tmp_path)
         backend = _InMemorySandboxBackend()
         observed_states_during_export: list[str] = []
         manager = SandboxSessionManager(backend=backend, settings=settings)
@@ -833,7 +836,7 @@ def test_hibernate_recovers_stale_hibernating_and_protects_active_non_session_ru
     """超时卡在 HIBERNATING 的租约自动自愈回收，且活跃无会话单次运行不被误休眠。"""
 
     async def scenario() -> None:
-        engine, sessions, settings, _art_dir = await _setup_db(tmp_path)
+        engine, sessions, settings = await _setup_db(tmp_path)
         backend = _InMemorySandboxBackend()
         manager = SandboxSessionManager(backend=backend, settings=settings)
         try:
@@ -993,7 +996,7 @@ def test_hibernate_preserves_active_container_when_export_fails(tmp_path: Path) 
     """休眠导出快照失败时不得销毁活跃容器，租约必须退回 ACTIVE 并延期重试。"""
 
     async def scenario() -> None:
-        engine, sessions, settings, _art_dir = await _setup_db(tmp_path)
+        engine, sessions, settings = await _setup_db(tmp_path)
         backend = _InMemorySandboxBackend()
         manager = SandboxSessionManager(backend=backend, settings=settings)
         try:

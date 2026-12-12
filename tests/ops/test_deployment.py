@@ -3,6 +3,7 @@
 
 import asyncio
 from datetime import timedelta
+import importlib
 import json
 import os
 from pathlib import Path
@@ -10,14 +11,17 @@ import shutil
 import subprocess
 import sys
 
+from botocore.exceptions import ClientError
 from cryptography.fernet import Fernet
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.config import BaseConfig, resolve_env_files
+from app import ops as app_ops
+from app.core.config import BaseConfig, get_config, resolve_env_files
 from app.models.base import shanghai_now
 from app.models.run import RunWorkerHeartbeat
 from tests.support.paths import REPO_ROOT
+from tests.support.s3 import InMemoryS3Client
 
 ROOT = REPO_ROOT
 
@@ -70,16 +74,25 @@ def test_docker_compose_profiles_and_local_overlay_parse_cleanly() -> None:
     assert base.returncode == 0, base.stderr
     base_cfg = json.loads(base.stdout)
     services = base_cfg["services"]
-    assert set(services) == {"db", "redis", "migrate", "api", "worker"}
+    assert set(services) == {"db", "redis", "rustfs", "migrate", "api", "worker"}
     assert "web" not in services
     assert "sandbox" not in services
     assert "phoenix" not in services
+    rustfs = services["rustfs"]
+    assert any(p["target"] == 9000 for p in rustfs["ports"])
+    assert any(p["target"] == 9001 for p in rustfs["ports"])
+    assert any(v["target"] == "/data" for v in rustfs["volumes"])
+    assert "rustfs-data" in base_cfg["volumes"]
+    assert "artifacts-data" not in base_cfg["volumes"]
     for svc_name in ("api", "worker"):
         svc = services[svc_name]
         assert svc["read_only"] is True
         assert svc["cap_drop"] == ["ALL"]
         assert svc["environment"]["DB_BACKEND"] == "postgresql"
         assert svc["environment"]["REDIS_ENABLED"] == "true"
+        assert svc["environment"]["ARTIFACT_S3_ENDPOINT_URL"] == "http://rustfs:9000"
+        assert "ARTIFACT_STORAGE_DIR" not in svc["environment"]
+        assert "rustfs" in svc["depends_on"]
 
     full = subprocess.run(
         [
@@ -130,30 +143,78 @@ def test_docker_compose_profiles_and_local_overlay_parse_cleanly() -> None:
         assert {"/app/app", "/app/migrations", "/app/sandbox", "/app/docker", "/app/alembic.ini"} <= ro_mounts
 
 
-def test_preflight_validates_production_secrets_and_artifact_dir(tmp_path: Path) -> None:
-    """验证 docker/preflight.py 校验生产环境标志、密钥强度、Fernet 密钥与可写持久化目录。"""
-    artifact_dir = tmp_path / "artifacts"
+def test_preflight_validates_production_secrets_and_s3_storage(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_s3: InMemoryS3Client,
+) -> None:
+    """验证 docker/preflight.py 校验生产环境密钥与 S3 配置，拒绝默认 rustfsadmin 并自动建桶。"""
+    preflight = importlib.import_module("docker.preflight")
+    cfg = get_config()
+    fernet_key = Fernet.generate_key().decode()
+
+    # 1. 合法生产配置自动通过并调用 ensure_s3_bucket 创建缺失的桶
+    monkeypatch.setattr(cfg, "ENV", "production")
+    monkeypatch.setattr(cfg, "DEBUG", False)
+    monkeypatch.setattr(cfg, "SECRET_KEY", "s" * 40)
+    monkeypatch.setattr(cfg, "CREDENTIAL_ENCRYPTION_KEY", fernet_key)
+    monkeypatch.setattr(cfg, "ARTIFACT_S3_BUCKET", "prod-artifacts")
+    monkeypatch.setattr(cfg, "ARTIFACT_S3_ENDPOINT_URL", "http://rustfs:9000")
+    monkeypatch.setattr(cfg, "ARTIFACT_S3_REGION", "us-east-1")
+    monkeypatch.setattr(cfg, "ARTIFACT_S3_ACCESS_KEY_ID", "prod-access-key-01")
+    monkeypatch.setattr(cfg, "ARTIFACT_S3_SECRET_ACCESS_KEY", "prod-secret-key-99")
+    monkeypatch.setenv("YPOINT_SANDBOX_REQUIRED", "0")
+
+    assert "prod-artifacts" not in fake_s3.buckets
+    preflight.main()
+    assert "prod-artifacts" in fake_s3.buckets
+
+    # 2. 缺失 Bucket / 非法 Endpoint / 缺失密钥 / 弱凭据均被明确拒绝
+    with monkeypatch.context() as mp:
+        mp.setattr(cfg, "ARTIFACT_S3_BUCKET", "")
+        with pytest.raises(SystemExit, match="ARTIFACT_S3_BUCKET"):
+            preflight.main()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cfg, "ARTIFACT_S3_ENDPOINT_URL", "ftp://rustfs:9000")
+        with pytest.raises(SystemExit, match="http/https"):
+            preflight.main()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cfg, "ARTIFACT_S3_SECRET_ACCESS_KEY", "")
+        with pytest.raises(SystemExit, match="ARTIFACT_S3_SECRET_ACCESS_KEY"):
+            preflight.main()
+
+    for weak in ("rustfsadmin", "minioadmin", "change-me-s3"):
+        with monkeypatch.context() as mp:
+            mp.setattr(cfg, "ARTIFACT_S3_ACCESS_KEY_ID", weak)
+            with pytest.raises(SystemExit, match="rustfsadmin"):
+                preflight.main()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            fake_s3,
+            "head_bucket",
+            lambda **_kw: (_ for _ in ()).throw(
+                ClientError({"Error": {"Code": "403", "Message": "Forbidden"}, "ResponseMetadata": {"HTTPStatusCode": 403}}, "HeadBucket")
+            ),
+        )
+        with pytest.raises(SystemExit, match="自动创建失败"):
+            preflight.main()
+
+    # 3. 独立子进程 CLI 校验：弱 SECRET_KEY 与默认 rustfsadmin 凭据立即非零退出
     base_env = {
         **os.environ,
         "ENV": "production",
         "FAST_API_ENV": "production",
         "DEBUG": "False",
         "SECRET_KEY": "a" * 40,
-        "CREDENTIAL_ENCRYPTION_KEY": Fernet.generate_key().decode(),
-        "ARTIFACT_STORAGE_DIR": str(artifact_dir),
+        "CREDENTIAL_ENCRYPTION_KEY": fernet_key,
+        "ARTIFACT_S3_BUCKET": "prod-artifacts",
+        "ARTIFACT_S3_ENDPOINT_URL": "http://rustfs:9000",
+        "ARTIFACT_S3_ACCESS_KEY_ID": "prod-access-key-01",
+        "ARTIFACT_S3_SECRET_ACCESS_KEY": "prod-secret-key-99",
         "YPOINT_SANDBOX_REQUIRED": "0",
     }
-    ok = subprocess.run(
-        [sys.executable, str(ROOT / "docker/preflight.py")],
-        cwd=ROOT,
-        env=base_env,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    assert ok.returncode == 0, ok.stderr
-    assert artifact_dir.is_dir()
-
     weak_secret = subprocess.run(
         [sys.executable, str(ROOT / "docker/preflight.py")],
         cwd=ROOT,
@@ -165,16 +226,31 @@ def test_preflight_validates_production_secrets_and_artifact_dir(tmp_path: Path)
     assert weak_secret.returncode != 0
     assert "SECRET_KEY" in weak_secret.stderr
 
-    rel_dir = subprocess.run(
+    default_s3_cred = subprocess.run(
         [sys.executable, str(ROOT / "docker/preflight.py")],
         cwd=ROOT,
-        env={**base_env, "ARTIFACT_STORAGE_DIR": "relative/path"},
+        env={**base_env, "ARTIFACT_S3_ACCESS_KEY_ID": "rustfsadmin", "ARTIFACT_S3_SECRET_ACCESS_KEY": "rustfsadmin"},
         capture_output=True,
         text=True,
         timeout=15,
     )
-    assert rel_dir.returncode != 0
-    assert "绝对路径" in rel_dir.stderr
+    assert default_s3_cred.returncode != 0
+    assert "rustfsadmin" in default_s3_cred.stderr
+
+
+def test_ops_cli_only_exposes_create_admin(capsys: pytest.CaptureFixture[str]) -> None:
+    """验证 app/ops.py 仅保留 create-admin 运维子命令，已彻底移除本地到 S3 迁移命令。"""
+    assert not hasattr(app_ops, "migrate_local_artifacts_to_s3")
+    with pytest.raises(SystemExit) as help_exc:
+        app_ops.main(["--help"])
+    assert help_exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "create-admin" in help_text
+    assert "migrate-s3" not in help_text
+
+    with pytest.raises(SystemExit) as bad_cmd:
+        app_ops.main(["migrate-s3"])
+    assert bad_cmd.value.code == 2
 
 
 def test_worker_probe_rejects_own_stale_heartbeat_even_with_another_live_worker(tmp_path: Path) -> None:
@@ -227,8 +303,12 @@ def test_12_factor_env_loading_defaults_and_zero_mysql(monkeypatch: pytest.Monke
     cfg = BaseConfig(_env_file=())
     assert cfg.APP_NAME == "y-point"
     assert cfg.DB_BACKEND == "postgresql"
+    assert cfg.ARTIFACT_S3_BUCKET == "y-point"
+    assert cfg.ARTIFACT_S3_ENDPOINT_URL == "http://127.0.0.1:9000"
     assert cfg.AGENT_DEFAULT_MAX_OUTPUT_TOKENS is None
     assert cfg.CODE_SANDBOX_TIMEOUT_SECONDS == 300
+    assert not hasattr(cfg, "ARTIFACT_STORAGE_DIR")
+    assert not hasattr(cfg, "ARTIFACT_STORAGE_BACKEND")
     assert not hasattr(cfg, "mysql_url")
     assert not hasattr(cfg, "mysql_async_url")
     assert not hasattr(cfg, "SCRIPT_SANDBOX_IMAGE")

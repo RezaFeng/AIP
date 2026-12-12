@@ -6,7 +6,6 @@ from decimal import Decimal
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
 
 from PIL import Image
@@ -23,6 +22,7 @@ from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import CustomBaseModel
 from app.models.run import AgentMessageAttachment, AgentRunMessage
+from app.services.artifacts.blob import write_bytes_blob
 from app.models.session import AgentSession
 from app.services.artifacts.codecs import MAX_FILES
 from app.services.harness.context import DEFAULT_COMPACTION_INPUT_BUDGET, RuntimeRunConfig
@@ -38,11 +38,8 @@ from tests.support.models import invoke_tool
 
 async def _setup_active_run(tmp_path: Path, *, workspace_mode: str = AgentWorkspaceMode.SHARED.value):
     db_path = tmp_path / "workspace_harness.db"
-    artifact_dir = tmp_path / "artifacts"
     sandbox_dir = tmp_path / "sandbox"
-    artifact_dir.mkdir(parents=True, exist_ok=True)
     sandbox_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(artifact_dir, 0o700)
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as conn:
@@ -67,7 +64,7 @@ async def _setup_active_run(tmp_path: Path, *, workspace_mode: str = AgentWorksp
         )
         claimed = await claim_run(db, run.id)
     settings = AppSettings(
-        artifact=ArtifactStorageSettings(storage_dir=str(artifact_dir)),
+        artifact=ArtifactStorageSettings(),
         code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sandbox_dir)),
     )
     provider = StaticCodeSandbox([SandboxExecResult(0, "ok", "", False, False, 10)])
@@ -151,7 +148,7 @@ async def test_code_execution_workspace_changed_files_and_input_hydration(tmp_pa
 
         upload_key = "a" * 32
         upload_bytes = b"col1,col2\n1,2\n"
-        (tmp_path / "artifacts" / upload_key).write_bytes(upload_bytes)
+        await write_bytes_blob(upload_key, upload_bytes, settings=settings.artifact)
 
         async with sessions.begin() as db:
             upload_art = Artifact(

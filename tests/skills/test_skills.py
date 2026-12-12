@@ -40,7 +40,6 @@ async def test_skill_import_versions_rollback_export_visibility_and_delete(tmp_p
             TestUserSpec(id=2, username="sk-other", role=UserRole.USER),
         ),
         monkeypatch=monkeypatch,
-        local_artifacts=True,
         sandbox_storage=True,
     ) as env:
         client = env.client
@@ -158,7 +157,6 @@ async def test_mounted_skill_packages_backend_readonly_and_native_skills_source(
         db_name="skills-source.db",
         users=(TestUserSpec(id=1, username="sk-run", role=UserRole.USER),),
         monkeypatch=monkeypatch,
-        local_artifacts=True,
         sandbox_storage=True,
     ) as env:
         z = _make_skill_zip("audit-skill", "审计技能", extra_files={"references/guide.md": b"ref-body"})
@@ -179,7 +177,7 @@ async def test_mounted_skill_packages_backend_readonly_and_native_skills_source(
 
         source = SkillToolSource()
         app_settings = AppSettings(
-            artifact=ArtifactStorageSettings(storage_backend="local", storage_dir=str(tmp_path / "artifacts-store")),
+            artifact=ArtifactStorageSettings(),
             code_sandbox=CodeSandboxSettings(storage_dir=str(tmp_path / "sandbox-store")),
         )
         async with env.sessions() as db:

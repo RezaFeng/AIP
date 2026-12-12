@@ -16,13 +16,11 @@ _ARTIFACT_USERS = (
 
 
 @pytest.mark.anyio
-async def test_artifact_upload_download_slices_isolation_and_delete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+async def test_artifact_upload_download_slices_isolation_and_delete(tmp_path: Path):
     async with v2_test_env(
         tmp_path,
         db_name="artifacts-v2.db",
         users=_ARTIFACT_USERS,
-        monkeypatch=monkeypatch,
-        local_artifacts=True,
     ) as env:
         client = env.client
         h1 = env.auth("art-u1")
@@ -71,7 +69,7 @@ async def test_artifact_upload_download_slices_isolation_and_delete(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_artifact_office_pdf_upload_raw_download_and_extraction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+async def test_artifact_office_pdf_upload_raw_download_and_extraction(tmp_path: Path):
     """验证 Office/PDF 原始上传、原字节流下载与服务端文本抽取（服务端 HTML 预览已移除）。"""
     from app.services.artifacts.codecs import extract_document
 
@@ -79,8 +77,6 @@ async def test_artifact_office_pdf_upload_raw_download_and_extraction(tmp_path: 
         tmp_path,
         db_name="artifacts-v2.db",
         users=_ARTIFACT_USERS,
-        monkeypatch=monkeypatch,
-        local_artifacts=True,
     ) as env:
         client = env.client
         h1 = env.auth("art-u1")

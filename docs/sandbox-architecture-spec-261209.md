@@ -36,14 +36,14 @@
 stateDiagram-v2
     [*] --> Active: 首次调用从预热池领用或创建沙箱
     Active --> Active: 运行内缓存句柄 + 节流续期 TTL，跨轮复用 /workspace
-    Active --> Hibernated: 空闲超时且无活跃/挂起运行 -> 打包 /workspace 存对象存储 -> 销毁实例释放内存
-    Hibernated --> Active: 用户续聊 -> 领用新沙箱 -> 自动解压恢复 /workspace
-    Active --> Destroyed: 会话删除 -> 销毁沙箱并清理快照
-    Hibernated --> Destroyed: 会话删除 -> 删除休眠快照 Blob
+    Active --> Hibernated: 空闲超时且无活跃/挂起运行 -> 打包 /workspace 存纯 S3 对象存储 (sandbox_snapshots 命名空间) -> 销毁实例释放内存
+    Hibernated --> Active: 用户续聊 -> 领用新沙箱 -> 从 S3 自动解压恢复 /workspace
+    Active --> Destroyed: 会话删除 -> 销毁沙箱并清理 S3 快照
+    Hibernated --> Destroyed: 会话删除 -> 删除 S3 休眠快照 Blob
     Destroyed --> [*]
 ```
 
-- 作用域键为 `u{owner_id}:session:{session_id}`（子代理处于 `isolated` 模式时按独立子线程隔离）；无会话的一次性运行在 `close_run` 时立即释放。
+- 作用域键为 `u{owner_id}:session:{session_id}`（子代理处于 `isolated` 模式时按独立子线程隔离）；无会话的一次性运行在 `close_run` 时立即释放。休眠快照统一通过纯 S3 对象存储（默认 Compose RustFS 或外部企业 S3/Ceph RGW/OBS/OSS）跨 Worker 节点共享，`SANDBOX_STORAGE_DIR` 仅承载当前节点本地 `bwrap` 运行态临时目录。
 - 独立 Worker 定时运行 `hibernate_expired_sandboxes` 回收空闲沙箱，并同步核对活跃主/子运行及中断状态，避免误休眠仍在等待审批或子代理的会话；删除会话时闭环销毁沙箱与休眠快照。
 
 ## 4. 原生 MCP 接入与单调用治理

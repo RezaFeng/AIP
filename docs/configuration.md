@@ -12,7 +12,7 @@
   3. 若均不存在，仅使用进程环境变量与 `BaseConfig` 默认值（不报错）。
   操作系统环境变量优先级始终高于 `.env` 文件；`POSTGRES_USER`/`POSTGRES_PASSWORD`/`POSTGRES_DB` 同时兼容 `POSTGRESQL_*` 别名。
 - **冻结快照与注入红线**：`BaseConfig.to_app_settings()` 将配置映射到不可变 `AppSettings` 的 7 个子域（`run`、`artifact`、`code_sandbox`、`mcp`、`worker`、`automation`、`telemetry`），默认值一致性由 [test_architecture_imports.py](../tests/test_architecture_imports.py) 强制校验；`app/services/` 内禁止导入或调用 `get_config()`，必须由 `app/api/`、`app/worker.py` 或 `app/ops.py` 注入。
-- **数据库支持范围**：`DB_BACKEND` 仅支持 `postgresql`（默认，生产推荐）与 `sqlite`（本地开发与测试）。业务表与步骤快照（`yp_run_step_snapshot`）位于同一数据库，无需独立检查点数据库。
+- **数据库与纯 S3 对象存储**：`DB_BACKEND` 仅支持 `postgresql`（默认，生产推荐）与 `sqlite`（本地开发与测试），业务表与步骤快照（`yp_run_step_snapshot`）位于同一数据库。产物对象存储无条件使用纯 S3 协议（无本地磁盘开关），由 `ARTIFACT_S3_BUCKET`（默认 `y-point`）、`ARTIFACT_S3_PREFIX`（默认 `y-point/artifacts/`）、`ARTIFACT_S3_ENDPOINT_URL`（宿主机默认 `http://127.0.0.1:9000`，Compose 容器内默认经 `DOCKER_ARTIFACT_S3_ENDPOINT_URL` 指向 `http://rustfs:9000`）、`ARTIFACT_S3_REGION`（默认 `us-east-1`）与 `ARTIFACT_S3_ACCESS_KEY_ID` / `ARTIFACT_S3_SECRET_ACCESS_KEY` 驱动；生产/预发布部署经 `docker/preflight.py` 强制禁止留空或保留默认 `rustfsadmin` 凭据。
 - **前端限额查询**：客户端通过 `GET /api/v2/platform/runtime-limits`（见 [app/api/v2/platform.py](../app/api/v2/platform.py)）读取服务端实时生效的上传、超时、输出与 MCP 限额，避免跨仓库硬编码漂移。
 
 ## 2. 模型、工具与长任务运行语义
@@ -22,7 +22,7 @@
   - `AGENT_DEFAULT_MAX_OUTPUT_TOKENS` 默认为 `None`（遵循模型原生最大输出，不做静默截断），显式上限为 `AGENT_MAX_OUTPUT_TOKENS`（默认 `65536`）。
   - 运行期使用 `UsageLimits(request_limit=None)` 不做人为的调用次数或总 Token 硬截断，长上下文通过原生 `ClampOversizedMessages` 与 `TieredCompaction` 管理，死循环由原生 `DetectLoops` 兜底，用量统计通过 `record_run_usage` 以只读计数记录在 `AgentRun` 上。
 - **运行配置快照固定**：创建 Run 时将当时的模型、超时、工具与治理参数固化在 `yp_agent_run`；后续修改环境变量或 Agent 配置仅影响新 Run，不回溯修改进行中或历史 Run。
-- **并发准入限流**：模型通道并发与工具三级并发（`TOOL_CALL_GLOBAL_LIMIT=16`、`TOOL_CALL_USER_LIMIT=4`、`TOOL_CALL_RUN_LIMIT=2`）统一复用 [app/core/concurrency.py](../app/core/concurrency.py) 的 `DistributedConcurrencyLimiter`（启用 Redis 时采用 Lua ZSET 跨实例原子租约与 TTL 自愈，未启用或不可达时优雅降级为进程内 `Semaphore`）。
+- **并发准入限流与高并发 SSE**：模型通道并发与工具三级并发（`TOOL_CALL_GLOBAL_LIMIT=16`、`TOOL_CALL_USER_LIMIT=4`、`TOOL_CALL_RUN_LIMIT=2`）统一复用 [app/core/concurrency.py](../app/core/concurrency.py) 的 `DistributedConcurrencyLimiter`（启用 Redis 时采用 Lua ZSET 跨实例原子租约与 TTL 自愈，未启用或不可达时优雅降级为进程内 `Semaphore`）。当 `REDIS_ENABLED=True` 时，SSE 流经进程级共享 Redis Pub/Sub 通道（`yp:stream:notify`）实现 **O(1)** 连接数多路复用与毫秒级唤醒，并按 30 秒周期（`SSE_AUTH_RECHECK_SECONDS=30.0`）复核数据库鉴权、每轮零 DB 检查内存 JWT 过期时间，轻松承载万级并发长连接。
 
 ## 3. 沙箱、MCP、自动化与遥测配置分组
 

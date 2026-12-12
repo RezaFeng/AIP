@@ -13,9 +13,11 @@ Y-Point 统一通过 V2 原生接口对外提供对话提交与实时事件流�
   - 当请求头携带 `Accept: text/event-stream` 时直接进入 SSE 订阅，并通过响应头 `X-Y-Point-Run-ID` 与 `X-Y-Point-After` 返回运行标识与初始游标。
 - **独立订阅与断线补发**：`GET /api/v2/runs/{run_id}/stream`
   - 使用标准 Bearer 鉴权，支持查询参数 `after` 或标准请求头 `Last-Event-ID`（格式 `{run_id}:{sequence}`）增量重放事件，以及 `include_children=true` 多路聚合子代理事件。
-- **事件帧结构**（实现见 [app/services/runs/streaming/ag_ui.py](../app/services/runs/streaming/ag_ui.py) 与 [app/services/runs/streaming/sse.py](../app/services/runs/streaming/sse.py)）：
+- **事件帧结构与万级并发水平扩展**（实现见 [app/services/runs/streaming/bus.py](../app/services/runs/streaming/bus.py)、[app/services/runs/streaming/ag_ui.py](../app/services/runs/streaming/ag_ui.py) 与 [app/services/runs/streaming/sse.py](../app/services/runs/streaming/sse.py)）：
   - 基于原生 `pydantic_ai.ui.ag_ui.AGUIEventStream` 发射标准 `@ag-ui/core` 1.0 事件帧（带 `id: {run_id}:{sequence}`）。
   - 附带 5 种 Y-Point SSE 信封事件：`y-point.run-state`（主运行状态与中断变化）、`y-point.subagent-state`（子运行状态变化）、`y-point.subagent-frame`（子运行 AG-UI 帧）、`y-point.resource`（主运行正式交付物发布通知）与 `y-point.subagent-resource`（子运行交付物通知）。
+  - **O(1) Redis Pub/Sub 多路复用**：启用 `REDIS_ENABLED=True` 时，每台 API 进程由事件循环共享的 `_RedisStreamHub` 仅维持 **1 条** Redis Pub/Sub 连接订阅 `yp:stream:notify`；写入事件时经单次管道（1 RTT）完成 `xadd`、`expire` 与 `publish`，SSE 订阅端以非阻塞 `xread` + 局部 `asyncio.Event`（配 2 秒安全兜底 tick）实时唤醒，彻底消除传统每连接阻塞 `XREAD` 导致的 Redis 连接数线性膨胀；未启用 Redis 时自动回退零依赖进程内事件总线，100% 兼容单机开发与测试。
+  - **低负载 30 秒 DB 鉴权复核**：SSE 长连接将数据库会话状态复核周期收敛至 `SSE_AUTH_RECHECK_SECONDS=30.0`（相比高频轮询降低 15 倍数据库负载），同时在每次循环节拍零数据库开销核对内存 `token_expires_at`，保证过期 JWT 仍可毫秒级即时断开。
 - **历史消息与产物读取**：通过 `GET /api/v2/sessions/{session_id}/messages` 游标分页读取持久化消息（用户消息挂载 `attachments`，助手消息挂载 `artifacts`），通过 `GET /api/v2/sessions/{session_id}/files` 汇总上传附件与各轮最新正式交付物。
 
 ## 2. Run 生命周期与单库 ACID 步骤快照

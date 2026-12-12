@@ -3,7 +3,6 @@
 
 from decimal import Decimal
 import json
-import os
 from pathlib import Path
 import shutil
 
@@ -115,13 +114,10 @@ async def test_delete_and_move_workspace_file_tools(tmp_path: Path) -> None:
     if shutil.which("bwrap") is None:
         pytest.skip("bwrap 未安装")
 
-    art_dir = tmp_path / "artifacts"
     sbx_dir = tmp_path / "sandbox"
-    art_dir.mkdir(parents=True, exist_ok=True)
     sbx_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(art_dir, 0o700)
     settings = AppSettings(
-        artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
+        artifact=ArtifactStorageSettings(),
         code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sbx_dir)),
     )
     async with v2_test_env(
@@ -205,14 +201,11 @@ async def test_native_filesystem_shell_and_output_auto_publish_end_to_end(tmp_pa
     if shutil.which("bwrap") is None:
         pytest.skip("bwrap 未安装")
 
-    art_dir = tmp_path / "artifacts"
     sbx_dir = tmp_path / "sandbox"
-    art_dir.mkdir(parents=True, exist_ok=True)
     sbx_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(art_dir, 0o700)
 
     settings = AppSettings(
-        artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
+        artifact=ArtifactStorageSettings(),
         code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sbx_dir)),
     )
     backend = LocalBwrapBackend(settings.code_sandbox)

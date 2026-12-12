@@ -87,9 +87,7 @@ class _KeyArgs(BaseModel):
 async def test_control_plane_planning_runs_before_sibling_approval_interrupt(tmp_path: Path) -> None:
     """混合原生 Planning 控制面 + 需审批动作同轮触发：计划先落库，审批恢复零重放计划且执行动作一次。"""
     assert STATIC_DYNAMIC_TOOL_THRESHOLD == 20
-    art_dir = tmp_path / "artifacts"
-    art_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    settings = AppSettings(artifact=ArtifactStorageSettings(storage_dir=str(art_dir)))
+    settings = AppSettings(artifact=ArtifactStorageSettings())
     engine = create_test_sqlite_engine(tmp_path / "control-plane.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
