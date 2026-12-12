@@ -204,6 +204,9 @@ class SandboxSessionManager:
         # 引用计数的进程内租约锁：最后一个持有者释放后自动 pop，避免长运行进程字典膨胀
         self._scope_locks: dict[str, tuple[asyncio.Lock, int]] = {}
 
+    def has_active_run(self, run_id: str) -> bool:
+        return run_id in self._run_handles
+
     @asynccontextmanager
     async def _acquire_scope_lock(self, scope_key: str, *, redis_enabled: bool) -> AsyncIterator[None]:
         lock, refs = self._scope_locks.get(scope_key, (None, 0))

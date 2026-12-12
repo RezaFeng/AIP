@@ -2,7 +2,7 @@
 """基于 pydantic_ai.workspaces 的会话沙箱工作区适配器（支持物理隔离、只读隔离与内容权威分级）。"""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 import posixpath
 from pathlib import Path, PurePosixPath
 import shlex
@@ -42,7 +42,6 @@ from app.services.sandbox.contract import (
 from app.services.sandbox.sessions import SandboxSessionManager, resolve_sandbox_scope
 
 VirtualRoot = Literal["root", "workspace", "input", "skills"]
-WorkspaceWriteHook = Callable[[str, bytes], Awaitable[Any]]
 
 _ROOT_PREFIXES: tuple[tuple[str, VirtualRoot], ...] = (
     ("/workspace", "workspace"),
@@ -90,26 +89,30 @@ class SandboxWorkspaceBackend(
         sessions: async_sessionmaker[AsyncSession],
         run: AgentRun,
         settings: AppSettings,
-        on_workspace_write: WorkspaceWriteHook | None = None,
     ) -> None:
         self._manager = manager
         self._sessions = sessions
         self._run = run
         self._settings = settings
-        self._on_workspace_write = on_workspace_write
         self._scope = resolve_sandbox_scope(run)
         self._ref = WorkspaceRef(provider=manager.backend.backend_name, id=self._scope.scope_key)
-        self._known_dirs: set[str] = set()
+        self._known_dirs: set[str] = {"output"}
+        self._acquired = False
 
     @property
     def ref(self) -> WorkspaceRef | None:
         return self._ref
+
+    @property
+    def was_acquired(self) -> bool:
+        return self._acquired or self._manager.has_active_run(self._run.id)
 
     async def working_dir(self) -> str:
         return "/workspace"
 
     async def _instance(self) -> SandboxInstance:
         handle = await self._manager.acquire_for_run(self._sessions, self._run, self._settings)
+        self._acquired = True
         return handle.instance
 
     async def _entries_for(self, instance: SandboxInstance, root: VirtualRoot) -> list[SandboxFileEntry]:
@@ -244,8 +247,6 @@ class SandboxWorkspaceBackend(
             parent = str(PurePosixPath(rel).parent)
             if parent and parent != ".":
                 self._known_dirs.add(parent)
-        if self._on_workspace_write is not None:
-            await self._on_workspace_write(rel, data)
 
     async def make_dir(self, path: str) -> None:
         root, rel = parse_sandbox_virtual_path(path)
@@ -355,23 +356,8 @@ class SandboxWorkspaceBackend(
         return await self._run_command(command, cwd=cwd, shell=shell, env=env, timeout=timeout)
 
 
-def build_run_workspace(
-    *,
-    manager: SandboxSessionManager,
-    sessions: async_sessionmaker[AsyncSession],
-    run: AgentRun,
-    settings: AppSettings,
-    readonly: bool = False,
-    on_workspace_write: WorkspaceWriteHook | None = None,
-) -> Workspace:
-    """构造原生 pydantic_ai Workspace：AuthorityWorkspace 分级 + 可选 ReadOnlyWorkspace 隔离。"""
-    backend = SandboxWorkspaceBackend(
-        manager=manager,
-        sessions=sessions,
-        run=run,
-        settings=settings,
-        on_workspace_write=on_workspace_write,
-    )
+def wrap_run_workspace(backend: SandboxWorkspaceBackend, *, readonly: bool = False) -> Workspace:
+    """将 SandboxWorkspaceBackend 包装为 AuthorityWorkspace + 可选 ReadOnlyWorkspace。"""
     workspace: Workspace = AuthorityWorkspace(
         Workspace(backend),
         authority="operator",
@@ -386,15 +372,42 @@ def build_run_workspace(
     return workspace
 
 
+def build_run_workspace(
+    *,
+    manager: SandboxSessionManager,
+    sessions: async_sessionmaker[AsyncSession],
+    run: AgentRun,
+    settings: AppSettings,
+    readonly: bool = False,
+) -> Workspace:
+    """构造原生 pydantic_ai Workspace：AuthorityWorkspace 分级 + 可选 ReadOnlyWorkspace 隔离。"""
+    backend = SandboxWorkspaceBackend(
+        manager=manager,
+        sessions=sessions,
+        run=run,
+        settings=settings,
+    )
+    return wrap_run_workspace(backend, readonly=readonly)
+
+
 class SandboxWorkspaceCapability(AbstractCapability[Any]):
     """将物理隔离的会话沙箱工作区注入 Agent 运行上下文（get_workspace）。"""
 
-    def __init__(self, workspace: Workspace) -> None:
+    def __init__(self, workspace: Workspace, *, backend: SandboxWorkspaceBackend | None = None) -> None:
         self._workspace = workspace
+        self._backend = backend
+
+    @property
+    def workspace(self) -> Workspace:
+        return self._workspace
 
     @property
     def is_writable(self) -> bool:
         return not isinstance(self._workspace, ReadOnlyWorkspace)
+
+    @property
+    def was_acquired(self) -> bool:
+        return self._backend.was_acquired if self._backend is not None else True
 
     def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> Workspace:
         del ctx, ref

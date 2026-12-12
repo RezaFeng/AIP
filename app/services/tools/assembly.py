@@ -9,8 +9,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate, WorkspaceOverflowStore
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums.run import RunCallKind
-from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind, ToolSchemaMode
+from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolSchemaMode
 from app.core.settings import AppSettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
@@ -18,7 +17,6 @@ from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.sandbox.workspace import SandboxWorkspaceCapability
 from app.services.tools.builtin.ask_user import AskUserToolSource, register_ask_user_resume_formatter
 from app.services.tools.builtin.code_execution import CodeExecutionToolSource
-from app.services.tools.builtin.session_files import SessionFileToolSource
 from app.services.tools.builtin.task_list import TaskListToolSource
 from app.services.tools.builtin.workspace import WorkspaceToolSource
 from app.services.tools.registry import (
@@ -40,17 +38,11 @@ from app.services.tools.registry import (
     register_catalog_entry,
     reserved_tool_names,
 )
-from app.services.tools.user_tools import (
-    ScriptToolSource,
-    load_run_tools,
-    model_tool_name,
-    tool_display_name,
-    tool_name_aliases,
-)
 
 STATIC_DYNAMIC_TOOL_THRESHOLD = 20
 TOOL_OUTPUT_SPILL_OVER_CHARS = 16_000
 TOOL_OUTPUT_SPILL_PREVIEW_CHARS = 2_000
+DEFAULT_TOOL_MAX_RETRIES = 100
 
 
 class _TruncateOnlyToolOutputLimits(ToolOutputLimits[Any]):
@@ -81,10 +73,11 @@ def _build_tool_output_limits(capabilities: Sequence[AbstractCapability[Any]]) -
         bands=[Band(over=TOOL_OUTPUT_SPILL_OVER_CHARS, action=Truncate(max_chars=TOOL_OUTPUT_SPILL_OVER_CHARS))],
     )
 
+
 TOOL_SEARCH_CATALOG_ENTRY = ToolCatalogEntry(
     model_name="search_tools",
     display_name="按需加载工具",
-    description="在本轮授权集合内按需检索并加载 MCP 或脚本工具参数结构",
+    description="在本轮授权集合内按需检索并加载 MCP 工具参数结构",
     tier="system",
     prompt_group="progressive_loading",
 )
@@ -128,14 +121,12 @@ def make_cjk_tool_search(tool_specs: Mapping[str, ToolSpec]) -> ToolSearchFunc[A
 
 
 def register_builtin_tool_sources() -> None:
-    register_builtin_tool_source("session_files", SessionFileToolSource())
     register_builtin_tool_source("workspace_files", WorkspaceToolSource())
     register_catalog_entry(TOOL_SEARCH_CATALOG_ENTRY)
     register_builtin_tool_source("task_list", TaskListToolSource())
     register_builtin_tool_source("ask_user", AskUserToolSource())
     register_ask_user_resume_formatter()
     register_builtin_tool_source("code_execution", CodeExecutionToolSource())
-    register_builtin_tool_source("script_tools", ScriptToolSource())
 
 
 def _fallback_tool_spec(tool_obj: Tool[Any], *, requires_approval: bool = False) -> ToolSpec:
@@ -156,44 +147,21 @@ def _fallback_tool_spec(tool_obj: Tool[Any], *, requires_approval: bool = False)
 
 def collect_tool_specs(
     tools: Sequence[Tool[Any]],
-    available_tools: Sequence,
     existing_specs: Mapping[str, ToolSpec] | None = None,
     interrupt_on: Mapping[str, bool] | None = None,
 ) -> dict[str, ToolSpec]:
-    by_model_name = {model_tool_name(item): item for item in available_tools}
     specs: dict[str, ToolSpec] = dict(existing_specs) if existing_specs is not None else {}
     for item in tools:
-        spec = specs.get(item.name)
-        if spec is None:
-            spec = _fallback_tool_spec(
+        if item.name not in specs:
+            specs[item.name] = _fallback_tool_spec(
                 item,
                 requires_approval=bool(interrupt_on and interrupt_on.get(item.name)),
             )
-        if spec.tool_id is None and (matched := by_model_name.get(item.name)) is not None:
-            is_mcp = matched.kind == ToolKind.MCP
-            spec = ToolSpec(
-                name=item.name,
-                factory=lambda _ctx, _t=item: _t,
-                enabled=spec.enabled,
-                requires_approval=spec.requires_approval,
-                effect=spec.effect,
-                recovery=spec.recovery,
-                call_kind=RunCallKind.MCP if is_mcp else RunCallKind.TOOL,
-                display_name=tool_display_name(matched),
-                defer_schema=is_mcp,
-                tool_id=matched.id,
-                tool_kind=matched.kind,
-            )
-        specs[item.name] = spec
     return specs
 
 
 def _dynamic_candidate_names(tool_specs: Mapping[str, ToolSpec]) -> frozenset[str]:
-    return frozenset(
-        name
-        for name, spec in tool_specs.items()
-        if spec.defer_schema or (spec.tool_id is not None and spec.tool_kind == ToolKind.SCRIPT)
-    )
+    return frozenset(name for name, spec in tool_specs.items() if spec.defer_schema)
 
 
 def _should_use_dynamic_loading(tool_specs: Mapping[str, ToolSpec], settings: AppSettings) -> bool:
@@ -211,15 +179,14 @@ def finalize_resolved_toolset(
     lease_token: str,
     tools: list[Tool[Any]],
     interrupt_on: dict[str, bool],
-    available_tools: Sequence,
     settings: AppSettings,
     tool_specs: Mapping[str, ToolSpec] | None = None,
     extra_toolsets: Sequence[AbstractToolset[Any]] = (),
     capabilities: Sequence[AbstractCapability[Any]] = (),
 ) -> ResolvedToolset | str:
-    del sessions, lease_token
+    del sessions, run, lease_token
     tool_names = [item.name for item in tools]
-    resolved_specs = collect_tool_specs(tools, available_tools, existing_specs=tool_specs, interrupt_on=interrupt_on)
+    resolved_specs = collect_tool_specs(tools, existing_specs=tool_specs, interrupt_on=interrupt_on)
     all_names = set(tool_names) | set(resolved_specs)
     if len(tool_names) != len(set(tool_names)) or (all_names & RESERVED_TOOL_NAMES):
         return "runtime_error"
@@ -249,11 +216,10 @@ def finalize_resolved_toolset(
             )
         )
 
-    max_tool_retries = max(int(getattr(run, "max_tool_calls", 0) or 0), 100)
-    toolset = FunctionToolset(tools=final_tools, max_retries=max_tool_retries)
+    toolset = FunctionToolset(tools=final_tools, max_retries=DEFAULT_TOOL_MAX_RETRIES)
 
     existing_names = all_names | reserved_tool_names()
-    aliases = tool_name_aliases(available_tools, existing_names)
+    aliases: dict[str, str] = {}
     for spec in resolved_specs.values():
         if spec.alias_names:
             primary_alias = spec.alias_names[0]
@@ -292,17 +258,12 @@ async def resolve_run_toolset(
         if resume and not (resolved.tools or resolved.extra_toolsets or resolved.capabilities):
             return "runtime_error"
         return resolved
-    try:
-        available_tools = [item for item, _ in await load_run_tools(db, run.id, run.owner_id, run=run, settings=settings.mcp)]
-    except Exception:
-        return "tool_access_revoked"
     finalized = finalize_resolved_toolset(
         sessions=sessions,
         run=run,
         lease_token=lease_token,
         tools=[],
         interrupt_on={},
-        available_tools=available_tools,
         settings=settings,
     )
     if isinstance(finalized, str):
@@ -335,13 +296,11 @@ class WorkerToolResolver:
 
     async def __call__(self, db: AsyncSession, run: AgentRun) -> ResolvedToolset:
         model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
-        run_tools = await load_run_tools(db, run.id, run.owner_id, run=run, settings=self._settings.mcp)
         source_context = ToolSourceContext(
             sessions=self._sessions,
             model=model,
             sandbox_manager=self._sandbox_manager,
             settings=self._settings,
-            run_tools=run_tools,
         )
         registry = ToolRegistry()
         active_sources = self._active_sources()
@@ -366,14 +325,12 @@ class WorkerToolResolver:
                 extra_toolsets.extend(
                     await source.extra_toolsets(db, run, context=source_context, defer_loading=use_dynamic)
                 )
-        available_tools = [item for item, _ in run_tools]
         finalized = finalize_resolved_toolset(
             sessions=self._sessions,
             run=run,
             lease_token=run.lease_token or "",
             tools=tools,
             interrupt_on=interrupt_on,
-            available_tools=available_tools,
             settings=self._settings,
             tool_specs=registry.specs,
             extra_toolsets=extra_toolsets,

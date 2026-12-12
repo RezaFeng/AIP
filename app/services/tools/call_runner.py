@@ -11,18 +11,14 @@ from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, T
 from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnPart
 from pydantic_ai.tool_manager import ToolRetryError
 from pydantic_ai.tools import ToolDenied
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType, call_failure_message
-from app.core.enums.skill import SkillActivityPhase
+from app.core.enums.run import RunCallFailure, RunCallKind, call_failure_message
 from app.core.enums.tool import ToolEffect, ToolFeedbackFailure
 from app.core.settings import AppSettings
-from app.models.run import AgentRun, AgentRunEvent
+from app.models.run import AgentRun
 from app.services.agents.access import can_access_run_agent
-from app.services.runs.events import append_tool_event
 from app.services.runs.lifecycle import RunConflictError, reserve_tool_call
-from app.services.runs.streaming.bus import notify_run_event
 from app.services.tools.approval import revoke_session_tool_grant
 from app.services.tools.execution import (
     RemoteCallTimeoutError,
@@ -31,16 +27,13 @@ from app.services.tools.execution import (
     ToolArgumentsError,
     ToolExecutionRuntime,
     ToolLeaseKind,
-    build_tool_event_preview,
     effective_tool_timeout,
     is_confirmed_tool_error,
     record_tool_execution_metric,
     redact_sensitive_value,
     request_not_sent,
-    summarize_tool_call_activity,
     tool_exception_failure,
     tool_execution_slot,
-    tool_result_failure,
 )
 from app.services.tools.registry import (
     ToolContext,
@@ -59,10 +52,6 @@ _RETRYABLE_TOOL_FAILURES = frozenset(
         RunCallFailure.RESPONSE_LIMIT,
     }
 )
-
-
-def _now_ms() -> int:
-    return int(time.time() * 1000)
 
 
 class ToolExecutionTimeoutError(Exception):
@@ -124,29 +113,8 @@ async def record_deferred_tool_completed(
     task_id: str | None = None,
     settings: AppSettings | None = None,
 ) -> None:
-    """在非重放恢复延迟工具（ask_user / delegation）后补写 TOOL_COMPLETED 事件。"""
-    active = settings if settings is not None else AppSettings()
-    tool_call_id = str(uuid5(NAMESPACE_URL, f"{run_id}:{call_id}"))
-    call_kind = spec.call_kind if spec is not None else RunCallKind.TOOL
-    display_name = (spec.display_name or tool_name) if spec is not None else tool_name
-    output_preview, output_truncated = build_tool_event_preview(content)
-    with suppress(RunConflictError):
-        async with sessions.begin() as db:
-            await append_tool_event(
-                db,
-                run_id,
-                lease_token,
-                RunEventType.TOOL_COMPLETED,
-                tool_call_id,
-                tool_name,
-                call_kind=call_kind,
-                display_name=display_name,
-                task_id=task_id,
-                output_preview=output_preview,
-                output_truncated=output_truncated,
-                ts_ms=_now_ms(),
-            )
-    await notify_run_event(run_id, redis_enabled=active.run.redis_enabled)
+    """延迟工具完成结果已由 AG-UI TOOL_CALL_RESULT 单一路径承载，不再双写旧 TOOL_COMPLETED 事件。"""
+    del sessions, run_id, lease_token, call_id, tool_name, content, spec, task_id, settings
 
 
 async def run_governed_tool_call(
@@ -172,7 +140,7 @@ async def run_governed_tool_call(
     task_id: str | None = None,
     step_index: int | None = None,
 ) -> Any:
-    del step_index
+    del task_id, step_index
 
     async def run_inner() -> Any:
         return await _execute_governed_call(
@@ -192,7 +160,6 @@ async def run_governed_tool_call(
             batch_size=batch_size,
             action_batch_size=action_batch_size,
             control_plane=control_plane,
-            task_id=task_id,
         )
 
     if control_plane or (spec is not None and not spec.uses_execution_slot):
@@ -234,7 +201,6 @@ async def _execute_governed_call(
     batch_size: int,
     action_batch_size: int,
     control_plane: bool,
-    task_id: str | None = None,
 ) -> Any:
     tool_name = call.tool_name
     call_id = call.tool_call_id
@@ -277,11 +243,9 @@ async def _execute_governed_call(
         timeout_cap=spec.timeout_cap if spec is not None else None,
         settings=settings,
     )
-    skill_phase = None
     call_kind = spec.call_kind if spec is not None else RunCallKind.TOOL
     display_name = (spec.display_name or tool_name) if spec is not None else tool_name
     exec_started = time.perf_counter()
-    started_at_ms = _now_ms()
     owner_id = 0
 
     async with sessions.begin() as db:
@@ -312,53 +276,11 @@ async def _execute_governed_call(
             auth_effect = auth.effect
             if auth.display_name is not None:
                 display_name = auth.display_name
-            if auth.skill_phase is not None:
-                skill_phase = auth.skill_phase
             if auth.call_timeout is not None:
                 call_timeout = auth.call_timeout
             verified_snapshot = auth.verified_snapshot
         if not control_plane and (spec is None or spec.consumes_tool_budget):
             await reserve_tool_call(db, run_id, lease_token)
-        existing_started = (
-            await db.scalar(
-                select(AgentRunEvent.id)
-                .where(
-                    AgentRunEvent.run_id == run_id,
-                    AgentRunEvent.tool_call_id == tool_call_id,
-                    AgentRunEvent.event_type == RunEventType.TOOL_STARTED,
-                )
-                .limit(1)
-            )
-            if control_plane or (spec is not None and not spec.uses_execution_slot)
-            else None
-        )
-        redacted_args = redact_sensitive_value(args_dict)
-        action_summary = summarize_tool_call_activity(
-            tool_name,
-            display_name,
-            redacted_args if isinstance(redacted_args, Mapping) else None,
-            call_kind=call_kind,
-        )
-        input_preview, input_truncated = build_tool_event_preview(redacted_args)
-        if existing_started is None:
-            await append_tool_event(
-                db,
-                run_id,
-                lease_token,
-                RunEventType.TOOL_STARTED,
-                tool_call_id,
-                tool_name,
-                skill_phase=skill_phase,
-                call_kind=call_kind,
-                display_name=display_name,
-                task_id=task_id,
-                action_summary=action_summary,
-                input_preview=input_preview,
-                input_truncated=input_truncated,
-                ts_ms=started_at_ms,
-            )
-    if existing_started is None:
-        await notify_run_event(run_id, redis_enabled=settings.run.redis_enabled)
 
     try:
         if args_error is not None:
@@ -402,6 +324,7 @@ async def _execute_governed_call(
             or (isinstance(unwrapped, ModelRetry) and not isinstance(unwrapped, RemoteCallTimeoutError))
         )
         uncertain_write = is_write_effect and not is_confirmed_no_side_effect
+        err_duration_ms = round((time.perf_counter() - exec_started) * 1000)
         logger.warning(
             "工具执行失败 run_id={} tool={} call_id={} failure_code={} uncertain_write={} exc_type={} duration_ms={:.1f}",
             run_id,
@@ -410,34 +333,12 @@ async def _execute_governed_call(
             failure_code,
             uncertain_write,
             type(unwrapped).__name__,
-            (time.perf_counter() - exec_started) * 1000,
+            err_duration_ms,
         )
-        retry_text = unwrapped.message.strip() if isinstance(unwrapped, ModelRetry) else ""
-        err_preview_source = retry_text if retry_text else call_failure_message(failure_code)
-        err_output_preview, err_output_truncated = build_tool_event_preview(err_preview_source)
-        err_ended_ms = _now_ms()
-        err_duration_ms = round((time.perf_counter() - exec_started) * 1000)
         approval_revoked = False
-        with suppress(RunConflictError):
-            async with sessions.begin() as db:
-                await append_tool_event(
-                    db,
-                    run_id,
-                    lease_token,
-                    RunEventType.TOOL_FAILED,
-                    tool_call_id,
-                    tool_name,
-                    failure_code=failure_code,
-                    skill_phase=skill_phase,
-                    call_kind=call_kind,
-                    display_name=display_name,
-                    task_id=task_id,
-                    action_summary=action_summary,
-                    output_preview=err_output_preview,
-                    output_truncated=err_output_truncated,
-                    ts_ms=err_ended_ms,
-                )
-                if uncertain_write:
+        if uncertain_write:
+            with suppress(RunConflictError):
+                async with sessions.begin() as db:
                     current_run = await db.get(AgentRun, run_id)
                     if current_run is not None:
                         approval_revoked = await revoke_session_tool_grant(
@@ -446,7 +347,6 @@ async def _execute_governed_call(
                             tool_name,
                             run_settings=settings.run,
                         )
-        await notify_run_event(run_id, redis_enabled=settings.run.redis_enabled)
         if spec is not None:
             record_tool_execution_metric(
                 tool_name=tool_name,
@@ -502,20 +402,9 @@ async def _execute_governed_call(
         is_error_result = False
         result_outcome = "success"
 
-    event_type = RunEventType.TOOL_FAILED if is_error_result else RunEventType.TOOL_COMPLETED
-    if result_artifact is not None:
-        artifact_phase = result_artifact.get("skill_phase")
-        if isinstance(artifact_phase, str) and artifact_phase in set(SkillActivityPhase):
-            skill_phase = SkillActivityPhase(artifact_phase)
-        artifact_display = result_artifact.get("display_name")
-        if isinstance(artifact_display, str) and artifact_display.strip():
-            display_name = artifact_display.strip()
-    output_preview, output_truncated = build_tool_event_preview(result_content)
-    done_ended_ms = _now_ms()
     done_duration_ms = round((time.perf_counter() - exec_started) * 1000)
-    done_failure = tool_result_failure(result_content) if event_type == RunEventType.TOOL_FAILED else None
-    async with sessions.begin() as db:
-        if spec is not None and spec.on_result is not None:
+    if spec is not None and spec.on_result is not None:
+        async with sessions.begin() as db:
             hook_part = (
                 raw_output
                 if isinstance(raw_output, ToolReturnPart)
@@ -528,32 +417,13 @@ async def _execute_governed_call(
                 )
             )
             await spec.on_result(db, None, tool_call_id, hook_part)
-        await append_tool_event(
-            db,
-            run_id,
-            lease_token,
-            event_type,
-            tool_call_id,
-            tool_name,
-            skill_phase=skill_phase,
-            call_kind=call_kind,
-            display_name=display_name,
-            task_id=task_id,
-            action_summary=action_summary,
-            output_preview=output_preview,
-            output_truncated=output_truncated,
-            failure_code=done_failure,
-            ts_ms=done_ended_ms,
-        )
-    await notify_run_event(run_id, redis_enabled=settings.run.redis_enabled)
-    succeeded = event_type == RunEventType.TOOL_COMPLETED
     if spec is not None:
         record_tool_execution_metric(
             tool_name=tool_name,
             tool_kind=spec.tool_kind,
             call_kind=call_kind,
             effect=spec.effect,
-            succeeded=succeeded,
+            succeeded=not is_error_result,
             duration_ms=done_duration_ms,
             owner_id=owner_id,
         )

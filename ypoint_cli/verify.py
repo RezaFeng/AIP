@@ -102,18 +102,14 @@ assert 'Noto' in font
     print("迁移结构、专属心跳、日志轮转与请求 ID 追踪通过。")
     if args.sandbox:
         script = """
-import asyncio, dataclasses, json
+import asyncio, dataclasses
 from app.core.config import get_config
-from app.services.sandbox.script_runner import run_script
 from app.services.sandbox.sessions import resolve_default_sandbox_backend
 async def exercise():
     raw = get_config().to_app_settings()
     settings = dataclasses.replace(raw, code_sandbox=dataclasses.replace(raw.code_sandbox, warm_pool_max_idle=0))
     backend = resolve_default_sandbox_backend(settings)
     try:
-        source = 'import json,sys; value=json.load(sys.stdin); print(json.dumps({"answer":value["value"]+1}))'
-        result = await run_script('python', source, {'value': 41}, 10, settings=settings.script_sandbox, sandbox_backend=backend)
-        assert json.loads(result) == {'answer': 42}
         inst = await backend.create_session_sandbox(scope_key='verify-probe', ttl_seconds=120)
         try:
             await inst.write_file('probe.txt', b'verify-ok')

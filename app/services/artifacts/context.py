@@ -128,7 +128,7 @@ def _format_non_inlined_manifest(item: Artifact, *, sandbox_name: str) -> str:
         "byte_size": item.byte_size,
         "included_in_context": False,
         "sandbox_path": f"/input/{sandbox_name}",
-        "notice": "用户本轮附加了该文件但未内联正文；如需处理请调用 read_session_file 或在代码沙箱中读取 sandbox_path。",
+        "notice": "用户本轮附加了该文件但未内联正文；如需处理请通过 read_file 或代码沙箱读取 sandbox_path。",
     }
     return json.dumps(payload, ensure_ascii=False)
 
@@ -193,7 +193,7 @@ async def _build_attachment_chunks(
             if doc.truncated:
                 payload["truncated"] = True
                 payload["outline"] = doc.outline
-                payload["notice"] = "文档内容较长，仅内联前序片段；完整内容请调用 read_session_file 分页读取或挂载至沙箱 /input 处理。"
+                payload["notice"] = "文档内容较长，仅内联前序片段；完整内容请通过 read_file 或代码沙箱读取只读目录 /input 对应文件处理。"
             if doc.warnings:
                 payload["warnings"] = list(doc.warnings)
         chunks.append((item.id, json.dumps(payload, ensure_ascii=False)))

@@ -14,7 +14,7 @@ from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.artifacts.access import normalize_extra_input_ids
-from app.services.tools.builtin.session_files import is_readonly_workspace_run
+from app.services.tools.builtin.workspace import is_readonly_workspace_run
 from app.services.tools.execution import effective_tool_timeout
 from app.services.tools.registry import (
     ToolCatalogEntry,
@@ -60,7 +60,7 @@ class _ExecutePythonArgs(BaseModel):
     input_artifact_ids: list[str] | None = Field(
         default=None,
         max_length=10,
-        description="可选；额外只读挂载至 /input/ 的历史已固化文件或跨成员交付 artifact_id 列表（最多 10 个，来自 list_session_files）",
+        description="可选；额外只读挂载至 /input/ 的历史已固化文件或跨成员交付 artifact_id 列表（最多 10 个）",
     )
 
 
@@ -135,8 +135,8 @@ def code_execution_tool(context: ToolContext) -> Tool[Any]:
         description=(
             "在当前会话专属的无外网沙箱中执行 Python 代码（工作目录 /workspace）。\n"
             "预装 pandas、numpy、matplotlib、openpyxl、python-docx、python-pptx、reportlab、pymupdf、pdfplumber、Pillow 及中文字体，"
-            "适合数据分析、图表绘制、复杂 PDF 解析与二进制文档生成；外部附件位于只读 /input/<文件名>，已激活技能位于只读 /skills/<技能名>/，"
-            "最终交付物须通过 publish_workspace_file 发布。"
+            "适合数据分析、图表绘制、复杂 PDF 解析与二进制文档生成；外部附件位于只读 /input/<文件名>，已挂载技能位于只读 /skills/<技能名>/，"
+            "最终需要交付给用户下载的文件请写入 /workspace/output/（本轮结束后自动发布为用户可下载交付物）。"
         ),
         handler=execute_python,
         args_model=_ExecutePythonArgs,

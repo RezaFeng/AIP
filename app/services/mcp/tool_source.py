@@ -59,9 +59,9 @@ from app.services.tools.registry import (
     ToolSourceContext,
     ToolSpec,
     active_tool_context,
+    register_run_tool_snapshotter,
     register_tool_source,
 )
-from app.services.tools.user_tools import register_run_tool_snapshotter
 
 _MAX_INLINE_VISION_IMAGE_BYTES = 2 * 1024 * 1024
 

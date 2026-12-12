@@ -18,7 +18,6 @@ from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
 from app.models.session import AgentSession
-from app.models.tool import AgentTool
 from app.schemas.agent_session import (
     SessionAgentOptionOut,
     SessionAttachmentValidateOut,
@@ -347,8 +346,6 @@ async def effective_session_model(
 
 
 async def requires_tools(db: AsyncSession, agent_id: int) -> bool:
-    if await db.scalar(select(AgentTool.id).where(AgentTool.agent_id == agent_id).limit(1)) is not None:
-        return True
     if await has_active_agent_skills(db, agent_id):
         return True
     return await has_active_agent_mcp_bindings(db, agent_id)

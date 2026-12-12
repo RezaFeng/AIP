@@ -8,6 +8,7 @@ app/models/skill.py 严格私有于 app/services/skills/；agents、sessions、w
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import delete, or_, select, tuple_, update
@@ -619,45 +620,78 @@ async def activate_run_skill(db: AsyncSession, run_id: str, skill_id: int, skill
         return True
 
 
+async def _load_run_mounted_skill_rows(
+    db: AsyncSession,
+    run_id: str,
+    owner_id: int,
+) -> list[tuple[Skill, SkillVersion]]:
+    rows = (
+        await db.execute(
+            select(Skill, SkillVersion)
+            .join(RunSkill, RunSkill.skill_id == Skill.id)
+            .join(
+                SkillVersion,
+                (SkillVersion.skill_id == RunSkill.skill_id) & (SkillVersion.version == RunSkill.skill_version),
+            )
+            .where(
+                RunSkill.run_id == run_id,
+                Skill.is_deleted == 0,
+                Skill.enabled.is_(True),
+                Skill.current_version >= 1,
+                or_(Skill.owner_id == owner_id, Skill.visibility == Visibility.PUBLIC),
+            )
+            .order_by(RunSkill.id)
+        )
+    ).all()
+    unique: list[tuple[Skill, SkillVersion]] = []
+    seen_names: set[str] = set()
+    for skill, version in rows:
+        if skill.name in seen_names:
+            continue
+        seen_names.add(skill.name)
+        unique.append((skill, version))
+    return unique
+
+
+async def load_run_mounted_skill_dirs(
+    db: AsyncSession,
+    run_id: str,
+    owner_id: int,
+    *,
+    settings: AppSettings | None = None,
+) -> dict[str, Path]:
+    """为无沙箱运行水合本轮已挂载 Skill 的只读本地缓存目录映射 {skill_name: package_dir}。"""
+    active_settings = settings if settings is not None else AppSettings()
+    rows = await _load_run_mounted_skill_rows(db, run_id, owner_id)
+    result: dict[str, Path] = {}
+    for skill, version in rows:
+        result[skill.name] = await ensure_version_package_dir(
+            db,
+            skill.owner_id,
+            version,
+            sandbox_storage_dir=active_settings.script_sandbox.storage_dir,
+            artifact_settings=active_settings.artifact,
+        )
+    return result
+
+
 async def load_sandbox_skill_manifest(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
     owner_id: int,
     settings: AppSettings | None = None,
 ) -> list[SandboxSkillFileSpec]:
-    """L3 按激活懒水合清单：单条三表 JOIN 仅拉取本轮已通过 load_skill 激活且仍有效的 Skill。
+    """L3 只读水合清单：单条三表 JOIN 拉取本轮全部已挂载且仍有效的 Skill，供原生 pydantic_ai_harness.Skills 扫描发现与沙箱脚本执行。
 
     仅返回轻量 SHA-256 描述符（相对 /skills 根目录），沙箱命中缓存时 0 磁盘/S3 读取；
     冷未命中并发读取由 ensure_version_package_dir 进程内单飞锁合并为最多 1 次 ZIP 拉取与解压。
     """
     active_settings = settings if settings is not None else AppSettings()
     async with sessions() as db:
-        rows = (
-            await db.execute(
-                select(Skill, SkillVersion)
-                .join(RunSkill, RunSkill.skill_id == Skill.id)
-                .join(
-                    SkillVersion,
-                    (SkillVersion.skill_id == RunSkill.skill_id) & (SkillVersion.version == RunSkill.skill_version),
-                )
-                .where(
-                    RunSkill.run_id == run_id,
-                    RunSkill.activated.is_(True),
-                    Skill.is_deleted == 0,
-                    Skill.enabled.is_(True),
-                    Skill.current_version >= 1,
-                    or_(Skill.owner_id == owner_id, Skill.visibility == Visibility.PUBLIC),
-                )
-                .order_by(RunSkill.id)
-            )
-        ).all()
+        rows = await _load_run_mounted_skill_rows(db, run_id, owner_id)
 
     specs: list[SandboxSkillFileSpec] = []
-    seen_names: set[str] = set()
     for skill, version in rows:
-        if skill.name in seen_names:
-            continue
-        seen_names.add(skill.name)
         for entry in version.manifest or ():
             if not isinstance(entry, dict) or not entry.get("path"):
                 continue

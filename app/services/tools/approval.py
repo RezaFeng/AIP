@@ -3,18 +3,16 @@ from contextlib import suppress
 import re
 from typing import Any, Protocol
 from urllib.parse import urlsplit
-from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.automation import AutomationApprovalPolicy
-from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunCallFailure, RunCallKind, RunEventType
+from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunEventType
 from app.core.enums.tool import SessionApprovalMode, SessionApprovalScope
 from app.core.settings import RunRuntimeSettings
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
 from app.services.artifacts.store import resolve_owned_artifact_names
 from app.services.auth.identity import audit
-from app.services.runs.events import append_tool_event
 from app.services.runs.interrupts import register_interrupt_handler
 from app.services.runs.lifecycle import RunConflictError, allocate_event_sequences
 
@@ -206,14 +204,7 @@ class ToolApprovalInterruptHandler:
                 a["call_id"] == s.get("call_id") and a["name"] == s.get("name") and a["name"] in interrupt_allowed_names
                 for a, s in zip(actual, saved, strict=True))
         return False
-    async def before_resume(self, db: AsyncSession, run: AgentRun, interrupt: RunInterrupt, *, lease_token: str) -> None:
-        actions, decisions = (interrupt.payload or {}).get("actions") or (), (interrupt.resolution or {}).get("decisions") or ()
-        for idx, (action, dec) in enumerate(zip(actions, decisions, strict=True)):
-            if dec == "reject":
-                rk, rd = action.get("call_kind"), action.get("display_name")
-                cid = str(uuid5(NAMESPACE_URL, f"{run.id}:{action.get('call_id', idx)}"))
-                ck = RunCallKind(rk) if rk in set(RunCallKind) else None
-                await append_tool_event(db, run.id, lease_token, RunEventType.TOOL_FAILED, cid, action["name"],
-                                        failure_code=RunCallFailure.USER_REJECTED, call_kind=ck, display_name=rd if isinstance(rd, str) and rd else None)
+    async def before_resume(self, _db: AsyncSession, _run: AgentRun, _interrupt: RunInterrupt, *, lease_token: str) -> None:
+        del lease_token
 def register_tool_approval_interrupt_handler() -> None: register_interrupt_handler(ToolApprovalInterruptHandler())
 register_tool_approval_interrupt_handler()

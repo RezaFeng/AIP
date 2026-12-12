@@ -52,9 +52,8 @@ from app.services.runs.streaming.bus import notify_run_event, notify_worker_wake
 from app.services.skills.bindings import copy_run_skills, list_authorized_agent_skill_summaries, snapshot_run_skills
 from app.services.tools.registry import (
     ToolCatalogEntry, ToolContext, ToolSpec, make_native_tool,
-    register_deferred_resume_formatter, register_tool_source, supports_tools,
+    register_deferred_resume_formatter, register_tool_source, snapshot_run_tools, supports_tools,
 )
-from app.services.tools.user_tools import copy_run_tools, list_authorized_agent_tool_summaries, snapshot_run_tools
 
 DELEGATE_TO_AGENT_TOOL, AWAIT_SUBAGENTS_TOOL = "delegate_to_agent", "await_subagents"
 SEND_MESSAGE_TO_SUBAGENT_TOOL, CANCEL_SUBAGENT_TOOL = "send_message_to_subagent", "cancel_subagent"
@@ -195,11 +194,10 @@ async def load_delegatable_roster(
     pairs.sort(key=lambda pair: (0 if pair[0].id in mentioned else 1, pair[0].id))
     ids = [item.id for item, _ in pairs]
     skills_by = await list_authorized_agent_skill_summaries(db, ids, owner_id, limit_per_agent=12)
-    tools_by = await list_authorized_agent_tool_summaries(db, ids, limit_per_agent=12)
     mcp_by = await list_authorized_agent_mcp_summaries(db, ids, owner_id, limit_per_agent=12)
     return [
         {"id": a.id, "name": a.name, "description": (a.description or "").strip()[:240], "category": a.category, "tags": list(a.tags or ()),
-         "delegation_card": c, "skills": skills_by.get(a.id, []), "tools": tools_by.get(a.id, []), "mcp_tools": mcp_by.get(a.id, [])}
+         "delegation_card": c, "skills": skills_by.get(a.id, []), "tools": [], "mcp_tools": mcp_by.get(a.id, [])}
         for a, c in pairs
     ]
 
@@ -322,12 +320,11 @@ async def _inherit_run_bindings(
     db: AsyncSession, *, source_run: AgentRun, target_run_id: str, actor_id: int, mcp_settings: McpSettings | None = None
 ) -> None:
     c_skills = await copy_run_skills(db, source_run.id, target_run_id)
-    c_tools = await copy_run_tools(db, source_run.id, target_run_id)
     c_mcp = await copy_run_mcp_tools(db, source_run.id, target_run_id)
     if source_run.agent_id is not None:
         if c_skills == 0:
             await snapshot_run_skills(db, target_run_id, source_run.agent_id, actor_id)
-        if c_tools == 0 and c_mcp == 0:
+        if c_mcp == 0:
             await snapshot_run_tools(db, target_run_id, source_run.agent_id, actor_id, settings=mcp_settings)
 
 
@@ -370,7 +367,6 @@ async def _spawn_child_run(
             agent_id=specialist.id, agent_config_version=specialist.version, prompt_version=specialist.prompt_version,
             agent_temperature=specialist.temperature, agent_max_output_tokens=specialist.max_output_tokens, agent_thinking_mode=specialist.thinking_mode,
             model_timeout_seconds=specialist.model_timeout_seconds, tool_timeout_seconds=specialist.tool_timeout_seconds,
-            max_model_calls=specialist.max_model_calls, max_tool_calls=specialist.max_tool_calls, max_total_tokens=specialist.max_total_tokens,
             require_mcp_approval=parent.require_mcp_approval if require_mcp_approval is None else require_mcp_approval,
         )
     else:
@@ -384,7 +380,6 @@ async def _spawn_child_run(
         cfg = dict(
             agent_id=None, agent_temperature=src.agent_temperature, agent_max_output_tokens=src.agent_max_output_tokens,
             agent_thinking_mode=src.agent_thinking_mode, model_timeout_seconds=src.model_timeout_seconds, tool_timeout_seconds=src.tool_timeout_seconds,
-            max_model_calls=src.max_model_calls, max_tool_calls=src.max_tool_calls, max_total_tokens=src.max_total_tokens,
             require_mcp_approval=src.require_mcp_approval if require_mcp_approval is None else require_mcp_approval,
         )
     run = await create_run(

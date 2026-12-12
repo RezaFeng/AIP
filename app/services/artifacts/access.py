@@ -508,7 +508,7 @@ async def resolve_sandbox_input_artifacts(
                     raise ValueError(f"文件 {raw_art.filename} 是本轮工作区生成的产物，请直接在 /workspace 中读写，无需挂载到 /input")
                 found = readable_batch.get(requested_id)
                 if found is None:
-                    raise ValueError(f"文件 {requested_id} 不存在或无权挂载到本次代码沙箱，请先调用 list_session_files 核对可用 ID")
+                    raise ValueError(f"文件 {requested_id} 不存在或无权挂载到本次代码沙箱，请核对当前会话可用文件 ID")
                 if found.state != ArtifactState.READY:
                     raise ValueError(f"文件 {found.filename} 尚未固化完成，请直接在 /workspace 中读写")
                 seen_ids.add(found.id)

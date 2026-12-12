@@ -103,7 +103,7 @@ class LocalBwrapInstance:
         self._bwrap_bin = bwrap_bin
         self._bwrap_mode = bwrap_mode
         self._registry = registry
-        for d in (self.workspace_dir, self.inputs_dir, self.skills_dir, self.ctrl_dir):
+        for d in (self.workspace_dir, self.workspace_dir / "output", self.inputs_dir, self.skills_dir, self.ctrl_dir):
             d.mkdir(mode=0o755, parents=True, exist_ok=True)
 
     def _wrap_command(

@@ -179,29 +179,19 @@ def summarize_tool_call_activity(
     elif tool_name in ("search_files", "grep_workspace_files"):
         pat = _short_label(args.get("pattern") or args.get("query"), 36)
         summary = f"搜索内容「{pat}」" if pat else "搜索文件内容"
-    elif tool_name == "publish_workspace_file":
-        target = _basename_label(args.get("path") or args.get("file_path"))
-        summary = f"发布交付文件 {target}" if target else "发布交付文件"
-    elif tool_name == "list_session_files":
-        summary = "查看会话文件清单"
-    elif tool_name == "read_session_file":
-        target = _short_label(args.get("filename") or args.get("artifact_id"), 36)
-        summary = f"读取会话文件 {target}" if target else "读取会话文件"
     elif tool_name == "execute_python":
         summary = "运行 Python 代码"
     elif tool_name in ("run_command", "execute_bash"):
         cmd = args.get("command") or args.get("cmd")
         first_line = _short_label(cmd.splitlines()[0] if isinstance(cmd, str) and cmd.splitlines() else cmd, 40)
         summary = f"执行命令「{first_line}」" if first_line else "执行终端命令"
-    elif tool_name == "load_skill":
-        skill = _short_label(args.get("skill") or args.get("skill_name") or args.get("name"), 36)
-        summary = f"加载技能「{skill}」" if skill else "加载技能说明"
-    elif tool_name == "search_skills":
-        query = _short_label(args.get("query"), 36)
-        summary = f"检索技能「{query}」" if query else "检索可用技能"
-    elif tool_name == "run_skill_script":
-        script = _basename_label(args.get("script") or args.get("script_name") or args.get("path"), 36)
-        summary = f"运行技能脚本 {script}" if script else "运行技能脚本"
+    elif tool_name == "load_capability":
+        skill = _short_label(args.get("id") or args.get("capability_id") or args.get("name"), 36)
+        summary = f"加载技能「{skill}」" if skill else "加载扩展能力"
+    elif tool_name == "read_skill_file":
+        skill = _short_label(args.get("skill"), 24)
+        path = _basename_label(args.get("path"), 24)
+        summary = f"读取技能文件 {skill}/{path}" if skill and path else "读取技能参考文件"
     elif tool_name == "search_tools":
         raw_query = args.get("query")
         if not raw_query and isinstance(args.get("queries"), list):

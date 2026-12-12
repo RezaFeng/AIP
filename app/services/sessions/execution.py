@@ -40,7 +40,7 @@ from app.services.sessions.service import (
     validate_session_model,
 )
 from app.services.skills.bindings import snapshot_run_skills
-from app.services.tools.user_tools import snapshot_run_tools
+from app.services.tools.registry import snapshot_run_tools
 
 
 def _auto_title(message: str) -> str:
@@ -159,6 +159,7 @@ async def create_session_run(
     budget_overrides: dict[str, int | None] | None = None,
 ) -> AgentRun:
     """无全局排他锁地完成附件 I/O 预检、@ 专职智能体校验与乐观 CAS 提交建 Run（全量统一走系统默认主控管道）。"""
+    del budget_overrides
     owner_id = actor.id
     session = await get_visible_session(db, session_id, owner_id)
     context_ids = set(body.context_artifact_ids)
@@ -245,21 +246,6 @@ async def create_session_run(
         mentioned_agent_ids=list(body.mentioned_agent_ids),
         model_timeout_seconds=agent.model_timeout_seconds,
         tool_timeout_seconds=agent.tool_timeout_seconds,
-        max_model_calls=(
-            budget_overrides["max_model_calls"]
-            if budget_overrides and budget_overrides.get("max_model_calls") is not None
-            else agent.max_model_calls
-        ),
-        max_tool_calls=(
-            budget_overrides["max_tool_calls"]
-            if budget_overrides and budget_overrides.get("max_tool_calls") is not None
-            else agent.max_tool_calls
-        ),
-        max_total_tokens=(
-            budget_overrides["max_total_tokens"]
-            if budget_overrides and budget_overrides.get("max_total_tokens") is not None
-            else agent.max_total_tokens
-        ),
         automation_id=automation_id,
         automation_approval_policy=automation_approval_policy,
     )

@@ -16,7 +16,7 @@ from app.core.enums.model import ModelCapability
 from app.core.enums.run import InterruptKind, RunCallKind, RunState
 from app.core.enums.skill import SkillActivityPhase
 from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
-from app.core.settings import AppSettings
+from app.core.settings import AppSettings, McpSettings
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
@@ -185,7 +185,6 @@ class ToolSourceContext:
     model: ModelCatalog | None = None
     sandbox_manager: SandboxSessionManager | None = None
     settings: AppSettings = field(default_factory=AppSettings)
-    run_tools: Sequence[Any] | None = None
 
 
 def make_native_tool(
@@ -329,10 +328,33 @@ class ExtraToolsetSource(Protocol):
     ) -> Sequence[AbstractToolset[Any]]: ...
 
 
+RunToolSnapshotter = Callable[[AsyncSession, str, int, int, McpSettings | None], Awaitable[Any]]
+
 _BUILTIN_TOOL_SOURCES: dict[str, ToolSource] = {}
 _STATIC_CATALOG_ENTRIES: dict[str, ToolCatalogEntry] = {}
 _TOOL_SOURCES: dict[str, ToolSource] = {}
 _DEFERRED_RESUME_FORMATTERS: dict[InterruptKind, DeferredResumeFormatter] = {}
+_RUN_TOOL_SNAPSHOTTERS: dict[str, RunToolSnapshotter] = {}
+
+
+def register_run_tool_snapshotter(name: str, snapshotter: RunToolSnapshotter) -> None:
+    _RUN_TOOL_SNAPSHOTTERS[name] = snapshotter
+
+
+def unregister_run_tool_snapshotter(name: str) -> None:
+    _RUN_TOOL_SNAPSHOTTERS.pop(name, None)
+
+
+async def snapshot_run_tools(
+    db: AsyncSession,
+    run_id: str,
+    agent_id: int,
+    actor_id: int,
+    *,
+    settings: McpSettings | None = None,
+) -> None:
+    for snapshotter in tuple(_RUN_TOOL_SNAPSHOTTERS.values()):
+        await snapshotter(db, run_id, agent_id, actor_id, settings)
 
 
 def register_deferred_resume_formatter(kind: InterruptKind, formatter: DeferredResumeFormatter) -> None:
@@ -411,6 +433,19 @@ def list_builtin_tools() -> list[dict]:
             "capability_key": entry.capability_key,
         }
         for entry in iter_catalog_entries()
+    ]
+
+
+def list_builtin_capabilities() -> list[dict[str, Any]]:
+    return [
+        {
+            "model_name": item["model_name"],
+            "display_name": item.get("display_name"),
+            "description": item["description"],
+            "tier": item.get("tier", "system"),
+            "capability_key": item.get("capability_key"),
+        }
+        for item in list_builtin_tools()
     ]
 
 

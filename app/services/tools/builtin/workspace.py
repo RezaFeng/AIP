@@ -1,37 +1,71 @@
 from collections.abc import Sequence
 import json
+from pathlib import Path, PurePosixPath
 from typing import Any
 
+from loguru import logger
 from pydantic import BaseModel, Field
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import Tool
+from pydantic_ai.workspaces import FileEntry, ReadOnlyWorkspace, Workspace
 from pydantic_ai_harness import FileSystem
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.enums.agent import AgentWorkspaceMode
+from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.model import ModelCapability
-from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.artifacts.blob import artifact_root
-from app.services.artifacts.store import sync_pending_workspace_artifacts
+from app.services.artifacts.codecs import (
+    GENERATED_MEDIA_TYPES,
+    MAX_GENERATED_FILE_BYTES,
+    ArtifactValidationError,
+)
+from app.services.artifacts.store import stage_generated_artifact
 from app.services.sandbox.contract import MAX_WORKSPACE_IMAGE_BYTES, SandboxInstance, normalize_workspace_relpath
 from app.services.sandbox.sessions import SandboxSessionManager
-from app.services.sandbox.workspace import SandboxWorkspaceCapability, build_run_workspace
-from app.services.tools.builtin.session_files import has_workspace_file_access, is_readonly_workspace_run
+from app.services.sandbox.workspace import (
+    SandboxWorkspaceBackend,
+    SandboxWorkspaceCapability,
+    wrap_run_workspace,
+)
 from app.services.tools.registry import (
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
     make_native_tool,
+    supports_tools,
 )
 
 READONLY_INPUT_ERROR = "/input 为只读外部输入目录，请将生成或修改后的文件写入 /workspace"
 READONLY_SKILLS_ERROR = "/skills 为只读技能包目录，请将生成或修改后的文件写入 /workspace"
+WORKSPACE_OUTPUT_DIR = "/workspace/output"
+MAX_AUTO_PUBLISH_DELIVERABLES = 20
 
 _WORKSPACE_ALLOWED_PATTERNS = ("workspace", "workspace/**", "input", "input/**", "skills", "skills/**")
 _WORKSPACE_READONLY_PATTERNS = ("input", "input/**", "skills", "skills/**")
+
+
+def is_readonly_workspace_run(run: AgentRun) -> bool:
+    """判断运行是否处于工作区只读模式（结构化剥离写/改/删与发布能力）。"""
+    return run.workspace_mode == AgentWorkspaceMode.READONLY.value
+
+
+async def has_workspace_file_access(db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> bool:
+    del db
+    if not supports_tools(context.model):
+        return False
+    has_scope = run.session_id is not None
+    has_code_exec = (
+        context.settings.code_sandbox.enabled
+        and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
+    )
+    return has_scope or has_code_exec
+
 
 def _fs_entry(model_name: str, display_name: str, description: str) -> ToolCatalogEntry:
     return ToolCatalogEntry(
@@ -51,7 +85,11 @@ _NATIVE_FS_READ_ENTRIES: tuple[ToolCatalogEntry, ...] = (
     _fs_entry("file_info", "查看文件元信息", "查看 /workspace、/input 或 /skills 文件路径与体积信息"),
 )
 _NATIVE_FS_WRITE_ENTRIES: tuple[ToolCatalogEntry, ...] = (
-    _fs_entry("write_file", "写入工作区文件", "在会话沙箱 /workspace 中创建或覆写 UTF-8 文本文件（拒绝写入 /input 与 /skills）"),
+    _fs_entry(
+        "write_file",
+        "写入工作区文件",
+        "在会话沙箱 /workspace 中创建或覆写 UTF-8 文本文件（拒绝写入 /input 与 /skills；放入 /workspace/output/ 的最终交付物将在本轮结束后自动发布）",
+    ),
     _fs_entry("edit_file", "编辑工作区文件", "对会话沙箱 /workspace 文本文件执行精确片段替换"),
     _fs_entry("create_directory", "创建工作区目录", "在会话沙箱 /workspace 内创建目录"),
 )
@@ -94,6 +132,140 @@ async def acquire_workspace_instance(
     return handle.instance
 
 
+def _resolve_publishable_workspace(
+    workspace_or_caps: Workspace | SandboxWorkspaceCapability | Sequence[AbstractCapability[Any]] | None,
+) -> Workspace | None:
+    if workspace_or_caps is None:
+        return None
+    if isinstance(workspace_or_caps, SandboxWorkspaceCapability):
+        if not workspace_or_caps.is_writable or not workspace_or_caps.was_acquired:
+            return None
+        return workspace_or_caps.workspace
+    if isinstance(workspace_or_caps, Workspace):
+        return None if isinstance(workspace_or_caps, ReadOnlyWorkspace) else workspace_or_caps
+    for cap in workspace_or_caps:
+        if isinstance(cap, SandboxWorkspaceCapability):
+            if not cap.is_writable or not cap.was_acquired:
+                return None
+            return cap.workspace
+    return None
+
+
+def _unique_delivery_filename(rel_under_output: str, used: set[str]) -> str:
+    pure = PurePosixPath(rel_under_output)
+    base_name = pure.name
+    if base_name not in used and len(base_name) <= 120:
+        used.add(base_name)
+        return base_name
+    stem = pure.stem
+    suffix = pure.suffix
+    flattened = "-".join(pure.parts)
+    if len(flattened) <= 120 and flattened not in used:
+        used.add(flattened)
+        return flattened
+    max_stem = max(1, 120 - len(suffix) - 6)
+    trimmed_stem = stem[:max_stem]
+    index = 2
+    while True:
+        candidate = f"{trimmed_stem}-{index}{suffix}"
+        if candidate not in used:
+            used.add(candidate)
+            return candidate
+        index += 1
+
+
+async def _collect_output_files(workspace: Workspace, directory: str, found: list[FileEntry]) -> None:
+    try:
+        entries = await workspace.list_dir(directory)
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
+        return
+    for entry in entries:
+        if len(found) >= MAX_AUTO_PUBLISH_DELIVERABLES:
+            return
+        if not entry.name or entry.name.startswith("."):
+            continue
+        if entry.is_dir:
+            await _collect_output_files(workspace, entry.path, found)
+        else:
+            found.append(entry)
+
+
+async def publish_workspace_output_deliverables(
+    sessions: async_sessionmaker[AsyncSession],
+    run: AgentRun,
+    lease_token: str,
+    workspace_or_caps: Workspace | SandboxWorkspaceCapability | Sequence[AbstractCapability[Any]] | None,
+    *,
+    settings: AppSettings | None = None,
+) -> list[dict[str, Any]]:
+    """扫描 /workspace/output/ 并将有效最终交付物自动发布为 READY 态 Artifact（未启沙箱或只读模式零冷启动直接返回）。"""
+    if is_readonly_workspace_run(run) or not lease_token:
+        return []
+    workspace = _resolve_publishable_workspace(workspace_or_caps)
+    if workspace is None:
+        return []
+
+    files: list[FileEntry] = []
+    await _collect_output_files(workspace, WORKSPACE_OUTPUT_DIR, files)
+    if not files:
+        return []
+
+    active = settings if settings is not None else AppSettings()
+    root = artifact_root(active.artifact)
+    used_names: set[str] = set()
+    published: list[dict[str, Any]] = []
+    output_prefix = f"{WORKSPACE_OUTPUT_DIR}/"
+
+    for entry in files:
+        if not entry.path.startswith(output_prefix):
+            continue
+        rel_under_output = entry.path[len(output_prefix) :]
+        suffix = Path(entry.name).suffix.lower()
+        if suffix not in GENERATED_MEDIA_TYPES:
+            logger.debug("跳过不支持自动发布的交付文件扩展名 run_id={} path={}", run.id, entry.path)
+            continue
+        if entry.size is not None and (entry.size <= 0 or entry.size > MAX_GENERATED_FILE_BYTES):
+            logger.warning("跳过空文件或超限交付物 run_id={} path={} size={}", run.id, entry.path, entry.size)
+            continue
+        try:
+            data = await workspace.read_bytes(entry.path)
+        except (FileNotFoundError, IsADirectoryError, PermissionError, OSError) as exc:
+            logger.warning("读取自动发布交付文件失败 run_id={} path={} err={}", run.id, entry.path, type(exc).__name__)
+            continue
+        if not data or len(data) > MAX_GENERATED_FILE_BYTES:
+            continue
+        delivery_name = _unique_delivery_filename(rel_under_output, used_names)
+        try:
+            artifact = await stage_generated_artifact(
+                sessions,
+                run.id,
+                run.owner_id,
+                lease_token,
+                delivery_name,
+                data,
+                root,
+                publish_ready=True,
+                visibility=ArtifactVisibility.DELIVERABLE,
+                source_path=f"output/{rel_under_output}",
+                settings=active.artifact,
+                redis_enabled=active.run.redis_enabled,
+            )
+        except ArtifactValidationError as exc:
+            logger.warning("自动发布工作区交付物校验失败 run_id={} path={} reason={}", run.id, entry.path, exc)
+            continue
+        published.append(
+            {
+                "artifact_id": artifact.id,
+                "filename": artifact.filename,
+                "media_type": artifact.media_type,
+                "byte_size": int(artifact.byte_size or 0),
+                "visibility": artifact.visibility or ArtifactVisibility.DELIVERABLE.value,
+                "source_path": artifact.source_path,
+            }
+        )
+    return published
+
+
 class _DeleteWorkspaceFileArgs(BaseModel):
     path: str = Field(description="相对于 /workspace 的待删除文件路径（不允许目录或 /input、/skills 路径）")
 
@@ -123,8 +295,8 @@ def delete_workspace_file_tool(context: ToolContext) -> Tool[Any]:
     return make_native_tool(
         name=_DELETE_WORKSPACE_ENTRY.model_name,
         description=(
-            "删除会话沙箱 /workspace 内的单个工作文件（不支持删除目录，拒绝操作只读 /input 与 /skills 目录）。\n"
-            "若需撤回已调用 publish_workspace_file 暂存的待发布交付卡片（PENDING 产物），请使用 delete_session_file。"
+            "删除会话沙箱 /workspace 内的单个工作文件（不支持删除目录，拒绝操作只读 /input 与 /skills 目录）。"
+            "若某文件已写入 /workspace/output/ 但不需要作为最终交付物，可调用本工具删除。"
         ),
         handler=delete_workspace_file,
         args_model=_DeleteWorkspaceFileArgs,
@@ -189,28 +361,13 @@ class WorkspaceToolSource:
             return ()
         readonly = is_readonly_workspace_run(run)
         supports_vision = context.model is not None and ModelCapability.VISION in (context.model.verified_capabilities or ())
-
-        async def _on_write(rel_posix: str, data: bytes) -> None:
-            await sync_pending_workspace_artifacts(
-                context.sessions,
-                run.id,
-                run.owner_id,
-                run.lease_token or "",
-                rel_posix,
-                data,
-                artifact_root(context.settings.artifact),
-                settings=context.settings.artifact,
-                redis_enabled=context.settings.run.redis_enabled,
-            )
-
-        workspace = build_run_workspace(
+        backend = SandboxWorkspaceBackend(
             manager=context.sandbox_manager,
             sessions=context.sessions,
             run=run,
             settings=context.settings,
-            readonly=readonly,
-            on_workspace_write=None if readonly else _on_write,
         )
+        workspace = wrap_run_workspace(backend, readonly=readonly)
         fs_capability = FileSystem(
             root_dir="/",
             allowed_patterns=_WORKSPACE_ALLOWED_PATTERNS,
@@ -223,7 +380,7 @@ class WorkspaceToolSource:
             max_find_results=500,
             max_search_results=200,
         )
-        return (SandboxWorkspaceCapability(workspace), fs_capability)
+        return (SandboxWorkspaceCapability(workspace, backend=backend), fs_capability)
 
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not await has_workspace_file_access(db, run, context=context):

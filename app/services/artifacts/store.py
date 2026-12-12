@@ -952,6 +952,7 @@ async def stage_generated_artifact(
     root: Path,
     *,
     tool_result: dict[str, Any] | None = None,
+    publish_ready: bool = False,
     replace_pending: bool = False,
     visibility: ArtifactVisibility = ArtifactVisibility.DELIVERABLE,
     source_path: str | None = None,
@@ -966,11 +967,12 @@ async def stage_generated_artifact(
         raise ArtifactValidationError("生成文件为空或超过 10 MiB")
     publication_key = "model-file-" + hashlib.sha256(filename.encode("utf-8")).hexdigest()
     digest = hashlib.sha256(data).hexdigest()
+    immediate_ready = tool_result is not None or publish_ready
 
     async def existing_artifact() -> Artifact | None:
         async with sessions() as db:
             item = await db.scalar(select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key))
-            if item is not None and tool_result is not None:
+            if item is not None and immediate_ready:
                 if (
                     item.owner_id != owner_id
                     or item.status != 1
@@ -980,7 +982,7 @@ async def stage_generated_artifact(
                     raise ArtifactValidationError("结果引用已失效")
             return item
 
-    target_state = ArtifactState.READY if tool_result is not None else ArtifactState.PENDING
+    target_state = ArtifactState.READY if immediate_ready else ArtifactState.PENDING
     existing = await existing_artifact()
     if existing is not None:
         can_replace = (
@@ -1077,6 +1079,8 @@ async def stage_generated_artifact(
                     count = await db.scalar(select(func.count(Artifact.id)).where(Artifact.run_id == run_id, Artifact.tool_result.is_not(None)))
                     if (count or 0) >= active.mcp_result_max_per_run or active.retention_days < 1:
                         raise ArtifactValidationError("本轮结果数量或保留期限配置不允许继续保存")
+                elif publish_ready and active.retention_days < 1:
+                    raise ArtifactValidationError("文件保留期限配置不允许继续保存")
                 await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(data), settings=active)
                 artifact = Artifact(
                     id=str(uuid4()),
@@ -1093,13 +1097,13 @@ async def stage_generated_artifact(
                     visibility=visibility.value,
                     source_path=source_path,
                     state=target_state,
-                    expires_at=now + (timedelta(days=active.retention_days) if tool_result is not None else timedelta(hours=1)),
+                    expires_at=now + (timedelta(days=active.retention_days) if immediate_ready else timedelta(hours=1)),
                     is_deleted=0,
                     status=1,
                 )
                 db.add(artifact)
                 await db.flush()
-            if tool_result is not None:
+            if immediate_ready:
                 updated = await db.execute(
                     update(AgentRun)
                     .where(
@@ -1113,7 +1117,7 @@ async def stage_generated_artifact(
                     .execution_options(synchronize_session=False)
                 )
                 if updated.rowcount != 1:
-                    raise ArtifactValidationError("运行或结果发布竞争，完整响应尚未发布")
+                    raise ArtifactValidationError("运行或结果发布竞争，交付物尚未发布")
                 published_sequence = await allocate_event_sequences(db, run_id, 1)
                 db.add(
                     AgentRunEvent(
@@ -1151,34 +1155,6 @@ async def stage_generated_artifact(
     except BaseException:
         await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted, settings=active)
         raise
-
-
-async def withdraw_pending_artifact(
-    db: AsyncSession,
-    run_id: str,
-    owner_id: int,
-    artifact_id: str,
-) -> tuple[str, str]:
-    """撤回本轮待发布 PENDING 产物，返回 (filename, storage_key) 供事务提交后删除物理正文。"""
-    item = await db.scalar(
-        select(Artifact).where(
-            Artifact.id == artifact_id,
-            Artifact.run_id == run_id,
-            Artifact.owner_id == owner_id,
-            Artifact.source == ArtifactOrigin.GENERATED,
-            Artifact.state == ArtifactState.PENDING,
-            Artifact.tool_result.is_(None),
-            Artifact.is_deleted == 0,
-            Artifact.status == 1,
-        )
-    )
-    if item is None:
-        raise ArtifactNotFoundError("未找到本轮可撤回的待发布交付文件（仅支持删除本轮 PENDING 状态生成产物）")
-    storage_key = item.storage_key
-    filename = item.filename
-    await db.execute(delete(ArtifactSource).where(ArtifactSource.target_artifact_id == item.id))
-    await db.delete(item)
-    return filename, storage_key
 
 
 async def resolve_owned_artifact_names(db: AsyncSession, owner_id: int, artifact_ids: Sequence[str]) -> dict[str, str]:
@@ -1228,63 +1204,6 @@ async def list_pending_filenames_by_runs(db: AsyncSession, owner_id: int, run_id
         if filename not in bucket:
             bucket.append(filename)
     return by_run
-
-
-async def sync_pending_workspace_artifacts(
-    sessions: async_sessionmaker[AsyncSession],
-    run_id: str,
-    owner_id: int,
-    lease_token: str,
-    source_path: str,
-    data: bytes,
-    root: Path,
-    *,
-    settings: ArtifactStorageSettings | None = None,
-    redis_enabled: bool = False,
-) -> list[str]:
-    """同轮内修改已暂存为 PENDING 交付物的工作区源文件时，自动刷新暂存快照以消除陈旧交付。"""
-    if not source_path or not data or len(data) > MAX_GENERATED_FILE_BYTES:
-        return []
-    async with sessions() as db:
-        pending = list(
-            (
-                await db.scalars(
-                    select(Artifact).where(
-                        Artifact.run_id == run_id,
-                        Artifact.owner_id == owner_id,
-                        Artifact.source == ArtifactOrigin.GENERATED,
-                        Artifact.state == ArtifactState.PENDING,
-                        Artifact.source_path == source_path,
-                        Artifact.tool_result.is_(None),
-                        Artifact.status == 1,
-                        Artifact.is_deleted == 0,
-                    )
-                )
-            ).all()
-        )
-    if not pending:
-        return []
-    refreshed: list[str] = []
-    for item in pending:
-        try:
-            await stage_generated_artifact(
-                sessions,
-                run_id,
-                owner_id,
-                lease_token,
-                item.filename,
-                data,
-                root,
-                replace_pending=True,
-                visibility=ArtifactVisibility(item.visibility or ArtifactVisibility.DELIVERABLE.value),
-                source_path=source_path,
-                settings=settings,
-                redis_enabled=redis_enabled,
-            )
-            refreshed.append(item.filename)
-        except ArtifactValidationError:
-            continue
-    return refreshed
 
 
 async def list_session_files_overview(

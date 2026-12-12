@@ -84,7 +84,7 @@ TEMPLATE_SKILL_MD = (
     "# 执行指南\n\n"
     "写明工作流步骤、关键约束与预期输出。\n\n"
     "- 详细规范见 [参考手册](references/guide.md)\n"
-    "- 可在沙箱或 `run_skill_script` 中执行 `scripts/validate.py`\n"
+    "- 可在沙箱中通过 `run_command` 或 `execute_python` 执行 `scripts/validate.py`\n"
 )
 
 
