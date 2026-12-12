@@ -7,6 +7,7 @@ import pytest
 from contextlib import asynccontextmanager
 from pathlib import Path
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart, UserPromptPart
+from pydantic_ai.models.function import DeltaThinkingPart
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from uuid import uuid4
@@ -22,13 +23,12 @@ from app.services.runs.lifecycle import acknowledge_cancel, claim_run, create_ru
 from app.services.worker.lease import make_single_run_lease_watcher
 from tests.support.models import (
     ScriptedChatModel,
-    StreamEventChunk,
     ai_text,
     ai_tool_calls,
     extract_all_text,
     extract_tool_returns,
     extract_user_texts,
-    make_test_bound_tool,
+    make_test_tool,
     resolved_toolset,
 )
 
@@ -69,8 +69,9 @@ def test_cancelled_stream_inherits_only_published_answer(tmp_path: Path, publish
         partial = "甲方案成本较低，但建设周期较长。乙方案"
         reasoning = "独立思考内容不能作为历史回答"
 
-        async def _stream(_messages, _settings, _params):
-            yield StreamEventChunk(text=partial, thinking=reasoning)
+        async def _stream(_messages, _info):
+            yield {0: DeltaThinkingPart(content=reasoning)}
+            yield partial
             started.set()
             if mode == "error":
                 await asyncio.sleep(0.05)
@@ -150,7 +151,7 @@ def test_cancelled_tool_drops_unclosed_calls_without_replaying(tmp_path: Path, s
             await asyncio.Event().wait()
             return "未返回的私有工具结果"
 
-        bound_tool = make_test_bound_tool(tool_name, interrupted_tool)
+        bound_tool = make_test_tool(tool_name, interrupted_tool)
 
         async def resolve_tools(_db, _run):
             """为两轮请求提供同一工具，借执行计数发现隐式重放。"""

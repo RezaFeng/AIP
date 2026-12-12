@@ -45,7 +45,7 @@
 - 运行中取消先进入 `cancel_requested`，由 worker 取消协程后确认终态；阻塞的外部工具必须自行支持取消或受单次工具时限约束。若取消与超时终态竞争，执行器遇到版本冲突后有限次重读：已提交的取消请求优先被确认，已提交的超时终态不被后到取消改写；每次状态转换只追加一个连续序号的事件。
 - Tool Registry 声明启用条件、读写属性、恢复策略和是否审批；执行器统一计数并记录脱敏事件。会话及工作区文件统一通过 `list_session_files` 与分页 `read_session_file`（见 [session_files.py](../app/services/tools/builtin/session_files.py)）只读访问，每次执行均核对租约、作用域、可见性与摘要。
 - 平台内置工具的 `ToolRegistry.register` 要求写操作经过审批，或采用暂存且幂等的交付方式。用户 MCP Tool 由固定版本工具链装配，普通写可使用 `manual` 并按有效审批策略执行一次；声明 `idempotent` 时另需逐版本契约验收。执行许可与恢复能力分别判断，结果未知不自动重放，检查点恢复不授予外部写操作的重试许可。
-- `RuntimeRunConfig` 固定本次 Run 的归属、线程、模型和工具名；`run_harness_loop`（`app/services/harness/loop.py`）负责显式异步主循环（`model` / `control` / `action` / `guard`）、非重放中断挂起与单库步骤快照读写。平台执行器负责数据库事务、授权、取消、超时和恢复决策。
+- `RuntimeRunConfig` 固定本次 Run 的归属、线程、模型和工具名；`run_harness_loop`（`app/services/harness/loop.py`）基于原生 `pydantic_ai.Agent.iter()` 与 `AbstractCapability`（`ContextAndSteeringCapability`、`ToolGovernanceCapability`、`ToolSearch`）负责零重放中断挂起恢复（`DeferredToolRequests` / `DeferredToolResults`）与单库步骤快照读写。平台执行器负责数据库事务、授权、取消、超时和恢复决策。
 
 ## 部署边界
 

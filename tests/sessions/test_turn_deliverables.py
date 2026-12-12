@@ -12,8 +12,7 @@ from app.models.artifact import Artifact
 from app.services.artifacts.blob import storage_path
 from app.services.artifacts.store import stage_generated_artifact, sync_pending_workspace_artifacts
 from app.services.runs.lifecycle import claim_run, complete_run, create_run
-from tests.support.models import seed_model
-from tests.support.v2 import TestUserSpec, v2_test_env
+from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
 _USERS = (
     TestUserSpec(id=1, username="deliv-admin", role=UserRole.ADMIN),

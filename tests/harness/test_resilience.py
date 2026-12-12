@@ -6,7 +6,9 @@ import json
 from decimal import Decimal
 from pathlib import Path
 from pydantic import BaseModel
-from pydantic_ai.messages import ModelResponse, ToolCallPart
+from pydantic_ai import ModelRetry
+from pydantic_ai.messages import ModelResponse
+from pydantic_ai.models.function import DeltaToolCall
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -27,18 +29,17 @@ from app.services.sessions.protocol import load_session_message_details, public_
 from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.builtin.session_files import publish_workspace_file_tool
 from app.services.tools.builtin.workspace import edit_workspace_file_tool, read_workspace_file_tool, write_workspace_file_tool
-from app.services.tools.execution import ToolFeedbackError
 from app.services.tools.registry import ToolContext
 from app.services.worker.lease import make_single_run_lease_watcher
 from tests.support.models import (
     ScriptedChatModel,
-    StreamEventChunk,
     ai_text,
     ai_tool_calls,
     extract_all_text,
     extract_tool_returns,
     extract_user_texts,
-    make_test_bound_tool,
+    invoke_tool,
+    make_test_tool,
     resolved_toolset,
 )
 
@@ -96,7 +97,7 @@ def test_unknown_tool_name_returns_self_healing_error_without_failing_run(tmp_pa
                 async def echo_note(text: str) -> str:
                     return f"echo:{text}"
 
-                echo_tool = make_test_bound_tool(
+                echo_tool = make_test_tool(
                     "echo_note",
                     echo_note,
                     description="回显便签内容",
@@ -310,7 +311,7 @@ def test_cancelled_interrupt_dangling_tool_call_heals_cleanly(tmp_path: Path) ->
                 async def write_guarded(note: str) -> str:
                     return f"wrote:{note}"
 
-                guarded = make_test_bound_tool(
+                guarded = make_test_tool(
                     "write_guarded",
                     write_guarded,
                     description="需审批写入",
@@ -456,7 +457,8 @@ def test_readonly_input_reconciliation_and_zero_deliverable_loopback(tmp_path: P
             pub_tool = publish_workspace_file_tool(ctx)
 
             res1 = json.loads(
-                await py_tool.invoke(
+                await invoke_tool(
+                    py_tool,
                     ctx,
                     {
                         "code": (
@@ -471,11 +473,12 @@ def test_readonly_input_reconciliation_and_zero_deliverable_loopback(tmp_path: P
             assert res1["exit_code"] == 0
             assert "report.txt" in res1["workspace_changed_files"]
 
-            pub1 = json.loads(await pub_tool.invoke(ctx, {"path": "report.txt"}))
+            pub1 = json.loads(await invoke_tool(pub_tool, ctx, {"path": "report.txt"}))
             assert pub1["filename"] == "report.txt"
 
             res2 = json.loads(
-                await py_tool.invoke(
+                await invoke_tool(
+                    py_tool,
                     ctx,
                     {
                         "code": (
@@ -497,7 +500,8 @@ def test_readonly_input_reconciliation_and_zero_deliverable_loopback(tmp_path: P
                 art.state = "deleted"
 
             res3 = json.loads(
-                await py_tool.invoke(
+                await invoke_tool(
+                    py_tool,
                     ctx,
                     {
                         "code": (
@@ -554,12 +558,14 @@ def test_edit_workspace_file_exact_match_and_uniqueness_guards(tmp_path: Path) -
             e_tool = edit_workspace_file_tool(ctx)
             r_tool = read_workspace_file_tool(ctx)
 
-            await w_tool.invoke(
+            await invoke_tool(
+                w_tool,
                 ctx,
                 {"path": "drafts/script.py", "content": "out = '/tmp/a'\nx = 1\nx = 1\n", "append": False},
             )
             res_one = json.loads(
-                await e_tool.invoke(
+                await invoke_tool(
+                    e_tool,
                     ctx,
                     {
                         "path": "drafts/script.py",
@@ -569,23 +575,26 @@ def test_edit_workspace_file_exact_match_and_uniqueness_guards(tmp_path: Path) -
                 )
             )
             assert res_one["replacements"] == 1
-            read_after = json.loads(await r_tool.invoke(ctx, {"path": "drafts/script.py"}))
+            read_after = json.loads(await invoke_tool(r_tool, ctx, {"path": "drafts/script.py"}))
             assert "out = '/workspace/final.docx'" in read_after["content"]
 
-            with pytest.raises(ToolFeedbackError, match="未在文件中找到匹配"):
-                await e_tool.invoke(
+            with pytest.raises(ModelRetry, match="未在文件中找到匹配"):
+                await invoke_tool(
+                    e_tool,
                     ctx,
                     {"path": "drafts/script.py", "old_text": "not_found_text", "new_text": "z"},
                 )
 
-            with pytest.raises(ToolFeedbackError, match="2"):
-                await e_tool.invoke(
+            with pytest.raises(ModelRetry, match="2"):
+                await invoke_tool(
+                    e_tool,
                     ctx,
                     {"path": "drafts/script.py", "old_text": "x = 1", "new_text": "x = 2"},
                 )
 
             res_all = json.loads(
-                await e_tool.invoke(
+                await invoke_tool(
+                    e_tool,
                     ctx,
                     {
                         "path": "drafts/script.py",
@@ -596,7 +605,7 @@ def test_edit_workspace_file_exact_match_and_uniqueness_guards(tmp_path: Path) -
                 )
             )
             assert res_all["replacements"] == 2
-            read_final = json.loads(await r_tool.invoke(ctx, {"path": "drafts/script.py"}))
+            read_final = json.loads(await invoke_tool(r_tool, ctx, {"path": "drafts/script.py"}))
             assert read_final["content"].count("x = 2") == 2
         finally:
             await manager.aclose()
@@ -868,20 +877,20 @@ def test_mid_stream_multi_beat_error_heals_only_uncommitted_beat_and_consecutive
     settings = _make_settings(tmp_path)
     call_count = 0
 
-    async def _multi_beat_stream(_messages, _settings, _params):
+    async def _multi_beat_stream(_messages, _info):
         nonlocal call_count
         call_count += 1
         if call_count == 1:
-            yield StreamEventChunk(
-                text="我先调用工具核对配置。",
-                tool_call=ToolCallPart(
-                    tool_name="write_workspace_file",
-                    args={"path": "check.txt", "content": "ok"},
+            yield "我先调用工具核对配置。"
+            yield {
+                0: DeltaToolCall(
+                    name="write_workspace_file",
+                    json_args=json.dumps({"path": "check.txt", "content": "ok"}),
                     tool_call_id="tc-check-1",
-                ),
-            )
+                )
+            }
             return
-        yield StreamEventChunk(text="配置核对完毕：第一项正常，第二项存在")
+        yield "配置核对完毕：第一项正常，第二项存在"
         raise RuntimeError("upstream stream reset")
 
     async def scenario() -> None:
@@ -997,8 +1006,8 @@ def test_execution_timeout_mid_stream_flushes_partial_text_for_continue(tmp_path
     db_path = tmp_path / "timeout-stream.db"
     settings = _make_settings(tmp_path)
 
-    async def _hanging_stream(_messages, _settings, _params):
-        yield StreamEventChunk(text="已输出的前半段结论")
+    async def _hanging_stream(_messages, _info):
+        yield "已输出的前半段结论"
         await asyncio.Event().wait()
 
     async def scenario() -> None:

@@ -5,7 +5,8 @@ import asyncio
 import pytest
 from pathlib import Path
 from pydantic import BaseModel
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolReturnPart, UserPromptPart
+from pydantic_ai import ModelRetry
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolReturn, ToolReturnPart, UserPromptPart
 from sqlalchemy import select
 from app.core.enums.run import InterruptKind, RunCallKind, RunEventType, RunState, TaskItemStatus
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
@@ -44,15 +45,15 @@ from app.services.runs.lifecycle import (
 from app.services.runs.streaming.ag_ui import RunProjection, load_projection, projection_messages
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.builtin.task_list import TaskListToolSource
-from app.services.tools.execution import ToolFeedbackError
-from app.services.tools.registry import ToolContext, ToolResultPayload
+from app.services.tools.registry import ToolContext
 from tests.support.ag_ui import environment, validate_frames
 from tests.support.models import (
     ScriptedChatModel,
     ai_text,
     ai_tool_calls,
     extract_all_text,
-    make_test_bound_tool,
+    invoke_tool,
+    make_test_tool,
     resolved_toolset,
 )
 
@@ -273,7 +274,8 @@ def test_task_list_tool_returns_markdown_artifact_and_enforces_limits(tmp_path: 
                 plan_tool = tools[0]
                 plan_ctx = ToolContext(sessions, claimed.id, 1, lease_token)
 
-            res = await plan_tool.invoke(
+            res = await invoke_tool(
+                plan_tool,
                 plan_ctx,
                 {
                     "tasks": [
@@ -283,17 +285,17 @@ def test_task_list_tool_returns_markdown_artifact_and_enforces_limits(tmp_path: 
                     ]
                 },
             )
-            assert isinstance(res, ToolResultPayload)
-            assert not res.is_error
-            assert "[✓] s1: 读取数据 (completed)" in str(res.content)
-            assert "[→] s2: 计算指标 (in_progress)" in str(res.content)
-            assert "[ ] s3: 输出结论 (pending)" in str(res.content)
-            assert "1/3" in str(res.content)
-            assert isinstance(res.artifact, dict)
-            assert res.artifact["revision"] == 1
+            assert isinstance(res, ToolReturn)
+            assert "[✓] s1: 读取数据 (completed)" in str(res.return_value)
+            assert "[→] s2: 计算指标 (in_progress)" in str(res.return_value)
+            assert "[ ] s3: 输出结论 (pending)" in str(res.return_value)
+            assert "1/3" in str(res.return_value)
+            assert isinstance(res.metadata, dict)
+            assert res.metadata["revision"] == 1
 
-            with pytest.raises(ToolFeedbackError, match="in_progress"):
-                await plan_tool.invoke(
+            with pytest.raises(ModelRetry, match="in_progress"):
+                await invoke_tool(
+                    plan_tool,
                     plan_ctx,
                     {
                         "tasks": [
@@ -415,15 +417,17 @@ def test_task_list_tool_returns_markdown_artifact_and_enforces_limits(tmp_path: 
                 capped_ctx = ToolContext(sessions, capped_claimed.id, 1, capped_claimed.lease_token)
 
             for step in range(MAX_TASK_LIST_UPDATES_PER_RUN):
-                out = await capped_plan_tool.invoke(
+                out = await invoke_tool(
+                    capped_plan_tool,
                     capped_ctx,
                     {"tasks": [{"id": "1", "title": f"步骤更新 {step + 1}", "status": "in_progress"}]},
                 )
-                assert isinstance(out, ToolResultPayload) and out.artifact is not None
-                assert out.artifact["revision"] == step + 1
+                assert isinstance(out, ToolReturn) and isinstance(out.metadata, dict)
+                assert out.metadata["revision"] == step + 1
 
-            with pytest.raises(ToolFeedbackError, match="上限"):
-                await capped_plan_tool.invoke(
+            with pytest.raises(ModelRetry, match="上限"):
+                await invoke_tool(
+                    capped_plan_tool,
                     capped_ctx,
                     {"tasks": [{"id": "1", "title": "超限更新", "status": "completed"}]},
                 )
@@ -481,7 +485,6 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
             prepared_fresh, _, _ = await prepare_step_context(
                 {
                     "messages": recent_messages,
-                    "deferred_tool_selection": {},
                     "active_skill_state": {},
                     "summary": "",
                     "task_list": task_snapshot,
@@ -493,12 +496,6 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
                 request_input_budget=config.request_input_budget(),
                 compaction_input_budget=config.compaction_input_budget(),
                 compaction_trigger_tokens=config.compaction_summarization_limits()[0],
-                sessions=sessions,
-                run_id=claimed.id,
-                all_tools=[],
-                deferred_tools={},
-                tool_specs={},
-                allowed_names=frozenset(),
                 summarizer=None,
             )
             assert "<system-reminder>" not in _tail_text(prepared_fresh.messages[-1])
@@ -506,7 +503,6 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
             prepared_stale, _, _ = await prepare_step_context(
                 {
                     "messages": recent_messages,
-                    "deferred_tool_selection": {},
                     "active_skill_state": {},
                     "summary": "",
                     "task_list": task_snapshot,
@@ -518,12 +514,6 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
                 request_input_budget=config.request_input_budget(),
                 compaction_input_budget=config.compaction_input_budget(),
                 compaction_trigger_tokens=config.compaction_summarization_limits()[0],
-                sessions=sessions,
-                run_id=claimed.id,
-                all_tools=[],
-                deferred_tools={},
-                tool_specs={},
-                allowed_names=frozenset(),
                 summarizer=None,
             )
             assert "<system-reminder>" in _tail_text(prepared_stale.messages[-1])
@@ -535,7 +525,6 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
             prepared_inherited, _, _ = await prepare_step_context(
                 {
                     "messages": inherited_messages,
-                    "deferred_tool_selection": {},
                     "active_skill_state": {},
                     "summary": "",
                     "task_list": task_snapshot,
@@ -547,12 +536,6 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
                 request_input_budget=config.request_input_budget(),
                 compaction_input_budget=config.compaction_input_budget(),
                 compaction_trigger_tokens=config.compaction_summarization_limits()[0],
-                sessions=sessions,
-                run_id=claimed.id,
-                all_tools=[],
-                deferred_tools={},
-                tool_specs={},
-                allowed_names=frozenset(),
                 summarizer=None,
             )
             assert "<system-reminder>" in _tail_text(prepared_inherited.messages[-1])
@@ -577,7 +560,6 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
             prepared_compacted, compacted_prefix_count, summary_text = await prepare_step_context(
                 {
                     "messages": long_history,
-                    "deferred_tool_selection": {},
                     "active_skill_state": {},
                     "summary": "",
                     "task_list": task_snapshot,
@@ -589,12 +571,6 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
                 request_input_budget=tight_config.request_input_budget(),
                 compaction_input_budget=tight_config.compaction_input_budget(),
                 compaction_trigger_tokens=tight_config.compaction_summarization_limits()[0],
-                sessions=sessions,
-                run_id=claimed.id,
-                all_tools=[],
-                deferred_tools={},
-                tool_specs={},
-                allowed_names=frozenset(),
                 summarizer=fake_summarizer,
             )
             assert summary_text == "已压缩较早历史"
@@ -626,12 +602,12 @@ def test_step_linked_tool_calls_and_ag_ui_projection(tmp_path: Path) -> None:
                 )
 
             async def resolve_tools(db, active_run):
-                tl_tools = (await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, active_run)).tools
+                tl_resolved = await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, active_run)
 
                 async def demo_echo(text: str) -> str:
                     return f"echo:{text}"
 
-                echo_tool = make_test_bound_tool(
+                echo_tool = make_test_tool(
                     "demo_echo",
                     demo_echo,
                     description="返回测试回显",
@@ -639,7 +615,7 @@ def test_step_linked_tool_calls_and_ag_ui_projection(tmp_path: Path) -> None:
                     effect=ToolEffect.READ,
                     recovery=RecoveryPolicy.SAFE,
                 )
-                return resolved_toolset([*tl_tools, echo_tool])
+                return resolved_toolset([*tl_resolved.tools, echo_tool], tool_specs=tl_resolved.tool_specs)
 
             model = ScriptedChatModel(
                 responses=[
@@ -880,7 +856,8 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                 plan_tool = tools[0]
                 plan_ctx1 = ToolContext(sessions, claimed.id, 1, token)
 
-            res1 = await plan_tool.invoke(
+            res1 = await invoke_tool(
+                plan_tool,
                 plan_ctx1,
                 {
                     "tasks": [
@@ -890,8 +867,8 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                     ]
                 },
             )
-            assert isinstance(res1, ToolResultPayload) and res1.artifact is not None
-            assert res1.artifact["revision"] == 1
+            assert isinstance(res1, ToolReturn) and isinstance(res1.metadata, dict)
+            assert res1.metadata["revision"] == 1
 
             async with sessions.begin() as db:
                 await persist_interrupt(
@@ -920,7 +897,8 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                 plan_tool_resumed = resumed_tools[0]
                 plan_ctx2 = ToolContext(sessions, resumed.id, 1, resumed_token)
 
-            res2 = await plan_tool_resumed.invoke(
+            res2 = await invoke_tool(
+                plan_tool_resumed,
                 plan_ctx2,
                 {
                     "tasks": [
@@ -930,8 +908,8 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                     ]
                 },
             )
-            assert isinstance(res2, ToolResultPayload) and res2.artifact is not None
-            assert res2.artifact["revision"] == 2
+            assert isinstance(res2, ToolReturn) and isinstance(res2.metadata, dict)
+            assert res2.metadata["revision"] == 2
 
             async with sessions.begin() as db:
                 await append_model_boundary(db, resumed.id, resumed_token, "model-final")
@@ -985,7 +963,8 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                 failed_tools = (await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, failed_claimed)).tools
                 failed_ctx = ToolContext(sessions, failed_claimed.id, 1, failed_claimed.lease_token)
 
-            await failed_tools[0].invoke(
+            await invoke_tool(
+                failed_tools[0],
                 failed_ctx,
                 {
                     "tasks": [
@@ -1024,7 +1003,7 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                 timeout_tools = (await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, timeout_claimed)).tools
                 timeout_ctx = ToolContext(sessions, timeout_claimed.id, 1, timeout_claimed.lease_token)
 
-            await timeout_tools[0].invoke(timeout_ctx, {"tasks": [{"id": "1", "title": "耗时步骤", "status": "in_progress"}]})
+            await invoke_tool(timeout_tools[0], timeout_ctx, {"tasks": [{"id": "1", "title": "耗时步骤", "status": "in_progress"}]})
 
             async with sessions.begin() as db:
                 await timeout_run(db, timeout_claimed.id, timeout_claimed.lease_token, "execution_timeout")
@@ -1059,7 +1038,6 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_
                 config = RuntimeRunConfig.from_run(claimed, tl_tools)
 
             base_prompt = build_system_prompt(agent_instructions=config.system_prompt, tool_names=config.tool_names)
-            allowed = frozenset(t.name for t in tl_tools)
             turn_msgs = [
                 ModelRequest(parts=[UserPromptPart(content="先查资料，再整理大纲，最后生成报告")]),
                 ModelRequest(parts=[ToolReturnPart(tool_name="demo_echo", content="probe result", tool_call_id="c1")]),
@@ -1069,7 +1047,6 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_
                 prepared_early, _, _ = await prepare_step_context(
                     {
                         "messages": turn_msgs,
-                        "deferred_tool_selection": {},
                         "active_skill_state": {},
                         "summary": "",
                         "task_list": None,
@@ -1081,12 +1058,7 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_
                     request_input_budget=config.request_input_budget(),
                     compaction_input_budget=config.compaction_input_budget(),
                     compaction_trigger_tokens=config.compaction_summarization_limits()[0],
-                    sessions=sessions,
-                    run_id=claimed.id,
-                    all_tools=tl_tools,
-                    deferred_tools={},
-                    tool_specs={},
-                    allowed_names=allowed,
+                    visible_tools=tl_tools,
                     summarizer=None,
                 )
                 assert "<system-reminder>" not in _tail_text(prepared_early.messages[-1])
@@ -1094,7 +1066,6 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_
             prepared_nudge, _, _ = await prepare_step_context(
                 {
                     "messages": turn_msgs,
-                    "deferred_tool_selection": {},
                     "active_skill_state": {},
                     "summary": "",
                     "task_list": None,
@@ -1106,12 +1077,7 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_
                 request_input_budget=config.request_input_budget(),
                 compaction_input_budget=config.compaction_input_budget(),
                 compaction_trigger_tokens=config.compaction_summarization_limits()[0],
-                sessions=sessions,
-                run_id=claimed.id,
-                all_tools=tl_tools,
-                deferred_tools={},
-                tool_specs={},
-                allowed_names=allowed,
+                visible_tools=tl_tools,
                 summarizer=None,
             )
             assert "<system-reminder>" in _tail_text(prepared_nudge.messages[-1])
@@ -1121,7 +1087,6 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_
             prepared_without_tool, _, _ = await prepare_step_context(
                 {
                     "messages": turn_msgs,
-                    "deferred_tool_selection": {},
                     "active_skill_state": {},
                     "summary": "",
                     "task_list": None,
@@ -1133,12 +1098,7 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_
                 request_input_budget=config.request_input_budget(),
                 compaction_input_budget=config.compaction_input_budget(),
                 compaction_trigger_tokens=config.compaction_summarization_limits()[0],
-                sessions=sessions,
-                run_id=claimed.id,
-                all_tools=[],
-                deferred_tools={},
-                tool_specs={},
-                allowed_names=frozenset(),
+                visible_tools=[],
                 summarizer=None,
             )
             assert "<system-reminder>" not in _tail_text(prepared_without_tool.messages[-1])
@@ -1161,12 +1121,12 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_
                 )
 
             async def resolve_tools(db, active_run):
-                plan_tools = (await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, active_run)).tools
+                plan_resolved = await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, active_run)
 
                 async def demo_echo(text: str) -> str:
                     return f"echo:{text}"
 
-                echo_tool = make_test_bound_tool(
+                echo_tool = make_test_tool(
                     "demo_echo",
                     demo_echo,
                     description="返回测试回显",
@@ -1174,7 +1134,7 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_
                     effect=ToolEffect.READ,
                     recovery=RecoveryPolicy.SAFE,
                 )
-                return resolved_toolset([*plan_tools, echo_tool])
+                return resolved_toolset([*plan_resolved.tools, echo_tool], tool_specs=plan_resolved.tool_specs)
 
             model = ScriptedChatModel(
                 responses=[

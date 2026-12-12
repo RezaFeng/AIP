@@ -68,6 +68,17 @@ def test_app_never_imports_legacy_langchain_or_psycopg() -> None:
     _assert_no_forbidden_imports(REPO_ROOT / "tests", forbidden)
 
 
+def test_app_never_imports_pydantic_ai_test_models() -> None:
+    """全局强约束：整个 app/ 生产代码禁止导入 pydantic_ai 测试模型（FunctionModel / TestModel）。"""
+    _assert_no_forbidden_imports(
+        APP_ROOT,
+        (
+            "pydantic_ai.models.function",
+            "pydantic_ai.models.test",
+        ),
+    )
+
+
 def test_run_core_and_worker_boundaries() -> None:
     _assert_no_forbidden_imports(
         APP_ROOT / "services" / "runs",

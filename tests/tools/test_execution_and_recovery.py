@@ -7,6 +7,7 @@ import json
 import pytest
 from pathlib import Path
 from pydantic import BaseModel
+from pydantic_ai import ModelRetry
 from pydantic_ai.messages import ToolCallPart, ToolReturnPart
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -25,8 +26,8 @@ from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import RunConflictError, claim_run, create_run
 from app.services.sandbox.script_runner import run_script
 from app.services.tools.assembly import make_worker_tool_resolver
-from app.services.tools.call_runner import execute_governed_tool_call
-from app.services.tools.execution import ToolFeedbackError, ToolNotSentError
+from app.services.tools.call_runner import run_governed_tool_call
+from app.services.tools.execution import ToolNotSentError
 from app.services.tools.user_tools import snapshot_run_tools
 from app.services.worker.lease import make_single_run_lease_watcher
 from tests.support.models import (
@@ -34,7 +35,7 @@ from tests.support.models import (
     ai_text,
     ai_tool_calls,
     extract_tool_returns,
-    make_test_bound_tool,
+    make_test_tool,
     resolved_toolset,
 )
 
@@ -294,7 +295,7 @@ def test_only_argument_errors_are_recoverable() -> None:
         _StrictPayload.model_validate({"count": "PRIVATE-BAD-VALUE"})
     formatted = format_pydantic_validation_error(exc_info.value)
     assert isinstance(formatted, ToolArgumentsError)
-    assert isinstance(formatted, ToolFeedbackError)
+    assert isinstance(formatted, ModelRetry)
     assert is_tool_argument_error(str(formatted)) is True
     assert "PRIVATE-BAD-VALUE" not in str(formatted)
     assert not is_tool_argument_error("not-json")
@@ -337,7 +338,7 @@ def test_read_tool_exceptions_return_sanitized_tool_message_for_model_recovery(t
                     await asyncio.sleep(5)
                 return "final-ok"
 
-            flaky_tool = make_test_bound_tool("flaky_read", flaky_read, args_model=_FlakyReadArgs)
+            flaky_tool = make_test_tool("flaky_read", flaky_read, args_model=_FlakyReadArgs)
 
             observed: list[tuple[str, dict]] = []
 
@@ -411,7 +412,7 @@ def test_write_tool_behavior_not_sent_vs_result_unknown_and_run_conflict(tmp_pat
                 return "ok"
 
             def make_write_resolver(name: str, fn):
-                bound = make_test_bound_tool(
+                bound = make_test_tool(
                     name,
                     fn,
                     requires_approval=False,
@@ -478,26 +479,25 @@ def test_write_tool_behavior_not_sent_vs_result_unknown_and_run_conflict(tmp_pat
             async with sessions.begin() as db:
                 claimed = await claim_run(db, run_conflict.id, lease_seconds=30)
 
-            async def _raise_conflict() -> str:
+            async def _raise_conflict(_args: dict) -> str:
                 raise RunConflictError("lease lost")
 
-            conflict_tool = make_test_bound_tool("fixture", _raise_conflict)
+            conflict_tool = make_test_tool("fixture", lambda: _raise_conflict({}))
+            conflict_spec = resolved_toolset([conflict_tool]).tool_specs["fixture"]
 
             with pytest.raises(RunConflictError):
-                await execute_governed_tool_call(
+                await run_governed_tool_call(
                     sessions=sessions,
                     run_id=run_conflict.id,
                     owner_id=run_conflict.owner_id,
                     lease_token=claimed.lease_token,
                     settings=AppSettings(),
-                    state={},
                     call=ToolCallPart(tool_name="fixture", args={}, tool_call_id="c-conflict"),
-                    tools_by_name={"fixture": conflict_tool},
-                    tool_specs={"fixture": conflict_tool.spec},
-                    allowed_names=frozenset({"fixture"}),
-                    deferred_tools={},
-                    managed_tool_names=frozenset(),
+                    args={},
+                    handler=_raise_conflict,
+                    spec=conflict_spec,
                     active_skill_allowed=None,
+                    managed_tool_names=frozenset(),
                     session_allowed_names=frozenset(),
                     approved_call_ids=set(),
                     tool_call_semaphore=asyncio.Semaphore(2),

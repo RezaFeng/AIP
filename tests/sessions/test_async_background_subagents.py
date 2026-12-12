@@ -30,10 +30,10 @@ from app.services.sessions.delegation import (
     set_max_parallel_subagents,
 )
 from app.services.tools.assembly import make_worker_tool_resolver
-from app.services.tools.execution import ToolFeedbackError
+from pydantic_ai import ModelRetry
 from app.services.tools.registry import ToolContext
-from tests.support.models import ResilientScriptedChatModel, ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text, seed_model
-from tests.support.v2 import TestUserSpec, v2_test_env
+from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text, invoke_tool
+from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
 _USERS = (
     TestUserSpec(id=1, username="bg-admin", role=UserRole.ADMIN),
@@ -94,8 +94,9 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
         )
 
         # 1. background=True 拒绝显式 shared 工作区
-        with pytest.raises(ToolFeedbackError, match="不允许显式指定 shared"):
-            await tool.invoke(
+        with pytest.raises(ModelRetry, match="不允许显式指定 shared"):
+            await invoke_tool(
+                tool,
                 del_ctx,
                 {
                     "background": True,
@@ -111,7 +112,8 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
             )
 
         # 2. background=True 强制 isolated 且立即返回，不中断主运行
-        dispatched_raw = await tool.invoke(
+        dispatched_raw = await invoke_tool(
+            tool,
             del_ctx,
             {
                 "background": True,
@@ -259,7 +261,7 @@ async def test_background_subagent_blackboard_sync_and_cross_turn_control(tmp_pa
 
         cancel_ctx = ToolContext(sessions=env.sessions, run_id=main2_id, owner_id=2, lease_token=main2_lease)
         cancel_tool = make_cancel_subagent_tool(cancel_ctx)
-        cancel_res = json.loads(await cancel_tool.invoke(cancel_ctx, {"run_id": bg_cancel_id}))
+        cancel_res = json.loads(await invoke_tool(cancel_tool, cancel_ctx, {"run_id": bg_cancel_id}))
         assert cancel_res["cancelled"] is True
         assert cancel_res["run_id"] == bg_cancel_id
 
@@ -652,7 +654,7 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
             assert finished_events and finished_events[-1].get("outcome", {}).get("type") == "success"
 
         # 3. 执行 main2：验证无缝愈合 main1 的未闭合快照（无 checkpoint_mismatch），且注入后台运行状态
-        model2 = ResilientScriptedChatModel(
+        model2 = ScriptedChatModel(
             responses=[ai_text("番茄工作法由 Francesco Cirillo 在 1980 年代末发明。")],
         )
         ran_main2 = await execute_text_run(
@@ -686,7 +688,7 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
         assert main3_resp.status_code == 201
         main3_id = main3_resp.json()["id"]
 
-        model3 = ResilientScriptedChatModel(
+        model3 = ScriptedChatModel(
             responses=[ai_text("已根据后台完成的番茄时钟产品规划整理出核心要点。")],
         )
         ran_main3 = await execute_text_run(

@@ -9,11 +9,13 @@ from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel
+from pydantic_ai import ModelRetry
 from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     TextPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -47,15 +49,15 @@ from app.services.skills.tool_source import SkillToolSource, format_available_sk
 from app.services.tools.approval import denied_in_run
 from app.services.tools.assembly import STATIC_DYNAMIC_TOOL_THRESHOLD
 from app.services.tools.builtin.task_list import build_task_list_spec
-from app.services.tools.execution import ToolFeedbackError
-from app.services.tools.registry import ToolContext, ToolResultPayload
+from app.services.tools.registry import ToolContext
 from tests.support.models import (
     ScriptedChatModel,
     ai_text,
     ai_tool_calls,
     extract_all_text,
     extract_tool_returns,
-    make_test_bound_tool,
+    invoke_tool,
+    make_test_tool,
     resolved_toolset,
     user_msg,
 )
@@ -153,7 +155,7 @@ def test_control_plane_task_list_runs_before_sibling_approval_interrupt(tmp_path
                     executed_writes.append(project_id)
                     return f"written:{project_id}"
 
-                write_tool = make_test_bound_tool(
+                write_tool = make_test_tool(
                     "mcp_write_record",
                     mcp_write_record,
                     description="写入外部记录",
@@ -162,7 +164,11 @@ def test_control_plane_task_list_runs_before_sibling_approval_interrupt(tmp_path
                     effect=ToolEffect.WRITE,
                     recovery=RecoveryPolicy.MANUAL,
                 )
-                return resolved_toolset([tl_tool, write_tool], interrupt_on={"mcp_write_record": True})
+                return resolved_toolset(
+                    [tl_tool, write_tool],
+                    tool_specs={tl_spec.name: tl_spec},
+                    interrupt_on={"mcp_write_record": True},
+                )
 
             model_turn1 = ScriptedChatModel(
                 responses=[
@@ -294,10 +300,10 @@ def test_tool_error_redacts_and_allows_self_correction_and_clean_branch_after_fa
             async def resolve_tools(_db, _active_run: AgentRun):
                 async def fetch_project(project_id: str) -> str:
                     if project_id == "bad":
-                        raise ToolFeedbackError("参数校验失败: project_id 必须以 p- 开头")
+                        raise ModelRetry("参数校验失败: project_id 必须以 p- 开头")
                     return f"project:{project_id}"
 
-                fetch_tool = make_test_bound_tool(
+                fetch_tool = make_test_tool(
                     "fetch_project",
                     fetch_project,
                     description="读取项目详情",
@@ -461,7 +467,7 @@ def test_parallel_action_tool_calls_overlap_and_preserve_order(tmp_path: Path) -
                         active_now -= 1
                         call_ends.append(time.perf_counter())
 
-                slow_tool = make_test_bound_tool(
+                slow_tool = make_test_tool(
                     "slow_query",
                     slow_query,
                     description="并发慢查询",
@@ -561,7 +567,7 @@ def test_open_source_prompt_structure_and_message_layer_injections() -> None:
     tail_text = extract_all_text([anchored[-1]])
     assert tail_text.count("<system-reminder>") == 2
     assert "mcp_erp_query" in tail_text
-    assert "tool_search" in tail_text
+    assert "search_tools" in tail_text
     assert "核对凭证" in tail_text
 
 
@@ -627,12 +633,12 @@ def test_unified_skill_tool_source_exposes_load_skill_without_read_file(tmp_path
                 assert load_spec.prompt_fragment and "mounted-skill" in load_spec.prompt_fragment
                 tctx = ToolContext(sessions, active_run.id, 1, active_run.lease_token, settings=settings)
                 load_tool = load_spec.factory(tctx)
-                mounted_out = await load_tool.invoke(tctx, {"skill": "mounted-skill"})
-                mounted_text = str(mounted_out.content if isinstance(mounted_out, ToolResultPayload) else mounted_out)
+                mounted_out = await invoke_tool(load_tool, tctx, {"skill": "mounted-skill"})
+                mounted_text = str(mounted_out.return_value if isinstance(mounted_out, ToolReturn) else mounted_out)
                 assert "# 挂载正文" in mounted_text
                 assert "name: mounted-skill" not in mounted_text
-                dynamic_out = await load_tool.invoke(tctx, {"skill": "discoverable-skill"})
-                dynamic_text = str(dynamic_out.content if isinstance(dynamic_out, ToolResultPayload) else dynamic_out)
+                dynamic_out = await invoke_tool(load_tool, tctx, {"skill": "discoverable-skill"})
+                dynamic_text = str(dynamic_out.return_value if isinstance(dynamic_out, ToolReturn) else dynamic_out)
                 assert "# 动态正文" in dynamic_text
             async with sessions() as db:
                 pinned = (await db.scalars(select(RunSkill).where(RunSkill.run_id == claimed.id))).all()
@@ -798,10 +804,10 @@ def test_doom_loop_detector_strike_one_recovers_and_strike_two_fails(tmp_path: P
             async def resolve_tools(_db, _active_run: AgentRun):
                 async def probe_tool(query: str, should_fail: bool = False) -> str:
                     if should_fail:
-                        raise ToolFeedbackError(f"failed:{query}")
+                        raise ModelRetry(f"failed:{query}")
                     return f"ok:{query}"
 
-                probe = make_test_bound_tool(
+                probe = make_test_tool(
                     "probe_tool",
                     probe_tool,
                     description="读取或触发受控错误",
@@ -962,7 +968,7 @@ def test_mid_flight_run_steering_api_and_model_node_injection(tmp_path: Path) ->
                         await enqueue_run_steering(sdb, active_run.id, 1, "第二条实时纠正：补充输出预算建议")
                     return "step-done"
 
-                step = make_test_bound_tool(
+                step = make_test_tool(
                     "step_tool",
                     step_tool,
                     description="中途步骤工具",
@@ -1062,9 +1068,9 @@ def test_doom_loop_output_hash_avoids_await_false_positive_and_detects_oscillati
 
                 return resolved_toolset(
                     [
-                        make_test_bound_tool("await_subagents", fake_await, args_model=_AwaitArgs),
-                        make_test_bound_tool("tool_a", tool_a, args_model=_KeyArgs),
-                        make_test_bound_tool("tool_b", tool_b, args_model=_KeyArgs),
+                        make_test_tool("await_subagents", fake_await, args_model=_AwaitArgs),
+                        make_test_tool("tool_a", tool_a, args_model=_KeyArgs),
+                        make_test_tool("tool_b", tool_b, args_model=_KeyArgs),
                     ]
                 )
 
@@ -1178,7 +1184,7 @@ def test_steering_survives_model_failure_and_acks_only_consumed_ids(tmp_path: Pa
                         mid_tool_observed.append([item["id"] for item in (row.pending_steering_messages or [])])
                     return "ok-step"
 
-                return resolved_toolset([make_test_bound_tool("noop_step", noop_step)])
+                return resolved_toolset([make_test_tool("noop_step", noop_step)])
 
             step_counter = {"n": 0}
 

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from cryptography.fernet import Fernet
-from app.services.tools.execution import ToolFeedbackError
+from pydantic_ai import ModelRetry
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -39,6 +39,7 @@ import app.services.runs.lifecycle as runs_lifecycle
 from app.services.sessions.delegation import _create_adhoc_subagent_run
 from app.services.tools.builtin.ask_user import AskUserToolSource
 from app.services.tools.registry import ToolContext, ToolSourceContext
+from tests.support.models import invoke_tool
 from tests.support.v2 import v2_test_env
 
 
@@ -472,7 +473,8 @@ async def test_chat_tool_create_webhook_hides_secret_and_wraps_errors(tmp_path: 
         tool = create_spec.factory(tool_ctx)
 
         # 1. 创建 Webhook 自动化：返回值绝不含明文密钥
-        raw_out = await tool.invoke(
+        raw_out = await invoke_tool(
+            tool,
             tool_ctx,
             {
                 "name": "对话建 Webhook",
@@ -487,9 +489,10 @@ async def test_chat_tool_create_webhook_hides_secret_and_wraps_errors(tmp_path: 
         assert "ypwh_" not in raw_out
         assert "webhook_notice" in parsed
 
-        # 2. 非法高频 Cron 转为 ToolFeedbackError 供模型自愈
-        with pytest.raises(ToolFeedbackError, match="间隔不能小于"):
-            await tool.invoke(
+        # 2. 非法高频 Cron 转为 ModelRetry 供模型自愈
+        with pytest.raises(ModelRetry, match="间隔不能小于"):
+            await invoke_tool(
+                tool,
                 tool_ctx,
                 {
                     "name": "非法高频",

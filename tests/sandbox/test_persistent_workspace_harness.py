@@ -31,9 +31,10 @@ from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.builtin.session_files import delete_session_file_tool, publish_workspace_file_tool
 from app.services.tools.builtin.workspace import glob_workspace_files_tool, read_workspace_file_tool, write_workspace_file_tool
-from app.services.tools.execution import ToolFeedbackError
+from pydantic_ai import ModelRetry
 from app.services.tools.registry import ToolContext
 from tests.support.artifacts import StaticCodeSandbox
+from tests.support.models import invoke_tool
 
 
 async def _setup_active_run(tmp_path: Path):
@@ -96,28 +97,28 @@ def test_workspace_tools_nested_append_and_zero_artifact_quota(tmp_path: Path) -
             globber = glob_workspace_files_tool(ctx)
 
             for bad_path in ("", "../escape.md", "/etc/passwd", ".yp-inputs.json", "a\\b.md"):
-                with pytest.raises(ToolFeedbackError):
-                    await writer.invoke(ctx, {"path": bad_path, "content": "x"})
+                with pytest.raises(ModelRetry):
+                    await invoke_tool(writer, ctx, {"path": bad_path, "content": "x"})
 
-            first = json.loads(await writer.invoke(ctx, {"path": "drafts/outline.md", "content": "# 第一章\n背景\n"}))
+            first = json.loads(await invoke_tool(writer, ctx, {"path": "drafts/outline.md", "content": "# 第一章\n背景\n"}))
             assert first["path"] == "drafts/outline.md"
             assert first["workspace_path"] == "/workspace/drafts/outline.md"
             assert first["mode"] == "overwrite"
 
             second = json.loads(
-                await writer.invoke(ctx, {"path": "drafts/outline.md", "content": "## 第二章\n制度\n", "append": True})
+                await invoke_tool(writer, ctx, {"path": "drafts/outline.md", "content": "## 第二章\n制度\n", "append": True})
             )
             assert second["mode"] == "append"
 
             for idx in range(9):
-                await writer.invoke(ctx, {"path": f"notes/part_{idx}.txt", "content": f"note-{idx}"})
+                await invoke_tool(writer, ctx, {"path": f"notes/part_{idx}.txt", "content": f"note-{idx}"})
 
-            read_back = json.loads(await reader.invoke(ctx, {"path": "drafts/outline.md", "start_line": 1, "max_lines": 50}))
+            read_back = json.loads(await invoke_tool(reader, ctx, {"path": "drafts/outline.md", "start_line": 1, "max_lines": 50}))
             assert read_back["content"] == "   1\t# 第一章\n   2\t背景\n   3\t## 第二章\n   4\t制度"
             assert read_back["total_lines"] == 4
             assert read_back["has_more"] is False
 
-            listed = json.loads(await globber.invoke(ctx, {}))
+            listed = json.loads(await invoke_tool(globber, ctx, {}))
             paths = {item["path"] for item in listed["files"]}
             assert "drafts/outline.md" in paths
             assert "notes/part_8.txt" in paths
@@ -150,15 +151,15 @@ def test_no_per_run_deliverable_cap_upload_limit_preserved_and_delete_pending(tm
             deleter = delete_session_file_tool(ctx)
 
             for idx in range(25):
-                await ws_writer.invoke(ctx, {"path": f"chapter_{idx}.md", "content": f"# 第 {idx} 章\n正文"})
-                batch_item = json.loads(await publisher.invoke(ctx, {"path": f"chapter_{idx}.md"}))
+                await invoke_tool(ws_writer, ctx, {"path": f"chapter_{idx}.md", "content": f"# 第 {idx} 章\n正文"})
+                batch_item = json.loads(await invoke_tool(publisher, ctx, {"path": f"chapter_{idx}.md"}))
                 assert batch_item["filename"] == f"chapter_{idx}.md"
 
-            await ws_writer.invoke(ctx, {"path": "summary.md", "content": "# 交付\n正文"})
-            created = json.loads(await publisher.invoke(ctx, {"path": "summary.md"}))
+            await invoke_tool(ws_writer, ctx, {"path": "summary.md", "content": "# 交付\n正文"})
+            created = json.loads(await invoke_tool(publisher, ctx, {"path": "summary.md"}))
             artifact_id = created["artifact_id"]
 
-            deleted = json.loads(await deleter.invoke(ctx, {"artifact_id": artifact_id}))
+            deleted = json.loads(await invoke_tool(deleter, ctx, {"artifact_id": artifact_id}))
             assert deleted["deleted"] is True
             assert deleted["artifact_id"] == artifact_id
 
@@ -166,8 +167,8 @@ def test_no_per_run_deliverable_cap_upload_limit_preserved_and_delete_pending(tm
                 remaining = await db.get(Artifact, artifact_id)
                 assert remaining is None
 
-            await ws_writer.invoke(ctx, {"path": "summary.md", "content": "# 重写"})
-            recreated = json.loads(await publisher.invoke(ctx, {"path": "summary.md"}))
+            await invoke_tool(ws_writer, ctx, {"path": "summary.md", "content": "# 重写"})
+            recreated = json.loads(await invoke_tool(publisher, ctx, {"path": "summary.md"}))
             assert recreated["artifact_id"] != artifact_id
         finally:
             await ctx.require_sandbox_manager().aclose()
@@ -250,23 +251,23 @@ def test_code_execution_workspace_changed_files_and_input_hydration(tmp_path: Pa
             tool_fn = code_execution_tool(provider_ctx)
             publisher = publish_workspace_file_tool(provider_ctx)
 
-            listed = json.loads(await globber.invoke(provider_ctx, {}))
+            listed = json.loads(await invoke_tool(globber, provider_ctx, {}))
             assert listed["files"] == []
             inst = next(iter(provider._instances.values()))
             assert [e.path for e in await inst.list_input_files()] == ["source.csv"]
 
-            res = json.loads(await tool_fn.invoke(provider_ctx, {"code": "make_chart()"}))
+            res = json.loads(await invoke_tool(tool_fn, provider_ctx, {"code": "make_chart()"}))
             assert res["exit_code"] == 0
             assert "figs/chart.png" in res["workspace_changed_files"]
             assert "artifacts" not in res
 
-            pub = json.loads(await publisher.invoke(provider_ctx, {"path": "figs/chart.png"}))
+            pub = json.loads(await invoke_tool(publisher, provider_ctx, {"path": "figs/chart.png"}))
             assert pub["filename"] == "chart.png"
 
             async with sessions.begin() as db:
                 art = await db.get(Artifact, "u-upload-1")
                 art.state = "deleted"
-            res2 = json.loads(await tool_fn.invoke(provider_ctx, {"code": "pass"}))
+            res2 = json.loads(await invoke_tool(tool_fn, provider_ctx, {"code": "pass"}))
             assert res2["exit_code"] == 0
             assert res2["mounted_inputs"] == []
             assert await inst.list_input_files() == []
@@ -363,12 +364,6 @@ def test_context_compaction_active_when_context_window_none_and_folds_old_tool_c
                 request_input_budget=run_cfg.request_input_budget(),
                 compaction_input_budget=run_cfg.compaction_input_budget(),
                 compaction_trigger_tokens=run_cfg.compaction_summarization_limits()[0],
-                sessions=sessions,
-                run_id=claimed.id,
-                all_tools=(),
-                deferred_tools={},
-                tool_specs={},
-                allowed_names=frozenset(),
                 summarizer=None,
             )
             first_ai = next(m for m in prepared.messages if isinstance(m, ModelResponse))

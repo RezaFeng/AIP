@@ -33,6 +33,7 @@ from app.services.tools.builtin.code_execution import bash_execution_tool, code_
 from app.services.tools.builtin.session_files import publish_workspace_file_tool
 from app.services.tools.builtin.workspace import glob_workspace_files_tool, read_workspace_file_tool, write_workspace_file_tool
 from app.services.tools.registry import ToolContext
+from tests.support.models import invoke_tool
 from tests.support.paths import REPO_ROOT
 
 
@@ -262,11 +263,11 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
             bash_tool = bash_execution_tool(ctx1)
             pub_tool1 = publish_workspace_file_tool(ctx1)
 
-            w_res = json.loads(await ws_write.invoke(ctx1, {"path": "drafts/outline.md", "content": "# 大纲\n第一编\n"}))
+            w_res = json.loads(await invoke_tool(ws_write, ctx1, {"path": "drafts/outline.md", "content": "# 大纲\n第一编\n"}))
             assert w_res["path"] == "drafts/outline.md"
 
             py1 = json.loads(
-                await py_tool.invoke(
+                await invoke_tool(py_tool, 
                     ctx1,
                     {"code": "shared_counter = 99\nwrite_ws('figs/a.txt', 'plot-data')\nprint('PY1_OK')"},
                 )
@@ -275,12 +276,12 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
             assert "PY1_OK" in py1["stdout"]
 
             b1 = json.loads(
-                await bash_tool.invoke(ctx1, {"command": "WRITE_WS:notes/bash.txt:from-bash"})
+                await invoke_tool(bash_tool, ctx1, {"command": "WRITE_WS:notes/bash.txt:from-bash"})
             )
             assert b1["exit_code"] == 0
             assert "notes/bash.txt" in b1["workspace_changed_files"]
             pub1 = json.loads(
-                await pub_tool1.invoke(ctx1, {"path": "notes/bash.txt", "filename": "bash_deliverable.txt"})
+                await invoke_tool(pub_tool1, ctx1, {"path": "notes/bash.txt", "filename": "bash_deliverable.txt"})
             )
             assert pub1["filename"] == "bash_deliverable.txt"
 
@@ -302,7 +303,7 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
             py_tool2 = code_execution_tool(ctx2)
             pub_tool2 = publish_workspace_file_tool(ctx2)
             py2 = json.loads(
-                await py_tool2.invoke(
+                await invoke_tool(py_tool2, 
                     ctx2,
                     {"code": "print(shared_counter, read_ws('notes/bash.txt'))\nwrite_ws('turn2.txt', 'turn2-ok')"},
                 )
@@ -310,7 +311,7 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
             assert py2["exit_code"] == 0
             assert "99 from-bash" in py2["stdout"]
             assert "turn2.txt" in py2["workspace_changed_files"]
-            pub2 = json.loads(await pub_tool2.invoke(ctx2, {"path": "turn2.txt"}))
+            pub2 = json.loads(await invoke_tool(pub_tool2, ctx2, {"path": "turn2.txt"}))
             assert pub2["filename"] == "turn2.txt"
             assert len(backend.created_ids) == 1
 
@@ -345,11 +346,11 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
             ws_glob3 = glob_workspace_files_tool(ctx3)
             bash_tool3 = bash_execution_tool(ctx3)
 
-            read_back = json.loads(await ws_read3.invoke(ctx3, {"path": "drafts/outline.md"}))
+            read_back = json.loads(await invoke_tool(ws_read3, ctx3, {"path": "drafts/outline.md"}))
             assert read_back["content"] == "   1\t# 大纲\n   2\t第一编"
-            listed = json.loads(await ws_glob3.invoke(ctx3, {}))
+            listed = json.loads(await invoke_tool(ws_glob3, ctx3, {}))
             assert {item["path"] for item in listed["files"]} >= {"drafts/outline.md", "figs/a.txt", "notes/bash.txt"}
-            b3 = json.loads(await bash_tool3.invoke(ctx3, {"command": "CAT:notes/bash.txt"}))
+            b3 = json.loads(await invoke_tool(bash_tool3, ctx3, {"command": "CAT:notes/bash.txt"}))
             assert b3["stdout"] == "from-bash"
             assert len(backend.created_ids) == 2
 

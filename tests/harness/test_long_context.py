@@ -29,7 +29,7 @@ from tests.support.models import (
     ai_text,
     ai_tool_calls,
     extract_all_text,
-    make_test_bound_tool,
+    make_test_tool,
     resolved_toolset,
 )
 
@@ -105,7 +105,7 @@ def test_tool_history_summary_respects_checkpoint_boundary(tmp_path: Path, failu
             tool_invocations += 1
             return facts + ("补充条款：按期交付。" * 45 if failure_after_tool else "")
 
-        brief_tool = make_test_bound_tool("read_project_brief", read_project_brief, description="读取当前测试会话的采购项目简报。")
+        brief_tool = make_test_tool("read_project_brief", read_project_brief, description="读取当前测试会话的采购项目简报。")
 
         async def resolve_tools(_db, _run):
             """仅为当前运行提供受控的只读简报工具。"""
@@ -657,7 +657,7 @@ def test_live_ollama_tool_history_survives_summary(tmp_path: Path) -> None:
             tool_reads += 1
             return "采购项目 XINGHE-27，预算 CNY 180000，交付日期 2026-12-15，负责人 Lin Qing。"
 
-        brief_tool = make_test_bound_tool("read_project_brief", read_project_brief, description="读取星河项目采购简报中的已确认事实。")
+        brief_tool = make_test_tool("read_project_brief", read_project_brief, description="读取星河项目采购简报中的已确认事实。")
 
         async def resolve_tools(_db, _run):
             """首轮开放简报读取，后续轮次只使用已保存的历史上下文。"""
@@ -763,46 +763,33 @@ def test_complete_request_budget_reserves_output_and_counts_system_and_tools() -
             """校验施工方案。"""
             return text
 
-        review_tool = make_test_bound_tool("review_plan", review_plan, description="校验施工方案。", args_model=_ReviewPlanArgs)
-
-        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        try:
-            async with engine.begin() as conn:
-                await conn.run_sync(Base.metadata.create_all)
-            config = RuntimeRunConfig(
-                run_id="budget-run",
-                owner_id=1,
-                thread_id="budget-thread",
-                model_id=1,
-                tool_names=("review_plan",),
-                context_window=8192,
-                max_output_tokens=5120,
+        review_tool = make_test_tool("review_plan", review_plan, description="校验施工方案。", args_model=_ReviewPlanArgs)
+        config = RuntimeRunConfig(
+            run_id="budget-run",
+            owner_id=1,
+            thread_id="budget-thread",
+            model_id=1,
+            tool_names=("review_plan",),
+            context_window=8192,
+            max_output_tokens=5120,
+        )
+        request_budget = config.request_input_budget()
+        assert request_budget is not None
+        messages = [ModelRequest(parts=[UserPromptPart(content="施工参数。" * 100)])]
+        system_text = "审查规则。" * 600
+        assert count_context_tokens(messages) < request_budget
+        assert count_context_tokens([ModelRequest(parts=[SystemPromptPart(content=system_text)]), *messages], tools=[review_tool]) > request_budget
+        with pytest.raises((ProviderContextOverflowError, ModelContextWindowExceededError)):
+            await prepare_step_context(
+                {"messages": messages},
+                system_prompt_text=system_text,
+                context_window=config.context_window,
+                max_output_tokens=config.max_output_tokens,
+                request_input_budget=request_budget,
+                compaction_input_budget=config.compaction_input_budget(),
+                compaction_trigger_tokens=100000,
+                visible_tools=[review_tool],
+                summarizer=None,
             )
-            request_budget = config.request_input_budget()
-            assert request_budget is not None
-            messages = [ModelRequest(parts=[UserPromptPart(content="施工参数。" * 100)])]
-            system_text = "审查规则。" * 600
-            assert count_context_tokens(messages) < request_budget
-            assert count_context_tokens([ModelRequest(parts=[SystemPromptPart(content=system_text)]), *messages], tools=[review_tool]) > request_budget
-            with pytest.raises((ProviderContextOverflowError, ModelContextWindowExceededError)):
-                await prepare_step_context(
-                    {"messages": messages},
-                    system_prompt_text=system_text,
-                    context_window=config.context_window,
-                    max_output_tokens=config.max_output_tokens,
-                    request_input_budget=request_budget,
-                    compaction_input_budget=config.compaction_input_budget(),
-                    compaction_trigger_tokens=100000,
-                    sessions=sessions,
-                    run_id=config.run_id,
-                    all_tools=[review_tool],
-                    deferred_tools={},
-                    tool_specs={},
-                    allowed_names=frozenset({"review_plan"}),
-                    summarizer=None,
-                )
-        finally:
-            await engine.dispose()
 
     asyncio.run(exercise())

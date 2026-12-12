@@ -7,6 +7,7 @@ import json
 import httpx
 import pytest
 from pydantic_ai.direct import model_request, model_request_stream
+from pydantic_ai.exceptions import ModelContextWindowExceededError, ModelHTTPError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelRequest,
@@ -32,12 +33,11 @@ from app.services.providers.dialects import (
     ProviderStatusError,
     ProviderTimeoutError,
     StreamingThinkParser,
-    apply_reasoning_history_policy,
     build_thinking_payload,
     is_model_context_overflow,
     public_reasoning_text,
     resolve_dialect,
-    split_inline_think_tags,
+    strip_thinking_for_policy,
 )
 from app.services.providers.gateway import ModelTarget, build_chat_model, reported_detailed_usage
 from app.services.providers.resilience import reset_resilience_state
@@ -123,33 +123,8 @@ def test_streaming_think_parser_cross_chunk_and_explicit_prefill() -> None:
     assert c_def + fc3 == "普通文本</think>继续"
     assert r_def + fr3 == ""
 
-    # 非流式完整文本仍自动识别仅含 </think> 的预填思考模板
-    clean, reasoning = split_inline_think_tags("<think>先分析</think>\n最终结论")
-    assert clean == "最终结论"
-    assert reasoning == "先分析"
-
-    clean_close, reasoning_close = split_inline_think_tags("先分析过程</think>最终结论")
-    assert clean_close == "最终结论"
-    assert reasoning_close == "先分析过程"
-
 
 def test_reasoning_history_policy_and_sanitize_messages_preserves_in_turn() -> None:
-    history = [
-        {"role": "user", "content": "第一轮问题"},
-        {"role": "assistant", "content": "第一轮回答", "reasoning_content": "第一轮旧思考"},
-        {"role": "user", "content": "第二轮问题"},
-        {"role": "assistant", "content": None, "reasoning_content": "第二轮轮内思考", "tool_calls": [{"id": "c1"}]},
-        {"role": "tool", "tool_call_id": "c1", "content": "工具结果"},
-    ]
-    cleaned = apply_reasoning_history_policy(history, "keep_in_turn_strip_cross_turn")
-    assert "reasoning_content" not in cleaned[1]
-    assert cleaned[3]["reasoning_content"] == "第二轮轮内思考"
-
-    stripped_all = apply_reasoning_history_policy(history, "strip_all")
-    assert "reasoning_content" not in stripped_all[1]
-    assert "reasoning_content" not in stripped_all[3]
-
-    # context.sanitize_messages_for_model 必须保留本轮 UserPromptPart 之后的 ThinkingPart 与 thought_signature，剥离前轮及私密 signature
     messages = [
         ModelRequest(parts=[UserPromptPart(content="第一轮")]),
         ModelResponse(
@@ -166,6 +141,15 @@ def test_reasoning_history_policy_and_sanitize_messages_preserves_in_turn() -> N
         ),
         ModelRequest(parts=[ToolReturnPart(tool_name="lookup", content="ok", tool_call_id="tc1")]),
     ]
+    cleaned = strip_thinking_for_policy(messages, "keep_in_turn_strip_cross_turn")
+    assert not any(isinstance(p, ThinkingPart) for p in cleaned[1].parts)
+    assert [p.content for p in cleaned[3].parts if isinstance(p, ThinkingPart)] == ["轮内推理保留"]
+
+    stripped_all = strip_thinking_for_policy(messages, "strip_all")
+    assert not any(isinstance(p, ThinkingPart) for p in stripped_all[1].parts)
+    assert not any(isinstance(p, ThinkingPart) for p in stripped_all[3].parts)
+
+    # context.sanitize_messages_for_model 必须保留本轮 UserPromptPart 之后的 ThinkingPart 与 thought_signature，剥离前轮及私密 signature
     sanitized = sanitize_messages_for_model(messages)
     assert not any(isinstance(p, ThinkingPart) for p in sanitized[1].parts)
     assert "thought_signature" not in (sanitized[1].provider_details or {})
@@ -309,11 +293,18 @@ def test_openai_chat_streams_clean_chunks_and_multimodal_tool_message(monkeypatc
         assert captured_payloads[1]["prompt_cache_key"] == "sess-cache"
         assert "reasoning_content" not in sent["messages"][1]
         assert sent["messages"][3]["reasoning_content"] == "轮内应保留"
-        # ToolMessage 多模态内容保留结构化 list（未 json.dumps）
+        # 原生 OpenAIChatModel 按 Chat Completions 规范将 ToolReturn 中的图片通过后续 user image_url 消息透传
         tool_msg = sent["messages"][4]
-        assert isinstance(tool_msg["content"], list)
-        assert tool_msg["content"][0] == {"type": "text", "text": "截图如下"}
-        assert tool_msg["content"][1] == {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUFB"}}
+        assert tool_msg["role"] == "tool"
+        assert "截图如下" in str(tool_msg["content"])
+        followup_user = sent["messages"][5]
+        assert followup_user["role"] == "user"
+        assert any(
+            isinstance(part, dict)
+            and part.get("type") == "image_url"
+            and part["image_url"]["url"] == "data:image/png;base64,QUFB"
+            for part in followup_user["content"]
+        )
 
     asyncio.run(scenario())
 
@@ -445,10 +436,10 @@ def test_gateway_chat_model_maps_400_and_midstream_error_packets(monkeypatch: py
         )
         model = ModelCatalog(id=102, provider_id=12, external_id="Qwen3-32B", display_name="Qwen3", status=1, is_deleted=0)
         chat = build_chat_model(model, provider)
-        with pytest.raises(ProviderContextOverflowError):
+        with pytest.raises((ProviderContextOverflowError, ModelContextWindowExceededError)):
             await model_request(chat, [user_msg("too long")])
 
-        with pytest.raises(ProviderStatusError):
+        with pytest.raises((ProviderStatusError, ModelHTTPError)):
             async with model_request_stream(chat, [user_msg("mid-stream error")]) as stream:
                 async for _ in stream:
                     pass
@@ -501,5 +492,87 @@ def test_stream_idle_timeout_uses_phase_stream_idle(monkeypatch: pytest.MonkeyPa
         assert seen == ["first"]
         assert exc_info.value.phase == "stream_idle"
         await mock_client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_gateway_delegates_native_openai_initial_in_think_and_no_stream_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证原生 OpenAIChatModel 委托支持 initial_in_think 预填思考流与 supports_stream_usage=False 省略 stream_options。"""
+
+    async def scenario() -> None:
+        reset_resilience_state()
+        captured_bodies: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured_bodies.append(json.loads(request.content.decode("utf-8")))
+            sse = (
+                'data: {"id":"c-think","choices":[{"delta":{"content":"预填思考片段"}}]}\n\n'
+                'data: {"id":"c-think","choices":[{"delta":{"content":"</think>正文回答"},"finish_reason":"stop"}]}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(get_provider_client_pool(), "get_client", lambda _profile: mock_client)
+
+        provider = ProviderConnection(
+            id=21, name="vllm-prefill", name_key="vllm-prefill", kind=ProviderKind.OPENAI_CHAT,
+            base_url="http://10.0.0.21:8000/v1", auth_type="none", status=1, is_deleted=0,
+        )
+        model = ModelCatalog(
+            id=201, provider_id=21, external_id="DeepSeek-R1", display_name="DeepSeek R1",
+            dialect_config={"initial_in_think": True, "supports_stream_usage": False}, status=1, is_deleted=0,
+        )
+        chat = build_chat_model(model, provider)
+        async with model_request_stream(chat, [user_msg("思考测试")]) as stream:
+            _ = [ev async for ev in stream]
+            resp = stream.get()
+        await mock_client.aclose()
+
+        assert resp.text == "正文回答"
+        assert public_reasoning_text(resp) == "预填思考片段"
+        assert "stream_options" not in captured_bodies[0]
+
+    asyncio.run(scenario())
+
+
+def test_probe_structured_output_uses_native_agent_with_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 probe.py 的 STRUCTURED_OUTPUT 探活通过原生 pydantic_ai.Agent + AgentRetries(output=1) 自动纠偏重试。"""
+    from app.core.enums.model import ModelCapability
+    from app.services.providers.probe import probe_capability
+
+    async def scenario() -> None:
+        reset_resilience_state()
+        call_no = 0
+        seen_response_formats: list[object] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal call_no
+            call_no += 1
+            body = json.loads(request.content.decode("utf-8"))
+            seen_response_formats.append(body.get("response_format"))
+            content = "not-valid-json" if call_no == 1 else json.dumps({"value": "ping"})
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"probe-{call_no}",
+                    "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18},
+                },
+            )
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(get_provider_client_pool(), "get_client", lambda _profile: mock_client)
+
+        target = ModelTarget(
+            model_id=202, provider_id=22, provider_kind=ProviderKind.OPENAI_CHAT,
+            base_url="http://10.0.0.22:8000/v1", external_id="Qwen3-32B", auth_type="none",
+        )
+        out = await probe_capability(None, None, ModelCapability.STRUCTURED_OUTPUT, target=target)
+        await mock_client.aclose()
+
+        assert out.available is True, out.failure
+        assert call_no == 2
+        assert seen_response_formats[0] is not None
 
     asyncio.run(scenario())

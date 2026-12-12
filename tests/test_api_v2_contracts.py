@@ -8,8 +8,8 @@ import pytest
 
 from app.core.enums.common import UserRole
 from app.services.agents.prompt_history import claim_and_execute_next_evaluation
-from tests.support.models import ScriptedChatModel, ai_text, seed_model
-from tests.support.v2 import TestUserSpec, v2_test_env
+from tests.support.models import ScriptedChatModel, ai_text
+from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
 _V2_CONTRACT_USERS = (
     TestUserSpec(id=1, username="v2-admin", role=UserRole.ADMIN),

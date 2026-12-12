@@ -18,7 +18,7 @@ from app.services.sessions.delegation import DelegationToolSource
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.registry import ToolSourceContext
 from tests.support.ag_ui import environment, submit_agent_run
-from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text
+from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text, invoke_tool
 
 pytestmark = pytest.mark.slow
 
@@ -588,10 +588,10 @@ def test_discover_agents_weighted_and_explicit_only_delegation(tmp_path: Path) -
             discover_ctx = ToolContext(sessions=sessions, run_id=run_id, owner_id=1, lease_token="t-1")
             discover_tool = by_name["discover_agents"].factory(discover_ctx)
             # 多词非连续查询
-            matched = json.loads(await discover_tool.invoke(discover_ctx, {"query": "GDPR 传输"}))
+            matched = json.loads(await invoke_tool(discover_tool, discover_ctx, {"query": "GDPR 传输"}))
             assert any(m["agent_id"] == explicit_id for m in matched["matches"])
             # 确认 non_goals 不产生正面命中
-            non_goal = json.loads(await discover_tool.invoke(discover_ctx, {"query": "前端样式调试"}))
+            non_goal = json.loads(await invoke_tool(discover_tool, discover_ctx, {"query": "前端样式调试"}))
             assert all(m["agent_id"] != explicit_id for m in non_goal["matches"])
 
             # 使用 delegate_to_agent 真实调用被发现的 explicit_only 智能体 -> allowed_ids 允许，挂起于 DELEGATION

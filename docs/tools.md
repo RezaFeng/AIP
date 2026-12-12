@@ -52,7 +52,7 @@ Tool 与 MCP 连接的 HTTP 接口及校验 Schema 以 [app/api/v2/tools.py](../
 
 ## MCP 工具搜索与按需 Schema
 
-当授权动态工具超过 `20` 时，自动切换为延迟按需加载：通过内存态 `tool_search`（[app/services/tools/tool_search.py](../app/services/tools/tool_search.py)）按需检索并持久化已加载名称至 `HarnessState["mcp_tool_selection"]`。搜索仅在当前 Run 已固定且获授权的工具集合内检索，不扩权也不触发实际调用。
+当授权动态工具超过 `20` 时，自动切换为延迟按需加载（`defer_loading=True`）：通过原生 `pydantic_ai.capabilities.ToolSearch`（`search_tools`）与自定义 CJK 检索策略（[app/services/tools/assembly.py](../app/services/tools/assembly.py) 中的 `make_cjk_tool_search`）按需检索并在消息历史中持久化发现记录。搜索仅在当前 Run 已固定且获授权的工具集合内检索，不扩权也不触发实际调用。
 
 ## Tool 治理与兼容边界
 

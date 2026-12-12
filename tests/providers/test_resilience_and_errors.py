@@ -8,6 +8,7 @@ import time
 import httpx
 import pytest
 from pydantic_ai.direct import model_request, model_request_stream
+from pydantic_ai.exceptions import ModelContextWindowExceededError, ModelHTTPError, ModelTimeoutError
 from pydantic_ai.messages import ModelResponse, PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta
 from pydantic_ai.usage import RequestUsage
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -231,7 +232,7 @@ def test_runtime_fallback_chain_failover_cooldown_skip_and_context_window(monkey
                 _target(306, 36, "http://10.0.0.4/v1", context_window=32768),
             ],
         )
-        with pytest.raises(ProviderContextOverflowError):
+        with pytest.raises((ProviderContextOverflowError, ModelContextWindowExceededError)):
             await model_request(overflow_chat_same, [user_msg("still too long")])
 
         await mock_client.aclose()
@@ -267,7 +268,7 @@ def test_no_failover_after_first_stream_chunk_emitted(monkeypatch: pytest.Monkey
         )
 
         chunks: list[str] = []
-        with pytest.raises(ProviderTimeoutError):
+        with pytest.raises((ProviderTimeoutError, ModelTimeoutError)):
             async with model_request_stream(chat, [user_msg("hi")]) as stream:
                 async for event in stream:
                     if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart) and event.part.content:
@@ -372,7 +373,7 @@ def test_strict_4xx_failover_401_403_404_cooldown_and_no_double_retry(tmp_path, 
             prov,
             targets=[_target(501, 51, "http://10.0.1.1/v1"), _target(504, 54, "http://10.0.1.4/v1")],
         )
-        with pytest.raises(ProviderStatusError) as exc_400:
+        with pytest.raises((ProviderStatusError, ModelHTTPError)) as exc_400:
             await model_request(bad_req_chat, [user_msg("bad")])
         assert exc_400.value.status_code == 400
         assert calls == ["http://10.0.1.1/v1/chat/completions"]
@@ -401,7 +402,7 @@ def test_strict_4xx_failover_401_403_404_cooldown_and_no_double_retry(tmp_path, 
             prov,
             targets=[_target(503, 53, "http://10.0.1.3/v1"), _target(505, 55, "http://10.0.1.3/v1")],
         )
-        with pytest.raises(ProviderStatusError):
+        with pytest.raises((ProviderStatusError, ModelHTTPError)):
             await invoke_with_provider_retry(
                 lambda _mark: model_request(chain_all_fail, [user_msg("double-retry-check")]),
                 sessions,

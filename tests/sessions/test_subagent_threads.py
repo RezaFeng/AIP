@@ -31,8 +31,8 @@ from app.services.tools.execution import (
 )
 from app.services.tools.registry import ToolContext
 from tests.support.ag_ui import validate_frames
-from tests.support.models import ResilientScriptedChatModel, ai_text, extract_all_text, seed_model
-from tests.support.v2 import TestUserSpec, v2_test_env
+from tests.support.models import ScriptedChatModel, ai_text, extract_all_text, invoke_tool
+from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
 _USERS = (
     TestUserSpec(id=1, username="sub-admin", role=UserRole.ADMIN),
@@ -356,7 +356,7 @@ async def test_user_direct_subagent_run_validation_idempotency_and_checkpoint_me
             child1_id = child1.id
 
         # 先真实执行子代理第 1 轮，写入单库步骤快照记忆
-        turn1_model = ResilientScriptedChatModel(
+        turn1_model = ScriptedChatModel(
             responses=[ai_text("已核查违约金上限 20%。")],
         )
         ran1 = await execute_text_run(env.sessions, child1_id, turn1_model)
@@ -409,7 +409,7 @@ async def test_user_direct_subagent_run_validation_idempotency_and_checkpoint_me
         assert busy_sub.status_code == 409
 
         # 真实执行子代理第 2 轮，确认完整继承第 1 轮对话记忆
-        turn2_model = ResilientScriptedChatModel(
+        turn2_model = ScriptedChatModel(
             responses=[ai_text("第 12 条约定了上海国际经济贸易仲裁委员会。")],
         )
         ran2 = await execute_text_run(env.sessions, direct_run["id"], turn2_model)
@@ -483,10 +483,11 @@ async def test_cross_turn_lead_send_message_and_read_delivery(tmp_path: Path) ->
         read_delivery = make_read_delivery_tool(tool_ctx)
         send_message = make_send_message_to_subagent_tool(tool_ctx)
 
-        delivered = await read_delivery.invoke(tool_ctx, {"run_id": child1_id})
+        delivered = await invoke_tool(read_delivery, tool_ctx, {"run_id": child1_id})
         assert "初版审计结论：发现 2 处异常。" in str(delivered)
 
-        follow_up_raw = await send_message.invoke(
+        follow_up_raw = await invoke_tool(
+            send_message,
             tool_ctx,
             {"thread_id": shared_thread_id, "message": "请进一步核查第 2 处异常的凭证", "wait": False},
         )
@@ -617,7 +618,7 @@ async def test_lead_run_auto_receives_session_subagent_context(tmp_path: Path) -
         assert main2_resp.status_code == 201
         main2_id = main2_resp.json()["id"]
 
-        lead_model = ResilientScriptedChatModel(
+        lead_model = ScriptedChatModel(
             responses=[ai_text("已结合法务专员最新修订结论完成汇总。")],
         )
         ran_main2 = await execute_text_run(env.sessions, main2_id, lead_model)

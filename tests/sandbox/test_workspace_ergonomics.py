@@ -21,6 +21,7 @@ from app.services.sandbox.grep_kernel import (
     normalize_skill_relpath,
     normalize_workspace_relpath,
 )
+from tests.support.models import invoke_tool
 
 
 def test_normalize_workspace_relpath_handles_prefix_root_and_rejects_escapes() -> None:
@@ -271,7 +272,7 @@ def test_read_workspace_file_line_numbers_truncation_empty_and_binary_guard(tmp_
         read_workspace_file_tool,
         write_workspace_file_tool,
     )
-    from app.services.tools.execution import ToolFeedbackError
+    from pydantic_ai import ModelRetry
 
     async def scenario() -> None:
         engine, sessions, claimed, ctx, settings, manager = await _create_workspace_run_env(tmp_path)
@@ -280,7 +281,7 @@ def test_read_workspace_file_line_numbers_truncation_empty_and_binary_guard(tmp_
             reader = read_workspace_file_tool(ctx)
 
             w_res = json.loads(
-                await writer.invoke(
+                await invoke_tool(writer, 
                     ctx,
                     {"path": "/workspace/notes/sample.txt", "content": "alpha\nbeta\ngamma\ndelta\nepsilon\n"},
                 )
@@ -288,7 +289,7 @@ def test_read_workspace_file_line_numbers_truncation_empty_and_binary_guard(tmp_
             assert w_res["path"] == "notes/sample.txt"
             assert w_res["total_lines"] == 5
 
-            page1 = json.loads(await reader.invoke(ctx, {"path": "notes/sample.txt", "start_line": 2, "max_lines": 2}))
+            page1 = json.loads(await invoke_tool(reader, ctx, {"path": "notes/sample.txt", "start_line": 2, "max_lines": 2}))
             assert page1["total_lines"] == 5
             assert page1["start_line"] == 2
             assert page1["end_line"] == 3
@@ -297,14 +298,14 @@ def test_read_workspace_file_line_numbers_truncation_empty_and_binary_guard(tmp_
             assert page1["content"] == "   2\tbeta\n   3\tgamma"
 
             long_line = "X" * 2500
-            await writer.invoke(ctx, {"path": "notes/minified.json", "content": f"{long_line}\nsecond\n"})
-            mini = json.loads(await reader.invoke(ctx, {"path": "notes/minified.json"}))
+            await invoke_tool(writer, ctx, {"path": "notes/minified.json", "content": f"{long_line}\nsecond\n"})
+            mini = json.loads(await invoke_tool(reader, ctx, {"path": "notes/minified.json"}))
             assert "单行超长已截断，原长 2500 字符" in mini["content"]
             assert "   2\tsecond" in mini["content"]
 
             big_lines = "\n".join(f"line-{idx:03d}-" + ("A" * 480) for idx in range(1, 201)) + "\n"
-            await writer.invoke(ctx, {"path": "notes/budget.txt", "content": big_lines})
-            budget_page = json.loads(await reader.invoke(ctx, {"path": "notes/budget.txt", "start_line": 1, "max_lines": 200}))
+            await invoke_tool(writer, ctx, {"path": "notes/budget.txt", "content": big_lines})
+            budget_page = json.loads(await invoke_tool(reader, ctx, {"path": "notes/budget.txt", "start_line": 1, "max_lines": 200}))
             assert budget_page["has_more"] is True
             assert budget_page["end_line"] < 200
             assert budget_page["next_start_line"] == budget_page["end_line"] + 1
@@ -312,19 +313,19 @@ def test_read_workspace_file_line_numbers_truncation_empty_and_binary_guard(tmp_
 
             handle = await manager.acquire_for_run(sessions, claimed, settings)
             await handle.instance.write_file("notes/empty.txt", b"")
-            empty_res = json.loads(await reader.invoke(ctx, {"path": "notes/empty.txt"}))
+            empty_res = json.loads(await invoke_tool(reader, ctx, {"path": "notes/empty.txt"}))
             assert empty_res["total_lines"] == 0
             assert empty_res["end_line"] == 0
             assert empty_res["has_more"] is False
             assert empty_res["next_start_line"] is None
             assert empty_res["content"] == ""
 
-            with pytest.raises(ToolFeedbackError, match="5"):
-                await reader.invoke(ctx, {"path": "notes/sample.txt", "start_line": 10, "max_lines": 10})
+            with pytest.raises(ModelRetry, match="5"):
+                await invoke_tool(reader, ctx, {"path": "notes/sample.txt", "start_line": 10, "max_lines": 10})
 
             await handle.instance.write_file("reports/demo.docx", b"PK\x03\x04binary-docx")
-            with pytest.raises(ToolFeedbackError, match="execute_python"):
-                await reader.invoke(ctx, {"path": "reports/demo.docx"})
+            with pytest.raises(ModelRetry, match="execute_python"):
+                await invoke_tool(reader, ctx, {"path": "reports/demo.docx"})
         finally:
             await manager.aclose()
             await engine.dispose()
@@ -335,7 +336,7 @@ def test_read_workspace_file_line_numbers_truncation_empty_and_binary_guard(tmp_
 @pytest.mark.slow
 def test_edit_workspace_file_crlf_preservation_line_prefix_hint_and_preview(tmp_path: Path) -> None:
     from app.services.tools.builtin.workspace import edit_workspace_file_tool
-    from app.services.tools.execution import ToolFeedbackError
+    from pydantic_ai import ModelRetry
 
     async def scenario() -> None:
         engine, sessions, claimed, ctx, settings, manager = await _create_workspace_run_env(tmp_path)
@@ -346,8 +347,8 @@ def test_edit_workspace_file_crlf_preservation_line_prefix_hint_and_preview(tmp_
 
             editor = edit_workspace_file_tool(ctx)
 
-            with pytest.raises(ToolFeedbackError, match="行号前缀"):
-                await editor.invoke(
+            with pytest.raises(ModelRetry, match="行号前缀"):
+                await invoke_tool(editor, 
                     ctx,
                     {
                         "path": "scripts/app.py",
@@ -358,7 +359,7 @@ def test_edit_workspace_file_crlf_preservation_line_prefix_hint_and_preview(tmp_
             assert await handle.instance.read_file("scripts/app.py") == raw_crlf
 
             edited = json.loads(
-                await editor.invoke(
+                await invoke_tool(editor, 
                     ctx,
                     {
                         "path": "/workspace/scripts/app.py",
@@ -389,7 +390,7 @@ def test_glob_and_grep_workspace_files_tools_including_mtime_order_and_skills(tm
         read_workspace_file_tool,
         write_workspace_file_tool,
     )
-    from app.services.tools.execution import ToolFeedbackError
+    from pydantic_ai import ModelRetry
 
     async def scenario() -> None:
         engine, sessions, claimed, ctx, settings, manager = await _create_workspace_run_env(tmp_path)
@@ -399,10 +400,10 @@ def test_glob_and_grep_workspace_files_tools_including_mtime_order_and_skills(tm
             globber = glob_workspace_files_tool(ctx)
             grepper = grep_workspace_files_tool(ctx)
 
-            await writer.invoke(ctx, {"path": "drafts/older.md", "content": "# 旧稿\n关键字：Alpha\n"})
-            with pytest.raises(ToolFeedbackError, match="只读"):
-                await writer.invoke(ctx, {"path": "/skills/demo/references/spec.md", "content": "# 禁止改写\n"})
-            await writer.invoke(ctx, {"path": "drafts/newer.py", "content": "VALUE = 'Alpha'\n"})
+            await invoke_tool(writer, ctx, {"path": "drafts/older.md", "content": "# 旧稿\n关键字：Alpha\n"})
+            with pytest.raises(ModelRetry, match="只读"):
+                await invoke_tool(writer, ctx, {"path": "/skills/demo/references/spec.md", "content": "# 禁止改写\n"})
+            await invoke_tool(writer, ctx, {"path": "drafts/newer.py", "content": "VALUE = 'Alpha'\n"})
 
             handle = await manager.acquire_for_run(sessions, claimed, settings)
             await handle.instance.write_skill_file("demo/references/spec.md", "# 规范\n公式：fn(a[0]) = 1\n".encode("utf-8"))
@@ -411,7 +412,7 @@ def test_glob_and_grep_workspace_files_tools_including_mtime_order_and_skills(tm
             os.utime(ws_dir / "drafts/newer.py", ns=(1_800_000_000_000_000_000, 1_800_000_000_000_000_000))
 
             # /workspace 列表与独立只读 /skills 彻底隔离
-            all_listed = json.loads(await globber.invoke(ctx, {}))
+            all_listed = json.loads(await invoke_tool(globber, ctx, {}))
             assert all_listed["total_matches"] == 2
             assert all_listed["truncated"] is False
             assert [f["path"] for f in all_listed["files"]] == [
@@ -419,16 +420,16 @@ def test_glob_and_grep_workspace_files_tools_including_mtime_order_and_skills(tm
                 "drafts/older.md",
             ]
 
-            md_only = json.loads(await globber.invoke(ctx, {"pattern": "**/*.md", "path": "/skills/demo"}))
+            md_only = json.loads(await invoke_tool(globber, ctx, {"pattern": "**/*.md", "path": "/skills/demo"}))
             assert [f["path"] for f in md_only["files"]] == ["/skills/demo/references/spec.md"]
             assert md_only["files"][0]["workspace_path"] == "/skills/demo/references/spec.md"
 
-            read_skill = json.loads(await reader.invoke(ctx, {"path": "/skills/demo/references/spec.md"}))
+            read_skill = json.loads(await invoke_tool(reader, ctx, {"path": "/skills/demo/references/spec.md"}))
             assert read_skill["path"] == "/skills/demo/references/spec.md"
             assert "公式：fn(a[0]) = 1" in read_skill["content"]
 
             grep_fixed = json.loads(
-                await grepper.invoke(
+                await invoke_tool(grepper, 
                     ctx,
                     {
                         "pattern": "fn(a[0])",
@@ -443,15 +444,15 @@ def test_glob_and_grep_workspace_files_tools_including_mtime_order_and_skills(tm
             assert grep_fixed["matches"][0]["lines"] == ["1-# 规范", "2:公式：fn(a[0]) = 1"]
 
             grep_files = json.loads(
-                await grepper.invoke(ctx, {"pattern": "alpha", "case_sensitive": False, "output_mode": "files_with_matches"})
+                await invoke_tool(grepper, ctx, {"pattern": "alpha", "case_sensitive": False, "output_mode": "files_with_matches"})
             )
             assert [f["path"] for f in grep_files["files"]] == ["drafts/newer.py", "drafts/older.md"]
 
-            with pytest.raises(ToolFeedbackError):
-                await grepper.invoke(ctx, {"pattern": "[invalid"})
+            with pytest.raises(ModelRetry):
+                await invoke_tool(grepper, ctx, {"pattern": "[invalid"})
 
-            with pytest.raises(ToolFeedbackError):
-                await grepper.invoke(ctx, {"pattern": "alpha", "path": "no/such/path"})
+            with pytest.raises(ModelRetry):
+                await invoke_tool(grepper, ctx, {"pattern": "alpha", "path": "no/such/path"})
         finally:
             await manager.aclose()
             await engine.dispose()
@@ -882,7 +883,7 @@ def test_workspace_tools_unified_readonly_input_access_and_write_rejection(tmp_p
         read_workspace_file_tool,
         write_workspace_file_tool,
     )
-    from app.services.tools.execution import ToolFeedbackError
+    from pydantic_ai import ModelRetry
 
     async def scenario() -> None:
         engine, sessions, claimed, ctx, settings, manager = await _create_workspace_run_env(tmp_path)
@@ -897,37 +898,37 @@ def test_workspace_tools_unified_readonly_input_access_and_write_rejection(tmp_p
             writer = write_workspace_file_tool(ctx)
             editor = edit_workspace_file_tool(ctx)
 
-            read_res = json.loads(await reader.invoke(ctx, {"path": "/input/spec.md", "start_line": 1, "max_lines": 10}))
+            read_res = json.loads(await invoke_tool(reader, ctx, {"path": "/input/spec.md", "start_line": 1, "max_lines": 10}))
             assert read_res["path"] == "/input/spec.md"
             assert read_res["workspace_path"] == "/input/spec.md"
             assert "   2\tSLA=99.9%" in read_res["content"]
 
-            glob_all = json.loads(await globber.invoke(ctx, {"path": "/input"}))
+            glob_all = json.loads(await invoke_tool(globber, ctx, {"path": "/input"}))
             assert glob_all["path"] == "/input"
             assert {item["path"] for item in glob_all["files"]} == {"/input/spec.md", "/input/data.csv"}
             assert all(item["workspace_path"] == item["path"] for item in glob_all["files"])
 
-            glob_md = json.loads(await globber.invoke(ctx, {"pattern": "*.md", "path": "/input"}))
+            glob_md = json.loads(await invoke_tool(globber, ctx, {"pattern": "*.md", "path": "/input"}))
             assert [item["path"] for item in glob_md["files"]] == ["/input/spec.md"]
 
-            grep_in = json.loads(await grepper.invoke(ctx, {"pattern": "SLA=", "path": "/input", "fixed_strings": True}))
+            grep_in = json.loads(await invoke_tool(grepper, ctx, {"pattern": "SLA=", "path": "/input", "fixed_strings": True}))
             assert grep_in["path"] == "/input"
             assert grep_in["matched_files"] == 1
             assert grep_in["matches"][0]["path"] == "/input/spec.md"
             assert grep_in["matches"][0]["workspace_path"] == "/input/spec.md"
             assert grep_in["matches"][0]["lines"] == ["2:SLA=99.9%"]
 
-            grep_single = json.loads(await grepper.invoke(ctx, {"pattern": "col1", "path": "/input/data.csv"}))
+            grep_single = json.loads(await invoke_tool(grepper, ctx, {"pattern": "col1", "path": "/input/data.csv"}))
             assert grep_single["path"] == "/input/data.csv"
             assert grep_single["matches"][0]["path"] == "/input/data.csv"
 
             expected_ro = "/input 为只读外部输入目录，请将生成或修改后的文件写入 /workspace"
             for bad_target in ("/input", "/input/spec.md"):
-                with pytest.raises(ToolFeedbackError) as w_exc:
-                    await writer.invoke(ctx, {"path": bad_target, "content": "overwrite"})
+                with pytest.raises(ModelRetry) as w_exc:
+                    await invoke_tool(writer, ctx, {"path": bad_target, "content": "overwrite"})
                 assert str(w_exc.value) == expected_ro
-                with pytest.raises(ToolFeedbackError) as e_exc:
-                    await editor.invoke(ctx, {"path": bad_target, "old_text": "a", "new_text": "b"})
+                with pytest.raises(ModelRetry) as e_exc:
+                    await invoke_tool(editor, ctx, {"path": bad_target, "old_text": "a", "new_text": "b"})
                 assert str(e_exc.value) == expected_ro
         finally:
             await manager.aclose()
@@ -947,7 +948,7 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
     from app.models.session import AgentSession
     from app.services.runs.lifecycle import claim_run, create_run
     from app.services.tools.builtin.workspace import read_workspace_file_tool
-    from app.services.tools.execution import ToolFeedbackError
+    from pydantic_ai import ModelRetry
     from app.services.tools.registry import ToolContext
 
     png_bytes = (
@@ -1041,7 +1042,7 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
             ctx_vis = ToolContext(sessions, claimed_vis.id, 1, claimed_vis.lease_token, settings=settings, sandbox_manager=manager)
             reader_vis = read_workspace_file_tool(ctx_vis)
 
-            ws_blocks = await reader_vis.invoke(ctx_vis, {"path": "charts/plot.png"})
+            ws_blocks = await invoke_tool(reader_vis, ctx_vis, {"path": "charts/plot.png"})
             assert isinstance(ws_blocks, list)
             assert len(ws_blocks) == 2
             assert isinstance(ws_blocks[0], str)
@@ -1057,7 +1058,7 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
             assert ws_blocks[1].media_type == "image/png"
             assert ws_blocks[1].data == png_bytes
 
-            in_blocks = await reader_vis.invoke(ctx_vis, {"path": "/input/photo.jpg"})
+            in_blocks = await invoke_tool(reader_vis, ctx_vis, {"path": "/input/photo.jpg"})
             assert isinstance(in_blocks, list)
             in_meta = json.loads(in_blocks[0])
             assert in_meta == {
@@ -1071,13 +1072,13 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
             assert in_blocks[1].media_type == "image/jpeg"
             assert in_blocks[1].data == jpg_bytes
 
-            with pytest.raises(ToolFeedbackError, match="execute_python"):
-                await reader_vis.invoke(ctx_vis, {"path": "charts/huge.png"})
+            with pytest.raises(ModelRetry, match="execute_python"):
+                await invoke_tool(reader_vis, ctx_vis, {"path": "charts/huge.png"})
 
             ctx_txt = ToolContext(sessions, claimed_txt.id, 1, claimed_txt.lease_token, settings=settings, sandbox_manager=manager)
             reader_txt = read_workspace_file_tool(ctx_txt)
-            with pytest.raises(ToolFeedbackError) as no_vis_exc:
-                await reader_txt.invoke(ctx_txt, {"path": "charts/plot.png"})
+            with pytest.raises(ModelRetry) as no_vis_exc:
+                await invoke_tool(reader_txt, ctx_txt, {"path": "charts/plot.png"})
             assert str(no_vis_exc.value) == "当前模型不支持视觉图片直接查看，请改用 execute_python（如 Pillow）检查图片尺寸或像素属性"
 
             @dataclass(frozen=True)
@@ -1088,15 +1089,15 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
                 sessions, claimed_txt.id, 1, claimed_txt.lease_token, settings=settings, sandbox_manager=manager, supports_vision=True
             )
             reader_override = read_workspace_file_tool(ctx_override_true)
-            override_blocks = await reader_override.invoke(ctx_override_true, {"path": "charts/plot.png"})
+            override_blocks = await invoke_tool(reader_override, ctx_override_true, {"path": "charts/plot.png"})
             assert isinstance(override_blocks, list) and isinstance(override_blocks[1], BinaryContent)
 
             ctx_override_false = _VisionOverrideContext(
                 sessions, claimed_vis.id, 1, claimed_vis.lease_token, settings=settings, sandbox_manager=manager, supports_vision=False
             )
             reader_override_false = read_workspace_file_tool(ctx_override_false)
-            with pytest.raises(ToolFeedbackError, match="不支持视觉图片直接查看"):
-                await reader_override_false.invoke(ctx_override_false, {"path": "charts/plot.png"})
+            with pytest.raises(ModelRetry, match="不支持视觉图片直接查看"):
+                await invoke_tool(reader_override_false, ctx_override_false, {"path": "charts/plot.png"})
         finally:
             await manager.aclose()
             await engine.dispose()
@@ -1107,7 +1108,7 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
 @pytest.mark.slow
 def test_edit_workspace_file_atomic_multi_edit_and_rollback_on_failure(tmp_path: Path) -> None:
     from app.services.tools.builtin.workspace import edit_workspace_file_tool
-    from app.services.tools.execution import ToolFeedbackError
+    from pydantic_ai import ModelRetry
 
     async def scenario() -> None:
         engine, sessions, claimed, ctx, settings, manager = await _create_workspace_run_env(tmp_path)
@@ -1121,8 +1122,8 @@ def test_edit_workspace_file_atomic_multi_edit_and_rollback_on_failure(tmp_path:
             await handle.instance.write_file("src/multi.py", original)
             editor = edit_workspace_file_tool(ctx)
 
-            with pytest.raises(ToolFeedbackError, match="2"):
-                await editor.invoke(
+            with pytest.raises(ModelRetry, match="2"):
+                await invoke_tool(editor, 
                     ctx,
                     {
                         "path": "src/multi.py",
@@ -1134,8 +1135,8 @@ def test_edit_workspace_file_atomic_multi_edit_and_rollback_on_failure(tmp_path:
                 )
             assert await handle.instance.read_file("src/multi.py") == original
 
-            with pytest.raises(ToolFeedbackError, match="2"):
-                await editor.invoke(
+            with pytest.raises(ModelRetry, match="2"):
+                await invoke_tool(editor, 
                     ctx,
                     {
                         "path": "src/multi.py",
@@ -1147,8 +1148,8 @@ def test_edit_workspace_file_atomic_multi_edit_and_rollback_on_failure(tmp_path:
                 )
             assert await handle.instance.read_file("src/multi.py") == original
 
-            with pytest.raises(ToolFeedbackError, match="2"):
-                await editor.invoke(
+            with pytest.raises(ModelRetry, match="2"):
+                await invoke_tool(editor, 
                     ctx,
                     {
                         "path": "src/multi.py",
@@ -1160,10 +1161,10 @@ def test_edit_workspace_file_atomic_multi_edit_and_rollback_on_failure(tmp_path:
                 )
             assert await handle.instance.read_file("src/multi.py") == original
 
-            with pytest.raises(ToolFeedbackError):
-                await editor.invoke(ctx, {"path": "src/multi.py", "edits": []})
-            with pytest.raises(ToolFeedbackError):
-                await editor.invoke(
+            with pytest.raises(ModelRetry):
+                await invoke_tool(editor, ctx, {"path": "src/multi.py", "edits": []})
+            with pytest.raises(ModelRetry):
+                await invoke_tool(editor, 
                     ctx,
                     {
                         "path": "src/multi.py",
@@ -1172,7 +1173,7 @@ def test_edit_workspace_file_atomic_multi_edit_and_rollback_on_failure(tmp_path:
                 )
 
             res = json.loads(
-                await editor.invoke(
+                await invoke_tool(editor, 
                     ctx,
                     {
                         "path": "src/multi.py",
@@ -1212,7 +1213,7 @@ def test_delete_and_move_workspace_file_tools(tmp_path: Path) -> None:
         move_workspace_file_tool,
         write_workspace_file_tool,
     )
-    from app.services.tools.execution import ToolFeedbackError
+    from pydantic_ai import ModelRetry
 
     async def scenario() -> None:
         engine, sessions, claimed, ctx, settings, manager = await _create_workspace_run_env(tmp_path)
@@ -1226,30 +1227,30 @@ def test_delete_and_move_workspace_file_tools(tmp_path: Path) -> None:
             assert "delete_session_file" in deleter.description
             assert "delete_session_file" in mover.description
 
-            await writer.invoke(ctx, {"path": "drafts/temp.md", "content": "temp content\n"})
-            await writer.invoke(ctx, {"path": "drafts/keep.md", "content": "keep content\n"})
+            await invoke_tool(writer, ctx, {"path": "drafts/temp.md", "content": "temp content\n"})
+            await invoke_tool(writer, ctx, {"path": "drafts/keep.md", "content": "keep content\n"})
 
-            with pytest.raises(ToolFeedbackError, match="/input"):
-                await deleter.invoke(ctx, {"path": "/input/a.txt"})
-            with pytest.raises(ToolFeedbackError):
-                await deleter.invoke(ctx, {"path": "drafts"})
+            with pytest.raises(ModelRetry, match="/input"):
+                await invoke_tool(deleter, ctx, {"path": "/input/a.txt"})
+            with pytest.raises(ModelRetry):
+                await invoke_tool(deleter, ctx, {"path": "drafts"})
 
-            del_res = json.loads(await deleter.invoke(ctx, {"path": "drafts/temp.md"}))
+            del_res = json.loads(await invoke_tool(deleter, ctx, {"path": "drafts/temp.md"}))
             assert del_res == {
                 "deleted": True,
                 "path": "drafts/temp.md",
                 "workspace_path": "/workspace/drafts/temp.md",
             }
-            with pytest.raises(ToolFeedbackError):
-                await deleter.invoke(ctx, {"path": "drafts/temp.md"})
+            with pytest.raises(ModelRetry):
+                await invoke_tool(deleter, ctx, {"path": "drafts/temp.md"})
 
-            with pytest.raises(ToolFeedbackError, match="/input"):
-                await mover.invoke(ctx, {"source_path": "/input/a.txt", "destination_path": "out/a.txt"})
-            with pytest.raises(ToolFeedbackError, match="/input"):
-                await mover.invoke(ctx, {"source_path": "drafts/keep.md", "destination_path": "/input/keep.md"})
+            with pytest.raises(ModelRetry, match="/input"):
+                await invoke_tool(mover, ctx, {"source_path": "/input/a.txt", "destination_path": "out/a.txt"})
+            with pytest.raises(ModelRetry, match="/input"):
+                await invoke_tool(mover, ctx, {"source_path": "drafts/keep.md", "destination_path": "/input/keep.md"})
 
             move_res = json.loads(
-                await mover.invoke(ctx, {"source_path": "drafts/keep.md", "destination_path": "final/nested/doc.md"})
+                await invoke_tool(mover, ctx, {"source_path": "drafts/keep.md", "destination_path": "final/nested/doc.md"})
             )
             assert move_res["moved"] is True
             assert move_res["source_path"] == "drafts/keep.md"
@@ -1257,9 +1258,9 @@ def test_delete_and_move_workspace_file_tools(tmp_path: Path) -> None:
             assert move_res["destination_workspace_path"] == "/workspace/final/nested/doc.md"
             assert move_res["byte_size"] == len(b"keep content\n")
 
-            await writer.invoke(ctx, {"path": "drafts/v2.md", "content": "v2 content\n"})
-            with pytest.raises(ToolFeedbackError):
-                await mover.invoke(
+            await invoke_tool(writer, ctx, {"path": "drafts/v2.md", "content": "v2 content\n"})
+            with pytest.raises(ModelRetry):
+                await invoke_tool(mover, 
                     ctx,
                     {
                         "source_path": "drafts/v2.md",
@@ -1268,7 +1269,7 @@ def test_delete_and_move_workspace_file_tools(tmp_path: Path) -> None:
                     },
                 )
             overwrite_res = json.loads(
-                await mover.invoke(
+                await invoke_tool(mover, 
                     ctx,
                     {
                         "source_path": "drafts/v2.md",

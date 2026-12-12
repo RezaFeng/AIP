@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""单库事务 RunStepSnapshot、步骤级分叉与零重放中断恢复（DeferredToolCallSignal / TOOL_APPROVAL）快速集成测试。"""
+"""单库事务 RunStepSnapshot、步骤级分叉、原生 CallDeferred/ApprovalRequired 零重放恢复与 ToolSearch 快速集成测试。"""
 
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
+from pydantic_ai import CallDeferred
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -25,15 +26,15 @@ from app.services.harness.loop import (
 from app.services.runs.events import replay_events
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import create_run
-from app.services.tools.execution import DeferredToolCallSignal
-from app.services.tools.registry import ResolvedToolset, ToolSpec, make_bound_tool
+from app.services.tools.registry import ToolSpec, make_native_tool
 from tests.support.models import (
     ScriptedChatModel,
+    TestModel,
     ai_text,
     ai_tool_calls,
     extract_all_text,
     extract_tool_returns,
-    make_test_bound_tool,
+    make_test_tool,
     resolved_toolset,
 )
 from tests.support.v2 import create_test_sqlite_engine
@@ -55,7 +56,7 @@ async def test_single_db_snapshot_atomic_persistence_and_step_fork(tmp_path: Pat
         async def lookup_fact() -> str:
             return "FACT_42"
 
-        tool = make_test_bound_tool("lookup_fact", lookup_fact)
+        tool = make_test_tool("lookup_fact", lookup_fact)
 
         async def resolve_tools(_db, _run):
             return resolved_toolset([tool])
@@ -131,7 +132,7 @@ async def test_single_db_snapshot_atomic_persistence_and_step_fork(tmp_path: Pat
 
 @pytest.mark.anyio
 async def test_deferred_ask_user_signal_zero_replay_resume(tmp_path: Path) -> None:
-    """验证 DeferredToolCallSignal(USER_QUESTION) 单库原子挂起与零重放恢复（不重执行工具、补发 TOOL_COMPLETED）。"""
+    """验证原生 CallDeferred(kind='question') 单库原子挂起与零重放恢复（不重执行工具、补发 TOOL_COMPLETED）。"""
     engine, sessions = await _make_sessions(tmp_path, "deferred-ask-user.db")
     try:
         ask_invocations: list[dict[str, Any]] = []
@@ -139,12 +140,15 @@ async def test_deferred_ask_user_signal_zero_replay_resume(tmp_path: Path) -> No
         async def counting_ask_user(_ctx, args: dict[str, Any]) -> str:
             parsed = AskUserQuestionIn.model_validate(args)
             ask_invocations.append(parsed.model_dump(mode="json"))
-            raise DeferredToolCallSignal(
-                kind=InterruptKind.USER_QUESTION,
-                payload=parsed.model_dump(mode="json"),
+            raise CallDeferred(
+                metadata={
+                    "interrupt_kind": InterruptKind.USER_QUESTION.value,
+                    "payload": parsed.model_dump(mode="json"),
+                },
+                kind="question",
             )
 
-        bound_ask = make_bound_tool(
+        bound_ask = make_native_tool(
             name=ASK_USER_TOOL_NAME,
             description="向用户确认关键方案",
             handler=counting_ask_user,
@@ -249,11 +253,12 @@ async def test_tool_approval_mixed_control_and_action_zero_replay_resume(tmp_pat
 
         control_spec = ToolSpec(
             name="record_control_plan",
-            factory=lambda ctx: make_bound_tool(
+            factory=lambda ctx: make_native_tool(
                 name="record_control_plan",
                 description="记录控制面计划",
                 handler=run_control,
                 args_model=_ControlArgs,
+                sequential=True,
                 base_context=ctx,
             ),
             enabled=lambda _run: True,
@@ -264,7 +269,7 @@ async def test_tool_approval_mixed_control_and_action_zero_replay_resume(tmp_pat
         )
         risky_spec = ToolSpec(
             name="deploy_release",
-            factory=lambda ctx: make_bound_tool(
+            factory=lambda ctx: make_native_tool(
                 name="deploy_release",
                 description="执行高风险发布",
                 handler=run_risky,
@@ -276,12 +281,19 @@ async def test_tool_approval_mixed_control_and_action_zero_replay_resume(tmp_pat
             effect=ToolEffect.WRITE,
             recovery=RecoveryPolicy.MANUAL,
         )
+        sibling_calls: list[str] = []
+
+        async def run_sibling(target: str) -> str:
+            sibling_calls.append(target)
+            return f"READ_CHECK:{target}"
+
+        sibling_tool = make_test_tool("check_release_health", run_sibling, args_model=_RiskyArgs)
 
         async def resolve_tools(_db, _run: AgentRun):
             c_tool = control_spec.factory(None)  # type: ignore[arg-type]
             r_tool = risky_spec.factory(None)  # type: ignore[arg-type]
-            return ResolvedToolset(
-                tools=[c_tool, r_tool],
+            return resolved_toolset(
+                [c_tool, r_tool, sibling_tool],
                 tool_specs={"record_control_plan": control_spec, "deploy_release": risky_spec},
                 interrupt_on={"deploy_release": True},
             )
@@ -295,15 +307,17 @@ async def test_tool_approval_mixed_control_and_action_zero_replay_resume(tmp_pat
                     [
                         {"name": "record_control_plan", "args": {"note": "phase-1"}, "id": "call-ctrl-1"},
                         {"name": "deploy_release", "args": {"target": "prod"}, "id": "call-risky-1"},
+                        {"name": "check_release_health", "args": {"target": "prod"}, "id": "call-sib-1"},
                     ]
                 )
             ]
         )
         paused = await execute_text_run(sessions, run.id, pause_model, resolve_tools=resolve_tools)
         assert paused.state == RunState.INTERRUPTED, paused.failure_code
-        # 控制面在审批挂起前已执行并持久化，高风险动作尚未执行
+        # 控制面在审批挂起前已执行并持久化，高风险动作与同拍非审批动作均挂起不提前执行
         assert control_calls == ["phase-1"]
         assert risky_calls == []
+        assert sibling_calls == []
 
         async with sessions() as db:
             snap = await load_latest_thread_snapshot(db, run.thread_id)
@@ -313,6 +327,7 @@ async def test_tool_approval_mixed_control_and_action_zero_replay_resume(tmp_pat
             saved_messages = deserialize_messages(snap.messages_json)
             assert any(part.tool_call_id == "call-ctrl-1" for part in extract_tool_returns(saved_messages))
             assert not any(part.tool_call_id == "call-risky-1" for part in extract_tool_returns(saved_messages))
+            assert not any(part.tool_call_id == "call-sib-1" for part in extract_tool_returns(saved_messages))
 
         async with sessions.begin() as db:
             resolved = await resolve_interrupt(db, run.id, 1, InterruptDecision.APPROVE.value)
@@ -321,12 +336,70 @@ async def test_tool_approval_mixed_control_and_action_zero_replay_resume(tmp_pat
         resume_model = ScriptedChatModel(responses=[ai_text("已记录 phase-1 并完成 prod 发布。")])
         resumed = await execute_text_run(sessions, run.id, resume_model, resolve_tools=resolve_tools, resume=True)
         assert resumed.state == RunState.COMPLETED, resumed.failure_code
-        # 零重放验证：控制面仍仅执行 1 次，审批通过的动作工具执行 1 次
+        # 零重放验证：控制面仍仅执行 1 次，审批通过的动作与同拍挂起动作各执行 1 次
         assert control_calls == ["phase-1"]
         assert risky_calls == ["prod"]
+        assert sibling_calls == ["prod"]
 
         returns = {part.tool_call_id: str(part.content) for part in extract_tool_returns(resume_model.seen_messages[0])}
         assert returns["call-ctrl-1"] == "CONTROL_OK:phase-1"
         assert returns["call-risky-1"] == "DEPLOYED:prod"
+        assert returns["call-sib-1"] == "READ_CHECK:prod"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_native_tool_search_cjk_discovery_and_test_model_harness_smoke(tmp_path: Path) -> None:
+    """验证原生 ToolSearch(search_tools) CJK 按需发现延迟工具，以及原生 TestModel 驱动 Agent.iter() 完整执行。"""
+    engine, sessions = await _make_sessions(tmp_path, "native-tool-search.db")
+    try:
+        erp_invocations: list[str] = []
+
+        async def query_erp_invoice(keyword: str) -> str:
+            erp_invocations.append(keyword)
+            return f"INVOICE:{keyword}:180000"
+
+        class _ErpArgs(BaseModel):
+            keyword: str
+
+        deferred_erp = make_test_tool(
+            "mcp_erp_invoice_query",
+            query_erp_invoice,
+            description="按关键字查询 ERP 财务发票与采购金额",
+            args_model=_ErpArgs,
+            defer_loading=True,
+        )
+
+        async def resolve_tools(_db, _run):
+            return resolved_toolset([], deferred_tools=[deferred_erp])
+
+        async with sessions.begin() as db:
+            run = await create_run(db, 1, input_text="帮我查一下星河项目的 ERP 发票金额")
+
+        model = ScriptedChatModel(
+            responses=[
+                ai_tool_calls([{"name": "search_tools", "args": {"queries": ["财务发票"]}, "id": "call-search-1"}]),
+                ai_tool_calls([{"name": "mcp_erp_invoice_query", "args": {"keyword": "星河"}, "id": "call-erp-1"}]),
+                ai_text("星河项目发票金额为 180000 元。"),
+            ]
+        )
+        finished = await execute_text_run(sessions, run.id, model, resolve_tools=resolve_tools)
+        assert finished.state == RunState.COMPLETED, finished.failure_code
+        assert erp_invocations == ["星河"]
+        # 首拍仅暴露 search_tools，未暴露延迟工具；第二拍发现后绑定 mcp_erp_invoice_query
+        assert "search_tools" in model.bound_tool_names[0]
+        assert "mcp_erp_invoice_query" not in model.bound_tool_names[0]
+        assert "mcp_erp_invoice_query" in model.bound_tool_names[1]
+
+        # 原生 TestModel 直接驱动 Agent.iter() + AbstractCapability 链路无异常
+        async with sessions.begin() as db:
+            smoke_run = await create_run(db, 1, input_text="TestModel 冒烟验证")
+        smoke_done = await execute_text_run(
+            sessions,
+            smoke_run.id,
+            TestModel(call_tools=[], custom_output_text="TestModel 正常完成。"),
+        )
+        assert smoke_done.state == RunState.COMPLETED, smoke_done.failure_code
     finally:
         await engine.dispose()

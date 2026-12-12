@@ -24,8 +24,54 @@ from app import models as _app_models  # noqa: F401
 from app.main import app as fastapi_app
 from app.models.auth import Admin
 from app.models.base import Base
+from app.models.provider import ModelCatalog, ProviderConnection
 from app.services.agents.service import ensure_system_default_agent
-from tests.support.models import seed_model
+
+
+def seed_model(
+    db,
+    *,
+    model_id: int = 1,
+    provider_id: int = 1,
+    provider_name: str = "test-provider",
+    external_id: str = "test-model",
+    display_name: str = "测试模型",
+    verified_capabilities: Sequence[str] = ("text", "tools"),
+    capability_overrides: dict[str, bool] | None = None,
+    context_window: int | None = 32768,
+    creator_id: int = 1,
+    add_provider: bool = True,
+) -> ModelCatalog:
+    """在测试库中快速写入 ProviderConnection + ModelCatalog。"""
+    if add_provider:
+        db.add(
+            ProviderConnection(
+                id=provider_id,
+                name=provider_name,
+                name_key=provider_name.lower(),
+                kind="openai_chat",
+                base_url="http://127.0.0.1:8000/v1",
+                creator_id=creator_id,
+                status=1,
+                is_deleted=0,
+            )
+        )
+    vcaps = list(verified_capabilities)
+    model = ModelCatalog(
+        id=model_id,
+        provider_id=provider_id,
+        external_id=external_id,
+        display_name=display_name,
+        verified_capabilities=vcaps,
+        capability_overrides=dict(capability_overrides or {}),
+        probe_status="verified" if vcaps else "idle",
+        context_window=context_window,
+        creator_id=creator_id,
+        status=1,
+        is_deleted=0,
+    )
+    db.add(model)
+    return model
 
 _TEMPLATE_DB_PATH: Path | None = None
 
