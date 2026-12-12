@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { Tooltip } from "antd";
 import {
   Activity,
@@ -12,23 +12,13 @@ import {
   Sparkles,
   Wrench,
 } from "lucide-react";
-import { elapsedLabel } from "@/lib/chat-format";
-import type { SpanOut } from "@/lib/observability-api";
+import type { SpanItem } from "@/lib/observability-api";
+import { formatDuration, isRootSpanKind, SPAN_KIND_LABELS } from "./observability-format";
 
 type SpanTreeNode = {
-  span: SpanOut;
+  span: SpanItem;
   children: SpanTreeNode[];
   depth: number;
-};
-
-const SPAN_KIND_LABELS: Record<string, string> = {
-  run: "运行",
-  model: "模型",
-  tool: "工具",
-  compaction: "压缩",
-  guard: "防护",
-  interrupt: "中断",
-  subagent: "子代理",
 };
 
 function renderSpanIcon(kind: string) {
@@ -50,7 +40,7 @@ function renderSpanIcon(kind: string) {
   }
 }
 
-function buildSpanTree(spans: SpanOut[]): SpanTreeNode[] {
+function buildSpanTree(spans: SpanItem[]): SpanTreeNode[] {
   const byId = new Map<string, SpanTreeNode>();
   const runRootByRunId = new Map<string, SpanTreeNode>();
 
@@ -58,7 +48,7 @@ function buildSpanTree(spans: SpanOut[]): SpanTreeNode[] {
   for (const span of sorted) {
     const node: SpanTreeNode = { span, children: [], depth: 0 };
     byId.set(span.span_id, node);
-    if (span.span_kind === "run" && !runRootByRunId.has(span.run_id)) {
+    if (isRootSpanKind(span.span_kind) && !runRootByRunId.has(span.run_id)) {
       runRootByRunId.set(span.run_id, node);
     }
   }
@@ -70,7 +60,7 @@ function buildSpanTree(spans: SpanOut[]): SpanTreeNode[] {
     if (span.parent_span_id && span.parent_span_id !== span.span_id) {
       parent = byId.get(span.parent_span_id);
     }
-    if (!parent && span.span_kind !== "run") {
+    if (!parent && !isRootSpanKind(span.span_kind)) {
       const sameRunRoot = runRootByRunId.get(span.run_id);
       if (sameRunRoot && sameRunRoot !== node) parent = sameRunRoot;
     }
@@ -109,13 +99,17 @@ function flattenTree(nodes: SpanTreeNode[], collapsed: Set<string>): SpanTreeNod
   return result;
 }
 
-function formatDurationShort(ms: number | null): string {
-  if (ms === null || !Number.isFinite(ms)) return "—";
-  if (ms < 1000) return `${Math.max(0, Math.round(ms))}ms`;
-  return elapsedLabel(ms);
-}
+type TraceWaterfallProps = {
+  spans: SpanItem[];
+  timelineStartMs: number;
+  timelineEndMs: number;
+  currentRelMs: number;
+  selectedSpanId: string | null;
+  activeSpanIds: string[];
+  onSelectSpan: (span: SpanItem) => void;
+};
 
-export default function TraceWaterfall({
+const TraceWaterfall = memo(function TraceWaterfall({
   spans,
   timelineStartMs,
   timelineEndMs,
@@ -123,15 +117,7 @@ export default function TraceWaterfall({
   selectedSpanId,
   activeSpanIds,
   onSelectSpan,
-}: {
-  spans: SpanOut[];
-  timelineStartMs: number;
-  timelineEndMs: number;
-  currentRelMs: number;
-  selectedSpanId: string | null;
-  activeSpanIds: string[];
-  onSelectSpan: (span: SpanOut) => void;
-}) {
+}: TraceWaterfallProps) {
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const durationMs = Math.max(1, timelineEndMs - timelineStartMs);
   const playheadPct = Math.min(100, Math.max(0, (currentRelMs / durationMs) * 100));
@@ -168,8 +154,8 @@ export default function TraceWaterfall({
         <div className="yp-obs-waterfall-axis-label">步骤 / Span</div>
         <div className="yp-obs-waterfall-axis-ticks">
           <span>0s</span>
-          <span>{formatDurationShort(durationMs * 0.5)}</span>
-          <span>{formatDurationShort(durationMs)}</span>
+          <span>{formatDuration(durationMs * 0.5)}</span>
+          <span>{formatDuration(durationMs)}</span>
         </div>
       </div>
 
@@ -177,86 +163,88 @@ export default function TraceWaterfall({
         {rows.length === 0 ? (
           <div className="yp-obs-empty-inline">暂无 Span 记录</div>
         ) : (
-          rows.map((node) => {
-            const { span, children, depth } = node;
-            const isSelected = selectedSpanId === span.span_id;
-            const isActive = activeSet.has(span.span_id);
-            const isFailed = span.status === "failed" || span.status === "error" || Boolean(span.failure_code);
-            const startOffset = Math.max(0, span.started_at_ms - timelineStartMs);
-            const endOffset = span.ended_at_ms !== null && Number.isFinite(span.ended_at_ms)
-              ? Math.max(startOffset, span.ended_at_ms - timelineStartMs)
-              : Math.min(durationMs, startOffset + (span.duration_ms ?? 0));
-            const leftPct = Math.min(99, (startOffset / durationMs) * 100);
-            const widthPct = Math.max(1.2, Math.min(100 - leftPct, ((endOffset - startOffset) / durationMs) * 100));
-            const kindClass = isFailed ? "is-error" : `is-${span.span_kind}`;
-            const kindLabel = SPAN_KIND_LABELS[span.span_kind] ?? span.span_kind;
-            const isCollapsed = collapsed.has(span.span_id);
+          <div className="yp-obs-waterfall-rows">
+            <div className="yp-obs-wf-playhead-overlay" aria-hidden="true">
+              <div className="yp-obs-wf-playhead" style={{ left: `${playheadPct}%` }} />
+            </div>
+            {rows.map((node) => {
+              const { span, children, depth } = node;
+              const isSelected = selectedSpanId === span.span_id;
+              const isActive = activeSet.has(span.span_id);
+              const isFailed = span.status === "error" || Boolean(span.failure_code);
+              const startOffset = Math.max(0, span.started_at_ms - timelineStartMs);
+              const endOffset = span.ended_at_ms != null && Number.isFinite(span.ended_at_ms)
+                ? Math.max(startOffset, span.ended_at_ms - timelineStartMs)
+                : Math.min(durationMs, startOffset + (span.duration_ms ?? 0));
+              const leftPct = Math.min(99, (startOffset / durationMs) * 100);
+              const widthPct = Math.max(1.2, Math.min(100 - leftPct, ((endOffset - startOffset) / durationMs) * 100));
+              const kindClass = isFailed ? "is-error" : `is-${span.span_kind}`;
+              const kindLabel = SPAN_KIND_LABELS[span.span_kind] ?? span.span_kind;
+              const isCollapsed = collapsed.has(span.span_id);
 
-            return (
-              <div
-                key={span.span_id}
-                role="treeitem"
-                aria-selected={isSelected}
-                aria-expanded={children.length > 0 ? !isCollapsed : undefined}
-                tabIndex={0}
-                className={`yp-obs-wf-row${isSelected ? " is-selected" : ""}${isActive ? " is-active" : ""}${isFailed ? " is-failed" : ""}`}
-                onClick={() => onSelectSpan(span)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    onSelectSpan(span);
-                  }
-                }}
-              >
-                <div className="yp-obs-wf-label" style={{ paddingLeft: `${8 + depth * 14}px` }}>
-                  {children.length > 0 ? (
-                    <button
-                      type="button"
-                      className="yp-obs-wf-toggle"
-                      aria-label={isCollapsed ? "展开子 Span" : "折叠子 Span"}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        toggleCollapse(span.span_id);
-                      }}
-                    >
-                      {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                    </button>
-                  ) : (
-                    <span className="yp-obs-wf-toggle-spacer" />
-                  )}
-                  <span className={`yp-obs-wf-kind-icon ${kindClass}`} title={kindLabel}>
-                    {renderSpanIcon(span.span_kind)}
-                  </span>
-                  <span className="yp-obs-wf-name" title={`${span.name} (${kindLabel})`}>
-                    {span.name}
-                  </span>
-                  {span.forkable && (
-                    <Tooltip title="存在检查点，支持从此处分叉">
-                      <span className="yp-obs-wf-fork-badge" aria-label="可分叉检查点">
-                        <GitBranch size={11} />
-                      </span>
-                    </Tooltip>
-                  )}
-                </div>
+              return (
+                <div
+                  key={span.span_id}
+                  role="treeitem"
+                  aria-selected={isSelected}
+                  aria-expanded={children.length > 0 ? !isCollapsed : undefined}
+                  tabIndex={0}
+                  className={`yp-obs-wf-row${isSelected ? " is-selected" : ""}${isActive ? " is-active" : ""}`}
+                  onClick={() => onSelectSpan(span)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      onSelectSpan(span);
+                    }
+                  }}
+                >
+                  <div className="yp-obs-wf-label" style={{ paddingLeft: `${8 + depth * 14}px` }}>
+                    {children.length > 0 ? (
+                      <button
+                        type="button"
+                        className="yp-obs-wf-toggle"
+                        aria-label={isCollapsed ? "展开子 Span" : "折叠子 Span"}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          toggleCollapse(span.span_id);
+                        }}
+                      >
+                        {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                      </button>
+                    ) : (
+                      <span className="yp-obs-wf-toggle-spacer" />
+                    )}
+                    <span className={`yp-obs-wf-kind-icon ${kindClass}`} title={kindLabel}>
+                      {renderSpanIcon(span.span_kind)}
+                    </span>
+                    <span className="yp-obs-wf-name" title={`${span.name} (${kindLabel})`}>
+                      {span.name}
+                    </span>
+                    {span.forkable && span.checkpoint_id && (
+                      <Tooltip title="存在检查点，支持从此处分叉">
+                        <span className="yp-obs-wf-fork-badge" aria-label="可分叉检查点">
+                          <GitBranch size={11} />
+                        </span>
+                      </Tooltip>
+                    )}
+                  </div>
 
-                <div className="yp-obs-wf-track">
-                  <div
-                    className="yp-obs-wf-playhead"
-                    style={{ left: `${playheadPct}%` }}
-                    aria-hidden="true"
-                  />
-                  <div
-                    className={`yp-obs-wf-bar ${kindClass}`}
-                    style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                    title={`${span.name} · ${formatDurationShort(span.duration_ms)}`}
-                  />
-                  <span className="yp-obs-wf-dur">{formatDurationShort(span.duration_ms)}</span>
+                  <div className="yp-obs-wf-track">
+                    <div
+                      className={`yp-obs-wf-bar ${kindClass}`}
+                      style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                      title={`${span.name} · ${formatDuration(span.duration_ms)}`}
+                    />
+                    <span className="yp-obs-wf-dur">{formatDuration(span.duration_ms)}</span>
+                  </div>
                 </div>
-              </div>
-            );
-          })
+              );
+            })}
+          </div>
         )}
       </div>
     </section>
   );
-}
+});
+
+export default TraceWaterfall;

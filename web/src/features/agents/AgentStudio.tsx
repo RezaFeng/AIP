@@ -14,6 +14,7 @@ import {
   type AgentBindingsHealth,
   type AgentDraft,
 } from "@/lib/api";
+import type { TrajectoryEvalSample } from "@/lib/observability-api";
 import { EnabledStatus } from "@/components/ResourcePage";
 import { useResourceQuery } from "@/hooks/useResourceQuery";
 import { agentDirectoryHref, usePageLocation } from "@/layout/page-location";
@@ -44,6 +45,18 @@ function delegationModeLabel(mode?: string) {
 
 function failureText(failure: unknown, fallback: string) {
   return failure instanceof Error ? failure.message : fallback;
+}
+
+type StudioLocationState = {
+  evalSample?: TrajectoryEvalSample;
+  [key: string]: unknown;
+};
+
+function readEvalSampleFromState(state: unknown): TrajectoryEvalSample | null {
+  if (!state || typeof state !== "object") return null;
+  const candidate = (state as StudioLocationState).evalSample;
+  if (!candidate || typeof candidate !== "object" || typeof candidate.question !== "string") return null;
+  return candidate;
 }
 
 export default function AgentStudio() {
@@ -77,10 +90,13 @@ function StudioLoader({ routeId }: { routeId?: string }) {
 function StudioEditor({ initialAgent, limits }: { initialAgent: Agent | null; limits: RuntimeLimits }) {
   const { message, modal } = AntApp.useApp();
   const navigate = useNavigate();
-  const { search, state } = useLocation();
+  const { pathname, search, state } = useLocation();
   const [params, setParams] = useSearchParams();
   const sectionParam = params.get("section");
   const section = sectionKeys.find(key => key === sectionParam) ?? "basic";
+  const [pendingEvalSample, setPendingEvalSample] = useState<TrajectoryEvalSample | null>(() =>
+    section === "prompt" ? readEvalSampleFromState(state) : null,
+  );
   const [form] = Form.useForm<AgentDraft>();
   const [agent, setAgent] = useState(initialAgent);
   const [initialDraft] = useState(() => studioDraft(initialAgent, limits));
@@ -112,6 +128,18 @@ function StudioEditor({ initialAgent, limits }: { initialAgent: Agent | null; li
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+
+  useEffect(() => {
+    if (section !== "prompt") return;
+    const incoming = readEvalSampleFromState(state);
+    if (!incoming) return;
+    setPendingEvalSample(incoming);
+    const { evalSample: _consumed, ...restState } = state as StudioLocationState;
+    navigate(
+      { pathname, search },
+      { replace: true, state: Object.keys(restState).length > 0 ? restState : null },
+    );
+  }, [navigate, pathname, search, section, state]);
 
   useEffect(() => {
     if (!agent) {
@@ -445,6 +473,7 @@ function StudioEditor({ initialAgent, limits }: { initialAgent: Agent | null; li
           limits={limits}
           section={section}
           directories={directories}
+          initialEvalSample={pendingEvalSample}
           onRolledBack={updated => loadDraft(updated)}
         />
       </Form>

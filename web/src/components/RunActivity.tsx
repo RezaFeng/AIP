@@ -53,7 +53,7 @@ function renderStepIcon(status: TaskItemStatus, active: boolean) {
   return <Circle size={14} className="run-task-icon run-task-icon-pending" aria-hidden="true" />;
 }
 
-function renderTimelineEntries(entries: ProcessEntry[], active: boolean) {
+function renderTimelineEntries(entries: ProcessEntry[], active: boolean, nowMs?: number) {
   return (
     <ol className="run-activity-timeline">
       {entries.map(entry => (
@@ -95,6 +95,7 @@ function renderTimelineEntries(entries: ProcessEntry[], active: boolean) {
             <>
               <RunCallRow
                 startedAtMs={entry.call.startedAt}
+                nowMs={nowMs}
                 call={{
                   call_id: entry.call.toolCallId,
                   kind: entry.call.kind,
@@ -127,6 +128,7 @@ function renderTimelineEntries(entries: ProcessEntry[], active: boolean) {
 export default function RunActivity({
   state,
   active = false,
+  nowMs,
   onProgress,
   defaultExpanded = false,
   expanded: controlledExpanded,
@@ -134,6 +136,7 @@ export default function RunActivity({
 }: {
   state: ProcessState;
   active?: boolean;
+  nowMs?: number;
   onProgress?: () => void;
   defaultExpanded?: boolean;
   expanded?: boolean;
@@ -279,7 +282,7 @@ export default function RunActivity({
         {hasTasks ? (
           <>
             {prePlanEntries.length > 0 && (
-              <div className="run-task-preplan">{renderTimelineEntries(prePlanEntries, active)}</div>
+              <div className="run-task-preplan">{renderTimelineEntries(prePlanEntries, active, nowMs)}</div>
             )}
             <ol className="run-task-steps">
               {taskItems.map(item => {
@@ -324,7 +327,7 @@ export default function RunActivity({
                       </div>
                     )}
                     {hasStepEntries && stepOpen && (
-                      <div className="run-task-step-body">{renderTimelineEntries(stepEntries, active)}</div>
+                      <div className="run-task-step-body">{renderTimelineEntries(stepEntries, active, nowMs)}</div>
                     )}
                   </li>
                 );
@@ -333,7 +336,7 @@ export default function RunActivity({
           </>
         ) : (
           <>
-            {renderTimelineEntries(entries, active)}
+            {renderTimelineEntries(entries, active, nowMs)}
             {!entries.length && !state.errorCode && (
               <p className="run-activity-empty">
                 <Activity size={14} aria-hidden="true" />

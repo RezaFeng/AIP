@@ -1,28 +1,18 @@
 import type { Event } from "@ag-ui/core";
-import { emptyProcess, processAnswer, reduceProcess, type ProcessState } from "@/lib/ag-ui";
+import { emptyProcess, processAnswer, reduceProcess, syncProcessWithRun, type ProcessState } from "@/lib/ag-ui";
 import { serverTime } from "@/lib/chat-format";
 import type {
-  RunTrajectoryOut,
-  SpanOut,
-  SubagentTrajectoryOut,
-  TraceSummaryOut,
-  TrajectoryArtifactOut,
-  TrajectoryFrameOut,
-  TrajectoryInterruptOut,
+  RunTrajectory,
+  SpanItem,
+  SubagentTrajectory,
+  TraceSummary,
+  TrajectoryArtifact,
+  TrajectoryFrame,
+  TrajectoryInterrupt,
 } from "@/lib/observability-api";
+import { interruptKindLabel, isRootSpanKind } from "./observability-format";
 
 export type ReplayMarkerKind = "model" | "tool" | "subagent" | "interrupt" | "error";
-
-export type ReplayTimelineEntry = {
-  index: number;
-  runId: string;
-  isSubagent: boolean;
-  subagentName?: string;
-  sequence: number;
-  tsMs: number;
-  relMs: number;
-  event: Event;
-};
 
 export type ReplayScrubberMarker = {
   id: string;
@@ -34,12 +24,12 @@ export type ReplayScrubberMarker = {
 };
 
 export type ReplaySubagentProjection = {
-  run: TraceSummaryOut;
+  run: TraceSummary;
   process: ProcessState;
   answer: string;
   started: boolean;
   active: boolean;
-  artifacts: TrajectoryArtifactOut[];
+  artifacts: TrajectoryArtifact[];
 };
 
 export type ReplayProjection = {
@@ -52,37 +42,67 @@ export type ReplayProjection = {
   mainAnswer: string;
   subagents: ReplaySubagentProjection[];
   activeSpanIds: string[];
-  activeInterrupts: TrajectoryInterruptOut[];
-  visibleArtifacts: TrajectoryArtifactOut[];
+  activeInterrupts: TrajectoryInterrupt[];
+  visibleArtifacts: TrajectoryArtifact[];
 };
 
 type CachedStream = {
-  runId: string;
-  frames: TrajectoryFrameOut[];
+  frames: TrajectoryFrame[];
+  effectiveTsMs: number[];
   keyframes: Map<number, ProcessState>;
   keyframeInterval: number;
 };
 
+type IndexedInterrupt = {
+  interrupt: TrajectoryInterrupt;
+  createdAtMs: number;
+  resolvedAtMs: number | null;
+};
+
 export type ReplayIndex = {
-  trajectory: RunTrajectoryOut;
+  trajectory: RunTrajectory;
   timelineStartMs: number;
   timelineEndMs: number;
   durationMs: number;
-  entries: ReplayTimelineEntry[];
   markers: ReplayScrubberMarker[];
   stepTimestampsMs: number[];
-  spansById: Map<string, SpanOut>;
+  activityRelMs: number[];
+  spansById: Map<string, SpanItem>;
+  indexedInterrupts: IndexedInterrupt[];
   mainStream: CachedStream;
-  subagentStreams: Map<string, { meta: SubagentTrajectoryOut; stream: CachedStream }>;
+  subagentStreams: Map<string, { meta: SubagentTrajectory; stream: CachedStream }>;
 };
 
 const KEYFRAME_INTERVAL = 24;
 const MAX_IDLE_GAP_VIRTUAL_MS = 650;
 const COMPRESSED_IDLE_GAP_MS = 280;
-const MIN_TICK_DELAY_MS = 16;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+/** First index i in sorted arr such that arr[i] >= target. */
+export function lowerBound(arr: readonly number[], target: number): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid] < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** First index i in sorted arr such that arr[i] > target. */
+export function upperBound(arr: readonly number[], target: number): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid] <= target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 function safeReduce(state: ProcessState, event: Event): ProcessState {
@@ -93,13 +113,20 @@ function safeReduce(state: ProcessState, event: Event): ProcessState {
   }
 }
 
-function buildCachedStream(runId: string, rawFrames: TrajectoryFrameOut[]): CachedStream {
+function buildCachedStream(rawFrames: TrajectoryFrame[]): CachedStream {
   const frames = [...rawFrames].sort((a, b) => a.sequence - b.sequence || a.ts_ms - b.ts_ms);
+  const effectiveTsMs = new Array<number>(frames.length);
   const keyframes = new Map<number, ProcessState>();
   let state = emptyProcess();
   keyframes.set(0, state);
 
+  let lastTs = -Infinity;
   for (let i = 0; i < frames.length; i += 1) {
+    const rawTs = Number.isFinite(frames[i].ts_ms) ? frames[i].ts_ms : (lastTs === -Infinity ? 0 : lastTs);
+    const monoTs = rawTs < lastTs ? lastTs : rawTs;
+    effectiveTsMs[i] = monoTs;
+    lastTs = monoTs;
+
     state = safeReduce(state, frames[i].event);
     const count = i + 1;
     if (count % KEYFRAME_INTERVAL === 0 || count === frames.length) {
@@ -108,26 +135,15 @@ function buildCachedStream(runId: string, rawFrames: TrajectoryFrameOut[]): Cach
   }
 
   return {
-    runId,
     frames,
+    effectiveTsMs,
     keyframes,
     keyframeInterval: KEYFRAME_INTERVAL,
   };
 }
 
-function countFramesUpTo(frames: TrajectoryFrameOut[], absTsMs: number): number {
-  let lo = 0;
-  let hi = frames.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (frames[mid].ts_ms <= absTsMs) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-
 function projectStreamAt(stream: CachedStream, absTsMs: number): { process: ProcessState; count: number } {
-  const count = countFramesUpTo(stream.frames, absTsMs);
+  const count = upperBound(stream.effectiveTsMs, absTsMs);
   if (count === 0) return { process: emptyProcess(), count: 0 };
 
   const exact = stream.keyframes.get(count);
@@ -141,8 +157,8 @@ function projectStreamAt(stream: CachedStream, absTsMs: number): { process: Proc
   return { process: state, count };
 }
 
-function markerKindFromSpan(span: SpanOut): ReplayMarkerKind | null {
-  if (span.status === "failed" || span.status === "error" || span.failure_code) return "error";
+function markerKindFromSpan(span: SpanItem): ReplayMarkerKind | null {
+  if (span.status === "error" || span.failure_code) return "error";
   if (span.span_kind === "model") return "model";
   if (span.span_kind === "tool") return "tool";
   if (span.span_kind === "subagent") return "subagent";
@@ -165,84 +181,44 @@ function isStepBoundaryEvent(event: Event): boolean {
   );
 }
 
-export function buildReplayIndex(trajectory: RunTrajectoryOut): ReplayIndex {
-  const mainStream = buildCachedStream(trajectory.run.run_id, trajectory.frames);
-  const subagentStreams = new Map<string, { meta: SubagentTrajectoryOut; stream: CachedStream }>();
+export function buildReplayIndex(trajectory: RunTrajectory): ReplayIndex {
+  const mainStream = buildCachedStream(trajectory.frames);
+  const subagentStreams = new Map<string, { meta: SubagentTrajectory; stream: CachedStream }>();
   for (const sub of trajectory.subagents) {
     subagentStreams.set(sub.run.run_id, {
       meta: sub,
-      stream: buildCachedStream(sub.run.run_id, sub.frames),
+      stream: buildCachedStream(sub.frames),
     });
   }
 
   let startMs = trajectory.timeline_start_ms;
   let endMs = trajectory.timeline_end_ms;
-  if (!Number.isFinite(startMs) || startMs <= 0) {
-    const candidates: number[] = [];
-    if (mainStream.frames.length > 0) candidates.push(mainStream.frames[0].ts_ms);
-    for (const span of trajectory.spans) {
-      if (Number.isFinite(span.started_at_ms)) candidates.push(span.started_at_ms);
-    }
-    startMs = candidates.length > 0 ? Math.min(...candidates) : 0;
+  if (!Number.isFinite(startMs) || startMs < 0) {
+    startMs = mainStream.effectiveTsMs[0] ?? trajectory.spans[0]?.started_at_ms ?? 0;
   }
   if (!Number.isFinite(endMs) || endMs < startMs) {
-    const candidates: number[] = [startMs];
-    if (mainStream.frames.length > 0) {
-      candidates.push(mainStream.frames[mainStream.frames.length - 1].ts_ms);
-    }
-    for (const span of trajectory.spans) {
-      if (span.ended_at_ms !== null && Number.isFinite(span.ended_at_ms)) {
-        candidates.push(span.ended_at_ms);
-      } else if (Number.isFinite(span.started_at_ms)) {
-        candidates.push(span.started_at_ms);
-      }
-    }
-    endMs = Math.max(...candidates);
+    const lastMain = mainStream.effectiveTsMs[mainStream.effectiveTsMs.length - 1] ?? startMs;
+    endMs = Math.max(startMs, lastMain);
   }
   const durationMs = Math.max(0, endMs - startMs);
 
-  const rawEntries: Omit<ReplayTimelineEntry, "index">[] = [];
-  for (const frame of mainStream.frames) {
-    rawEntries.push({
-      runId: trajectory.run.run_id,
-      isSubagent: false,
-      sequence: frame.sequence,
-      tsMs: frame.ts_ms,
-      relMs: clamp(frame.ts_ms - startMs, 0, durationMs),
-      event: frame.event,
-    });
-  }
-  for (const sub of trajectory.subagents) {
-    const subName = sub.run.display_name || sub.run.agent_name || "子代理";
-    const subStream = subagentStreams.get(sub.run.run_id)?.stream;
-    for (const frame of subStream?.frames ?? []) {
-      rawEntries.push({
-        runId: sub.run.run_id,
-        isSubagent: true,
-        subagentName: subName,
-        sequence: frame.sequence,
-        tsMs: frame.ts_ms,
-        relMs: clamp(frame.ts_ms - startMs, 0, durationMs),
-        event: frame.event,
-      });
-    }
-  }
-  rawEntries.sort((a, b) => a.tsMs - b.tsMs || Number(a.isSubagent) - Number(b.isSubagent) || a.sequence - b.sequence);
-  const entries: ReplayTimelineEntry[] = rawEntries.map((item, index) => ({ ...item, index }));
-
-  const spansById = new Map<string, SpanOut>();
+  const spansById = new Map<string, SpanItem>();
   const markers: ReplayScrubberMarker[] = [];
   const stepSet = new Set<number>([0, durationMs]);
+  const activitySet = new Set<number>([0, durationMs]);
 
   for (const span of trajectory.spans) {
     spansById.set(span.span_id, span);
     const spanRelStart = clamp(span.started_at_ms - startMs, 0, durationMs);
     stepSet.add(spanRelStart);
-    if (span.ended_at_ms !== null && Number.isFinite(span.ended_at_ms)) {
-      stepSet.add(clamp(span.ended_at_ms - startMs, 0, durationMs));
+    activitySet.add(spanRelStart);
+    if (span.ended_at_ms != null && Number.isFinite(span.ended_at_ms)) {
+      const spanRelEnd = clamp(span.ended_at_ms - startMs, 0, durationMs);
+      stepSet.add(spanRelEnd);
+      activitySet.add(spanRelEnd);
     }
     const kind = markerKindFromSpan(span);
-    if (kind && span.span_kind !== "run") {
+    if (kind && (!isRootSpanKind(span.span_kind) || span.span_kind === "subagent")) {
       markers.push({
         id: `span:${span.span_id}`,
         relMs: spanRelStart,
@@ -254,48 +230,77 @@ export function buildReplayIndex(trajectory: RunTrajectoryOut): ReplayIndex {
     }
   }
 
+  const indexedInterrupts: IndexedInterrupt[] = [];
   for (const interrupt of trajectory.interrupts) {
-    const createdMs = serverTime(interrupt.created_at);
-    if (Number.isFinite(createdMs)) {
-      const relMs = clamp(createdMs - startMs, 0, durationMs);
+    const createdAtMs = serverTime(interrupt.created_at);
+    const parsedResolved = interrupt.resolved_at ? serverTime(interrupt.resolved_at) : Number.NaN;
+    const resolvedAtMs = Number.isFinite(parsedResolved) ? parsedResolved : null;
+    indexedInterrupts.push({
+      interrupt,
+      createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : startMs,
+      resolvedAtMs,
+    });
+    if (Number.isFinite(createdAtMs)) {
+      const relMs = clamp(createdAtMs - startMs, 0, durationMs);
       stepSet.add(relMs);
+      activitySet.add(relMs);
       markers.push({
         id: `interrupt:${interrupt.id}`,
         relMs,
         pct: durationMs > 0 ? (relMs / durationMs) * 100 : 0,
         kind: "interrupt",
-        label: interrupt.kind === "tool_approval" ? "工具审批中断" : "用户确认中断",
+        label: interruptKindLabel(interrupt.kind),
       });
+    }
+    if (resolvedAtMs !== null) {
+      const resolvedRel = clamp(resolvedAtMs - startMs, 0, durationMs);
+      stepSet.add(resolvedRel);
+      activitySet.add(resolvedRel);
     }
   }
 
-  for (const entry of entries) {
-    if (isStepBoundaryEvent(entry.event)) {
-      stepSet.add(entry.relMs);
+  const collectStreamPoints = (runId: string, stream: CachedStream) => {
+    for (let i = 0; i < stream.frames.length; i += 1) {
+      const frame = stream.frames[i];
+      const relMs = clamp(stream.effectiveTsMs[i] - startMs, 0, durationMs);
+      activitySet.add(relMs);
+      if (isStepBoundaryEvent(frame.event)) {
+        stepSet.add(relMs);
+      }
+      if (frame.event.type === "RUN_ERROR") {
+        markers.push({
+          id: `err:${runId}:${frame.sequence}`,
+          relMs,
+          pct: durationMs > 0 ? (relMs / durationMs) * 100 : 0,
+          kind: "error",
+          label: frame.event.message || "运行错误",
+        });
+      }
     }
-    if (entry.event.type === "RUN_ERROR") {
-      markers.push({
-        id: `err:${entry.runId}:${entry.sequence}`,
-        relMs: entry.relMs,
-        pct: durationMs > 0 ? (entry.relMs / durationMs) * 100 : 0,
-        kind: "error",
-        label: entry.event.message || "运行错误",
-      });
+  };
+
+  collectStreamPoints(trajectory.run.run_id, mainStream);
+  for (const sub of trajectory.subagents) {
+    const subEntry = subagentStreams.get(sub.run.run_id);
+    if (subEntry) {
+      collectStreamPoints(sub.run.run_id, subEntry.stream);
     }
   }
 
   markers.sort((a, b) => a.relMs - b.relMs);
   const stepTimestampsMs = Array.from(stepSet).sort((a, b) => a - b);
+  const activityRelMs = Array.from(activitySet).sort((a, b) => a - b);
 
   return {
     trajectory,
     timelineStartMs: startMs,
     timelineEndMs: endMs,
     durationMs,
-    entries,
     markers,
     stepTimestampsMs,
+    activityRelMs,
     spansById,
+    indexedInterrupts,
     mainStream,
     subagentStreams,
   };
@@ -304,9 +309,17 @@ export function buildReplayIndex(trajectory: RunTrajectoryOut): ReplayIndex {
 export function projectReplayAt(index: ReplayIndex, relMs: number): ReplayProjection {
   const clampedRel = clamp(relMs, 0, index.durationMs);
   const absMs = index.timelineStartMs + clampedRel;
+  const atTimelineEnd = clampedRel >= index.durationMs;
 
   const mainRes = projectStreamAt(index.mainStream, absMs);
-  const mainAnswer = processAnswer(mainRes.process);
+  const mainProcess = atTimelineEnd
+    ? syncProcessWithRun(
+        mainRes.process,
+        { state: index.trajectory.run.state, failure_code: index.trajectory.run.failure_code ?? null },
+        false,
+      )
+    : mainRes.process;
+  const mainAnswer = processAnswer(mainProcess);
 
   const subagents: ReplaySubagentProjection[] = index.trajectory.subagents.map((sub) => {
     const entry = index.subagentStreams.get(sub.run.run_id);
@@ -317,41 +330,58 @@ export function projectReplayAt(index: ReplayIndex, relMs: number): ReplayProjec
         answer: "",
         started: false,
         active: false,
-        artifacts: sub.artifacts,
+        artifacts: atTimelineEnd ? sub.artifacts : [],
       };
     }
     const subRes = projectStreamAt(entry.stream, absMs);
     const started = subRes.count > 0;
+    const subReachedEnd = atTimelineEnd || (entry.stream.frames.length > 0 && subRes.count >= entry.stream.frames.length);
+    const subProcess = subReachedEnd
+      ? syncProcessWithRun(
+          subRes.process,
+          { state: sub.run.state, failure_code: sub.run.failure_code ?? null },
+          false,
+        )
+      : subRes.process;
     const finished =
-      subRes.process.status === "succeeded"
-      || subRes.process.status === "failed"
-      || subRes.process.status === "cancelled";
+      subProcess.status === "succeeded"
+      || subProcess.status === "failed"
+      || subProcess.status === "cancelled";
     return {
       run: sub.run,
-      process: subRes.process,
-      answer: processAnswer(subRes.process),
+      process: subProcess,
+      answer: processAnswer(subProcess),
       started,
-      active: started && !finished && clampedRel < index.durationMs,
-      artifacts: sub.artifacts,
+      active: started && !finished && !atTimelineEnd,
+      artifacts: subReachedEnd ? sub.artifacts : [],
     };
   });
 
   const activeSpanIds: string[] = [];
   for (const span of index.trajectory.spans) {
     const startOk = span.started_at_ms <= absMs;
-    const endOk = span.ended_at_ms === null ? true : span.ended_at_ms >= absMs;
+    const endOk = span.ended_at_ms == null ? true : span.ended_at_ms >= absMs;
     if (startOk && endOk) {
       activeSpanIds.push(span.span_id);
     }
   }
 
-  const activeInterrupts = index.trajectory.interrupts.filter((item) => {
-    const createdMs = serverTime(item.created_at);
-    if (!Number.isFinite(createdMs)) return true;
-    return createdMs <= absMs;
-  });
+  const activeInterrupts: TrajectoryInterrupt[] = [];
+  for (const entry of index.indexedInterrupts) {
+    if (entry.createdAtMs > absMs) continue;
+    if (entry.resolvedAtMs !== null && absMs < entry.resolvedAtMs) {
+      activeInterrupts.push({
+        ...entry.interrupt,
+        state: "pending",
+        resolved_at: null,
+        resolution: null,
+      });
+    } else {
+      activeInterrupts.push(entry.interrupt);
+    }
+  }
 
-  const visibleArtifacts = clampedRel >= index.durationMs || mainRes.count === index.mainStream.frames.length
+  const visibleArtifacts = atTimelineEnd || mainRes.count === index.mainStream.frames.length
     ? index.trajectory.artifacts
     : [];
 
@@ -361,7 +391,7 @@ export function projectReplayAt(index: ReplayIndex, relMs: number): ReplayProjec
     durationMs: index.durationMs,
     appliedMainFrames: mainRes.count,
     totalMainFrames: index.mainStream.frames.length,
-    mainProcess: mainRes.process,
+    mainProcess,
     mainAnswer,
     subagents,
     activeSpanIds,
@@ -370,52 +400,41 @@ export function projectReplayAt(index: ReplayIndex, relMs: number): ReplayProjec
   };
 }
 
-export function nextStepCursor(index: ReplayIndex, currentRelMs: number): number {
-  const threshold = currentRelMs + 1;
-  for (const ts of index.stepTimestampsMs) {
-    if (ts >= threshold) return ts;
-  }
-  return index.durationMs;
+export function nextStep(index: ReplayIndex, currentRelMs: number): number {
+  const idx = lowerBound(index.stepTimestampsMs, currentRelMs + 1);
+  return idx < index.stepTimestampsMs.length ? index.stepTimestampsMs[idx] : index.durationMs;
 }
 
-export function prevStepCursor(index: ReplayIndex, currentRelMs: number): number {
-  const threshold = currentRelMs - 1;
-  for (let i = index.stepTimestampsMs.length - 1; i >= 0; i -= 1) {
-    if (index.stepTimestampsMs[i] <= threshold) return index.stepTimestampsMs[i];
-  }
-  return 0;
+export function prevStep(index: ReplayIndex, currentRelMs: number): number {
+  const idx = upperBound(index.stepTimestampsMs, currentRelMs - 1) - 1;
+  return idx >= 0 ? index.stepTimestampsMs[idx] : 0;
 }
 
 export function seekToSpan(index: ReplayIndex, spanId: string): number {
   const span = index.spansById.get(spanId);
   if (!span) return 0;
-  const targetAbs = span.ended_at_ms !== null && Number.isFinite(span.ended_at_ms)
+  const targetAbs = span.ended_at_ms != null && Number.isFinite(span.ended_at_ms)
     ? span.ended_at_ms
     : span.started_at_ms;
   return clamp(targetAbs - index.timelineStartMs, 0, index.durationMs);
 }
 
-export function computePlaybackDelay(
+export function skipIdleGap(
   index: ReplayIndex,
   currentRelMs: number,
-  nextRelMs: number,
-  speed: number,
-  skipIdleGaps: boolean,
+  virtualDeltaMs: number,
 ): number {
-  const safeSpeed = speed > 0 ? speed : 1;
-  const virtualDelta = Math.max(0, nextRelMs - currentRelMs);
-  if (virtualDelta === 0) return MIN_TICK_DELAY_MS;
-
-  if (skipIdleGaps && virtualDelta > MAX_IDLE_GAP_VIRTUAL_MS) {
-    // Check if there are any frames inside the gap; if none, compress idle wait
-    const absStart = index.timelineStartMs + currentRelMs;
-    const absEnd = index.timelineStartMs + nextRelMs;
-    const hasFramesInside = index.entries.some((item) => item.tsMs > absStart && item.tsMs < absEnd);
-    if (!hasFramesInside) {
-      return Math.max(MIN_TICK_DELAY_MS, Math.round(COMPRESSED_IDLE_GAP_MS / safeSpeed));
-    }
+  const targetRelMs = Math.min(index.durationMs, currentRelMs + virtualDeltaMs);
+  const nextIdx = upperBound(index.activityRelMs, currentRelMs);
+  if (nextIdx >= index.activityRelMs.length) return targetRelMs;
+  const nextActRel = index.activityRelMs[nextIdx];
+  const prevActRel = nextIdx > 0 ? index.activityRelMs[nextIdx - 1] : 0;
+  const gapDuration = nextActRel - prevActRel;
+  if (gapDuration > MAX_IDLE_GAP_VIRTUAL_MS && targetRelMs < nextActRel) {
+    const boostedDelta = (virtualDeltaMs / COMPRESSED_IDLE_GAP_MS) * gapDuration;
+    return Math.min(nextActRel, currentRelMs + Math.max(virtualDeltaMs, boostedDelta));
   }
-  return Math.max(MIN_TICK_DELAY_MS, Math.round(virtualDelta / safeSpeed));
+  return targetRelMs;
 }
 
 export function formatReplayClock(ms: number): string {

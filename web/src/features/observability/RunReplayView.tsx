@@ -15,20 +15,27 @@ import {
 } from "lucide-react";
 import { useNavigate, useParams } from "react-router-dom";
 import type { MessageArtifact } from "@/lib/api";
-import { getRunTrajectory, type RunTrajectoryOut, type SpanOut } from "@/lib/observability-api";
+import { getRunTrajectory, type RunTrajectory, type SpanItem } from "@/lib/observability-api";
 import { runFailureMessage, runStateLabel, runStateTone } from "@/lib/run-labels";
 import { MessageContent } from "@/components/MessageContent";
 import MessageFiles from "@/components/MessageFiles";
 import RunActivity from "@/components/RunActivity";
 import { usePageLocation } from "@/layout/page-location";
 import {
+  interruptKindLabel,
+  interruptStateMeta,
+  isRootSpanKind,
+  toMessageArtifact,
+} from "./observability-format";
+import {
   buildReplayIndex,
-  computePlaybackDelay,
   formatReplayClock,
-  nextStepCursor,
-  prevStepCursor,
+  nextStep,
+  prevStep,
   projectReplayAt,
   seekToSpan,
+  skipIdleGap,
+  type ReplayIndex,
 } from "./replay-engine";
 import StepInspector from "./StepInspector";
 import TraceWaterfall from "./TraceWaterfall";
@@ -47,7 +54,7 @@ export default function RunReplayView() {
   const { runId } = useParams<{ runId: string }>();
   const navigate = useNavigate();
 
-  const [trajectory, setTrajectory] = useState<RunTrajectoryOut | null>(null);
+  const [trajectory, setTrajectory] = useState<RunTrajectory | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -57,7 +64,14 @@ export default function RunReplayView() {
   const [skipIdleGaps, setSkipIdleGaps] = useState(true);
   const [selectedSpanId, setSelectedSpanId] = useState<string | null>(null);
 
-  const timerRef = useRef<number | null>(null);
+  const relMsRef = useRef(0);
+  const playingRef = useRef(false);
+  const speedRef = useRef(speed);
+  const skipIdleGapsRef = useRef(skipIdleGaps);
+  const indexRef = useRef<ReplayIndex | null>(null);
+
+  speedRef.current = speed;
+  skipIdleGapsRef.current = skipIdleGaps;
 
   usePageLocation({
     title: trajectory?.run.display_name || trajectory?.run.session_title || (runId ? `回放 ${runId.slice(0, 8)}` : "运行回放"),
@@ -72,16 +86,13 @@ export default function RunReplayView() {
     const controller = new AbortController();
     setLoading(true);
     setError(null);
+    playingRef.current = false;
     setPlaying(false);
 
     getRunTrajectory(runId, true, controller.signal)
       .then((data) => {
         if (controller.signal.aborted) return;
         setTrajectory(data);
-        const idx = buildReplayIndex(data);
-        setRelMs(idx.durationMs);
-        const rootSpan = data.spans.find((s) => s.span_kind === "run" && s.run_id === data.run.run_id) ?? data.spans[0];
-        setSelectedSpanId(rootSpan?.span_id ?? null);
       })
       .catch((err) => {
         if (!controller.signal.aborted) {
@@ -96,81 +107,114 @@ export default function RunReplayView() {
   }, [runId]);
 
   const index = useMemo(() => (trajectory ? buildReplayIndex(trajectory) : null), [trajectory]);
+  indexRef.current = index;
+
+  useEffect(() => {
+    if (!index) return;
+    playingRef.current = false;
+    setPlaying(false);
+    relMsRef.current = index.durationMs;
+    setRelMs(index.durationMs);
+    const rootSpan = index.trajectory.spans.find(
+      (s) => isRootSpanKind(s.span_kind) && s.run_id === index.trajectory.run.run_id,
+    ) ?? index.trajectory.spans[0];
+    setSelectedSpanId(rootSpan?.span_id ?? null);
+  }, [index]);
 
   const projection = useMemo(() => {
     if (!index) return null;
     return projectReplayAt(index, relMs);
   }, [index, relMs]);
 
-  const selectedSpan = useMemo<SpanOut | null>(() => {
+  const selectedSpan = useMemo<SpanItem | null>(() => {
     if (!index || !selectedSpanId) return null;
     return index.spansById.get(selectedSpanId) ?? null;
   }, [index, selectedSpanId]);
 
+  const seekTo = useCallback((nextRel: number) => {
+    playingRef.current = false;
+    setPlaying(false);
+    relMsRef.current = nextRel;
+    setRelMs(nextRel);
+  }, []);
+
   const handleTogglePlay = useCallback(() => {
-    if (!index) return;
-    setPlaying((prev) => {
-      if (prev) return false;
-      if (relMs >= index.durationMs) {
-        setRelMs(0);
-      }
-      return true;
-    });
-  }, [index, relMs]);
+    const idx = indexRef.current;
+    if (!idx) return;
+    if (playingRef.current) {
+      playingRef.current = false;
+      setPlaying(false);
+      return;
+    }
+    if (relMsRef.current >= idx.durationMs) {
+      relMsRef.current = 0;
+      setRelMs(0);
+    }
+    playingRef.current = true;
+    setPlaying(true);
+  }, []);
 
   const handleStepForward = useCallback(() => {
-    if (!index) return;
-    setPlaying(false);
-    setRelMs((cur) => nextStepCursor(index, cur));
-  }, [index]);
+    const idx = indexRef.current;
+    if (!idx) return;
+    seekTo(nextStep(idx, relMsRef.current));
+  }, [seekTo]);
 
   const handleStepBack = useCallback(() => {
-    if (!index) return;
-    setPlaying(false);
-    setRelMs((cur) => prevStepCursor(index, cur));
-  }, [index]);
+    const idx = indexRef.current;
+    if (!idx) return;
+    seekTo(prevStep(idx, relMsRef.current));
+  }, [seekTo]);
 
   const handleSelectSpan = useCallback(
-    (span: SpanOut) => {
+    (span: SpanItem) => {
       setSelectedSpanId(span.span_id);
-      if (!index) return;
-      setPlaying(false);
-      setRelMs(seekToSpan(index, span.span_id));
+      const idx = indexRef.current;
+      if (!idx) return;
+      seekTo(seekToSpan(idx, span.span_id));
     },
-    [index],
+    [seekTo],
   );
 
-  // Playback scheduler driven by computePlaybackDelay
+  // Playback loop driven by requestAnimationFrame + relMsRef
   useEffect(() => {
     if (!playing || !index) return;
-    if (relMs >= index.durationMs) {
+    if (relMsRef.current >= index.durationMs) {
+      playingRef.current = false;
       setPlaying(false);
       return;
     }
 
-    const nextEntry = index.entries.find((item) => item.relMs > relMs);
-    const stepTarget = nextStepCursor(index, relMs);
-    const targetRel = nextEntry
-      ? Math.min(nextEntry.relMs, stepTarget)
-      : Math.min(index.durationMs, stepTarget > relMs ? stepTarget : relMs + 100);
-    const delay = computePlaybackDelay(index, relMs, targetRel, speed, skipIdleGaps);
+    let rafId = 0;
+    let lastTime = performance.now();
 
-    timerRef.current = window.setTimeout(() => {
-      setRelMs(targetRel);
-      if (targetRel >= index.durationMs) {
+    const tick = (now: number) => {
+      if (!playingRef.current) return;
+      const dt = Math.min(100, Math.max(0, now - lastTime));
+      lastTime = now;
+      const virtualDelta = dt * speedRef.current;
+      const nextRel = skipIdleGapsRef.current
+        ? skipIdleGap(index, relMsRef.current, virtualDelta)
+        : Math.min(index.durationMs, relMsRef.current + virtualDelta);
+
+      relMsRef.current = nextRel;
+      setRelMs(nextRel);
+
+      if (nextRel >= index.durationMs) {
+        playingRef.current = false;
         setPlaying(false);
+        return;
       }
-    }, delay);
-
-    return () => {
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
+      rafId = window.requestAnimationFrame(tick);
     };
-  }, [playing, index, relMs, speed, skipIdleGaps]);
 
-  // Keyboard shortcuts: Space, ArrowLeft, ArrowRight, 1 / 2 / 4
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [playing, index]);
+
+  // Stable keyboard shortcuts: Space, ArrowLeft, ArrowRight, 1 / 2 / 4
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (isEditableTarget(event.target) || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -197,13 +241,7 @@ export default function RunReplayView() {
 
   const mainArtifacts = useMemo<MessageArtifact[]>(() => {
     if (!projection) return [];
-    return projection.visibleArtifacts.map((item) => ({
-      artifact_id: item.artifact_id,
-      filename: item.filename,
-      media_type: item.media_type ?? undefined,
-      byte_size: item.byte_size ?? undefined,
-      available: item.available,
-    }));
+    return projection.visibleArtifacts.map(toMessageArtifact);
   }, [projection]);
 
   if (loading) {
@@ -266,7 +304,7 @@ export default function RunReplayView() {
               <Button
                 size="small"
                 icon={<MessageSquareText size={13} />}
-                onClick={() => navigate(`/chat/${run.session_id}`)}
+                onClick={() => navigate(`/chat/${encodeURIComponent(run.session_id!)}`)}
               >
                 打开原对话
               </Button>
@@ -343,11 +381,10 @@ export default function RunReplayView() {
                 aria-label="回放时间轴进度"
                 min={0}
                 max={Math.max(1, index.durationMs)}
-                step={10}
-                value={Math.min(Math.max(0, relMs), Math.max(1, index.durationMs))}
+                step={1}
+                value={Math.min(Math.max(0, Math.round(relMs)), Math.max(1, index.durationMs))}
                 onChange={(event) => {
-                  setPlaying(false);
-                  setRelMs(Number(event.target.value));
+                  seekTo(Number(event.target.value));
                 }}
               />
             </div>
@@ -404,7 +441,7 @@ export default function RunReplayView() {
                 <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="拖动时间轴或点击播放开始回放执行过程" />
               ) : (
                 <>
-                  <RunActivity state={projection.mainProcess} active={isStageActive} defaultExpanded />
+                  <RunActivity state={projection.mainProcess} active={isStageActive} nowMs={projection.cursorMs} defaultExpanded />
                   {projection.mainAnswer && (
                     <div className="yp-obs-stage-answer">
                       <MessageContent text={projection.mainAnswer} streaming={isStageActive} runId={run.run_id} />
@@ -427,64 +464,71 @@ export default function RunReplayView() {
 
             {projection.activeInterrupts.length > 0 && (
               <div className="yp-obs-stage-interrupts">
-                {projection.activeInterrupts.map((intr) => (
-                  <div key={intr.id} className="yp-obs-interrupt-card">
-                    <div className="yp-obs-interrupt-head">
-                      <PauseCircle size={14} aria-hidden="true" />
-                      <strong>{intr.kind === "tool_approval" ? "工具审批中断" : "用户提问中断"}</strong>
-                      <Tag color={intr.state === "resolved" ? "success" : "warning"} style={{ marginInlineEnd: 0 }}>
-                        {intr.state}
-                      </Tag>
-                    </div>
-                    {intr.resolution && (
-                      <div className="yp-obs-muted yp-obs-mono">
-                        处理结果：{JSON.stringify(intr.resolution)}
+                {projection.activeInterrupts.map((intr) => {
+                  const stateMeta = interruptStateMeta(intr.state);
+                  return (
+                    <div key={intr.id} className="yp-obs-interrupt-card">
+                      <div className="yp-obs-interrupt-head">
+                        <PauseCircle size={14} aria-hidden="true" />
+                        <strong>{interruptKindLabel(intr.kind)}</strong>
+                        <Tag color={stateMeta.color} style={{ marginInlineEnd: 0 }}>
+                          {stateMeta.label}
+                        </Tag>
                       </div>
-                    )}
-                  </div>
-                ))}
+                      {intr.resolution && (
+                        <div className="yp-obs-muted yp-obs-mono">
+                          处理结果：{JSON.stringify(intr.resolution)}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
 
             {projection.subagents.length > 0 && (
               <div className="yp-obs-stage-subagents" aria-label="子代理协作状态">
                 <div className="yp-obs-subagents-heading">委派子代理 ({projection.subagents.length})</div>
-                {projection.subagents.map((sub) => (
-                  <section key={sub.run.run_id} className={`yp-obs-subagent-card${sub.started ? "" : " is-pending"}`}>
-                    <header className="yp-obs-subagent-head">
-                      <div className="yp-obs-subagent-title">
-                        <Bot size={14} aria-hidden="true" />
-                        <strong>{sub.run.display_name || sub.run.agent_name || "子代理"}</strong>
-                        <Tag
-                          color={sub.started ? runStateTone(sub.process.status === "succeeded" ? "completed" : sub.process.status) : "default"}
-                          style={{ marginInlineEnd: 0 }}
+                {projection.subagents.map((sub) => {
+                  const subArtifacts = sub.artifacts.map(toMessageArtifact);
+                  return (
+                    <section key={sub.run.run_id} className={`yp-obs-subagent-card${sub.started ? "" : " is-pending"}`}>
+                      <header className="yp-obs-subagent-head">
+                        <div className="yp-obs-subagent-title">
+                          <Bot size={14} aria-hidden="true" />
+                          <strong>{sub.run.display_name || sub.run.agent_name || "子代理"}</strong>
+                          <Tag
+                            color={sub.started ? runStateTone(sub.process.status === "succeeded" ? "completed" : sub.process.status) : "default"}
+                            style={{ marginInlineEnd: 0 }}
+                          >
+                            {sub.started
+                              ? runStateLabel(sub.process.status === "succeeded" ? "completed" : sub.process.status)
+                              : "尚未启动"}
+                          </Tag>
+                        </div>
+                        <Button
+                          size="small"
+                          type="text"
+                          icon={<ExternalLink size={13} />}
+                          onClick={() => navigate(`/observability/runs/${encodeURIComponent(sub.run.run_id)}`)}
                         >
-                          {sub.started
-                            ? runStateLabel(sub.process.status === "succeeded" ? "completed" : sub.process.status)
-                            : "尚未启动"}
-                        </Tag>
-                      </div>
-                      <Button
-                        size="small"
-                        type="text"
-                        icon={<ExternalLink size={13} />}
-                        onClick={() => navigate(`/observability/runs/${sub.run.run_id}`)}
-                      >
-                        独立回放
-                      </Button>
-                    </header>
-                    {sub.started && (
-                      <div className="yp-obs-subagent-body">
-                        <RunActivity state={sub.process} active={sub.active && playing} />
-                        {sub.answer && (
-                          <div className="yp-obs-subagent-answer">
-                            <MessageContent text={sub.answer} streaming={sub.active && playing} runId={sub.run.run_id} />
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </section>
-                ))}
+                          独立回放
+                        </Button>
+                      </header>
+                      {sub.started && (
+                        <div className="yp-obs-subagent-body">
+                          <RunActivity state={sub.process} active={sub.active && playing} nowMs={projection.cursorMs} />
+                          {sub.answer && (
+                            <div className="yp-obs-subagent-answer">
+                              <MessageContent text={sub.answer} streaming={sub.active && playing} runId={sub.run.run_id} />
+                            </div>
+                          )}
+                          {subArtifacts.length > 0 && <MessageFiles files={subArtifacts} generated />}
+                        </div>
+                      )}
+                    </section>
+                  );
+                })}
               </div>
             )}
           </div>

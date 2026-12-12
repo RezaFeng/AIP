@@ -969,9 +969,13 @@ async function saveFileResponse(response: Response, fallback: string): Promise<v
   }
 }
 
+export async function downloadApiFile(path: string, fallbackFilename: string): Promise<void> {
+  const response = await fileRequest(path);
+  await saveFileResponse(response, fallbackFilename);
+}
+
 export async function downloadArtifact(artifactId: string, filename: string): Promise<void> {
-  const response = await fileRequest(`/artifacts/${encodeURIComponent(artifactId)}/content`);
-  await saveFileResponse(response, filename);
+  await downloadApiFile(`/artifacts/${encodeURIComponent(artifactId)}/content`, filename);
 }
 
 export type AgentShare = { user_id: number; username: string; nickname?: string | null };

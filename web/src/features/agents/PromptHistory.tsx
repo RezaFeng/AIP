@@ -14,6 +14,7 @@ import {
   type AgentRevisionFieldChange,
   type AgentRevisionSummary,
 } from "@/lib/api";
+import type { TrajectoryEvalSample } from "@/lib/observability-api";
 
 type Answer = {
   version: number;
@@ -89,11 +90,13 @@ export function HistoryPanel({
   agentId,
   latest,
   version,
+  initialEvalSample,
   onRolledBack,
 }: {
   agentId: number;
   latest: number;
   version?: number;
+  initialEvalSample?: TrajectoryEvalSample | null;
   onRolledBack?: (agent: Agent) => void;
 }) {
   const { message } = AntApp.useApp();
@@ -109,8 +112,34 @@ export function HistoryPanel({
   const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState(false);
   const [rollingBackRev, setRollingBackRev] = useState<number | null>(null);
-  const [samples, setSamples] = useState([{ question: "", expected_contains: "" }]);
+  const [samples, setSamples] = useState<Array<{ question: string; expected_contains: string; reference_answer?: string | null }>>(() =>
+    initialEvalSample
+      ? [{
+          question: initialEvalSample.question,
+          expected_contains: initialEvalSample.expected_contains ?? "",
+          reference_answer: initialEvalSample.reference_answer ?? null,
+        }]
+      : [{ question: "", expected_contains: "" }],
+  );
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!initialEvalSample) return;
+    setSamples((current) => {
+      const nextItem = {
+        question: initialEvalSample.question,
+        expected_contains: initialEvalSample.expected_contains ?? "",
+        reference_answer: initialEvalSample.reference_answer ?? null,
+      };
+      if (current.length === 1 && !current[0].question.trim() && !current[0].expected_contains.trim()) {
+        return [nextItem];
+      }
+      if (current.some((item) => item.question === nextItem.question && item.expected_contains === nextItem.expected_contains)) {
+        return current;
+      }
+      return current.length < 5 ? [...current, nextItem] : [nextItem, ...current.slice(1)];
+    });
+  }, [initialEvalSample]);
 
   function editSample(index: number, field: "question" | "expected_contains", value: string) {
     setSamples((current) => current.map((item, i) => (i === index ? { ...item, [field]: value } : item)));
@@ -359,6 +388,12 @@ export function HistoryPanel({
                 onChange={(e) => editSample(i, "expected_contains", e.target.value)}
               />
             </label>
+            {item.reference_answer && (
+              <details style={{ marginTop: 6 }}>
+                <summary>来源轨迹参考回答（供编写预期文本参考）</summary>
+                <pre>{item.reference_answer}</pre>
+              </details>
+            )}
           </div>
         ))}
         <Space wrap style={{ marginBottom: 8 }}>

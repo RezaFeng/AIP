@@ -1,6 +1,7 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Alert, Button, Form, Input, InputNumber, Select, Space, Switch, Tag, Typography, type FormInstance } from "antd";
 import { toolDisplayName, type Agent, type AgentDraft, type AgentModelOption } from "@/lib/api";
+import type { TrajectoryEvalSample } from "@/lib/observability-api";
 import { HistoryPanel } from "./PromptHistory";
 import ModelSelector from "@/components/ModelSelector";
 import { callabilityText, checkedTime } from "@/features/tools/ToolCallability";
@@ -66,16 +67,20 @@ function StudioSectionPanel({ name, current, children }: {
   </section>;
 }
 
-export default function StudioFields({ agent, draft, limits, section, form, directories, onRolledBack }: {
+export default function StudioFields({ agent, draft, limits, section, form, directories, initialEvalSample, onRolledBack }: {
   agent: Agent | null;
   draft: AgentDraft;
   limits: RuntimeLimits;
   section: StudioSection;
   form: FormInstance<AgentDraft>;
   directories: ReturnType<typeof useStudioDirectories>;
+  initialEvalSample?: TrajectoryEvalSample | null;
   onRolledBack?: (updated: Agent) => void;
 }) {
-  const [historyOpened, setHistoryOpened] = useState(false);
+  const [historyOpened, setHistoryOpened] = useState(Boolean(initialEvalSample));
+  useEffect(() => {
+    if (initialEvalSample) setHistoryOpened(true);
+  }, [initialEvalSample]);
   const { models, toolDirectory, skills } = directories;
   const tools = toolDirectory.data.user_tools;
   const selectedToolIds = draft.tool_ids ?? [];
@@ -165,7 +170,7 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
         extra={agent ? `最新修订 v${agent.prompt_version ?? 1} · 线上发布 v${agent.published_revision ?? 1}${draft.system_prompt !== agent.system_prompt ? " · 草稿有修改" : ""}` : undefined}>
         <Input.TextArea className="studio-prompt" autoSize={{ minRows: 12, maxRows: 22 }} maxLength={32768} showCount />
       </Form.Item>
-      {agent && <details className="studio-disclosure" onToggle={event => {
+      {agent && <details className="studio-disclosure" open={historyOpened || undefined} onToggle={event => {
         if (event.currentTarget.open) setHistoryOpened(true);
       }}>
         <summary>不可变修订历史、配置差异与评测</summary>
@@ -175,6 +180,7 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
             agentId={agent.id}
             latest={agent.prompt_version ?? 1}
             version={agent.version}
+            initialEvalSample={initialEvalSample}
             onRolledBack={onRolledBack}
           />
         )}

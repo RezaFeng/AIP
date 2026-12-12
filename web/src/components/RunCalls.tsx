@@ -52,13 +52,14 @@ function useSharedSecondClock(enabled: boolean): number {
   return now;
 }
 
-export function RunCallRow({ call, startedAtMs }: { call: RunCall; startedAtMs?: number }) {
+export function RunCallRow({ call, startedAtMs, nowMs }: { call: RunCall; startedAtMs?: number; nowMs?: number }) {
   const { message } = AntApp.useApp();
   const [previewOpen, setPreviewOpen] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const startMs = startedAtMs ?? (call.started_at ? serverTime(call.started_at) : Number.NaN);
   const running = call.status === "running" && Number.isFinite(startMs);
-  const now = useSharedSecondClock(running);
+  const liveNow = useSharedSecondClock(running && nowMs === undefined);
+  const now = nowMs ?? liveNow;
   const elapsed = call.elapsed_ms ?? (running ? Math.max(0, now - startMs) : null);
   const { label, Icon } = kinds[call.kind] || kinds.tool;
   const state = states[call.status] || states.interrupted;

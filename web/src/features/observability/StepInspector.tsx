@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { Alert, App as AntApp, Button, Modal, Space, Tabs, Tag, Tooltip } from "antd";
 import {
   CheckCircle2,
@@ -12,38 +12,28 @@ import {
 import { useNavigate } from "react-router-dom";
 import type { MessageArtifact } from "@/lib/api";
 import { copyText } from "@/lib/browser-compat";
-import { elapsedLabel } from "@/lib/chat-format";
 import {
-  exportRunTrajectory,
+  exportTrajectoryJsonl,
   extractEvaluationSample,
   forkRunStep,
-  type RunTrajectoryOut,
-  type SpanOut,
-  type TrajectoryEvalSampleOut,
+  type RunTrajectory,
+  type SpanItem,
+  type TrajectoryEvalSample,
 } from "@/lib/observability-api";
-import { runFailureMessage, runStateLabel, runStateTone, workspaceModeLabel } from "@/lib/run-labels";
+import { runFailureMessage, workspaceModeLabel } from "@/lib/run-labels";
 import MessageFiles from "@/components/MessageFiles";
+import {
+  formatCount,
+  formatDuration,
+  interruptKindLabel,
+  interruptStateMeta,
+  isRootSpanKind,
+  SPAN_KIND_LABELS,
+  spanStatusMeta,
+  toMessageArtifact,
+  TRIGGER_SOURCE_LABELS,
+} from "./observability-format";
 import { formatReplayClock } from "./replay-engine";
-
-const SPAN_KIND_LABELS: Record<string, string> = {
-  run: "运行根节点",
-  model: "模型调用",
-  tool: "工具调用",
-  compaction: "上下文压缩",
-  guard: "安全与循环防护",
-  interrupt: "人工中断",
-  subagent: "子代理委派",
-};
-
-function formatNumber(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
-  return value.toLocaleString("zh-CN");
-}
-
-function formatDuration(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined || !Number.isFinite(ms)) return "—";
-  return elapsedLabel(ms);
-}
 
 function safeJson(value: unknown): string {
   try {
@@ -53,37 +43,46 @@ function safeJson(value: unknown): string {
   }
 }
 
-export default function StepInspector({
+type StepInspectorProps = {
+  trajectory: RunTrajectory;
+  selectedSpan: SpanItem | null;
+};
+
+const StepInspector = memo(function StepInspector({
   trajectory,
   selectedSpan,
-}: {
-  trajectory: RunTrajectoryOut;
-  selectedSpan: SpanOut | null;
-}) {
+}: StepInspectorProps) {
   const { message } = AntApp.useApp();
   const navigate = useNavigate();
 
   const [forking, setForking] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [extracting, setExtracting] = useState(false);
-  const [evalSample, setEvalSample] = useState<TrajectoryEvalSampleOut | null>(null);
+  const [evalSample, setEvalSample] = useState<TrajectoryEvalSample | null>(null);
   const [evalModalOpen, setEvalModalOpen] = useState(false);
 
-  const effectiveSpan = useMemo<SpanOut | null>(() => {
+  const effectiveSpan = useMemo<SpanItem | null>(() => {
     if (selectedSpan) return selectedSpan;
-    return trajectory.spans.find((s) => s.span_kind === "run" && s.run_id === trajectory.run.run_id)
+    return trajectory.spans.find((s) => isRootSpanKind(s.span_kind) && s.run_id === trajectory.run.run_id)
       ?? trajectory.spans[0]
       ?? null;
   }, [selectedSpan, trajectory]);
 
-  const inputTokens = effectiveSpan?.input_tokens ?? trajectory.run.input_tokens ?? 0;
-  const cachedTokens = effectiveSpan?.cached_input_tokens ?? trajectory.run.cached_input_tokens ?? 0;
-  const outputTokens = effectiveSpan?.output_tokens ?? trajectory.run.output_tokens ?? 0;
-  const reasoningTokens = effectiveSpan?.reasoning_tokens ?? trajectory.run.reasoning_tokens ?? 0;
-  const totalTokens = effectiveSpan?.total_tokens ?? trajectory.run.total_tokens ?? (inputTokens + outputTokens);
+  const isMainRootSpan = Boolean(
+    effectiveSpan && isRootSpanKind(effectiveSpan.span_kind) && effectiveSpan.run_id === trajectory.run.run_id,
+  );
+  const isRootSpan = Boolean(effectiveSpan && isRootSpanKind(effectiveSpan.span_kind));
+
+  const inputTokens = effectiveSpan?.input_tokens ?? (isMainRootSpan ? trajectory.run.input_tokens : null) ?? 0;
+  const cachedTokens = effectiveSpan?.cached_input_tokens ?? (isMainRootSpan ? trajectory.run.cached_input_tokens : null) ?? 0;
+  const outputTokens = effectiveSpan?.output_tokens ?? (isMainRootSpan ? trajectory.run.output_tokens : null) ?? 0;
+  const reasoningTokens = effectiveSpan?.reasoning_tokens ?? (isMainRootSpan ? trajectory.run.reasoning_tokens : null) ?? 0;
+  const totalTokens = effectiveSpan?.total_tokens
+    ?? (isMainRootSpan ? trajectory.run.total_tokens : null)
+    ?? (inputTokens + outputTokens);
   const cacheHitRate = inputTokens > 0 ? Math.min(100, (cachedTokens / inputTokens) * 100) : 0;
 
-  const contextWindow = trajectory.context_window;
+  const contextWindow = trajectory.context_window ?? null;
   const contextUsagePct = contextWindow && contextWindow > 0
     ? Math.min(100, (Math.max(inputTokens, totalTokens) / contextWindow) * 100)
     : null;
@@ -94,31 +93,31 @@ export default function StepInspector({
       ...trajectory.artifacts,
       ...trajectory.subagents.flatMap((sub) => sub.artifacts),
     ];
-    const filtered = all.filter((item) => item.run_id === targetRunId);
-    const list = filtered.length > 0 ? filtered : trajectory.artifacts;
-    return list.map((item) => ({
-      artifact_id: item.artifact_id,
-      filename: item.filename,
-      media_type: item.media_type ?? undefined,
-      byte_size: item.byte_size ?? undefined,
-      available: item.available,
-    }));
+    return all
+      .filter((item) => item.run_id === targetRunId)
+      .map(toMessageArtifact);
   }, [effectiveSpan, trajectory]);
 
   const matchingInterrupt = useMemo(() => {
     if (!effectiveSpan || effectiveSpan.span_kind !== "interrupt") return null;
-    return trajectory.interrupts.find((item) => item.run_id === effectiveSpan.run_id) ?? trajectory.interrupts[0] ?? null;
+    const attrInterruptId = typeof effectiveSpan.attributes?.interrupt_id === "string"
+      ? effectiveSpan.attributes.interrupt_id
+      : null;
+    return trajectory.interrupts.find(
+      (intr) => intr.run_id === effectiveSpan.run_id
+        && (intr.id === effectiveSpan.id || (attrInterruptId !== null && intr.id === attrInterruptId)),
+    ) ?? null;
   }, [effectiveSpan, trajectory.interrupts]);
 
-  const canForkThisSpan = Boolean(trajectory.can_fork_run && effectiveSpan?.forkable);
+  const canFork = Boolean(effectiveSpan?.forkable && effectiveSpan?.checkpoint_id);
 
   async function handleStepFork() {
-    if (!effectiveSpan || !canForkThisSpan) return;
+    if (!effectiveSpan || !canFork) return;
     setForking(true);
     try {
-      const session = await forkRunStep(effectiveSpan.run_id, effectiveSpan.span_id);
+      const session = await forkRunStep(effectiveSpan.run_id, effectiveSpan.id);
       message.success("已从该步骤检查点创建新分支对话");
-      navigate(`/chat/${session.id}`);
+      navigate(`/chat/${encodeURIComponent(session.id)}`);
     } catch (err) {
       message.error(err instanceof Error ? err.message : "步骤分叉失败");
     } finally {
@@ -127,10 +126,9 @@ export default function StepInspector({
   }
 
   async function handleExportJsonl() {
-    if (!trajectory.can_export) return;
     setExporting(true);
     try {
-      await exportRunTrajectory(trajectory.run.run_id, true);
+      await exportTrajectoryJsonl(trajectory.run.run_id, true);
       message.success("已开始下载脱敏 JSONL 轨迹");
     } catch (err) {
       message.error(err instanceof Error ? err.message : "导出轨迹失败");
@@ -152,7 +150,7 @@ export default function StepInspector({
     }
   }
 
-  async function handleCopyJson(text: string, label = "已复制到剪贴板") {
+  async function handleCopyText(text: string, label = "已复制到剪贴板") {
     try {
       await copyText(text);
       message.success(label);
@@ -161,11 +159,13 @@ export default function StepInspector({
     }
   }
 
-  const isRootSpan = effectiveSpan?.span_kind === "run" && effectiveSpan.run_id === trajectory.run.run_id;
   const startRel = effectiveSpan ? Math.max(0, effectiveSpan.started_at_ms - trajectory.timeline_start_ms) : 0;
-  const endRel = effectiveSpan?.ended_at_ms !== null && effectiveSpan?.ended_at_ms !== undefined
+  const endRel = effectiveSpan?.ended_at_ms != null
     ? Math.max(startRel, effectiveSpan.ended_at_ms - trajectory.timeline_start_ms)
     : null;
+
+  const statusMeta = effectiveSpan ? spanStatusMeta(effectiveSpan.status) : null;
+  const intrStateMeta = matchingInterrupt ? interruptStateMeta(matchingInterrupt.state) : null;
 
   const overviewTab = effectiveSpan ? (
     <div className="yp-obs-inspector-section">
@@ -182,9 +182,11 @@ export default function StepInspector({
         <div className="yp-obs-kv-item">
           <dt>状态</dt>
           <dd>
-            <Tag color={runStateTone(effectiveSpan.status)} style={{ marginInlineEnd: 0 }}>
-              {runStateLabel(effectiveSpan.status)}
-            </Tag>
+            {statusMeta && (
+              <Tag color={statusMeta.color} style={{ marginInlineEnd: 0 }}>
+                {statusMeta.label}
+              </Tag>
+            )}
           </dd>
         </div>
         <div className="yp-obs-kv-item">
@@ -205,7 +207,7 @@ export default function StepInspector({
             {formatReplayClock(startRel)} → {endRel !== null ? formatReplayClock(endRel) : "运行中"}
           </dd>
         </div>
-        {effectiveSpan.step_index !== null && (
+        {effectiveSpan.step_index != null && (
           <div className="yp-obs-kv-item">
             <dt>步骤序号</dt>
             <dd className="yp-obs-mono">#{effectiveSpan.step_index}</dd>
@@ -216,7 +218,7 @@ export default function StepInspector({
             <dt>模型 / 供应商</dt>
             <dd>
               <span>{effectiveSpan.model_name}</span>
-              {effectiveSpan.provider_id !== null && (
+              {effectiveSpan.provider_id != null && (
                 <span className="yp-obs-muted"> (Provider #{effectiveSpan.provider_id})</span>
               )}
             </dd>
@@ -226,6 +228,17 @@ export default function StepInspector({
           <div className="yp-obs-kv-item">
             <dt>调用类别</dt>
             <dd><Tag style={{ marginInlineEnd: 0 }}>{effectiveSpan.call_kind}</Tag></dd>
+          </div>
+        )}
+        {matchingInterrupt && intrStateMeta && (
+          <div className="yp-obs-kv-item is-wide">
+            <dt>中断详情</dt>
+            <dd>
+              <Space size={6} wrap>
+                <Tag style={{ marginInlineEnd: 0 }}>{interruptKindLabel(matchingInterrupt.kind)}</Tag>
+                <Tag color={intrStateMeta.color} style={{ marginInlineEnd: 0 }}>{intrStateMeta.label}</Tag>
+              </Space>
+            </dd>
           </div>
         )}
         <div className="yp-obs-kv-item is-wide">
@@ -245,7 +258,7 @@ export default function StepInspector({
         </div>
       </dl>
 
-      {isRootSpan && (
+      {isMainRootSpan && (
         <div className="yp-obs-meta-card">
           <div className="yp-obs-meta-card-title">运行配置快照</div>
           <dl className="yp-obs-kv-grid">
@@ -255,15 +268,15 @@ export default function StepInspector({
             </div>
             <div className="yp-obs-kv-item">
               <dt>触发来源</dt>
-              <dd>{trajectory.run.trigger_source}</dd>
+              <dd>{TRIGGER_SOURCE_LABELS[trajectory.run.trigger_source] ?? trajectory.run.trigger_source}</dd>
             </div>
-            {trajectory.agent_config_version !== null && (
+            {trajectory.agent_config_version != null && (
               <div className="yp-obs-kv-item">
                 <dt>配置版本</dt>
                 <dd className="yp-obs-mono">v{trajectory.agent_config_version}</dd>
               </div>
             )}
-            {trajectory.prompt_version !== null && (
+            {trajectory.prompt_version != null && (
               <div className="yp-obs-kv-item">
                 <dt>提示词版本</dt>
                 <dd className="yp-obs-mono">v{trajectory.prompt_version}</dd>
@@ -282,20 +295,20 @@ export default function StepInspector({
       <div className="yp-obs-token-grid">
         <div className="yp-obs-token-box">
           <span className="yp-obs-token-label">输入 Token</span>
-          <strong className="yp-obs-token-val">{formatNumber(inputTokens)}</strong>
+          <strong className="yp-obs-token-val">{formatCount(inputTokens)}</strong>
         </div>
         <div className="yp-obs-token-box">
           <span className="yp-obs-token-label">KV 缓存命中</span>
-          <strong className="yp-obs-token-val">{formatNumber(cachedTokens)}</strong>
+          <strong className="yp-obs-token-val">{formatCount(cachedTokens)}</strong>
           <span className="yp-obs-token-sub">命中率 {cacheHitRate.toFixed(1)}%</span>
         </div>
         <div className="yp-obs-token-box">
           <span className="yp-obs-token-label">输出 Token</span>
-          <strong className="yp-obs-token-val">{formatNumber(outputTokens)}</strong>
+          <strong className="yp-obs-token-val">{formatCount(outputTokens)}</strong>
         </div>
         <div className="yp-obs-token-box">
           <span className="yp-obs-token-label">思考 Token</span>
-          <strong className="yp-obs-token-val">{formatNumber(reasoningTokens)}</strong>
+          <strong className="yp-obs-token-val">{formatCount(reasoningTokens)}</strong>
         </div>
       </div>
 
@@ -303,8 +316,8 @@ export default function StepInspector({
         <div className="yp-obs-context-head">
           <span>上下文窗口占用</span>
           <span className="yp-obs-mono">
-            {formatNumber(totalTokens)}
-            {contextWindow ? ` / ${formatNumber(contextWindow)}` : " tokens"}
+            {formatCount(totalTokens)}
+            {contextWindow ? ` / ${formatCount(contextWindow)}` : " tokens"}
           </span>
         </div>
         <div className="yp-obs-meter-track" role="progressbar" aria-valuenow={Math.round(contextUsagePct ?? 0)} aria-valuemin={0} aria-valuemax={100}>
@@ -315,8 +328,8 @@ export default function StepInspector({
         </div>
         <div className="yp-obs-context-foot">
           <span>{contextUsagePct !== null ? `已使用 ${contextUsagePct.toFixed(1)}%` : "未配置上下文窗口上限"}</span>
-          {trajectory.max_output_tokens !== null && (
-            <span>最大输出 {formatNumber(trajectory.max_output_tokens)}</span>
+          {trajectory.max_output_tokens != null && (
+            <span>最大输出 {formatCount(trajectory.max_output_tokens)}</span>
           )}
         </div>
       </div>
@@ -341,7 +354,7 @@ export default function StepInspector({
 
   const payloadTab = (
     <div className="yp-obs-inspector-section">
-      {isRootSpan && trajectory.system_prompt_preview && (
+      {isRootSpan && isMainRootSpan && trajectory.system_prompt_preview && (
         <div className="yp-obs-payload-block">
           <div className="yp-obs-payload-head">
             <span>系统提示词预览（脱敏）</span>
@@ -349,7 +362,7 @@ export default function StepInspector({
               type="text"
               size="small"
               icon={<Copy size={13} />}
-              onClick={() => void handleCopyJson(trajectory.system_prompt_preview || "")}
+              onClick={() => void handleCopyText(trajectory.system_prompt_preview || "")}
             >
               复制
             </Button>
@@ -366,7 +379,7 @@ export default function StepInspector({
               type="text"
               size="small"
               icon={<Copy size={13} />}
-              onClick={() => void handleCopyJson(payloadJson)}
+              onClick={() => void handleCopyText(payloadJson)}
             >
               复制 JSON
             </Button>
@@ -406,18 +419,16 @@ export default function StepInspector({
       <div className="yp-obs-inspector-actions">
         <Tooltip
           title={
-            canForkThisSpan
+            canFork
               ? "从此步骤检查点分叉出一条新的独立对话分支"
-              : !trajectory.can_fork_run
-                ? "当前运行不支持分叉"
-                : "仅带可分叉检查点的步骤支持从此处分叉"
+              : "仅带可分叉检查点的步骤支持从此处分叉"
           }
         >
           <Button
             size="small"
             type="primary"
             icon={<GitBranch size={13} />}
-            disabled={!canForkThisSpan}
+            disabled={!canFork}
             loading={forking}
             onClick={() => void handleStepFork()}
           >
@@ -428,7 +439,6 @@ export default function StepInspector({
         <Button
           size="small"
           icon={<Download size={13} />}
-          disabled={!trajectory.can_export}
           loading={exporting}
           onClick={() => void handleExportJsonl()}
         >
@@ -465,7 +475,7 @@ export default function StepInspector({
             key="copy"
             icon={<Copy size={14} />}
             onClick={() => {
-              if (evalSample) void handleCopyJson(safeJson(evalSample), "已复制评测样本 JSON");
+              if (evalSample) void handleCopyText(safeJson(evalSample), "已复制评测样本 JSON");
             }}
           >
             复制 JSON
@@ -477,13 +487,15 @@ export default function StepInspector({
             onClick={() => {
               setEvalModalOpen(false);
               if (evalSample?.agent_id) {
-                navigate(`/agents/${evalSample.agent_id}/studio`);
+                navigate(`/agents/${evalSample.agent_id}/studio?section=prompt`, {
+                  state: { evalSample },
+                });
               } else {
                 navigate("/agents");
               }
             }}
           >
-            前往 Agent Studio
+            {evalSample?.agent_id ? "带入 Agent Studio 评测" : "前往 Agent 目录"}
           </Button>,
         ]}
         width={640}
@@ -494,21 +506,51 @@ export default function StepInspector({
               type="success"
               showIcon
               icon={<CheckCircle2 size={16} />}
-              message="已从该轨迹提取脱敏评测样本，可直接复制到 Agent Studio 评测集使用。"
+              message="已从该轨迹提取脱敏评测样本，可直接带入 Agent Studio 评测集或逐项复制。"
             />
             <div className="yp-obs-eval-field">
-              <div className="yp-obs-eval-label">问题 (question)</div>
+              <div className="yp-obs-payload-head">
+                <span className="yp-obs-eval-label">问题 (question)</span>
+                <Button
+                  type="text"
+                  size="small"
+                  icon={<Copy size={13} />}
+                  onClick={() => void handleCopyText(evalSample.question, "已复制问题")}
+                >
+                  复制
+                </Button>
+              </div>
               <pre className="yp-obs-code-preview">{evalSample.question}</pre>
             </div>
             {evalSample.reference_answer && (
               <div className="yp-obs-eval-field">
-                <div className="yp-obs-eval-label">参考回答 (reference_answer)</div>
+                <div className="yp-obs-payload-head">
+                  <span className="yp-obs-eval-label">参考回答 (reference_answer)</span>
+                  <Button
+                    type="text"
+                    size="small"
+                    icon={<Copy size={13} />}
+                    onClick={() => void handleCopyText(evalSample.reference_answer || "", "已复制参考回答")}
+                  >
+                    复制
+                  </Button>
+                </div>
                 <pre className="yp-obs-code-preview">{evalSample.reference_answer}</pre>
               </div>
             )}
             {evalSample.expected_contains && (
               <div className="yp-obs-eval-field">
-                <div className="yp-obs-eval-label">期望包含关键词 (expected_contains)</div>
+                <div className="yp-obs-payload-head">
+                  <span className="yp-obs-eval-label">期望包含关键词 (expected_contains)</span>
+                  <Button
+                    type="text"
+                    size="small"
+                    icon={<Copy size={13} />}
+                    onClick={() => void handleCopyText(evalSample.expected_contains || "", "已复制关键词")}
+                  >
+                    复制
+                  </Button>
+                </div>
                 <pre className="yp-obs-code-preview">{evalSample.expected_contains}</pre>
               </div>
             )}
@@ -517,4 +559,6 @@ export default function StepInspector({
       </Modal>
     </aside>
   );
-}
+});
+
+export default StepInspector;

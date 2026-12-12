@@ -169,7 +169,15 @@ export default function AutomationInboxList({
     if (!item.is_read) {
       await markAutomationDispatchRead(item.id).catch(() => undefined);
     }
-    navigate(`/chat/${item.session_id}`);
+    navigate(`/chat/${encodeURIComponent(item.session_id)}`);
+  }
+
+  async function handleOpenReplay(item: AutomationDispatchItem) {
+    if (!item.run_id) return;
+    if (!item.is_read) {
+      await markAutomationDispatchRead(item.id).catch(() => undefined);
+    }
+    navigate(`/observability/runs/${encodeURIComponent(item.run_id)}`);
   }
 
   if (!loading && items.length === 0) {
@@ -205,7 +213,7 @@ export default function AutomationInboxList({
                   <Button
                     size="small"
                     icon={<History size={14} />}
-                    onClick={() => navigate(`/observability/runs/${item.run_id}`)}
+                    onClick={() => void handleOpenReplay(item)}
                   >
                     回放轨迹
                   </Button>

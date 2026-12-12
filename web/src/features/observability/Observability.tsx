@@ -22,18 +22,25 @@ import {
 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import type { User } from "@/lib/api";
-import { elapsedLabel, serverTime } from "@/lib/chat-format";
 import {
   getObservabilityOverview,
-  listObservabilityTraces,
-  type ObservabilityDailyPoint,
-  type ObservabilityModelStat,
-  type ObservabilityOverviewOut,
-  type ObservabilityToolStat,
-  type TraceSummaryOut,
+  listTraces,
+  type DailyMetricPoint,
+  type ModelMetricRow,
+  type ObservabilityOverview,
+  type RunTriggerSource,
+  type ToolMetricRow,
+  type TraceSummary,
 } from "@/lib/observability-api";
 import { runFailureMessage, runStateLabel, runStateTone } from "@/lib/run-labels";
 import { usePageLocation } from "@/layout/page-location";
+import {
+  formatCompactNumber,
+  formatDateTime,
+  formatDuration,
+  formatPct,
+  TRIGGER_SOURCE_LABELS,
+} from "./observability-format";
 import "@/styles/observability.css";
 
 const WINDOW_OPTIONS = [
@@ -53,57 +60,34 @@ const STATE_OPTIONS = [
   { value: "running", label: "运行中" },
 ];
 
-const TRIGGER_OPTIONS = [
+const TRIGGER_OPTIONS: { value: RunTriggerSource | ""; label: string }[] = [
   { value: "", label: "全部来源" },
-  { value: "user_direct", label: "对话发起" },
-  { value: "delegation", label: "子代理委派" },
-  { value: "schedule", label: "定时自动化" },
-  { value: "webhook", label: "Webhook" },
-  { value: "manual", label: "手动试跑" },
+  { value: "user", label: TRIGGER_SOURCE_LABELS.user },
+  { value: "delegation", label: TRIGGER_SOURCE_LABELS.delegation },
+  { value: "user_direct", label: TRIGGER_SOURCE_LABELS.user_direct },
 ];
 
-const TRIGGER_LABELS: Record<string, string> = {
-  user_direct: "对话",
-  delegation: "子代理委派",
-  schedule: "定时自动化",
-  webhook: "Webhook",
-  manual: "手动试跑",
-};
+type AutomationFilter = "all" | "only" | "exclude";
 
-function formatCompactNumber(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
-  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`;
-  return String(Math.round(value));
+const AUTOMATION_OPTIONS: { value: AutomationFilter; label: string }[] = [
+  { value: "all", label: "全部触发" },
+  { value: "only", label: "仅自动化" },
+  { value: "exclude", label: "非自动化" },
+];
+
+const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+function shanghaiWindowStartIso(windowDays: number): string {
+  const shanghaiNow = new Date(Date.now() + SHANGHAI_OFFSET_MS);
+  const startUtcMs = Date.UTC(
+    shanghaiNow.getUTCFullYear(),
+    shanghaiNow.getUTCMonth(),
+    shanghaiNow.getUTCDate() - Math.max(0, windowDays - 1),
+  ) - SHANGHAI_OFFSET_MS;
+  return new Date(startUtcMs).toISOString();
 }
 
-function formatDurationMs(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined || !Number.isFinite(ms)) return "—";
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  return elapsedLabel(ms);
-}
-
-function formatPct(rate: number | null | undefined): string {
-  if (rate === null || rate === undefined || !Number.isFinite(rate)) return "—";
-  const pct = rate <= 1 ? rate * 100 : rate;
-  return `${pct.toFixed(1)}%`;
-}
-
-function formatDateTime(value: string | null | undefined): string {
-  if (!value) return "—";
-  const ts = serverTime(value);
-  if (!Number.isFinite(ts)) return value;
-  return new Date(ts).toLocaleString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  });
-}
-
-function DailyTrendChart({ series }: { series: ObservabilityDailyPoint[] }) {
+function DailyTrendChart({ series }: { series: DailyMetricPoint[] }) {
   const maxRuns = useMemo(() => Math.max(1, ...series.map((item) => item.total_runs)), [series]);
 
   if (series.length === 0) {
@@ -127,7 +111,7 @@ function DailyTrendChart({ series }: { series: ObservabilityDailyPoint[] }) {
           return (
             <Tooltip
               key={point.date}
-              title={`${point.date}：共 ${point.total_runs} 次（失败 ${point.failed_runs} 次），Token ${formatCompactNumber(point.total_tokens)}，平均耗时 ${formatDurationMs(point.avg_duration_ms)}`}
+              title={`${point.date}：共 ${point.total_runs} 次（失败 ${point.failed_runs} 次），Token ${formatCompactNumber(point.total_tokens)}，平均耗时 ${formatDuration(point.avg_duration_ms)}`}
             >
               <div className="yp-obs-trend-col">
                 <div className="yp-obs-trend-bar-track">
@@ -147,7 +131,7 @@ function DailyTrendChart({ series }: { series: ObservabilityDailyPoint[] }) {
   );
 }
 
-function KpiGrid({ overview, showPlatformExtras = false }: { overview: ObservabilityOverviewOut; showPlatformExtras?: boolean }) {
+function KpiGrid({ overview, showPlatformExtras = false }: { overview: ObservabilityOverview; showPlatformExtras?: boolean }) {
   return (
     <div className="yp-obs-kpi-grid">
       <div className="yp-obs-kpi-card">
@@ -165,14 +149,14 @@ function KpiGrid({ overview, showPlatformExtras = false }: { overview: Observabi
       <div className="yp-obs-kpi-card">
         <span className="yp-obs-kpi-label">P50 / P95 耗时</span>
         <strong className="yp-obs-kpi-value">
-          {formatDurationMs(overview.p50_duration_ms)} / {formatDurationMs(overview.p95_duration_ms)}
+          {formatDuration(overview.p50_duration_ms)} / {formatDuration(overview.p95_duration_ms)}
         </strong>
-        <span className="yp-obs-kpi-sub">平均 {formatDurationMs(overview.avg_duration_ms)}</span>
+        <span className="yp-obs-kpi-sub">平均 {formatDuration(overview.avg_duration_ms)}</span>
       </div>
       <div className="yp-obs-kpi-card">
         <span className="yp-obs-kpi-label">平均首字延迟 (TTFT)</span>
-        <strong className="yp-obs-kpi-value">{formatDurationMs(overview.avg_ttft_ms)}</strong>
-        <span className="yp-obs-kpi-sub">P95 TTFT {formatDurationMs(overview.p95_ttft_ms)}</span>
+        <strong className="yp-obs-kpi-value">{formatDuration(overview.avg_ttft_ms)}</strong>
+        <span className="yp-obs-kpi-sub">P95 TTFT {formatDuration(overview.p95_ttft_ms)}</span>
       </div>
       <div className="yp-obs-kpi-card">
         <span className="yp-obs-kpi-label">总 Token / 缓存命中率</span>
@@ -207,26 +191,40 @@ export default function Observability({ user }: { user: User }) {
   const [windowDays, setWindowDays] = useState<number>(7);
 
   // Personal overview state
-  const [personalOverview, setPersonalOverview] = useState<ObservabilityOverviewOut | null>(null);
+  const [personalOverview, setPersonalOverview] = useState<ObservabilityOverview | null>(null);
   const [loadingPersonalOverview, setLoadingPersonalOverview] = useState(false);
 
   // Global overview state (admin only)
-  const [globalOverview, setGlobalOverview] = useState<ObservabilityOverviewOut | null>(null);
+  const [globalOverview, setGlobalOverview] = useState<ObservabilityOverview | null>(null);
   const [loadingGlobalOverview, setLoadingGlobalOverview] = useState(false);
 
   // Trace list state
   const [stateFilter, setStateFilter] = useState<string>("");
-  const [triggerFilter, setTriggerFilter] = useState<string>("");
+  const [triggerFilter, setTriggerFilter] = useState<RunTriggerSource | "">("");
+  const [automationFilter, setAutomationFilter] = useState<AutomationFilter>("all");
   const [searchText, setSearchText] = useState<string>("");
   const [debouncedSearch, setDebouncedSearch] = useState<string>("");
   const [page, setPage] = useState<number>(1);
-  const [traces, setTraces] = useState<TraceSummaryOut[]>([]);
+  const [traces, setTraces] = useState<TraceSummary[]>([]);
   const [tracesTotal, setTracesTotal] = useState<number>(0);
   const [loadingTraces, setLoadingTraces] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+
+  // Isolated error states
+  const [overviewError, setOverviewError] = useState<string | null>(null);
+  const [tracesError, setTracesError] = useState<string | null>(null);
 
   const overviewAbortRef = useRef<AbortController | null>(null);
   const tracesAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      overviewAbortRef.current?.abort();
+      tracesAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -241,16 +239,16 @@ export default function Observability({ user }: { user: User }) {
     const controller = new AbortController();
     overviewAbortRef.current = controller;
     setLoadingPersonalOverview(true);
-    setError(null);
+    setOverviewError(null);
     try {
       const data = await getObservabilityOverview({ scope: "personal", window_days: windowDays }, controller.signal);
-      if (!controller.signal.aborted) setPersonalOverview(data);
+      if (mountedRef.current && !controller.signal.aborted) setPersonalOverview(data);
     } catch (err) {
-      if (!controller.signal.aborted) {
-        setError(err instanceof Error ? err.message : "加载个人观测指标失败");
+      if (mountedRef.current && !controller.signal.aborted) {
+        setOverviewError(err instanceof Error ? err.message : "加载个人观测指标失败");
       }
     } finally {
-      if (!controller.signal.aborted) setLoadingPersonalOverview(false);
+      if (mountedRef.current && !controller.signal.aborted) setLoadingPersonalOverview(false);
     }
   }, [windowDays]);
 
@@ -260,16 +258,16 @@ export default function Observability({ user }: { user: User }) {
     const controller = new AbortController();
     overviewAbortRef.current = controller;
     setLoadingGlobalOverview(true);
-    setError(null);
+    setOverviewError(null);
     try {
       const data = await getObservabilityOverview({ scope: "global", window_days: windowDays }, controller.signal);
-      if (!controller.signal.aborted) setGlobalOverview(data);
+      if (mountedRef.current && !controller.signal.aborted) setGlobalOverview(data);
     } catch (err) {
-      if (!controller.signal.aborted) {
-        setError(err instanceof Error ? err.message : "加载平台汇总指标失败");
+      if (mountedRef.current && !controller.signal.aborted) {
+        setOverviewError(err instanceof Error ? err.message : "加载平台汇总指标失败");
       }
     } finally {
-      if (!controller.signal.aborted) setLoadingGlobalOverview(false);
+      if (mountedRef.current && !controller.signal.aborted) setLoadingGlobalOverview(false);
     }
   }, [isAdmin, windowDays]);
 
@@ -278,12 +276,19 @@ export default function Observability({ user }: { user: User }) {
     const controller = new AbortController();
     tracesAbortRef.current = controller;
     setLoadingTraces(true);
+    setTracesError(null);
     try {
-      const since = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000).toISOString();
-      const res = await listObservabilityTraces(
+      const since = shanghaiWindowStartIso(windowDays);
+      const isAutomation = automationFilter === "only"
+        ? true
+        : automationFilter === "exclude"
+          ? false
+          : undefined;
+      const res = await listTraces(
         {
           state: stateFilter || undefined,
           trigger_source: triggerFilter || undefined,
+          is_automation: isAutomation,
           search: debouncedSearch || undefined,
           since,
           page,
@@ -291,18 +296,18 @@ export default function Observability({ user }: { user: User }) {
         },
         controller.signal,
       );
-      if (!controller.signal.aborted) {
+      if (mountedRef.current && !controller.signal.aborted) {
         setTraces(res.items);
         setTracesTotal(res.total);
       }
     } catch (err) {
-      if (!controller.signal.aborted) {
-        setError(err instanceof Error ? err.message : "加载运行轨迹列表失败");
+      if (mountedRef.current && !controller.signal.aborted) {
+        setTracesError(err instanceof Error ? err.message : "加载运行轨迹列表失败");
       }
     } finally {
-      if (!controller.signal.aborted) setLoadingTraces(false);
+      if (mountedRef.current && !controller.signal.aborted) setLoadingTraces(false);
     }
-  }, [windowDays, stateFilter, triggerFilter, debouncedSearch, page]);
+  }, [windowDays, stateFilter, triggerFilter, automationFilter, debouncedSearch, page]);
 
   useEffect(() => {
     if (activeTab === "personal") {
@@ -318,7 +323,7 @@ export default function Observability({ user }: { user: User }) {
     }
   }, [activeTab, loadTraces]);
 
-  const traceColumns: TableColumnsType<TraceSummaryOut> = [
+  const traceColumns = useMemo<TableColumnsType<TraceSummary>>(() => [
     {
       title: "运行 / 会话",
       dataIndex: "display_name",
@@ -357,8 +362,13 @@ export default function Observability({ user }: { user: User }) {
       title: "来源",
       dataIndex: "trigger_source",
       key: "trigger_source",
-      width: 100,
-      render: (src: string) => <Tag style={{ marginInlineEnd: 0 }}>{TRIGGER_LABELS[src] ?? src}</Tag>,
+      width: 130,
+      render: (src: RunTriggerSource, record) => (
+        <Space size={4} wrap>
+          <Tag style={{ marginInlineEnd: 0 }}>{TRIGGER_SOURCE_LABELS[src] ?? src}</Tag>
+          {record.automation_id && <Tag color="blue" style={{ marginInlineEnd: 0 }}>自动化</Tag>}
+        </Space>
+      ),
     },
     {
       title: "模型",
@@ -366,7 +376,7 @@ export default function Observability({ user }: { user: User }) {
       key: "model_name",
       width: 150,
       ellipsis: true,
-      render: (name: string | null) => name || "—",
+      render: (name: string | null | undefined) => name || "—",
     },
     {
       title: "耗时 / TTFT",
@@ -374,8 +384,8 @@ export default function Observability({ user }: { user: User }) {
       width: 130,
       render: (_val, record) => (
         <div className="yp-obs-mono">
-          <div>{formatDurationMs(record.duration_ms)}</div>
-          <div className="yp-obs-muted">{record.ttft_ms !== null ? `TTFT ${formatDurationMs(record.ttft_ms)}` : "—"}</div>
+          <div>{formatDuration(record.duration_ms)}</div>
+          <div className="yp-obs-muted">{record.ttft_ms != null ? `TTFT ${formatDuration(record.ttft_ms)}` : "—"}</div>
         </div>
       ),
     },
@@ -424,16 +434,16 @@ export default function Observability({ user }: { user: User }) {
           icon={<PlayCircle size={14} />}
           onClick={(event) => {
             event.stopPropagation();
-            navigate(`/observability/runs/${record.run_id}`);
+            navigate(`/observability/runs/${encodeURIComponent(record.run_id)}`);
           }}
         >
           回放
         </Button>
       ),
     },
-  ];
+  ], [navigate]);
 
-  const modelColumns: TableColumnsType<ObservabilityModelStat> = [
+  const modelColumns = useMemo<TableColumnsType<ModelMetricRow>>(() => [
     { title: "模型", dataIndex: "model_name", key: "model_name" },
     { title: "调用次数", dataIndex: "call_count", key: "call_count", render: (v: number) => <span className="yp-obs-mono">{v}</span> },
     { title: "总 Token", dataIndex: "total_tokens", key: "total_tokens", render: (v: number) => <span className="yp-obs-mono">{formatCompactNumber(v)}</span> },
@@ -442,23 +452,23 @@ export default function Observability({ user }: { user: User }) {
       dataIndex: "cached_input_tokens",
       key: "cached_input_tokens",
       render: (v: number, row) => {
-        const rate = row.total_tokens > 0 ? ` (${((v / row.total_tokens) * 100).toFixed(1)}%)` : "";
+        const rate = row.input_tokens > 0 ? ` (${formatPct(v / row.input_tokens)})` : "";
         return <span className="yp-obs-mono">{formatCompactNumber(v)}{rate}</span>;
       },
     },
-    { title: "平均 TTFT", dataIndex: "avg_ttft_ms", key: "avg_ttft_ms", render: (v: number | null) => <span className="yp-obs-mono">{formatDurationMs(v)}</span> },
-    { title: "平均耗时", dataIndex: "avg_duration_ms", key: "avg_duration_ms", render: (v: number | null) => <span className="yp-obs-mono">{formatDurationMs(v)}</span> },
+    { title: "平均 TTFT", dataIndex: "avg_ttft_ms", key: "avg_ttft_ms", render: (v: number | null | undefined) => <span className="yp-obs-mono">{formatDuration(v)}</span> },
+    { title: "平均耗时", dataIndex: "avg_duration_ms", key: "avg_duration_ms", render: (v: number | null | undefined) => <span className="yp-obs-mono">{formatDuration(v)}</span> },
     {
       title: "错误数",
       dataIndex: "error_count",
       key: "error_count",
       render: (v: number) => <Tag color={v > 0 ? "error" : "default"} style={{ marginInlineEnd: 0 }}>{v}</Tag>,
     },
-  ];
+  ], []);
 
-  const toolColumns: TableColumnsType<ObservabilityToolStat> = [
+  const toolColumns = useMemo<TableColumnsType<ToolMetricRow>>(() => [
     { title: "工具名称", dataIndex: "tool_name", key: "tool_name", render: (v: string) => <span className="yp-obs-mono">{v}</span> },
-    { title: "类别", dataIndex: "call_kind", key: "call_kind", render: (v: string | null) => v || "—" },
+    { title: "类别", dataIndex: "call_kind", key: "call_kind", render: (v: string | null | undefined) => v || "—" },
     { title: "总调用", dataIndex: "total_calls", key: "total_calls", render: (v: number) => <span className="yp-obs-mono">{v}</span> },
     { title: "失败次数", dataIndex: "failed_calls", key: "failed_calls", render: (v: number) => <span className="yp-obs-mono">{v}</span> },
     {
@@ -467,11 +477,15 @@ export default function Observability({ user }: { user: User }) {
       key: "error_rate",
       render: (v: number) => <Tag color={v > 0.1 ? "error" : v > 0 ? "warning" : "default"} style={{ marginInlineEnd: 0 }}>{formatPct(v)}</Tag>,
     },
-    { title: "平均耗时", dataIndex: "avg_duration_ms", key: "avg_duration_ms", render: (v: number | null) => <span className="yp-obs-mono">{formatDurationMs(v)}</span> },
-  ];
+    { title: "平均耗时", dataIndex: "avg_duration_ms", key: "avg_duration_ms", render: (v: number | null | undefined) => <span className="yp-obs-mono">{formatDuration(v)}</span> },
+  ], []);
 
   const personalTabContent = (
     <div className="yp-obs-tab-body">
+      {overviewError && (
+        <Alert type="error" showIcon message={overviewError} closable onClose={() => setOverviewError(null)} />
+      )}
+
       {loadingPersonalOverview && !personalOverview ? (
         <div className="yp-obs-spin-center"><Spin /></div>
       ) : personalOverview ? (
@@ -502,7 +516,7 @@ export default function Observability({ user }: { user: User }) {
                 setStateFilter(val);
                 setPage(1);
               }}
-              style={{ width: 120 }}
+              style={{ width: 112 }}
             />
             <Select
               size="small"
@@ -512,12 +526,26 @@ export default function Observability({ user }: { user: User }) {
                 setTriggerFilter(val);
                 setPage(1);
               }}
-              style={{ width: 130 }}
+              style={{ width: 120 }}
+            />
+            <Select
+              size="small"
+              value={automationFilter}
+              options={AUTOMATION_OPTIONS}
+              onChange={(val) => {
+                setAutomationFilter(val);
+                setPage(1);
+              }}
+              style={{ width: 112 }}
             />
           </Space>
         </div>
 
-        <Table<TraceSummaryOut>
+        {tracesError && (
+          <Alert type="error" showIcon message={tracesError} closable onClose={() => setTracesError(null)} />
+        )}
+
+        <Table<TraceSummary>
           rowKey="run_id"
           size="small"
           loading={loadingTraces}
@@ -525,7 +553,7 @@ export default function Observability({ user }: { user: User }) {
           dataSource={traces}
           scroll={{ x: 960 }}
           onRow={(record) => ({
-            onClick: () => navigate(`/observability/runs/${record.run_id}`),
+            onClick: () => navigate(`/observability/runs/${encodeURIComponent(record.run_id)}`),
             className: "yp-obs-clickable-row",
           })}
           pagination={{
@@ -541,8 +569,17 @@ export default function Observability({ user }: { user: User }) {
     </div>
   );
 
-  const globalTabContent = (
+  const maxFailureCount = useMemo(() => {
+    if (!isAdmin || !globalOverview?.failure_breakdown.length) return 1;
+    return Math.max(1, ...globalOverview.failure_breakdown.map((x) => x.count));
+  }, [isAdmin, globalOverview]);
+
+  const globalTabContent = isAdmin ? (
     <div className="yp-obs-tab-body">
+      {overviewError && (
+        <Alert type="error" showIcon message={overviewError} closable onClose={() => setOverviewError(null)} />
+      )}
+
       <Alert
         type="info"
         showIcon
@@ -567,7 +604,7 @@ export default function Observability({ user }: { user: User }) {
           <div className="yp-obs-global-grid">
             <section className="yp-obs-table-card">
               <div className="yp-obs-card-title">模型 TTFT 与缓存效率</div>
-              <Table<ObservabilityModelStat>
+              <Table<ModelMetricRow>
                 rowKey={(r) => `${r.model_id ?? "none"}-${r.model_name}`}
                 size="small"
                 columns={modelColumns}
@@ -579,7 +616,7 @@ export default function Observability({ user }: { user: User }) {
 
             <section className="yp-obs-table-card">
               <div className="yp-obs-card-title">高频失败工具</div>
-              <Table<ObservabilityToolStat>
+              <Table<ToolMetricRow>
                 rowKey={(r) => `${r.call_kind ?? "tool"}-${r.tool_name}`}
                 size="small"
                 columns={toolColumns}
@@ -597,8 +634,7 @@ export default function Observability({ user }: { user: User }) {
             ) : (
               <div className="yp-obs-failure-list">
                 {globalOverview.failure_breakdown.map((item) => {
-                  const maxCount = Math.max(1, ...globalOverview.failure_breakdown.map((x) => x.count));
-                  const pct = (item.count / maxCount) * 100;
+                  const pct = (item.count / maxFailureCount) * 100;
                   return (
                     <div key={item.failure_code} className="yp-obs-failure-row">
                       <div className="yp-obs-failure-info">
@@ -618,7 +654,7 @@ export default function Observability({ user }: { user: User }) {
         </>
       ) : null}
     </div>
-  );
+  ) : null;
 
   return (
     <div className="yp-obs-page">
@@ -657,8 +693,6 @@ export default function Observability({ user }: { user: User }) {
           </Button>
         </Space>
       </header>
-
-      {error && <Alert type="error" showIcon message={error} closable onClose={() => setError(null)} />}
 
       <Tabs
         activeKey={activeTab}

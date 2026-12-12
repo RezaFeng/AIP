@@ -1163,7 +1163,7 @@ export default function Sessions() {
                         {detail?.artifacts && detail.artifacts.length > 0 && (
                           <MessageFiles files={detail.artifacts} generated />
                         )}
-                        {runId && (displayBody || detail?.run_state === "completed" || detail?.run_state === "failed" || detail?.run_state === "interrupted" || detail?.run_state === "timed_out" || detail?.run_state === "cancelled") && (
+                        {runId && (displayBody || isTerminalRunState(detail?.run_state) || detail?.run_state === "interrupted") && (
                           <div className="session-message-footer">
                             {displayBody && (
                               <MessageActions
@@ -1175,12 +1175,12 @@ export default function Sessions() {
                                 }
                               />
                             )}
-                            {(detail?.run_state === "completed" || detail?.run_state === "failed" || detail?.run_state === "interrupted" || detail?.run_state === "timed_out" || detail?.run_state === "cancelled") && (
+                            {(isTerminalRunState(detail?.run_state) || detail?.run_state === "interrupted") && (
                               <Button
                                 type="link"
                                 size="small"
                                 icon={<History size={14} />}
-                                onClick={() => navigate(`/observability/runs/${runId}`)}
+                                onClick={() => navigate(`/observability/runs/${encodeURIComponent(runId)}`)}
                               >
                                 回放轨迹
                               </Button>

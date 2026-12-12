@@ -6671,6 +6671,13 @@ export interface components {
              */
             call_count: number;
             /**
+             * Input Tokens
+             * @description 模型累计输入 Token 数
+             * @default 0
+             * @example 68000
+             */
+            input_tokens: number;
+            /**
              * Total Tokens
              * @description 模型累计总 Token 数
              * @default 0
@@ -8292,15 +8299,8 @@ export interface components {
              */
             artifacts?: components["schemas"]["TrajectoryArtifactOut"][];
             /**
-             * Can Export
-             * @description 是否允许导出脱敏 JSONL 轨迹
-             * @default true
-             * @example true
-             */
-            can_export: boolean;
-            /**
              * Can Fork Run
-             * @description 是否允许从该运行终态检查点直接分叉会话
+             * @description 是否允许从该运行或其可分叉步骤创建新会话
              * @default false
              * @example true
              */
@@ -9545,11 +9545,10 @@ export interface components {
              */
             step_index?: number | null;
             /**
-             * Status
              * @description Span 执行状态（running/ok/error/cancelled/interrupted）
              * @example ok
              */
-            status: string;
+            status: components["schemas"]["SpanStatus"];
             /**
              * Failure Code
              * @description 脱敏故障类别编码
@@ -9654,18 +9653,6 @@ export interface components {
              */
             forkable: boolean;
             /**
-             * Start Event Seq
-             * @description 关联运行事件起始序号
-             * @example 1
-             */
-            start_event_seq?: number | null;
-            /**
-             * End Event Seq
-             * @description 关联运行事件结束序号
-             * @example 5
-             */
-            end_event_seq?: number | null;
-            /**
              * Attributes
              * @description 脱敏扩展属性载荷
              * @example {
@@ -9676,6 +9663,12 @@ export interface components {
                 [key: string]: unknown;
             } | null;
         };
+        /**
+         * SpanStatus
+         * @description 追踪 Span 的执行状态。
+         * @enum {string}
+         */
+        SpanStatus: "running" | "ok" | "error" | "cancelled" | "interrupted";
         /**
          * StandingGrantRevokeIn
          * @description 撤销自动化常驻工具授权请求体。
@@ -10711,17 +10704,15 @@ export interface components {
              */
             automation_id?: string | null;
             /**
-             * Trigger Source
-             * @description 运行发起源（user/delegation/user_direct/automation）
+             * @description 运行发起源（user/delegation/user_direct）
              * @example user
              */
-            trigger_source: string;
+            trigger_source: components["schemas"]["RunTriggerSource"];
             /**
-             * State
              * @description 运行当前状态
              * @example completed
              */
-            state: string;
+            state: components["schemas"]["RunState"];
             /**
              * Failure Code
              * @description 脱敏故障类别编码
@@ -10823,13 +10814,6 @@ export interface components {
              */
             has_interrupts: boolean;
             /**
-             * Event Seq
-             * @description 最新运行事件序号
-             * @default 0
-             * @example 18
-             */
-            event_seq: number;
-            /**
              * Create Time
              * @description 运行创建时间（UTC）
              * @example 2026-12-11T10:00:00Z
@@ -10866,18 +10850,31 @@ export interface components {
              */
             byte_size?: number | null;
             /**
-             * Available
-             * @description 产物当前是否可访问
-             * @default true
-             * @example true
-             */
-            available: boolean;
-            /**
              * Run Id
              * @description 生成该产物的运行 ID
              * @example 550e8400-e29b-41d4-a716-446655440000
              */
             run_id: string;
+            /**
+             * @description 产物可见性（deliverable 交付物或 internal 内部产物）
+             * @default deliverable
+             * @example deliverable
+             */
+            visibility: components["schemas"]["ArtifactVisibility"];
+            /**
+             * Tool Result
+             * @description 工具溢出结果元数据（非工具结果产物为空）
+             * @example null
+             */
+            tool_result?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Producer Name
+             * @description 产物来源执行者名称（如委派子代理名称）
+             * @example null
+             */
+            producer_name?: string | null;
         };
         /**
          * TrajectoryEvalSampleOut
@@ -16857,10 +16854,12 @@ export interface operations {
                 model_id?: number | null;
                 /** @description 按自动化规则 ID 筛选 */
                 automation_id?: string | null;
+                /** @description 是否仅看自动化触发的运行 */
+                is_automation?: boolean | null;
                 /** @description 按运行状态筛选 */
-                state?: string | null;
+                state?: components["schemas"]["RunState"] | null;
                 /** @description 按发起源筛选 */
-                trigger_source?: string | null;
+                trigger_source?: components["schemas"]["RunTriggerSource"] | null;
                 /** @description 按脱敏故障码筛选 */
                 failure_code?: string | null;
                 /** @description 起始时间（ISO 8601） */
@@ -16871,7 +16870,7 @@ export interface operations {
                 min_duration_ms?: number | null;
                 /** @description 是否包含委派子运行 */
                 include_subagents?: boolean;
-                /** @description 按运行 ID、Trace ID、智能体或输入正文检索 */
+                /** @description 按运行 ID、Trace ID、会话标题、智能体或输入正文检索 */
                 search?: string | null;
                 /** @description 页码 */
                 page?: number;
