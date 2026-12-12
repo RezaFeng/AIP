@@ -377,6 +377,11 @@ async def fork_checkpoint_state(
         raise ValueError("来源终态检查点不可用或状态不完整")
     if allow_intermediate:
         messages = _strip_unclosed_trailing_tool_calls(messages)
+    # 剥离源会话的 WorkspaceRef，避免分支新会话首次运行时被 pydantic_ai 误判为跨工作区不匹配。
+    messages = [
+        replace(msg, workspace_ref=None) if isinstance(msg, ModelResponse) and msg.workspace_ref is not None else msg
+        for msg in messages
+    ]
     raw = snap.state_json if isinstance(snap.state_json, dict) else {}
     cloned = HarnessState(messages=messages, active_skill_state=dict(raw.get("active_skill_state") or {}))
     seeded = await save_step_snapshot(
