@@ -1,8 +1,10 @@
 import { EventType, type AGUIEvent } from '@ag-ui/core';
 import type {
   ApprovalScope,
+  ArtifactVisibility,
   CallKind,
   CallStatus,
+  ExecutionMode,
   FileRef,
   InterruptKind,
   MentionedAgent,
@@ -78,6 +80,7 @@ export interface SubagentReply {
   agentName: string;
   name: string;
   workspaceMode: WorkspaceMode;
+  executionMode?: ExecutionMode;
   state: RunState;
   failureCode: string | null;
   interruptKind?: InterruptKind | null;
@@ -165,6 +168,7 @@ function subagentFromHistory(item: SubagentRunSummary): SubagentReply {
     agentName: item.agent_name || item.display_name || 'AI员工',
     name: item.display_name || item.agent_name || 'AI员工',
     workspaceMode: item.workspace_mode ?? 'shared',
+    executionMode: item.execution_mode ?? 'sync',
     state: item.state,
     failureCode: item.failure_code ?? null,
     interruptKind: item.interrupt_kind ?? null,
@@ -176,13 +180,16 @@ function subagentFromHistory(item: SubagentRunSummary): SubagentReply {
   };
 }
 
-function fileRefOf(item: {
+export function fileRefOf(item: {
   artifact_id: string;
   filename: string;
   media_type?: string;
   byte_size?: number;
   available?: boolean;
   included_in_context?: boolean;
+  visibility?: ArtifactVisibility;
+  producer_name?: string | null;
+  producer_thread_id?: string | null;
 }): FileRef {
   return {
     artifact_id: item.artifact_id,
@@ -191,6 +198,9 @@ function fileRefOf(item: {
     byte_size: item.byte_size ?? 0,
     available: item.available !== false,
     included_in_context: item.included_in_context,
+    visibility: item.visibility,
+    producer_name: item.producer_name,
+    producer_thread_id: item.producer_thread_id,
   };
 }
 
@@ -371,6 +381,7 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
         ...existing,
         threadId: run.thread_id || existing.threadId,
         workspaceMode: run.workspace_mode ?? existing.workspaceMode,
+        executionMode: run.execution_mode ?? existing.executionMode ?? 'sync',
         state: run.state,
         failureCode: run.failure_code ?? existing.failureCode,
         interruptKind: run.interrupt_kind ?? null,
@@ -383,6 +394,7 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
         agentName: run.display_name || 'AI员工',
         name: run.display_name || 'AI员工',
         workspaceMode: run.workspace_mode ?? 'shared',
+        executionMode: run.execution_mode ?? 'sync',
         state: run.state,
         failureCode: run.failure_code ?? null,
         interruptKind: run.interrupt_kind ?? null,

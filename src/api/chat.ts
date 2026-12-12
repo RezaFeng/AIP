@@ -27,6 +27,9 @@ export type ApprovalScope = components['schemas']['SessionApprovalScope'];
 export type TaskListSnapshot = components['schemas']['TaskListSnapshotOut'];
 export type WorkspaceMode = components['schemas']['AgentWorkspaceMode'];
 export type TriggerSource = components['schemas']['RunTriggerSource'];
+export type ExecutionMode = components['schemas']['RunExecutionMode'];
+export type ArtifactVisibility = components['schemas']['ArtifactVisibility'];
+export type SessionFile = components['schemas']['SessionFileOut'];
 
 export type RunState = components['schemas']['RunState'];
 export type InterruptKind = components['schemas']['InterruptKind'];
@@ -55,6 +58,14 @@ export interface FileRef {
   available: boolean;
   /** 仅用户附件：提交时是否将内容送入模型上下文。 */
   included_in_context?: boolean;
+  /** 仅生成产物：正式交付或内部交接。 */
+  visibility?: ArtifactVisibility;
+  /** 实际产出该文件的协作成员或主控名称。 */
+  producer_name?: string | null;
+  /** 产出该文件的协作成员线程 ID（主控或上传附件为空）。 */
+  producer_thread_id?: string | null;
+  /** 本会话中同名文件的历史版本总数（来自 GET /sessions/{id}/files）。 */
+  version_count?: number;
 }
 
 export interface SessionModelOption {
@@ -159,6 +170,9 @@ export const sessionApi = {
     body: SessionRunSubmitInput,
     options: { key?: string; expectedVersion?: number; signal?: AbortSignal } = {},
   ) => openStreamRun(`${sessionPath(sessionId)}/runs`, body, options),
+  /** 查询当前对话全部上传附件与各轮最新正式交付物（服务端按文件名去重并聚合版本）。 */
+  files: (sessionId: string, signal?: AbortSignal) =>
+    request<SessionFile[]>(`${sessionPath(sessionId)}/files`, { signal }),
   /** 查询当前对话内按线程聚合的协作成员列表。 */
   subagents: (sessionId: string, signal?: AbortSignal) =>
     request<SubagentThreadSummary[]>(`${sessionPath(sessionId)}/subagents`, { signal }),

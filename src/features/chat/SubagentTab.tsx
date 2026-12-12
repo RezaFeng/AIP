@@ -49,6 +49,7 @@ import {
   applyRunState,
   approvalFromInterrupt,
   emptyReply,
+  fileRefOf,
   isTerminalFrame,
   replyFromTurnFrames,
   type Approval,
@@ -64,6 +65,7 @@ import {
   TONE_BADGE_CLASS,
   TONE_DOT_CLASS,
   workspaceModeLabel,
+  type SubagentThreadView,
 } from './subagentStatus';
 import { resolveInterrupt, type ApprovalDecision } from './submit';
 import {
@@ -80,6 +82,7 @@ interface Props {
   fallbackTitle: string;
   sessionArchived: boolean;
   mainRunActive: boolean;
+  summary?: SubagentThreadView;
   liveSubagent?: SubagentReply;
   onBack: () => void;
 }
@@ -119,26 +122,6 @@ const SubagentSlotContext = createContext<SubagentSlotState>({
   onClearQueue: () => undefined,
   onDecideInterrupt: async () => undefined,
 });
-
-function toFileRefs(
-  items: Array<{
-    artifact_id: string;
-    filename: string;
-    media_type?: string;
-    byte_size?: number;
-    available?: boolean;
-    included_in_context?: boolean;
-  }>,
-): FileRef[] {
-  return items.map((item) => ({
-    artifact_id: item.artifact_id,
-    filename: item.filename,
-    media_type: item.media_type ?? 'application/octet-stream',
-    byte_size: item.byte_size ?? 0,
-    available: item.available !== false,
-    included_in_context: item.included_in_context,
-  }));
-}
 
 function liveSubagentToReply(sub: SubagentReply): Reply {
   const answerStepId = sub.answer ? `live-a-${sub.id}` : null;
@@ -182,7 +165,7 @@ function turnFromSubagentTurn(turn: SubagentThreadTurn): Turn {
     question: {
       id: `sub-q-${turn.run_id}`,
       content: turn.input_text || '',
-      attachments: toFileRefs(turn.attachments ?? []),
+      attachments: (turn.attachments ?? []).map(fileRefOf),
       mentionedAgents: [],
       createTime: turn.created_at ?? '',
       delegation: turn.trigger_source === 'delegation',
@@ -320,6 +303,7 @@ export function SubagentTab({
   fallbackTitle,
   sessionArchived,
   mainRunActive,
+  summary,
   liveSubagent,
   onBack,
 }: Props) {
@@ -403,8 +387,12 @@ export function SubagentTab({
               await finish();
               return true;
             }
+            if (event.run.state === 'interrupted' || event.run.state === 'cancel_requested') {
+              void cache.refreshSubagents(sessionId);
+            }
           } else if (event.kind === 'resource') {
             void cache.refreshSubagentDetail(sessionId, threadId);
+            void cache.refreshFiles(sessionId);
           }
         }
         return false;
@@ -482,7 +470,13 @@ export function SubagentTab({
 
   const isRunning = !terminalStates.has(activeState);
   const canSteer = Boolean(activeRunId && activeState !== 'cancel_requested');
+  const workspaceMode =
+    detail?.workspace_mode ?? liveSubagent?.workspaceMode ?? summary?.workspace_mode ?? 'shared';
+  const executionMode =
+    detail?.execution_mode ?? liveSubagent?.executionMode ?? summary?.execution_mode ?? 'sync';
+  const isSharedWorkspace = workspaceMode === 'shared';
   const effectiveMainActive = mainRunActive || Boolean(detail?.main_run_active);
+  const blockedByMain = effectiveMainActive && isSharedWorkspace;
   const needsHuman = Boolean(activeRunId && isHumanInterrupt(activeState, activeInterrupt));
 
   const interruptQuery = useQuery({
@@ -540,14 +534,14 @@ export function SubagentTab({
   );
 
   useEffect(() => {
-    if (!queued || sessionArchived || effectiveMainActive || canSteer || submitting) return;
+    if (!queued || sessionArchived || blockedByMain || canSteer || submitting) return;
     const pending = queued;
     const timer = setTimeout(() => {
       setQueued(null);
       void dispatchDirectTurn(pending.text, pending.files, pending.attachments);
     }, 0);
     return () => clearTimeout(timer);
-  }, [canSteer, dispatchDirectTurn, effectiveMainActive, queued, sessionArchived, submitting]);
+  }, [blockedByMain, canSteer, dispatchDirectTurn, queued, sessionArchived, submitting]);
 
   const handleCancel = useCallback(async () => {
     if (!activeRunId || cancelling) return;
@@ -593,12 +587,12 @@ export function SubagentTab({
 
   const canSteerRef = useRef(canSteer);
   const activeRunIdRef = useRef(activeRunId);
-  const mainActiveRef = useRef(effectiveMainActive);
+  const blockedByMainRef = useRef(blockedByMain);
   useEffect(() => {
     canSteerRef.current = canSteer;
     activeRunIdRef.current = activeRunId;
-    mainActiveRef.current = effectiveMainActive;
-  }, [activeRunId, canSteer, effectiveMainActive]);
+    blockedByMainRef.current = blockedByMain;
+  }, [activeRunId, blockedByMain, canSteer]);
 
   const runtime = useExternalStoreRuntime<ChatEntry>({
     isLoading: detailQuery.isPending && !detail,
@@ -627,7 +621,7 @@ export function SubagentTab({
         return;
       }
 
-      if (mainActiveRef.current) {
+      if (blockedByMainRef.current) {
         setQueued((prev) =>
           prev
             ? {
@@ -687,8 +681,8 @@ export function SubagentTab({
     ? '当前对话已归档，取消归档后可继续沟通'
     : canSteer
       ? '运行中可随时补充上下文或调整要求，Enter 发送…'
-      : effectiveMainActive
-        ? '主控正在汇总，发送后将自动排队并在汇总后继续…'
+      : blockedByMain
+        ? '共享工作区需等待主控本轮完成，发送后将自动排队…'
         : `继续向「${title}」补充上下文或提问，Enter 发送…`;
 
   return (
@@ -721,6 +715,14 @@ export function SubagentTab({
         {detail?.workspace_mode && (
           <Badge variant="secondary" className="shrink-0 font-normal">
             {workspaceModeLabel(detail.workspace_mode)}
+          </Badge>
+        )}
+        {executionMode === 'background' && isRunning && (
+          <Badge
+            variant="outline"
+            className="shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+          >
+            后台运行
           </Badge>
         )}
         <Badge

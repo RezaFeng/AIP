@@ -3,7 +3,13 @@ import { MessageSquareOff } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { toast } from 'sonner';
-import { sessionApi, terminalStates, type FileRef, type Session } from '@/api/chat';
+import {
+  sessionApi,
+  terminalStates,
+  type FileRef,
+  type Session,
+  type SessionFile,
+} from '@/api/chat';
 import { breakpoints } from '@/app/breakpoints';
 import { Thread } from '@/components/assistant-ui/elements/thread.aui';
 import { EmptyState } from '@/components/EmptyState';
@@ -27,6 +33,7 @@ import {
   useChatSkills,
   useDefaultAgent,
   useSession,
+  useSessionFiles,
   useSessionModels,
   useSessionSubagents,
   useTurns,
@@ -38,6 +45,7 @@ import { aggregateSubagentStatus, mergeLiveSubagents } from './subagentStatus';
 import { SubagentTab } from './SubagentTab';
 import { submitMessage, type ChatInput } from './submit';
 import { TurnNav } from './TurnNav';
+import { useBackgroundSubagents } from './useBackgroundSubagents';
 import { useLiveRun } from './useLiveRun';
 import { SUBAGENTS_TAB, useWorkspaceTabs, Workspace } from './Workspace';
 import { useYPointRuntime } from './yPointRuntime';
@@ -174,6 +182,7 @@ function ChatConversation({
   const effectiveSession = session ?? pendingDraft?.session ?? undefined;
   const effectiveSessionId = effectiveSession?.id;
   const turns = useTurns(effectiveSessionId);
+  const sessionFilesQuery = useSessionFiles(effectiveSessionId);
   const subagentsQuery = useSessionSubagents(effectiveSessionId);
   const workspaceWidthRef = useRef(workspaceWidth);
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -198,7 +207,10 @@ function ChatConversation({
       ? (defaultAgent?.default_model_id ?? undefined)
       : usableModels?.[0]?.id);
 
-  const history = hasLoadedTurns ? turns.data! : activeDraft ? [activeDraft.turn] : NO_TURNS;
+  const history = useMemo(
+    () => (hasLoadedTurns ? turns.data! : activeDraft ? [activeDraft.turn] : NO_TURNS),
+    [activeDraft, hasLoadedTurns, turns.data],
+  );
   const last = history.at(-1)?.reply;
   const { send, decide, cancel } = useLiveRun(
     effectiveSessionId,
@@ -238,9 +250,27 @@ function ChatConversation({
     [mergedSubagents],
   );
 
+  const activeMultiplexedRunIds = useMemo(
+    () => (liveRunning ? new Set((liveSubagents ?? []).map((s) => s.id)) : EMPTY_RUN_IDS),
+    [liveRunning, liveSubagents],
+  );
+  useBackgroundSubagents(effectiveSessionId, subagentsQuery.data, activeMultiplexedRunIds);
+
   const isNewChat = !effectiveSession && !activeDraft;
-  const uploads = uniqueFiles(history.flatMap((t) => t.question.attachments));
-  const generated = uniqueFiles(history.flatMap((t) => t.reply.artifacts));
+  const uploads = useMemo(
+    () =>
+      sessionFilesQuery.data !== undefined
+        ? sessionFilesQuery.data.filter((f) => f.source === 'upload').map(sessionFileToRef)
+        : uniqueFiles(history.flatMap((t) => t.question.attachments)),
+    [history, sessionFilesQuery.data],
+  );
+  const generated = useMemo(
+    () =>
+      sessionFilesQuery.data !== undefined
+        ? sessionFilesQuery.data.filter((f) => f.source === 'generated').map(sessionFileToRef)
+        : uniqueFiles(history.flatMap((t) => t.reply.artifacts)),
+    [history, sessionFilesQuery.data],
+  );
 
   const changeModel = useCallback(
     async (modelId: number) => {
@@ -520,10 +550,11 @@ function ChatConversation({
           uploads={uploads}
           generated={generated}
           selectedId={tabs.activeFileId}
-          refreshing={turns.isFetching}
-          onRefresh={() => effectiveSession && cache.refreshSession(effectiveSession.id)}
+          refreshing={sessionFilesQuery.isFetching}
+          onRefresh={() => effectiveSession && void cache.refreshFiles(effectiveSession.id)}
           onPreview={actions.previewFile}
           onDownload={actions.downloadFile}
+          onOpenSubagent={tabs.openSubagent}
         />
       }
       subagents={
@@ -544,6 +575,7 @@ function ChatConversation({
             fallbackTitle={title}
             sessionArchived={Boolean(effectiveSession?.archived)}
             mainRunActive={running}
+            summary={subagentsByThreadId.get(threadId)}
             liveSubagent={(liveSubagents ?? []).find((s) => s.threadId === threadId)}
             onBack={tabs.openSubagents}
           />
@@ -630,6 +662,22 @@ function SessionLoadingSkeleton() {
       </div>
     </div>
   );
+}
+
+const EMPTY_RUN_IDS: ReadonlySet<string> = new Set();
+
+function sessionFileToRef(item: SessionFile): FileRef {
+  return {
+    artifact_id: item.artifact_id,
+    filename: item.filename,
+    media_type: item.media_type,
+    byte_size: item.byte_size,
+    available: item.available,
+    visibility: item.visibility,
+    producer_name: item.producer_name,
+    producer_thread_id: item.producer_thread_id,
+    version_count: item.version_count,
+  };
 }
 
 const uniqueFiles = (files: FileRef[]) => [

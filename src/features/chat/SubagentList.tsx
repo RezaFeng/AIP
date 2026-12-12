@@ -1,4 +1,5 @@
 import { Bot, ChevronRight, RefreshCw } from 'lucide-react';
+import { terminalStates } from '@/api/chat';
 import { EmptyState } from '@/components/EmptyState';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -116,9 +117,15 @@ export function SubagentList({
                 ? '等待人工确认后继续执行'
                 : thread.latest_answer?.trim() ||
                   (tone === 'running' ? '正在执行委派任务…' : '暂无回复摘要');
+              const isBackgroundActive =
+                thread.execution_mode === 'background' && !terminalStates.has(thread.latest_state);
+              const pendingSync = terminalStates.has(thread.latest_state)
+                ? (thread.pending_main_sync_count ?? 0)
+                : 0;
               const metaParts = [
                 thread.user_turn_count > 0 ? `已补充 ${thread.user_turn_count} 轮` : '主控委派',
                 `${thread.turn_count} 轮`,
+                pendingSync > 1 ? `${pendingSync} 轮新进展` : null,
                 thread.liveCallCount ? `${thread.liveCallCount} 次调用` : null,
                 thread.updated_at ? formatTime(thread.updated_at) : null,
               ].filter(Boolean);
@@ -150,21 +157,40 @@ export function SubagentList({
                       </div>
                       <div className="truncate text-xs text-muted-foreground">{subtitle}</div>
                     </div>
-                    <Badge
-                      variant="outline"
-                      className={cn('shrink-0 gap-1.5 font-normal', TONE_BADGE_CLASS[tone])}
-                    >
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          'size-1.5 rounded-full',
-                          TONE_DOT_CLASS[tone],
-                          (tone === 'running' || tone === 'warning') &&
-                            'animate-pulse motion-reduce:animate-none',
-                        )}
-                      />
-                      {subagentStateLabel(thread.latest_state, thread.interrupt_kind)}
-                    </Badge>
+                    <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
+                      {isBackgroundActive && (
+                        <Badge
+                          variant="outline"
+                          className="shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+                        >
+                          后台运行
+                        </Badge>
+                      )}
+                      {pendingSync > 0 && (
+                        <Badge
+                          variant="outline"
+                          title="有新增结果，后续主对话将自动参考"
+                          className="shrink-0 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] font-normal text-[var(--nw-warning)]"
+                        >
+                          有新进展
+                        </Badge>
+                      )}
+                      <Badge
+                        variant="outline"
+                        className={cn('shrink-0 gap-1.5 font-normal', TONE_BADGE_CLASS[tone])}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            'size-1.5 rounded-full',
+                            TONE_DOT_CLASS[tone],
+                            (tone === 'running' || tone === 'warning') &&
+                              'animate-pulse motion-reduce:animate-none',
+                          )}
+                        />
+                        {subagentStateLabel(thread.latest_state, thread.interrupt_kind)}
+                      </Badge>
+                    </div>
                   </div>
 
                   <p

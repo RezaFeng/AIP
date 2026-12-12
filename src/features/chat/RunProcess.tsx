@@ -356,6 +356,11 @@ function SubagentCard({
               {formatDuration(subagent.elapsedMs)}
             </span>
           )}
+          {subagent.executionMode === 'background' && !terminalStates.has(subagent.state) && (
+            <Badge variant="secondary" className="shrink-0 font-normal">
+              后台
+            </Badge>
+          )}
           <Badge
             variant="outline"
             className={cn('shrink-0 gap-1 font-normal', TONE_BADGE_CLASS[tone])}

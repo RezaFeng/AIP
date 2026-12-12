@@ -1242,6 +1242,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/sessions/{session_id}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看会话全部上传附件与各轮最新正式交付物 */
+        get: operations["list_session_files_route_api_v2_sessions__session_id__files_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/sessions/{session_id}/subagents": {
         parameters: {
             query?: never;
@@ -2142,6 +2159,108 @@ export interface paths {
         put?: never;
         /** 撤销指定用户的 MCP 共享授权 */
         post: operations["delete_mcp_connection_share_route_api_v2_mcp_connections__connection_id__shares__user_id__delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/observability/traces": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 分页检索当前用户的运行追踪列表 */
+        get: operations["list_traces_route_api_v2_observability_traces_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/observability/runs/{run_id}/trajectory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 获取单次运行的完整端到端轨迹回放 */
+        get: operations["get_run_trajectory_route_api_v2_observability_runs__run_id__trajectory_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/observability/runs/{run_id}/trajectory/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 导出脱敏后的 NDJSON 格式运行轨迹文件 */
+        get: operations["export_run_trajectory_route_api_v2_observability_runs__run_id__trajectory_export_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/observability/runs/{run_id}/steps/{span_id}/fork": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 从指定可分叉步骤检查点分叉出独立新会话 */
+        post: operations["fork_run_step_route_api_v2_observability_runs__run_id__steps__span_id__fork_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/observability/runs/{run_id}/to-evaluation-sample": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 从单次运行提取 Agent Studio 提示词评测样本 */
+        post: operations["extract_evaluation_sample_route_api_v2_observability_runs__run_id__to_evaluation_sample_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/observability/overview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查询个人或全局匿名化可观测性聚合指标概览 */
+        get: operations["get_observability_overview_route_api_v2_observability_overview_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3383,6 +3502,12 @@ export interface components {
              */
             source: components["schemas"]["ArtifactOrigin"];
             /**
+             * @description 产物可见范围（deliverable 正式交付或 internal 内部交接）
+             * @default deliverable
+             * @example deliverable
+             */
+            visibility: components["schemas"]["ArtifactVisibility"];
+            /**
              * @description 文件状态
              * @example ready
              */
@@ -3393,6 +3518,20 @@ export interface components {
              * @example 550e8400-e29b-41d4-a716-446655440000
              */
             run_id?: string | null;
+            /**
+             * Producer Name
+             * @description 实际产出该文件的子代理名称（主运行直接产出为空）
+             * @example 产品经理
+             * @example null
+             */
+            producer_name?: string | null;
+            /**
+             * Producer Thread Id
+             * @description 产出该文件的子代理线程 ID
+             * @example 550e8400-e29b-41d4-a716-446655440099
+             * @example null
+             */
+            producer_thread_id?: string | null;
             /**
              * Context Artifact Ids
              * @description 本轮提供给模型的参考文件 ID
@@ -3659,6 +3798,12 @@ export interface components {
          * @enum {string}
          */
         ArtifactState: "pending" | "ready" | "deleted";
+        /**
+         * ArtifactVisibility
+         * @description 生成产物的可见交付范围。
+         * @enum {string}
+         */
+        ArtifactVisibility: "deliverable" | "internal";
         /**
          * AssistantMessage
          * @description A message from the agent. Content is optional because a turn may consist
@@ -5037,6 +5182,45 @@ export interface components {
             [key: string]: unknown;
         };
         /**
+         * DailyMetricPointOut
+         * @description 按日聚合的运行量、失败数、Token 与耗时趋势点。
+         */
+        DailyMetricPointOut: {
+            /**
+             * Date
+             * @description 统计日期（YYYY-MM-DD）
+             * @example 2026-12-11
+             */
+            date: string;
+            /**
+             * Total Runs
+             * @description 当日总运行次数
+             * @default 0
+             * @example 25
+             */
+            total_runs: number;
+            /**
+             * Failed Runs
+             * @description 当日失败运行次数
+             * @default 0
+             * @example 2
+             */
+            failed_runs: number;
+            /**
+             * Total Tokens
+             * @description 当日消耗总 Token 数
+             * @default 0
+             * @example 48200
+             */
+            total_tokens: number;
+            /**
+             * Avg Duration Ms
+             * @description 当日平均运行耗时（毫秒）
+             * @example 3250.5
+             */
+            avg_duration_ms?: number | null;
+        };
+        /**
          * DataSource
          * @description Bytes carried inline.
          */
@@ -5321,6 +5505,24 @@ export interface components {
          */
         EvaluationState: "queued" | "running" | "completed" | "failed" | "cancelled";
         /**
+         * FailureCountOut
+         * @description 按脱敏故障码聚合的失败计数条目。
+         */
+        FailureCountOut: {
+            /**
+             * Failure Code
+             * @description 脱敏故障类别编码
+             * @example model_timeout
+             */
+            failure_code: string;
+            /**
+             * Count
+             * @description 出现次数
+             * @example 4
+             */
+            count: number;
+        };
+        /**
          * FileSource
          * @description Bytes already at the provider, named by a handle the provider issued: an
          *     OpenAI or Anthropic file id, a Gemini file URI, a storage URL only that
@@ -5395,6 +5597,32 @@ export interface components {
              * @example 2048
              */
             byte_size: number;
+            /**
+             * @description 产物可见范围（deliverable 正式交付或 internal 内部交接）
+             * @default deliverable
+             * @example deliverable
+             */
+            visibility: components["schemas"]["ArtifactVisibility"];
+            /**
+             * Producer Run Id
+             * @description 实际产出该文件的运行 ID
+             * @example 550e8400-e29b-41d4-a716-446655440001
+             */
+            producer_run_id?: string | null;
+            /**
+             * Producer Name
+             * @description 实际产出该文件的子代理名称（主控本人产出为空）
+             * @example 产品经理
+             * @example null
+             */
+            producer_name?: string | null;
+            /**
+             * Producer Thread Id
+             * @description 产出该文件的子代理线程 ID
+             * @example 550e8400-e29b-41d4-a716-446655440099
+             * @example null
+             */
+            producer_thread_id?: string | null;
             /**
              * Available
              * @description 产物当前是否有效
@@ -6418,6 +6646,71 @@ export interface components {
          * @enum {string}
          */
         ModelKind: "chat" | "embedding" | "rerank";
+        /**
+         * ModelMetricRowOut
+         * @description 按模型聚合的调用量、Token、缓存命中与延迟统计行。
+         */
+        ModelMetricRowOut: {
+            /**
+             * Model Id
+             * @description 模型目录 ID
+             * @example 1
+             */
+            model_id?: number | null;
+            /**
+             * Model Name
+             * @description 模型展示名称
+             * @example Qwen3
+             */
+            model_name: string;
+            /**
+             * Call Count
+             * @description 模型调用总次数
+             * @default 0
+             * @example 64
+             */
+            call_count: number;
+            /**
+             * Input Tokens
+             * @description 模型累计输入 Token 数
+             * @default 0
+             * @example 68000
+             */
+            input_tokens: number;
+            /**
+             * Total Tokens
+             * @description 模型累计总 Token 数
+             * @default 0
+             * @example 92000
+             */
+            total_tokens: number;
+            /**
+             * Cached Input Tokens
+             * @description 模型累计缓存命中输入 Token 数
+             * @default 0
+             * @example 31000
+             */
+            cached_input_tokens: number;
+            /**
+             * Avg Ttft Ms
+             * @description 平均首字延迟（毫秒）
+             * @example 380.2
+             */
+            avg_ttft_ms?: number | null;
+            /**
+             * Avg Duration Ms
+             * @description 平均调用耗时（毫秒）
+             * @example 1850
+             */
+            avg_duration_ms?: number | null;
+            /**
+             * Error Count
+             * @description 模型调用失败次数
+             * @default 0
+             * @example 1
+             */
+            error_count: number;
+        };
         /** ModelOut */
         ModelOut: {
             /**
@@ -6822,6 +7115,212 @@ export interface components {
              * @example 1
              */
             status?: (0 | 1) | null;
+        };
+        /**
+         * ObservabilityOverviewOut
+         * @description 个人或全局匿名化可观测性聚合概览响应。
+         */
+        ObservabilityOverviewOut: {
+            /**
+             * Scope
+             * @description 统计视图范围（personal 个人或 global 管理员全局匿名）
+             * @example personal
+             * @enum {string}
+             */
+            scope: "personal" | "global";
+            /**
+             * Window Days
+             * @description 统计时间窗口天数
+             * @example 7
+             */
+            window_days: number;
+            /**
+             * Total Runs
+             * @description 窗口内总运行次数
+             * @default 0
+             * @example 120
+             */
+            total_runs: number;
+            /**
+             * Completed Runs
+             * @description 窗口内成功完成次数
+             * @default 0
+             * @example 110
+             */
+            completed_runs: number;
+            /**
+             * Failed Runs
+             * @description 窗口内失败次数
+             * @default 0
+             * @example 6
+             */
+            failed_runs: number;
+            /**
+             * Cancelled Runs
+             * @description 窗口内取消次数
+             * @default 0
+             * @example 2
+             */
+            cancelled_runs: number;
+            /**
+             * Timed Out Runs
+             * @description 窗口内超时次数
+             * @default 0
+             * @example 2
+             */
+            timed_out_runs: number;
+            /**
+             * Success Rate
+             * @description 运行成功率（0 到 1）
+             * @default 0
+             * @example 0.916667
+             */
+            success_rate: number;
+            /**
+             * Avg Duration Ms
+             * @description 平均运行耗时（毫秒）
+             * @example 3420.5
+             */
+            avg_duration_ms?: number | null;
+            /**
+             * P50 Duration Ms
+             * @description 运行耗时 P50 分位（毫秒）
+             * @example 2800
+             */
+            p50_duration_ms?: number | null;
+            /**
+             * P95 Duration Ms
+             * @description 运行耗时 P95 分位（毫秒）
+             * @example 8900
+             */
+            p95_duration_ms?: number | null;
+            /**
+             * Avg Ttft Ms
+             * @description 模型平均首字延迟（毫秒）
+             * @example 410
+             */
+            avg_ttft_ms?: number | null;
+            /**
+             * P95 Ttft Ms
+             * @description 模型首字延迟 P95 分位（毫秒）
+             * @example 950
+             */
+            p95_ttft_ms?: number | null;
+            /**
+             * Total Input Tokens
+             * @description 窗口内总输入 Token 数
+             * @default 0
+             * @example 150000
+             */
+            total_input_tokens: number;
+            /**
+             * Total Output Tokens
+             * @description 窗口内总输出 Token 数
+             * @default 0
+             * @example 45000
+             */
+            total_output_tokens: number;
+            /**
+             * Total Cached Input Tokens
+             * @description 窗口内总缓存命中输入 Token 数
+             * @default 0
+             * @example 52000
+             */
+            total_cached_input_tokens: number;
+            /**
+             * Total Reasoning Tokens
+             * @description 窗口内总推理思考 Token 数
+             * @default 0
+             * @example 8000
+             */
+            total_reasoning_tokens: number;
+            /**
+             * Total Tokens
+             * @description 窗口内总 Token 消耗
+             * @default 0
+             * @example 195000
+             */
+            total_tokens: number;
+            /**
+             * Cache Hit Rate
+             * @description 输入缓存命中率（0 到 1）
+             * @default 0
+             * @example 0.346667
+             */
+            cache_hit_rate: number;
+            /**
+             * Total Tool Calls
+             * @description 窗口内工具调用总次数
+             * @default 0
+             * @example 88
+             */
+            total_tool_calls: number;
+            /**
+             * Failed Tool Calls
+             * @description 窗口内工具调用失败次数
+             * @default 0
+             * @example 4
+             */
+            failed_tool_calls: number;
+            /**
+             * Tool Error Rate
+             * @description 工具调用失败率（0 到 1）
+             * @default 0
+             * @example 0.045455
+             */
+            tool_error_rate: number;
+            /**
+             * Compaction Count
+             * @description 窗口内上下文压缩触发次数
+             * @default 0
+             * @example 5
+             */
+            compaction_count: number;
+            /**
+             * Doom Loop Count
+             * @description 窗口内死循环防呆护栏触发次数
+             * @default 0
+             * @example 1
+             */
+            doom_loop_count: number;
+            /**
+             * Interrupt Count
+             * @description 窗口内人工中断与审批次数
+             * @default 0
+             * @example 7
+             */
+            interrupt_count: number;
+            /**
+             * Daily Series
+             * @description 按日聚合趋势序列
+             * @example []
+             */
+            daily_series?: components["schemas"]["DailyMetricPointOut"][];
+            /**
+             * By Model
+             * @description 按模型维度聚合统计列表
+             * @example []
+             */
+            by_model?: components["schemas"]["ModelMetricRowOut"][];
+            /**
+             * Top Failing Tools
+             * @description 高频失败工具排行列表
+             * @example []
+             */
+            top_failing_tools?: components["schemas"]["ToolMetricRowOut"][];
+            /**
+             * Failure Breakdown
+             * @description 按脱敏故障码分布列表
+             * @example []
+             */
+            failure_breakdown?: components["schemas"]["FailureCountOut"][];
+            /**
+             * Otlp Enabled
+             * @description 当前实例是否启用了 OTLP/HTTP 外部追踪导出
+             * @default false
+             * @example false
+             */
+            otlp_enabled: boolean;
         };
         /** PasswordChangeIn */
         PasswordChangeIn: {
@@ -7383,6 +7882,12 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /**
+         * RunExecutionMode
+         * @description 子代理执行编排模式：随父轮次同步或独立后台异步。
+         * @enum {string}
+         */
+        RunExecutionMode: "sync" | "background";
         /** RunInterruptActionIn */
         RunInterruptActionIn: {
             /**
@@ -7451,6 +7956,12 @@ export interface components {
              * @example user
              */
             trigger_source: components["schemas"]["RunTriggerSource"];
+            /**
+             * @description 执行编排模式（sync 同步或 background 后台异步）
+             * @default sync
+             * @example sync
+             */
+            execution_mode: components["schemas"]["RunExecutionMode"];
             /**
              * @description 当前挂起的中断类型；非中断态为空
              * @example null
@@ -7692,6 +8203,108 @@ export interface components {
              * @example running
              */
             state: components["schemas"]["RunState"];
+        };
+        /**
+         * RunTrajectoryOut
+         * @description 单次运行的完整端到端轨迹回放响应。
+         */
+        RunTrajectoryOut: {
+            /**
+             * @description 主运行追踪概要
+             * @example {}
+             */
+            run: components["schemas"]["TraceSummaryOut"];
+            /**
+             * Input Text
+             * @description 用户输入正文
+             * @example 请汇总本季度销售数据
+             */
+            input_text?: string | null;
+            /**
+             * System Prompt Preview
+             * @description 脱敏截断后的系统指令快照预览
+             * @example 你是一名数据分析助手
+             */
+            system_prompt_preview?: string | null;
+            /**
+             * Agent Config Version
+             * @description 提交时智能体配置版本
+             * @example 1
+             */
+            agent_config_version?: number | null;
+            /**
+             * Prompt Version
+             * @description 提交时系统指令版本
+             * @example 1
+             */
+            prompt_version?: number | null;
+            /**
+             * Context Window
+             * @description 模型上下文窗口大小
+             * @example 128000
+             */
+            context_window?: number | null;
+            /**
+             * Max Output Tokens
+             * @description 提交时最大输出 Token 上限
+             * @example 4096
+             */
+            max_output_tokens?: number | null;
+            /**
+             * Workspace Mode
+             * @description 运行工作区模式（shared/readonly/isolated）
+             * @example shared
+             */
+            workspace_mode: string;
+            /**
+             * Timeline Start Ms
+             * @description 时间轴起点时间戳（毫秒）
+             * @example 1765447200000
+             */
+            timeline_start_ms: number;
+            /**
+             * Timeline End Ms
+             * @description 时间轴终点时间戳（毫秒）
+             * @example 1765447205120
+             */
+            timeline_end_ms: number;
+            /**
+             * Spans
+             * @description 主运行及子代理的完整 Span 列表
+             * @example []
+             */
+            spans?: components["schemas"]["SpanOut"][];
+            /**
+             * Frames
+             * @description 主运行 AG-UI 协议回放帧序列
+             * @example []
+             */
+            frames?: components["schemas"]["TrajectoryFrameOut"][];
+            /**
+             * Subagents
+             * @description 关联委派子代理轨迹列表
+             * @example []
+             */
+            subagents?: components["schemas"]["SubagentTrajectoryOut"][];
+            /**
+             * Interrupts
+             * @description 关联人工中断与审批列表
+             * @example []
+             */
+            interrupts?: components["schemas"]["TrajectoryInterruptOut"][];
+            /**
+             * Artifacts
+             * @description 主运行生成的产物列表
+             * @example []
+             */
+            artifacts?: components["schemas"]["TrajectoryArtifactOut"][];
+            /**
+             * Can Fork Run
+             * @description 是否允许从该运行或其可分叉步骤创建新会话
+             * @default false
+             * @example true
+             */
+            can_fork_run: boolean;
         };
         /**
          * RunTriggerSource
@@ -8106,6 +8719,86 @@ export interface components {
              * @example 产品需求讨论
              */
             title: string;
+        };
+        /**
+         * SessionFileOut
+         * @description 会话级统一文件总览条目（含正式交付物最新版与用户上传附件）。
+         */
+        SessionFileOut: {
+            /**
+             * Artifact Id
+             * @description 文件唯一 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            artifact_id: string;
+            /**
+             * Filename
+             * @description 展示文件名
+             * @example 番茄时钟产品设计方案.md
+             */
+            filename: string;
+            /**
+             * Media Type
+             * @description 服务端核验后的媒体类型
+             * @example text/markdown
+             */
+            media_type: string;
+            /**
+             * Byte Size
+             * @description 文件字节数
+             * @example 18523
+             */
+            byte_size: number;
+            /**
+             * @description 文件来源（generated 或 upload）
+             * @example generated
+             */
+            source: components["schemas"]["ArtifactOrigin"];
+            /**
+             * @description 可见范围（deliverable 或 internal）
+             * @default deliverable
+             * @example deliverable
+             */
+            visibility: components["schemas"]["ArtifactVisibility"];
+            /**
+             * Available
+             * @description 当前是否可供预览和下载
+             * @default true
+             * @example true
+             */
+            available: boolean;
+            /**
+             * Run Id
+             * @description 产出或关联该文件的运行 ID
+             * @example 550e8400-e29b-41d4-a716-446655440001
+             */
+            run_id?: string | null;
+            /**
+             * Producer Name
+             * @description 产出者或上传者名称（如 主控助手、产品经理、用户上传）
+             * @example 产品经理
+             */
+            producer_name?: string | null;
+            /**
+             * Producer Thread Id
+             * @description 子代理线程 ID（主控或上传附件为空）
+             * @example 550e8400-e29b-41d4-a716-446655440099
+             * @example null
+             */
+            producer_thread_id?: string | null;
+            /**
+             * Version Count
+             * @description 本会话中同名文件的历史版本总数
+             * @default 1
+             * @example 2
+             */
+            version_count: number;
+            /**
+             * Created At
+             * @description 最新版本创建时间（UTC）
+             * @example 2026-12-12T04:00:00Z
+             */
+            created_at: string;
         };
         /** SessionMessageOut */
         SessionMessageOut: {
@@ -8793,6 +9486,190 @@ export interface components {
             created_at?: string | null;
         };
         /**
+         * SpanOut
+         * @description 单个追踪 Span 节点详情。
+         */
+        SpanOut: {
+            /**
+             * Id
+             * @description Span 记录主键 ID
+             * @example 770e8400-e29b-41d4-a716-446655440000
+             */
+            id: string;
+            /**
+             * Trace Id
+             * @description W3C 分布式追踪 Trace ID
+             * @example 0af7651916cd43dd8448eb211c80319c
+             */
+            trace_id: string;
+            /**
+             * Span Id
+             * @description W3C Span ID
+             * @example b7ad6b7169203331
+             */
+            span_id: string;
+            /**
+             * Parent Span Id
+             * @description 父 Span ID
+             * @example null
+             */
+            parent_span_id?: string | null;
+            /**
+             * Run Id
+             * @description 所属运行 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            run_id: string;
+            /**
+             * Parent Run Id
+             * @description 所属父运行 ID
+             * @example null
+             */
+            parent_run_id?: string | null;
+            /**
+             * Span Kind
+             * @description Span 语义类别（run/model/tool/compaction/guard/interrupt/subagent）
+             * @example model
+             */
+            span_kind: string;
+            /**
+             * Name
+             * @description Span 展示名称
+             * @example model.step.1
+             */
+            name: string;
+            /**
+             * Step Index
+             * @description 图执行步骤序号
+             * @example 1
+             */
+            step_index?: number | null;
+            /**
+             * @description Span 执行状态（running/ok/error/cancelled/interrupted）
+             * @example ok
+             */
+            status: components["schemas"]["SpanStatus"];
+            /**
+             * Failure Code
+             * @description 脱敏故障类别编码
+             * @example null
+             */
+            failure_code?: string | null;
+            /**
+             * Started At Ms
+             * @description 开始时间戳（毫秒）
+             * @example 1765447200000
+             */
+            started_at_ms: number;
+            /**
+             * Ended At Ms
+             * @description 结束时间戳（毫秒）
+             * @example 1765447201200
+             */
+            ended_at_ms?: number | null;
+            /**
+             * Duration Ms
+             * @description 持续耗时（毫秒）
+             * @example 1200
+             */
+            duration_ms?: number | null;
+            /**
+             * Ttft Ms
+             * @description 模型首字响应延迟（毫秒）
+             * @example 320
+             */
+            ttft_ms?: number | null;
+            /**
+             * Model Id
+             * @description 实际服务模型 ID
+             * @example 1
+             */
+            model_id?: number | null;
+            /**
+             * Provider Id
+             * @description 实际服务供应商 ID
+             * @example 1
+             */
+            provider_id?: number | null;
+            /**
+             * Model Name
+             * @description 实际服务模型名称
+             * @example Qwen3
+             */
+            model_name?: string | null;
+            /**
+             * Input Tokens
+             * @description 输入 Token 数
+             * @example 500
+             */
+            input_tokens?: number | null;
+            /**
+             * Output Tokens
+             * @description 输出 Token 数
+             * @example 200
+             */
+            output_tokens?: number | null;
+            /**
+             * Cached Input Tokens
+             * @description 缓存命中输入 Token 数
+             * @example 100
+             */
+            cached_input_tokens?: number | null;
+            /**
+             * Reasoning Tokens
+             * @description 推理思考 Token 数
+             * @example 64
+             */
+            reasoning_tokens?: number | null;
+            /**
+             * Total Tokens
+             * @description 总 Token 数
+             * @example 700
+             */
+            total_tokens?: number | null;
+            /**
+             * Tool Call Id
+             * @description 关联工具调用 ID
+             * @example null
+             */
+            tool_call_id?: string | null;
+            /**
+             * Call Kind
+             * @description 调用资源类型（tool/mcp/skill/plan）
+             * @example null
+             */
+            call_kind?: string | null;
+            /**
+             * Checkpoint Id
+             * @description 关联检查点 ID
+             * @example cp-step-1
+             */
+            checkpoint_id?: string | null;
+            /**
+             * Forkable
+             * @description 该步骤是否允许分叉回放
+             * @default false
+             * @example true
+             */
+            forkable: boolean;
+            /**
+             * Attributes
+             * @description 脱敏扩展属性载荷
+             * @example {
+             *       "step": 1
+             *     }
+             */
+            attributes?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /**
+         * SpanStatus
+         * @description 追踪 Span 的执行状态。
+         * @enum {string}
+         */
+        SpanStatus: "running" | "ok" | "error" | "cancelled" | "interrupted";
+        /**
          * StandingGrantRevokeIn
          * @description 撤销自动化常驻工具授权请求体。
          */
@@ -8881,6 +9758,12 @@ export interface components {
              * @example delegation
              */
             trigger_source: components["schemas"]["RunTriggerSource"];
+            /**
+             * @description 子代理执行模式（sync 同步或 background 后台异步）
+             * @default sync
+             * @example sync
+             */
+            execution_mode: components["schemas"]["RunExecutionMode"];
             /**
              * @description 子运行当前状态
              * @example completed
@@ -8987,6 +9870,19 @@ export interface components {
              * @example 550e8400-e29b-41d4-a716-446655440002
              */
             latest_run_id: string;
+            /**
+             * @description 最近一轮的执行模式（sync 同步或 background 后台异步）
+             * @default sync
+             * @example sync
+             */
+            execution_mode: components["schemas"]["RunExecutionMode"];
+            /**
+             * Pending Main Sync Count
+             * @description 尚未被主对话上下文读取的新增异步完成轮次数
+             * @default 0
+             * @example 0
+             */
+            pending_main_sync_count: number;
             /**
              * @description 最近一轮挂起中的人工中断类型
              * @example null
@@ -9113,6 +10009,25 @@ export interface components {
              * @example delegation
              */
             latest_trigger_source: components["schemas"]["RunTriggerSource"];
+            /**
+             * @description 最近一轮的执行模式（sync 同步或 background 后台异步）
+             * @default sync
+             * @example sync
+             */
+            execution_mode: components["schemas"]["RunExecutionMode"];
+            /**
+             * Pending Main Sync Count
+             * @description 尚未被主对话上下文读取的新增异步完成轮次数（含用户直聊与后台异步）
+             * @default 0
+             * @example 1
+             */
+            pending_main_sync_count: number;
+            /**
+             * Latest Deliverables
+             * @description 该子代理线程最新或未读的正式交付产物列表
+             * @example []
+             */
+            latest_deliverables?: components["schemas"]["GeneratedArtifactReferenceOut"][];
             /**
              * Latest Answer
              * @description 最近一轮可见答复摘要
@@ -9253,6 +10168,29 @@ export interface components {
              * @example 2026-10-26T14:00:12Z
              */
             finished_at?: string | null;
+        };
+        /**
+         * SubagentTrajectoryOut
+         * @description 子代理委派运行的回放轨迹片段。
+         */
+        SubagentTrajectoryOut: {
+            /**
+             * @description 子代理运行概要
+             * @example {}
+             */
+            run: components["schemas"]["TraceSummaryOut"];
+            /**
+             * Frames
+             * @description 子代理 AG-UI 事件帧序列
+             * @example []
+             */
+            frames?: components["schemas"]["TrajectoryFrameOut"][];
+            /**
+             * Artifacts
+             * @description 子代理生成的产物列表
+             * @example []
+             */
+            artifacts?: components["schemas"]["TrajectoryArtifactOut"][];
         };
         /**
          * SystemMessage
@@ -9554,6 +10492,51 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /**
+         * ToolMetricRowOut
+         * @description 按工具聚合的调用次数、失败率与平均耗时统计行。
+         */
+        ToolMetricRowOut: {
+            /**
+             * Tool Name
+             * @description 工具名称
+             * @example code_execution
+             */
+            tool_name: string;
+            /**
+             * Call Kind
+             * @description 工具调用类别（tool/mcp/skill/plan）
+             * @example tool
+             */
+            call_kind?: string | null;
+            /**
+             * Total Calls
+             * @description 工具调用总次数
+             * @default 0
+             * @example 40
+             */
+            total_calls: number;
+            /**
+             * Failed Calls
+             * @description 工具调用失败次数
+             * @default 0
+             * @example 3
+             */
+            failed_calls: number;
+            /**
+             * Error Rate
+             * @description 工具失败率（0 到 1）
+             * @default 0
+             * @example 0.075
+             */
+            error_rate: number;
+            /**
+             * Avg Duration Ms
+             * @description 工具平均执行耗时（毫秒）
+             * @example 620.4
+             */
+            avg_duration_ms?: number | null;
+        };
         /** ToolTestIn */
         ToolTestIn: {
             /**
@@ -9630,6 +10613,395 @@ export interface components {
              * @example false
              */
             requires_approval?: boolean | null;
+        };
+        /**
+         * TraceListPageOut
+         * @description 分页运行追踪列表响应。
+         */
+        TraceListPageOut: {
+            /**
+             * Items
+             * @description 当前页运行追踪列表
+             * @example []
+             */
+            items: components["schemas"]["TraceSummaryOut"][];
+            /**
+             * Total
+             * @description 符合条件的运行总数
+             * @example 42
+             */
+            total: number;
+            /**
+             * Page
+             * @description 当前页码
+             * @example 1
+             */
+            page: number;
+            /**
+             * Page Size
+             * @description 每页记录数
+             * @example 20
+             */
+            page_size: number;
+        };
+        /**
+         * TraceSummaryOut
+         * @description 单次智能体运行追踪概要。
+         */
+        TraceSummaryOut: {
+            /**
+             * Run Id
+             * @description 运行 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            run_id: string;
+            /**
+             * Trace Id
+             * @description W3C 分布式追踪 Trace ID
+             * @example 0af7651916cd43dd8448eb211c80319c
+             */
+            trace_id?: string | null;
+            /**
+             * Session Id
+             * @description 所属对话会话 ID
+             * @example 660e8400-e29b-41d4-a716-446655440000
+             */
+            session_id?: string | null;
+            /**
+             * Session Title
+             * @description 所属对话会话标题
+             * @example 季度经营分析
+             */
+            session_title?: string | null;
+            /**
+             * Agent Id
+             * @description 关联智能体 ID
+             * @example 1
+             */
+            agent_id?: number | null;
+            /**
+             * Agent Name
+             * @description 关联智能体名称
+             * @example 财务分析助手
+             */
+            agent_name?: string | null;
+            /**
+             * Display Name
+             * @description 运行时展示名称（如子代理角色名）
+             * @example null
+             */
+            display_name?: string | null;
+            /**
+             * Parent Run Id
+             * @description 父运行 ID，主运行为空
+             * @example null
+             */
+            parent_run_id?: string | null;
+            /**
+             * Automation Id
+             * @description 触发本次运行的自动化规则 ID
+             * @example null
+             */
+            automation_id?: string | null;
+            /**
+             * @description 运行发起源（user/delegation/user_direct）
+             * @example user
+             */
+            trigger_source: components["schemas"]["RunTriggerSource"];
+            /**
+             * @description 运行当前状态
+             * @example completed
+             */
+            state: components["schemas"]["RunState"];
+            /**
+             * Failure Code
+             * @description 脱敏故障类别编码
+             * @example null
+             */
+            failure_code?: string | null;
+            /**
+             * Model Id
+             * @description 使用的模型目录 ID
+             * @example 1
+             */
+            model_id?: number | null;
+            /**
+             * Model Name
+             * @description 使用的模型展示名称
+             * @example Qwen3
+             */
+            model_name?: string | null;
+            /**
+             * Started At
+             * @description 运行开始时间（UTC）
+             * @example 2026-12-11T10:00:00Z
+             */
+            started_at?: string | null;
+            /**
+             * Finished At
+             * @description 运行结束时间（UTC）
+             * @example 2026-12-11T10:00:05Z
+             */
+            finished_at?: string | null;
+            /**
+             * Duration Ms
+             * @description 运行总耗时（毫秒）
+             * @example 5120
+             */
+            duration_ms?: number | null;
+            /**
+             * Ttft Ms
+             * @description 首字响应延迟（毫秒）
+             * @example 420
+             */
+            ttft_ms?: number | null;
+            /**
+             * Model Call Count
+             * @description 模型调用次数
+             * @default 0
+             * @example 2
+             */
+            model_call_count: number;
+            /**
+             * Tool Call Count
+             * @description 工具调用次数
+             * @default 0
+             * @example 3
+             */
+            tool_call_count: number;
+            /**
+             * Subagent Count
+             * @description 委派子代理运行数
+             * @default 0
+             * @example 1
+             */
+            subagent_count: number;
+            /**
+             * Input Tokens
+             * @description 累计输入 Token 数
+             * @example 1200
+             */
+            input_tokens?: number | null;
+            /**
+             * Output Tokens
+             * @description 累计输出 Token 数
+             * @example 450
+             */
+            output_tokens?: number | null;
+            /**
+             * Cached Input Tokens
+             * @description 累计缓存命中输入 Token 数
+             * @example 600
+             */
+            cached_input_tokens?: number | null;
+            /**
+             * Reasoning Tokens
+             * @description 累计推理思考 Token 数
+             * @example 128
+             */
+            reasoning_tokens?: number | null;
+            /**
+             * Total Tokens
+             * @description 累计总 Token 数
+             * @example 1650
+             */
+            total_tokens?: number | null;
+            /**
+             * Has Interrupts
+             * @description 本次运行是否触发过人工中断或审批
+             * @default false
+             * @example false
+             */
+            has_interrupts: boolean;
+            /**
+             * Create Time
+             * @description 运行创建时间（UTC）
+             * @example 2026-12-11T10:00:00Z
+             */
+            create_time: string;
+        };
+        /**
+         * TrajectoryArtifactOut
+         * @description 轨迹中关联的运行生成产物摘要。
+         */
+        TrajectoryArtifactOut: {
+            /**
+             * Artifact Id
+             * @description 生成产物 ID
+             * @example 880e8400-e29b-41d4-a716-446655440000
+             */
+            artifact_id: string;
+            /**
+             * Filename
+             * @description 产物文件名
+             * @example analysis.csv
+             */
+            filename: string;
+            /**
+             * Media Type
+             * @description 媒体类型
+             * @example text/csv
+             */
+            media_type?: string | null;
+            /**
+             * Byte Size
+             * @description 文件字节数
+             * @example 2048
+             */
+            byte_size?: number | null;
+            /**
+             * Run Id
+             * @description 生成该产物的运行 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            run_id: string;
+            /**
+             * @description 产物可见性（deliverable 交付物或 internal 内部产物）
+             * @default deliverable
+             * @example deliverable
+             */
+            visibility: components["schemas"]["ArtifactVisibility"];
+            /**
+             * Tool Result
+             * @description 工具溢出结果元数据（非工具结果产物为空）
+             * @example null
+             */
+            tool_result?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Producer Name
+             * @description 产物来源执行者名称（如委派子代理名称）
+             * @example null
+             */
+            producer_name?: string | null;
+        };
+        /**
+         * TrajectoryEvalSampleOut
+         * @description 从运行轨迹提取的 Agent Studio 提示词评测样本。
+         */
+        TrajectoryEvalSampleOut: {
+            /**
+             * Agent Id
+             * @description 关联智能体 ID
+             * @example 1
+             */
+            agent_id?: number | null;
+            /**
+             * Source Run Id
+             * @description 来源运行 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            source_run_id: string;
+            /**
+             * Question
+             * @description 提取的用户输入问题
+             * @example 请汇总本季度销售数据
+             */
+            question: string;
+            /**
+             * Reference Answer
+             * @description 提取的助手最终参考回答
+             * @example 本季度总销售额为 1200 万元。
+             */
+            reference_answer?: string | null;
+            /**
+             * Expected Contains
+             * @description 建议的预期包含关键词片段
+             * @example 1200 万元
+             */
+            expected_contains?: string | null;
+        };
+        /**
+         * TrajectoryFrameOut
+         * @description 轨迹回放时间轴中的单帧 AG-UI 事件。
+         */
+        TrajectoryFrameOut: {
+            /**
+             * Sequence
+             * @description 投影帧单调序号
+             * @example 1
+             */
+            sequence: number;
+            /**
+             * Ts Ms
+             * @description 事件发生时间戳（毫秒）
+             * @example 1765447200000
+             */
+            ts_ms: number;
+            /**
+             * Event
+             * @description 标准 AG-UI 协议事件载荷
+             * @example {
+             *       "timestamp": 1765447200000,
+             *       "type": "RUN_STARTED"
+             *     }
+             */
+            event: {
+                [key: string]: unknown;
+            };
+        };
+        /**
+         * TrajectoryInterruptOut
+         * @description 轨迹中记录的人工中断与审批处置摘要。
+         */
+        TrajectoryInterruptOut: {
+            /**
+             * Id
+             * @description 中断请求 ID
+             * @example 990e8400-e29b-41d4-a716-446655440000
+             */
+            id: string;
+            /**
+             * Run Id
+             * @description 所属运行 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            run_id: string;
+            /**
+             * Kind
+             * @description 中断类型（tool_approval/user_question/delegation）
+             * @example tool_approval
+             */
+            kind: string;
+            /**
+             * State
+             * @description 中断状态（pending/resolved/cancelled/expired）
+             * @example resolved
+             */
+            state: string;
+            /**
+             * Created At
+             * @description 中断创建时间（UTC）
+             * @example 2026-12-11T10:00:02Z
+             */
+            created_at: string;
+            /**
+             * Resolved At
+             * @description 中断处置时间（UTC）
+             * @example 2026-12-11T10:00:04Z
+             */
+            resolved_at?: string | null;
+            /**
+             * Payload
+             * @description 脱敏后的中断上下文载荷
+             * @example {
+             *       "actions": []
+             *     }
+             */
+            payload: {
+                [key: string]: unknown;
+            };
+            /**
+             * Resolution
+             * @description 脱敏后的用户处置结果
+             * @example {
+             *       "decision": "approve"
+             *     }
+             */
+            resolution?: {
+                [key: string]: unknown;
+            } | null;
         };
         /**
          * UrlSource
@@ -13107,6 +14479,44 @@ export interface operations {
             };
         };
     };
+    list_session_files_route_api_v2_sessions__session_id__files_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionFileOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_session_subagents_route_api_v2_sessions__session_id__subagents_get: {
         parameters: {
             query?: never;
@@ -13640,7 +15050,10 @@ export interface operations {
     };
     list_run_artifacts_route_api_v2_runs__run_id__artifacts_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 是否同时聚合本轮子代理发布的正式交付物 */
+                include_children?: boolean;
+            };
             header?: never;
             path: {
                 run_id: string;
@@ -15411,6 +16824,277 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_traces_route_api_v2_observability_traces_get: {
+        parameters: {
+            query?: {
+                /** @description 按会话 ID 筛选 */
+                session_id?: string | null;
+                /** @description 按智能体 ID 筛选 */
+                agent_id?: number | null;
+                /** @description 按模型 ID 筛选 */
+                model_id?: number | null;
+                /** @description 按自动化规则 ID 筛选 */
+                automation_id?: string | null;
+                /** @description 是否仅看自动化触发的运行 */
+                is_automation?: boolean | null;
+                /** @description 按运行状态筛选 */
+                state?: components["schemas"]["RunState"] | null;
+                /** @description 按发起源筛选 */
+                trigger_source?: components["schemas"]["RunTriggerSource"] | null;
+                /** @description 按脱敏故障码筛选 */
+                failure_code?: string | null;
+                /** @description 起始时间（ISO 8601） */
+                since?: string | null;
+                /** @description 截止时间（ISO 8601） */
+                until?: string | null;
+                /** @description 最小耗时阈值（毫秒） */
+                min_duration_ms?: number | null;
+                /** @description 是否包含委派子运行 */
+                include_subagents?: boolean;
+                /** @description 按运行 ID、Trace ID、会话标题、智能体或输入正文检索 */
+                search?: string | null;
+                /** @description 页码 */
+                page?: number;
+                /** @description 每页条数 */
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TraceListPageOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_run_trajectory_route_api_v2_observability_runs__run_id__trajectory_get: {
+        parameters: {
+            query?: {
+                /** @description 是否聚合委派子代理轨迹与 Span */
+                include_subagents?: boolean;
+            };
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunTrajectoryOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_run_trajectory_route_api_v2_observability_runs__run_id__trajectory_export_get: {
+        parameters: {
+            query?: {
+                /** @description 是否包含委派子代理轨迹 */
+                include_subagents?: boolean;
+            };
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fork_run_step_route_api_v2_observability_runs__run_id__steps__span_id__fork_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path: {
+                run_id: string;
+                span_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    extract_evaluation_sample_route_api_v2_observability_runs__run_id__to_evaluation_sample_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrajectoryEvalSampleOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_observability_overview_route_api_v2_observability_overview_get: {
+        parameters: {
+            query?: {
+                /** @description 统计范围（personal 个人或 global 管理员全局匿名） */
+                scope?: "personal" | "global";
+                /** @description 统计时间窗口天数 */
+                window_days?: number;
+                /** @description 按智能体 ID 筛选（仅 personal 视图生效） */
+                agent_id?: number | null;
+                /** @description 按模型 ID 筛选 */
+                model_id?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ObservabilityOverviewOut"];
+                };
             };
             /** @description Not found */
             404: {

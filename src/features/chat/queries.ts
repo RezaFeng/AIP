@@ -14,6 +14,7 @@ export const chatKeys = {
   conversations: (archived: boolean) => ['conversations', archived],
   session: (id: string) => ['session', id],
   messages: (id: string) => ['session-messages', id],
+  files: (id: string) => ['session-files', id],
   subagents: (id: string) => ['session-subagents', id],
   subagentDetail: (sessionId: string, threadId: string) => [
     'session-subagent-detail',
@@ -81,6 +82,14 @@ export const useTurns = (sessionId: string | undefined) =>
     select: (page) => buildTurnsFromMessages(page.items),
   });
 
+/** 当前对话的统一文件总览（含所有子智能体交付物最新版与用户上传附件）。 */
+export const useSessionFiles = (sessionId: string | undefined) =>
+  useQuery({
+    queryKey: chatKeys.files(sessionId ?? ''),
+    enabled: Boolean(sessionId),
+    queryFn: ({ signal }) => sessionApi.files(sessionId!, signal),
+  });
+
 /** 当前对话内的协作成员线程摘要列表。 */
 export const useSessionSubagents = (sessionId: string | undefined) =>
   useQuery({
@@ -123,8 +132,10 @@ export function useChatCache() {
         Promise.all([
           client.invalidateQueries({ queryKey: chatKeys.session(id) }),
           client.invalidateQueries({ queryKey: chatKeys.messages(id) }),
+          client.invalidateQueries({ queryKey: chatKeys.files(id) }),
           client.invalidateQueries({ queryKey: chatKeys.subagents(id) }),
         ]),
+      refreshFiles: (id: string) => client.invalidateQueries({ queryKey: chatKeys.files(id) }),
       refreshSubagents: (id: string) =>
         client.invalidateQueries({ queryKey: chatKeys.subagents(id) }),
       refreshSubagentDetail: (sessionId: string, threadId: string) =>

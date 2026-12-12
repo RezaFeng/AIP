@@ -1,4 +1,4 @@
-import { ChevronDown, Download, Eye, FolderClosed, FolderOpen, RefreshCw } from 'lucide-react';
+import { Bot, ChevronDown, Download, Eye, FolderClosed, FolderOpen, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 import type { FileRef } from '@/api/chat';
 import { EmptyState } from '@/components/EmptyState';
@@ -14,6 +14,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { formatBytes } from '@/utils/format';
+import type { SubagentTabTarget } from './Workspace';
 
 interface Props {
   title: string;
@@ -24,12 +25,22 @@ interface Props {
   onRefresh: () => void;
   onPreview: (file: FileRef) => void;
   onDownload: (file: FileRef) => void;
+  onOpenSubagent?: (target: SubagentTabTarget) => void;
 }
 
 /** 文件栏“文件”标签页：用户上传的附件与 AI 生成的交付物。单击在新标签中预览，右键可下载。 */
 export function SessionFiles(props: Props) {
-  const { title, uploads, generated, selectedId, refreshing, onRefresh, onPreview, onDownload } =
-    props;
+  const {
+    title,
+    uploads,
+    generated,
+    selectedId,
+    refreshing,
+    onRefresh,
+    onPreview,
+    onDownload,
+    onOpenSubagent,
+  } = props;
   const groups = [
     { key: 'generated', title: 'AI生成的', files: generated },
     { key: 'uploads', title: '我上传的', files: uploads },
@@ -103,31 +114,86 @@ export function SessionFiles(props: Props) {
                   <CollapsibleContent className="flex flex-col gap-1 pt-1 pl-4">
                     {group.files.map((file) => {
                       const selected = file.artifact_id === selectedId;
+                      const producerLabel =
+                        group.key === 'generated' && file.producer_name
+                          ? file.producer_name
+                          : undefined;
+                      const canJumpSource = Boolean(file.producer_thread_id && onOpenSubagent);
+                      const openSource = () => {
+                        if (!file.producer_thread_id || !onOpenSubagent) return;
+                        onOpenSubagent({
+                          threadId: file.producer_thread_id,
+                          title: file.producer_name || 'AI员工',
+                        });
+                      };
                       return (
                         <ContextMenu key={file.artifact_id} disabled={!file.available}>
                           <ContextMenuTrigger
                             render={
-                              <button
-                                type="button"
-                                disabled={!file.available}
-                                title={file.filename}
-                                onClick={() => file.available && onPreview(file)}
+                              <div
                                 className={cn(
-                                  'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                                  file.available
-                                    ? 'cursor-pointer hover:bg-accent'
-                                    : 'cursor-not-allowed opacity-55',
+                                  'group flex w-full items-center gap-1 rounded-md pr-1 text-xs transition-colors',
+                                  file.available ? 'hover:bg-accent' : 'opacity-55',
                                   selected &&
                                     'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]',
                                 )}
                               />
                             }
                           >
-                            <FileTypeIcon name={file.filename} />
-                            <span className="min-w-0 flex-1 truncate">{file.filename}</span>
-                            <span className="shrink-0 text-[11px] text-[var(--nw-text-tertiary)]">
-                              {file.available ? formatBytes(file.byte_size) : '已失效'}
-                            </span>
+                            <button
+                              type="button"
+                              disabled={!file.available}
+                              title={file.filename}
+                              onClick={() => file.available && onPreview(file)}
+                              className={cn(
+                                'flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                                file.available ? 'cursor-pointer' : 'cursor-not-allowed',
+                              )}
+                            >
+                              <FileTypeIcon name={file.filename} />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="min-w-0 flex-1 truncate">{file.filename}</span>
+                                  {(file.version_count ?? 1) > 1 && (
+                                    <span
+                                      title={`共 ${file.version_count} 版，当前为最新`}
+                                      className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] leading-none text-muted-foreground tabular-nums"
+                                    >
+                                      v{file.version_count}
+                                    </span>
+                                  )}
+                                </div>
+                                {producerLabel && (
+                                  <div className="truncate text-[11px] text-[var(--nw-text-tertiary)]">
+                                    {producerLabel}
+                                  </div>
+                                )}
+                              </div>
+                              <span className="shrink-0 text-[11px] text-[var(--nw-text-tertiary)]">
+                                {file.available ? formatBytes(file.byte_size) : '已失效'}
+                              </span>
+                            </button>
+                            {canJumpSource && (
+                              <Tooltip>
+                                <TooltipTrigger
+                                  render={
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="icon-xs"
+                                      onClick={openSource}
+                                      aria-label={`查看来源对话（${file.producer_name || 'AI员工'}）`}
+                                      className="shrink-0 text-muted-foreground opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 hover:text-primary"
+                                    />
+                                  }
+                                >
+                                  <Bot className="size-3.5" />
+                                </TooltipTrigger>
+                                <TooltipContent>
+                                  查看来源对话（{file.producer_name || 'AI员工'}）
+                                </TooltipContent>
+                              </Tooltip>
+                            )}
                           </ContextMenuTrigger>
                           <ContextMenuContent>
                             <ContextMenuItem onClick={() => onPreview(file)}>
@@ -138,6 +204,12 @@ export function SessionFiles(props: Props) {
                               <Download className="size-3.5" />
                               下载
                             </ContextMenuItem>
+                            {canJumpSource && (
+                              <ContextMenuItem onClick={openSource}>
+                                <Bot className="size-3.5" />
+                                查看来源对话
+                              </ContextMenuItem>
+                            )}
                           </ContextMenuContent>
                         </ContextMenu>
                       );

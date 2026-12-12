@@ -1,9 +1,10 @@
-import type {
-  InterruptKind,
-  RunState,
-  SubagentThreadSummary,
-  TriggerSource,
-  WorkspaceMode,
+import {
+  terminalStates,
+  type InterruptKind,
+  type RunState,
+  type SubagentThreadSummary,
+  type TriggerSource,
+  type WorkspaceMode,
 } from '@/api/chat';
 import type { SubagentReply } from './reply';
 
@@ -103,6 +104,7 @@ export function mergeLiveSubagents(
         ...matched,
         display_name: live.name || matched.display_name,
         workspace_mode: live.workspaceMode || matched.workspace_mode,
+        execution_mode: live.executionMode ?? matched.execution_mode,
         latest_run_id: live.id,
         latest_state: live.state,
         latest_failure_code: live.failureCode ?? matched.latest_failure_code,
@@ -119,6 +121,7 @@ export function mergeLiveSubagents(
         agent_name: live.agentName || live.name,
         display_name: live.name,
         workspace_mode: live.workspaceMode,
+        execution_mode: live.executionMode ?? 'sync',
         latest_run_id: live.id,
         latest_state: live.state,
         latest_failure_code: live.failureCode,
@@ -127,6 +130,8 @@ export function mergeLiveSubagents(
         turn_count: 1,
         user_turn_count: 0,
         latest_trigger_source: 'delegation',
+        pending_main_sync_count: 0,
+        latest_deliverables: [],
         latest_answer: live.answer,
         created_at: nowIso,
         updated_at: nowIso,
@@ -152,6 +157,8 @@ export interface SubagentAggregate {
   runningCount: number;
   failedCount: number;
   completedCount: number;
+  pendingSyncCount: number;
+  backgroundRunningCount: number;
 }
 
 export function aggregateSubagentStatus(threads: SubagentThreadView[]): SubagentAggregate {
@@ -159,6 +166,8 @@ export function aggregateSubagentStatus(threads: SubagentThreadView[]): Subagent
   let runningCount = 0;
   let failedCount = 0;
   let completedCount = 0;
+  let pendingSyncCount = 0;
+  let backgroundRunningCount = 0;
   let topTone: SubagentTone = 'muted';
 
   for (const item of threads) {
@@ -168,6 +177,13 @@ export function aggregateSubagentStatus(threads: SubagentThreadView[]): Subagent
     else if (tone === 'running') runningCount += 1;
     else if (tone === 'error') failedCount += 1;
     else if (tone === 'success') completedCount += 1;
+
+    if (!terminalStates.has(item.latest_state) && item.execution_mode === 'background') {
+      backgroundRunningCount += 1;
+    }
+    if (terminalStates.has(item.latest_state) && (item.pending_main_sync_count ?? 0) > 0) {
+      pendingSyncCount += 1;
+    }
   }
 
   const label =
@@ -177,9 +193,11 @@ export function aggregateSubagentStatus(threads: SubagentThreadView[]): Subagent
         ? `${runningCount} 位运行中`
         : failedCount > 0
           ? `${failedCount} 项异常`
-          : completedCount > 0
-            ? '全部已完成'
-            : '已停止';
+          : pendingSyncCount > 0
+            ? `${pendingSyncCount} 项新进展`
+            : completedCount > 0
+              ? '全部已完成'
+              : '已停止';
 
   return {
     count: threads.length,
@@ -189,6 +207,8 @@ export function aggregateSubagentStatus(threads: SubagentThreadView[]): Subagent
     runningCount,
     failedCount,
     completedCount,
+    pendingSyncCount,
+    backgroundRunningCount,
   };
 }
 

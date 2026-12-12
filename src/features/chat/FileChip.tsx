@@ -11,6 +11,15 @@ import { useChatActions } from './chatContext';
 function FileChip({ file }: { file: FileRef }) {
   const { previewFile, downloadFile } = useChatActions();
   const { label, color } = fileType(file.filename);
+  const sourceHint =
+    file.visibility === 'internal'
+      ? file.producer_name
+        ? `${file.producer_name} · 内部交接`
+        : '内部交接'
+      : file.producer_name || undefined;
+  const metaText = file.available
+    ? [label, formatBytes(file.byte_size), sourceHint].filter(Boolean).join(' · ')
+    : '文件已失效';
 
   return (
     <div
@@ -45,8 +54,8 @@ function FileChip({ file }: { file: FileRef }) {
         <div className="truncate text-sm font-medium text-foreground" title={file.filename}>
           {file.filename}
         </div>
-        <div className="text-xs text-muted-foreground">
-          {file.available ? `${label} · ${formatBytes(file.byte_size)}` : '文件已失效'}
+        <div className="truncate text-xs text-muted-foreground" title={metaText}>
+          {metaText}
         </div>
       </div>
       {file.available && (

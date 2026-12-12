@@ -199,6 +199,9 @@ function handleStreamEvent(
     const next = applySubagentState(reply, event.run);
     put(sessionId, next);
     onSubagentChange?.();
+    if (terminalStates.has(event.run.state)) {
+      onResource();
+    }
     return { reply: next, action: 'continue' };
   }
   if (event.kind === 'subagent-frame') {
