@@ -15,7 +15,7 @@ import {
   Wrench,
   type LucideIcon,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { terminalStates, type CallKind } from '@/api/chat';
 import { LoadingDots } from '@/components/LoadingDots';
 import { Badge } from '@/components/ui/badge';
@@ -40,22 +40,43 @@ const kindIcons: Record<CallKind, LucideIcon> = {
   plan: ListChecks,
 };
 
-function phaseLabel(reply: Reply, steps: Step[], callLabel: (name: string) => string) {
+interface PhaseInfo {
+  status: string;
+  separator?: string;
+  subject?: string;
+  full: string;
+}
+
+function phaseInfo(reply: Reply, steps: Step[], callLabel: (name: string) => string): PhaseInfo {
   const isDelegationWait =
     reply.interruptKind === 'delegation' &&
     (reply.state === 'running' || reply.state === 'interrupted');
   if (reply.state !== 'running' && !isDelegationWait) {
     if (reply.state === 'interrupted' && reply.interruptKind === 'user_question') {
-      return '等待你的回复';
+      return { status: '等待你的回复', full: '等待你的回复' };
     }
-    return runStateLabels[reply.state];
+    const label = runStateLabels[reply.state];
+    return { status: label, full: label };
   }
   const activeSubagent = reply.subagents.find((s) => !terminalStates.has(s.state));
-  if (activeSubagent) return `正在协作：${activeSubagent.name}`;
-  if (isDelegationWait) return '等待协作成员执行';
+  if (activeSubagent) {
+    return {
+      status: '正在协作',
+      separator: '：',
+      subject: activeSubagent.name,
+      full: `正在协作：${activeSubagent.name}`,
+    };
+  }
+  if (isDelegationWait) {
+    return { status: '等待协作成员执行', full: '等待协作成员执行' };
+  }
   const call = steps.findLast((s) => s.kind === 'call' && s.call.status === 'running');
-  if (call?.kind === 'call') return `正在调用${callLabel(call.call.name)}`;
-  return answerOf(reply) ? '正在回答' : runStateLabels.running;
+  if (call?.kind === 'call') {
+    const label = callLabel(call.call.name);
+    return { status: '正在调用', separator: '', subject: label, full: `正在调用${label}` };
+  }
+  const label = answerOf(reply) ? '正在回答' : runStateLabels.running;
+  return { status: label, full: label };
 }
 
 const seconds = (from: number, to: number) => `${((to - from) / 1000).toFixed(1)} 秒`;
@@ -90,11 +111,54 @@ export function RunProcess({ reply }: { reply: Reply }) {
     setUserKeys([...next]);
   };
 
+  const phase = phaseInfo(reply, steps, callLabel);
+  const metaItems: Array<{ key: string; node: ReactNode }> = [];
+  if (calls.length > 0) {
+    metaItems.push({
+      key: 'calls',
+      node: (
+        <>
+          调用 {calls.length} 项能力{failed > 0 && `，${failed} 项失败`}
+        </>
+      ),
+    });
+  }
+  if (hasSubagents) {
+    metaItems.push({
+      key: 'subagents',
+      node: <>委派 {reply.subagents.length} 位 AI员工</>,
+    });
+  }
+  if (!finished) {
+    metaItems.push({
+      key: 'elapsed',
+      node: (
+        <span className="inline-flex items-center gap-1.5 text-muted-foreground tabular-nums">
+          <span className="inline-flex items-center gap-0.5">
+            <SlidingNumber number={elapsed} />
+            <span>秒</span>
+          </span>
+          <LoadingDots />
+        </span>
+      ),
+    });
+  } else if (reply.elapsedMs !== undefined) {
+    metaItems.push({
+      key: 'elapsed',
+      node: (
+        <span className="text-muted-foreground tabular-nums">
+          用时 {formatDuration(reply.elapsedMs)}
+        </span>
+      ),
+    });
+  }
+  const rowAtLg = metaItems.length >= 3;
+
   return (
     <Collapsible
       open={open}
       onOpenChange={(next) => expandable && setExpanded(next)}
-      className="rounded-lg border border-border bg-[var(--nw-surface-muted)]"
+      className="@container rounded-lg border border-border bg-[var(--nw-surface-muted)]"
     >
       <CollapsibleTrigger
         render={
@@ -102,41 +166,73 @@ export function RunProcess({ reply }: { reply: Reply }) {
             type="button"
             disabled={!expandable}
             className={cn(
-              'flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-muted-foreground transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              'flex w-full items-start gap-2 px-3 py-2 text-left text-xs text-muted-foreground transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              rowAtLg ? '@lg:items-center' : '@md:items-center',
               expandable ? 'cursor-pointer hover:text-foreground' : 'cursor-default',
             )}
           />
         }
       >
-        <StepIcon icon={Brain} hint="运行过程" failed={finished && failed > 0} />
-        <span className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
-          {finished ? (
-            <span className="font-medium text-foreground">
-              {phaseLabel(reply, steps, callLabel)}
-              {reply.elapsedMs !== undefined && ` · 用时 ${formatDuration(reply.elapsedMs)}`}
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-              <ShimmeringText
-                text={phaseLabel(reply, steps, callLabel)}
-                color="var(--foreground)"
-                shimmeringColor="var(--primary)"
-                duration={1.4}
-              />
-              <span className="text-muted-foreground tabular-nums">
-                · <SlidingNumber number={elapsed} /> 秒
+        <StepIcon
+          icon={Brain}
+          hint="运行过程"
+          failed={finished && failed > 0}
+          className={rowAtLg ? 'mt-0.5 @lg:mt-0' : 'mt-0.5 @md:mt-0'}
+        />
+        <span
+          className={cn(
+            'flex min-w-0 flex-1 flex-col gap-1',
+            rowAtLg
+              ? '@lg:flex-row @lg:items-center @lg:gap-2'
+              : '@md:flex-row @md:items-center @md:gap-2',
+          )}
+        >
+          <span
+            className="flex min-w-0 items-center font-medium text-foreground"
+            title={phase.full}
+          >
+            {finished ? (
+              <span className="min-w-0 truncate">{phase.full}</span>
+            ) : (
+              <>
+                <ShimmeringText
+                  text={phase.status}
+                  color="var(--foreground)"
+                  shimmeringColor="var(--primary)"
+                  duration={1.4}
+                  className="shrink-0 whitespace-nowrap"
+                />
+                {phase.subject && (
+                  <span className="min-w-0 truncate">
+                    {phase.separator}
+                    {phase.subject}
+                  </span>
+                )}
+              </>
+            )}
+          </span>
+          {metaItems.length > 0 && (
+            <span
+              className={cn(
+                'flex shrink-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[var(--nw-text-tertiary)]',
+                rowAtLg ? '@lg:flex-nowrap' : '@md:flex-nowrap',
+              )}
+            >
+              <span
+                aria-hidden="true"
+                className={cn('hidden', rowAtLg ? '@lg:inline' : '@md:inline')}
+              >
+                ·
               </span>
-              <LoadingDots />
-            </span>
-          )}
-          {calls.length > 0 && (
-            <span className="text-[var(--nw-text-tertiary)]">
-              · 调用 {calls.length} 项能力{failed > 0 && `，${failed} 项失败`}
-            </span>
-          )}
-          {hasSubagents && (
-            <span className="text-[var(--nw-text-tertiary)]">
-              · 委派 {reply.subagents.length} 位 AI员工
+              {metaItems.map((item, idx) => (
+                <span
+                  key={item.key}
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap"
+                >
+                  {idx > 0 && <span aria-hidden="true">·</span>}
+                  {item.node}
+                </span>
+              ))}
             </span>
           )}
         </span>
@@ -144,6 +240,7 @@ export function RunProcess({ reply }: { reply: Reply }) {
           <ChevronDown
             className={cn(
               'size-4 shrink-0 text-muted-foreground transition-transform duration-200',
+              rowAtLg ? 'mt-0.5 @lg:mt-0' : 'mt-0.5 @md:mt-0',
               open && 'rotate-180',
             )}
           />
@@ -282,12 +379,12 @@ export function RunProcess({ reply }: { reply: Reply }) {
                               {call.summary}
                             </span>
                           )}
-                          {call.finishedAt && (
-                            <span className="ml-1.5 text-[var(--nw-text-tertiary)] tabular-nums">
-                              {seconds(call.startedAt, call.finishedAt)}
-                            </span>
-                          )}
                         </span>
+                        {call.finishedAt && (
+                          <span className="shrink-0 text-[var(--nw-text-tertiary)] tabular-nums whitespace-nowrap">
+                            {seconds(call.startedAt, call.finishedAt)}
+                          </span>
+                        )}
                       </div>
                       {call.failureReason && (
                         <p className="pl-5 text-xs text-[var(--nw-error)]">{call.failureReason}</p>
@@ -356,12 +453,12 @@ function SubagentCard({
             {subagent.name}
           </span>
           {subagent.calls.length > 0 && (
-            <span className="shrink-0 text-[var(--nw-text-tertiary)]">
+            <span className="shrink-0 whitespace-nowrap text-[var(--nw-text-tertiary)]">
               {subagent.calls.length} 次调用
             </span>
           )}
           {subagent.elapsedMs !== undefined && (
-            <span className="shrink-0 text-[var(--nw-text-tertiary)] tabular-nums">
+            <span className="shrink-0 whitespace-nowrap text-[var(--nw-text-tertiary)] tabular-nums">
               {formatDuration(subagent.elapsedMs)}
             </span>
           )}
@@ -429,14 +526,16 @@ interface StepIconProps {
   icon: LucideIcon;
   hint: string;
   failed?: boolean;
+  className?: string;
 }
 
-function StepIcon({ icon: Icon, hint, failed = false }: StepIconProps) {
+function StepIcon({ icon: Icon, hint, failed = false, className }: StepIconProps) {
   return (
     <span
       className={cn(
         'inline-flex shrink-0 items-center',
         failed ? 'text-[var(--nw-error)]' : 'text-primary',
+        className,
       )}
       title={hint}
     >
