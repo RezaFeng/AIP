@@ -156,9 +156,10 @@ def _workspace_file_key(call: ToolCallPart) -> str | None:
             return f"read_file:{path.strip()}:{args.get('offset')}:{args.get('limit')}"
     elif call.tool_name == "read_skill_file":
         args = call.args_as_dict()
-        skill, path = args.get("skill_name"), args.get("path")
+        skill, path = args.get("skill"), args.get("path")
         if isinstance(skill, str) and isinstance(path, str) and skill.strip() and path.strip():
-            return f"read_skill_file:{skill.strip()}:{path.strip()}"
+            offset = args.get("offset") or 0
+            return f"read_skill_file:{skill.strip()}:{path.strip()}:{offset}"
     return None
 
 
