@@ -19,7 +19,7 @@ from app.core.concurrency import ConcurrencyLimitExceeded, DistributedConcurrenc
 from app.core.enums.run import RunCallFailure, RunCallKind
 from app.core.enums.tool import ToolEffect, ToolFeedbackFailure, ToolKind, ToolLeaseKind
 from app.core.settings import AppSettings, RunRuntimeSettings
-from app.services.sandbox.resources import SandboxConfigurationError, SandboxExecutionError
+from app.services.sandbox.contract import SandboxConfigurationError, SandboxExecutionError
 
 DEFAULT_REDACT_PLACEHOLDER = "[已脱敏]"
 _KEY_NORM_RE = re.compile(r"[^a-z0-9]")

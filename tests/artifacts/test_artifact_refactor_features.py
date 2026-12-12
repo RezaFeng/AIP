@@ -30,7 +30,7 @@ from app.main import app
 from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import Base, shanghai_now
-from app.models.tool import SandboxLease
+from app.models.sandbox import SandboxLease
 import app.services.artifacts.blob as blob_module
 import app.services.artifacts.derived as derived_module
 from app.services.artifacts.blob import (

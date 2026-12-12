@@ -14,9 +14,12 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.session import AgentSession
 from app.schemas.agent_session import SessionRunCreateIn
-from app.services.agents.access import can_invoke_agent
-from app.services.agents.service import ensure_system_default_agent
-from app.services.agents.spec import normalize_delegation_card, render_agent_prompt
+from app.services.agents.service import (
+    can_invoke_agent,
+    ensure_system_default_agent,
+    normalize_delegation_card,
+    render_agent_prompt,
+)
 from app.services.artifacts.codecs import (
     ArtifactConflictError,
     ArtifactError,

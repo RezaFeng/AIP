@@ -38,13 +38,14 @@ from app.services.runs.lifecycle import (
     request_cancel,
 )
 from app.services.runs.queries import (
+    extract_evaluation_sample,
     get_run_interrupt_by_id,
     list_run_children_with_interrupts,
     list_run_interrupts,
+    list_run_steps,
     list_user_runs,
     read_run_detail,
 )
-from app.services.runs.replay import extract_evaluation_sample, list_run_steps
 from app.services.runs.streaming.sse import build_run_stream, get_authorized_run
 from app.services.sessions.service import fork_run_step_from_snapshot
 

@@ -21,8 +21,7 @@ from app.schemas.agent_session import (
     SessionPageOut,
     SessionUpdateIn,
 )
-from app.services.agents.access import can_invoke_agent, can_read_agent_history
-from app.services.agents.service import ensure_system_default_agent
+from app.services.agents.service import can_invoke_agent, can_read_agent_history, ensure_system_default_agent
 from app.services.auth.identity import audit
 from app.services.harness.loop import fork_checkpoint_state
 from app.services.mcp.bindings import has_active_agent_mcp_bindings

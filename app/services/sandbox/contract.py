@@ -1,17 +1,44 @@
-import io
-import tarfile
 from dataclasses import dataclass
+import io
+import os
+from pathlib import Path
+import shutil
+import tarfile
 from typing import Protocol, runtime_checkable
 
+from app.core.enums.run import RunCallFailure
 
 MAX_CODE_BYTES = 64 * 1024
 MAX_COMMAND_BYTES = 16 * 1024
+MAX_OUTPUT_BYTES = 64 * 1024
 MAX_STDOUT_BYTES = 16 * 1024
 MAX_STDERR_BYTES = 8 * 1024
 MAX_WORKSPACE_FILES = 128
 MAX_WORKSPACE_BYTES = 100 * 1024 * 1024
 MAX_WORKSPACE_TEXT_BYTES = 2 * 1024 * 1024
 MAX_WORKSPACE_IMAGE_BYTES = 5 * 1024 * 1024
+
+
+def remove_tree(path: Path) -> None:
+    def _make_writable(func, target_path, _exc) -> None:
+        parent = Path(target_path).parent
+        if parent.exists():
+            os.chmod(parent, 0o700)
+        if Path(target_path).exists():
+            os.chmod(target_path, 0o700 if Path(target_path).is_dir() else 0o600)
+        func(target_path)
+
+    shutil.rmtree(path, onexc=_make_writable)
+
+
+class SandboxExecutionError(ValueError):
+    def __init__(self, failure_code: RunCallFailure, message: str) -> None:
+        super().__init__(message)
+        self.failure_code = failure_code
+
+
+class SandboxConfigurationError(ValueError):
+    pass
 
 
 def normalize_workspace_relpath(raw_path: str, *, allow_root: bool = False, strip_prefix: bool = True) -> str:

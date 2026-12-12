@@ -637,13 +637,14 @@ def test_tools_domain_and_api_boundaries() -> None:
             "app.models.skill",
         ),
     )
-    tools_api = APP_ROOT / "api" / "v2" / "tools.py"
+    assert not (APP_ROOT / "api" / "v2" / "tools.py").exists(), "app/api/v2/tools.py 已并入 platform.py"
+    platform_api = APP_ROOT / "api" / "v2" / "platform.py"
     api_hits = [
-        f"app/api/v2/tools.py:{lineno} -> {mod}"
-        for lineno, mod in _imported_modules(tools_api)
+        f"app/api/v2/platform.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(platform_api)
         if mod == "app.services.mcp" or mod.startswith("app.services.mcp.")
     ]
-    assert not api_hits, "app/api/v2/tools.py 禁止直接依赖 mcp 域:\n" + "\n".join(api_hits)
+    assert not api_hits, "app/api/v2/platform.py 禁止直接依赖 mcp 域:\n" + "\n".join(api_hits)
 
 
 def test_mcp_stays_pure_and_encapsulated() -> None:
@@ -790,6 +791,7 @@ def test_foundation_service_domains_never_depend_upward() -> None:
     _assert_no_forbidden_imports(
         services_dir / "artifacts",
         (
+            "app.services.agents",
             "app.services.providers",
             "app.services.sandbox",
             "app.services.harness",
@@ -882,20 +884,9 @@ def test_agents_stays_pure_and_encapsulated() -> None:
     files = {p.name for p in agents_dir.glob("*.py")}
     expected = {
         "__init__.py",
-        "spec.py",
-        "access.py",
         "service.py",
     }
-    assert files == expected, f"app/services/agents/ 仅允许 3 个平铺领域模块: {files ^ expected}"
-
-    spec_path = agents_dir / "spec.py"
-    spec_forbidden = ("sqlalchemy", "app.models", "app.services")
-    spec_hits = [
-        f"app/services/agents/spec.py:{lineno} -> {mod}"
-        for lineno, mod in _imported_modules(spec_path)
-        if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in spec_forbidden)
-    ]
-    assert not spec_hits, "app/services/agents/spec.py 必须保持零数据库与零跨服务依赖:\n" + "\n".join(spec_hits)
+    assert files == expected, f"app/services/agents/ 仅允许单文件 service.py 领域模块: {files ^ expected}"
 
     router_hits: list[str] = []
     for router_name in ("agents.py",):

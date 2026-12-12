@@ -30,7 +30,7 @@ from app.models.auth import Admin
 from app.models.base import CustomBaseModel, shanghai_now
 from app.models.run import AgentRun
 from app.models.session import AgentSession
-from app.models.tool import SandboxLease
+from app.models.sandbox import SandboxLease
 from app.services.artifacts.blob import SANDBOX_BLOB_NAMESPACE, read_blob
 from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from app.services.sandbox.bwrap import LocalBwrapBackend
@@ -42,7 +42,7 @@ from app.services.sandbox.contract import (
     validate_sandbox_relpath,
 )
 from app.services.sandbox.opensandbox import OpenSandboxBackend
-from app.services.sandbox.resources import (
+from app.services.sandbox.sessions import (
     SandboxConfigurationError,
     SandboxExecutionError,
     prune_local_tool_directories,

@@ -31,8 +31,13 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunInterrupt
 from app.models.session import AgentSession
 from app.schemas.agent_session import SubagentRunSubmitIn
-from app.services.agents.access import accessible_agent_filter, can_access_run_agent, can_invoke_agent
-from app.services.agents.spec import normalize_delegation_card, render_agent_prompt
+from app.services.agents.service import (
+    accessible_agent_filter,
+    can_access_run_agent,
+    can_invoke_agent,
+    normalize_delegation_card,
+    render_agent_prompt,
+)
 from app.services.artifacts.codecs import ArtifactConflictError, ArtifactError, ArtifactNotFoundError, ArtifactTooLargeError
 from app.services.artifacts.context import check_context_files, save_run_attachments, uploaded_artifacts
 from app.services.artifacts.store import list_ready_deliverables_by_runs, save_deliverable_text

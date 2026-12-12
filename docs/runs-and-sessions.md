@@ -48,7 +48,7 @@ Y-Point 统一通过 V2 原生接口对外提供对话提交与实时事件流�
 
 - **会话内模型切换**：新会话继承 Agent 默认模型，非活跃期可通过 `POST /api/v2/sessions/{session_id}/update` 切换模型（活跃 Run 期间禁止切换）；跨供应商复用同一 `thread_id` 检查点磁带时，[app/services/harness/context.py](../app/services/harness/context.py) 的 `sanitize_messages_for_model` 会清洗供应商私有思考块与元数据。
 - **步骤级分叉（唯一分叉路径）**：
-  - 通过 `GET /api/v2/runs/{run_id}/steps`（[app/services/runs/replay.py](../app/services/runs/replay.py)）查看单次运行的 `RunStepSnapshot` 列表与 `forkable` 状态；
+  - 通过 `GET /api/v2/runs/{run_id}/steps`（[app/services/runs/queries.py](../app/services/runs/queries.py)）查看单次运行的 `RunStepSnapshot` 列表与 `forkable` 状态；
   - 通过 `POST /api/v2/runs/{run_id}/steps/{step_id}/fork`（携带 `Idempotency-Key`，调用 `fork_run_step_from_snapshot` / `fork_checkpoint_state`）在单事务内将指定已闭合步骤快照克隆为独立新会话，后续消息、产物与沙箱工作区完全隔离。
 - **无脱敏评测样本提取**：运行所有者可通过 `POST /api/v2/runs/{run_id}/to-evaluation-sample` 直接提取原始用户输入、助手回答与推荐校验片段（严格所有者隔离，无多余脱敏失真）。
 

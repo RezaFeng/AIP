@@ -69,3 +69,11 @@ class HealthReadyOut(BaseModel):
     status: str = Field(description="就绪状态（ok 或 degraded）", examples=["ok"])
     database: bool = Field(description="业务数据库是否连通", examples=[True])
     worker_available: bool = Field(description="后台运行执行器是否有活跃心跳", examples=[True])
+
+
+class BuiltinCapabilityOut(BaseModel):
+    model_name: str = Field(description="内置工具调用名", examples=["execute_python"])
+    display_name: str | None = Field(default=None, description="中文展示名称", examples=["Python 代码执行"])
+    description: str = Field(description="能力说明", examples=["在隔离沙箱中执行 Python 代码"])
+    tier: str = Field(default="system", description="能力层级（system 常驻或 capability 可开关）", examples=["capability"])
+    capability_key: str | None = Field(default=None, description="对应的内置能力开关键", examples=["code_execution", None])

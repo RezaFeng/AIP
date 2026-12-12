@@ -33,7 +33,7 @@ from app.schemas.agent_session import (
     SubagentThreadTurnOut,
 )
 from app.schemas.run import RunOut
-from app.services.agents.access import can_access_run_agent
+from app.services.agents.service import can_access_run_agent
 from app.services.artifacts.context import load_message_artifacts, load_message_attachments
 from app.services.artifacts.store import list_session_files_overview
 from app.services.runs.lifecycle import TERMINAL_STATES, drain_run_notifications, get_event_seq, get_event_seqs

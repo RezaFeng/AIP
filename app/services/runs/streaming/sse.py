@@ -14,7 +14,7 @@ from app.core.security import utc_now
 from app.models.auth import Admin, AuthSession
 from app.models.run import AgentRun, RunInterrupt
 from app.schemas.run import RunOut
-from app.services.agents.access import can_access_run_agent
+from app.services.agents.service import can_access_run_agent
 from app.services.runs.events import replay_ag_ui_events, replay_published_artifact_events
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,

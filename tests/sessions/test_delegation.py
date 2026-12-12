@@ -19,7 +19,7 @@ from app.models.artifact import Artifact
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, RunInterrupt
 from app.models.skill import RunSkill
-from app.models.tool import SandboxLease
+from app.models.sandbox import SandboxLease
 from app.services.agents.service import ensure_system_default_agent
 from app.services.artifacts.blob import read_blob
 from app.services.harness.engine import execute_text_run

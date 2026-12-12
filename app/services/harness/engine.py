@@ -35,7 +35,7 @@ from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
 from app.schemas.task_list import prepare_inherited_task_list
-from app.services.agents.access import can_access_run_agent
+from app.services.agents.service import can_access_run_agent
 from app.services.artifacts.context import (
     AttachmentContextUnavailable,
     load_model_attachment_context,

@@ -57,11 +57,11 @@ from app.services.runs.lifecycle import (
     pop_post_commit_signals,
 )
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
-from app.services.sandbox.resources import prune_local_tool_directories
 from app.services.sandbox.sessions import (
     SandboxSessionManager,
     get_shared_sandbox_backend,
     hibernate_expired_sandboxes,
+    prune_local_tool_directories,
     register_sandbox_plugins,
     shutdown_shared_sandbox_backend,
 )

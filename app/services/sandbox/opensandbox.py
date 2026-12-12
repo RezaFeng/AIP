@@ -38,14 +38,15 @@ from app.services.sandbox.contract import (
     MAX_STDOUT_BYTES,
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
+    SandboxConfigurationError,
     SandboxExecResult,
+    SandboxExecutionError,
     SandboxFileEntry,
     truncate_text,
     validate_input_filename,
     validate_sandbox_relpath,
     validate_skill_relpath,
 )
-from app.services.sandbox.resources import SandboxConfigurationError, SandboxExecutionError
 
 
 SANDBOX_KEEPALIVE_ENTRYPOINT = ["sleep", "infinity"]

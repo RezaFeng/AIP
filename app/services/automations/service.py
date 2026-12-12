@@ -47,7 +47,7 @@ from app.schemas.automation import (
     AutomationWebhookConfigOut,
     WebhookSecretRotateOut,
 )
-from app.services.agents.access import can_invoke_agent
+from app.services.agents.service import can_invoke_agent
 from app.services.auth.identity import audit
 from app.services.automations.spec import (
     AutomationSpecError,

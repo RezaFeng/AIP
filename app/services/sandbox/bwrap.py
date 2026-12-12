@@ -20,18 +20,16 @@ from app.services.sandbox.contract import (
     MAX_STDOUT_BYTES,
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
+    SandboxConfigurationError,
     SandboxExecResult,
     SandboxFileEntry,
     build_safe_tar_gz,
     extract_safe_tar_gz,
+    remove_tree,
     truncate_text,
     validate_input_filename,
     validate_sandbox_relpath,
     validate_skill_relpath,
-)
-from app.services.sandbox.resources import (
-    SandboxConfigurationError,
-    remove_tree,
 )
 
 

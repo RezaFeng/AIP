@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
-"""私有 Agent 配置生命周期、零 N+1 批量序列化与用户检索服务。"""
+"""私有 Agent 配置生命周期、访问控制、委派名片规范化、提示词渲染与零 N+1 批量序列化服务。"""
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import date
 from decimal import Decimal
+import re
 from typing import Any
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums.agent import AgentDelegationMode
+from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.common import UserRole
 from app.core.enums.model import ModelCapability, ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
@@ -28,7 +30,6 @@ from app.schemas.agent import (
     AgentUpdateIn,
     DefaultAgentSummaryOut,
 )
-from app.services.agents.spec import normalize_delegation_card
 from app.services.auth.identity import audit
 from app.services.mcp.bindings import (
     agent_mcp_connections,
@@ -57,6 +58,137 @@ SYSTEM_DEFAULT_AGENT_PERSONA_PROMPT = (
 _SYSTEM_DEFAULT_ID_CACHE: dict[int, int] = {}
 AgentDeletedListener = Callable[[AsyncSession, int], Awaitable[None]]
 _AGENT_DELETED_LISTENERS: dict[str, AgentDeletedListener] = {}
+
+ALLOWED_PROMPT_VARIABLES: frozenset[str] = frozenset({"current_date", "user_name", "agent_name"})
+
+DEFAULT_DELEGATION_CARD: dict[str, Any] = {
+    "delegation_mode": AgentDelegationMode.AUTO_ROUTABLE.value,
+    "when_to_use": None,
+    "non_goals": None,
+    "input_hint": None,
+    "output_contract": None,
+    "workspace_mode": AgentWorkspaceMode.SHARED.value,
+}
+
+_VAR_PATTERN = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]{0,63})\s*\}\}")
+_VALID_MODES = {item.value for item in AgentDelegationMode}
+_VALID_WORKSPACE_MODES = {item.value for item in AgentWorkspaceMode}
+
+
+def _optional_text(value: Any, limit: int = 512) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text[:limit] if text else None
+
+
+def normalize_delegation_card(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """将任意输入规范化为结构稳定的委派名片字典。"""
+    source = dict(raw) if isinstance(raw, Mapping) else {}
+    mode_raw = str(source.get("delegation_mode") or AgentDelegationMode.AUTO_ROUTABLE.value).strip()
+    delegation_mode = mode_raw if mode_raw in _VALID_MODES else AgentDelegationMode.AUTO_ROUTABLE.value
+
+    ws_raw = str(source.get("workspace_mode") or AgentWorkspaceMode.SHARED.value).strip()
+    workspace_mode = ws_raw if ws_raw in _VALID_WORKSPACE_MODES else AgentWorkspaceMode.SHARED.value
+
+    return {
+        "delegation_mode": delegation_mode,
+        "when_to_use": _optional_text(source.get("when_to_use")),
+        "non_goals": _optional_text(source.get("non_goals")),
+        "input_hint": _optional_text(source.get("input_hint")),
+        "output_contract": _optional_text(source.get("output_contract")),
+        "workspace_mode": workspace_mode,
+    }
+
+
+def render_agent_prompt(
+    template: str,
+    *,
+    agent_name: str,
+    user_name: str | None = None,
+    current_date: str | None = None,
+    enabled_variables: Sequence[str] | None = None,
+) -> str:
+    """安全渲染系统提示词中的受控模板变量（仅白名单上下文变量，杜绝格式字符串注入）。"""
+    if "{{" not in template:
+        return template
+    allowed = (
+        ALLOWED_PROMPT_VARIABLES & {str(v) for v in enabled_variables}
+        if enabled_variables is not None
+        else ALLOWED_PROMPT_VARIABLES
+    )
+    if not allowed:
+        return template
+    context: dict[str, str] = {
+        "current_date": current_date or date.today().isoformat(),
+        "agent_name": agent_name,
+        "user_name": user_name or "用户",
+    }
+
+    def _replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name in allowed:
+            return context[name]
+        return match.group(0)
+
+    return _VAR_PATTERN.sub(_replace, template)
+
+
+async def can_invoke_agent(db: AsyncSession, agent_id: int, user_id: int) -> bool:
+    """检查用户是否可发起调用：必须未删除且启用，且为所有者或系统默认主控。"""
+    agent = await db.get(AgentConfig, agent_id)
+    return (
+        agent is not None
+        and agent.is_deleted == 0
+        and bool(agent.enabled)
+        and (agent.is_system_default or agent.owner_id == user_id)
+    )
+
+
+async def can_read_agent_history(db: AsyncSession, agent_id: int, user_id: int) -> bool:
+    """检查用户是否可查看历史会话/运行：所有者即使在智能体软删或停用后仍可审计历史。"""
+    agent = await db.get(AgentConfig, agent_id)
+    return agent is not None and (
+        agent.owner_id == user_id or (agent.is_deleted == 0 and agent.is_system_default)
+    )
+
+
+async def can_edit_agent(
+    db: AsyncSession,
+    agent_id: int,
+    user_id: int,
+    *,
+    is_admin: bool = False,
+) -> bool:
+    """检查用户是否可编辑智能体配置：系统默认主控仅管理员可编辑；专职智能体仅所有者可编辑。"""
+    agent = await db.get(AgentConfig, agent_id)
+    if agent is None or agent.is_deleted != 0:
+        return False
+    if agent.is_system_default:
+        return is_admin
+    return agent.owner_id == user_id
+
+
+def accessible_agent_filter(user_id: int):
+    """返回可拼入 SQLAlchemy WHERE 子句的布尔表达式，筛选当前用户有权调用的启用智能体。"""
+    return and_(
+        AgentConfig.is_deleted == 0,
+        AgentConfig.enabled.is_(True),
+        or_(
+            AgentConfig.is_system_default.is_(True),
+            AgentConfig.owner_id == user_id,
+        ),
+    )
+
+
+async def can_use_agent(db: AsyncSession, agent_id: int, user_id: int) -> bool:
+    """兼容语义入口：等价于 can_invoke_agent（要求未删除且启用）。"""
+    return await can_invoke_agent(db, agent_id, user_id)
+
+
+async def can_access_run_agent(db: AsyncSession, agent_id: int | None, user_id: int) -> bool:
+    """按运行所引用的智能体复核当前用户查看权限（允许所有者查看已删除智能体的历史运行）。"""
+    return agent_id is None or await can_read_agent_history(db, agent_id, user_id)
 
 
 def register_agent_deleted_listener(name: str, listener: AgentDeletedListener) -> None:

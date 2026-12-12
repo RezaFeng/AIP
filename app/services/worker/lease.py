@@ -13,7 +13,7 @@ from app.core.enums.run import RunState
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
-from app.services.agents.access import can_access_run_agent
+from app.services.agents.service import can_access_run_agent
 from app.services.runs.lifecycle import (
     PostCommitSignals,
     RunConflictError,

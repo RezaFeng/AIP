@@ -17,11 +17,16 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.run import RunCallFailure, RunState
 from app.core.enums.tool import SandboxBackendMode, SandboxLeaseState
 from app.core.lifespan import register_shutdown_hook
-from app.core.settings import AppSettings
+from app.core.settings import (
+    SKILL_PACKAGE_CACHE_SUBDIR,
+    AppSettings,
+    CodeSandboxSettings,
+    resolve_sandbox_root,
+)
 from app.db.redis_client import get_redis_pool
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
-from app.models.tool import SandboxLease
+from app.models.sandbox import SandboxLease
 from app.services.artifacts.access import resolve_sandbox_input_artifacts
 from app.services.artifacts.blob import (
     SANDBOX_BLOB_NAMESPACE,
@@ -31,9 +36,15 @@ from app.services.artifacts.blob import (
     write_bytes_blob,
 )
 from app.services.sandbox.bwrap import LocalBwrapBackend
-from app.services.sandbox.contract import MAX_WORKSPACE_BYTES, SandboxBackend, SandboxInstance
+from app.services.sandbox.contract import (
+    MAX_WORKSPACE_BYTES,
+    SandboxBackend,
+    SandboxConfigurationError,
+    SandboxExecutionError,
+    SandboxInstance,
+    remove_tree,
+)
 from app.services.sandbox.opensandbox import OpenSandboxBackend
-from app.services.sandbox.resources import SandboxExecutionError
 
 
 @dataclass(frozen=True, slots=True)
@@ -915,3 +926,91 @@ async def _referenced_sandbox_snapshot_keys(db: AsyncSession, keys: list[str]) -
 def register_sandbox_plugins() -> None:
     register_blob_gc_provider(SANDBOX_BLOB_NAMESPACE, _referenced_sandbox_snapshot_keys)
     register_shutdown_hook("sandbox_shared_backend", shutdown_shared_sandbox_backend)
+
+
+def _prune_directories(
+    *,
+    active_sandbox_ids: set[str],
+    cutoff: float,
+    settings: CodeSandboxSettings | None = None,
+) -> int:
+    active = settings or CodeSandboxSettings()
+    removed = 0
+    sandbox_root = resolve_sandbox_root(active.storage_dir)
+
+    packages_dir = sandbox_root / SKILL_PACKAGE_CACHE_SUBDIR
+    if packages_dir.is_dir() and not packages_dir.is_symlink():
+        for path in packages_dir.iterdir():
+            if path.is_symlink() or not path.is_dir():
+                continue
+            if re.fullmatch(r"[a-f0-9]{64}", path.name) is None and not path.name.startswith(".tmp-"):
+                continue
+            try:
+                if path.stat().st_mtime < cutoff:
+                    remove_tree(path)
+                    removed += 1
+            except FileNotFoundError:
+                continue
+
+    bwrap_dir = sandbox_root / "bwrap-instances"
+    if bwrap_dir.is_dir() and not bwrap_dir.is_symlink():
+        for path in bwrap_dir.iterdir():
+            if path.is_symlink() or not path.is_dir():
+                continue
+            if not path.name.startswith("bwrap-") or path.name in active_sandbox_ids:
+                continue
+            try:
+                if path.stat().st_mtime < cutoff:
+                    remove_tree(path)
+                    removed += 1
+            except FileNotFoundError:
+                continue
+
+    return removed
+
+
+async def prune_local_tool_directories(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    settings: CodeSandboxSettings | None = None,
+) -> dict:
+    """进程本地维护：清理本节点过期技能包缓存与崩溃残留的孤儿 bwrap 实例目录。"""
+    active = settings or CodeSandboxSettings()
+    cutoff = time.time() - active.resource_grace_seconds
+    async with sessions() as db:
+        active_sandbox_ids = set(
+            (
+                await db.scalars(
+                    select(SandboxLease.sandbox_id).where(
+                        SandboxLease.state.in_((SandboxLeaseState.ACTIVE, SandboxLeaseState.HIBERNATING)),
+                        SandboxLease.sandbox_id.is_not(None),
+                    )
+                )
+            ).all()
+        )
+    removed_dirs = await asyncio.to_thread(
+        _prune_directories,
+        active_sandbox_ids=active_sandbox_ids,
+        cutoff=cutoff,
+        settings=active,
+    )
+    return {"directories": removed_dirs}
+
+
+__all__ = [
+    "ManagedSandboxHandle",
+    "SandboxConfigurationError",
+    "SandboxExecutionError",
+    "SandboxScope",
+    "SandboxSessionManager",
+    "SandboxSkillFileSpec",
+    "destroy_scope_sandbox",
+    "get_shared_sandbox_backend",
+    "hibernate_expired_sandboxes",
+    "prune_local_tool_directories",
+    "register_sandbox_plugins",
+    "register_sandbox_skill_package_loader",
+    "resolve_default_sandbox_backend",
+    "resolve_sandbox_scope",
+    "shutdown_shared_sandbox_backend",
+]

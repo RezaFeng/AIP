@@ -17,9 +17,9 @@ from app.models.run import (
     RunStepSnapshot,
     RunWorkerHeartbeat,
 )
+from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
-from app.models.tool import SandboxLease
 
 __all__ = [
     "Admin",

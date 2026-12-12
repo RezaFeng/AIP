@@ -12,10 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.run import RunState
 from app.core.settings import ArtifactStorageSettings
+from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
-from app.services.agents.access import can_access_run_agent
 from app.services.artifacts.codecs import (
     GENERATED_CONTEXT_MEDIA_TYPES,
     ArtifactNotFoundError,
@@ -25,10 +25,20 @@ from app.services.artifacts.codecs import (
 MAX_EXTRA_INPUT_ARTIFACTS = 10
 
 
+async def _can_read_run_agent(db: AsyncSession, agent_id: int | None, actor_id: int) -> bool:
+    """基础产物域零反向依赖校验：允许所有者审计已删除智能体的历史运行，以及未删除系统默认主控。"""
+    if agent_id is None:
+        return True
+    agent = await db.get(AgentConfig, agent_id)
+    return agent is not None and (
+        agent.owner_id == actor_id or (agent.is_deleted == 0 and agent.is_system_default)
+    )
+
+
 async def can_read_artifact_run(db: AsyncSession, run: AgentRun | None, actor_id: int) -> bool:
     if run is None or run.is_deleted:
         return False
-    return await can_access_run_agent(db, run.agent_id, actor_id)
+    return await _can_read_run_agent(db, run.agent_id, actor_id)
 
 
 async def _visible_run_ids(db: AsyncSession, runs_by_id: Mapping[str, AgentRun], actor_id: int | None = None) -> set[str]:
@@ -43,7 +53,7 @@ async def _visible_run_ids(db: AsyncSession, runs_by_id: Mapping[str, AgentRun],
         cache_key = (effective_actor, owner_run.agent_id)
         allowed = agent_access_cache.get(cache_key)
         if allowed is None:
-            allowed = await can_access_run_agent(db, owner_run.agent_id, effective_actor)
+            allowed = await _can_read_run_agent(db, owner_run.agent_id, effective_actor)
             agent_access_cache[cache_key] = allowed
         if allowed:
             visible.add(rid)

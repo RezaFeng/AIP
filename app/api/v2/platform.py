@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""平台运维域路由：运行限额、审计日志与系统默认智能体。"""
+"""平台运维域路由：运行限额、内置能力目录、审计日志与系统默认智能体。"""
 
 from datetime import datetime
 
@@ -13,13 +13,15 @@ from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.agent import AgentOut, AgentUpdateIn, DefaultAgentSummaryOut
 from app.schemas.auth import AuditEventPageOut
-from app.schemas.runtime_limits import RuntimeLimitsOut
+from app.schemas.runtime_limits import BuiltinCapabilityOut, RuntimeLimitsOut
 from app.services.agents.service import get_default_agent_summary, update_default_agent_config
 from app.services.artifacts.codecs import context_max_bytes
 from app.services.artifacts.store import MAX_FILES, upload_max_bytes
 from app.services.auth.identity import list_audit_events
+from app.services.tools.registry import list_builtin_capabilities
 
 router = APIRouter(prefix="/platform", tags=["platform"])
+tools_catalog_router = APIRouter(tags=["tools"])
 
 
 @router.get("/runtime-limits", response_model=RuntimeLimitsOut, summary="查询平台运行参数限额")
@@ -80,3 +82,8 @@ async def update_default_agent(
     agent_out = AgentOut.model_validate(raw)
     set_etag(response, agent_out.version)
     return agent_out
+
+
+@tools_catalog_router.get("/builtin-capabilities", response_model=list[BuiltinCapabilityOut], summary="查看平台内置能力目录")
+async def get_builtin_capabilities_route(_: Admin = Depends(get_current_user)) -> list[BuiltinCapabilityOut]:
+    return [BuiltinCapabilityOut.model_validate(item) for item in list_builtin_capabilities()]

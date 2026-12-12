@@ -17,7 +17,7 @@ from app.core.enums.run import RunCallFailure, RunCallKind, call_failure_message
 from app.core.enums.tool import ToolEffect, ToolFeedbackFailure
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
-from app.services.agents.access import can_access_run_agent
+from app.services.agents.service import can_access_run_agent
 from app.services.runs.lifecycle import RunConflictError
 from app.services.tools.approval import revoke_session_tool_grant
 from app.services.tools.execution import (
