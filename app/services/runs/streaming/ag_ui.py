@@ -47,6 +47,7 @@ from app.services.runs.events import (
     STANDARD_AG_UI_EVENT_TYPES,
     append_ag_ui_events,
     append_system_ag_ui_events,
+    count_ag_ui_events,
     replay_ag_ui_events,
 )
 from app.services.runs.hooks import register_run_state_listener
@@ -192,13 +193,7 @@ class AGUIEventBridge:
         if self._consumer_task is not None:
             return
         async with self._sessions() as db:
-            last_row = await db.scalar(
-                select(AgentRunEvent.sequence)
-                .where(AgentRunEvent.run_id == self._run_id, AgentRunEvent.event_type.in_(STANDARD_AG_UI_EVENT_TYPES))
-                .order_by(AgentRunEvent.sequence.desc())
-                .limit(1)
-            )
-            self._prev_seq = int(last_row) if last_row is not None else 0
+            self._prev_seq = await count_ag_ui_events(db, self._run_id)
         self._consumer_task = asyncio.create_task(self._consume())
 
     def _should_forward(self, event: NativeEvent) -> bool:
@@ -264,17 +259,20 @@ class AGUIEventBridge:
                     batch,
                     allow_cancel_requested=allow_cancel_requested,
                 )
+                total_ag_ui = await count_ag_ui_events(db, self._run_id)
         except RunConflictError:
             return
-        for row, ev_dict in zip(rows, batch, strict=True):
+        base_frame_seq = total_ag_ui - len(rows)
+        for offset, (_row, ev_dict) in enumerate(zip(rows, batch, strict=True), start=1):
+            frame_seq = base_frame_seq + offset
             await publish_ag_ui_frame(
                 self._run_id,
-                row.sequence,
-                self._prev_seq,
+                frame_seq,
+                frame_seq - 1,
                 ev_dict,
                 redis_enabled=self._redis_enabled,
             )
-            self._prev_seq = row.sequence
+            self._prev_seq = frame_seq
 
     async def _consume(self) -> None:
         async for ev in self._stream.transform_stream(self._iter_native()):
@@ -302,18 +300,19 @@ async def load_ag_ui_frames(
     after: int = 0,
     through: int | None = None,
 ) -> list[dict[str, Any]]:
-    """直接从 AgentRunEvent 读取已持久化的标准 AG-UI 1.0 事件帧（零二次投影）。"""
-    rows = await replay_ag_ui_events(db, run_id, after=after, limit=500, through=through)
+    """直接从 AgentRunEvent 读取已持久化的标准 AG-UI 1.0 事件帧并赋予连续 1-based 协议序号。"""
     frames: list[dict[str, Any]] = []
     cursor = after
-    while rows:
+    while True:
+        rows = await replay_ag_ui_events(db, run_id, after=cursor, limit=500, through=through)
+        if not rows:
+            break
         for row in rows:
-            cursor = row.sequence
+            cursor += 1
             if isinstance(row.details, dict):
-                frames.append({"sequence": row.sequence, "event": row.details})
+                frames.append({"sequence": cursor, "event": row.details})
         if len(rows) < 500:
             break
-        rows = await replay_ag_ui_events(db, run_id, after=cursor, limit=500, through=through)
     return frames
 
 

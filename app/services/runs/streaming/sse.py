@@ -15,7 +15,12 @@ from app.models.auth import Admin, AuthSession
 from app.models.run import AgentRun, RunInterrupt
 from app.schemas.run import RunOut
 from app.services.agents.service import can_access_run_agent
-from app.services.runs.events import replay_ag_ui_events, replay_published_artifact_events
+from app.services.runs.events import (
+    count_ag_ui_events,
+    count_ag_ui_events_batch,
+    replay_ag_ui_events,
+    replay_published_artifact_events,
+)
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     RunNotFoundError,
@@ -89,22 +94,24 @@ async def sync_tracker_events(
     run: AgentRun,
     *,
     latest_seq: int | None = None,
+    latest_ag_ui_count: int | None = None,
 ) -> tuple[list[dict], list[str], bool]:
-    """从 AgentRunEvent 增量重放游标之后的标准 AG-UI 1.0 事件帧及已发布产物通知。"""
+    """从 AgentRunEvent 增量重放游标之后的标准 AG-UI 1.0 连续序号帧及已发布产物通知。"""
     frames: list[dict] = []
     published_artifact_ids: list[str] = []
     had_activity = False
+    resolved_ag_ui = latest_ag_ui_count if latest_ag_ui_count is not None else await count_ag_ui_events(db, tracker.run_id)
     resolved_seq = latest_seq if latest_seq is not None else await get_event_seq(db, tracker.run_id)
-    if resolved_seq > tracker.cursor:
+    if resolved_ag_ui > tracker.cursor:
         while True:
             rows = await replay_ag_ui_events(db, tracker.run_id, after=tracker.cursor, limit=200)
             if not rows:
                 break
             had_activity = True
             for row in rows:
-                tracker.cursor = row.sequence
+                tracker.cursor += 1
                 if isinstance(row.details, dict):
-                    frames.append({"sequence": row.sequence, "event": row.details})
+                    frames.append({"sequence": tracker.cursor, "event": row.details})
             if len(rows) < 200:
                 break
     if resolved_seq > tracker.seen_resource_seq:
@@ -116,8 +123,9 @@ async def sync_tracker_events(
                 had_activity = True
         tracker.seen_resource_seq = max(tracker.seen_resource_seq, resolved_seq)
     if run.state in TERMINAL_STATES:
+        latest_ag_ui_after = await count_ag_ui_events(db, tracker.run_id)
         latest_after = await get_event_seq(db, tracker.run_id)
-        if resolved_seq >= latest_after:
+        if tracker.cursor >= latest_ag_ui_after and resolved_seq >= latest_after:
             tracker.terminal_drained = True
     return frames, published_artifact_ids, had_activity
 
@@ -186,11 +194,12 @@ async def build_run_stream(
         if separator != ":" or prefix != run_id or not value.isdecimal() or len(value) > 20:
             raise CustomException(status_code=400, custom_code=10006, detail="无效的 Last-Event-ID")
         after = max(after, int(value))
-    current_seq = await get_event_seq(db, run_id)
-    if after > current_seq:
+    current_ag_ui_count = await count_ag_ui_events(db, run_id)
+    if after > current_ag_ui_count:
         raise CustomException(status_code=400, custom_code=10006, detail="AG-UI 游标超过当前运行事件数")
+    current_raw_seq = await get_event_seq(db, run_id)
 
-    tracker = RunStreamTracker(run_id=run_id, cursor=after, seen_resource_seq=after)
+    tracker = RunStreamTracker(run_id=run_id, cursor=after, seen_resource_seq=0 if after == 0 else current_raw_seq)
     session_id = request.state.auth_session_id
     token_version = request.state.auth_token_version
     token_expires_at = request.state.auth_token_expires_at
@@ -285,6 +294,7 @@ async def build_run_stream(
                         child_runs = await list_child_runs(db, run_id, owner_id) if multiplex_children else []
                         all_ids = [run_id, *(c.id for c in child_runs if c.id not in completed_child_ids)]
                         seqs = await get_event_seqs(db, all_ids)
+                        ag_ui_counts = await count_ag_ui_events_batch(db, all_ids)
                         interrupted_ids = [
                             *([] if current_run.state != RunState.INTERRUPTED else [run_id]),
                             *(c.id for c in child_runs if c.state == RunState.INTERRUPTED and c.id not in completed_child_ids),
@@ -316,7 +326,13 @@ async def build_run_stream(
                             )
                             had_activity = True
 
-                        pg_frames, pg_artifacts, pg_activity = await sync_tracker_events(db, tracker, current_run, latest_seq=seqs.get(run_id, 0))
+                        pg_frames, pg_artifacts, pg_activity = await sync_tracker_events(
+                            db,
+                            tracker,
+                            current_run,
+                            latest_seq=seqs.get(run_id, 0),
+                            latest_ag_ui_count=ag_ui_counts.get(run_id, 0),
+                        )
                         had_activity = had_activity or pg_activity
                         outgoing.extend(("protocol", frame) for frame in pg_frames)
                         outgoing.extend(("y-point.resource", {"artifactId": aid}) for aid in pg_artifacts)
@@ -363,7 +379,13 @@ async def build_run_stream(
                                     c_task_rev,
                                     True,
                                 )
-                            c_frames, c_artifacts, c_activity = await sync_tracker_events(db, ctracker, child, latest_seq=seqs.get(cid, 0))
+                            c_frames, c_artifacts, c_activity = await sync_tracker_events(
+                                db,
+                                ctracker,
+                                child,
+                                latest_seq=seqs.get(cid, 0),
+                                latest_ag_ui_count=ag_ui_counts.get(cid, 0),
+                            )
                             had_activity = had_activity or c_activity
                             outgoing.extend(
                                 ("y-point.subagent-frame", {"runId": cid, "sequence": f["sequence"], "event": f["event"]})

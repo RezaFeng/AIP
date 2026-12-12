@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ag_ui.core import EventType
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunEventType, RunState
@@ -24,6 +24,35 @@ class RunningEventDraft:
     details: dict | None = None
 
 
+async def count_ag_ui_events(db: AsyncSession, run_id: str) -> int:
+    total = await db.scalar(
+        select(func.count())
+        .select_from(AgentRunEvent)
+        .where(
+            AgentRunEvent.run_id == run_id,
+            AgentRunEvent.event_type.in_(STANDARD_AG_UI_EVENT_TYPES),
+        )
+    )
+    return int(total or 0)
+
+
+async def count_ag_ui_events_batch(db: AsyncSession, run_ids: Sequence[str]) -> dict[str, int]:
+    unique_ids = list(dict.fromkeys(run_ids))
+    if not unique_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(AgentRunEvent.run_id, func.count())
+            .where(
+                AgentRunEvent.run_id.in_(unique_ids),
+                AgentRunEvent.event_type.in_(STANDARD_AG_UI_EVENT_TYPES),
+            )
+            .group_by(AgentRunEvent.run_id)
+        )
+    ).all()
+    return {rid: int(cnt) for rid, cnt in rows}
+
+
 async def replay_ag_ui_events(
     db: AsyncSession,
     run_id: str,
@@ -34,14 +63,21 @@ async def replay_ag_ui_events(
 ) -> list[AgentRunEvent]:
     if after < 0 or not 1 <= limit <= 500 or (through is not None and through < 0):
         raise ValueError("无效的 AG-UI 事件游标或数量")
-    statement = select(AgentRunEvent).where(
-        AgentRunEvent.run_id == run_id,
-        AgentRunEvent.sequence > after,
-        AgentRunEvent.event_type.in_(STANDARD_AG_UI_EVENT_TYPES),
-    )
     if through is not None:
-        statement = statement.where(AgentRunEvent.sequence <= through)
-    return list((await db.scalars(statement.order_by(AgentRunEvent.sequence).limit(limit))).all())
+        if through <= after:
+            return []
+        limit = min(limit, through - after)
+    statement = (
+        select(AgentRunEvent)
+        .where(
+            AgentRunEvent.run_id == run_id,
+            AgentRunEvent.event_type.in_(STANDARD_AG_UI_EVENT_TYPES),
+        )
+        .order_by(AgentRunEvent.sequence)
+        .offset(after)
+        .limit(limit)
+    )
+    return list((await db.scalars(statement)).all())
 
 
 async def replay_published_artifact_events(

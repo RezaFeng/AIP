@@ -254,9 +254,11 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
         assert resp.headers["content-type"].startswith("text/event-stream")
         blocks = _parse_sse_blocks(resp.text)
 
-        # 1. 标准 @ag-ui/core 1.0 协议帧（带 id: {run_id}:{seq}）全部通过官方 JSON Schema 校验
+        # 1. 标准 @ag-ui/core 1.0 协议帧（带 id: {run_id}:{seq}）严格 1-based 连续递增且全部通过官方 JSON Schema 校验
         proto_blocks = [b for b in blocks if "event" not in b and "id" in b]
         assert proto_blocks, blocks
+        parent_seqs = [int(b["id"].split(":", 1)[1]) for b in proto_blocks]
+        assert parent_seqs == list(range(1, len(proto_blocks) + 1))
         for b in proto_blocks:
             assert b["id"].startswith(f"{parent_id}:")
             VALIDATOR.validate(b["data"])
@@ -283,6 +285,8 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
         assert "y-point.subagent-frame" in by_event
         child_frames = by_event["y-point.subagent-frame"]
         assert all(frame["runId"] == child_id for frame in child_frames)
+        child_seqs = [int(frame["sequence"]) for frame in child_frames]
+        assert child_seqs == list(range(1, len(child_frames) + 1))
         for frame in child_frames:
             VALIDATOR.validate(frame["event"])
         assert child_frames[-1]["event"]["type"] == "RUN_FINISHED"
@@ -290,7 +294,15 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
         assert "y-point.subagent-resource" in by_event
         assert {"runId": child_id, "artifactId": child_art.id} in by_event["y-point.subagent-resource"]
 
-        # 3. Last-Event-ID 增量续传与非法游标校验
+        # 3. Last-Event-ID 增量续传（中间续传 + 末尾续传）与非法游标校验
+        mid_resumed = await client.get(
+            f"/api/v2/runs/{parent_id}/stream",
+            headers={**user_h, "Last-Event-ID": f"{parent_id}:1"},
+        )
+        assert mid_resumed.status_code == 200
+        mid_protos = [b for b in _parse_sse_blocks(mid_resumed.text) if "event" not in b and "id" in b]
+        assert [int(b["id"].split(":", 1)[1]) for b in mid_protos] == list(range(2, len(proto_blocks) + 1))
+
         last_proto_id = proto_blocks[-1]["id"]
         resumed = await client.get(
             f"/api/v2/runs/{parent_id}/stream",
@@ -299,6 +311,12 @@ async def test_sse_wire_contract_multiplexes_parent_child_frames_and_resources(
         assert resumed.status_code == 200
         resumed_protos = [b for b in _parse_sse_blocks(resumed.text) if "event" not in b and "id" in b]
         assert resumed_protos == []
+
+        overflow_cursor = await client.get(
+            f"/api/v2/runs/{parent_id}/stream?after={len(proto_blocks) + 1}",
+            headers=user_h,
+        )
+        assert overflow_cursor.status_code == 400
 
         bad_cursor = await client.get(
             f"/api/v2/runs/{parent_id}/stream",
