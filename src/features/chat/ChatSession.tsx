@@ -229,7 +229,6 @@ function ChatConversation({
   const pendingApproval = liveReply?.approval;
   const liveTaskList = liveReply?.taskList;
   const liveSubagents = liveReply?.subagents;
-  const [cancellingMain, setCancellingMain] = useState(false);
   const activeTaskList = liveTaskList?.items?.length
     ? liveTaskList
     : last?.taskList?.items?.length
@@ -416,24 +415,6 @@ function ChatConversation({
     [effectiveSession, send],
   );
 
-  const handleCancelMain = useCallback(async () => {
-    if (cancellingMain) return;
-    setCancellingMain(true);
-    try {
-      await cancel();
-    } finally {
-      if (!unmountedRef.current) setCancellingMain(false);
-    }
-  }, [cancel, cancellingMain]);
-
-  const mainCancelAction = useMemo(
-    () =>
-      canContinueWhileDelegating
-        ? { onCancel: () => void handleCancelMain(), cancelling: cancellingMain }
-        : undefined,
-    [canContinueWhileDelegating, cancellingMain, handleCancelMain],
-  );
-
   const runtime = useYPointRuntime({
     sessionId: effectiveSessionId,
     turns: history,
@@ -581,7 +562,6 @@ function ChatConversation({
                   : '继续提问，可通过 @AI员工 指定协作专家或 + 添加附件'
           }
           components={THREAD_COMPONENTS}
-          cancelAction={mainCancelAction}
           viewportRef={viewportRef}
           onViewportScroll={trackCurrent}
           overlay={
