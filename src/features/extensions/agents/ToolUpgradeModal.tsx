@@ -19,22 +19,14 @@ interface Props {
   onOpenChange: (open: boolean) => void;
 }
 
-/** 展示已关联但落后于最新版本的技能或工具，确认后一键升级并发布新修订版。 */
+/** 展示已关联但落后于最新版本的技能，确认后一键升级绑定版本。 */
 export function ToolUpgradeModal({ open, agent, items, onOpenChange }: Props) {
   const refresh = useRefreshAgents();
   const { run, pending } = useAction(refresh);
 
-  const hasSkills = items.some((i) => i.resource_type === 'skill');
-  const hasTools = items.some((i) => i.resource_type !== 'skill');
-
   const upgrade = async () => {
     const ok = await run(
-      () =>
-        agentApi.upgradeBindings(agent, {
-          upgrade_skills: hasSkills,
-          upgrade_tools: hasTools,
-          publish: true,
-        }),
+      () => agentApi.upgradeBindings(agent, { upgrade_skills: true }),
       '依赖版本已更新',
     );
     if (ok) onOpenChange(false);
@@ -46,7 +38,7 @@ export function ToolUpgradeModal({ open, agent, items, onOpenChange }: Props) {
         <DialogHeader>
           <DialogTitle>更新依赖版本</DialogTitle>
           <DialogDescription className="sr-only">
-            查看并确认将落后版本的技能与工具绑定更新至最新版本
+            查看并确认将落后版本的技能绑定更新至最新版本
           </DialogDescription>
         </DialogHeader>
 
@@ -61,7 +53,7 @@ export function ToolUpgradeModal({ open, agent, items, onOpenChange }: Props) {
                   variant="outline"
                   className="shrink-0 border-border bg-muted font-normal text-muted-foreground"
                 >
-                  {item.resource_type === 'skill' ? '技能' : '工具'}
+                  技能
                 </Badge>
                 <span className="truncate font-medium text-foreground">{item.name}</span>
               </div>

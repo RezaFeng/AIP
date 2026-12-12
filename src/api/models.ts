@@ -20,7 +20,7 @@ export type ModelCreateInput = components['schemas']['ModelCreateIn'];
 export type ModelUpdateInput = components['schemas']['ModelUpdateIn'];
 export type ModelImportItem = components['schemas']['ModelImportItem'];
 export type ModelImportResult = components['schemas']['ModelImportOut'];
-export type ModelProbeResult = components['schemas']['ModelProbeOut'];
+export type ModelTestResult = components['schemas']['ModelTestOut'];
 export type ModelDefaults = components['schemas']['ModelDefaultsOut'];
 export type ModelDefaultsUpdate = components['schemas']['ModelDefaultsUpdateIn'];
 export type Status = 0 | 1;
@@ -58,10 +58,10 @@ export const providerApi = {
 export const modelApi = {
   list: () => request<Page<Model>>('/models?page=1&page_size=100').then((p) => p.items),
   create: (input: ModelCreateInput) => request<Model>('/models', { method: 'POST', json: input }),
-  import: (providerId: number, models: ModelImportItem[], autoProbe = false) =>
+  import: (providerId: number, models: ModelImportItem[]) =>
     request<ModelImportResult>('/models/batch-import', {
       method: 'POST',
-      json: { provider_id: providerId, models, auto_probe: autoProbe },
+      json: { provider_id: providerId, models },
     }),
   update: (model: Pick<Model, 'id' | 'version'>, input: ModelUpdateInput) =>
     request<Model>(`/models/${model.id}/update`, {
@@ -77,9 +77,5 @@ export const modelApi = {
   defaults: () => request<ModelDefaults>('/models/defaults'),
   updateDefaults: (input: ModelDefaultsUpdate) =>
     request<ModelDefaults>('/models/defaults/update', { method: 'POST', json: input }),
-  probe: (id: number, capabilities: Capability[] | null = null) =>
-    request<ModelProbeResult>(`/models/${id}/probes`, {
-      method: 'POST',
-      json: { capabilities },
-    }),
+  probe: (id: number) => request<ModelTestResult>(`/models/${id}/probes`, { method: 'POST' }),
 };

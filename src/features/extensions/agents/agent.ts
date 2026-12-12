@@ -86,7 +86,6 @@ export function saveAgent(values: AgentValues, current?: Agent) {
     default_model_id: values.default_model_id,
     enabled: current?.is_system_default ? true : values.enabled,
     skill_ids: values.skill_ids,
-    tool_ids: [],
     mcp_connections: connectionsOf(values.connector_ids),
   };
   if (current?.is_system_default) {

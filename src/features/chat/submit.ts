@@ -41,7 +41,7 @@ export type ApprovalDecision =
   | {
       kind?: 'tool_approval';
       decision: 'resolve';
-      decisions: { action_id: string; decision: 'approve' | 'reject' | 'stop' }[];
+      decisions: { call_id: string; decision: 'approve' | 'reject' | 'stop' }[];
       scope?: ApprovalScope;
     }
   | {

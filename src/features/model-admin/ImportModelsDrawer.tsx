@@ -152,7 +152,6 @@ function ImportModelsBody({
               status: 1,
             };
           }),
-        false,
       ),
     onSuccess: async (result) => {
       if (result.skipped_existing.length) {

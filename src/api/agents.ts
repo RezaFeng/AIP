@@ -36,7 +36,7 @@ export const agentApi = {
   bindingsHealth: (id: number) => request<BindingsHealth>(`/agents/${id}/bindings/health`),
   upgradeBindings: (
     agent: Pick<Agent, 'id' | 'version'>,
-    options: BindingsUpgradeInput = { upgrade_skills: true, upgrade_tools: true, publish: true },
+    options: BindingsUpgradeInput = { upgrade_skills: true },
   ) =>
     request<BindingsUpgradeResult>(`/agents/${agent.id}/bindings/upgrade`, {
       method: 'POST',

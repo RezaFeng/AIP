@@ -19,7 +19,7 @@ import type {
   WorkspaceMode,
 } from '@/api/chat';
 
-/** y-point 以 ACTIVITY_SNAPSHOT(y-point.call) 下发的能力调用状态。 */
+/** 标准 AG-UI 1.0 TOOL_CALL_* 投影出的能力调用状态。 */
 export interface CallActivity {
   toolCallId: string;
   name: string;
@@ -42,10 +42,10 @@ export type Step =
   | { kind: 'call'; id: string; call: CallActivity }
   | { kind: 'steering'; id: string; content: string; createdAt?: string };
 
-/** 待审批的一次调用：动作 ID 用于逐项决定；预览为脱敏后的目标与数量。 */
+/** 待审批的一次调用：call_id 用于逐项决定；预览为脱敏后的目标与数量。 */
 export interface ApprovalAction {
   name: string;
-  action_id?: string | null;
+  call_id?: string | null;
   preview?: Record<string, unknown> | null;
   resource_name?: string | null;
 }
@@ -320,13 +320,168 @@ export function approvalFromInterrupt(interrupt: RunInterrupt): Approval | undef
   };
 }
 
-function upsertCall(reply: Reply, id: string, content: Record<string, unknown>): Reply {
-  const step: Step = { kind: 'call', id, call: content as unknown as CallActivity };
-  const exists = reply.steps.some((s) => s.id === id);
-  return {
-    ...reply,
-    steps: exists ? reply.steps.map((s) => (s.id === id ? step : s)) : [...reply.steps, step],
-  };
+const MAX_INPUT_PREVIEW = 2000;
+const MAX_OUTPUT_PREVIEW = 240;
+
+function inferCallKind(name: string): CallKind {
+  const lower = name.toLowerCase();
+  if (lower.includes('skill')) return 'skill';
+  if (lower.includes('todo') || lower.includes('task_list')) return 'plan';
+  if (lower.startsWith('mcp__') || lower.startsWith('user_tool_')) return 'mcp';
+  return 'tool';
+}
+
+function stringifyToolContent(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && 'text' in part && typeof part.text === 'string') {
+          return part.text;
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
+function parseToolResult(content: unknown): {
+  status: CallStatus;
+  failureReason?: string;
+  outputPreview?: string;
+} {
+  const raw = stringifyToolContent(content).trim();
+  const outputPreview = raw ? raw.slice(0, MAX_OUTPUT_PREVIEW) : undefined;
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const explicitStatus = parsed.status;
+      if (
+        explicitStatus === 'succeeded' ||
+        explicitStatus === 'failed' ||
+        explicitStatus === 'interrupted'
+      ) {
+        const reason =
+          typeof parsed.failureReason === 'string'
+            ? parsed.failureReason
+            : typeof parsed.error === 'string'
+              ? parsed.error
+              : undefined;
+        return { status: explicitStatus, failureReason: reason, outputPreview };
+      }
+      if (parsed.is_error === true || (typeof parsed.error === 'string' && parsed.error.trim())) {
+        const reason =
+          typeof parsed.error === 'string' && parsed.error.trim()
+            ? parsed.error.trim()
+            : typeof parsed.message === 'string' && parsed.message.trim()
+              ? parsed.message.trim()
+              : undefined;
+        return { status: 'failed', failureReason: reason, outputPreview };
+      }
+    } catch {
+      // 非 JSON 文本结果按成功处理
+    }
+  }
+  return { status: 'succeeded', outputPreview };
+}
+
+function applyToolCallListEvent(calls: CallActivity[], event: AGUIEvent): CallActivity[] | null {
+  switch (event.type) {
+    case EventType.TOOL_CALL_START: {
+      const nextCall: CallActivity = {
+        toolCallId: event.toolCallId,
+        name: event.toolCallName,
+        kind: inferCallKind(event.toolCallName),
+        status: 'running',
+        startedAt: event.timestamp ?? Date.now(),
+        inputPreview: '',
+      };
+      const exists = calls.some((c) => c.toolCallId === event.toolCallId);
+      return exists
+        ? calls.map((c) => (c.toolCallId === event.toolCallId ? { ...c, ...nextCall } : c))
+        : [...calls, nextCall];
+    }
+    case EventType.TOOL_CALL_ARGS:
+      return calls.map((c) => {
+        if (c.toolCallId !== event.toolCallId) return c;
+        const combined = (c.inputPreview ?? '') + event.delta;
+        return {
+          ...c,
+          inputPreview:
+            combined.length > MAX_INPUT_PREVIEW ? combined.slice(0, MAX_INPUT_PREVIEW) : combined,
+        };
+      });
+    case EventType.TOOL_CALL_END:
+      return calls;
+    case EventType.TOOL_CALL_RESULT: {
+      const parsed = parseToolResult(event.content);
+      const finishedAt = event.timestamp ?? Date.now();
+      const exists = calls.some((c) => c.toolCallId === event.toolCallId);
+      if (!exists) {
+        return [
+          ...calls,
+          {
+            toolCallId: event.toolCallId,
+            name: event.toolCallId,
+            kind: 'tool',
+            status: parsed.status,
+            startedAt: finishedAt,
+            finishedAt,
+            failureReason: parsed.failureReason,
+            outputPreview: parsed.outputPreview,
+          },
+        ];
+      }
+      return calls.map((c) =>
+        c.toolCallId === event.toolCallId
+          ? {
+              ...c,
+              status: parsed.status,
+              finishedAt,
+              failureReason: parsed.failureReason ?? c.failureReason,
+              outputPreview: parsed.outputPreview ?? c.outputPreview,
+            }
+          : c,
+      );
+    }
+    default:
+      return null;
+  }
+}
+
+function applyToolCallStepEvent(reply: Reply, event: AGUIEvent): Reply {
+  const existing = reply.steps
+    .filter((s): s is Extract<Step, { kind: 'call' }> => s.kind === 'call')
+    .map((s) => s.call);
+  const updatedCalls = applyToolCallListEvent(existing, event);
+  if (!updatedCalls) return reply;
+  const byId = new Map(updatedCalls.map((c) => [c.toolCallId, c]));
+  const seen = new Set<string>();
+  const steps = reply.steps.map((s) => {
+    if (s.kind !== 'call') return s;
+    seen.add(s.id);
+    const updated = byId.get(s.id);
+    return updated ? { kind: 'call' as const, id: s.id, call: updated } : s;
+  });
+  for (const call of updatedCalls) {
+    if (!seen.has(call.toolCallId)) {
+      steps.push({ kind: 'call', id: call.toolCallId, call });
+    }
+  }
+  return event.type === EventType.TOOL_CALL_START
+    ? { ...reply, steps, answerId: null }
+    : { ...reply, steps };
+}
+
+function settleRunningCalls(steps: Step[], status: CallStatus, finishedAt?: number): Step[] {
+  return steps.map((s) =>
+    s.kind === 'call' && s.call.status === 'running'
+      ? { ...s, call: { ...s.call, status, finishedAt: s.call.finishedAt ?? finishedAt } }
+      : s,
+  );
 }
 
 const appendText = (reply: Reply, id: string, delta: string): Reply => ({
@@ -426,15 +581,14 @@ export function applySubagentFrame(
     updated = { ...updated, answer: updated.answer + event.delta };
   } else if (event.type === EventType.REASONING_MESSAGE_CONTENT) {
     updated = { ...updated, reasoning: updated.reasoning + event.delta };
-  } else if (event.type === EventType.ACTIVITY_SNAPSHOT && event.activityType === 'y-point.call') {
-    const call = event.content as unknown as CallActivity;
-    const has = updated.calls.some((c) => c.toolCallId === call.toolCallId);
-    updated = {
-      ...updated,
-      calls: has
-        ? updated.calls.map((c) => (c.toolCallId === call.toolCallId ? call : c))
-        : [...updated.calls, call],
-    };
+  } else if (
+    event.type === EventType.TOOL_CALL_START ||
+    event.type === EventType.TOOL_CALL_ARGS ||
+    event.type === EventType.TOOL_CALL_END ||
+    event.type === EventType.TOOL_CALL_RESULT
+  ) {
+    const nextCalls = applyToolCallListEvent(updated.calls, event);
+    if (nextCalls) updated = { ...updated, calls: nextCalls };
   } else if (event.type === EventType.RUN_FINISHED && event.outcome?.type === 'interrupt') {
     const [interrupt] = event.outcome.interrupts;
     const reason = interrupt?.reason;
@@ -526,9 +680,6 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
       if (event.activityType === 'y-point.tasks') {
         return { ...next, taskList: event.content as unknown as TaskListSnapshot };
       }
-      if (event.activityType === 'y-point.call') {
-        return upsertCall(next, event.messageId, event.content);
-      }
       if (event.activityType === 'y-point.steering') {
         return upsertSteering(next, event.messageId, event.content);
       }
@@ -562,7 +713,10 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
     case EventType.TEXT_MESSAGE_CONTENT:
       return appendText(next, event.messageId, event.delta);
     case EventType.TOOL_CALL_START:
-      return { ...next, answerId: null };
+    case EventType.TOOL_CALL_ARGS:
+    case EventType.TOOL_CALL_END:
+    case EventType.TOOL_CALL_RESULT:
+      return applyToolCallStepEvent(next, event);
     case EventType.CUSTOM:
       if (event.name === 'y-point.answer') {
         return { ...next, answerId: (event.value as { messageId: string }).messageId };
@@ -577,10 +731,12 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
     case EventType.RUN_FINISHED: {
       const outcome = event.outcome;
       if (outcome?.type === 'interrupt') {
+        const settledSteps = settleRunningCalls(next.steps, 'interrupted', event.timestamp);
         if (isDelegationInterruptEvent(event)) {
           // 子代理委派挂起由系统自动唤醒，与服务端权威态保持一致为 interrupted(delegation)，不弹审批卡片
           return {
             ...next,
+            steps: settledSteps,
             state: 'interrupted',
             interruptKind: 'delegation',
             approval: undefined,
@@ -595,6 +751,7 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
         const isQuestion = interrupt.reason === 'user_question' || Boolean(meta.question);
         return {
           ...next,
+          steps: settledSteps,
           state: 'interrupted',
           interruptKind: isQuestion ? 'user_question' : 'tool_approval',
           approval: {
@@ -606,9 +763,15 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
           },
         };
       }
+      const cancelled = outcome?.type === 'cancelled';
       return {
         ...next,
-        state: outcome?.type === 'cancelled' ? 'cancelled' : 'completed',
+        steps: settleRunningCalls(
+          next.steps,
+          cancelled ? 'interrupted' : 'succeeded',
+          event.timestamp,
+        ),
+        state: cancelled ? 'cancelled' : 'completed',
         interruptKind: null,
         approval: undefined,
       };
@@ -616,6 +779,7 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
     case EventType.RUN_ERROR:
       return {
         ...next,
+        steps: settleRunningCalls(next.steps, 'failed', event.timestamp),
         state: event.code && TIMEOUT_CODES.has(event.code) ? 'timed_out' : 'failed',
         failureCode: event.code ?? null,
         interruptKind: null,

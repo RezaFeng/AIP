@@ -94,7 +94,7 @@ function ToolApprovalCard({
   const callLabel = useCallLabel();
   const [pending, setPending] = useState<Pending>();
   const [scope, setScope] = useState<ApprovalScope>(approval.allowedScopes[0] ?? 'once');
-  const itemized = approval.actions.length > 1 && approval.actions.every((a) => a.action_id);
+  const itemized = approval.actions.length > 1 && approval.actions.every((a) => a.call_id);
   const [allowed, setAllowed] = useState(() => new Set(approval.actions.map((_, i) => i)));
 
   const submit = async (kind: Pending, decision: ApprovalDecision) => {
@@ -118,9 +118,9 @@ function ToolApprovalCard({
     return submit('confirm', {
       kind: 'tool_approval',
       decision: 'resolve',
-      scope,
+      scope: 'once',
       decisions: approval.actions.map((action, i) => ({
-        action_id: action.action_id!,
+        call_id: action.call_id!,
         decision: allowed.has(i) ? 'approve' : 'reject',
       })),
     });
@@ -166,7 +166,7 @@ function ToolApprovalCard({
             const detail = formatActionDetail(action);
             return (
               <label
-                key={action.action_id!}
+                key={action.call_id!}
                 className="flex cursor-pointer items-start gap-3 rounded-lg px-2 py-2 transition-colors hover:bg-background/80"
               >
                 <Checkbox
