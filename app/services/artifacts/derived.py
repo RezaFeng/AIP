@@ -8,14 +8,12 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 import hashlib
 import json
-from pathlib import Path
 import threading
 from typing import Any
 
 from app.core.settings import ArtifactStorageSettings
 from app.services.artifacts.blob import (
     DEFAULT_BLOB_NAMESPACE,
-    artifact_root,
     read_blob,
     read_derived_bytes,
     verify_blob_integrity,
@@ -96,7 +94,6 @@ class PaginatedTextSlice:
 
 
 async def get_or_extract_document(
-    root: Path,
     storage_key: str,
     *,
     expected_sha256: str,
@@ -109,7 +106,6 @@ async def get_or_extract_document(
     active = settings if settings is not None else ArtifactStorageSettings()
     read_limit = max(artifact_read_max_bytes(active), expected_size)
     await verify_blob_integrity(
-        root,
         storage_key,
         expected_sha256=expected_sha256,
         expected_size=expected_size,
@@ -126,7 +122,7 @@ async def get_or_extract_document(
 
     media_hash = hashlib.sha256(media_type.encode("utf-8")).hexdigest()[:12]
     suffix = f"doc-{media_hash}-b{max_bytes}-o{ocr_flag}.v{CODEC_VERSION}.json"
-    raw_l2 = await read_derived_bytes(root, expected_sha256, suffix, max_bytes=_L2_MAX_BYTES, settings=active)
+    raw_l2 = await read_derived_bytes(expected_sha256, suffix, max_bytes=_L2_MAX_BYTES, settings=active)
     if raw_l2 is not None:
         try:
             doc = ExtractedDocument.from_dict(json.loads(raw_l2.decode("utf-8")))
@@ -136,7 +132,6 @@ async def get_or_extract_document(
             pass
 
     content = await read_blob(
-        root,
         storage_key,
         max_bytes=read_limit,
         expected_sha256=expected_sha256,
@@ -148,12 +143,11 @@ async def get_or_extract_document(
     serialized = json.dumps(doc.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     _L1_CACHE.put(l1_key, doc, len(serialized))
     if len(serialized) <= _L2_MAX_BYTES:
-        await write_derived_bytes(root, expected_sha256, suffix, serialized, settings=active)
+        await write_derived_bytes(expected_sha256, suffix, serialized, settings=active)
     return doc
 
 
 async def read_paginated_text(
-    root: Path,
     storage_key: str,
     *,
     expected_sha256: str,
@@ -164,12 +158,10 @@ async def read_paginated_text(
     max_bytes: int,
     settings: ArtifactStorageSettings | None = None,
 ) -> PaginatedTextSlice:
-    """面向 read_session_file 与切片接口的 O(1) 缓存分页引擎（每次均做 C 级防篡改核验）。"""
+    """面向切片接口的 O(1) 缓存分页引擎（每次均做完整性防篡改核验）。"""
     active = settings if settings is not None else ArtifactStorageSettings()
-    resolved_root = root if root is not None else artifact_root(active)
     if media_type in UTF8_TEXT_MEDIA_TYPES:
         await verify_blob_integrity(
-            resolved_root,
             storage_key,
             expected_sha256=expected_sha256,
             expected_size=expected_size,
@@ -181,7 +173,6 @@ async def read_paginated_text(
         text = _L1_CACHE.get(l1_key)
         if not isinstance(text, str):
             content = await read_blob(
-                resolved_root,
                 storage_key,
                 max_bytes=max_bytes,
                 expected_sha256=expected_sha256,
@@ -197,7 +188,6 @@ async def read_paginated_text(
         metadata: dict[str, Any] = {}
     else:
         doc = await get_or_extract_document(
-            resolved_root,
             storage_key,
             expected_sha256=expected_sha256,
             expected_size=expected_size,
@@ -231,7 +221,6 @@ async def read_paginated_text(
 
 
 async def get_or_normalize_vision_image(
-    root: Path,
     storage_key: str,
     *,
     expected_sha256: str,
@@ -244,7 +233,6 @@ async def get_or_normalize_vision_image(
     active = settings if settings is not None else ArtifactStorageSettings()
     read_limit = max(artifact_read_max_bytes(active), expected_size)
     await verify_blob_integrity(
-        root,
         storage_key,
         expected_sha256=expected_sha256,
         expected_size=expected_size,
@@ -259,7 +247,7 @@ async def get_or_normalize_vision_image(
         return cached
 
     suffix = f"vision-b{max_bytes}.v{VISION_CODEC_VERSION}.bin"
-    raw_l2 = await read_derived_bytes(root, expected_sha256, suffix, max_bytes=max_bytes + 64, settings=active)
+    raw_l2 = await read_derived_bytes(expected_sha256, suffix, max_bytes=max_bytes + 64, settings=active)
     if raw_l2 is not None and b"\n" in raw_l2[:64]:
         header, payload = raw_l2.split(b"\n", 1)
         out_media = header.decode("ascii", errors="ignore")
@@ -269,7 +257,6 @@ async def get_or_normalize_vision_image(
             return result
 
     content = await read_blob(
-        root,
         storage_key,
         max_bytes=read_limit,
         expected_sha256=expected_sha256,
@@ -279,5 +266,5 @@ async def get_or_normalize_vision_image(
     )
     out_media, clean_bytes = await asyncio.to_thread(normalize_image_for_vision, content, media_type, max_bytes=max_bytes)
     _L1_CACHE.put(l1_key, (out_media, clean_bytes), len(clean_bytes))
-    await write_derived_bytes(root, expected_sha256, suffix, out_media.encode("ascii") + b"\n" + clean_bytes, settings=active)
+    await write_derived_bytes(expected_sha256, suffix, out_media.encode("ascii") + b"\n" + clean_bytes, settings=active)
     return out_media, clean_bytes

@@ -18,7 +18,6 @@ from app.core.enums.model import ModelCapability
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
-from app.services.artifacts.blob import artifact_root
 from app.services.artifacts.codecs import (
     GENERATED_MEDIA_TYPES,
     MAX_GENERATED_FILE_BYTES,
@@ -212,7 +211,6 @@ async def publish_workspace_output_deliverables(
         return []
 
     active = settings if settings is not None else AppSettings()
-    root = artifact_root(active.artifact)
     used_names: set[str] = set()
     published: list[dict[str, Any]] = []
     output_prefix = f"{WORKSPACE_OUTPUT_DIR}/"
@@ -244,7 +242,6 @@ async def publish_workspace_output_deliverables(
                 lease_token,
                 delivery_name,
                 data,
-                root,
                 publish_ready=True,
                 visibility=ArtifactVisibility.DELIVERABLE,
                 source_path=f"output/{rel_under_output}",

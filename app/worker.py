@@ -41,7 +41,7 @@ if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
 
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import AsyncSessionLocal, close_db
-from app.services.artifacts.store import artifact_root, prune_artifacts, register_artifact_plugins
+from app.services.artifacts.store import prune_artifacts, register_artifact_plugins
 from app.services.automations.dispatcher import (
     dispatch_due_automations,
     prune_automation_dispatches,
@@ -96,7 +96,6 @@ def _build_maintenance_tasks(
     settings: AppSettings,
     mcp_source,
     sandbox_manager: SandboxSessionManager,
-    root: Path,
 ) -> list[MaintenanceTask]:
     redis_enabled = settings.run.redis_enabled
 
@@ -140,10 +139,8 @@ def _build_maintenance_tasks(
             pruned_hb = await prune_worker_heartbeats(db)
         if pruned_hb:
             logger.info("已清理 {} 条过期执行器心跳", pruned_hb)
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
         expired_files, orphan_files = await prune_artifacts(
             AsyncSessionLocal,
-            root,
             settings=settings.artifact,
             redis_enabled=redis_enabled,
         )
@@ -238,7 +235,6 @@ async def _serve(
         settings=app_settings,
         owns_backend=False,
     )
-    root = artifact_root(app_settings.artifact)
     health_file = Path(config.WORKER_HEALTH_FILE) if config.WORKER_HEALTH_FILE and not once else None
     resolve_tools = make_worker_tool_resolver(
         AsyncSessionLocal,
@@ -261,7 +257,6 @@ async def _serve(
         settings=app_settings,
         mcp_source=mcp_source,
         sandbox_manager=sandbox_manager,
-        root=root,
     )
 
     runtime: WorkerRuntime | None = None

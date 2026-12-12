@@ -22,7 +22,7 @@ from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.services.artifacts.access import filter_accessible_artifacts, safe_input_filename
-from app.services.artifacts.blob import BlobError, artifact_root
+from app.services.artifacts.blob import BlobError
 from app.services.artifacts.codecs import (
     CONTEXT_MEDIA_TYPES,
     IMAGE_CONTEXT_MEDIA_TYPES,
@@ -141,7 +141,6 @@ async def _build_attachment_chunks(
 ) -> tuple[list[tuple[str, str]], int]:
     """对已授权文件执行带完整性校验的派生缓存提取，返回 [(artifact_id, json_chunk), ...] 与总字节预算。"""
     active = settings if settings is not None else ArtifactStorageSettings()
-    root = artifact_root(active)
     max_context = context_max_bytes(active)
     if sandbox_names is None:
         used_names: set[str] = set()
@@ -153,7 +152,6 @@ async def _build_attachment_chunks(
     for item in items:
         try:
             doc = await get_or_extract_document(
-                root,
                 item.storage_key,
                 expected_sha256=item.sha256,
                 expected_size=item.byte_size,
@@ -339,7 +337,6 @@ async def load_model_image_context(
     if len(by_id) != len(references):
         raise AttachmentContextUnavailable("模型上下文图片不可用")
     active = settings if settings is not None else ArtifactStorageSettings()
-    root = artifact_root(active)
     blocks: list[str | BinaryContent] = []
     for reference in references:
         item = by_id[reference.artifact_id]
@@ -347,7 +344,6 @@ async def load_model_image_context(
             raise AttachmentContextUnavailable("模型上下文图片已变化")
         try:
             out_media, clean_bytes = await get_or_normalize_vision_image(
-                root,
                 item.storage_key,
                 expected_sha256=item.sha256,
                 expected_size=item.byte_size,

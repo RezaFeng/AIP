@@ -11,17 +11,15 @@ CONTEXT_OVERHEAD_TOKENS = 512
 @dataclass(frozen=True, slots=True)
 class ArtifactStorageSettings:
 
-    storage_dir: str = ".run-private/artifacts"
     retention_days: int = 30
     owner_max_bytes: int = 1024 * 1024 * 1024
     owner_max_files: int = 1000
-    storage_backend: str = "local"
-    s3_bucket: str = ""
+    s3_bucket: str = "y-point"
     s3_prefix: str = "y-point/artifacts/"
-    s3_endpoint_url: str = ""
-    s3_region: str = ""
-    s3_access_key_id: str = ""
-    s3_secret_access_key: str = ""
+    s3_endpoint_url: str = "http://127.0.0.1:9000"
+    s3_region: str = "us-east-1"
+    s3_access_key_id: str = "rustfsadmin"
+    s3_secret_access_key: str = "rustfsadmin"
     upload_max_bytes: int = 20 * 1024 * 1024
     attachment_context_max_bytes: int = 20 * 1024 * 1024
     mcp_result_max_per_run: int = 20

@@ -25,7 +25,6 @@ from app.models.tool import SandboxLease
 from app.services.artifacts.access import resolve_sandbox_input_artifacts
 from app.services.artifacts.blob import (
     SANDBOX_BLOB_NAMESPACE,
-    artifact_root,
     delete_blob,
     read_blob,
     register_blob_gc_provider,
@@ -348,10 +347,8 @@ class SandboxSessionManager:
                 created_new = True
                 try:
                     if snapshot_key:
-                        root = artifact_root(active_settings.artifact)
                         try:
                             archive = await read_blob(
-                                root,
                                 snapshot_key,
                                 max_bytes=MAX_WORKSPACE_BYTES,
                                 namespace=SANDBOX_BLOB_NAMESPACE,
@@ -426,7 +423,6 @@ class SandboxSessionManager:
         if need_skill_sync:
             skill_specs = list(await _SANDBOX_SKILL_PACKAGE_LOADER(sessions, run.id, run.owner_id, settings))
 
-        root = artifact_root(settings.artifact)
         desired_names = {safe_name for safe_name, _ in desired_inputs}
         new_synced = dict(handle.synced_inputs)
         changed = False
@@ -486,7 +482,7 @@ class SandboxSessionManager:
                 )
                 continue
             try:
-                blob = await read_blob(root, item.storage_key, max_bytes=max_input_bytes, settings=settings.artifact)
+                blob = await read_blob(item.storage_key, max_bytes=max_input_bytes, settings=settings.artifact)
             except Exception:
                 raise ValueError(f"读取输入文件 {item.filename} 失败") from None
             if len(blob) != item.byte_size or hashlib.sha256(blob).hexdigest() != item.sha256:
@@ -737,7 +733,6 @@ async def hibernate_expired_sandboxes(
             row.idle_expires_at = None
         counts["recovered_hibernating"] += 1
 
-    root = artifact_root(settings.artifact)
     for lease_id in candidate_ids:
         # 原子 CAS 抢占 ACTIVE -> HIBERNATING，防止新请求在导出 tar 期间并发写入或续期丢失数据
         claimed_scope: str | None = None
@@ -786,7 +781,6 @@ async def hibernate_expired_sandboxes(
                             new_snapshot_sha = hashlib.sha256(archive).hexdigest()
                             new_snapshot_bytes = len(archive)
                             await write_bytes_blob(
-                                root,
                                 new_snapshot_key,
                                 archive,
                                 namespace=SANDBOX_BLOB_NAMESPACE,
@@ -821,7 +815,6 @@ async def hibernate_expired_sandboxes(
                 if new_snapshot_key:
                     with suppress(Exception):
                         await delete_blob(
-                            root,
                             new_snapshot_key,
                             namespace=SANDBOX_BLOB_NAMESPACE,
                             settings=settings.artifact,
@@ -838,7 +831,6 @@ async def hibernate_expired_sandboxes(
         if new_snapshot_key and old_snapshot_key and old_snapshot_key != new_snapshot_key:
             with suppress(Exception):
                 await delete_blob(
-                    root,
                     old_snapshot_key,
                     namespace=SANDBOX_BLOB_NAMESPACE,
                     settings=settings.artifact,
@@ -891,7 +883,6 @@ async def destroy_scope_sandbox(
             lease.snapshot_bytes = 0
             lease.synced_inputs = None
             lease.idle_expires_at = None
-    root = artifact_root(active_settings.artifact)
     for sandbox_id, snapshot_key in destroyed_targets:
         if sandbox_id:
             inst = None
@@ -903,7 +894,6 @@ async def destroy_scope_sandbox(
         if snapshot_key:
             with suppress(Exception):
                 await delete_blob(
-                    root,
                     snapshot_key,
                     namespace=SANDBOX_BLOB_NAMESPACE,
                     settings=active_settings.artifact,

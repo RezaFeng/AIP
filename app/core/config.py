@@ -120,17 +120,15 @@ class BaseConfig(BaseSettings):
     SQLITE_DATABASE: str = "y_point.db"
     RUNTIME_RECURSION_LIMIT: int = Field(default=9999, ge=1, description="每次运行或恢复的最大步数上限，非时间限制", examples=[9999])
 
-    ARTIFACT_STORAGE_DIR: str = ".run-private/artifacts"
     ARTIFACT_RETENTION_DAYS: int = 30
     ARTIFACT_OWNER_MAX_BYTES: int = 1024 * 1024 * 1024
     ARTIFACT_OWNER_MAX_FILES: int = 1000
-    ARTIFACT_STORAGE_BACKEND: str = "local"
-    ARTIFACT_S3_BUCKET: str = ""
+    ARTIFACT_S3_BUCKET: str = "y-point"
     ARTIFACT_S3_PREFIX: str = "y-point/artifacts/"
-    ARTIFACT_S3_ENDPOINT_URL: str = ""
-    ARTIFACT_S3_REGION: str = ""
-    ARTIFACT_S3_ACCESS_KEY_ID: str = ""
-    ARTIFACT_S3_SECRET_ACCESS_KEY: str = ""
+    ARTIFACT_S3_ENDPOINT_URL: str = "http://127.0.0.1:9000"
+    ARTIFACT_S3_REGION: str = "us-east-1"
+    ARTIFACT_S3_ACCESS_KEY_ID: str = "rustfsadmin"
+    ARTIFACT_S3_SECRET_ACCESS_KEY: str = "rustfsadmin"
     ARTIFACT_UPLOAD_MAX_BYTES: int = Field(default=20 * 1024 * 1024, gt=0, description="单个对话上传文件字节上限", examples=[20971520])
     ATTACHMENT_CONTEXT_MAX_BYTES: int = Field(default=20 * 1024 * 1024, gt=0, description="本轮附件提取文本及元数据的 UTF-8 字节上限", examples=[20971520])
 
@@ -349,11 +347,9 @@ class BaseConfig(BaseSettings):
 
     def to_artifact_settings(self) -> ArtifactStorageSettings:
         return ArtifactStorageSettings(
-            storage_dir=self.ARTIFACT_STORAGE_DIR,
             retention_days=self.ARTIFACT_RETENTION_DAYS,
             owner_max_bytes=self.ARTIFACT_OWNER_MAX_BYTES,
             owner_max_files=self.ARTIFACT_OWNER_MAX_FILES,
-            storage_backend=self.ARTIFACT_STORAGE_BACKEND,
             s3_bucket=self.ARTIFACT_S3_BUCKET,
             s3_prefix=self.ARTIFACT_S3_PREFIX,
             s3_endpoint_url=self.ARTIFACT_S3_ENDPOINT_URL,
