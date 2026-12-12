@@ -87,7 +87,7 @@ def test_s3_artifact_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
             assert await private_blob_store.read_blob(generated.storage_key, max_bytes=6, settings=s3_settings) == b"export"
             with pytest.raises(ValueError, match="读取限制"):
                 await private_blob_store.read_blob(generated.storage_key, max_bytes=3, settings=s3_settings)
-            assert fake_s3.encryption == ["AES256", "AES256"]
+            assert fake_s3.encryption == []
 
             invalid_retention = _s3_settings(retention_days=0)
             before = fake_s3.objects("private-test")
@@ -267,3 +267,19 @@ def test_in_memory_s3_client_protocol_contract() -> None:
     with pytest.raises(ClientError) as missing_head:
         client.head_object(Bucket="b1", Key="dir/a.bin")
     assert missing_head.value.response["Error"]["Code"] == "404"
+
+
+@pytest.mark.anyio
+async def test_s3_writes_do_not_force_sse_s3_header(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """回归：RustFS / 未配 KMS 的自建 S3 拒绝每对象 SSE-S3 AES256 头，写入路径不得硬编码该请求头。"""
+    settings = _s3_settings()
+    fake_s3 = InMemoryS3Client(initial_buckets=(settings.s3_bucket,))
+    monkeypatch.setattr(private_blob_store, "_get_s3_client", lambda *_a, **_kw: fake_s3)
+
+    src = tmp_path / "sample.bin"
+    src.write_bytes(b"hello-rustfs")
+    await private_blob_store.store_blob("a" * 32, src, settings=settings)
+    await private_blob_store.write_bytes_blob("b" * 32, b"skill-zip-bytes", settings=settings)
+    await private_blob_store.write_derived_bytes("c" * 64, "txt", b"derived", settings=settings)
+
+    assert fake_s3.encryption == []

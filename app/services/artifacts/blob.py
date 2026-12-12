@@ -244,9 +244,6 @@ async def store_blob(
         str(path),
         active.s3_bucket,
         _object_key(key, namespace=namespace, settings=active),
-        ExtraArgs={
-            "ServerSideEncryption": "AES256",
-        },
     )
 
 
@@ -279,9 +276,6 @@ async def write_bytes_blob(
         io.BytesIO(data),
         active.s3_bucket,
         obj_key,
-        ExtraArgs={
-            "ServerSideEncryption": "AES256",
-        },
     )
 
 
@@ -615,7 +609,6 @@ async def write_derived_bytes(
                 Bucket=active.s3_bucket,
                 Key=obj_key,
                 Body=data,
-                ServerSideEncryption="AES256",
             )
         except (ClientError, BotoCoreError, AssertionError, TypeError) as exc:
             logger.debug("写入远端派生缓存跳过：{}", type(exc).__name__)
