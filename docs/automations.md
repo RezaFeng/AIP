@@ -1,6 +1,6 @@
 # Agent 自动化（Automations）
 
-[文档总览](README.md) · [项目首页](../README.md) · [领域术语表](../GLOSSARY.md)
+[文档总览](README.md) · [项目首页](../README.md)
 
 自动化（**Automation**）将触发条件、目标 **Agent**、执行指令与无人值守治理策略绑定为独立可启停的工作单元，支持在交互式对话中经自然语言受控创建，或由外部前端客户端（如 `nashu-aip`）调用 V2 API 可视化配置。底层复用既有独立 Worker 的集群选主调度器与标准 `AgentSession` / `AgentRun` 执行管线，不引入额外调度中间件。
 

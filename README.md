@@ -104,7 +104,7 @@ flowchart LR
 | 主题 | 文档 |
 | --- | --- |
 | 安装、开发与部署 | [部署手册](docs/deployment-guide.md) · [本地开发](docs/local-development.md) · [配置与运行限额](docs/configuration.md) |
-| 架构与核心业务 | [架构与核心业务](docs/architecture.md) · [领域术语表](GLOSSARY.md) |
+| 架构与核心业务 | [架构与核心业务](docs/architecture.md) |
 | 认证、模型与对话 | [认证、授权与模型配置](docs/authentication-and-models.md) · [Run、会话与实时恢复](docs/runs-and-sessions.md) |
 | 沙箱、技能、产物与自动化 | [独立沙箱与工具架构规范](docs/sandbox-architecture-spec-261209.md) · [Skill 不可变包与原生加载](docs/skills.md) · [文件存储与附件](docs/artifacts.md) · [Agent 自动化](docs/automations.md) |
 | 测试与贡献 | [数据库迁移与测试](docs/testing.md) · [贡献指南](CONTRIBUTING.md) |

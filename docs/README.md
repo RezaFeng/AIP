@@ -11,7 +11,7 @@ Y-Point 是基于 Pydantic AI 2.81.0 与 `pydantic-ai-harness` 0.81.0 的纯后�
 | 使用 `.env` + Docker Compose 快速启动 | [项目快速开始](../README.md#快速开始) · [部署手册](deployment-guide.md) |
 | 本地开发与配套 RustFS 启动 API 与 Worker | [本地开发](local-development.md) |
 | 了解 12-Factor 配置与运行限额 | [配置与运行限额](configuration.md) |
-| 了解后端 13 域架构与核心数据流 | [架构与核心业务](architecture.md) · [领域术语表](../GLOSSARY.md) |
+| 了解后端 13 域架构与核心数据流 | [架构与核心业务](architecture.md) |
 | 配置管理员、供应商与模型目录 | [认证、授权与模型配置](authentication-and-models.md) |
 
 ## 核心运行与扩展专题

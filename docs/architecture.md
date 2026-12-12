@@ -2,7 +2,7 @@
 
 了解 Y-Point 纯后端平台的 13 个业务域、Pydantic AI 原生执行栈、V2 SSE 协议契约与数据边界。
 
-[文档总览](README.md) · [项目首页](../README.md) · [领域术语表](../GLOSSARY.md)
+[文档总览](README.md) · [项目首页](../README.md)
 
 ## 核心业务概览
 
