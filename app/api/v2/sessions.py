@@ -15,6 +15,7 @@ from app.schemas.agent_session import (
     SessionAttachmentCheckIn,
     SessionAttachmentValidateOut,
     SessionCreateIn,
+    SessionFileOut,
     SessionMessagesPageOut,
     SessionOut,
     SessionPageOut,
@@ -26,6 +27,7 @@ from app.schemas.agent_session import (
 )
 from app.schemas.run import RunOut
 from app.services.sessions.protocol import (
+    list_session_files,
     list_session_subagent_threads,
     load_session_messages_page,
     load_subagent_thread_detail,
@@ -188,6 +190,16 @@ async def submit_session_run_route(
         return result
     set_etag(response, result.version)
     return result
+
+
+@router.get("/{session_id}/files", response_model=list[SessionFileOut], summary="查看会话全部上传附件与各轮最新正式交付物")
+async def list_session_files_route(
+    session_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> list[SessionFileOut]:
+    session = await get_visible_session(db, session_id, actor.id)
+    return await list_session_files(db, session, actor.id)
 
 
 @router.get("/{session_id}/subagents", response_model=list[SubagentThreadSummaryOut], summary="查看会话内按线程聚合的子代理列表")

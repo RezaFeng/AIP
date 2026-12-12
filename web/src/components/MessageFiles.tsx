@@ -27,11 +27,18 @@ function FileItem({ file, generated }: { file: MessageArtifact; generated: boole
   }
   const label = file.available ? `下载 ${file.filename}` : "文件不可用，无法下载";
   const resultLabel = file.tool_result?.tool_kind === "script" ? "脚本输出 · JSON 快照" : "MCP 返回结果 · 单次响应快照";
+  const generatedLabel = file.tool_result
+    ? resultLabel
+    : file.visibility === "internal"
+      ? (file.producer_name ? `${file.producer_name} · 内部交接` : "内部交接文件")
+      : file.producer_name
+        ? `由 ${file.producer_name} 交付`
+        : "模型生成";
   return <div className={`session-file${file.available ? "" : " session-file-unavailable"}`}>
     <FileText size={18} aria-hidden="true" />
     <div className="session-file-info">
       <span className="session-file-name">{file.filename}</span>
-      <small>{typeof file.byte_size === "number" && <span className="session-file-size">{fileSizeLabel(file.byte_size)} · </span>}{file.tool_result ? resultLabel : generated ? "模型生成" : "附件"}{!file.available ? " · 不可用" : file.included_in_context ? " · 已提供给模型" : ""}</small>
+      <small>{typeof file.byte_size === "number" && <span className="session-file-size">{fileSizeLabel(file.byte_size)} · </span>}{generated ? generatedLabel : "附件"}{!file.available ? " · 不可用" : file.included_in_context ? " · 已提供给模型" : ""}</small>
     </div>
     <div className="session-file-actions">
     {generated && <Tooltip title={file.available ? "预览" : "文件不可用，无法预览"} trigger={["hover", "focus"]}>

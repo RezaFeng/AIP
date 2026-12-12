@@ -2,7 +2,7 @@ from collections.abc import Sequence
 import json
 from contextlib import suppress
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, ToolException, tool
@@ -10,6 +10,7 @@ from pydantic import Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.agent import AgentWorkspaceMode
+from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.run import RunState
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect, ToolFeedbackFailure
 from app.core.settings import AppSettings, ArtifactStorageSettings
@@ -226,16 +227,25 @@ def publish_workspace_file_tool(context: ToolContext) -> BaseTool:
     @tool(
         "publish_workspace_file",
         description=(
-            "将沙箱 /workspace 中已存在的文本或二进制文件发布为用户可见的可下载交付物卡片（全局唯一交付发布入口，暂存为 PENDING 产物并在本轮完成后固化）。\n"
+            "将沙箱 /workspace 中已存在的文本或二进制文件发布为正式交付物或跨成员内部交接产物（全局唯一交付发布入口，暂存为 PENDING 并在本轮完成后固化）。\n"
             "何时必须调用：仅在对话正文中提及 /workspace/... 路径无法让用户下载文件；"
-            "凡用户要求的报告、图表、表格、文档或成品文件在 /workspace 中生成并自检无误后，必须调用本工具正式发布。\n"
-            "何时避免调用：切勿发布临时草稿、调试日志、零散片段或仍在高频编辑中的中间版本以免向界面刷出多余卡片；同一文件定稿更新后再调用本工具覆盖更新（overwrite=True）。"
+            "凡用户要求的报告、图表、表格、文档或成品文件在 /workspace 中生成并自检无误后，必须调用本工具以默认 visibility='deliverable' 正式发布"
+            "（子代理发布后会自动呈现在主对话交付卡片中，主控无需重复发布相同副本）。\n"
+            "可见范围选择：deliverable（默认）直接向用户展示交付卡片；internal 仅用于隔离沙箱子代理向主控/其他成员传递中间数据文件（不向用户界面刷卡片）。\n"
+            "一致性保障：若本轮发布后又用 write_workspace_file / edit_workspace_file 修订了同一源文件，系统会自动同步刷新待发布快照；切勿发布零散调试日志。"
         ),
     )
     async def publish_workspace_file(
         path: Annotated[str, Field(description="已存在的 /workspace 相对路径（如 reports/summary.md 或 report.docx）")],
         filename: Annotated[str | None, Field(default=None, description="可选；展示给用户的单级交付文件名（不含路径分隔符），缺省时沿用原文件名")] = None,
         overwrite: Annotated[bool, Field(default=True, description="为 True（默认）时覆盖本轮同名待发布交付物")] = True,
+        visibility: Annotated[
+            Literal["deliverable", "internal"],
+            Field(
+                default="deliverable",
+                description="交付可见范围：deliverable（默认，直接发布为用户可见的交付卡片，子代理发布时自动同步到主对话）或 internal（仅同会话内部 Agent 间交接，不向主对话展示卡片）",
+            ),
+        ] = "deliverable",
         runnable_config: RunnableConfig = None,
     ) -> str:
         cleaned = path.strip() if isinstance(path, str) else ""
@@ -285,6 +295,8 @@ def publish_workspace_file_tool(context: ToolContext) -> BaseTool:
                 data,
                 artifact_root(settings.artifact),
                 replace_pending=bool(overwrite),
+                visibility=ArtifactVisibility(visibility),
+                source_path=rel_posix,
                 settings=settings.artifact,
                 redis_enabled=settings.run.redis_enabled,
             )
@@ -298,6 +310,7 @@ def publish_workspace_file_tool(context: ToolContext) -> BaseTool:
                 "source_path": source_path,
                 "media_type": artifact.media_type,
                 "byte_size": artifact.byte_size,
+                "visibility": artifact.visibility,
                 "state": artifact.state,
             },
             ensure_ascii=False,

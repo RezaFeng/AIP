@@ -14,6 +14,8 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
+from app.services.artifacts.blob import artifact_root
+from app.services.artifacts.store import sync_pending_workspace_artifacts
 from app.services.sandbox.contract import MAX_WORKSPACE_IMAGE_BYTES, MAX_WORKSPACE_TEXT_BYTES, SandboxInstance
 from app.services.sandbox.grep_kernel import (
     DEFAULT_GREP_RESULTS,
@@ -170,24 +172,37 @@ def write_workspace_file_tool(context: ToolContext) -> BaseTool:
             byte_size = await instance.write_file(rel_posix, data, append=bool(append))
         except ValueError as exc:
             raise ToolException(str(exc)) from None
+        latest_bytes = data
         if append:
             try:
                 saved = await instance.read_file(rel_posix)
+                latest_bytes = saved
                 total_lines = len(saved.decode("utf-8", errors="replace").splitlines())
             except FileNotFoundError:
                 total_lines = len(content.splitlines())
         else:
             total_lines = len(content.splitlines())
-        return json.dumps(
-            {
-                "path": rel_posix,
-                "workspace_path": f"/workspace/{rel_posix}",
-                "byte_size": byte_size,
-                "total_lines": total_lines,
-                "mode": "append" if append else "overwrite",
-            },
-            ensure_ascii=False,
+        refreshed = await sync_pending_workspace_artifacts(
+            context.sessions,
+            context.run_id,
+            context.owner_id,
+            context.lease_token,
+            rel_posix,
+            latest_bytes,
+            artifact_root(settings.artifact),
+            settings=settings.artifact,
+            redis_enabled=settings.run.redis_enabled,
         )
+        payload: dict[str, Any] = {
+            "path": rel_posix,
+            "workspace_path": f"/workspace/{rel_posix}",
+            "byte_size": byte_size,
+            "total_lines": total_lines,
+            "mode": "append" if append else "overwrite",
+        }
+        if refreshed:
+            payload["refreshed_deliverables"] = refreshed
+        return json.dumps(payload, ensure_ascii=False)
 
     write_workspace_file.handle_tool_error = True
     return write_workspace_file
@@ -356,19 +371,30 @@ def edit_workspace_file_tool(context: ToolContext) -> BaseTool:
             byte_size = await instance.write_file(rel_posix, updated_bytes, append=False)
         except ValueError as exc:
             raise ToolException(str(exc)) from None
-        return json.dumps(
-            {
-                "path": rel_posix,
-                "workspace_path": f"/workspace/{rel_posix}",
-                "replacements": total_replacements,
-                "edits_applied": len(normalized_edits),
-                "first_edit_line": first_edit_line,
-                "total_lines": total_lines,
-                "byte_size": byte_size,
-                "preview": preview,
-            },
-            ensure_ascii=False,
+        refreshed = await sync_pending_workspace_artifacts(
+            context.sessions,
+            context.run_id,
+            context.owner_id,
+            context.lease_token,
+            rel_posix,
+            updated_bytes,
+            artifact_root(settings.artifact),
+            settings=settings.artifact,
+            redis_enabled=settings.run.redis_enabled,
         )
+        payload: dict[str, Any] = {
+            "path": rel_posix,
+            "workspace_path": f"/workspace/{rel_posix}",
+            "replacements": total_replacements,
+            "edits_applied": len(normalized_edits),
+            "first_edit_line": first_edit_line,
+            "total_lines": total_lines,
+            "byte_size": byte_size,
+            "preview": preview,
+        }
+        if refreshed:
+            payload["refreshed_deliverables"] = refreshed
+        return json.dumps(payload, ensure_ascii=False)
 
     edit_workspace_file.handle_tool_error = True
     return edit_workspace_file

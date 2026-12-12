@@ -167,10 +167,11 @@ async def list_run_children_route(
 @router.get("/{run_id}/artifacts", response_model=list[ArtifactOut], summary="查看单次运行生成的私有产物列表")
 async def list_run_artifacts_route(
     run_id: str,
+    include_children: bool = Query(default=False, description="是否同时聚合本轮子代理发布的正式交付物"),
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> list[ArtifactOut]:
-    items = await list_run_generated_artifacts(db, run_id, actor.id)
+    items = await list_run_generated_artifacts(db, run_id, actor.id, include_children=include_children)
     return [ArtifactOut.model_validate(item) for item in items]
 
 

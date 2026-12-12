@@ -35,3 +35,10 @@ class ArtifactOrigin(StrEnum):
     UPLOAD = "upload"
     SKILL_RESOURCE = "skill_resource"
     GENERATED = "generated"
+
+
+class ArtifactVisibility(StrEnum):
+    """生成产物的可见交付范围。"""
+
+    DELIVERABLE = "deliverable"
+    INTERNAL = "internal"

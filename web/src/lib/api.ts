@@ -1236,14 +1236,34 @@ export type ArtifactPreview = {
 export const getArtifactPreview = (artifactId: string, signal?: AbortSignal): Promise<ArtifactPreview> =>
   request(`/artifacts/${encodeURIComponent(artifactId)}/preview`, { signal, cache: "no-store" });
 
+export type ArtifactVisibility = "deliverable" | "internal";
 export type MessageArtifact = {
   tool_result?: ToolResultSource | null;
   sha256?: string;
   byte_size?: number;
+  media_type?: string;
   artifact_id: string;
   filename: string;
   available: boolean;
   included_in_context?: boolean;
+  visibility?: ArtifactVisibility;
+  producer_run_id?: string | null;
+  producer_name?: string | null;
+  producer_thread_id?: string | null;
+};
+export type SessionFile = {
+  artifact_id: string;
+  filename: string;
+  media_type: string;
+  byte_size: number;
+  source: "generated" | "upload" | "skill_resource";
+  visibility: ArtifactVisibility;
+  available: boolean;
+  run_id: string | null;
+  producer_name: string | null;
+  producer_thread_id: string | null;
+  version_count: number;
+  created_at: string;
 };
 export type TaskItemStatus = "pending" | "in_progress" | "completed" | "failed" | "skipped";
 export type TaskListItem = { id: string; title: string; status: TaskItemStatus };
@@ -1661,6 +1681,13 @@ export async function steerRun(runId: string, content: string): Promise<RunSteer
   });
 }
 
+export async function listSessionFiles(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SessionFile[]> {
+  return request<SessionFile[]>(`${sessionPath(sessionId)}/files`, { signal });
+}
+
 export async function listSessionSubagents(
   sessionId: string,
   signal?: AbortSignal,
@@ -1879,8 +1906,13 @@ export const getToolResultPage = (id: string, sha256: string, offset = 0, signal
     { signal },
   );
 
-export const listRunArtifacts = (id: string): Promise<(MessageArtifact & { id: string; sha256: string })[]> =>
-  request(`/runs/${encodeURIComponent(id)}/artifacts`);
+export const listRunArtifacts = (
+  id: string,
+  options?: { includeChildren?: boolean },
+): Promise<(MessageArtifact & { id: string; sha256: string })[]> => {
+  const query = options?.includeChildren ? "?include_children=true" : "";
+  return request(`/runs/${encodeURIComponent(id)}/artifacts${query}`);
+};
 
 // --- Automations (derived from OpenAPI SSOT) ---
 

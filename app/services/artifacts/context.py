@@ -18,9 +18,10 @@ from loguru import logger
 from sqlalchemy import func, or_, select, union
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.artifact import ArtifactCleanupResult, ArtifactOrigin, ArtifactState
+from app.core.enums.artifact import ArtifactCleanupResult, ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import MessageRole
 from app.core.settings import ArtifactStorageSettings
+from app.models.agent import AgentConfig
 from app.models.artifact import Artifact, ArtifactSource
 from app.models.base import shanghai_now
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunArtifactRead
@@ -469,14 +470,57 @@ async def load_message_attachments(db: AsyncSession, owner_id: int, message_ids:
     return by_message
 
 
-async def load_message_artifacts(db: AsyncSession, owner_id: int, assistant_messages: list[AgentRunMessage]) -> dict[int, list[dict[str, Any]]]:
-    """按 Run 零 N+1 批量关联生成产物，保留已删除产物的历史位置。"""
+async def resolve_agent_names(db: AsyncSession, agent_ids: Sequence[int]) -> dict[int, str]:
+    distinct_ids = sorted({int(aid) for aid in agent_ids if aid is not None})
+    if not distinct_ids:
+        return {}
+    return {
+        row.id: row.name
+        for row in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(distinct_ids)))).all()
+    }
+
+
+def converge_turn_deliverable_items(
+    main_run_id: str,
+    pairs: Sequence[tuple[Artifact, AgentRun | None]],
+) -> list[tuple[Artifact, AgentRun | None]]:
+    """同一主轮次内按文件名收敛正式交付物：主控发布优先于子代理，同级按最新时间胜出；tool_result 完整保留。"""
+    tool_results: list[tuple[Artifact, AgentRun | None]] = []
+    chosen_by_name: dict[str, tuple[Artifact, AgentRun | None]] = {}
+    for artifact, producer_run in pairs:
+        if artifact.tool_result is not None:
+            if artifact.run_id == main_run_id:
+                tool_results.append((artifact, producer_run))
+            continue
+        is_main = artifact.run_id == main_run_id
+        candidate_rank = (1 if is_main else 0, artifact.create_time, artifact.id)
+        prev = chosen_by_name.get(artifact.filename)
+        if prev is None:
+            chosen_by_name[artifact.filename] = (artifact, producer_run)
+            continue
+        prev_art = prev[0]
+        prev_rank = (1 if prev_art.run_id == main_run_id else 0, prev_art.create_time, prev_art.id)
+        if candidate_rank >= prev_rank:
+            chosen_by_name[artifact.filename] = (artifact, producer_run)
+    merged = [*tool_results, *chosen_by_name.values()]
+    merged.sort(key=lambda pair: (pair[0].create_time, pair[0].id))
+    return merged
+
+
+async def load_message_artifacts(
+    db: AsyncSession,
+    owner_id: int,
+    assistant_messages: list[AgentRunMessage],
+    *,
+    include_turn_children: bool = False,
+) -> dict[int, list[dict[str, Any]]]:
+    """按 Run 零 N+1 批量关联生成产物；主对话消息支持按 Turn 聚合子代理正式交付物并带产出者溯源。"""
     if not assistant_messages:
         return {}
     message_by_run = {message.run_id: message.id for message in assistant_messages if message.role == MessageRole.ASSISTANT}
     if not message_by_run:
         return {}
-    items = list(
+    main_items = list(
         (
             await db.scalars(
                 select(Artifact)
@@ -490,31 +534,110 @@ async def load_message_artifacts(db: AsyncSession, owner_id: int, assistant_mess
             )
         ).all()
     )
-    context_by_run = await load_run_context_artifact_ids(db, owner_id, list(message_by_run))
-    read_sources = await load_read_source_artifact_ids(db, owner_id, [item.id for item in items])
+
+    child_runs_by_id: dict[str, AgentRun] = {}
+    child_items: list[Artifact] = []
+    if include_turn_children:
+        child_runs = list(
+            (
+                await db.scalars(
+                    select(AgentRun)
+                    .where(
+                        AgentRun.parent_run_id.in_(message_by_run),
+                        AgentRun.owner_id == owner_id,
+                        AgentRun.is_deleted == 0,
+                    )
+                    .order_by(AgentRun.create_time, AgentRun.id)
+                )
+            ).all()
+        )
+        child_runs_by_id = {c.id: c for c in child_runs}
+        if child_runs_by_id:
+            now = shanghai_now(naive=True)
+            child_items = list(
+                (
+                    await db.scalars(
+                        select(Artifact)
+                        .where(
+                            Artifact.run_id.in_(child_runs_by_id),
+                            Artifact.owner_id == owner_id,
+                            Artifact.source == ArtifactOrigin.GENERATED,
+                            Artifact.state == ArtifactState.READY,
+                            Artifact.visibility == ArtifactVisibility.DELIVERABLE,
+                            Artifact.tool_result.is_(None),
+                            Artifact.status == 1,
+                            Artifact.is_deleted == 0,
+                            or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+                        )
+                        .order_by(Artifact.create_time, Artifact.id)
+                    )
+                ).all()
+            )
+
+    all_items = [*main_items, *child_items]
+    if not all_items:
+        return {}
+    all_run_ids = sorted({item.run_id for item in all_items if item.run_id is not None})
+    context_by_run = await load_run_context_artifact_ids(db, owner_id, all_run_ids)
+    read_sources = await load_read_source_artifact_ids(db, owner_id, [item.id for item in all_items])
     accessible_ids = await filter_accessible_artifacts(
         db,
         owner_id,
-        items,
+        all_items,
         check_run=False,
         check_result_source=True,
         check_validity=True,
     )
+    agent_names = await resolve_agent_names(
+        db,
+        [c.agent_id for c in child_runs_by_id.values() if c.agent_id is not None],
+    )
+
+    pairs_by_main_run: dict[str, list[tuple[Artifact, AgentRun | None]]] = {}
+    for item in main_items:
+        if item.run_id is not None:
+            pairs_by_main_run.setdefault(item.run_id, []).append((item, None))
+    for item in child_items:
+        if item.run_id is None:
+            continue
+        child_run = child_runs_by_id.get(item.run_id)
+        if child_run is None or child_run.parent_run_id is None:
+            continue
+        pairs_by_main_run.setdefault(child_run.parent_run_id, []).append((item, child_run))
+
     by_message: dict[int, list[dict[str, Any]]] = {}
-    for item in items:
-        entry: dict[str, Any] = {
-            "artifact_id": item.id,
-            "filename": item.filename,
-            "media_type": item.media_type,
-            "byte_size": item.byte_size,
-            "context_artifact_ids": context_by_run.get(item.run_id, []),
-            "read_source_artifact_ids": read_sources.get(item.id, []),
-            "available": item.id in accessible_ids,
-        }
-        if item.tool_result is not None:
-            entry["tool_result"] = item.tool_result
-            entry["sha256"] = item.sha256
-        by_message.setdefault(message_by_run[item.run_id], []).append(entry)
+    for main_run_id, pairs in pairs_by_main_run.items():
+        msg_id = message_by_run.get(main_run_id)
+        if msg_id is None:
+            continue
+        resolved_pairs = converge_turn_deliverable_items(main_run_id, pairs) if include_turn_children else pairs
+        for item, child_run in resolved_pairs:
+            producer_name: str | None = None
+            producer_thread_id: str | None = None
+            if child_run is not None:
+                producer_name = (
+                    agent_names.get(child_run.agent_id)
+                    if child_run.agent_id is not None
+                    else (child_run.display_name or "临时子代理")
+                ) or (child_run.display_name or "子代理")
+                producer_thread_id = child_run.thread_id
+            entry: dict[str, Any] = {
+                "artifact_id": item.id,
+                "filename": item.filename,
+                "media_type": item.media_type,
+                "byte_size": item.byte_size,
+                "visibility": item.visibility or ArtifactVisibility.DELIVERABLE.value,
+                "producer_run_id": item.run_id,
+                "producer_name": producer_name,
+                "producer_thread_id": producer_thread_id,
+                "context_artifact_ids": context_by_run.get(item.run_id, []) if item.run_id else [],
+                "read_source_artifact_ids": read_sources.get(item.id, []),
+                "available": item.id in accessible_ids,
+            }
+            if item.tool_result is not None:
+                entry["tool_result"] = item.tool_result
+                entry["sha256"] = item.sha256
+            by_message.setdefault(msg_id, []).append(entry)
     return by_message
 
 

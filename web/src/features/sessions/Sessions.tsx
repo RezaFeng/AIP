@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, App as AntApp, Badge, Button, Drawer, Empty, Input, Modal, Skeleton, Tag } from "antd";
-import { ArrowDown, Bot, History, Menu, PanelRightOpen, Sparkles, UserRound } from "lucide-react";
+import { ArrowDown, Bot, FolderOpen, History, Menu, PanelRightOpen, Sparkles, UserRound } from "lucide-react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { Message } from "@ag-ui/core";
 import {
@@ -17,6 +17,7 @@ import {
   getSession,
   listChatAgents,
   listGeneralModels,
+  listSessionFiles,
   listSessionModels,
   listSessionRuns,
   listSessionSubagents,
@@ -33,6 +34,7 @@ import {
   type InterruptActionDecision,
   type InterruptDecision,
   type SessionApprovalScope,
+  type SessionFile,
   type SessionModelOption,
   type SessionRun,
   type SubagentThreadSummary,
@@ -54,6 +56,7 @@ import ChatComposer, { type ComposerAttachment } from "./ChatComposer";
 import ConversationRail from "./ConversationRail";
 import { RunStreamStore, useRunStreamSnapshot } from "./run-stream-store";
 import SessionApprovalPolicy from "./SessionApprovalPolicy";
+import SessionFilesDrawer from "./SessionFilesDrawer";
 import SubagentCard from "./SubagentCard";
 import SubagentWorkspace from "./SubagentWorkspace";
 import "@/styles/sessions.css";
@@ -143,6 +146,8 @@ export default function Sessions() {
   const [subagentThreads, setSubagentThreads] = useState<SubagentThreadSummary[]>([]);
   const [subagentWorkspaceOpen, setSubagentWorkspaceOpen] = useState(false);
   const [selectedSubagentThreadId, setSelectedSubagentThreadId] = useState<string | null>(null);
+  const [sessionFiles, setSessionFiles] = useState<SessionFile[]>([]);
+  const [filesDrawerOpen, setFilesDrawerOpen] = useState(false);
   const [error, setError] = useState("");
 
   const [inputValue, setInputValue] = useState("");
@@ -302,18 +307,20 @@ export default function Sessions() {
 
   const loadSessionContext = useCallback(
     async (sessionId: string, signal?: AbortSignal) => {
-      const [sessionData, threadData, modelOptions, runsPage, subThreads] = await Promise.all([
+      const [sessionData, threadData, modelOptions, runsPage, subThreads, filesList] = await Promise.all([
         getSession(sessionId, signal),
         getAgUiThread(sessionId, signal),
         listSessionModels(sessionId, signal).catch(() => []),
         listSessionRuns(sessionId, 1, signal).catch(() => ({ items: [], total: 0, page: 1, page_size: 20 })),
         listSessionSubagents(sessionId, signal).catch(() => []),
+        listSessionFiles(sessionId, signal).catch(() => []),
       ]);
       if (signal?.aborted || activeSessionIdRef.current !== sessionId) return null;
       setSelected(sessionData);
       setThread(threadData);
       setModels(modelOptions);
       setSubagentThreads(subThreads);
+      setSessionFiles(filesList);
       const newest = runsPage.items[0] ?? null;
       setLatestRun((prev) => (newest ? preferNewerRun(prev, newest) : null));
       setSessions((prev) =>
@@ -381,6 +388,14 @@ export default function Sessions() {
           onSubagentState: (childRun) => {
             if (disposed) return;
             streamStore.applySubagentState(childRun);
+            if (childRun.state === "completed") {
+              streamStore.bumpResource();
+              void listSessionFiles(sessionId)
+                .then((files) => {
+                  if (activeSessionIdRef.current === sessionId) setSessionFiles(files);
+                })
+                .catch(() => undefined);
+            }
             void listSessionSubagents(sessionId)
               .then((rows) => {
                 if (activeSessionIdRef.current === sessionId) setSubagentThreads(rows);
@@ -391,7 +406,10 @@ export default function Sessions() {
             if (!disposed) streamStore.applySubagentFrame(childRunId, frame);
           },
           onSubagentResource: (childRunId) => {
-            if (!disposed) streamStore.bumpSubagentResource(childRunId);
+            if (!disposed) {
+              streamStore.bumpSubagentResource(childRunId);
+              streamStore.bumpResource();
+            }
           },
         },
         initialStream,
@@ -849,7 +867,16 @@ export default function Sessions() {
         <section className="sessions-main" aria-label="对话内容">
           <header className="sessions-current-header">
             <div className="sessions-current-title">
-              {compact && (
+              {selected && (
+        <SessionFilesDrawer
+          open={filesDrawerOpen}
+          files={sessionFiles}
+          onClose={() => setFilesDrawerOpen(false)}
+          onOpenSubagentThread={handleOpenSubagentThread}
+        />
+      )}
+
+      {compact && (
                 <Button
                   type="text"
                   icon={<Menu size={18} />}
@@ -863,6 +890,23 @@ export default function Sessions() {
             </div>
 
             <div className="sessions-current-actions">
+              {selected && sessionFiles.length > 0 && (
+                <Button
+                  size="small"
+                  type={filesDrawerOpen ? "primary" : "default"}
+                  icon={<FolderOpen size={14} />}
+                  onClick={() => {
+                    setFilesDrawerOpen(true);
+                    void listSessionFiles(selected.id)
+                      .then((files) => {
+                        if (activeSessionIdRef.current === selected.id) setSessionFiles(files);
+                      })
+                      .catch(() => undefined);
+                  }}
+                >
+                  会话文件 ({sessionFiles.length})
+                </Button>
+              )}
               {selected && subagentThreads.length > 0 && (
                 <Badge count={subagentAttentionCount} size="small">
                   <Button
@@ -1133,6 +1177,7 @@ export default function Sessions() {
                         runId={activeRun.id}
                         active
                         allArtifacts
+                        includeChildren
                       />
                     </div>
                   </article>
@@ -1201,6 +1246,15 @@ export default function Sessions() {
           />
         )}
       </div>
+
+      {selected && (
+        <SessionFilesDrawer
+          open={filesDrawerOpen}
+          files={sessionFiles}
+          onClose={() => setFilesDrawerOpen(false)}
+          onOpenSubagentThread={handleOpenSubagentThread}
+        />
+      )}
 
       {compact && (
         <Drawer

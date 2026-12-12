@@ -7,6 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, model_validator
 
 from app.core.enums.agent import AgentWorkspaceMode
+from app.core.enums.artifact import ArtifactOrigin, ArtifactVisibility
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import InterruptKind, RunState, RunTriggerSource, SessionModelReason
@@ -295,3 +296,20 @@ class SessionAttachmentCheckIn(BaseModel):
 class SessionAttachmentValidateOut(BaseModel):
     valid: bool = Field(description="附件是否满足当前会话模型上下文限制", examples=[True])
     context_bytes: int = Field(ge=0, description="进入模型上下文的总字节数", examples=[1024])
+
+
+class SessionFileOut(BaseModel):
+    """会话级统一文件总览条目（含正式交付物最新版与用户上传附件）。"""
+
+    artifact_id: str = Field(description="文件唯一 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    filename: str = Field(description="展示文件名", examples=["番茄时钟产品设计方案.md"])
+    media_type: str = Field(description="服务端核验后的媒体类型", examples=["text/markdown"])
+    byte_size: int = Field(ge=0, description="文件字节数", examples=[18523])
+    source: ArtifactOrigin = Field(description="文件来源（generated 或 upload）", examples=["generated"])
+    visibility: ArtifactVisibility = Field(default=ArtifactVisibility.DELIVERABLE, description="可见范围（deliverable 或 internal）", examples=["deliverable"])
+    available: bool = Field(default=True, description="当前是否可供预览和下载", examples=[True])
+    run_id: str | None = Field(default=None, description="产出或关联该文件的运行 ID", examples=["550e8400-e29b-41d4-a716-446655440001"])
+    producer_name: str | None = Field(default=None, description="产出者或上传者名称（如 主控助手、产品经理、用户上传）", examples=["产品经理"])
+    producer_thread_id: str | None = Field(default=None, description="子代理线程 ID（主控或上传附件为空）", examples=["550e8400-e29b-41d4-a716-446655440099", None])
+    version_count: int = Field(default=1, ge=1, description="本会话中同名文件的历史版本总数", examples=[2])
+    created_at: UtcDatetime = Field(description="最新版本创建时间（UTC）", examples=["2026-12-12T04:00:00Z"])

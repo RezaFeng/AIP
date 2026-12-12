@@ -402,8 +402,11 @@ def build_delegation_prompt_fragment(
                 "或 cancel_subagent 终止不再需要的子代理。"
             ),
             (
-                "- 工作区权限与回读：支持 shared（共享工作区）、readonly（只读隔离）与 isolated"
+                "- 工作区权限与交付汇聚：支持 shared（共享工作区）、readonly（只读隔离）与 isolated"
                 "（独立子工作区，并行写默认自动启用）；超长交付用 read_delivery 分页回读。"
+                "子代理调用 publish_workspace_file（默认 visibility=\"deliverable\"）发布的正式文件会自动作为本轮交付卡片直达主对话，"
+                "你无需再重复发布相同副本；仅当你对文件做了实质修订或汇总定稿时才需在主控侧重新发布同名文件（系统会自动覆盖展示最新版）。"
+                "若隔离子代理产出的是仅供你二次加工的中间数据文件，请指示其使用 visibility=\"internal\"。"
             ),
             "- 核验汇总：委派完成后，校验子代理真实交付并整合成清晰回答，明确未完成或受限项；严禁编造子代理未提供的事实或产物。",
             "<delegatable_agents>",

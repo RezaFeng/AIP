@@ -35,6 +35,18 @@ class Artifact(CustomBaseModel):
     sha256: Mapped[str] = mapped_column(String(64), nullable=False, comment="文件 SHA-256 摘要")
     storage_key: Mapped[str] = mapped_column(String(80), nullable=False, unique=True, comment="随机私有存储键")
     source: Mapped[str] = mapped_column(String(16), nullable=False, comment="文件来源：upload、skill_resource 或 generated")
+    visibility: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="deliverable",
+        server_default="deliverable",
+        comment="生成产物可见范围：deliverable（用户交付物）或 internal（内部交接）",
+    )
+    source_path: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        comment="工作区发布时的相对源路径，用于同轮编辑自动刷新暂存快照",
+    )
     state: Mapped[str] = mapped_column(String(16), nullable=False, comment="文件状态：pending、ready 或 deleted")
     expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="文件到期时间")
 

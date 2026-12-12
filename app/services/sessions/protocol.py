@@ -28,6 +28,7 @@ from app.models.run import (
 from app.models.session import AgentSession
 from app.schemas.agent_session import (
     SessionApprovalPolicyOut,
+    SessionFileOut,
     SessionMessageOut,
     SessionMessagesPageOut,
     SessionRunCreateIn,
@@ -41,6 +42,7 @@ from app.schemas.agent_session import (
 from app.schemas.run import RunOut
 from app.services.agents.access import can_access_run_agent
 from app.services.artifacts.context import load_message_artifacts, load_message_attachments
+from app.services.artifacts.store import list_session_files_overview
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
@@ -271,6 +273,15 @@ async def _load_subagents_by_parent(
         )
         grouped.setdefault(parent_id, []).append(summary.model_dump(mode="json"))
     return grouped
+
+
+async def list_session_files(
+    db: AsyncSession,
+    session: AgentSession,
+    owner_id: int,
+) -> list[SessionFileOut]:
+    rows = await list_session_files_overview(db, session.id, owner_id)
+    return [SessionFileOut.model_validate(item) for item in rows]
 
 
 async def list_session_subagent_threads(
@@ -538,7 +549,7 @@ async def load_session_message_details(
         return {}
     run_ids = list({item.run_id for item in messages})
     by_message = await load_message_attachments(db, owner_id, [item.id for item in messages])
-    by_artifact = await load_message_artifacts(db, owner_id, messages)
+    by_artifact = await load_message_artifacts(db, owner_id, messages, include_turn_children=True)
     presentation = await load_run_presentation(db, owner_id, run_ids)
     subagents_by_run = await _load_subagents_by_parent(db, owner_id, run_ids)
     model_rows = (

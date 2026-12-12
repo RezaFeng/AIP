@@ -23,7 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
-from app.core.enums.artifact import ArtifactOrigin, ArtifactState
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.run import RunEventType, RunState
 from app.core.settings import ArtifactStorageSettings
 import app.db.redis_client as redis_module
@@ -79,7 +79,12 @@ from app.services.artifacts.codecs import (
     upload_max_bytes,
     validate_file,
 )
-from app.services.artifacts.context import load_read_source_artifact_ids, load_run_context_artifact_ids
+from app.services.artifacts.context import (
+    converge_turn_deliverable_items,
+    load_read_source_artifact_ids,
+    load_run_context_artifact_ids,
+    resolve_agent_names,
+)
 from app.services.artifacts.derived import get_or_build_preview, read_paginated_text
 from app.services.runs.hooks import register_run_completion_hook
 from app.services.runs.lifecycle import TERMINAL_STATES, allocate_event_sequences
@@ -102,6 +107,8 @@ class ArtifactDetail:
     artifact: Artifact
     context_artifact_ids: list[str]
     read_source_artifact_ids: list[str]
+    producer_name: str | None = None
+    producer_thread_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -339,7 +346,13 @@ async def get_artifact_detail(db: AsyncSession, artifact_id: str, owner_id: int)
     return ArtifactDetail(artifact=item, context_artifact_ids=context_ids, read_source_artifact_ids=read_source_ids)
 
 
-async def list_run_artifacts_detail(db: AsyncSession, run_id: str, owner_id: int) -> list[ArtifactDetail]:
+async def list_run_artifacts_detail(
+    db: AsyncSession,
+    run_id: str,
+    owner_id: int,
+    *,
+    include_children: bool = False,
+) -> list[ArtifactDetail]:
     run = await db.get(AgentRun, run_id)
     if run is None or run.owner_id != owner_id or not await can_read_artifact_run(db, run, owner_id):
         raise ArtifactNotFoundError("运行不存在")
@@ -361,14 +374,84 @@ async def list_run_artifacts_detail(db: AsyncSession, run_id: str, owner_id: int
             )
         ).all()
     )
-    allowed_ids = await filter_accessible_artifacts(db, owner_id, items, check_run=False, check_result_source=True, check_validity=False)
-    visible = [item for item in items if item.id in allowed_ids]
-    context_ids = (await load_run_context_artifact_ids(db, owner_id, [run_id])).get(run_id, [])
-    read_sources = await load_read_source_artifact_ids(db, owner_id, [item.id for item in visible])
-    return [
-        ArtifactDetail(artifact=item, context_artifact_ids=context_ids, read_source_artifact_ids=read_sources.get(item.id, []))
-        for item in visible
+    child_runs_by_id: dict[str, AgentRun] = {}
+    child_items: list[Artifact] = []
+    if include_children and run.parent_run_id is None:
+        child_runs = list(
+            (
+                await db.scalars(
+                    select(AgentRun)
+                    .where(
+                        AgentRun.parent_run_id == run_id,
+                        AgentRun.owner_id == owner_id,
+                        AgentRun.is_deleted == 0,
+                    )
+                    .order_by(AgentRun.create_time, AgentRun.id)
+                )
+            ).all()
+        )
+        child_runs_by_id = {c.id: c for c in child_runs}
+        if child_runs_by_id:
+            child_items = list(
+                (
+                    await db.scalars(
+                        select(Artifact)
+                        .where(
+                            Artifact.run_id.in_(child_runs_by_id),
+                            Artifact.owner_id == owner_id,
+                            Artifact.source == ArtifactOrigin.GENERATED,
+                            Artifact.state == ArtifactState.READY,
+                            Artifact.visibility == ArtifactVisibility.DELIVERABLE,
+                            Artifact.tool_result.is_(None),
+                            Artifact.status == 1,
+                            Artifact.is_deleted == 0,
+                            or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+                        )
+                        .order_by(Artifact.create_time, Artifact.id)
+                    )
+                ).all()
+            )
+
+    all_items = [*items, *child_items]
+    allowed_ids = await filter_accessible_artifacts(db, owner_id, all_items, check_run=False, check_result_source=True, check_validity=False)
+    visible_pairs: list[tuple[Artifact, AgentRun | None]] = [
+        (item, None) for item in items if item.id in allowed_ids
+    ] + [
+        (item, child_runs_by_id.get(item.run_id))
+        for item in child_items
+        if item.id in allowed_ids and item.run_id is not None
     ]
+    if include_children and run.parent_run_id is None:
+        visible_pairs = converge_turn_deliverable_items(run_id, visible_pairs)
+
+    visible_run_ids = sorted({pair[0].run_id for pair in visible_pairs if pair[0].run_id is not None})
+    context_by_run = await load_run_context_artifact_ids(db, owner_id, visible_run_ids)
+    read_sources = await load_read_source_artifact_ids(db, owner_id, [pair[0].id for pair in visible_pairs])
+    agent_names = await resolve_agent_names(
+        db,
+        [pair[1].agent_id for pair in visible_pairs if pair[1] is not None and pair[1].agent_id is not None],
+    )
+    results: list[ArtifactDetail] = []
+    for item, child_run in visible_pairs:
+        producer_name: str | None = None
+        producer_thread_id: str | None = None
+        if child_run is not None:
+            producer_name = (
+                agent_names.get(child_run.agent_id)
+                if child_run.agent_id is not None
+                else (child_run.display_name or "临时子代理")
+            ) or (child_run.display_name or "子代理")
+            producer_thread_id = child_run.thread_id
+        results.append(
+            ArtifactDetail(
+                artifact=item,
+                context_artifact_ids=context_by_run.get(item.run_id, []) if item.run_id else [],
+                read_source_artifact_ids=read_sources.get(item.id, []),
+                producer_name=producer_name,
+                producer_thread_id=producer_thread_id,
+            )
+        )
+    return results
 
 
 async def get_artifact_preview(
@@ -548,6 +631,8 @@ def _serialize_artifact_detail(detail: ArtifactDetail) -> dict[str, Any]:
     if detail.artifact.source == ArtifactOrigin.GENERATED and detail.artifact.run_id is not None:
         data["context_artifact_ids"] = detail.context_artifact_ids
         data["read_source_artifact_ids"] = detail.read_source_artifact_ids
+    data["producer_name"] = detail.producer_name
+    data["producer_thread_id"] = detail.producer_thread_id
     return data
 
 
@@ -639,9 +724,15 @@ async def list_user_artifacts(
     return {"items": serialized, "total": total, "page": page, "page_size": page_size}
 
 
-async def list_run_generated_artifacts(db: AsyncSession, run_id: str, owner_id: int) -> list[dict[str, Any]]:
+async def list_run_generated_artifacts(
+    db: AsyncSession,
+    run_id: str,
+    owner_id: int,
+    *,
+    include_children: bool = False,
+) -> list[dict[str, Any]]:
     try:
-        details = await list_run_artifacts_detail(db, run_id, owner_id)
+        details = await list_run_artifacts_detail(db, run_id, owner_id, include_children=include_children)
     except ArtifactError as exc:
         _raise_http_for_artifact_error(exc)
     return [_serialize_artifact_detail(detail) for detail in details]
@@ -931,6 +1022,8 @@ async def stage_generated_artifact(
     *,
     tool_result: dict[str, Any] | None = None,
     replace_pending: bool = False,
+    visibility: ArtifactVisibility = ArtifactVisibility.DELIVERABLE,
+    source_path: str | None = None,
     settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> Artifact:
@@ -973,6 +1066,8 @@ async def stage_generated_artifact(
             and existing.filename == filename
             and existing.state == target_state
             and existing.tool_result == tool_result
+            and existing.visibility == visibility.value
+            and (source_path is None or existing.source_path == source_path)
         ):
             return existing
         if not can_replace:
@@ -1040,6 +1135,9 @@ async def stage_generated_artifact(
                 current_existing.byte_size = len(data)
                 current_existing.sha256 = digest
                 current_existing.storage_key = key
+                current_existing.visibility = visibility.value
+                if source_path is not None:
+                    current_existing.source_path = source_path
                 current_existing.expires_at = now + timedelta(hours=1)
                 await db.execute(delete(ArtifactSource).where(ArtifactSource.target_artifact_id == current_existing.id))
                 artifact = current_existing
@@ -1063,6 +1161,8 @@ async def stage_generated_artifact(
                     storage_key=key,
                     tool_result=tool_result,
                     source=ArtifactOrigin.GENERATED,
+                    visibility=visibility.value,
+                    source_path=source_path,
                     state=target_state,
                     expires_at=now + (timedelta(days=active.retention_days) if tool_result is not None else timedelta(hours=1)),
                     is_deleted=0,
@@ -1295,13 +1395,212 @@ async def list_pending_filenames_by_runs(db: AsyncSession, owner_id: int, run_id
     return by_run
 
 
+async def sync_pending_workspace_artifacts(
+    sessions: async_sessionmaker[AsyncSession],
+    run_id: str,
+    owner_id: int,
+    lease_token: str,
+    source_path: str,
+    data: bytes,
+    root: Path,
+    *,
+    settings: ArtifactStorageSettings | None = None,
+    redis_enabled: bool = False,
+) -> list[str]:
+    """同轮内修改已暂存为 PENDING 交付物的工作区源文件时，自动刷新暂存快照以消除陈旧交付。"""
+    if not source_path or not data or len(data) > MAX_GENERATED_FILE_BYTES:
+        return []
+    async with sessions() as db:
+        pending = list(
+            (
+                await db.scalars(
+                    select(Artifact).where(
+                        Artifact.run_id == run_id,
+                        Artifact.owner_id == owner_id,
+                        Artifact.source == ArtifactOrigin.GENERATED,
+                        Artifact.state == ArtifactState.PENDING,
+                        Artifact.source_path == source_path,
+                        Artifact.tool_result.is_(None),
+                        Artifact.status == 1,
+                        Artifact.is_deleted == 0,
+                    )
+                )
+            ).all()
+        )
+    if not pending:
+        return []
+    refreshed: list[str] = []
+    for item in pending:
+        try:
+            await stage_generated_artifact(
+                sessions,
+                run_id,
+                owner_id,
+                lease_token,
+                item.filename,
+                data,
+                root,
+                replace_pending=True,
+                visibility=ArtifactVisibility(item.visibility or ArtifactVisibility.DELIVERABLE.value),
+                source_path=source_path,
+                settings=settings,
+                redis_enabled=redis_enabled,
+            )
+            refreshed.append(item.filename)
+        except ArtifactValidationError:
+            continue
+    return refreshed
+
+
+async def list_session_files_overview(
+    db: AsyncSession,
+    session_id: str,
+    owner_id: int,
+) -> list[dict[str, Any]]:
+    """汇总当前会话的全部最新正式交付物（按文件名去重并统计版本数）与上传附件。"""
+    runs = list(
+        (
+            await db.scalars(
+                select(AgentRun)
+                .where(
+                    AgentRun.session_id == session_id,
+                    AgentRun.owner_id == owner_id,
+                    AgentRun.is_deleted == 0,
+                )
+                .order_by(AgentRun.create_time, AgentRun.id)
+            )
+        ).all()
+    )
+    if not runs:
+        return []
+    runs_by_id = {r.id: r for r in runs}
+    run_ids = list(runs_by_id)
+    now = shanghai_now(naive=True)
+
+    generated_rows = list(
+        (
+            await db.scalars(
+                select(Artifact)
+                .where(
+                    Artifact.run_id.in_(run_ids),
+                    Artifact.owner_id == owner_id,
+                    Artifact.source == ArtifactOrigin.GENERATED,
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.visibility == ArtifactVisibility.DELIVERABLE,
+                    Artifact.tool_result.is_(None),
+                    Artifact.status == 1,
+                    Artifact.is_deleted == 0,
+                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+                )
+                .order_by(Artifact.create_time, Artifact.id)
+            )
+        ).all()
+    )
+    allowed_gen_ids = await filter_accessible_artifacts(
+        db,
+        owner_id,
+        generated_rows,
+        check_run=False,
+        check_result_source=True,
+        check_validity=False,
+    )
+    visible_gen = [item for item in generated_rows if item.id in allowed_gen_ids]
+
+    upload_rows = list(
+        (
+            await db.execute(
+                select(Artifact, AgentRun.id.label("run_id"))
+                .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
+                .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
+                .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
+                .where(
+                    AgentRun.id.in_(run_ids),
+                    AgentRun.owner_id == owner_id,
+                    Artifact.owner_id == owner_id,
+                    Artifact.source == ArtifactOrigin.UPLOAD,
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.status == 1,
+                    Artifact.is_deleted == 0,
+                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+                )
+                .order_by(Artifact.create_time.desc(), Artifact.id.desc())
+            )
+        ).all()
+    )
+
+    agent_names = await resolve_agent_names(
+        db,
+        [r.agent_id for r in runs if r.parent_run_id is not None and r.agent_id is not None],
+    )
+
+    # 正式交付物按文件名聚合版本，呈现最新版本
+    gen_by_name: dict[str, list[Artifact]] = {}
+    for item in visible_gen:
+        gen_by_name.setdefault(item.filename, []).append(item)
+    deliverable_entries: list[dict[str, Any]] = []
+    for filename, versions in gen_by_name.items():
+        latest = versions[-1]
+        owner_run = runs_by_id.get(latest.run_id or "")
+        if owner_run is None or owner_run.parent_run_id is None:
+            producer_name = "主控助手"
+            producer_thread_id = None
+        else:
+            producer_name = (
+                agent_names.get(owner_run.agent_id)
+                if owner_run.agent_id is not None
+                else (owner_run.display_name or "临时子代理")
+            ) or (owner_run.display_name or "子代理")
+            producer_thread_id = owner_run.thread_id
+        deliverable_entries.append(
+            {
+                "artifact_id": latest.id,
+                "filename": filename,
+                "media_type": latest.media_type,
+                "byte_size": latest.byte_size,
+                "source": ArtifactOrigin.GENERATED,
+                "visibility": ArtifactVisibility(latest.visibility or ArtifactVisibility.DELIVERABLE.value),
+                "available": True,
+                "run_id": latest.run_id,
+                "producer_name": producer_name,
+                "producer_thread_id": producer_thread_id,
+                "version_count": len(versions),
+                "created_at": latest.create_time,
+            }
+        )
+    deliverable_entries.sort(key=lambda entry: (entry["created_at"], entry["artifact_id"]), reverse=True)
+
+    seen_uploads: set[str] = set()
+    upload_entries: list[dict[str, Any]] = []
+    for art, upload_run_id in upload_rows:
+        if art.id in seen_uploads:
+            continue
+        seen_uploads.add(art.id)
+        upload_entries.append(
+            {
+                "artifact_id": art.id,
+                "filename": art.filename,
+                "media_type": art.media_type,
+                "byte_size": art.byte_size,
+                "source": ArtifactOrigin.UPLOAD,
+                "visibility": ArtifactVisibility.DELIVERABLE,
+                "available": True,
+                "run_id": upload_run_id,
+                "producer_name": "用户上传",
+                "producer_thread_id": None,
+                "version_count": 1,
+                "created_at": art.create_time,
+            }
+        )
+    return [*deliverable_entries, *upload_entries]
+
+
 async def list_ready_deliverables_by_runs(db: AsyncSession, run_ids: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
-    """供 sessions/delegation 汇总子代理已发布交付物（含类型与体积决策元信息）。"""
+    """供 sessions/delegation 汇总子代理已发布交付物（含类型、体积与可见范围元信息）。"""
     if not run_ids:
         return {}
     rows = (
         await db.execute(
-            select(Artifact.run_id, Artifact.id, Artifact.filename, Artifact.media_type, Artifact.byte_size)
+            select(Artifact.run_id, Artifact.id, Artifact.filename, Artifact.media_type, Artifact.byte_size, Artifact.visibility)
             .where(
                 Artifact.run_id.in_(run_ids),
                 Artifact.source == ArtifactOrigin.GENERATED,
@@ -1320,6 +1619,7 @@ async def list_ready_deliverables_by_runs(db: AsyncSession, run_ids: Sequence[st
                     "filename": row.filename,
                     "media_type": row.media_type,
                     "byte_size": int(row.byte_size or 0),
+                    "visibility": row.visibility or ArtifactVisibility.DELIVERABLE.value,
                 }
             )
     return by_run
