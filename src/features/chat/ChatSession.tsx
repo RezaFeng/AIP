@@ -219,18 +219,17 @@ function ChatConversation({
   );
 
   const liveRunning = useRunning(effectiveSessionId);
-  const liveRunId = useLiveRuns((s) =>
-    effectiveSessionId ? s.runs[effectiveSessionId]?.runId : undefined,
+  const liveReply = useLiveRuns((s) =>
+    effectiveSessionId ? s.runs[effectiveSessionId] : undefined,
   );
-  const pendingApproval = useLiveRuns((s) =>
-    effectiveSessionId ? s.runs[effectiveSessionId]?.approval : undefined,
+  const liveSubmitting = useLiveRuns((s) =>
+    Boolean(effectiveSessionId && effectiveSessionId in s.submitting),
   );
-  const liveTaskList = useLiveRuns((s) =>
-    effectiveSessionId ? s.runs[effectiveSessionId]?.taskList : undefined,
-  );
-  const liveSubagents = useLiveRuns((s) =>
-    effectiveSessionId ? s.runs[effectiveSessionId]?.subagents : undefined,
-  );
+  const liveRunId = liveReply?.runId;
+  const pendingApproval = liveReply?.approval;
+  const liveTaskList = liveReply?.taskList;
+  const liveSubagents = liveReply?.subagents;
+  const [cancellingMain, setCancellingMain] = useState(false);
   const activeTaskList = liveTaskList?.items?.length
     ? liveTaskList
     : last?.taskList?.items?.length
@@ -241,6 +240,18 @@ function ChatConversation({
   const mergedSubagents = useMemo(
     () => mergeLiveSubagents(subagentsQuery.data ?? [], liveSubagents ?? []),
     [subagentsQuery.data, liveSubagents],
+  );
+  const isWaitingDelegation = Boolean(
+    liveReply && !terminalStates.has(liveReply.state) && liveReply.interruptKind === 'delegation',
+  );
+  const hasSharedActiveSubagent = mergedSubagents.some(
+    (s) => !terminalStates.has(s.latest_state) && s.workspace_mode === 'shared',
+  );
+  const canContinueWhileDelegating = Boolean(
+    effectiveSession &&
+    !effectiveSession.archived &&
+    isWaitingDelegation &&
+    !hasSharedActiveSubagent,
   );
   const subagentsByThreadId = useMemo(
     () => new Map(mergedSubagents.map((item) => [item.thread_id, item])),
@@ -405,11 +416,30 @@ function ChatConversation({
     [effectiveSession, send],
   );
 
+  const handleCancelMain = useCallback(async () => {
+    if (cancellingMain) return;
+    setCancellingMain(true);
+    try {
+      await cancel();
+    } finally {
+      if (!unmountedRef.current) setCancellingMain(false);
+    }
+  }, [cancel, cancellingMain]);
+
+  const mainCancelAction = useMemo(
+    () =>
+      canContinueWhileDelegating
+        ? { onCancel: () => void handleCancelMain(), cancelling: cancellingMain }
+        : undefined,
+    [canContinueWhileDelegating, cancellingMain, handleCancelMain],
+  );
+
   const runtime = useYPointRuntime({
     sessionId: effectiveSessionId,
     turns: history,
     isLoading: Boolean(effectiveSession) && turns.isPending && !activeDraft,
-    running,
+    running: running && !canContinueWhileDelegating,
+    sendDisabled: Boolean(effectiveSession?.archived) || liveSubmitting,
     modelId: effectiveSession ? effectiveSession.model_id : (draftSelectedModel ?? null),
     mentionedAgentIds,
     skillIds: selectedSkillIds,
@@ -542,11 +572,16 @@ function ChatConversation({
           turnAnchor="bottom"
           autoFocus={isNewChat}
           placeholder={
-            isNewChat
-              ? '描述你想完成的任务，可通过 @AI员工 指定协作专家或 + 添加附件'
-              : '继续提问，可通过 @AI员工 指定协作专家或 + 添加附件'
+            effectiveSession?.archived
+              ? '当前对话已归档，请取消归档后再发送消息'
+              : isNewChat
+                ? '描述你想完成的任务，可通过 @AI员工 指定协作专家或 + 添加附件'
+                : canContinueWhileDelegating
+                  ? '协作成员正在执行，可直接发送消息继续对话…'
+                  : '继续提问，可通过 @AI员工 指定协作专家或 + 添加附件'
           }
           components={THREAD_COMPONENTS}
+          cancelAction={mainCancelAction}
           viewportRef={viewportRef}
           onViewportScroll={trackCurrent}
           overlay={

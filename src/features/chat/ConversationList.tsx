@@ -234,7 +234,8 @@ export function ConversationList() {
 /** 对话图标：回答进行中显示加载圈，等待审批显示提醒，其余显示对话图标。 */
 function ConversationIcon({ sessionId }: { sessionId: string }) {
   const state = useLiveRuns((s) => s.runs[sessionId]?.state);
-  if (state === 'interrupted') {
+  const interruptKind = useLiveRuns((s) => s.runs[sessionId]?.interruptKind);
+  if (state === 'interrupted' && interruptKind !== 'delegation') {
     return (
       <ShieldAlert className="size-4 shrink-0 text-[var(--nw-warning)]" aria-label="等待你的确认" />
     );

@@ -41,9 +41,18 @@ const kindIcons: Record<CallKind, LucideIcon> = {
 };
 
 function phaseLabel(reply: Reply, steps: Step[], callLabel: (name: string) => string) {
-  if (reply.state !== 'running') return runStateLabels[reply.state];
+  const isDelegationWait =
+    reply.interruptKind === 'delegation' &&
+    (reply.state === 'running' || reply.state === 'interrupted');
+  if (reply.state !== 'running' && !isDelegationWait) {
+    if (reply.state === 'interrupted' && reply.interruptKind === 'user_question') {
+      return '等待你的回复';
+    }
+    return runStateLabels[reply.state];
+  }
   const activeSubagent = reply.subagents.find((s) => !terminalStates.has(s.state));
   if (activeSubagent) return `正在协作：${activeSubagent.name}`;
+  if (isDelegationWait) return '等待协作成员执行';
   const call = steps.findLast((s) => s.kind === 'call' && s.call.status === 'running');
   if (call?.kind === 'call') return `正在调用${callLabel(call.call.name)}`;
   return answerOf(reply) ? '正在回答' : runStateLabels.running;

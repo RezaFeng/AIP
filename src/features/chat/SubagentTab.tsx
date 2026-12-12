@@ -357,8 +357,16 @@ export function SubagentTab({
   const canSteer = Boolean(activeRunId && activeState !== 'cancel_requested');
   const workspaceMode =
     detail?.workspace_mode ?? liveSubagent?.workspaceMode ?? summary?.workspace_mode ?? 'shared';
+  const summaryExecMode = summary?.execution_mode;
   const executionMode =
-    detail?.execution_mode ?? liveSubagent?.executionMode ?? summary?.execution_mode ?? 'sync';
+    summaryExecMode === 'background'
+      ? 'background'
+      : (detail?.execution_mode ?? liveSubagent?.executionMode ?? summaryExecMode ?? 'sync');
+  useEffect(() => {
+    if (summaryExecMode === 'background' && detail && detail.execution_mode !== 'background') {
+      void cache.refreshSubagentDetail(sessionId, threadId);
+    }
+  }, [cache, detail, sessionId, summaryExecMode, threadId]);
   const isSharedWorkspace = workspaceMode === 'shared';
   const effectiveMainActive = mainRunActive || Boolean(detail?.main_run_active);
   const blockedByMain = effectiveMainActive && isSharedWorkspace;

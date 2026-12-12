@@ -519,6 +519,7 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
         return {
           ...next,
           state,
+          interruptKind: state === 'interrupted' ? next.interruptKind : null,
           approval: state === 'interrupted' ? next.approval : undefined,
         };
       }
@@ -577,8 +578,13 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
       const outcome = event.outcome;
       if (outcome?.type === 'interrupt') {
         if (isDelegationInterruptEvent(event)) {
-          // 子代理委派挂起由系统自动唤醒，保持运行中展示，不弹审批卡片
-          return { ...next, state: 'running', interruptKind: 'delegation', approval: undefined };
+          // 子代理委派挂起由系统自动唤醒，与服务端权威态保持一致为 interrupted(delegation)，不弹审批卡片
+          return {
+            ...next,
+            state: 'interrupted',
+            interruptKind: 'delegation',
+            approval: undefined,
+          };
         }
         const [interrupt] = outcome.interrupts;
         const meta = (interrupt.metadata ?? {}) as {
