@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from cryptography.fernet import Fernet
-from langchain_core.tools import ToolException
+from pydantic_ai import ModelRetry
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -18,7 +18,7 @@ from app.core.enums.automation import (
     AutomationPauseReason,
     AutomationState,
 )
-from app.core.enums.run import InterruptKind, RunState
+from app.core.enums.run import InterruptKind, RunExecutionMode, RunState, RunTriggerSource
 from app.core.settings import AppSettings, AutomationSettings
 from app.models.session import AgentSession
 from app.models.automation import Automation, AutomationDispatch
@@ -36,10 +36,44 @@ from app.services.automations.tool_source import AutomationToolSource
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import claim_run, complete_run, fail_run, request_cancel, transition_run_state
 import app.services.runs.lifecycle as runs_lifecycle
-from app.services.sessions.delegation import _create_adhoc_subagent_run
-from app.services.tools.builtin.ask_user import AskUserToolSource
+from app.services.sessions.delegation import _spawn_child_run
+from app.services.tools.assembly import _NativeAskUserToolSource
 from app.services.tools.registry import ToolContext, ToolSourceContext
+from tests.support.models import invoke_tool
 from tests.support.v2 import v2_test_env
+
+
+async def _spawn_test_adhoc_child(
+    db,
+    *,
+    parent: AgentRun,
+    actor_id: int,
+    role: str,
+    system_prompt: str,
+    text: str,
+    request_key: str,
+    workspace_mode: str = "readonly",
+) -> AgentRun:
+    return await _spawn_child_run(
+        db,
+        parent=parent,
+        actor_id=actor_id,
+        text_input=text,
+        request_key=request_key,
+        display_name=role,
+        workspace_mode=workspace_mode,
+        trigger_source=RunTriggerSource.DELEGATION.value,
+        execution_mode=RunExecutionMode.SYNC.value,
+        thread_id=None,
+        artifacts=[],
+        context_ids=set(),
+        require_mcp_approval=None,
+        mcp_settings=None,
+        run_settings=None,
+        source_run=parent,
+        adhoc_prompt=system_prompt,
+        adhoc_caps=[],
+    )
 
 
 @pytest.mark.anyio
@@ -321,7 +355,7 @@ async def test_headless_tool_boundaries_ask_user_stripped_and_anti_recursion(tmp
             model = await db.get(ModelCatalog, 1)
             assert model is not None
             ctx = ToolSourceContext(sessions=env.sessions, model=model)
-            ask_src = AskUserToolSource()
+            ask_src = _NativeAskUserToolSource()
             auto_src = AutomationToolSource()
 
             interactive_root_run = AgentRun(id="run-root", owner_id=2, thread_id="t1", state=RunState.RUNNING)
@@ -468,27 +502,37 @@ async def test_chat_tool_create_webhook_hides_secret_and_wraps_errors(tmp_path: 
             specs = await AutomationToolSource().specs(db, root_run, context=ToolSourceContext(sessions=env.sessions, model=model))
             create_spec = next(spec for spec in specs if spec.name == "create_automation")
 
-        tool = create_spec.factory(ToolContext(sessions=env.sessions, run_id="run-chat-1", owner_id=2, lease_token="lease"))
+        tool_ctx = ToolContext(sessions=env.sessions, run_id="run-chat-1", owner_id=2, lease_token="lease")
+        tool = create_spec.factory(tool_ctx)
 
         # 1. 创建 Webhook 自动化：返回值绝不含明文密钥
-        raw_out = await tool.coroutine(
-            name="对话建 Webhook",
-            prompt="处理外部告警",
-            trigger_type="webhook",
-            trigger_config={"auth_mode": "bearer_token"},
+        raw_out = await invoke_tool(
+            tool,
+            tool_ctx,
+            {
+                "name": "对话建 Webhook",
+                "prompt": "处理外部告警",
+                "trigger_type": "webhook",
+                "trigger_config": {"auth_mode": "bearer_token"},
+            },
         )
+        assert isinstance(raw_out, str)
         parsed = json.loads(raw_out)
         assert "webhook_secret" not in parsed
         assert "ypwh_" not in raw_out
         assert "webhook_notice" in parsed
 
-        # 2. 非法高频 Cron 转为 ToolException 供模型自愈
-        with pytest.raises(ToolException, match="间隔不能小于"):
-            await tool.coroutine(
-                name="非法高频",
-                prompt="test",
-                trigger_type="cron",
-                trigger_config={"expression": "* * * * *"},
+        # 2. 非法高频 Cron 转为 ModelRetry 供模型自愈
+        with pytest.raises(ModelRetry, match="间隔不能小于"):
+            await invoke_tool(
+                tool,
+                tool_ctx,
+                {
+                    "name": "非法高频",
+                    "prompt": "test",
+                    "trigger_type": "cron",
+                    "trigger_config": {"expression": "* * * * *"},
+                },
             )
 
 
@@ -524,7 +568,7 @@ async def test_once_manual_run_preserves_schedule_delegation_governance_and_dedu
             # 1a. 委派子代理必须继承 automation_id 与 automation_approval_policy，且裁剪 ask_user
             model = await db.get(ModelCatalog, 1)
             assert model is not None
-            child_run = await _create_adhoc_subagent_run(
+            child_run = await _spawn_test_adhoc_child(
                 db,
                 parent=claimed,
                 actor_id=2,
@@ -533,13 +577,10 @@ async def test_once_manual_run_preserves_schedule_delegation_governance_and_dedu
                 text="调研资料",
                 request_key="child-auto-1",
                 workspace_mode="readonly",
-                enable_code_execution=False,
-                artifacts=[],
-                context_ids=[],
             )
             assert child_run.automation_id == auto_id
             assert child_run.automation_approval_policy == AutomationApprovalPolicy.WAIT_APPROVAL.value
-            assert len(await AskUserToolSource().specs(db, child_run, context=ToolSourceContext(sessions=env.sessions, model=model))) == 0
+            assert len(await _NativeAskUserToolSource().specs(db, child_run, context=ToolSourceContext(sessions=env.sessions, model=model))) == 0
 
             # 1b. DELEGATION 中断不误标为 WAITING_APPROVAL
             await persist_interrupt(
@@ -570,7 +611,7 @@ async def test_once_manual_run_preserves_schedule_delegation_governance_and_dedu
                 "lease-approval",
                 "cp-app-1",
                 InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"name": "send_email", "args": {}}]},
+                {"actions": [{"call_id": "call-send-email-1", "name": "send_email"}]},
             )
         summary_resp = await env.client.get("/api/v2/automations/inbox/summary", headers=headers)
         assert summary_resp.status_code == 200
@@ -738,7 +779,7 @@ async def test_subagent_runs_do_not_consume_automation_concurrency_limit(
             claimed = await claim_run(db, root_run_id)
             assert claimed is not None
             for idx in range(3):
-                await _create_adhoc_subagent_run(
+                await _spawn_test_adhoc_child(
                     db,
                     parent=claimed,
                     actor_id=2,
@@ -747,9 +788,6 @@ async def test_subagent_runs_do_not_consume_automation_concurrency_limit(
                     text=f"调研-{idx}",
                     request_key=f"conc-child-{idx}",
                     workspace_mode="readonly",
-                    enable_code_execution=False,
-                    artifacts=[],
-                    context_ids=[],
                 )
 
         async with env.sessions() as db:
@@ -800,7 +838,7 @@ async def test_subagent_approval_inbox_targeting_and_immediate_reconcile(tmp_pat
         async with env.sessions.begin() as db:
             root = await claim_run(db, root_run_id)
             assert root is not None and root.lease_token
-            child1 = await _create_adhoc_subagent_run(
+            child1 = await _spawn_test_adhoc_child(
                 db,
                 parent=root,
                 actor_id=2,
@@ -809,11 +847,8 @@ async def test_subagent_approval_inbox_targeting_and_immediate_reconcile(tmp_pat
                 text="任务1",
                 request_key="sub-app-child-1",
                 workspace_mode="readonly",
-                enable_code_execution=False,
-                artifacts=[],
-                context_ids=[],
             )
-            child2 = await _create_adhoc_subagent_run(
+            child2 = await _spawn_test_adhoc_child(
                 db,
                 parent=root,
                 actor_id=2,
@@ -822,9 +857,6 @@ async def test_subagent_approval_inbox_targeting_and_immediate_reconcile(tmp_pat
                 text="任务2",
                 request_key="sub-app-child-2",
                 workspace_mode="readonly",
-                enable_code_execution=False,
-                artifacts=[],
-                context_ids=[],
             )
             await persist_interrupt(
                 db,
@@ -843,7 +875,7 @@ async def test_subagent_approval_inbox_targeting_and_immediate_reconcile(tmp_pat
                 c1.lease_token,
                 "cp-c1",
                 InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"action_id": "a1", "name": "send_email", "args": {}}]},
+                {"actions": [{"call_id": "call-a1", "name": "send_email"}]},
             )
             int2 = await persist_interrupt(
                 db,
@@ -851,7 +883,7 @@ async def test_subagent_approval_inbox_targeting_and_immediate_reconcile(tmp_pat
                 c2.lease_token,
                 "cp-c2",
                 InterruptKind.TOOL_APPROVAL,
-                {"actions": [{"action_id": "a2", "name": "post_slack", "args": {}}]},
+                {"actions": [{"call_id": "call-a2", "name": "post_slack"}]},
             )
             child1_id, child2_id = c1.id, c2.id
             int1_id, int2_id = int1.id, int2.id
@@ -868,11 +900,16 @@ async def test_subagent_approval_inbox_targeting_and_immediate_reconcile(tmp_pat
         assert history_resp.status_code == 200
         assert history_resp.json()["items"][0]["pending_interrupt_run_id"] == child1_id
 
-        # 2. 批准 child1 -> 因 child2 仍待批，dispatch 维持 waiting_approval 且目标自动切到 child2
+        # 2. 按 call_id 批准 child1 -> 因 child2 仍待批，dispatch 维持 waiting_approval 且目标自动切到 child2
         res1 = await env.client.post(
             f"/api/v2/runs/{child1_id}/interrupts/{int1_id}/resolve",
             headers=headers,
-            json={"kind": "tool_approval", "decision": "approve", "scope": "once"},
+            json={
+                "kind": "tool_approval",
+                "decision": "resolve",
+                "decisions": [{"call_id": "call-a1", "decision": "approve"}],
+                "scope": "once",
+            },
         )
         assert res1.status_code == 200, res1.text
 

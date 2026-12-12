@@ -8,6 +8,7 @@ app/models/skill.py 严格私有于 app/services/skills/；agents、sessions、w
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import delete, or_, select, tuple_, update
@@ -337,6 +338,20 @@ async def snapshot_run_skills(
     )
 
 
+async def copy_run_skills(db: AsyncSession, source_run_id: str, target_run_id: str) -> int:
+    """将源运行已固定的 RunSkill 版本快照完整复制到子运行（初始未激活，按需加载）。"""
+    rows = list((await db.scalars(select(RunSkill).where(RunSkill.run_id == source_run_id, RunSkill.is_deleted == 0))).all())
+    if not rows:
+        return 0
+    db.add_all(
+        [
+            RunSkill(run_id=target_run_id, skill_id=row.skill_id, skill_version=row.skill_version, activated=False, is_deleted=0, status=1)
+            for row in rows
+        ]
+    )
+    return len(rows)
+
+
 async def load_run_mounted_summaries(db: AsyncSession, run_id: str, owner_id: int) -> list[MountedSkillSummary]:
     """L1 极速发现查询：单条标量 OUTER JOIN 仅拉取元数据列，零正文、零 YAML 解析、零存储 IO。"""
     rows = (
@@ -605,17 +620,59 @@ async def activate_run_skill(db: AsyncSession, run_id: str, skill_id: int, skill
         return True
 
 
-async def can_access_skill_result_source(db: AsyncSession, owner_id: int, skill_id: Any) -> bool:
-    """供 artifacts 域注册回调使用的实时 Skill 授权检查，避免 artifacts 导入 Skill 模型。"""
-    if type(skill_id) is not int:
-        return False
-    skill = await db.get(Skill, skill_id, populate_existing=True)
-    return (
-        skill is not None
-        and skill.is_deleted == 0
-        and skill.enabled
-        and (skill.owner_id == owner_id or skill.visibility == Visibility.PUBLIC)
-    )
+async def _load_run_mounted_skill_rows(
+    db: AsyncSession,
+    run_id: str,
+    owner_id: int,
+) -> list[tuple[Skill, SkillVersion]]:
+    rows = (
+        await db.execute(
+            select(Skill, SkillVersion)
+            .join(RunSkill, RunSkill.skill_id == Skill.id)
+            .join(
+                SkillVersion,
+                (SkillVersion.skill_id == RunSkill.skill_id) & (SkillVersion.version == RunSkill.skill_version),
+            )
+            .where(
+                RunSkill.run_id == run_id,
+                Skill.is_deleted == 0,
+                Skill.enabled.is_(True),
+                Skill.current_version >= 1,
+                or_(Skill.owner_id == owner_id, Skill.visibility == Visibility.PUBLIC),
+            )
+            .order_by(RunSkill.id)
+        )
+    ).all()
+    unique: list[tuple[Skill, SkillVersion]] = []
+    seen_names: set[str] = set()
+    for skill, version in rows:
+        if skill.name in seen_names:
+            continue
+        seen_names.add(skill.name)
+        unique.append((skill, version))
+    return unique
+
+
+async def load_run_mounted_skill_dirs(
+    db: AsyncSession,
+    run_id: str,
+    owner_id: int,
+    *,
+    settings: AppSettings | None = None,
+) -> dict[str, Path]:
+    """为无沙箱运行水合本轮已挂载 Skill 的只读本地缓存目录映射 {skill_name: package_dir}。"""
+    active_settings = settings if settings is not None else AppSettings()
+    rows = await _load_run_mounted_skill_rows(db, run_id, owner_id)
+    result: dict[str, Path] = {}
+    for skill, version in rows:
+        result[skill.name] = await ensure_version_package_dir(
+            db,
+            skill.owner_id,
+            version,
+            sandbox_storage_dir=active_settings.code_sandbox.storage_dir,
+            artifact_settings=active_settings.artifact,
+        )
+    return result
 
 
 async def load_sandbox_skill_manifest(
@@ -624,39 +681,17 @@ async def load_sandbox_skill_manifest(
     owner_id: int,
     settings: AppSettings | None = None,
 ) -> list[SandboxSkillFileSpec]:
-    """L3 按激活懒水合清单：单条三表 JOIN 仅拉取本轮已通过 load_skill 激活且仍有效的 Skill。
+    """L3 只读水合清单：单条三表 JOIN 拉取本轮全部已挂载且仍有效的 Skill，供原生 pydantic_ai_harness.Skills 扫描发现与沙箱脚本执行。
 
     仅返回轻量 SHA-256 描述符（相对 /skills 根目录），沙箱命中缓存时 0 磁盘/S3 读取；
     冷未命中并发读取由 ensure_version_package_dir 进程内单飞锁合并为最多 1 次 ZIP 拉取与解压。
     """
     active_settings = settings if settings is not None else AppSettings()
     async with sessions() as db:
-        rows = (
-            await db.execute(
-                select(Skill, SkillVersion)
-                .join(RunSkill, RunSkill.skill_id == Skill.id)
-                .join(
-                    SkillVersion,
-                    (SkillVersion.skill_id == RunSkill.skill_id) & (SkillVersion.version == RunSkill.skill_version),
-                )
-                .where(
-                    RunSkill.run_id == run_id,
-                    RunSkill.activated.is_(True),
-                    Skill.is_deleted == 0,
-                    Skill.enabled.is_(True),
-                    Skill.current_version >= 1,
-                    or_(Skill.owner_id == owner_id, Skill.visibility == Visibility.PUBLIC),
-                )
-                .order_by(RunSkill.id)
-            )
-        ).all()
+        rows = await _load_run_mounted_skill_rows(db, run_id, owner_id)
 
     specs: list[SandboxSkillFileSpec] = []
-    seen_names: set[str] = set()
     for skill, version in rows:
-        if skill.name in seen_names:
-            continue
-        seen_names.add(skill.name)
         for entry in version.manifest or ():
             if not isinstance(entry, dict) or not entry.get("path"):
                 continue
@@ -674,7 +709,7 @@ async def load_sandbox_skill_manifest(
                         fetch_db,
                         _owner_id,
                         _version,
-                        sandbox_storage_dir=active_settings.script_sandbox.storage_dir,
+                        sandbox_storage_dir=active_settings.code_sandbox.storage_dir,
                         artifact_settings=active_settings.artifact,
                     )
                 return await asyncio.to_thread(read_cached_file_bytes, pkg_dir, _rel)

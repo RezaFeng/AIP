@@ -1,129 +1,101 @@
 <p align="center">
-  <img src="web/public/brand-icon.png" alt="Y-Point 标识" width="80" height="80" />
+  <img src="docs/logos.png" alt="Y-Point 标识" width="80" height="80" />
 </p>
 
 # Y-Point
 
-**可自行部署的 AI Agent 运行平台，覆盖 Agent 配置、调试与多方协作。**
+**可自行部署的纯后端 AI Agent 运行平台（API + 独立 Worker），基于 Pydantic AI 2.81.0 与 `pydantic-ai-harness` 0.81.0 构建。**
 
-Y-Point 提供 React 工作台和 FastAPI 服务端。开发者可在 Agent Studio 配置模型、Skill、Tool 和运行预算，在 Playground 调试多轮会话与工具调用，将可重复的任务发布为 Workflow。独立 Worker 执行任务，浏览器通过 AG-UI 1.0 和 SSE 展示公开执行过程、恢复会话及处理审批。
+Y-Point 聚焦企业内网与私有云场景下的 Agent 编排、多轮对话持久化、多 Worker 子代理委派、安全沙箱执行与无人值守自动化调度。独立前端工作台维护在外部仓库 **`nashu-aip`**（消费 V2 原生 HTTP/SSE 与 `@ag-ui/core` 1.0 事件流）；后端内置 FastAPI Swagger UI（`/docs`），开箱即可调试与对接。
 
-[快速开始](#快速开始) · [文档](docs/README.md) · [部署手册](docs/deployment-guide.md) · [参与贡献](CONTRIBUTING.md) · [MIT 许可证](LICENSE)
+[快速开始](#快速开始) · [文档总览](docs/README.md) · [部署手册](docs/deployment-guide.md) · [参与贡献](CONTRIBUTING.md) · [MIT 许可证](LICENSE)
 
 ## 核心能力
 
 | 能力 | 说明 |
 | --- | --- |
-| 多模型接入 | 支持 OpenAI、兼容 OpenAI 协议的服务、Anthropic、Ollama、Azure OpenAI、Gemini 和 Bedrock，提供模型发现与能力验证。 |
-| Agent Studio 与 Playground | Agent 目录默认显示卡片，支持表格视图和指定用户共享。Studio 分区管理提示词、模型、工具和预算。Playground 可选择本人或获共享的 Agent，进入会话查看流式响应、审批、执行阶段和文件。会话可切换模型。 |
-| 工作区对话 | 支持自动匹配、指定 Agent 和多方协作。自动匹配可回退到普通模型对话。多方任务可交接已授权的前序答复和文件，并查看带来源的汇总或各成员交付。 |
-| Workflow | 手动配置 1～20 个串行 Agent 步骤，保存草稿并发布。运行时固定发布版本，按请求 ID 防止重复派发，并在工作区对话中查看步骤与交付。 |
-| Skill 文件包与脚本 | 管理可版本固定的 `SKILL.md` 文件包、参考资料、受管脚本与静态资产；激活后的技能资产按需只读挂载至沙箱 `/skills/<skill_name>/`。 |
-| Tool 与 MCP | 运行沙箱中的 Python/Bash Tool，或接入远端 Streamable HTTP MCP 服务。支持按连接授权工具子集、固定版本、调用预检、审批、按需加载工具 Schema 和大结果私有留存。 |
-| 文件交付 | 会话支持上传附件、授权读取历史文件、预览和下载生成产物。 |
+| 原生多模型网关 | 基于 `GatewayModel` 委托 Pydantic AI 原生 `OpenAIChatModel` / `OpenAIResponsesModel` 与 `OpenAIEmbeddingModel`（并支持 Rerank），内置 `DistributedConcurrencyLimiter` 跨实例限流、半开熔断与备选模型故障转移；提供轻量连通性探活与模型目录直接能力配置。 |
+| Agent 与多轮会话 | 严格创建者隔离的 Agent 配置与系统默认助手；基于 `Agent.iter()` 与单库 ACID `RunStepSnapshot`（`yp_run_step_snapshot`）实现多轮持久化、会话内模型切换、步骤级分叉（`/steps/{step_id}/fork`）与原生上下文分级压缩（`TieredCompaction` + `ClampOversizedMessages` + `DetectLoops`）。 |
+| 多 Worker 子代理委派 | 一等公民子代理协作（专职 Agent 与继承父能力的临时子代理），支持同步/后台异步派发（`background=True`）、多轮追问复用线程与级联取消；超过 16,000 字符的子代理交付自动无损持久化为正式产物。 |
+| 沙箱工作区与技能包 | 基于原生 `pydantic_ai.workspaces`（`AuthorityWorkspace` / `ReadOnlyWorkspace`）与 `pydantic_ai_harness`（`FileSystem`、`Shell`、`Skills`、`AskUser`、`Planning`、`ToolOutputLimits`），支持本地 `bwrap` 与独立 OpenSandbox 双模驱动；`/workspace/output/` 下的最终成果自动发布为可下载交付物。 |
+| MCP 与审批治理 | 基于原生 `pydantic_ai.mcp.MCPToolset` 接入远端 Streamable HTTP MCP 服务；写操作审批与人工提问统一落库 `RunInterrupt`，支持会话级/自动化常驻放行与撤销。 |
+| 无人值守自动化 | 复用集群选主 Worker 调度 `once` / `cron` / `interval` / `webhook` 四类触发器，提供站内收件箱、连续失败熔断与无头审批策略（`wait_approval` / `deny_unapproved` / `auto_approve`）。 |
+| 原生 OTLP 遥测 | 通过 `app/core/telemetry.py` 直连 Pydantic AI 原生 OpenTelemetry 追踪（`OTEL_EXPORTER_OTLP_ENDPOINT`），可选一键拉起离线 Arize Phoenix（`--profile observability`）在本地 `:6006` 观察全链路 Trace。 |
 
-功能与使用边界见 [架构与业务概览](docs/architecture.md) 和 [会话与运行](docs/runs-and-sessions.md)。
+架构与业务边界详见 [架构与核心业务](docs/architecture.md) 和 [Run、会话与实时恢复](docs/runs-and-sessions.md)。
 
 ## 快速开始
 
-推荐先使用 Docker 在自己控制的本机运行，以下命令包含 Python/Bash Tool 与 Skill 受管脚本所需的沙箱。需要已启动的 Docker Engine/Desktop、Docker Compose 插件 v2.24+、Python 3.12+；`local` 模式在宿主机增量构建前端 `web/dist`（需要 Node.js/npm），`staging`/`production` 全部在镜像内构建，无需宿主机安装 Node/Python 依赖。
+需要已安装的 Docker Engine / Docker Desktop 与 Docker Compose 插件（v2.24+），所有配置收敛在仓库根目录单一 `.env` 文件与 `docker/` 目录：
 
 ```bash
-git clone https://github.com/ExileLine/y-point.git
-cd y-point
-
-# 首次部署：构建应用和脚本沙箱镜像、启动服务，并交互创建首位管理员。
-python3 -m ypoint_cli deploy --sandbox --create-admin admin
+cp .env.example .env
+docker compose -f docker/docker-compose.yml up -d
 ```
 
-项目提供三种等价的命令入口，按宿主机环境选择其中一种即可：
+> 容器启动预检（`docker/preflight.py`）要求 `.env` 中设置 `ENV=production`（或 `staging`）、`DEBUG=False`，以及至少 32 字符的 `SECRET_KEY`、有效的 Fernet `CREDENTIAL_ENCRYPTION_KEY` 与非默认的 S3 对象存储凭据（禁止在生产保留示例值 `rustfsadmin`），并在首次启动时自动创建配置的 S3 存储桶。密钥生成与生产参数核对见 [部署手册](docs/deployment-guide.md)。
 
-| 环境 | 首次部署命令 | 使用条件 |
-| --- | --- | --- |
-| 仅使用 Docker 部署 | `python3 -m ypoint_cli deploy --sandbox --create-admin admin` | 在源码根目录运行，只需 Python 标准库，无需安装应用依赖。 |
-| 使用 uv 的开发环境 | `uv run yp deploy --sandbox --create-admin admin` | 在源码根目录运行，`uv run` 使用项目虚拟环境，可能先同步应用依赖；开发环境可先执行 `uv sync --locked`。 |
-| 已激活项目虚拟环境 | `yp deploy --sandbox --create-admin admin` | 已执行 `uv sync --locked` 安装项目，并激活虚拟环境，例如 `source .venv/bin/activate`。 |
-
-三种入口调用同一套 CLI 实现，后续的子命令与参数一致。例如，显式使用 HTTP 部署可执行 `uv run yp deploy --sandbox --http`，也可换用 `yp deploy --sandbox --http` 或 `python3 -m ypoint_cli deploy --sandbox --http`。
-
-**`--sandbox` 是代码执行与脚本工具沙箱运行的必要参数**：它启动独立 OpenSandbox 控制面服务并构建沙箱镜像，用于代码执行、脚本依赖准备、试运行及正式执行；只部署纯聊天时可省略，Python/Bash Tool 与 Skill 受管脚本将不可用。详细架构与部署边界见[沙箱部署说明](docs/deployment-guide.md#可选本机脚本沙箱)。
-
-启动后打开 **http://127.0.0.1:18080**，使用刚创建的管理员账号登录。密码在终端中输入，不作为命令参数传递。新部署默认 HTTP，不需要证书；已有部署保留原协议和配置。
-
-首次登录后：
-
-1. 在模型管理中创建供应商连接，录入或发现模型，并验证所需能力。
-2. 在 Agent Studio 创建 Agent，选择可用模型，按需关联 Skill、Tool 或 MCP 连接。
-3. 在 Playground 选择 Agent 并创建会话，发送消息或上传资料。
-4. 在工作区对话尝试自动匹配或多方协作。需要重复执行固定分工时，从 Workflow 目录创建、发布并运行。
-
-后续更新使用相同入口运行 `deploy --sandbox`，已有管理员无需重复创建。`local` 环境默认挂载宿主机源码与 `web/dist`，仅在 `uv.lock`/`pyproject.toml`/`Dockerfile` 或沙箱依赖变化时才重新构建对应镜像；日常仅改后端代码可直接 `yp compose --sandbox -- restart api worker` 秒级重启，仅改前端代码直接 `npm --prefix web run build` 立即生效，机制说明见 [本机热挂载与按需构建](docs/deployment.md#本机热挂载与按需构建local)。例如，uv 环境执行：
+服务健康后初始化首位管理员账号（仅首次部署执行）：
 
 ```bash
-uv run yp deploy --sandbox
+docker compose -f docker/docker-compose.yml exec api python -m app.ops create-admin admin
 ```
 
-纯 Docker 宿主机使用 `python3 -m ypoint_cli deploy --sandbox`；已激活项目虚拟环境时可使用 `yp deploy --sandbox`。**沙箱开关不会自动记住，后续部署继续带 `--sandbox`；遗漏会按基础配置重建服务并移除脚本执行所需的 Docker 接入。** 如果之前已省略它部署，现在重新运行带 `--sandbox` 的命令即可补开，无需再次创建管理员；请在无运行中任务时更新。首次构建需要访问基础镜像和依赖源；实际模型使用需要可访问的供应商或本地模型服务。
+默认 API 监听 `http://127.0.0.1:18080`（健康探针 `/health/live`、`/health/ready`，开启 `DOCS_ENABLE=True` 时可访问 `/docs`）；默认配套启动的 RustFS 对象存储监听 `127.0.0.1:9000`（S3 API）与 `127.0.0.1:9001`（Web 控制台），也可在 `.env` 直接切换为企业外部 Ceph RGW / OBS / OSS 等 S3 兼容存储。
 
-| 使用场景 | 入口 |
-| --- | --- |
-| 内网服务器部署、对外端口和可选 HTTPS | [部署手册](docs/deployment-guide.md) |
-| 启用本机脚本沙箱 | [沙箱部署说明](docs/deployment-guide.md#可选本机脚本沙箱) |
-| 修改代码并启动开发服务 | [本地开发](docs/local-development.md) |
-| 手动部署并理解 Dockerfile / Compose | [部署步骤](docs/deployment-guide.md#3-手动部署理解一键脚本执行的步骤) · [逐步讲解](docs/deployment-walkthrough.md) |
-
-`deploy --sandbox` 在服务健康后默认清理无引用的历史沙箱标签，保留当前镜像和所有明确的历史版本引用；构建失败或引用核对未通过时不删除。自动清理失败只提示，不改变已成功的部署；追加 `--prune-sandbox-images` 可要求清理失败返回非零退出码，追加 `--no-prune-sandbox-images` 可关闭清理。单独检查使用 `python3 -m ypoint_cli sandbox-images`，确认后追加 `--apply`；三种入口 `python3 -m ypoint_cli`、`uv run yp`、`yp` 的参数一致。未记录镜像且已禁止执行的旧版本会单独提示，不再阻止无引用镜像回收。适用范围见 [沙箱镜像清理](docs/cli.md#沙箱镜像引用预览与清理)。
-
-## 本地开发
-
-修改代码并启动开发服务时，先按 [本地开发指南](docs/local-development.md) 完成 Python/前端依赖安装、私有配置、数据库迁移及管理员初始化，再在项目根目录运行：
+### 可选 Compose 扩展
 
 ```bash
-uv run yp dev
+# 1. 启用独立 OpenSandbox 容器沙箱（先构建唯一代码沙箱镜像）
+docker build -f docker/Dockerfile.code-sandbox -t y-point-code-sandbox:1 .
+docker compose -f docker/docker-compose.yml --profile sandbox up -d
+
+# 2. 启用离线 Arize Phoenix OTLP 遥测看板（http://127.0.0.1:6006）
+#    需在 .env 中设置 OTEL_EXPORTER_OTLP_ENDPOINT=http://phoenix:6006/v1/traces
+docker compose -f docker/docker-compose.yml --profile observability up -d
+
+# 3. 本地源码热挂载容器开发（跳过完整业务镜像重复构建）
+docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
 ```
 
-已激活项目虚拟环境时也可运行 `yp dev`；模块入口为 `python3 -m ypoint_cli dev`。开发模式需要 uv、应用依赖、Node.js 和前端依赖。该命令统一启动 API、worker 和 Web，按 `Ctrl+C` 停止三项服务；默认 API 端口为 `7769`，Web 从 `5173` 起选择可用端口，以终端输出为准。
+### 本地后端开发（配套 RustFS 对象存储）
 
-## 命令帮助
-
-`yp -h` 查看命令总览；各子命令的参数需分别查看。已安装项目并激活虚拟环境时，可直接执行：
+需要 Python 3.12+ 与 `uv`。所有产物与沙箱休眠快照统一写入 S3 对象存储（无本地磁盘模式）；先通过 Compose 拉起基础依赖（含 RustFS，本地测试仅需 `rustfs` 时也可按需精简），再准备 `.env`、完成迁移并在两个终端分别启动 API 与独立 Worker：
 
 ```bash
-yp -h                    # 命令总览与公共参数
-yp dev -h                # 本地开发服务启动帮助
-yp deploy -h             # 一键部署参数，包括沙箱镜像清理选项
-yp init -h               # 私有部署配置初始化参数
-yp compose -h            # Compose 包装入口的参数与转发方式
-yp sandbox-images -h    # 沙箱镜像引用预览与安全清理
-yp verify-deployment -h  # 已有部署的检查参数
+docker compose -f docker/docker-compose.yml up -d db redis rustfs
+uv sync --locked --group dev
+uv run alembic upgrade head
+uv run python -m app.ops create-admin admin
+
+# 终端 1：API 服务（默认热重载端口 7769）
+uv run uvicorn app.main:app --host 0.0.0.0 --port 7769 --reload
+
+# 终端 2：独立 Worker 执行器
+uv run python -m app.worker
 ```
 
-所有帮助命令中的 `-h` 均可写为 `--help`。uv 环境使用 `uv run yp <子命令> -h`；纯 Docker 宿主机在源码根目录使用 `python3 -m ypoint_cli <子命令> -h`，例如 `uv run yp deploy -h` 或 `python3 -m ypoint_cli deploy -h`。查看帮助不会启动服务、执行部署或清理镜像。
-
-三种入口的完整帮助对照见 [查看命令帮助](docs/cli.md#查看命令帮助)；参数含义及 `pyproject.toml` 配置解释见 [统一命令行与项目配置](docs/cli.md)。
+详细步骤见 [本地开发](docs/local-development.md)。
 
 ## 系统架构
 
 ```mermaid
 flowchart LR
-    Browser["React 工作台"] <-->|HTTP / SSE| Web["Nginx 或 Vite 开发代理"]
-    Web <--> API["FastAPI · 认证、资源、AG-UI 与运行查询"]
-    API <--> DB[("业务数据库 · 队列、会话、Workflow、Run 与事件")]
-    Worker["独立 Worker · 领取任务、执行 Agent、构建索引"] <--> DB
-    Worker --> Models["模型供应商 / 本地模型"]
-    Worker --> Tools["Tool 沙箱 / MCP / Skill"]
-    Worker <--> Checkpoints[("LangGraph 检查点")]
-    API --> Files[("私有文件存储")]
-    Worker --> Files
-    API -.-> Redis[("Redis · 可选缓存基础设施")]
+    Client["外部前端 nashu-aip / API 客户端"] <-->|"HTTP / V2 SSE (AG-UI 1.0)"| API["FastAPI · 鉴权、资源、SSE 流与运行控制"]
+    API <--> DB[("业务数据库 · PostgreSQL / SQLite\n队列、会话、Run、RunStepSnapshot 与事件")]
+    Worker["独立 Worker · 队列认领、Agent.iter() 执行与自动化调度"] <--> DB
+    Worker --> Models["模型网关 · OpenAI Chat / Responses / Embedding / Rerank"]
+    Worker --> Sandbox["沙箱与工具 · bwrap / OpenSandbox、Skills、MCP"]
+    API --> Storage[("纯 S3 对象存储 · RustFS / Ceph RGW / OBS / OSS")]
+    Worker --> Storage
+    API -.-> Redis[("Redis · O(1) SSE Pub/Sub 多路复用、分布式限流与沙箱预热池")]
     Worker -.-> Redis
+    Worker -.->|"可选 OTLP/HTTP"| Phoenix["离线 Arize Phoenix (:6006)"]
 ```
 
-API 校验身份和资源权限，并在业务数据库中保存请求、排队状态和事件。Worker 通过数据库租约领取任务，执行时持续记录状态。浏览器可在断线后通过快照和 SSE 游标继续观察，已完成消息和文件引用从服务端历史读取。
-
-默认 Docker 部署使用 PostgreSQL，本地开发默认使用 SQLite，业务数据库也支持 MySQL。LangGraph 检查点独立配置，保存多轮执行状态。私有文件正文在本地目录或 S3，下载和预览逐次授权。默认 Docker 部署同时提供启用认证和持久化的 Redis，Run 队列由业务数据库维护。
-
-主要技术：Python 3.12+、FastAPI、SQLAlchemy / Alembic、LangGraph、React、TypeScript、Ant Design、Vite。模块职责与数据边界见 [架构文档](docs/architecture.md)。
+- **数据与对象存储层**：生产仅支持 PostgreSQL，本地开发与测试支持 SQLite；Alembic 保持单一基线迁移 `migrations/versions/001_initial.py`；运行步骤快照（`yp_run_step_snapshot`）与业务表同库同事务原子提交。全部上传附件、交付产物、Skill 不可变包、派生缓存与沙箱休眠快照采用 **纯 S3 对象存储**（Compose 默认内置 Apache 2.0 协议的 **RustFS** `rustfs/rustfs:latest`，并可零改造切换至外部 Ceph RGW / OBS / OSS）。
+- **协议与高并发流式层**：`POST /api/v2/sessions/{session_id}/runs` 与 `GET /api/v2/runs/{run_id}/stream` 直接输出标准 `@ag-ui/core` 1.0 事件帧及 Y-Point 生命周期/子代理/产物信封事件，所有 v2 接口仅使用 `GET` 与 `POST`；多实例部署下通过进程级共享 Redis Pub/Sub 通道（每 API 进程仅占 **O(1)** 条连接）实现万级并发 SSE 实时唤醒，并配合 30 秒周期 DB 鉴权复核与零数据库内存 JWT 过期即断。
+- **核心技术栈**：Python 3.12+、FastAPI、SQLAlchemy 2 Async / Alembic、Pydantic AI 2.81.0（`pydantic-ai-slim` / `pydantic-evals`）、`pydantic-ai-harness` 0.81.0、OpenSandbox 1.3+、OpenTelemetry OTLP。
 
 ## 文档导航
 
@@ -131,28 +103,21 @@ API 校验身份和资源权限，并在业务数据库中保存请求、排队�
 
 | 主题 | 文档 |
 | --- | --- |
-| 安装、开发与部署 | [统一 CLI 与参数](docs/cli.md) · [本地开发](docs/local-development.md) · [部署手册](docs/deployment-guide.md) · [部署配置参考](docs/deployment.md) |
-| 配置与模型 | [运行限额与参数](docs/configuration.md) · [认证、授权与模型](docs/authentication-and-models.md) |
-| 对话与文件 | [Run、会话与恢复](docs/runs-and-sessions.md) · [AG-UI 与处理过程](docs/ag-ui.md) · [文件存储与附件](docs/artifacts.md) |
-| Agent 调试与对话 | [Agent Studio](docs/web-agent-page.md) · [统一对话工作台](docs/web-sessions-page.md) |
-| 扩展助手能力 | [Skill 文件包与脚本](docs/skills.md) · [Tool、沙箱与 MCP](docs/tools.md) |
-| 开发与验证 | [架构与模块](docs/architecture.md) · [数据库与测试](docs/testing.md) · [贡献指南](CONTRIBUTING.md) |
-
-对话提交、审批恢复与公开历史统一使用 AG-UI；当前入口、Run 查询与控制接口及兼容规则见[接口兼容边界](docs/ag-ui.md#接口兼容边界)。
-
-开发环境启动后可在 API 的 `/docs` 查看交互式接口文档。具体接口、参数、授权和错误边界以专题文档及当前接口契约为准。
+| 安装、开发与部署 | [部署手册](docs/deployment-guide.md) · [本地开发](docs/local-development.md) · [配置与运行限额](docs/configuration.md) |
+| 架构与核心业务 | [架构与核心业务](docs/architecture.md) |
+| 认证、模型与对话 | [认证、授权与模型配置](docs/authentication-and-models.md) · [Run、会话与实时恢复](docs/runs-and-sessions.md) |
+| 沙箱、技能、产物与自动化 | [独立沙箱与工具架构规范](docs/sandbox-architecture-spec-261209.md) · [Skill 不可变包与原生加载](docs/skills.md) · [文件存储与附件](docs/artifacts.md) · [Agent 自动化](docs/automations.md) |
+| 测试与贡献 | [数据库迁移与测试](docs/testing.md) · [贡献指南](CONTRIBUTING.md) |
 
 ## 使用边界
 
-- 自行部署不等于离线运行。模型请求按供应商配置发送，调用可能产生费用；模型能力与实际效果需按任务验证。
-- 代码执行与脚本 Tool 需要显式启用独立沙箱服务（`--sandbox`）。业务容器 `api` 与 `worker` 不挂载宿主 `docker.sock`，也不安装 `docker-cli`，控制面与数据面分离架构见 [独立沙箱架构规范](docs/sandbox-architecture-spec-261209.md) 与 [沙箱部署说明](docs/deployment.md#启用本机真实脚本沙箱)。
-- 正式使用前，请验证实际模型、业务文件、目标容量以及数据库与文件备份恢复。数据、日志和升级要求见 [部署手册](docs/deployment-guide.md)。
+- 自行部署不等于离线推理。模型请求按供应商配置发送，调用可能产生费用；实际效果需按目标模型与任务验证。
+- 容器部署启用代码与 Shell 沙箱需使用 `--profile sandbox` 启动独立 `sandbox` 服务并构建 `docker/Dockerfile.code-sandbox`；业务容器 `api` 与 `worker` 不挂载宿主 `docker.sock`，也不安装 `docker-cli`。
+- 正式上线前请验证实际模型连通性、数据库与产物存储备份恢复及安全密钥配置，详见 [部署手册](docs/deployment-guide.md)。
 
 ## 参与贡献
 
-欢迎通过 [Issues](https://github.com/ExileLine/y-point/issues) 反馈可复现问题、讨论需求，或提交 Pull Request。
-
-开始前请阅读 [贡献指南](CONTRIBUTING.md)，了解开发环境、代码约定、验证方法和提交说明。报告问题时请移除密钥、令牌、私有文档和个人数据。
+欢迎通过 [Issues](https://github.com/ExileLine/y-point/issues) 反馈可复现问题、讨论需求或提交 Pull Request。开始前请先阅读 [贡献指南](CONTRIBUTING.md)，报告问题时请务必脱敏密钥、令牌与私有数据。
 
 ## 许可证
 

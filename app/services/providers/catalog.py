@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""内网与云端供应商连接、逻辑模型目录、多槽位默认模型、人工能力覆写与自动探测领域服务（v2）。"""
+"""内网与云端供应商连接、逻辑模型目录、多槽位默认模型、能力配置与连通性探测领域服务（v2）。"""
 
 from collections.abc import Sequence
 from typing import Any
@@ -7,7 +7,7 @@ from typing import Any
 from pydantic import SecretStr
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.credentials import decrypt_provider_credentials, encrypt_provider_credentials
 from app.core.custom_exception import CustomException
@@ -19,12 +19,10 @@ from app.core.enums.model import (
     ProviderAuthType,
     ProviderKind,
 )
-from app.db.session import AsyncSessionLocal
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ProviderConnection
 from app.schemas.provider import (
-    CapabilityTestOut,
     ConnectionTestOut,
     DiscoveredModelOut,
     ModelCreateIn,
@@ -35,9 +33,8 @@ from app.schemas.provider import (
     ModelImportOut,
     ModelOut,
     ModelPageOut,
-    ModelProbeOut,
+    ModelTestOut,
     ModelUpdateIn,
-    ProbeCapability,
     ProviderCreateIn,
     ProviderKindOut,
     ProviderOut,
@@ -50,16 +47,12 @@ from app.services.providers.availability import (
     effective_capabilities,
     load_default_slots_by_model,
     model_availability_notice,
+    record_model_availability,
 )
 from app.services.providers.client_pool import get_provider_client_pool
 from app.services.providers.dialects import infer_model_kind, validate_base_url, validate_headers
 from app.services.providers.gateway import build_model_target
-from app.services.providers.probe import (
-    apply_probe_results_to_model,
-    enqueue_provider_model_probes,
-    probe_model_capabilities_auto,
-    probe_provider,
-)
+from app.services.providers.probe import probe_model, probe_provider
 
 PROVIDER_KINDS: tuple[ProviderKindOut, ...] = (
     ProviderKindOut(
@@ -120,11 +113,24 @@ async def flush_catalog(db: AsyncSession) -> None:
         raise CustomException(status_code=409, error_code="CONFLICT", detail="连接名称或模型 ID 已存在") from None
 
 
-def _session_factory_for_db(db: AsyncSession) -> async_sessionmaker[AsyncSession]:
-    bind = db.bind
-    if isinstance(bind, AsyncEngine):
-        return async_sessionmaker(bind, class_=AsyncSession, expire_on_commit=False)
-    return AsyncSessionLocal
+def _default_capabilities_for_kind(model_kind: ModelKind | str) -> list[str]:
+    kind = ModelKind(model_kind)
+    if kind == ModelKind.EMBEDDING:
+        return [ModelCapability.EMBEDDING.value]
+    if kind == ModelKind.RERANK:
+        return [ModelCapability.RERANK.value]
+    return [ModelCapability.TEXT.value, ModelCapability.STREAMING.value, ModelCapability.TOOLS.value]
+
+
+def _normalize_capabilities(
+    raw: Sequence[ModelCapability | str] | None,
+    *,
+    fallback_kind: ModelKind | str,
+) -> list[str]:
+    if raw is None:
+        return _default_capabilities_for_kind(fallback_kind)
+    deduped = {ModelCapability(cap).value for cap in raw}
+    return [cap.value for cap in ModelCapability if cap.value in deduped]
 
 
 def _normalize_overrides(raw: dict[ModelCapability, bool] | dict[str, bool] | None) -> dict[str, bool]:
@@ -403,7 +409,6 @@ async def update_provider(
                 update(ModelCatalog)
                 .where(ModelCatalog.id.in_(affected_model_ids))
                 .values(
-                    verified_capabilities=[],
                     probe_status=ModelProbeStatus.IDLE.value,
                     availability_failure=None,
                     availability_checked_at=None,
@@ -529,7 +534,7 @@ async def _serialize_models_batch(
             verified_capabilities=verified,
             capability_overrides=overrides,
             effective_capabilities=eff,
-            capabilities_verified=bool(verified),
+            capabilities_verified=model.probe_status == ModelProbeStatus.VERIFIED.value,
             probe_status=ModelProbeStatus(model.probe_status or ModelProbeStatus.IDLE.value),
             availability_failure=model.availability_failure,
             availability_checked_at=model.availability_checked_at,
@@ -553,15 +558,14 @@ async def _serialize_models_batch(
 
 async def create_model(db: AsyncSession, actor_id: int, body: ModelCreateIn) -> ModelOut:
     provider = await get_provider_or_404(db, body.provider_id)
-    should_queue = bool(body.auto_probe and body.status == 1 and provider.status == 1)
     model = ModelCatalog(
         provider_id=provider.id,
         external_id=body.external_id.strip(),
         display_name=body.display_name.strip(),
         model_kind=body.model_kind,
-        verified_capabilities=[],
+        verified_capabilities=_normalize_capabilities(body.capabilities, fallback_kind=body.model_kind),
         capability_overrides=_normalize_overrides(body.capability_overrides),
-        probe_status=ModelProbeStatus.QUEUED.value if should_queue else ModelProbeStatus.IDLE.value,
+        probe_status=ModelProbeStatus.IDLE.value,
         context_window=body.context_window,
         max_output_tokens=body.max_output_tokens,
         embedding_dimensions=body.embedding_dimensions,
@@ -576,12 +580,6 @@ async def create_model(db: AsyncSession, actor_id: int, body: ModelCreateIn) -> 
     audit(db, "model.created", actor_id=actor_id, target_id=model.id)
     await commit_catalog(db)
     await db.refresh(model)
-    if should_queue:
-        enqueue_provider_model_probes(
-            provider.id,
-            [model.id],
-            sessions=_session_factory_for_db(db),
-        )
     return (await _serialize_models_batch(db, [model]))[0]
 
 
@@ -601,20 +599,18 @@ async def import_models(db: AsyncSession, actor_id: int, body: ModelImportIn) ->
     )
     created_models: list[ModelCatalog] = []
     skipped_existing: list[str] = []
-    queued_ids: list[int] = []
     for item in body.models:
         if item.external_id in existing_ids:
             skipped_existing.append(item.external_id)
             continue
-        should_queue = bool(body.auto_probe and item.status == 1 and provider.status == 1)
         model = ModelCatalog(
             provider_id=provider.id,
             external_id=item.external_id,
             display_name=item.display_name or item.external_id[:128],
             model_kind=item.model_kind,
-            verified_capabilities=[],
+            verified_capabilities=_normalize_capabilities(item.capabilities, fallback_kind=item.model_kind),
             capability_overrides=_normalize_overrides(item.capability_overrides),
-            probe_status=ModelProbeStatus.QUEUED.value if should_queue else ModelProbeStatus.IDLE.value,
+            probe_status=ModelProbeStatus.IDLE.value,
             context_window=item.context_window,
             max_output_tokens=item.max_output_tokens,
             embedding_dimensions=item.embedding_dimensions,
@@ -630,8 +626,6 @@ async def import_models(db: AsyncSession, actor_id: int, body: ModelImportIn) ->
         await flush_catalog(db)
         for model in created_models:
             audit(db, "model.imported", actor_id=actor_id, target_id=model.id)
-            if model.probe_status == ModelProbeStatus.QUEUED.value:
-                queued_ids.append(model.id)
         created_ids = [model.id for model in created_models]
         await commit_catalog(db)
         refreshed = list(
@@ -639,12 +633,6 @@ async def import_models(db: AsyncSession, actor_id: int, body: ModelImportIn) ->
         )
         by_id = {m.id: m for m in refreshed}
         created_models = [by_id[mid] for mid in created_ids if mid in by_id]
-        if queued_ids:
-            enqueue_provider_model_probes(
-                provider.id,
-                queued_ids,
-                sessions=_session_factory_for_db(db),
-            )
     serialized = await _serialize_models_batch(db, created_models)
     return ModelImportOut(created=serialized, skipped_existing=skipped_existing)
 
@@ -661,7 +649,7 @@ async def list_models(
     q: str | None = None,
     page: int = 1,
     page_size: int = 20,
-    default_max_output_tokens: int = 4096,
+    default_max_output_tokens: int | None = None,
     required_max_output_tokens: int | None = None,
     requires_tools: bool = False,
 ) -> ModelPageOut:
@@ -778,6 +766,9 @@ async def update_model(
     previous_identity = (model.provider_id, model.external_id, model.model_kind)
 
     disabling_or_breaking = ("status" in fields and body.status == 0) or bool(fields & {"model_kind", "context_window"})
+    if "capabilities" in fields and body.capabilities is not None:
+        if model.model_kind == ModelKind.CHAT and ModelCapability.TEXT not in body.capabilities:
+            disabling_or_breaking = True
     if "capability_overrides" in fields and body.capability_overrides is not None:
         if body.capability_overrides.get(ModelCapability.TEXT) is False:
             disabling_or_breaking = True
@@ -804,13 +795,18 @@ async def update_model(
 
     if "dialect_config" in fields:
         model.dialect_config = dict(body.dialect_config or {})
+    if "capabilities" in fields:
+        if body.capabilities is None:
+            raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="能力列表不能为 null")
+        model.verified_capabilities = _normalize_capabilities(body.capabilities, fallback_kind=model.model_kind)
+    elif model.model_kind != previous_identity[2]:
+        model.verified_capabilities = _default_capabilities_for_kind(model.model_kind)
     if "capability_overrides" in fields:
         if body.capability_overrides is None:
             raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="能力覆写不能为 null")
         model.capability_overrides = _normalize_overrides(body.capability_overrides)
 
     if (model.provider_id, model.external_id, model.model_kind) != previous_identity:
-        model.verified_capabilities = []
         model.probe_status = ModelProbeStatus.IDLE.value
         model.availability_failure = None
         model.availability_checked_at = None
@@ -891,13 +887,12 @@ async def update_model_defaults(db: AsyncSession, actor_id: int, body: ModelDefa
     return await get_model_defaults(db)
 
 
-async def run_model_probes(
+async def run_model_probe(
     db: AsyncSession,
     model_id: int,
     actor_id: int,
-    capabilities: Sequence[ProbeCapability] | None = None,
-) -> ModelProbeOut:
-    """统一模型连通性与能力探测入口（支持单项、多项与自动全量矩阵探测，HTTP 期间不持有 DB 事务）。"""
+) -> ModelTestOut:
+    """执行轻量模型连通性探测（HTTP 期间不持有 DB 事务），记录可用性状态与延迟诊断。"""
     model = await get_model_or_404(db, model_id)
     provider = await get_provider_or_404(db, model.provider_id)
     if model.status != 1 or provider.status != 1:
@@ -911,43 +906,39 @@ async def run_model_probes(
     snapshot = (model.id, model.version)
     await db.rollback()
 
-    probe_items = await probe_model_capabilities_auto(
-        target=target,
-        capabilities=list(capabilities) if capabilities else None,
-    )
-    persisted = await apply_probe_results_to_model(
-        db,
-        provider_id=provider_id,
-        model_id=model_id,
-        items=probe_items,
-        external_id=external_id,
-        model_kind=model_kind,
-        provider_fingerprint=provider_fingerprint,
-        availability_snapshot=snapshot,
-        reset_verified=capabilities is None,
-    )
-    if persisted is None:
+    result = await probe_model(target=target)
+
+    persisted = await db.get(ModelCatalog, model_id)
+    persisted_provider = await db.get(ProviderConnection, provider_id)
+    if (
+        persisted is None
+        or persisted_provider is None
+        or persisted.provider_id != provider_id
+        or persisted.is_deleted != 0
+        or persisted_provider.is_deleted != 0
+        or persisted.status != 1
+        or persisted_provider.status != 1
+        or persisted.external_id != external_id
+        or persisted.model_kind != model_kind
+        or (persisted_provider.base_url, persisted_provider.kind) != provider_fingerprint
+    ):
         raise CustomException(status_code=409, error_code="MODEL_CONCURRENTLY_CHANGED", detail="探测期间模型配置已变更，请重试")
+
+    await record_model_availability(
+        db,
+        persisted,
+        failure=None if result.available else result.failure,
+        available=result.available,
+        upstream_status_code=result.upstream_status_code,
+        snapshot=snapshot,
+    )
+    await db.refresh(persisted)
+    persisted.probe_status = ModelProbeStatus.VERIFIED.value if result.available else ModelProbeStatus.FAILED.value
+    if result.embedding_dimensions and persisted.embedding_dimensions is None:
+        persisted.embedding_dimensions = result.embedding_dimensions
+    if persisted.availability_checked_at is None:
+        persisted.availability_checked_at = shanghai_now(naive=True)
+
     audit(db, "model.probed", actor_id=actor_id, target_id=persisted.id)
     await db.commit()
-    await db.refresh(persisted)
-
-    verified_caps = [ModelCapability(c) for c in (persisted.verified_capabilities or ())]
-    eff_caps = [ModelCapability(c) for c in effective_capabilities(persisted)]
-    probe_status = ModelProbeStatus(persisted.probe_status or ModelProbeStatus.IDLE.value)
-    outputs = [
-        CapabilityTestOut(
-            capability=cap,
-            result=res,
-            verified_capabilities=verified_caps,
-            effective_capabilities=eff_caps,
-            probe_status=probe_status,
-        )
-        for cap, res in probe_items
-    ]
-    return ModelProbeOut(
-        results=outputs,
-        verified_capabilities=verified_caps,
-        effective_capabilities=eff_caps,
-        probe_status=probe_status,
-    )
+    return result

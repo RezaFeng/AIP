@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from loguru import logger
-from pydantic import Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from urllib.parse import quote_plus
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -16,9 +16,8 @@ from app.core.settings import (
     AutomationSettings,
     CodeSandboxSettings,
     McpSettings,
-    ObservabilitySettings,
     RunRuntimeSettings,
-    ScriptSandboxSettings,
+    TelemetrySettings,
     WorkerSettings,
 )
 
@@ -33,12 +32,7 @@ class Environment(str, Enum):
 BASE_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_ENV = Environment.DEVELOPMENT.value
 ENV_FILE_ENV_VAR = "ENV_FILE"
-ENV_FILE_MAP = {
-    Environment.DEVELOPMENT.value: ".env.development",
-    Environment.TEST.value: ".env.test",
-    Environment.STAGING.value: ".env.staging",
-    Environment.PRODUCTION.value: ".env.production",
-}
+_VALID_ENVS = frozenset(item.value for item in Environment)
 
 
 def normalize_env(env: Optional[str]) -> str:
@@ -56,11 +50,12 @@ def normalize_env(env: Optional[str]) -> str:
     return mapping.get(value, value or DEFAULT_ENV)
 
 
-def resolve_env_files(env_name: str) -> List[Path]:
-    if env_name not in ENV_FILE_MAP:
-        raise ValueError(f"Unsupported ENV: {env_name}")
-
-    paths: List[Path] = []
+def resolve_env_files(env_name: Optional[str] = None) -> List[Path]:
+    """按 12-Factor 规则解析环境文件：优先显式 ENV_FILE，其次仓库根目录 .env，不存在则使用纯环境变量与默认值。"""
+    if env_name is not None:
+        normalized = normalize_env(env_name)
+        if normalized not in _VALID_ENVS:
+            raise ValueError(f"Unsupported ENV: {env_name}")
 
     explicit = os.getenv(ENV_FILE_ENV_VAR)
     if explicit:
@@ -68,27 +63,13 @@ def resolve_env_files(env_name: str) -> List[Path]:
         if not explicit_path.is_absolute():
             explicit_path = BASE_DIR / explicit_path
         if explicit_path.exists():
-            paths.append(explicit_path)
-        else:
-            raise FileNotFoundError(f"{ENV_FILE_ENV_VAR} 指定的文件不存在: {explicit_path}")
+            return [explicit_path]
+        raise FileNotFoundError(f"{ENV_FILE_ENV_VAR} 指定的文件不存在: {explicit_path}")
 
     base_env = BASE_DIR / ".env"
     if base_env.exists():
-        paths.append(base_env)
-
-    env_specific = BASE_DIR / ENV_FILE_MAP[env_name]
-    if env_specific.exists():
-        paths.append(env_specific)
-
-    if env_name == Environment.DEVELOPMENT.value:
-        local_env = BASE_DIR / ".env.development.local"
-        if local_env.exists():
-            paths.append(local_env)
-
-    if paths:
-        return paths
-
-    raise FileNotFoundError(f"未找到配置文件，请创建 {ENV_FILE_MAP.get(env_name)} 或设置 {ENV_FILE_ENV_VAR}")
+        return [base_env]
+    return []
 
 
 BASE_SETTINGS_CONFIG = SettingsConfigDict(env_file_encoding="utf-8", case_sensitive=False, extra="ignore")
@@ -98,15 +79,15 @@ class BaseConfig(BaseSettings):
     model_config = BASE_SETTINGS_CONFIG
 
     DOCS_TITLE: str = "y-point"
-    DOCS_DESCRIPTION: str = "description"
-    DOCS_SUMMARY: str = "I hope every day is fulfilling, and everything follows best practices."
+    DOCS_DESCRIPTION: str = "Y-Point Agent 后端 API"
+    DOCS_SUMMARY: str = "Y-Point Pydantic AI Agent 后端服务"
     DOCS_VERSION: str = "2.0.0"
     DOCS_OPENAPI_URL: str = "/api/v2/openapi.json"
     DOCS_ENABLE: bool = True
 
-    APP_NAME: str = "yangyuexiong"
+    APP_NAME: str = "y-point"
     ENV: str = "development"
-    DB_BACKEND: str = "sqlite"
+    DB_BACKEND: str = "postgresql"
     SECRET_KEY: str = "change-me"
     CREDENTIAL_ENCRYPTION_KEY: str = ""
     DEBUG: bool = True
@@ -118,17 +99,11 @@ class BaseConfig(BaseSettings):
     ALLOW_METHODS: list[str] = ["GET", "POST", "OPTIONS", "HEAD"]
     ALLOW_HEADERS: list[str] = ["*"]
 
-    MYSQL_HOSTNAME: str = "127.0.0.1"
-    MYSQL_USERNAME: str = "root"
-    MYSQL_PASSWORD: str = "password"
-    MYSQL_PORT: int = 3306
-    MYSQL_DATABASE: str = "y_point"
-
     POSTGRESQL_HOSTNAME: str = "127.0.0.1"
-    POSTGRESQL_USERNAME: str = "postgres"
-    POSTGRESQL_PASSWORD: str = "password"
+    POSTGRESQL_USERNAME: str = Field(default="postgres", validation_alias=AliasChoices("POSTGRESQL_USERNAME", "POSTGRES_USER"))
+    POSTGRESQL_PASSWORD: str = Field(default="password", validation_alias=AliasChoices("POSTGRESQL_PASSWORD", "POSTGRES_PASSWORD"))
     POSTGRESQL_PORT: int = 5432
-    POSTGRESQL_DATABASE: str = "y_point"
+    POSTGRESQL_DATABASE: str = Field(default="y_point", validation_alias=AliasChoices("POSTGRESQL_DATABASE", "POSTGRES_DB"))
 
     REDIS_HOST: str = "127.0.0.1"
     REDIS_ENABLED: bool = False
@@ -143,24 +118,17 @@ class BaseConfig(BaseSettings):
     SENSITIVE_HEADERS: str = "authorization,cookie,set-cookie,x-api-key,x-webhook-secret,x-webhook-signature"
 
     SQLITE_DATABASE: str = "y_point.db"
-    CHECKPOINT_BACKEND: str = "sqlite"
-    CHECKPOINT_POSTGRES_DSN: str = ""
-    CHECKPOINT_SQLITE_PATH: Path = BASE_DIR / ".run-private" / "checkpoints.sqlite"
-    CHECKPOINT_POOL_MAX_SIZE: int = Field(default=0, ge=0, le=100, description="共享 Checkpointer 连接池上限，0 表示按运行并发自动推导", examples=[0, 12])
-    RUNTIME_RECURSION_LIMIT: int = Field(default=9999, ge=1, description="每次运行或恢复的 LangGraph 最大图步数，非时间限制", examples=[9999])
+    RUNTIME_RECURSION_LIMIT: int = Field(default=9999, ge=1, description="每次运行或恢复的最大步数上限，非时间限制", examples=[9999])
 
-    ARTIFACT_STORAGE_DIR: str = ".run-private/artifacts"
     ARTIFACT_RETENTION_DAYS: int = 30
     ARTIFACT_OWNER_MAX_BYTES: int = 1024 * 1024 * 1024
     ARTIFACT_OWNER_MAX_FILES: int = 1000
-    ARTIFACT_REQUIRE_MALWARE_SCAN: bool = False
-    ARTIFACT_STORAGE_BACKEND: str = "local"
-    ARTIFACT_S3_BUCKET: str = ""
+    ARTIFACT_S3_BUCKET: str = "y-point"
     ARTIFACT_S3_PREFIX: str = "y-point/artifacts/"
-    ARTIFACT_S3_ENDPOINT_URL: str = ""
-    ARTIFACT_S3_REGION: str = ""
-    ARTIFACT_S3_ACCESS_KEY_ID: str = ""
-    ARTIFACT_S3_SECRET_ACCESS_KEY: str = ""
+    ARTIFACT_S3_ENDPOINT_URL: str = "http://127.0.0.1:9000"
+    ARTIFACT_S3_REGION: str = "us-east-1"
+    ARTIFACT_S3_ACCESS_KEY_ID: str = "rustfsadmin"
+    ARTIFACT_S3_SECRET_ACCESS_KEY: str = "rustfsadmin"
     ARTIFACT_UPLOAD_MAX_BYTES: int = Field(default=20 * 1024 * 1024, gt=0, description="单个对话上传文件字节上限", examples=[20971520])
     ATTACHMENT_CONTEXT_MAX_BYTES: int = Field(default=20 * 1024 * 1024, gt=0, description="本轮附件提取文本及元数据的 UTF-8 字节上限", examples=[20971520])
 
@@ -169,7 +137,6 @@ class BaseConfig(BaseSettings):
     WORKER_LOG_STDOUT: bool = Field(default=False, description="容器部署直接输出标准流，由容器日志驱动控制容量", examples=[True])
     WORKER_HEALTH_FILE: str = Field(default="", description="当前 worker 心跳标识文件，留空不写入，容器探针逐进程核对", examples=["/tmp/y-point-worker-id"])
     WORKER_RUN_CONCURRENCY: int = Field(default=10, ge=1, description="单个 Worker 同时执行的对话运行上限", examples=[4, 1])
-    WORKER_EVAL_CONCURRENCY: int = Field(default=2, ge=1, le=16, description="单个 Worker 异步评测作业并发上限", examples=[2])
     WORKER_DRAIN_SECONDS: int = Field(default=60, ge=1, le=600, description="Worker 收到停机信号后等待存量任务自然排空的秒数", examples=[60])
     WORKER_LEASE_SECONDS: int = Field(default=30, ge=10, le=300, description="单个运行租约有效期（秒）", examples=[30])
     WORKER_LEASE_RENEW_SECONDS: float = Field(default=10.0, gt=0, description="Worker 集中批量续租周期（秒）", examples=[10.0])
@@ -182,7 +149,12 @@ class BaseConfig(BaseSettings):
     AGENT_MAX_MODEL_TIMEOUT_SECONDS: int = Field(default=3600, gt=0, description="允许设置的单次模型或供应商请求超时秒数上限", examples=[3600])
     AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS: int = Field(default=120, gt=0, description="新建 Agent 或独立 Run 的默认单次工具超时秒数", examples=[120])
     AGENT_MAX_TOOL_TIMEOUT_SECONDS: int = Field(default=3600, gt=0, description="允许设置的单次工具超时秒数上限，具体工具可有更严限制", examples=[3600])
-    AGENT_DEFAULT_MAX_OUTPUT_TOKENS: int = Field(default=4096, gt=0, description="新建 Agent 或独立 Run 默认单次模型输出 Token 上限", examples=[8192])
+    AGENT_DEFAULT_MAX_OUTPUT_TOKENS: int | None = Field(
+        default=None,
+        gt=0,
+        description="新建 Agent 或独立 Run 默认单次模型输出 Token 上限；空值表示遵循模型原生最大输出",
+        examples=[None, 8192],
+    )
     AGENT_MAX_OUTPUT_TOKENS: int = Field(default=65536, gt=0, description="允许设置的单次输出 Token 上限", examples=[65536])
     AGENT_MODEL_CONNECTION_MAX_RETRIES: int = Field(default=1, ge=0, le=3, description="模型返回数据前短暂故障的最多重试次数，0 为禁用", examples=[1])
     AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS: float = Field(
@@ -193,18 +165,12 @@ class BaseConfig(BaseSettings):
         examples=[1],
     )
 
-    SCRIPT_SANDBOX_IMAGE: str = "y-point-script-sandbox:1"
-    SCRIPT_EXECUTION_TIMEOUT_SECONDS: int = Field(default=30, gt=0, description="单次正式脚本执行时限", examples=[120])
-    SCRIPT_TEST_TIMEOUT_SECONDS: int = Field(default=10, gt=0, description="脚本工具试运行时限", examples=[30])
-    SCRIPT_SANDBOX_STORAGE_DIR: str = Field(
+    SANDBOX_STORAGE_DIR: str = Field(
         default=".run-private/tool-sandbox",
         min_length=1,
         description="沙箱临时工作目录（用于本地 bwrap 与技能包缓存）",
-        examples=["/srv/y-point/data/tool-sandbox"],
+        examples=["/tmp/y-point-sandbox"],
     )
-
-    SCRIPT_SANDBOX_MEMORY_MIB: int = Field(default=128, ge=32, le=4096, description="单个脚本容器内存上限 MiB", examples=[256])
-    SCRIPT_SANDBOX_CPUS: float = Field(default=1, gt=0, le=4, description="单个脚本容器 CPU 配额", examples=[1])
 
     CODE_SANDBOX_ENABLED: bool = Field(default=True, description="是否全局允许模型调用内置代码与命令行沙箱")
     SANDBOX_BACKEND: str = Field(default="auto", description="沙箱驱动模式：auto / opensandbox / bwrap")
@@ -215,7 +181,7 @@ class BaseConfig(BaseSettings):
     SANDBOX_NETWORK_DENY_DEFAULT: bool = Field(default=True, description="是否对沙箱实例启用默认拒绝外网策略")
     SANDBOX_OCI_RUNTIME: str = Field(default="", description="可选 OCI 隔离运行时，如 runsc（gVisor）")
     CODE_SANDBOX_IMAGE: str = Field(default="y-point-code-sandbox:1", min_length=1, description="内置 Python 代码执行沙箱镜像名称或摘要")
-    CODE_SANDBOX_TIMEOUT_SECONDS: int = Field(default=60, gt=0, le=600, description="单次内置 Python 代码执行时限（秒）")
+    CODE_SANDBOX_TIMEOUT_SECONDS: int = Field(default=300, gt=0, le=1800, description="单次内置代码与命令行沙箱执行时限（秒）")
     CODE_SANDBOX_MEMORY_MIB: int = Field(default=512, ge=128, le=8192, description="单次代码沙箱内存上限 MiB")
     CODE_SANDBOX_CPUS: float = Field(default=1.0, gt=0, le=8, description="单次代码沙箱 CPU 配额")
     CODE_SANDBOX_MAX_INPUT_BYTES: int = Field(default=50 * 1024 * 1024, ge=1024 * 1024, le=200 * 1024 * 1024, description="单次挂载到 /input 的文件总字节上限")
@@ -233,9 +199,7 @@ class BaseConfig(BaseSettings):
     MCP_FORCE_APPROVAL: bool = Field(default=False, description="部署强制所有 MCP 调用审批，不允许连接或工具覆盖", examples=[False])
     MCP_RESULT_MAX_BYTES: int = Field(default=8 * 1024 * 1024, ge=1024, le=10 * 1024 * 1024, description="MCP 解码后单次响应序列化预算", examples=[8388608])
     MCP_RESULT_PREVIEW_BYTES: int = Field(default=32768, ge=1024, le=65536, description="MCP 模型可见预览正文预算，不包含有界元数据", examples=[32768])
-    MCP_RESULT_MAX_PER_RUN: int = Field(default=20, ge=1, le=100, description="单 Run 可保存的 MCP 与脚本大结果总数（沿用原配置键）", examples=[20])
-    SCRIPT_RESULT_MAX_BYTES: int = Field(default=64 * 1024, ge=1024, le=256 * 1024, description="脚本 JSON 序列化后的留存预算", examples=[65536])
-    SCRIPT_RESULT_PREVIEW_BYTES: int = Field(default=32768, ge=1024, le=65536, description="脚本模型可见预览正文预算", examples=[32768])
+    MCP_RESULT_MAX_PER_RUN: int = Field(default=20, ge=1, le=100, description="单 Run 可保存的 MCP 大结果总数", examples=[20])
     MCP_SESSION_IDLE_SECONDS: int = Field(default=300, ge=5, le=3600, description="Run MCP 会话空闲时限，不包含人工审批等待")
     MCP_SESSION_MAX_SECONDS: int = Field(default=3600, ge=10, le=86400, description="Run MCP 会话累计有效存活时限，不包含人工审批等待")
     MCP_SESSION_MAX_PER_RUN: int = Field(default=8, ge=1, le=64, description="单 Run 同时拥有的 MCP 会话上限")
@@ -272,22 +236,26 @@ class BaseConfig(BaseSettings):
     AUTOMATION_MISFIRE_GRACE_SECONDS: int = Field(default=300, ge=30, le=86400, description="周期自动化停机补跑宽限窗口秒数", examples=[300])
     AUTOMATION_ONCE_MISFIRE_GRACE_SECONDS: int = Field(default=86400, ge=60, le=604800, description="一次性定时自动化停机补跑宽限窗口秒数", examples=[86400])
     AUTOMATION_MAX_CONSECUTIVE_FAILURES: int = Field(default=5, ge=1, le=50, description="自动化连续失败自动熔断暂停阈值", examples=[5])
-    AUTOMATION_WEBHOOK_MAX_BODY_BYTES: int = Field(default=256 * 1024, ge=1024, le=4 * 1024 * 1024, description="Inbound Webhook 单次请求体字节上限", examples=[262144])
+    AUTOMATION_WEBHOOK_MAX_BODY_BYTES: int = Field(
+        default=256 * 1024,
+        ge=1024,
+        le=4 * 1024 * 1024,
+        description="Inbound Webhook 单次请求体字节上限",
+        examples=[262144],
+    )
     AUTOMATION_WEBHOOK_MAX_PER_MINUTE: int = Field(default=10, ge=1, le=600, description="单条 Inbound Webhook 每分钟最大触发次数", examples=[10])
     AUTOMATION_WEBHOOK_REPLAY_WINDOW_SECONDS: int = Field(default=300, ge=30, le=3600, description="HMAC-SHA256 签名时间戳防重放窗口秒数", examples=[300])
     AUTOMATION_MAX_CONCURRENT_RUNS: int = Field(default=3, ge=1, le=32, description="fresh 模式下单条自动化允许的最大并行运行数", examples=[3])
     AUTOMATION_DISPATCH_RETENTION_DAYS: int = Field(default=90, ge=1, le=3650, description="自动化触发审计记录保留天数", examples=[90])
 
-    OBSERVABILITY_ENABLED: bool = Field(default=True, description="是否启用智能体运行 Span 可观测性采集", examples=[True])
-    OBSERVABILITY_RETENTION_DAYS: int = Field(default=90, ge=1, le=3650, description="运行追踪 Span 记录保留天数", examples=[90])
-    OBSERVABILITY_OTLP_ENDPOINT: str = Field(default="", description="可选 OTLP/HTTP 追踪导出端点 URL，留空则仅落库", examples=[""])
-    OBSERVABILITY_OTLP_HEADERS: str = Field(default="", description="可选 OTLP/HTTP 请求头（逗号分隔 key=value）", examples=[""])
-    OBSERVABILITY_OTLP_SERVICE_NAME: str = Field(default="y-point", min_length=1, description="OTLP 上报服务名称", examples=["y-point"])
-    OBSERVABILITY_OTLP_TIMEOUT_SECONDS: int = Field(default=10, ge=1, le=120, description="OTLP/HTTP 导出超时秒数", examples=[10])
+    OTEL_EXPORTER_OTLP_ENDPOINT: str = Field(default="", description="可选 OTLP/HTTP 追踪导出端点 URL，留空则关闭遥测导出", examples=[""])
+    OTEL_EXPORTER_OTLP_HEADERS: str = Field(default="", description="可选 OTLP/HTTP 请求头（逗号分隔 key=value）", examples=[""])
+    OTEL_SERVICE_NAME: str = Field(default="y-point", min_length=1, description="OTLP 上报服务名称", examples=["y-point"])
+    OTEL_EXPORTER_OTLP_TIMEOUT_SECONDS: int = Field(default=10, ge=1, le=120, description="OTLP/HTTP 导出超时秒数", examples=[10])
 
-    @field_validator("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", mode="before")
+    @field_validator("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", "AGENT_DEFAULT_MAX_OUTPUT_TOKENS", mode="before")
     @classmethod
-    def normalize_optional_model_timeout(cls, value):
+    def normalize_optional_runtime_int(cls, value):
         return None if isinstance(value, str) and not value.strip() else value
 
     @model_validator(mode="after")
@@ -340,26 +308,6 @@ class BaseConfig(BaseSettings):
         return f"redis://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}"
 
     @property
-    def mysql_url(self) -> str:
-        return "mysql://{}:{}@{}:{}/{}".format(
-            self.MYSQL_USERNAME,
-            quote_plus(self.MYSQL_PASSWORD),
-            self.MYSQL_HOSTNAME,
-            self.MYSQL_PORT,
-            self.MYSQL_DATABASE,
-        )
-
-    @property
-    def mysql_async_url(self) -> str:
-        return "mysql+asyncmy://{}:{}@{}:{}/{}".format(
-            self.MYSQL_USERNAME,
-            quote_plus(self.MYSQL_PASSWORD),
-            self.MYSQL_HOSTNAME,
-            self.MYSQL_PORT,
-            self.MYSQL_DATABASE,
-        )
-
-    @property
     def pg_url(self) -> str:
         return "postgres://{}:{}@{}:{}/{}".format(
             self.POSTGRESQL_USERNAME,
@@ -390,10 +338,7 @@ class BaseConfig(BaseSettings):
 
     @property
     def database_url(self) -> str:
-
-        backend = (self.DB_BACKEND or "mysql").lower()
-        if backend == "mysql":
-            return self.mysql_async_url
+        backend = (self.DB_BACKEND or "postgresql").lower()
         if backend in {"postgres", "postgresql"}:
             return self.pg_async_url
         if backend == "sqlite":
@@ -402,12 +347,9 @@ class BaseConfig(BaseSettings):
 
     def to_artifact_settings(self) -> ArtifactStorageSettings:
         return ArtifactStorageSettings(
-            storage_dir=self.ARTIFACT_STORAGE_DIR,
             retention_days=self.ARTIFACT_RETENTION_DAYS,
             owner_max_bytes=self.ARTIFACT_OWNER_MAX_BYTES,
             owner_max_files=self.ARTIFACT_OWNER_MAX_FILES,
-            require_malware_scan=self.ARTIFACT_REQUIRE_MALWARE_SCAN,
-            storage_backend=self.ARTIFACT_STORAGE_BACKEND,
             s3_bucket=self.ARTIFACT_S3_BUCKET,
             s3_prefix=self.ARTIFACT_S3_PREFIX,
             s3_endpoint_url=self.ARTIFACT_S3_ENDPOINT_URL,
@@ -418,18 +360,6 @@ class BaseConfig(BaseSettings):
             attachment_context_max_bytes=self.ATTACHMENT_CONTEXT_MAX_BYTES,
             mcp_result_max_per_run=self.MCP_RESULT_MAX_PER_RUN,
             is_dev=self.IS_DEV,
-        )
-
-    def to_script_sandbox_settings(self) -> ScriptSandboxSettings:
-        return ScriptSandboxSettings(
-            image=self.SCRIPT_SANDBOX_IMAGE,
-            storage_dir=self.SCRIPT_SANDBOX_STORAGE_DIR,
-            memory_mib=self.SCRIPT_SANDBOX_MEMORY_MIB,
-            cpus=self.SCRIPT_SANDBOX_CPUS,
-            execution_timeout_seconds=self.SCRIPT_EXECUTION_TIMEOUT_SECONDS,
-            test_timeout_seconds=self.SCRIPT_TEST_TIMEOUT_SECONDS,
-            resource_grace_seconds=self.TOOL_RESOURCE_GRACE_SECONDS,
-            resource_reconcile_seconds=self.TOOL_RESOURCE_RECONCILE_SECONDS,
         )
 
     def to_code_sandbox_settings(self) -> CodeSandboxSettings:
@@ -446,7 +376,9 @@ class BaseConfig(BaseSettings):
             idle_ttl_seconds=self.SANDBOX_IDLE_TTL_SECONDS,
             warm_pool_max_idle=self.SANDBOX_WARM_POOL_MAX_IDLE,
             enable_network_deny_policy=self.SANDBOX_NETWORK_DENY_DEFAULT,
-            storage_dir=self.SCRIPT_SANDBOX_STORAGE_DIR,
+            storage_dir=self.SANDBOX_STORAGE_DIR,
+            resource_grace_seconds=self.TOOL_RESOURCE_GRACE_SECONDS,
+            resource_reconcile_seconds=self.TOOL_RESOURCE_RECONCILE_SECONDS,
         )
 
     def to_mcp_settings(self) -> McpSettings:
@@ -485,25 +417,18 @@ class BaseConfig(BaseSettings):
             tool_call_global_limit=self.TOOL_CALL_GLOBAL_LIMIT,
             tool_call_user_limit=self.TOOL_CALL_USER_LIMIT,
             tool_call_run_limit=self.TOOL_CALL_RUN_LIMIT,
-            script_result_max_bytes=self.SCRIPT_RESULT_MAX_BYTES,
-            script_result_preview_bytes=self.SCRIPT_RESULT_PREVIEW_BYTES,
             session_allow_all=self.MCP_SESSION_ALLOW_ALL,
             force_tool_approval=self.MCP_FORCE_APPROVAL,
-            checkpoint_backend=self.CHECKPOINT_BACKEND,
-            checkpoint_postgres_dsn=self.CHECKPOINT_POSTGRES_DSN,
-            checkpoint_sqlite_path=self.CHECKPOINT_SQLITE_PATH,
             max_parallel_subagents=self.MAX_PARALLEL_SUBAGENTS,
         )
 
     def to_worker_settings(self) -> WorkerSettings:
         return WorkerSettings(
             run_concurrency=self.WORKER_RUN_CONCURRENCY,
-            eval_concurrency=self.WORKER_EVAL_CONCURRENCY,
             drain_seconds=self.WORKER_DRAIN_SECONDS,
             lease_seconds=self.WORKER_LEASE_SECONDS,
             lease_renew_seconds=self.WORKER_LEASE_RENEW_SECONDS,
             maintenance_lease_seconds=self.WORKER_MAINTENANCE_LEASE_SECONDS,
-            checkpoint_pool_max_size=self.CHECKPOINT_POOL_MAX_SIZE,
         )
 
     def to_automation_settings(self) -> AutomationSettings:
@@ -521,45 +446,42 @@ class BaseConfig(BaseSettings):
             dispatch_retention_days=self.AUTOMATION_DISPATCH_RETENTION_DAYS,
         )
 
-    def to_observability_settings(self) -> ObservabilitySettings:
-        return ObservabilitySettings(
-            enabled=self.OBSERVABILITY_ENABLED,
-            retention_days=self.OBSERVABILITY_RETENTION_DAYS,
-            otlp_endpoint=self.OBSERVABILITY_OTLP_ENDPOINT,
-            otlp_headers=self.OBSERVABILITY_OTLP_HEADERS,
-            otlp_service_name=self.OBSERVABILITY_OTLP_SERVICE_NAME,
-            otlp_timeout_seconds=self.OBSERVABILITY_OTLP_TIMEOUT_SECONDS,
+    def to_telemetry_settings(self) -> TelemetrySettings:
+        return TelemetrySettings(
+            otlp_endpoint=self.OTEL_EXPORTER_OTLP_ENDPOINT,
+            otlp_headers=self.OTEL_EXPORTER_OTLP_HEADERS,
+            service_name=self.OTEL_SERVICE_NAME,
+            timeout_seconds=self.OTEL_EXPORTER_OTLP_TIMEOUT_SECONDS,
         )
 
     def to_app_settings(self) -> AppSettings:
         return AppSettings(
             run=self.to_run_runtime_settings(),
             artifact=self.to_artifact_settings(),
-            script_sandbox=self.to_script_sandbox_settings(),
             code_sandbox=self.to_code_sandbox_settings(),
             mcp=self.to_mcp_settings(),
             worker=self.to_worker_settings(),
             automation=self.to_automation_settings(),
-            observability=self.to_observability_settings(),
+            telemetry=self.to_telemetry_settings(),
         )
 
 
 @lru_cache
 def get_config(env: Optional[str] = None) -> BaseConfig:
-    fast_api_env = normalize_env(env or os.getenv("FAST_API_ENV", DEFAULT_ENV))
-    env_files = resolve_env_files(fast_api_env)
-    logger.info(f"加载配置: env={fast_api_env}, files={[str(p) for p in env_files]}")
-    conf = BaseConfig(_env_file=[str(p) for p in env_files])
-    if conf.ENV_NAME != fast_api_env:
-        logger.warning(f"ENV 不一致：FAST_API_ENV={fast_api_env}, 配置 ENV={conf.ENV_NAME}")
+    env_files = resolve_env_files(env)
+    conf = BaseConfig(_env_file=[str(p) for p in env_files] if env_files else None)
+    requested = env or os.getenv("FAST_API_ENV")
+    if requested:
+        normalized = normalize_env(requested)
+        if normalized not in _VALID_ENVS:
+            raise ValueError(f"Unsupported ENV: {requested}")
+        if conf.ENV_NAME != normalized:
+            logger.warning("ENV 不一致：请求环境={}, 配置 ENV={}", normalized, conf.ENV_NAME)
+    logger.info("加载配置: env={}, files={}", conf.ENV_NAME, [str(p) for p in env_files])
     return conf
 
 
 if __name__ == "__main__":
-    dev_config = get_config("development")
-    print(dev_config.model_dump())
-    print(dev_config.APP_NAME)
-    print(dev_config.MYSQL_HOSTNAME)
-
-    pro_config = get_config("production")
-    print(pro_config.model_dump())
+    cfg = get_config()
+    print(cfg.model_dump())
+    print(cfg.APP_NAME, cfg.DB_BACKEND)

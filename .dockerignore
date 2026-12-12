@@ -1,8 +1,5 @@
-# 白名单构建上下文；私有配置、数据库、文件、日志、Git 和本机依赖均不进入构建。
+# 白名单构建上下文（上下文为仓库根目录）；私有配置、数据库、日志、Git 与本机依赖均不进入构建。
 *
-!Dockerfile
-!Dockerfile.sandbox
-!Dockerfile.code-sandbox
 !pyproject.toml
 !uv.lock
 !alembic.ini
@@ -12,19 +9,13 @@
 !migrations/**
 !sandbox/
 !sandbox/**
-!deploy/
-!deploy/**
-!web/
-!web/Dockerfile
-!web/package.json
-!web/package-lock.json
-!web/index.html
-!web/tsconfig*.json
-!web/vite.config.ts
-!web/src/
-!web/src/**
-!web/public/
-!web/public/**
+!docker/
+!docker/Dockerfile
+!docker/Dockerfile.code-sandbox
+!docker/entrypoint.sh
+!docker/redis-entrypoint.sh
+!docker/healthcheck.py
+!docker/preflight.py
 **/__pycache__/
 **/*.py[cod]
 **/.DS_Store

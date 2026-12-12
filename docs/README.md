@@ -1,54 +1,39 @@
-# Y-Point 文档
+# Y-Point 文档总览
 
 [返回项目首页](../README.md)
 
-本目录按使用任务组织文档。首次接触项目建议先完成 Docker 启动和一次模型对话，再按需阅读接口与实现细节。命令默认在仓库根目录执行，文中源文件路径也相对于仓库根目录。
+Y-Point 是基于 Pydantic AI 2.81.0 与 `pydantic-ai-harness` 0.81.0 的纯后端 AI Agent 运行平台（API + 独立 Worker），独立前端工作台维护在外部仓库 `nashu-aip`。本目录按任务组织当前有效的专题文档；文中命令默认在仓库根目录执行，源文件路径也相对于仓库根目录。
 
 ## 从这里开始
 
-| 你想做什么 | 从哪里开始 |
+| 你想做什么 | 推荐入口 |
 | --- | --- |
-| 运行服务及脚本工具沙箱 | [项目快速开始](../README.md#快速开始)，首次部署与后续更新均携带 `--sandbox`。 |
-| 部署到内网服务器，设置端口或 HTTPS | [部署手册](deployment-guide.md) |
-| 修改代码并运行开发服务 | [本地开发](local-development.md)，完成环境准备后运行 `uv run yp dev`，已激活项目环境时可用 `yp dev`。 |
-| 选择命令入口与查阅参数 | [统一 CLI](cli.md#安装与入口)，对照 `uv run yp`、激活环境后的 `yp` 与 `python3 -m ypoint_cli`。 |
-| 预览沙箱镜像引用并清理未引用标签 | [镜像引用预览与清理](cli.md#沙箱镜像引用预览与清理) |
-| 配置管理员、供应商与模型 | [认证、授权与模型配置](authentication-and-models.md) |
-| 调整附件容量、超时、Token 与预算 | [配置与运行限额](configuration.md) |
-| 了解代码组织与核心对象 | [架构与业务](architecture.md) |
-| 了解 Agent Harness 与多 Agent 架构规范 | [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261209.md) |
-| 了解独立沙箱与会话级有状态沙箱架构 | [独立沙箱服务与会话级有状态沙箱架构规范](sandbox-architecture-spec-261209.md) |
+| 使用 `.env` + Docker Compose 快速启动 | [项目快速开始](../README.md#快速开始) · [部署手册](deployment-guide.md) |
+| 本地开发与配套 RustFS 启动 API 与 Worker | [本地开发](local-development.md) |
+| 了解 12-Factor 配置与运行限额 | [配置与运行限额](configuration.md) |
+| 了解后端 13 域架构与核心数据流 | [架构与核心业务](architecture.md) |
+| 配置管理员、供应商与模型目录 | [认证、授权与模型配置](authentication-and-models.md) |
 
-## 使用与接口
+## 核心运行与扩展专题
 
-| 文档 | 内容 |
+| 文档 | 覆盖内容 |
 | --- | --- |
-| [Run、会话与实时恢复](runs-and-sessions.md) | 运行与检查点、会话模型、SSE、历史消息、产物、失败续聊与操作分支。 |
-| [Agent 自动化](automations.md) | 定时/间隔/一次性/Webhook 触发、无头审批治理、Standing Grant、对话内创建与站内收件箱。 |
-| [AG-UI 1.0 与处理过程](ag-ui.md) | 标准提交、审批与恢复、工具活动及[工作区协作派发](ag-ui.md#自动匹配与多方协作)。 |
-| [文件存储与附件](artifacts.md) | 上传与下载、存储后端、授权、保留期限和开发环境清理。 |
-| [Skill 文件包与脚本](skills.md) | 草稿与发布、文件包、受管脚本、固定版本与沙箱静态资产同步。 |
-| [Tool、脚本沙箱与 MCP](tools.md) | Tool 生命周期、依赖准备、执行链、离线 wheel、授权和治理。 |
+| [Run、会话与实时恢复](runs-and-sessions.md) | V2 原生 SSE 与 AG-UI 1.0 事件流、O(1) Redis Pub/Sub 多路复用与 30s 鉴权复核、单库 ACID 步骤快照、步骤级分叉、上下文压缩、循环守卫、纯 DB 中断审批与多 Worker 子代理委派。 |
+| [独立沙箱与工具架构规范](sandbox-architecture-spec-261209.md) | OpenSandbox / `bwrap` 双模隔离、原生 `pydantic_ai.workspaces` 权限分级、`FileSystem` / `Shell` / `execute_python`、`/workspace/output/` 自动交付、纯 S3 会话休眠状态机与原生 MCP 工具治理。 |
+| [Skill 不可变包与原生加载](skills.md) | 单规范 ZIP 不可变版本发布、O(1) 回滚、只读 `/skills/<skill_name>/` 水合与原生 `pydantic_ai_harness.Skills` 渐进披露。 |
+| [文件存储与附件](artifacts.md) | 纯 S3 对象存储（默认 RustFS / 兼容 Ceph RGW、OBS、OSS）、流式下载与切片读取、`BinaryContent` 多模态上下文、办公文档提取与交付物自动发布。 |
+| [Agent 自动化](automations.md) | 定时 / 间隔 / 一次性 / Webhook 触发、集群 Leader 派发、无头治理、Standing Grant 与站内收件箱。 |
 
-各主题保留接口路径、示例、状态与错误边界。在线 OpenAPI 需要启动开发 API 后访问 `/docs`；生产配置默认关闭接口文档。
+## 开发、测试与决策记录
 
-## 开发与运维
-
-| 文档 | 内容 |
+| 文档 | 覆盖内容 |
 | --- | --- |
-| [贡献指南](../CONTRIBUTING.md) | 开发步骤、代码与文档约定、验证和 PR 说明。 |
-| [统一命令行与项目配置](cli.md) | `yp` 全部子命令的 `-h` / `--help` 入口、部署参数、轻量模块入口和 `pyproject.toml` 配置解释。 |
-| [数据库迁移与测试](testing.md) | Alembic、结构检查、定向回归与静态检查。 |
-| [Docker 部署逐步讲解](deployment-walkthrough.md) | 从 Dockerfile、Shell 入口到 Compose、数据卷、资源与日志。 |
-| [部署架构与配置参考](deployment.md) | 进程、环境、沙箱权限、日志、迁移、升级、备份与剩余边界。 |
-| [运行时契约](m3-runtime-contract.md) | Run 执行、持久化、实时流及恢复约定。 |
-| [Tool 治理契约](m5-governance-contract.md) | 权限、审批、外部写、并发与资源治理。 |
+| [数据库迁移与测试](testing.md) | 单基线 Alembic 迁移校验、快速/慢速/E2E 分层回归、架构守卫与 Ruff 静态检查。 |
+| [贡献指南](../CONTRIBUTING.md) | 后端目录规范、API 与分层红线、验证流程与 PR 约定。 |
+| [ADR-0001：自动化数据库调度器](adr/0001-automation-scheduler-architecture.md) | 基于主库与 `WorkerRuntime` 集群选主的自动化调度选型。 |
+| [ADR-0002：自动化无人值守治理](adr/0002-automation-unattended-governance.md) | 无头审批策略、Standing Grant 与防递归边界。 |
+| [ADR-0003：原生 OTLP 遥测与轻量回放演进](adr/0003-observability-and-replay.md) | 历史可观测性自研表方案的演进记录及原生 Pydantic AI OTLP + `runs/queries.py` 替代说明。 |
 
-## 前端实现参考
+## 唯一真相源约定
 
-- [Agent 目录与 Studio](web-agent-page.md)、[供应商与模型管理](web-model-catalog-page.md)、[Playground 与会话工作台](web-sessions-page.md)。
-- [设计简报](web-design-brief.md)、[布局规范](web-layout-spec.md)、[组件约定](web-component-guidelines.md)。
-
-## 维护约定
-
-专题文档维护当前架构边界、唯一设计契约与排查要点，具体接口字段、配置默认值与 CLI 参数以源码、`/docs` OpenAPI 及 `yp <subcommand> --help` 为唯一真相源。
+专题文档仅保留架构边界、设计契约与运维要点；具体接口路径、请求/响应 Schema 与环境变量默认值以源码、[.env.example](../.env.example) 及启动 API 后的在线 OpenAPI（`/docs`、`/api/v2/openapi.json`）为唯一真相源。

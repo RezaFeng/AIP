@@ -144,10 +144,10 @@ async def list_eligible_text_models(
     db: AsyncSession,
     *,
     model_id: int | None = None,
-    default_max_output_tokens: int = 4096,
+    default_max_output_tokens: int | None = None,
 ) -> list[tuple[ModelCatalog, ProviderConnection]]:
     """无锁查询可用的生效文本对话模型（优先按 chat_default 排序）。"""
-    minimum_window = default_max_output_tokens + CONTEXT_OVERHEAD_TOKENS + MIN_CONTEXT_INPUT_TOKENS
+    minimum_window = (default_max_output_tokens or 0) + CONTEXT_OVERHEAD_TOKENS + MIN_CONTEXT_INPUT_TOKENS
     statement = (
         select(ModelCatalog, ProviderConnection)
         .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)

@@ -5,7 +5,7 @@
 
 """运行参数的动态校验与可向已登录用户公开的配置。"""
 
-from typing import Annotated, Any
+from typing import Annotated
 
 from pydantic import AfterValidator, BaseModel, Field
 
@@ -51,13 +51,13 @@ class RuntimeLimitsOut(BaseModel):
     mcp_connect_timeout_seconds: int = Field(description="MCP HTTP 建连、写入及连接池等待时限", examples=[10])
     mcp_discovery_timeout_seconds: int = Field(description="单次 MCP 工具发现时限", examples=[15])
     mcp_call_timeout_seconds: int = Field(description="单次正式 MCP 调用时限", examples=[120])
-    script_execution_timeout_seconds: int = Field(description="单次正式脚本执行时限", examples=[30])
-    script_test_timeout_seconds: int = Field(description="脚本试运行时限", examples=[10])
     default_model_timeout_seconds: int | None = Field(description="新建 Agent 默认单次模型超时秒数；null 不设置平台倒计时", examples=[120, None])
     max_model_timeout_seconds: int = Field(description="单次模型或供应商请求超时秒数上限", examples=[3600])
     default_tool_timeout_seconds: int = Field(description="新建 Agent 默认单次工具超时秒数", examples=[120])
     max_tool_timeout_seconds: int = Field(description="单次工具超时秒数上限", examples=[3600])
-    default_max_output_tokens: int = Field(description="新建 Agent 默认单次最大输出 Token 数", examples=[4096])
+    default_max_output_tokens: int | None = Field(
+        default=None, description="新建 Agent 默认单次最大输出 Token 数；null 表示遵循模型原生最大输出", examples=[None, 8192]
+    )
     max_output_tokens: int = Field(description="允许设置的单次最大输出 Token 数", examples=[65536])
 
 
@@ -69,3 +69,11 @@ class HealthReadyOut(BaseModel):
     status: str = Field(description="就绪状态（ok 或 degraded）", examples=["ok"])
     database: bool = Field(description="业务数据库是否连通", examples=[True])
     worker_available: bool = Field(description="后台运行执行器是否有活跃心跳", examples=[True])
+
+
+class BuiltinCapabilityOut(BaseModel):
+    model_name: str = Field(description="内置工具调用名", examples=["execute_python"])
+    display_name: str | None = Field(default=None, description="中文展示名称", examples=["Python 代码执行"])
+    description: str = Field(description="能力说明", examples=["在隔离沙箱中执行 Python 代码"])
+    tier: str = Field(default="system", description="能力层级（system 常驻或 capability 可开关）", examples=["capability"])
+    capability_key: str | None = Field(default=None, description="对应的内置能力开关键", examples=["code_execution", None])

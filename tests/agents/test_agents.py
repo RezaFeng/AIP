@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""智能体域 v2 测试：CRUD、If-Match 乐观锁、所有权隔离、不可变修订版发布/回滚、绑定健康度与系统默认助手。"""
+"""智能体域 v2 测试：CRUD、If-Match 乐观锁、所有权隔离、Skill 绑定健康度与系统默认助手。"""
 
 from pathlib import Path
 
@@ -10,7 +10,7 @@ from tests.support.v2 import TestUserSpec, v2_test_env
 
 
 @pytest.mark.anyio
-async def test_agent_crud_revisions_rollback_and_isolation(tmp_path: Path):
+async def test_agent_crud_bindings_health_and_isolation(tmp_path: Path):
     async with v2_test_env(
         tmp_path,
         db_name="agents-v2.db",
@@ -26,7 +26,8 @@ async def test_agent_crud_revisions_rollback_and_isolation(tmp_path: Path):
         admin_h = env.auth("ag-admin")
         owner_h = env.auth("ag-owner")
         other_h = env.auth("ag-other")
-        # 创建智能体（自动发布 v1 修订版）
+
+        # 创建智能体
         created = await client.post(
             "/api/v2/agents",
             headers=owner_h,
@@ -41,7 +42,6 @@ async def test_agent_crud_revisions_rollback_and_isolation(tmp_path: Path):
         assert created.status_code == 201, created.text
         agent = created.json()
         aid = agent["id"]
-        assert agent["published_revision"] == 1
         assert created.headers["etag"] == '"v1"'
 
         # 跨用户隔离：非所有者不可读写
@@ -59,44 +59,28 @@ async def test_agent_crud_revisions_rollback_and_isolation(tmp_path: Path):
         assert filtered.status_code == 200
         assert filtered.json()["total"] == 1
 
-        # 草稿更新不自动发布修订版；显式 POST /revisions 发布 v2
+        # 更新智能体并递增 ETag
         upd = await client.post(
             f"/api/v2/agents/{aid}/update",
             headers={**owner_h, "If-Match": '"v1"'},
             json={"system_prompt": "你是严谨的合同审查助手 v2"},
         )
-        assert upd.status_code == 200
-        assert upd.json()["published_revision"] == 1
+        assert upd.status_code == 200, upd.text
+        assert upd.headers["etag"] == '"v2"'
+        assert "v2" in upd.json()["system_prompt"]
 
-        pub = await client.post(
-            f"/api/v2/agents/{aid}/revisions",
-            headers={**owner_h, "If-Match": upd.headers["etag"]},
-            json={"change_note": "升级提示词至 v2"},
-        )
-        assert pub.status_code == 201, pub.text
-        assert pub.json()["published_revision"] == 2
-
-        revs = await client.get(f"/api/v2/agents/{aid}/revisions", headers=owner_h)
-        assert revs.status_code == 200
-        assert revs.json()["total"] == 2
-
-        rev2_detail = await client.get(f"/api/v2/agents/{aid}/revisions/2", headers=owner_h)
-        assert rev2_detail.status_code == 200
-        assert "v2" in rev2_detail.json()["prompt_content"]
-
-        # 回滚当前发布修订版到 v1
-        rb = await client.post(
-            f"/api/v2/agents/{aid}/published-revision/set",
-            headers={**owner_h, "If-Match": pub.headers["etag"]},
-            json={"revision": 1, "change_note": "回滚 v1"},
-        )
-        assert rb.status_code == 200, rb.text
-        assert rb.json()["published_revision"] == 1
-
-        # 绑定健康检查
+        # Skill 绑定健康检查与升级端点保持可用
         health = await client.get(f"/api/v2/agents/{aid}/bindings/health", headers=owner_h)
         assert health.status_code == 200
         assert health.json()["outdated_count"] == 0
+
+        upgrade = await client.post(
+            f"/api/v2/agents/{aid}/bindings/upgrade",
+            headers={**owner_h, "If-Match": upd.headers["etag"]},
+            json={},
+        )
+        assert upgrade.status_code == 200, upgrade.text
+        assert upgrade.json()["upgraded_skills"] == 0
 
         # 平台默认助手：普通用户只读摘要，管理员可编辑
         u_def = await client.get("/api/v2/platform/default-agent", headers=owner_h)
@@ -118,7 +102,7 @@ async def test_agent_crud_revisions_rollback_and_isolation(tmp_path: Path):
         # 软删除智能体（需 If-Match）
         deleted = await client.post(
             f"/api/v2/agents/{aid}/delete",
-            headers={**owner_h, "If-Match": rb.headers["etag"]},
+            headers={**owner_h, "If-Match": upgrade.headers["etag"]},
         )
         assert deleted.status_code == 204
         assert (await client.get(f"/api/v2/agents/{aid}", headers=owner_h)).status_code == 404

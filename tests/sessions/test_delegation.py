@@ -1,78 +1,58 @@
 # -*- coding: utf-8 -*-
-"""统一对话（通用对话 + 专职 Agent）、双模子代理委派、唤醒、中断与并发沙箱测试。"""
+"""统一对话（通用对话 + 专职 Agent）、一等公民子代理委派、只读保留代码执行、>16k 无损交付与并发沙箱测试。"""
 
 import asyncio
 from decimal import Decimal
+import json
 from pathlib import Path
-from typing import Any
 
-from langchain_core.messages import AIMessage
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
-pytestmark = pytest.mark.slow
-
-from app.core.enums.run import InterruptKind, InterruptState, RunState
-from app.core.enums.tool import BuiltinCapability
+from app.core.enums.agent import AgentWorkspaceMode
+from app.core.enums.artifact import ArtifactState, ArtifactVisibility
+from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState
+from app.core.enums.tool import BuiltinCapability, SandboxLeaseState
+from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.models.agent import AgentConfig
+from app.models.artifact import Artifact
+from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, RunInterrupt
+from app.models.skill import RunSkill
+from app.models.sandbox import SandboxLease
+from app.services.agents.service import ensure_system_default_agent
+from app.services.artifacts.blob import read_blob
 from app.services.harness.engine import execute_text_run
-from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, request_cancel
-from app.services.sandbox.sessions import resolve_sandbox_scope
-from app.services.sessions.delegation import DelegationToolSource, DeliveryReaderToolSource, load_delegatable_roster
+from app.services.runs.lifecycle import RunConflictError, claim_run, complete_run, create_run, drain_run_notifications
+from app.services.sandbox.sessions import SandboxSessionManager, destroy_scope_sandbox, resolve_sandbox_scope
+from app.services.sessions import delegation as delegation_mod
+from app.services.sessions.delegation import (
+    DELIVERY_INLINE_MAX_CHARS,
+    DelegationToolSource,
+    get_max_parallel_subagents,
+    guard_subagent_claim_slot,
+    reconcile_pending_delegations,
+    set_delegation_artifact_settings,
+    set_max_parallel_subagents,
+)
+from app.services.skills.package import pack_package_zip
+from app.services.skills.registry import import_skill_zip
+from app.services.skills.tool_source import register_skill_tool_sources
 from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.builtin.code_execution import CodeExecutionToolSource
+from app.services.tools.builtin.workspace import WorkspaceToolSource, is_readonly_workspace_run
 from app.services.tools.registry import ToolSourceContext
 from tests.support.ag_ui import environment, submit_agent_run
-from tests.support.models import ScriptedChatModel
+from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text
+from tests.support.v2 import create_test_sqlite_engine
 
-
-def _delegation_lead_model(*, specialist_id: int) -> ScriptedChatModel:
-    """首轮发起双模委派（专职 Agent + 临时子代理），恢复后汇总交付。"""
-    return ScriptedChatModel(
-        responses=[
-            AIMessage(
-                content="",
-                tool_calls=[
-                    {
-                        "id": "call-delegate-1",
-                        "name": "delegate_to_agent",
-                        "args": {
-                            "tasks": [
-                                {
-                                    "agent_id": specialist_id,
-                                    "task": "核对财务报表",
-                                    "instruction": "请核对本季度营收汇总",
-                                },
-                                {
-                                    "role": "文案校对员",
-                                    "task": "润色摘要",
-                                    "instruction": "请输出精炼摘要",
-                                },
-                            ]
-                        },
-                    }
-                ],
-            ),
-            AIMessage(content="已汇总专职 Agent 与临时子代理的交付结论。"),
-        ]
-    )
-
+pytestmark = pytest.mark.slow
 
 
 def test_advisory_locks_slot_guard_and_reconcile_pending_delegations(tmp_path: Path) -> None:
     """验证 PG 咨询锁调用、无 skip_locked、并发槽位护栏与周期委派补偿唤醒。"""
     import inspect
     from types import SimpleNamespace
-    import pytest
-    from app.services.runs.lifecycle import RunConflictError, drain_run_notifications
-    from app.services.sessions import delegation as delegation_mod
-    from app.services.sessions.delegation import (
-        get_max_parallel_subagents,
-        guard_subagent_claim_slot,
-        reconcile_pending_delegations,
-        set_max_parallel_subagents,
-    )
 
     src = inspect.getsource(delegation_mod._resolve_ready_delegation)
     body_src = src.split('"""', 2)[-1]
@@ -122,7 +102,7 @@ def test_advisory_locks_slot_guard_and_reconcile_pending_delegations(tmp_path: P
                         agent_config_version=1,
                         agent_temperature=Decimal("0.70"),
                         agent_system_prompt="",
-                        agent_max_output_tokens=1024,
+                        agent_max_output_tokens=None,
                         model_id=1,
                         input_text="slot-parent",
                         request_key="slot-parent-1",
@@ -173,33 +153,22 @@ def test_advisory_locks_slot_guard_and_reconcile_pending_delegations(tmp_path: P
     asyncio.run(exercise())
 
 
-def test_readonly_enforcement_parallel_isolated_scope_and_session_cleanup(tmp_path: Path) -> None:
-    """验证 READONLY 工具硬裁剪、禁止提权、并行写自动升级 ISOLATED、/skills 隔离与删除会话清理。"""
-    from sqlalchemy import select as sa_select
-    from app.core.enums.agent import AgentWorkspaceMode
-    from app.core.enums.tool import SandboxLeaseState
-    from app.models.skill import Skill, SkillVersion, RunSkill
-    from app.models.tool import SandboxLease
-    from app.services.sandbox.sessions import SandboxSessionManager, destroy_scope_sandbox
-    from app.services.skills.package import pack_package_zip
-    from app.services.skills.registry import import_skill_zip
-    from app.services.skills.tool_source import register_skill_tool_sources
-    from app.services.tools.builtin.session_files import SessionFileToolSource, is_readonly_workspace_run
-    from app.services.tools.builtin.workspace import WorkspaceToolSource
-    from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
-
+def test_first_class_subagent_parity_readonly_code_exec_isolated_scope_and_cleanup(tmp_path: Path) -> None:
+    """验证一等公民子代理能力继承（默认 code_execution+skills+无 4096 截断）、readonly 保留 CODE_EXECUTION、禁止提权、并发隔离与会话清理。"""
     register_skill_tool_sources()
 
     async def exercise() -> None:
-        checkpoint = tmp_path / "iso-cp.db"
         sandbox_root = tmp_path / "bwrap-root"
-        art_root = tmp_path / "art-root"
-        art_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         settings = AppSettings(
-            artifact=ArtifactStorageSettings(storage_dir=str(art_root)),
+            artifact=ArtifactStorageSettings(),
             code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sandbox_root)),
         )
         async with environment(tmp_path) as (sessions, client, headers):
+            # 准备一个技能，用于验证临时子代理自动继承父运行技能绑定
+            async with sessions() as db:
+                parent_skill_zip = pack_package_zip({"SKILL.md": "---\nname: parent-skill\ndescription: inherited\n---\n# body".encode("utf-8")})
+                parent_skill, _, _ = await import_skill_zip(db, 1, parent_skill_zip, artifact_settings=settings.artifact)
+
             # 创建两个 shared 专职与一个 readonly 专职 Agent
             sp1_id = (
                 await client.post(
@@ -241,19 +210,27 @@ def test_readonly_enforcement_parallel_isolated_scope_and_session_cleanup(tmp_pa
                 )
             ).json()["id"]
 
-            sess = (await client.post("/api/v2/sessions", json={"title": "沙箱隔离测试"}, headers=headers)).json()
+            sess = (await client.post("/api/v2/sessions", json={"title": "一等公民与沙箱隔离测试"}, headers=headers)).json()
             session_id = sess["id"]
 
-            # 1. 验证 READONLY 禁止提权，且 adhoc 默认 enable_code_execution=False -> readonly
+            # 1. 验证：
+            #   - READONLY 专职禁止提权为 shared；
+            #   - 临时子代理默认 enable_code_execution=True -> isolated + 继承 CODE_EXECUTION 与父技能 + 无 4096 截断；
+            #   - workspace_mode="readonly" 临时子代理与只读专职均保留 CODE_EXECUTION（execute_python 可用，写工具与 run_command 裁剪）；
+            #   - 显式 enable_code_execution=False -> readonly 且剥离 CODE_EXECUTION。
             run1_id = (
-                await submit_agent_run(client, f"/api/v2/sessions/{session_id}/runs", json={"input_text": "test1"}, headers=headers)
+                await submit_agent_run(
+                    client,
+                    f"/api/v2/sessions/{session_id}/runs",
+                    json={"input_text": "test1", "skill_ids": [parent_skill.id]},
+                    headers=headers,
+                )
             ).json()["id"]
-            resolver = make_worker_tool_resolver(sessions)
+            resolver = make_worker_tool_resolver(sessions, settings=settings)
             m1 = ScriptedChatModel(
                 responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
+                    ai_tool_calls(
+                        [
                             {
                                 "id": "call-esc",
                                 "name": "delegate_to_agent",
@@ -263,48 +240,67 @@ def test_readonly_enforcement_parallel_isolated_scope_and_session_cleanup(tmp_pa
                                     ]
                                 },
                             }
-                        ],
+                        ]
                     ),
-                    AIMessage(
-                        content="",
-                        tool_calls=[
+                    ai_tool_calls(
+                        [
                             {
-                                "id": "call-adhoc-ro",
+                                "id": "call-adhoc-parity",
                                 "name": "delegate_to_agent",
                                 "args": {
                                     "tasks": [
-                                        {"role": "调研员", "task": "r", "instruction": "只读分析"},
-                                        {"role": "程序员", "task": "c", "instruction": "写代码", "enable_code_execution": True},
+                                        {"role": "默认全能力工程师", "task": "c", "instruction": "默认继承代码沙箱与技能"},
+                                        {"role": "只读脚本分析师", "task": "ro-code", "instruction": "只读运行分析脚本", "workspace_mode": "readonly"},
+                                        {"role": "纯文本调研员", "task": "r", "instruction": "纯文本检索", "enable_code_execution": False},
+                                        {"agent_id": ro_id, "task": "sp-ro", "instruction": "只读专职脚本分析"},
                                     ]
                                 },
                             }
-                        ],
+                        ]
                     ),
                 ]
             )
-            paused1 = await execute_text_run(sessions, run1_id, m1, checkpoint, resolve_tools=resolver)
+            paused1 = await execute_text_run(sessions, run1_id, m1, resolve_tools=resolver)
             assert paused1.state == RunState.INTERRUPTED
             children1 = (await client.get(f"/api/v2/runs/{run1_id}/children", headers=headers)).json()
-            assert len(children1) == 2
-            ro_adhoc = next(c for c in children1 if c["display_name"] == "调研员")
-            iso_adhoc = next(c for c in children1 if c["display_name"] == "程序员")
-            assert ro_adhoc["workspace_mode"] == AgentWorkspaceMode.READONLY.value
-            assert iso_adhoc["workspace_mode"] == AgentWorkspaceMode.ISOLATED.value
+            assert len(children1) == 4
+            by_name = {c["display_name"]: c for c in children1}
 
-            # 验证 READONLY 子运行工具装配硬裁剪（Write/Edit/Delete/Move/Publish 全被剔除）
+            full_adhoc = by_name["默认全能力工程师"]
+            ro_code_adhoc = by_name["只读脚本分析师"]
+            text_only_adhoc = by_name["纯文本调研员"]
+            ro_specialist = by_name["sp-ro"]
+
+            assert full_adhoc["workspace_mode"] == AgentWorkspaceMode.ISOLATED.value
+            assert BuiltinCapability.CODE_EXECUTION.value in full_adhoc["agent_builtin_capabilities"]
+            assert BuiltinCapability.SUBAGENT_DELEGATION.value not in full_adhoc["agent_builtin_capabilities"]
+
+            assert ro_code_adhoc["workspace_mode"] == AgentWorkspaceMode.READONLY.value
+            assert BuiltinCapability.CODE_EXECUTION.value in ro_code_adhoc["agent_builtin_capabilities"]
+
+            assert text_only_adhoc["workspace_mode"] == AgentWorkspaceMode.READONLY.value
+            assert BuiltinCapability.CODE_EXECUTION.value not in text_only_adhoc["agent_builtin_capabilities"]
+
+            assert ro_specialist["workspace_mode"] == AgentWorkspaceMode.READONLY.value
+            assert BuiltinCapability.CODE_EXECUTION.value in ro_specialist["agent_builtin_capabilities"]
+
+            # 验证无 4096 静默截断 + 技能继承 + READONLY 工具装配（仅暴露只读文件工具与 execute_python）
             async with sessions() as db:
-                ro_orm = await db.get(AgentRun, ro_adhoc["id"])
-                assert ro_orm is not None
+                full_orm = await db.get(AgentRun, full_adhoc["id"])
+                ro_orm = await db.get(AgentRun, ro_code_adhoc["id"])
+                assert full_orm is not None and ro_orm is not None
+                assert full_orm.agent_max_output_tokens is None
+                inherited_skills = list((await db.scalars(select(RunSkill.skill_id).where(RunSkill.run_id == full_orm.id))).all())
+                assert parent_skill.id in inherited_skills
+
                 assert is_readonly_workspace_run(ro_orm) is True
                 mgr = SandboxSessionManager(settings=settings)
-                from app.models.provider import ModelCatalog
-
                 model_row = await db.get(ModelCatalog, 1)
                 ctx = ToolSourceContext(sessions=sessions, model=model_row, sandbox_manager=mgr, settings=settings)
                 ws_names = {s.name for s in await WorkspaceToolSource().specs(db, ro_orm, context=ctx)}
-                sf_names = {s.name for s in await SessionFileToolSource().specs(db, ro_orm, context=ctx)}
-                assert ws_names == {"read_workspace_file", "glob_workspace_files", "grep_workspace_files"}
-                assert sf_names == {"list_session_files", "read_session_file"}
+                code_names = {s.name for s in await CodeExecutionToolSource().specs(db, ro_orm, context=ctx)}
+                assert ws_names == {"read_file", "list_directory", "search_files", "find_files", "file_info"}
+                assert code_names == {"execute_python"}
 
             await client.post(f"/api/v2/runs/{run1_id}/cancel", headers=headers)
 
@@ -314,9 +310,8 @@ def test_readonly_enforcement_parallel_isolated_scope_and_session_cleanup(tmp_pa
             ).json()["id"]
             m2 = ScriptedChatModel(
                 responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
+                    ai_tool_calls(
+                        [
                             {
                                 "id": "call-par-iso",
                                 "name": "delegate_to_agent",
@@ -327,11 +322,11 @@ def test_readonly_enforcement_parallel_isolated_scope_and_session_cleanup(tmp_pa
                                     ]
                                 },
                             }
-                        ],
+                        ]
                     )
                 ]
             )
-            paused2 = await execute_text_run(sessions, run2_id, m2, checkpoint, resolve_tools=resolver)
+            paused2 = await execute_text_run(sessions, run2_id, m2, resolve_tools=resolver)
             assert paused2.state == RunState.INTERRUPTED
             children2 = (await client.get(f"/api/v2/runs/{run2_id}/children", headers=headers)).json()
             assert len(children2) == 2
@@ -371,11 +366,11 @@ def test_readonly_enforcement_parallel_isolated_scope_and_session_cleanup(tmp_pa
 
                 # 3. destroy_scope_sandbox 对 session_id 进行全量级联清理（包含主租约和所有 :sub:* 租约）
                 async with sessions() as db:
-                    before_leases = list((await db.scalars(sa_select(SandboxLease).where(SandboxLease.session_id == session_id))).all())
+                    before_leases = list((await db.scalars(select(SandboxLease).where(SandboxLease.session_id == session_id))).all())
                     assert len(before_leases) == 3
                 await destroy_scope_sandbox(sessions, owner_id=1, session_id=session_id, backend=mgr._backend, settings=settings)
                 async with sessions() as db:
-                    after_leases = list((await db.scalars(sa_select(SandboxLease).where(SandboxLease.session_id == session_id))).all())
+                    after_leases = list((await db.scalars(select(SandboxLease).where(SandboxLease.session_id == session_id))).all())
                     assert len(after_leases) == 3
                     assert all(item.state == SandboxLeaseState.DESTROYED and item.sandbox_id is None for item in after_leases)
             finally:
@@ -385,197 +380,191 @@ def test_readonly_enforcement_parallel_isolated_scope_and_session_cleanup(tmp_pa
 
 
 @pytest.mark.e2e
-def test_long_horizon_reactive_wait_any_none_await_send_message_cancel_and_limits(tmp_path: Path) -> None:
-    """验证无默认低步数上限、wait=any/none、await_subagents、send_message_to_subagent 线程复用与记忆、cancel_subagent 及父终态级联清理。"""
-    import json
-    from app.core.enums.agent import AgentWorkspaceMode
-    from app.core.enums.tool import SandboxLeaseState
+def test_long_horizon_background_await_send_message_cancel_and_lossless_16k_artifact(tmp_path: Path) -> None:
+    """验证无 4096 静默截断、background=True、await_subagents(any/all)、>16k 无损持久化交付物、线程续接记忆与后台独立存活。"""
+    art_settings = ArtifactStorageSettings()
 
     async def exercise() -> None:
-        checkpoint = tmp_path / "long-horizon-cp.db"
-        async with environment(tmp_path) as (sessions, client, headers):
-            from app.services.agents.service import ensure_system_default_agent
+        set_delegation_artifact_settings(art_settings)
+        try:
+            async with environment(tmp_path) as (sessions, client, headers):
+                async with sessions() as db:
+                    await ensure_system_default_agent(db, fallback_owner_id=1)
 
-            async with sessions() as db:
-                await ensure_system_default_agent(db, fallback_owner_id=1)
-            # 1. 验证默认主控 max_model_calls=None / max_tool_calls=None 且 adhoc 继承上限不截断到 24/32
-            default_id = (await client.get("/api/v2/platform/default-agent", headers=headers)).json()["id"]
-            async with sessions() as db:
-                default_row = await db.get(AgentConfig, default_id)
-                assert default_row is not None
-                assert default_row.max_model_calls is None
-                assert default_row.max_tool_calls is None
+                # 1. 验证默认主控无 4096 静默输出上限
+                default_id = (await client.get("/api/v2/platform/default-agent", headers=headers)).json()["id"]
+                async with sessions() as db:
+                    default_row = await db.get(AgentConfig, default_id)
+                    assert default_row is not None
+                    assert default_row.max_output_tokens is None
 
-            sess = (await client.post("/api/v2/sessions", json={"title": "长程异步编排"}, headers=headers)).json()
-            session_id = sess["id"]
+                sess = (await client.post("/api/v2/sessions", json={"title": "长程异步编排与无损交付"}, headers=headers)).json()
+                session_id = sess["id"]
 
-            # 2. 创建高预算 run（>32 且可选无上限），执行 wait='none' -> await_subagents(wait='any') -> cancel_subagent -> send_message_to_subagent(wait=True)
-            run_resp = await submit_agent_run(client, f"/api/v2/sessions/{session_id}/runs", json={"input_text": "长程编排测试"}, headers=headers)
-            parent_run_id = run_resp.json()["id"]
-            async with sessions.begin() as db:
-                p_row = await db.get(AgentRun, parent_run_id)
-                assert p_row is not None
-                p_row.max_model_calls = 150
-                p_row.max_tool_calls = 200
+                run_resp = await submit_agent_run(client, f"/api/v2/sessions/{session_id}/runs", json={"input_text": "长程编排测试"}, headers=headers)
+                parent_run_id = run_resp.json()["id"]
 
-            resolver = make_worker_tool_resolver(sessions)
+                resolver = make_worker_tool_resolver(sessions, settings=AppSettings(artifact=art_settings))
 
-            # 第一阶段：父 run 调用 delegate_to_agent(wait='none')，立即收到 dispatched 后进入 await_subagents(wait='any') 并挂起
-            parent_model = ScriptedChatModel(
-                responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            {
-                                "id": "call-bg-wave",
-                                "name": "delegate_to_agent",
-                                "args": {
-                                    "wait": "none",
-                                    "tasks": [
-                                        {"role": "极速探索者", "task": "探索路径 A", "instruction": "执行探索 A", "enable_code_execution": True},
-                                        {"role": "深度分析者", "task": "分析路径 B", "instruction": "执行分析 B"},
-                                    ],
+                # 第一阶段：父 run 调用 delegate_to_agent(background=True)，立即收到句柄后进入 await_subagents(wait='any') 并挂起
+                parent_model = ScriptedChatModel(
+                    responses=[
+                        ai_tool_calls(
+                            [
+                                {
+                                    "id": "call-bg-wave",
+                                    "name": "delegate_to_agent",
+                                    "args": {
+                                        "background": True,
+                                        "tasks": [
+                                            {"role": "极速探索者", "task": "探索路径 A", "instruction": "执行探索 A"},
+                                            {"role": "深度分析者", "task": "分析路径 B", "instruction": "执行分析 B"},
+                                        ],
+                                    },
+                                }
+                            ]
+                        ),
+                        ai_tool_calls(
+                            [
+                                {
+                                    "id": "call-await-any",
+                                    "name": "await_subagents",
+                                    "args": {"wait": "any"},
+                                }
+                            ]
+                        ),
+                    ]
+                )
+                paused = await execute_text_run(sessions, parent_run_id, parent_model, resolve_tools=resolver)
+                assert paused.state == RunState.INTERRUPTED
+                children = (await client.get(f"/api/v2/runs/{parent_run_id}/children", headers=headers)).json()
+                assert len(children) == 2
+                child_a = next(c for c in children if c["display_name"] == "极速探索者")
+                child_b = next(c for c in children if c["display_name"] == "深度分析者")
+                assert child_a["workspace_mode"] == AgentWorkspaceMode.ISOLATED.value
+                assert child_a["execution_mode"] == RunExecutionMode.BACKGROUND.value
+
+                # 执行完 child_a 并输出 >16,000 字符 -> wait='any' 立即唤醒父运行，且超长输出无损落盘为 READY 交付物
+                oversized_answer = "开头关键线索 X-99。\n" + ("详尽分析正文内容。" * 2000) + "\n结尾核验汇总 Y-88。"
+                assert len(oversized_answer) > DELIVERY_INLINE_MAX_CHARS
+                done_a = await execute_text_run(
+                    sessions,
+                    child_a["id"],
+                    ScriptedChatModel(responses=[ai_text(oversized_answer)]),
+                    resolve_tools=resolver,
+                )
+                assert done_a.state == RunState.COMPLETED
+
+                async with sessions() as db:
+                    int_any = await db.scalar(
+                        select(RunInterrupt).where(
+                            RunInterrupt.run_id == parent_run_id,
+                            RunInterrupt.checkpoint_id == paused.checkpoint_id,
+                        )
+                    )
+                    assert int_any is not None
+                    assert int_any.state == InterruptState.RESOLVED
+                    assert (int_any.resolution or {}).get("wait_mode") == "any"
+                    results = (int_any.resolution or {}).get("results", [])
+                    assert [r["run_id"] for r in results] == [child_a["id"]]
+                    assert results[0]["truncated"] is True
+                    full_art_id = results[0].get("full_output_artifact_id")
+                    full_filename = results[0].get("full_output_filename")
+                    assert full_art_id and full_filename and full_filename.endswith(".md")
+                    assert "开头关键线索 X-99" in results[0]["answer"]
+                    assert "结尾核验汇总 Y-88" in results[0]["answer"]
+                    assert (int_any.resolution or {}).get("pending_run_ids") == [child_b["id"]]
+
+                    art_row = await db.get(Artifact, full_art_id)
+                    assert art_row is not None
+                    assert art_row.state == ArtifactState.READY
+                    assert art_row.visibility == ArtifactVisibility.DELIVERABLE.value
+                    raw_out = await read_blob(art_row.storage_key, max_bytes=10 * 1024 * 1024, settings=art_settings)
+                    assert raw_out.decode("utf-8") == oversized_answer
+
+                # 父运行恢复：cancel_subagent(child_b) + send_message_to_subagent(child_a, background=False 同步等待)
+                resumed_model = ScriptedChatModel(
+                    responses=[
+                        ai_tool_calls(
+                            [
+                                {"id": "call-cancel-b", "name": "cancel_subagent", "args": {"run_id": child_b["id"]}},
+                            ]
+                        ),
+                        ai_tool_calls(
+                            [
+                                {
+                                    "id": "call-followup-a",
+                                    "name": "send_message_to_subagent",
+                                    "args": {"run_id": child_a["id"], "message": "请基于 X-99 继续核验明细", "background": False},
                                 },
-                            }
-                        ],
-                    ),
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            {
-                                "id": "call-await-any",
-                                "name": "await_subagents",
-                                "args": {"wait": "any"},
-                            }
-                        ],
-                    ),
-                ]
-            )
-            paused = await execute_text_run(sessions, parent_run_id, parent_model, checkpoint, resolve_tools=resolver)
-            assert paused.state == RunState.INTERRUPTED
-            children = (await client.get(f"/api/v2/runs/{parent_run_id}/children", headers=headers)).json()
-            assert len(children) == 2
-            child_a = next(c for c in children if c["display_name"] == "极速探索者")
-            child_b = next(c for c in children if c["display_name"] == "深度分析者")
-            assert child_a["max_model_calls"] == 150 and child_a["max_tool_calls"] == 200
-            assert child_a["workspace_mode"] == AgentWorkspaceMode.ISOLATED.value
+                            ]
+                        ),
+                    ]
+                )
+                paused2 = await execute_text_run(sessions, parent_run_id, resumed_model, resolve_tools=resolver, resume=True)
+                assert paused2.state == RunState.INTERRUPTED
 
-            # 执行完 child_a -> wait='any' 立即唤醒父运行（保留 child_b 在 pending_run_ids）
-            done_a = await execute_text_run(
-                sessions,
-                child_a["id"],
-                ScriptedChatModel(responses=[AIMessage(content="路径 A 发现关键线索 X-99")]),
-                checkpoint,
-                resolve_tools=resolver,
-            )
-            assert done_a.state == RunState.COMPLETED
+                all_children = (await client.get(f"/api/v2/runs/{parent_run_id}/children", headers=headers)).json()
+                b_now = next(c for c in all_children if c["id"] == child_b["id"])
+                assert b_now["state"] == RunState.CANCELLED
+                followup_a = next(c for c in all_children if c["id"] not in {child_a["id"], child_b["id"]})
+                assert followup_a["display_name"] == "极速探索者"
+                assert followup_a["workspace_mode"] == AgentWorkspaceMode.ISOLATED.value
 
-            async with sessions() as db:
-                int_any = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == parent_run_id, RunInterrupt.checkpoint_id == paused.checkpoint_id))
-                assert int_any is not None
-                assert int_any.state == InterruptState.RESOLVED
-                assert (int_any.resolution or {}).get("wait_mode") == "any"
-                assert [r["run_id"] for r in (int_any.resolution or {}).get("results", [])] == [child_a["id"]]
-                assert (int_any.resolution or {}).get("pending_run_ids") == [child_b["id"]]
+                # 执行 followup_a 并检验其复用同一 thread_id 与上一轮完整记忆
+                async with sessions() as db:
+                    a_orm = await db.get(AgentRun, child_a["id"])
+                    f_orm = await db.get(AgentRun, followup_a["id"])
+                    assert a_orm is not None and f_orm is not None
+                    assert a_orm.thread_id == f_orm.thread_id
 
-            # 父运行恢复：先 cancel_subagent(child_b)，再单独 send_message_to_subagent(child_a, wait=False)，然后尝试提前结束触发 completion guard，随后 await_subagents(wait='all')
-            resumed_model = ScriptedChatModel(
-                responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            {"id": "call-cancel-b", "name": "cancel_subagent", "args": {"run_id": child_b["id"]}},
-                        ],
-                    ),
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            {
-                                "id": "call-followup-a",
-                                "name": "send_message_to_subagent",
-                                "args": {"run_id": child_a["id"], "message": "请基于 X-99 继续核验明细", "wait": False},
-                            },
-                        ],
-                    ),
-                    # 模型试图直接结束，completion guard 发现还有未完成的 followup_a，触发一次纠偏！
-                    AIMessage(content="过早结束"),
-                    AIMessage(
-                        content="",
-                        tool_calls=[{"id": "call-await-leftover", "name": "await_subagents", "args": {"wait": "all"}}],
-                    ),
-                ]
-            )
-            paused2 = await execute_text_run(sessions, parent_run_id, resumed_model, checkpoint, resolve_tools=resolver, resume=True)
-            assert paused2.state == RunState.INTERRUPTED
+                followup_model = ScriptedChatModel(responses=[ai_text("已基于 X-99 核验明细并确认。")])
+                done_f = await execute_text_run(sessions, followup_a["id"], followup_model, resolve_tools=resolver)
+                assert done_f.state == RunState.COMPLETED
+                assert "开头关键线索 X-99" in extract_all_text(followup_model.seen_messages[0])
 
-            all_children = (await client.get(f"/api/v2/runs/{parent_run_id}/children", headers=headers)).json()
-            b_now = next(c for c in all_children if c["id"] == child_b["id"])
-            assert b_now["state"] == RunState.CANCELLED
-            followup_a = next(c for c in all_children if c["id"] not in {child_a["id"], child_b["id"]})
-            assert followup_a["display_name"] == "极速探索者"
-            assert followup_a["workspace_mode"] == AgentWorkspaceMode.ISOLATED.value
-
-            # 执行 followup_a 并检验其复用同一 thread_id，模型 seen_messages 中能看到上一轮答复 "路径 A 发现关键线索 X-99"！
-            async with sessions() as db:
-                a_orm = await db.get(AgentRun, child_a["id"])
-                f_orm = await db.get(AgentRun, followup_a["id"])
-                assert a_orm is not None and f_orm is not None
-                assert a_orm.thread_id == f_orm.thread_id
-
-            from tests.support.models import ResilientScriptedChatModel
-
-            followup_model = ResilientScriptedChatModel(
-                seen_messages=[],
-                responses=[AIMessage(content="已基于 X-99 核验明细并确认。")],
-            )
-            done_f = await execute_text_run(sessions, followup_a["id"], followup_model, checkpoint, resolve_tools=resolver)
-            assert done_f.state == RunState.COMPLETED
-            assert any("路径 A 发现关键线索 X-99" in str(m.content) for m in followup_model.seen_messages[0])
-
-            # 恢复父运行：先验证 await_subagents 对已终态子代理直接返回结果（不触发中断），再发起一个 wait='none' 后直接完成 -> 验证 parent COMPLETED 时自动级联取消遗留子代理
-            final_model = ResilientScriptedChatModel(
-                seen_messages=[],
-                responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            {"id": "call-await-already-done", "name": "await_subagents", "args": {"run_ids": [followup_a["id"]]}}
-                        ],
-                    ),
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            {
-                                "id": "call-orphan-bg",
-                                "name": "delegate_to_agent",
-                                "args": {"wait": "none", "tasks": [{"role": "遗留背景任务", "task": "bg", "instruction": "stay queued"}]},
-                            }
-                        ],
-                    ),
-                    AIMessage(content="全部核心探索已完成，允许退出。"),
-                ],
-            )
-            completed_parent = await execute_text_run(sessions, parent_run_id, final_model, checkpoint, resolve_tools=resolver, resume=True)
-            assert completed_parent.state == RunState.COMPLETED
-            assert any(
-                followup_a["id"] in str(m.content) and "已基于 X-99 核验明细并确认。" in str(m.content)
-                for m in final_model.seen_messages[1]
-            )
-            final_children = (await client.get(f"/api/v2/runs/{parent_run_id}/children", headers=headers)).json()
-            orphan = next(c for c in final_children if c["display_name"] == "遗留背景任务")
-            assert orphan["state"] == RunState.CANCELLED
+                # 恢复父运行：先验证 await_subagents 对已终态子代理直接返回结果，再派生 background=True 子代理并直接完成
+                # 后台子代理在父 run COMPLETED 后必须保持 QUEUED 独立继续运行（不被级联取消）
+                final_model = ScriptedChatModel(
+                    responses=[
+                        ai_tool_calls(
+                            [
+                                {"id": "call-await-already-done", "name": "await_subagents", "args": {"run_ids": [followup_a["id"]]}}
+                            ]
+                        ),
+                        ai_tool_calls(
+                            [
+                                {
+                                    "id": "call-detached-bg",
+                                    "name": "delegate_to_agent",
+                                    "args": {
+                                        "background": True,
+                                        "tasks": [{"role": "独立后台任务", "task": "bg", "instruction": "stay queued"}],
+                                    },
+                                }
+                            ]
+                        ),
+                        ai_text("全部核心探索已完成，后台任务将继续异步执行。"),
+                    ],
+                )
+                completed_parent = await execute_text_run(sessions, parent_run_id, final_model, resolve_tools=resolver, resume=True)
+                assert completed_parent.state == RunState.COMPLETED
+                beat2_text = extract_all_text(final_model.seen_messages[1])
+                assert followup_a["id"] in beat2_text and "已基于 X-99 核验明细并确认。" in beat2_text
+                final_children = (await client.get(f"/api/v2/runs/{parent_run_id}/children", headers=headers)).json()
+                detached_bg = next(c for c in final_children if c["display_name"] == "独立后台任务")
+                assert detached_bg["execution_mode"] == RunExecutionMode.BACKGROUND.value
+                assert detached_bg["state"] == RunState.QUEUED
+        finally:
+            set_delegation_artifact_settings(None)
 
     asyncio.run(exercise())
 
 
-def test_discover_agents_weighted_and_explicit_only_delegation(tmp_path: Path) -> None:
-    """验证 discover_agents 多词加权匹配及发现 explicit_only 后可直接调用 delegate_to_agent，不泄露到默认提示词。"""
-    import json
-    from app.models.provider import ModelCatalog
-    from app.services.tools.registry import ToolContext
+def test_delegation_tool_source_exposes_four_tools_and_explicit_only_filtering(tmp_path: Path) -> None:
+    """验证 DelegationToolSource 仅暴露 4 个核心委派工具（已移除 discover_agents/read_delivery）且 explicit_only 仅在 @提及时进入提示词。"""
 
     async def exercise() -> None:
-        checkpoint = tmp_path / "discover-explicit-cp.db"
         async with environment(tmp_path) as (sessions, client, headers):
             explicit_id = (
                 await client.post(
@@ -597,63 +586,82 @@ def test_discover_agents_weighted_and_explicit_only_delegation(tmp_path: Path) -
                 )
             ).json()["id"]
 
-            sess = (await client.post("/api/v2/sessions", json={"title": "发现与显式委派"}, headers=headers)).json()
-            run_id = (await submit_agent_run(client, f"/api/v2/sessions/{sess['id']}/runs", json={"input_text": "隐私合规评估"}, headers=headers)).json()["id"]
+            sess = (await client.post("/api/v2/sessions", json={"title": "显式委派过滤"}, headers=headers)).json()
+
+            # 1. 未 @ 提及时，explicit_only 不出现在默认提示词中，且工具集合精确为 4 个
+            run1_id = (
+                await submit_agent_run(client, f"/api/v2/sessions/{sess['id']}/runs", json={"input_text": "隐私合规评估"}, headers=headers)
+            ).json()["id"]
 
             async with sessions() as db:
-                run_row = await db.get(AgentRun, run_id)
+                run1_row = await db.get(AgentRun, run1_id)
                 model_row = await db.get(ModelCatalog, 1)
-                assert run_row is not None and model_row is not None
-                specs = await DelegationToolSource().specs(
+                assert run1_row is not None and model_row is not None
+                specs1 = await DelegationToolSource().specs(
                     db,
-                    run_row,
+                    run1_row,
                     context=ToolSourceContext(sessions=sessions, model=model_row),
                 )
-            by_name = {s.name: s for s in specs}
-            assert "discover_agents" in by_name
-            fragment = by_name["delegate_to_agent"].prompt_fragment or ""
-            assert f"agent_id={explicit_id}" not in fragment
+            by_name1 = {s.name: s for s in specs1}
+            assert set(by_name1) == {
+                "delegate_to_agent",
+                "await_subagents",
+                "send_message_to_subagent",
+                "cancel_subagent",
+            }
+            fragment1 = by_name1["delegate_to_agent"].prompt_fragment or ""
+            assert f"agent_id={explicit_id}" not in fragment1
 
-            discover_tool = by_name["discover_agents"].factory(ToolContext(sessions=sessions, run_id=run_id, owner_id=1, lease_token="t-1"))
-            # 多词非连续查询
-            matched = json.loads(await discover_tool.ainvoke({"query": "GDPR 传输"}))
-            assert any(m["agent_id"] == explicit_id for m in matched["matches"])
-            # 确认 non_goals 不产生正面命中
-            non_goal = json.loads(await discover_tool.ainvoke({"query": "前端样式调试"}))
-            assert all(m["agent_id"] != explicit_id for m in non_goal["matches"])
-
-            # 使用 delegate_to_agent 真实调用被发现的 explicit_only 智能体 -> allowed_ids 允许，挂起于 DELEGATION
+            # 2. 通过 delegate_to_agent 直接委派该 explicit_only 专职 Agent（allowed_ids 包含已授权的 explicit_only）
             model = ScriptedChatModel(
                 responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
+                    ai_tool_calls(
+                        [
                             {
                                 "id": "call-exp-del",
                                 "name": "delegate_to_agent",
                                 "args": {"tasks": [{"agent_id": explicit_id, "task": "GDPR 评估", "instruction": "核验欧盟传输条款"}]},
                             }
-                        ],
+                        ]
                     )
                 ]
             )
-            paused = await execute_text_run(sessions, run_id, model, checkpoint, resolve_tools=make_worker_tool_resolver(sessions))
+            paused = await execute_text_run(sessions, run1_id, model, resolve_tools=make_worker_tool_resolver(sessions))
             assert paused.state == RunState.INTERRUPTED
-            children = (await client.get(f"/api/v2/runs/{run_id}/children", headers=headers)).json()
+            children = (await client.get(f"/api/v2/runs/{run1_id}/children", headers=headers)).json()
             assert [c["agent_id"] for c in children] == [explicit_id]
 
-    asyncio.run(exercise())
+            # 取消 run1 后以 mentioned_agent_ids=[explicit_id] 发起 run2 -> 提示词强制注入 <user_mentioned_agents>
+            await client.post(f"/api/v2/runs/{run1_id}/cancel", headers=headers)
+            run2_id = (
+                await submit_agent_run(
+                    client,
+                    f"/api/v2/sessions/{sess['id']}/runs",
+                    json={"input_text": "@跨境隐私审计师 请审核", "mentioned_agent_ids": [explicit_id]},
+                    headers=headers,
+                )
+            ).json()["id"]
+            async with sessions() as db:
+                run2_row = await db.get(AgentRun, run2_id)
+                model_row = await db.get(ModelCatalog, 1)
+                assert run2_row is not None and model_row is not None
+                specs2 = await DelegationToolSource().specs(
+                    db,
+                    run2_row,
+                    context=ToolSourceContext(sessions=sessions, model=model_row),
+                )
+            fragment2 = next(s.prompt_fragment or "" for s in specs2 if s.name == "delegate_to_agent")
+            assert "<user_mentioned_agents>" in fragment2
+            assert f"agent_id={explicit_id}" in fragment2
+            assert json.dumps({"agent_id": explicit_id})  # sanity
 
+    asyncio.run(exercise())
 
 
 @pytest.mark.anyio
 async def test_reconcile_pending_delegations_sql_is_postgresql_compatible(tmp_path: Path) -> None:
     """回归：reconcile_pending_delegations 必须使用 GROUP BY 而非 SELECT DISTINCT + 未选列 ORDER BY（PostgreSQL 严格拒绝）。"""
-    from sqlalchemy import event
     from sqlalchemy.ext.asyncio import async_sessionmaker
-
-    from app.services.sessions.delegation import reconcile_pending_delegations
-    from tests.support.v2 import create_test_sqlite_engine
 
     engine = create_test_sqlite_engine(tmp_path / "delegation-reconcile-pg.db")
     captured_sql: list[str] = []

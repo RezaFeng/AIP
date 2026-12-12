@@ -79,7 +79,11 @@ class McpConnectionUpdateIn(BaseModel):
     secret: str | None = Field(default=None, max_length=8192, description="主鉴权密钥；省略保留，传 null 清除", examples=[None])
     api_key_header: str | None = Field(default=None, max_length=64, description="API Key 请求头名称", examples=["X-API-Key"])
     headers: dict[str, str] | None = Field(default=None, description="替换普通 HTTP 请求头", examples=[{}])
-    sensitive_headers: dict[str, str | None] | None = Field(default=None, description="更新或按 null 删除敏感请求头；整个对象传 null 清空全部敏感头", examples=[{}])
+    sensitive_headers: dict[str, str | None] | None = Field(
+        default=None,
+        description="更新或按 null 删除敏感请求头；整个对象传 null 清空全部敏感头",
+        examples=[{}],
+    )
     share_credentials: bool | None = Field(default=None, strict=True, description="是否向获共享用户开放连接凭据", examples=[False])
     enabled: bool | None = Field(default=None, strict=True, description="是否启用该 MCP 连接", examples=[True])
     stateful: bool | None = Field(default=None, strict=True, description="远端服务是否需要维持有状态会话", examples=[False])

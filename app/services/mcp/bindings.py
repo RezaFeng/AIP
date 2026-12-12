@@ -351,6 +351,35 @@ async def snapshot_run_mcp_tools(
     return created
 
 
+async def copy_run_mcp_tools(db: AsyncSession, source_run_id: str, target_run_id: str) -> int:
+    """将源运行已固定的 RunMcpTool 快照完整复制到子运行。"""
+    rows = list((await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == source_run_id, RunMcpTool.is_deleted == 0))).all())
+    if not rows:
+        return 0
+    db.add_all(
+        [
+            RunMcpTool(
+                run_id=target_run_id,
+                connection_id=row.connection_id,
+                connection_tool_id=row.connection_tool_id,
+                remote_name=row.remote_name,
+                display_name=row.display_name,
+                description=row.description,
+                input_schema=dict(row.input_schema) if isinstance(row.input_schema, dict) else row.input_schema,
+                output_schema=dict(row.output_schema) if isinstance(row.output_schema, dict) else row.output_schema,
+                annotations=dict(row.annotations or {}),
+                effect=row.effect,
+                requires_approval=row.requires_approval,
+                approval_policy=dict(row.approval_policy) if isinstance(row.approval_policy, dict) else row.approval_policy,
+                is_deleted=0,
+                status=1,
+            )
+            for row in rows
+        ]
+    )
+    return len(rows)
+
+
 async def _validate_run_mcp_tool(
     db: AsyncSession,
     row: RunMcpTool,

@@ -1,14 +1,13 @@
 # -*- coding: utf-8 -*-
-"""测试辅助 Office/PDF 字节生成器、静态代码沙箱与内存 S3 后端。"""
+"""测试辅助 Office/PDF 字节生成器、静态代码沙箱与产物测试辅助函数。"""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from botocore.exceptions import ClientError
 from docx import Document
 from openpyxl import Workbook
 from pptx import Presentation
@@ -262,9 +261,6 @@ class StaticCodeSandbox:
     async def connect_session_sandbox(self, sandbox_id: str) -> _StaticSandboxInstance | None:
         return self._instances.get(sandbox_id)
 
-    async def run_ephemeral_command(self, **kwargs):
-        return 0, b"{}", b""
-
     async def aclose(self) -> None:
         self._instances.clear()
 
@@ -274,100 +270,7 @@ class StaticCodeSandbox:
         return SandboxSessionManager(backend=self, settings=settings)
 
 
-class MemoryS3:
-    """实现私有文件流程（含命名空间隔离、HeadObject ETag 与 Range 区间读）的内存 S3 兼容桩。"""
-
-    def __init__(self) -> None:
-        self.objects: dict[str, bytes] = {}
-        self.encryption: list[str] = []
-        self.list_calls: list[dict] = []
-        self.head_calls: list[str] = []
-        self.get_calls: list[str] = []
-
-    def _etag(self, data: bytes) -> str:
-        import hashlib
-
-        return f'"{hashlib.md5(data).hexdigest()}"'
-
-    def upload_file(self, path: str, bucket: str, key: str, *, ExtraArgs: dict) -> None:
-        assert bucket == "private-test" and key.startswith("y-point/artifacts/")
-        self.encryption.append(ExtraArgs["ServerSideEncryption"])
-        self.objects[key] = Path(path).read_bytes()
-
-    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ServerSideEncryption: str = "AES256") -> dict:
-        assert Bucket == "private-test" and Key.startswith("y-point/artifacts/")
-        self.objects[Key] = bytes(Body)
-        return {"ETag": self._etag(self.objects[Key])}
-
-    def head_object(self, *, Bucket: str, Key: str) -> dict:
-        assert Bucket == "private-test"
-        self.head_calls.append(Key)
-        if Key not in self.objects:
-            raise ClientError(
-                {"Error": {"Code": "NoSuchKey", "Message": "missing"}},
-                "HeadObject",
-            )
-        data = self.objects[Key]
-        return {"ContentLength": len(data), "ETag": self._etag(data)}
-
-    def get_object(self, *, Bucket: str, Key: str, Range: str | None = None) -> dict:
-        assert Bucket == "private-test"
-        self.get_calls.append(Key)
-        if Key not in self.objects:
-            raise ClientError(
-                {
-                    "Error": {
-                        "Code": "NoSuchKey",
-                        "Message": "missing",
-                    },
-                },
-                "GetObject",
-            )
-        data = self.objects[Key]
-        if Range and Range.startswith("bytes="):
-            start_s, end_s = Range[6:].split("-", 1)
-            start = int(start_s)
-            end = int(end_s) if end_s else len(data) - 1
-            sliced = data[start : end + 1]
-            return {"Body": BytesIO(sliced), "ContentLength": len(sliced), "ETag": self._etag(data)}
-        return {
-            "Body": BytesIO(data),
-            "ContentLength": len(data),
-            "ETag": self._etag(data),
-        }
-
-    def delete_object(self, *, Bucket: str, Key: str) -> None:
-        assert Bucket == "private-test"
-        self.objects.pop(Key, None)
-
-    def list_objects_v2(self, *, Bucket: str, Prefix: str, MaxKeys: int, ContinuationToken: str | None = None) -> dict:
-        assert Bucket == "private-test"
-        assert Prefix.startswith("y-point/artifacts/")
-        self.list_calls.append(
-            {
-                "Prefix": Prefix,
-                "MaxKeys": MaxKeys,
-                "ContinuationToken": ContinuationToken,
-            },
-        )
-        old = datetime.now(timezone.utc) - timedelta(hours=2)
-        keys = sorted(key for key in self.objects if key.startswith(Prefix))
-        start = 0 if ContinuationToken is None else next((index for index, key in enumerate(keys) if key > ContinuationToken), len(keys))
-        page = keys[start : start + MaxKeys]
-        return {
-            "Contents": [
-                {
-                    "Key": key,
-                    "LastModified": old,
-                }
-                for key in page
-            ],
-            "IsTruncated": start + MaxKeys < len(keys),
-            "NextContinuationToken": page[-1] if start + MaxKeys < len(keys) else None,
-        }
-
-
-async def save_test_upload(upload_or_data, owner_id: int, root: Path, *, filename: str | None = None, **kwargs):
+async def save_test_upload(upload_or_data, owner_id: int, *, filename: str | None = None, **kwargs):
     """测试辅助上传：兼容 UploadFile 或裸字节，委托给 UploadPayload + save_upload_payload。"""
     from app.services.artifacts.store import UploadPayload, save_upload_payload
 
@@ -383,7 +286,7 @@ async def save_test_upload(upload_or_data, owner_id: int, root: Path, *, filenam
         if raw:
             yield raw
 
-    return await save_upload_payload(UploadPayload(filename=name, chunks=_chunks(), content_length=len(raw)), owner_id, root, **kwargs)
+    return await save_upload_payload(UploadPayload(filename=name, chunks=_chunks(), content_length=len(raw)), owner_id, **kwargs)
 
 
 async def seed_ready_generated_artifact(
@@ -392,11 +295,10 @@ async def seed_ready_generated_artifact(
     publication_key: str,
     filename: str,
     content: bytes,
-    root: Path,
     *,
     settings=None,
 ):
-    """测试辅助：为已完成 Run 写入一条 READY 生成产物与物理正文。"""
+    """测试辅助：为已完成 Run 写入一条 READY 生成产物与 S3 正文。"""
     import hashlib
     from uuid import uuid4
 
@@ -410,7 +312,7 @@ async def seed_ready_generated_artifact(
     from app.services.runs.lifecycle import allocate_event_sequences
 
     key = uuid4().hex
-    await write_bytes_blob(root, key, content, settings=settings)
+    await write_bytes_blob(key, content, settings=settings)
     suffix = Path(filename).suffix.lower()
     media_type = GENERATED_MEDIA_TYPES.get(suffix, "text/plain")
     async with sessions.begin() as db:

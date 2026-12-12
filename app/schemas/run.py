@@ -23,12 +23,15 @@ class RunOut(BaseModel):
     parent_run_id: str | None = Field(default=None, description="发起委派的父运行 ID", examples=[None])
     display_name: str | None = Field(default=None, description="运行时展示名称（如子代理角色或任务名）", examples=[None])
     run_kind: Literal["main", "subagent"] = Field(default="main", description="运行角色：main 主运行或 subagent 委派子代理", examples=["main"])
-    trigger_source: RunTriggerSource = Field(default=RunTriggerSource.USER, description="运行发起源：user 主会话输入、delegation 主控委派、user_direct 用户直聊子代理", examples=["user"])
+    trigger_source: RunTriggerSource = Field(
+        default=RunTriggerSource.USER,
+        description="运行发起源：user 主会话输入、delegation 主控委派、user_direct 用户直聊子代理",
+        examples=["user"],
+    )
     execution_mode: RunExecutionMode = Field(default=RunExecutionMode.SYNC, description="执行编排模式（sync 同步或 background 后台异步）", examples=["sync"])
     interrupt_kind: InterruptKind | None = Field(default=None, description="当前挂起的中断类型；非中断态为空", examples=[None])
     pending_interrupt_id: str | None = Field(default=None, description="当前挂起的中断 ID；非中断态为空", examples=[None])
     agent_config_version: int | None = Field(description="提交时的智能体配置版本", examples=[1])
-    prompt_version: int | None = Field(default=None, description="提交时修订号", examples=[1, None])
     agent_thinking_mode: ModelThinkingMode = Field(description="提交时模型思考模式快照", examples=["auto"])
     agent_builtin_capabilities: list[str] = Field(default_factory=list, description="提交时固定的平台内置能力快照", examples=[["code_execution"]])
     workspace_mode: AgentWorkspaceMode = Field(
@@ -40,12 +43,9 @@ class RunOut(BaseModel):
     tool_timeout_seconds: int = Field(description="单次工具执行最长秒数", examples=[30])
     max_queue_wait_seconds: int | None = Field(description="排队等待最长秒数", examples=[300])
     queue_expires_at: UtcDatetime | None = Field(description="排队等待截止时间（UTC）", examples=["2026-10-22T14:05:00Z"])
-    max_model_calls: int | None = Field(description="本次运行的模型调用次数上限", examples=[3])
     model_call_count: int = Field(description="本次运行已开始的模型调用次数", examples=[1])
-    max_total_tokens: int | None = Field(description="本次运行上游报告的总 Token 上限", examples=[10000])
     reported_total_tokens: int = Field(description="本次运行上游已报告的总 Token 数", examples=[1250])
     require_mcp_approval: bool = Field(default=False, description="本轮使用者是否要求全部 MCP 调用审批", examples=[False])
-    max_tool_calls: int | None = Field(description="本次运行的工具调用次数上限", examples=[5])
     tool_call_count: int = Field(description="本次运行已开始的工具调用次数", examples=[2])
     thread_id: str = Field(description="检查点线程 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     state: RunState = Field(description="运行状态", examples=["queued"])
@@ -106,7 +106,7 @@ class RunSteerOut(BaseModel):
 class RunInterruptActionIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action_id: str = Field(min_length=1, max_length=128, description="待审批动作 ID", examples=["act-1"])
+    call_id: str = Field(min_length=1, max_length=128, description="待审批工具调用 ID", examples=["call_abc123"])
     decision: Literal["approve", "reject", "stop"] = Field(description="审批决定", examples=["approve"])
 
 
@@ -152,14 +152,31 @@ class InterruptOut(BaseModel):
     created_at: UtcDatetime | None = Field(default=None, validation_alias="create_time", description="中断创建时间（UTC）", examples=["2026-10-22T14:00:00Z"])
 
 
-class AgUiCapabilitiesOut(BaseModel):
-    """AG-UI 1.0 协议能力声明。"""
+class RunStepOut(BaseModel):
+    """单次运行的步骤快照摘要。"""
 
-    model_config = ConfigDict(extra="allow")
+    id: str = Field(description="步骤快照 ID（即检查点 ID）", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    run_id: str = Field(description="所属运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    step_index: int = Field(ge=0, description="运行内单调步骤序号", examples=[1])
+    node_name: str = Field(description="产出该快照的运行节点名", examples=["model"])
+    parent_checkpoint_id: str | None = Field(default=None, description="前驱步骤快照 ID", examples=[None])
+    has_pending_interrupt: bool = Field(default=False, description="该步骤是否存在待处置中断", examples=[False])
+    forkable: bool = Field(default=False, description="该步骤是否允许直接分叉出新会话", examples=[True])
+    created_at: UtcDatetime = Field(description="步骤快照创建时间（UTC）", examples=["2026-12-12T10:00:00Z"])
 
-    protocolVersion: str = Field(default="1.0", description="AG-UI 协议版本", examples=["1.0"])
-    transport: dict[str, Any] = Field(default_factory=dict, description="传输层能力声明", examples=[{"streaming": True}])
-    tools: dict[str, Any] = Field(default_factory=dict, description="工具调用能力声明", examples=[{"supported": True}])
-    reasoning: dict[str, Any] = Field(default_factory=dict, description="思考流能力声明", examples=[{"supported": True}])
-    humanInTheLoop: dict[str, Any] = Field(default_factory=dict, description="人工中断能力声明", examples=[{"supported": True}])
-    custom: dict[str, Any] = Field(default_factory=dict, description="Y-Point 扩展能力声明", examples=[{}])
+
+class RunStepListOut(BaseModel):
+    """单次运行的步骤快照清单。"""
+
+    run_id: str = Field(description="所属运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    steps: list[RunStepOut] = Field(default_factory=list, description="按执行顺序排列的步骤快照列表", examples=[[]])
+
+
+class RunEvalSampleOut(BaseModel):
+    """从单次运行提取的提示词评测样本。"""
+
+    agent_id: int | None = Field(default=None, description="关联的智能体 ID", examples=[1])
+    source_run_id: str = Field(description="来源运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    question: str = Field(description="提取的用户输入问题正文", examples=["请总结本季度核心财务风险"])
+    reference_answer: str | None = Field(default=None, description="提取的助手回答参考文本", examples=["本季度核心财务风险集中在应收账款回款周期拉长。"])
+    expected_contains: str | None = Field(default=None, description="建议的期望包含关键词片段", examples=["本季度核心财务风险"])

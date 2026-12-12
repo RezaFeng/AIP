@@ -1,29 +1,26 @@
-"""分布式集群租约选主、原子化过期补偿/回收流水线与分频运维调度器。"""
+"""分布式集群租约选主、原子化单库步骤快照补偿/过期回收流水线与分频运维调度器。"""
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import timedelta
-from pathlib import Path
 import random
-from typing import Any, Literal
+from typing import Literal
 
-from langchain_core.messages import AIMessage
 from loguru import logger
+from pydantic_ai.messages import ModelResponse
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunState
-from app.core.enums.tool import ToolInvocationState
-from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings
+from app.core.settings import ArtifactStorageSettings
 from app.models.auth import Admin
 from app.models.base import shanghai_now
-from app.models.run import AgentRun, AgentRunMessage, DistributedLease
-from app.models.tool import ToolInvocation
-from app.services.harness.graph import build_readonly_checkpoint_graph, open_async_checkpointer
+from app.models.run import AgentRun, AgentRunMessage, DistributedLease, RunStepSnapshot
+from app.services.harness.loop import deserialize_messages, load_latest_thread_snapshot
 from app.services.runs.lifecycle import (
     PostCommitSignals,
     RunConflictError,
@@ -43,7 +40,7 @@ async def try_acquire_or_renew_lease(
     *,
     ttl_seconds: int = 30,
 ) -> bool:
-    """全方言兼容的数据库 CAS 分布式租约获取/续期原语（支持 PG/MySQL/SQLite）。"""
+    """全方言兼容的数据库 CAS 分布式租约获取/续期原语（支持 PostgreSQL/SQLite）。"""
     if not lease_key or not holder_id or ttl_seconds <= 0:
         raise ValueError("无效的分布式租约参数")
     now = shanghai_now(naive=True)
@@ -87,15 +84,12 @@ async def release_all_leases(
 
 async def reconcile_and_recover_expired_runs(
     sessions: async_sessionmaker[AsyncSession],
-    checkpoint_path: Path,
     *,
-    checkpointer: Any | None = None,
     limit: int = 100,
-    settings: RunRuntimeSettings | None = None,
     artifact_settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> tuple[int, int]:
-    """有序执行“检查点终态补偿 -> 过期租约回收”流水线，消除两者间的多 Worker 竞态。"""
+    """有序执行“单库步骤快照终态补偿 -> 过期租约回收”流水线，消除多 Worker 竞态。"""
     if not 1 <= limit <= 1000:
         raise ValueError("无效的检查点补偿数量")
     async with sessions() as db:
@@ -108,68 +102,67 @@ async def reconcile_and_recover_expired_runs(
         candidates = (await db.execute(statement)).all()
 
     completed = 0
-    if candidates:
-        cm = nullcontext(checkpointer) if checkpointer is not None else open_async_checkpointer(checkpoint_path, settings=settings)
-        async with cm as active_checkpointer:
-            graph = build_readonly_checkpoint_graph(active_checkpointer)
-            for run_id, owner_id, thread_id in candidates:
-                try:
-                    snapshot = await graph.aget_state({"configurable": {"thread_id": thread_id}})
-                except Exception as exc:
-                    logger.warning("运行 {} 的检查点读取失败：{}", run_id, type(exc).__name__)
+    for run_id, owner_id, thread_id in candidates:
+        try:
+            async with sessions() as db:
+                snapshot = await load_latest_thread_snapshot(db, thread_id)
+        except Exception as exc:
+            logger.warning("运行 {} 的步骤快照读取失败：{}", run_id, type(exc).__name__)
+            continue
+        if (
+            snapshot is None
+            or snapshot.run_id != run_id
+            or snapshot.pending_interrupt_json is not None
+            or snapshot.node_name not in ("completed", "model", "guard")
+        ):
+            continue
+        try:
+            messages = deserialize_messages(snapshot.messages_json)
+        except Exception as exc:
+            logger.warning("运行 {} 的步骤快照反序列化失败：{}", run_id, type(exc).__name__)
+            continue
+        if not messages or not isinstance(messages[-1], ModelResponse):
+            continue
+        last_response = messages[-1]
+        invalid_tool_calls = (last_response.provider_details or {}).get("invalid_tool_calls")
+        if last_response.tool_calls or invalid_tool_calls:
+            continue
+        final_text = last_response.text or ""
+        if not final_text.strip() or len(final_text) > 262144:
+            continue
+        signals = PostCommitSignals()
+        try:
+            async with sessions.begin() as db:
+                user = await db.get(Admin, owner_id)
+                if user is None or user.status != 1 or user.is_deleted != 0:
                     continue
-                checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
-                messages = snapshot.values.get("messages", [])
-                metadata = snapshot.metadata or {}
-                if (
-                    not checkpoint_id
-                    or metadata.get("run_id") != run_id
-                    or snapshot.next
-                    or not messages
-                    or not isinstance(messages[-1], AIMessage)
-                    or messages[-1].tool_calls
-                    or messages[-1].invalid_tool_calls
-                ):
+                existing = await db.scalar(
+                    select(AgentRunMessage.id)
+                    .where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.ASSISTANT)
+                    .limit(1)
+                )
+                if existing is not None:
                     continue
-                final_text = str(messages[-1].text)
-                if not final_text.strip() or len(final_text) > 262144:
-                    continue
-                signals = PostCommitSignals()
-                try:
-                    async with sessions.begin() as db:
-                        user = await db.get(Admin, owner_id)
-                        if user is None or user.status != 1 or user.is_deleted != 0:
-                            continue
-                        unresolved_tool = await db.scalar(
-                            select(ToolInvocation.id)
-                            .where(
-                                ToolInvocation.run_id == run_id,
-                                ToolInvocation.state.in_((ToolInvocationState.RUNNING, ToolInvocationState.UNKNOWN)),
-                            )
-                            .limit(1)
-                        )
-                        if unresolved_tool is not None:
-                            continue
-                        existing = await db.scalar(
-                            select(AgentRunMessage.id)
-                            .where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.ASSISTANT)
-                            .limit(1)
-                        )
-                        if existing is not None:
-                            continue
-                        await complete_expired_run(
-                            db,
-                            run_id,
-                            checkpoint_id=checkpoint_id,
-                            final_text=final_text,
-                            artifact_settings=artifact_settings,
-                        )
-                        signals = pop_post_commit_signals(db)
-                    completed += 1
-                    if signals:
-                        await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
-                except RunConflictError:
-                    continue
+                if snapshot.node_name != "completed":
+                    await db.execute(
+                        update(RunStepSnapshot)
+                        .where(RunStepSnapshot.id == snapshot.id, RunStepSnapshot.run_id == run_id)
+                        .values(node_name="completed")
+                        .execution_options(synchronize_session=False)
+                    )
+                await complete_expired_run(
+                    db,
+                    run_id,
+                    checkpoint_id=snapshot.id,
+                    final_text=final_text,
+                    artifact_settings=artifact_settings,
+                )
+                signals = pop_post_commit_signals(db)
+            completed += 1
+            if signals:
+                await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
+        except RunConflictError:
+            continue
 
     signals = PostCommitSignals()
     async with sessions.begin() as db:

@@ -4,21 +4,20 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
-import os
 from pathlib import Path
 import re
-import time
+import tempfile
 from typing import Any
 from uuid import uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import UploadFile
 from loguru import logger
-from sqlalchemy import delete, func, or_, select, union, update
+from sqlalchemy import func, or_, select, text, union, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -27,13 +26,12 @@ from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisib
 from app.core.enums.run import RunEventType, RunState
 from app.core.settings import ArtifactStorageSettings
 import app.db.redis_client as redis_module
-from app.models.artifact import Artifact, ArtifactOwnerLock, ArtifactSource
+from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import shanghai_now
-from app.models.run import AgentMessageAttachment, AgentRun, AgentRunEvent, AgentRunMessage, RunArtifactRead
-from app.schemas.artifact import ArtifactOut, ArtifactPreviewOut, ArtifactPreviewSheet
+from app.models.run import AgentMessageAttachment, AgentRun, AgentRunEvent, AgentRunMessage
+from app.schemas.artifact import ArtifactOut
 from app.services.artifacts.access import (
-    can_access_result_source,
     can_read_artifact_run,
     filter_accessible_artifacts,
     get_owned_artifact,
@@ -45,18 +43,13 @@ from app.services.artifacts.blob import (
     BlobNotFoundError,
     BlobStreamHandle,
     BlobTooLargeError,
-    artifact_root,
     commit_temp_blob,
     delete_blob,
     iter_blob_gc_providers,
-    list_old_local_blobs,
     old_blob_batches,
     open_blob_stream,
-    prune_local_derived_cache,
     read_blob,
     stage_temp_stream,
-    storage_path,
-    using_s3,
     verify_blob_integrity,
     write_bytes_blob,
 )
@@ -64,7 +57,6 @@ from app.services.artifacts.codecs import (
     GENERATED_MEDIA_TYPES,
     MAX_FILES,
     MAX_GENERATED_FILE_BYTES,
-    PREVIEW_MEDIA_TYPES,
     UTF8_TEXT_MEDIA_TYPES,
     ArtifactConflictError,
     ArtifactError,
@@ -73,19 +65,16 @@ from app.services.artifacts.codecs import (
     ArtifactTooLargeError,
     ArtifactUnsupportedMediaError,
     ArtifactValidationError,
-    PreviewDocument,
     artifact_read_max_bytes,
-    scan_file,
     upload_max_bytes,
     validate_file,
 )
 from app.services.artifacts.context import (
     converge_turn_deliverable_items,
-    load_read_source_artifact_ids,
     load_run_context_artifact_ids,
     resolve_agent_names,
 )
-from app.services.artifacts.derived import get_or_build_preview, read_paginated_text
+from app.services.artifacts.derived import read_paginated_text
 from app.services.runs.hooks import register_run_completion_hook
 from app.services.runs.lifecycle import TERMINAL_STATES, allocate_event_sequences
 from app.services.runs.streaming.bus import notify_run_event
@@ -106,7 +95,6 @@ class UploadPayload:
 class ArtifactDetail:
     artifact: Artifact
     context_artifact_ids: list[str]
-    read_source_artifact_ids: list[str]
     producer_name: str | None = None
     producer_thread_id: str | None = None
 
@@ -122,18 +110,9 @@ class ArtifactDownloadResult:
 @dataclass(frozen=True, slots=True)
 class StagedPackageArtifact:
     artifact: Artifact
-    local_path: Path | None
 
 
-@dataclass(frozen=True, slots=True)
-class ActiveArtifactRecord:
-    id: str
-    storage_key: str
-    byte_size: int
-    sha256: str
-
-
-# ── 配额引擎（独立 ArtifactOwnerLock 行锁 + 覆盖索引 + 上传前无锁预检） ──
+# ── 配额引擎（PostgreSQL 事务级咨询锁 + 覆盖索引 + 上传前无锁预检） ──
 
 
 async def _active_owner_usage(db: AsyncSession, owner_id: int) -> tuple[int, int]:
@@ -169,17 +148,13 @@ async def precheck_owner_quota(
 
 
 async def _lock_owner_quota(db: AsyncSession, owner_id: int) -> None:
-    """锁定独立 yp_artifact_owner_lock 行，不争抢 Admin 主表行锁；兼容 SQLite/MySQL/PostgreSQL。"""
-    locked = await db.scalar(select(ArtifactOwnerLock.owner_id).where(ArtifactOwnerLock.owner_id == owner_id).with_for_update())
-    if locked is not None:
-        return
-    try:
-        async with db.begin_nested():
-            db.add(ArtifactOwnerLock(owner_id=owner_id))
-            await db.flush()
-    except IntegrityError:
-        pass
-    await db.scalar(select(ArtifactOwnerLock.owner_id).where(ArtifactOwnerLock.owner_id == owner_id).with_for_update())
+    """使用 PostgreSQL 事务级咨询锁序列化同一用户的配额扣减；SQLite 单写事务天然串行无需额外锁。"""
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext('artifact_quota:' || CAST(:owner_id AS text)))"),
+            {"owner_id": str(owner_id)},
+        )
 
 
 async def enforce_owner_quota(
@@ -203,22 +178,14 @@ async def enforce_owner_quota(
 
 
 async def _cleanup_uncommitted_blob(
-    root: Path,
     key: str,
     *,
-    remote_attempted: bool,
     settings: ArtifactStorageSettings | None = None,
 ) -> None:
-    for path in (root / f".{key}.tmp", storage_path(root, key)):
-        try:
-            await asyncio.to_thread(path.unlink, True)
-        except OSError as exc:
-            logger.warning("未提交文件的本地清理失败：{}", type(exc).__name__)
-    if remote_attempted:
-        try:
-            await delete_blob(root, key, settings=settings)
-        except Exception as exc:
-            logger.warning("未提交文件的对象清理失败：{}", type(exc).__name__)
+    try:
+        await delete_blob(key, settings=settings)
+    except Exception as exc:
+        logger.warning("未提交文件的对象清理失败：{}", type(exc).__name__)
 
 
 # ── HTTP 框架无关上传与批量事务 ──
@@ -227,33 +194,32 @@ async def _cleanup_uncommitted_blob(
 async def save_upload_payload(
     payload: UploadPayload,
     owner_id: int,
-    root: Path,
     *,
     max_bytes: int | None = None,
     allow_csv: bool = True,
     settings: ArtifactStorageSettings | None = None,
-) -> tuple[Artifact, Path]:
+) -> Artifact:
     active = settings if settings is not None else ArtifactStorageSettings()
     limit = upload_max_bytes(active) if max_bytes is None else max_bytes
     filename = payload.filename or ""
     key = uuid4().hex
     remote_attempted = False
+    staged_temp_path: Path | None = None
     try:
         try:
-            staged = await stage_temp_stream(root, payload.chunks, max_bytes=limit, temp_key=key)
+            staged = await stage_temp_stream(payload.chunks, max_bytes=limit, temp_key=key)
         except BlobTooLargeError as exc:
             raise ArtifactTooLargeError(str(exc)) from None
+        staged_temp_path = staged.temp_path
         if staged.byte_size == 0:
             raise ArtifactValidationError("文件不能为空")
         media_type = await asyncio.to_thread(validate_file, staged.temp_path, filename, allow_csv=allow_csv)
-        await scan_file(staged.temp_path, settings=active)
         if active.retention_days < 1:
             raise ArtifactValidationError("文件保留天数必须大于零")
-        if using_s3(active):
-            remote_attempted = True
-        final = await commit_temp_blob(root, staged.temp_path, key, settings=active)
+        remote_attempted = True
+        await commit_temp_blob(staged.temp_path, key, settings=active)
         expires_at = shanghai_now(naive=True) + timedelta(days=active.retention_days)
-        artifact = Artifact(
+        return Artifact(
             id=str(uuid4()),
             owner_id=owner_id,
             filename=filename,
@@ -267,20 +233,19 @@ async def save_upload_payload(
             status=1,
             expires_at=expires_at,
         )
-        return artifact, final
     except BaseException:
-        await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted, settings=active)
+        if remote_attempted:
+            await _cleanup_uncommitted_blob(key, settings=active)
         raise
+    finally:
+        if staged_temp_path is not None:
+            await asyncio.to_thread(staged_temp_path.unlink, True)
 
 
-async def _cleanup_failed_batch(saved: list[tuple[Artifact, Path]], root: Path, settings: ArtifactStorageSettings) -> None:
-    for item, path in saved:
+async def _cleanup_failed_batch(saved: list[Artifact], settings: ArtifactStorageSettings) -> None:
+    for item in saved:
         try:
-            await asyncio.to_thread(path.unlink, True)
-        except OSError as exc:
-            logger.warning("上传回滚后的本地清理失败：{}", type(exc).__name__)
-        try:
-            await delete_blob(root, item.storage_key, settings=settings)
+            await delete_blob(item.storage_key, settings=settings)
         except Exception as exc:
             logger.warning("上传回滚后的对象清理失败：{}", type(exc).__name__)
 
@@ -292,19 +257,18 @@ async def upload_artifact_batch(
     *,
     settings: ArtifactStorageSettings | None = None,
 ) -> list[Artifact]:
-    """批量上传门面：先预检配额，再流式校验落盘，最后加锁核配额原子提交；任一失败全批回滚清理。"""
+    """批量上传门面：先预检配额，再流式校验上传对象存储，最后加锁核配额原子提交；任一失败全批回滚清理。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     if not 1 <= len(payloads) <= MAX_FILES:
         raise ArtifactValidationError(f"每批只允许上传 1 到 {MAX_FILES} 个文件")
     estimated_bytes = sum(p.content_length for p in payloads if p.content_length and p.content_length > 0)
     await precheck_owner_quota(db, owner_id, add_count=len(payloads), add_bytes=estimated_bytes, settings=active)
-    root = artifact_root(active)
-    saved: list[tuple[Artifact, Path]] = []
+    saved: list[Artifact] = []
     sem = asyncio.Semaphore(4)
 
-    async def _save_one(payload: UploadPayload) -> tuple[Artifact, Path]:
+    async def _save_one(payload: UploadPayload) -> Artifact:
         async with sem:
-            return await save_upload_payload(payload, owner_id, root, settings=active)
+            return await save_upload_payload(payload, owner_id, settings=active)
 
     try:
         outcomes = await asyncio.gather(*(_save_one(payload) for payload in payloads), return_exceptions=True)
@@ -321,16 +285,16 @@ async def upload_artifact_batch(
             db,
             owner_id,
             add_count=len(saved),
-            add_bytes=sum(item.byte_size for item, _ in saved),
+            add_bytes=sum(item.byte_size for item in saved),
             settings=active,
         )
-        db.add_all([item for item, _ in saved])
+        db.add_all(saved)
         await db.commit()
     except BaseException:
         await db.rollback()
-        await _cleanup_failed_batch(saved, root, active)
+        await _cleanup_failed_batch(saved, active)
         raise
-    return [item for item, _ in saved]
+    return saved
 
 
 # ── 薄路由门面（HTTP v1/v2 共用） ──
@@ -339,11 +303,9 @@ async def upload_artifact_batch(
 async def get_artifact_detail(db: AsyncSession, artifact_id: str, owner_id: int) -> ArtifactDetail:
     item = await get_owned_artifact(db, artifact_id, owner_id)
     context_ids: list[str] = []
-    read_source_ids: list[str] = []
     if item.source == ArtifactOrigin.GENERATED and item.run_id is not None:
         context_ids = (await load_run_context_artifact_ids(db, owner_id, [item.run_id])).get(item.run_id, [])
-        read_source_ids = (await load_read_source_artifact_ids(db, owner_id, [item.id])).get(item.id, [])
-    return ArtifactDetail(artifact=item, context_artifact_ids=context_ids, read_source_artifact_ids=read_source_ids)
+    return ArtifactDetail(artifact=item, context_artifact_ids=context_ids)
 
 
 async def list_run_artifacts_detail(
@@ -402,7 +364,6 @@ async def list_run_artifacts_detail(
                             Artifact.source == ArtifactOrigin.GENERATED,
                             Artifact.state == ArtifactState.READY,
                             Artifact.visibility == ArtifactVisibility.DELIVERABLE,
-                            Artifact.tool_result.is_(None),
                             Artifact.status == 1,
                             Artifact.is_deleted == 0,
                             or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
@@ -413,7 +374,7 @@ async def list_run_artifacts_detail(
             )
 
     all_items = [*items, *child_items]
-    allowed_ids = await filter_accessible_artifacts(db, owner_id, all_items, check_run=False, check_result_source=True, check_validity=False)
+    allowed_ids = await filter_accessible_artifacts(db, owner_id, all_items, check_run=False, check_validity=False)
     visible_pairs: list[tuple[Artifact, AgentRun | None]] = [
         (item, None) for item in items if item.id in allowed_ids
     ] + [
@@ -426,7 +387,6 @@ async def list_run_artifacts_detail(
 
     visible_run_ids = sorted({pair[0].run_id for pair in visible_pairs if pair[0].run_id is not None})
     context_by_run = await load_run_context_artifact_ids(db, owner_id, visible_run_ids)
-    read_sources = await load_read_source_artifact_ids(db, owner_id, [pair[0].id for pair in visible_pairs])
     agent_names = await resolve_agent_names(
         db,
         [pair[1].agent_id for pair in visible_pairs if pair[1] is not None and pair[1].agent_id is not None],
@@ -446,41 +406,11 @@ async def list_run_artifacts_detail(
             ArtifactDetail(
                 artifact=item,
                 context_artifact_ids=context_by_run.get(item.run_id, []) if item.run_id else [],
-                read_source_artifact_ids=read_sources.get(item.id, []),
                 producer_name=producer_name,
                 producer_thread_id=producer_thread_id,
             )
         )
     return results
-
-
-async def get_artifact_preview(
-    db: AsyncSession,
-    artifact_id: str,
-    owner_id: int,
-    *,
-    settings: ArtifactStorageSettings | None = None,
-) -> tuple[Artifact, PreviewDocument]:
-    active = settings if settings is not None else ArtifactStorageSettings()
-    item = await get_owned_artifact(db, artifact_id, owner_id)
-    if item.media_type not in PREVIEW_MEDIA_TYPES:
-        raise ArtifactUnsupportedMediaError("暂不支持该类型的预览，请下载原件查看")
-    root = artifact_root(active)
-    try:
-        preview = await get_or_build_preview(
-            root,
-            item.storage_key,
-            artifact_id=item.id,
-            filename=item.filename,
-            expected_sha256=item.sha256,
-            expected_size=item.byte_size,
-            media_type=item.media_type,
-            max_bytes=artifact_read_max_bytes(active),
-            settings=active,
-        )
-    except (BlobNotFoundError, BlobTooLargeError, BlobIntegrityError, OSError, BotoCoreError, ClientError) as exc:
-        raise ArtifactNotFoundError("文件不存在") from exc
-    return item, preview
 
 
 def _etag_matches(if_none_match: str | None, expected_etag: str) -> bool:
@@ -510,12 +440,10 @@ async def open_artifact_download(
     active = settings if settings is not None else ArtifactStorageSettings()
     item = await get_owned_artifact(db, artifact_id, owner_id)
     etag = f'"{item.sha256}"'
-    root = artifact_root(active)
     max_bytes = artifact_read_max_bytes(active)
     try:
         if byte_range is None and _etag_matches(if_none_match, etag):
             await verify_blob_integrity(
-                root,
                 item.storage_key,
                 expected_sha256=item.sha256,
                 expected_size=item.byte_size,
@@ -524,7 +452,6 @@ async def open_artifact_download(
             )
             return ArtifactDownloadResult(artifact=item, not_modified=True, etag=etag, stream=None)
         stream = await open_blob_stream(
-            root,
             item.storage_key,
             byte_range=byte_range,
             expected_sha256=item.sha256,
@@ -545,7 +472,6 @@ async def _has_active_run_referencing_artifact(db: AsyncSession, artifact_id: st
         select(AgentRunMessage.run_id.label("run_id"))
         .join(AgentMessageAttachment, AgentMessageAttachment.message_id == AgentRunMessage.id)
         .where(AgentMessageAttachment.artifact_id == artifact_id),
-        select(RunArtifactRead.run_id.label("run_id")).where(RunArtifactRead.source_artifact_id == artifact_id),
     )
     active = await db.scalar(
         select(AgentRun.id)
@@ -568,7 +494,7 @@ async def delete_owned_artifact(
 ) -> str:
     """带活跃运行在用保护的逻辑撤销与尽力物理清理。"""
     active = settings if settings is not None else ArtifactStorageSettings()
-    item = await get_owned_artifact(db, artifact_id, owner_id, check_result_source=False)
+    item = await get_owned_artifact(db, artifact_id, owner_id)
     if item.source == ArtifactOrigin.SKILL_RESOURCE:
         raise ArtifactConflictError("Skill 包资源是不可变版本文件，不能单独删除")
     if await _has_active_run_referencing_artifact(db, item.id, owner_id):
@@ -578,7 +504,7 @@ async def delete_owned_artifact(
     item.is_deleted = 1
     await db.commit()
     try:
-        await delete_blob(artifact_root(active), storage_key, settings=active)
+        await delete_blob(storage_key, settings=active)
     except (OSError, BotoCoreError, ClientError, BlobError) as exc:
         logger.warning("已撤销文件 {} 的访问，但文件清理失败：{}", artifact_id, type(exc).__name__)
     return artifact_id
@@ -630,23 +556,9 @@ def _serialize_artifact_detail(detail: ArtifactDetail) -> dict[str, Any]:
     data = ArtifactOut.model_validate(detail.artifact).model_dump(mode="json")
     if detail.artifact.source == ArtifactOrigin.GENERATED and detail.artifact.run_id is not None:
         data["context_artifact_ids"] = detail.context_artifact_ids
-        data["read_source_artifact_ids"] = detail.read_source_artifact_ids
     data["producer_name"] = detail.producer_name
     data["producer_thread_id"] = detail.producer_thread_id
     return data
-
-
-def _preview_document_to_out(preview: PreviewDocument) -> ArtifactPreviewOut:
-    return ArtifactPreviewOut(
-        artifact_id=preview.artifact_id,
-        filename=preview.filename,
-        media_type=preview.media_type,
-        kind=preview.kind,
-        content=preview.content,
-        sheets=[ArtifactPreviewSheet(name=sheet.name, rows=sheet.rows) for sheet in preview.sheets],
-        truncated=preview.truncated,
-        notice=preview.notice,
-    )
 
 
 async def upload_user_artifacts(
@@ -705,18 +617,16 @@ async def list_user_artifacts(
             )
         ).all()
     )
-    allowed_ids = await filter_accessible_artifacts(db, owner_id, rows, check_run=True, check_result_source=True, check_validity=False)
+    allowed_ids = await filter_accessible_artifacts(db, owner_id, rows, check_run=True, check_validity=False)
     visible = [item for item in rows if item.id in allowed_ids]
     generated = [item for item in visible if item.source == ArtifactOrigin.GENERATED and item.run_id is not None]
     run_ids = list(dict.fromkeys(item.run_id for item in generated if item.run_id is not None))
     context_map = await load_run_context_artifact_ids(db, owner_id, run_ids) if run_ids else {}
-    read_source_map = await load_read_source_artifact_ids(db, owner_id, [item.id for item in generated]) if generated else {}
     serialized = [
         _serialize_artifact_detail(
             ArtifactDetail(
                 artifact=item,
                 context_artifact_ids=context_map.get(item.run_id, []) if item.run_id is not None else [],
-                read_source_artifact_ids=read_source_map.get(item.id, []),
             )
         )
         for item in visible
@@ -738,93 +648,12 @@ async def list_run_generated_artifacts(
     return [_serialize_artifact_detail(detail) for detail in details]
 
 
-async def list_runs_trajectory_artifacts(
-    db: AsyncSession,
-    run_ids: Sequence[str],
-    owner_id: int,
-    *,
-    producer_names: Mapping[str, str | None] | None = None,
-) -> dict[str, list[dict[str, Any]]]:
-    """批量加载多条运行的可观测性轨迹产物（单次查询，保留 visibility/tool_result/producer_name）。"""
-    unique_ids = list(dict.fromkeys(rid for rid in run_ids if rid))
-    if not unique_ids:
-        return {}
-    now = shanghai_now(naive=True)
-    rows = list(
-        (
-            await db.scalars(
-                select(Artifact)
-                .where(
-                    Artifact.run_id.in_(unique_ids),
-                    Artifact.owner_id == owner_id,
-                    Artifact.source == ArtifactOrigin.GENERATED,
-                    Artifact.state == ArtifactState.READY,
-                    Artifact.status == 1,
-                    Artifact.is_deleted == 0,
-                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
-                )
-                .order_by(Artifact.create_time, Artifact.id)
-            )
-        ).all()
-    )
-    if not rows:
-        return {}
-    allowed_ids = await filter_accessible_artifacts(
-        db,
-        owner_id,
-        rows,
-        check_run=False,
-        check_result_source=True,
-        check_validity=False,
-    )
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for item in rows:
-        if item.id not in allowed_ids or item.run_id is None:
-            continue
-        rid = str(item.run_id)
-        grouped.setdefault(rid, []).append(
-            {
-                "artifact_id": str(item.id),
-                "filename": str(item.filename or ""),
-                "media_type": item.media_type,
-                "byte_size": int(item.byte_size) if item.byte_size is not None else None,
-                "run_id": rid,
-                "visibility": item.visibility,
-                "tool_result": dict(item.tool_result) if isinstance(item.tool_result, dict) else None,
-                "producer_name": producer_names.get(rid) if producer_names is not None else None,
-            }
-        )
-    return grouped
-
-
 async def read_artifact_detail(db: AsyncSession, artifact_id: str, owner_id: int) -> dict[str, Any]:
     try:
         detail = await get_artifact_detail(db, artifact_id, owner_id)
     except ArtifactError as exc:
         _raise_http_for_artifact_error(exc)
     return _serialize_artifact_detail(detail)
-
-
-async def preview_owned_artifact(
-    db: AsyncSession,
-    artifact_id: str,
-    owner_id: int,
-    *,
-    settings: ArtifactStorageSettings | None = None,
-) -> ArtifactPreviewOut:
-    try:
-        _, preview = await get_artifact_preview(db, artifact_id, owner_id, settings=settings)
-    except ArtifactUnsupportedMediaError as exc:
-        _raise_http_for_artifact_error(exc)
-    except ArtifactValidationError:
-        logger.warning("文件预览解析失败：ArtifactValidationError")
-        raise CustomException(status_code=422, custom_code=10006, detail="文件内容无法预览，请下载原件查看") from None
-    except ArtifactError as exc:
-        _raise_http_for_artifact_error(exc)
-    except Exception as exc:
-        logger.warning("文件预览解析失败：{}", type(exc).__name__)
-        raise CustomException(status_code=422, custom_code=10006, detail="文件内容无法预览，请下载原件查看") from None
-    return _preview_document_to_out(preview)
 
 
 async def open_owned_artifact_download(
@@ -876,7 +705,6 @@ async def read_artifact_slice(
     safe_limit = max(1, min(limit, 65536))
     try:
         sliced = await read_paginated_text(
-            artifact_root(active),
             item.storage_key,
             expected_sha256=item.sha256,
             expected_size=item.byte_size,
@@ -912,7 +740,6 @@ async def read_artifact_slice(
         "fragment_format": fragment_format,
         "complete": complete,
         "notice": "" if complete else "结果已分段展示，请按 next_offset 继续读取后续内容",
-        "source": dict(item.tool_result) if isinstance(item.tool_result, dict) else None,
     }
 
 
@@ -940,18 +767,16 @@ async def stage_immutable_package_artifact(
     *,
     settings: ArtifactStorageSettings | None = None,
 ) -> StagedPackageArtifact:
-    """供 skills 域托管不可变版本 ZIP 包，由 artifacts 统一核配额、落盘并构造 Artifact。"""
+    """供 skills 域托管不可变版本 ZIP 包，由 artifacts 统一核配额、上传对象存储并构造 Artifact。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     with db.no_autoflush:
         await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(payload), settings=active)
-    root = artifact_root(active)
     key = uuid4().hex
     digest = hashlib.sha256(payload).hexdigest()
-    local_path: Path | None = None
     try:
-        local_path = await write_bytes_blob(root, key, payload, settings=active)
+        await write_bytes_blob(key, payload, settings=active)
     except BaseException:
-        await _cleanup_uncommitted_blob(root, key, remote_attempted=using_s3(active), settings=active)
+        await _cleanup_uncommitted_blob(key, settings=active)
         raise
     artifact = Artifact(
         id=str(uuid4()),
@@ -967,7 +792,7 @@ async def stage_immutable_package_artifact(
         status=1,
         is_deleted=0,
     )
-    return StagedPackageArtifact(artifact=artifact, local_path=None if using_s3(active) else local_path)
+    return StagedPackageArtifact(artifact=artifact)
 
 
 async def cleanup_staged_package_artifact(
@@ -978,14 +803,8 @@ async def cleanup_staged_package_artifact(
     if staged is None:
         return
     active = settings if settings is not None else ArtifactStorageSettings()
-    root = artifact_root(active)
-    if staged.local_path is not None:
-        try:
-            await asyncio.to_thread(staged.local_path.unlink, True)
-        except OSError:
-            pass
     try:
-        await delete_blob(root, staged.artifact.storage_key, settings=active)
+        await delete_blob(staged.artifact.storage_key, settings=active)
     except Exception:
         pass
 
@@ -1011,7 +830,6 @@ async def read_immutable_package_bytes(
         raise ValueError("Skill 包资源不可用或已失效")
     try:
         return await read_blob(
-            artifact_root(active),
             item.storage_key,
             max_bytes=max_bytes,
             expected_sha256=item.sha256,
@@ -1062,10 +880,9 @@ async def cleanup_revoked_blobs(
     if not storage_keys:
         return
     active = settings if settings is not None else ArtifactStorageSettings()
-    root = artifact_root(active)
     for key in storage_keys:
         try:
-            await delete_blob(root, key, settings=active)
+            await delete_blob(key, settings=active)
         except Exception:
             pass
 
@@ -1077,9 +894,8 @@ async def stage_generated_artifact(
     lease_token: str,
     filename: str,
     data: bytes,
-    root: Path,
     *,
-    tool_result: dict[str, Any] | None = None,
+    publish_ready: bool = False,
     replace_pending: bool = False,
     visibility: ArtifactVisibility = ArtifactVisibility.DELIVERABLE,
     source_path: str | None = None,
@@ -1094,37 +910,34 @@ async def stage_generated_artifact(
         raise ArtifactValidationError("生成文件为空或超过 10 MiB")
     publication_key = "model-file-" + hashlib.sha256(filename.encode("utf-8")).hexdigest()
     digest = hashlib.sha256(data).hexdigest()
+    immediate_ready = publish_ready
 
     async def existing_artifact() -> Artifact | None:
         async with sessions() as db:
             item = await db.scalar(select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key))
-            if item is not None and tool_result is not None:
+            if item is not None and immediate_ready:
                 if (
                     item.owner_id != owner_id
                     or item.status != 1
                     or item.is_deleted != 0
                     or (item.expires_at is not None and item.expires_at <= shanghai_now(naive=True))
-                    or not await can_access_result_source(db, run_id, owner_id, tool_result)
                 ):
                     raise ArtifactValidationError("结果引用已失效")
             return item
 
-    target_state = ArtifactState.READY if tool_result is not None else ArtifactState.PENDING
+    target_state = ArtifactState.READY if immediate_ready else ArtifactState.PENDING
     existing = await existing_artifact()
     if existing is not None:
         can_replace = (
             replace_pending
             and existing.state == ArtifactState.PENDING
             and target_state == ArtifactState.PENDING
-            and existing.tool_result is None
-            and tool_result is None
             and existing.filename == filename
         )
         if (
             existing.sha256 == digest
             and existing.filename == filename
             and existing.state == target_state
-            and existing.tool_result == tool_result
             and existing.visibility == visibility.value
             and (source_path is None or existing.source_path == source_path)
         ):
@@ -1133,21 +946,25 @@ async def stage_generated_artifact(
             raise ArtifactValidationError("同名生成文件内容冲突")
 
     key = uuid4().hex
-    temporary = root / f".{key}.tmp"
     remote_attempted = False
     try:
-        def _write_tmp() -> None:
-            root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as stream:
+        def _write_tmp() -> Path:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                prefix=f"yp-gen-{key}-",
+                suffix=".tmp",
+                delete=False,
+            ) as stream:
                 stream.write(data)
+                return Path(stream.name)
 
-        await asyncio.to_thread(_write_tmp)
-        media_type = await asyncio.to_thread(validate_file, temporary, filename, generated=True)
-        await scan_file(temporary, settings=active)
-        if using_s3(active):
+        temporary = await asyncio.to_thread(_write_tmp)
+        try:
+            media_type = await asyncio.to_thread(validate_file, temporary, filename, generated=True)
             remote_attempted = True
-        await commit_temp_blob(root, temporary, key, settings=active)
+            await commit_temp_blob(temporary, key, settings=active)
+        finally:
+            await asyncio.to_thread(temporary.unlink, True)
 
         published_sequence = None
         replaced_storage_key = None
@@ -1163,24 +980,15 @@ async def stage_generated_artifact(
                 or run.lease_expires_at <= now
             ):
                 raise ArtifactValidationError("运行授权已失效")
-            reads = (
-                await db.scalars(
-                    select(RunArtifactRead.source_artifact_id)
-                    .where(RunArtifactRead.run_id == run_id, RunArtifactRead.owner_id == owner_id)
-                    .order_by(RunArtifactRead.id),
-                )
-            ).all()
-            source_ids = list(dict.fromkeys(reads))
             current_existing = (
                 await db.scalar(select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key).with_for_update())
-                if replace_pending and tool_result is None
+                if replace_pending
                 else None
             )
             if current_existing is not None:
                 if (
                     current_existing.owner_id != owner_id
                     or current_existing.state != ArtifactState.PENDING
-                    or current_existing.tool_result is not None
                     or current_existing.filename != filename
                     or current_existing.is_deleted != 0
                     or current_existing.status != 1
@@ -1198,15 +1006,10 @@ async def stage_generated_artifact(
                 if source_path is not None:
                     current_existing.source_path = source_path
                 current_existing.expires_at = now + timedelta(hours=1)
-                await db.execute(delete(ArtifactSource).where(ArtifactSource.target_artifact_id == current_existing.id))
                 artifact = current_existing
             else:
-                if tool_result is not None:
-                    if not await can_read_artifact_run(db, run, owner_id) or not await can_access_result_source(db, run_id, owner_id, tool_result):
-                        raise ArtifactValidationError("结果来源授权已失效")
-                    count = await db.scalar(select(func.count(Artifact.id)).where(Artifact.run_id == run_id, Artifact.tool_result.is_not(None)))
-                    if (count or 0) >= active.mcp_result_max_per_run or active.retention_days < 1:
-                        raise ArtifactValidationError("本轮结果数量或保留期限配置不允许继续保存")
+                if publish_ready and active.retention_days < 1:
+                    raise ArtifactValidationError("文件保留期限配置不允许继续保存")
                 await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(data), settings=active)
                 artifact = Artifact(
                     id=str(uuid4()),
@@ -1218,18 +1021,17 @@ async def stage_generated_artifact(
                     byte_size=len(data),
                     sha256=digest,
                     storage_key=key,
-                    tool_result=tool_result,
                     source=ArtifactOrigin.GENERATED,
                     visibility=visibility.value,
                     source_path=source_path,
                     state=target_state,
-                    expires_at=now + (timedelta(days=active.retention_days) if tool_result is not None else timedelta(hours=1)),
+                    expires_at=now + (timedelta(days=active.retention_days) if immediate_ready else timedelta(hours=1)),
                     is_deleted=0,
                     status=1,
                 )
                 db.add(artifact)
                 await db.flush()
-            if tool_result is not None:
+            if immediate_ready:
                 updated = await db.execute(
                     update(AgentRun)
                     .where(
@@ -1243,7 +1045,7 @@ async def stage_generated_artifact(
                     .execution_options(synchronize_session=False)
                 )
                 if updated.rowcount != 1:
-                    raise ArtifactValidationError("运行或结果发布竞争，完整响应尚未发布")
+                    raise ArtifactValidationError("运行或结果发布竞争，交付物尚未发布")
                 published_sequence = await allocate_event_sequences(db, run_id, 1)
                 db.add(
                     AgentRunEvent(
@@ -1255,154 +1057,27 @@ async def stage_generated_artifact(
                         artifact_id=artifact.id,
                     )
                 )
-            db.add_all(
-                [
-                    ArtifactSource(target_artifact_id=artifact.id, source_artifact_id=source_id, run_id=run_id, owner_id=owner_id, position=position)
-                    for position, source_id in enumerate(source_ids)
-                ]
-            )
         if replaced_storage_key is not None and replaced_storage_key != key:
-            await _cleanup_uncommitted_blob(root, replaced_storage_key, remote_attempted=using_s3(active), settings=active)
+            await _cleanup_uncommitted_blob(replaced_storage_key, settings=active)
         if published_sequence is not None:
             await notify_run_event(run_id, published_sequence, redis_enabled=redis_enabled)
         return artifact
     except IntegrityError:
-        await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted, settings=active)
+        if remote_attempted:
+            await _cleanup_uncommitted_blob(key, settings=active)
         existing = await existing_artifact()
         if (
             existing is not None
             and existing.sha256 == digest
             and existing.filename == filename
             and existing.state == target_state
-            and existing.tool_result == tool_result
         ):
             return existing
         raise ArtifactValidationError("同名生成文件内容冲突") from None
     except BaseException:
-        await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted, settings=active)
+        if remote_attempted:
+            await _cleanup_uncommitted_blob(key, settings=active)
         raise
-
-
-async def withdraw_pending_artifact(
-    db: AsyncSession,
-    run_id: str,
-    owner_id: int,
-    artifact_id: str,
-) -> tuple[str, str]:
-    """撤回本轮待发布 PENDING 产物，返回 (filename, storage_key) 供事务提交后删除物理正文。"""
-    item = await db.scalar(
-        select(Artifact).where(
-            Artifact.id == artifact_id,
-            Artifact.run_id == run_id,
-            Artifact.owner_id == owner_id,
-            Artifact.source == ArtifactOrigin.GENERATED,
-            Artifact.state == ArtifactState.PENDING,
-            Artifact.tool_result.is_(None),
-            Artifact.is_deleted == 0,
-            Artifact.status == 1,
-        )
-    )
-    if item is None:
-        raise ArtifactNotFoundError("未找到本轮可撤回的待发布交付文件（仅支持删除本轮 PENDING 状态生成产物）")
-    storage_key = item.storage_key
-    filename = item.filename
-    await db.execute(delete(ArtifactSource).where(ArtifactSource.target_artifact_id == item.id))
-    await db.delete(item)
-    return filename, storage_key
-
-
-async def read_tool_result_page(
-    db: AsyncSession,
-    artifact_id: str,
-    owner_id: int,
-    *,
-    offset: int = 0,
-    max_chars: int = 8000,
-    expected_sha256: str | None = None,
-    run_id: str | None = None,
-    max_bytes: int | None = None,
-    max_bytes_resolver: Callable[[str | None], int] | None = None,
-    settings: ArtifactStorageSettings | None = None,
-) -> dict[str, Any]:
-    """O(1) 缓存分页读取超大工具结果快照，每次读取均复核权限、状态与 C 级 SHA-256 摘要。"""
-    if type(offset) is not int or offset < 0:
-        raise ValueError("结果偏移无效")
-    if type(max_chars) is not int or not 1 <= max_chars <= 16000:
-        raise ValueError("单页字符数必须在 1 至 16000 之间")
-
-    async def _is_readable(art: Artifact | None) -> bool:
-        return bool(
-            art is not None
-            and art.owner_id == owner_id
-            and art.tool_result is not None
-            and art.state == ArtifactState.READY
-            and art.status == 1
-            and art.is_deleted == 0
-            and (art.expires_at is None or art.expires_at > shanghai_now(naive=True))
-            and (run_id is None or art.run_id == run_id)
-            and await can_access_result_source(db, art.run_id, owner_id, art.tool_result)
-        )
-
-    item = await db.scalar(select(Artifact).where(Artifact.id == artifact_id, Artifact.owner_id == owner_id))
-    if not await _is_readable(item):
-        raise ValueError("结果不存在、已过期或不属于当前运行")
-    assert item is not None
-    digest = item.sha256
-    if expected_sha256 is not None and expected_sha256 != digest:
-        raise ValueError("结果摘要不匹配，请重新获取引用")
-    active = settings if settings is not None else ArtifactStorageSettings()
-    if max_bytes_resolver is not None:
-        limit = max_bytes_resolver(item.tool_result.get("tool_kind"))
-    elif max_bytes is not None:
-        limit = max_bytes
-    else:
-        limit = artifact_read_max_bytes(active)
-    try:
-        sliced = await read_paginated_text(
-            artifact_root(active),
-            item.storage_key,
-            expected_sha256=digest,
-            expected_size=item.byte_size,
-            media_type=item.media_type,
-            offset=offset,
-            max_chars=max_chars,
-            max_bytes=limit,
-            settings=active,
-        )
-    except BlobIntegrityError:
-        raise ValueError("结果文件不完整，请核实来源") from None
-    except ValueError as exc:
-        if "偏移" in str(exc):
-            raise ValueError("结果偏移超出范围") from None
-        raise ValueError("结果正文不可用或超过当前读取预算，请重新核实引用") from None
-    except Exception:
-        raise ValueError("结果正文不可用或超过当前读取预算，请重新核实引用") from None
-
-    await db.refresh(item)
-    if not await _is_readable(item):
-        raise ValueError("结果读取期间已过期或撤销")
-    if item.sha256 != digest:
-        raise ValueError("结果文件不完整，请核实来源")
-
-    is_json = item.media_type == "application/json"
-    return {
-        "artifact_id": item.id,
-        "sha256": digest,
-        "total_characters": sliced.total_chars,
-        "saved_bytes": item.byte_size,
-        "offset": sliced.offset,
-        "end_offset": sliced.end_offset,
-        "next_offset": sliced.next_offset,
-        "text_fragment": sliced.text_fragment,
-        "fragment_format": "json_text_fragment" if is_json else "plain_text_fragment",
-        "complete": not sliced.has_more,
-        "source": item.tool_result,
-        "notice": (
-            "按 next_offset 连续拼接 text_fragment 至结尾后再解析完整 JSON。只读过部分时不能作全量结论。"
-            if is_json
-            else "按 next_offset 连续拼接 text_fragment 至结尾可读取完整文本输出。只读过部分时不能作全量结论。"
-        ),
-    }
 
 
 async def resolve_owned_artifact_names(db: AsyncSession, owner_id: int, artifact_ids: Sequence[str]) -> dict[str, str]:
@@ -1454,63 +1129,6 @@ async def list_pending_filenames_by_runs(db: AsyncSession, owner_id: int, run_id
     return by_run
 
 
-async def sync_pending_workspace_artifacts(
-    sessions: async_sessionmaker[AsyncSession],
-    run_id: str,
-    owner_id: int,
-    lease_token: str,
-    source_path: str,
-    data: bytes,
-    root: Path,
-    *,
-    settings: ArtifactStorageSettings | None = None,
-    redis_enabled: bool = False,
-) -> list[str]:
-    """同轮内修改已暂存为 PENDING 交付物的工作区源文件时，自动刷新暂存快照以消除陈旧交付。"""
-    if not source_path or not data or len(data) > MAX_GENERATED_FILE_BYTES:
-        return []
-    async with sessions() as db:
-        pending = list(
-            (
-                await db.scalars(
-                    select(Artifact).where(
-                        Artifact.run_id == run_id,
-                        Artifact.owner_id == owner_id,
-                        Artifact.source == ArtifactOrigin.GENERATED,
-                        Artifact.state == ArtifactState.PENDING,
-                        Artifact.source_path == source_path,
-                        Artifact.tool_result.is_(None),
-                        Artifact.status == 1,
-                        Artifact.is_deleted == 0,
-                    )
-                )
-            ).all()
-        )
-    if not pending:
-        return []
-    refreshed: list[str] = []
-    for item in pending:
-        try:
-            await stage_generated_artifact(
-                sessions,
-                run_id,
-                owner_id,
-                lease_token,
-                item.filename,
-                data,
-                root,
-                replace_pending=True,
-                visibility=ArtifactVisibility(item.visibility or ArtifactVisibility.DELIVERABLE.value),
-                source_path=source_path,
-                settings=settings,
-                redis_enabled=redis_enabled,
-            )
-            refreshed.append(item.filename)
-        except ArtifactValidationError:
-            continue
-    return refreshed
-
-
 async def list_session_files_overview(
     db: AsyncSession,
     session_id: str,
@@ -1546,7 +1164,6 @@ async def list_session_files_overview(
                     Artifact.source == ArtifactOrigin.GENERATED,
                     Artifact.state == ArtifactState.READY,
                     Artifact.visibility == ArtifactVisibility.DELIVERABLE,
-                    Artifact.tool_result.is_(None),
                     Artifact.status == 1,
                     Artifact.is_deleted == 0,
                     or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
@@ -1560,7 +1177,6 @@ async def list_session_files_overview(
         owner_id,
         generated_rows,
         check_run=False,
-        check_result_source=True,
         check_validity=False,
     )
     visible_gen = [item for item in generated_rows if item.id in allowed_gen_ids]
@@ -1684,32 +1300,83 @@ async def list_ready_deliverables_by_runs(db: AsyncSession, run_ids: Sequence[st
     return by_run
 
 
-async def iter_active_artifact_records(
-    sessions: async_sessionmaker[AsyncSession],
+async def save_deliverable_text(
+    db: AsyncSession,
     *,
-    batch_size: int = 100,
-) -> AsyncIterator[list[ActiveArtifactRecord]]:
-    """供 CLI 迁移脚本分批读取有效文件记录，避免外部直接导入 Artifact ORM。"""
-    last_id = ""
-    while True:
-        async with sessions() as db:
-            rows = (
-                await db.execute(
-                    select(Artifact.id, Artifact.storage_key, Artifact.byte_size, Artifact.sha256)
-                    .where(
-                        Artifact.id > last_id,
-                        Artifact.state == ArtifactState.READY,
-                        Artifact.is_deleted == 0,
-                        or_(Artifact.expires_at.is_(None), Artifact.expires_at > shanghai_now(naive=True)),
-                    )
-                    .order_by(Artifact.id)
-                    .limit(batch_size)
-                )
-            ).all()
-        if not rows:
-            return
-        yield [ActiveArtifactRecord(id=r.id, storage_key=r.storage_key, byte_size=r.byte_size, sha256=r.sha256) for r in rows]
-        last_id = rows[-1].id
+    run_id: str,
+    owner_id: int,
+    filename: str,
+    text: str,
+    media_type: str = "text/markdown",
+    settings: ArtifactStorageSettings | None = None,
+) -> dict[str, Any]:
+    """将超长子代理输出幂等持久化为 READY 态正式交付物，返回与 list_ready_deliverables_by_runs 一致的句柄字典。"""
+    active = settings if settings is not None else ArtifactStorageSettings()
+    data = text.encode("utf-8")
+    if not data or len(data) > MAX_GENERATED_FILE_BYTES:
+        raise ArtifactValidationError("交付文本为空或超过 10 MiB")
+    publication_key = "delivery-" + hashlib.sha256(f"{run_id}:{filename}".encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(data).hexdigest()
+    existing = await db.scalar(
+        select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key, Artifact.is_deleted == 0)
+    )
+    if existing is not None:
+        return {
+            "artifact_id": existing.id,
+            "filename": existing.filename,
+            "media_type": existing.media_type,
+            "byte_size": int(existing.byte_size or 0),
+            "visibility": existing.visibility or ArtifactVisibility.DELIVERABLE.value,
+        }
+    key = uuid4().hex
+    try:
+        await write_bytes_blob(key, data, settings=active)
+        async with db.begin_nested():
+            await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(data), settings=active)
+            now = shanghai_now(naive=True)
+            artifact = Artifact(
+                id=str(uuid4()),
+                owner_id=owner_id,
+                run_id=run_id,
+                publication_key=publication_key,
+                filename=filename,
+                media_type=media_type,
+                byte_size=len(data),
+                sha256=digest,
+                storage_key=key,
+                source=ArtifactOrigin.GENERATED,
+                visibility=ArtifactVisibility.DELIVERABLE.value,
+                state=ArtifactState.READY,
+                expires_at=now + timedelta(days=max(1, active.retention_days)),
+                is_deleted=0,
+                status=1,
+            )
+            db.add(artifact)
+            await db.flush()
+    except IntegrityError:
+        await _cleanup_uncommitted_blob(key, settings=active)
+        raced = await db.scalar(
+            select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key, Artifact.is_deleted == 0)
+        )
+        if raced is not None:
+            return {
+                "artifact_id": raced.id,
+                "filename": raced.filename,
+                "media_type": raced.media_type,
+                "byte_size": int(raced.byte_size or 0),
+                "visibility": raced.visibility or ArtifactVisibility.DELIVERABLE.value,
+            }
+        raise
+    except BaseException:
+        await _cleanup_uncommitted_blob(key, settings=active)
+        raise
+    return {
+        "artifact_id": artifact.id,
+        "filename": artifact.filename,
+        "media_type": artifact.media_type,
+        "byte_size": int(artifact.byte_size or 0),
+        "visibility": artifact.visibility or ArtifactVisibility.DELIVERABLE.value,
+    }
 
 
 # ── Run 完成原子晋升钩子（彻底解除 runs/lifecycle -> Artifact 侵入） ──
@@ -1781,45 +1448,8 @@ async def _release_prune_lock(token: str | None) -> None:
         pass
 
 
-async def _remove_unreferenced_local_batch(
-    sessions: async_sessionmaker[AsyncSession],
-    paths: list[Path],
-    *,
-    limit: int,
-    namespace: str,
-    gc_provider=None,
-) -> int:
-    keys = [path.name for path in paths if not path.name.endswith(".tmp")]
-    referenced: set[str] = set()
-    if keys:
-        async with sessions() as db:
-            if namespace == DEFAULT_BLOB_NAMESPACE:
-                # 同时保护 READY 与 PENDING，防止长任务/审批中断期间误删活跃暂存文件
-                referenced = set(
-                    (
-                        await db.scalars(
-                            select(Artifact.storage_key).where(
-                                Artifact.storage_key.in_(keys),
-                                Artifact.state.in_((ArtifactState.READY, ArtifactState.PENDING)),
-                            )
-                        )
-                    ).all()
-                )
-            elif gc_provider is not None:
-                referenced = await gc_provider(db, keys)
-    removed = 0
-    for path in paths:
-        if path.name not in referenced:
-            await asyncio.to_thread(path.unlink, True)
-            removed += 1
-            if removed >= limit:
-                break
-    return removed
-
-
 async def prune_artifacts(
     sessions: async_sessionmaker[AsyncSession],
-    root: Path,
     *,
     limit: int = 1000,
     settings: ArtifactStorageSettings | None = None,
@@ -1858,67 +1488,47 @@ async def prune_artifacts(
                 item.state = ArtifactState.DELETED
                 item.is_deleted = 1
         for item in expired:
-            await delete_blob(root, item.storage_key, settings=settings)
+            await delete_blob(item.storage_key, settings=settings)
 
-        cutoff = time.time() - ORPHAN_GRACE_SECONDS
         orphaned = 0
+        before = shanghai_now() - timedelta(seconds=ORPHAN_GRACE_SECONDS)
 
-        # 1. 主命名空间 artifacts 本地孤儿扫描（非阻塞 scandir）
-        local_candidates = await list_old_local_blobs(root, cutoff_ts=cutoff, namespace=DEFAULT_BLOB_NAMESPACE)
-        for idx in range(0, len(local_candidates), limit):
-            batch = local_candidates[idx : idx + limit]
-            orphaned += await _remove_unreferenced_local_batch(sessions, batch, limit=limit - orphaned, namespace=DEFAULT_BLOB_NAMESPACE)
-            if orphaned >= limit:
-                return len(expired), orphaned
-
-        # 2. 注册的扩展命名空间（如 sandbox_snapshots）本地孤儿扫描
-        for ns, provider in iter_blob_gc_providers():
-            ns_candidates = await list_old_local_blobs(root, cutoff_ts=cutoff, namespace=ns)
-            for idx in range(0, len(ns_candidates), limit):
-                batch = ns_candidates[idx : idx + limit]
-                orphaned += await _remove_unreferenced_local_batch(sessions, batch, limit=limit - orphaned, namespace=ns, gc_provider=provider)
-                if orphaned >= limit:
-                    return len(expired), orphaned
-
-        # 3. S3 孤儿扫描（主命名空间 + 扩展命名空间隔离扫描）
-        if using_s3(settings):
-            before = shanghai_now() - timedelta(seconds=ORPHAN_GRACE_SECONDS)
-            async for old_keys in old_blob_batches(before=before, batch_size=limit, namespace=DEFAULT_BLOB_NAMESPACE, settings=settings):
-                async with sessions() as db:
-                    referenced = (
-                        set(
-                            (
-                                await db.scalars(
-                                    select(Artifact.storage_key).where(
-                                        Artifact.storage_key.in_(old_keys),
-                                        Artifact.state.in_((ArtifactState.READY, ArtifactState.PENDING)),
-                                    )
+        # 1. 主命名空间 artifacts S3 孤儿扫描（同时保护 READY 与 PENDING）
+        async for old_keys in old_blob_batches(before=before, batch_size=limit, namespace=DEFAULT_BLOB_NAMESPACE, settings=settings):
+            async with sessions() as db:
+                referenced = (
+                    set(
+                        (
+                            await db.scalars(
+                                select(Artifact.storage_key).where(
+                                    Artifact.storage_key.in_(old_keys),
+                                    Artifact.state.in_((ArtifactState.READY, ArtifactState.PENDING)),
                                 )
-                            ).all()
-                        )
-                        if old_keys
-                        else set()
+                            )
+                        ).all()
                     )
+                    if old_keys
+                    else set()
+                )
+            for key in old_keys:
+                if key not in referenced:
+                    await delete_blob(key, namespace=DEFAULT_BLOB_NAMESPACE, settings=settings)
+                    orphaned += 1
+                    if orphaned >= limit:
+                        return len(expired), orphaned
+
+        # 2. 扩展命名空间（如 sandbox_snapshots）S3 孤儿扫描
+        for ns, provider in iter_blob_gc_providers():
+            async for old_keys in old_blob_batches(before=before, batch_size=limit, namespace=ns, settings=settings):
+                async with sessions() as db:
+                    referenced = await provider(db, old_keys) if old_keys else set()
                 for key in old_keys:
                     if key not in referenced:
-                        await delete_blob(root, key, namespace=DEFAULT_BLOB_NAMESPACE, settings=settings)
+                        await delete_blob(key, namespace=ns, settings=settings)
                         orphaned += 1
                         if orphaned >= limit:
                             return len(expired), orphaned
 
-            for ns, provider in iter_blob_gc_providers():
-                async for old_keys in old_blob_batches(before=before, batch_size=limit, namespace=ns, settings=settings):
-                    async with sessions() as db:
-                        referenced = await provider(db, old_keys) if old_keys else set()
-                    for key in old_keys:
-                        if key not in referenced:
-                            await delete_blob(root, key, namespace=ns, settings=settings)
-                            orphaned += 1
-                            if orphaned >= limit:
-                                return len(expired), orphaned
-
-        # 4. 顺带清理过期的本地派生缓存
-        await prune_local_derived_cache(root)
         return len(expired), orphaned
     finally:
         await _release_prune_lock(lock_token)

@@ -1,4 +1,4 @@
-"""Worker 运行时核心编排器：多工作负载隔离池、独立唤醒通道、共享 Checkpointer 池与两阶段优雅排空。"""
+"""Worker 运行时核心编排器：多工作负载隔离池、独立唤醒通道与两阶段优雅排空。"""
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
@@ -14,7 +14,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
-from app.services.harness.graph import open_async_checkpointer
 from app.services.runs.streaming.bus import WakeupChannel, WorkerWakeupSubscription
 from app.services.tools.registry import ToolResolver
 from app.services.worker.executor import dispatch_next_run, execute_claimed_run
@@ -22,7 +21,6 @@ from app.services.worker.lease import BatchLeaseManager
 from app.services.worker.maintenance import MaintenanceScheduler, MaintenanceTask
 from app.services.worker.monitor import (
     WORKER_STALE_SECONDS,
-    count_active_workers,
     register_worker,
     stop_worker,
     touch_worker,
@@ -152,7 +150,6 @@ class WorkerRuntime:
     def __init__(
         self,
         sessions: async_sessionmaker[AsyncSession],
-        checkpoint_path: Path,
         *,
         settings: AppSettings,
         resolve_tools: ToolResolver,
@@ -161,14 +158,13 @@ class WorkerRuntime:
         health_file: Path | None = None,
         run_queue: RunQueue | None = None,
         job_specs: Sequence[JobSpec] = (),
-        maintenance_factory: Callable[[Any], Sequence[MaintenanceTask]] | None = None,
+        maintenance_tasks: Sequence[MaintenanceTask] = (),
         on_shutdown: Sequence[Callable[[], Awaitable[None]]] = (),
         worker_id: str | None = None,
     ) -> None:
         if idle_seconds <= 0 or not 0 < heartbeat_seconds < WORKER_STALE_SECONDS / 2:
             raise ValueError("空闲轮询间隔或执行器心跳间隔无效")
         self._sessions = sessions
-        self._checkpoint_path = checkpoint_path
         self._settings = settings
         self._resolve_tools = resolve_tools
         self._idle_seconds = idle_seconds
@@ -179,14 +175,12 @@ class WorkerRuntime:
             max_parallel_subagents=settings.run.max_parallel_subagents,
         )
         self._job_specs = tuple(job_specs)
-        self._maintenance_factory = maintenance_factory
+        self._maintenance_tasks = tuple(maintenance_tasks)
         self._on_shutdown = tuple(on_shutdown)
         self.worker_id = worker_id or str(uuid4())
 
         self._drain_event = asyncio.Event()
         self._running_runs: dict[asyncio.Task[AgentRun | None], str] = {}
-        self._warned_sqlite_multi_worker = False
-        self._last_sqlite_check = 0.0
 
     def request_drain(self) -> None:
         """触发两阶段优雅停机（Phase 1：停止接新、保持续租等待存量完成）。"""
@@ -197,19 +191,12 @@ class WorkerRuntime:
         return len(self._running_runs)
 
     async def _heartbeat_loop(self, stop_event: asyncio.Event) -> None:
-        is_sqlite_cp = self._settings.run.checkpoint_backend.lower() == "sqlite"
         while not stop_event.is_set():
             with suppress(TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=self._heartbeat_seconds)
             if stop_event.is_set():
                 return
             try:
-                now_mono = time.monotonic()
-                should_check_multi = (
-                    is_sqlite_cp
-                    and not self._warned_sqlite_multi_worker
-                    and (now_mono - self._last_sqlite_check >= 60.0)
-                )
                 async with self._sessions.begin() as db:
                     await touch_worker(
                         db,
@@ -217,14 +204,6 @@ class WorkerRuntime:
                         active_runs=self.active_run_count,
                         draining=self._drain_event.is_set(),
                     )
-                    if should_check_multi:
-                        self._last_sqlite_check = now_mono
-                        if await count_active_workers(db) > 1:
-                            self._warned_sqlite_multi_worker = True
-                            logger.warning(
-                                "检测到多个活跃 Worker 实例但 CHECKPOINT_BACKEND=sqlite；"
-                                "多实例生产部署请切换为 CHECKPOINT_BACKEND=postgres 以共享检查点状态"
-                            )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -232,7 +211,6 @@ class WorkerRuntime:
 
     async def _dispatch_runs_loop(
         self,
-        checkpointer: Any,
         channel: WakeupChannel,
         lease_manager: BatchLeaseManager,
     ) -> None:
@@ -257,9 +235,7 @@ class WorkerRuntime:
                             task = asyncio.create_task(
                                 execute_claimed_run(
                                     self._sessions,
-                                    self._checkpoint_path,
                                     claimed,
-                                    checkpointer=checkpointer,
                                     lease_manager=lease_manager,
                                     resolve_tools=self._resolve_tools,
                                     lease_seconds=lease_seconds,
@@ -351,8 +327,7 @@ class WorkerRuntime:
             await pool.force_stop()
 
     async def run(self) -> None:
-        """启动共享 Checkpointer 池、控制总线、批量租约管理器、多工作负载池与分频运维调度器。"""
-        pool_max = self._settings.worker.effective_checkpoint_pool_max_size()
+        """启动控制总线、批量租约管理器、多工作负载池与分频运维调度器。"""
         heartbeat_stop = asyncio.Event()
         heartbeat_task: asyncio.Task[None] | None = None
         scheduler: MaintenanceScheduler | None = None
@@ -376,48 +351,41 @@ class WorkerRuntime:
         )
 
         try:
-            async with open_async_checkpointer(
-                self._checkpoint_path,
-                settings=self._settings.run,
-                max_pool_size=pool_max,
-            ) as checkpointer:
-                async with WorkerWakeupSubscription(
-                    redis_enabled=self._settings.run.redis_enabled,
-                    on_cancel=lease_manager.cancel_run,
-                ) as wakeup:
-                    lease_manager.start()
-                    maint_tasks = tuple(self._maintenance_factory(checkpointer)) if self._maintenance_factory is not None else ()
-                    scheduler = MaintenanceScheduler(
-                        self._sessions,
+            async with WorkerWakeupSubscription(
+                redis_enabled=self._settings.run.redis_enabled,
+                on_cancel=lease_manager.cancel_run,
+            ) as wakeup:
+                lease_manager.start()
+                scheduler = MaintenanceScheduler(
+                    self._sessions,
+                    worker_id=self.worker_id,
+                    tasks=self._maintenance_tasks,
+                    lease_ttl_seconds=self._settings.worker.maintenance_lease_seconds,
+                )
+                scheduler.start()
+                job_wakeup_reasons = frozenset().union(*(spec.wakeup_reasons for spec in self._job_specs))
+                run_channel = wakeup.channel(exclude_reasons=job_wakeup_reasons)
+                for spec in self._job_specs:
+                    pool = BackgroundJobPool(
+                        spec,
                         worker_id=self.worker_id,
-                        tasks=maint_tasks,
-                        lease_ttl_seconds=self._settings.worker.maintenance_lease_seconds,
+                        channel=wakeup.channel(reasons=spec.wakeup_reasons or None),
                     )
-                    scheduler.start()
-                    job_wakeup_reasons = frozenset().union(*(spec.wakeup_reasons for spec in self._job_specs))
-                    run_channel = wakeup.channel(exclude_reasons=job_wakeup_reasons)
-                    for spec in self._job_specs:
-                        pool = BackgroundJobPool(
-                            spec,
-                            worker_id=self.worker_id,
-                            channel=wakeup.channel(reasons=spec.wakeup_reasons or None),
-                        )
-                        pool.start()
-                        job_pools.append(pool)
+                    pool.start()
+                    job_pools.append(pool)
 
-                    logger.info(
-                        "执行器已启动 worker_id={} run_concurrency={} eval_concurrency={}",
-                        self.worker_id,
-                        self._settings.worker.run_concurrency,
-                        self._settings.worker.eval_concurrency,
-                    )
-                    try:
-                        await self._dispatch_runs_loop(checkpointer, run_channel, lease_manager)
-                    finally:
-                        if scheduler is not None:
-                            await scheduler.stop()
-                        await self._drain_active_workloads(job_pools)
-                        await lease_manager.stop()
+                logger.info(
+                    "执行器已启动 worker_id={} run_concurrency={}",
+                    self.worker_id,
+                    self._settings.worker.run_concurrency,
+                )
+                try:
+                    await self._dispatch_runs_loop(run_channel, lease_manager)
+                finally:
+                    if scheduler is not None:
+                        await scheduler.stop()
+                    await self._drain_active_workloads(job_pools)
+                    await lease_manager.stop()
         finally:
             for hook in self._on_shutdown:
                 with suppress(Exception):
@@ -438,11 +406,10 @@ class WorkerRuntime:
 
 async def run_worker_once(
     sessions: async_sessionmaker[AsyncSession],
-    checkpoint_path: Path,
     *,
     settings: AppSettings,
     resolve_tools: ToolResolver,
-    maintenance_factory: Callable[[Any], Sequence[MaintenanceTask]] | None = None,
+    maintenance_tasks: Sequence[MaintenanceTask] = (),
     job_specs: Sequence[JobSpec] = (),
     on_shutdown: Sequence[Callable[[], Awaitable[None]]] = (),
     worker_id: str = "worker-once",
@@ -455,35 +422,27 @@ async def run_worker_once(
         redis_enabled=settings.run.redis_enabled,
     )
     try:
-        async with open_async_checkpointer(
-            checkpoint_path,
-            settings=settings.run,
-            max_pool_size=2,
-        ) as checkpointer:
-            if maintenance_factory is not None:
-                for task in maintenance_factory(checkpointer):
-                    if task.run_in_once:
-                        await task.handler()
-            lease_manager.start()
-            try:
-                run = await dispatch_next_run(
-                    sessions,
-                    checkpoint_path,
-                    checkpointer=checkpointer,
-                    lease_manager=lease_manager,
-                    resolve_tools=resolve_tools,
-                    lease_seconds=settings.worker.lease_seconds,
-                    settings=settings,
-                )
-            finally:
-                await lease_manager.stop()
-            for spec in job_specs:
-                job = await spec.claim(worker_id)
-                if job is not None:
-                    await spec.execute(job, worker_id)
-            if run is not None:
-                logger.info("运行 {} 结束，状态 {}", run.id, run.state)
-            return run
+        for task in maintenance_tasks:
+            if task.run_in_once:
+                await task.handler()
+        lease_manager.start()
+        try:
+            run = await dispatch_next_run(
+                sessions,
+                lease_manager=lease_manager,
+                resolve_tools=resolve_tools,
+                lease_seconds=settings.worker.lease_seconds,
+                settings=settings,
+            )
+        finally:
+            await lease_manager.stop()
+        for spec in job_specs:
+            job = await spec.claim(worker_id)
+            if job is not None:
+                await spec.execute(job, worker_id)
+        if run is not None:
+            logger.info("运行 {} 结束，状态 {}", run.id, run.state)
+        return run
     finally:
         for hook in on_shutdown:
             with suppress(Exception):

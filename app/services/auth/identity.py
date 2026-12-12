@@ -7,7 +7,6 @@ from hmac import compare_digest
 from uuid import uuid4
 
 from sqlalchemy import func, or_, select, update
-from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -97,8 +96,6 @@ async def record_login_failure(db: AsyncSession, identifier: str, client_ip: str
         dialect = db.bind.dialect.name
         if dialect == "postgresql":
             statement = postgres_insert(table).values(**values).on_conflict_do_nothing(index_elements=[table.c.id])
-        elif dialect == "mysql":
-            statement = mysql_insert(table).values(**values).on_duplicate_key_update(failures=table.c.failures)
         else:
             statement = sqlite_insert(table).values(**values).on_conflict_do_nothing(index_elements=[table.c.id])
         await db.execute(statement)
@@ -371,8 +368,6 @@ async def create_managed_user(db: AsyncSession, *, actor: Admin, body: UserCreat
         status=1,
         version=1,
         is_deleted=0,
-        creator=actor.username,
-        creator_id=actor.id,
     )
     set_user_password(user, body.password)
     db.add(user)
@@ -463,8 +458,6 @@ async def update_managed_user(
             user.status = new_status
             await revoke_sessions(db, user)
     user.version += 1
-    user.modifier = actor.username
-    user.modifier_id = actor.id
     audit(db, "user.updated", actor_id=actor.id, target_id=user.id)
     await _commit_user_or_conflict(db)
     await db.refresh(user)
@@ -488,8 +481,6 @@ async def delete_managed_user(db: AsyncSession, *, user_id: int, actor: Admin, e
     user.version += 1
     user.username = f"deleted_{user.id}_{uuid4().hex[:8]}"
     user.mail = None
-    user.modifier = actor.username
-    user.modifier_id = actor.id
     await revoke_sessions(db, user)
     audit(db, "user.deleted", actor_id=actor.id, target_id=user.id)
     await db.commit()

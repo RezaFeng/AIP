@@ -14,9 +14,12 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.session import AgentSession
 from app.schemas.agent_session import SessionRunCreateIn
-from app.services.agents.access import can_invoke_agent
-from app.services.agents.service import ensure_system_default_agent
-from app.services.agents.spec import normalize_delegation_card, render_agent_prompt
+from app.services.agents.service import (
+    can_invoke_agent,
+    ensure_system_default_agent,
+    normalize_delegation_card,
+    render_agent_prompt,
+)
 from app.services.artifacts.codecs import (
     ArtifactConflictError,
     ArtifactError,
@@ -35,13 +38,12 @@ from app.services.sessions.delegation import detach_delegation_for_new_main_run
 from app.services.sessions.service import (
     effective_session_model,
     ensure_main_thread_idle,
-    ensure_session_idle,
     get_visible_session,
     session_model_conflict,
     validate_session_model,
 )
 from app.services.skills.bindings import snapshot_run_skills
-from app.services.tools.user_tools import snapshot_run_tools
+from app.services.tools.registry import snapshot_run_tools
 
 
 def _auto_title(message: str) -> str:
@@ -157,7 +159,6 @@ async def create_session_run(
     automation_id: str | None = None,
     automation_approval_policy: str | None = None,
     require_explicit_agent: bool = False,
-    budget_overrides: dict[str, int | None] | None = None,
 ) -> AgentRun:
     """无全局排他锁地完成附件 I/O 预检、@ 专职智能体校验与乐观 CAS 提交建 Run（全量统一走系统默认主控管道）。"""
     owner_id = actor.id
@@ -205,7 +206,7 @@ async def create_session_run(
             await check_context_files(
                 artifacts,
                 context_ids,
-                supports_vision=ModelCapability.VISION in (model.verified_capabilities or []),
+                supports_vision=ModelCapability.VISION in effective_capabilities(model),
                 settings=artifact_settings,
             )
     except ArtifactNotFoundError as exc:
@@ -238,7 +239,6 @@ async def create_session_run(
         require_mcp_approval=body.require_mcp_approval,
         agent_config_version=agent.version,
         agent_system_prompt=frozen_prompt,
-        prompt_version=agent.prompt_version,
         agent_temperature=agent.temperature,
         agent_max_output_tokens=agent.max_output_tokens,
         agent_thinking_mode=agent.thinking_mode,
@@ -246,21 +246,6 @@ async def create_session_run(
         mentioned_agent_ids=list(body.mentioned_agent_ids),
         model_timeout_seconds=agent.model_timeout_seconds,
         tool_timeout_seconds=agent.tool_timeout_seconds,
-        max_model_calls=(
-            budget_overrides["max_model_calls"]
-            if budget_overrides and budget_overrides.get("max_model_calls") is not None
-            else agent.max_model_calls
-        ),
-        max_tool_calls=(
-            budget_overrides["max_tool_calls"]
-            if budget_overrides and budget_overrides.get("max_tool_calls") is not None
-            else agent.max_tool_calls
-        ),
-        max_total_tokens=(
-            budget_overrides["max_total_tokens"]
-            if budget_overrides and budget_overrides.get("max_total_tokens") is not None
-            else agent.max_total_tokens
-        ),
         automation_id=automation_id,
         automation_approval_policy=automation_approval_policy,
     )

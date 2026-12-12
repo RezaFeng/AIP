@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""逻辑模型目录、多槽位默认绑定与能力探活路由（v2）。"""
+"""逻辑模型目录、多槽位默认绑定与连通性探测路由（v2）。"""
 
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,8 +18,7 @@ from app.schemas.provider import (
     ModelImportOut,
     ModelOut,
     ModelPageOut,
-    ModelProbeIn,
-    ModelProbeOut,
+    ModelTestOut,
     ModelUpdateIn,
 )
 from app.services.providers.catalog import (
@@ -29,7 +28,7 @@ from app.services.providers.catalog import (
     get_model_detail,
     import_models,
     list_models,
-    run_model_probes,
+    run_model_probe,
     update_model,
     update_model_defaults,
 )
@@ -139,11 +138,10 @@ async def delete_model_route(
     return Response(status_code=204)
 
 
-@router.post("/{model_id}/probes", response_model=ModelProbeOut, summary="执行统一模型能力探活")
+@router.post("/{model_id}/probes", response_model=ModelTestOut, summary="测试逻辑模型连通性")
 async def run_model_probes_route(
     model_id: int,
-    body: ModelProbeIn,
     actor: Admin = Depends(require_admin_user),
     db: AsyncSession = Depends(get_db_session),
-) -> ModelProbeOut:
-    return await run_model_probes(db, model_id, actor.id, body.capabilities)
+) -> ModelTestOut:
+    return await run_model_probe(db, model_id, actor.id)

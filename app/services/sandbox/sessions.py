@@ -17,24 +17,34 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.run import RunCallFailure, RunState
 from app.core.enums.tool import SandboxBackendMode, SandboxLeaseState
 from app.core.lifespan import register_shutdown_hook
-from app.core.settings import AppSettings
+from app.core.settings import (
+    SKILL_PACKAGE_CACHE_SUBDIR,
+    AppSettings,
+    CodeSandboxSettings,
+    resolve_sandbox_root,
+)
 from app.db.redis_client import get_redis_pool
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
-from app.models.tool import SandboxLease
+from app.models.sandbox import SandboxLease
 from app.services.artifacts.access import resolve_sandbox_input_artifacts
 from app.services.artifacts.blob import (
     SANDBOX_BLOB_NAMESPACE,
-    artifact_root,
     delete_blob,
     read_blob,
     register_blob_gc_provider,
     write_bytes_blob,
 )
 from app.services.sandbox.bwrap import LocalBwrapBackend
-from app.services.sandbox.contract import MAX_WORKSPACE_BYTES, SandboxBackend, SandboxInstance
+from app.services.sandbox.contract import (
+    MAX_WORKSPACE_BYTES,
+    SandboxBackend,
+    SandboxConfigurationError,
+    SandboxExecutionError,
+    SandboxInstance,
+    remove_tree,
+)
 from app.services.sandbox.opensandbox import OpenSandboxBackend
-from app.services.sandbox.resources import SandboxExecutionError
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +88,6 @@ def resolve_default_sandbox_backend(settings: AppSettings) -> SandboxBackend:
         return OpenSandboxBackend(
             settings.code_sandbox,
             redis_enabled=settings.run.redis_enabled,
-            script_image=settings.script_sandbox.image,
         )
     return LocalBwrapBackend(settings.code_sandbox)
 
@@ -90,7 +99,6 @@ def _backend_cache_key(settings: AppSettings) -> tuple[object, ...]:
         cs.service_url.strip(),
         cs.service_api_key,
         cs.image,
-        settings.script_sandbox.image,
         cs.storage_dir,
         cs.idle_ttl_seconds,
         cs.warm_pool_max_idle,
@@ -203,6 +211,9 @@ class SandboxSessionManager:
         self._run_skill_revision: dict[str, int] = {}
         # 引用计数的进程内租约锁：最后一个持有者释放后自动 pop，避免长运行进程字典膨胀
         self._scope_locks: dict[str, tuple[asyncio.Lock, int]] = {}
+
+    def has_active_run(self, run_id: str) -> bool:
+        return run_id in self._run_handles
 
     @asynccontextmanager
     async def _acquire_scope_lock(self, scope_key: str, *, redis_enabled: bool) -> AsyncIterator[None]:
@@ -347,10 +358,8 @@ class SandboxSessionManager:
                 created_new = True
                 try:
                     if snapshot_key:
-                        root = artifact_root(active_settings.artifact)
                         try:
                             archive = await read_blob(
-                                root,
                                 snapshot_key,
                                 max_bytes=MAX_WORKSPACE_BYTES,
                                 namespace=SANDBOX_BLOB_NAMESPACE,
@@ -425,7 +434,6 @@ class SandboxSessionManager:
         if need_skill_sync:
             skill_specs = list(await _SANDBOX_SKILL_PACKAGE_LOADER(sessions, run.id, run.owner_id, settings))
 
-        root = artifact_root(settings.artifact)
         desired_names = {safe_name for safe_name, _ in desired_inputs}
         new_synced = dict(handle.synced_inputs)
         changed = False
@@ -485,7 +493,7 @@ class SandboxSessionManager:
                 )
                 continue
             try:
-                blob = await read_blob(root, item.storage_key, max_bytes=max_input_bytes, settings=settings.artifact)
+                blob = await read_blob(item.storage_key, max_bytes=max_input_bytes, settings=settings.artifact)
             except Exception:
                 raise ValueError(f"读取输入文件 {item.filename} 失败") from None
             if len(blob) != item.byte_size or hashlib.sha256(blob).hexdigest() != item.sha256:
@@ -736,7 +744,6 @@ async def hibernate_expired_sandboxes(
             row.idle_expires_at = None
         counts["recovered_hibernating"] += 1
 
-    root = artifact_root(settings.artifact)
     for lease_id in candidate_ids:
         # 原子 CAS 抢占 ACTIVE -> HIBERNATING，防止新请求在导出 tar 期间并发写入或续期丢失数据
         claimed_scope: str | None = None
@@ -785,7 +792,6 @@ async def hibernate_expired_sandboxes(
                             new_snapshot_sha = hashlib.sha256(archive).hexdigest()
                             new_snapshot_bytes = len(archive)
                             await write_bytes_blob(
-                                root,
                                 new_snapshot_key,
                                 archive,
                                 namespace=SANDBOX_BLOB_NAMESPACE,
@@ -820,7 +826,6 @@ async def hibernate_expired_sandboxes(
                 if new_snapshot_key:
                     with suppress(Exception):
                         await delete_blob(
-                            root,
                             new_snapshot_key,
                             namespace=SANDBOX_BLOB_NAMESPACE,
                             settings=settings.artifact,
@@ -837,7 +842,6 @@ async def hibernate_expired_sandboxes(
         if new_snapshot_key and old_snapshot_key and old_snapshot_key != new_snapshot_key:
             with suppress(Exception):
                 await delete_blob(
-                    root,
                     old_snapshot_key,
                     namespace=SANDBOX_BLOB_NAMESPACE,
                     settings=settings.artifact,
@@ -890,7 +894,6 @@ async def destroy_scope_sandbox(
             lease.snapshot_bytes = 0
             lease.synced_inputs = None
             lease.idle_expires_at = None
-    root = artifact_root(active_settings.artifact)
     for sandbox_id, snapshot_key in destroyed_targets:
         if sandbox_id:
             inst = None
@@ -902,7 +905,6 @@ async def destroy_scope_sandbox(
         if snapshot_key:
             with suppress(Exception):
                 await delete_blob(
-                    root,
                     snapshot_key,
                     namespace=SANDBOX_BLOB_NAMESPACE,
                     settings=active_settings.artifact,
@@ -924,3 +926,91 @@ async def _referenced_sandbox_snapshot_keys(db: AsyncSession, keys: list[str]) -
 def register_sandbox_plugins() -> None:
     register_blob_gc_provider(SANDBOX_BLOB_NAMESPACE, _referenced_sandbox_snapshot_keys)
     register_shutdown_hook("sandbox_shared_backend", shutdown_shared_sandbox_backend)
+
+
+def _prune_directories(
+    *,
+    active_sandbox_ids: set[str],
+    cutoff: float,
+    settings: CodeSandboxSettings | None = None,
+) -> int:
+    active = settings or CodeSandboxSettings()
+    removed = 0
+    sandbox_root = resolve_sandbox_root(active.storage_dir)
+
+    packages_dir = sandbox_root / SKILL_PACKAGE_CACHE_SUBDIR
+    if packages_dir.is_dir() and not packages_dir.is_symlink():
+        for path in packages_dir.iterdir():
+            if path.is_symlink() or not path.is_dir():
+                continue
+            if re.fullmatch(r"[a-f0-9]{64}", path.name) is None and not path.name.startswith(".tmp-"):
+                continue
+            try:
+                if path.stat().st_mtime < cutoff:
+                    remove_tree(path)
+                    removed += 1
+            except FileNotFoundError:
+                continue
+
+    bwrap_dir = sandbox_root / "bwrap-instances"
+    if bwrap_dir.is_dir() and not bwrap_dir.is_symlink():
+        for path in bwrap_dir.iterdir():
+            if path.is_symlink() or not path.is_dir():
+                continue
+            if not path.name.startswith("bwrap-") or path.name in active_sandbox_ids:
+                continue
+            try:
+                if path.stat().st_mtime < cutoff:
+                    remove_tree(path)
+                    removed += 1
+            except FileNotFoundError:
+                continue
+
+    return removed
+
+
+async def prune_local_tool_directories(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    settings: CodeSandboxSettings | None = None,
+) -> dict:
+    """进程本地维护：清理本节点过期技能包缓存与崩溃残留的孤儿 bwrap 实例目录。"""
+    active = settings or CodeSandboxSettings()
+    cutoff = time.time() - active.resource_grace_seconds
+    async with sessions() as db:
+        active_sandbox_ids = set(
+            (
+                await db.scalars(
+                    select(SandboxLease.sandbox_id).where(
+                        SandboxLease.state.in_((SandboxLeaseState.ACTIVE, SandboxLeaseState.HIBERNATING)),
+                        SandboxLease.sandbox_id.is_not(None),
+                    )
+                )
+            ).all()
+        )
+    removed_dirs = await asyncio.to_thread(
+        _prune_directories,
+        active_sandbox_ids=active_sandbox_ids,
+        cutoff=cutoff,
+        settings=active,
+    )
+    return {"directories": removed_dirs}
+
+
+__all__ = [
+    "ManagedSandboxHandle",
+    "SandboxConfigurationError",
+    "SandboxExecutionError",
+    "SandboxScope",
+    "SandboxSessionManager",
+    "SandboxSkillFileSpec",
+    "destroy_scope_sandbox",
+    "get_shared_sandbox_backend",
+    "hibernate_expired_sandboxes",
+    "prune_local_tool_directories",
+    "register_sandbox_plugins",
+    "register_sandbox_skill_package_loader",
+    "resolve_default_sandbox_backend",
+    "resolve_sandbox_scope",
+    "shutdown_shared_sandbox_backend",
+]

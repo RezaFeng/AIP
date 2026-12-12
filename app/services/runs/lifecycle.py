@@ -11,11 +11,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelThinkingMode
-from app.core.enums.observability import SpanKind, SpanStatus
 from app.core.enums.run import (
     InterruptKind,
     InterruptState,
-    RunCallFailure,
     RunEventType,
     RunExecutionMode,
     RunModelFailureReason,
@@ -24,25 +22,16 @@ from app.core.enums.run import (
     RunTimeoutReason,
     RunTriggerSource,
 )
-from app.core.enums.tool import BuiltinCapability, ToolInvocationState
+from app.core.enums.tool import BuiltinCapability
 from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, RunInterrupt
-from app.models.tool import ToolInvocation
 from app.schemas.task_list import reconcile_task_list_for_terminal_state
 from app.services.runs.hooks import (
-    TraceSpanEnd,
-    TraceSpanStart,
-    emit_instant_span,
-    emit_span_end,
-    emit_span_start,
-    interrupt_span_id,
     iter_run_claim_guards,
     iter_run_completion_hooks,
     iter_run_state_listeners,
     new_trace_id,
-    now_ms,
-    run_root_span_id,
     validate_checkpoint_thread_owner,
     write_committed_checkpoint,
 )
@@ -58,18 +47,6 @@ class RunNotFoundError(Exception):
 
 
 class LeaseMonitorError(Exception):
-    pass
-
-
-class ModelCallBudgetExceeded(Exception):
-    pass
-
-
-class TokenBudgetExceeded(Exception):
-    pass
-
-
-class ToolCallBudgetExceeded(Exception):
     pass
 
 
@@ -93,20 +70,6 @@ async def get_event_seqs(db: AsyncSession, run_ids: Sequence[str]) -> dict[str, 
 async def allocate_event_sequences(db: AsyncSession, run_id: str, count: int = 1) -> int:
     if count < 1:
         raise ValueError("事件序号分配数量必须大于零")
-    dialect = db.get_bind().dialect.name
-    if dialect == "mysql":
-        current = await db.scalar(
-            select(AgentRunEventSequence.latest_seq).where(AgentRunEventSequence.run_id == run_id).with_for_update(),
-        )
-        if current is None:
-            raise RunConflictError("运行事件序列不存在")
-        await db.execute(
-            update(AgentRunEventSequence)
-            .where(AgentRunEventSequence.run_id == run_id)
-            .values(latest_seq=current + count)
-            .execution_options(synchronize_session=False),
-        )
-        return int(current) + 1
     end_seq = await db.scalar(
         update(AgentRunEventSequence)
         .where(AgentRunEventSequence.run_id == run_id)
@@ -141,7 +104,6 @@ async def create_run(
     display_name: str | None = None,
     agent_config_version: int | None = None,
     agent_system_prompt: str | None = None,
-    prompt_version: int | None = None,
     agent_temperature: Decimal | None = None,
     agent_max_output_tokens: int | None | EllipsisType = ...,
     agent_thinking_mode: str = ModelThinkingMode.AUTO,
@@ -154,9 +116,6 @@ async def create_run(
     model_timeout_seconds: int | None | EllipsisType = ...,
     tool_timeout_seconds: int | None = None,
     max_queue_wait_seconds: int | None = None,
-    max_model_calls: int | None = None,
-    max_total_tokens: int | None = None,
-    max_tool_calls: int | None = None,
     require_mcp_approval: bool = False,
     automation_id: str | None = None,
     automation_approval_policy: str | None = None,
@@ -200,12 +159,6 @@ async def create_run(
         agent_max_output_tokens = active_run.agent_default_max_output_tokens
     if max_queue_wait_seconds is not None and not 1 <= max_queue_wait_seconds <= 86400:
         raise ValueError("排队等待秒数必须在 1 到 86400 之间")
-    if max_model_calls is not None and not 1 <= max_model_calls <= 2000:
-        raise ValueError("模型调用次数上限必须在 1 到 2000 之间")
-    if max_total_tokens is not None and not 1 <= max_total_tokens <= 10_000_000:
-        raise ValueError("总 Token 上限必须在 1 到 10000000 之间")
-    if max_tool_calls is not None and not 1 <= max_tool_calls <= 2000:
-        raise ValueError("工具调用次数上限必须在 1 到 2000 之间")
     if request_key is not None:
         existing = await db.scalar(select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.request_key == request_key))
         if existing is not None:
@@ -226,9 +179,6 @@ async def create_run(
                 or existing.model_timeout_seconds != model_timeout_seconds
                 or existing.tool_timeout_seconds != tool_timeout_seconds
                 or existing.max_queue_wait_seconds != max_queue_wait_seconds
-                or existing.max_model_calls != max_model_calls
-                or existing.max_total_tokens != max_total_tokens
-                or existing.max_tool_calls != max_tool_calls
                 or existing.require_mcp_approval != require_mcp_approval
                 or thread_id is not None
                 and existing.thread_id != thread_id
@@ -288,7 +238,6 @@ async def create_run(
         display_name=display_name[:128] if display_name else None,
         agent_config_version=agent_config_version,
         agent_system_prompt=agent_system_prompt,
-        prompt_version=prompt_version,
         agent_temperature=agent_temperature,
         agent_max_output_tokens=agent_max_output_tokens,
         agent_thinking_mode=agent_thinking_mode,
@@ -304,11 +253,8 @@ async def create_run(
         create_time=now,
         state=RunState.QUEUED,
         version=0,
-        max_model_calls=max_model_calls,
         model_call_count=0,
-        max_total_tokens=max_total_tokens,
         reported_total_tokens=0,
-        max_tool_calls=max_tool_calls,
         require_mcp_approval=require_mcp_approval,
         tool_call_count=0,
         automation_id=automation_id,
@@ -324,92 +270,36 @@ async def create_run(
     return run
 
 
-async def reserve_model_call(db: AsyncSession, run_id: str, lease_token: str) -> None:
+async def record_run_usage(
+    db: AsyncSession,
+    run_id: str,
+    lease_token: str,
+    *,
+    model_calls_delta: int = 0,
+    tool_calls_delta: int = 0,
+    total_tokens_delta: int = 0,
+) -> None:
+    """在步骤快照或终态落盘同一事务内轻量累加只读统计计数（零按调用数据库锁）。"""
+    if model_calls_delta <= 0 and tool_calls_delta <= 0 and total_tokens_delta <= 0:
+        return
     now = shanghai_now(naive=True)
-    statement = (
+    values: dict = {}
+    if model_calls_delta > 0:
+        values["model_call_count"] = AgentRun.model_call_count + model_calls_delta
+    if tool_calls_delta > 0:
+        values["tool_call_count"] = AgentRun.tool_call_count + tool_calls_delta
+    if total_tokens_delta > 0:
+        values["reported_total_tokens"] = AgentRun.reported_total_tokens + total_tokens_delta
+    await db.execute(
         update(AgentRun)
         .where(
             AgentRun.id == run_id,
-            AgentRun.state == RunState.RUNNING,
             AgentRun.lease_token == lease_token,
             AgentRun.lease_expires_at > now,
-            or_(AgentRun.max_model_calls.is_(None), AgentRun.model_call_count < AgentRun.max_model_calls),
-            or_(AgentRun.max_total_tokens.is_(None), AgentRun.reported_total_tokens < AgentRun.max_total_tokens),
         )
-        .values(model_call_count=AgentRun.model_call_count + 1)
+        .values(**values)
+        .execution_options(synchronize_session=False)
     )
-    result = await db.execute(statement.execution_options(synchronize_session=False))
-    if result.rowcount == 1:
-        return
-    run = await db.get(AgentRun, run_id)
-    if (
-        run is not None
-        and run.state == RunState.RUNNING
-        and run.lease_token == lease_token
-        and run.lease_expires_at is not None
-        and run.lease_expires_at > now
-        and run.max_total_tokens is not None
-        and run.reported_total_tokens >= run.max_total_tokens
-    ):
-        raise TokenBudgetExceeded("总 Token 用量已达上限")
-    if (
-        run is not None
-        and run.state == RunState.RUNNING
-        and run.lease_token == lease_token
-        and run.lease_expires_at is not None
-        and run.lease_expires_at > now
-        and run.max_model_calls is not None
-        and run.model_call_count >= run.max_model_calls
-    ):
-        raise ModelCallBudgetExceeded("模型调用次数已达上限")
-    raise RunConflictError("执行器租约已失效")
-
-
-async def record_model_tokens(db: AsyncSession, run_id: str, lease_token: str, tokens: int) -> bool:
-    if type(tokens) is not int or tokens < 0:
-        raise ValueError("无效的上游 Token 用量")
-    now = shanghai_now(naive=True)
-    statement = (
-        update(AgentRun)
-        .where(AgentRun.id == run_id, AgentRun.state == RunState.RUNNING, AgentRun.lease_token == lease_token, AgentRun.lease_expires_at > now)
-        .values(reported_total_tokens=AgentRun.reported_total_tokens + tokens)
-    )
-    result = await db.execute(statement.execution_options(synchronize_session=False))
-    if result.rowcount != 1:
-        raise RunConflictError("执行器租约已失效")
-    run = await db.get(AgentRun, run_id)
-    await db.refresh(run)
-    return run.max_total_tokens is not None and run.reported_total_tokens > run.max_total_tokens
-
-
-async def reserve_tool_call(db: AsyncSession, run_id: str, lease_token: str) -> None:
-    now = shanghai_now(naive=True)
-    statement = (
-        update(AgentRun)
-        .where(
-            AgentRun.id == run_id,
-            AgentRun.state == RunState.RUNNING,
-            AgentRun.lease_token == lease_token,
-            AgentRun.lease_expires_at > now,
-            or_(AgentRun.max_tool_calls.is_(None), AgentRun.tool_call_count < AgentRun.max_tool_calls),
-        )
-        .values(tool_call_count=AgentRun.tool_call_count + 1)
-    )
-    result = await db.execute(statement.execution_options(synchronize_session=False))
-    if result.rowcount == 1:
-        return
-    run = await db.get(AgentRun, run_id)
-    if (
-        run is not None
-        and run.state == RunState.RUNNING
-        and run.lease_token == lease_token
-        and run.lease_expires_at is not None
-        and run.lease_expires_at > now
-        and run.max_tool_calls is not None
-        and run.tool_call_count >= run.max_tool_calls
-    ):
-        raise ToolCallBudgetExceeded("工具调用次数已达上限")
-    raise RunConflictError("执行器租约已失效")
 
 
 async def get_owned_run(db: AsyncSession, run_id: str, owner_id: int) -> AgentRun:
@@ -480,12 +370,6 @@ async def transition_run_state(
     result = await db.execute(statement.values(**values).execution_options(synchronize_session=False))
     if result.rowcount != 1:
         raise RunConflictError("运行状态已被其他执行器更新")
-    if state in TERMINAL_STATES:
-        await db.execute(
-            update(ToolInvocation)
-            .where(ToolInvocation.run_id == run.id, ToolInvocation.state == ToolInvocationState.RUNNING)
-            .values(state=ToolInvocationState.UNKNOWN, failure_code="run_terminated"),
-        )
     seq = await allocate_event_sequences(db, run.id, 1)
     db.add(
         AgentRunEvent(
@@ -536,24 +420,14 @@ async def list_child_runs(db: AsyncSession, parent_run_id: str, owner_id: int) -
 
 @dataclass(frozen=True, slots=True)
 class PostCommitSignals:
-    """事务提交后需异步推送的强类型信号集合（流事件通知、Worker 唤醒、实时取消、追踪 Span）。"""
+    """事务提交后需异步推送的强类型信号集合（流事件通知、Worker 唤醒、实时取消）。"""
 
     notifications: dict[str, bool] = field(default_factory=dict)
     wakeups: tuple[str, ...] = ()
     cancels: tuple[str, ...] = ()
-    trace_span_starts: tuple[TraceSpanStart, ...] = ()
-    trace_instant_spans: tuple[tuple[TraceSpanStart, str, str | None], ...] = ()
-    trace_span_ends: tuple[TraceSpanEnd, ...] = ()
 
     def __bool__(self) -> bool:
-        return bool(
-            self.notifications
-            or self.wakeups
-            or self.cancels
-            or self.trace_span_starts
-            or self.trace_instant_spans
-            or self.trace_span_ends
-        )
+        return bool(self.notifications or self.wakeups or self.cancels)
 
 
 def queue_run_notification(db: AsyncSession, run_id: str, *, terminal: bool = False) -> None:
@@ -575,80 +449,12 @@ def queue_run_cancel_signal(db: AsyncSession, run_id: str) -> None:
         cancels.append(run_id)
 
 
-def queue_trace_span_start(db: AsyncSession, span: TraceSpanStart) -> None:
-    """记录事务提交后需发射的追踪 Span 开始事件（避免在事务内开第二条连接引发锁争用或回滚脏写）。"""
-    pending: list[TraceSpanStart] = db.info.setdefault("_pending_trace_span_starts", [])
-    pending.append(span)
-
-
-def queue_trace_instant_span(
-    db: AsyncSession,
-    span: TraceSpanStart,
-    *,
-    status: str = SpanStatus.OK.value,
-    failure_code: str | None = None,
-) -> None:
-    """记录事务提交后需发射的瞬时追踪 Span 事件。"""
-    pending: list[tuple[TraceSpanStart, str, str | None]] = db.info.setdefault("_pending_trace_instant_spans", [])
-    pending.append((span, status, failure_code))
-
-
-def queue_trace_span_end(db: AsyncSession, span: TraceSpanEnd) -> None:
-    """记录事务提交后需发射的追踪 Span 结束事件。"""
-    pending: list[TraceSpanEnd] = db.info.setdefault("_pending_trace_span_ends", [])
-    pending.append(span)
-
-
-def build_interrupt_span_end(
-    run: AgentRun | None,
-    interrupt: RunInterrupt,
-    *,
-    status: str,
-    failure_code: str | None = None,
-    attributes: dict | None = None,
-    now: datetime | None = None,
-) -> TraceSpanEnd:
-    """构造带完整信封字段的中断结束 Span 事件，确保跨进程 OTLP 导出可独立重建 Span。"""
-    ended_ms = now_ms()
-    ref_now = now or shanghai_now(naive=True)
-    duration_ms: int | None = None
-    started_at_ms: int | None = None
-    if interrupt.create_time is not None:
-        delta_s = (ref_now - interrupt.create_time).total_seconds()
-        duration_ms = max(0, round(delta_s * 1000))
-        started_at_ms = max(0, ended_ms - duration_ms)
-    return TraceSpanEnd(
-        id=interrupt.id,
-        run_id=interrupt.run_id,
-        status=status,
-        ended_at_ms=ended_ms,
-        duration_ms=duration_ms,
-        failure_code=failure_code,
-        checkpoint_id=interrupt.checkpoint_id,
-        attributes=attributes,
-        trace_id=(run.trace_id if run is not None and run.trace_id else None),
-        span_id=interrupt_span_id(interrupt.id),
-        parent_span_id=run_root_span_id(interrupt.run_id),
-        span_kind=SpanKind.INTERRUPT.value,
-        name=f"interrupt.{interrupt.kind}",
-        started_at_ms=started_at_ms,
-        parent_run_id=run.parent_run_id if run is not None else None,
-        session_id=run.session_id if run is not None else None,
-        owner_id=interrupt.owner_id,
-        agent_id=run.agent_id if run is not None else None,
-        automation_id=run.automation_id if run is not None else None,
-    )
-
-
 def pop_post_commit_signals(db: AsyncSession) -> PostCommitSignals:
-    """在退出事务前提取待推送的运行通知、按需 Worker 唤醒信号、实时取消信号与追踪 Span。"""
+    """在退出事务前提取待推送的运行通知、按需 Worker 唤醒信号与实时取消信号。"""
     return PostCommitSignals(
         notifications=dict(db.info.pop("_pending_run_notifications", {})),
         wakeups=tuple(dict.fromkeys(item for item in db.info.pop("_pending_worker_wakeups", []) if item)),
         cancels=tuple(dict.fromkeys(item for item in db.info.pop("_pending_run_cancels", []) if item)),
-        trace_span_starts=tuple(db.info.pop("_pending_trace_span_starts", [])),
-        trace_instant_spans=tuple(db.info.pop("_pending_trace_instant_spans", [])),
-        trace_span_ends=tuple(db.info.pop("_pending_trace_span_ends", [])),
     )
 
 
@@ -657,12 +463,6 @@ async def _dispatch_control_signals(signals: PostCommitSignals, *, redis_enabled
         await notify_run_cancel(rid, redis_enabled=redis_enabled)
     for reason in signals.wakeups:
         await notify_worker_wakeup(reason, redis_enabled=redis_enabled)
-    for span_start in signals.trace_span_starts:
-        await emit_span_start(span_start)
-    for span_start, status, failure_code in signals.trace_instant_spans:
-        await emit_instant_span(span_start, status=status, failure_code=failure_code)
-    for span_end in signals.trace_span_ends:
-        await emit_span_end(span_end)
 
 
 async def flush_post_commit_signals(
@@ -797,10 +597,8 @@ async def complete_run(
             if decision == "reject"
         ]
         if rejected:
-            events = (await db.scalars(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id))).all()
-            done = sum(event.event_type == RunEventType.TOOL_COMPLETED for event in events)
-            unknown = sum(event.failure_code == RunCallFailure.RESULT_UNKNOWN for event in events)
-            note = f"\n\n本轮执行记录：{done} 次工具调用已完成；{len(rejected)} 项操作已拒绝且未执行；{unknown} 项外部操作结果未知。"
+            done = int(run.tool_call_count or 0)
+            note = f"\n\n本轮执行记录：{done} 次工具调用已完成；{len(rejected)} 项操作已拒绝且未执行。"
             note += "拒绝不会回滚此前已发生的操作；若需执行已拒绝操作，请明确发起新任务。"
             final_text = final_text[: 262144 - len(note)] + note
     completed_at = shanghai_now(naive=True)
@@ -913,9 +711,6 @@ async def fail_run(db: AsyncSession, run_id: str, lease_token: str, failure_code
         *RunRuntimeFailureReason,
         "lease_monitor_error",
         "agent_access_revoked",
-        "model_call_budget_exceeded",
-        "tool_call_budget_exceeded",
-        "token_budget_exceeded",
         "token_usage_unavailable",
     }:
         raise ValueError("不允许的运行故障类别")
@@ -951,7 +746,14 @@ async def timeout_run(db: AsyncSession, run_id: str, lease_token: str, failure_c
     )
 
 
-async def pause_for_interrupt(db: AsyncSession, run_id: str, lease_token: str, checkpoint_id: str) -> AgentRun:
+async def pause_for_interrupt(
+    db: AsyncSession,
+    run_id: str,
+    lease_token: str,
+    checkpoint_id: str,
+    *,
+    notify_listeners: bool = True,
+) -> AgentRun:
     if not checkpoint_id:
         raise ValueError("中断前必须保存检查点")
     run = await db.get(AgentRun, run_id)
@@ -965,6 +767,7 @@ async def pause_for_interrupt(db: AsyncSession, run_id: str, lease_token: str, c
         lease_token=lease_token,
         checkpoint_id=checkpoint_id,
         require_lease=True,
+        notify_listeners=notify_listeners,
     )
 
 
@@ -976,7 +779,6 @@ async def create_interrupt_request(
     *,
     kind: InterruptKind,
     payload: dict,
-    graph_interrupt_id: str | None = None,
     event_details_builder: Callable[[str, dict, str | None], dict] | None = None,
     ttl_seconds: int | None = None,
 ) -> RunInterrupt:
@@ -987,17 +789,17 @@ async def create_interrupt_request(
     run = await db.get(AgentRun, run_id)
     if run is None or run.state != RunState.RUNNING or run.lease_token != lease_token:
         raise RunConflictError("执行器未持有运行租约")
-    await pause_for_interrupt(db, run_id, lease_token, checkpoint_id)
+    now = shanghai_now(naive=True)
+    paused = await pause_for_interrupt(db, run_id, lease_token, checkpoint_id, notify_listeners=False)
     interrupt = RunInterrupt(
         id=str(uuid4()),
         run_id=run_id,
         owner_id=run.owner_id,
         checkpoint_id=checkpoint_id,
-        graph_interrupt_id=graph_interrupt_id,
         kind=kind,
         payload=payload,
         state=InterruptState.PENDING,
-        expires_at=shanghai_now(naive=True) + timedelta(seconds=ttl_seconds) if ttl_seconds is not None else None,
+        expires_at=now + timedelta(seconds=ttl_seconds) if ttl_seconds is not None else None,
     )
     db.add(interrupt)
     await db.flush()
@@ -1015,6 +817,8 @@ async def create_interrupt_request(
         }
     )
     await db.flush()
+    for listener in iter_run_state_listeners():
+        await listener(db, paused, RunState.INTERRUPTED, now)
     return interrupt
 
 
@@ -1050,21 +854,6 @@ async def expire_interrupts(db: AsyncSession, *, limit: int = 100) -> int:
         run = await db.get(AgentRun, interrupt.run_id)
         if run is not None and run.state == RunState.INTERRUPTED and run.checkpoint_id == interrupt.checkpoint_id:
             await transition_run_state(db, run, RunState.TIMED_OUT, now=now, failure_code="interrupt_expired")
-        queue_trace_span_end(
-            db,
-            build_interrupt_span_end(
-                run,
-                interrupt,
-                status=SpanStatus.CANCELLED.value,
-                failure_code="interrupt_expired",
-                attributes={
-                    "interrupt_id": interrupt.id,
-                    "kind": str(interrupt.kind),
-                    "state": InterruptState.EXPIRED.value,
-                },
-                now=now,
-            ),
-        )
         count += 1
     return count
 
@@ -1094,47 +883,19 @@ async def request_cancel(db: AsyncSession, run_id: str, owner_id: int) -> AgentR
     for _ in range(5):
         if run.state in TERMINAL_STATES or run.state == RunState.CANCEL_REQUESTED:
             return run
-        pending_interrupts: list[RunInterrupt] = []
         if run.state == RunState.INTERRUPTED:
-            pending_interrupts = list(
-                (
-                    await db.scalars(
-                        select(RunInterrupt).where(
-                            RunInterrupt.run_id == run_id,
-                            RunInterrupt.state == InterruptState.PENDING,
-                        )
-                    )
-                ).all()
+            await db.execute(
+                update(RunInterrupt)
+                .where(RunInterrupt.run_id == run_id, RunInterrupt.state == InterruptState.PENDING)
+                .values(state=InterruptState.CANCELLED)
+                .execution_options(synchronize_session=False),
             )
-            if pending_interrupts:
-                await db.execute(
-                    update(RunInterrupt)
-                    .where(RunInterrupt.run_id == run_id, RunInterrupt.state == InterruptState.PENDING)
-                    .values(state=InterruptState.CANCELLED)
-                    .execution_options(synchronize_session=False),
-                )
         state = RunState.CANCEL_REQUESTED if run.state == RunState.RUNNING else RunState.CANCELLED
         now = shanghai_now(naive=True)
         try:
             updated = await transition_run_state(db, run, state, now=now)
             if updated.state == RunState.CANCEL_REQUESTED:
                 queue_run_cancel_signal(db, updated.id)
-            for pending_item in pending_interrupts:
-                queue_trace_span_end(
-                    db,
-                    build_interrupt_span_end(
-                        updated,
-                        pending_item,
-                        status=SpanStatus.CANCELLED.value,
-                        failure_code="interrupt_cancelled",
-                        attributes={
-                            "interrupt_id": pending_item.id,
-                            "kind": str(pending_item.kind),
-                            "state": InterruptState.CANCELLED.value,
-                        },
-                        now=now,
-                    ),
-                )
             return updated
         except RunConflictError:
             await db.refresh(run)

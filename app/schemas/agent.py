@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
-"""智能体配置、不可变修订版本、委派契约与异步评测接口契约（v2）。"""
+"""智能体配置与多智能体委派契约（v2）。"""
 
 from decimal import Decimal
-from typing import Annotated, Any
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from app.core.config import get_config
-from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode, EvaluationState
+from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.mcp import McpSelectionMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability, ToolApprovalMode
@@ -49,20 +49,6 @@ class DelegationCardIn(BaseModel):
         max_length=512,
         description="期望子代理返回的交付结构或格式约定",
         examples=["输出结论摘要、命中条款引用与待确认项清单"],
-    )
-    max_model_calls_override: int | None = Field(
-        default=None,
-        ge=1,
-        le=2000,
-        description="作为子代理运行时的模型调用次数上限覆盖",
-        examples=[12],
-    )
-    max_tool_calls_override: int | None = Field(
-        default=None,
-        ge=1,
-        le=2000,
-        description="作为子代理运行时的工具调用次数上限覆盖",
-        examples=[16],
     )
     workspace_mode: AgentWorkspaceMode = Field(
         default=AgentWorkspaceMode.SHARED,
@@ -123,7 +109,7 @@ class AgentCreateIn(BaseModel):
     max_output_tokens: OutputTokens | None = Field(
         default_factory=lambda: get_config().AGENT_DEFAULT_MAX_OUTPUT_TOKENS,
         description="单次最大输出 Token 数；null 表示不向供应商指定额度",
-        examples=[4096, None],
+        examples=[None, 8192],
     )
     thinking_mode: ModelThinkingMode = Field(default=ModelThinkingMode.AUTO, description="思考模式", examples=["auto"])
     model_timeout_seconds: ModelTimeout | None = Field(
@@ -136,9 +122,6 @@ class AgentCreateIn(BaseModel):
         description="单次工具执行超时秒数",
         examples=[30],
     )
-    max_model_calls: int | None = Field(default=None, ge=1, le=2000, description="每轮模型调用次数上限", examples=[20])
-    max_tool_calls: int | None = Field(default=None, ge=1, le=2000, description="每轮工具调用次数上限", examples=[30])
-    max_total_tokens: int | None = Field(default=None, ge=1, le=10000000, description="每轮上游报告的总 Token 上限", examples=[100000])
     enabled: bool = Field(default=True, description="是否启用", examples=[True])
     builtin_capabilities: list[BuiltinCapability] = Field(
         default_factory=lambda: [BuiltinCapability.CODE_EXECUTION, BuiltinCapability.SUBAGENT_DELEGATION],
@@ -157,9 +140,7 @@ class AgentCreateIn(BaseModel):
         examples=[["current_date", "user_name"]],
     )
     skill_ids: list[int] = Field(default_factory=list, description="关联的可见 Skill ID", examples=[[1, 2]])
-    tool_ids: list[int] = Field(default_factory=list, description="直接关联的可见脚本 Tool ID", examples=[[1, 2]])
     mcp_connections: list[AgentMcpConnectionIn] = Field(default_factory=list, description="按连接选择的 MCP 工具集", examples=[[]])
-    change_note: str | None = Field(default=None, max_length=512, description="初始版本发布说明", examples=["初始版本发布"])
 
     @field_validator("builtin_capabilities")
     @classmethod
@@ -197,9 +178,6 @@ class AgentUpdateIn(BaseModel):
     thinking_mode: ModelThinkingMode | None = Field(default=None, description="思考模式", examples=["disabled"])
     model_timeout_seconds: ModelTimeout | None = Field(default=None, description="单次模型生成超时秒数；null 清除", examples=[60, None])
     tool_timeout_seconds: ToolTimeout | None = Field(default=None, description="单次工具执行超时秒数", examples=[30])
-    max_model_calls: int | None = Field(default=None, ge=1, le=2000, description="每轮模型调用次数上限；null 清除", examples=[20])
-    max_tool_calls: int | None = Field(default=None, ge=1, le=2000, description="每轮工具调用次数上限；null 清除", examples=[30])
-    max_total_tokens: int | None = Field(default=None, ge=1, le=10000000, description="每轮上游报告的总 Token 上限；null 清除", examples=[100000])
     enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
     builtin_capabilities: list[BuiltinCapability] | None = Field(default=None, description="替换平台内置能力开关", examples=[["code_execution"]])
     delegation_card: DelegationCardIn | None = Field(default=None, description="替换多智能体协作委派契约", examples=[{"delegation_mode": "explicit_only"}])
@@ -210,7 +188,6 @@ class AgentUpdateIn(BaseModel):
         examples=[["current_date"]],
     )
     skill_ids: list[int] | None = Field(default=None, description="替换关联的 Skill ID 列表", examples=[[1, 2]])
-    tool_ids: list[int] | None = Field(default=None, description="替换直接关联的脚本 Tool ID 列表", examples=[[1, 2]])
     mcp_connections: list[AgentMcpConnectionIn] | None = Field(default=None, description="替换 MCP 连接工具选择", examples=[[]])
 
     @field_validator("builtin_capabilities")
@@ -243,9 +220,7 @@ class AgentOut(BaseModel):
     icon: str | None = Field(description="图标标识", examples=["bot"])
     category: str | None = Field(default=None, description="智能体分类标签", examples=["研发"])
     tags: list[str] = Field(default_factory=list, description="智能体检索标签列表", examples=[["需求"]])
-    system_prompt: str = Field(description="当前草稿系统指令", examples=["请使用简洁语言回答"])
-    latest_revision: int = Field(default=1, description="最新已冻结的不可变修订号", examples=[1])
-    published_revision: int = Field(default=1, description="当前线上发布的不可变修订号", examples=[1])
+    system_prompt: str = Field(description="当前系统指令", examples=["请使用简洁语言回答"])
     welcome_message: str | None = Field(description="欢迎语", examples=["你好，请描述需求"])
     default_model_id: int | None = Field(default=None, description="默认模型 ID", examples=[1, None])
     summary_model_id: int | None = Field(default=None, description="上下文摘要专用快模型 ID", examples=[2, None])
@@ -255,9 +230,6 @@ class AgentOut(BaseModel):
     thinking_mode: ModelThinkingMode = Field(description="模型思考模式", examples=["auto"])
     model_timeout_seconds: int | None = Field(description="单次模型生成超时秒数", examples=[60, None])
     tool_timeout_seconds: int = Field(description="单次工具执行超时秒数", examples=[30])
-    max_model_calls: int | None = Field(description="每轮模型调用次数上限", examples=[20])
-    max_tool_calls: int | None = Field(description="每轮工具调用次数上限", examples=[30])
-    max_total_tokens: int | None = Field(description="每轮上游报告的总 Token 上限", examples=[100000])
     enabled: bool = Field(description="是否启用", examples=[True])
     is_system_default: bool = Field(default=False, description="是否为平台默认主控智能体", examples=[False])
     builtin_capabilities: list[BuiltinCapability] = Field(default_factory=list, description="启用的平台内置能力列表", examples=[["code_execution"]])
@@ -269,7 +241,6 @@ class AgentOut(BaseModel):
     prompt_variables: list[str] = Field(default_factory=list, description="启用的安全运行时指令模板变量", examples=[["current_date"]])
     version: int = Field(description="配置乐观锁版本号", examples=[1])
     skill_ids: list[int] = Field(default_factory=list, description="关联的 Skill ID", examples=[[1, 2]])
-    tool_ids: list[int] = Field(default_factory=list, description="直接关联的脚本 Tool ID", examples=[[1, 2]])
     mcp_connections: list[AgentMcpConnectionIn] = Field(default_factory=list, description="关联的 MCP 连接列表", examples=[[]])
     selectable: bool | None = Field(default=None, description="作为委派对象时模型是否可用", examples=[True, None])
     notice: str | None = Field(default=None, description="不可委派原因说明", examples=[None])
@@ -297,49 +268,8 @@ class DefaultAgentSummaryOut(BaseModel):
     config: AgentOut | None = Field(default=None, description="管理员可见的完整默认主控配置", examples=[None])
 
 
-class AgentRevisionSummaryOut(BaseModel):
-    agent_id: int = Field(description="智能体 ID", examples=[1])
-    revision: int = Field(description="不可变修订号", examples=[2])
-    spec_hash: str = Field(description="完整 AgentSpec 的 SHA-256 指纹", examples=["a1b2c3d4"])
-    prompt_digest: str = Field(description="系统指令原文 SHA-256 指纹", examples=["e5f6a7b8"])
-    change_note: str | None = Field(default=None, description="发布或回滚说明", examples=["优化工具绑定"])
-    editor_id: int | None = Field(default=None, description="发布人用户 ID", examples=[1])
-    published_at: UtcDatetime = Field(description="修订冻结时间（UTC）", examples=["2026-12-10T10:00:00Z"])
-    is_published: bool = Field(default=False, description="是否为当前线上发布版本", examples=[True])
-
-
-class AgentRevisionPageOut(BaseModel):
-    items: list[AgentRevisionSummaryOut] = Field(description="当前页修订版本列表", examples=[[]])
-    total: int = Field(ge=0, description="修订版本总数", examples=[3])
-    page: int = Field(ge=1, description="当前页码", examples=[1])
-    page_size: int = Field(ge=1, description="每页数量", examples=[20])
-    published_revision: int = Field(description="当前线上发布的修订号", examples=[2])
-    latest_revision: int = Field(description="最新已冻结的修订号", examples=[3])
-
-
-class AgentRevisionDetailOut(AgentRevisionSummaryOut):
-    prompt_content: str = Field(description="该版本的系统指令全文", examples=["你是专业助手"])
-    spec: dict[str, Any] = Field(description="该版本冻结的完整 AgentSpec 快照", examples=[{"name": "助手"}])
-    prompt_diff: str = Field(default="", description="与基准版本的系统指令 unified diff", examples=[""])
-    field_changes: list[dict[str, Any]] = Field(default_factory=list, description="与基准版本的全配置字段级语义差异", examples=[[]])
-
-
-class AgentRevisionCreateIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    publish: bool = Field(default=True, description="冻结后是否立即设为线上发布版本", examples=[True])
-    change_note: str | None = Field(default=None, max_length=512, description="本次修订发布说明", examples=["完成内测正式发布"])
-
-
-class AgentPublishedRevisionSetIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    revision: int = Field(ge=1, description="目标不可变修订号（支持发布或 O(1) 回滚）", examples=[1])
-    change_note: str | None = Field(default=None, max_length=512, description="切换或回滚说明", examples=["回滚至稳定版 v1"])
-
-
 class AgentOutdatedBindingOut(BaseModel):
-    resource_type: str = Field(description="资源类型：skill 或 tool", examples=["skill"])
+    resource_type: str = Field(description="资源类型：skill", examples=["skill"])
     resource_id: int = Field(description="资源 ID", examples=[1])
     name: str = Field(description="资源名称", examples=["财务核对技能"])
     pinned_version: int = Field(description="当前锁定版本号", examples=[1])
@@ -347,67 +277,16 @@ class AgentOutdatedBindingOut(BaseModel):
 
 
 class AgentBindingsHealthOut(BaseModel):
-    outdated_count: int = Field(description="落后于最新版本的绑定数量", examples=[1])
-    items: list[AgentOutdatedBindingOut] = Field(description="过期绑定明细列表", examples=[[]])
+    outdated_count: int = Field(description="落后于最新版本的技能绑定数量", examples=[1])
+    items: list[AgentOutdatedBindingOut] = Field(description="过期技能绑定明细列表", examples=[[]])
 
 
 class AgentBindingsUpgradeIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     upgrade_skills: bool = Field(default=True, description="是否升级过期 Skill 绑定至最新版本", examples=[True])
-    upgrade_tools: bool = Field(default=True, description="是否升级过期脚本 Tool 绑定至最新版本", examples=[True])
-    publish: bool = Field(default=True, description="升级完成后是否同步冻结并发布新修订版", examples=[True])
 
 
 class AgentBindingsUpgradeOut(BaseModel):
     upgraded_skills: int = Field(ge=0, description="本次升级的 Skill 数量", examples=[1])
-    upgraded_tools: int = Field(ge=0, description="本次升级的脚本 Tool 数量", examples=[0])
     agent: AgentOut = Field(description="升级后的智能体最新配置", examples=[{}])
-
-
-class PromptEvalSampleIn(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-    question: str = Field(min_length=1, max_length=4000, description="评测输入问题", examples=["请总结以下需求的核心风险"])
-    expected_contains: str | None = Field(default=None, min_length=1, max_length=500, description="可选的回答预期包含子串", examples=["风险"])
-
-
-class AgentEvaluationCreateIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    base_revision: int = Field(ge=1, description="基准修订版本号", examples=[1])
-    candidate_revision: int = Field(ge=1, description="待比较修订版本号", examples=[2])
-    samples: list[PromptEvalSampleIn] = Field(
-        min_length=1,
-        max_length=10,
-        description="两版共用的评测样本列表（最多 10 条，由 Worker 异步执行）",
-        examples=[[{"question": "你好"}]],
-    )
-
-
-class EvaluationSampleReviewIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    revision: int = Field(ge=1, description="待复核的智能体修订版本号", examples=[2])
-    passed: bool = Field(strict=True, description="人工判定是否通过", examples=[True])
-
-
-class AgentEvaluationOut(BaseModel):
-    id: str = Field(description="评测任务 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    agent_id: int = Field(description="所属智能体 ID", examples=[1])
-    state: EvaluationState = Field(description="评测任务状态", examples=["queued"])
-    base_revision: int | None = Field(default=None, description="基准修订版本号", examples=[1])
-    candidate_revision: int | None = Field(default=None, description="待比较修订版本号", examples=[2])
-    version: int = Field(description="报告人工复核乐观锁版本号", examples=[1])
-    error_message: str | None = Field(default=None, description="失败时的脱敏错误说明", examples=[None])
-    report: dict[str, Any] = Field(default_factory=dict, description="评测配置、样本与回答结果明细", examples=[{}])
-    started_at: UtcDatetime | None = Field(default=None, description="开始执行时间（UTC）", examples=[None])
-    finished_at: UtcDatetime | None = Field(default=None, description="执行结束时间（UTC）", examples=[None])
-    created_at: UtcDatetime = Field(description="任务创建时间（UTC）", examples=["2026-12-10T10:00:00Z"])
-
-
-class AgentEvaluationPageOut(BaseModel):
-    items: list[AgentEvaluationOut] = Field(description="当前页评测任务列表", examples=[[]])
-    total: int = Field(ge=0, description="评测任务总数", examples=[5])
-    page: int = Field(ge=1, description="当前页码", examples=[1])
-    page_size: int = Field(ge=1, description="每页数量", examples=[20])

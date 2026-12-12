@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""模型供应商、模型目录、默认槽位与能力探测接口契约（v2）。"""
+"""模型供应商、模型目录、默认槽位与连通性探测接口契约（v2）。"""
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 
 from app.core.enums.model import (
     ModelCapability,
@@ -18,16 +18,6 @@ from app.core.enums.run import SessionModelReason
 from app.core.http import UtcDatetime
 
 Capability = ModelCapability
-ProbeCapability = Literal[
-    ModelCapability.TEXT,
-    ModelCapability.VISION,
-    ModelCapability.TOOLS,
-    ModelCapability.STREAMING,
-    ModelCapability.STRUCTURED_OUTPUT,
-    ModelCapability.REASONING,
-    ModelCapability.EMBEDDING,
-    ModelCapability.RERANK,
-]
 ConnectionName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 BaseUrl = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
 ExternalModelId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
@@ -77,7 +67,11 @@ class ProviderUpdateIn(BaseModel):
     auth_type: ProviderAuthType | None = Field(default=None, description="认证策略", examples=["api_key_header"])
     auth_config: dict[str, Any] | None = Field(default=None, description="非敏感认证配置与动态透传头映射", examples=[{"header_name": "X-Api-Key"}])
     api_key: SecretStr | None = Field(default=None, description="接口主密钥；省略保留，传 null 清除", examples=["sk-new-token"])
-    custom_headers: dict[str, SecretStr] | None = Field(default=None, description="敏感自定义请求头；省略保留，传 null 清除", examples=[{"X-Auth-Token": "new-secret"}])
+    custom_headers: dict[str, SecretStr] | None = Field(
+        default=None,
+        description="敏感自定义请求头；省略保留，传 null 清除",
+        examples=[{"X-Auth-Token": "new-secret"}],
+    )
     access_key: SecretStr | None = Field(default=None, description="HMAC/AK-SK Access Key；省略保留，传 null 清除", examples=["ak-new"])
     secret_key: SecretStr | None = Field(default=None, description="HMAC/AK-SK Secret Key；省略保留，传 null 清除", examples=["sk-new"])
     client_id: SecretStr | None = Field(default=None, description="OAuth2 客户端 ID；省略保留，传 null 清除", examples=["client-new"])
@@ -135,6 +129,11 @@ class ModelCreateIn(BaseModel):
     external_id: ExternalModelId = Field(description="上游模型 ID", examples=["Qwen3-32B"])
     display_name: DisplayName = Field(description="逻辑模型显示名称", examples=["Qwen3 32B"])
     model_kind: ModelKind = Field(default=ModelKind.CHAT, description="模型模态类别", examples=["chat"])
+    capabilities: list[Capability] | None = Field(
+        default=None,
+        description="模型声明能力列表；省略时按模型模态填充默认能力",
+        examples=[["text", "streaming", "tools"]],
+    )
     capability_overrides: dict[Capability, bool] = Field(
         default_factory=dict,
         description="人工能力覆写（true 强制开启，false 强制关闭）",
@@ -145,7 +144,6 @@ class ModelCreateIn(BaseModel):
     embedding_dimensions: int | None = Field(default=None, gt=0, description="向量模型输出维度", examples=[1024])
     dialect_config: dict[str, Any] = Field(default_factory=dict, description="协议参数与方言覆盖配置", examples=[{}])
     status: Literal[0, 1] = Field(default=1, description="状态：1 启用，0 停用", examples=[1])
-    auto_probe: bool = Field(default=True, description="创建后是否自动排队触发后台能力探测", examples=[True])
 
 
 class ModelUpdateIn(BaseModel):
@@ -155,6 +153,11 @@ class ModelUpdateIn(BaseModel):
     external_id: ExternalModelId | None = Field(default=None, description="上游模型 ID", examples=["Qwen3-32B"])
     display_name: DisplayName | None = Field(default=None, description="模型显示名称", examples=["Qwen3 32B"])
     model_kind: ModelKind | None = Field(default=None, description="模型模态类别", examples=["chat"])
+    capabilities: list[Capability] | None = Field(
+        default=None,
+        description="模型声明能力列表（全量替换）",
+        examples=[["text", "streaming", "tools", "vision"]],
+    )
     capability_overrides: dict[Capability, bool] | None = Field(
         default=None,
         description="人工能力覆写（true 强制开启，false 强制关闭）",
@@ -192,7 +195,7 @@ class ModelOut(BaseModel):
     external_id: str = Field(description="上游模型 ID", examples=["Qwen3-32B"])
     display_name: str = Field(description="模型显示名称", examples=["Qwen3 32B"])
     model_kind: ModelKind = Field(description="模型模态类别", examples=["chat"])
-    verified_capabilities: list[Capability] = Field(description="实际探测通过的模型能力", examples=[["text"]])
+    verified_capabilities: list[Capability] = Field(description="模型声明能力列表", examples=[["text", "streaming", "tools"]])
     capability_overrides: dict[Capability, bool] = Field(
         default_factory=dict,
         description="人工覆写能力开关（true 强制开启，false 强制关闭）",
@@ -200,11 +203,11 @@ class ModelOut(BaseModel):
     )
     effective_capabilities: list[Capability] = Field(
         default_factory=list,
-        description="结合自动探测与人工覆写后的当前生效能力",
-        examples=[["text", "streaming"]],
+        description="结合声明能力与人工覆写后的当前生效能力",
+        examples=[["text", "streaming", "tools"]],
     )
-    capabilities_verified: bool = Field(default=False, description="是否已通过至少一项能力实测", examples=[True])
-    probe_status: ModelProbeStatus = Field(default=ModelProbeStatus.IDLE, description="后台能力探测状态", examples=["verified"])
+    capabilities_verified: bool = Field(default=False, description="是否已通过连通性探测核验", examples=[True])
+    probe_status: ModelProbeStatus = Field(default=ModelProbeStatus.IDLE, description="最近一次连通性探测状态", examples=["verified"])
     availability_failure: str | None = Field(default=None, description="最近确认的模型访问故障", examples=[None])
     availability_checked_at: UtcDatetime | None = Field(default=None, description="最近模型访问状态核验时间（UTC）", examples=["2026-12-10T10:00:00Z"])
     context_window: int | None = Field(default=None, description="上下文窗口大小（Token 数）", examples=[131072])
@@ -235,6 +238,11 @@ class ModelImportItem(BaseModel):
     external_id: ExternalModelId = Field(description="从供应商列表选中的模型 ID", examples=["Qwen3-32B"])
     display_name: DisplayName | None = Field(default=None, description="模型显示名称；省略时使用模型 ID", examples=["Qwen3 32B"])
     model_kind: ModelKind = Field(default=ModelKind.CHAT, description="模型模态类别", examples=["chat"])
+    capabilities: list[Capability] | None = Field(
+        default=None,
+        description="模型声明能力列表；省略时按模型模态填充默认能力",
+        examples=[["text", "streaming", "tools"]],
+    )
     capability_overrides: dict[Capability, bool] = Field(
         default_factory=dict,
         description="人工覆写能力开关（true 强制开启，false 强制关闭）",
@@ -256,7 +264,6 @@ class ModelImportIn(BaseModel):
         description="选中后要批量导入的模型及补充参数",
         examples=[[{"external_id": "Qwen3-32B"}]],
     )
-    auto_probe: bool = Field(default=True, description="导入后是否按通道串行排队自动探测能力", examples=[True])
 
 
 class ModelImportOut(BaseModel):
@@ -311,45 +318,3 @@ class ModelTestOut(BaseModel):
     reasoning_tokens: int | None = Field(default=None, description="推理思考 Token 数", examples=[0])
     embedding_dimensions: int | None = Field(default=None, description="Embedding 实测维度", examples=[1024])
     failure: ModelProbeFailure | None = Field(default=None, description="探测失败原因", examples=["rate_limit"])
-
-
-class ModelProbeIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    capabilities: list[ProbeCapability] | None = Field(
-        default=None,
-        description="要验证的能力列表；省略时按模型模态自动探测默认能力矩阵",
-        examples=[["text", "streaming", "tools"]],
-    )
-
-    @model_validator(mode="after")
-    def _dedupe(self) -> "ModelProbeIn":
-        if self.capabilities is not None:
-            self.capabilities = list(dict.fromkeys(self.capabilities))
-        return self
-
-
-class CapabilityTestOut(BaseModel):
-    capability: ProbeCapability = Field(description="本次验证的能力", examples=["streaming"])
-    result: ModelTestOut = Field(
-        description="脱敏后的调用结果",
-        examples=[{"model_id": 1, "external_id": "Qwen3-32B", "available": True, "latency_ms": 300}],
-    )
-    verified_capabilities: list[Capability] = Field(description="当前已通过探测的能力", examples=[["text", "streaming"]])
-    effective_capabilities: list[Capability] = Field(
-        default_factory=list,
-        description="结合自动探测与人工覆写后的当前生效能力",
-        examples=[["text", "streaming"]],
-    )
-    probe_status: ModelProbeStatus = Field(default=ModelProbeStatus.VERIFIED, description="探测完成后的模型状态", examples=["verified"])
-
-
-class ModelProbeOut(BaseModel):
-    results: list[CapabilityTestOut] = Field(description="各项能力的验证结果列表", examples=[[]])
-    verified_capabilities: list[Capability] = Field(description="验证汇总后的已通过能力", examples=[["text", "streaming"]])
-    effective_capabilities: list[Capability] = Field(
-        default_factory=list,
-        description="结合自动探测与人工覆写后的当前生效能力",
-        examples=[["text", "streaming"]],
-    )
-    probe_status: ModelProbeStatus = Field(default=ModelProbeStatus.VERIFIED, description="探测完成后的模型状态", examples=["verified"])

@@ -1,26 +1,25 @@
 # -*- coding: utf-8 -*-
-"""异步后台脱钩子代理、细粒度并发边界、统一会话共享黑板与跨轮次控制测试。"""
+"""异步后台脱钩子代理、细粒度并发边界、主控后台状态同步与跨轮次控制测试。"""
 
 import json
 from pathlib import Path
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage
+from pydantic_ai import ModelRetry
 import pytest
 from sqlalchemy import select
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import UserRole
-from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState, RunTriggerSource
-from app.models.agent import AgentConfig
+from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState
 from app.models.artifact import Artifact
 from app.models.provider import ModelCatalog
-from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import RunConflictError, claim_run, complete_run, create_run
-from app.services.runs.streaming.ag_ui import load_projection
+from app.services.runs.streaming.ag_ui import load_ag_ui_frames
 from app.services.sessions.delegation import (
     _resolve_child_workspace_mode,
     get_max_parallel_subagents,
@@ -33,8 +32,9 @@ from app.services.sessions.delegation import (
 )
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.registry import ToolContext
-from tests.support.models import ResilientScriptedChatModel, ScriptedChatModel, seed_model
-from tests.support.v2 import TestUserSpec, v2_test_env
+from tests.support.ag_ui import validate_frames
+from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text, invoke_tool
+from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
 _USERS = (
     TestUserSpec(id=1, username="bg-admin", role=UserRole.ADMIN),
@@ -87,30 +87,35 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
             assert main1.lease_token is not None
             main1_lease = main1.lease_token
 
+        del_ctx = ToolContext(sessions=env.sessions, run_id=main1_id, owner_id=2, lease_token=main1_lease)
         tool = make_delegation_tool(
-            ToolContext(sessions=env.sessions, run_id=main1_id, owner_id=2, lease_token=main1_lease),
+            del_ctx,
             allowed_agent_ids=frozenset(),
             allow_ad_hoc=True,
         )
 
         # 1. background=True 拒绝显式 shared 工作区
-        rejected = await tool.ainvoke(
-            {
-                "background": True,
-                "tasks": [
-                    {
-                        "role": "市场调研员",
-                        "task": "竞品分析",
-                        "instruction": "整理竞品清单",
-                        "workspace_mode": "shared",
-                    }
-                ],
-            }
-        )
-        assert "不允许显式指定 shared" in str(rejected)
+        with pytest.raises(ModelRetry, match="不允许指定 shared"):
+            await invoke_tool(
+                tool,
+                del_ctx,
+                {
+                    "background": True,
+                    "tasks": [
+                        {
+                            "role": "市场调研员",
+                            "task": "竞品分析",
+                            "instruction": "整理竞品清单",
+                            "workspace_mode": "shared",
+                        }
+                    ],
+                },
+            )
 
         # 2. background=True 强制 isolated 且立即返回，不中断主运行
-        dispatched_raw = await tool.ainvoke(
+        dispatched_raw = await invoke_tool(
+            tool,
+            del_ctx,
             {
                 "background": True,
                 "tasks": [
@@ -121,11 +126,10 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
                         "enable_code_execution": True,
                     }
                 ],
-            }
+            },
         )
         dispatched = json.loads(dispatched_raw)
         assert dispatched["background"] is True
-        assert dispatched["wait"] == "none"
         assert len(dispatched["dispatched"]) == 1
         bg_child_id = dispatched["dispatched"][0]["run_id"]
         assert dispatched["dispatched"][0]["workspace_mode"] == AgentWorkspaceMode.ISOLATED.value
@@ -180,12 +184,12 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_background_subagent_blackboard_sync_and_cross_turn_control(tmp_path: Path) -> None:
+async def test_background_subagent_context_sync_and_cross_turn_control(tmp_path: Path) -> None:
     async with _env(tmp_path) as env:
         client = env.client
         owner_headers = env.auth("bg-owner")
 
-        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "黑板同步与跨轮控制"})
+        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "后台同步与跨轮控制"})
         assert created.status_code == 201
         session_id = created.json()["id"]
 
@@ -230,7 +234,10 @@ async def test_background_subagent_blackboard_sync_and_cross_turn_control(tmp_pa
             bg_done_thread_id = bg_done.thread_id
             await complete_run(db, main1_id, main1.lease_token, final_text="已启动两个后台任务。")
 
-        # 1. main2 启动时，共享黑板应注入当前运行中的后台子代理状态清单，并允许跨轮次 cancel_subagent
+            # 子代理自身不注入兄弟上下文（仅主控接收会话级子代理状态）
+            assert await provide_session_subagent_context(db, bg_done, catalog_model=None, resume=False) == []
+
+        # 1. main2 启动时，主控上下文注入当前运行中的后台子代理状态清单，并允许跨轮次 cancel_subagent
         main2_resp = await client.post(
             f"/api/v2/sessions/{session_id}/runs",
             headers={**owner_headers, "Idempotency-Key": str(uuid4())},
@@ -255,10 +262,9 @@ async def test_background_subagent_blackboard_sync_and_cross_turn_control(tmp_pa
             assert bg_cancel_id in active_doc.content
             assert bg_done_id in active_doc.content
 
-        cancel_tool = make_cancel_subagent_tool(
-            ToolContext(sessions=env.sessions, run_id=main2_id, owner_id=2, lease_token=main2_lease)
-        )
-        cancel_res = json.loads(await cancel_tool.ainvoke({"run_id": bg_cancel_id}))
+        cancel_ctx = ToolContext(sessions=env.sessions, run_id=main2_id, owner_id=2, lease_token=main2_lease)
+        cancel_tool = make_cancel_subagent_tool(cancel_ctx)
+        cancel_res = json.loads(await invoke_tool(cancel_tool, cancel_ctx, {"run_id": bg_cancel_id}))
         assert cancel_res["cancelled"] is True
         assert cancel_res["run_id"] == bg_cancel_id
 
@@ -336,131 +342,6 @@ async def test_background_subagent_blackboard_sync_and_cross_turn_control(tmp_pa
         assert after_resp.status_code == 200
         after_by_thread = {item["thread_id"]: item for item in after_resp.json()}
         assert after_by_thread[bg_done_thread_id]["pending_main_sync_count"] == 0
-
-
-@pytest.mark.anyio
-async def test_sibling_subagent_blackboard_receives_delta(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
-        client = env.client
-        owner_headers = env.auth("bg-owner")
-
-        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "兄弟子代理黑板测试"})
-        assert created.status_code == 201
-        session_id = created.json()["id"]
-
-        main1_resp = await client.post(
-            f"/api/v2/sessions/{session_id}/runs",
-            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
-            json={"input_text": "并行推进产品与研发"},
-        )
-        assert main1_resp.status_code == 201
-        main1_id = main1_resp.json()["id"]
-
-        updated_prd_id = str(uuid4())
-        async with env.sessions.begin() as db:
-            main1 = await claim_run(db, main1_id)
-            assert main1.lease_token is not None
-
-            sub_a1 = await create_run(
-                db,
-                2,
-                session_id=session_id,
-                parent_run_id=main1_id,
-                display_name="产品经理",
-                model_id=1,
-                input_text="输出初版 PRD",
-                workspace_mode=AgentWorkspaceMode.ISOLATED.value,
-                request_key=f"sib-a1-{uuid4().hex[:8]}",
-            )
-            sub_b1 = await create_run(
-                db,
-                2,
-                session_id=session_id,
-                parent_run_id=main1_id,
-                display_name="架构师",
-                model_id=1,
-                input_text="输出初版架构",
-                workspace_mode=AgentWorkspaceMode.ISOLATED.value,
-                request_key=f"sib-b1-{uuid4().hex[:8]}",
-            )
-            sub_a_thread = sub_a1.thread_id
-            sub_b_thread = sub_b1.thread_id
-
-            sub_a1 = await claim_run(db, sub_a1.id)
-            sub_b1 = await claim_run(db, sub_b1.id)
-            assert sub_a1.lease_token and sub_b1.lease_token
-            await complete_run(db, sub_a1.id, sub_a1.lease_token, final_text="初版 PRD 完成。")
-            await complete_run(db, sub_b1.id, sub_b1.lease_token, final_text="初版架构完成。")
-
-            # 用户直接补充子代理 A，产生新版结论与交付物
-            sub_a2 = await create_run(
-                db,
-                2,
-                session_id=session_id,
-                parent_run_id=main1_id,
-                thread_id=sub_a_thread,
-                trigger_source=RunTriggerSource.USER_DIRECT.value,
-                display_name="产品经理",
-                model_id=1,
-                input_text="新增多租户权限模块",
-                workspace_mode=AgentWorkspaceMode.ISOLATED.value,
-                request_key=f"sib-a2-{uuid4().hex[:8]}",
-            )
-            sub_a2 = await claim_run(db, sub_a2.id)
-            assert sub_a2.lease_token is not None
-            db.add(
-                Artifact(
-                    id=updated_prd_id,
-                    owner_id=2,
-                    run_id=sub_a2.id,
-                    source=ArtifactOrigin.GENERATED.value,
-                    state=ArtifactState.READY.value,
-                    visibility=ArtifactVisibility.DELIVERABLE.value,
-                    filename="prd_v2.md",
-                    media_type="text/markdown",
-                    byte_size=4096,
-                    sha256="b" * 64,
-                    storage_key=f"generated/{updated_prd_id}",
-                )
-            )
-            await complete_run(db, sub_a2.id, sub_a2.lease_token, final_text="已补充多租户 RBAC 权限需求至 PRD v2。")
-
-            # 子代理 B 发起第 2 轮：应自动收到兄弟子代理 A 的增量更新与产物句柄
-            sub_b2 = await create_run(
-                db,
-                2,
-                session_id=session_id,
-                parent_run_id=main1_id,
-                thread_id=sub_b_thread,
-                trigger_source=RunTriggerSource.USER_DIRECT.value,
-                display_name="架构师",
-                model_id=1,
-                input_text="按最新需求调整架构",
-                workspace_mode=AgentWorkspaceMode.ISOLATED.value,
-                request_key=f"sib-b2-{uuid4().hex[:8]}",
-            )
-            # 全新子代理 C 的首轮：不应收到兄弟增量
-            sub_c1 = await create_run(
-                db,
-                2,
-                session_id=session_id,
-                parent_run_id=main1_id,
-                display_name="测试工程师",
-                model_id=1,
-                input_text="制定测试计划",
-                workspace_mode=AgentWorkspaceMode.ISOLATED.value,
-                request_key=f"sib-c1-{uuid4().hex[:8]}",
-            )
-
-            b_contributions = await provide_session_subagent_context(db, sub_b2, catalog_model=None, resume=False)
-            assert len(b_contributions) == 1
-            assert b_contributions[0].documents[0].source == "sibling_subagent_update"
-            assert "多租户 RBAC" in b_contributions[0].documents[0].content
-            assert "prd_v2.md" in b_contributions[0].documents[0].content
-            assert updated_prd_id in b_contributions[0].documents[0].content
-
-            c_contributions = await provide_session_subagent_context(db, sub_c1, catalog_model=None, resume=False)
-            assert c_contributions == []
 
 
 @pytest.mark.anyio
@@ -567,15 +448,13 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
         assert main1_resp.status_code == 201
         main1_id = main1_resp.json()["id"]
 
-        checkpoint = tmp_path / "detach-checkpoints.db"
         resolve_tools = make_worker_tool_resolver(env.sessions)
 
-        # 1. 执行 main1：调用 delegate_to_agent（默认 wait="all", background=False）进入 INTERRUPTED (DELEGATION)
+        # 1. 执行 main1：调用 delegate_to_agent（默认 background=False）进入 INTERRUPTED (DELEGATION)
         model1 = ScriptedChatModel(
             responses=[
-                AIMessage(
-                    content="",
-                    tool_calls=[
+                ai_tool_calls(
+                    [
                         {
                             "id": "call-detach-1",
                             "name": "delegate_to_agent",
@@ -590,7 +469,7 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
                                 ]
                             },
                         }
-                    ],
+                    ]
                 ),
             ]
         )
@@ -598,7 +477,6 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
             env.sessions,
             main1_id,
             model1,
-            checkpoint,
             resolve_tools=resolve_tools,
         )
         assert ran_main1.state == RunState.INTERRUPTED, ran_main1.failure_code
@@ -628,8 +506,13 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
             m1_after = await db.get(AgentRun, main1_id)
             assert m1_after is not None
             assert m1_after.state == RunState.COMPLETED
-            assert m1_after.checkpoint_id is None
+            assert m1_after.checkpoint_id is not None
+            assert m1_after.checkpoint_id != ran_main1.checkpoint_id
             assert m1_after.active_thread_id is None
+            closed_snap = await db.get(RunStepSnapshot, m1_after.checkpoint_id)
+            assert closed_snap is not None
+            assert closed_snap.node_name == "completed"
+            assert closed_snap.pending_interrupt_json is None
 
             c_after = await db.get(AgentRun, child_id)
             assert c_after is not None
@@ -649,25 +532,24 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
             assert m1_assistant is not None
             assert "转为后台继续执行" in m1_assistant.content
 
-            _, frames = await load_projection(db, m1_after)
-            finished_events = [f["event"] for f in frames if f["event"].get("type") == "RUN_FINISHED"]
+            frames = await load_ag_ui_frames(db, m1_after.id)
+            events = validate_frames(frames)
+            finished_events = [ev for ev in events if ev.get("type") == "RUN_FINISHED"]
             assert finished_events and finished_events[-1].get("outcome", {}).get("type") == "success"
 
-        # 3. 执行 main2：验证 reconcile_checkpoint 无缝愈合 main1 的未闭合检查点（无 checkpoint_mismatch），且注入后台运行状态
-        model2 = ResilientScriptedChatModel(
-            responses=[AIMessage(content="番茄工作法由 Francesco Cirillo 在 1980 年代末发明。")],
-            seen_messages=[],
+        # 3. 执行 main2：验证无缝愈合 main1 的未闭合快照（无 checkpoint_mismatch），且注入后台运行状态
+        model2 = ScriptedChatModel(
+            responses=[ai_text("番茄工作法由 Francesco Cirillo 在 1980 年代末发明。")],
         )
         ran_main2 = await execute_text_run(
             env.sessions,
             main2_id,
             model2,
-            checkpoint,
             resolve_tools=resolve_tools,
         )
         assert ran_main2.state == RunState.COMPLETED, ran_main2.failure_code
         assert len(model2.seen_messages) == 1
-        main2_prompt_text = "\n".join(str(m.content) for m in model2.seen_messages[0])
+        main2_prompt_text = extract_all_text(model2.seen_messages[0])
         assert child_id in main2_prompt_text
         assert "后台" in main2_prompt_text
 
@@ -690,19 +572,17 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
         assert main3_resp.status_code == 201
         main3_id = main3_resp.json()["id"]
 
-        model3 = ResilientScriptedChatModel(
-            responses=[AIMessage(content="已根据后台完成的番茄时钟产品规划整理出核心要点。")],
-            seen_messages=[],
+        model3 = ScriptedChatModel(
+            responses=[ai_text("已根据后台完成的番茄时钟产品规划整理出核心要点。")],
         )
         ran_main3 = await execute_text_run(
             env.sessions,
             main3_id,
             model3,
-            checkpoint,
             resolve_tools=resolve_tools,
         )
         assert ran_main3.state == RunState.COMPLETED, ran_main3.failure_code
-        assert "番茄时钟产品规划最终稿已完成" in "\n".join(str(m.content) for m in model3.seen_messages[0])
+        assert "番茄时钟产品规划最终稿已完成" in extract_all_text(model3.seen_messages[0])
 
         sub_resp_after = await client.get(f"/api/v2/sessions/{session_id}/subagents", headers=owner_headers)
         assert sub_resp_after.status_code == 200
@@ -741,7 +621,6 @@ async def test_human_interrupt_and_shared_child_not_detached_on_new_message(tmp_
                     "question": "请选择方案",
                     "options": [{"label": "A"}, {"label": "B"}],
                 },
-                secret_key="test-secret",
             )
 
         blocked = await client.post(
@@ -750,4 +629,3 @@ async def test_human_interrupt_and_shared_child_not_detached_on_new_message(tmp_
             json={"input_text": "试图跳过人工提问"},
         )
         assert blocked.status_code == 409
-

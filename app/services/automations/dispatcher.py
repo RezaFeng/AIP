@@ -108,11 +108,6 @@ async def _launch_dispatch_run(
     auto_model_id = automation.model_id
     auto_name = automation.name
     auto_policy = automation.approval_policy
-    budget_overrides = {
-        "max_model_calls": automation.max_model_calls,
-        "max_tool_calls": automation.max_tool_calls,
-        "max_total_tokens": automation.max_total_tokens,
-    }
 
     async with db.begin_nested():
         if existing_dedicated:
@@ -147,7 +142,6 @@ async def _launch_dispatch_run(
             automation_id=auto_id,
             automation_approval_policy=auto_policy,
             require_explicit_agent=(auto_agent_id is not None),
-            budget_overrides=budget_overrides,
         )
 
     if reuse_mode and not existing_dedicated:

@@ -1,67 +1,60 @@
 # 架构与核心业务
 
-了解主要模块、对象关系和数据边界。
+了解 Y-Point 纯后端平台的 13 个业务域、Pydantic AI 原生执行栈、V2 SSE 协议契约与数据边界。
 
 [文档总览](README.md) · [项目首页](../README.md)
 
 ## 核心业务概览
 
-管理员配置模型供应商和用户。登录用户可在 Agent Studio 配置自己的专职智能体（包括 `delegation_card` 委派名片与工作区权限模式 `shared`/`readonly`/`isolated`），也可直接在统一会话页面与平台默认主控或任意专职智能体展开多轮对话。需要多智能体并行探索或专业分工时，主控运行通过双模子代理委派工具（专职智能体 + 临时动态子代理）派发、等待（`all`/`any`/`none`）、追问续聊（复用子代理 `thread_id`）或取消子运行；独立 Worker 通过实时唤醒队列与数据库队列并行执行主/子 Run，并经多路复用 SSE 流同步所有活跃子代理过程、检查点与生成产物。
+Y-Point 是纯后端 API + 独立 Worker 仓库，外部前端工作台（如独立仓库 **`nashu-aip`**）通过标准 HTTP/SSE 接口（`/api/v2/*`）与平台交互。后端基于 **Pydantic AI 2.81.0** 与 **`pydantic-ai-harness` 0.81.0** 构建原生 Agent 执行内核，全部状态、步骤快照、排队队列与审计记录收敛在同一关系型数据库（生产 PostgreSQL、本地/测试 SQLite）。
 
 | 业务环节 | 当前能力 |
 | --- | --- |
-| 身份与模型 | 用户、会话和资源授权；供应商名称唯一、凭据加密及冲突回滚；模型接入、能力探测、用量及估算成本记录。 |
-| Agent 与对话 | 严格创建者隔离的 Agent 管理、不可变全配置修订版本（`/revisions` 哈希去重发布、差异对比与依赖重验回滚）、依赖版本健康检查与升级（`/bindings`）、A2A 协作委派契约（`delegation_card`）、模型思考偏好与备选回退链、可空输出额度与无默认截断的执行上限；统一多会话隔离、多轮检查点续聊、会话内模型切换、长会话摘要与窗口预算。 |
-| 多智能体长程编排 | 双模委派工具箱（`delegate_to_agent` / `await_subagents` / `send_message_to_subagent` / `cancel_subagent` / `discover_agents` / `read_delivery`）；`shared`/`readonly`（工具装配硬裁剪）/`isolated`（按子代理 `thread_id` 隔离沙箱 `/workspace`、Jupyter 内核与 `/skills`）工作区隔离策略；基于咨询锁无死锁屏障唤醒与周期对账兜底；防死循环重复检测、运行中途人工引导注入（`/runs/{run_id}/steer`）及父终态级联清理子代理。 |
-| Skill | 标准 `SKILL.md` 不可变包仓库（单规范 ZIP 存储 + 内容寻址只读缓存，支持版本发布、O(1) 零 I/O 回滚与导出、删除配额回收）；严格三层渐进披露：L1 零文件 I/O 目录索引、L2 `load_skill` / `search_skills` 按需加载与抗遮蔽保护、L3 激活后独立只读目录 `/skills/<skill_name>/` 懒差量水合与 `run_skill_script` 断网执行。 |
-| Tool | 私有或公开的 Python/Bash 脚本及远端 MCP 工具。MCP 统一采用 Streamable HTTP（标准 `httpx.AsyncClient` + 官方 `streamable_http_client`，支持公网与企业内网端点）。Agent 通过 `mcp_connections` 直接绑定连接，Run 调用时复核授权并记录脱敏状态。 |
-| Tool 治理 | MCP 凭据轮换、清除与撤销；发现数量与大结果留存预算；跨进程调用与依赖准备名额；写操作单次审批及结果不明禁止重放；资源核对和存储预算。 |
-| Run 执行 | 数据库队列、幂等提交、租约与心跳、取消/超时/失败终态、审批基础协议、单次模型/工具时限及图步数预算；模型响应前连接失败有限重试、上下文与输出截断分类、工具并发排队和参数同轮纠正；worker 故障后按条件恢复已完成的无工具运行。 |
-| 文件与产物 | 私有上传和授权下载；TXT、PDF、DOCX、XLSX、PPTX 等附件上下文及图片输入；模型生成常见格式文件、会话内按需读取旧产物并记录来源关系；开发环境管理员可按 Agent/会话盘点本人文件，并按名称批量清理本地正文。 |
-| 实时与恢复 | 持久化事件、SSE 与游标补发；失败、超时或取消后保留已公开的未完成正文；审计可证明安全的只读调用及无产物失败报告支持继续对话；助手消息关联产物，上传附件保留在用户消息中。 |
+| 身份与模型网关 | 浏览器同源 HttpOnly Cookie 会话与程序化 Bearer 令牌分离；`GatewayModel` 直接委托原生 `OpenAIChatModel` / `OpenAIResponsesModel` / `OpenAIEmbeddingModel`（并支持 Rerank），由 `DistributedConcurrencyLimiter`、半开熔断与备选模型链保障高可用；`probe.py` 提供轻量连通性探活，`ModelCatalog` 直接配置 `capabilities`。 |
+| Agent 与多轮会话 | 严格创建者隔离的 Agent CRUD、平台默认主控助手、技能绑定健康检查与升级（`/bindings/health`、`/bindings/upgrade`）；单库 ACID `RunStepSnapshot`（`yp_run_step_snapshot`）支撑多轮续聊、会话内模型切换与步骤级分叉（`GET /api/v2/runs/{run_id}/steps` + `POST /api/v2/runs/{run_id}/steps/{step_id}/fork`）。 |
+| 原生 Harness 内核 | 基于 `Agent.iter()` 驱动执行循环；集成原生 `TieredCompaction`（`DeduplicateFileReads` + `SummarizingCompaction`）、`ClampOversizedMessages`、`DetectLoops`（防死循环）、`Planning`（任务清单）、`AskUser`（人工提问）、`ToolOutputLimits`（16k 溢出落盘/截断）与 `ToolSearch`（`search_tools` CJK 检索）。 |
+| 多 Worker 子代理委派 | 一等公民子代理协作（`delegate_to_agent`、`await_subagents`、`send_message_to_subagent`、`cancel_subagent`），支持专职 Agent 与继承父级技能/工具/MCP/代码沙箱的临时子代理、`background=True` 后台执行、多轮追问与父终态级联取消；超过 16,000 字符的交付自动无损存为 `READY` 正式产物。 |
+| 沙箱工作区与 Skill | 原生 `pydantic_ai.workspaces`（`SandboxWorkspaceBackend`、`AuthorityWorkspace`、`ReadOnlyWorkspace`）适配本地 `bwrap` 与独立 OpenSandbox 双模驱动；挂载 `FileSystem`、`Shell`、`execute_python` 与原生 `pydantic_ai_harness.Skills`（`/skills/<slug>/` 只读渐进披露）；运行结束前自动将 `/workspace/output/` 下的成果发布为正式交付物。 |
+| MCP 与纯 DB 审批 | 基于原生 `pydantic_ai.mcp.MCPToolset` 接入远端 Streamable HTTP MCP 服务；写操作审批与人工提问统一落库 `RunInterrupt`，按 `call_id` 决议恢复（零 HMAC 签名与锁表），支持会话级与自动化 Standing Grant 免审批策略。 |
+| 文件与多模态产物 | 纯 S3 私有对象存储（Compose 默认配套 Apache 2.0 协议 RustFS，亦可直连企业 Ceph RGW / OBS / OSS），零本地持久化磁盘依赖；支持 `Range`/`ETag` 流式下载与文本分段切片读取；图片经原生 `BinaryContent` 注入模型上下文，TXT/PDF/DOCX/XLSX/PPTX 提取文本供模型阅读。 |
+| 自动化调度 | 集群 Leader 定时扫表与 Webhook 回调触发（`once`/`cron`/`interval`/`webhook`），具备无头审批策略、连续失败熔断与站内运行收件箱。 |
+| 原生 OTLP 遥测 | 通过 `app/core/telemetry.py` 启用 Pydantic AI 原生 OpenTelemetry 上报（`OTEL_EXPORTER_OTLP_ENDPOINT`），跨 Worker 共享 W3C TraceContext，可选搭配离线 Arize Phoenix（`--profile observability`）在本地 `:6006` 追踪分析。 |
 
-核心业务闭环：用户通过 `POST /api/v1/agents/{agent_id}/ag-ui` 携带 `forwardedProps.expected_session_version` 仅提交新用户消息；省略版本或传 `null` 时须提交完整公开历史及新用户消息。业务事务保存输入、排队状态和首个事件，Worker 领取后按模型配置执行并持续写入事件。完成时最终消息、运行内生成文件与交付屏障同事务提交，协议投影再输出成功终态；工作台通过标准 POST 流展示过程，并从 `/ag-ui/threads/{session_id}` 同步公开历史及交付信息。失败历史保留最后模型片段为未完成正文；下一轮在安全条件满足时从已确认检查点或干净起点继续。上传文件正文与不可变 Skill ZIP 均留在私有存储，访问时重新校验所有权、可见性与有效期。
+### 核心业务闭环（V2 原生 SSE + AG-UI 1.0）
 
-当前使用说明见[文档总览](README.md)，Agent Harness 与多 Agent 编排规范见[Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261209.md)。
+1. 客户端（如 `nashu-aip`）通过 `POST /api/v2/sessions/{session_id}/runs` 提交用户输入与可选附件（请求头携带 `Accept: text/event-stream` 时直接进入流式订阅并返回 `X-Y-Point-Run-ID` / `X-Y-Point-After`），或事后通过 `GET /api/v2/runs/{run_id}/stream`（Bearer 鉴权 + `after` / `Last-Event-ID`）断点续订。
+2. 业务事务原子持久化用户消息、`AgentRun`（`queued`）并唤醒 Worker；独立 Worker 通过数据库租约认领并驱动 `Agent.iter()` 执行，经 `pydantic_ai.ui.ag_ui.AGUIEventStream` 产出标准 `@ag-ui/core` 1.0 事件帧。
+3. SSE 通道除标准 AG-UI 1.0 帧（`id: {run_id}:{sequence}`）外，额外推送 5 类 Y-Point 信封事件：`y-point.run-state`（主运行状态与中断变更）、`y-point.subagent-state`、`y-point.subagent-frame`、`y-point.resource`（主运行自动发布交付物通知）与 `y-point.subagent-resource`。
+4. 遇到工具审批或 `ask_user_question` 时，步骤快照与 `RunInterrupt` 同事务落库并释放 Worker 槽位；用户经 `POST /api/v2/runs/{run_id}/interrupts/{interrupt_id}/resolve` 决议后零重放恢复。完成前自动发布 `/workspace/output/` 交付物并同事务提交终态消息与检查点。
 
-## 模块与数据边界
+## 后端模块与数据边界
+
+后端全部 13 个服务域的依赖方向、单层扁平布局、空白 `__init__.py`、零 `get_config()`、配置默认值一致性及 DAG 无环守卫，以 [test_architecture_imports.py](../tests/test_architecture_imports.py) 为唯一真相源。
 
 | 模块 | 职责 |
 | --- | --- |
-| `web/src/layout`、`web/src/features/*`、`web/src/lib`、`web/src/components` | Feature-First 两层前端工作台：`layout/` 负责导航壳与路由装配，`features/` 按 6 个业务域聚合页面与私有子组件（约束由 [check-architecture.mjs](../web/scripts/check-architecture.mjs) 强制执行），`lib/` 负责 API/AG-UI 等跨业务域客户端，`components/` 放跨领域共享 UI。浏览器使用同源认证，访问令牌保存在内存中。 |
-| `app/api/v2`、`app/schemas` | HTTP 路由、认证与授权、请求校验、公开响应和 SSE 协议。 |
-| `app/api/v2/ag_ui.py` | 对话提交、审批恢复、能力查询与会话公开历史的 HTTP 入口。 |
-| `app/api/v2/agents.py`、`app/services/agents/`（`spec.py`、`access.py`、`revisions.py`、`service.py`、`prompt_history.py`） | 薄路由 + 5 文件深度封装智能体域（`AgentRevision` 仅限本域与 `app/models/` 访问）：`spec.py` 为零数据库纯规则叶子（不可变 `AgentSpec` 构建/哈希/差异比对、A2A 委派名片规范化与模板变量安全渲染）；`access.py` 统一严格创建者所有权与运行历史访问检查；`revisions.py` 负责不可变修订发布、O(1) 全配置回滚及 `/bindings` 依赖健康巡检与升级；`service.py` 承载智能体 CRUD 与删除级联取消运行；`prompt_history.py` 提供指令版本差异与异步 Worker 双版本对比评测。 |
-| `app/api/v2/sessions.py`、`app/api/v2/ag_ui.py`、`app/services/sessions/`（`service.py`、`execution.py`、`protocol.py`、`delegation.py`） | 统一对话与双模式多智能体长程委派领域：`service.py` 负责会话 CRUD 与分支预灌注（`seed_branch_checkpoint`）；`execution.py` 负责无锁预检与提交建 Run；`protocol.py` 负责 AG-UI 1.0 历史投影与 SSE 入口；`delegation.py` 负责成员名册、双模式 `delegate_to_agent`（`all`/`any`/`none`）与 `await_subagents` / `send_message_to_subagent` / `cancel_subagent` / `discover_agents` / `read_delivery`、硬工作区模式隔离及咨询锁屏障唤醒/对账/级联取消插件。全部后端 14 域依赖方向、单层扁平、空 `__init__.py`、零 `get_config()`、配置一致性与 DAG 无环守卫以 [test_architecture_imports.py](../tests/test_architecture_imports.py) 为唯一真相源。 |
-| `app/api/v2/observability.py`、`app/services/observability/`（`spec.py`、`recorder.py`、`otel.py`、`replay.py`、`metrics.py`） | 5 文件深度封装的智能体可观测性与轨迹回放域（`app/models/observability.py` 私有归属，通过 `app/services/runs/hooks.py` 单向插件接入）：`spec.py` 为零数据库纯规则叶子（递归脱敏、OpenTelemetry GenAI / OpenInference 属性映射、NDJSON 导出与分位计算）；`recorder.py` 与 `otel.py` 提供 Fail-open 数据库 Span 落库、留存清理与可选 OTLP/HTTP 导出；`replay.py` 提供严格所有者隔离的端到端轨迹回放、脱敏 JSONL 导出、步骤级检查点分叉（复用 `fork_run_step_to_session`）与评测样本提取；`metrics.py` 提供个人追踪检索与个人/管理员全局匿名化聚合概览（设计决策见 [0003-observability-and-replay.md](adr/0003-observability-and-replay.md)）。 |
-| `app/api/v2/automations.py`、`app/services/automations/`（`spec.py`、`service.py`、`dispatcher.py`、`tool_source.py`） | 4 文件深度封装的 Agent 自动化域（`app/models/automation.py` 私有归属）：`spec.py` 为零数据库纯规则叶子（可插拔 `TriggerHandler` 注册表、`croniter` 计算与 Webhook 验签）；`service.py` 负责规则 CRUD、Standing Grants、Webhook 密钥管理与站内收件箱；`dispatcher.py` 负责集群 Leader 定时派发、手动/Webhook 触发与 Run 终态/Agent 删除监听；`tool_source.py` 仅向交互式主运行暴露自动化管理工具并经审批确认。 |
-| `app/api/v2/runs.py`、`app/services/runs/`（`lifecycle.py`、`events.py`、`hooks.py`、`interrupts.py`、`queries.py`、`streaming/bus.py`、`streaming/ag_ui.py`、`streaming/sse.py`） | Run 持久化状态机与对外协议层（对 `tools`/`mcp`/`skills`/`artifacts`/`sessions` 零依赖）：`lifecycle.py` 与 `hooks.py` 负责状态跃迁、幂等键、租约、运行中途引导（`/steer`）、单轮熔断护栏与扩展点；`events.py` 负责运行事件落盘、双速写缓冲（`RunEventBuffer`）与事件内公开身份读取；`interrupts.py` 负责纯领域中断协调引擎与插件注册表（工具审批处理器、单轮动作 HMAC 绑定、拒绝防绕过与审批放行策略统一位于 `app/services/tools/approval.py`）；`queries.py` 负责用户运行列表、运行详情、子运行与中断查询及消息展示投影；`streaming/` 承载底层流通道、单次终态 AG-UI 投影与多路复用 Run SSE 流（`sse.py`）。 |
-| `app/services/providers/`（`dialects.py`、`auth.py`、`client_pool.py`、`resilience.py`、`availability.py`、`gateway.py`、`probe.py`、`catalog.py`） | 内网多模态推理网关与模型目录层：`dialects.py` 为零数据库纯引擎方言与错误归一模块；`auth.py`、`client_pool.py` 与 `resilience.py` 封装内网认证、连接池、三段超时与无锁熔断调度；`availability.py`、`gateway.py`、`probe.py` 与 `catalog.py` 提供模型可用性校验、Chat/Embedding/Rerank/OCR 统一网关调用与节点副本池故障转移、连接/能力探测及目录 CRUD 服务。 |
-| `app/worker.py`、`app/ops.py`、`app/services/worker/`（`queue.py`、`lease.py`、`executor.py`、`maintenance.py`、`monitor.py`、`runtime.py`） | 独立 Worker 主进程、容器运维入口与多实例后台运行时内核：`queue.py` 通过单事务 `FOR UPDATE SKIP LOCKED` 与租户/主子公平调度原子批量认领 Run；`lease.py` 以 Worker 级 `BatchLeaseManager` 单 SQL 批量续租并经 Redis 控制流亚秒级响应取消；`executor.py` 负责模型/回退链解析与共享 Checkpointer 池接入；`maintenance.py` 基于 `yp_distributed_lease` 集群选主实现分频运维调度与原子过期补偿/回收流水线；`monitor.py` 维护进程心跳水位与就绪检查（API 唯一可导入模块）；`runtime.py` 编排多工作负载隔离池（`BackgroundJobPool`）与两阶段优雅排空。 |
-| `app/services/harness/`（`prompts.py`、`context.py`、`graph.py`、`engine.py`） | 纯净 4 文件 Agent 执行内核：`prompts.py` 负责模块化静态系统提示（参考 Claude Code 开源结构）、两段式压缩摘要与 `<environment_context>` / `<compacted_history_summary>` / `<system-reminder>` 消息层注入；`context.py` 负责 CJK 增量 Token 预算、跨供应商消息清洗（`sanitize_messages_for_model`）、两级上下文裁剪与检查点磁带自愈；`graph.py` 构建原生 LangGraph `HarnessState` 三节点图（`model` / `control` / `action`）与 Checkpointer；`engine.py` 驱动准备、检查点对账、流式执行循环与终态交付。 |
-| `app/services/artifacts/`（`blob.py`、`codecs.py`、`derived.py`、`access.py`、`store.py`、`context.py`） | 6 文件深度封装的私有文件与派生缓存域（`app/models/artifact.py` 私有归属）：流式 S3/本地存储与命名空间隔离、媒体校验与文档/视觉编解码、L1/L2 防篡改派生缓存、零 N+1 权限与会话作用域、配额锁控生命周期与模型上下文投影。 |
-| `app/services/sandbox/`（`contract.py`、`sessions.py`、`opensandbox.py`、`bwrap.py`、`grep_kernel.py`、`script_runner.py`、`resources.py`） | 基础沙箱基础设施域（仅依赖 `artifacts`，对上层业务域零依赖）：经 `contract.py` 与 `grep_kernel.py` 统一抽象 `OpenSandboxBackend` / `LocalBwrapBackend` 双模隔离驱动（仅本域内可见），托管会话级有状态沙箱租约与休眠状态机（`sessions.py`）、无状态脚本运行器（`script_runner.py`）及资源限额清理（`resources.py`）。 |
-| `app/services/tools/`（`registry.py`、`assembly.py`、`execution.py`、`call_runner.py`、`approval.py`、`tool_search.py`、`user_tools.py`）、`tools/builtin/` | 统一 `ToolContext`（强类型单一注入 `SandboxSessionManager`）/ `ToolSource` / `ToolSpec` / `ToolCatalogEntry` 元数据契约与动态目录（`registry.py`）、单遍装配（`assembly.py`）、内存态延迟工具检索（`tool_search.py`）、用户脚本工具校验/CRUD 与 `ScriptToolSource`（`user_tools.py`）、单调用治理管线、异常归类与并发租约（`call_runner.py`、`execution.py`）与审批处理器（`approval.py`）；`tools/builtin/` 就近托管内置工具源（任务清单、提问、会话产物、`/workspace` 与只读 `/input` 统一读写/`glob`/`grep`/视觉看图/原子批量编辑/`delete_workspace_file`/`move_workspace_file`、代码与 Bash 执行、工具结果分页回读）。 |
-| `app/services/skills/`（`package.py`、`registry.py`、`bindings.py`、`tool_source.py`） | 4 文件深度封装的不可变 Skill 包域（`app/models/skill.py` 私有归属，单向插件式接入 `tools`、`sandbox`、`artifacts`）：`package.py` 为零数据库纯解析与原子本地缓存叶子；`registry.py` 负责单规范 ZIP 导入发布、O(1) 版本回滚、多词检索与只读文件读取；`bindings.py` 承担 Agent 绑定、Run 快照、动态激活固定、实时授权及懒加载沙箱资产清单；`tool_source.py` 注册 `SkillToolSource`（L1 提示片段、`search_skills`、`load_skill`）、`SkillScriptRunnerToolSource`（`run_skill_script`）与跨域授权/水合钩子。 |
-| `app/services/mcp/`（`client.py`、`policy.py`、`connections.py`、`bindings.py`、`tool_source.py`） | 5 文件深度封装的远端 MCP 域（`app/models/mcp.py` 私有归属，单向插件式接入 `tools`）：`client.py` 为纯协议传输与 `McpSessionPool`（零数据库依赖，无状态并发/有状态串行复用）；`policy.py` 统一连接有效性、共享权限、审批策略与受影响 Run 取消；`connections.py` 承载连接 CRUD、非阻塞 `/discover` 与 `/sync`、共享与目录；`bindings.py` 负责 Agent 绑定、Run 快照与工作区授权摘要；`tool_source.py` 注册 `McpToolSource`、审批/快照钩子及主流解包 `CallToolResult` 交付（含视觉图片多模态与超大结果 `.json` 落盘）。 |
-| `ypoint_cli` | `yp` 命令实现；开发启动、部署初始化、Compose 转发与部署检查。入口与参数见[统一 CLI](cli.md)。 |
-| `app/core/enums/` | 跨模块业务类型、状态、角色、可见性和策略的按领域分文件枚举（`agent`、`common`、`artifact`、`mcp`、`model`、`run`、`skill`、`tool`、`workspace`）。 |
-| `app/core/settings.py`、`app/core/credentials.py` | 按领域划分的不可变冻结配置快照（`AppSettings` 及其子域配置）与凭据加解密基础原语，由上层装配入口注入 `app/services/`。 |
-| `app/models`、`app/db`、`migrations/versions` | 业务表、数据库连接及 Alembic 迁移。 |
+| `app/api/v2/`、`app/api/health.py`、`app/schemas/` | 薄路由层（13 个 v2 资源路由文件 + 健康探针）与强类型契约（12 个 Schema 文件）；全局仅允许 `GET`/`POST`，所有 JSON 接口显式声明 `response_model`，路由禁止直写 SQLAlchemy 查询或业务 ORM。 |
+| `app/core/` | `config.py`（12-Factor 配置）、`settings.py`（冻结子域配置快照 `AppSettings`）、`concurrency.py`（Redis Lua ZSET + 本地 Semaphore 降级 `DistributedConcurrencyLimiter`）、`telemetry.py`（原生 Pydantic AI OTLP 配置与跨 Worker `run_trace_context`）、`credentials.py`、`security.py`、`http.py`、`middleware.py`、`lifespan.py` 与按 9 域拆分的 `app/core/enums/`（`agent`、`artifact`、`automation`、`common`、`mcp`、`model`、`run`、`skill`、`tool`）。 |
+| `app/services/auth/`（`identity.py`） | 基础鉴权域（不依赖任何其他业务域）：用户管理、同源 Cookie 会话、API Token 轮换与审计日志。 |
+| `app/services/providers/`（`dialects.py`、`auth.py`、`client_pool.py`、`resilience.py`、`availability.py`、`gateway.py`、`probe.py`、`catalog.py`） | 多模态推理网关与模型目录：`dialects.py` 为零 DB 纯方言叶子；`gateway.py` 委托原生 `OpenAIChatModel` / `OpenAIResponsesModel` / `OpenAIEmbeddingModel` 并集成 `DistributedConcurrencyLimiter` 与熔断/故障转移；`probe.py` 仅做轻量连通性探活；`catalog.py` 管理供应商与逻辑模型 CRUD 及直接 `capabilities` 配置。 |
+| `app/services/agents/`（`service.py`） | 单文件精简智能体域：聚合委派名片规范化（`normalize_delegation_card`）、提示词安全渲染（`render_agent_prompt`）、所有权与可见性 SQL 鉴权，以及 Agent CRUD、系统默认助手与 Skill 绑定健康巡检/升级。 |
+| `app/services/sessions/`（`service.py`、`execution.py`、`protocol.py`、`delegation.py`） | 对话会话与多 Worker 子代理委派域：`service.py` 管理会话 CRUD、模型切换与基于 `RunStepSnapshot` 的步骤分叉（`fork_run_step_from_snapshot`）；`execution.py` 负责建 Run 预检与入队；`protocol.py` 负责消息历史、子代理线程与 V2 原生流提交；`delegation.py` 实现 4 个一等公民委派工具、临时子代理全能力继承、>16k 无损交付产物与 `background=True` 异步委派。 |
+| `app/services/runs/`（`lifecycle.py`、`events.py`、`hooks.py`、`interrupts.py`、`queries.py`、`streaming/bus.py`、`streaming/ag_ui.py`、`streaming/sse.py`） | Run 状态机与对外事件协议层（对 `tools`/`mcp`/`skills`/`artifacts`/`sessions` 零依赖）：`lifecycle.py` 与 `hooks.py` 管理状态跃迁、租约、中途引导（`/steer`）、只读用量计数（`record_run_usage`）与扩展钩子；`events.py` 管理事件缓冲落盘；`interrupts.py` 统一编排工具审批与 `AskUser` 中断；`queries.py` 提供运行分页详情、步骤快照列表与无脱敏评测样本提取；`streaming/` 经 `AGUIEventStream` 输出标准 AG-UI 1.0 帧，并通过共享每进程 **O(1)** Redis Pub/Sub 唤醒通道（`_RedisStreamHub`）与 30 秒周期 DB 鉴权复核支撑万级并发 SSE 水平扩展。 |
+| `app/services/harness/`（`prompts.py`、`context.py`、`loop.py`、`engine.py`） | 纯净 4 文件执行内核：`prompts.py` 构建模块化系统提示与消息层上下文；`context.py` 管理 `RunStepSnapshot` 序列化/分叉、跨供应商清洗（`sanitize_messages_for_model`）与中断收尾；`loop.py` 编排 `Agent.iter()`、原生 `TieredCompaction`、`ClampOversizedMessages`、`DetectLoops`、`ToolSearch` 与 `DeferredToolRequests` 审批/提问挂起恢复；`engine.py` 驱动执行准备、`/workspace/output/` 自动交付与同事务终态提交。 |
+| `app/services/tools/`（`registry.py`、`assembly.py`、`execution.py`、`call_runner.py`、`approval.py`、`builtin/workspace.py`、`builtin/code_execution.py`） | 工具装配与单调用治理层：`assembly.py` 统一装配原生 `Planning`、`AskUser`、`ToolOutputLimits`、`FileSystem`、`Shell`、`Skills`、`MCPToolset` 与 CJK `ToolSearch`；`execution.py` 接入 `DistributedConcurrencyLimiter`；`call_runner.py` 处理超时/不确定写失败撤权与 `ModelRetry` 透传；`approval.py` 实现纯 DB `RunInterrupt` 审批与会话免审批授权；`builtin/` 托管工作区自动交付物发布与 `execute_python`。 |
+| `app/services/sandbox/`（`contract.py`、`sessions.py`、`workspace.py`、`opensandbox.py`、`bwrap.py`） | 基础沙箱层（仅依赖 `artifacts`）：经 `contract.py` 抽象 `OpenSandboxBackend` / `LocalBwrapBackend` 双模驱动与基础异常，由 `workspace.py` 适配原生 `WorkspaceBackend` / `AuthorityWorkspace` / `ReadOnlyWorkspace`，由 `sessions.py` 管理会话级租约、休眠状态机与节点本地临时目录回收。 |
+| `app/services/skills/`（`package.py`、`registry.py`、`bindings.py`、`tool_source.py`） | 4 文件不可变 Skill 包域：`package.py` 为零 DB ZIP 校验与本地缓存叶子；`registry.py` 负责导入发布与 O(1) 回滚；`bindings.py` 负责 Agent 绑定、Run 快照与沙箱只读清单；`tool_source.py` 委托原生 `pydantic_ai_harness.Skills` 提供 `load_capability` 与 `read_skill_file`。 |
+| `app/services/mcp/`（`client.py`、`policy.py`、`connections.py`、`bindings.py`、`tool_source.py`） | 5 文件远端 MCP 域：`client.py` 基于原生 `pydantic_ai.mcp.MCPToolset` 实现零 DB 传输与会话复用；`policy.py`、`connections.py`、`bindings.py` 管理连接 CRUD、共享权限、目录同步与审批策略；`tool_source.py` 将授权连接装配进运行工具集。 |
+| `app/services/artifacts/`（`blob.py`、`codecs.py`、`derived.py`、`access.py`、`store.py`、`context.py`） | 6 文件私有产物与多模态上下文域：`blob.py` 实现纯 S3（`boto3`）池化对象存储、`/tmp` 上传暂存、命名空间隔离与 `ensure_s3_bucket` 幂等建桶；`codecs.py` 与 `derived.py` 负责媒体校验、文档文本提取与 L1/L2（S3 CAS）派生缓存；`access.py`、`store.py`、`context.py` 负责配额、下载/切片、交付物发布与原生 `BinaryContent` 上下文注入。 |
+| `app/services/automations/`（`spec.py`、`service.py`、`dispatcher.py`、`tool_source.py`） | 4 文件自动化域：`spec.py` 为零 DB 触发规范与 Webhook 验签叶子；`service.py` 管理规则、Standing Grants 与站内收件箱；`dispatcher.py` 承担集群 Leader 定时派发与 Webhook 受理；`tool_source.py` 仅向交互式主运行暴露受审批保护的自动化管理工具。 |
+| `app/worker.py`、`app/ops.py`、`app/services/worker/`（`queue.py`、`lease.py`、`executor.py`、`maintenance.py`、`monitor.py`、`runtime.py`） | 独立 Worker 执行进程、容器运维入口（仅保留 `create-admin`）与 6 文件后台内核：`FOR UPDATE SKIP LOCKED` 公平认领、批量租约续期、集群选主运维循环、心跳监控与两阶段优雅排空。 |
+| `app/models/`、`app/db/`、`migrations/versions/001_initial.py` | 11 个单层扁平领域 ORM 模型（共 31 张业务表）、PostgreSQL/SQLite 异步连接与单一 squashed 基线迁移。 |
 
-业务库保存用户、Agent、会话、Run、可见消息、事件和文件元数据。Checkpointer 按 `thread_id` 保存 LangGraph 状态，可能包含历史消息和工具结果；它与业务库不是同一个事务；可见消息只能重建受限的文字上下文，不能还原完整执行状态。文件正文在私有本地目录或 S3，不放入消息表或 SSE。进程心跳与 Run 租约心跳分别记录；反向代理和进程管理器应分别监测 API 与 worker。
-
-### 核心业务关系
+## 核心对象与数据关系
 
 | 对象 | 关系与用途 |
 | --- | --- |
-| Agent、修订、会话 | Agent 严格归创建者所有，当前草稿配置保存在 `yp_agent_config`，每次发布冻结的不可变全配置快照保存在 `yp_agent_revision`（支持 `/revisions` 查看差异与 O(1) 回滚）。新会话继承 Agent 默认模型，之后独立保存当前模型；同一会话在模型切换与首轮失败后继续复用单一 `thread_id` 检查点磁带，切换供应商时由 `sanitize_messages_for_model` 清洗供应商私有块，创建分支会话时经 `seed_branch_checkpoint` 将父磁带预灌注到新线程。 |
-| Run、消息 | Agent 会话每次发送创建一个 Run 和一条用户消息。Run 保存提交时的配置快照、状态和预算，完成后追加助手消息。AG-UI 标准公开历史按协议消息 ID 提供正文，`messageDetails` 提供文件、模型和运行元数据。 |
-| 主运行、子运行 | 每次发起对话创建一条主 Run；委派时在其下创建零个或多个 `parent_run_id` 关联的子 Run（共享 `/input` 附件、按 `workspace_mode` 共享/只读/独立隔离 `/workspace` 与 `/skills`，复用 `thread_id` 支持追问多轮对话），父 run 终态级联取消未结束子代理。 |
-| 事件、检查点 | Run 事件按 Run 内序号记录排队、运行、文本增量、工具和终态，供 SSE 断线恢复与公开历史投影；Checkpointer 保存模型内部状态。事件流不替代最终消息。 |
-| 上传附件 | 上传文件先写入 `yp_artifact` 和私有存储；提交 Run 时，用户消息通过 `yp_agent_message_attachment` 保存有序引用及是否进入模型上下文。前端从用户消息的 `attachments` 展示原文件。 |
-| 生成产物 | 模型调用工具后，文件以 `pending` 暂存并关联 Run；Run 完成时发布为 `ready`，写入 `artifact_published`。前端从对应助手消息的 `artifacts` 展示预览或下载入口，文件内容通过独立授权下载接口获取。`context_artifact_ids` 列出本轮提供的上传参考文件，`read_source_artifact_ids` 列出生成前工具成功读取的旧产物。 |
-
-页面恢复从 `/api/v2/protocols/ag-ui/threads/{session_id}` 读取公开 `messages` 与 `messageDetails`，处理过程按 AG-UI SSE 协议线游标追平；新提交直接消费 POST 流。文件引用的 `available` 只表示当前元数据状态，预览和下载仍逐次检查所有权及期限。
-
-前端在用户消息的 `attachments` 展示上传文件，在助手消息的 `artifacts` 展示生成文件；两者的 `artifact_id` 都可用于授权下载。`included_in_context` 表示该上传文件是否在本轮交给模型。`context_artifact_ids` 是本轮提供的上传文件 ID；`read_source_artifact_ids` 是生成前由 `read_session_file` 成功读取的同会话文件 ID，按首次读取顺序保存到 `yp_artifact_source`，源文件删除或过期后仍保留历史关系。产物详情与列表也返回这两个数组。读取记录不证明模型实际采用了哪些文件、段落或数据，也不等同于已有单值 `source_artifact_id` 的显式来源声明；逐项来源核对仍需要更细的引用证据。
+| Agent 与会话 | Agent 归创建者所有（支持配置系统默认助手），新会话继承 Agent 默认模型并可独立在非活跃期切换模型；同一会话复用单一 `thread_id` 检查点磁带，切换供应商前经 `sanitize_messages_for_model` 清洗私有块。 |
+| Run 与步骤快照 | 同一线程同时最多一个非终态 Run（`active_thread_id` 唯一约束）；每步推进将 Pydantic AI `ModelMessage` 历史与状态写入 `yp_run_step_snapshot`，与 `AgentRun`、`RunInterrupt`、`AgentSession.committed_checkpoint_id` 同事务提交；终态可按任意已闭合步骤快照分叉出独立新会话。 |
+| 主运行与子运行 | 主运行通过 `delegate_to_agent` 派生带 `parent_run_id` 的子 Run，共享只读 `/input`、按 `workspace_mode`（`shared`/`readonly`/`isolated`）管控工作区，独立维护子代理 `thread_id` 支持多轮追问；父终态自动级联取消未结束子运行。 |
+| 附件与交付产物 | 上传文件写入 `yp_artifact` 与私有存储，经 `yp_agent_message_attachment` 挂接用户消息并按 `included_in_context` 进入上下文；运行期间写入 `/workspace/output/` 的文件及超过 16k 的子代理长交付自动发布为 `READY` 正式产物，挂接助手消息并通过授权下载接口获取。 |

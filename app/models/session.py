@@ -33,4 +33,10 @@ class AgentSession(CustomBaseModel):
     approval_policy: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="会话批准的 MCP 工具身份与版本集合；空值表示逐次询问")
     approval_policy_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="会话审批放行策略并发版本")
     automation_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="创建该会话的自动化规则 ID；空值表示普通对话会话")
-    hidden_in_chat: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false(), comment="是否在普通 /chat 会话侧栏中默认隐藏（自动化产出会话人工追问后自动取消隐藏）")
+    hidden_in_chat: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
+        comment="是否在普通 /chat 会话侧栏中默认隐藏（自动化产出会话人工追问后自动取消隐藏）",
+    )

@@ -1,12 +1,16 @@
 import asyncio
 from collections.abc import Callable, Collection
 from contextlib import suppress
+from dataclasses import dataclass, field
+import inspect
 import json
 import time
-from dataclasses import dataclass, field
+from typing import Any
+import weakref
 
 from redis.exceptions import RedisError
 
+from app.core.lifespan import register_shutdown_hook
 from app.db.redis_client import get_redis_pool
 
 
@@ -15,6 +19,10 @@ _LOCAL_STREAM_RETENTION_SECONDS = 300.0
 _REDIS_STREAM_MAXLEN = 4096
 _REDIS_STREAM_ACTIVE_TTL = 3600
 _REDIS_STREAM_TERMINAL_TTL = 300
+_STREAM_NOTIFY_CHANNEL = "yp:stream:notify"
+_HUB_FALLBACK_POLL_SECONDS = 2.0
+_HUB_READ_POLL_SECONDS = 1.0
+_HUB_RECONNECT_BACKOFF_SECONDS = 0.5
 WORKER_WAKEUP_STREAM_KEY = "ypoint:worker:wakeup"
 WORKER_CONTROL_STREAM_KEY = "ypoint:worker:control"
 _WAKEUP_STREAM_MAXLEN = 128
@@ -337,6 +345,149 @@ def _decode_stream_id(raw_id: bytes | str) -> str:
     return raw_id.decode("ascii") if isinstance(raw_id, bytes) else str(raw_id)
 
 
+async def _close_pubsub(pubsub: Any) -> None:
+    if pubsub is None:
+        return
+    with suppress(Exception, asyncio.CancelledError):
+        await asyncio.wait_for(pubsub.unsubscribe(_STREAM_NOTIFY_CHANNEL), timeout=0.5)
+    close_method = getattr(pubsub, "aclose", None) or getattr(pubsub, "close", None)
+    if close_method is not None:
+        with suppress(Exception, asyncio.CancelledError):
+            result = close_method()
+            if inspect.isawaitable(result):
+                await asyncio.wait_for(result, timeout=0.5)
+
+
+class _RedisStreamHub:
+    """事件循环级共享 Redis Pub/Sub 复用中心：用单条连接向本地所有 SSE 订阅者扇出唤醒信号。"""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self._subscribers: dict[str, set[asyncio.Event]] = {}
+        self._reader_task: asyncio.Task[None] | None = None
+        self._closed = False
+
+    def register(self, stream_key: str, waiter: asyncio.Event) -> None:
+        if self._closed:
+            return
+        self._subscribers.setdefault(stream_key, set()).add(waiter)
+        self._ensure_reader()
+
+    def unregister(self, stream_key: str, waiter: asyncio.Event) -> None:
+        waiters = self._subscribers.get(stream_key)
+        if waiters is None:
+            return
+        waiters.discard(waiter)
+        if not waiters:
+            self._subscribers.pop(stream_key, None)
+
+    def _ensure_reader(self) -> None:
+        if self._closed:
+            return
+        if self._reader_task is None or self._reader_task.done():
+            self._reader_task = self._loop.create_task(self._reader_loop())
+
+    def _dispatch(self, stream_key: str) -> None:
+        waiters = self._subscribers.get(stream_key)
+        if not waiters:
+            return
+        for waiter in list(waiters):
+            waiter.set()
+
+    def _wake_all(self) -> None:
+        for waiters in list(self._subscribers.values()):
+            for waiter in list(waiters):
+                waiter.set()
+
+    async def _reader_loop(self) -> None:
+        while not self._closed:
+            pubsub = None
+            had_error = False
+            try:
+                redis = await get_redis_pool()
+                pubsub = redis.pubsub()
+                await asyncio.wait_for(pubsub.subscribe(_STREAM_NOTIFY_CHANNEL), timeout=2.0)
+                self._wake_all()
+                while not self._closed:
+                    message = await pubsub.get_message(
+                        ignore_subscribe_messages=True,
+                        timeout=_HUB_READ_POLL_SECONDS,
+                    )
+                    if not message or message.get("type") != "message":
+                        continue
+                    data = message.get("data")
+                    if isinstance(data, bytes):
+                        stream_key = data.decode("utf-8", errors="replace")
+                    elif isinstance(data, str):
+                        stream_key = data
+                    else:
+                        continue
+                    self._dispatch(stream_key)
+            except asyncio.CancelledError:
+                raise
+            except (RedisError, RuntimeError, TimeoutError, OSError):
+                had_error = True
+            finally:
+                await _close_pubsub(pubsub)
+            if self._closed:
+                break
+            if had_error:
+                if not self._subscribers:
+                    break
+                await asyncio.sleep(_HUB_RECONNECT_BACKOFF_SECONDS)
+
+    async def close(self) -> None:
+        self._closed = True
+        task = self._reader_task
+        self._reader_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError, RuntimeError):
+                await task
+        self._subscribers.clear()
+
+
+_STREAM_HUBS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _RedisStreamHub] = weakref.WeakKeyDictionary()
+
+
+def _get_stream_hub() -> _RedisStreamHub:
+    loop = asyncio.get_running_loop()
+    hub = _STREAM_HUBS.get(loop)
+    if hub is None or hub._closed:
+        hub = _RedisStreamHub(loop)
+        _STREAM_HUBS[loop] = hub
+    return hub
+
+
+async def close_stream_hub() -> None:
+    """关闭当前事件循环共享的 Redis Pub/Sub 流复用中心。"""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        reset_stream_hub()
+        return
+    hub = _STREAM_HUBS.pop(loop, None)
+    if hub is not None:
+        await hub.close()
+
+
+def reset_stream_hub() -> None:
+    """同步重置所有事件循环的流复用中心状态（供测试隔离使用）。"""
+    hubs = list(_STREAM_HUBS.values())
+    _STREAM_HUBS.clear()
+    for hub in hubs:
+        hub._closed = True
+        task = hub._reader_task
+        hub._reader_task = None
+        if task is not None and not task.done():
+            with suppress(RuntimeError):
+                task.cancel()
+        hub._subscribers.clear()
+
+
+register_shutdown_hook("close_stream_hub", close_stream_hub)
+
+
 async def publish_stream_entry(
     stream_key: str,
     entry: dict,
@@ -348,51 +499,53 @@ async def publish_stream_entry(
         try:
             redis = await get_redis_pool()
             payload = json.dumps(entry, ensure_ascii=False)
-            raw_id = await asyncio.wait_for(
-                redis.xadd(stream_key, {"data": payload}, maxlen=_REDIS_STREAM_MAXLEN, approximate=True),
-                timeout=0.5,
-            )
             ttl = _REDIS_STREAM_TERMINAL_TTL if terminal else _REDIS_STREAM_ACTIVE_TTL
-            await asyncio.wait_for(redis.expire(stream_key, ttl), timeout=0.5)
-            return _decode_stream_id(raw_id)
+            async with redis.pipeline(transaction=False) as pipe:
+                pipe.xadd(stream_key, {"data": payload}, maxlen=_REDIS_STREAM_MAXLEN, approximate=True)
+                pipe.expire(stream_key, ttl)
+                pipe.publish(_STREAM_NOTIFY_CHANNEL, stream_key)
+                results = await asyncio.wait_for(pipe.execute(), timeout=0.5)
+            return _decode_stream_id(results[0])
         except (RedisError, RuntimeError, TimeoutError, OSError):
             pass
     return _append_local_stream(stream_key, entry, terminal=terminal)
 
 
-async def read_uncommitted_live_deltas(
-    run_id: str,
-    *,
-    anchor_seq: int,
-    redis_enabled: bool = False,
-) -> tuple[list[dict], str]:
-    key = run_stream_key(run_id)
-    pairs: list[tuple[str, dict]] = []
+async def current_stream_tail(stream_key: str, *, redis_enabled: bool = False) -> str:
     if redis_enabled:
         try:
             redis = await get_redis_pool()
-            raw_entries = await asyncio.wait_for(redis.xrange(key, "-", "+"), timeout=0.5)
-            for raw_id, fields in raw_entries:
-                parsed = _decode_stream_entry(fields)
-                if parsed is not None:
-                    pairs.append((_decode_stream_id(raw_id), parsed))
-            tail_id = pairs[-1][0] if pairs else "0-0"
-            deltas = [
-                item
-                for _, item in pairs
-                if item.get("kind") == "delta" and int(item.get("anchor_seq", -1)) == anchor_seq
-            ]
-            return deltas, tail_id
+            tail = await asyncio.wait_for(redis.xrevrange(stream_key, "+", "-", count=1), timeout=0.3)
+            if tail:
+                return _decode_stream_id(tail[0][0])
+            return "0-0"
         except (RedisError, RuntimeError, TimeoutError, OSError):
             pass
-    pairs = _read_local_stream_after(key, "0-0")
-    tail_id = pairs[-1][0] if pairs else "0-0"
-    deltas = [
-        item
-        for _, item in pairs
-        if item.get("kind") == "delta" and int(item.get("anchor_seq", -1)) == anchor_seq
-    ]
-    return deltas, tail_id
+    bucket = _LOCAL_STREAMS.get(stream_key)
+    return bucket.entries[-1][0] if bucket is not None and bucket.entries else "0-0"
+
+
+async def publish_ag_ui_frame(
+    run_id: str,
+    sequence: int,
+    prev_seq: int,
+    event: dict,
+    *,
+    terminal: bool = False,
+    redis_enabled: bool = False,
+) -> None:
+    await publish_stream_entry(
+        run_stream_key(run_id),
+        {
+            "kind": "ag_ui",
+            "sequence": int(sequence),
+            "prev_seq": int(prev_seq),
+            "event": event,
+            "terminal": bool(terminal),
+        },
+        redis_enabled=redis_enabled,
+        terminal=terminal,
+    )
 
 
 async def notify_run_event(
@@ -415,6 +568,7 @@ class LiveStreamSubscription:
         self._streams: dict[str, str] = dict(streams or {})
         self._redis_enabled = redis_enabled
         self._redis = None
+        self._hub: _RedisStreamHub | None = None
         self._waiter = asyncio.Event()
 
     async def __aenter__(self) -> "LiveStreamSubscription":
@@ -423,16 +577,23 @@ class LiveStreamSubscription:
                 self._redis = await get_redis_pool()
             except (RedisError, RuntimeError, TimeoutError, OSError):
                 self._redis = None
-        if self._redis is None:
+        if self._redis is not None:
+            self._hub = _get_stream_hub()
+            for key in self._streams:
+                self._hub.register(key, self._waiter)
+        else:
             for key in self._streams:
                 self._attach_local_waiter(key)
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         for key in list(self._streams):
+            if self._hub is not None:
+                self._hub.unregister(key, self._waiter)
             bucket = _LOCAL_STREAMS.get(key)
             if bucket is not None:
                 bucket.waiters.discard(self._waiter)
+        self._hub = None
 
     def _attach_local_waiter(self, key: str) -> None:
         bucket = _LOCAL_STREAMS.get(key)
@@ -441,15 +602,28 @@ class LiveStreamSubscription:
             _LOCAL_STREAMS[key] = bucket
         bucket.waiters.add(self._waiter)
 
+    def _fallback_to_local(self) -> None:
+        if self._hub is not None:
+            for key in list(self._streams):
+                self._hub.unregister(key, self._waiter)
+            self._hub = None
+        self._redis = None
+        for key in self._streams:
+            self._attach_local_waiter(key)
+
     async def add_stream(self, stream_key: str, *, last_id: str = "0-0") -> None:
         if stream_key in self._streams:
             return
         self._streams[stream_key] = last_id
-        if self._redis is None:
+        if self._hub is not None:
+            self._hub.register(stream_key, self._waiter)
+        elif self._redis is None:
             self._attach_local_waiter(stream_key)
 
     def remove_stream(self, stream_key: str) -> None:
         self._streams.pop(stream_key, None)
+        if self._hub is not None:
+            self._hub.unregister(stream_key, self._waiter)
         bucket = _LOCAL_STREAMS.get(stream_key)
         if bucket is not None:
             bucket.waiters.discard(self._waiter)
@@ -464,31 +638,54 @@ class LiveStreamSubscription:
                     results.append((key, entry))
         return results
 
+    async def _xread_once(self) -> list[tuple[str, dict]]:
+        if self._redis is None or not self._streams:
+            return []
+        response = await asyncio.wait_for(
+            self._redis.xread(self._streams, count=64),
+            timeout=1.0,
+        )
+        results: list[tuple[str, dict]] = []
+        for raw_key, entries in response or ():
+            key = _decode_stream_id(raw_key)
+            for raw_id, fields in entries:
+                eid = _decode_stream_id(raw_id)
+                self._streams[key] = eid
+                parsed = _decode_stream_entry(fields)
+                if parsed is not None:
+                    results.append((key, parsed))
+        return results
+
     async def read(self, *, timeout: float) -> list[tuple[str, dict]]:
         if not self._streams:
             await asyncio.sleep(min(timeout, 0.2))
             return []
         if self._redis is not None:
-            block_ms = max(20, int(timeout * 1000))
+            deadline = time.monotonic() + max(0.0, timeout)
             try:
-                response = await asyncio.wait_for(
-                    self._redis.xread(self._streams, count=64, block=block_ms),
-                    timeout=timeout + 1.0,
-                )
-                results: list[tuple[str, dict]] = []
-                for raw_key, entries in response or ():
-                    key = _decode_stream_id(raw_key)
-                    for raw_id, fields in entries:
-                        eid = _decode_stream_id(raw_id)
-                        self._streams[key] = eid
-                        parsed = _decode_stream_entry(fields)
-                        if parsed is not None:
-                            results.append((key, parsed))
-                return results
+                # Clear before non-blocking XREAD so any Pub/Sub notification arriving during XREAD is preserved.
+                self._waiter.clear()
+                items = await self._xread_once()
+                if items:
+                    return items
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return []
+                    wait_timeout = min(remaining, _HUB_FALLBACK_POLL_SECONDS)
+                    timed_out = False
+                    try:
+                        await asyncio.wait_for(self._waiter.wait(), timeout=wait_timeout)
+                    except TimeoutError:
+                        timed_out = True
+                    self._waiter.clear()
+                    items = await self._xread_once()
+                    if items:
+                        return items
+                    if timed_out and remaining <= _HUB_FALLBACK_POLL_SECONDS:
+                        return []
             except (RedisError, RuntimeError, TimeoutError, OSError):
-                self._redis = None
-                for key in self._streams:
-                    self._attach_local_waiter(key)
+                self._fallback_to_local()
         drained = self._drain_local()
         if drained:
             return drained

@@ -1,45 +1,89 @@
 import asyncio
-import json
-import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from datetime import timedelta
 from itertools import islice
-import httpx
-from jsonschema import Draft202012Validator
-from langchain_core.tools import ToolException
-from loguru import logger
-from pydantic import ValidationError
-from sqlalchemy import delete, select, update
-from sqlalchemy.dialects.mysql import insert as mysql_insert
-from sqlalchemy.dialects.postgresql import insert as postgres_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+import json
+import re
 from time import perf_counter
 from typing import Any
-from uuid import uuid4
 
+import httpx
+from jsonschema import Draft202012Validator
+from loguru import logger
+from pydantic import ValidationError as PydanticValidationError
+from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.messages import BinaryContent
+
+from app.core.concurrency import ConcurrencyLimitExceeded, DistributedConcurrencyLimiter
 from app.core.enums.run import RunCallFailure, RunCallKind
 from app.core.enums.tool import ToolEffect, ToolFeedbackFailure, ToolKind, ToolLeaseKind
 from app.core.settings import AppSettings, RunRuntimeSettings
-from app.core.redaction import DEFAULT_REDACT_PLACEHOLDER, is_sensitive_key, redact_value
-from app.models.base import shanghai_now
-from app.models.tool import ToolExecutionGate, ToolExecutionLease
-from app.services.sandbox.resources import SandboxConfigurationError, SandboxExecutionError
+from app.services.sandbox.contract import SandboxConfigurationError, SandboxExecutionError
+
+DEFAULT_REDACT_PLACEHOLDER = "[已脱敏]"
+_KEY_NORM_RE = re.compile(r"[^a-z0-9]")
+_SENSITIVE_KEY_EXACT = frozenset(
+    {
+        "authorization", "proxyauthorization", "cookie", "setcookie", "password", "passwd", "secret",
+        "clientsecret", "apikey", "xapikey", "token", "accesstoken", "refreshtoken", "idtoken",
+        "bearertoken", "authtoken", "sessiontoken", "privatekey", "credential", "credentials",
+        "signature", "headers", "requestheaders", "responseheaders",
+    }
+)
+_SENSITIVE_SUFFIX_RE = re.compile(
+    r"(authorization|cookie|password|passwd|secret|apikey|privatekey|credential|signature|(?:access|refresh|auth|bearer|session|api|csrf|id)token)$"
+)
+_TOOL_CONCURRENCY_LIMITER = DistributedConcurrencyLimiter()
 
 
-def redact_sensitive_value(value: Any, *, secrets: Sequence[str | None] = ()) -> Any:
-    return redact_value(
-        value,
-        secrets=secrets,
-        placeholder=DEFAULT_REDACT_PLACEHOLDER,
-        max_depth=48,
-        raise_on_max_depth=True,
-    )
+def is_sensitive_key(key: str) -> bool:
+    norm = _KEY_NORM_RE.sub("", key.lower())
+    if norm in {"nextpagetoken", "pagetoken", "paginationtoken"} or norm.endswith(("tokens", "tokencount")) or norm.startswith("tokens"):
+        return False
+    return norm in _SENSITIVE_KEY_EXACT or bool(_SENSITIVE_SUFFIX_RE.search(norm))
+
+
+def reset_tool_concurrency_limiter() -> None:
+    """清空进程内工具并发限流器缓存（供测试隔离调用）。"""
+    _TOOL_CONCURRENCY_LIMITER.reset()
+
+
+def redact_sensitive_value(value: Any, *, secrets: Sequence[str | None] = (), _depth: int = 0) -> Any:
+    if _depth > 48:
+        raise ValueError("脱敏嵌套深度超限")
+    clean_secrets = tuple(sorted({s for s in secrets if isinstance(s, str) and len(s) >= 4}, key=len, reverse=True)) if _depth == 0 else secrets
+    if isinstance(value, str):
+        out = value
+        for secret in clean_secrets:
+            if secret and secret in out:
+                out = out.replace(secret, DEFAULT_REDACT_PLACEHOLDER)
+        return out
+    if isinstance(value, Mapping):
+        return {
+            str(k): DEFAULT_REDACT_PLACEHOLDER if is_sensitive_key(str(k)) else redact_sensitive_value(v, secrets=clean_secrets, _depth=_depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [redact_sensitive_value(item, secrets=clean_secrets, _depth=_depth + 1) for item in value]
+    return value
 
 
 MAX_PUBLIC_TOOL_PREVIEW_CHARS = 4096
+
+
+def _preview_normalize(value: Any) -> Any:
+    if isinstance(value, BinaryContent):
+        return {
+            "type": "binary",
+            "media_type": value.media_type,
+            "byte_size": len(value.data),
+        }
+    if isinstance(value, (list, tuple)):
+        return [_preview_normalize(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _preview_normalize(v) for k, v in value.items()}
+    return value
 
 
 def build_tool_event_preview(
@@ -51,47 +95,28 @@ def build_tool_event_preview(
     """将工具入参或输出递归脱敏并截断为有界公开预览文本。"""
     if value is None:
         return None, False
-    if isinstance(value, str):
-        if not value.strip():
+    normalized = _preview_normalize(value)
+    if isinstance(normalized, str):
+        if not normalized.strip():
             return None, False
-        redacted = redact_sensitive_value(value, secrets=secrets)
+        redacted = redact_sensitive_value(normalized, secrets=secrets)
         text = redacted if isinstance(redacted, str) else str(redacted)
-    elif isinstance(value, (dict, list)):
-        if not value:
+    elif isinstance(normalized, (dict, list)):
+        if not normalized:
             return None, False
-        redacted = redact_sensitive_value(value, secrets=secrets)
+        redacted = redact_sensitive_value(normalized, secrets=secrets)
         try:
             text = json.dumps(redacted, ensure_ascii=False, indent=2, default=str)
         except (TypeError, ValueError):
             text = str(redacted)
     else:
-        redacted = redact_sensitive_value(value, secrets=secrets)
+        redacted = redact_sensitive_value(normalized, secrets=secrets)
         text = str(redacted).strip()
     if not text or not text.strip():
         return None, False
     if len(text) > max_chars:
         return text[:max_chars], True
     return text, False
-
-
-def extract_stored_result_artifact_id(raw_content: Any) -> str | None:
-    """从工具返回内容中提取 delivery=stored 的产物 ID。"""
-    payload: Any = None
-    if isinstance(raw_content, dict):
-        payload = raw_content
-    elif isinstance(raw_content, str):
-        stripped = raw_content.lstrip()
-        if stripped.startswith("{") and len(raw_content) <= 64 * 1024:
-            try:
-                payload = json.loads(raw_content)
-            except (ValueError, TypeError):
-                return None
-    if not isinstance(payload, dict) or payload.get("delivery") != "stored":
-        return None
-    artifact_id = payload.get("artifact_id")
-    if isinstance(artifact_id, str) and 1 <= len(artifact_id) <= 36:
-        return artifact_id
-    return None
 
 
 def _short_label(value: Any, limit: int = 48) -> str:
@@ -123,55 +148,55 @@ def summarize_tool_call_activity(
     """基于已脱敏参数生成面向普通用户的简洁中文动作摘要。"""
     args = redacted_args if isinstance(redacted_args, Mapping) else {}
     summary = ""
-    if tool_name == "read_workspace_file":
+    if tool_name in ("read_file", "read_workspace_file"):
         target = _basename_label(args.get("path") or args.get("file_path"))
         summary = f"读取文件 {target}" if target else "读取工作区文件"
-    elif tool_name == "write_workspace_file":
+    elif tool_name in ("write_file", "write_workspace_file"):
         target = _basename_label(args.get("path") or args.get("file_path"))
         summary = f"写入文件 {target}" if target else "写入工作区文件"
-    elif tool_name == "edit_workspace_file":
+    elif tool_name in ("edit_file", "edit_workspace_file"):
         target = _basename_label(args.get("path") or args.get("file_path"))
         summary = f"编辑文件 {target}" if target else "编辑工作区文件"
+    elif tool_name == "list_directory":
+        target = _basename_label(args.get("path"))
+        summary = f"查看目录 {target}" if target else "查看工作区目录"
+    elif tool_name == "create_directory":
+        target = _basename_label(args.get("path"))
+        summary = f"创建目录 {target}" if target else "创建工作区目录"
+    elif tool_name == "file_info":
+        target = _basename_label(args.get("path"))
+        summary = f"查看文件信息 {target}" if target else "查看文件信息"
     elif tool_name == "delete_workspace_file":
         target = _basename_label(args.get("path") or args.get("file_path"))
         summary = f"删除文件 {target}" if target else "删除工作区文件"
     elif tool_name == "move_workspace_file":
         src = _basename_label(args.get("source_path") or args.get("src"), 24)
-        dst = _basename_label(args.get("target_path") or args.get("dst"), 24)
+        dst = _basename_label(args.get("destination_path") or args.get("target_path") or args.get("dst"), 24)
         summary = f"移动文件 {src} → {dst}" if src and dst else "移动工作区文件"
-    elif tool_name == "glob_workspace_files":
+    elif tool_name in ("find_files", "glob_workspace_files"):
         pat = _short_label(args.get("pattern"), 40)
         summary = f"查找文件 {pat}" if pat else "查找工作区文件"
-    elif tool_name == "grep_workspace_files":
+    elif tool_name in ("search_files", "grep_workspace_files"):
         pat = _short_label(args.get("pattern") or args.get("query"), 36)
         summary = f"搜索内容「{pat}」" if pat else "搜索文件内容"
-    elif tool_name == "publish_workspace_file":
-        target = _basename_label(args.get("path") or args.get("file_path"))
-        summary = f"发布交付文件 {target}" if target else "发布交付文件"
-    elif tool_name == "list_session_files":
-        summary = "查看会话文件清单"
-    elif tool_name == "read_session_file":
-        target = _short_label(args.get("filename") or args.get("artifact_id"), 36)
-        summary = f"读取会话文件 {target}" if target else "读取会话文件"
-    elif tool_name == "read_tool_result":
-        summary = "读取完整工具结果"
     elif tool_name == "execute_python":
         summary = "运行 Python 代码"
-    elif tool_name == "execute_bash":
+    elif tool_name in ("run_command", "execute_bash"):
         cmd = args.get("command") or args.get("cmd")
         first_line = _short_label(cmd.splitlines()[0] if isinstance(cmd, str) and cmd.splitlines() else cmd, 40)
         summary = f"执行命令「{first_line}」" if first_line else "执行终端命令"
-    elif tool_name == "load_skill":
-        skill = _short_label(args.get("skill_name") or args.get("name"), 36)
-        summary = f"加载技能「{skill}」" if skill else "加载技能说明"
-    elif tool_name == "search_skills":
-        query = _short_label(args.get("query"), 36)
-        summary = f"检索技能「{query}」" if query else "检索可用技能"
-    elif tool_name == "run_skill_script":
-        script = _basename_label(args.get("script") or args.get("script_name") or args.get("path"), 36)
-        summary = f"运行技能脚本 {script}" if script else "运行技能脚本"
-    elif tool_name == "tool_search":
-        query = _short_label(args.get("query"), 36)
+    elif tool_name == "load_capability":
+        skill = _short_label(args.get("id") or args.get("capability_id") or args.get("name"), 36)
+        summary = f"加载技能「{skill}」" if skill else "加载扩展能力"
+    elif tool_name == "read_skill_file":
+        skill = _short_label(args.get("skill"), 24)
+        path = _basename_label(args.get("path"), 24)
+        summary = f"读取技能文件 {skill}/{path}" if skill and path else "读取技能参考文件"
+    elif tool_name == "search_tools":
+        raw_query = args.get("query")
+        if not raw_query and isinstance(args.get("queries"), list):
+            raw_query = " ".join(str(q) for q in args["queries"] if isinstance(q, str) and q.strip())
+        query = _short_label(raw_query, 36)
         summary = f"检索可用工具「{query}」" if query else "检索可用工具"
     elif tool_name == "delegate_to_agent":
         tasks = args.get("tasks")
@@ -192,12 +217,7 @@ def summarize_tool_call_activity(
         summary = f"向子代理补充：{msg}" if msg else "向子代理补充指令"
     elif tool_name == "cancel_subagent":
         summary = "停止子代理任务"
-    elif tool_name == "read_delivery":
-        summary = "读取子代理完整交付"
-    elif tool_name == "discover_agents":
-        query = _short_label(args.get("query"), 36)
-        summary = f"检索专职智能体「{query}」" if query else "检索专职智能体"
-    elif tool_name in ("ask_user", "ask_user_question"):
+    elif tool_name == "ask_user_question":
         summary = "向用户发起确认提问"
     else:
         base = (display_name or tool_name or "调用工具").strip()
@@ -225,32 +245,61 @@ def effective_tool_timeout(
         return min(agent_timeout, timeout_cap(active))
     if kind == ToolKind.MCP:
         return min(agent_timeout, active.mcp.call_timeout_seconds)
-    if kind == ToolKind.SCRIPT:
-        return min(agent_timeout, active.script_sandbox.execution_timeout_seconds)
     return agent_timeout
 
 
 MAX_ARGUMENT_ISSUES = 8
 
 
-class RemoteToolError(ToolException):
+class RemoteToolError(ModelRetry):
     def __init__(self, message: str = "", *, failure_code: RunCallFailure | None = None) -> None:
         super().__init__(message)
         self.failure_code = failure_code
 
 
-class RemoteCallTimeoutError(ToolException):
+class RemoteCallTimeoutError(ModelRetry):
     def __init__(self, message: str = "", *, failure_code: RunCallFailure = RunCallFailure.TIMEOUT) -> None:
         super().__init__(message)
         self.failure_code = failure_code
 
 
-class ScriptInputToolError(ToolException):
-    pass
+class ScriptInputToolError(ModelRetry):
+    def __init__(self, message: str = "", *, failure_code: RunCallFailure | None = None) -> None:
+        super().__init__(message)
+        self.failure_code = failure_code
 
 
-class ToolArgumentsError(ToolException):
-    pass
+class ToolArgumentsError(ModelRetry):
+    def __init__(self, message: str = "", *, failure_code: RunCallFailure | None = None) -> None:
+        super().__init__(message)
+        self.failure_code = failure_code
+
+
+def format_pydantic_validation_error(exc: PydanticValidationError) -> ToolArgumentsError:
+    raw_errors = exc.errors()
+    issues = []
+    for err in raw_errors[:MAX_ARGUMENT_ISSUES]:
+        loc = err.get("loc") or ()
+        path = "/" + "/".join(str(part)[:80].replace("~", "~0").replace("/", "~1") for part in loc)[:256]
+        issues.append(
+            {
+                "path": path,
+                "rule": str(err.get("type") or "value_error")[:64],
+                "message": str(err.get("msg") or "")[:256],
+            }
+        )
+    return ToolArgumentsError(
+        json.dumps(
+            {
+                "error": ToolFeedbackFailure.INVALID_ARGUMENTS,
+                "message": "工具尚未执行。请根据工具输入 Schema 补齐或修正参数，使用新的调用 ID 再调用；不要编造缺失的业务数据。",
+                "retryable": True,
+                "issues": issues,
+                "truncated": len(raw_errors) > MAX_ARGUMENT_ISSUES,
+            },
+            ensure_ascii=False,
+        )
+    )
 
 
 def validate_tool_arguments(schema: dict, arguments: dict) -> None:
@@ -259,7 +308,7 @@ def validate_tool_arguments(schema: dict, arguments: dict) -> None:
         return
     issues = []
     for error in errors[:MAX_ARGUMENT_ISSUES]:
-        issue = {
+        issue: dict[str, Any] = {
             "path": "/" + "/".join(str(part)[:80].replace("~", "~0").replace("/", "~1") for part in error.absolute_path)[:256],
             "rule": str(error.validator)[:64],
         }
@@ -278,37 +327,6 @@ def validate_tool_arguments(schema: dict, arguments: dict) -> None:
             ensure_ascii=False,
         ),
     )
-
-
-def format_pydantic_validation_error(error: ValidationError) -> str:
-    """将 Pydantic 入参校验错误转为安全、脱敏、可重试的结构化工具错误载荷（不含原始输入值）。"""
-    raw_errors = error.errors(include_url=False, include_input=False)
-    issues: list[dict[str, str]] = []
-    for item in raw_errors[:MAX_ARGUMENT_ISSUES]:
-        loc = "/".join(str(part)[:80].replace("~", "~0").replace("/", "~1") for part in item.get("loc", ()))
-        issues.append(
-            {
-                "path": f"/{loc}" if loc else "/",
-                "rule": str(item.get("type") or "validation_error")[:64],
-                "message": str(item.get("msg") or "")[:240],
-            }
-        )
-    return json.dumps(
-        {
-            "error": ToolFeedbackFailure.INVALID_ARGUMENTS,
-            "message": "工具参数校验未通过，工具尚未执行。请按以下 issues 与工具输入 Schema 修正参数后重新调用。",
-            "retryable": True,
-            "issues": issues,
-            "truncated": len(raw_errors) > MAX_ARGUMENT_ISSUES,
-        },
-        ensure_ascii=False,
-    )
-
-
-def tool_argument_error_content(error: ToolException) -> str:
-    if not isinstance(error, (ToolArgumentsError, ScriptInputToolError, RemoteToolError, RemoteCallTimeoutError)):
-        raise error
-    return str(error)
 
 
 def is_tool_argument_error(content: object) -> bool:
@@ -343,7 +361,7 @@ class ToolNotSentTimeoutError(ToolNotSentError, TimeoutError):
 
 
 def mark_request_not_sent(error: BaseException) -> None:
-    error._ypoint_request_not_sent = True
+    error._ypoint_request_not_sent = True  # type: ignore[attr-defined]
 
 
 def request_not_sent(error: BaseException) -> bool:
@@ -388,12 +406,12 @@ def tool_exception_failure(error: BaseException) -> RunCallFailure:
         return RunCallFailure.INTERRUPTED
     if isinstance(error, PermissionError):
         return RunCallFailure.PERMISSION_DENIED
-    if isinstance(error, (ToolArgumentsError, ValidationError)):
+    if isinstance(error, ToolArgumentsError):
         return RunCallFailure.INVALID_ARGUMENTS
     if isinstance(error, ScriptInputToolError):
         return RunCallFailure.INPUT_REJECTED
-    if isinstance(error, ToolException):
-        return tool_result_failure(str(error))
+    if isinstance(error, ModelRetry):
+        return tool_result_failure(error.message)
     if isinstance(error, SandboxExecutionError):
         return error.failure_code
     if isinstance(error, SandboxConfigurationError):
@@ -406,13 +424,7 @@ def tool_exception_failure(error: BaseException) -> RunCallFailure:
     if isinstance(error, (httpx.TransportError, ConnectionError)):
         return RunCallFailure.CONNECTION_FAILED
     if isinstance(error, ValueError):
-        known = {
-            "脚本执行失败": RunCallFailure.SCRIPT_FAILED,
-            "脚本必须输出一个 JSON 值": RunCallFailure.INVALID_OUTPUT,
-            "脚本输出超过 64 KiB": RunCallFailure.RESPONSE_LIMIT,
-            "Tool 授权已失效": RunCallFailure.PERMISSION_DENIED,
-        }
-        return known.get(str(error), RunCallFailure.EXECUTION_ERROR)
+        return RunCallFailure.PERMISSION_DENIED if str(error) == "Tool 授权已失效" else RunCallFailure.EXECUTION_ERROR
     return RunCallFailure.EXECUTION_ERROR
 
 
@@ -439,93 +451,19 @@ def record_tool_execution_metric(
         )
 
 
-TOOL_RUNTIME_CONFIG_KEY = "yp_tool_runtime"
-
-
 @dataclass(frozen=True, slots=True)
-class ToolInvocationRuntime:
+class ToolExecutionRuntime:
     tool_call_id: str | None = None
     verified_snapshot: Any = None
     active_run_verified: bool = False
-
-
-def extract_tool_runtime(config: Mapping[str, Any] | None) -> ToolInvocationRuntime:
-    if not isinstance(config, Mapping):
-        return ToolInvocationRuntime()
-    configurable = config.get("configurable")
-    if not isinstance(configurable, Mapping):
-        return ToolInvocationRuntime()
-    runtime = configurable.get(TOOL_RUNTIME_CONFIG_KEY)
-    return runtime if isinstance(runtime, ToolInvocationRuntime) else ToolInvocationRuntime()
 
 
 class ToolCapacityError(ValueError):
     pass
 
 
-async def lock_tool_capacity(db: AsyncSession) -> None:
-    table = ToolExecutionGate.__table__
-    values = {
-        "id": 1,
-        "revision": 0,
-    }
-    dialect = db.bind.dialect.name
-    if dialect == "postgresql":
-        statement = postgres_insert(table).values(**values).on_conflict_do_nothing(index_elements=[table.c.id])
-    elif dialect == "mysql":
-        statement = mysql_insert(table).values(**values).on_duplicate_key_update(revision=table.c.revision)
-    else:
-        statement = sqlite_insert(table).values(**values).on_conflict_do_nothing(index_elements=[table.c.id])
-    await db.execute(statement)
-    await db.execute(update(ToolExecutionGate).where(ToolExecutionGate.id == 1).values(revision=ToolExecutionGate.revision + 1))
-
-
-async def acquire_tool_slot(
-    db: AsyncSession,
-    owner_id: int,
-    run_id: str | None,
-    kind: ToolLeaseKind,
-    timeout_seconds: int,
-    *,
-    settings: RunRuntimeSettings | None = None,
-) -> str:
-    await lock_tool_capacity(db)
-    now = shanghai_now(naive=True)
-    await db.execute(delete(ToolExecutionLease).where(ToolExecutionLease.expires_at <= now))
-    active = settings or RunRuntimeSettings()
-    limits = [(None, active.tool_call_global_limit), (ToolExecutionLease.owner_id == owner_id, active.tool_call_user_limit)]
-    if run_id is not None:
-        limits.append((ToolExecutionLease.run_id == run_id, active.tool_call_run_limit))
-    for condition, limit in limits:
-        query = select(ToolExecutionLease.id).where(ToolExecutionLease.kind == kind)
-        if condition is not None:
-            query = query.where(condition)
-        if len((await db.scalars(query.limit(limit).with_for_update())).all()) >= limit:
-            raise ToolCapacityError("工具资源并发已满，请稍后重试")
-    token = str(uuid4())
-    db.add(
-        ToolExecutionLease(
-            token=token,
-            kind=kind,
-            owner_id=owner_id,
-            run_id=run_id,
-            expires_at=now + timedelta(seconds=timeout_seconds + 30),
-            is_deleted=0,
-            status=1,
-        ),
-    )
-    await db.flush()
-    return token
-
-
-async def release_tool_slot(sessions: async_sessionmaker[AsyncSession], token: str) -> None:
-    async with sessions.begin() as db:
-        await db.execute(delete(ToolExecutionLease).where(ToolExecutionLease.token == token))
-
-
 @asynccontextmanager
 async def tool_execution_slot(
-    sessions: async_sessionmaker[AsyncSession],
     owner_id: int,
     run_id: str | None,
     kind: ToolLeaseKind,
@@ -533,23 +471,35 @@ async def tool_execution_slot(
     *,
     settings: RunRuntimeSettings | None = None,
 ):
+    """基于共享 DistributedConcurrencyLimiter（Redis Lua ZSET + 本地 Semaphore）的三级工具并发准入。"""
+    active = settings or RunRuntimeSettings()
     started = perf_counter()
     channel = "run" if run_id is not None else "api"
+    buckets: list[tuple[str, int]] = [
+        (f"yp:tool_slot:{kind}:global", active.tool_call_global_limit),
+        (f"yp:tool_slot:{kind}:user:{owner_id}", active.tool_call_user_limit),
+    ]
+    if run_id is not None:
+        buckets.append((f"yp:tool_slot:{kind}:run:{run_id}", active.tool_call_run_limit))
     try:
-        async with sessions.begin() as db:
-            token = await acquire_tool_slot(db, owner_id, run_id, kind, timeout_seconds, settings=settings)
-    except ToolCapacityError:
-        logger.info("tool_admission kind={} channel={} outcome=capacity_rejected elapsed_ms={}", kind, channel, round((perf_counter() - started) * 1000))
-        raise
-    try:
-        logger.info("tool_admission kind={} channel={} outcome=accepted elapsed_ms={}", kind, channel, round((perf_counter() - started) * 1000))
-        yield token
-    finally:
-        task = asyncio.create_task(release_tool_slot(sessions, token))
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await task
-            raise
-        except Exception as exc:
-            logger.error("工具资源租约释放失败：{}", type(exc).__name__)
+        async with _TOOL_CONCURRENCY_LIMITER.slots(
+            buckets,
+            wait_timeout_seconds=0.0,
+            lease_ttl_seconds=float(timeout_seconds) + 30.0,
+            redis_enabled=active.redis_enabled,
+        ) as lease:
+            logger.info(
+                "tool_admission kind={} channel={} outcome=accepted elapsed_ms={}",
+                kind,
+                channel,
+                round((perf_counter() - started) * 1000),
+            )
+            yield lease.token if lease is not None else ""
+    except ConcurrencyLimitExceeded:
+        logger.info(
+            "tool_admission kind={} channel={} outcome=capacity_rejected elapsed_ms={}",
+            kind,
+            channel,
+            round((perf_counter() - started) * 1000),
+        )
+        raise ToolCapacityError("工具资源并发已满，请稍后重试") from None

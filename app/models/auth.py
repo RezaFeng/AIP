@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Index, Integer, String
+from sqlalchemy import Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.common import UserRole
@@ -24,18 +24,6 @@ class Admin(CustomBaseModel):
     nickname: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="昵称")
     phone: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="手机号")
     mail: Mapped[str | None] = mapped_column(String(256), nullable=True, comment="邮箱")
-    code: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="用户编号")
-    seat: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="座位编号")
-    department: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="部门")
-    position: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="职位")
-    superior: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="上级")
-    login_type: Mapped[str | None] = mapped_column(String(64), nullable=True, default="single", comment="登录类型:single;many")
-    is_tourist: Mapped[int] = mapped_column(Integer, default=1, nullable=False, comment="0-游客账户;1-非游客账户")
-    creator: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="创建人")
-    creator_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="创建人id")
-    modifier: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="更新人")
-    modifier_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="更新人id")
-    remark: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="备注")
     role: Mapped[str] = mapped_column(String(16), default=UserRole.USER, nullable=False, comment="用户角色：admin 管理员，user 普通用户")
     token_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False, comment="令牌版本")
     version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False, comment="并发乐观锁版本号")

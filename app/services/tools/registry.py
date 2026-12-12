@@ -1,57 +1,57 @@
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 import re
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from langchain_core.tools import BaseTool
+from pydantic import BaseModel, ValidationError as PydanticValidationError
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import BinaryContent, ToolReturn, ToolReturnPart
+from pydantic_ai.tools import RunContext, Tool
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.model import ModelCapability
-from app.core.enums.run import RunCallKind, RunState
+from app.core.enums.run import InterruptKind, RunCallKind, RunState
 from app.core.enums.skill import SkillActivityPhase
 from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
-from app.core.settings import AppSettings
+from app.core.settings import AppSettings, McpSettings
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
-from app.services.agents.access import can_access_run_agent
+from app.services.agents.service import can_access_run_agent
 from app.services.providers.availability import effective_capabilities
 from app.services.sandbox.sessions import SandboxSessionManager
-
-LEGACY_RESERVED_TOOL_NAMES = frozenset(
-    {"ls", "read_file", "write_file", "edit_file", "glob", "grep", "execute", "task", "write_todos"}
+from app.services.tools.execution import (
+    ToolExecutionRuntime,
+    format_pydantic_validation_error,
 )
-RESERVED_TOOL_NAMES = LEGACY_RESERVED_TOOL_NAMES | {"tool_search"}
-TOOL_SPEC_METADATA_KEY = "y_point_tool_spec"
-MAX_LOADED_DEFERRED_TOOLS = 20
+
+RESERVED_TOOL_NAMES = frozenset({"search_tools"})
+
+ToolContent = str | Sequence[str | BinaryContent]
+ToolExecutionOutput = str | Sequence[str | BinaryContent] | ToolReturn[Any]
+
+_ACTIVE_TOOL_CONTEXT: ContextVar["ToolContext | None"] = ContextVar("_ypoint_active_tool_context", default=None)
+
+
+def active_tool_context() -> "ToolContext | None":
+    return _ACTIVE_TOOL_CONTEXT.get()
+
+
+@contextmanager
+def bind_tool_context(ctx: "ToolContext") -> Iterator[None]:
+    token = _ACTIVE_TOOL_CONTEXT.set(ctx)
+    try:
+        yield
+    finally:
+        _ACTIVE_TOOL_CONTEXT.reset(token)
 
 
 def supports_tools(model: ModelCatalog | None) -> bool:
     return model is not None and ModelCapability.TOOLS in effective_capabilities(model)
-
-
-def merge_deferred_tool_selection(previous: dict | None, current: dict | None) -> dict:
-    if not isinstance(current, dict) or not isinstance(current.get("run_id"), str):
-        return previous if isinstance(previous, dict) else {}
-    run_id = current["run_id"]
-    incoming = [name for name in current.get("names", []) if isinstance(name, str)]
-    if isinstance(previous, dict) and previous.get("run_id") == run_id:
-        combined = [name for name in previous.get("names", []) if isinstance(name, str) and name not in incoming]
-        combined.extend(dict.fromkeys(incoming))
-    else:
-        combined = list(dict.fromkeys(incoming))
-    return {
-        "run_id": run_id,
-        "names": combined[-MAX_LOADED_DEFERRED_TOOLS:],
-    }
-
-
-def selected_deferred_tools(state: Mapping[str, Any], run_id: str) -> frozenset[str]:
-    selection = state.get("deferred_tool_selection") or {}
-    if selection.get("run_id") != run_id:
-        return frozenset()
-    return frozenset(name for name in selection.get("names", []) if isinstance(name, str))
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,20 +62,6 @@ class ToolCatalogEntry:
     tier: Literal["system", "capability"]
     capability_key: str | None = None
     prompt_group: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class InvocationAuditTarget:
-    tool_id: int | None = None
-    tool_version: int | None = None
-    mcp_connection_id: int | None = None
-    mcp_tool_name: str | None = None
-
-    @property
-    def is_valid(self) -> bool:
-        return (self.tool_id is not None and self.tool_version is not None) or (
-            self.mcp_connection_id is not None and self.mcp_tool_name is not None
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,9 +83,17 @@ class ToolContext:
     sandbox_manager: SandboxSessionManager | None = None
     active_call_id: str | None = None
     supports_vision: bool | None = None
+    runtime: ToolExecutionRuntime = field(default_factory=ToolExecutionRuntime)
 
     def with_call_id(self, call_id: str | None) -> "ToolContext":
         return replace(self, active_call_id=call_id)
+
+    def with_runtime(self, runtime: ToolExecutionRuntime) -> "ToolContext":
+        return replace(
+            self,
+            runtime=runtime,
+            active_call_id=runtime.tool_call_id if runtime.tool_call_id is not None else self.active_call_id,
+        )
 
     def require_sandbox_manager(self) -> SandboxSessionManager:
         if self.sandbox_manager is None:
@@ -155,9 +149,7 @@ class ToolCallAuthResult:
     display_name: str | None = None
     skill_phase: SkillActivityPhase | None = None
     call_timeout: int | None = None
-    record_invocation: bool = False
-    audit_target: InvocationAuditTarget | None = None
-    invocation_effect: ToolEffect = ToolEffect.READ
+    effect: ToolEffect = ToolEffect.READ
     verified_snapshot: Any = None
 
 
@@ -169,15 +161,17 @@ class ControlStateContext:
     tool_specs: Mapping[str, "ToolSpec"] = field(default_factory=dict)
 
 
+ToolHandler = Callable[[ToolContext, dict[str, Any]], Awaitable[ToolExecutionOutput]]
 ToolCallAuthorizer = Callable[
     [AsyncSession, AgentRun, str, str, str, frozenset[str] | set[str], frozenset[str] | set[str]],
     Awaitable[ToolCallAuthResult],
 ]
-ToolResultHook = Callable[[AsyncSession, ToolContext | None, str, Any], Awaitable[None]]
+ToolResultHook = Callable[[AsyncSession, ToolContext | None, str, ToolReturnPart], Awaitable[None]]
 ControlStateExtractor = Callable[
-    [ControlStateContext, Any, Mapping[str, Any]],
+    [ControlStateContext, ToolReturn[Any] | ToolReturnPart, Mapping[str, Any]],
     dict[str, Any],
 ]
+DeferredResumeFormatter = Callable[[Mapping[str, Any], Mapping[str, Any]], str]
 
 
 @runtime_checkable
@@ -191,13 +185,83 @@ class ToolSourceContext:
     model: ModelCatalog | None = None
     sandbox_manager: SandboxSessionManager | None = None
     settings: AppSettings = field(default_factory=AppSettings)
-    run_tools: Sequence[Any] | None = None
+
+
+def make_native_tool(
+    *,
+    name: str,
+    description: str,
+    handler: ToolHandler,
+    args_model: type[BaseModel] | None = None,
+    parameters_json_schema: dict[str, Any] | None = None,
+    strict: bool | None = None,
+    sequential: bool = False,
+    requires_approval: bool = False,
+    defer_loading: bool = False,
+    timeout: float | None = None,
+    metadata: dict[str, Any] | None = None,
+    base_context: ToolContext | None = None,
+) -> Tool[Any]:
+    if parameters_json_schema is not None:
+        schema = dict(parameters_json_schema)
+    elif args_model is not None:
+        schema = dict(args_model.model_json_schema())
+        schema.pop("title", None)
+    else:
+        schema = {"type": "object", "properties": {}}
+
+    async def _invoke(run_ctx: RunContext[Any], **kwargs: Any) -> ToolExecutionOutput:
+        effective_ctx = active_tool_context()
+        if effective_ctx is None:
+            deps = getattr(run_ctx, "deps", None)
+            if isinstance(deps, ToolContext):
+                effective_ctx = deps
+            elif isinstance(getattr(deps, "tool_context", None), ToolContext):
+                effective_ctx = deps.tool_context
+            elif base_context is not None:
+                effective_ctx = base_context
+                call_id = getattr(run_ctx, "tool_call_id", None)
+                if effective_ctx.active_call_id is None and isinstance(call_id, str) and call_id:
+                    effective_ctx = effective_ctx.with_call_id(call_id)
+            else:
+                raise RuntimeError(f"工具 {name} 缺少 ToolContext 依赖注入")
+        if base_context is not None:
+            if effective_ctx.sandbox_manager is None and base_context.sandbox_manager is not None:
+                effective_ctx = replace(effective_ctx, sandbox_manager=base_context.sandbox_manager)
+            if effective_ctx.supports_vision is None and base_context.supports_vision is not None:
+                effective_ctx = replace(effective_ctx, supports_vision=base_context.supports_vision)
+        if args_model is not None:
+            try:
+                validated = args_model.model_validate(kwargs)
+            except PydanticValidationError as exc:
+                raise format_pydantic_validation_error(exc) from None
+            parsed_args = {field_name: getattr(validated, field_name) for field_name in type(validated).model_fields}
+        else:
+            parsed_args = dict(kwargs)
+        return await handler(effective_ctx, parsed_args)
+
+    tool = Tool.from_schema(
+        _invoke,
+        name=name,
+        description=description,
+        json_schema=schema,
+        takes_ctx=True,
+        sequential=sequential,
+    )
+    return replace(
+        tool,
+        strict=strict,
+        requires_approval=requires_approval,
+        defer_loading=defer_loading,
+        timeout=timeout,
+        metadata=dict(metadata) if metadata is not None else None,
+    )
 
 
 @dataclass(frozen=True)
 class ToolSpec:
     name: str
-    factory: Callable[[ToolContext], BaseTool]
+    factory: Callable[[ToolContext], Tool[Any]] | None
     enabled: Callable[[AgentRun], bool]
     requires_approval: bool
     effect: ToolEffect
@@ -211,7 +275,6 @@ class ToolSpec:
     defer_schema: bool = False
     tool_id: int | None = None
     tool_kind: ToolKind | None = None
-    record_invocation: bool = False
     policy_verified: bool = False
     require_active_on_resolve: bool = True
     is_available: Callable[[AsyncSession, AgentRun], Awaitable[bool]] | None = None
@@ -229,14 +292,17 @@ class ToolSpec:
 
 @dataclass(frozen=True, slots=True)
 class ResolvedToolset:
-    tools: list[BaseTool] = field(default_factory=list)
+    toolset: FunctionToolset[Any] = field(default_factory=FunctionToolset)
+    extra_toolsets: tuple[AbstractToolset[Any], ...] = ()
+    capabilities: tuple[AbstractCapability[Any], ...] = ()
+    tools: list[Tool[Any]] = field(default_factory=list)
     tool_specs: dict[str, ToolSpec] = field(default_factory=dict)
     interrupt_on: dict[str, bool] = field(default_factory=dict)
-    deferred_tools: dict[str, BaseTool] = field(default_factory=dict)
+    deferred_tool_names: frozenset[str] = frozenset()
     aliases: dict[str, str] = field(default_factory=dict)
 
 
-ToolResolver = Callable[[AsyncSession, AgentRun], Awaitable[ResolvedToolset | tuple[list[BaseTool], dict[str, bool]]]]
+ToolResolver = Callable[[AsyncSession, AgentRun], Awaitable[ResolvedToolset]]
 
 
 class ToolSource(Protocol):
@@ -245,9 +311,65 @@ class ToolSource(Protocol):
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]: ...
 
 
+@runtime_checkable
+class CapabilityToolSource(Protocol):
+    async def capabilities(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[AbstractCapability[Any]]: ...
+
+
+@runtime_checkable
+class ExtraToolsetSource(Protocol):
+    async def extra_toolsets(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        *,
+        context: ToolSourceContext,
+        defer_loading: bool = False,
+    ) -> Sequence[AbstractToolset[Any]]: ...
+
+
+RunToolSnapshotter = Callable[[AsyncSession, str, int, int, McpSettings | None], Awaitable[Any]]
+
 _BUILTIN_TOOL_SOURCES: dict[str, ToolSource] = {}
 _STATIC_CATALOG_ENTRIES: dict[str, ToolCatalogEntry] = {}
 _TOOL_SOURCES: dict[str, ToolSource] = {}
+_DEFERRED_RESUME_FORMATTERS: dict[InterruptKind, DeferredResumeFormatter] = {}
+_RUN_TOOL_SNAPSHOTTERS: dict[str, RunToolSnapshotter] = {}
+
+
+def register_run_tool_snapshotter(name: str, snapshotter: RunToolSnapshotter) -> None:
+    _RUN_TOOL_SNAPSHOTTERS[name] = snapshotter
+
+
+def unregister_run_tool_snapshotter(name: str) -> None:
+    _RUN_TOOL_SNAPSHOTTERS.pop(name, None)
+
+
+async def snapshot_run_tools(
+    db: AsyncSession,
+    run_id: str,
+    agent_id: int,
+    actor_id: int,
+    *,
+    settings: McpSettings | None = None,
+) -> None:
+    for snapshotter in tuple(_RUN_TOOL_SNAPSHOTTERS.values()):
+        await snapshotter(db, run_id, agent_id, actor_id, settings)
+
+
+def register_deferred_resume_formatter(kind: InterruptKind, formatter: DeferredResumeFormatter) -> None:
+    _DEFERRED_RESUME_FORMATTERS[kind] = formatter
+
+
+def format_deferred_resume_result(
+    kind: InterruptKind,
+    payload: Mapping[str, Any],
+    resolution: Mapping[str, Any],
+) -> str:
+    formatter = _DEFERRED_RESUME_FORMATTERS.get(kind)
+    if formatter is None:
+        raise ValueError(f"未注册的延迟工具恢复格式化器：{kind}")
+    return formatter(payload, resolution)
 
 
 def register_builtin_tool_source(name: str, source: ToolSource) -> None:
@@ -314,25 +436,30 @@ def list_builtin_tools() -> list[dict]:
     ]
 
 
+def list_builtin_capabilities() -> list[dict[str, Any]]:
+    return [
+        {
+            "model_name": item["model_name"],
+            "display_name": item.get("display_name"),
+            "description": item["description"],
+            "tier": item.get("tier", "system"),
+            "capability_key": item.get("capability_key"),
+        }
+        for item in list_builtin_tools()
+    ]
+
+
 def reserved_tool_names() -> frozenset[str]:
-    return LEGACY_RESERVED_TOOL_NAMES | {"tool_search"} | frozenset(entry.model_name for entry in iter_catalog_entries())
-
-
-def attach_tool_spec(tool: BaseTool, spec: ToolSpec) -> BaseTool:
-    metadata = dict(tool.metadata or {})
-    metadata[TOOL_SPEC_METADATA_KEY] = spec
-    tool.metadata = metadata
-    return tool
-
-
-def get_tool_spec(tool: BaseTool) -> ToolSpec | None:
-    spec = (getattr(tool, "metadata", None) or {}).get(TOOL_SPEC_METADATA_KEY)
-    return spec if isinstance(spec, ToolSpec) else None
+    return RESERVED_TOOL_NAMES | frozenset(entry.model_name for entry in iter_catalog_entries())
 
 
 class ToolRegistry:
     def __init__(self) -> None:
         self._specs: dict[str, ToolSpec] = {}
+
+    @property
+    def specs(self) -> dict[str, ToolSpec]:
+        return dict(self._specs)
 
     def register(self, spec: ToolSpec) -> None:
         if re.fullmatch(r"[a-z][a-z0-9_]*", spec.name) is None or spec.name in RESERVED_TOOL_NAMES:
@@ -357,12 +484,12 @@ class ToolRegistry:
         settings: AppSettings | None = None,
         sandbox_manager: SandboxSessionManager | None = None,
         model: ModelCatalog | None = None,
-    ) -> tuple[list[BaseTool], dict[str, bool]]:
+    ) -> tuple[list[Tool[Any]], dict[str, bool]]:
         selected = [spec for spec in self._specs.values() if spec.enabled(run)]
         if not selected:
             return [], {}
         resolved_model = model if model is not None else (await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None)
-        supports_vision = resolved_model is not None and ModelCapability.VISION in (resolved_model.verified_capabilities or ())
+        supports_vision = ModelCapability.VISION in effective_capabilities(resolved_model)
         context = ToolContext(
             sessions,
             run.id,
@@ -375,7 +502,24 @@ class ToolRegistry:
         active_required = [spec for spec in selected if spec.require_active_on_resolve]
         if active_required:
             await context.require_active(db, enabled=lambda current: all(spec.enabled(current) for spec in active_required))
-        tools = [attach_tool_spec(spec.factory(context), spec) for spec in selected]
-        if any(tool.name != spec.name for tool, spec in zip(tools, selected, strict=True)):
-            raise ValueError("工具实现名称与注册声明不一致")
+        tools: list[Tool[Any]] = []
+        for spec in selected:
+            if spec.factory is None:
+                continue
+            tool_obj = spec.factory(context)
+            if tool_obj.name != spec.name:
+                raise ValueError("工具实现名称与注册声明不一致")
+            tools.append(
+                replace(
+                    tool_obj,
+                    sequential=spec.control_plane or tool_obj.sequential,
+                    requires_approval=False,
+                    metadata={
+                        **(tool_obj.metadata or {}),
+                        "control_plane": spec.control_plane,
+                        "exclusive_scope": spec.exclusive_scope,
+                        "requires_approval": spec.requires_approval,
+                    },
+                )
+            )
         return tools, {spec.name: True for spec in selected if spec.requires_approval}

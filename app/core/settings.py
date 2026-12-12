@@ -11,35 +11,19 @@ CONTEXT_OVERHEAD_TOKENS = 512
 @dataclass(frozen=True, slots=True)
 class ArtifactStorageSettings:
 
-    storage_dir: str = ".run-private/artifacts"
     retention_days: int = 30
     owner_max_bytes: int = 1024 * 1024 * 1024
     owner_max_files: int = 1000
-    require_malware_scan: bool = False
-    storage_backend: str = "local"
-    s3_bucket: str = ""
+    s3_bucket: str = "y-point"
     s3_prefix: str = "y-point/artifacts/"
-    s3_endpoint_url: str = ""
-    s3_region: str = ""
-    s3_access_key_id: str = ""
-    s3_secret_access_key: str = ""
+    s3_endpoint_url: str = "http://127.0.0.1:9000"
+    s3_region: str = "us-east-1"
+    s3_access_key_id: str = "rustfsadmin"
+    s3_secret_access_key: str = "rustfsadmin"
     upload_max_bytes: int = 20 * 1024 * 1024
     attachment_context_max_bytes: int = 20 * 1024 * 1024
     mcp_result_max_per_run: int = 20
     is_dev: bool = True
-
-
-@dataclass(frozen=True, slots=True)
-class ScriptSandboxSettings:
-
-    image: str = "y-point-script-sandbox:1"
-    storage_dir: str = ".run-private/tool-sandbox"
-    memory_mib: int = 128
-    cpus: float = 1.0
-    execution_timeout_seconds: int = 30
-    test_timeout_seconds: int = 10
-    resource_grace_seconds: int = 300
-    resource_reconcile_seconds: int = 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,7 +33,7 @@ class CodeSandboxSettings:
     service_url: str = ""
     service_api_key: str = ""
     image: str = "y-point-code-sandbox:1"
-    timeout_seconds: int = 60
+    timeout_seconds: int = 300
     memory_mib: int = 512
     cpus: float = 1.0
     max_input_bytes: int = 50 * 1024 * 1024
@@ -57,6 +41,8 @@ class CodeSandboxSettings:
     warm_pool_max_idle: int = 1
     enable_network_deny_policy: bool = True
     storage_dir: str = ".run-private/tool-sandbox"
+    resource_grace_seconds: int = 300
+    resource_reconcile_seconds: int = 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,19 +77,14 @@ class RunRuntimeSettings:
     agent_max_model_timeout_seconds: int = 3600
     agent_default_tool_timeout_seconds: int = 120
     agent_max_tool_timeout_seconds: int = 3600
-    agent_default_max_output_tokens: int = 4096
+    agent_default_max_output_tokens: int | None = None
     model_retry_max_attempts: int = 1
     model_retry_delay_seconds: float = 1.0
     tool_call_global_limit: int = 16
     tool_call_user_limit: int = 4
     tool_call_run_limit: int = 2
-    script_result_max_bytes: int = 64 * 1024
-    script_result_preview_bytes: int = 32768
     session_allow_all: bool = True
     force_tool_approval: bool = False
-    checkpoint_backend: str = "sqlite"
-    checkpoint_postgres_dsn: str = ""
-    checkpoint_sqlite_path: Path = BASE_DIR / ".run-private" / "checkpoints.sqlite"
     max_parallel_subagents: int = 4
 
     @property
@@ -115,17 +96,10 @@ class RunRuntimeSettings:
 class WorkerSettings:
 
     run_concurrency: int = 10
-    eval_concurrency: int = 2
     drain_seconds: int = 60
     lease_seconds: int = 30
     lease_renew_seconds: float = 10.0
     maintenance_lease_seconds: int = 30
-    checkpoint_pool_max_size: int = 0
-
-    def effective_checkpoint_pool_max_size(self) -> int:
-        if self.checkpoint_pool_max_size > 0:
-            return self.checkpoint_pool_max_size
-        return min(max(self.run_concurrency, 4), 20)
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,14 +119,12 @@ class AutomationSettings:
 
 
 @dataclass(frozen=True, slots=True)
-class ObservabilitySettings:
+class TelemetrySettings:
 
-    enabled: bool = True
-    retention_days: int = 90
     otlp_endpoint: str = ""
     otlp_headers: str = ""
-    otlp_service_name: str = "y-point"
-    otlp_timeout_seconds: int = 10
+    service_name: str = "y-point"
+    timeout_seconds: int = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,12 +132,11 @@ class AppSettings:
 
     run: RunRuntimeSettings = field(default_factory=RunRuntimeSettings)
     artifact: ArtifactStorageSettings = field(default_factory=ArtifactStorageSettings)
-    script_sandbox: ScriptSandboxSettings = field(default_factory=ScriptSandboxSettings)
     code_sandbox: CodeSandboxSettings = field(default_factory=CodeSandboxSettings)
     mcp: McpSettings = field(default_factory=McpSettings)
     worker: WorkerSettings = field(default_factory=WorkerSettings)
     automation: AutomationSettings = field(default_factory=AutomationSettings)
-    observability: ObservabilitySettings = field(default_factory=ObservabilitySettings)
+    telemetry: TelemetrySettings = field(default_factory=TelemetrySettings)
 
 
 SKILL_PACKAGE_CACHE_SUBDIR = "packages"

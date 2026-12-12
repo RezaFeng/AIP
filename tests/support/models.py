@@ -1,118 +1,218 @@
 # -*- coding: utf-8 -*-
-"""跨测试复用的脚本化假模型与单轮会话辅助函数。"""
+"""基于原生 Pydantic AI FunctionModel（双通 request/request_stream）与 TestModel 的轻量测试辅助。"""
 
-from typing import Any, ClassVar
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import replace
+import inspect
+import json
+from typing import Any
 
-from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from langchain_core.messages import AIMessage
+from pydantic import BaseModel
+from pydantic_ai import RunContext
+from pydantic_ai.messages import FinishReason, ModelMessage, ModelRequest, ModelResponse, TextPart, ThinkingPart, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.models import ModelRequestParameters, StreamedResponse
+from pydantic_ai.models.function import AgentInfo, DeltaThinkingPart, DeltaToolCall, FunctionModel, StreamFunctionDef
+from pydantic_ai.models.test import TestModel as TestModel
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import Tool
+from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.usage import RequestUsage, RunUsage
 
-from app.models.provider import ModelCatalog, ProviderConnection
-from app.services.harness.engine import execute_text_run
+from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.services.tools.registry import ResolvedToolset, ToolSpec, bind_tool_context, make_native_tool
+
+ReplyHandler = Callable[[list[ModelMessage], ModelSettings | None, ModelRequestParameters], ModelResponse | Awaitable[ModelResponse]]
+ScriptedReply = ModelResponse | BaseException | ReplyHandler
 
 
-def seed_model(
-    db,
-    *,
-    model_id: int = 1,
-    provider_id: int = 1,
-    provider_name: str = "test-provider",
-    external_id: str = "test-model",
-    display_name: str = "测试模型",
-    verified_capabilities: list[str] | tuple[str, ...] = ("text", "tools"),
-    capability_overrides: dict[str, bool] | None = None,
-    context_window: int | None = 32768,
-    creator_id: int = 1,
-    add_provider: bool = True,
-) -> ModelCatalog:
-    """在测试库中快速写入 ProviderConnection + ModelCatalog。"""
-    if add_provider:
-        db.add(
-            ProviderConnection(
-                id=provider_id,
-                name=provider_name,
-                name_key=provider_name.lower(),
-                kind="openai_chat",
-                base_url="http://127.0.0.1:8000/v1",
-                creator_id=creator_id,
-                status=1,
-                is_deleted=0,
+def _resp(parts: list[Any], usage: RequestUsage | None, provider_details: dict[str, Any] | None, finish_reason: FinishReason, model_name: str) -> ModelResponse:
+    details = dict(provider_details) if provider_details is not None else None
+    return ModelResponse(parts=parts, usage=usage or RequestUsage(), model_name=model_name, finish_reason=finish_reason, provider_details=details)
+
+
+def ai_text(
+    text: str, *, thinking: str | None = None, thinking_signature: str | None = None, usage: RequestUsage | None = None,
+    provider_details: dict[str, Any] | None = None, finish_reason: FinishReason = "stop", model_name: str = "scripted-model",
+) -> ModelResponse:
+    parts: list[Any] = [ThinkingPart(content=thinking, signature=thinking_signature)] if thinking is not None else []
+    if text or not parts:
+        parts.append(TextPart(content=text))
+    return _resp(parts, usage, provider_details, finish_reason, model_name)
+
+
+def ai_tool_calls(
+    calls: Sequence[ToolCallPart | Mapping[str, Any]], *, text: str = "", thinking: str | None = None,
+    thinking_signature: str | None = None, usage: RequestUsage | None = None, provider_details: dict[str, Any] | None = None,
+    finish_reason: FinishReason = "tool_call", model_name: str = "scripted-model",
+) -> ModelResponse:
+    parts: list[Any] = [ThinkingPart(content=thinking, signature=thinking_signature)] if thinking is not None else []
+    if text:
+        parts.append(TextPart(content=text))
+    for i, c in enumerate(calls):
+        parts.append(c if isinstance(c, ToolCallPart) else ToolCallPart(str(c["name"]), c.get("args", {}), str(c.get("id", f"call-{i + 1}"))))
+    return _resp(parts, usage, provider_details, finish_reason, model_name)
+
+
+def user_msg(content: str | Sequence[Any], *, instructions: str | None = None, metadata: dict[str, Any] | None = None) -> ModelRequest:
+    return ModelRequest(parts=[UserPromptPart(content=content)], instructions=instructions, metadata=metadata)
+
+
+def extract_user_texts(messages: Sequence[ModelMessage]) -> list[str]:
+    return [
+        p.content if isinstance(p.content, str) else " ".join(str(x) for x in p.content)
+        for m in messages if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, UserPromptPart)
+    ]
+
+
+def extract_tool_returns(messages: Sequence[ModelMessage]) -> list[ToolReturnPart]:
+    return [p for m in messages if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, ToolReturnPart)]
+
+
+def extract_all_text(messages: Sequence[ModelMessage]) -> str:
+    chunks: list[str] = []
+    for msg in messages:
+        if isinstance(msg, ModelRequest):
+            if msg.instructions:
+                chunks.append(msg.instructions)
+            chunks.extend(
+                (p.content if isinstance(p.content, str) else " ".join(str(x) for x in p.content)) if isinstance(p, UserPromptPart) else str(p.content)
+                for p in msg.parts if isinstance(p, (UserPromptPart, ToolReturnPart)) or hasattr(p, "content")
             )
-        )
-    vcaps = list(verified_capabilities)
-    model = ModelCatalog(
-        id=model_id,
-        provider_id=provider_id,
-        external_id=external_id,
-        display_name=display_name,
-        verified_capabilities=vcaps,
-        capability_overrides=dict(capability_overrides or {}),
-        probe_status="verified" if vcaps else "idle",
-        context_window=context_window,
-        creator_id=creator_id,
-        status=1,
-        is_deleted=0,
-    )
-    db.add(model)
-    return model
+        elif isinstance(msg, ModelResponse):
+            chunks.extend(p.content for p in msg.parts if isinstance(p, TextPart))
+    return "\n".join(chunks)
 
 
-class ScriptedChatModel(FakeMessagesListChatModel):
-    """允许 Harness 运行时绑定工具的轻量脚本化模型。"""
+def _response_deltas(resp: ModelResponse) -> list[Any]:
+    def _one(i: int, p: Any) -> Any:
+        if isinstance(p, ThinkingPart):
+            return {i: DeltaThinkingPart(content=p.content, signature=p.signature)}
+        if isinstance(p, TextPart):
+            return p.content
+        args = p.args if isinstance(p.args, str) else json.dumps(p.args or {}, ensure_ascii=False)
+        return {i: DeltaToolCall(name=p.tool_name, json_args=args, tool_call_id=p.tool_call_id)}
+    return [_one(i, p) for i, p in enumerate(resp.parts) if isinstance(p, (ThinkingPart, TextPart, ToolCallPart))] or [""]
 
-    def bind_tools(self, tools, *, tool_choice=None, **kwargs):
-        return self
+
+def _patch_stream_meta(stream: StreamedResponse, meta: ModelResponse) -> None:
+    orig_get = stream.get
+
+    def _get() -> ModelResponse:
+        r = orig_get()
+        r.usage = meta.usage if meta.usage.has_values() else (RequestUsage() if meta.provider_details is None else r.usage)
+        r.provider_details = dict(meta.provider_details) if meta.provider_details is not None else r.provider_details
+        r.finish_reason = meta.finish_reason if meta.finish_reason is not None else r.finish_reason
+        return r
+
+    stream.get = _get  # type: ignore[method-assign]
 
 
-class ResilientScriptedChatModel(FakeMessagesListChatModel):
-    """记录输入消息并可按调用序号注入故障的脚本化模型。"""
+class ScriptedChatModel(FunctionModel):
+    """封装原生 FunctionModel（同时实现 function 与 stream_function），支持脚本队列、观测与故障注入。"""
 
-    seen_messages: list[list[Any]] = []
-    fail_on_call: int | None = None
+    def __init__(
+        self, responses: Sequence[ScriptedReply] = (), *, handler: ReplyHandler | None = None, stream_factory: StreamFunctionDef | None = None,
+        fail_on_call: int | None = None, fail_exc: BaseException | None = None, model_name: str = "scripted-model",
+    ) -> None:
+        self._responses, self._cursor, self._handler, self._stream_factory = list(responses), 0, handler, stream_factory
+        self.fail_on_call, self.fail_exc, self._pending_meta = fail_on_call, fail_exc, None
+        self.seen_messages: list[list[ModelMessage]] = []
+        self.seen_params: list[ModelRequestParameters] = []
+        self.seen_settings: list[ModelSettings | None] = []
+        self.bound_tool_names: list[list[str]] = []
+        super().__init__(function=self._fn, stream_function=self._stream_fn, model_name=model_name)
 
-    def bind_tools(self, tools, *, tool_choice=None, **kwargs):
-        return self
-
-    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+    def _record_call(self, messages: list[ModelMessage], info: AgentInfo) -> None:
         self.seen_messages.append(list(messages))
+        self.seen_settings.append(info.model_settings)
+        self.seen_params.append(info.model_request_parameters)
+        self.bound_tool_names.append([t.name for t in info.function_tools])
+
+    async def _next_response(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
         if self.fail_on_call is not None and len(self.seen_messages) == self.fail_on_call:
-            raise RuntimeError("upstream stream dropped")
-        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+            raise self.fail_exc or RuntimeError("upstream stream dropped")
+        if self._handler is not None:
+            item: Any = self._handler
+        elif self._responses:
+            item, self._cursor = self._responses[min(self._cursor, len(self._responses) - 1)], self._cursor + 1
+        else:
+            return ai_text("")
+        if isinstance(item, BaseException):
+            raise item
+        res = item(messages, model_settings, model_request_parameters) if callable(item) else item
+        return await res if inspect.isawaitable(res) else res
+
+    async def _fn(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        self._record_call(messages, info)
+        return await self._next_response(messages, info.model_settings, info.model_request_parameters)
+
+    async def _stream_fn(self, messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[Any]:
+        self._record_call(messages, info)
+        if self._stream_factory is not None:
+            if self.fail_on_call is not None and len(self.seen_messages) == self.fail_on_call:
+                raise self.fail_exc or RuntimeError("upstream stream dropped")
+            async for item in self._stream_factory(messages, info):
+                yield item
+            return
+        self._pending_meta = await self._next_response(messages, info.model_settings, info.model_request_parameters)
+        for item in _response_deltas(self._pending_meta):
+            yield item
+
+    @asynccontextmanager
+    async def request_stream(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters, run_context: Any = None,
+    ) -> AsyncIterator[StreamedResponse]:
+        self._pending_meta = None
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as stream:
+            if self._pending_meta is not None:
+                _patch_stream_meta(stream, self._pending_meta)
+            yield stream
 
 
-class SessionModel(FakeMessagesListChatModel):
-    """支持 Agent 工具绑定接口并记录消息输入的会话假模型。"""
-
-    seen_inputs: ClassVar[list[str]] = []
-    seen_tool_results: ClassVar[list[str]] = []
-
-    def bind_tools(self, tools, *, tool_choice=None, **kwargs):
-        return self
-
-    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
-        self.seen_inputs.extend(str(message.content) for message in messages if message.type == "human")
-        self.seen_tool_results.extend(str(message.content) for message in messages if message.type == "tool")
-        return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+async def invoke_tool(tool: Tool[Any], ctx: Any, args: Mapping[str, Any] | None = None) -> Any:
+    run_ctx = RunContext(deps=ctx, model=TestModel(), usage=RunUsage(), tool_call_id=getattr(ctx, "active_call_id", None))
+    with bind_tool_context(ctx):
+        return await tool.function(run_ctx, **(args or {}))
 
 
-class FailingSessionModel(SessionModel):
-    """模拟模型在写入输入检查点后抛出上游不可用异常。"""
-
-    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
-        raise RuntimeError("model unavailable")
-
-
-async def complete_turn(client, headers, sessions, checkpoint, path, text, model=None, **options) -> str:
-    from tests.support.ag_ui import submit_agent_run
-
-    response = await submit_agent_run(client, path, headers=headers, json=dict(input_text=text))
-    assert response.status_code == 201
-    run_id = response.json()["id"]
-    run = await execute_text_run(
-        sessions,
-        run_id,
-        model or ScriptedChatModel(responses=[AIMessage(content="收到。")]),
-        checkpoint,
-        **options,
+def make_test_tool(
+    name: str, handler: Callable[..., Awaitable[Any]], *, description: str = "测试工具", args_model: type[BaseModel] | None = None,
+    parameters_json_schema: dict[str, Any] | None = None, requires_approval: bool = False, effect: ToolEffect = ToolEffect.READ,
+    recovery: RecoveryPolicy = RecoveryPolicy.SAFE, policy_verified: bool = True, control_plane: bool = False, defer_loading: bool = False,
+) -> Tool[Any]:
+    async def _wrapped(ctx, args: dict[str, Any]):
+        return await (handler(ctx, **args) if "ctx" in inspect.signature(handler).parameters else handler(**args))
+    meta = {"requires_approval": requires_approval, "effect": effect.value, "recovery": recovery.value}
+    meta.update({"policy_verified": policy_verified, "control_plane": control_plane})
+    return make_native_tool(
+        name=name, description=description, handler=_wrapped, args_model=args_model,
+        parameters_json_schema=parameters_json_schema, sequential=control_plane, defer_loading=defer_loading, metadata=meta,
     )
-    assert run.state == "completed", run.failure_code
-    return run_id
+
+
+def resolved_toolset(
+    tools: Sequence[Tool[Any]], *, tool_specs: Mapping[str, ToolSpec] | None = None, interrupt_on: Mapping[str, bool] | None = None,
+    deferred_tools: Sequence[Tool[Any]] | Mapping[str, Tool[Any]] | None = None, aliases: Mapping[str, str] | None = None,
+) -> ResolvedToolset:
+    deferred = list(deferred_tools.values()) if isinstance(deferred_tools, Mapping) else list(deferred_tools or ())
+    all_tools = [replace(t, requires_approval=False) for t in tools] + [replace(t, defer_loading=True, requires_approval=False) for t in deferred]
+    specs = dict(tool_specs or {})
+    for t in all_tools:
+        if t.name not in specs:
+            m = t.metadata if isinstance(t.metadata, Mapping) else {}
+            specs[t.name] = ToolSpec(
+                name=t.name, factory=lambda _ctx, _t=t: _t, enabled=lambda _run: True,
+                requires_approval=bool(m.get("requires_approval") or (interrupt_on and interrupt_on.get(t.name))),
+                effect=ToolEffect(m["effect"]) if "effect" in m else ToolEffect.READ,
+                recovery=RecoveryPolicy(m["recovery"]) if "recovery" in m else RecoveryPolicy.SAFE,
+                policy_verified=bool(m.get("policy_verified", True)), control_plane=bool(m.get("control_plane", False)), defer_schema=bool(t.defer_loading),
+            )
+    final = [replace(t, sequential=specs[t.name].control_plane or t.sequential) for t in all_tools]
+    approval_map = dict(interrupt_on) if interrupt_on is not None else {t.name: True for t in final if specs[t.name].requires_approval}
+    return ResolvedToolset(
+        toolset=FunctionToolset(tools=final, max_retries=100), tools=final, tool_specs=specs,
+        interrupt_on=approval_map, deferred_tool_names=frozenset(t.name for t in final if t.defer_loading), aliases=dict(aliases or {}),
+    )

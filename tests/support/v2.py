@@ -24,8 +24,54 @@ from app import models as _app_models  # noqa: F401
 from app.main import app as fastapi_app
 from app.models.auth import Admin
 from app.models.base import Base
+from app.models.provider import ModelCatalog, ProviderConnection
 from app.services.agents.service import ensure_system_default_agent
-from tests.support.models import seed_model
+
+
+def seed_model(
+    db,
+    *,
+    model_id: int = 1,
+    provider_id: int = 1,
+    provider_name: str = "test-provider",
+    external_id: str = "test-model",
+    display_name: str = "测试模型",
+    verified_capabilities: Sequence[str] = ("text", "tools"),
+    capability_overrides: dict[str, bool] | None = None,
+    context_window: int | None = 32768,
+    creator_id: int = 1,
+    add_provider: bool = True,
+) -> ModelCatalog:
+    """在测试库中快速写入 ProviderConnection + ModelCatalog。"""
+    if add_provider:
+        db.add(
+            ProviderConnection(
+                id=provider_id,
+                name=provider_name,
+                name_key=provider_name.lower(),
+                kind="openai_chat",
+                base_url="http://127.0.0.1:8000/v1",
+                creator_id=creator_id,
+                status=1,
+                is_deleted=0,
+            )
+        )
+    vcaps = list(verified_capabilities)
+    model = ModelCatalog(
+        id=model_id,
+        provider_id=provider_id,
+        external_id=external_id,
+        display_name=display_name,
+        verified_capabilities=vcaps,
+        capability_overrides=dict(capability_overrides or {}),
+        probe_status="verified" if vcaps else "idle",
+        context_window=context_window,
+        creator_id=creator_id,
+        status=1,
+        is_deleted=0,
+    )
+    db.add(model)
+    return model
 
 _TEMPLATE_DB_PATH: Path | None = None
 
@@ -107,22 +153,15 @@ async def v2_test_env(
     seed: Callable[[AsyncSession], Awaitable[None] | None] | None = None,
     login_users: bool = True,
     monkeypatch: pytest.MonkeyPatch | None = None,
-    local_artifacts: bool = False,
     sandbox_storage: bool = False,
 ) -> AsyncIterator[V2TestEnv]:
     """构建隔离 SQLite、ASGI 客户端与测试用户的公共 API v2 测试环境。"""
-    if local_artifacts or sandbox_storage:
-        assert monkeypatch is not None, "启用 local_artifacts 或 sandbox_storage 时必须传入 monkeypatch"
+    if sandbox_storage:
+        assert monkeypatch is not None, "启用 sandbox_storage 时必须传入 monkeypatch"
         cfg = get_config()
-        if local_artifacts:
-            storage_dir = tmp_path / "artifacts-store"
-            storage_dir.mkdir(mode=0o700, exist_ok=True)
-            monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_DIR", str(storage_dir))
-            monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_BACKEND", "local")
-        if sandbox_storage:
-            sandbox_dir = tmp_path / "sandbox-store"
-            sandbox_dir.mkdir(mode=0o700, exist_ok=True)
-            monkeypatch.setattr(cfg, "SCRIPT_SANDBOX_STORAGE_DIR", str(sandbox_dir))
+        sandbox_dir = tmp_path / "sandbox-store"
+        sandbox_dir.mkdir(mode=0o700, exist_ok=True)
+        monkeypatch.setattr(cfg, "SANDBOX_STORAGE_DIR", str(sandbox_dir))
 
     engine = create_test_sqlite_engine(tmp_path / db_name)
     sessions = async_sessionmaker(engine, expire_on_commit=False)

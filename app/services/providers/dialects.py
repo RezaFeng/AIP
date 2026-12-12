@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""极薄协议方言配置、流式思考解析器、超窗指纹与统一异常体系（纯逻辑，零 DB 依赖）。"""
+"""极薄协议方言配置、历史思考剥离、超窗指纹与统一异常体系（纯逻辑，零 DB 依赖）。"""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -7,8 +7,17 @@ import ipaddress
 from typing import Any
 
 import httpx
-from langchain_core.exceptions import ContextOverflowError
-from langchain_core.messages import AIMessage, BaseMessage
+from pydantic_ai.exceptions import ModelContextWindowExceededError
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    PartDeltaEvent,
+    PartStartEvent,
+    ThinkingPart,
+    ThinkingPartDelta,
+    UserPromptPart,
+)
 
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelKind, ModelThinkingMode
@@ -59,7 +68,7 @@ class ProviderTimeoutError(TimeoutError, ProviderError):
         self.phase = phase
 
 
-class ProviderContextOverflowError(ContextOverflowError, ProviderError):
+class ProviderContextOverflowError(ProviderError):
     """明确识别的上下文长度超限异常。"""
 
 
@@ -134,154 +143,43 @@ def build_thinking_payload(dialect: DialectProfile, thinking_mode: str | None) -
     return {}
 
 
-class StreamingThinkParser:
-    """零多余缓冲的流式 <think>...</think> 状态机，支持跨 chunk 标签拆分与显式 initial_in_think 预填模式。"""
-
-    def __init__(
-        self,
-        open_tag: str = "<think>",
-        close_tag: str = "</think>",
-        *,
-        initial_in_think: bool = False,
-    ) -> None:
-        self._open_tag = open_tag
-        self._close_tag = close_tag
-        self._in_think = initial_in_think
-        self._pending = ""
-
-    @staticmethod
-    def _partial_suffix_len(text: str, tag: str) -> int:
-        max_check = min(len(text), len(tag) - 1)
-        for length in range(max_check, 0, -1):
-            if text.endswith(tag[:length]):
-                return length
-        return 0
-
-    def feed(self, chunk: str) -> tuple[str, str]:
-        """输入增量文本，返回 (content_delta, reasoning_delta)。"""
-        if not chunk:
-            return "", ""
-        buf = self._pending + chunk
-        self._pending = ""
-        content_parts: list[str] = []
-        reasoning_parts: list[str] = []
-
-        while buf:
-            if self._in_think:
-                idx = buf.find(self._close_tag)
-                if idx != -1:
-                    prefix = buf[:idx]
-                    if prefix:
-                        reasoning_parts.append(prefix)
-                    buf = buf[idx + len(self._close_tag) :]
-                    self._in_think = False
-                    continue
-                partial = self._partial_suffix_len(buf, self._close_tag)
-                emit = buf[:-partial] if partial > 0 else buf
-                if partial > 0:
-                    self._pending = buf[-partial:]
-                if emit:
-                    reasoning_parts.append(emit)
-                break
-
-            open_idx = buf.find(self._open_tag)
-            if open_idx != -1:
-                prefix = buf[:open_idx]
-                if prefix:
-                    content_parts.append(prefix)
-                buf = buf[open_idx + len(self._open_tag) :]
-                self._in_think = True
-                continue
-
-            partial = self._partial_suffix_len(buf, self._open_tag)
-            emit = buf[:-partial] if partial > 0 else buf
-            if partial > 0:
-                self._pending = buf[-partial:]
-            if emit:
-                content_parts.append(emit)
-            break
-
-        return "".join(content_parts), "".join(reasoning_parts)
-
-    def flush(self) -> tuple[str, str]:
-        """流结束时冲出残留的未匹配前缀。"""
-        if not self._pending:
-            return "", ""
-        rem = self._pending
-        self._pending = ""
-        return ("", rem) if self._in_think else (rem, "")
-
-
-def split_inline_think_tags(
-    text: str,
-    *,
-    open_tag: str = "<think>",
-    close_tag: str = "</think>",
-) -> tuple[str, str]:
-    """非流式拆分内联 <think> 块（含仅含 </think> 的预填思考模板），返回 (clean_content, reasoning_text)。"""
-    if not text:
-        return text, ""
-    open_idx = text.find(open_tag) if open_tag in text else -1
-    close_idx = text.find(close_tag) if close_tag in text else -1
-    if open_idx == -1 and close_idx == -1:
-        return text, ""
-    initial_in_think = close_idx != -1 and (open_idx == -1 or close_idx < open_idx)
-    parser = StreamingThinkParser(open_tag=open_tag, close_tag=close_tag, initial_in_think=initial_in_think)
-    c1, r1 = parser.feed(text)
-    c2, r2 = parser.flush()
-    return (c1 + c2).lstrip("\n"), (r1 + r2).strip()
-
-
-def apply_reasoning_history_policy(
-    messages: Sequence[dict[str, Any]],
-    policy: str = "keep_in_turn_strip_cross_turn",
-) -> list[dict[str, Any]]:
-    """处理历史消息中的 reasoning_content：轮内工具轨迹保留，跨用户轮自动剥离。"""
-    if not messages:
-        return []
+def strip_thinking_for_policy(messages: Sequence[ModelMessage], policy: str) -> list[ModelMessage]:
+    """按方言策略剥离历史思考段：默认保留当前用户轮内推理，跨轮自动清除。"""
+    if policy not in {"keep_in_turn_strip_cross_turn", "strip_all"}:
+        return list(messages)
     last_user_idx = -1
-    for idx in range(len(messages) - 1, -1, -1):
-        if messages[idx].get("role") == "user":
-            last_user_idx = idx
-            break
-    cleaned: list[dict[str, Any]] = []
-    for idx, msg in enumerate(messages):
-        if "reasoning_content" not in msg:
-            cleaned.append(msg)
-            continue
-        keep = policy == "keep_in_turn_strip_cross_turn" and last_user_idx >= 0 and idx > last_user_idx
-        if keep:
-            cleaned.append(msg)
-        else:
-            copied = dict(msg)
-            copied.pop("reasoning_content", None)
-            cleaned.append(copied)
-    return cleaned
-
-
-def public_reasoning_text(message: BaseMessage | AIMessage) -> str:
-    """从 AIMessage / AIMessageChunk 中统一提取公开推理文本。"""
-    kwargs = getattr(message, "additional_kwargs", None) or {}
-    for key in ("reasoning_content", "reasoning"):
-        value = kwargs.get(key)
-        if isinstance(value, str) and value:
-            return value
-    content = getattr(message, "content", None)
-    if isinstance(content, list):
-        thinking = "".join(
-            block["thinking"]
-            for block in content
-            if isinstance(block, dict) and block.get("type") == "thinking" and isinstance(block.get("thinking"), str)
-        )
-        if thinking:
-            return thinking
-    blocks = getattr(message, "content_blocks", None) or ()
-    parts = [
-        block["reasoning"]
-        for block in blocks
-        if isinstance(block, dict) and block.get("type") == "reasoning" and isinstance(block.get("reasoning"), str)
+    if policy == "keep_in_turn_strip_cross_turn":
+        for idx in range(len(messages) - 1, -1, -1):
+            if isinstance(messages[idx], ModelRequest) and any(isinstance(p, UserPromptPart) for p in messages[idx].parts):
+                last_user_idx = idx
+                break
+    return [
+        replace(msg, parts=[p for p in msg.parts if not isinstance(p, ThinkingPart)])
+        if isinstance(msg, ModelResponse)
+        and (policy == "strip_all" or last_user_idx < 0 or idx < last_user_idx)
+        and any(isinstance(p, ThinkingPart) for p in msg.parts)
+        else msg
+        for idx, msg in enumerate(messages)
     ]
-    return "".join(parts)
+
+
+def public_reasoning_text(
+    obj: ModelResponse | ThinkingPart | ThinkingPartDelta | PartStartEvent | PartDeltaEvent | Any,
+) -> str:
+    """从 Pydantic AI ModelResponse、ThinkingPart 或流式事件中统一提取公开推理文本。"""
+    if obj is None:
+        return ""
+    if isinstance(obj, ThinkingPart):
+        return obj.content or ""
+    if isinstance(obj, ThinkingPartDelta):
+        return obj.content_delta or ""
+    if isinstance(obj, PartStartEvent):
+        return obj.part.content or "" if isinstance(obj.part, ThinkingPart) else ""
+    if isinstance(obj, PartDeltaEvent):
+        return obj.delta.content_delta or "" if isinstance(obj.delta, ThinkingPartDelta) else ""
+    if isinstance(obj, ModelResponse):
+        return "".join(part.content for part in obj.parts if isinstance(part, ThinkingPart) and part.content)
+    return ""
 
 
 def _body_indicates_context_overflow(body: Any) -> bool:
@@ -321,7 +219,7 @@ def is_model_context_overflow(error: BaseException) -> bool:
     seen: set[int] = set()
     while current is not None and id(current) not in seen and len(seen) < 8:
         seen.add(id(current))
-        if isinstance(current, (ContextOverflowError, ProviderContextOverflowError)):
+        if isinstance(current, (ProviderContextOverflowError, ModelContextWindowExceededError)):
             return True
         if isinstance(current, ProviderStatusError) and current.status_code in {400, 413, 422}:
             if _body_indicates_context_overflow(current.body):

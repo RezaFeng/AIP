@@ -10,7 +10,6 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
 from uuid import uuid4
 
 from app.core.settings import CodeSandboxSettings, resolve_sandbox_root
@@ -21,21 +20,16 @@ from app.services.sandbox.contract import (
     MAX_STDOUT_BYTES,
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
+    SandboxConfigurationError,
     SandboxExecResult,
     SandboxFileEntry,
     build_safe_tar_gz,
     extract_safe_tar_gz,
+    remove_tree,
     truncate_text,
     validate_input_filename,
     validate_sandbox_relpath,
     validate_skill_relpath,
-)
-from app.services.sandbox.grep_kernel import WorkspaceGrepQuery, grep_directory
-from app.services.sandbox.resources import (
-    SandboxConfigurationError,
-    register_active_bwrap_id,
-    remove_tree,
-    unregister_active_bwrap_id,
 )
 
 
@@ -105,7 +99,7 @@ class LocalBwrapInstance:
         self._bwrap_bin = bwrap_bin
         self._bwrap_mode = bwrap_mode
         self._registry = registry
-        for d in (self.workspace_dir, self.inputs_dir, self.skills_dir, self.ctrl_dir):
+        for d in (self.workspace_dir, self.workspace_dir / "output", self.inputs_dir, self.skills_dir, self.ctrl_dir):
             d.mkdir(mode=0o755, parents=True, exist_ok=True)
 
     def _wrap_command(
@@ -113,7 +107,6 @@ class LocalBwrapInstance:
         inner: list[str],
         *,
         cwd_inside: str,
-        ro_app_dir: Path | None = None,
     ) -> tuple[list[str], dict[str, str]]:
         env = {
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -132,8 +125,6 @@ class LocalBwrapInstance:
         venv_prefix = Path(sys.prefix).resolve()
         if venv_prefix.exists() and not any(str(venv_prefix).startswith(p) for p in ("/usr", "/opt")):
             cmd.extend(["--ro-bind", str(venv_prefix), str(venv_prefix)])
-        if ro_app_dir is not None:
-            cmd.extend(["--ro-bind", str(ro_app_dir), "/app"])
         cmd.extend(
             [
                 "--tmpfs",
@@ -398,12 +389,6 @@ class LocalBwrapInstance:
     async def list_files(self) -> list[SandboxFileEntry]:
         return await asyncio.to_thread(self._list_sync)
 
-    async def grep_files(self, query: WorkspaceGrepQuery) -> dict[str, Any]:
-        if query.root not in {"workspace", "input", "skills"}:
-            raise ValueError("root 必须为 workspace、input 或 skills")
-        target_dir = self.inputs_dir if query.root == "input" else self.skills_dir if query.root == "skills" else self.workspace_dir
-        return await asyncio.to_thread(grep_directory, target_dir, query)
-
     async def write_input_file(self, filename: str, data: bytes) -> int:
         clean = validate_input_filename(filename)
 
@@ -598,7 +583,6 @@ class LocalBwrapBackend:
         self._bwrap_mode: str | None = None
         self._probe_lock = asyncio.Lock()
         self._instances: dict[str, LocalBwrapInstance] = {}
-        self._ephemeral_ids: set[str] = set()
 
     async def _ensure_isolation_available(self) -> str:
         if self._bwrap_mode is None:
@@ -651,84 +635,6 @@ class LocalBwrapBackend:
             return inst
         return None
 
-    async def run_ephemeral_command(
-        self,
-        *,
-        image: str,
-        command: list[str],
-        files: dict[str, bytes],
-        stdin_bytes: bytes,
-        timeout_seconds: int,
-        env: dict[str, str] | None = None,
-        allowed_egress_hosts: tuple[str, ...] = (),
-        memory_mib: int | None = None,
-        cpus: float | None = None,
-    ) -> tuple[int, bytes, bytes]:
-        mode = await self._ensure_isolation_available()
-        inst = await self.create_session_sandbox(scope_key="ephemeral", ttl_seconds=timeout_seconds)
-        self._ephemeral_ids.add(inst.sandbox_id)
-        register_active_bwrap_id(inst.sandbox_id)
-        try:
-            app_dir = inst.root_dir / "app"
-            app_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
-            for rel, raw in files.items():
-                clean = validate_sandbox_relpath(rel.removeprefix("/app/").removeprefix("app/"))
-                target = app_dir / clean
-                target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-                target.write_bytes(raw)
-                os.chmod(target, 0o444)
-            proc_env = {
-                "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                "HOME": "/tmp",
-                "TMPDIR": "/tmp",
-                "PYTHONUNBUFFERED": "1",
-                **(env or {}),
-            }
-            rewritten_cmd = list(command)
-            if rewritten_cmd and rewritten_cmd[0] == "python" and (mode != "full" or shutil.which("python") is None):
-                rewritten_cmd[0] = sys.executable
-            if mode != "full":
-                for idx, part in enumerate(rewritten_cmd):
-                    if idx > 2:
-                        break
-                    if part.startswith("/app/"):
-                        rewritten_cmd[idx] = str(app_dir / part.removeprefix("/app/"))
-                        break
-            wrapped, merged_env = inst._wrap_command(
-                rewritten_cmd,
-                cwd_inside="/workspace",
-                ro_app_dir=app_dir if mode == "full" else None,
-            )
-            merged_env.update(proc_env)
-            proc = await asyncio.create_subprocess_exec(
-                *wrapped,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=None if mode == "full" else str(inst.workspace_dir),
-                env=merged_env,
-                preexec_fn=_make_rlimit_preexec(timeout_seconds),
-            )
-            try:
-                stdout, stderr = await asyncio.wait_for(proc.communicate(stdin_bytes), timeout=timeout_seconds)
-            except (TimeoutError, asyncio.CancelledError):
-                with suppress(ProcessLookupError):
-                    proc.kill()
-                with suppress(Exception):
-                    await asyncio.wait_for(proc.wait(), timeout=2)
-                raise
-            return (proc.returncode if proc.returncode is not None else 1), stdout, stderr
-        finally:
-            self._ephemeral_ids.discard(inst.sandbox_id)
-            unregister_active_bwrap_id(inst.sandbox_id)
-            await inst.destroy()
-
     async def aclose(self) -> None:
-        # 仅销毁临时运行目录，保留持久化会话目录（由休眠/销毁租约流程按 DB 状态回收）
-        for sid in list(self._ephemeral_ids):
-            inst = self._instances.get(sid)
-            self._ephemeral_ids.discard(sid)
-            unregister_active_bwrap_id(sid)
-            if inst is not None:
-                await inst.destroy()
+        # 保留持久化会话目录（由休眠/销毁租约流程按 DB 状态回收）
         self._instances.clear()

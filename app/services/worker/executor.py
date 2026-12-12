@@ -1,10 +1,8 @@
-"""Worker 侧单次 Run 执行装配：模型/回退链解析、共享 Checkpointer 池注入与批量租约接入。"""
+"""Worker 侧单次 Run 执行装配：模型/回退链解析与批量租约接入。"""
 
 import asyncio
-from pathlib import Path
-from typing import Any
 
-from langchain_core.language_models.chat_models import BaseChatModel
+from pydantic_ai.models import Model
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.settings import AppSettings
@@ -12,7 +10,7 @@ from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
-from app.services.agents.access import can_access_run_agent
+from app.services.agents.service import can_access_run_agent
 from app.services.harness.engine import ModelResolver, execute_text_run
 from app.services.providers.availability import check_model_eligibility
 from app.services.providers.gateway import RequestContext, build_chat_model, resolve_model_targets
@@ -100,7 +98,7 @@ async def resolve_stored_model(
     *,
     output_cap: int | None = None,
     redis_enabled: bool = False,
-) -> BaseChatModel:
+) -> Model:
     user = await db.get(Admin, run.owner_id)
     if user is None or user.status != 1 or user.is_deleted != 0 or run.model_id is None:
         raise RunConflictError("用户或模型不可用")
@@ -133,10 +131,8 @@ async def resolve_stored_model(
 
 async def execute_claimed_run(
     sessions: async_sessionmaker[AsyncSession],
-    checkpoint_path: Path,
     claimed: ClaimedRun,
     *,
-    checkpointer: Any | None = None,
     lease_manager: BatchLeaseManager | None = None,
     resolve_model: ModelResolver = resolve_stored_model,
     resolve_tools: ToolResolver | None = None,
@@ -149,7 +145,7 @@ async def execute_claimed_run(
     effective_model_resolver: ModelResolver = resolve_model
     if resolve_model is resolve_stored_model and redis_enabled:
 
-        async def _resolve_with_redis(db: AsyncSession, run: AgentRun) -> BaseChatModel:
+        async def _resolve_with_redis(db: AsyncSession, run: AgentRun) -> Model:
             return await resolve_stored_model(db, run, redis_enabled=True)
 
         effective_model_resolver = _resolve_with_redis
@@ -172,12 +168,10 @@ async def execute_claimed_run(
             sessions,
             run.id,
             None,
-            checkpoint_path,
             resolve_model=effective_model_resolver,
             resolve_tools=resolve_tools,
             resume=claimed.resumed,
             claimed_run=run,
-            checkpointer=checkpointer,
             timeout_seconds=timeout_seconds,
             lease_seconds=lease_seconds,
             poll_seconds=poll_seconds,
@@ -193,9 +187,7 @@ async def execute_claimed_run(
 
 async def dispatch_next_run(
     sessions: async_sessionmaker[AsyncSession],
-    checkpoint_path: Path,
     *,
-    checkpointer: Any | None = None,
     lease_manager: BatchLeaseManager | None = None,
     resolve_model: ModelResolver = resolve_stored_model,
     resolve_tools: ToolResolver | None = None,
@@ -217,9 +209,7 @@ async def dispatch_next_run(
         return None
     return await execute_claimed_run(
         sessions,
-        checkpoint_path,
         claimed,
-        checkpointer=checkpointer,
         lease_manager=lease_manager,
         resolve_model=resolve_model,
         resolve_tools=resolve_tools,
