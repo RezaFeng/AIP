@@ -373,7 +373,10 @@ async def dispatch_due_automations(
                     )
                 except CustomException as exc:
                     automation.consecutive_failures = int(automation.consecutive_failures or 0) + 1
-                    if automation.consecutive_failures >= auto_cfg.max_consecutive_failures:
+                    if (
+                        automation.trigger_type == AutomationTriggerType.ONCE.value
+                        or automation.consecutive_failures >= auto_cfg.max_consecutive_failures
+                    ):
                         automation.state = AutomationState.PAUSED.value
                         automation.pause_reason = AutomationPauseReason.CONSECUTIVE_FAILURES.value
                         automation.next_run_at = None
@@ -713,9 +716,12 @@ def _make_run_state_listener(max_consecutive_failures: int):
         automation = await db.get(Automation, run.automation_id)
 
         if state == RunState.RUNNING.value:
-            dispatch.dispatch_state = AutomationDispatchState.RUNNING.value
-            if automation is not None:
-                automation.last_dispatch_status = AutomationDispatchState.RUNNING.value
+            if dispatch.dispatch_state == AutomationDispatchState.WAITING_APPROVAL.value:
+                await _reconcile_dispatch_waiting_state(db, run.id, run.automation_id)
+            else:
+                dispatch.dispatch_state = AutomationDispatchState.RUNNING.value
+                if automation is not None:
+                    automation.last_dispatch_status = AutomationDispatchState.RUNNING.value
         elif state == RunState.COMPLETED.value:
             dispatch.dispatch_state = AutomationDispatchState.COMPLETED.value
             dispatch.finished_at = now

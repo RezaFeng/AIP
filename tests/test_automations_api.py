@@ -34,7 +34,7 @@ from app.services.automations.service import AutomationApprovalPolicyStore
 from app.services.automations.spec import compute_hmac_signature
 from app.services.automations.tool_source import AutomationToolSource
 from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import claim_run, complete_run, fail_run, request_cancel
+from app.services.runs.lifecycle import claim_run, complete_run, fail_run, request_cancel, transition_run_state
 import app.services.runs.lifecycle as runs_lifecycle
 from app.services.sessions.delegation import _create_adhoc_subagent_run
 from app.services.tools.builtin.ask_user import AskUserToolSource
@@ -880,6 +880,23 @@ async def test_subagent_approval_inbox_targeting_and_immediate_reconcile(tmp_pat
         assert len(inbox_mid["items"]) == 1
         assert inbox_mid["items"][0]["pending_interrupt_run_id"] == child2_id
 
+        # 2b. wait_mode="any" 场景：即使根运行提前恢复 RUNNING，只要 child2 仍待审批，dispatch 必须保持 waiting_approval
+        async with env.sessions.begin() as db:
+            root_obj = await db.get(AgentRun, root_run_id)
+            assert root_obj is not None
+            await transition_run_state(
+                db,
+                root_obj,
+                RunState.RUNNING,
+                now=shanghai_now(naive=True),
+                lease_token="lease-root-any",
+                lease_seconds=60,
+            )
+        inbox_any = (await env.client.get("/api/v2/automations/inbox?filter=waiting_approval", headers=headers)).json()
+        assert len(inbox_any["items"]) == 1
+        assert inbox_any["items"][0]["dispatch_state"] == "waiting_approval"
+        assert inbox_any["items"][0]["pending_interrupt_run_id"] == child2_id
+
         # 3. 批准 child2 -> 即使 Worker 尚未 claim，dispatch 也已在同事务内立即恢复为 running
         res2 = await env.client.post(
             f"/api/v2/runs/{child2_id}/interrupts/{int2_id}/resolve",
@@ -948,6 +965,43 @@ async def test_dispatch_due_failure_savepoint_preserves_circuit_breaker_and_no_o
                 select(func.count(AgentSession.id)).where(AgentSession.automation_id == auto_id)
             )
             assert int(orphan_sessions or 0) == 0
+
+        # 2. 一次性任务首派失败（即使 max_consecutive_failures=3）也立即转为 paused，避免残留 active 且 next_run_at=None 的僵尸规则
+        once_future = (shanghai_now(naive=True) + timedelta(hours=1)).isoformat(timespec="seconds")
+        async with env.sessions.begin() as db:
+            model = await db.get(ModelCatalog, 1)
+            assert model is not None
+            model.is_deleted = 0
+        once_resp = await env.client.post(
+            "/api/v2/automations",
+            headers=headers,
+            json={
+                "name": "一次性失败暂停测试",
+                "prompt": "单次执行",
+                "trigger_type": "once",
+                "trigger_config": {"run_at": once_future},
+                "model_id": 1,
+            },
+        )
+        assert once_resp.status_code == 201, once_resp.text
+        once_id = once_resp.json()["id"]
+        async with env.sessions.begin() as db:
+            model = await db.get(ModelCatalog, 1)
+            assert model is not None
+            model.is_deleted = 1
+            once_auto = await db.get(Automation, once_id)
+            assert once_auto is not None
+            once_auto.next_run_at = shanghai_now(naive=True) - timedelta(seconds=10)
+        assert await dispatch_due_automations(
+            env.sessions,
+            settings=AppSettings(automation=AutomationSettings(max_consecutive_failures=3)),
+        ) == 0
+        async with env.sessions() as db:
+            once_auto = await db.get(Automation, once_id)
+            assert once_auto is not None
+            assert once_auto.state == AutomationState.PAUSED.value
+            assert once_auto.pause_reason == AutomationPauseReason.CONSECUTIVE_FAILURES.value
+            assert once_auto.next_run_at is None
 
 
 @pytest.mark.anyio

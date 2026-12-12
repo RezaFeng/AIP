@@ -391,7 +391,7 @@ export function observeProcess(
   let syncScheduled = false;
   let syncSeq = 0;
   let lastAppliedSyncSeq = 0;
-  let syncedThroughSeq = 0;
+  let skipInitialStartReplay = false;
   let terminalFrameSeen = false;
   let terminalRunDelivered = false;
   let terminalSyncAttempts = 0;
@@ -410,9 +410,6 @@ export function observeProcess(
     if (token !== undefined) {
       if (token < lastAppliedSyncSeq) return;
       lastAppliedSyncSeq = token;
-    }
-    if (typeof run.event_seq === "number" && Number.isFinite(run.event_seq)) {
-      syncedThroughSeq = Math.max(syncedThroughSeq, run.event_seq);
     }
     if (isTerminalRunState(run.state)) {
       terminalRunDelivered = true;
@@ -547,11 +544,16 @@ export function observeProcess(
             finished = true;
             terminalFrameSeen = true;
           }
+          const isInitialStartReplay =
+            skipInitialStartReplay && frame.event.type === "RUN_STARTED" && frame.sequence === 1;
+          if (frame.sequence >= 1) {
+            skipInitialStartReplay = false;
+          }
           if (
             (frame.event.type === "RUN_STARTED"
               || frame.event.type === "RUN_FINISHED"
               || frame.event.type === "RUN_ERROR")
-            && (frame.sequence > syncedThroughSeq || (isTerminal && !terminalRunDelivered))
+            && !isInitialStartReplay
           ) {
             scheduleRunSync();
           }
@@ -592,6 +594,7 @@ export function observeProcess(
       if (!active || isTerminalRunState(run.state)) {
         return;
       }
+      skipInitialStartReplay = cursor === 0;
       const response = await openRunEventStream(runId, cursor, controller.signal, true);
       if (!active) {
         await response.body?.cancel().catch(() => undefined);
