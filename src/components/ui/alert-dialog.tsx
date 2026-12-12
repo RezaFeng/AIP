@@ -2,6 +2,14 @@
 
 import * as React from 'react';
 import { AlertDialog as AlertDialogPrimitive } from '@animate-ui/react/primitives/base-ui/alert-dialog';
+import {
+  spring,
+  transition as motionTransition,
+  useShouldReduceMotion,
+  useTempoTransition,
+} from '@animate-ui/react/utils/motion';
+import { AlertDialog as BaseAlertDialog } from '@base-ui/react/alert-dialog';
+import { motion } from 'motion/react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 
@@ -34,21 +42,38 @@ function AlertDialogContent({
   className,
   size = 'default',
   ...props
-}: AlertDialogPrimitive.Popup.Props & {
+}: React.ComponentProps<typeof BaseAlertDialog.Popup> & {
   size?: 'default' | 'sm';
 }) {
+  const reduce = useShouldReduceMotion();
+  const enterTransition = useTempoTransition(spring.dialog);
+  const exitTransition = useTempoTransition(motionTransition.dismiss);
+
   return (
     <AlertDialogPortal>
       <AlertDialogOverlay />
-      <AlertDialogPrimitive.Popup
-        data-slot="alert-dialog-content"
-        data-size={size}
-        className={cn(
-          'group/alert-dialog-content fixed top-1/2 left-1/2 z-50 grid w-full -translate-x-1/2 -translate-y-1/2 gap-4 rounded-xl bg-popover p-4 text-popover-foreground shadow-lg ring-1 ring-foreground/10 outline-none data-[size=default]:max-w-xs data-[size=sm]:max-w-xs data-[size=default]:sm:max-w-sm',
-          className,
-        )}
-        {...props}
-      />
+      <AlertDialogPrimitive.Viewport className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto p-4">
+        <BaseAlertDialog.Popup
+          data-slot="alert-dialog-content"
+          data-size={size}
+          render={
+            <motion.div
+              initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0, transition: enterTransition }}
+              exit={
+                reduce
+                  ? { opacity: 0, transition: exitTransition }
+                  : { opacity: 0, scale: 0.96, y: 6, transition: exitTransition }
+              }
+            />
+          }
+          className={cn(
+            'group/alert-dialog-content relative z-50 grid w-full gap-4 rounded-xl bg-popover p-4 text-popover-foreground shadow-lg ring-1 ring-foreground/10 outline-none data-[size=default]:max-w-xs data-[size=sm]:max-w-xs data-[size=default]:sm:max-w-sm',
+            className,
+          )}
+          {...props}
+        />
+      </AlertDialogPrimitive.Viewport>
     </AlertDialogPortal>
   );
 }
