@@ -6,7 +6,7 @@ import {
   useExternalStoreRuntime,
 } from '@assistant-ui/react';
 import { useQuery } from '@tanstack/react-query';
-import { AlertCircle, ArrowLeft, Paperclip, SquareIcon } from 'lucide-react';
+import { AlertCircle, ArrowLeft, Paperclip } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   createContext,
@@ -103,11 +103,9 @@ interface OptimisticTurn {
 interface SubagentSlotState {
   running: boolean;
   canSteer: boolean;
-  cancelling: boolean;
   disabled: boolean;
   pendingApproval?: Approval;
   queued: QueuedMessage | null;
-  onCancelRun: () => void;
   onClearQueue: () => void;
   onDecideInterrupt: (decision: ApprovalDecision) => Promise<void>;
 }
@@ -115,10 +113,8 @@ interface SubagentSlotState {
 const SubagentSlotContext = createContext<SubagentSlotState>({
   running: false,
   canSteer: false,
-  cancelling: false,
   disabled: false,
   queued: null,
-  onCancelRun: () => undefined,
   onClearQueue: () => undefined,
   onDecideInterrupt: async () => undefined,
 });
@@ -232,8 +228,6 @@ function SubagentComposerStart() {
   const { canSteer, disabled } = useContext(SubagentSlotContext);
   const pickerRef = useRef<HTMLInputElement>(null);
 
-  if (canSteer) return null;
-
   const pick = (event: ChangeEvent<HTMLInputElement>) => {
     const list = Array.from(event.target.files ?? []);
     event.target.value = '';
@@ -249,12 +243,12 @@ function SubagentComposerStart() {
     <>
       <input ref={pickerRef} type="file" accept={ACCEPT} multiple hidden onChange={pick} />
       <TooltipIconButton
-        tooltip="上传附件"
+        tooltip={canSteer ? '运行中补充引导暂不支持附件' : '上传附件'}
         side="top"
         type="button"
         variant="secondary"
         size="icon-sm"
-        disabled={disabled}
+        disabled={disabled || canSteer}
         aria-label="上传附件"
         onClick={() => pickerRef.current?.click()}
         className="shrink-0 rounded-full"
@@ -265,27 +259,6 @@ function SubagentComposerStart() {
   );
 }
 
-/** 运行中在发送按钮旁提供同款圆形停止按钮，支持随时停止或中途补充引导。 */
-function SubagentComposerEnd() {
-  const { canSteer, cancelling, onCancelRun } = useContext(SubagentSlotContext);
-  if (!canSteer) return null;
-  return (
-    <TooltipIconButton
-      tooltip="停止生成"
-      side="top"
-      type="button"
-      variant="outline"
-      size="icon-sm"
-      loading={cancelling}
-      aria-label="停止生成"
-      onClick={onCancelRun}
-      className="shrink-0 rounded-full border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] text-[var(--nw-error)] hover:bg-[var(--nw-error-bg)] hover:text-[var(--nw-error)]"
-    >
-      {!cancelling && <SquareIcon className="size-3.5 fill-current" />}
-    </TooltipIconButton>
-  );
-}
-
 /** 模块级稳定引用，防止 Thread 消息子树随父组件重渲染卸载重挂。 */
 const SUBAGENT_THREAD_COMPONENTS: ThreadComponents = {
   UserMessage: YPointUserMessage,
@@ -293,7 +266,6 @@ const SUBAGENT_THREAD_COMPONENTS: ThreadComponents = {
   ScrollToBottom: SubagentScrollToBottom,
   ComposerTop: SubagentComposerTop,
   ComposerActionStart: SubagentComposerStart,
-  ComposerActionEnd: SubagentComposerEnd,
 };
 
 /** 工作区中的单个协作成员独立标签页：复用主对话 Thread 与消息/输入框体系，支持直聊与中途引导。 */
@@ -657,24 +629,18 @@ export function SubagentTab({
     () => ({
       running: isRunning,
       canSteer,
-      cancelling,
       disabled: sessionArchived,
       pendingApproval,
       queued,
-      onCancelRun: () => void handleCancel(),
       onClearQueue: () => setQueued(null),
       onDecideInterrupt: handleDecideInterrupt,
     }),
-    [
-      canSteer,
-      cancelling,
-      handleCancel,
-      handleDecideInterrupt,
-      isRunning,
-      pendingApproval,
-      queued,
-      sessionArchived,
-    ],
+    [canSteer, handleDecideInterrupt, isRunning, pendingApproval, queued, sessionArchived],
+  );
+
+  const cancelAction = useMemo(
+    () => (canSteer ? { onCancel: () => void handleCancel(), cancelling } : undefined),
+    [canSteer, cancelling, handleCancel],
   );
 
   const placeholder = sessionArchived
@@ -764,6 +730,7 @@ export function SubagentTab({
                 turnAnchor="bottom"
                 autoFocus={false}
                 placeholder={placeholder}
+                cancelAction={cancelAction}
                 components={SUBAGENT_THREAD_COMPONENTS}
               />
             </SubagentSlotContext.Provider>

@@ -51,11 +51,21 @@ export type ThreadComponents = {
   ComposerActionEnd?: ComponentType | undefined;
 };
 
+/**
+ * 允许运行中继续输入（如子智能体中途补充引导）时的原生停止动作：
+ * 输入为空时原地显示原生蓝色圆形停止按钮，输入文字后原地切换为原生发送按钮。
+ */
+export interface ComposerCancelAction {
+  onCancel: () => void;
+  cancelling?: boolean | undefined;
+}
+
 export type ThreadProps = {
   components?: ThreadComponents | undefined;
   autoFocus?: boolean | undefined;
   turnAnchor?: 'top' | 'bottom' | undefined;
   placeholder?: string | undefined;
+  cancelAction?: ComposerCancelAction | undefined;
   viewportRef?: Ref<HTMLDivElement> | undefined;
   onViewportScroll?: UIEventHandler<HTMLDivElement> | undefined;
   overlay?: ReactNode | undefined;
@@ -95,6 +105,7 @@ export const Thread: FC<ThreadProps> = ({
   autoFocus = true,
   turnAnchor = 'top',
   placeholder,
+  cancelAction,
   viewportRef,
   onViewportScroll,
   overlay,
@@ -108,6 +119,7 @@ export const Thread: FC<ThreadProps> = ({
         autoFocus={autoFocus}
         turnAnchor={turnAnchor}
         placeholder={placeholder}
+        cancelAction={cancelAction}
         viewportRef={viewportRef}
         onViewportScroll={onViewportScroll}
         overlay={overlay}
@@ -121,10 +133,20 @@ const ThreadRoot: FC<{
   autoFocus: boolean;
   turnAnchor: 'top' | 'bottom';
   placeholder?: string | undefined;
+  cancelAction?: ComposerCancelAction | undefined;
   viewportRef?: Ref<HTMLDivElement> | undefined;
   onViewportScroll?: UIEventHandler<HTMLDivElement> | undefined;
   overlay?: ReactNode | undefined;
-}> = ({ isEmpty, autoFocus, turnAnchor, placeholder, viewportRef, onViewportScroll, overlay }) => {
+}> = ({
+  isEmpty,
+  autoFocus,
+  turnAnchor,
+  placeholder,
+  cancelAction,
+  viewportRef,
+  onViewportScroll,
+  overlay,
+}) => {
   const { Welcome, ScrollToBottom, ComposerTop } = useContext(ThreadComponentsContext);
   const footerRef = useRef<HTMLDivElement>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
@@ -253,7 +275,7 @@ const ThreadRoot: FC<{
           >
             {ScrollToBottom && <ScrollToBottom />}
             {ComposerTop && <ComposerTop />}
-            <Composer autoFocus={autoFocus} placeholder={placeholder} />
+            <Composer autoFocus={autoFocus} placeholder={placeholder} cancelAction={cancelAction} />
           </ThreadPrimitive.ViewportFooter>
         </div>
       </ThreadPrimitive.Viewport>
@@ -272,10 +294,11 @@ const ThreadMessage: FC = () => {
   return AssistantMessage ? <AssistantMessage /> : null;
 };
 
-const Composer: FC<{ autoFocus: boolean; placeholder?: string | undefined }> = ({
-  autoFocus,
-  placeholder,
-}) => {
+const Composer: FC<{
+  autoFocus: boolean;
+  placeholder?: string | undefined;
+  cancelAction?: ComposerCancelAction | undefined;
+}> = ({ autoFocus, placeholder, cancelAction }) => {
   const { ComposerInput } = useContext(ThreadComponentsContext);
   return (
     <ComposerPrimitive.Root className="aui-composer-root relative flex w-full flex-col">
@@ -298,14 +321,16 @@ const Composer: FC<{ autoFocus: boolean; placeholder?: string | undefined }> = (
               aria-label="输入消息"
             />
           )}
-          <ComposerAction />
+          <ComposerAction cancelAction={cancelAction} />
         </div>
       </ComposerPrimitive.AttachmentDropzone>
     </ComposerPrimitive.Root>
   );
 };
 
-const ComposerAction: FC = () => {
+const ComposerAction: FC<{ cancelAction?: ComposerCancelAction | undefined }> = ({
+  cancelAction,
+}) => {
   const { ComposerActionStart, ComposerActionEnd } = useContext(ThreadComponentsContext);
   const isSending = useAuiState(
     (s) =>
@@ -315,6 +340,7 @@ const ComposerAction: FC = () => {
   const hasUploadingAttachment = useAuiState((s) =>
     s.composer.attachments.some((a) => a.status.type === 'running'),
   );
+  const showSteerCancel = Boolean(cancelAction && !hasText);
 
   return (
     <div className="aui-composer-action-wrapper relative mt-1 flex min-w-0 items-center justify-between gap-2">
@@ -357,58 +383,76 @@ const ComposerAction: FC = () => {
             </ComposerPrimitive.StopDictation>
           </AuiIf>
         </AuiIf>
-        <AuiIf
-          condition={(s) =>
-            (!s.composer.canCancel ||
-              (s.thread.voice !== undefined && s.composer.submission === undefined)) &&
-            !shouldShowComposerResume(s)
-          }
-        >
-          <ComposerPrimitive.Send asChild disabled={!hasText || hasUploadingAttachment}>
-            <Button
-              type="button"
-              variant="default"
-              size="icon-sm"
-              className="aui-composer-send shrink-0 rounded-full"
-              aria-label="发送"
-            >
-              <ArrowUpIcon className="aui-composer-send-icon size-4" />
-            </Button>
-          </ComposerPrimitive.Send>
-        </AuiIf>
-        <AuiIf condition={shouldShowComposerResume}>
-          <ComposerPrimitive.Resume asChild>
-            <TooltipIconButton
-              tooltip="继续生成"
-              side="bottom"
-              type="button"
-              variant="default"
-              size="icon-sm"
-              className="aui-composer-resume shrink-0 rounded-full"
-              aria-label="继续生成"
-            >
-              <PlayIcon className="aui-composer-resume-icon size-4" />
-            </TooltipIconButton>
-          </ComposerPrimitive.Resume>
-        </AuiIf>
-        <AuiIf
-          condition={(s) =>
-            s.composer.canCancel &&
-            (s.thread.voice === undefined || s.composer.submission !== undefined)
-          }
-        >
-          <ComposerPrimitive.Cancel asChild>
-            <Button
-              type="button"
-              variant="default"
-              size="icon-sm"
-              className="aui-composer-cancel shrink-0 rounded-full"
-              aria-label={isSending ? '取消发送' : '停止生成'}
-            >
+        {showSteerCancel && cancelAction ? (
+          <Button
+            type="button"
+            variant="default"
+            size="icon-sm"
+            loading={cancelAction.cancelling}
+            onClick={cancelAction.onCancel}
+            className="aui-composer-cancel shrink-0 rounded-full"
+            aria-label="停止生成"
+          >
+            {!cancelAction.cancelling && (
               <SquareIcon className="aui-composer-cancel-icon size-3.5 fill-current" />
-            </Button>
-          </ComposerPrimitive.Cancel>
-        </AuiIf>
+            )}
+          </Button>
+        ) : (
+          <>
+            <AuiIf
+              condition={(s) =>
+                (!s.composer.canCancel ||
+                  (s.thread.voice !== undefined && s.composer.submission === undefined)) &&
+                !shouldShowComposerResume(s)
+              }
+            >
+              <ComposerPrimitive.Send asChild disabled={!hasText || hasUploadingAttachment}>
+                <Button
+                  type="button"
+                  variant="default"
+                  size="icon-sm"
+                  className="aui-composer-send shrink-0 rounded-full"
+                  aria-label="发送"
+                >
+                  <ArrowUpIcon className="aui-composer-send-icon size-4" />
+                </Button>
+              </ComposerPrimitive.Send>
+            </AuiIf>
+            <AuiIf condition={shouldShowComposerResume}>
+              <ComposerPrimitive.Resume asChild>
+                <TooltipIconButton
+                  tooltip="继续生成"
+                  side="bottom"
+                  type="button"
+                  variant="default"
+                  size="icon-sm"
+                  className="aui-composer-resume shrink-0 rounded-full"
+                  aria-label="继续生成"
+                >
+                  <PlayIcon className="aui-composer-resume-icon size-4" />
+                </TooltipIconButton>
+              </ComposerPrimitive.Resume>
+            </AuiIf>
+            <AuiIf
+              condition={(s) =>
+                s.composer.canCancel &&
+                (s.thread.voice === undefined || s.composer.submission !== undefined)
+              }
+            >
+              <ComposerPrimitive.Cancel asChild>
+                <Button
+                  type="button"
+                  variant="default"
+                  size="icon-sm"
+                  className="aui-composer-cancel shrink-0 rounded-full"
+                  aria-label={isSending ? '取消发送' : '停止生成'}
+                >
+                  <SquareIcon className="aui-composer-cancel-icon size-3.5 fill-current" />
+                </Button>
+              </ComposerPrimitive.Cancel>
+            </AuiIf>
+          </>
+        )}
       </div>
     </div>
   );
