@@ -128,6 +128,25 @@ class AgentRun(CustomBaseModel):
         nullable=True,
         comment="自动化运行提交时固定的审批策略快照（wait_approval / deny_unapproved / auto_approve）",
     )
+    space_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="所属协作空间 ID；空值表示个人会话或独立运行")
+    triggered_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="协作空间内发起本次唤醒的用户 ID")
+    credential_actor_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="执行连接器与工具快照时使用的凭据主体用户 ID")
+    trigger_message_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="触发本次运行的空间消息单调序号")
+    space_visibility: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="space_public",
+        server_default="space_public",
+        comment="空间运行结果可见范围：space_public 全群可见，private_to_trigger 仅发起人可见",
+    )
+    thread_approval_policy: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="无个人会话绑定的空间任务线程级工具免审策略快照")
+    thread_approval_version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default="1",
+        comment="空间任务线程级工具免审策略乐观锁版本号",
+    )
 
 
 class AgentRunEvent(CustomBaseModel):

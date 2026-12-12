@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, Index, Integer, JSON, String, Text, UniqueConstraint, false
+from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, String, Text, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.automation import (
@@ -29,6 +29,7 @@ class Automation(CustomBaseModel):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="自动化规则 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="自动化所属用户 ID")
+    space_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联的协作空间 ID；空值表示个人自动化规则")
     name: Mapped[str] = mapped_column(String(128), nullable=False, comment="自动化名称")
     description: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="自动化补充说明")
     prompt: Mapped[str] = mapped_column(Text, nullable=False, comment="触发时下发给目标智能体的执行指令")
@@ -118,4 +119,5 @@ class AutomationDispatch(CustomBaseModel):
     run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联执行的标准 Run ID")
     webhook_payload_excerpt: Mapped[str | None] = mapped_column(Text, nullable=True, comment="Inbound Webhook 脱敏隔离后的载荷文本快照")
     result_summary: Mapped[str | None] = mapped_column(String(1024), nullable=True, comment="助手最终输出摘要（用于站内收件箱快速预览）")
+    broadcast_message_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="空间自动任务在群时间线关联播报的消息序号")
     is_read: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false(), comment="用户在自动化收件箱是否已读")

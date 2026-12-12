@@ -103,8 +103,8 @@ def test_purified_backend_architecture_invariants() -> None:
     assert (APP_ROOT / "core" / "concurrency.py").is_file()
     assert (APP_ROOT / "core" / "telemetry.py").is_file()
 
-    # ORM 模型表集合精确收口为 31 张，已删除配额锁/血缘表不得回潮
-    assert len(Base.metadata.tables) == 31, f"ORM 表数量应为 31，实际 {len(Base.metadata.tables)}: {sorted(Base.metadata.tables)}"
+    # ORM 模型表集合精确收口为 36 张，已删除配额锁/血缘表不得回潮
+    assert len(Base.metadata.tables) == 36, f"ORM 表数量应为 36，实际 {len(Base.metadata.tables)}: {sorted(Base.metadata.tables)}"
     for removed_table in ("yp_artifact_owner_lock", "yp_artifact_source", "yp_run_artifact_read"):
         assert removed_table not in Base.metadata.tables, f"已删除表不应存在于 ORM 元数据: {removed_table}"
 
@@ -162,8 +162,10 @@ def test_run_core_and_worker_boundaries() -> None:
             "app.services.skills",
             "app.services.artifacts",
             "app.services.sandbox",
+            "app.services.spaces",
             "app.models.orchestration",
             "app.models.session",
+            "app.models.space",
             "app.models.mcp",
             "app.models.skill",
             "app.models.artifact",
@@ -215,6 +217,8 @@ def test_worker_stays_pure_and_encapsulated() -> None:
             "app.models.mcp",
             "app.services.skills",
             "app.models.skill",
+            "app.services.spaces",
+            "app.models.space",
         ),
     )
 
@@ -491,6 +495,7 @@ def test_services_organized_into_domain_subpackages() -> None:
         "sandbox",
         "sessions",
         "skills",
+        "spaces",
         "tools",
         "worker",
     }
@@ -635,6 +640,8 @@ def test_tools_domain_and_api_boundaries() -> None:
             "app.services.mcp",
             "app.models.mcp",
             "app.models.skill",
+            "app.services.spaces",
+            "app.models.space",
         ),
     )
     assert not (APP_ROOT / "api" / "v2" / "tools.py").exists(), "app/api/v2/tools.py 已并入 platform.py"
@@ -662,6 +669,8 @@ def test_mcp_stays_pure_and_encapsulated() -> None:
             "app.services.orchestration",
             "app.services.agents",
             "app.services.skills",
+            "app.services.spaces",
+            "app.models.space",
             "app.services.worker",
         ),
     )
@@ -702,6 +711,8 @@ def test_skills_stays_pure_and_encapsulated() -> None:
             "app.services.orchestration",
             "app.services.agents",
             "app.services.mcp",
+            "app.services.spaces",
+            "app.models.space",
             "app.services.worker",
         ),
     )
@@ -744,6 +755,8 @@ def test_harness_stays_pure_and_decoupled() -> None:
             "app.services.worker",
             "app.services.mcp",
             "app.services.skills",
+            "app.services.spaces",
+            "app.models.space",
         ),
     )
 
@@ -770,6 +783,8 @@ def test_foundation_service_domains_never_depend_upward() -> None:
             "app.services.skills",
             "app.services.artifacts",
             "app.services.sandbox",
+            "app.services.spaces",
+            "app.models.space",
         ),
     )
     _assert_no_forbidden_imports(
@@ -786,6 +801,8 @@ def test_foundation_service_domains_never_depend_upward() -> None:
             "app.services.mcp",
             "app.services.tools",
             "app.services.skills",
+            "app.services.spaces",
+            "app.models.space",
         ),
     )
     _assert_no_forbidden_imports(
@@ -802,6 +819,8 @@ def test_foundation_service_domains_never_depend_upward() -> None:
             "app.services.mcp",
             "app.services.tools",
             "app.services.skills",
+            "app.services.spaces",
+            "app.models.space",
         ),
     )
 
@@ -815,7 +834,7 @@ def test_sessions_stays_pure_and_encapsulated() -> None:
     assert files == expected, f"app/services/sessions/ 仅允许 4 个领域模块: {files ^ expected}"
     _assert_no_forbidden_imports(
         sessions_dir,
-        ("app.services.orchestration", "app.models.orchestration", "app.models.workflow", "app.services.worker"),
+        ("app.services.orchestration", "app.models.orchestration", "app.models.workflow", "app.services.worker", "app.services.spaces", "app.models.space"),
     )
     model_violations: list[str] = []
     for path in sorted(APP_ROOT.rglob("*.py")):
@@ -921,7 +940,7 @@ def test_automations_stays_pure_and_encapsulated() -> None:
     assert files == expected, f"app/services/automations/ 仅允许 4 个平铺领域模块: {files ^ expected}"
     _assert_no_forbidden_imports(
         auto_dir,
-        ("app.services.worker", "app.services.harness"),
+        ("app.services.worker", "app.services.harness", "app.services.spaces", "app.models.space"),
     )
 
     spec_path = auto_dir / "spec.py"
@@ -945,6 +964,27 @@ def test_automations_stays_pure_and_encapsulated() -> None:
             if module_name == "app.models.automation" or module_name.startswith("app.models.automation."):
                 model_violations.append(f"{rel}:{lineno} -> {module_name}")
     assert not model_violations, "app.models.automation 仅允许在 app/services/automations/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
+
+
+def test_spaces_stays_pure_and_encapsulated() -> None:
+    spaces_dir = APP_ROOT / "services" / "spaces"
+    subdirs = [p.name for p in spaces_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/spaces/ 禁止子目录: {subdirs}"
+    _assert_empty_init(spaces_dir / "__init__.py")
+    _assert_no_forbidden_imports(spaces_dir, ("app.services.worker",))
+
+    model_violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        parts = rel.parts
+        if len(parts) >= 3 and parts[1] == "models":
+            continue
+        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "spaces":
+            continue
+        for lineno, module_name in _imported_modules(path):
+            if module_name == "app.models.space" or module_name.startswith("app.models.space."):
+                model_violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not model_violations, "app.models.space 仅允许在 app/services/spaces/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
 
 
 def test_base_config_and_app_settings_defaults_match() -> None:

@@ -20,6 +20,7 @@ from app.models.run import (
 from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
+from app.models.space import CollabFile, CollabMessage, CollabSpace, CollabSpaceAgent, CollabSpaceMember
 
 __all__ = [
     "Admin",
@@ -38,6 +39,11 @@ __all__ = [
     "AuthSession",
     "Automation",
     "AutomationDispatch",
+    "CollabFile",
+    "CollabMessage",
+    "CollabSpace",
+    "CollabSpaceAgent",
+    "CollabSpaceMember",
     "DistributedLease",
     "McpConnection",
     "McpConnectionShare",

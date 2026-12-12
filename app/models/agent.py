@@ -5,6 +5,7 @@ from decimal import Decimal
 from sqlalchemy import Boolean, Index, Integer, JSON, Numeric, String, Text, false, text
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.core.enums.common import Visibility
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
 from app.core.settings import RunRuntimeSettings
@@ -84,6 +85,13 @@ class AgentConfig(CustomBaseModel):
         comment="单次工具执行超时秒数",
     )
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用")
+    visibility: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=Visibility.PRIVATE.value,
+        server_default=Visibility.PRIVATE.value,
+        comment="智能体可见范围：private 仅创建者私有，public 平台内公开可用",
+    )
     is_system_default: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
