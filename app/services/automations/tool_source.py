@@ -7,7 +7,6 @@ from collections.abc import Sequence
 import json
 from typing import Any, Literal
 
-from langchain_core.tools import BaseTool, StructuredTool, ToolException
 from pydantic import BaseModel, Field
 
 from app.core.custom_exception import CustomException
@@ -30,11 +29,14 @@ from app.services.automations.service import (
     update_automation,
 )
 from app.services.automations.spec import DEFAULT_TIMEZONE, build_automation_tool_preview
+from app.services.tools.execution import ToolFeedbackError
 from app.services.tools.registry import (
+    BoundTool,
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
+    make_bound_tool,
     supports_tools,
 )
 
@@ -124,10 +126,11 @@ def _dump(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
-def _make_list_tool(context: ToolContext) -> BaseTool:
-    async def _run(search: str | None = None) -> str:
-        async with context.sessions() as db:
-            page = await list_automations(db, context.owner_id, search=search, page=1, page_size=50)
+def _make_list_tool(context: ToolContext) -> BoundTool:
+    async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        search: str | None = args["search"]
+        async with ctx.sessions() as db:
+            page = await list_automations(db, ctx.owner_id, search=search, page=1, page_size=50)
         return _dump(
             {
                 "total": page.total,
@@ -147,30 +150,28 @@ def _make_list_tool(context: ToolContext) -> BaseTool:
             }
         )
 
-    tool = StructuredTool.from_function(
-        coroutine=_run,
+    return make_bound_tool(
         name=LIST_AUTOMATIONS_ENTRY.model_name,
         description=LIST_AUTOMATIONS_ENTRY.description,
-        args_schema=_ListAutomationsArgs,
+        handler=_run,
+        args_model=_ListAutomationsArgs,
+        base_context=context,
     )
-    tool.handle_tool_error = True
-    return tool
 
 
-def _make_create_tool(context: ToolContext) -> BaseTool:
-    async def _run(
-        name: str,
-        prompt: str,
-        trigger_type: Literal["once", "cron", "interval", "webhook"],
-        trigger_config: dict[str, Any] | None = None,
-        timezone: str = DEFAULT_TIMEZONE,
-        agent_id: int | None = None,
-        session_mode: Literal["fresh", "reuse"] = "fresh",
-        description: str | None = None,
-    ) -> str:
+def _make_create_tool(context: ToolContext) -> BoundTool:
+    async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        name: str = args["name"]
+        prompt: str = args["prompt"]
+        trigger_type: Literal["once", "cron", "interval", "webhook"] = args["trigger_type"]
+        trigger_config: dict[str, Any] = args["trigger_config"] or {}
+        timezone: str = args["timezone"]
+        agent_id: int | None = args["agent_id"]
+        session_mode: Literal["fresh", "reuse"] = args["session_mode"]
+        description: str | None = args["description"]
         try:
-            async with context.sessions() as db:
-                current_run = await db.get(AgentRun, context.run_id)
+            async with ctx.sessions() as db:
+                current_run = await db.get(AgentRun, ctx.run_id)
                 source_session_id = current_run.session_id if current_run is not None else None
                 body = AutomationCreateIn(
                     name=name,
@@ -178,7 +179,7 @@ def _make_create_tool(context: ToolContext) -> BaseTool:
                     prompt=prompt,
                     agent_id=agent_id,
                     trigger_type=AutomationTriggerType(trigger_type),
-                    trigger_config=trigger_config or {},
+                    trigger_config=trigger_config,
                     timezone=timezone,
                     session_mode=AutomationSessionMode(session_mode),
                     approval_policy=AutomationApprovalPolicy.WAIT_APPROVAL,
@@ -188,12 +189,12 @@ def _make_create_tool(context: ToolContext) -> BaseTool:
                 created = await create_automation(
                     db,
                     body,
-                    context.owner_id,
-                    settings=context.settings.automation,
+                    ctx.owner_id,
+                    settings=ctx.settings.automation,
                     generate_secret_now=(trigger_type != "webhook"),
                 )
         except CustomException as exc:
-            raise ToolException(str(exc.detail)) from None
+            raise ToolFeedbackError(str(exc.detail)) from None
         payload: dict[str, Any] = {
             "id": created.id,
             "name": created.name,
@@ -209,28 +210,26 @@ def _make_create_tool(context: ToolContext) -> BaseTool:
             )
         return _dump(payload)
 
-    tool = StructuredTool.from_function(
-        coroutine=_run,
+    return make_bound_tool(
         name=CREATE_AUTOMATION_ENTRY.model_name,
         description=CREATE_AUTOMATION_ENTRY.description,
-        args_schema=_CreateAutomationArgs,
+        handler=_run,
+        args_model=_CreateAutomationArgs,
+        base_context=context,
     )
-    tool.handle_tool_error = True
-    return tool
 
 
-def _make_update_tool(context: ToolContext) -> BaseTool:
-    async def _run(
-        automation_id: str,
-        name: str | None = None,
-        prompt: str | None = None,
-        trigger_type: Literal["once", "cron", "interval", "webhook"] | None = None,
-        trigger_config: dict[str, Any] | None = None,
-        timezone: str | None = None,
-        session_mode: Literal["fresh", "reuse"] | None = None,
-    ) -> str:
+def _make_update_tool(context: ToolContext) -> BoundTool:
+    async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        automation_id: str = args["automation_id"]
+        name: str | None = args["name"]
+        prompt: str | None = args["prompt"]
+        trigger_type: Literal["once", "cron", "interval", "webhook"] | None = args["trigger_type"]
+        trigger_config: dict[str, Any] | None = args["trigger_config"]
+        timezone: str | None = args["timezone"]
+        session_mode: Literal["fresh", "reuse"] | None = args["session_mode"]
         try:
-            async with context.sessions() as db:
+            async with ctx.sessions() as db:
                 raw_updates: dict[str, Any] = {}
                 if name is not None:
                     raw_updates["name"] = name
@@ -248,11 +247,11 @@ def _make_update_tool(context: ToolContext) -> BaseTool:
                     db,
                     automation_id,
                     AutomationUpdateIn(**raw_updates),
-                    context.owner_id,
-                    settings=context.settings.automation,
+                    ctx.owner_id,
+                    settings=ctx.settings.automation,
                 )
         except CustomException as exc:
-            raise ToolException(str(exc.detail)) from None
+            raise ToolFeedbackError(str(exc.detail)) from None
         return _dump(
             {
                 "id": updated.id,
@@ -264,26 +263,27 @@ def _make_update_tool(context: ToolContext) -> BaseTool:
             }
         )
 
-    tool = StructuredTool.from_function(
-        coroutine=_run,
+    return make_bound_tool(
         name=UPDATE_AUTOMATION_ENTRY.model_name,
         description=UPDATE_AUTOMATION_ENTRY.description,
-        args_schema=_UpdateAutomationArgs,
+        handler=_run,
+        args_model=_UpdateAutomationArgs,
+        base_context=context,
     )
-    tool.handle_tool_error = True
-    return tool
 
 
-def _make_toggle_tool(context: ToolContext) -> BaseTool:
-    async def _run(automation_id: str, action: Literal["pause", "resume"]) -> str:
+def _make_toggle_tool(context: ToolContext) -> BoundTool:
+    async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        automation_id: str = args["automation_id"]
+        action: Literal["pause", "resume"] = args["action"]
         try:
-            async with context.sessions() as db:
+            async with ctx.sessions() as db:
                 if action == "pause":
-                    updated = await pause_automation(db, automation_id, context.owner_id)
+                    updated = await pause_automation(db, automation_id, ctx.owner_id)
                 else:
-                    updated = await resume_automation(db, automation_id, context.owner_id)
+                    updated = await resume_automation(db, automation_id, ctx.owner_id)
         except CustomException as exc:
-            raise ToolException(str(exc.detail)) from None
+            raise ToolFeedbackError(str(exc.detail)) from None
         return _dump(
             {
                 "id": updated.id,
@@ -294,38 +294,37 @@ def _make_toggle_tool(context: ToolContext) -> BaseTool:
             }
         )
 
-    tool = StructuredTool.from_function(
-        coroutine=_run,
+    return make_bound_tool(
         name=TOGGLE_AUTOMATION_ENTRY.model_name,
         description=TOGGLE_AUTOMATION_ENTRY.description,
-        args_schema=_ToggleAutomationArgs,
+        handler=_run,
+        args_model=_ToggleAutomationArgs,
+        base_context=context,
     )
-    tool.handle_tool_error = True
-    return tool
 
 
-def _make_delete_tool(context: ToolContext) -> BaseTool:
-    async def _run(automation_id: str) -> str:
+def _make_delete_tool(context: ToolContext) -> BoundTool:
+    async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
+        automation_id: str = args["automation_id"]
         try:
-            async with context.sessions() as db:
+            async with ctx.sessions() as db:
                 await delete_automation(
                     db,
                     automation_id,
-                    context.owner_id,
-                    redis_enabled=context.settings.run.redis_enabled,
+                    ctx.owner_id,
+                    redis_enabled=ctx.settings.run.redis_enabled,
                 )
         except CustomException as exc:
-            raise ToolException(str(exc.detail)) from None
+            raise ToolFeedbackError(str(exc.detail)) from None
         return _dump({"deleted": True, "automation_id": automation_id})
 
-    tool = StructuredTool.from_function(
-        coroutine=_run,
+    return make_bound_tool(
         name=DELETE_AUTOMATION_ENTRY.model_name,
         description=DELETE_AUTOMATION_ENTRY.description,
-        args_schema=_DeleteAutomationArgs,
+        handler=_run,
+        args_model=_DeleteAutomationArgs,
+        base_context=context,
     )
-    tool.handle_tool_error = True
-    return tool
 
 
 def make_automation_preview_provider(tool_name: str):

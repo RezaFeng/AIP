@@ -11,8 +11,6 @@ from uuid import uuid4
 
 from jsonschema import Draft202012Validator, ValidationError
 from jsonschema.exceptions import SchemaError
-from langchain_core.runnables import RunnableConfig
-from langchain_core.tools import BaseTool, StructuredTool
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 from sqlalchemy import delete, func, or_, select, tuple_, update
@@ -48,13 +46,12 @@ from app.services.tools.execution import (
     ToolCapacityError,
     ToolNotSentError,
     effective_tool_timeout,
-    extract_tool_runtime,
     mark_request_not_sent,
-    tool_argument_error_content,
     tool_execution_slot,
     validate_tool_arguments,
 )
 from app.services.tools.registry import (
+    BoundTool,
     InvocationAuditTarget,
     ToolCallAuthResult,
     ToolCatalogEntry,
@@ -63,6 +60,7 @@ from app.services.tools.registry import (
     ToolSourceContext,
     ToolSpec,
     list_builtin_tools,
+    make_bound_tool,
 )
 from app.services.sandbox.script_runner import (
     SandboxConfigurationError,
@@ -704,19 +702,19 @@ class ScriptToolSource:
                 )
 
             def build_tool(
-                _tool_ctx: ToolContext,
+                tool_ctx: ToolContext,
                 *,
                 _runner=runner,
                 _name: str = tool_name,
                 _description: str = description,
                 _schema: dict = schema,
-            ) -> BaseTool:
-                return StructuredTool.from_function(
-                    coroutine=_runner,
+            ) -> BoundTool:
+                return make_bound_tool(
                     name=_name,
                     description=_description,
-                    args_schema=_schema,
-                    handle_tool_error=tool_argument_error_content,
+                    handler=_runner,
+                    parameters_json_schema=_schema,
+                    base_context=tool_ctx,
                 )
 
             effect = ToolEffect(version.effect)
@@ -752,15 +750,18 @@ class ScriptToolSource:
         tool_id = definition.id
         active_settings = source_context.settings
 
-        async def invoke(runnable_config: RunnableConfig = None, **arguments):
-            runtime = extract_tool_runtime(runnable_config)
+        async def invoke(ctx: ToolContext, arguments: dict[str, Any]) -> str:
+            runtime = ctx.runtime
             tool_ctx = ToolContext(
                 sessions,
                 run.id,
                 run.owner_id,
                 run.lease_token,
                 settings=active_settings,
+                sandbox_manager=ctx.sandbox_manager,
                 active_call_id=runtime.tool_call_id,
+                supports_vision=ctx.supports_vision,
+                runtime=runtime,
             )
             verified = runtime.verified_snapshot if isinstance(runtime.verified_snapshot, VerifiedToolSnapshot) else None
             try:

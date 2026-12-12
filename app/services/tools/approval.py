@@ -14,7 +14,6 @@ from app.core.enums.automation import AutomationApprovalPolicy
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunCallFailure, RunCallKind, RunEventType
 from app.core.enums.tool import SessionApprovalMode, SessionApprovalScope, ToolEffect, ToolInvocationState
 from app.core.settings import RunRuntimeSettings
-from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.artifacts.store import resolve_owned_artifact_names

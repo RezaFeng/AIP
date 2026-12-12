@@ -1,6 +1,5 @@
 import asyncio
 import json
-import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -8,8 +7,9 @@ from datetime import timedelta
 from itertools import islice
 import httpx
 from jsonschema import Draft202012Validator
-from langchain_core.tools import ToolException
 from loguru import logger
+from pydantic import ValidationError as PydanticValidationError
+from pydantic_ai.messages import BinaryContent
 from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
@@ -19,7 +19,7 @@ from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
-from app.core.enums.run import RunCallFailure, RunCallKind
+from app.core.enums.run import InterruptKind, RunCallFailure, RunCallKind
 from app.core.enums.tool import ToolEffect, ToolFeedbackFailure, ToolKind, ToolLeaseKind
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.core.redaction import DEFAULT_REDACT_PLACEHOLDER, is_sensitive_key, redact_value
@@ -41,6 +41,20 @@ def redact_sensitive_value(value: Any, *, secrets: Sequence[str | None] = ()) ->
 MAX_PUBLIC_TOOL_PREVIEW_CHARS = 4096
 
 
+def _preview_normalize(value: Any) -> Any:
+    if isinstance(value, BinaryContent):
+        return {
+            "type": "binary",
+            "media_type": value.media_type,
+            "byte_size": len(value.data),
+        }
+    if isinstance(value, (list, tuple)):
+        return [_preview_normalize(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _preview_normalize(v) for k, v in value.items()}
+    return value
+
+
 def build_tool_event_preview(
     value: Any,
     *,
@@ -50,21 +64,22 @@ def build_tool_event_preview(
     """将工具入参或输出递归脱敏并截断为有界公开预览文本。"""
     if value is None:
         return None, False
-    if isinstance(value, str):
-        if not value.strip():
+    normalized = _preview_normalize(value)
+    if isinstance(normalized, str):
+        if not normalized.strip():
             return None, False
-        redacted = redact_sensitive_value(value, secrets=secrets)
+        redacted = redact_sensitive_value(normalized, secrets=secrets)
         text = redacted if isinstance(redacted, str) else str(redacted)
-    elif isinstance(value, (dict, list)):
-        if not value:
+    elif isinstance(normalized, (dict, list)):
+        if not normalized:
             return None, False
-        redacted = redact_sensitive_value(value, secrets=secrets)
+        redacted = redact_sensitive_value(normalized, secrets=secrets)
         try:
             text = json.dumps(redacted, ensure_ascii=False, indent=2, default=str)
         except (TypeError, ValueError):
             text = str(redacted)
     else:
-        redacted = redact_sensitive_value(value, secrets=secrets)
+        redacted = redact_sensitive_value(normalized, secrets=secrets)
         text = str(redacted).strip()
     if not text or not text.strip():
         return None, False
@@ -232,24 +247,77 @@ def effective_tool_timeout(
 MAX_ARGUMENT_ISSUES = 8
 
 
-class RemoteToolError(ToolException):
+class ToolFeedbackError(Exception):
+    """可安全反馈给模型以自我修正或告知原因的受控工具异常。"""
+
     def __init__(self, message: str = "", *, failure_code: RunCallFailure | None = None) -> None:
         super().__init__(message)
         self.failure_code = failure_code
 
 
-class RemoteCallTimeoutError(ToolException):
+class DeferredToolCallSignal(Exception):
+    """非重放延迟工具挂起信号（用于 ask_user 与 subagent delegation），由 Harness 原子落盘中断并在恢复时直接注入结果。"""
+
+    def __init__(
+        self,
+        kind: InterruptKind,
+        payload: dict[str, Any],
+        *,
+        tool_call_id: str | None = None,
+        tool_name: str | None = None,
+        interrupt_id: str | None = None,
+    ) -> None:
+        super().__init__(f"deferred_tool_call:{kind.value}")
+        self.kind = kind
+        self.payload = dict(payload)
+        self.tool_call_id = tool_call_id
+        self.tool_name = tool_name
+        self.interrupt_id = interrupt_id
+
+
+class RemoteToolError(ToolFeedbackError):
+    def __init__(self, message: str = "", *, failure_code: RunCallFailure | None = None) -> None:
+        super().__init__(message, failure_code=failure_code)
+
+
+class RemoteCallTimeoutError(ToolFeedbackError):
     def __init__(self, message: str = "", *, failure_code: RunCallFailure = RunCallFailure.TIMEOUT) -> None:
-        super().__init__(message)
-        self.failure_code = failure_code
+        super().__init__(message, failure_code=failure_code)
 
 
-class ScriptInputToolError(ToolException):
+class ScriptInputToolError(ToolFeedbackError):
     pass
 
 
-class ToolArgumentsError(ToolException):
+class ToolArgumentsError(ToolFeedbackError):
     pass
+
+
+def format_pydantic_validation_error(exc: PydanticValidationError) -> ToolArgumentsError:
+    raw_errors = exc.errors()
+    issues = []
+    for err in raw_errors[:MAX_ARGUMENT_ISSUES]:
+        loc = err.get("loc") or ()
+        path = "/" + "/".join(str(part)[:80].replace("~", "~0").replace("/", "~1") for part in loc)[:256]
+        issues.append(
+            {
+                "path": path,
+                "rule": str(err.get("type") or "value_error")[:64],
+                "message": str(err.get("msg") or "")[:256],
+            }
+        )
+    return ToolArgumentsError(
+        json.dumps(
+            {
+                "error": ToolFeedbackFailure.INVALID_ARGUMENTS,
+                "message": "工具尚未执行。请根据工具输入 Schema 补齐或修正参数，使用新的调用 ID 再调用；不要编造缺失的业务数据。",
+                "retryable": True,
+                "issues": issues,
+                "truncated": len(raw_errors) > MAX_ARGUMENT_ISSUES,
+            },
+            ensure_ascii=False,
+        )
+    )
 
 
 def validate_tool_arguments(schema: dict, arguments: dict) -> None:
@@ -277,12 +345,6 @@ def validate_tool_arguments(schema: dict, arguments: dict) -> None:
             ensure_ascii=False,
         ),
     )
-
-
-def tool_argument_error_content(error: ToolException) -> str:
-    if not isinstance(error, (ToolArgumentsError, ScriptInputToolError, RemoteToolError, RemoteCallTimeoutError)):
-        raise error
-    return str(error)
 
 
 def is_tool_argument_error(content: object) -> bool:
@@ -366,7 +428,7 @@ def tool_exception_failure(error: BaseException) -> RunCallFailure:
         return RunCallFailure.INVALID_ARGUMENTS
     if isinstance(error, ScriptInputToolError):
         return RunCallFailure.INPUT_REJECTED
-    if isinstance(error, ToolException):
+    if isinstance(error, ToolFeedbackError):
         return tool_result_failure(str(error))
     if isinstance(error, SandboxExecutionError):
         return error.failure_code
@@ -413,24 +475,11 @@ def record_tool_execution_metric(
         )
 
 
-TOOL_RUNTIME_CONFIG_KEY = "yp_tool_runtime"
-
-
 @dataclass(frozen=True, slots=True)
 class ToolInvocationRuntime:
     tool_call_id: str | None = None
     verified_snapshot: Any = None
     active_run_verified: bool = False
-
-
-def extract_tool_runtime(config: Mapping[str, Any] | None) -> ToolInvocationRuntime:
-    if not isinstance(config, Mapping):
-        return ToolInvocationRuntime()
-    configurable = config.get("configurable")
-    if not isinstance(configurable, Mapping):
-        return ToolInvocationRuntime()
-    runtime = configurable.get(TOOL_RUNTIME_CONFIG_KEY)
-    return runtime if isinstance(runtime, ToolInvocationRuntime) else ToolInvocationRuntime()
 
 
 class ToolCapacityError(ValueError):

@@ -1,8 +1,7 @@
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from langchain_core.runnables import RunnableConfig
-from langchain_core.tools import BaseTool, StructuredTool, ToolException
+from pydantic_ai.messages import ToolReturnPart
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunCallKind
@@ -19,14 +18,16 @@ from app.schemas.task_list import (
 )
 from app.services.runs.events import persist_run_task_list
 from app.services.runs.streaming.bus import notify_run_event
-from app.services.tools.execution import extract_tool_runtime
+from app.services.tools.execution import ToolFeedbackError
 from app.services.tools.registry import (
+    BoundTool,
     ControlStateContext,
     ToolCatalogEntry,
     ToolContext,
+    ToolResultPayload,
     ToolSourceContext,
     ToolSpec,
-    attach_tool_spec,
+    make_bound_tool,
     supports_tools,
 )
 
@@ -41,10 +42,10 @@ TASK_LIST_CATALOG_ENTRY = ToolCatalogEntry(
 
 def extract_task_list_control_state(
     _ctx: ControlStateContext,
-    msg: Any,
+    msg: ToolReturnPart,
     _state: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    artifact = getattr(msg, "artifact", None)
+    artifact = msg.metadata if isinstance(msg.metadata, dict) else None
     if isinstance(artifact, dict) and isinstance(artifact.get("items"), list):
         return {
             "task_list": artifact,
@@ -71,32 +72,31 @@ def build_task_list_spec(run_id: str) -> ToolSpec:
     )
 
 
-def task_list_tool(context: ToolContext) -> BaseTool:
-    async def update_task_list(tasks: list[TaskListItemIn], runnable_config: RunnableConfig = None) -> tuple[str, dict[str, Any]]:
-        runtime = extract_tool_runtime(runnable_config)
-        async with context.sessions.begin() as db:
-            run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
+def task_list_tool(context: ToolContext) -> BoundTool:
+    async def update_task_list(ctx: ToolContext, args: dict[str, Any]) -> ToolResultPayload:
+        tasks: list[TaskListItemIn] = args["tasks"]
+        async with ctx.sessions.begin() as db:
+            run = await ctx.require_active(db, enabled=lambda current: current.id == ctx.run_id)
             current_snapshot: dict[str, Any] = run.task_list if isinstance(run.task_list, dict) else {}
             previous_revision = int(current_snapshot.get("revision") or 0)
             if previous_revision >= MAX_TASK_LIST_UPDATES_PER_RUN:
-                raise ToolException("任务清单更新次数已达本轮上限，请直接继续完成剩余工作并输出最终结果。")
+                raise ToolFeedbackError("任务清单更新次数已达本轮上限，请直接继续完成剩余工作并输出最终结果。")
             try:
                 snapshot = normalize_task_list(tasks, revision=previous_revision + 1, enforce_active_step=True)
             except ValueError as exc:
-                raise ToolException(str(exc)) from None
+                raise ToolFeedbackError(str(exc)) from None
             await persist_run_task_list(
                 db,
                 run.id,
-                context.lease_token,
+                ctx.lease_token,
                 snapshot,
-                tool_call_id=runtime.tool_call_id,
+                tool_call_id=ctx.runtime.tool_call_id,
             )
-        redis_enabled = (getattr(context, "settings", None) or AppSettings()).run.redis_enabled
-        await notify_run_event(context.run_id, redis_enabled=redis_enabled)
-        return format_task_list_markdown(snapshot), snapshot
+        redis_enabled = (getattr(ctx, "settings", None) or AppSettings()).run.redis_enabled
+        await notify_run_event(ctx.run_id, redis_enabled=redis_enabled)
+        return ToolResultPayload(content=format_task_list_markdown(snapshot), artifact=snapshot)
 
-    tool = StructuredTool.from_function(
-        coroutine=update_task_list,
+    return make_bound_tool(
         name=TASK_LIST_TOOL_NAME,
         description=(
             "创建并更新当前会话的任务进度清单，向用户实时呈现工作计划与推进状态。\n"
@@ -111,11 +111,11 @@ def task_list_tool(context: ToolContext) -> BaseTool:
             "每完成一步立即在下一轮与下一步工具调用并行将其标为 completed 并激活下一步，严禁积压到末尾批量更新；"
             "若当前步骤遇到报错、未验证通过或被阻塞而未真正完成，必须保持 in_progress，绝不虚假标为 completed。"
         ),
-        args_schema=UpdateTaskListIn,
-        response_format="content_and_artifact",
+        spec=build_task_list_spec(context.run_id),
+        handler=update_task_list,
+        args_model=UpdateTaskListIn,
+        base_context=context,
     )
-    tool.handle_tool_error = True
-    return attach_tool_spec(tool, build_task_list_spec(context.run_id))
 
 
 class TaskListToolSource:

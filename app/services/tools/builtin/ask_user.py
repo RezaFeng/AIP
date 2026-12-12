@@ -1,18 +1,21 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
-from langchain_core.tools import BaseTool, StructuredTool
-from langgraph.types import interrupt
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import InterruptKind, RunCallKind
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.models.run import AgentRun
-from app.schemas.ask_user import ASK_USER_TOOL_NAME, AskUserOptionIn, AskUserQuestionIn
+from app.schemas.ask_user import ASK_USER_TOOL_NAME, AskUserQuestionIn
+from app.services.tools.execution import DeferredToolCallSignal
 from app.services.tools.registry import (
+    BoundTool,
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
+    make_bound_tool,
+    register_deferred_resume_formatter,
     supports_tools,
 )
 
@@ -37,32 +40,24 @@ def format_ask_user_answer(answer: object) -> str:
     return "；".join(parts) if parts else "用户未填写有效选项"
 
 
-def ask_user_tool(_context: ToolContext) -> BaseTool:
+def format_ask_user_resume_result(payload: Mapping[str, Any], resolution: Mapping[str, Any]) -> str:
+    del payload
+    return format_ask_user_answer(resolution.get("answer"))
 
-    async def ask_user(
-        question: str,
-        options: list[AskUserOptionIn],
-        allow_multiple: bool = False,
-        allow_custom: bool = True,
-        custom_placeholder: str | None = None,
-    ) -> str:
-        parsed = AskUserQuestionIn(
-            question=question,
-            options=options,
-            allow_multiple=allow_multiple,
-            allow_custom=allow_custom,
-            custom_placeholder=custom_placeholder,
-        )
-        response = interrupt(
-            {
-                "kind": str(InterruptKind.USER_QUESTION),
-                **parsed.model_dump(mode="json"),
-            },
-        )
-        return format_ask_user_answer(response)
 
-    tool = StructuredTool.from_function(
-        coroutine=ask_user,
+def register_ask_user_resume_formatter() -> None:
+    register_deferred_resume_formatter(InterruptKind.USER_QUESTION, format_ask_user_resume_result)
+
+
+def ask_user_tool(context: ToolContext) -> BoundTool:
+    async def ask_user(_ctx: ToolContext, args: dict[str, Any]) -> str:
+        parsed = AskUserQuestionIn.model_validate(args)
+        raise DeferredToolCallSignal(
+            kind=InterruptKind.USER_QUESTION,
+            payload=parsed.model_dump(mode="json"),
+        )
+
+    return make_bound_tool(
         name=ASK_USER_TOOL_NAME,
         description=(
             "在运行中途向用户提出单题 2–6 个选项的选择题，挂起当前运行并等待用户确认后继续。\n"
@@ -70,10 +65,10 @@ def ask_user_tool(_context: ToolContext) -> BaseTool:
             "何时使用：仅当用户的选择会实质性改变后续方案、存在难以逆转的高风险确认、或存在无法自行消解的关键业务歧义时调用。\n"
             "何时跳过：存在常规默认做法、或可通过上下文与工具自行核实的事实，切勿打断用户，应直接采用合理默认方案并在回复中注明假设后继续推进。"
         ),
-        args_schema=AskUserQuestionIn,
+        handler=ask_user,
+        args_model=AskUserQuestionIn,
+        base_context=context,
     )
-    tool.handle_tool_error = True
-    return tool
 
 
 class AskUserToolSource:
@@ -99,3 +94,6 @@ class AskUserToolSource:
                 exclusive_scope="turn",
             ),
         )
+
+
+register_ask_user_resume_formatter()

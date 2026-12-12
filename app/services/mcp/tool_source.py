@@ -8,8 +8,7 @@ import time
 from typing import Any
 
 from jsonschema import Draft202012Validator
-from langchain_core.runnables import RunnableConfig
-from langchain_core.tools import BaseTool, StructuredTool
+from pydantic_ai.messages import BinaryContent
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,13 +46,12 @@ from app.services.tools.execution import (
     ToolNotSentError,
     ToolNotSentTimeoutError,
     effective_tool_timeout,
-    extract_tool_runtime,
     mark_request_not_sent,
     redact_sensitive_value,
-    tool_argument_error_content,
     validate_tool_arguments,
 )
 from app.services.tools.registry import (
+    BoundTool,
     InvocationAuditTarget,
     ToolCallAuthResult,
     ToolCatalogEntry,
@@ -61,6 +59,7 @@ from app.services.tools.registry import (
     ToolSearchMetadata,
     ToolSourceContext,
     ToolSpec,
+    make_bound_tool,
     register_tool_source,
 )
 from app.services.tools.user_tools import confirm_invocation_success, register_run_tool_snapshotter
@@ -123,7 +122,7 @@ async def deliver_mcp_call_result(
     expected_output_schema: dict | None = None,
     call_id: str | None = None,
     confirm_success=None,
-) -> str | list[dict[str, Any]]:
+) -> str | list[str | BinaryContent]:
     active = context.settings or AppSettings()
     limit = active.mcp.result_preview_bytes
 
@@ -208,7 +207,7 @@ async def deliver_mcp_call_result(
             )
 
         blocks = list(getattr(response, "content", None) or ())
-        multimodal_blocks: list[dict[str, Any]] = []
+        multimodal_blocks: list[str | BinaryContent] = []
         text_parts: list[str] = []
         raw_text_parts: list[str] = []
         has_inline_image = False
@@ -220,7 +219,7 @@ async def deliver_mcp_call_result(
                 raw_text_parts.append(raw_text)
                 clean_text = str(redact_sensitive_value(raw_text, secrets=secrets))
                 text_parts.append(clean_text)
-                multimodal_blocks.append({"type": "text", "text": clean_text})
+                multimodal_blocks.append(clean_text)
             elif block_type == "image":
                 mime_type = getattr(block, "mimeType", "image/png") if not isinstance(block, dict) else str(block.get("mimeType") or "image/png")
                 data = getattr(block, "data", "") if not isinstance(block, dict) else str(block.get("data") or "")
@@ -229,16 +228,17 @@ async def deliver_mcp_call_result(
                 approx_bytes = max(0, (len(cleaned_data) * 3) // 4 - padding)
                 if context.supports_vision and data and approx_bytes <= _MAX_INLINE_VISION_IMAGE_BYTES:
                     try:
-                        base64.b64decode(data, validate=True)
-                        multimodal_blocks.append({"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{data}"}})
-                        has_inline_image = True
-                        continue
+                        decoded_bytes = base64.b64decode(data, validate=True)
+                        if len(decoded_bytes) <= _MAX_INLINE_VISION_IMAGE_BYTES:
+                            multimodal_blocks.append(BinaryContent(data=decoded_bytes, media_type=mime_type))
+                            has_inline_image = True
+                            continue
                     except Exception:
                         pass
                 summary = f"[图片输出: {mime_type}, 约 {approx_bytes} 字节；当前模型未启用视觉输入]"
                 text_parts.append(summary)
                 raw_text_parts.append(summary)
-                multimodal_blocks.append({"type": "text", "text": summary})
+                multimodal_blocks.append(summary)
             elif block_type == "resource":
                 resource = getattr(block, "resource", None) if not isinstance(block, dict) else block.get("resource")
                 uri = getattr(resource, "uri", "") if not isinstance(resource, dict) else str(resource.get("uri") or "")
@@ -248,7 +248,7 @@ async def deliver_mcp_call_result(
                     clean_res = str(redact_sensitive_value(res_text, secrets=secrets))
                     formatted = f"[资源 {uri}]\n{clean_res}" if uri and len(blocks) > 1 else clean_res
                     text_parts.append(formatted)
-                    multimodal_blocks.append({"type": "text", "text": formatted})
+                    multimodal_blocks.append(formatted)
                 else:
                     mime = (
                         getattr(resource, "mimeType", "application/octet-stream")
@@ -258,26 +258,26 @@ async def deliver_mcp_call_result(
                     summary = f"[二进制资源 {uri} ({mime})]"
                     text_parts.append(summary)
                     raw_text_parts.append(summary)
-                    multimodal_blocks.append({"type": "text", "text": summary})
+                    multimodal_blocks.append(summary)
             elif block_type == "resource_link":
                 uri = getattr(block, "uri", "") if not isinstance(block, dict) else str(block.get("uri") or "")
                 link_name = getattr(block, "name", "") if not isinstance(block, dict) else str(block.get("name") or "")
                 summary = f"[资源链接 {link_name or uri}: {uri}]"
                 text_parts.append(summary)
                 raw_text_parts.append(summary)
-                multimodal_blocks.append({"type": "text", "text": summary})
+                multimodal_blocks.append(summary)
             elif block_type == "audio":
                 mime = getattr(block, "mimeType", "audio/mpeg") if not isinstance(block, dict) else str(block.get("mimeType") or "audio/mpeg")
                 summary = f"[音频输出: {mime}]"
                 text_parts.append(summary)
                 raw_text_parts.append(summary)
-                multimodal_blocks.append({"type": "text", "text": summary})
+                multimodal_blocks.append(summary)
             else:
                 dumped = block.model_dump(mode="json") if hasattr(block, "model_dump") else block
                 clean_block = dump_result(redact_sensitive_value(dumped, secrets=secrets))
                 text_parts.append(clean_block)
                 raw_text_parts.append(dump_result(dumped))
-                multimodal_blocks.append({"type": "text", "text": clean_block})
+                multimodal_blocks.append(clean_block)
 
         if output_schema_issues:
             notice_payload = {
@@ -310,7 +310,7 @@ async def deliver_mcp_call_result(
             )
 
         if has_inline_image:
-            text_bytes = sum(len(item["text"].encode()) for item in multimodal_blocks if item.get("type") == "text")
+            text_bytes = sum(len(item.encode()) for item in multimodal_blocks if isinstance(item, str))
             if text_bytes <= limit:
                 return multimodal_blocks
 
@@ -487,14 +487,14 @@ class McpToolSource:
                 _name: str = tool_name,
                 _description: str = description,
                 _schema: dict = schema,
-            ) -> BaseTool:
+            ) -> BoundTool:
                 runner = self._make_runner(tool_ctx, run, _row, _name)
-                return StructuredTool.from_function(
-                    coroutine=runner,
+                return make_bound_tool(
                     name=_name,
                     description=_description,
-                    args_schema=_schema,
-                    handle_tool_error=tool_argument_error_content,
+                    handler=runner,
+                    parameters_json_schema=_schema,
+                    base_context=tool_ctx,
                 )
 
             effect = ToolEffect(row.effect)
@@ -535,9 +535,11 @@ class McpToolSource:
         connection_id = row.connection_id
         remote_name = row.remote_name
 
-        async def invoke(runnable_config: RunnableConfig = None, **arguments):
-            runtime = extract_tool_runtime(runnable_config)
-            tool_ctx = base_tool_ctx.with_call_id(runtime.tool_call_id)
+        async def invoke(ctx: ToolContext, arguments: dict[str, Any]) -> str | list[str | BinaryContent]:
+            runtime = ctx.runtime
+            tool_ctx = ctx.with_call_id(runtime.tool_call_id)
+            if tool_ctx.supports_vision is None and base_tool_ctx.supports_vision is not None:
+                tool_ctx = base_tool_ctx.with_runtime(runtime)
             try:
                 verified = runtime.verified_snapshot if isinstance(runtime.verified_snapshot, VerifiedMcpToolSnapshot) else None
                 if (

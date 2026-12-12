@@ -1,10 +1,9 @@
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Annotated
+from typing import Any
 
-from langchain_core.tools import BaseTool, ToolException, tool
-from pydantic import Field
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
@@ -18,12 +17,14 @@ from app.services.sandbox.contract import (
     validate_sandbox_relpath,
 )
 from app.services.sandbox.sessions import SandboxSessionManager
-from app.services.tools.execution import effective_tool_timeout
+from app.services.tools.execution import ToolFeedbackError, effective_tool_timeout
 from app.services.tools.registry import (
+    BoundTool,
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
     ToolSpec,
+    make_bound_tool,
     supports_tools,
 )
 
@@ -79,14 +80,14 @@ async def run_sandbox_execution(
             extra_input_ids=extra_input_ids,
         )
     except ValueError as exc:
-        raise ToolException(str(exc)) from None
+        raise ToolFeedbackError(str(exc)) from None
 
     before_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
     try:
         async with asyncio.timeout(timeout_seconds + 5):
             execution = await runner(handle.instance, timeout_seconds)
     except ValueError as exc:
-        raise ToolException(str(exc)) from None
+        raise ToolFeedbackError(str(exc)) from None
     after_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
     workspace_changed_files = sorted(
         rel_path
@@ -116,12 +117,48 @@ async def run_sandbox_execution(
     return json.dumps(payload, ensure_ascii=False)
 
 
-def code_execution_tool(context: ToolContext) -> BaseTool:
-    settings = getattr(context, "settings", None) or AppSettings()
+class _ExecutePythonArgs(BaseModel):
+    code: str = Field(description="待在会话沙箱中执行的完整 Python 代码（如需跨调用保留中间结果，请写入 /workspace 文件）")
+    input_artifact_ids: list[str] | None = Field(
+        default=None,
+        max_length=10,
+        description="可选；额外只读挂载至 /input/ 的历史已固化文件或跨成员交付 artifact_id 列表（最多 10 个，来自 list_session_files）",
+    )
+
+
+class _ExecuteBashArgs(BaseModel):
+    command: str = Field(description="待执行的非交互式 Bash 命令字符串（最大 16 KiB）")
+    cwd: str = Field(default="/workspace", description="命令执行工作目录，必须位于 /workspace 内，默认 /workspace")
+    input_artifact_ids: list[str] | None = Field(
+        default=None,
+        max_length=10,
+        description="可选；额外只读挂载至 /input/ 的历史已固化文件或跨成员交付 artifact_id 列表（最多 10 个，来自 list_session_files）",
+    )
+
+
+def code_execution_tool(context: ToolContext) -> BoundTool:
     manager = context.require_sandbox_manager()
 
-    @tool(
-        "execute_python",
+    async def execute_python(ctx: ToolContext, args: dict[str, Any]) -> str:
+        code: str = args["code"]
+        input_artifact_ids: list[str] | None = args["input_artifact_ids"]
+        active_settings = getattr(ctx, "settings", None) or AppSettings()
+        active_manager = ctx.sandbox_manager if ctx.sandbox_manager is not None else manager
+        try:
+            extra_ids = normalize_extra_input_ids(input_artifact_ids)
+        except ValueError as exc:
+            raise ToolFeedbackError(str(exc)) from None
+        return await run_sandbox_execution(
+            ctx,
+            active_manager,
+            tool_name="execute_python",
+            settings=active_settings,
+            runner=lambda instance, timeout_seconds: instance.exec_python(code, timeout_seconds=timeout_seconds),
+            extra_input_ids=extra_ids,
+        )
+
+    return make_bound_tool(
+        name="execute_python",
         description=(
             "在当前会话专属的无外网沙箱中执行 Python 代码（工作目录 /workspace）。\n"
             "环境与能力：每次调用启动干净的独立 Python 进程（不依赖易脏的内存会话状态），所有数据与中间产物通过持久化 /workspace 文件跨调用共享；"
@@ -135,33 +172,10 @@ def code_execution_tool(context: ToolContext) -> BaseTool:
             "已激活 Skill 的参考资料、模板与脚本位于独立只读目录 /skills/<技能名>/；"
             "所有代码生成的草稿、图表与最终文档均保存到 /workspace，确认无误后通过唯一交付入口 publish_workspace_file 发布为用户下载卡片。"
         ),
+        handler=execute_python,
+        args_model=_ExecutePythonArgs,
+        base_context=context,
     )
-    async def execute_python(
-        code: Annotated[str, Field(description="待在会话沙箱中执行的完整 Python 代码（如需跨调用保留中间结果，请写入 /workspace 文件）")],
-        input_artifact_ids: Annotated[
-            list[str] | None,
-            Field(
-                default=None,
-                max_length=10,
-                description="可选；额外只读挂载至 /input/ 的历史已固化文件或跨成员交付 artifact_id 列表（最多 10 个，来自 list_session_files）",
-            ),
-        ] = None,
-    ) -> str:
-        try:
-            extra_ids = normalize_extra_input_ids(input_artifact_ids)
-        except ValueError as exc:
-            raise ToolException(str(exc)) from None
-        return await run_sandbox_execution(
-            context,
-            manager,
-            tool_name="execute_python",
-            settings=settings,
-            runner=lambda instance, timeout_seconds: instance.exec_python(code, timeout_seconds=timeout_seconds),
-            extra_input_ids=extra_ids,
-        )
-
-    execute_python.handle_tool_error = True
-    return execute_python
 
 
 def _normalize_bash_cwd(cwd: str) -> str:
@@ -177,12 +191,38 @@ def _normalize_bash_cwd(cwd: str) -> str:
     raise ValueError("cwd 必须位于 /workspace 目录内")
 
 
-def bash_execution_tool(context: ToolContext) -> BaseTool:
-    settings = getattr(context, "settings", None) or AppSettings()
+def bash_execution_tool(context: ToolContext) -> BoundTool:
     manager = context.require_sandbox_manager()
 
-    @tool(
-        "execute_bash",
+    async def execute_bash(ctx: ToolContext, args: dict[str, Any]) -> str:
+        command: str = args["command"]
+        cwd: str = args["cwd"]
+        input_artifact_ids: list[str] | None = args["input_artifact_ids"]
+        active_settings = getattr(ctx, "settings", None) or AppSettings()
+        active_manager = ctx.sandbox_manager if ctx.sandbox_manager is not None else manager
+        if not isinstance(command, str) or not command.strip():
+            raise ToolFeedbackError("待执行的 Bash 命令不能为空")
+        if len(command.encode("utf-8")) > MAX_COMMAND_BYTES:
+            raise ToolFeedbackError("Bash 命令不能超过 16 KiB")
+        try:
+            extra_ids = normalize_extra_input_ids(input_artifact_ids)
+        except ValueError as exc:
+            raise ToolFeedbackError(str(exc)) from None
+        try:
+            clean_cwd = _normalize_bash_cwd(cwd)
+        except ValueError as exc:
+            raise ToolFeedbackError(str(exc)) from None
+        return await run_sandbox_execution(
+            ctx,
+            active_manager,
+            tool_name="execute_bash",
+            settings=active_settings,
+            runner=lambda instance, timeout_seconds: instance.exec_bash(command, cwd=clean_cwd, timeout_seconds=timeout_seconds),
+            extra_input_ids=extra_ids,
+        )
+
+    return make_bound_tool(
+        name="execute_bash",
         description=(
             "在当前会话沙箱中执行非交互式 Bash 命令（默认工作目录 /workspace，无外网访问）。\n"
             "环境特性：每次调用启动独立子 Shell，/workspace 中的文件改动持久保留，但单次命令内的 cd 与导出环境变量不跨调用保留；"
@@ -195,42 +235,10 @@ def bash_execution_tool(context: ToolContext) -> BaseTool:
             "数据分析、绘图及生成 Office/PDF 二进制文件优先使用 execute_python；"
             "本工具生成在 /workspace 下的最终文件请通过唯一入口 publish_workspace_file 发布交付。"
         ),
+        handler=execute_bash,
+        args_model=_ExecuteBashArgs,
+        base_context=context,
     )
-    async def execute_bash(
-        command: Annotated[str, Field(description="待执行的非交互式 Bash 命令字符串（最大 16 KiB）")],
-        cwd: Annotated[str, Field(default="/workspace", description="命令执行工作目录，必须位于 /workspace 内，默认 /workspace")] = "/workspace",
-        input_artifact_ids: Annotated[
-            list[str] | None,
-            Field(
-                default=None,
-                max_length=10,
-                description="可选；额外只读挂载至 /input/ 的历史已固化文件或跨成员交付 artifact_id 列表（最多 10 个，来自 list_session_files）",
-            ),
-        ] = None,
-    ) -> str:
-        if not isinstance(command, str) or not command.strip():
-            raise ToolException("待执行的 Bash 命令不能为空")
-        if len(command.encode("utf-8")) > MAX_COMMAND_BYTES:
-            raise ToolException("Bash 命令不能超过 16 KiB")
-        try:
-            extra_ids = normalize_extra_input_ids(input_artifact_ids)
-        except ValueError as exc:
-            raise ToolException(str(exc)) from None
-        try:
-            clean_cwd = _normalize_bash_cwd(cwd)
-        except ValueError as exc:
-            raise ToolException(str(exc)) from None
-        return await run_sandbox_execution(
-            context,
-            manager,
-            tool_name="execute_bash",
-            settings=settings,
-            runner=lambda instance, timeout_seconds: instance.exec_bash(command, cwd=clean_cwd, timeout_seconds=timeout_seconds),
-            extra_input_ids=extra_ids,
-        )
-
-    execute_bash.handle_tool_error = True
-    return execute_bash
 
 
 class CodeExecutionToolSource:
