@@ -2,7 +2,7 @@
 """基于 Pydantic AI 原生 OpenAIChatModel / OpenAIResponsesModel 的薄 B2B 弹性装饰层：并发准入、半开熔断、Fallback 链与 Embedding/Rerank。"""
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -37,7 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelKind, ModelThinkingMode, ProviderKind
-from app.core.lifespan import register_shutdown_hook, register_startup_hook
+from app.core.lifespan import register_shutdown_hook
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.services.providers.auth import ProviderHttpxAuth, RequestContext as RequestContext
 from app.services.providers.client_pool import TransportProfile, close_all_provider_clients, get_provider_client_pool
@@ -52,21 +52,11 @@ from app.services.providers.resilience import (
     invoke_with_provider_retry as invoke_with_provider_retry, model_retry_hint as model_retry_hint,
 )
 
-_GATEWAY_STARTUP_HOOKS: dict[str, Callable[[], Awaitable[None]]] = {}
-_GATEWAY_SHUTDOWN_HOOKS: dict[str, Callable[[], Awaitable[None]]] = {}
 _NO_THINK_TAGS: tuple[str, str] = ("\x00__ypoint_no_think_open__\x00", "\x00__ypoint_no_think_close__\x00")
 _DEFAULT_PROFILE = OpenAIModelProfile(
     supports_tools=True, supports_text_output=True, supports_json_schema_output=True,
     supports_json_object_output=True, supports_image_input=True, default_structured_output_mode="native",
 )
-
-
-def register_gateway_startup_hook(name: str, hook: Callable[[], Awaitable[None]]) -> None:
-    _GATEWAY_STARTUP_HOOKS[name] = hook
-
-
-def register_gateway_shutdown_hook(name: str, hook: Callable[[], Awaitable[None]]) -> None:
-    _GATEWAY_SHUTDOWN_HOOKS[name] = hook
 
 
 @dataclass(frozen=True, slots=True)
@@ -974,18 +964,8 @@ async def rerank_documents(
 
 
 def register_provider_lifecycle() -> None:
-    register_startup_hook("provider_gateway", startup_provider_gateway)
     register_shutdown_hook("provider_gateway", shutdown_provider_gateway)
 
 
-async def startup_provider_gateway() -> None:
-    for hook in list(_GATEWAY_STARTUP_HOOKS.values()):
-        with suppress(Exception):
-            await hook()
-
-
 async def shutdown_provider_gateway() -> None:
-    for hook in list(_GATEWAY_SHUTDOWN_HOOKS.values()):
-        with suppress(Exception):
-            await hook()
     await close_all_provider_clients()
