@@ -32,7 +32,6 @@ class RunOut(BaseModel):
     interrupt_kind: InterruptKind | None = Field(default=None, description="当前挂起的中断类型；非中断态为空", examples=[None])
     pending_interrupt_id: str | None = Field(default=None, description="当前挂起的中断 ID；非中断态为空", examples=[None])
     agent_config_version: int | None = Field(description="提交时的智能体配置版本", examples=[1])
-    prompt_version: int | None = Field(default=None, description="提交时修订号", examples=[1, None])
     agent_thinking_mode: ModelThinkingMode = Field(description="提交时模型思考模式快照", examples=["auto"])
     agent_builtin_capabilities: list[str] = Field(default_factory=list, description="提交时固定的平台内置能力快照", examples=[["code_execution"]])
     workspace_mode: AgentWorkspaceMode = Field(

@@ -36,7 +36,7 @@ from app.services.mcp.bindings import (
     replace_agent_mcp_connections,
     validate_agent_mcp_connections,
 )
-from app.services.providers.availability import check_model_eligibility
+from app.services.providers.availability import check_model_eligibility, effective_capabilities
 from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
 from app.services.skills.bindings import (
     batch_agent_skill_bindings,
@@ -194,8 +194,6 @@ async def ensure_system_default_agent(db: AsyncSession, *, fallback_owner_id: in
                 category="平台主控",
                 tags=["主控", "默认"],
                 system_prompt=SYSTEM_DEFAULT_AGENT_PERSONA_PROMPT,
-                prompt_version=1,
-                published_revision=1,
                 welcome_message=SYSTEM_DEFAULT_AGENT_WELCOME,
                 default_model_id=None,
                 summary_model_id=None,
@@ -313,7 +311,7 @@ async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreate
     )
     skill_bindings = await validate_agent_skills(db, body.skill_ids, actor_id, lock=False)
     mcp_bindings = await validate_agent_mcp_connections(db, [group.model_dump() for group in body.mcp_connections], actor_id)
-    if mcp_bindings and ModelCapability.TOOLS not in (model.verified_capabilities or []):
+    if mcp_bindings and ModelCapability.TOOLS not in effective_capabilities(model):
         raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过工具调用能力验证")
 
     payload = body.model_dump(exclude={"skill_ids", "mcp_connections"})
@@ -322,8 +320,6 @@ async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreate
     agent = AgentConfig(
         owner_id=actor_id,
         **payload,
-        prompt_version=1,
-        published_revision=1,
         version=1,
         is_deleted=0,
         status=1,
@@ -500,7 +496,7 @@ async def update_agent_config(
     selected_groups = grouped if grouped is not None else existing_groups
     if selected_groups and resolved_model_id is not None:
         current_model = await db.get(ModelCatalog, resolved_model_id)
-        if current_model is None or ModelCapability.TOOLS not in (current_model.verified_capabilities or []):
+        if current_model is None or ModelCapability.TOOLS not in effective_capabilities(current_model):
             raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过工具调用能力验证")
 
     has_mutation = bool(changes) or selected_skill_bindings is not None or grouped is not None

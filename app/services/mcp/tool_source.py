@@ -35,6 +35,7 @@ from app.services.mcp.client import (
     resolve_auth_material,
 )
 from app.services.mcp.policy import mcp_approval_policy
+from app.services.providers.availability import effective_capabilities
 from app.services.runs.events import append_running_event
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.tools.approval import (
@@ -345,7 +346,7 @@ class McpToolSource:
         for row, connection in rows:
             grouped.setdefault(row.connection_id, (connection, []))[1].append(row)
 
-        supports_vision = context.model is not None and ModelCapability.VISION in (context.model.verified_capabilities or ())
+        supports_vision = ModelCapability.VISION in effective_capabilities(context.model)
         toolsets: list[AbstractToolset[Any]] = []
         for connection_id, (connection, conn_rows) in grouped.items():
             toolsets.append(

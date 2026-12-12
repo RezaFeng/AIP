@@ -18,7 +18,7 @@ from uuid import uuid4
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import UploadFile
 from loguru import logger
-from sqlalchemy import delete, func, or_, select, union, update
+from sqlalchemy import func, or_, select, text, union, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -27,10 +27,10 @@ from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisib
 from app.core.enums.run import RunEventType, RunState
 from app.core.settings import ArtifactStorageSettings
 import app.db.redis_client as redis_module
-from app.models.artifact import Artifact, ArtifactOwnerLock, ArtifactSource
+from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import shanghai_now
-from app.models.run import AgentMessageAttachment, AgentRun, AgentRunEvent, AgentRunMessage, RunArtifactRead
+from app.models.run import AgentMessageAttachment, AgentRun, AgentRunEvent, AgentRunMessage
 from app.schemas.artifact import ArtifactOut
 from app.services.artifacts.access import (
     can_read_artifact_run,
@@ -77,7 +77,6 @@ from app.services.artifacts.codecs import (
 )
 from app.services.artifacts.context import (
     converge_turn_deliverable_items,
-    load_read_source_artifact_ids,
     load_run_context_artifact_ids,
     resolve_agent_names,
 )
@@ -102,7 +101,6 @@ class UploadPayload:
 class ArtifactDetail:
     artifact: Artifact
     context_artifact_ids: list[str]
-    read_source_artifact_ids: list[str]
     producer_name: str | None = None
     producer_thread_id: str | None = None
 
@@ -129,7 +127,7 @@ class ActiveArtifactRecord:
     sha256: str
 
 
-# ── 配额引擎（独立 ArtifactOwnerLock 行锁 + 覆盖索引 + 上传前无锁预检） ──
+# ── 配额引擎（PostgreSQL 事务级咨询锁 + 覆盖索引 + 上传前无锁预检） ──
 
 
 async def _active_owner_usage(db: AsyncSession, owner_id: int) -> tuple[int, int]:
@@ -165,17 +163,13 @@ async def precheck_owner_quota(
 
 
 async def _lock_owner_quota(db: AsyncSession, owner_id: int) -> None:
-    """锁定独立 yp_artifact_owner_lock 行，不争抢 Admin 主表行锁；兼容 PostgreSQL/SQLite。"""
-    locked = await db.scalar(select(ArtifactOwnerLock.owner_id).where(ArtifactOwnerLock.owner_id == owner_id).with_for_update())
-    if locked is not None:
-        return
-    try:
-        async with db.begin_nested():
-            db.add(ArtifactOwnerLock(owner_id=owner_id))
-            await db.flush()
-    except IntegrityError:
-        pass
-    await db.scalar(select(ArtifactOwnerLock.owner_id).where(ArtifactOwnerLock.owner_id == owner_id).with_for_update())
+    """使用 PostgreSQL 事务级咨询锁序列化同一用户的配额扣减；SQLite 单写事务天然串行无需额外锁。"""
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext('artifact_quota:' || CAST(:owner_id AS text)))"),
+            {"owner_id": str(owner_id)},
+        )
 
 
 async def enforce_owner_quota(
@@ -334,11 +328,9 @@ async def upload_artifact_batch(
 async def get_artifact_detail(db: AsyncSession, artifact_id: str, owner_id: int) -> ArtifactDetail:
     item = await get_owned_artifact(db, artifact_id, owner_id)
     context_ids: list[str] = []
-    read_source_ids: list[str] = []
     if item.source == ArtifactOrigin.GENERATED and item.run_id is not None:
         context_ids = (await load_run_context_artifact_ids(db, owner_id, [item.run_id])).get(item.run_id, [])
-        read_source_ids = (await load_read_source_artifact_ids(db, owner_id, [item.id])).get(item.id, [])
-    return ArtifactDetail(artifact=item, context_artifact_ids=context_ids, read_source_artifact_ids=read_source_ids)
+    return ArtifactDetail(artifact=item, context_artifact_ids=context_ids)
 
 
 async def list_run_artifacts_detail(
@@ -397,7 +389,6 @@ async def list_run_artifacts_detail(
                             Artifact.source == ArtifactOrigin.GENERATED,
                             Artifact.state == ArtifactState.READY,
                             Artifact.visibility == ArtifactVisibility.DELIVERABLE,
-                            Artifact.tool_result.is_(None),
                             Artifact.status == 1,
                             Artifact.is_deleted == 0,
                             or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
@@ -421,7 +412,6 @@ async def list_run_artifacts_detail(
 
     visible_run_ids = sorted({pair[0].run_id for pair in visible_pairs if pair[0].run_id is not None})
     context_by_run = await load_run_context_artifact_ids(db, owner_id, visible_run_ids)
-    read_sources = await load_read_source_artifact_ids(db, owner_id, [pair[0].id for pair in visible_pairs])
     agent_names = await resolve_agent_names(
         db,
         [pair[1].agent_id for pair in visible_pairs if pair[1] is not None and pair[1].agent_id is not None],
@@ -441,7 +431,6 @@ async def list_run_artifacts_detail(
             ArtifactDetail(
                 artifact=item,
                 context_artifact_ids=context_by_run.get(item.run_id, []) if item.run_id else [],
-                read_source_artifact_ids=read_sources.get(item.id, []),
                 producer_name=producer_name,
                 producer_thread_id=producer_thread_id,
             )
@@ -511,7 +500,6 @@ async def _has_active_run_referencing_artifact(db: AsyncSession, artifact_id: st
         select(AgentRunMessage.run_id.label("run_id"))
         .join(AgentMessageAttachment, AgentMessageAttachment.message_id == AgentRunMessage.id)
         .where(AgentMessageAttachment.artifact_id == artifact_id),
-        select(RunArtifactRead.run_id.label("run_id")).where(RunArtifactRead.source_artifact_id == artifact_id),
     )
     active = await db.scalar(
         select(AgentRun.id)
@@ -596,7 +584,6 @@ def _serialize_artifact_detail(detail: ArtifactDetail) -> dict[str, Any]:
     data = ArtifactOut.model_validate(detail.artifact).model_dump(mode="json")
     if detail.artifact.source == ArtifactOrigin.GENERATED and detail.artifact.run_id is not None:
         data["context_artifact_ids"] = detail.context_artifact_ids
-        data["read_source_artifact_ids"] = detail.read_source_artifact_ids
     data["producer_name"] = detail.producer_name
     data["producer_thread_id"] = detail.producer_thread_id
     return data
@@ -663,13 +650,11 @@ async def list_user_artifacts(
     generated = [item for item in visible if item.source == ArtifactOrigin.GENERATED and item.run_id is not None]
     run_ids = list(dict.fromkeys(item.run_id for item in generated if item.run_id is not None))
     context_map = await load_run_context_artifact_ids(db, owner_id, run_ids) if run_ids else {}
-    read_source_map = await load_read_source_artifact_ids(db, owner_id, [item.id for item in generated]) if generated else {}
     serialized = [
         _serialize_artifact_detail(
             ArtifactDetail(
                 artifact=item,
                 context_artifact_ids=context_map.get(item.run_id, []) if item.run_id is not None else [],
-                read_source_artifact_ids=read_source_map.get(item.id, []),
             )
         )
         for item in visible
@@ -784,7 +769,6 @@ async def read_artifact_slice(
         "fragment_format": fragment_format,
         "complete": complete,
         "notice": "" if complete else "结果已分段展示，请按 next_offset 继续读取后续内容",
-        "source": dict(item.tool_result) if isinstance(item.tool_result, dict) else None,
     }
 
 
@@ -951,7 +935,6 @@ async def stage_generated_artifact(
     data: bytes,
     root: Path,
     *,
-    tool_result: dict[str, Any] | None = None,
     publish_ready: bool = False,
     replace_pending: bool = False,
     visibility: ArtifactVisibility = ArtifactVisibility.DELIVERABLE,
@@ -967,7 +950,7 @@ async def stage_generated_artifact(
         raise ArtifactValidationError("生成文件为空或超过 10 MiB")
     publication_key = "model-file-" + hashlib.sha256(filename.encode("utf-8")).hexdigest()
     digest = hashlib.sha256(data).hexdigest()
-    immediate_ready = tool_result is not None or publish_ready
+    immediate_ready = publish_ready
 
     async def existing_artifact() -> Artifact | None:
         async with sessions() as db:
@@ -989,15 +972,12 @@ async def stage_generated_artifact(
             replace_pending
             and existing.state == ArtifactState.PENDING
             and target_state == ArtifactState.PENDING
-            and existing.tool_result is None
-            and tool_result is None
             and existing.filename == filename
         )
         if (
             existing.sha256 == digest
             and existing.filename == filename
             and existing.state == target_state
-            and existing.tool_result == tool_result
             and existing.visibility == visibility.value
             and (source_path is None or existing.source_path == source_path)
         ):
@@ -1035,24 +1015,15 @@ async def stage_generated_artifact(
                 or run.lease_expires_at <= now
             ):
                 raise ArtifactValidationError("运行授权已失效")
-            reads = (
-                await db.scalars(
-                    select(RunArtifactRead.source_artifact_id)
-                    .where(RunArtifactRead.run_id == run_id, RunArtifactRead.owner_id == owner_id)
-                    .order_by(RunArtifactRead.id),
-                )
-            ).all()
-            source_ids = list(dict.fromkeys(reads))
             current_existing = (
                 await db.scalar(select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key).with_for_update())
-                if replace_pending and tool_result is None
+                if replace_pending
                 else None
             )
             if current_existing is not None:
                 if (
                     current_existing.owner_id != owner_id
                     or current_existing.state != ArtifactState.PENDING
-                    or current_existing.tool_result is not None
                     or current_existing.filename != filename
                     or current_existing.is_deleted != 0
                     or current_existing.status != 1
@@ -1070,16 +1041,9 @@ async def stage_generated_artifact(
                 if source_path is not None:
                     current_existing.source_path = source_path
                 current_existing.expires_at = now + timedelta(hours=1)
-                await db.execute(delete(ArtifactSource).where(ArtifactSource.target_artifact_id == current_existing.id))
                 artifact = current_existing
             else:
-                if tool_result is not None:
-                    if not await can_read_artifact_run(db, run, owner_id):
-                        raise ArtifactValidationError("结果来源授权已失效")
-                    count = await db.scalar(select(func.count(Artifact.id)).where(Artifact.run_id == run_id, Artifact.tool_result.is_not(None)))
-                    if (count or 0) >= active.mcp_result_max_per_run or active.retention_days < 1:
-                        raise ArtifactValidationError("本轮结果数量或保留期限配置不允许继续保存")
-                elif publish_ready and active.retention_days < 1:
+                if publish_ready and active.retention_days < 1:
                     raise ArtifactValidationError("文件保留期限配置不允许继续保存")
                 await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(data), settings=active)
                 artifact = Artifact(
@@ -1092,7 +1056,6 @@ async def stage_generated_artifact(
                     byte_size=len(data),
                     sha256=digest,
                     storage_key=key,
-                    tool_result=tool_result,
                     source=ArtifactOrigin.GENERATED,
                     visibility=visibility.value,
                     source_path=source_path,
@@ -1129,12 +1092,6 @@ async def stage_generated_artifact(
                         artifact_id=artifact.id,
                     )
                 )
-            db.add_all(
-                [
-                    ArtifactSource(target_artifact_id=artifact.id, source_artifact_id=source_id, run_id=run_id, owner_id=owner_id, position=position)
-                    for position, source_id in enumerate(source_ids)
-                ]
-            )
         if replaced_storage_key is not None and replaced_storage_key != key:
             await _cleanup_uncommitted_blob(root, replaced_storage_key, remote_attempted=using_s3(active), settings=active)
         if published_sequence is not None:
@@ -1148,7 +1105,6 @@ async def stage_generated_artifact(
             and existing.sha256 == digest
             and existing.filename == filename
             and existing.state == target_state
-            and existing.tool_result == tool_result
         ):
             return existing
         raise ArtifactValidationError("同名生成文件内容冲突") from None
@@ -1241,7 +1197,6 @@ async def list_session_files_overview(
                     Artifact.source == ArtifactOrigin.GENERATED,
                     Artifact.state == ArtifactState.READY,
                     Artifact.visibility == ArtifactVisibility.DELIVERABLE,
-                    Artifact.tool_result.is_(None),
                     Artifact.status == 1,
                     Artifact.is_deleted == 0,
                     or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),

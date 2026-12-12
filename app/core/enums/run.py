@@ -94,13 +94,11 @@ class RunCallFailure(StrEnum):
     USER_REJECTED = "user_rejected"
     TOOL_CHANGED = "tool_changed"
     EXECUTION_ERROR = "execution_error"
-    RESULT_UNKNOWN = "external_result_unknown"
     INTERRUPTED = "execution_interrupted"
 
 
 FAILURE_MESSAGES: dict[RunCallFailure, str] = {
     RunCallFailure.USER_REJECTED: "用户拒绝了本次操作，工具未执行；已完成的操作不会回滚。",
-    RunCallFailure.RESULT_UNKNOWN: "外部写入的结果尚未确认，请先核实实际结果，再决定后续操作。",
     RunCallFailure.TIMEOUT: "调用超过单次执行时限，请检查工具或 MCP 的响应时间与超时设置。",
     RunCallFailure.INVALID_ARGUMENTS: "调用参数不符合工具输入规范，工具未执行；模型可修正参数后再次调用。",
     RunCallFailure.INPUT_REJECTED: "脚本已运行，但主动拒绝了本次输入，请检查输入资料是否完整且符合要求。",
@@ -138,7 +136,6 @@ class RunEventType(StrEnum):
     DELIVERY_COMPLETED = "delivery_completed"
     TOOL_STARTED = "tool_started"
     TOOL_PROGRESS = "tool_progress"
-    TOOL_COMPLETED = "tool_completed"
     TOOL_FAILED = "tool_failed"
     TASK_LIST_UPDATED = "task_list_updated"
     ARTIFACT_PUBLISHED = "artifact_published"

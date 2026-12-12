@@ -14,7 +14,6 @@ from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import (
     InterruptKind,
     InterruptState,
-    RunCallFailure,
     RunEventType,
     RunExecutionMode,
     RunModelFailureReason,
@@ -105,7 +104,6 @@ async def create_run(
     display_name: str | None = None,
     agent_config_version: int | None = None,
     agent_system_prompt: str | None = None,
-    prompt_version: int | None = None,
     agent_temperature: Decimal | None = None,
     agent_max_output_tokens: int | None | EllipsisType = ...,
     agent_thinking_mode: str = ModelThinkingMode.AUTO,
@@ -240,7 +238,6 @@ async def create_run(
         display_name=display_name[:128] if display_name else None,
         agent_config_version=agent_config_version,
         agent_system_prompt=agent_system_prompt,
-        prompt_version=prompt_version,
         agent_temperature=agent_temperature,
         agent_max_output_tokens=agent_max_output_tokens,
         agent_thinking_mode=agent_thinking_mode,
@@ -600,10 +597,8 @@ async def complete_run(
             if decision == "reject"
         ]
         if rejected:
-            events = (await db.scalars(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id))).all()
-            done = sum(event.event_type == RunEventType.TOOL_COMPLETED for event in events)
-            unknown = sum(event.failure_code == RunCallFailure.RESULT_UNKNOWN for event in events)
-            note = f"\n\n本轮执行记录：{done} 次工具调用已完成；{len(rejected)} 项操作已拒绝且未执行；{unknown} 项外部操作结果未知。"
+            done = int(run.tool_call_count or 0)
+            note = f"\n\n本轮执行记录：{done} 次工具调用已完成；{len(rejected)} 项操作已拒绝且未执行。"
             note += "拒绝不会回滚此前已发生的操作；若需执行已拒绝操作，请明确发起新任务。"
             final_text = final_text[: 262144 - len(note)] + note
     completed_at = shanghai_now(naive=True)
@@ -716,9 +711,6 @@ async def fail_run(db: AsyncSession, run_id: str, lease_token: str, failure_code
         *RunRuntimeFailureReason,
         "lease_monitor_error",
         "agent_access_revoked",
-        "model_call_budget_exceeded",
-        "tool_call_budget_exceeded",
-        "token_budget_exceeded",
         "token_usage_unavailable",
     }:
         raise ValueError("不允许的运行故障类别")

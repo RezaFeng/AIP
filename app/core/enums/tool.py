@@ -3,14 +3,7 @@ from enum import StrEnum
 
 class ToolKind(StrEnum):
 
-    SCRIPT = "script"
     MCP = "mcp"
-
-
-class ScriptLanguage(StrEnum):
-
-    PYTHON = "python"
-    BASH = "bash"
 
 
 class ToolEffect(StrEnum):

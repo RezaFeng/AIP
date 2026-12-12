@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime
 import time
@@ -40,6 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.common import MessageRole
 from app.core.enums.run import InterruptKind, InterruptState, RunState
+from app.core.enums.tool import SessionApprovalScope
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
 from app.services.providers.availability import MODEL_AVAILABILITY_MESSAGES
 from app.services.runs.events import (
@@ -49,7 +50,8 @@ from app.services.runs.events import (
     replay_ag_ui_events,
 )
 from app.services.runs.hooks import register_run_state_listener
-from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, queue_run_notification
+from app.services.runs.interrupts import interrupt_output
+from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, RunNotFoundError, queue_run_notification
 from app.services.runs.streaming.bus import publish_ag_ui_frame
 
 EVENT_ADAPTER = TypeAdapter(Event)
@@ -71,7 +73,11 @@ def serialize_ag_ui_event(event: BaseEvent) -> dict[str, Any]:
     return event.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
-def build_ag_ui_interrupt(interrupt: RunInterrupt) -> Interrupt:
+def build_ag_ui_interrupt(
+    interrupt: RunInterrupt,
+    *,
+    allowed_scopes: Sequence[str] | None = None,
+) -> Interrupt:
     """将数据库持久化 RunInterrupt 映射为标准 AG-UI 1.0 Interrupt 对象。"""
     payload = interrupt.payload or {}
     expires_at = interrupt.expires_at.isoformat() if interrupt.expires_at is not None else None
@@ -98,13 +104,21 @@ def build_ag_ui_interrupt(interrupt: RunInterrupt) -> Interrupt:
         )
     actions = list(payload.get("actions") or ())
     first_call_id = actions[0].get("call_id") if len(actions) == 1 and isinstance(actions[0], Mapping) else None
+    raw_scopes = allowed_scopes if allowed_scopes is not None else payload.get("allowed_scopes")
+    resolved_scopes = [str(scope) for scope in raw_scopes if scope] if isinstance(raw_scopes, (list, tuple)) else []
+    if not resolved_scopes:
+        resolved_scopes = [SessionApprovalScope.ONCE.value]
     return Interrupt(
         id=interrupt.id,
         reason=InterruptKind.TOOL_APPROVAL.value,
         message="工具调用需要你的确认",
         tool_call_id=first_call_id if isinstance(first_call_id, str) and first_call_id else None,
         expires_at=expires_at,
-        metadata={"kind": InterruptKind.TOOL_APPROVAL.value, "actions": actions},
+        metadata={
+            "kind": InterruptKind.TOOL_APPROVAL.value,
+            "actions": actions,
+            "allowed_scopes": resolved_scopes,
+        },
     )
 
 
@@ -354,12 +368,26 @@ async def emit_terminal_ag_ui_events(db: AsyncSession, run: AgentRun, state: str
             return
         if not open_run:
             out.append(RunStartedEvent(thread_id=thread_id, run_id=proto_run_id, timestamp=ts, protocol_version="1.0"))
+        allowed_scopes: list[str] | None = None
+        if interrupt.kind == InterruptKind.TOOL_APPROVAL:
+            with suppress(ValueError, RunNotFoundError):
+                enriched = await interrupt_output(
+                    db,
+                    interrupt,
+                    run.owner_id,
+                    run_settings=db.info.get("_interrupt_run_settings"),
+                )
+                raw_scopes = enriched.get("allowed_scopes") if isinstance(enriched, Mapping) else None
+                if isinstance(raw_scopes, list):
+                    allowed_scopes = [str(item) for item in raw_scopes if item]
         out.append(
             RunFinishedEvent(
                 thread_id=thread_id,
                 run_id=proto_run_id,
                 timestamp=ts,
-                outcome=RunFinishedInterruptOutcome(interrupts=[build_ag_ui_interrupt(interrupt)]),
+                outcome=RunFinishedInterruptOutcome(
+                    interrupts=[build_ag_ui_interrupt(interrupt, allowed_scopes=allowed_scopes)]
+                ),
             )
         )
     elif state == RunState.COMPLETED:

@@ -364,7 +364,7 @@ async def _spawn_child_run(
         if workspace_mode == AgentWorkspaceMode.READONLY.value:
             prompt = _append_readonly_workspace_note(prompt)
         cfg = dict(
-            agent_id=specialist.id, agent_config_version=specialist.version, prompt_version=specialist.prompt_version,
+            agent_id=specialist.id, agent_config_version=specialist.version,
             agent_temperature=specialist.temperature, agent_max_output_tokens=specialist.max_output_tokens, agent_thinking_mode=specialist.thinking_mode,
             model_timeout_seconds=specialist.model_timeout_seconds, tool_timeout_seconds=specialist.tool_timeout_seconds,
             require_mcp_approval=parent.require_mcp_approval if require_mcp_approval is None else require_mcp_approval,

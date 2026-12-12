@@ -5,7 +5,6 @@
 
 import json
 import re
-import time
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Optional
@@ -120,48 +119,24 @@ class CustomBaseModel(Base):
         )
 
     @declared_attr
-    def create_timestamp(cls) -> Mapped[int]:
-        """在启用审计字段时声明秒级创建时间戳。"""
-        if not getattr(cls, "__enable_audit_columns__", True):
-            return None
-        return mapped_column(BigInteger, nullable=False, default=lambda: int(time.time()), comment="创建时间戳", sort_order=1002)
-
-    @declared_attr
-    def update_timestamp(cls) -> Mapped[int]:
-        """在启用审计字段时声明自动更新的秒级时间戳。"""
-        if not getattr(cls, "__enable_audit_columns__", True):
-            return None
-        return mapped_column(
-            BigInteger,
-            nullable=False,
-            default=lambda: int(time.time()),
-            onupdate=lambda: int(time.time()),
-            comment="更新时间戳",
-            sort_order=1003,
-        )
-
-    @declared_attr
     def is_deleted(cls) -> Mapped[int]:
         """在启用审计字段时声明逻辑删除标识。"""
         if not getattr(cls, "__enable_audit_columns__", True):
             return None
-        return mapped_column(BigInteger, nullable=True, default=0, comment="逻辑删除标识", sort_order=1004)
+        return mapped_column(BigInteger, nullable=True, default=0, comment="逻辑删除标识", sort_order=1002)
 
     @declared_attr
     def status(cls) -> Mapped[int]:
         """在启用审计字段时声明通用状态标识。"""
         if not getattr(cls, "__enable_audit_columns__", True):
             return None
-        return mapped_column(BigInteger, nullable=True, default=1, comment="状态(通用字段)", sort_order=1005)
+        return mapped_column(BigInteger, nullable=True, default=1, comment="状态(通用字段)", sort_order=1003)
 
     def touch(self):
-        """刷新当前记录存在的更新时间和更新时间戳。"""
+        """刷新当前记录存在的更新时间。"""
         mapper_columns = self.__mapper__.columns
-        now = shanghai_now(naive=True)
         if "update_time" in mapper_columns:
-            setattr(self, "update_time", now)
-        if "update_timestamp" in mapper_columns:
-            setattr(self, "update_timestamp", int(time.time()))
+            setattr(self, "update_time", shanghai_now(naive=True))
 
     def _serialize_value(self, key: str, value: Any) -> Any:
         """将日期、金额和指定 JSON 字段转换为接口可用值。"""
@@ -199,28 +174,21 @@ class CustomBaseModel(Base):
 
 @event.listens_for(CustomBaseModel, "before_insert", propagate=True)
 def _before_insert_set_audit_timezone(_mapper, _connection, target: CustomBaseModel) -> None:
-    """插入前统一审计时间到上海本地时间并补齐时间戳。"""
+    """插入前统一审计时间到上海本地时间。"""
     mapper_columns = target.__mapper__.columns
     now = shanghai_now(naive=True)
-    now_ts = int(time.time())
     if "create_time" in mapper_columns:
         create_time = shanghai_datetime(getattr(target, "create_time", None), naive=True) or now
         setattr(target, "create_time", create_time)
     if "update_time" in mapper_columns:
         update_time = shanghai_datetime(getattr(target, "update_time", None), naive=True) or now
         setattr(target, "update_time", update_time)
-    if "create_timestamp" in mapper_columns and getattr(target, "create_timestamp", None) is None:
-        setattr(target, "create_timestamp", now_ts)
-    if "update_timestamp" in mapper_columns and getattr(target, "update_timestamp", None) is None:
-        setattr(target, "update_timestamp", now_ts)
 
 
 @event.listens_for(CustomBaseModel, "before_update", propagate=True)
 def _before_update_set_audit_timezone(_mapper, _connection, target: CustomBaseModel) -> None:
-    """更新前统一更新时间到上海本地时间并刷新时间戳。"""
+    """更新前统一更新时间到上海本地时间。"""
     mapper_columns = target.__mapper__.columns
     if "update_time" in mapper_columns:
         update_time = shanghai_datetime(getattr(target, "update_time", None), naive=True) or shanghai_now(naive=True)
         setattr(target, "update_time", update_time)
-    if "update_timestamp" in mapper_columns:
-        setattr(target, "update_timestamp", int(time.time()))

@@ -54,7 +54,6 @@ class AgentRun(CustomBaseModel):
     display_name: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="运行时展示名称（如子代理任务或角色名）")
     agent_config_version: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="提交时智能体配置版本")
     agent_system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True, comment="提交时系统指令快照")
-    prompt_version: Mapped[int | None] = mapped_column(Integer, comment="提交时系统指令版本")
     agent_temperature: Mapped[Decimal | None] = mapped_column(Numeric(3, 2), nullable=True, comment="提交时生成温度快照")
     agent_max_output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="提交时最大输出 Token 数快照")
     task_list: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="运行期动态任务清单最新快照")
@@ -246,21 +245,6 @@ class RunInterrupt(CustomBaseModel):
     expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="中断到期时间，空值表示等待用户决定")
     resolved_by: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="作出处置决定的用户 ID")
     resolved_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="中断处置时间")
-
-
-class RunArtifactRead(CustomBaseModel):
-    __table_name__ = "run_artifact_read"
-    __table_args__ = (
-        UniqueConstraint("run_id", "source_artifact_id", name="uq_yp_run_artifact_read_run_source"),
-        Index("ix_yp_run_artifact_read_source_artifact_id", "source_artifact_id"),
-        {
-            "comment": "运行已读取的旧生成产物",
-        },
-    )
-
-    run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="读取发生的运行 ID")
-    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="运行所有者 ID")
-    source_artifact_id: Mapped[str] = mapped_column(String(36), nullable=False, comment="已读取的旧产物 ID")
 
 
 class RunWorkerHeartbeat(CustomBaseModel):

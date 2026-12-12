@@ -414,19 +414,30 @@ async def persist_interrupt(
     raw_payload: dict,
     *,
     ttl_seconds: int | None = None,
+    run_settings: RunRuntimeSettings | None = None,
 ) -> RunInterrupt:
     handler = get_interrupt_handler(kind)
     payload = await handler.prepare_payload(db, run_id, checkpoint_id, raw_payload)
-    created = await create_interrupt_request(
-        db,
-        run_id,
-        lease_token,
-        checkpoint_id,
-        kind=kind,
-        payload=payload,
-        event_details_builder=handler.event_details,
-        ttl_seconds=ttl_seconds,
-    )
+    had_prev = "_interrupt_run_settings" in db.info
+    prev_settings = db.info.get("_interrupt_run_settings")
+    if run_settings is not None:
+        db.info["_interrupt_run_settings"] = run_settings
+    try:
+        created = await create_interrupt_request(
+            db,
+            run_id,
+            lease_token,
+            checkpoint_id,
+            kind=kind,
+            payload=payload,
+            event_details_builder=handler.event_details,
+            ttl_seconds=ttl_seconds,
+        )
+    finally:
+        if had_prev:
+            db.info["_interrupt_run_settings"] = prev_settings
+        else:
+            db.info.pop("_interrupt_run_settings", None)
     for listener in iter_interrupt_persisted_listeners():
         await listener(db, created)
     return created

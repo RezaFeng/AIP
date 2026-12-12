@@ -212,18 +212,4 @@ class SandboxBackend(Protocol):
 
     async def connect_session_sandbox(self, sandbox_id: str) -> SandboxInstance | None: ...
 
-    async def run_ephemeral_command(
-        self,
-        *,
-        image: str,
-        command: list[str],
-        files: dict[str, bytes],
-        stdin_bytes: bytes,
-        timeout_seconds: int,
-        env: dict[str, str] | None = None,
-        allowed_egress_hosts: tuple[str, ...] = (),
-        memory_mib: int | None = None,
-        cpus: float | None = None,
-    ) -> tuple[int, bytes, bytes]: ...
-
     async def aclose(self) -> None: ...

@@ -368,8 +368,6 @@ async def create_managed_user(db: AsyncSession, *, actor: Admin, body: UserCreat
         status=1,
         version=1,
         is_deleted=0,
-        creator=actor.username,
-        creator_id=actor.id,
     )
     set_user_password(user, body.password)
     db.add(user)
@@ -460,8 +458,6 @@ async def update_managed_user(
             user.status = new_status
             await revoke_sessions(db, user)
     user.version += 1
-    user.modifier = actor.username
-    user.modifier_id = actor.id
     audit(db, "user.updated", actor_id=actor.id, target_id=user.id)
     await _commit_user_or_conflict(db)
     await db.refresh(user)
@@ -485,8 +481,6 @@ async def delete_managed_user(db: AsyncSession, *, user_id: int, actor: Admin, e
     user.version += 1
     user.username = f"deleted_{user.id}_{uuid4().hex[:8]}"
     user.mail = None
-    user.modifier = actor.username
-    user.modifier_id = actor.id
     await revoke_sessions(db, user)
     audit(db, "user.deleted", actor_id=actor.id, target_id=user.id)
     await db.commit()

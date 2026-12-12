@@ -17,17 +17,6 @@ from app.models.tool import SandboxLease
 
 MAX_OUTPUT_BYTES = 64 * 1024
 
-# 本进程正在执行中的临时 bwrap 目录 ID 集合，防止长运行脚本在宽限期后被本地清理误删
-_ACTIVE_EPHEMERAL_BWRAP_IDS: set[str] = set()
-
-
-def register_active_bwrap_id(sandbox_id: str) -> None:
-    _ACTIVE_EPHEMERAL_BWRAP_IDS.add(sandbox_id)
-
-
-def unregister_active_bwrap_id(sandbox_id: str) -> None:
-    _ACTIVE_EPHEMERAL_BWRAP_IDS.discard(sandbox_id)
-
 
 def remove_tree(path: Path) -> None:
     def _make_writable(func, target_path, _exc) -> None:
@@ -111,7 +100,6 @@ async def prune_local_tool_directories(
                 )
             ).all()
         )
-    active_sandbox_ids.update(_ACTIVE_EPHEMERAL_BWRAP_IDS)
     removed_dirs = await asyncio.to_thread(
         _prune_directories,
         active_sandbox_ids=active_sandbox_ids,

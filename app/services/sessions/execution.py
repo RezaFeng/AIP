@@ -203,7 +203,7 @@ async def create_session_run(
             await check_context_files(
                 artifacts,
                 context_ids,
-                supports_vision=ModelCapability.VISION in (model.verified_capabilities or []),
+                supports_vision=ModelCapability.VISION in effective_capabilities(model),
                 settings=artifact_settings,
             )
     except ArtifactNotFoundError as exc:
@@ -236,7 +236,6 @@ async def create_session_run(
         require_mcp_approval=body.require_mcp_approval,
         agent_config_version=agent.version,
         agent_system_prompt=frozen_prompt,
-        prompt_version=agent.prompt_version,
         agent_temperature=agent.temperature,
         agent_max_output_tokens=agent.max_output_tokens,
         agent_thinking_mode=agent.thinking_mode,

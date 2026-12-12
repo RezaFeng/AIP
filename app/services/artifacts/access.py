@@ -7,7 +7,6 @@ from collections.abc import Mapping, Sequence, Set as AbstractSet
 from pathlib import Path
 
 from sqlalchemy import and_, or_, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
@@ -15,7 +14,7 @@ from app.core.enums.run import RunState
 from app.core.settings import ArtifactStorageSettings
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
-from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunArtifactRead
+from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.services.agents.access import can_access_run_agent
 from app.services.artifacts.codecs import (
     GENERATED_CONTEXT_MEDIA_TYPES,
@@ -376,37 +375,6 @@ async def list_scoped_session_files(
     return ordered[:limit]
 
 
-async def record_run_artifact_read(
-    db: AsyncSession,
-    run_id: str,
-    owner_id: int,
-    source_artifact_ids: Sequence[str],
-) -> None:
-    """幂等记录 Run 对旧产物的读取血缘，使用 savepoint 免疫并发 TOCTOU 冲突。"""
-    unique_ids = list(dict.fromkeys(source_artifact_ids))
-    if not unique_ids:
-        return
-    existing = set(
-        (
-            await db.scalars(
-                select(RunArtifactRead.source_artifact_id).where(
-                    RunArtifactRead.run_id == run_id,
-                    RunArtifactRead.source_artifact_id.in_(unique_ids),
-                )
-            )
-        ).all()
-    )
-    for src_id in unique_ids:
-        if src_id in existing:
-            continue
-        try:
-            async with db.begin_nested():
-                db.add(RunArtifactRead(run_id=run_id, owner_id=owner_id, source_artifact_id=src_id))
-                await db.flush()
-        except IntegrityError:
-            pass
-
-
 async def resolve_sandbox_input_artifacts(
     sessions: async_sessionmaker[AsyncSession],
     run: AgentRun,
@@ -421,7 +389,6 @@ async def resolve_sandbox_input_artifacts(
     now = shanghai_now(naive=True)
     ordered_artifacts: list[Artifact] = []
     seen_ids: set[str] = set()
-    new_lineage_ids: list[str] = []
 
     async with sessions() as db:
         current_uploads = (
@@ -455,18 +422,7 @@ async def resolve_sandbox_input_artifacts(
                 raise
             scope = None
 
-        prior_read_ids = list(
-            (
-                await db.scalars(
-                    select(RunArtifactRead.source_artifact_id)
-                    .where(RunArtifactRead.run_id == run.id, RunArtifactRead.owner_id == run.owner_id)
-                    .order_by(RunArtifactRead.id)
-                )
-            ).all()
-        )
-
-        # 一次性批量解析 requested_extra 与 prior_read_ids，彻底消灭 N+1 循环查库
-        batch_lookup_ids = [aid for aid in [*requested_extra, *prior_read_ids] if aid not in seen_ids]
+        batch_lookup_ids = [aid for aid in requested_extra if aid not in seen_ids]
         readable_batch = (
             await _find_readable_session_files_batch(db, run, run.owner_id, batch_lookup_ids, max_bytes=max_input_bytes, scope=scope)
             if batch_lookup_ids and scope is not None
@@ -487,7 +443,6 @@ async def resolve_sandbox_input_artifacts(
                     and raw_art.run_id == run.id
                     and raw_art.owner_id == run.owner_id
                     and raw_art.source == ArtifactOrigin.GENERATED
-                    and raw_art.tool_result is None
                 ):
                     raise ValueError(f"文件 {raw_art.filename} 是本轮工作区生成的产物，请直接在 /workspace 中读写，无需挂载到 /input")
                 found = readable_batch.get(requested_id)
@@ -497,61 +452,11 @@ async def resolve_sandbox_input_artifacts(
                     raise ValueError(f"文件 {found.filename} 尚未固化完成，请直接在 /workspace 中读写")
                 seen_ids.add(found.id)
                 ordered_artifacts.append(found)
-                new_lineage_ids.append(found.id)
 
         mandatory_bytes = sum(item.byte_size for item in ordered_artifacts)
         if mandatory_bytes > max_input_bytes:
             raise ValueError(f"挂载到 /input 的文件总大小超过 {max_input_bytes} 字节限制")
         running_bytes = mandatory_bytes
-
-        for prev_id in prior_read_ids:
-            if prev_id in seen_ids:
-                continue
-            found = readable_batch.get(prev_id)
-            if (
-                found is None
-                or found.state != ArtifactState.READY
-                or (found.run_id == run.id and found.source == ArtifactOrigin.GENERATED and found.tool_result is None)
-            ):
-                continue
-            if running_bytes + found.byte_size <= max_input_bytes:
-                seen_ids.add(found.id)
-                ordered_artifacts.append(found)
-                running_bytes += found.byte_size
-
-        tool_result_items = list(
-            (
-                await db.scalars(
-                    select(Artifact)
-                    .where(
-                        Artifact.run_id == run.id,
-                        Artifact.owner_id == run.owner_id,
-                        Artifact.source == ArtifactOrigin.GENERATED,
-                        Artifact.tool_result.is_not(None),
-                        Artifact.state == ArtifactState.READY,
-                        Artifact.status == 1,
-                        Artifact.is_deleted == 0,
-                        Artifact.byte_size <= max_input_bytes,
-                    )
-                    .order_by(Artifact.create_time, Artifact.id),
-                )
-            ).all()
-        )
-        valid_tool_results = [item for item in tool_result_items if item.id not in seen_ids and (item.expires_at is None or item.expires_at > now)]
-        allowed_tool_result_ids = await filter_accessible_artifacts(
-            db,
-            run.owner_id,
-            valid_tool_results,
-            check_run=False,
-            check_validity=False,
-        )
-        for item in valid_tool_results:
-            if item.id not in allowed_tool_result_ids:
-                continue
-            if running_bytes + item.byte_size <= max_input_bytes:
-                seen_ids.add(item.id)
-                ordered_artifacts.append(item)
-                running_bytes += item.byte_size
 
         if scope is not None:
             history_uploads = (
@@ -585,10 +490,6 @@ async def resolve_sandbox_input_artifacts(
                     seen_ids.add(item.id)
                     ordered_artifacts.append(item)
                     running_bytes += item.byte_size
-
-    if new_lineage_ids:
-        async with sessions.begin() as db:
-            await record_run_artifact_read(db, run.id, run.owner_id, new_lineage_ids)
 
     used_names: set[str] = set()
     return [(safe_input_filename(item.filename, used_names), item) for item in ordered_artifacts]

@@ -489,7 +489,7 @@ class ToolRegistry:
         if not selected:
             return [], {}
         resolved_model = model if model is not None else (await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None)
-        supports_vision = resolved_model is not None and ModelCapability.VISION in (resolved_model.verified_capabilities or ())
+        supports_vision = ModelCapability.VISION in effective_capabilities(resolved_model)
         context = ToolContext(
             sessions,
             run.id,

@@ -32,8 +32,7 @@ def unregister_approval_policy_store(name: str) -> None: _APPROVAL_POLICY_STORES
 def register_session_grant_provider(name: str, provider: _GrantFn) -> None: _SESSION_GRANT_PROVIDERS[name] = provider
 
 def _grant_key(i: dict) -> tuple[Any, ...]:
-    cid, rname = i.get("connection_id"), i.get("remote_name")
-    return ("mcp", cid, rname) if (cid is not None or rname is not None) else ("script", i.get("tool_id"), i.get("tool_version"))
+    return ("mcp", i.get("connection_id"), i.get("remote_name"))
 async def _candidates(db: AsyncSession, run: AgentRun, active: RunRuntimeSettings) -> dict[str, dict]:
     if run.require_mcp_approval or active.force_tool_approval:
         return {}

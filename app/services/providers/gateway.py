@@ -496,7 +496,7 @@ class GatewayStreamedResponse(StreamedResponse):
     async def close_stream(self) -> None:
         if self._active_inner is not None:
             with suppress(Exception):
-                await self._active_inner.close_stream()
+                await self._active_inner.cancel()
 
     async def aclose(self) -> None:
         if self._event_iterator is not None and callable(close_fn := getattr(self._event_iterator, "aclose", None)):
@@ -547,6 +547,10 @@ class GatewayStreamedResponse(StreamedResponse):
         self.__dict__["_parts_manager"] = inner._parts_manager
         exit_exc: tuple[Any, Any, Any] = (None, None, None)
         try:
+            if self.cancelled:
+                with suppress(Exception):
+                    await inner.cancel()
+                return
             it = inner._get_event_iterator()
             while True:
                 step_timeout = float(target.stream_idle_timeout_seconds) if received_any else max(0.01, first_deadline - loop.time())
@@ -576,6 +580,8 @@ class GatewayStreamedResponse(StreamedResponse):
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
         registry, last_error = get_resilience_registry(), None
         for idx, target in enumerate(self._candidates):
+            if self.cancelled:
+                return
             remaining, emitted = self._candidates[idx + 1 :], False
             try:
                 async with _target_slot(target, redis_enabled=self._gateway.redis_enabled, sync_redis=False) as slot:
@@ -584,6 +590,8 @@ class GatewayStreamedResponse(StreamedResponse):
                             emitted = True
                             yield event
                     except FAILOVER_EXCEPTIONS as exc:
+                        if self.cancelled:
+                            raise
                         last_error = exc
                         if await _failover_or_cooldown(exc, target, remaining, slot, redis_enabled=self._gateway.redis_enabled, emitted=emitted):
                             self._reset_for_next_candidate()
@@ -591,6 +599,8 @@ class GatewayStreamedResponse(StreamedResponse):
                         if idx > 0:
                             _mark_flag(exc, "_gateway_failed_over")
                         raise
+                    if self.cancelled:
+                        return
                     slot.succeeded = True
                     ttft_val = (self.provider_details or {}).get("ttft_ms")
                     await registry.record_success(
@@ -602,6 +612,8 @@ class GatewayStreamedResponse(StreamedResponse):
                     self._gateway.record_served_target(target)
                     return
             except ModelCircuitOpenError as exc:
+                if self.cancelled:
+                    raise
                 last_error = exc
                 if remaining and not emitted:
                     self._reset_for_next_candidate()

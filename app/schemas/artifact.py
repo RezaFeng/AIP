@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """私有文件上传、授权查询与通用文本切片接口契约（v2）。"""
 
-from typing import Annotated, Any
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -36,12 +36,6 @@ class ArtifactOut(BaseModel):
         description="本轮提供给模型的参考文件 ID",
         examples=[["550e8400-e29b-41d4-a716-446655440000"]],
     )
-    read_source_artifact_ids: list[str] = Field(
-        default_factory=list,
-        description="生成前成功读取的旧产物 ID",
-        examples=[["550e8400-e29b-41d4-a716-446655440001"]],
-    )
-    tool_result: dict[str, Any] | None = Field(default=None, description="工具结果的保存范围、调用来源与完整性说明", examples=[None])
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-10-23T07:00:00Z"])
 
 
@@ -63,7 +57,6 @@ class ArtifactReferenceOut(BaseModel):
 
 class GeneratedArtifactReferenceOut(BaseModel):
     sha256: str | None = Field(default=None, description="结果快照摘要，用于固定分页内容", examples=[None])
-    tool_result: dict[str, Any] | None = Field(default=None, description="工具结果的保存范围与来源说明", examples=[None])
     artifact_id: str = Field(description="生成产物 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     filename: str = Field(description="产物文件名", examples=["报告.docx"])
     media_type: str = Field(description="服务端核验后的文件类型", examples=["application/vnd.openxmlformats-officedocument.wordprocessingml.document"])
@@ -78,7 +71,6 @@ class GeneratedArtifactReferenceOut(BaseModel):
     producer_thread_id: str | None = Field(default=None, description="产出该文件的子代理线程 ID", examples=["550e8400-e29b-41d4-a716-446655440099", None])
     available: bool = Field(description="产物当前是否有效", examples=[True])
     context_artifact_ids: list[str] = Field(default_factory=list, description="本轮提供给模型的参考文件 ID", examples=[[]])
-    read_source_artifact_ids: list[str] = Field(default_factory=list, description="生成前成功读取的旧产物 ID", examples=[[]])
 
 
 class ArtifactSliceOut(BaseModel):
@@ -93,4 +85,3 @@ class ArtifactSliceOut(BaseModel):
     fragment_format: str = Field(default="text", description="片段格式（json 或 text）", examples=["json"])
     complete: bool = Field(description="当前片段是否已覆盖到末尾", examples=[False])
     notice: str = Field(default="", description="完整性或截断提示说明", examples=[""])
-    source: dict[str, Any] | None = Field(default=None, description="可选的工具结果来源元数据", examples=[None])

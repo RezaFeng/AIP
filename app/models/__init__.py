@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from app.models.agent import AgentConfig
-from app.models.artifact import Artifact, ArtifactOwnerLock, ArtifactSource
+from app.models.artifact import Artifact
 from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession
 from app.models.automation import Automation, AutomationDispatch
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
@@ -13,7 +13,6 @@ from app.models.run import (
     AgentRunEventSequence,
     AgentRunMessage,
     DistributedLease,
-    RunArtifactRead,
     RunInterrupt,
     RunStepSnapshot,
     RunWorkerHeartbeat,
@@ -34,8 +33,6 @@ __all__ = [
     "AgentSession",
     "AgentSkill",
     "Artifact",
-    "ArtifactOwnerLock",
-    "ArtifactSource",
     "AuditEvent",
     "AuthAttempt",
     "AuthSession",
@@ -48,7 +45,6 @@ __all__ = [
     "ModelCatalog",
     "ModelDefaultSlotBinding",
     "ProviderConnection",
-    "RunArtifactRead",
     "RunInterrupt",
     "RunMcpTool",
     "RunSkill",

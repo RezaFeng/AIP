@@ -120,18 +120,6 @@ def _pool_slug(
     return f"y-point-{cleaned}-{digest}"
 
 
-def _rewrite_entrypoint_command(command: list[str], work_dir: str) -> list[str]:
-    """仅重写解释器后的脚本入口路径（/app/...），不触碰用户业务命令行参数。"""
-    rewritten = list(command)
-    for idx, part in enumerate(rewritten):
-        if idx > 2:
-            break
-        if part.startswith("/app/"):
-            rewritten[idx] = f"{work_dir}/{part.removeprefix('/app/')}"
-            break
-    return rewritten
-
-
 async def _run_command_with_interrupt(
     sandbox: Sandbox,
     command: str,
@@ -669,101 +657,6 @@ class OpenSandboxBackend:
             if _is_sandbox_missing_error(exc):
                 return None
             raise SandboxExecutionError(RunCallFailure.CONNECTION_FAILED, f"连接会话沙箱失败：{exc}") from None
-
-    async def run_ephemeral_command(
-        self,
-        *,
-        image: str,
-        command: list[str],
-        files: dict[str, bytes],
-        stdin_bytes: bytes,
-        timeout_seconds: int,
-        env: dict[str, str] | None = None,
-        allowed_egress_hosts: tuple[str, ...] = (),
-        memory_mib: int | None = None,
-        cpus: float | None = None,
-    ) -> tuple[int, bytes, bytes]:
-        eff_cpus = cpus if cpus is not None else self._settings.cpus
-        eff_memory = memory_mib if memory_mib is not None else self._settings.memory_mib
-        timeout = timedelta(seconds=max(60, timeout_seconds + 30))
-        sandbox: Sandbox | None = None
-        try:
-            pool = (
-                await self._ensure_pool(image=image, cpus=eff_cpus, memory_mib=eff_memory)
-                if not allowed_egress_hosts
-                else None
-            )
-            if pool is not None:
-                sandbox = await pool.acquire(
-                    sandbox_timeout=timeout,
-                    policy=AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE,
-                )
-            else:
-                spec = self._creation_spec(
-                    image=image,
-                    cpus=eff_cpus,
-                    memory_mib=eff_memory,
-                    allowed_egress_hosts=allowed_egress_hosts,
-                    env=env,
-                )
-                sandbox = await Sandbox.create(
-                    spec.image,
-                    entrypoint=spec.entrypoint,
-                    resource=spec.resource,
-                    env=spec.env,
-                    network_policy=spec.network_policy,
-                    timeout=timeout,
-                    ready_timeout=timedelta(seconds=30),
-                    connection_config=self._connection_config,
-                )
-            work_dir = f"/tmp/yp-app-{uuid4().hex}"
-            unique_dirs: set[str] = {work_dir}
-            write_entries: list[WriteEntry] = []
-            for rel, raw in files.items():
-                cleaned = rel.removeprefix("/app/").removeprefix("app/")
-                safe_rel = validate_sandbox_relpath(cleaned)
-                target = f"{work_dir}/{safe_rel}"
-                unique_dirs.add(str(Path(target).parent))
-                write_entries.append(WriteEntry(path=target, data=raw, mode=444))
-            await sandbox.files.create_directories([WriteEntry(path=d, mode=755) for d in sorted(unique_dirs)])
-            stdin_path = f"/tmp/.yp-stdin-{uuid4().hex}"
-            stdout_path = f"/tmp/.yp-stdout-{uuid4().hex}"
-            stderr_path = f"/tmp/.yp-stderr-{uuid4().hex}"
-            write_entries.append(WriteEntry(path=stdin_path, data=stdin_bytes, mode=600))
-            await sandbox.files.write_files(write_entries)
-            rewritten = _rewrite_entrypoint_command(command, work_dir)
-            cmdline = (
-                f"{shlex.join(rewritten)} < {shlex.quote(stdin_path)} "
-                f"> {shlex.quote(stdout_path)} 2> {shlex.quote(stderr_path)}"
-            )
-            execution = await _run_command_with_interrupt(
-                sandbox,
-                cmdline,
-                opts=RunCommandOpts(
-                    working_directory=work_dir,
-                    timeout=timedelta(seconds=timeout_seconds),
-                    envs=env or None,
-                ),
-                wait_timeout=timeout_seconds + 2,
-            )
-            exit_code, _, _ = _format_execution_streams(execution)
-            raw_out = b""
-            raw_err = b""
-            with suppress(Exception):
-                raw_out = await sandbox.files.read_bytes(stdout_path)
-            with suppress(Exception):
-                raw_err = await sandbox.files.read_bytes(stderr_path)
-            return exit_code, raw_out, raw_err
-        except TimeoutError:
-            raise
-        except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"脚本沙箱执行失败：{exc}") from None
-        finally:
-            if sandbox is not None:
-                with suppress(Exception):
-                    await sandbox.kill()
-                with suppress(Exception):
-                    await sandbox.close()
 
     async def aclose(self) -> None:
         async with self._pool_init_lock:

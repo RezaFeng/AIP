@@ -257,7 +257,7 @@ async def lock_branch_source(db: AsyncSession, session: AgentSession) -> None:
     held = await db.execute(
         update(AgentSession)
         .where(AgentSession.id == session.id, AgentSession.is_deleted == 0)
-        .values(version=AgentSession.version, update_time=AgentSession.update_time, update_timestamp=AgentSession.update_timestamp)
+        .values(version=AgentSession.version, update_time=AgentSession.update_time)
         .execution_options(synchronize_session=False),
     )
     if held.rowcount != 1:

@@ -39,14 +39,6 @@ class AgentConfig(CustomBaseModel):
         comment="智能体检索标签列表",
     )
     system_prompt: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="系统指令")
-    prompt_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", comment="当前最新修订版本号")
-    published_revision: Mapped[int] = mapped_column(
-        Integer,
-        nullable=False,
-        default=1,
-        server_default="1",
-        comment="当前线上发布的不可变修订号",
-    )
     welcome_message: Mapped[str | None] = mapped_column(String(2048), nullable=True, comment="欢迎语")
     default_model_id: Mapped[int | None] = mapped_column(
         Integer,

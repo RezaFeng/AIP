@@ -76,9 +76,6 @@ class AutomationCreateIn(BaseModel):
         description="无人值守写操作审批策略：wait_approval / deny_unapproved / auto_approve",
         examples=[AutomationApprovalPolicy.WAIT_APPROVAL],
     )
-    max_model_calls: int | None = Field(default=None, ge=1, le=2000, description="单次运行最大模型调用次数覆写", examples=[None, 20])
-    max_tool_calls: int | None = Field(default=None, ge=1, le=2000, description="单次运行最大工具调用次数覆写", examples=[None, 30])
-    max_total_tokens: int | None = Field(default=None, ge=1, le=10_000_000, description="单次运行总 Token 上限覆写", examples=[None, 200000])
     source_session_id: str | None = Field(
         default=None,
         max_length=36,
@@ -100,9 +97,6 @@ class AutomationUpdateIn(BaseModel):
     timezone: str | None = Field(default=None, min_length=1, max_length=64, description="IANA 时区名称", examples=["Asia/Shanghai"])
     session_mode: AutomationSessionMode | None = Field(default=None, description="执行会话模式", examples=[AutomationSessionMode.FRESH])
     approval_policy: AutomationApprovalPolicy | None = Field(default=None, description="无人值守审批策略", examples=[AutomationApprovalPolicy.WAIT_APPROVAL])
-    max_model_calls: int | None = Field(default=None, ge=1, le=2000, description="单次运行最大模型调用次数覆写", examples=[None, 20])
-    max_tool_calls: int | None = Field(default=None, ge=1, le=2000, description="单次运行最大工具调用次数覆写", examples=[None, 30])
-    max_total_tokens: int | None = Field(default=None, ge=1, le=10_000_000, description="单次运行总 Token 上限覆写", examples=[None, 200000])
 
 
 class AutomationOut(BaseModel):
@@ -130,9 +124,6 @@ class AutomationOut(BaseModel):
         description="常驻工具免审批授权摘要",
         examples=[{"mode": "ask", "version": 1, "tools": []}],
     )
-    max_model_calls: int | None = Field(default=None, description="单次运行最大模型调用次数覆写", examples=[None])
-    max_tool_calls: int | None = Field(default=None, description="单次运行最大工具调用次数覆写", examples=[None])
-    max_total_tokens: int | None = Field(default=None, description="单次运行总 Token 上限覆写", examples=[None])
     state: AutomationState = Field(description="自动化生命周期状态：active / paused / completed", examples=[AutomationState.ACTIVE])
     pause_reason: AutomationPauseReason | None = Field(default=None, description="暂停原因", examples=[None])
     consecutive_failures: int = Field(description="当前连续失败次数", examples=[0])

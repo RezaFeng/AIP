@@ -424,13 +424,7 @@ def tool_exception_failure(error: BaseException) -> RunCallFailure:
     if isinstance(error, (httpx.TransportError, ConnectionError)):
         return RunCallFailure.CONNECTION_FAILED
     if isinstance(error, ValueError):
-        known = {
-            "脚本执行失败": RunCallFailure.SCRIPT_FAILED,
-            "脚本必须输出一个 JSON 值": RunCallFailure.INVALID_OUTPUT,
-            "脚本输出超过 64 KiB": RunCallFailure.RESPONSE_LIMIT,
-            "Tool 授权已失效": RunCallFailure.PERMISSION_DENIED,
-        }
-        return known.get(str(error), RunCallFailure.EXECUTION_ERROR)
+        return RunCallFailure.PERMISSION_DENIED if str(error) == "Tool 授权已失效" else RunCallFailure.EXECUTION_ERROR
     return RunCallFailure.EXECUTION_ERROR
 
 

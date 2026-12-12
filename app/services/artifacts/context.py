@@ -18,7 +18,7 @@ from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisib
 from app.core.enums.common import MessageRole
 from app.core.settings import ArtifactStorageSettings
 from app.models.agent import AgentConfig
-from app.models.artifact import Artifact, ArtifactSource
+from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.services.artifacts.access import filter_accessible_artifacts, safe_input_filename
@@ -385,23 +385,6 @@ async def load_run_context_artifact_ids(db: AsyncSession, owner_id: int, run_ids
     return by_run
 
 
-async def load_read_source_artifact_ids(db: AsyncSession, owner_id: int, target_ids: list[str]) -> dict[str, list[str]]:
-    """按所有者批量加载生成产物的旧产物读取来源，并保留来源顺序。"""
-    if not target_ids:
-        return {}
-    rows = (
-        await db.execute(
-            select(ArtifactSource.target_artifact_id, ArtifactSource.source_artifact_id)
-            .where(ArtifactSource.target_artifact_id.in_(target_ids), ArtifactSource.owner_id == owner_id)
-            .order_by(ArtifactSource.target_artifact_id, ArtifactSource.position),
-        )
-    ).all()
-    by_target: dict[str, list[str]] = {}
-    for target_id, source_id in rows:
-        by_target.setdefault(target_id, []).append(source_id)
-    return by_target
-
-
 async def load_message_attachments(db: AsyncSession, owner_id: int, message_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
     """返回历史快照；文件是否可下载仍由下载接口逐次核对。"""
     if not message_ids:
@@ -458,14 +441,9 @@ def converge_turn_deliverable_items(
     main_run_id: str,
     pairs: Sequence[tuple[Artifact, AgentRun | None]],
 ) -> list[tuple[Artifact, AgentRun | None]]:
-    """同一主轮次内按文件名收敛正式交付物：主控发布优先于子代理，同级按最新时间胜出；tool_result 完整保留。"""
-    tool_results: list[tuple[Artifact, AgentRun | None]] = []
+    """同一主轮次内按文件名收敛正式交付物：主控发布优先于子代理，同级按最新时间胜出。"""
     chosen_by_name: dict[str, tuple[Artifact, AgentRun | None]] = {}
     for artifact, producer_run in pairs:
-        if artifact.tool_result is not None:
-            if artifact.run_id == main_run_id:
-                tool_results.append((artifact, producer_run))
-            continue
         is_main = artifact.run_id == main_run_id
         candidate_rank = (1 if is_main else 0, artifact.create_time, artifact.id)
         prev = chosen_by_name.get(artifact.filename)
@@ -476,7 +454,7 @@ def converge_turn_deliverable_items(
         prev_rank = (1 if prev_art.run_id == main_run_id else 0, prev_art.create_time, prev_art.id)
         if candidate_rank >= prev_rank:
             chosen_by_name[artifact.filename] = (artifact, producer_run)
-    merged = [*tool_results, *chosen_by_name.values()]
+    merged = list(chosen_by_name.values())
     merged.sort(key=lambda pair: (pair[0].create_time, pair[0].id))
     return merged
 
@@ -538,7 +516,6 @@ async def load_message_artifacts(
                             Artifact.source == ArtifactOrigin.GENERATED,
                             Artifact.state == ArtifactState.READY,
                             Artifact.visibility == ArtifactVisibility.DELIVERABLE,
-                            Artifact.tool_result.is_(None),
                             Artifact.status == 1,
                             Artifact.is_deleted == 0,
                             or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
@@ -553,7 +530,6 @@ async def load_message_artifacts(
         return {}
     all_run_ids = sorted({item.run_id for item in all_items if item.run_id is not None})
     context_by_run = await load_run_context_artifact_ids(db, owner_id, all_run_ids)
-    read_sources = await load_read_source_artifact_ids(db, owner_id, [item.id for item in all_items])
     accessible_ids = await filter_accessible_artifacts(
         db,
         owner_id,
@@ -604,11 +580,7 @@ async def load_message_artifacts(
                 "producer_name": producer_name,
                 "producer_thread_id": producer_thread_id,
                 "context_artifact_ids": context_by_run.get(item.run_id, []) if item.run_id else [],
-                "read_source_artifact_ids": read_sources.get(item.id, []),
                 "available": item.id in accessible_ids,
             }
-            if item.tool_result is not None:
-                entry["tool_result"] = item.tool_result
-                entry["sha256"] = item.sha256
             by_message.setdefault(msg_id, []).append(entry)
     return by_message

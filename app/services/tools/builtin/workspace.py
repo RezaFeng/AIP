@@ -25,6 +25,7 @@ from app.services.artifacts.codecs import (
     ArtifactValidationError,
 )
 from app.services.artifacts.store import stage_generated_artifact
+from app.services.providers.availability import effective_capabilities
 from app.services.sandbox.contract import MAX_WORKSPACE_IMAGE_BYTES, SandboxInstance, normalize_workspace_relpath
 from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.sandbox.workspace import (
@@ -360,7 +361,7 @@ class WorkspaceToolSource:
         if context.sandbox_manager is None:
             return ()
         readonly = is_readonly_workspace_run(run)
-        supports_vision = context.model is not None and ModelCapability.VISION in (context.model.verified_capabilities or ())
+        supports_vision = ModelCapability.VISION in effective_capabilities(context.model)
         backend = SandboxWorkspaceBackend(
             manager=context.sandbox_manager,
             sessions=context.sessions,

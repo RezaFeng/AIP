@@ -740,7 +740,15 @@ async def run_loop(
                 pending_interrupt=pending,
                 metadata=ctx.runtime_config.snapshot_metadata(),
             )
-            await persist_interrupt(db, ctx.run_id, ctx.lease_token, snap.id, pending_kind, raw_payload)
+            await persist_interrupt(
+                db,
+                ctx.run_id,
+                ctx.lease_token,
+                snap.id,
+                pending_kind,
+                raw_payload,
+                run_settings=ctx.settings.run,
+            )
             await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
             paused_run = await db.get(AgentRun, ctx.run_id)
             signals = pop_post_commit_signals(db)

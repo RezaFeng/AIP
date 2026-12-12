@@ -250,9 +250,6 @@ async def serialize_automations_batch(
                 source_session_id=item.source_session_id,
                 approval_policy=AutomationApprovalPolicy(item.approval_policy),
                 standing_grants=_serialize_standing_grants(item),
-                max_model_calls=item.max_model_calls,
-                max_tool_calls=item.max_tool_calls,
-                max_total_tokens=item.max_total_tokens,
                 state=AutomationState(item.state),
                 pause_reason=AutomationPauseReason(item.pause_reason) if item.pause_reason else None,
                 consecutive_failures=int(item.consecutive_failures or 0),
@@ -365,9 +362,6 @@ async def create_automation(
         approval_policy=body.approval_policy.value,
         standing_grants=None,
         standing_grants_version=1,
-        max_model_calls=body.max_model_calls,
-        max_tool_calls=body.max_tool_calls,
-        max_total_tokens=body.max_total_tokens,
         state=AutomationState.ACTIVE.value,
         pause_reason=None,
         consecutive_failures=0,
@@ -473,9 +467,6 @@ async def update_automation(
         updates["session_mode"] = AutomationSessionMode(changes["session_mode"]).value
     if "approval_policy" in changes and changes["approval_policy"] is not None:
         updates["approval_policy"] = AutomationApprovalPolicy(changes["approval_policy"]).value
-    for budget_key in ("max_model_calls", "max_tool_calls", "max_total_tokens"):
-        if budget_key in changes:
-            updates[budget_key] = changes[budget_key]
 
     schedule_fields_present = any(key in changes for key in ("trigger_type", "trigger_config", "timezone"))
     if schedule_fields_present:

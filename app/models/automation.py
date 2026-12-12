@@ -61,9 +61,6 @@ class Automation(CustomBaseModel):
     )
     standing_grants: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="自动化级常驻工具免审批授权集合（Standing Grants）")
     standing_grants_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="常驻工具授权策略并发版本号")
-    max_model_calls: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="单次运行可选模型调用次数上限覆写")
-    max_tool_calls: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="单次运行可选工具调用次数上限覆写")
-    max_total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="单次运行可选总 Token 上限覆写")
     state: Mapped[str] = mapped_column(
         String(24),
         nullable=False,
