@@ -10,6 +10,7 @@ import httpx
 from jsonschema import Draft202012Validator
 from langchain_core.tools import ToolException
 from loguru import logger
+from pydantic import ValidationError
 from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
@@ -279,6 +280,31 @@ def validate_tool_arguments(schema: dict, arguments: dict) -> None:
     )
 
 
+def format_pydantic_validation_error(error: ValidationError) -> str:
+    """将 Pydantic 入参校验错误转为安全、脱敏、可重试的结构化工具错误载荷（不含原始输入值）。"""
+    raw_errors = error.errors(include_url=False, include_input=False)
+    issues: list[dict[str, str]] = []
+    for item in raw_errors[:MAX_ARGUMENT_ISSUES]:
+        loc = "/".join(str(part)[:80].replace("~", "~0").replace("/", "~1") for part in item.get("loc", ()))
+        issues.append(
+            {
+                "path": f"/{loc}" if loc else "/",
+                "rule": str(item.get("type") or "validation_error")[:64],
+                "message": str(item.get("msg") or "")[:240],
+            }
+        )
+    return json.dumps(
+        {
+            "error": ToolFeedbackFailure.INVALID_ARGUMENTS,
+            "message": "工具参数校验未通过，工具尚未执行。请按以下 issues 与工具输入 Schema 修正参数后重新调用。",
+            "retryable": True,
+            "issues": issues,
+            "truncated": len(raw_errors) > MAX_ARGUMENT_ISSUES,
+        },
+        ensure_ascii=False,
+    )
+
+
 def tool_argument_error_content(error: ToolException) -> str:
     if not isinstance(error, (ToolArgumentsError, ScriptInputToolError, RemoteToolError, RemoteCallTimeoutError)):
         raise error
@@ -362,7 +388,7 @@ def tool_exception_failure(error: BaseException) -> RunCallFailure:
         return RunCallFailure.INTERRUPTED
     if isinstance(error, PermissionError):
         return RunCallFailure.PERMISSION_DENIED
-    if isinstance(error, ToolArgumentsError):
+    if isinstance(error, (ToolArgumentsError, ValidationError)):
         return RunCallFailure.INVALID_ARGUMENTS
     if isinstance(error, ScriptInputToolError):
         return RunCallFailure.INPUT_REJECTED

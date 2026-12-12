@@ -408,7 +408,8 @@ def build_delegation_prompt_fragment(
         [
             "",
             "## 委派编写与汇总规范",
-            "- 控制数量：尽量保持 1~2 个交代精准的委派，避免铺开过多松散子代理；互不依赖的委派须合并在单次 delegate_to_agent(tasks=[...]) 调用中并行派发。",
+            "- 控制数量与参数层级：尽量保持 1~2 个交代精准的委派，避免铺开过多松散子代理；互不依赖的委派须合并在单次 "
+            "delegate_to_agent(tasks=[{\"agent_id\": <id>, \"task\": \"...\", \"instruction\": \"...\"}]) 中并行派发，注意 agent_id 必须写在每个 tasks[i] 对象内，禁止放在顶层。",
             (
                 "- 简报自包含（绝不把理解推给子代理）：在 instruction 中写清具体目标、已知结论与已排除项、"
                 "需查阅的 /input 或 /workspace 文件路径、是否允许修改文件及期望篇幅上限；切勿把一句模糊的用户原话直接甩给子代理。"
@@ -1078,7 +1079,8 @@ def make_delegation_tool(
             "2) 任务核心诉求强命中名册中某已建专职 Agent 的明确职责定位或独占 Tools/MCP/Skills（填写 agent_id）；\n"
             "3) 确需隔离海量文件/日志检索以保护主上下文，或存在完全独立的重型并行轨道时，才可留空 agent_id 派生临时子代理。\n"
             "严禁对常规问答、普通多角度分析、方案写作、角色扮演、几步工具调用或自我复核调用本工具。\n"
-            "调用约束：同波次互不依赖的子任务须合并放入单次 delegate_to_agent(tasks=[...])，"
+            "调用约束：同波次互不依赖的子任务须合并放入单次 delegate_to_agent(tasks=[{\"agent_id\": <id>, \"task\": \"...\", \"instruction\": \"...\"}])，"
+            "注意 agent_id / role / task / instruction 均属于 tasks 数组内每个子任务对象的字段，严禁把 agent_id 放在顶层；"
             "支持 wait='all'（等待全部）、'any'（任一完成即返回与 pending_run_ids）、'none'（立即返回句柄由后续 await_subagents 回收）。"
         ),
         args_schema=DelegateToAgentIn,

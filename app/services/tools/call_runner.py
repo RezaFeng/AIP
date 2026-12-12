@@ -12,6 +12,7 @@ from langchain_core.runnables.config import merge_configs, var_child_runnable_co
 from langchain_core.tools import BaseTool, ToolException
 from langgraph.errors import GraphBubbleUp
 from loguru import logger
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -44,6 +45,7 @@ from app.services.tools.execution import (
     build_tool_event_preview,
     effective_tool_timeout,
     extract_stored_result_artifact_id,
+    format_pydantic_validation_error,
     is_confirmed_tool_error,
     is_tool_argument_error,
     record_tool_execution_metric,
@@ -82,6 +84,8 @@ def tool_error_message(
 ) -> ToolMessage:
     if isinstance(exc, (ToolArgumentsError, ScriptInputToolError)):
         content = str(exc)
+    elif isinstance(exc, ValidationError):
+        content = format_pydantic_validation_error(exc)
     else:
         raw_detail = str(exc).strip()
         if isinstance(exc, ToolException) and raw_detail:
@@ -462,7 +466,7 @@ async def _execute_authorized_call(
         except BaseException as exc:
             confirmed_success = False
             is_write_effect = invocation_effect == ToolEffect.WRITE or (spec is not None and spec.effect == ToolEffect.WRITE)
-            result_unknown = is_write_effect and not isinstance(exc, ToolArgumentsError) and not request_not_sent(exc)
+            result_unknown = is_write_effect and not isinstance(exc, (ToolArgumentsError, ValidationError)) and not request_not_sent(exc)
             failure_code = tool_exception_failure(exc)
             if invocation_id is not None:
                 async with sessions.begin() as db:
@@ -488,7 +492,9 @@ async def _execute_authorized_call(
                     (time.perf_counter() - exec_started) * 1000,
                 )
             err_preview_source = (
-                str(exc).strip()
+                format_pydantic_validation_error(exc)
+                if isinstance(exc, ValidationError)
+                else str(exc).strip()
                 if isinstance(exc, (ToolException, ToolArgumentsError, ScriptInputToolError)) and str(exc).strip()
                 else (call_failure_message(effective_failure) if effective_failure else None)
             )

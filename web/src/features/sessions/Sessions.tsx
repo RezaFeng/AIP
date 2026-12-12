@@ -550,8 +550,22 @@ export default function Sessions() {
         });
       }
 
-      const mentionIds = mentionedAgents.map((item) => item.id);
-      const mentionSnapshot = mentionedAgents.map((item) => ({ id: item.id, name: item.name }));
+      const resolvedMentions = [...mentionedAgents];
+      const seenMentionIds = new Set(resolvedMentions.map((item) => item.id));
+      const sortedCandidates = agents
+        .filter((item) => item.enabled && item.selectable)
+        .sort((a, b) => b.name.length - a.name.length);
+      for (const candidate of sortedCandidates) {
+        if (seenMentionIds.has(candidate.id) || resolvedMentions.length >= 8) continue;
+        const escaped = candidate.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const pattern = new RegExp(`(?:^|\\s)@${escaped}(?=$|\\s|[，。！？：；、,.:;!?])`);
+        if (pattern.test(trimmed)) {
+          resolvedMentions.push(candidate);
+          seenMentionIds.add(candidate.id);
+        }
+      }
+      const mentionIds = resolvedMentions.map((item) => item.id);
+      const mentionSnapshot = resolvedMentions.map((item) => ({ id: item.id, name: item.name }));
       const userMessageId = makeClientId();
       const protocolRunId = makeClientId();
       const userMessage: Message = { id: userMessageId, role: "user", content: trimmed };
@@ -640,6 +654,7 @@ export default function Sessions() {
     generalModels,
     attachments,
     mentionedAgents,
+    agents,
     selectedSkillIds,
     requireMcpApproval,
     navigate,
