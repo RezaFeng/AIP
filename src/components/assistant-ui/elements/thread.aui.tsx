@@ -305,7 +305,7 @@ const Composer: FC<{
       <ComposerPrimitive.AttachmentDropzone asChild>
         <div
           data-slot="aui_composer-shell"
-          className="@container/composer relative flex w-full min-w-0 cursor-text flex-col gap-2 rounded-(--composer-radius) border border-border bg-card px-3 pt-3 pb-3 shadow-[var(--nw-composer-shadow)] transition-[border-color,box-shadow] focus-within:border-[var(--nw-primary-border)] focus-within:shadow-[var(--nw-composer-focus-shadow)] data-[dragging=true]:border-dashed data-[dragging=true]:border-ring data-[dragging=true]:bg-[color-mix(in_oklab,var(--color-accent)_50%,var(--color-background))] @sm/composer:px-4 @sm/composer:pt-4 @sm/composer:pb-3"
+          className="@container/composer relative flex w-full min-w-0 cursor-text flex-col gap-2 rounded-(--composer-radius) border border-border bg-card px-3 pt-3 pb-3 shadow-[var(--nw-composer-shadow)] transition-[border-color,box-shadow] focus-within:border-ring focus-within:shadow-[var(--nw-composer-focus-shadow)] data-[dragging=true]:border-dashed data-[dragging=true]:border-ring data-[dragging=true]:bg-[color-mix(in_oklab,var(--color-accent)_50%,var(--color-background))] @sm/composer:px-4 @sm/composer:pt-4 @sm/composer:pb-3"
         >
           <ComposerAttachments />
           {ComposerInput ? (

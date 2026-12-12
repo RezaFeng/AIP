@@ -265,7 +265,7 @@ export function SpaceTaskTab({ spaceId, runId, fallbackTitle, onBack }: Props) {
       </div>
 
       <div className="shrink-0 border-t border-border bg-background p-3">
-        <div className="flex flex-col gap-2 rounded-2xl border border-border bg-card px-3 py-2.5 shadow-[var(--nw-composer-shadow)] focus-within:border-[var(--nw-primary-border)] focus-within:shadow-[var(--nw-composer-focus-shadow)]">
+        <div className="flex flex-col gap-2 rounded-2xl border border-border bg-card px-3 py-2.5 shadow-[var(--nw-composer-shadow)] focus-within:border-ring focus-within:shadow-[var(--nw-composer-focus-shadow)]">
           <textarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
