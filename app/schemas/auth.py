@@ -9,6 +9,19 @@ from app.core.enums.common import UserRole
 from app.core.http import UtcDatetime
 
 
+class SetupStatusOut(BaseModel):
+    needs_setup: bool = Field(description="系统是否尚未初始化有效管理员账号", examples=[True])
+
+
+class SetupAdminIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_]{2,63}$", description="管理员用户名", examples=["admin"])
+    password: str = Field(description="管理员初始密码", examples=["ExamplePassword123!"])
+    mail: EmailStr | None = Field(default=None, description="管理员邮箱地址", examples=["admin@example.com"])
+    nickname: str | None = Field(default=None, max_length=128, description="管理员昵称", examples=["系统管理员"])
+
+
 class LoginIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

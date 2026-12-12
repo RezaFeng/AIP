@@ -7,30 +7,25 @@ import argparse
 import asyncio
 from getpass import getpass
 
-from sqlalchemy import func, select
+from pydantic import ValidationError
 
-from app.core.enums.common import UserRole
+from app.core.custom_exception import CustomException
 from app.db.session import AsyncSessionLocal, close_db
-from app.models.auth import Admin
-from app.services.auth.identity import audit, ensure_unique_identity, set_user_password
+from app.schemas.auth import SetupAdminIn
+from app.services.auth.identity import bootstrap_first_admin
 
 
 async def create_first_admin(username: str, mail: str | None, password: str) -> None:
-    """仅在没有有效管理员时创建首位管理员。"""
+    """仅在没有有效管理员时创建首位管理员（复用认证领域服务单一真相源）。"""
+    try:
+        payload = SetupAdminIn(username=username, mail=mail, password=password)
+    except ValidationError as exc:
+        raise SystemExit(f"管理员参数校验失败：{exc.errors()[0].get('msg', str(exc))}") from None
     async with AsyncSessionLocal() as db:
-        if await db.scalar(
-            select(func.count())
-            .select_from(Admin)
-            .where(Admin.role == UserRole.ADMIN, Admin.status == 1, Admin.is_deleted == 0)
-        ):
-            raise SystemExit("已有有效管理员；请通过管理员 API 创建后续账户")
-        await ensure_unique_identity(db, username=username, mail=mail)
-        admin = Admin(username=username, mail=mail, role=UserRole.ADMIN, status=1, is_deleted=0)
-        set_user_password(admin, password)
-        db.add(admin)
-        await db.flush()
-        audit(db, "user.bootstrap_admin", actor_id=admin.id, target_id=admin.id)
-        await db.commit()
+        try:
+            admin = await bootstrap_first_admin(db, payload)
+        except CustomException as exc:
+            raise SystemExit(exc.detail) from None
         print(f"管理员已创建：{admin.id} ({admin.username})")
 
 

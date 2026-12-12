@@ -161,3 +161,59 @@ async def test_user_directory_admin_crud_and_audit_cursor(tmp_path: Path):
             audit_p2 = await client.get(f"/api/v2/platform/audit-events?limit=2&cursor={page1['next_cursor']}", headers=admin_h)
             assert audit_p2.status_code == 200
             assert {i["id"] for i in page1["items"]}.isdisjoint({i["id"] for i in audit_p2.json()["items"]})
+
+
+@pytest.mark.anyio
+async def test_first_admin_setup_status_and_bootstrap(tmp_path: Path):
+    async with v2_test_env(tmp_path, db_name="auth-setup.db", users=(), login_users=False) as env:
+        client = env.client
+        # 无管理员时 needs_setup=True
+        status_before = await client.get("/api/v2/auth/setup")
+        assert status_before.status_code == 200
+        assert status_before.json() == {"needs_setup": True}
+        assert status_before.headers["cache-control"] == "no-store"
+
+        # 弱密码被拒绝且不改变初始化状态
+        weak = await client.post("/api/v2/auth/setup", json={"username": "root_admin", "password": "weak"})
+        assert weak.status_code == 422
+        assert weak.json()["code"] == "PASSWORD_POLICY_VIOLATION"
+        assert (await client.get("/api/v2/auth/setup")).json() == {"needs_setup": True}
+
+        # 首次初始化管理员成功
+        created = await client.post(
+            "/api/v2/auth/setup",
+            json={
+                "username": "root_admin",
+                "password": "RootAdminPass123!",
+                "nickname": "系统管理员",
+                "mail": "root@example.com",
+            },
+        )
+        assert created.status_code == 201
+        assert created.headers["cache-control"] == "no-store"
+        assert created.headers["etag"] == '"v1"'
+        body = created.json()
+        assert body["username"] == "root_admin"
+        assert body["role"] == "admin"
+        assert body["nickname"] == "系统管理员"
+        assert body["mail"] == "root@example.com"
+
+        # 初始化完成后 needs_setup=False 且重复初始化返回 409
+        status_after = await client.get("/api/v2/auth/setup")
+        assert status_after.status_code == 200
+        assert status_after.json() == {"needs_setup": False}
+
+        duplicate = await client.post(
+            "/api/v2/auth/setup",
+            json={"username": "second_admin", "password": "SecondAdminPass123!"},
+        )
+        assert duplicate.status_code == 409
+        assert duplicate.json()["code"] == "ADMIN_ALREADY_INITIALIZED"
+
+        # 新创建的管理员可直接登录并访问管理端点
+        login = await client.post("/api/v2/auth/tokens", json={"identifier": "root_admin", "password": "RootAdminPass123!"})
+        assert login.status_code == 201
+        admin_h = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        users_resp = await client.get("/api/v2/users", headers=admin_h)
+        assert users_resp.status_code == 200
+        assert users_resp.json()["total"] == 1

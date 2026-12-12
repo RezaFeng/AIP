@@ -6,7 +6,7 @@ import hashlib
 from hmac import compare_digest
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -31,6 +31,8 @@ from app.schemas.auth import (
     AuditOut,
     BrowserSessionOut,
     ProfileUpdateIn,
+    SetupAdminIn,
+    SetupStatusOut,
     TokenOut,
     UserCreateIn,
     UserDirectoryItemOut,
@@ -354,6 +356,59 @@ async def search_user_directory(db: AsyncSession, *, actor_id: int, query: str, 
         UserDirectoryItemOut(id=item.id, username=item.username or f"user-{item.id}", nickname=item.nickname)
         for item in rows
     ]
+
+
+_BOOTSTRAP_ADMIN_LOCK_KEY = "y_point:auth:bootstrap_first_admin"
+
+
+async def get_setup_status(db: AsyncSession) -> SetupStatusOut:
+    """检查系统是否尚未存在任何有效管理员账号。"""
+    active_admins = await db.scalar(
+        select(func.count()).select_from(Admin).where(Admin.role == UserRole.ADMIN, Admin.status == 1, Admin.is_deleted == 0),
+    )
+    return SetupStatusOut(needs_setup=int(active_admins or 0) == 0)
+
+
+async def bootstrap_first_admin(db: AsyncSession, body: SetupAdminIn) -> UserOut:
+    """仅在系统尚无有效管理员时创建首位管理员。
+
+    并发边界：在 PostgreSQL 下通过事务级 advisory lock 串行化多实例并发初始化，
+    避免两个并发请求同时观测到 0 位管理员并重复创建；SQLite 依赖单写事务语义。
+    """
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"), {"lock_key": _BOOTSTRAP_ADMIN_LOCK_KEY})
+    active_admins = await db.scalar(
+        select(func.count()).select_from(Admin).where(Admin.role == UserRole.ADMIN, Admin.status == 1, Admin.is_deleted == 0),
+    )
+    if int(active_admins or 0) > 0:
+        raise CustomException(
+            status_code=409,
+            error_code="ADMIN_ALREADY_INITIALIZED",
+            detail="系统已完成管理员初始化，请直接登录或联系管理员创建账号",
+        )
+    username = body.username.lower()
+    mail = str(body.mail).lower() if body.mail else None
+    await ensure_unique_identity(db, username=username, mail=mail)
+    admin = Admin(
+        username=username,
+        mail=mail,
+        nickname=body.nickname,
+        role=UserRole.ADMIN,
+        status=1,
+        version=1,
+        is_deleted=0,
+    )
+    set_user_password(admin, body.password)
+    db.add(admin)
+    try:
+        await db.flush()
+    except IntegrityError:
+        await db.rollback()
+        raise CustomException(status_code=409, error_code="IDENTITY_CONFLICT", detail="用户名或邮箱已被使用") from None
+    audit(db, "user.bootstrap_admin", actor_id=admin.id, target_id=admin.id)
+    await _commit_user_or_conflict(db)
+    await db.refresh(admin)
+    return UserOut.model_validate(admin)
 
 
 async def create_managed_user(db: AsyncSession, *, actor: Admin, body: UserCreateIn) -> UserOut:

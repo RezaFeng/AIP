@@ -5,11 +5,14 @@ from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.core.http import set_etag
 from app.core.security import REFRESH_DAYS, get_current_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
-from app.schemas.auth import BrowserSessionOut, LoginIn, RefreshIn, TokenOut
+from app.schemas.auth import BrowserSessionOut, LoginIn, RefreshIn, SetupAdminIn, SetupStatusOut, TokenOut, UserOut
 from app.services.auth.identity import (
+    bootstrap_first_admin,
+    get_setup_status,
     login_browser_session,
     login_token_pair,
     logout_browser_session,
@@ -32,6 +35,28 @@ def _require_same_origin(request: Request) -> None:
         raise CustomException(status_code=403, custom_code=403, error_code="FORBIDDEN", detail="浏览器会话请求来源无效")
     if sec_fetch_site not in ("same-origin", "none", ""):
         raise CustomException(status_code=403, custom_code=403, error_code="FORBIDDEN", detail="浏览器会话请求来源无效")
+
+
+@router.get("/setup", response_model=SetupStatusOut, summary="检查系统是否需要初始化首位管理员")
+async def read_setup_status(
+    response: Response,
+    db: AsyncSession = Depends(get_db_session),
+) -> SetupStatusOut:
+    out = await get_setup_status(db)
+    response.headers["Cache-Control"] = "no-store"
+    return out
+
+
+@router.post("/setup", response_model=UserOut, status_code=201, summary="首次初始化系统管理员账号")
+async def setup_first_admin(
+    body: SetupAdminIn,
+    response: Response,
+    db: AsyncSession = Depends(get_db_session),
+) -> UserOut:
+    out = await bootstrap_first_admin(db, body)
+    response.headers["Cache-Control"] = "no-store"
+    set_etag(response, out.version)
+    return out
 
 
 @router.post("/sessions", response_model=BrowserSessionOut, status_code=201, summary="浏览器登录并建立 HttpOnly Cookie 会话")
