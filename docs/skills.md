@@ -1,18 +1,25 @@
-# Skill 不可变包与渐进披露
+# Skill 不可变包与原生加载
 
 [文档总览](README.md) · [项目首页](../README.md)
 
-Skill 接口契约与字段校验以 [app/api/v2/skills.py](../app/api/v2/skills.py) 及 [app/schemas/skill.py](../app/schemas/skill.py)（在线 OpenAPI `/docs`）为唯一真相源；运行时不可变包解析、缓存、授权、沙箱水合与工具源实现位于 [app/services/skills/](../app/services/skills/)（`package.py`、`registry.py`、`bindings.py`、`tool_source.py`）。
+Skill 接口契约与字段校验以 [app/api/v2/skills.py](../app/api/v2/skills.py) 及 [app/schemas/skill.py](../app/schemas/skill.py)（在线 OpenAPI `/docs`）为唯一真相源；4 个平铺领域模块位于 [app/services/skills/](../app/services/skills/)（`package.py`、`registry.py`、`bindings.py`、`tool_source.py`）。
 
-## 不可变标准包规范
+## 1. 不可变标准 ZIP 包仓库
 
-- **标准目录结构**：严格对齐开放 Agent Skills 规范，每个 Skill 包必须包含根目录 `SKILL.md`（YAML frontmatter 含 kebab-case `name`、`description` 及可选 `allowed-tools`，禁止 YAML 锚点/别名），按需附加 `references/`（参考资料）、`scripts/`（Python/Bash 脚本）与 `assets/`（静态资源）。
-- **单规范 ZIP 不可变发布**：平台采用只读包仓库模式（不提供在线文件编辑与草稿保存）。通过 `POST /api/v1/skills/import` 首次导入 ZIP 或 `POST /api/v1/skills/{id}/versions` 上传新版 ZIP 直接生成不可变版本；每个版本仅以单个规范 ZIP 存入 `yp_artifact`（`source=skill_resource`）并落库轻量元数据与目录清单 `manifest`，支持 `PATCH /api/v1/skills/{id}` 对 `current_version` 进行 O(1) 无复制回滚。
-- **纵深安全校验**：ZIP 解析在流式读取过程中累计真实解压字节数（防范伪造头部 ZIP 炸弹），拒绝加密归档、符号链接、绝对路径/目录逃逸、隐藏路径段、大小写与文件/目录前缀冲突；下载与预览逐次复核可见性授权与包 SHA-256，本地内容寻址缓存目录通过临时目录原子重命名保证完整性。
+- **标准目录结构**：严格对齐开放 Agent Skills 规范，每个 Skill 包须包含根目录 `SKILL.md`（YAML frontmatter 含 kebab-case `name`、`description` 与可选 `allowed-tools`，禁止 YAML 锚点/别名），按需附带 `references/`、`scripts/` 与 `assets/`。可通过 `GET /api/v2/skills/template` 下载入门模板 ZIP。
+- **单规范 ZIP 不可变发布与 O(1) 回滚**：平台采用只读包仓库模式（不提供在线文件编辑与草稿）：
+  - `POST /api/v2/skills` 首次导入标准 ZIP（最大 32 MiB）并发布 `v1`；
+  - `POST /api/v2/skills/{skill_id}/versions` 上传新版 ZIP 发布不可变新版本；
+  - `POST /api/v2/skills/{skill_id}/update` 更新元数据或 O(1) 无复制回滚 `current_version`；
+  - `GET /api/v2/skills/{skill_id}/versions/{version}/archive` 导出单根 ZIP，`GET /api/v2/skills/{skill_id}/versions/{version}/files` 只读查看或下载包内单文件；
+  - `GET /api/v2/agents/{agent_id}/bindings/health` 与 `POST /api/v2/agents/{agent_id}/bindings/upgrade` 巡检并批量升级 Agent 绑定的过期 Skill 版本。
+- **纵深安全校验**：[app/services/skills/package.py](../app/services/skills/package.py) 在流式解压时累计真实解压字节数防范 ZIP 炸弹，拒绝加密归档、符号链接、绝对路径/目录逃逸、隐藏路径段与前缀冲突；导出与读取逐次复核可见性、启停状态与包 SHA-256，本地内容寻址缓存目录采用原子重命名保证完整性。
 
-## 三层渐进披露与运行时解耦
+## 2. 基于 `pydantic_ai_harness.Skills` 的原生渐进披露
 
-- **L1 轻量元数据目录**：运行启动时零包体与零文件 I/O，单条标量 JOIN 查询已挂载 Skill 摘要，经 `SkillToolSource`（[app/services/skills/tool_source.py](../app/services/skills/tool_source.py)）的 `ToolSpec.prompt_fragment` 注入确定性排序、预算封顶的 `<available_skills>` 目录索引；若用户存在未挂载的可见 Skill，同时暴露支持多词加权检索的 `search_skills`。
-- **L2 按需指令加载与抗压缩保护**：模型调用控制面工具 `load_skill` 按需读取剥离 frontmatter 后的 `SKILL.md` 正文与分组资源清单（`references/`、`scripts/`、`assets/`），或按路径分页读取任意文本资源；首次激活技能时持久化标记 `yp_run_skill.activated = true`（若为动态发现的可见 Skill 同时幂等固定其当前版本）并通知沙箱按需增量水合。`load_skill` 返回通用高优先级保护标记与重载提示，在长上下文第一级观测遮蔽中优先保留，避免技能规范被过早折叠。
-- **L3 激活态只读沙箱挂载与脚本执行**：仅在技能经 `load_skill` 激活且会话沙箱启用时，通过 `SandboxSessionManager` 将对应版本的静态资产与脚本按内容哈希差量水合至独立顶层只读目录 `/skills/<skill_name>/`（与 `/input` 并列，bwrap 内核 `--ro-bind` 只读挂载，不占 `/workspace` 配额，休眠快照与工作区变更追踪天然隔离）；包内 `scripts/` 可在会话沙箱中由 `execute_python` / `execute_bash` 直接调用，或经无状态断网只读工具 `run_skill_script` 执行。
-- **权限只缩不扩与实时撤权**：`allowed-tools` 对已挂载与动态激活的 Skill 统一生效，且仅与 Agent 已显式授权的工具取交集，绝不授予额外工具权限；每次 `load_skill`、`run_skill_script` 及沙箱/文件访问均实时复核 Skill 启停与可见性，停用或转私有立即拦截。
+[app/services/skills/tool_source.py](../app/services/skills/tool_source.py) 直接将运行期挂载的技能包委托给原生 **`pydantic_ai_harness.Skills`** 能力：
+
+- **零冷启动按需装配**：若当前运行未挂载任何 Skill，直接跳过注册（不触发任何沙箱启动或文件水合）。
+- **沙箱运行（主路径）**：[app/services/skills/bindings.py](../app/services/skills/bindings.py) 的 `load_sandbox_skill_manifest` 将本轮挂载的全部 `RunSkill` 不可变版本按内容哈希只读水合至独立顶层目录 `/skills/<skill_name>/`（与 `/input`、`/workspace` 并列，在 `AuthorityWorkspace` 中标记为 `operator` 级只读内容，不占用 `/workspace` 配额且不进入休眠快照）。由原生 `Skills(directories=("/skills",), read_files=True)` 向模型提供轻量索引及 `load_capability`、`read_skill_file` 工具，实现 `SKILL.md` 与 `references/` 按需渐进读取。
+- **无沙箱回退路径**：当运行未启用沙箱但挂载了 Skill 时，通过轻量只读 `_MountedSkillPackagesBackend`（实现 `WorkspaceBackend` / `SupportsFilesystem`）为原生 `Skills` 提供本地包目录的只读视图。
+- **包内脚本执行与权限边界**：技能包内的 `scripts/` 在启用代码沙箱的会话中可直接经 `execute_python` 或 `run_command` 在无外网隔离工作区执行；每次挂载与读取均实时复核 Skill 启停与可见性，停用或转私有立即生效。

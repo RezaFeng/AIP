@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""私有文件域 v2 测试：批量上传校验、列表/详情/下载、多格式安全预览（DOCX/PDF/XLSX/PPTX/CSV）、UTF-8 切片与隔离删除。"""
+"""私有文件域 v2 测试：批量上传校验、列表/详情/下载、Office/PDF 文本抽取、UTF-8 切片与隔离删除。"""
 
 from pathlib import Path
 
@@ -71,7 +71,10 @@ async def test_artifact_upload_download_slices_isolation_and_delete(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_artifact_office_and_pdf_previews(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+async def test_artifact_office_pdf_upload_raw_download_and_extraction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """验证 Office/PDF 原始上传、原字节流下载与服务端文本抽取（服务端 HTML 预览已移除）。"""
+    from app.services.artifacts.codecs import extract_document
+
     async with v2_test_env(
         tmp_path,
         db_name="artifacts-v2.db",
@@ -82,25 +85,32 @@ async def test_artifact_office_and_pdf_previews(tmp_path: Path, monkeypatch: pyt
         client = env.client
         h1 = env.auth("art-u1")
         files = [
-            ("report.docx", build_docx_bytes("# 标题\n正文段落内容"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "html"),
-            ("doc.pdf", build_pdf_bytes("PDF 正文测试"), "application/pdf", "html"),
+            (
+                "report.docx",
+                build_docx_bytes("# 标题\n正文段落内容"),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "正文段落内容",
+            ),
+            ("doc.pdf", build_pdf_bytes("PDF extract test"), "application/pdf", "PDF extract test"),
             (
                 "sheet.xlsx",
                 build_xlsx_bytes([("汇总", [["项目", "金额"], ["云资源", 120]])]),
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                "sheets",
+                "云资源",
             ),
             (
                 "deck.pptx",
                 build_pptx_bytes([{"title": "第一页", "bullets": ["要点 A"], "notes": "备注内容"}]),
                 "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                "html",
+                "要点 A",
             ),
         ]
-        for filename, content, mime, expected_kind in files:
+        for filename, content, mime, expected_snippet in files:
             up = await client.post("/api/v2/artifacts", headers=h1, files=[("files", (filename, content, mime))])
             assert up.status_code == 201, f"{filename}: {up.text}"
             aid = up.json()[0]["id"]
-            pv = await client.get(f"/api/v2/artifacts/{aid}/preview", headers=h1)
-            assert pv.status_code == 200, f"{filename}: {pv.text}"
-            assert pv.json()["kind"] == expected_kind
+            dl = await client.get(f"/api/v2/artifacts/{aid}/content", headers=h1)
+            assert dl.status_code == 200 and dl.content == content
+            assert (await client.get(f"/api/v2/artifacts/{aid}/preview", headers=h1)).status_code == 404
+            extracted = extract_document(content, mime, max_bytes=1024 * 1024)
+            assert expected_snippet in extracted.text

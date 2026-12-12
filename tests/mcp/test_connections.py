@@ -1,13 +1,25 @@
 # -*- coding: utf-8 -*-
-"""MCP 连接域 v2 测试：CRUD、If-Match、Merge Patch 密钥清除、dry_run/落库同步、范围筛选与细粒度共享授权。"""
+"""MCP 连接域 v2 与原生 pydantic_ai.mcp.MCPToolset 集成测试。"""
 
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from pydantic_ai.mcp import MCPToolset
+from pydantic_ai.messages import BinaryContent
 import pytest
 
 from app.core.enums.common import UserRole
-from tests.support.v2 import TestUserSpec, v2_test_env
+from app.core.enums.run import RunCallFailure, RunState
+from app.core.settings import AppSettings
+from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
+from app.models.provider import ModelCatalog
+from app.models.run import AgentRun
+from app.services.mcp.client import build_mcp_toolset, resolve_auth_material
+from app.services.mcp.tool_source import McpToolSource, deliver_mcp_mapped_result
+from app.services.tools.execution import RemoteToolError
+from app.services.tools.registry import ToolContext, ToolSourceContext
+from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
 
 @pytest.mark.anyio
@@ -108,3 +120,124 @@ async def test_mcp_connection_crud_sync_and_sharing(tmp_path: Path):
             headers={**h1, "If-Match": upd2.headers["etag"]},
         )
         assert deleted.status_code == 204
+
+
+@pytest.mark.anyio
+async def test_native_mcp_toolset_and_result_delivery(tmp_path: Path):
+    """验证原生 pydantic_ai.mcp.MCPToolset 构建、鉴权解析、结果脱敏/Schema 校验与 McpToolSource 组装。"""
+    toolset = build_mcp_toolset("https://mcp.example.invalid/mcp", id="mcp_7", tool_error_behavior="error")
+    assert isinstance(toolset, MCPToolset)
+    assert toolset.id == "mcp_7"
+
+    auth = resolve_auth_material(
+        {"transport": "streamable_http", "url": "https://mcp.example.invalid/mcp", "auth_type": "none", "headers": {"X-Trace": "ok"}},
+        None,
+    )
+    assert auth.request_headers == {"x-trace": "ok"}
+    with pytest.raises(ValueError, match="保留字段"):
+        resolve_auth_material(
+            {"transport": "streamable_http", "url": "https://mcp.example.invalid/mcp", "auth_type": "none", "headers": {"Authorization": "bad"}},
+            None,
+        )
+
+    async with v2_test_env(
+        tmp_path,
+        db_name="mcp-toolset.db",
+        users=(TestUserSpec(id=1, username="mcp-u", role=UserRole.USER),),
+        login_users=False,
+    ) as env:
+        ctx_no_vision = ToolContext(env.sessions, "r1", 1, "lease", supports_vision=False)
+        ctx_vision = ToolContext(env.sessions, "r1", 1, "lease", supports_vision=True)
+
+        # 密钥脱敏
+        delivered = await deliver_mcp_mapped_result(
+            {"msg": "token=super-secret-value"},
+            ctx_no_vision,
+            tool_name="mcp_1_search",
+            secrets=("super-secret-value",),
+            expected_read_only=True,
+        )
+        assert isinstance(delivered, str) and "super-secret-value" not in delivered
+
+        # outputSchema 校验：只读抛出 RemoteToolError(INVALID_OUTPUT)，写操作保留成功数据并附提示
+        schema = {"type": "object", "properties": {"count": {"type": "integer"}}, "required": ["count"]}
+        with pytest.raises(RemoteToolError) as exc_info:
+            await deliver_mcp_mapped_result(
+                {"count": "bad"},
+                ctx_no_vision,
+                tool_name="mcp_1_read",
+                secrets=(),
+                expected_read_only=True,
+                expected_output_schema=schema,
+            )
+        assert exc_info.value.failure_code == RunCallFailure.INVALID_OUTPUT
+
+        write_out = await deliver_mcp_mapped_result(
+            {"count": "bad"},
+            ctx_no_vision,
+            tool_name="mcp_1_write",
+            secrets=(),
+            expected_read_only=False,
+            expected_output_schema=schema,
+        )
+        parsed = json.loads(str(write_out))
+        assert parsed["output_schema_valid"] is False and parsed["data"] == {"count": "bad"}
+
+        # 视觉门控：仅 supports_vision=True 时内联 BinaryContent 图片
+        img = BinaryContent(data=b"\x89PNG\r\n\x1a\n", media_type="image/png")
+        vis_out = await deliver_mcp_mapped_result([img, "caption"], ctx_vision, tool_name="mcp_1_shot", secrets=(), expected_read_only=True)
+        assert isinstance(vis_out, list) and isinstance(vis_out[0], BinaryContent)
+        novis_out = await deliver_mcp_mapped_result([img, "caption"], ctx_no_vision, tool_name="mcp_1_shot", secrets=(), expected_read_only=True)
+        assert isinstance(novis_out, str) and "image/png" in novis_out
+
+        # McpToolSource.extra_toolsets 返回重命名且可延迟加载的原生 MCPToolset
+        async with env.sessions.begin() as db:
+            seed_model(db, model_id=1, provider_id=1, verified_capabilities=("text", "tools"))
+            conn = McpConnection(
+                id=5,
+                owner_id=1,
+                name="docs",
+                version=1,
+                config={"transport": "streamable_http", "url": "https://mcp.example.invalid/mcp", "auth_type": "none", "headers": {}},
+                enabled=True,
+                approval_mode="never",
+                share_credentials=False,
+            )
+            conn_tool = McpConnectionTool(
+                id=11,
+                connection_id=5,
+                remote_name="search_docs",
+                description="检索资料",
+                input_schema={"type": "object", "properties": {"q": {"type": "string"}}},
+                annotations={},
+                effect="read",
+                enabled=True,
+            )
+            run = AgentRun(id="run-mcp-1", owner_id=1, thread_id="t-mcp", model_id=1, state=RunState.RUNNING)
+            db.add_all([conn, conn_tool, run])
+            await db.flush()
+            db.add(
+                RunMcpTool(
+                    run_id=run.id,
+                    connection_id=5,
+                    connection_tool_id=11,
+                    remote_name="search_docs",
+                    display_name="搜索文档",
+                    description="检索资料",
+                    input_schema={"type": "object", "properties": {"q": {"type": "string"}}},
+                    effect="read",
+                    requires_approval=False,
+                    approval_policy={},
+                )
+            )
+
+        source = McpToolSource()
+        async with env.sessions() as db:
+            loaded_model = await db.get(ModelCatalog, 1)
+            loaded_run = await db.get(AgentRun, "run-mcp-1")
+            assert loaded_run is not None
+            src_ctx = ToolSourceContext(sessions=env.sessions, model=loaded_model, settings=AppSettings())
+            specs = await source.specs(db, loaded_run, context=src_ctx)
+            assert len(specs) == 1 and specs[0].name == "mcp_5_search_docs"
+            extra = await source.extra_toolsets(db, loaded_run, context=src_ctx, defer_loading=True)
+            assert len(extra) == 1

@@ -7,8 +7,6 @@ from uuid import uuid4
 import pytest
 
 from app.core.enums.common import UserRole
-from app.services.agents.prompt_history import claim_and_execute_next_evaluation
-from tests.support.models import ScriptedChatModel, ai_text
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
 _V2_CONTRACT_USERS = (
@@ -184,89 +182,6 @@ async def test_native_session_submit_idempotency_and_cursor_messages(tmp_path: P
 
 
 @pytest.mark.anyio
-async def test_async_worker_prompt_evaluation_lifecycle(tmp_path: Path):
-    async with _v2_env(tmp_path) as env:
-        sessions = env.sessions
-        client = env.client
-        user_headers = env.auth("v2-user")
-        # 创建智能体并发布两个修订版
-        created = await client.post(
-            "/api/v2/agents",
-            headers=user_headers,
-            json={
-                "name": "评测助手",
-                "system_prompt": "v1 prompt",
-                "default_model_id": 1,
-                "enabled": True,
-            },
-        )
-        assert created.status_code == 201, created.text
-        agent = created.json()
-        agent_id = agent["id"]
-
-        upd = await client.post(
-            f"/api/v2/agents/{agent_id}/update",
-            headers={**user_headers, "If-Match": f'"v{agent["version"]}"'},
-            json={"system_prompt": "v2 prompt"},
-        )
-        assert upd.status_code == 200, upd.text
-        rev2 = await client.post(
-            f"/api/v2/agents/{agent_id}/revisions",
-            headers={**user_headers, "If-Match": f'"v{upd.json()["version"]}"'},
-            json={"change_note": "发布 v2"},
-        )
-        assert rev2.status_code == 201, rev2.text
-
-        # 提交异步评测任务 -> 202 queued（幂等重放返回 200 同 ID）
-        idem = str(uuid4())
-        enq1 = await client.post(
-            f"/api/v2/agents/{agent_id}/evaluations",
-            headers={**user_headers, "Idempotency-Key": idem},
-            json={
-                "base_revision": 1,
-                "candidate_revision": 2,
-                "samples": [{"question": "请输出 OK", "expected_contains": "OK"}],
-            },
-        )
-        assert enq1.status_code == 202, enq1.text
-        eval_id = enq1.json()["id"]
-        assert enq1.json()["state"] == "queued"
-
-        enq2 = await client.post(
-            f"/api/v2/agents/{agent_id}/evaluations",
-            headers={**user_headers, "Idempotency-Key": idem},
-            json={
-                "base_revision": 1,
-                "candidate_revision": 2,
-                "samples": [{"question": "请输出 OK", "expected_contains": "OK"}],
-            },
-        )
-        assert enq2.status_code == 200
-        assert enq2.json()["id"] == eval_id
-
-        # Worker 认领并异步执行评测
-        fake_model = ScriptedChatModel(responses=[ai_text("OK from v1"), ai_text("OK from v2")])
-        worked = await claim_and_execute_next_evaluation(sessions, worker_id="test-worker", model_factory=lambda: fake_model)
-        assert worked is not None
-
-        # 查询评测结果 -> completed，并执行人工评审（If-Match）
-        got = await client.get(f"/api/v2/agents/{agent_id}/evaluations/{eval_id}", headers=user_headers)
-        assert got.status_code == 200
-        data = got.json()
-        assert data["state"] == "completed"
-        assert len(data["report"]["samples"]) == 1
-
-        reviewed = await client.post(
-            f"/api/v2/agents/{agent_id}/evaluations/{eval_id}/samples/0/review",
-            headers={**user_headers, "If-Match": got.headers["etag"]},
-            json={"revision": 2, "passed": True},
-        )
-        assert reviewed.status_code == 200, reviewed.text
-        v2_answer = next(a for a in reviewed.json()["report"]["samples"][0]["answers"] if a["version"] == 2)
-        assert v2_answer["manual_pass"] is True
-
-
-@pytest.mark.anyio
 async def test_browser_cookie_auth_bearer_sse_and_openapi_v2(tmp_path: Path):
     async with _v2_env(tmp_path) as env:
         sessions = env.sessions
@@ -328,10 +243,62 @@ async def test_browser_cookie_auth_bearer_sse_and_openapi_v2(tmp_path: Path):
         assert sse.status_code == 200
         assert sse.headers["content-type"].startswith("text/event-stream")
 
-        # 3. OpenAPI v2 仅含 GET/POST
+        # 3. OpenAPI v2 仅含 GET/POST，满足新前端 nashu-aip 完整路由契约且已清理退役路由
         spec_resp = await client.get("/api/v2/openapi.json")
         assert spec_resp.status_code == 200
         spec = spec_resp.json()
         assert spec["info"]["version"] == "2.0.0"
         methods = {m.upper() for ops in spec["paths"].values() for m in ops}
         assert methods == {"GET", "POST"}
+
+        paths = set(spec["paths"])
+        required_live_paths = {
+            "/api/v2/auth/tokens",
+            "/api/v2/auth/sessions",
+            "/api/v2/providers",
+            "/api/v2/providers/{provider_id}/test",
+            "/api/v2/providers/{provider_id}/discover-models",
+            "/api/v2/models",
+            "/api/v2/models/batch-import",
+            "/api/v2/models/defaults",
+            "/api/v2/models/defaults/update",
+            "/api/v2/models/{model_id}/probes",
+            "/api/v2/agents",
+            "/api/v2/agents/{agent_id}/bindings/health",
+            "/api/v2/agents/{agent_id}/bindings/upgrade",
+            "/api/v2/platform/default-agent",
+            "/api/v2/platform/runtime-limits",
+            "/api/v2/builtin-capabilities",
+            "/api/v2/skills",
+            "/api/v2/mcp-connections",
+            "/api/v2/sessions",
+            "/api/v2/sessions/{session_id}/messages",
+            "/api/v2/sessions/{session_id}/runs",
+            "/api/v2/sessions/{session_id}/files",
+            "/api/v2/sessions/{session_id}/subagents",
+            "/api/v2/sessions/{session_id}/approval-grants",
+            "/api/v2/runs/{run_id}",
+            "/api/v2/runs/{run_id}/cancel",
+            "/api/v2/runs/{run_id}/steer",
+            "/api/v2/runs/{run_id}/interrupts",
+            "/api/v2/runs/{run_id}/children",
+            "/api/v2/runs/{run_id}/stream",
+            "/api/v2/runs/{run_id}/steps",
+            "/api/v2/runs/{run_id}/steps/{step_id}/fork",
+            "/api/v2/runs/{run_id}/to-evaluation-sample",
+            "/api/v2/artifacts",
+            "/api/v2/artifacts/{artifact_id}/content",
+            "/api/v2/automations",
+        }
+        missing_paths = sorted(required_live_paths - paths)
+        assert not missing_paths, f"缺少前端必需 OpenAPI 路由: {missing_paths}"
+
+        deleted_paths = {
+            "/api/v2/ag-ui/capabilities",
+            "/api/v2/runs/{run_id}/fork",
+            "/api/v2/sessions/{session_id}/attachments/validate",
+            "/api/v2/artifacts/{artifact_id}/preview",
+            "/api/v2/script-tools",
+        }
+        assert not (deleted_paths & paths), f"退役路由不应继续暴露: {deleted_paths & paths}"
+        assert not any(p.startswith(("/api/v2/ag-ui", "/api/v2/observability", "/api/v2/script-tools")) for p in paths)

@@ -13,8 +13,8 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install Python dependencies
-        run: uv sync --locked
+        run: uv sync --frozen
       - name: Run Ruff static checks
-        run: uvx ruff check app docker/preflight.py docker/healthcheck.py migrations tests sandbox
+        run: uv run ruff check app docker/preflight.py docker/healthcheck.py migrations tests sandbox
       - name: Run architecture, config SSOT, doc pointer, and metadata gates
         run: uv run pytest -q tests/test_architecture_imports.py

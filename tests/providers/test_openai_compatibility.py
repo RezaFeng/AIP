@@ -32,14 +32,13 @@ from app.services.providers.dialects import (
     ProviderContextOverflowError,
     ProviderStatusError,
     ProviderTimeoutError,
-    StreamingThinkParser,
     build_thinking_payload,
     is_model_context_overflow,
     public_reasoning_text,
     resolve_dialect,
     strip_thinking_for_policy,
 )
-from app.services.providers.gateway import ModelTarget, build_chat_model, reported_detailed_usage
+from app.services.providers.gateway import ModelTarget, build_chat_model, embed_texts, reported_detailed_usage
 from app.services.providers.resilience import reset_resilience_state
 from tests.support.models import user_msg
 
@@ -85,43 +84,6 @@ def test_clean_dialect_profile_and_overrides() -> None:
 def test_build_thinking_payload_matrix(style: str, mode: ModelThinkingMode, expected: dict) -> None:
     profile = resolve_dialect({"thinking_param_style": style})
     assert build_thinking_payload(profile, mode) == expected
-
-
-def test_streaming_think_parser_cross_chunk_and_explicit_prefill() -> None:
-    parser = StreamingThinkParser()
-    chunks = ["前缀<th", "ink>思考第一段", "，继续</th", "ink>正式回答", "<thi", "nk>二段</think>", "尾声"]
-    content_acc: list[str] = []
-    reasoning_acc: list[str] = []
-    for part in chunks:
-        c, r = parser.feed(part)
-        content_acc.append(c)
-        reasoning_acc.append(r)
-    fc, fr = parser.flush()
-    content_acc.append(fc)
-    reasoning_acc.append(fr)
-    assert "".join(content_acc) == "前缀正式回答尾声"
-    assert "".join(reasoning_acc) == "思考第一段，继续二段"
-
-    # 仅在显式配置 initial_in_think=True 时从头按预填思考流解析，避免逐 token </think> 误吞正文
-    close_only_stream = StreamingThinkParser(initial_in_think=True)
-    c_out: list[str] = []
-    r_out: list[str] = []
-    for part in ["这是预填", "思考内容", "</th", "ink>正式结论"]:
-        c, r = close_only_stream.feed(part)
-        c_out.append(c)
-        r_out.append(r)
-    fc2, fr2 = close_only_stream.flush()
-    c_out.append(fc2)
-    r_out.append(fr2)
-    assert "".join(r_out) == "这是预填思考内容"
-    assert "".join(c_out) == "正式结论"
-
-    # initial_in_think=False 时遇孤立 </think> 不得污染或拆分前置正文
-    default_parser = StreamingThinkParser()
-    c_def, r_def = default_parser.feed("普通文本</think>继续")
-    fc3, fr3 = default_parser.flush()
-    assert c_def + fc3 == "普通文本</think>继续"
-    assert r_def + fr3 == ""
 
 
 def test_reasoning_history_policy_and_sanitize_messages_preserves_in_turn() -> None:
@@ -536,28 +498,170 @@ def test_gateway_delegates_native_openai_initial_in_think_and_no_stream_usage(mo
     asyncio.run(scenario())
 
 
-def test_probe_structured_output_uses_native_agent_with_retry(monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证 probe.py 的 STRUCTURED_OUTPUT 探活通过原生 pydantic_ai.Agent + AgentRetries(output=1) 自动纠偏重试。"""
-    from app.core.enums.model import ModelCapability
-    from app.services.providers.probe import probe_capability
+def test_prefill_think_split_open_tag_non_str_and_existing_reasoning_content(monkeypatch: pytest.MonkeyPatch) -> None:
+    """[Audit P0 #2] 验证 _PrefillThinkStreamedResponse/validate_completion：
+    1) 拆分的 open_tag 分片 ('<', 'th', 'ink>') 不重复前置 <think>；
+    2) delta.content 为 null/非 str 时安全无异常；
+    3) 已有专用 reasoning_content 字段时不额外前置 <think>。
+    """
 
     async def scenario() -> None:
         reset_resilience_state()
         call_no = 0
-        seen_response_formats: list[object] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
             nonlocal call_no
             call_no += 1
             body = json.loads(request.content.decode("utf-8"))
-            seen_response_formats.append(body.get("response_format"))
-            content = "not-valid-json" if call_no == 1 else json.dumps({"value": "ping"})
+            if body.get("stream"):
+                if call_no == 1:
+                    # 拆分 open_tag + null delta content
+                    sse = (
+                        'data: {"id":"c1","choices":[{"delta":{"content":null}}]}\n\n'
+                        'data: {"id":"c1","choices":[{"delta":{"content":"<"}}]}\n\n'
+                        'data: {"id":"c1","choices":[{"delta":{"content":"th"}}]}\n\n'
+                        'data: {"id":"c1","choices":[{"delta":{"content":"ink>链式推理"}}]}\n\n'
+                        'data: {"id":"c1","choices":[{"delta":{"content":"</think>正文答案"},"finish_reason":"stop"}]}\n\n'
+                        "data: [DONE]\n\n"
+                    )
+                    return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
+                # 流式携带专用 reasoning_content 时不得前置 <think> 污染正文
+                sse = (
+                    'data: {"id":"c2","choices":[{"delta":{"reasoning_content":"原生思考"}}]}\n\n'
+                    'data: {"id":"c2","choices":[{"delta":{"content":"纯正文"},"finish_reason":"stop"}]}\n\n'
+                    "data: [DONE]\n\n"
+                )
+                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
+            # 非流式携带专用 reasoning_content 时，validate_completion 不前置 <think>
             return httpx.Response(
                 200,
                 json={
-                    "id": f"probe-{call_no}",
-                    "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
-                    "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18},
+                    "id": "c3",
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "reasoning_content": "非流式推理",
+                                "content": "非流式结论",
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+                },
+            )
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(get_provider_client_pool(), "get_client", lambda _profile: mock_client)
+
+        provider = ProviderConnection(
+            id=23, name="vllm-p0", name_key="vllm-p0", kind=ProviderKind.OPENAI_CHAT,
+            base_url="http://10.0.0.23:8000/v1", auth_type="none", status=1, is_deleted=0,
+        )
+        model = ModelCatalog(
+            id=203, provider_id=23, external_id="DeepSeek-R1", display_name="DeepSeek R1",
+            dialect_config={"initial_in_think": True}, status=1, is_deleted=0,
+        )
+        chat = build_chat_model(model, provider)
+
+        async with model_request_stream(chat, [user_msg("split-open-tag")]) as s1:
+            _ = [ev async for ev in s1]
+            r1 = s1.get()
+        assert r1.text == "正文答案"
+        assert public_reasoning_text(r1) == "链式推理"
+
+        async with model_request_stream(chat, [user_msg("dedicated-reasoning-stream")]) as s2:
+            _ = [ev async for ev in s2]
+            r2 = s2.get()
+        assert r2.text == "纯正文"
+        assert public_reasoning_text(r2) == "原生思考"
+
+        r3 = await model_request(chat, [user_msg("dedicated-reasoning-nonstream")])
+        assert r3.text == "非流式结论"
+        assert public_reasoning_text(r3) == "非流式推理"
+
+        await mock_client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_fallback_uses_each_target_own_openai_model_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """[Audit P1] 验证主模型失败切换备选目标时，每个候选目标独立使用自身的 OpenAIModelProfile 与 dialect 配置。"""
+
+    async def scenario() -> None:
+        reset_resilience_state()
+        sent_by_host: dict[str, dict] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            sent_by_host[str(request.url.host)] = body
+            if request.url.host == "10.0.2.1":
+                return httpx.Response(503, json={"error": {"message": "primary overloaded"}})
+            sse = (
+                'data: {"id":"fb","choices":[{"delta":{"content":"来自备选"},"finish_reason":"stop"}]}\n\n'
+                'data: {"id":"fb","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(get_provider_client_pool(), "get_client", lambda _profile: mock_client)
+
+        t1 = ModelTarget(
+            model_id=601,
+            provider_id=61,
+            provider_kind=ProviderKind.OPENAI_CHAT,
+            base_url="http://10.0.2.1/v1",
+            external_id="m-primary",
+            auth_type="none",
+            dialect=resolve_dialect({"supports_stream_usage": False, "thinking_param_style": "none"}),
+        )
+        t2 = ModelTarget(
+            model_id=602,
+            provider_id=62,
+            provider_kind=ProviderKind.OPENAI_CHAT,
+            base_url="http://10.0.2.2/v1",
+            external_id="m-secondary",
+            auth_type="none",
+            dialect=resolve_dialect({"supports_stream_usage": True, "thinking_param_style": "chat_template_kwargs"}),
+        )
+        chat = build_chat_model(targets=[t1, t2], thinking_mode=ModelThinkingMode.ENABLED)
+        async with model_request_stream(chat, [user_msg("fallback-profile")]) as stream:
+            _ = [ev async for ev in stream]
+            resp = stream.get()
+        await mock_client.aclose()
+
+        assert resp.text == "来自备选"
+        assert "stream_options" not in sent_by_host["10.0.2.1"]
+        assert sent_by_host["10.0.2.2"]["stream_options"] == {"include_usage": True}
+        assert sent_by_host["10.0.2.2"]["chat_template_kwargs"] == {"enable_thinking": True}
+
+    asyncio.run(scenario())
+
+
+def test_embed_texts_uses_native_openai_embedding_model_and_records_breaker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 embed_texts 基于原生 pydantic_ai.embeddings.OpenAIEmbeddingModel 批处理与熔断记账。"""
+    from app.services.providers.resilience import get_resilience_registry
+
+    async def scenario() -> None:
+        reset_resilience_state()
+        call_no = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal call_no
+            call_no += 1
+            assert request.url.path == "/v1/embeddings"
+            if call_no == 2:
+                return httpx.Response(503, json={"error": {"message": "embed overloaded"}})
+            body = json.loads(request.content.decode("utf-8"))
+            inputs = body["input"]
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "model": body["model"],
+                    "data": [{"object": "embedding", "index": idx, "embedding": [0.1, 0.2, 0.3]} for idx in range(len(inputs))],
+                    "usage": {"prompt_tokens": 8, "total_tokens": 8},
                 },
             )
 
@@ -565,14 +669,23 @@ def test_probe_structured_output_uses_native_agent_with_retry(monkeypatch: pytes
         monkeypatch.setattr(get_provider_client_pool(), "get_client", lambda _profile: mock_client)
 
         target = ModelTarget(
-            model_id=202, provider_id=22, provider_kind=ProviderKind.OPENAI_CHAT,
-            base_url="http://10.0.0.22:8000/v1", external_id="Qwen3-32B", auth_type="none",
+            model_id=701,
+            provider_id=71,
+            provider_kind=ProviderKind.OPENAI_CHAT,
+            base_url="http://10.0.7.1/v1",
+            external_id="bge-m3",
+            auth_type="none",
+            model_kind="embedding",
         )
-        out = await probe_capability(None, None, ModelCapability.STRUCTURED_OUTPUT, target=target)
-        await mock_client.aclose()
+        res = await embed_texts(target, ["hello", "world"])
+        assert res.dimensions == 3
+        assert len(res.embeddings) == 2
+        assert res.input_tokens == 8
 
-        assert out.available is True, out.failure
-        assert call_no == 2
-        assert seen_response_formats[0] is not None
+        with pytest.raises(ModelHTTPError) as exc_info:
+            await embed_texts(target, ["fail-trip"])
+        assert exc_info.value.status_code == 503
+        assert get_resilience_registry().is_cooling(701) is True
+        await mock_client.aclose()
 
     asyncio.run(scenario())

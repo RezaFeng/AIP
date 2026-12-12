@@ -1,17 +1,24 @@
 # -*- coding: utf-8 -*-
-"""Turn 级交付聚合、产物可见性分层、同轮暂存快照自动刷新与会话文件总览测试。"""
+"""Turn 级交付聚合、产物可见性分层、/workspace/output/ 自动发布与会话文件总览测试。"""
 
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import select
 
+from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import UserRole
+from app.core.enums.run import RunEventType
+from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.models.artifact import Artifact
+from app.models.run import AgentRun, AgentRunEvent
 from app.services.artifacts.blob import storage_path
-from app.services.artifacts.store import stage_generated_artifact, sync_pending_workspace_artifacts
 from app.services.runs.lifecycle import claim_run, complete_run, create_run
+from app.services.sandbox.sessions import SandboxSessionManager
+from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
+from app.services.tools.builtin.workspace import publish_workspace_output_deliverables
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
 _USERS = (
@@ -200,19 +207,20 @@ async def test_turn_deliverable_aggregation_visibility_supersede_and_session_fil
 
 
 @pytest.mark.anyio
-async def test_same_turn_edit_auto_refreshes_pending_staged_snapshot(tmp_path: Path) -> None:
+async def test_workspace_output_auto_publishes_deliverables_and_skips_readonly(tmp_path: Path) -> None:
+    """验证写入 /workspace/output/ 的最终交付物在结束前自动发布为 READY 产物，忽略非 output / 非白名单扩展名及只读运行。"""
     async with _env(tmp_path) as env:
         client = env.client
         owner_headers = env.auth("deliv-owner")
 
-        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "同轮快照一致性"})
+        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "output 自动发布"})
         assert created.status_code == 201
         session_id = created.json()["id"]
 
         run_resp = await client.post(
             f"/api/v2/sessions/{session_id}/runs",
             headers={**owner_headers, "Idempotency-Key": str(uuid4())},
-            json={"input_text": "生成计划"},
+            json={"input_text": "在 /workspace/output/ 生成交付报告"},
         )
         assert run_resp.status_code == 201
         run_id = run_resp.json()["id"]
@@ -222,39 +230,64 @@ async def test_same_turn_edit_auto_refreshes_pending_staged_snapshot(tmp_path: P
             assert run.lease_token is not None
             lease = run.lease_token
 
-        root = tmp_path / "blobs"
-        v1 = b"# Plan v1\nInitial draft content."
-        staged = await stage_generated_artifact(
-            env.sessions,
-            run_id,
-            2,
-            lease,
-            "plan.md",
-            v1,
-            root,
-            replace_pending=True,
-            visibility=ArtifactVisibility.DELIVERABLE,
-            source_path="plan.md",
+        art_root = tmp_path / "artifacts-store"
+        art_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sandbox_root = tmp_path / "sandbox-store"
+        settings = AppSettings(
+            artifact=ArtifactStorageSettings(storage_dir=str(art_root)),
+            code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sandbox_root)),
         )
-        assert staged.state == ArtifactState.PENDING
-        assert staged.byte_size == len(v1)
-        assert staged.source_path == "plan.md"
+        manager = SandboxSessionManager(settings=settings)
+        try:
+            backend = SandboxWorkspaceBackend(manager=manager, sessions=env.sessions, run=run, settings=settings)
+            workspace = wrap_run_workspace(backend, readonly=False)
+            cap = SandboxWorkspaceCapability(workspace, backend=backend)
 
-        # 模拟同轮内编辑源文件 -> 自动刷新暂存快照，不再留下陈旧字节
-        v2 = b"# Plan v2\nRevised final content after review."
-        refreshed = await sync_pending_workspace_artifacts(
-            env.sessions,
-            run_id,
-            2,
-            lease,
-            "plan.md",
-            v2,
-            root,
-        )
-        assert refreshed == ["plan.md"]
+            # 1. 未触发沙箱获取（was_acquired=False）时零冷启动直接返回空
+            assert await publish_workspace_output_deliverables(env.sessions, run, lease, [cap], settings=settings) == []
 
-        async with env.sessions() as db:
-            updated = await db.get(Artifact, staged.id)
-            assert updated is not None
-            assert updated.byte_size == len(v2)
-            assert storage_path(root, updated.storage_key).read_bytes() == v2
+            # 2. 在 /workspace/output/ 写入合法交付物（含编辑覆写、嵌套目录），以及应被忽略的草稿/不支持后缀/空文件
+            await workspace.write_bytes("/workspace/scratch.md", b"internal scratch not in output")
+            await workspace.write_bytes("/workspace/output/plan.md", b"# Plan v1")
+            await workspace.write_bytes("/workspace/output/plan.md", b"# Plan v2\nFinal deliverable.")
+            await workspace.write_bytes("/workspace/output/nested/metrics.csv", b"k,v\nusers,120\n")
+            await workspace.write_bytes("/workspace/output/ignored.exe", b"binary")
+            await workspace.write_bytes("/workspace/output/empty.md", b"")
+
+            published = await publish_workspace_output_deliverables(env.sessions, run, lease, [cap], settings=settings)
+            by_name = {item["filename"]: item for item in published}
+            assert set(by_name) == {"plan.md", "metrics.csv"}
+            assert by_name["plan.md"]["source_path"] == "output/plan.md"
+            assert by_name["metrics.csv"]["source_path"] == "output/nested/metrics.csv"
+
+            async with env.sessions() as db:
+                plan_row = await db.get(Artifact, by_name["plan.md"]["artifact_id"])
+                assert plan_row is not None
+                assert plan_row.state == ArtifactState.READY
+                assert plan_row.visibility == ArtifactVisibility.DELIVERABLE.value
+                assert storage_path(art_root, plan_row.storage_key).read_bytes() == b"# Plan v2\nFinal deliverable."
+
+                pub_events = list(
+                    (
+                        await db.scalars(
+                            select(AgentRunEvent).where(
+                                AgentRunEvent.run_id == run_id,
+                                AgentRunEvent.event_type == RunEventType.ARTIFACT_PUBLISHED,
+                            )
+                        )
+                    ).all()
+                )
+                assert {ev.artifact_id for ev in pub_events} == {item["artifact_id"] for item in published}
+
+            # 3. 只读模式运行直接跳过自动发布
+            readonly_run = AgentRun(
+                id=run.id,
+                owner_id=run.owner_id,
+                session_id=run.session_id,
+                thread_id=run.thread_id,
+                workspace_mode=AgentWorkspaceMode.READONLY.value,
+                state=run.state,
+            )
+            assert await publish_workspace_output_deliverables(env.sessions, readonly_run, lease, [cap], settings=settings) == []
+        finally:
+            await manager.aclose()

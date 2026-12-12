@@ -581,7 +581,7 @@ async def test_worker_runtime_two_phase_graceful_drain(tmp_path: Path) -> None:
             return []
 
         settings = AppSettings(
-            worker=WorkerSettings(run_concurrency=2, eval_concurrency=1, drain_seconds=5, lease_seconds=30, lease_renew_seconds=10.0)
+            worker=WorkerSettings(run_concurrency=2, drain_seconds=5, lease_seconds=30, lease_renew_seconds=10.0)
         )
         runtime = WorkerRuntime(
             sessions,

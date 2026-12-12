@@ -498,15 +498,16 @@ def test_aborted_half_open_probe_restores_window_and_redis_mget_sync(monkeypatch
 
 
 def test_redis_half_open_probe_mutex_across_workers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证多 Worker 模式下通过 Redis SET NX EX 互斥仅放行单个半开探活请求，并在中止/成功时释放锁。"""
+    """[Audit P1] 验证多 Worker Redis SET NX EX 半开互斥、Lua compare-and-delete 防误删与抢锁失败本地退避。"""
     import app.services.providers.resilience as resilience_mod
-    from app.services.providers.resilience import ModelResilienceRegistry
+    from app.services.providers.resilience import PROBE_RACE_BACKOFF_SECONDS, ModelResilienceRegistry
 
     async def scenario() -> None:
         now = [3000.0]
         monkeypatch.setattr(time, "monotonic", lambda: now[0])
         kv: dict[str, str] = {}
         set_calls: list[tuple[str, bool, int | None]] = []
+        lua_evals: list[tuple[str, str]] = []
 
         class _FakeProbeRedis:
             async def mget(self, keys: list[str]) -> list[str | None]:
@@ -522,6 +523,14 @@ def test_redis_half_open_probe_mutex_across_workers(monkeypatch: pytest.MonkeyPa
                     return False
                 kv[key] = value
                 return True
+
+            async def eval(self, _script: str, numkeys: int, key: str, token: str) -> int:
+                assert numkeys == 1
+                lua_evals.append((key, token))
+                if kv.get(key) == token:
+                    del kv[key]
+                    return 1
+                return 0
 
             async def delete(self, key: str) -> int:
                 return 1 if kv.pop(key, None) is not None else 0
@@ -551,13 +560,20 @@ def test_redis_half_open_probe_mutex_across_workers(monkeypatch: pytest.MonkeyPa
         assert set_calls[-1][1] is True
         assert (set_calls[-1][2] or 0) >= 1
 
-        # Worker B 尝试进入半开探活时被 Redis NX 互斥拦截
+        # Worker B 抢锁失败时触发本地短退避，防止同进程惊群打爆 Redis
         with pytest.raises(ModelCircuitOpenError):
             await worker_b.check_circuit(42, redis_enabled=True)
+        assert worker_b.is_cooling(42) is True
 
-        # Worker A 探活中止归还锁后，Worker B 可以立刻接棒探活
+        # 伪造锁被他人接管：Worker A 持旧 token 调用 Lua compare-and-delete 绝不能误删他人锁
+        kv["ypoint:model:probe:42"] = "other-worker-token"
         await worker_a.release_probe(42, redis_enabled=True)
-        assert "ypoint:model:probe:42" not in kv
+        assert kv["ypoint:model:probe:42"] == "other-worker-token"
+        assert len(lua_evals) == 1
+
+        # 清除他人锁并等 Worker B 本地退避结束后，Worker B 正常接棒探活
+        kv.pop("ypoint:model:probe:42", None)
+        now[0] += PROBE_RACE_BACKOFF_SECONDS + 0.1
         assert await worker_b.check_circuit(42, redis_enabled=True) is True
         assert "ypoint:model:probe:42" in kv
 
@@ -565,5 +581,101 @@ def test_redis_half_open_probe_mutex_across_workers(monkeypatch: pytest.MonkeyPa
         await worker_b.record_success(42, is_probe=True, redis_enabled=True)
         assert "ypoint:model:probe:42" not in kv
         assert worker_b.is_cooling(42) is False
+
+    asyncio.run(scenario())
+
+
+def test_half_stream_failure_trips_breaker_and_http_408_402_classification() -> None:
+    """[Audit P0 #3] 验证半流中断仍记账熔断（但不切备选）、HTTP 408 归类超时、HTTP 402/无状态 ModelAPIError 准确分类。"""
+    from pydantic_ai.exceptions import ModelAPIError, ModelQuotaExceededError, ModelRequestRejectedError
+    from app.services.providers.resilience import handle_target_failure
+
+    async def scenario() -> None:
+        reset_resilience_state()
+        registry = get_resilience_registry()
+
+        # 1. emitted_to_caller=True 遇 503 时仍记录故障触发熔断，但返回 False 禁止切换备选
+        should_failover = await handle_target_failure(
+            ModelHTTPError(status_code=503, model_name="m", body="overloaded"),
+            model_id=801,
+            current_context_window=32768,
+            remaining_context_windows=(32768,),
+            is_probe=False,
+            redis_enabled=False,
+            emitted_to_caller=True,
+        )
+        assert should_failover is False
+        assert registry.is_cooling(801) is True
+
+        # 2. HTTP 408 / ModelTimeoutError 优先于通用 ModelHTTPError 按超时分类，model_retry_hint 返回 None
+        assert model_retry_hint(ProviderStatusError(408)) is None
+        assert model_retry_hint(ModelTimeoutError(model_name="m", message="408 timeout")) is None
+        for _ in range(3):
+            assert (
+                await handle_target_failure(
+                    ProviderStatusError(408),
+                    model_id=803,
+                    current_context_window=32768,
+                    remaining_context_windows=(32768,),
+                    is_probe=False,
+                    redis_enabled=False,
+                    emitted_to_caller=True,
+                )
+                is False
+            )
+        assert registry.is_cooling(803) is True
+
+        # 3. HTTP 402 / ModelQuotaExceededError 触发熔断并允许切换备选；ModelRequestRejectedError 不熔断不切换
+        assert (
+            await handle_target_failure(
+                ModelQuotaExceededError(model_name="m", message="quota exceeded"),
+                model_id=804,
+                current_context_window=32768,
+                remaining_context_windows=(32768,),
+                is_probe=False,
+                redis_enabled=False,
+            )
+            is True
+        )
+        assert registry.is_cooling(804) is True
+
+        assert (
+            await handle_target_failure(
+                ModelHTTPError(status_code=402, model_name="m", body="payment required"),
+                model_id=807,
+                current_context_window=32768,
+                remaining_context_windows=(32768,),
+                is_probe=False,
+                redis_enabled=False,
+            )
+            is True
+        )
+        assert registry.is_cooling(807) is True
+
+        assert (
+            await handle_target_failure(
+                ModelRequestRejectedError(model_name="m", message="bad schema"),
+                model_id=805,
+                current_context_window=32768,
+                remaining_context_windows=(32768,),
+                is_probe=False,
+                redis_enabled=False,
+            )
+            is False
+        )
+        assert registry.is_cooling(805) is False
+
+        # 无状态码 ModelAPIError 允许切换备选
+        assert (
+            await handle_target_failure(
+                ModelAPIError(model_name="m", message="transport reset"),
+                model_id=806,
+                current_context_window=32768,
+                remaining_context_windows=(32768,),
+                is_probe=False,
+                redis_enabled=False,
+            )
+            is True
+        )
 
     asyncio.run(scenario())

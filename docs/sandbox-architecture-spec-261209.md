@@ -1,43 +1,54 @@
-# Y-Point 独立沙箱服务与会话级有状态沙箱架构规范
+# 独立沙箱与工具架构规范
 
-本文档定义 Y-Point 基于上游 OpenSandbox（Apache-2.0）与 `LocalBwrapBackend` 双模驱动的统一沙箱架构契约、会话级租约与休眠状态机以及源码模块索引。具体实现以源码为准，本文档仅保留唯一设计契约与指针。
+[文档总览](README.md) · [项目首页](../README.md) · [部署手册](deployment-guide.md)
 
-## 1. 安全边界与控制面/数据面分离
+本文定义 Y-Point 基于原生 `pydantic_ai.workspaces`、`pydantic_ai_harness`、上游 OpenSandbox（Apache-2.0）与 `LocalBwrapBackend` 双模驱动的沙箱隔离边界、会话休眠状态机、统一工具与 MCP 治理契约。具体实现以源码为唯一真相源。
 
-- **业务容器零 `docker.sock` 与零 `docker-cli`**：`api` 与 `worker` 不再挂载 `/var/run/docker.sock`，`Dockerfile` 不安装 `docker-cli`，全面退役本地 Docker 子进程沙箱与宿主机 `pip` 构建器（`app/services/sandbox/script_runner.py` 采用预构建受控镜像白名单策略，配置见 `docker-compose.sandbox.yml` 与 `ypoint_cli/deployment.py`）。
-- **独立沙箱控制面**：由独立的 `sandbox` 服务容器运行上游 `opensandbox/server`（生产集群可平滑切换至 Kubernetes `agent-sandbox`），仅该服务持有容器运行时权限；`api` 与 `worker` 通过 `OPEN-SANDBOX-API-KEY` 与 `X-EXECD-ACCESS-TOKEN` 经 HTTP/SSE 访问控制面与沙箱内 Go `execd` 数据面。
-- **双模隔离驱动**：
-  - **主力模式（`OpenSandboxBackend`）**：`app/services/sandbox/opensandbox.py`，基于 `opensandbox` 与 `opensandbox-code-interpreter` SDK：
-    - 文件列举、目录创建、信息查询与批量读写直连原生 Go `execd` HTTP `Filesystem` API；`/workspace` 文本检索经单一标准库内核 `app/services/sandbox/grep_kernel.py` 在容器本地单次执行。
-    - `REDIS_ENABLED=True` 时预热池启用 `AsyncRedisPoolStateStore` 支持多 Worker 共享，严格区分 HTTP `404`（租约失效需重建）与临时 `5xx`/超时异常。
-  - **信创保底模式（`LocalBwrapBackend`）**：`app/services/sandbox/bwrap.py`，面向无 Docker 守护进程或 64K 页 ARM64 / LoongArch64 客户虚拟机，通过 `bubblewrap (bwrap)` 命名空间隔离运行相同契约的 Python 内核、Bash 与工作区文件及检索操作。
+## 1. 安全边界与双模隔离驱动
 
-## 2. 会话级沙箱生命周期与真休眠快照状态机
+- **业务容器零 `docker.sock` 与零 `docker-cli`**：`api` 与 `worker` 容器始终不挂载宿主 `/var/run/docker.sock`，`docker/Dockerfile` 不安装 `docker-cli`；唯一的代码执行沙箱镜像为 `docker/Dockerfile.code-sandbox`（预装中文字体、办公与 PDF 库、`ripgrep` 与 `sandbox/yp_fs.py`），通过 `docker/docker-compose.yml` 中的 `profiles: ["sandbox"]` 与 `docker/opensandbox.toml.example` 独立部署。
+- **独立沙箱控制面**：由独立的 `sandbox` 服务容器运行上游 `opensandbox/server`；`api` 与 `worker` 仅凭 `SANDBOX_SERVICE_API_KEY` 与会话 Token 通过 HTTP/SSE 访问控制面与沙箱内 Go `execd` 数据面，默认启用无外网策略（`SANDBOX_NETWORK_DENY_DEFAULT=True`）。
+- **双模驱动（`SANDBOX_BACKEND=auto|opensandbox|bwrap`）**：
+  - **主力模式（`OpenSandboxBackend`）**：[app/services/sandbox/opensandbox.py](../app/services/sandbox/opensandbox.py)，基于 `opensandbox` SDK 直连 Go `execd` 文件与命令接口；开启 `REDIS_ENABLED=True` 时支持多 Worker 共享预热池（`SANDBOX_WARM_POOL_MAX_IDLE`）。
+  - **信创与无 Docker 保底模式（`LocalBwrapBackend`）**：[app/services/sandbox/bwrap.py](../app/services/sandbox/bwrap.py)，面向无 Docker 守护进程或国产化 Linux 环境，使用 `bubblewrap`（`bwrap`）命名空间与只读绑定提供一致的工作区隔离语义。
 
-普通无状态用户脚本工具（`UserTool`）经 `SandboxBackend.run_ephemeral_command` 按单次执行即焚；Agent 单人会话与多 Agent 协作主对话采用**会话级有状态沙箱**，持久化租约元数据存储于 `yp_sandbox_lease`（`app/models/tool.py` `SandboxLease`，迁移 `migrations/versions/101_sandbox_session_leases.py`）：
+## 2. 原生 `pydantic_ai.workspaces` 权限分级与工作区工具
+
+[app/services/sandbox/workspace.py](../app/services/sandbox/workspace.py) 将 `SandboxSessionManager` 适配为原生 `WorkspaceBackend`（`SandboxWorkspaceBackend`），并叠加原生权限包装：
+
+- **三根域虚拟路径与内容权威分级（`AuthorityWorkspace`）**：
+  - `/input`（`user` 级权威、只读）：本轮上传附件与额外指定的历史交付物，禁止写入；
+  - `/skills`（`operator` 级权威、只读）：本轮挂载的不可变 Skill 包水合目录，禁止写入；
+  - `/workspace`（`none` 级权威、可写）：会话持久化工作区，预创建 `/workspace/output/` 用于存放最终交付物。
+- **只读工作区模式（`ReadOnlyWorkspace`）**：当 Agent 或子代理处于 `workspace_mode=readonly` 时，在工具装配层经原生 `ReadOnlyWorkspace` 结构化剥离写/编辑/建目录/删文件与 Shell 写入能力，同时保留只读文件检索及 `execute_python` 分析执行能力。
+- **原生 `pydantic_ai_harness` 工具能力**（装配于 [app/services/tools/assembly.py](../app/services/tools/assembly.py)）：
+  - `FileSystem`（[app/services/tools/builtin/workspace.py](../app/services/tools/builtin/workspace.py)）：`read_file`（支持视觉模型看图）、`list_directory`、`search_files`、`find_files`、`file_info`、`write_file`、`edit_file`、`create_directory`，配合 `delete_workspace_file`；
+  - `Shell` 与 `execute_python`（[app/services/tools/builtin/code_execution.py](../app/services/tools/builtin/code_execution.py)）：在无外网隔离工作区执行受控 Shell 命令（`run_command`，拦截危险系统命令）与 Python 数据分析/绘图/文档生成；
+  - `Skills`（[app/services/skills/tool_source.py](../app/services/skills/tool_source.py)）：`load_capability`、`read_skill_file`；
+  - `Planning`（`RunPlanStore`）、`AskUser`（`ask_user_question`）、`ToolOutputLimits`（超过 16,000 字符溢出至工作区或有界截断）与 `ToolSearch`（`search_tools` CJK 按需工具检索）。
+- **`/workspace/output/` 自动交付发布**：运行结束前（租约有效期内），[app/services/tools/builtin/workspace.py](../app/services/tools/builtin/workspace.py) 的 `publish_workspace_output_deliverables` 自动扫描 `/workspace/output/`，将合规交付文件持久化为 `READY` 正式产物并触发 `ARTIFACT_PUBLISHED` 与 SSE `y-point.resource` 通知；未实际冷启动沙箱或 `readonly` 模式下直接零开销跳过。
+
+## 3. 会话级沙箱租约与休眠快照状态机
+
+会话沙箱持久化租约元数据保存在 `yp_sandbox_lease`（[app/models/tool.py](../app/models/tool.py)，由基线迁移 `migrations/versions/001_initial.py` 创建）：
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Active: 首次调用从预热池领用/创建沙箱
-    Active --> Active: 运行内缓存句柄 + 60s 节流续期 TTL，跨轮与恢复复用同一沙箱
-    Active --> Hibernated: 空闲超时且无活跃运行 -> 打包 /workspace 存入对象存储 -> kill 释放全部内存
-    Hibernated --> Active: 用户续聊 -> 预热池领用新沙箱 -> 自动解压恢复 /workspace
-    Active --> Destroyed: 会话删除/工作区清理 -> 销毁沙箱并清理快照
-    Hibernated --> Destroyed: 会话删除/工作区清理 -> 删除休眠快照 Blob
+    [*] --> Active: 首次调用从预热池领用或创建沙箱
+    Active --> Active: 运行内缓存句柄 + 节流续期 TTL，跨轮复用 /workspace
+    Active --> Hibernated: 空闲超时且无活跃/挂起运行 -> 打包 /workspace 存对象存储 -> 销毁实例释放内存
+    Hibernated --> Active: 用户续聊 -> 领用新沙箱 -> 自动解压恢复 /workspace
+    Active --> Destroyed: 会话删除 -> 销毁沙箱并清理快照
+    Hibernated --> Destroyed: 会话删除 -> 删除休眠快照 Blob
     Destroyed --> [*]
 ```
 
-- 作用域键：`u{owner_id}:session:{session_id}`；无会话的独立一次性运行在 `close_run` 时立即销毁。
-- `SandboxSessionManager`（`app/services/sandbox/sessions.py`）在单次运行内缓存活跃句柄并按 `60s` 窗口节流续期与 `SandboxLease` 更新；同一会话内所有主运行与委派子代理共享同一个 `u{owner}:session:{session_id}` 持久化 `/workspace` 沙箱，并通过作用域互斥锁与并集挂载避免并发踩踏；`hibernate_expired_sandboxes` 同步核对会话活跃运行及中断挂起态，避免休眠正在执行委派任务的沙箱；`app/services/sessions/service.py` 与 `app/api/v2/sessions.py` 闭环销毁会话沙箱租约与休眠快照。
+- 作用域键为 `u{owner_id}:session:{session_id}`（子代理处于 `isolated` 模式时按独立子线程隔离）；无会话的一次性运行在 `close_run` 时立即释放。
+- 独立 Worker 定时运行 `hibernate_expired_sandboxes` 回收空闲沙箱，并同步核对活跃主/子运行及中断状态，避免误休眠仍在等待审批或子代理的会话；删除会话时闭环销毁沙箱与休眠快照。
 
-## 3. 统一执行与文件工具面
+## 4. 原生 MCP 接入与单调用治理
 
-所有沙箱能力经单一 `SandboxSessionManager`（`app/services/sandbox/sessions.py`）和 `SandboxBackend` / `SandboxInstance` 契约（`app/services/sandbox/contract.py`）对外提供：
+平台内置能力目录可通过 `GET /api/v2/builtin-capabilities`（[app/api/v2/tools.py](../app/api/v2/tools.py)）查询；外部工具扩展统一走远端 Streamable HTTP MCP 协议（[app/services/mcp/](../app/services/mcp/)）：
 
-| 工具 / 通路 | 职责 | 源码指针 |
-| --- | --- | --- |
-| `execute_python` / `execute_bash` | 共用统一执行管线 `run_sandbox_execution`（经 `app/services/artifacts/access.py` 解析外部只读 `/input` 作用域、由 `SandboxSessionManager` 声明式同步只读 `/input` 与激活态只读 `/skills/`，并基于 `SandboxFileEntry(byte_size, mtime_ns)` 统计 `/workspace` 差量变更），通过无状态 `execd` / `bwrap` 子进程在隔离容器内执行，以 `/workspace` 文件系统作为唯一真相源 | `app/services/tools/builtin/code_execution.py`, `app/services/sandbox/sessions.py`, `app/services/artifacts/access.py` |
-| `write/edit/read_workspace_file` 与 `glob/grep_workspace_files` | 统一经 `SandboxSessionManager`（按需同步只读 `/input` 与激活态只读 `/skills/`）提供 1-based 行号分页读取、带上下文预览与 CRLF 兼容的局部精确编辑、按修改时间倒序的增强 Glob 匹配以及优先调用 `ripgrep` 的安全 Grep 检索，支持跨轮次与多成员共享 | `app/services/tools/builtin/workspace.py`, `app/services/sandbox/grep_kernel.py` |
-| `publish_workspace_file` / `read_session_file` | `publish_workspace_file` 为沙箱产物发布唯一入口，将 `/workspace` 中的文本/二进制文件发布为可下载会话产物（`PENDING -> READY`），支持同名原位更新与 `delete_session_file` 撤回；`read_session_file` 复用 `app/services/artifacts/derived.py` 基于 SHA-256 校验的有界两级派生缓存分页读取作用域内文件 | `app/services/tools/builtin/session_files.py`, `app/services/artifacts/access.py`, `app/services/artifacts/derived.py` |
-| `run_script` | 用户自定义脚本、工具试运行（`POST /api/v1/tools/{id}/test`）与 Skill 包内脚本统一经 `SandboxBackend.run_ephemeral_command` 隔离运行 | `app/services/sandbox/script_runner.py` |
-| 镜像构建与部署 | `Dockerfile.code-sandbox` 预装公文字体、办公库、PyMuPDF/pdfplumber、`ripgrep` 与内置安全文件辅助脚本 `sandbox/yp_fs.py`；`ypoint_cli/deploy.py` 与 `app/ops.py` 统一构建与校验 | `Dockerfile.code-sandbox`, `sandbox/yp_fs.py`, `docker-compose.sandbox.yml` |
+- **原生 `MCPToolset` 适配**：[app/services/mcp/client.py](../app/services/mcp/client.py) 委托原生 `pydantic_ai.mcp.MCPToolset` 连接远端服务并管理连接池与凭据加密头，[app/services/mcp/connections.py](../app/services/mcp/connections.py) 与 [app/services/mcp/policy.py](../app/services/mcp/policy.py) 负责连接 CRUD、共享授权、目录同步与审批策略。
+- **并发、超时与写操作安全**：[app/services/tools/execution.py](../app/services/tools/execution.py) 经 [app/core/concurrency.py](../app/core/concurrency.py) `DistributedConcurrencyLimiter` 强制全局/用户/Run 三级并发限流；[app/services/tools/call_runner.py](../app/services/tools/call_runner.py) 透传可恢复的 `ModelRetry`，当写操作工具发生超时或传输中断导致执行结果不确定时，自动撤销该工具的会话免审批授权并上抛 `delivery_uncertain=True` 错误阻止盲目重试；所有人工审批统一经 [app/services/tools/approval.py](../app/services/tools/approval.py) 落库 `RunInterrupt` 校验 `call_id` 决议。

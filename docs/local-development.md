@@ -1,74 +1,101 @@
 # 本地开发
 
-准备开发环境并运行 API、worker 和前端。
+准备纯后端 Python 开发环境并启动本地 FastAPI 服务与独立 Worker。前端工作台维护在独立仓库 `nashu-aip`，启动本后端后即可将前端代理指向本地 API 地址联调。
 
 [文档总览](README.md) · [项目首页](../README.md)
 
-## 本地运行
+## 1. 环境与依赖
 
-使用 Python 3.12。`uv` 从锁文件安装依赖；默认读取 `.env.development`，可用不提交到 Git 的 `.env.development.local` 覆盖本机配置。`.env.example` 是配置项说明，不是可直接启动的环境文件。开发环境默认使用项目根目录的 SQLite `y_point.db`，也可通过 `DB_BACKEND` 选择 MySQL 或 PostgreSQL。
-
-开发需要 Python 3.12、uv、Node.js 和 npm；推荐 Node.js 24，与当前前端 Docker 构建版本一致。开发启动器使用 POSIX 文件锁与进程接口，建议在 Linux/macOS 环境运行。项目根目录先安装依赖：
+需要 **Python 3.12+** 与 **`uv`**（无需安装 Node.js）。在仓库根目录安装全部应用与测试依赖；若本机启用 `bubblewrap`（`bwrap`）本地代码沙箱并需运行离线文档生成脚本，一并安装 `--extra local-sandbox`：
 
 ```bash
 uv sync --locked --group dev
-npm --prefix web ci
+# 如需本地 bwrap 沙箱文档工具库（reportlab / pdfplumber / markdown / docxtpl）：
+uv sync --locked --group dev --extra local-sandbox
 ```
 
-首次开发时创建仅本机使用的密钥配置；下面的命令以独占方式创建文件，已有 `.env.development.local` 时会拒绝覆盖，请改为检查并补齐原文件中的配置：
+## 2. 准备 `.env` 配置
+
+Y-Point 遵循 12-Factor 配置规则（实现见 [app/core/config.py](../app/core/config.py) 的 `resolve_env_files`）：优先读取环境变量 `ENV_FILE` 指定的路径，否则读取仓库根目录 `.env`，若均不存在则直接使用进程环境变量与代码默认值。
+
+从唯一模板 `.env.example` 复制一份本地 `.env`（已被 `.gitignore` 忽略，切勿提交到 Git）：
 
 ```bash
-uv run python - <<'PY'
-import secrets
-from pathlib import Path
-from cryptography.fernet import Fernet
-
-with Path(".env.development.local").open("x", encoding="utf-8") as config:
-    config.write(f"SECRET_KEY={secrets.token_urlsafe(48)}\n")
-    config.write(f"CREDENTIAL_ENCRYPTION_KEY={Fernet.generate_key().decode()}\n")
-    config.write("REDIS_ENABLED=False\n")
-Path(".env.development.local").chmod(0o600)
-PY
+cp .env.example .env
 ```
 
-升级开发数据库，首次创建管理员，再运行 `uv run yp dev`（或 `make dev`）同时启动 API、worker 和前端。已有管理员时省略创建命令：
+本地开发建议修改 `.env` 中的以下几项：
+
+1. **数据库**：若本机无 PostgreSQL，可将 `DB_BACKEND=sqlite`（默认使用仓库根目录 `y_point.db`）；若使用 PostgreSQL，保持 `DB_BACKEND=postgresql` 并填写连接参数（也可直接用 Docker 启动 `db` 与 `redis`）。
+2. **安全密钥**：替换 `SECRET_KEY`（至少 32 字符）并填入有效的 Fernet `CREDENTIAL_ENCRYPTION_KEY`：
+   ```bash
+   uv run python -c "import secrets; print('SECRET_KEY=' + secrets.token_urlsafe(48))"
+   uv run python -c "from cryptography.fernet import Fernet; print('CREDENTIAL_ENCRYPTION_KEY=' + Fernet.generate_key().decode())"
+   ```
+3. **Redis（可选）**：单机快速开发可保持 `REDIS_ENABLED=False`（SSE 退化为数据库轮询、并发限流自动降级为进程内 `Semaphore`）；多 Worker 或高实时性联调建议开启 `REDIS_ENABLED=True`。
+4. **本地代码沙箱（可选）**：Linux 本机若已安装 `bubblewrap`（`bwrap`），保持 `SANDBOX_BACKEND=auto` 即可在无 Docker 时自动使用 `LocalBwrapBackend`；若使用 OpenSandbox 容器，配置 `SANDBOX_SERVICE_URL` 与 `SANDBOX_SERVICE_API_KEY`。
+
+## 3. 初始化数据库与管理员
+
+应用单一基线迁移（`migrations/versions/001_initial.py`）并创建首位管理员（已有管理员时跳过第二条命令）：
 
 ```bash
 uv run alembic upgrade head
 uv run python -m app.ops create-admin admin
-uv run yp dev
 ```
 
-更新代码后可用 `uv run alembic heads` 和 `uv run alembic current` 核对源码与本地数据库版本。有待应用的迁移时先执行 `uv run alembic upgrade head`，再启动新版 API 和 Worker。迁移与回归入口见 [数据库迁移与测试](testing.md)。
-
-`yp` 由 `pyproject.toml` 的 `[project.scripts]` 注册，`uv sync --locked` 会安装依赖与项目，并在 `.venv/bin` 生成命令。`uv run yp dev` 使用项目虚拟环境，无需手动激活；若已执行 `source .venv/bin/activate`，可直接运行 `yp dev`，也可用模块入口 `python3 -m ypoint_cli dev`。`make dev` 是 `uv run yp dev` 的快捷入口，以上方式选择一种即可，都会管理同一组开发服务。模块入口启动开发服务同样需要上述 uv、应用依赖和前端环境。
-
-部署入口也遵循相同规则，例如 `uv run yp deploy --sandbox --http` 与激活环境后的 `yp deploy --sandbox --http` 等价。使用本机 Docker（`local`）进行代码热挂载调试与秒级重启时，可按 [本机热挂载与按需构建](deployment.md#本机热挂载与按需构建local) 执行 `yp compose --sandbox -- restart api worker` 或 `npm --prefix web run build`（仅在 `pyproject.toml`/`uv.lock`/`Dockerfile` 变化时才会重打后端镜像）。开发启动、Docker 部署和检查命令的完整对照见 [统一命令行与项目配置](cli.md#安装与入口)。
-
-前端默认地址为 `http://127.0.0.1:5173`；若端口被占用，`uv run yp dev` 会选择下一个空闲端口并打印实际地址。API 地址为 `http://127.0.0.1:7769`，前端 `/api/v1` 请求会代理到该 API。重复运行 `uv run yp dev` 会先通过管理锁停止由本启动器启动的旧 API、worker 和前端进程，待其退出后再启动新进程；按 Ctrl-C 也会清理本轮进程。手动启动或未被管理锁记录的服务不会被自动终止，即使它也来自本项目。若 7769 被这类服务或其他程序占用，脚本会报错；可用 `lsof -nP -iTCP:7769 -sTCP:LISTEN` 确认归属，先在原终端停止服务，再运行 `uv run yp dev`。独立运行前端时仍默认代理到 8000，可通过 `API_PROXY_TARGET` 指定其他 API 地址。
-
-只需后端时，可单独启动 API 和 worker：
+拉取新代码后可通过以下命令核对数据库结构状态：
 
 ```bash
-uv sync --locked --group dev
-uv run alembic upgrade head
-uv run uvicorn app.main:app --reload
-```
-
-对话运行还需要单独启动 worker；API 进程只接收请求并读取结果。运行步骤快照（`yp_run_step_snapshot`）直接随业务表保存在同一数据库中，重启 worker 即可无缝恢复已有会话上下文。
-
-Worker 的标准输出、错误输出及继承标准流的子进程输出统一写入项目根目录的 `.logs/worker.log`，因此通过 `uv run yp dev`（或 `yp dev`、`make dev`）启动的终端只显示 API 和前端日志。日志默认限制为 50 MiB（52,428,800 字节），超限时在原文件中清理最早内容，通常保留约 45 MiB 的最新日志后继续写入，不生成备份日志；启动时也会收缩已有超限文件。可用 `tail -f .logs/worker.log` 查看执行日志。生产环境可在 `.env.production` 或进程环境中设置 `WORKER_LOG_FILE=/path/to/worker.log`、`WORKER_LOG_MAX_BYTES=52428800`；容量必须为正整数字节数，相对路径按项目根目录解析，目录会自动创建。修改后重启 worker 生效，开发启动器的正常停止流程会刷新并收尾日志。
-
-```bash
-uv run python -m app.worker
-uv run pytest -q
+uv run alembic current
+uv run alembic heads
 uv run alembic check
 ```
 
-`GET /health/live` 只检查 API 进程存活；`GET /health/ready` 在数据库可达且存在有效 worker 心跳时返回 HTTP 200，否则返回 503。Worker 停止时新 Run 仍可进入队列，但不会执行。开发接口文档位于 `/docs`。Redis 由 `REDIS_ENABLED` 控制：仓库 `.env.development` 默认开启，按本文创建的本机覆盖文件会关闭它；如需启用，请设置可连接的 `REDIS_HOST`、`REDIS_PORT`、`REDIS_PWD` 和 `REDIS_DB`。完整 Docker 部署自带 Redis，连接及资源说明见[部署配置参考](deployment.md#redis-连接持久化与容量)。
+## 4. 启动 API 与独立 Worker
 
-开发环境的 `SECRET_KEY` 应通过私有配置覆盖占位值，至少使用 32 字节随机值；修改后重启服务，旧访问令牌会失效。供应商凭据使用独立的 Fernet `CREDENTIAL_ENCRYPTION_KEY` 加密，丢失或更换该密钥后已有凭据无法解密。生成密钥可运行：
+API 进程只受理 HTTP/SSE 请求并读写数据库，所有 Agent 执行、子代理委派与自动化调度均由独立 Worker 进程完成。在两个终端中分别启动：
 
 ```bash
-uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+# 终端 1：启动 API 服务（热重载，端口 7769）
+uv run uvicorn app.main:app --host 0.0.0.0 --port 7769 --reload
+
+# 终端 2：启动独立 Worker 执行器
+uv run python -m app.worker
+```
+
+- 在线 OpenAPI / Swagger UI：`http://127.0.0.1:7769/docs`（JSON Schema：`http://127.0.0.1:7769/api/v2/openapi.json`）。
+- 健康探针：`GET /health/live`（API 存活）、`GET /health/ready`（数据库连通且存在有效 Worker 心跳，否则返回 503）。
+- 单轮调试模式：可执行 `uv run python -m app.worker --once` 仅处理一轮排队任务与运维任务后退出。
+
+### Worker 日志管理
+
+本地运行且 `WORKER_LOG_STDOUT=False`（默认）时，Worker 标准输出与错误流会按容量循环写入 `.logs/worker.log`（默认上限 `WORKER_LOG_MAX_BYTES=52428800`，即 50 MiB），可用以下命令实时查看：
+
+```bash
+tail -f .logs/worker.log
+```
+
+如需直接在终端打印 Worker 日志，在 `.env` 或启动命令中设置 `WORKER_LOG_STDOUT=True` 即可。
+
+## 5. 混合容器开发模式
+
+若希望在本地联调完整 PostgreSQL + Redis + 可选 OpenSandbox / 离线 Arize Phoenix，可使用 `docker/docker-compose.local.yml` 源码热挂载模式：
+
+```bash
+# 仅启动数据库与 Redis，本机跑 uvicorn 与 worker
+docker compose -f docker/docker-compose.yml up -d db redis
+
+# 或容器内热挂载全栈运行（修改 app/ 后 restart api worker 立即生效）
+docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
+```
+
+## 6. 日常验证
+
+修改代码后的快速验证入口见 [数据库迁移与测试](testing.md)：
+
+```bash
+uv run pytest -q tests/test_architecture_imports.py
+uv run pytest -q -m "not e2e and not slow"
+uv run ruff check app docker/preflight.py docker/healthcheck.py migrations tests sandbox
 ```

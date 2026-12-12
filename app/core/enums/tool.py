@@ -44,8 +44,6 @@ class ToolBlockReason(StrEnum):
     CREDENTIALS_NOT_SHARED = "credentials_not_shared"
     CONNECTION_UNAVAILABLE = "connection_unavailable"
     CONNECTION_DISABLED = "connection_disabled"
-    ENVIRONMENT_NOT_READY = "environment_not_ready"
-    IDEMPOTENCY_UNVERIFIED = "idempotency_unverified"
 
 
 class RecoveryPolicy(StrEnum):
@@ -59,24 +57,8 @@ class RecoveryPolicy(StrEnum):
 class ToolFeedbackFailure(StrEnum):
 
     INVALID_ARGUMENTS = "invalid_tool_arguments"
-    SCRIPT_INPUT_REJECTED = "script_input_rejected"
     GENERATED_ARTIFACT_UNAVAILABLE = "generated_artifact_unavailable"
     REMOTE_ERROR = "remote_error"
-
-
-class ToolEnvironmentState(StrEnum):
-
-    NOT_REQUIRED = "not_required"
-    READY = "ready"
-    FAILED = "failed"
-
-
-class ToolEnvironmentFailure(StrEnum):
-
-    IMAGE_UNAVAILABLE = "image_unavailable"
-    DEPENDENCIES_UNAVAILABLE = "dependencies_unavailable"
-    INSTALL_FAILED = "install_failed"
-    CONFIGURATION_ERROR = "configuration_error"
 
 
 class ToolLeaseKind(StrEnum):
@@ -88,12 +70,6 @@ class ToolResultDelivery(StrEnum):
 
     STORED = "stored"
     UNAVAILABLE = "unavailable"
-
-
-class ToolResultScope(StrEnum):
-
-    MCP_RESPONSE_REDACTED = "single_response_redacted"
-    SCRIPT_OUTPUT = "single_script_output"
 
 
 class BuiltinCapability(StrEnum):

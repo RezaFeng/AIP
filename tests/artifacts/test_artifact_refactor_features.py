@@ -10,13 +10,13 @@ import io
 import json
 import os
 from pathlib import Path
-import subprocess
 import time
 from uuid import uuid4
 
 import httpx
 from openpyxl import Workbook
 from PIL import Image
+from pydantic_ai.messages import BinaryContent
 import pytest
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
@@ -46,7 +46,6 @@ from app.services.artifacts.codecs import (
     DOCX_MEDIA_TYPE,
     XLSX_MEDIA_TYPE,
     ArtifactValidationError,
-    build_artifact_preview,
     extract_document,
     extract_document_async,
     normalize_image_for_vision,
@@ -57,6 +56,7 @@ from app.services.artifacts.context import (
     build_attachment_context,
     check_context_files,
     load_model_attachment_context,
+    load_model_image_context,
 )
 from app.services.artifacts.derived import clear_derived_l1_cache, get_or_extract_document
 from app.services.artifacts.store import (
@@ -65,7 +65,6 @@ from app.services.artifacts.store import (
     delete_owned_artifact,
     precheck_owner_quota,
     prune_artifacts,
-    read_tool_result_page,
     stage_generated_artifact,
 )
 from app.services.runs.lifecycle import claim_run, create_run
@@ -196,13 +195,12 @@ def test_s3_client_pooling_and_streaming_range_etag_and_tamper_detection(tmp_pat
                 # 多次读写后 S3 client 仅构造 1 次（池化复用生效）
                 assert client_creations == 1
 
-                # 篡改 S3 对象后，下载、切片与预览均检测 SHA-256 不一致并拒绝
+                # 篡改 S3 对象后，下载与切片均检测 SHA-256 不一致并拒绝
                 async with sessions() as db:
                     stored = await db.get(Artifact, art_id)
                     assert stored is not None
                     fake.objects[f"y-point/artifacts/{stored.storage_key}"] = b"X" * len(payload)
                 assert (await client.get(f"/api/v2/artifacts/{art_id}/content", headers=headers)).status_code == 404
-                assert (await client.get(f"/api/v2/artifacts/{art_id}/preview", headers=headers)).status_code == 404
                 assert (await client.get(f"/api/v2/artifacts/{art_id}/slices", headers=headers)).status_code == 409
         finally:
             app.dependency_overrides.pop(get_db_session, None)
@@ -346,10 +344,6 @@ def test_progressive_disclosure_new_formats_vision_resize_and_ocr_hook(tmp_path:
         with Image.open(io.BytesIO(clean_bytes)) as resized:
             assert max(resized.width, resized.height) <= 2048
 
-        py_preview = build_artifact_preview("id", "main.py", "text/x-python", b"def hi():\n    return 1\n")
-        tsv_preview = build_artifact_preview("id", "t.tsv", "text/tab-separated-values", b"c1\tc2\n1\t2\n")
-        assert "def hi" in py_preview.content and tsv_preview.sheets[0].rows == [["c1", "c2"], ["1", "2"]]
-
     asyncio.run(exercise())
 
 
@@ -423,8 +417,8 @@ def test_gc_protects_active_pending_and_sandbox_namespace_and_active_delete_guar
     asyncio.run(exercise())
 
 
-def test_quota_precheck_owner_lock_tool_result_o1_pagination_and_concurrent_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证独立 ArtifactOwnerLock 配额锁、预检拦截、O(1) 工具结果 S3 分页缓存与并发 S3 迁移。"""
+def test_quota_precheck_owner_lock_and_concurrent_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证独立 ArtifactOwnerLock 配额锁、预检拦截与并发 S3 迁移。"""
 
     async def exercise() -> None:
         clear_s3_client_cache()
@@ -438,10 +432,9 @@ def test_quota_precheck_owner_lock_tool_result_o1_pagination_and_concurrent_migr
                 await conn.run_sync(Base.metadata.create_all)
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="quota-user", password="x", role=UserRole.USER, status=1, is_deleted=0))
-                run = await create_run(db, 1, input_text="paginate")
+                run = await create_run(db, 1, input_text="quota-check")
                 claimed = await claim_run(db, run.id)
 
-            # 写入超大 MCP JSON 工具结果快照并验证 O(1) 多页读取不重复下载 S3
             fake = MemoryS3()
             monkeypatch.setattr(blob_module.boto3, "client", lambda *args, **kwargs: fake)
             s3_settings = ArtifactStorageSettings(
@@ -460,10 +453,9 @@ def test_quota_precheck_owner_lock_tool_result_o1_pagination_and_concurrent_migr
                 run.id,
                 1,
                 claimed.lease_token,
-                "mcp-result.json",
+                "report.json",
                 big_json,
                 root,
-                tool_result={"tool_kind": "mcp", "tool_name": "query", "call_id": "c1", "received_bytes": len(big_json)},
                 settings=s3_settings,
             )
             # 确认 ArtifactOwnerLock 已创建而非锁 Admin
@@ -471,11 +463,6 @@ def test_quota_precheck_owner_lock_tool_result_o1_pagination_and_concurrent_migr
                 assert await db.get(ArtifactOwnerLock, 1) is not None
                 with pytest.raises(ArtifactQuotaExceededError):
                     await precheck_owner_quota(db, 1, add_count=5, add_bytes=0, settings=s3_settings)
-
-                p1 = await read_tool_result_page(db, snap.id, 1, offset=0, max_chars=200, settings=s3_settings)
-                gets_after_p1 = len(fake.get_calls)
-                p2 = await read_tool_result_page(db, snap.id, 1, offset=p1["next_offset"], max_chars=200, settings=s3_settings)
-                assert p2["offset"] == 200 and len(fake.get_calls) == gets_after_p1  # 命中 head_object ETag + L1，零额外 GET！
 
             # 并发迁移测试（4 个本地文件并发迁至 S3）
             local_root = tmp_path / "mig-local"
@@ -523,25 +510,6 @@ def test_quota_precheck_owner_lock_tool_result_o1_pagination_and_concurrent_migr
             await engine.dispose()
 
     asyncio.run(exercise())
-
-
-@pytest.mark.slow
-def test_alembic_migration_112_upgrade_downgrade_roundtrip(tmp_path: Path) -> None:
-    """验证 Alembic 111 -> 112 -> 111 -> 112 在 SQLite 下幂等升降级。"""
-    worktree_root = Path(__file__).resolve().parents[2]
-    db_file = tmp_path / "mig112.db"
-    env = os.environ.copy()
-    env.update(
-        {
-            "DB_BACKEND": "sqlite",
-            "SQLITE_DATABASE": str(db_file),
-            "PYTHONPATH": str(worktree_root),
-        }
-    )
-    alembic_bin = "/home/reza/devtools/y-point/.venv/bin/alembic"
-    for args in (["upgrade", "111"], ["upgrade", "112"], ["downgrade", "111"], ["upgrade", "112"]):
-        proc = subprocess.run([alembic_bin, *args], cwd=worktree_root, env=env, capture_output=True, text=True, check=False)
-        assert proc.returncode == 0, f"alembic {' '.join(args)} failed:\n{proc.stdout}\n{proc.stderr}"
 
 
 def _build_image_only_pdf() -> bytes:
@@ -640,12 +608,10 @@ def test_scanned_pdf_passthrough_ocr_cache_isolation_encrypted_and_manifest(tmp_
         finally:
             register_document_ocr_hook(None)
 
-        # 3. 权限保护 PDF（空用户密码）自动解锁读取与预览；打开密码 PDF 精准报错不误报 20 MiB
+        # 3. 权限保护 PDF（空用户密码）自动解锁读取；打开密码 PDF 精准报错不误报 20 MiB
         owner_only_pdf = _build_encrypted_pdf(user_pw="", owner_pw="owner-secret")
         unlocked_doc = extract_document(owner_only_pdf, "application/pdf", max_bytes=1024 * 1024)
         assert "Unlocked encrypted PDF body" in unlocked_doc.text
-        unlocked_preview = build_artifact_preview("id-perm", "perm.pdf", "application/pdf", owner_only_pdf)
-        assert "Unlocked encrypted PDF body" in unlocked_preview.content
 
         locked_pdf = _build_encrypted_pdf(user_pw="open-secret", owner_pw="owner-secret")
         locked_art, _ = await save_test_upload(locked_pdf, 1, root, filename="locked.pdf", settings=settings)
@@ -695,12 +661,20 @@ def test_scanned_pdf_passthrough_ocr_cache_isolation_encrypted_and_manifest(tmp_
                 await save_run_attachments(db, run.id, [scan_art, img_art, scan_art_dup, csv_art], {img_art.id, scan_art_dup.id})
             async with sessions() as db:
                 loaded = await load_model_attachment_context(db, run.id, 1, settings=settings)
+                image_parts = await load_model_image_context(db, run.id, 1, settings=settings)
             assert loaded is not None
             lines = [json.loads(line) for line in loaded.splitlines()]
             assert [entry["filename"] for entry in lines] == ["scan.pdf", "scan.pdf", "table.csv"]
             assert lines[0]["included_in_context"] is False and lines[0]["sandbox_path"] == "/input/scan.pdf"
             assert lines[1]["status"] == "no_text_layer" and lines[1]["sandbox_path"] == "/input/scan_2.pdf"
             assert lines[2]["included_in_context"] is False and lines[2]["sandbox_path"] == "/input/table.csv"
+            # 原生多模态 BinaryContent（零旧版 image_url dict）
+            assert any(isinstance(p, str) and "pic.png" in p for p in image_parts)
+            binaries = [p for p in image_parts if isinstance(p, BinaryContent)]
+            assert len(binaries) == 1
+            assert binaries[0].media_type in {"image/png", "image/jpeg"}
+            assert len(binaries[0].data) > 0
+            assert not any(isinstance(p, dict) for p in image_parts)
         finally:
             await engine.dispose()
 

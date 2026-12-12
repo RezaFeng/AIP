@@ -26,6 +26,13 @@ from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from tests.support.artifacts import MemoryS3, save_test_upload as save_upload, seed_ready_generated_artifact as publish_generated_artifact
 
 
+@pytest.fixture(autouse=True)
+def _reset_s3_client_cache():
+    private_blob_store.clear_s3_client_cache()
+    yield
+    private_blob_store.clear_s3_client_cache()
+
+
 def _s3_settings(root: Path, **overrides) -> ArtifactStorageSettings:
     return ArtifactStorageSettings(
         storage_dir=str(root),

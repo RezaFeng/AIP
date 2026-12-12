@@ -21,8 +21,8 @@ from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.session import AgentSession
-from app.services.runs.streaming.ag_ui import EVENT_ADAPTER, load_projection
-from app.services.sessions import protocol as ag_ui
+from app.services.runs.lifecycle import get_owned_run
+from app.services.runs.streaming.ag_ui import EVENT_ADAPTER, load_ag_ui_frames
 from tests.support.paths import FIXTURES_DIR
 from tests.support.v2 import cached_password_hash, create_test_sqlite_engine
 
@@ -32,7 +32,8 @@ VALIDATOR = Draft202012Validator(SCHEMA)
 
 def validate_frames(frames: list[dict]) -> list[dict]:
     """直接对官方冻结 JSON Schema 验证实际线事件，不只验证自定义模型。"""
-    assert [frame["sequence"] for frame in frames] == list(range(1, len(frames) + 1))
+    seqs = [frame["sequence"] for frame in frames]
+    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs) and all(s >= 1 for s in seqs)
     for frame in frames:
         VALIDATOR.validate(frame["event"])
     return [frame["event"] for frame in frames]
@@ -152,14 +153,13 @@ async def http_platform(sessions):
 
 async def _submission_stream(run_id, request, actor, db, **kwargs):
     """只截短观察连接，不替换授权、输入校验、数据库事务或 Worker。"""
-    run = await ag_ui.get_authorized_run(db, run_id, actor.id)
-    _, frames = await load_projection(db, run)
-    encoder = EventEncoder()
+    run = await get_owned_run(db, run_id, actor.id)
     after = kwargs.get("after", 0)
+    frames = await load_ag_ui_frames(db, run.id, after=after)
+    encoder = EventEncoder()
     content = "".join(
         f"id: {run_id}:{frame['sequence']}\n" + encoder.encode(EVENT_ADAPTER.validate_python(frame["event"]))
         for frame in frames
-        if frame["sequence"] > after
     )
     return StreamingResponse(iter([content]), media_type="text/event-stream")
 

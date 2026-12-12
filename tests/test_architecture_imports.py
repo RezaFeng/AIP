@@ -55,7 +55,7 @@ def test_core_modules_never_import_api_or_services() -> None:
 
 
 def test_app_never_imports_legacy_langchain_or_psycopg() -> None:
-    """全局强约束：整个 app/ 与 tests/ 目录禁止导入任何 LangChain、LangGraph、deepagents 或 psycopg 依赖。"""
+    """全局强约束：整个 app/ 与 tests/ 目录禁止导入任何 LangChain、LangGraph、deepagents、psycopg、MySQL 驱动或已退役观测包。"""
     forbidden = (
         "langchain",
         "langchain_core",
@@ -63,9 +63,58 @@ def test_app_never_imports_legacy_langchain_or_psycopg() -> None:
         "deepagents",
         "psycopg",
         "psycopg_pool",
+        "asyncmy",
+        "pymysql",
+        "app.services.observability",
+        "app.models.observability",
+        "app.schemas.observability",
+        "app.core.enums.observability",
     )
     _assert_no_forbidden_imports(APP_ROOT, forbidden)
     _assert_no_forbidden_imports(REPO_ROOT / "tests", forbidden)
+
+
+def test_purified_backend_architecture_invariants() -> None:
+    """强约束：纯后端目录结构与已彻底删除的过渡模块/模型不得回潮。"""
+    for removed_rel in (
+        "web",
+        "deploy",
+        "ypoint_cli",
+        "scripts",
+        "postman",
+        "Makefile",
+        "local_run.py",
+        "Dockerfile",
+        "docker-compose.yml",
+        "app/utils",
+        "app/core/redaction.py",
+        "app/api/v2/ag_ui.py",
+        "app/services/observability",
+        "app/services/tools/user_tools.py",
+        "app/services/tools/builtin/tool_results.py",
+        "app/services/tools/builtin/session_files.py",
+        "app/services/sandbox/script_runner.py",
+        "app/services/sandbox/grep_kernel.py",
+        "tests/observability",
+    ):
+        assert not (REPO_ROOT / removed_rel).exists(), f"已清理目录或文件不应存在: {removed_rel}"
+
+    assert (REPO_ROOT / "docker" / "docker-compose.yml").is_file()
+    assert (APP_ROOT / "core" / "concurrency.py").is_file()
+    assert (APP_ROOT / "core" / "telemetry.py").is_file()
+
+    forbidden_tokens = re.compile(
+        r"\b(?:StreamingThinkParser|ToolExecutionGate|ToolExecutionLease|ToolInvocation"
+        r"|AgentRunPublicHistory|graph_interrupt_id|AgentRunSpan|TraceSpan)\b"
+    )
+    hits: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(REPO_ROOT)
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            match = forbidden_tokens.search(line)
+            if match:
+                hits.append(f"{rel}:{lineno} -> {match.group(0)}")
+    assert not hits, "生产代码检测到已删除遗留符号:\n" + "\n".join(hits)
 
 
 def test_app_never_imports_pydantic_ai_test_models() -> None:
@@ -416,7 +465,6 @@ def test_services_organized_into_domain_subpackages() -> None:
         "automations",
         "harness",
         "mcp",
-        "observability",
         "providers",
         "runs",
         "sandbox",
@@ -815,11 +863,9 @@ def test_agents_stays_pure_and_encapsulated() -> None:
         "__init__.py",
         "spec.py",
         "access.py",
-        "revisions.py",
         "service.py",
-        "prompt_history.py",
     }
-    assert files == expected, f"app/services/agents/ 仅允许 5 个平铺领域模块: {files ^ expected}"
+    assert files == expected, f"app/services/agents/ 仅允许 3 个平铺领域模块: {files ^ expected}"
 
     spec_path = agents_dir / "spec.py"
     spec_forbidden = ("sqlalchemy", "app.models", "app.services")
@@ -851,23 +897,6 @@ def test_agents_stays_pure_and_encapsulated() -> None:
                 elif mod == "app.models.agent" or mod.startswith("app.models.agent."):
                     router_hits.append(f"app/api/v2/{router_name}:{node.lineno} -> {mod}")
     assert not router_hits, "agents 薄路由禁止直接依赖 SQLAlchemy（除 AsyncSession）或 app.models.agent:\n" + "\n".join(router_hits)
-
-    encapsulated_models = {"AgentRevision"}
-    model_violations: list[str] = []
-    for path in sorted(APP_ROOT.rglob("*.py")):
-        rel = path.relative_to(APP_ROOT.parent)
-        parts = rel.parts
-        if len(parts) >= 3 and parts[1] == "models":
-            continue
-        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "agents":
-            continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module in ("app.models.agent", "app.models"):
-                for alias in node.names:
-                    if alias.name in encapsulated_models or alias.name == "*":
-                        model_violations.append(f"{rel}:{node.lineno} -> {node.module}.{alias.name}")
-    assert not model_violations, "AgentRevision 仅允许在 app/services/agents/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
 
 
 def test_automations_stays_pure_and_encapsulated() -> None:
@@ -906,49 +935,6 @@ def test_automations_stays_pure_and_encapsulated() -> None:
     assert not model_violations, "app.models.automation 仅允许在 app/services/automations/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
 
 
-def test_observability_stays_pure_and_encapsulated() -> None:
-    obs_dir = APP_ROOT / "services" / "observability"
-    subdirs = [p.name for p in obs_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
-    assert not subdirs, f"app/services/observability/ 禁止子目录: {subdirs}"
-    _assert_empty_init(obs_dir / "__init__.py")
-    files = {p.name for p in obs_dir.glob("*.py")}
-    expected = {"__init__.py", "spec.py", "recorder.py", "otel.py", "replay.py", "metrics.py"}
-    assert files == expected, f"app/services/observability/ 模块集合漂移: actual={sorted(files)} expected={sorted(expected)}"
-
-    redaction_path = APP_ROOT / "core" / "redaction.py"
-    redaction_hits = [
-        f"app/core/redaction.py:{lineno} -> {mod}"
-        for lineno, mod in _imported_modules(redaction_path)
-        if mod.startswith("app.") or mod.split(".")[0] not in {"collections", "json", "re", "typing"}
-    ]
-    assert not redaction_hits, "app/core/redaction.py 必须保持纯标准库实现:\n" + "\n".join(redaction_hits)
-
-    spec_path = obs_dir / "spec.py"
-    spec_forbidden = ("sqlalchemy", "app.models", "app.services")
-    spec_hits = [
-        f"app/services/observability/spec.py:{lineno} -> {mod}"
-        for lineno, mod in _imported_modules(spec_path)
-        if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in spec_forbidden)
-    ]
-    assert not spec_hits, "app/services/observability/spec.py 必须保持零数据库与零跨服务依赖:\n" + "\n".join(spec_hits)
-
-    model_violations: list[str] = []
-    for path in sorted(APP_ROOT.rglob("*.py")):
-        rel = path.relative_to(APP_ROOT.parent)
-        parts = rel.parts
-        if len(parts) >= 3 and parts[1] == "models":
-            continue
-        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "observability":
-            continue
-        for lineno, module_name in _imported_modules(path):
-            if module_name == "app.models.observability" or module_name.startswith("app.models.observability."):
-                model_violations.append(f"{rel}:{lineno} -> {module_name}")
-    assert not model_violations, "app.models.observability 仅允许在 app/services/observability/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
-
-    for domain in ("runs", "harness", "tools", "worker"):
-        _assert_no_forbidden_imports(APP_ROOT / "services" / domain, ("app.services.observability",))
-
-
 def test_base_config_and_app_settings_defaults_match() -> None:
     from_cfg = BaseConfig(_env_file=()).to_app_settings()
     from_dc = AppSettings()
@@ -980,9 +966,8 @@ def test_markdown_pointers_and_domain_lists_stay_valid() -> None:
         anchors_by_file[md.resolve()] = ancs
 
     link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
-    path_re = re.compile(r"`((?:app|web|ypoint_cli|scripts|tests|deploy|sandbox|migrations)/[A-Za-z0-9_./-]+)`")
+    path_re = re.compile(r"`((?:app|docker|tests|sandbox|migrations)/[A-Za-z0-9_./-]+)`")
     test_re = re.compile(r"`((?:[a-z0-9_]+/)?test_[a-zA-Z0-9_]+\.py)`")
-    build_output_prefixes = ("web/dist",)
     violations: list[str] = []
 
     for md in md_files:
@@ -1001,7 +986,7 @@ def test_markdown_pointers_and_domain_lists_stay_valid() -> None:
                 violations.append(f"{rel}: 死标题锚点 -> {href}")
         for m in path_re.finditer(raw):
             cand = m.group(1).rstrip("/.,;:")
-            if any(ch in cand for ch in "*<{") or cand.startswith(build_output_prefixes):
+            if any(ch in cand for ch in "*<{"):
                 continue
             if not (REPO_ROOT / cand).exists() and not (REPO_ROOT / (cand + ".py")).exists():
                 violations.append(f"{rel}: 不存在的源码路径 -> {cand}")

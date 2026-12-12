@@ -76,11 +76,9 @@ class ModelCapability(StrEnum):
 
 
 class ModelProbeStatus(StrEnum):
-    """模型后台自动能力探测状态。"""
+    """模型最近一次连通性探测状态。"""
 
     IDLE = "idle"
-    QUEUED = "queued"
-    PROBING = "probing"
     VERIFIED = "verified"
     FAILED = "failed"
 

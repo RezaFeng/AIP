@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""会话域 v2 测试：会话 CRUD、If-Match、原生提交（201 + SSE + Idempotency-Key）、游标消息、授权撤回与检查点分叉。"""
+"""会话域 v2 测试：会话 CRUD、If-Match、原生提交（201 + SSE + Idempotency-Key）、游标消息、授权撤回与步骤快照分叉。"""
 
 from pathlib import Path
 from unittest.mock import patch
@@ -16,7 +16,7 @@ from tests.support.v2 import TestUserSpec, v2_test_env
 
 
 @pytest.mark.anyio
-async def test_session_lifecycle_messages_fork_and_grants(tmp_path: Path):
+async def test_session_lifecycle_messages_step_fork_and_grants(tmp_path: Path):
     async with v2_test_env(
         tmp_path,
         db_name="sessions-v2.db",
@@ -38,8 +38,9 @@ async def test_session_lifecycle_messages_fork_and_grants(tmp_path: Path):
         sid = sess["id"]
         assert created.headers["etag"] == '"v1"'
 
-        # 跨用户隔离
+        # 跨用户隔离；已删除的 /attachments/validate 端点不再存在
         assert (await client.get(f"/api/v2/sessions/{sid}", headers=h2)).status_code == 404
+        assert (await client.post(f"/api/v2/sessions/{sid}/attachments/validate", headers=h1, json={})).status_code == 404
 
         # 更新标题与归档（If-Match）
         upd = await client.post(
@@ -94,15 +95,25 @@ async def test_session_lifecycle_messages_fork_and_grants(tmp_path: Path):
         )
         assert revoked.status_code == 204
 
-        # 从 run1 检查点分叉新会话（Idempotency-Key 幂等）
+        # 旧 /runs/{id}/fork 已删除；统一通过 GET /runs/{id}/steps + POST /runs/{id}/steps/{step_id}/fork 分叉
+        assert (
+            await client.post(f"/api/v2/runs/{run1_id}/fork", headers={**h1, "Idempotency-Key": str(uuid4())})
+        ).status_code == 404
+
+        steps_resp = await client.get(f"/api/v2/runs/{run1_id}/steps", headers=h1)
+        assert steps_resp.status_code == 200, steps_resp.text
+        steps = steps_resp.json()["steps"]
+        assert steps and steps[-1]["forkable"] is True
+        step_id = steps[-1]["id"]
+
         fork_key = str(uuid4())
         fork1 = await client.post(
-            f"/api/v2/runs/{run1_id}/fork",
+            f"/api/v2/runs/{run1_id}/steps/{step_id}/fork",
             headers={**h1, "Idempotency-Key": fork_key},
         )
         assert fork1.status_code == 201, fork1.text
         fork2 = await client.post(
-            f"/api/v2/runs/{run1_id}/fork",
+            f"/api/v2/runs/{run1_id}/steps/{step_id}/fork",
             headers={**h1, "Idempotency-Key": fork_key},
         )
         assert fork2.status_code == 200

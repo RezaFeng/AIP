@@ -168,7 +168,7 @@ async def v2_test_env(
         if sandbox_storage:
             sandbox_dir = tmp_path / "sandbox-store"
             sandbox_dir.mkdir(mode=0o700, exist_ok=True)
-            monkeypatch.setattr(cfg, "SCRIPT_SANDBOX_STORAGE_DIR", str(sandbox_dir))
+            monkeypatch.setattr(cfg, "SANDBOX_STORAGE_DIR", str(sandbox_dir))
 
     engine = create_test_sqlite_engine(tmp_path / db_name)
     sessions = async_sessionmaker(engine, expire_on_commit=False)

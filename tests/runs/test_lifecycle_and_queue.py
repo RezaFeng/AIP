@@ -1,30 +1,49 @@
 # -*- coding: utf-8 -*-
-"""验证运行状态机、租约、队列索引调度、生命周期钩子与域解耦。"""
+"""验证运行状态机、租约、队列索引调度、生命周期钩子、使用量计数与 AG-UI 1.0 事件桥接。"""
 
-import app.services.runs.lifecycle as run_manager_module
 import asyncio
-import pytest
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from pathlib import Path
+from uuid import uuid4
+
+from ag_ui.core import EventType
+from pydantic_ai.messages import (
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
+    PartDeltaEvent,
+    PartEndEvent,
+    PartStartEvent,
+    TextPart,
+    TextPartDelta,
+    ThinkingPart,
+    ThinkingPartDelta,
+    ToolCallPart,
+    ToolReturnPart,
+)
+import pytest
 from sqlalchemy import event, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from uuid import uuid4
+
 from app.core.enums.common import MessageRole
-from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunCallKind, RunEventType, RunState
+from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunEventType, RunState
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import Base, shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, AgentRunPublicHistory, RunInterrupt
-from app.services.runs.events import RunningEventDraft, append_running_events, append_text_delta, append_tool_event, replay_events
+from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, RunInterrupt
 from app.services.runs import hooks as run_hooks
+from app.services.runs.events import (
+    append_ag_ui_events,
+    replay_ag_ui_events,
+)
 from app.services.runs.hooks import (
     register_run_claim_guard,
     register_run_dispatch_filter,
     register_run_state_listener,
 )
 from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
+import app.services.runs.lifecycle as run_manager_module
 from app.services.runs.lifecycle import (
     RunConflictError,
     RunNotFoundError,
@@ -34,25 +53,40 @@ from app.services.runs.lifecycle import (
     create_run,
     expire_interrupts,
     expire_queued_runs,
+    fail_run,
     get_event_seq,
     get_owned_run,
     heartbeat_run,
+    record_run_usage,
     recover_expired_runs,
     request_cancel,
-    reserve_tool_call,
     resume_interrupted_run,
 )
-from app.services.runs.streaming import ag_ui as ag_ui_module
-from app.services.runs.streaming.ag_ui import RunProjection, register_ag_ui_delivery_hook
+from app.services.runs.streaming.ag_ui import (
+    AGUIEventBridge,
+    load_ag_ui_frames,
+    register_ag_ui_delivery_hook,
+)
 from app.services.sessions.delegation import register_delegation_plugins, set_max_parallel_subagents
 from app.services.sessions.execution import create_session_run
 from app.services.worker.queue import DatabaseRunQueue, claim_next_run
+from tests.support.ag_ui import validate_frames
+
+
+async def _all_run_events(db, run_id: str) -> list[AgentRunEvent]:
+    return list((await db.scalars(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id).order_by(AgentRunEvent.sequence))).all())
+
+
+async def _state_events(db, run_id: str) -> list[AgentRunEvent]:
+    return [ev for ev in await _all_run_events(db, run_id) if ev.event_type == RunEventType.STATE]
 
 
 # ── test_run_manager ──
 
+
 async def exercise_run_manager(database_path: Path) -> None:
-    """在独立数据库中验证状态转换、隔离和事件补发。"""
+    """在独立数据库中验证状态转换、隔离、call_id 审批与标准 AG-UI 1.0 事件回放。"""
+    register_ag_ui_delivery_hook()
     engine = create_async_engine(f"sqlite+aiosqlite:///{database_path}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
@@ -72,8 +106,6 @@ async def exercise_run_manager(database_path: Path) -> None:
         async with sessions.begin() as db:
             with pytest.raises(RunNotFoundError):
                 await get_owned_run(db, run_id, 2)
-            with pytest.raises(RunNotFoundError):
-                await replay_events(db, run_id, 2)
             claimed = await claim_run(db, run_id)
             token = claimed.lease_token
             assert token and claimed.state == "running"
@@ -82,7 +114,12 @@ async def exercise_run_manager(database_path: Path) -> None:
             with pytest.raises(RunConflictError):
                 await complete_run(db, run_id, "wrong-token")
             with pytest.raises(RunConflictError):
-                await append_text_delta(db, run_id, "wrong-token", "private")
+                await append_ag_ui_events(
+                    db,
+                    run_id,
+                    "wrong-token",
+                    [{"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": "private"}],
+                )
             heartbeat = await heartbeat_run(db, run_id, token)
             assert heartbeat.version == claimed.version
             assert heartbeat.heartbeat_at is not None
@@ -92,14 +129,7 @@ async def exercise_run_manager(database_path: Path) -> None:
                 token,
                 "checkpoint-1",
                 InterruptKind.TOOL_APPROVAL,
-                {
-                    "actions": [
-                        {
-                            "name": "search",
-                            "arguments_hash": "a" * 64,
-                        },
-                    ],
-                },
+                {"actions": [{"name": "search", "call_id": "call-search-1"}]},
             )
             paused = await get_owned_run(db, run_id, 1)
             assert paused.state == "interrupted" and paused.lease_token is None
@@ -111,17 +141,23 @@ async def exercise_run_manager(database_path: Path) -> None:
             assert (await resolve_interrupt(db, run_id, 1, "approve")).state == InterruptState.RESOLVED
             resumed = await resume_interrupted_run(db, run_id)
             assert resumed.thread_id == first.thread_id and resumed.lease_token != token
-            completed = await complete_run(db, run_id, resumed.lease_token, checkpoint_id="checkpoint-2")
+            completed = await complete_run(db, run_id, resumed.lease_token, checkpoint_id="checkpoint-2", final_text="完成")
             assert completed.state == "completed" and completed.checkpoint_id == "checkpoint-2"
             assert completed.active_thread_id is None
         async with sessions.begin() as db:
-            events = await replay_events(db, run_id, 1, after=2, limit=20)
-            assert [event.state for event in events] == ["interrupted", "running", "completed", "completed"]
-            assert [event.sequence for event in events] == [3, 4, 5, 6]
-            assert events[-1].event_type == "delivery_completed"
-            assert await replay_events(db, run_id, 1, after=6) == []
+            state_evs = await _state_events(db, run_id)
+            assert [ev.state for ev in state_evs] == ["queued", "running", "interrupted", "running", "completed"]
+            frames = await load_ag_ui_frames(db, run_id)
+            validated = validate_frames(frames)
+            assert any(
+                ev["type"] == "RUN_FINISHED" and ev.get("outcome", {}).get("type") == "interrupt"
+                for ev in validated
+            )
+            assert validated[-1]["type"] == "RUN_FINISHED"
+            assert validated[-1]["outcome"] == {"type": "success"}
+            last_seq = frames[-1]["sequence"]
+            assert await load_ag_ui_frames(db, run_id, after=last_seq) == []
             assert (await request_cancel(db, run_id, 1)).state == "completed"
-            assert len((await db.scalars(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id))).all()) == 6
             next_run = await create_run(db, 1, thread_id=first.thread_id, model_id=7)
             assert next_run.id != first.id and next_run.thread_id == first.thread_id
             assert next_run.active_thread_id == first.thread_id
@@ -132,11 +168,10 @@ async def exercise_run_manager(database_path: Path) -> None:
 
 
 @pytest.mark.slow
-def test_heartbeat_survives_concurrent_text_event(tmp_path: Path) -> None:
-    """文本事件推进版本后，有效租约仍应能够续期。"""
+def test_heartbeat_survives_concurrent_ag_ui_event(tmp_path: Path) -> None:
+    """AG-UI 流式事件推进序号后，有效租约仍应能够无冲突续期且不递增 AgentRun.version。"""
 
     async def exercise() -> None:
-        """在隔离环境执行异步场景：文本事件推进版本后，有效租约仍应能够续期。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'heartbeat-race.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
@@ -149,9 +184,14 @@ def test_heartbeat_survives_concurrent_text_event(tmp_path: Path) -> None:
                 token = claimed.lease_token
             async with sessions() as watcher_db:
                 stale = await watcher_db.get(AgentRun, run.id)
-                assert stale.version == 1
+                assert stale is not None and stale.version == 1
                 async with sessions.begin() as stream_db:
-                    await append_text_delta(stream_db, run.id, token, "hello")
+                    await append_ag_ui_events(
+                        stream_db,
+                        run.id,
+                        token,
+                        [{"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": "hello"}],
+                    )
                 renewed = await heartbeat_run(watcher_db, run.id, token)
                 assert renewed.version == stale.version
                 assert renewed.lease_token == token
@@ -166,6 +206,7 @@ def test_heartbeat_survives_concurrent_text_event(tmp_path: Path) -> None:
 
 async def exercise_cancel_and_recovery(database_path: Path) -> None:
     """验证取消确认、租约过期回收和旧执行器失效。"""
+    register_ag_ui_delivery_hook()
     engine = create_async_engine(f"sqlite+aiosqlite:///{database_path}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
@@ -188,9 +229,13 @@ async def exercise_cancel_and_recovery(database_path: Path) -> None:
             assert (await get_owned_run(db, lost.id, 1)).failure_code == "lease_expired"
             with pytest.raises(RunConflictError):
                 await complete_run(db, lost.id, lost_token)
-            events = await replay_events(db, lost.id, 1)
-            assert [event.state for event in events] == ["queued", "running", "failed"]
-            assert events[-1].failure_code == "lease_expired"
+            state_evs = await _state_events(db, lost.id)
+            assert [ev.state for ev in state_evs] == ["queued", "running", "failed"]
+            assert state_evs[-1].failure_code == "lease_expired"
+            frames = await load_ag_ui_frames(db, lost.id)
+            validated = validate_frames(frames)
+            assert validated[-1]["type"] == "RUN_ERROR"
+            assert validated[-1]["code"] == "lease_expired"
             assert await recover_expired_runs(db) == 0
     finally:
         await engine.dispose()
@@ -200,9 +245,7 @@ async def exercise_atomic_submit_and_claim(database_path: Path) -> None:
     """验证未提交的调度意图不会留下记录，竞争领取只成功一次。"""
     engine = create_async_engine(
         f"sqlite+aiosqlite:///{database_path}",
-        connect_args={
-            "timeout": 10,
-        },
+        connect_args={"timeout": 10},
     )
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
@@ -217,7 +260,6 @@ async def exercise_atomic_submit_and_claim(database_path: Path) -> None:
             run = await create_run(db, 1, request_key="claim-once")
 
         async def try_claim() -> str:
-            """使用独立会话模拟一个执行器争抢任务。"""
             async with sessions.begin() as db:
                 try:
                     await claim_run(db, run.id)
@@ -228,18 +270,16 @@ async def exercise_atomic_submit_and_claim(database_path: Path) -> None:
         outcomes = await asyncio.gather(try_claim(), try_claim())
         assert sorted(outcomes) == ["claimed", "conflict"]
         async with sessions.begin() as db:
-            assert [event.state for event in await replay_events(db, run.id, 1)] == ["queued", "running"]
+            assert [ev.state for ev in await _state_events(db, run.id)] == ["queued", "running"]
     finally:
         await engine.dispose()
 
 
-async def exercise_concurrent_tool_events(database_path: Path) -> None:
-    """验证并发工具事件共享运行内连续游标且受租约约束。"""
+async def exercise_concurrent_ag_ui_tool_events(database_path: Path) -> None:
+    """验证并发 AG-UI 工具事件共享运行内连续游标且受租约约束。"""
     engine = create_async_engine(
         f"sqlite+aiosqlite:///{database_path}",
-        connect_args={
-            "timeout": 10,
-        },
+        connect_args={"timeout": 10},
     )
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
@@ -248,29 +288,46 @@ async def exercise_concurrent_tool_events(database_path: Path) -> None:
         async with sessions.begin() as db:
             run = await create_run(db, 1)
             token = (await claim_run(db, run.id)).lease_token
+            assert token
 
-        async def publish() -> None:
-            """使用独立事务追加一个脱敏工具开始事件。"""
+        async def publish(idx: int) -> None:
             async with sessions.begin() as db:
-                await append_tool_event(db, run.id, token, "tool_started", str(uuid4()), "echo_approved")
+                await append_ag_ui_events(
+                    db,
+                    run.id,
+                    token,
+                    [
+                        {
+                            "type": EventType.TOOL_CALL_START.value,
+                            "toolCallId": f"call-{idx}-{uuid4().hex[:8]}",
+                            "toolCallName": "echo_approved",
+                        }
+                    ],
+                )
 
-        await asyncio.gather(*(publish() for _ in range(5)))
+        await asyncio.gather(*(publish(i) for i in range(5)))
         async with sessions.begin() as db:
             with pytest.raises(RunConflictError):
-                await append_tool_event(db, run.id, "wrong-token", "tool_completed", str(uuid4()), "echo_approved")
+                await append_ag_ui_events(
+                    db,
+                    run.id,
+                    "wrong-token",
+                    [{"type": EventType.TOOL_CALL_END.value, "toolCallId": "call-bad"}],
+                )
             await complete_run(db, run.id, token)
         async with sessions() as db:
-            events = await replay_events(db, run.id, 1)
-            assert [event.sequence for event in events] == list(range(1, 10))
-            assert [event.event_type for event in events[2:7]] == ["tool_started"] * 5
-            assert len({event.tool_call_id for event in events[2:7]}) == 5
+            ag_rows = await replay_ag_ui_events(db, run.id)
+            tool_starts = [row for row in ag_rows if row.event_type == EventType.TOOL_CALL_START.value]
+            assert len(tool_starts) == 5
+            assert [row.sequence for row in tool_starts] == [3, 4, 5, 6, 7]
+            assert len({row.tool_call_id for row in tool_starts}) == 5
     finally:
         await engine.dispose()
 
 
 @pytest.mark.slow
 def test_run_lifecycle_and_replay(tmp_path: Path) -> None:
-    """验证运行生命周期与断线游标回放。"""
+    """验证运行生命周期与标准 AG-UI 1.0 断线游标回放。"""
     asyncio.run(exercise_run_manager(tmp_path / "lifecycle.db"))
 
 
@@ -279,7 +336,6 @@ def test_active_thread_unique_constraint(tmp_path: Path) -> None:
     """并发请求越过预检查后，数据库仍只允许一个活动运行占用线程。"""
 
     async def exercise() -> None:
-        """在隔离环境执行异步场景：并发请求越过预检查后，数据库仍只允许一个活动运行占用线程。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'active-thread.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
@@ -316,14 +372,12 @@ def test_cancel_retries_heartbeat_version(tmp_path: Path, monkeypatch: pytest.Mo
     """验证心跳先推进版本号时取消仍能形成单个状态事件。"""
 
     async def exercise() -> None:
-        """在独立事务中模拟取消与租约心跳竞争。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cancel-race.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         original_change_state = run_manager_module.transition_run_state
         attempts = 0
 
         async def racing_change_state(db, run, state, **kwargs):
-            """第一次取消写入前模拟已有心跳推进版本号。"""
             nonlocal attempts
             if state == "cancel_requested" and attempts == 0:
                 attempts += 1
@@ -343,8 +397,7 @@ def test_cancel_retries_heartbeat_version(tmp_path: Path, monkeypatch: pytest.Mo
                 cancelled = await request_cancel(db, run.id, 1)
                 assert cancelled.state == "cancel_requested" and attempts == 1
             async with sessions() as db:
-                events = await replay_events(db, run.id, 1)
-                assert [event.state for event in events] == ["queued", "running", "cancel_requested"]
+                assert [ev.state for ev in await _state_events(db, run.id)] == ["queued", "running", "cancel_requested"]
         finally:
             await engine.dispose()
 
@@ -358,22 +411,19 @@ def test_run_atomic_submit_and_claim(tmp_path: Path) -> None:
 
 
 @pytest.mark.slow
-def test_concurrent_tool_events(tmp_path: Path) -> None:
-    """验证并发工具事件不会丢失或复用运行内序号。"""
-    asyncio.run(exercise_concurrent_tool_events(tmp_path / "tool-events.db"))
+def test_concurrent_ag_ui_tool_events(tmp_path: Path) -> None:
+    """验证并发 AG-UI 工具事件不会丢失或复用运行内序号。"""
+    asyncio.run(exercise_concurrent_ag_ui_tool_events(tmp_path / "tool-events.db"))
 
 
 @pytest.mark.slow
-def test_streaming_events_do_not_conflict_with_agent_run_updates(tmp_path: Path) -> None:
-    """验证批量流式事件仅推进独立序列表，不修改 AgentRun 版本号且不与心跳/工具计数冲突。"""
+def test_streaming_events_and_record_run_usage_do_not_conflict(tmp_path: Path) -> None:
+    """验证批量 AG-UI 事件与 record_run_usage 统计累加不修改 AgentRun.version 且不与心跳冲突。"""
 
     async def exercise() -> None:
-        """在并发事务中交叉写入批量文本事件、心跳和工具计数。"""
         engine = create_async_engine(
             f"sqlite+aiosqlite:///{tmp_path / 'stream-seq-race.db'}",
-            connect_args={
-                "timeout": 10,
-            },
+            connect_args={"timeout": 10},
         )
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
@@ -382,46 +432,54 @@ def test_streaming_events_do_not_conflict_with_agent_run_updates(tmp_path: Path)
             async with sessions.begin() as db:
                 run = await create_run(db, 1)
                 token = (await claim_run(db, run.id)).lease_token
+                assert token
                 start_version = (await db.get(AgentRun, run.id)).version
 
             async def emit_batch(index: int) -> None:
-                """使用独立事务批量写入三条运行中文本增量。"""
                 async with sessions.begin() as db:
-                    await append_running_events(
+                    await append_ag_ui_events(
                         db,
                         run.id,
                         token,
                         [
-                            RunningEventDraft(event_type="text_delta", content=f"p{index}-1"),
-                            RunningEventDraft(event_type="text_delta", content=f"p{index}-2"),
-                            RunningEventDraft(event_type="reasoning_delta", content=f"r{index}"),
+                            {"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": f"p{index}-1"},
+                            {"type": EventType.TEXT_MESSAGE_CONTENT.value, "messageId": "m-1", "delta": f"p{index}-2"},
+                            {"type": EventType.REASONING_MESSAGE_CONTENT.value, "messageId": "r-1", "delta": f"r{index}"},
                         ],
                     )
 
             async def bump_heartbeat() -> None:
-                """使用独立事务执行心跳续租。"""
                 async with sessions.begin() as db:
                     await heartbeat_run(db, run.id, token)
 
-            async def count_tool() -> None:
-                """使用独立事务递增工具调用计数。"""
+            async def accumulate_usage() -> None:
                 async with sessions.begin() as db:
-                    await reserve_tool_call(db, run.id, token)
+                    await record_run_usage(
+                        db,
+                        run.id,
+                        token,
+                        model_calls_delta=1,
+                        tool_calls_delta=2,
+                        total_tokens_delta=150,
+                    )
 
             await asyncio.gather(
                 *(emit_batch(i) for i in range(4)),
                 *(bump_heartbeat() for _ in range(2)),
-                *(count_tool() for _ in range(3)),
+                *(accumulate_usage() for _ in range(3)),
             )
             async with sessions() as db:
                 current = await db.get(AgentRun, run.id)
                 seq_row = await db.get(AgentRunEventSequence, run.id)
-                events = await replay_events(db, run.id, 1, limit=50)
+                ag_rows = await replay_ag_ui_events(db, run.id, limit=50)
+                assert current is not None
                 assert current.version == start_version
                 assert current.heartbeat_at is not None
-                assert current.tool_call_count == 3
+                assert current.model_call_count == 3
+                assert current.tool_call_count == 6
+                assert current.reported_total_tokens == 450
                 assert seq_row is not None and seq_row.latest_seq == 14
-                assert [event.sequence for event in events] == list(range(1, 15))
+                assert [row.sequence for row in ag_rows] == list(range(3, 15))
                 assert await get_event_seq(db, run.id) == 14
         finally:
             await engine.dispose()
@@ -430,7 +488,7 @@ def test_streaming_events_do_not_conflict_with_agent_run_updates(tmp_path: Path)
 
 
 async def exercise_approval_expiry(database_path: Path) -> None:
-    """验证显式限期的兼容审批到期与运行终态在同一事务中更新。"""
+    """验证显式限期审批到期与运行终态在同一事务中更新。"""
     engine = create_async_engine(f"sqlite+aiosqlite:///{database_path}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
@@ -445,14 +503,7 @@ async def exercise_approval_expiry(database_path: Path) -> None:
                 token,
                 "checkpoint-1",
                 InterruptKind.TOOL_APPROVAL,
-                {
-                    "actions": [
-                        {
-                            "name": "search",
-                            "arguments_hash": "a" * 64,
-                        },
-                    ],
-                },
+                {"actions": [{"name": "search", "call_id": "call-exp-1"}]},
             )
             interrupt_id = interrupt.id
             with pytest.raises(RunConflictError):
@@ -478,8 +529,8 @@ def test_approval_expiry(tmp_path: Path) -> None:
 @pytest.mark.slow
 def test_approval_wait_has_no_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """用户长时间未决定时保持待审批，且之后仍可批准并恢复。"""
+
     async def exercise() -> None:
-        """模拟等待一年后回收巡检与用户批准，覆盖真实审批状态转换。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'approval-no-deadline.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
@@ -494,14 +545,7 @@ def test_approval_wait_has_no_deadline(tmp_path: Path, monkeypatch: pytest.Monke
                     token,
                     "checkpoint-no-deadline",
                     InterruptKind.TOOL_APPROVAL,
-                    {
-                        "actions": [
-                            {
-                                "name": "mcp:search",
-                                "arguments_hash": "a" * 64,
-                            },
-                        ],
-                    },
+                    {"actions": [{"name": "mcp:search", "call_id": "call-nodl-1"}]},
                 )
                 run_id, interrupt_id = run.id, interrupt.id
             future = shanghai_now(naive=True) + timedelta(days=365)
@@ -510,8 +554,8 @@ def test_approval_wait_has_no_deadline(tmp_path: Path, monkeypatch: pytest.Monke
                 assert await expire_interrupts(db) == 0
                 waiting = await db.get(AgentRun, run_id)
                 pending = await db.get(RunInterrupt, interrupt_id)
-                assert waiting.state == RunState.INTERRUPTED
-                assert pending.state == InterruptState.PENDING and pending.expires_at is None
+                assert waiting is not None and waiting.state == RunState.INTERRUPTED
+                assert pending is not None and pending.state == InterruptState.PENDING and pending.expires_at is None
                 await resolve_interrupt(db, run_id, 1, "approve")
                 resumed = await resume_interrupted_run(db, run_id)
                 assert resumed.state == RunState.RUNNING
@@ -526,7 +570,6 @@ def test_queue_wait_timeout(tmp_path: Path) -> None:
     """排队期限只约束尚未领取的运行，并生成可回放的单一终态。"""
 
     async def exercise() -> None:
-        """在隔离环境执行异步场景：排队期限只约束尚未领取的运行，并生成可回放的单一终态。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'queue-timeout.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
@@ -557,7 +600,7 @@ def test_queue_wait_timeout(tmp_path: Path) -> None:
             async with sessions.begin() as db:
                 expired = await get_owned_run(db, due.id, 1)
                 assert expired.state == "timed_out" and expired.failure_code == "queue_timeout"
-                assert [(event.state, event.failure_code) for event in await replay_events(db, due.id, 1)] == [
+                assert [(ev.state, ev.failure_code) for ev in await _state_events(db, due.id)] == [
                     ("queued", None),
                     ("timed_out", "queue_timeout"),
                 ]
@@ -572,15 +615,9 @@ def test_queue_wait_timeout(tmp_path: Path) -> None:
 
 # ── test_run_queue ──
 
-"""Run 队列复合索引、EXPLAIN 计划、批量领取与 SchedulingPolicy 回归测试。"""
-
-
-
-
 
 @pytest.mark.slow
 def test_run_queue_queries_use_state_created_id_index(tmp_path: Path) -> None:
-
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'plan.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -710,6 +747,7 @@ def test_database_run_queue_batch_order_affinity_and_policy(tmp_path: Path) -> N
 
 # ── test_run_hooks ──
 
+
 async def _setup_db(tmp_path: Path, name: str):
     """创建包含测试用户、供应商、模型和 Agent 的隔离 SQLite 会话工厂。"""
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / name}")
@@ -799,7 +837,7 @@ def test_custom_run_hooks_intercept_lifecycle_and_dispatch(tmp_path: Path) -> No
                     claimed.lease_token,
                     "cp-1",
                     InterruptKind.TOOL_APPROVAL,
-                    {"actions": [{"name": "t", "arguments_hash": "a" * 64}]},
+                    {"actions": [{"name": "t", "call_id": "call-t-1"}]},
                 )
                 await resolve_interrupt(db, claimed.id, 1, InterruptDecision.APPROVE)
 
@@ -869,120 +907,107 @@ def test_session_runs_is_reusable_without_api_layer() -> None:
     assert callable(create_session_run)
 
 
-# ── test_runs_domain_decoupling ──
+# ── AGUIEventBridge & emit_terminal_ag_ui_events ──
 
-@pytest.mark.slow
-def test_complete_run_projects_terminal_history_in_single_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from app.services.runs.events import append_text_delta
 
+@pytest.mark.anyio
+async def test_ag_ui_event_bridge_streams_native_events_and_links_terminal_message(tmp_path: Path) -> None:
+    """AGUIEventBridge 经原生 AGUIEventStream 实时落库标准 AG-UI 1.0 事件，终态事务零重复绑定消息 ID。"""
     register_ag_ui_delivery_hook()
-    projection_calls = 0
-    original_load = ag_ui_module.load_projection
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'bridge.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with sessions.begin() as db:
+            db.add(Admin(id=1, username="u", password="x", role="user", status=1, is_deleted=0))
+            run = await create_run(db, 1, input_text="hello")
+            run.session_id = "bridge-session"
+            await db.flush()
+            claimed = await claim_run(db, run.id)
+            assert claimed.lease_token is not None
+            run_id, lease = run.id, claimed.lease_token
 
-    async def counted_load(*args, **kwargs):
-        nonlocal projection_calls
-        projection_calls += 1
-        return await original_load(*args, **kwargs)
+        bridge = AGUIEventBridge(
+            sessions=sessions,
+            run_id=run_id,
+            thread_id="bridge-session",
+            protocol_run_id=run_id,
+            lease_token=lease,
+            flush_interval_ms=10,
+            flush_max_chars=128,
+        )
+        await bridge.start()
+        await bridge.push(PartStartEvent(index=0, part=ThinkingPart(content="先")))
+        await bridge.push(PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta="分析问题")))
+        await bridge.push(PartEndEvent(index=0, part=ThinkingPart(content="先分析问题")))
+        await bridge.push(PartStartEvent(index=1, part=TextPart(content="最终")))
+        await bridge.push(PartDeltaEvent(index=1, delta=TextPartDelta(content_delta="回答")))
+        await bridge.push(PartEndEvent(index=1, part=TextPart(content="最终回答")))
+        tool_call_part = ToolCallPart(tool_name="read_file", args={"path": "/workspace/a.txt"}, tool_call_id="tc-1")
+        await bridge.push(PartStartEvent(index=2, part=tool_call_part))
+        await bridge.push(PartEndEvent(index=2, part=tool_call_part))
+        await bridge.push(FunctionToolCallEvent(part=tool_call_part))
+        await bridge.push(
+            FunctionToolResultEvent(part=ToolReturnPart(tool_name="read_file", content="ok", tool_call_id="tc-1"))
+        )
+        assert bridge.current_step_text == "最终回答"
+        await bridge.close()
 
-    monkeypatch.setattr(ag_ui_module, "load_projection", counted_load)
+        async with sessions.begin() as db:
+            await complete_run(db, run_id, lease, final_text="最终回答")
 
-    async def exercise() -> None:
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'single_pass.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        try:
-            async with engine.begin() as conn:
-                await conn.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                db.add(Admin(id=1, username="u", password="x", role="user", status=1, is_deleted=0))
-                run = await create_run(db, 1, input_text="hello")
-                run.session_id = "single-pass-session"
-                await db.flush()
-                claimed = await claim_run(db, run.id)
-                await append_text_delta(db, run.id, claimed.lease_token, "final answer")
-                await complete_run(db, run.id, claimed.lease_token, final_text="final answer")
-            assert projection_calls == 1
-            async with sessions() as db:
-                msg = await db.scalar(
-                    select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.ASSISTANT)
-                )
-                cached = await db.get(AgentRunPublicHistory, run.id)
-                assert msg is not None and msg.ag_ui_message_id
-                assert cached is not None
-                assistant_ids = [item["id"] for item in cached.messages if item.get("role") == "assistant"]
-                assert msg.ag_ui_message_id in assistant_ids
-        finally:
-            await engine.dispose()
+        async with sessions() as db:
+            frames = await load_ag_ui_frames(db, run_id)
+            events = validate_frames(frames)
+            event_types = [ev["type"] for ev in events]
+            assert event_types[0] == "RUN_STARTED"
+            assert "REASONING_MESSAGE_CONTENT" in event_types
+            assert "TEXT_MESSAGE_CONTENT" in event_types
+            assert "TOOL_CALL_START" in event_types
+            assert "TOOL_CALL_RESULT" in event_types
+            assert event_types[-1] == "RUN_FINISHED"
+            assert events[-1]["outcome"] == {"type": "success"}
 
-    asyncio.run(exercise())
+            # 文本未重复生成第二条 TEXT_MESSAGE_START，且 AgentRunMessage.ag_ui_message_id 与流消息 ID 对齐
+            text_starts = [ev for ev in events if ev["type"] == "TEXT_MESSAGE_START"]
+            assert len(text_starts) == 1
+            msg = await db.scalar(
+                select(AgentRunMessage).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.ASSISTANT)
+            )
+            assert msg is not None
+            assert msg.ag_ui_message_id == text_starts[0]["messageId"]
+    finally:
+        await engine.dispose()
 
 
-def test_ag_ui_projection_normalizes_naive_and_utc_timestamps() -> None:
-    run = AgentRun(id=str(uuid4()), owner_id=1, thread_id=str(uuid4()), state=RunState.RUNNING, version=1)
-    naive_shanghai = datetime(2026, 12, 9, 10, 0, 0)
-    aware_utc = datetime(2026, 12, 9, 2, 0, 0, tzinfo=timezone.utc)
-    proj_naive = RunProjection(run)
-    proj_utc = RunProjection(run)
-    ev_naive = AgentRunEvent(run_id=run.id, sequence=1, protocol_version=1, event_type=RunEventType.STATE, state=RunState.QUEUED, create_time=naive_shanghai)
-    ev_utc = AgentRunEvent(run_id=run.id, sequence=1, protocol_version=1, event_type=RunEventType.STATE, state=RunState.QUEUED, create_time=aware_utc)
-    frames_naive = proj_naive.feed(ev_naive)
-    frames_utc = proj_utc.feed(ev_utc)
-    assert frames_naive[0]["event"]["timestamp"] == frames_utc[0]["event"]["timestamp"]
+@pytest.mark.anyio
+async def test_emit_terminal_ag_ui_events_for_failed_and_cancelled_runs(tmp_path: Path) -> None:
+    """验证 FAILED 发出 RUN_ERROR，CANCELLED 发出 RUN_FINISHED(cancelled) 且均通过官方 Schema 校验。"""
+    register_ag_ui_delivery_hook()
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'terminal.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with sessions.begin() as db:
+            r_fail = await create_run(db, 1, input_text="will fail")
+            c_fail = await claim_run(db, r_fail.id)
+            assert c_fail.lease_token is not None
+            await fail_run(db, r_fail.id, c_fail.lease_token, "model_error")
 
+            r_cancel = await create_run(db, 1, input_text="will cancel")
+            await request_cancel(db, r_cancel.id, 1)
 
-@pytest.mark.slow
-def test_public_call_identity_reads_recorded_metadata_without_name_guessing(tmp_path: Path) -> None:
-    from app.services.runs.events import append_tool_event, resolve_public_call_identity
+        async with sessions() as db:
+            fail_events = validate_frames(await load_ag_ui_frames(db, r_fail.id))
+            assert fail_events[0]["type"] == "RUN_STARTED"
+            assert fail_events[-1]["type"] == "RUN_ERROR"
+            assert fail_events[-1]["code"] == "model_error"
 
-    assert resolve_public_call_identity("read_workspace_file", {"call_kind": "tool", "display_name": "读取工作区文件"}) == (
-        RunCallKind.TOOL,
-        "读取工作区文件",
-    )
-    assert resolve_public_call_identity("mcp_4_list_tickets", None) == (RunCallKind.TOOL, "mcp_4_list_tickets")
-    assert resolve_public_call_identity("user_tool_8_calc", None) == (RunCallKind.TOOL, "user_tool_8_calc")
-    assert resolve_public_call_identity("mcp_4_list_tickets", {"call_kind": "mcp", "display_name": "工单列表"}) == (
-        RunCallKind.MCP,
-        "工单列表",
-    )
-
-    run = AgentRun(id=str(uuid4()), owner_id=1, thread_id=str(uuid4()), state=RunState.RUNNING, version=1)
-    proj = RunProjection(run)
-    proj.start()
-    proj.activity(str(uuid4()), "mcp_4_list_tickets", "running", call_kind="mcp", display_name="工单列表")
-    activity_frame = next(frame for frame in proj.output if frame["event"]["type"] == "ACTIVITY_SNAPSHOT")
-    assert activity_frame["event"]["content"]["kind"] == "mcp"
-    assert activity_frame["event"]["content"]["name"] == "工单列表"
-
-    async def exercise() -> None:
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'calls_ssot.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        try:
-            async with engine.begin() as conn:
-                await conn.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                db.add(Admin(id=1, username="u", password="x", role="user", status=1, is_deleted=0))
-                created = await create_run(db, 1, input_text="hi")
-                claimed = await claim_run(db, created.id)
-                call_id = str(uuid4())
-                await append_tool_event(
-                    db,
-                    created.id,
-                    claimed.lease_token,
-                    RunEventType.TOOL_STARTED,
-                    call_id,
-                    "mcp_4_list_tickets",
-                    call_kind=RunCallKind.MCP,
-                    display_name="工单列表",
-                )
-            async with sessions() as db:
-                ev = await db.scalar(
-                    select(AgentRunEvent).where(
-                        AgentRunEvent.run_id == created.id,
-                        AgentRunEvent.event_type == RunEventType.TOOL_STARTED,
-                    )
-                )
-                assert ev is not None
-                assert resolve_public_call_identity(ev.tool_name, ev.details) == (RunCallKind.MCP, "工单列表")
-        finally:
-            await engine.dispose()
-
-    asyncio.run(exercise())
+            cancel_events = validate_frames(await load_ag_ui_frames(db, r_cancel.id))
+            assert cancel_events[0]["type"] == "RUN_STARTED"
+            assert cancel_events[-1]["type"] == "RUN_FINISHED"
+            assert cancel_events[-1]["outcome"] == {"type": "cancelled"}
+    finally:
+        await engine.dispose()
