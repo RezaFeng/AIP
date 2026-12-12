@@ -3,13 +3,34 @@
 
 import asyncio
 from contextlib import suppress
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from time import monotonic
 from typing import Any
 from uuid import uuid4
 
-from langchain_core.messages import HumanMessage, SystemMessage
 from loguru import logger
+from pydantic_ai.direct import model_request, model_request_stream
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    PartDeltaEvent,
+    PartStartEvent,
+    SystemPromptPart,
+    TextPart,
+    TextPartDelta,
+    UserPromptPart,
+)
+from pydantic_ai.models import Model
+from pydantic_ai.models.function import FunctionModel
+from pydantic_evals import Case, Dataset
+from pydantic_evals.evaluators import (
+    Contains,
+    EvaluationReason,
+    Evaluator,
+    EvaluatorContext,
+    LLMJudge,
+)
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -28,12 +49,13 @@ from app.schemas.agent import (
 from app.services.agents.revisions import read_agent_revision
 from app.services.agents.service import get_owned_agent, require_available_text_model
 from app.services.providers.availability import list_eligible_text_models
-from app.services.providers.gateway import build_chat_model
+from app.services.providers.gateway import build_chat_model, reported_model_usage
 from app.services.runs.streaming.bus import notify_worker_wakeup
 
 _MAX_CONCURRENT_EVAL_CALLS = 4
 _EVAL_LEASE_SECONDS = 300
 _EVAL_HEARTBEAT_SECONDS = 15.0
+_DEFAULT_JUDGE_RUBRIC = "回答应当准确回应输入问题，条理清晰、无事实错误，并满足预期要求。"
 
 
 def _serialize_evaluation(row: PromptEvaluation) -> AgentEvaluationOut:
@@ -263,86 +285,258 @@ async def review_evaluation_sample(
     return _serialize_evaluation(row)
 
 
+def _model_supports_stream(model: Model) -> bool:
+    if isinstance(model, FunctionModel):
+        return model.stream_function is not None
+    return type(model).request_stream is not Model.request_stream
+
+
+@dataclass
+class ExpectedContainsEvaluator(Evaluator[dict[str, Any], dict[str, Any], dict[str, Any]]):
+    """基于 pydantic-evals Contains 的关键词包含断言评估器。"""
+
+    case_sensitive: bool = True
+
+    def evaluate(
+        self,
+        ctx: EvaluatorContext[dict[str, Any], dict[str, Any], dict[str, Any]],
+    ) -> dict[str, EvaluationReason]:
+        expected = ctx.inputs.get("expected_contains")
+        if expected is None or ctx.output.get("error"):
+            return {}
+        answer = str(ctx.output.get("answer") or "")
+        sub_ctx = replace(ctx, inputs=ctx.inputs.get("question"), output=answer)
+        result = Contains(value=expected, case_sensitive=self.case_sensitive, as_strings=True).evaluate(sub_ctx)
+        return {"expected_contains": result}
+
+
+@dataclass
+class PromptQualityJudgeEvaluator(Evaluator[dict[str, Any], dict[str, Any], dict[str, Any]]):
+    """基于 pydantic-evals LLMJudge 的可选裁判模型质量评估器。"""
+
+    rubric: str
+    model: Model
+    timeout: float = 30.0
+
+    async def evaluate(
+        self,
+        ctx: EvaluatorContext[dict[str, Any], dict[str, Any], dict[str, Any]],
+    ) -> dict[str, Any]:
+        if ctx.output.get("error"):
+            return {}
+        answer = str(ctx.output.get("answer") or "")
+        if not answer.strip():
+            return {}
+        judge = LLMJudge(
+            rubric=self.rubric,
+            model=self.model,
+            include_input=True,
+            include_expected_output=ctx.expected_output is not None,
+        )
+        sub_ctx = replace(ctx, inputs=ctx.inputs.get("question"), output=answer)
+        async with asyncio.timeout(self.timeout):
+            return await judge.evaluate(sub_ctx)
+
+
 async def _invoke_eval_once(
-    model: Any,
+    model: Model,
     *,
     version: int,
     system_prompt: str,
-    question: HumanMessage,
-    expected_contains: str | None,
+    question: str,
     timeout: float,
-    semaphore: asyncio.Semaphore,
 ) -> dict[str, Any]:
-    async with semaphore:
-        started = monotonic()
-        ttft_ms: int | None = None
-        result: dict[str, Any] = {
-            "version": version,
-            "answer": "",
-            "total_tokens": None,
-            "automatic_pass": None,
-            "ttft_ms": None,
-            "error": None,
-        }
-        try:
-            messages = [SystemMessage(content=system_prompt), question]
-            async with asyncio.timeout(timeout):
-                if hasattr(model, "astream"):
-                    chunks: list[str] = []
-                    total_tokens: int | None = None
-                    async for chunk in model.astream(messages):
-                        piece = str(getattr(chunk, "text", None) or getattr(chunk, "content", "") or "")
+    started = monotonic()
+    ttft_ms: int | None = None
+    result: dict[str, Any] = {
+        "version": version,
+        "answer": "",
+        "total_tokens": None,
+        "automatic_pass": None,
+        "ttft_ms": None,
+        "error": None,
+    }
+    try:
+        messages: list[ModelMessage] = [
+            ModelRequest(
+                parts=[
+                    SystemPromptPart(content=system_prompt),
+                    UserPromptPart(content=question),
+                ]
+            )
+        ]
+        async with asyncio.timeout(timeout):
+            if _model_supports_stream(model):
+                chunks: list[str] = []
+                async with model_request_stream(model, messages) as stream:
+                    async for event in stream:
+                        piece = ""
+                        if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+                            piece = event.part.content or ""
+                        elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
+                            piece = event.delta.content_delta or ""
                         if piece and ttft_ms is None:
                             ttft_ms = round((monotonic() - started) * 1000)
                         if piece:
                             chunks.append(piece)
-                        usage = getattr(chunk, "usage_metadata", None) or {}
-                        if usage.get("total_tokens") is not None:
-                            total_tokens = int(usage["total_tokens"])
-                    answer = "".join(chunks)
-                    result["total_tokens"] = total_tokens
-                else:
-                    response = await model.ainvoke(messages)
-                    answer = str(getattr(response, "text", None) or getattr(response, "content", "") or "")
-                    ttft_ms = round((monotonic() - started) * 1000)
-                    result["total_tokens"] = (getattr(response, "usage_metadata", None) or {}).get("total_tokens")
-            result["answer"] = answer
-            result["ttft_ms"] = ttft_ms
-            if not answer.strip():
-                result["error"] = "模型未返回正文"
-            elif expected_contains is not None:
-                result["automatic_pass"] = expected_contains in answer
-        except Exception as exc:
-            logger.warning("指令评测调用失败 error_type={}", type(exc).__name__)
-            result["error"] = "模型调用超时" if isinstance(exc, TimeoutError) else "模型调用失败"
-        result["elapsed_ms"] = round((monotonic() - started) * 1000)
-        return result
+                    final_resp = stream.get()
+                answer = "".join(chunks) or str(final_resp.text or "")
+                total_tokens, _, _ = reported_model_usage(final_resp)
+                result["total_tokens"] = total_tokens
+            else:
+                response = await model_request(model, messages)
+                answer = str(response.text or "")
+                ttft_ms = round((monotonic() - started) * 1000)
+                total_tokens, _, _ = reported_model_usage(response)
+                result["total_tokens"] = total_tokens
+        result["answer"] = answer
+        result["ttft_ms"] = ttft_ms
+        if not answer.strip():
+            result["error"] = "模型未返回正文"
+    except Exception as exc:
+        logger.warning("指令评测调用失败 error_type={}", type(exc).__name__)
+        result["error"] = "模型调用超时" if isinstance(exc, TimeoutError) else "模型调用失败"
+    result["elapsed_ms"] = round((monotonic() - started) * 1000)
+    return result
 
 
-async def compare_samples(model: Any, versions: list[tuple[int, str]], timeout: float, samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """并发在多样本上执行双修订版对比评测，并记录首字延迟 ttft_ms 与总耗时。"""
-    semaphore = asyncio.Semaphore(_MAX_CONCURRENT_EVAL_CALLS)
-    tasks = []
-    for sample in samples:
-        question = HumanMessage(content=sample["question"])
+def build_evaluation_summary(
+    evaluated_samples: list[dict[str, Any]],
+    versions: list[tuple[int, str]],
+) -> dict[str, Any]:
+    """汇总各修订版在 pydantic-evals 评测集上的自动通过率与延迟统计。"""
+    by_version: dict[str, dict[str, Any]] = {}
+    for version, _ in versions:
+        answers = [
+            ans
+            for sample in evaluated_samples
+            for ans in sample.get("answers", [])
+            if ans.get("version") == version
+        ]
+        auto_checked = [ans for ans in answers if ans.get("automatic_pass") is not None]
+        passed = sum(1 for ans in auto_checked if ans.get("automatic_pass") is True)
+        failed = sum(1 for ans in auto_checked if ans.get("automatic_pass") is False)
+        errors = sum(1 for ans in answers if ans.get("error"))
+        elapsed_vals = [ans["elapsed_ms"] for ans in answers if isinstance(ans.get("elapsed_ms"), (int, float))]
+        ttft_vals = [ans["ttft_ms"] for ans in answers if isinstance(ans.get("ttft_ms"), (int, float))]
+        by_version[str(version)] = {
+            "total": len(answers),
+            "passed": passed,
+            "failed": failed,
+            "errors": errors,
+            "pass_rate": round(passed / len(auto_checked), 4) if auto_checked else None,
+            "avg_elapsed_ms": round(sum(elapsed_vals) / len(elapsed_vals)) if elapsed_vals else None,
+            "avg_ttft_ms": round(sum(ttft_vals) / len(ttft_vals)) if ttft_vals else None,
+        }
+    return {
+        "framework": "pydantic-evals",
+        "sample_count": len(evaluated_samples),
+        "versions": by_version,
+    }
+
+
+async def compare_samples(
+    model: Model,
+    versions: list[tuple[int, str]],
+    timeout: float,
+    samples: list[dict[str, Any]],
+    *,
+    judge_model: Model | None = None,
+    judge_rubric: str | None = None,
+) -> list[dict[str, Any]]:
+    """基于 pydantic-evals Dataset 并发在多样本上执行双修订版对比评测，记录 ttft_ms、总耗时与评估器断言结果。"""
+    cases: list[Case[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+    for sample_index, sample in enumerate(samples):
         for version, content in versions:
-            tasks.append(
-                _invoke_eval_once(
-                    model,
-                    version=version,
-                    system_prompt=content,
-                    question=question,
-                    expected_contains=sample.get("expected_contains"),
-                    timeout=timeout,
-                    semaphore=semaphore,
+            cases.append(
+                Case(
+                    name=f"sample-{sample_index + 1}-v{version}",
+                    inputs={
+                        "sample_index": sample_index,
+                        "version": version,
+                        "system_prompt": content,
+                        "question": sample["question"],
+                        "expected_contains": sample.get("expected_contains"),
+                    },
+                    expected_output=sample.get("expected_contains"),
+                    metadata={"sample_index": sample_index, "version": version},
                 )
             )
-    flat_answers = await asyncio.gather(*tasks)
-    version_count = len(versions)
+
+    evaluators: list[Evaluator[dict[str, Any], dict[str, Any], dict[str, Any]]] = [
+        ExpectedContainsEvaluator(),
+    ]
+    if judge_model is not None:
+        evaluators.append(
+            PromptQualityJudgeEvaluator(
+                rubric=judge_rubric or _DEFAULT_JUDGE_RUBRIC,
+                model=judge_model,
+                timeout=timeout,
+            )
+        )
+
+    dataset = Dataset(
+        name="agent-prompt-revision-eval",
+        cases=cases,
+        evaluators=evaluators,
+    )
+
+    async def _run_eval_case(case_input: dict[str, Any]) -> dict[str, Any]:
+        return await _invoke_eval_once(
+            model,
+            version=int(case_input["version"]),
+            system_prompt=str(case_input["system_prompt"]),
+            question=str(case_input["question"]),
+            timeout=timeout,
+        )
+
+    eval_report = await dataset.evaluate(
+        _run_eval_case,
+        name="revision-eval-v2",
+        max_concurrency=_MAX_CONCURRENT_EVAL_CALLS,
+        progress=False,
+    )
+
+    answers_by_key: dict[tuple[int, int], dict[str, Any]] = {}
+    for report_case in eval_report.cases:
+        meta = report_case.metadata or {}
+        key = (int(meta["sample_index"]), int(meta["version"]))
+        answer_entry = dict(report_case.output)
+        evaluations: dict[str, dict[str, Any]] = {}
+        for name, res in report_case.assertions.items():
+            evaluations[name] = {"value": res.value, "reason": res.reason}
+        for name, res in report_case.scores.items():
+            evaluations[name] = {"value": res.value, "reason": res.reason}
+        if evaluations:
+            answer_entry["evaluations"] = evaluations
+        if "expected_contains" in report_case.assertions:
+            answer_entry["automatic_pass"] = bool(report_case.assertions["expected_contains"].value)
+        elif judge_model is not None and not answer_entry.get("error"):
+            judge_assertion = next(
+                (res for name, res in report_case.assertions.items() if name != "expected_contains"),
+                None,
+            )
+            if judge_assertion is not None:
+                answer_entry["automatic_pass"] = bool(judge_assertion.value)
+        answers_by_key[key] = answer_entry
+
     results: list[dict[str, Any]] = []
     for index, sample in enumerate(samples):
-        offset = index * version_count
-        answers = list(flat_answers[offset : offset + version_count])
+        answers = [
+            answers_by_key.get(
+                (index, version),
+                {
+                    "version": version,
+                    "answer": "",
+                    "elapsed_ms": 0,
+                    "ttft_ms": None,
+                    "total_tokens": None,
+                    "automatic_pass": None,
+                    "error": "模型调用失败",
+                },
+            )
+            for version, _ in versions
+        ]
         results.append(
             {
                 "label": sample.get("label") or f"样本 {index + 1}",
@@ -514,6 +708,7 @@ async def execute_claimed_evaluation(
                 return row
             updated_report = dict(row.report or {})
             updated_report["samples"] = evaluated_samples
+            updated_report["eval_summary"] = build_evaluation_summary(evaluated_samples, versions)
             row.report = updated_report
             row.state = EvaluationState.COMPLETED
             row.error_message = None

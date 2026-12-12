@@ -2,17 +2,38 @@
 """内网与云端多模态模型统一连通性、单请求合并能力探测与按通道串行后台探测队列。"""
 
 import asyncio
+import base64
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 import re
 import time
+from typing import Literal
 import weakref
 
 import httpx
-from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage
 from loguru import logger
+from pydantic import BaseModel, Field
+from pydantic_ai.direct import model_request, model_request_stream
+from pydantic_ai.messages import (
+    BinaryContent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    PartDeltaEvent,
+    PartStartEvent,
+    RetryFeedbackPart,
+    RetryInfo,
+    TextPart,
+    TextPartDelta,
+    ThinkingPart,
+    ThinkingPartDelta,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import ToolDefinition
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -43,6 +64,7 @@ from app.services.providers.gateway import (
     register_gateway_shutdown_hook,
     register_gateway_startup_hook,
     reported_detailed_usage,
+    request_structured_output,
     rerank_documents,
 )
 
@@ -62,44 +84,34 @@ _FATAL_PROBE_FAILURES = frozenset(
     }
 )
 
-VERIFY_TOOL = {
-    "type": "function",
-    "function": {
-        "name": "verify_capability",
-        "description": "验证模型是否可以调用工具",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "value": {
-                    "type": "string",
-                    "description": "固定验证值",
-                },
+VERIFY_TOOL_DEFINITION = ToolDefinition(
+    name="verify_capability",
+    description="验证模型是否可以调用工具",
+    parameters_json_schema={
+        "type": "object",
+        "properties": {
+            "value": {
+                "type": "string",
+                "description": "固定验证值",
             },
-            "required": ["value"],
         },
+        "required": ["value"],
     },
-}
+)
 
-STRUCTURED_SCHEMA = {
-    "title": "VerifyStructuredOutput",
-    "description": "返回固定验证值",
-    "type": "object",
-    "properties": {
-        "value": {
-            "type": "string",
-            "enum": ["ping"],
-            "description": "固定验证值",
-        },
-    },
-    "required": ["value"],
-    "additionalProperties": False,
-}
+
+class VerifyStructuredOutput(BaseModel):
+    """返回固定验证值。"""
+
+    value: Literal["ping"] = Field(description="固定验证值")
+
 
 # 固定的 64x64 红、绿、蓝、黄四象限 PNG（零外部依赖）
 VISION_IMAGE_BASE64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAVElEQVR42u3PsQkAMADDsPz/dHpDhwwtAu9GaTItfTwAAAAAAAAAAAAAAAAAAAAAAAAAAACADwHrQ5tp"
     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAADXHfsF7R5fMRs4AAAAAElFTkSuQmCC"
 )
+VISION_IMAGE_BYTES = base64.b64decode(VISION_IMAGE_BASE64)
 VISION_IMAGE_URL = f"data:image/png;base64,{VISION_IMAGE_BASE64}"
 
 
@@ -115,9 +127,14 @@ def _failure_for_status(status: int) -> ModelProbeFailure:
     return ModelProbeFailure.UPSTREAM if status >= 500 else ModelProbeFailure.INVALID_RESPONSE
 
 
-def _output_limited(message: AIMessage) -> bool:
-    metadata = message.response_metadata or {}
-    return metadata.get("finish_reason") in {"length", "max_tokens", "MAX_TOKENS"} or metadata.get("stop_reason") == "max_tokens"
+def _output_limited(response: ModelResponse) -> bool:
+    if response.finish_reason == "length":
+        return True
+    metadata = response.provider_details or {}
+    return (
+        metadata.get("finish_reason") in {"length", "max_tokens", "MAX_TOKENS", "max_output_tokens"}
+        or metadata.get("stop_reason") == "max_tokens"
+    )
 
 
 def _resolve_target(
@@ -247,7 +264,7 @@ async def probe_capability(
     capability: ProbeCapability,
     *,
     target: ModelTarget | None = None,
-    chat_model: BaseChatModel | None = None,
+    chat_model: Model | None = None,
 ) -> ModelTestOut:
     """通过统一 gateway 通道验证单项能力，返回脱敏结果与 TTFT / KV-Cache 诊断信息。"""
     active_target = _resolve_target(model, provider, target)
@@ -278,108 +295,166 @@ async def probe_capability(
                 targets=[active_target],
                 max_output_tokens=CAPABILITY_PROBE_MAX_OUTPUT_TOKENS,
             )
+            probe_settings = ModelSettings(max_tokens=CAPABILITY_PROBE_MAX_OUTPUT_TOKENS)
             timeout_limit = float(max(active_target.first_token_timeout_seconds, 30) + 5)
             async with asyncio.timeout(timeout_limit):
                 if capability == ModelCapability.STREAMING:
                     saw_text = False
-                    output_limited = False
-                    async for chunk in active_chat.astream(
-                        [HumanMessage(content="Reply with OK.")],
-                        max_tokens=CAPABILITY_PROBE_MAX_OUTPUT_TOKENS,
-                    ):
-                        output_limited = output_limited or _output_limited(chunk)
-                        if chunk.text.strip() or public_reasoning_text(chunk).strip():
-                            saw_text = True
-                        details = reported_detailed_usage(chunk)
-                        if details["input_tokens"] is not None:
-                            input_tokens = details["input_tokens"]
-                        if details["output_tokens"] is not None:
-                            output_tokens = details["output_tokens"]
-                        if details["cached_input_tokens"] is not None:
-                            cached_tokens = details["cached_input_tokens"]
-                        if details["reasoning_tokens"] is not None:
-                            reasoning_tokens = details["reasoning_tokens"]
-                        if details["ttft_ms"] is not None and ttft_ms is None:
-                            ttft_ms = details["ttft_ms"]
+                    async with model_request_stream(
+                        active_chat,
+                        [ModelRequest.user_text_prompt("Reply with OK.")],
+                        model_settings=probe_settings,
+                    ) as stream:
+                        async for event in stream:
+                            if isinstance(event, PartStartEvent):
+                                if isinstance(event.part, TextPart) and event.part.content.strip():
+                                    saw_text = True
+                                elif isinstance(event.part, ThinkingPart) and event.part.content.strip():
+                                    saw_text = True
+                            elif isinstance(event, PartDeltaEvent):
+                                if isinstance(event.delta, TextPartDelta) and event.delta.content_delta.strip():
+                                    saw_text = True
+                                elif isinstance(event.delta, ThinkingPartDelta) and (event.delta.content_delta or "").strip():
+                                    saw_text = True
+                        final_resp = stream.get()
+                    output_limited = _output_limited(final_resp)
+                    if (final_resp.text or "").strip() or public_reasoning_text(final_resp).strip():
+                        saw_text = True
+                    details = reported_detailed_usage(final_resp)
+                    input_tokens, output_tokens = details["input_tokens"], details["output_tokens"]
+                    cached_tokens, reasoning_tokens = details["cached_input_tokens"], details["reasoning_tokens"]
+                    ttft_ms = details["ttft_ms"]
                     if output_limited and not saw_text:
                         failure = ModelProbeFailure.OUTPUT_LIMIT
                     elif not saw_text:
                         failure = ModelProbeFailure.INVALID_RESPONSE
                 elif capability == ModelCapability.TOOLS:
-                    bound = active_chat.bind_tools([VERIFY_TOOL])
-                    message = await bound.ainvoke(
-                        [HumanMessage(content="Call verify_capability with value ping. Do not answer in plain text.")],
-                        max_tokens=CAPABILITY_PROBE_MAX_OUTPUT_TOKENS,
+                    response = await model_request(
+                        active_chat,
+                        [ModelRequest.user_text_prompt("Call verify_capability with value ping. Do not answer in plain text.")],
+                        model_settings=probe_settings,
+                        model_request_parameters=ModelRequestParameters(function_tools=[VERIFY_TOOL_DEFINITION]),
                     )
-                    details = reported_detailed_usage(message)
+                    details = reported_detailed_usage(response)
                     input_tokens, output_tokens = details["input_tokens"], details["output_tokens"]
                     cached_tokens, reasoning_tokens = details["cached_input_tokens"], details["reasoning_tokens"]
                     ttft_ms = details["ttft_ms"]
-                    if _output_limited(message) and not message.tool_calls:
+                    if _output_limited(response) and not response.tool_calls:
                         failure = ModelProbeFailure.OUTPUT_LIMIT
-                    elif not any(call["name"] == "verify_capability" and call["args"].get("value") == "ping" for call in message.tool_calls):
+                    elif not any(
+                        call.tool_name == "verify_capability" and call.args_as_dict().get("value") == "ping"
+                        for call in response.tool_calls
+                    ):
                         failure = ModelProbeFailure.INVALID_RESPONSE
                 elif capability == ModelCapability.STRUCTURED_OUTPUT:
-                    structured = active_chat.with_structured_output(STRUCTURED_SCHEMA, include_raw=True)
-                    response = await structured.ainvoke([HumanMessage(content="Return value ping in the requested JSON structure.")])
-                    raw = response.get("raw") if isinstance(response, dict) else None
-                    parsed = response.get("parsed") if isinstance(response, dict) else None
-                    if isinstance(raw, AIMessage):
-                        details = reported_detailed_usage(raw)
-                        input_tokens, output_tokens = details["input_tokens"], details["output_tokens"]
-                        cached_tokens, reasoning_tokens = details["cached_input_tokens"], details["reasoning_tokens"]
-                        ttft_ms = details["ttft_ms"]
-                        if _output_limited(raw) and parsed != {"value": "ping"}:
-                            failure = ModelProbeFailure.OUTPUT_LIMIT
-                    if failure is None and (not isinstance(raw, AIMessage) or parsed != {"value": "ping"} or response.get("parsing_error") is not None):
+                    probe_messages: list[ModelMessage] = [
+                        ModelRequest.user_text_prompt("Return value ping in the requested JSON structure.")
+                    ]
+                    structured_res = await request_structured_output(
+                        active_chat,
+                        probe_messages,
+                        VerifyStructuredOutput,
+                        model_settings=probe_settings,
+                    )
+                    if structured_res.parsing_error is not None and not _output_limited(structured_res.raw):
+                        feedback_text = (
+                            f"Output failed schema validation: {structured_res.parsing_error}. "
+                            'Return a JSON object matching {"value": "ping"}.'
+                        )
+                        retry_parts: list[ToolReturnPart | RetryFeedbackPart] = (
+                            [
+                                ToolReturnPart(
+                                    tool_name=tc.tool_name,
+                                    content=feedback_text,
+                                    tool_call_id=tc.tool_call_id,
+                                    outcome="retried",
+                                )
+                                for tc in structured_res.raw.tool_calls
+                            ]
+                            if structured_res.raw.tool_calls
+                            else [
+                                RetryFeedbackPart(
+                                    content=feedback_text,
+                                    retry=RetryInfo(cause="validation_error"),
+                                )
+                            ]
+                        )
+                        retry_messages: list[ModelMessage] = [
+                            *probe_messages,
+                            structured_res.raw,
+                            ModelRequest(parts=retry_parts),
+                        ]
+                        structured_res = await request_structured_output(
+                            active_chat,
+                            retry_messages,
+                            VerifyStructuredOutput,
+                            model_settings=probe_settings,
+                        )
+                    raw = structured_res.raw
+                    parsed = structured_res.parsed
+                    details = reported_detailed_usage(raw)
+                    input_tokens, output_tokens = details["input_tokens"], details["output_tokens"]
+                    cached_tokens, reasoning_tokens = details["cached_input_tokens"], details["reasoning_tokens"]
+                    ttft_ms = details["ttft_ms"]
+                    valid_output = isinstance(parsed, VerifyStructuredOutput) and parsed.value == "ping"
+                    if _output_limited(raw) and not valid_output:
+                        failure = ModelProbeFailure.OUTPUT_LIMIT
+                    elif not valid_output or structured_res.parsing_error is not None:
                         failure = ModelProbeFailure.INVALID_RESPONSE
                 elif capability == ModelCapability.VISION:
                     prompt = "Name the colors you see in this image in English (for example: red, green, blue, yellow)."
-                    message = await active_chat.ainvoke(
+                    response = await model_request(
+                        active_chat,
                         [
-                            HumanMessage(
-                                content=[
-                                    {"type": "text", "text": prompt},
-                                    {"type": "image_url", "image_url": {"url": VISION_IMAGE_URL}},
+                            ModelRequest(
+                                parts=[
+                                    UserPromptPart(
+                                        content=[
+                                            prompt,
+                                            BinaryContent(data=VISION_IMAGE_BYTES, media_type="image/png"),
+                                        ]
+                                    )
                                 ]
                             )
                         ],
-                        max_tokens=CAPABILITY_PROBE_MAX_OUTPUT_TOKENS,
+                        model_settings=probe_settings,
                     )
-                    details = reported_detailed_usage(message)
+                    details = reported_detailed_usage(response)
                     input_tokens, output_tokens = details["input_tokens"], details["output_tokens"]
                     cached_tokens, reasoning_tokens = details["cached_input_tokens"], details["reasoning_tokens"]
                     ttft_ms = details["ttft_ms"]
-                    colors = set(re.findall(r"\b(red|green|blue|yellow)\b", message.text.lower()))
-                    if _output_limited(message) and len(colors) < 3:
+                    colors = set(re.findall(r"\b(red|green|blue|yellow)\b", (response.text or "").lower()))
+                    if _output_limited(response) and len(colors) < 3:
                         failure = ModelProbeFailure.OUTPUT_LIMIT
                     elif len(colors) < 3:
                         failure = ModelProbeFailure.INVALID_RESPONSE
                 elif capability == ModelCapability.REASONING:
-                    message = await active_chat.ainvoke(
-                        [HumanMessage(content="Think step by step: what is 17 * 23? Reply with the number.")],
-                        max_tokens=CAPABILITY_PROBE_MAX_OUTPUT_TOKENS,
+                    response = await model_request(
+                        active_chat,
+                        [ModelRequest.user_text_prompt("Think step by step: what is 17 * 23? Reply with the number.")],
+                        model_settings=probe_settings,
                     )
-                    details = reported_detailed_usage(message)
+                    details = reported_detailed_usage(response)
                     input_tokens, output_tokens = details["input_tokens"], details["output_tokens"]
                     cached_tokens, reasoning_tokens = details["cached_input_tokens"], details["reasoning_tokens"]
                     ttft_ms = details["ttft_ms"]
-                    has_reasoning = bool(public_reasoning_text(message).strip()) or (reasoning_tokens or 0) > 0
+                    has_reasoning = bool(public_reasoning_text(response).strip()) or (reasoning_tokens or 0) > 0
                     if not has_reasoning:
                         failure = ModelProbeFailure.UNSUPPORTED_CAPABILITY
                 else:
                     # ModelCapability.TEXT：给推理模型留足输出空间，避免 max_tokens=1 误杀
-                    message = await active_chat.ainvoke(
-                        [HumanMessage(content="Reply with OK.")],
-                        max_tokens=CAPABILITY_PROBE_MAX_OUTPUT_TOKENS,
+                    response = await model_request(
+                        active_chat,
+                        [ModelRequest.user_text_prompt("Reply with OK.")],
+                        model_settings=probe_settings,
                     )
-                    details = reported_detailed_usage(message)
+                    details = reported_detailed_usage(response)
                     input_tokens, output_tokens = details["input_tokens"], details["output_tokens"]
                     cached_tokens, reasoning_tokens = details["cached_input_tokens"], details["reasoning_tokens"]
                     ttft_ms = details["ttft_ms"]
-                    if _output_limited(message) and not message.text.strip():
+                    if _output_limited(response) and not (response.text or "").strip():
                         failure = ModelProbeFailure.OUTPUT_LIMIT
-                    elif not message.text.strip():
+                    elif not (response.text or "").strip():
                         failure = ModelProbeFailure.INVALID_RESPONSE
     except (TimeoutError, ProviderTimeoutError, httpx.TimeoutException):
         failure = ModelProbeFailure.TIMEOUT
@@ -420,6 +495,7 @@ async def _probe_basic_chat_stream(
         targets=[target],
         max_output_tokens=BASIC_STREAM_PROBE_MAX_TOKENS,
     )
+    probe_settings = ModelSettings(max_tokens=BASIC_STREAM_PROBE_MAX_TOKENS)
     timeout_limit = float(max(target.first_token_timeout_seconds, 30) + 5)
     prompt = "Think briefly step by step: what is 17 * 23? Reply concisely."
     started = time.perf_counter()
@@ -437,26 +513,36 @@ async def _probe_basic_chat_stream(
 
     try:
         async with asyncio.timeout(timeout_limit):
-            async for chunk in active_chat.astream([HumanMessage(content=prompt)], max_tokens=BASIC_STREAM_PROBE_MAX_TOKENS):
-                saw_any_chunk = True
-                output_limited = output_limited or _output_limited(chunk)
-                if chunk.text.strip():
-                    saw_visible_text = True
-                if public_reasoning_text(chunk).strip():
-                    saw_reasoning = True
-                details = reported_detailed_usage(chunk)
-                if details["input_tokens"] is not None:
-                    input_tokens = details["input_tokens"]
-                if details["output_tokens"] is not None:
-                    output_tokens = details["output_tokens"]
-                if details["cached_input_tokens"] is not None:
-                    cached_tokens = details["cached_input_tokens"]
-                if details["reasoning_tokens"] is not None:
-                    reasoning_tokens = details["reasoning_tokens"]
-                    if details["reasoning_tokens"] > 0:
-                        saw_reasoning = True
-                if details["ttft_ms"] is not None and ttft_ms is None:
-                    ttft_ms = details["ttft_ms"]
+            async with model_request_stream(
+                active_chat,
+                [ModelRequest.user_text_prompt(prompt)],
+                model_settings=probe_settings,
+            ) as stream:
+                async for event in stream:
+                    if isinstance(event, PartStartEvent):
+                        saw_any_chunk = True
+                        if isinstance(event.part, TextPart) and event.part.content.strip():
+                            saw_visible_text = True
+                        elif isinstance(event.part, ThinkingPart) and event.part.content.strip():
+                            saw_reasoning = True
+                    elif isinstance(event, PartDeltaEvent):
+                        saw_any_chunk = True
+                        if isinstance(event.delta, TextPartDelta) and event.delta.content_delta.strip():
+                            saw_visible_text = True
+                        elif isinstance(event.delta, ThinkingPartDelta) and (event.delta.content_delta or "").strip():
+                            saw_reasoning = True
+                final_resp = stream.get()
+            output_limited = _output_limited(final_resp)
+            if (final_resp.text or "").strip():
+                saw_visible_text = True
+            if public_reasoning_text(final_resp).strip():
+                saw_reasoning = True
+            details = reported_detailed_usage(final_resp)
+            input_tokens, output_tokens = details["input_tokens"], details["output_tokens"]
+            cached_tokens, reasoning_tokens = details["cached_input_tokens"], details["reasoning_tokens"]
+            if reasoning_tokens is not None and reasoning_tokens > 0:
+                saw_reasoning = True
+            ttft_ms = details["ttft_ms"]
     except (TimeoutError, ProviderTimeoutError, httpx.TimeoutException):
         failure = ModelProbeFailure.TIMEOUT
     except (ProviderConnectionError, httpx.RequestError):
@@ -499,9 +585,13 @@ async def _probe_basic_chat_stream(
         fb_ttft: int | None = None
         try:
             async with asyncio.timeout(timeout_limit):
-                msg = await active_chat.ainvoke([HumanMessage(content=prompt)], max_tokens=BASIC_STREAM_PROBE_MAX_TOKENS)
+                msg = await model_request(
+                    active_chat,
+                    [ModelRequest.user_text_prompt(prompt)],
+                    model_settings=probe_settings,
+                )
             fb_limited = _output_limited(msg)
-            fb_text = bool(msg.text.strip())
+            fb_text = bool((msg.text or "").strip())
             details = reported_detailed_usage(msg)
             fb_in, fb_out = details["input_tokens"], details["output_tokens"]
             fb_cached, fb_reason_tokens = details["cached_input_tokens"], details["reasoning_tokens"]

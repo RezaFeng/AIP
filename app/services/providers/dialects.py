@@ -7,8 +7,8 @@ import ipaddress
 from typing import Any
 
 import httpx
-from langchain_core.exceptions import ContextOverflowError
-from langchain_core.messages import AIMessage, BaseMessage
+from pydantic_ai.exceptions import ModelContextWindowExceededError
+from pydantic_ai.messages import ModelResponse, PartDeltaEvent, PartStartEvent, ThinkingPart, ThinkingPartDelta
 
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelKind, ModelThinkingMode
@@ -59,7 +59,7 @@ class ProviderTimeoutError(TimeoutError, ProviderError):
         self.phase = phase
 
 
-class ProviderContextOverflowError(ContextOverflowError, ProviderError):
+class ProviderContextOverflowError(ProviderError):
     """明确识别的上下文长度超限异常。"""
 
 
@@ -259,29 +259,23 @@ def apply_reasoning_history_policy(
     return cleaned
 
 
-def public_reasoning_text(message: BaseMessage | AIMessage) -> str:
-    """从 AIMessage / AIMessageChunk 中统一提取公开推理文本。"""
-    kwargs = getattr(message, "additional_kwargs", None) or {}
-    for key in ("reasoning_content", "reasoning"):
-        value = kwargs.get(key)
-        if isinstance(value, str) and value:
-            return value
-    content = getattr(message, "content", None)
-    if isinstance(content, list):
-        thinking = "".join(
-            block["thinking"]
-            for block in content
-            if isinstance(block, dict) and block.get("type") == "thinking" and isinstance(block.get("thinking"), str)
-        )
-        if thinking:
-            return thinking
-    blocks = getattr(message, "content_blocks", None) or ()
-    parts = [
-        block["reasoning"]
-        for block in blocks
-        if isinstance(block, dict) and block.get("type") == "reasoning" and isinstance(block.get("reasoning"), str)
-    ]
-    return "".join(parts)
+def public_reasoning_text(
+    obj: ModelResponse | ThinkingPart | ThinkingPartDelta | PartStartEvent | PartDeltaEvent | Any,
+) -> str:
+    """从 Pydantic AI ModelResponse、ThinkingPart 或流式事件中统一提取公开推理文本。"""
+    if obj is None:
+        return ""
+    if isinstance(obj, ThinkingPart):
+        return obj.content or ""
+    if isinstance(obj, ThinkingPartDelta):
+        return obj.content_delta or ""
+    if isinstance(obj, PartStartEvent):
+        return obj.part.content or "" if isinstance(obj.part, ThinkingPart) else ""
+    if isinstance(obj, PartDeltaEvent):
+        return obj.delta.content_delta or "" if isinstance(obj.delta, ThinkingPartDelta) else ""
+    if isinstance(obj, ModelResponse):
+        return "".join(part.content for part in obj.parts if isinstance(part, ThinkingPart) and part.content)
+    return ""
 
 
 def _body_indicates_context_overflow(body: Any) -> bool:
@@ -321,7 +315,7 @@ def is_model_context_overflow(error: BaseException) -> bool:
     seen: set[int] = set()
     while current is not None and id(current) not in seen and len(seen) < 8:
         seen.add(id(current))
-        if isinstance(current, (ContextOverflowError, ProviderContextOverflowError)):
+        if isinstance(current, (ProviderContextOverflowError, ModelContextWindowExceededError)):
             return True
         if isinstance(current, ProviderStatusError) and current.status_code in {400, 413, 422}:
             if _body_indicates_context_overflow(current.body):

@@ -86,6 +86,8 @@ class ModelHealthState:
     last_status: int | None = None
     consecutive_failures: int = 0
     probe_in_flight: bool = False
+    probe_token: str | None = None
+    probe_acquired_at: float = 0.0
 
 
 class ModelResilienceRegistry:
@@ -293,6 +295,43 @@ class ModelResilienceRegistry:
         except (RedisError, RuntimeError, TimeoutError, OSError):
             return
 
+    async def _acquire_probe_in_redis(self, model_id: int, *, redis_enabled: bool) -> tuple[bool, str | None]:
+        """在多 Worker 模式下通过 Redis SET NX EX 互斥仅放行单个半开恢复探活请求；Redis 异常时降级本地单飞锁。"""
+        if not redis_enabled:
+            return True, None
+        token = uuid4().hex
+        probe_ttl = max(1, int(math.ceil(RECOVERY_PROBE_SECONDS)))
+        try:
+            redis = await get_redis_pool()
+            acquired = await asyncio.wait_for(
+                redis.set(f"ypoint:model:probe:{model_id}", token, nx=True, ex=probe_ttl),
+                timeout=0.3,
+            )
+        except (RedisError, RuntimeError, TimeoutError, OSError):
+            return True, None
+        return bool(acquired), (token if acquired else None)
+
+    async def _clear_probe_in_redis(
+        self,
+        model_id: int,
+        state: ModelHealthState,
+        *,
+        redis_enabled: bool,
+    ) -> None:
+        token = state.probe_token
+        acquired_at = state.probe_acquired_at
+        state.probe_token = None
+        state.probe_acquired_at = 0.0
+        if not redis_enabled or not token:
+            return
+        if time.monotonic() - acquired_at >= RECOVERY_PROBE_SECONDS - 1.0:
+            return
+        try:
+            redis = await get_redis_pool()
+            await asyncio.wait_for(redis.delete(f"ypoint:model:probe:{model_id}"), timeout=0.3)
+        except (RedisError, RuntimeError, TimeoutError, OSError):
+            return
+
     def is_cooling(self, model_id: int) -> bool:
         """0ms 本地只读判定模型是否正处于冷却或半开探测占用中。"""
         state = self._state(model_id)
@@ -327,19 +366,36 @@ class ModelResilienceRegistry:
         if state.blocked_until > 0 and state.blocked_until <= now:
             if state.probe_in_flight:
                 raise ModelCircuitOpenError(state.last_status or 503, RECOVERY_PROBE_SECONDS)
-            state.pre_probe_blocked_until = state.blocked_until
+            # 跨 Worker 半开互斥：先占位本地标志防同进程并发穿透 await 点，再申请 Redis SET NX EX 互斥锁
+            pre_probe_until = state.blocked_until
+            state.pre_probe_blocked_until = pre_probe_until
             state.probe_in_flight = True
             state.blocked_until = now + RECOVERY_PROBE_SECONDS
+            try:
+                acquired, probe_token = await self._acquire_probe_in_redis(model_id, redis_enabled=redis_enabled)
+            except BaseException:
+                state.probe_in_flight = False
+                state.blocked_until = pre_probe_until
+                state.pre_probe_blocked_until = 0.0
+                raise
+            if not acquired:
+                state.probe_in_flight = False
+                state.blocked_until = pre_probe_until
+                state.pre_probe_blocked_until = 0.0
+                raise ModelCircuitOpenError(state.last_status or 503, RECOVERY_PROBE_SECONDS)
+            state.probe_token = probe_token
+            state.probe_acquired_at = time.monotonic() if probe_token is not None else 0.0
             return True
         return False
 
-    def release_probe(self, model_id: int) -> None:
+    async def release_probe(self, model_id: int, *, redis_enabled: bool = False) -> None:
         """当半开探活因取消、本地排队超时或客户端 400 未触发上游判决时归还探活锁，恢复进入前窗口避免误锁 20s。"""
         state = self._state(model_id)
         if state.probe_in_flight:
             state.probe_in_flight = False
             state.blocked_until = state.pre_probe_blocked_until
         state.pre_probe_blocked_until = 0.0
+        await self._clear_probe_in_redis(model_id, state, redis_enabled=redis_enabled)
 
     async def record_success(
         self,
@@ -361,6 +417,7 @@ class ModelResilienceRegistry:
             state.ewma_ttft_ms = ttft_ms if state.ewma_ttft_ms <= 0 else (
                 _EWMA_ALPHA * ttft_ms + (1.0 - _EWMA_ALPHA) * state.ewma_ttft_ms
             )
+        await self._clear_probe_in_redis(model_id, state, redis_enabled=redis_enabled)
         if had_cooldown:
             await self._clear_cooldown_in_redis(model_id, redis_enabled=redis_enabled)
 
@@ -378,6 +435,7 @@ class ModelResilienceRegistry:
         state.probe_in_flight = False
         state.pre_probe_blocked_until = 0.0
         state.consecutive_failures += 1
+        await self._clear_probe_in_redis(model_id, state, redis_enabled=redis_enabled)
 
         if status_code is not None and status_code in RETRYABLE_HTTP_STATUSES:
             aimd = 4.0 * (2 ** min(state.consecutive_failures - 1, 4))
@@ -411,6 +469,7 @@ class ModelResilienceRegistry:
         target = time.monotonic() + bounded
         state.probe_in_flight = False
         state.pre_probe_blocked_until = 0.0
+        await self._clear_probe_in_redis(model_id, state, redis_enabled=redis_enabled)
         if target > state.blocked_until:
             state.blocked_until = target
             state.last_status = int(status_code)
