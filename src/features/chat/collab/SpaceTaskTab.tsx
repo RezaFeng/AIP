@@ -61,6 +61,7 @@ interface Props {
   fallbackTitle: string;
   runSummary?: SpaceRunSummary;
   triggerMessage?: SpaceMessage;
+  replyMessage?: SpaceMessage;
   onBack: () => void;
 }
 
@@ -81,6 +82,7 @@ export function SpaceTaskTab({
   fallbackTitle,
   runSummary,
   triggerMessage,
+  replyMessage,
   onBack,
 }: Props) {
   const queryClient = useQueryClient();
@@ -225,7 +227,8 @@ export function SpaceTaskTab({
   const isRunning = !terminalStates.has(state);
   const hasText = input.trim().length > 0;
   const agentName = runSummary?.agent_name ?? run?.display_name ?? 'AI员工';
-  const answerText = answerOf(effectiveReply);
+  const answerText =
+    answerOf(effectiveReply) || (state === 'completed' ? (replyMessage?.content ?? '') : '');
   const canApprove =
     pendingInterrupt?.can_current_user_approve ?? runSummary?.can_current_user_approve ?? false;
   const approverLabel = canApprove ? '待你审批' : '仅指定审批人可确认';

@@ -17,7 +17,7 @@ import {
   type SubagentTone,
 } from '../subagentStatus';
 
-type TaskFilter = 'all' | 'approval' | 'running' | 'completed';
+type TaskFilter = 'all' | 'approval' | 'running' | 'failed' | 'completed';
 
 interface Props {
   runs: SpaceRunSummary[];
@@ -42,37 +42,63 @@ export function deriveRunTitle(
   return `${run.agent_name} 任务`;
 }
 
-/** 协作群右侧「任务」根标签：按待确认 > 运行中 > 异常 > 已完成聚合展示全部并发 AI员工任务。 */
+function parseTimeMs(iso?: string | null): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function sortRunsByTimeDesc(runs: SpaceRunSummary[]): SpaceRunSummary[] {
+  return [...runs].sort((a, b) => {
+    const updatedDiff =
+      parseTimeMs(b.updated_at || b.created_at) - parseTimeMs(a.updated_at || a.created_at);
+    if (updatedDiff !== 0) return updatedDiff;
+    const createdDiff = parseTimeMs(b.created_at) - parseTimeMs(a.created_at);
+    if (createdDiff !== 0) return createdDiff;
+    return b.run_id.localeCompare(a.run_id);
+  });
+}
+
+/** 协作群右侧「任务」根标签：按最新时间倒序展示全部 AI员工任务，并支持按状态筛选。 */
 export function SpaceTasksPanel({ runs, messagesBySeq, refreshing, onRefresh, onOpenTask }: Props) {
   const [filter, setFilter] = useState<TaskFilter>('all');
 
   const counts = useMemo(() => {
     let approval = 0;
     let running = 0;
+    let failed = 0;
     let completed = 0;
     for (const run of runs) {
       if (isHumanInterrupt(run.state, run.interrupt_kind)) approval += 1;
       else if (!terminalStates.has(run.state)) running += 1;
+      else if (run.state === 'failed' || run.state === 'timed_out') failed += 1;
       else if (run.state === 'completed') completed += 1;
     }
-    return { all: runs.length, approval, running, completed };
+    return { all: runs.length, approval, running, failed, completed };
   }, [runs]);
 
   const visible = useMemo(() => {
-    if (filter === 'all') return runs;
-    return runs.filter((run) => {
-      if (filter === 'approval') return isHumanInterrupt(run.state, run.interrupt_kind);
-      if (filter === 'running') {
-        return !terminalStates.has(run.state) && !isHumanInterrupt(run.state, run.interrupt_kind);
-      }
-      return run.state === 'completed';
-    });
+    const filtered =
+      filter === 'all'
+        ? runs
+        : runs.filter((run) => {
+            if (filter === 'approval') return isHumanInterrupt(run.state, run.interrupt_kind);
+            if (filter === 'running') {
+              return (
+                !terminalStates.has(run.state) && !isHumanInterrupt(run.state, run.interrupt_kind)
+              );
+            }
+            if (filter === 'failed') return run.state === 'failed' || run.state === 'timed_out';
+            return run.state === 'completed';
+          });
+    return sortRunsByTimeDesc(filtered);
   }, [filter, runs]);
 
   const filterItems: Array<{ key: TaskFilter; label: string }> = [
     { key: 'all', label: `全部 ${counts.all}` },
     { key: 'approval', label: `待确认 ${counts.approval}` },
     { key: 'running', label: `运行中 ${counts.running}` },
+    { key: 'failed', label: `异常 ${counts.failed}` },
     { key: 'completed', label: `已完成 ${counts.completed}` },
   ];
 

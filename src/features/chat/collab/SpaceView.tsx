@@ -324,6 +324,15 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     () => new Map(spaceMessages.map((m) => [m.seq, m])),
     [spaceMessages],
   );
+  const agentMessagesByRunId = useMemo(() => {
+    const map = new Map<string, SpaceMessage>();
+    for (const msg of spaceMessages) {
+      if (msg.run_id && msg.sender_type === 'agent') {
+        map.set(msg.run_id, msg);
+      }
+    }
+    return map;
+  }, [spaceMessages]);
   const runsById = useMemo(() => new Map(spaceRuns.map((r) => [r.run_id, r])), [spaceRuns]);
   const automationsById = useMemo(
     () => new Map(spaceAutomations.map((a) => [a.id, a])),
@@ -906,6 +915,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
             fallbackTitle={title}
             runSummary={summary}
             triggerMessage={triggerMsg}
+            replyMessage={agentMessagesByRunId.get(runId)}
             onBack={() => tabs.openRoot('tasks')}
           />
         );

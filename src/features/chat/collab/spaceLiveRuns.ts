@@ -30,6 +30,8 @@ export interface SpaceLiveRunEntry {
   settling: boolean;
   /** 已完成观测（终态快照保留在内存供主群聊折叠展示与任务页复用，不重复拉流）。 */
   settled: boolean;
+  /** 终态流是否已把全部历史/尾帧与子代理帧排空完毕。 */
+  fullyDrained: boolean;
 }
 
 export interface SpaceLiveRunCallbacks {
@@ -235,8 +237,11 @@ async function consumeRunEvents(
   abort: AbortController,
   fallbackStartedAt?: number,
   publishOnReceive = true,
+  drainToEof = false,
 ): Promise<{ reply: Reply; outcome: StreamOutcome }> {
   let reply = initialReply;
+  let sawTerminalFrame = false;
+  let terminalRunState: RunSummary | undefined;
 
   for await (const event of events) {
     if (abort.signal.aborted || controllers.get(runId) !== abort) {
@@ -261,7 +266,7 @@ async function consumeRunEvents(
       if (publishOnReceive) {
         put(
           runId,
-          { spaceId, runId, reply, settling: false, settled: false },
+          { spaceId, runId, reply, settling: false, settled: false, fullyDrained: false },
           isDelta(event.frame),
         );
       }
@@ -272,7 +277,11 @@ async function consumeRunEvents(
         invokeResource(runId);
       }
       if (terminal) {
-        return { reply, outcome: 'terminal' };
+        sawTerminalFrame = true;
+        if (!drainToEof) {
+          return { reply, outcome: 'terminal' };
+        }
+        continue;
       }
       if (
         event.frame.event.type === EventType.RUN_FINISHED &&
@@ -289,10 +298,20 @@ async function consumeRunEvents(
       }
       reply = next;
       if (publishOnReceive) {
-        put(runId, { spaceId, runId, reply, settling: false, settled: false });
+        put(runId, {
+          spaceId,
+          runId,
+          reply,
+          settling: false,
+          settled: false,
+          fullyDrained: false,
+        });
       }
+      // 服务端回放流总是先发 y-point.run-state（completed/failed），紧接着再发全部 AG-UI 帧与子代理帧，
+      // 因此此处绝不提前中断流，记录终态后继续排空直到收到终态帧或服务端关闭流。
       if (terminal) {
-        return { reply, outcome: 'terminal' };
+        terminalRunState = event.run;
+        continue;
       }
       if (event.run.state === 'interrupted' || event.run.state === 'cancel_requested') {
         invokeStateChange(runId);
@@ -320,7 +339,14 @@ async function consumeRunEvents(
     } else if (event.kind === 'subagent-state') {
       reply = applySubagentState(reply, event.run);
       if (publishOnReceive) {
-        put(runId, { spaceId, runId, reply, settling: false, settled: false });
+        put(runId, {
+          spaceId,
+          runId,
+          reply,
+          settling: false,
+          settled: false,
+          fullyDrained: false,
+        });
       }
       if (terminalStates.has(event.run.state)) {
         invokeResource(runId);
@@ -330,7 +356,7 @@ async function consumeRunEvents(
       if (publishOnReceive) {
         put(
           runId,
-          { spaceId, runId, reply, settling: false, settled: false },
+          { spaceId, runId, reply, settling: false, settled: false, fullyDrained: false },
           isDelta(event.frame),
         );
       }
@@ -339,7 +365,10 @@ async function consumeRunEvents(
     }
   }
 
-  return { reply, outcome: 'ended' };
+  if (terminalRunState) {
+    reply = mergeRunMeta(reply, terminalRunState, fallbackStartedAt);
+  }
+  return { reply, outcome: sawTerminalFrame || terminalRunState ? 'terminal' : 'ended' };
 }
 
 function releaseController(runId: string, abort: AbortController) {
@@ -359,15 +388,29 @@ async function runObserverLoop(
   let reply = initialReply;
   let consecutiveErrors = 0;
 
-  const finalizeActive = async (finalReply: Reply) => {
+  const finalizeActive = async (finalReply: Reply, fullyDrained = false) => {
     if (controllers.get(runId) !== abort) return;
-    put(runId, { spaceId, runId, reply: finalReply, settling: true, settled: false });
+    put(runId, {
+      spaceId,
+      runId,
+      reply: finalReply,
+      settling: true,
+      settled: false,
+      fullyDrained,
+    });
     flushNow();
     releaseController(runId, abort);
     await invokeFinish(runId);
     // 若在刷新期间没有新控制器重新接管该 runId，落为已结算态
     if (!controllers.has(runId)) {
-      put(runId, { spaceId, runId, reply: finalReply, settling: false, settled: true });
+      put(runId, {
+        spaceId,
+        runId,
+        reply: finalReply,
+        settling: false,
+        settled: true,
+        fullyDrained,
+      });
       flushNow();
     }
   };
@@ -381,31 +424,51 @@ async function runObserverLoop(
       reply = hydrated.reply;
 
       if (terminalStates.has(hydrated.run.state)) {
-        if (options.allowTerminalReplay && reply.cursor === 0) {
-          // 历史已结束任务：单次回放 AG-UI 帧（思考、工具调用、子代理、错误详情），不触发 onFinish 循环
-          put(runId, { spaceId, runId, reply, settling: false, settled: false });
+        const alreadyDrained = Boolean(currentEntryOf(runId)?.fullyDrained);
+        if ((options.allowTerminalReplay || reply.cursor > 0) && !alreadyDrained) {
+          // 历史已完成或断线期间完成的任务：排空剩余 AG-UI 帧与子代理帧直至 EOF
+          put(runId, {
+            spaceId,
+            runId,
+            reply,
+            settling: false,
+            settled: false,
+            fullyDrained: false,
+          });
           const replayed = await consumeRunEvents(
             spaceId,
             runId,
             reply,
-            runApi.observe(runId, 0, abort.signal, true),
+            runApi.observe(runId, reply.cursor, abort.signal, true),
             abort,
             options.initialStartedAt,
             true,
+            true,
           );
           reply = mergeRunMeta(replayed.reply, hydrated.run, options.initialStartedAt);
-          if (controllers.get(runId) === abort) {
-            releaseController(runId, abort);
-            put(runId, { spaceId, runId, reply, settling: false, settled: true });
-            flushNow();
+          if (options.allowTerminalReplay && initialReply.cursor === 0) {
+            if (controllers.get(runId) === abort) {
+              releaseController(runId, abort);
+              put(runId, {
+                spaceId,
+                runId,
+                reply,
+                settling: false,
+                settled: true,
+                fullyDrained: true,
+              });
+              flushNow();
+            }
+            return;
           }
+          await finalizeActive(reply, true);
           return;
         }
-        await finalizeActive(reply);
+        await finalizeActive(reply, alreadyDrained);
         return;
       }
 
-      put(runId, { spaceId, runId, reply, settling: false, settled: false });
+      put(runId, { spaceId, runId, reply, settling: false, settled: false, fullyDrained: false });
       const result = await consumeRunEvents(
         spaceId,
         runId,
@@ -414,11 +477,12 @@ async function runObserverLoop(
         abort,
         options.initialStartedAt,
         true,
+        false,
       );
       reply = result.reply;
 
       if (result.outcome === 'terminal') {
-        await finalizeActive(reply);
+        await finalizeActive(reply, true);
         return;
       }
       if (result.outcome === 'gap') {
@@ -474,7 +538,7 @@ export function ensureSpaceRunObserved(
 
   const existing = currentEntryOf(runId);
   if (existing?.settled) {
-    if (!options.allowTerminalReplay || existing.reply.cursor > 0) return;
+    if (!options.allowTerminalReplay || existing.fullyDrained) return;
   }
 
   if (!options.priority && activeCountForSpace(spaceId) >= MAX_AUTO_OBSERVED_RUNS) {
