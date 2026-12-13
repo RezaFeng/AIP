@@ -510,7 +510,8 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
             onClick={() => actions.onLocateMessage(triggerMsg.seq)}
             className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] font-normal text-muted-foreground hover:text-foreground"
           >
-            回复 {triggerMsg.sender_name} · {formatTime(triggerMsg.created_at)}
+            <Reply className="size-3" />
+            回复 {triggerMsg.sender_name}
           </button>
         )}
         {run.visibility === 'private_to_trigger' && (
@@ -643,7 +644,8 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({
             onClick={() => actions.onLocateMessage(replied.seq)}
             className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] font-normal text-muted-foreground hover:text-foreground"
           >
-            回复 {replied.sender_name} · {formatTime(replied.created_at)}
+            <Reply className="size-3" />
+            回复 {replied.sender_name}
           </button>
         )}
         {needsApproval && run && (
