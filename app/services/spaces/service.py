@@ -41,9 +41,13 @@ from app.schemas.space import (
     SpaceReadOut,
     SpaceUpdateIn,
 )
-from app.services.agents.service import require_available_text_model
+from app.services.agents.service import ensure_user_default_agent, require_available_text_model
 from app.services.auth.identity import audit
-from app.services.automations.service import count_failed_space_automations, pause_space_automations_by_agents
+from app.services.automations.service import (
+    count_failed_space_automations,
+    pause_space_automations_by_agents,
+    pause_space_automations_by_owner_and_agents,
+)
 from app.services.mcp.bindings import agent_mcp_connection_output, validate_agent_mcp_connections
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
@@ -116,7 +120,9 @@ async def _validate_agent_for_space(
     agent = await db.get(AgentConfig, agent_id)
     if agent is None or agent.is_deleted != 0 or not agent.enabled:
         raise CustomException(status_code=404, custom_code=10002, detail=f"智能体 #{agent_id} 不存在或已停用")
-    can_pick = agent.owner_id == actor_id or agent.visibility == Visibility.PUBLIC.value or agent.is_system_default
+    if agent.is_system_default:
+        raise CustomException(status_code=409, custom_code=10005, detail="Leader Agent 已由协作空间内置并自动跟随发起人权限，无需手动拉入")
+    can_pick = agent.owner_id == actor_id or agent.visibility == Visibility.PUBLIC.value
     if not can_pick:
         raise CustomException(status_code=404, custom_code=10002, detail=f"智能体 #{agent_id} 未公开且不属于当前用户")
     if credential_mode == SpaceCredentialMode.SHARED_DELEGATED:
@@ -277,7 +283,7 @@ async def _serialize_spaces_batch(
                 active_run_count=active_run_counts.get(space.id, 0),
                 failed_automation_count=failed_automation_counts.get(space.id, 0),
                 member_count=member_counts.get(space.id, 1),
-                agent_count=agent_counts.get(space.id, 0),
+                agent_count=agent_counts.get(space.id, 0) + 1,
                 last_message_preview=preview,
                 last_message_at=latest.create_time if latest is not None else None,
                 created_at=space.create_time,
@@ -363,26 +369,6 @@ async def create_space(
                 access_tier=spec.access_tier.value,
                 approval_policy=(spec.approval_policy or body.default_approval_policy).value,
                 workspace_mode=spec.workspace_mode,
-                enabled=True,
-                is_deleted=0,
-                status=1,
-            )
-        )
-    # 默认自动入驻平台系统主控智能体（Leader Agent），确保新建协作群开箱即具备总控与协调能力
-    default_agent = await db.scalar(
-        select(AgentConfig).where(AgentConfig.is_system_default.is_(True), AgentConfig.is_deleted == 0, AgentConfig.enabled.is_(True)).limit(1)
-    )
-    if default_agent is not None and default_agent.id not in seen_agents:
-        db.add(
-            CollabSpaceAgent(
-                space_id=space.id,
-                agent_id=default_agent.id,
-                added_by_user_id=actor.id,
-                credential_mode=SpaceCredentialMode.TRIGGER_USER.value,
-                delegated_by_user_id=None,
-                access_tier=SpaceAgentAccessTier.READ_ONLY.value,
-                approval_policy=body.default_approval_policy.value,
-                workspace_mode="isolated",
                 enabled=True,
                 is_deleted=0,
                 status=1,
@@ -689,6 +675,26 @@ async def remove_space_member(
     if affected_agent_ids:
         await pause_space_automations_by_agents(db, space_id, affected_agent_ids)
 
+    trigger_user_agent_ids = list(
+        (
+            await db.scalars(
+                select(CollabSpaceAgent.agent_id).where(
+                    CollabSpaceAgent.space_id == space_id,
+                    CollabSpaceAgent.credential_mode == SpaceCredentialMode.TRIGGER_USER.value,
+                    CollabSpaceAgent.removed_at.is_(None),
+                    CollabSpaceAgent.is_deleted == 0,
+                )
+            )
+        ).all()
+    )
+    if trigger_user_agent_ids:
+        await pause_space_automations_by_owner_and_agents(
+            db,
+            space_id,
+            target_user_id,
+            trigger_user_agent_ids,
+        )
+
     runs_to_cancel = list(
         (
             await db.scalars(
@@ -738,7 +744,8 @@ async def remove_space_member(
 
 
 async def list_space_agents(db: AsyncSession, space_id: str, actor_id: int) -> list[SpaceAgentOut]:
-    await get_active_space_and_member(db, space_id, actor_id)
+    space, _member = await get_active_space_and_member(db, space_id, actor_id)
+    leader_agent = await ensure_user_default_agent(db, actor_id)
     rows = (
         await db.execute(
             select(CollabSpaceAgent, AgentConfig)
@@ -748,6 +755,7 @@ async def list_space_agents(db: AsyncSession, space_id: str, actor_id: int) -> l
                 CollabSpaceAgent.removed_at.is_(None),
                 CollabSpaceAgent.is_deleted == 0,
                 AgentConfig.is_deleted == 0,
+                AgentConfig.is_system_default.is_(False),
             )
             .order_by(CollabSpaceAgent.id.asc())
         )
@@ -768,9 +776,28 @@ async def list_space_agents(db: AsyncSession, space_id: str, actor_id: int) -> l
     if delegator_ids:
         for uid, nick, uname in (await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(delegator_ids)))).all():
             delegator_names[int(uid)] = (nick or uname or f"用户#{uid}").strip()
-    primary_threads = await resolve_primary_space_agent_threads_map(db, space_id, [agent.id for _item, agent in rows])
+    primary_threads = await resolve_primary_space_agent_threads_map(db, space_id, [leader_agent.id, *[agent.id for _item, agent in rows]])
 
-    out: list[SpaceAgentOut] = []
+    out: list[SpaceAgentOut] = [
+        SpaceAgentOut(
+            agent_id=leader_agent.id,
+            name=leader_agent.name,
+            description=leader_agent.description,
+            icon=leader_agent.icon,
+            is_space_leader=True,
+            added_by_user_id=space.owner_id,
+            credential_mode=SpaceCredentialMode.TRIGGER_USER,
+            delegated_by_user_id=None,
+            delegated_by_name=None,
+            access_tier=SpaceAgentAccessTier.CONTROLLED_WRITE,
+            approval_policy=SpaceApprovalPolicy.TRIGGER_USER,
+            workspace_mode="isolated",
+            enabled=True,
+            credential_healthy=True,
+            credential_notice=None,
+            primary_thread_id=primary_threads.get(leader_agent.id),
+        )
+    ]
     for item, agent in rows:
         healthy, notice = await _inspect_space_agent_credential_health(db, item, active_member_ids)
         out.append(
@@ -779,6 +806,7 @@ async def list_space_agents(db: AsyncSession, space_id: str, actor_id: int) -> l
                 name=agent.name,
                 description=agent.description,
                 icon=agent.icon,
+                is_space_leader=False,
                 added_by_user_id=item.added_by_user_id,
                 credential_mode=SpaceCredentialMode(item.credential_mode),
                 delegated_by_user_id=item.delegated_by_user_id,
@@ -985,30 +1013,38 @@ async def reset_space_agent_thread(
     *,
     redis_enabled: bool = False,
 ) -> SpaceAgentThreadResetOut:
-    """为空间内指定空闲 Agent 开启全新常驻公开主线程与全新工作台沙箱作用域。"""
+    """为空间内指定空闲 Agent（或当前用户专属内置 Leader Agent）开启全新常驻主线程与沙箱作用域。"""
     space, _member = await get_active_space_and_member(db, space_id, actor_id)
     if space.archived:
         raise CustomException(status_code=409, custom_code=10005, detail="协作空间已归档，无法重置智能体上下文")
-    pair = (
-        await db.execute(
-            select(CollabSpaceAgent, AgentConfig)
-            .join(AgentConfig, AgentConfig.id == CollabSpaceAgent.agent_id)
-            .where(
-                CollabSpaceAgent.space_id == space_id,
-                CollabSpaceAgent.agent_id == agent_id,
-                CollabSpaceAgent.removed_at.is_(None),
-                CollabSpaceAgent.is_deleted == 0,
-                AgentConfig.is_deleted == 0,
+    target_cfg = await db.get(AgentConfig, agent_id) if agent_id > 0 else None
+    is_leader_reset = agent_id == 0 or (target_cfg is not None and target_cfg.is_deleted == 0 and target_cfg.is_system_default)
+    if is_leader_reset:
+        agent = await ensure_user_default_agent(db, actor_id)
+        effective_aid = agent.id
+    else:
+        pair = (
+            await db.execute(
+                select(CollabSpaceAgent, AgentConfig)
+                .join(AgentConfig, AgentConfig.id == CollabSpaceAgent.agent_id)
+                .where(
+                    CollabSpaceAgent.space_id == space_id,
+                    CollabSpaceAgent.agent_id == agent_id,
+                    CollabSpaceAgent.removed_at.is_(None),
+                    CollabSpaceAgent.is_deleted == 0,
+                    AgentConfig.is_deleted == 0,
+                )
             )
-        )
-    ).first()
-    if pair is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="该智能体不在协作空间中")
-    _sa, agent = pair[0], pair[1]
+        ).first()
+        if pair is None:
+            raise CustomException(status_code=404, custom_code=10002, detail="该智能体不在协作空间中")
+        agent = pair[1]
+        effective_aid = agent.id
+
     busy = await db.scalar(
         select(AgentRun.id).where(
             AgentRun.space_id == space_id,
-            AgentRun.agent_id == agent_id,
+            AgentRun.agent_id == effective_aid,
             AgentRun.parent_run_id.is_(None),
             AgentRun.space_visibility == SpaceVisibility.SPACE_PUBLIC.value,
             AgentRun.state.not_in(TERMINAL_STATES),
@@ -1022,30 +1058,46 @@ async def reset_space_agent_thread(
             detail="该智能体当前有正在执行或排队中的任务，请等待完成或停止后再开启新话题",
         )
     seq = await allocate_space_seq(db, space_id, 1)
-    new_tid = _format_primary_space_agent_thread_id(space_id, agent_id, seq)
+    new_tid = _format_primary_space_agent_thread_id(space_id, effective_aid, seq)
+    msg_visibility = SpaceVisibility.PRIVATE_TO_TRIGGER.value if is_leader_reset else SpaceVisibility.SPACE_PUBLIC.value
+    msg_visible_to = actor_id if is_leader_reset else None
     db.add(
         CollabMessage(
             id=str(uuid4()),
             space_id=space_id,
             seq=seq,
             sender_type=SpaceSenderType.SYSTEM.value,
-            sender_agent_id=agent_id,
-            visibility=SpaceVisibility.SPACE_PUBLIC.value,
-            content=f"已为 @{agent.name} 开启全新群内话题并重置工作台上下文。",
+            sender_agent_id=effective_aid,
+            visibility=msg_visibility,
+            visible_to_user_id=msg_visible_to,
+            content=(
+                f"已为你专属的 @{agent.name} 开启全新群内话题并重置工作台上下文。"
+                if is_leader_reset
+                else f"已为 @{agent.name} 开启全新群内话题并重置工作台上下文。"
+            ),
             mentions=[],
             artifact_ids=[],
             thread_id=new_tid,
-            payload={"kind": "agent_thread_reset", "agent_id": agent_id, "new_thread_id": new_tid, "reset_by_user_id": actor_id},
+            payload={"kind": "agent_thread_reset", "agent_id": effective_aid, "new_thread_id": new_tid, "reset_by_user_id": actor_id},
             is_deleted=0,
             status=1,
         )
     )
     await db.commit()
-    await publish_space_event(space_id, "message.created", seq=seq, redis_enabled=redis_enabled)
+    await publish_space_event(
+        space_id,
+        "message.created",
+        seq=seq,
+        visibility=msg_visibility,
+        visible_to_user_id=msg_visible_to,
+        redis_enabled=redis_enabled,
+    )
     await publish_space_event(
         space_id,
         "member.updated",
-        payload={"action": "agent_thread_reset", "agent_id": agent_id, "new_thread_id": new_tid},
+        payload={"action": "agent_thread_reset", "agent_id": effective_aid, "new_thread_id": new_tid},
+        visibility=msg_visibility,
+        visible_to_user_id=msg_visible_to,
         redis_enabled=redis_enabled,
     )
-    return SpaceAgentThreadResetOut(agent_id=agent_id, new_thread_id=new_tid, reset_seq=seq)
+    return SpaceAgentThreadResetOut(agent_id=effective_aid, new_thread_id=new_tid, reset_seq=seq)

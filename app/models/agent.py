@@ -17,6 +17,7 @@ class AgentConfig(CustomBaseModel):
     __table_args__ = (
         Index(
             "uq_yp_agent_config_system_default",
+            "owner_id",
             "is_system_default",
             unique=True,
             sqlite_where=text("is_system_default = 1 AND is_deleted = 0"),

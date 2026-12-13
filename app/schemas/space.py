@@ -74,9 +74,9 @@ class SpaceCreateIn(BaseModel):
         examples=["trigger_user"],
     )
     automation_manage_policy: SpaceAutomationManagePolicy = Field(
-        default=SpaceAutomationManagePolicy.ADMINS_ONLY,
-        description="群自动任务管理权限策略",
-        examples=["admins_only"],
+        default=SpaceAutomationManagePolicy.ALL_MEMBERS,
+        description="群自动任务创建权限策略：all_members 全员可发起，admins_only 仅群主/管理员可发起",
+        examples=["all_members", "admins_only"],
     )
     member_user_ids: list[int] = Field(
         default_factory=list,
@@ -187,6 +187,11 @@ class SpaceAgentOut(BaseModel):
     name: str = Field(description="智能体名称", examples=["电网调度助手"])
     description: str | None = Field(default=None, description="智能体简介", examples=["电网负荷分析与台账查询"])
     icon: str | None = Field(default=None, description="智能体图标标识", examples=["bot"])
+    is_space_leader: bool = Field(
+        default=False,
+        description="是否为协作空间内置并跟随发起人权限执行的默认 Leader Agent",
+        examples=[False, True],
+    )
     added_by_user_id: int = Field(description="引入人用户 ID", examples=[1])
     credential_mode: SpaceCredentialMode = Field(description="单员执行凭据模式", examples=["shared_delegated"])
     delegated_by_user_id: int | None = Field(default=None, description="shared_delegated 模式下的授权委托人 ID", examples=[1, None])
@@ -275,6 +280,11 @@ class SpaceRunSummaryOut(BaseModel):
     thread_id: str = Field(description="任务检查点线程 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     agent_id: int | None = Field(default=None, description="执行智能体 ID", examples=[1])
     agent_name: str = Field(description="执行智能体名称", examples=["电网调度助手"])
+    is_space_leader: bool = Field(
+        default=False,
+        description="是否由协作空间内置默认 Leader Agent 跟随发起人权限执行",
+        examples=[False, True],
+    )
     triggered_by_user_id: int | None = Field(default=None, description="发起人用户 ID", examples=[1])
     triggered_by_name: str = Field(description="发起人展示名", examples=["张工"])
     credential_mode: SpaceCredentialMode = Field(description="本次任务使用的凭据模式", examples=["trigger_user"])

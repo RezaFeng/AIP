@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from uuid import uuid4
 
 from sqlalchemy import func, or_, select
@@ -37,7 +38,7 @@ from app.schemas.space import (
     SpaceMessagesPageOut,
     SpaceRunSummaryOut,
 )
-from app.services.agents.service import render_agent_prompt
+from app.services.agents.service import SYSTEM_DEFAULT_AGENT_NAME, ensure_user_default_agent, render_agent_prompt
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import (
     CONTEXT_MEDIA_TYPES,
@@ -258,11 +259,14 @@ async def _serialize_space_runs(
     run_ids = [r.id for r in runs]
     agent_ids = sorted({r.agent_id for r in runs if r.agent_id is not None})
     user_ids = sorted({uid for r in runs for uid in (r.triggered_by_user_id or r.owner_id, r.credential_actor_id) if uid is not None})
-    agent_names = (
-        {int(aid): name for aid, name in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(agent_ids)))).all()}
-        if agent_ids
-        else {}
-    )
+    agent_names: dict[int, str] = {}
+    agent_is_leader: dict[int, bool] = {}
+    if agent_ids:
+        for aid, name, is_def in (
+            await db.execute(select(AgentConfig.id, AgentConfig.name, AgentConfig.is_system_default).where(AgentConfig.id.in_(agent_ids)))
+        ).all():
+            agent_names[int(aid)] = name
+            agent_is_leader[int(aid)] = bool(is_def)
     user_names: dict[int, str] = {}
     if user_ids:
         for uid, nick, uname in (await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(user_ids)))).all():
@@ -310,12 +314,18 @@ async def _serialize_space_runs(
         pend = pending_interrupts.get(run.id)
         access = await evaluate_space_run_access(db, run, actor_id)
         can_approve = bool(pend is not None and pend[1] != InterruptKind.DELEGATION.value and access.can_approve)
+        is_leader = bool(agent_is_leader.get(run.agent_id, False)) if run.agent_id is not None else False
         items.append(
             SpaceRunSummaryOut(
                 run_id=run.id,
                 thread_id=run.thread_id,
                 agent_id=run.agent_id,
-                agent_name=agent_names.get(run.agent_id, run.display_name or "智能体") if run.agent_id is not None else (run.display_name or "智能体"),
+                agent_name=(
+                    SYSTEM_DEFAULT_AGENT_NAME
+                    if is_leader
+                    else (agent_names.get(run.agent_id, run.display_name or "智能体") if run.agent_id is not None else (run.display_name or "智能体"))
+                ),
+                is_space_leader=is_leader,
                 triggered_by_user_id=trigger_uid,
                 triggered_by_name=trigger_name,
                 credential_mode=cred_mode,
@@ -375,7 +385,13 @@ async def list_space_runs(
     if active_only:
         conds.append(AgentRun.state.not_in(TERMINAL_STATES))
     if agent_id is not None:
-        conds.append(AgentRun.agent_id == agent_id)
+        is_leader_query = agent_id == 0 or bool(
+            await db.scalar(select(AgentConfig.is_system_default).where(AgentConfig.id == agent_id))
+        )
+        if is_leader_query:
+            conds.append(AgentRun.agent_id.in_(select(AgentConfig.id).where(AgentConfig.is_system_default.is_(True))))
+        else:
+            conds.append(AgentRun.agent_id == agent_id)
     rows = list((await db.scalars(select(AgentRun).where(*conds).order_by(AgentRun.create_time.desc(), AgentRun.id.desc()).limit(limit))).all())
     items = await _serialize_space_runs(db, space_id, rows, actor_id)
     items.sort(key=_run_priority_key)
@@ -472,9 +488,17 @@ async def post_space_message(
         )
         has_private_input_file = priv_hit is not None
 
-    # 构造结构化 mentions（人 + 群内 Agent）：以结构化 ID 为主，同时仅对人类发消息兜底合并正文精确 @名称（避免前端附件上传竞态清空 mention_agent_ids）
+    # 构造结构化 mentions（人 + 群内 Agent + 内置跟随发起人权限的 Leader Agent）
     effective_user_ids: list[int] = list(body.mention_user_ids)
     effective_agent_ids: list[int] = list(body.mention_agent_ids)
+    actor_leader: AgentConfig | None = None
+
+    async def _get_actor_leader() -> AgentConfig:
+        nonlocal actor_leader
+        if actor_leader is None:
+            actor_leader = await ensure_user_default_agent(db, actor.id)
+        return actor_leader
+
     if "@" in body.content:
         space_agent_rows = (
             await db.execute(
@@ -487,6 +511,7 @@ async def post_space_message(
                     CollabSpaceAgent.is_deleted == 0,
                     AgentConfig.is_deleted == 0,
                     AgentConfig.enabled.is_(True),
+                    AgentConfig.is_system_default.is_(False),
                 )
             )
         ).all()
@@ -494,6 +519,12 @@ async def post_space_message(
             token = f"@{str(aname or '').strip()}"
             if len(token) > 1 and token in body.content and int(aid) not in effective_agent_ids and len(effective_agent_ids) < 8:
                 effective_agent_ids.append(int(aid))
+
+        leader_candidate = await _get_actor_leader()
+        leader_tokens = {f"@{SYSTEM_DEFAULT_AGENT_NAME}", f"@{leader_candidate.name.strip()}"}
+        if any(tok and len(tok) > 1 and tok in body.content for tok in leader_tokens):
+            if leader_candidate.id not in effective_agent_ids and len(effective_agent_ids) < 8:
+                effective_agent_ids.append(leader_candidate.id)
 
         space_member_rows = (
             await db.execute(
@@ -530,19 +561,49 @@ async def post_space_message(
             if uid in user_map:
                 mentions.append({"type": "user", "id": uid, "name": user_map[uid]})
 
-    # 校验 @ 的群内 Agent 及凭据委托人有效态
-    targets: list[tuple[CollabSpaceAgent, AgentConfig, ModelCatalog, set[str]]] = []
+    @dataclass(frozen=True)
+    class _SpaceTargetSpec:
+        credential_mode: str
+        delegated_by_user_id: int | None
+        access_tier: str
+        workspace_mode: str
+        is_space_leader: bool
+
+    # 校验 @ 的群内 Agent 及凭据委托人有效态（任意 Leader Agent 引用均动态映射为发起人本人的 Leader Agent）
+    targets: list[tuple[_SpaceTargetSpec, AgentConfig, ModelCatalog, set[str]]] = []
     if effective_agent_ids:
+        mentioned_configs = {
+            ag.id: ag
+            for ag in (
+                await db.scalars(
+                    select(AgentConfig).where(AgentConfig.id.in_(effective_agent_ids), AgentConfig.is_deleted == 0)
+                )
+            ).all()
+        }
+        normalized_ids: list[int] = []
+        leader_added = False
+        for aid in effective_agent_ids:
+            cfg = mentioned_configs.get(aid)
+            if cfg is not None and cfg.is_system_default:
+                if not leader_added:
+                    mine = await _get_actor_leader()
+                    normalized_ids.append(mine.id)
+                    mentioned_configs[mine.id] = mine
+                    leader_added = True
+            elif aid not in normalized_ids:
+                normalized_ids.append(aid)
+
         rows = (
             await db.execute(
                 select(CollabSpaceAgent, AgentConfig)
                 .join(AgentConfig, AgentConfig.id == CollabSpaceAgent.agent_id)
                 .where(
                     CollabSpaceAgent.space_id == space_id,
-                    CollabSpaceAgent.agent_id.in_(effective_agent_ids),
+                    CollabSpaceAgent.agent_id.in_(normalized_ids),
                     CollabSpaceAgent.removed_at.is_(None),
                     CollabSpaceAgent.is_deleted == 0,
                     AgentConfig.is_deleted == 0,
+                    AgentConfig.is_system_default.is_(False),
                 )
             )
         ).all()
@@ -558,16 +619,34 @@ async def post_space_message(
                 )
             ).all()
         )
-        for aid in effective_agent_ids:
-            pair = by_aid.get(aid)
-            if pair is None:
-                raise CustomException(status_code=404, custom_code=10002, detail=f"智能体 #{aid} 未加入当前协作空间")
-            sa, ag = pair
-            if not sa.enabled or not ag.enabled:
-                raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{ag.name}」在当前空间已停用")
-            if sa.credential_mode == SpaceCredentialMode.SHARED_DELEGATED.value:
-                if sa.delegated_by_user_id is None or sa.delegated_by_user_id not in active_member_ids:
-                    raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{ag.name}」的凭据委托人已离开空间，请重新授权")
+        for aid in normalized_ids:
+            cfg = mentioned_configs.get(aid)
+            if cfg is not None and cfg.is_system_default and cfg.owner_id == actor.id:
+                ag = cfg
+                spec = _SpaceTargetSpec(
+                    credential_mode=SpaceCredentialMode.TRIGGER_USER.value,
+                    delegated_by_user_id=None,
+                    access_tier=SpaceAgentAccessTier.CONTROLLED_WRITE.value,
+                    workspace_mode="isolated",
+                    is_space_leader=True,
+                )
+            else:
+                pair = by_aid.get(aid)
+                if pair is None:
+                    raise CustomException(status_code=404, custom_code=10002, detail=f"智能体 #{aid} 未加入当前协作空间")
+                sa, ag = pair
+                if not sa.enabled or not ag.enabled:
+                    raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{ag.name}」在当前空间已停用")
+                if sa.credential_mode == SpaceCredentialMode.SHARED_DELEGATED.value:
+                    if sa.delegated_by_user_id is None or sa.delegated_by_user_id not in active_member_ids:
+                        raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{ag.name}」的凭据委托人已离开空间，请重新授权")
+                spec = _SpaceTargetSpec(
+                    credential_mode=sa.credential_mode,
+                    delegated_by_user_id=sa.delegated_by_user_id,
+                    access_tier=sa.access_tier,
+                    workspace_mode=sa.workspace_mode,
+                    is_space_leader=False,
+                )
             model = await _resolve_space_agent_model(db, space, ag)
             supports_vis = ModelCapability.VISION in effective_capabilities(model)
             agent_context_ids: set[str] = set()
@@ -595,8 +674,8 @@ async def post_space_message(
                     raise CustomException(status_code=413, custom_code=10005, detail=str(exc)) from None
                 except ArtifactError as exc:
                     raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
-            mentions.append({"type": "agent", "id": ag.id, "name": ag.name})
-            targets.append((sa, ag, model, agent_context_ids))
+            mentions.append({"type": "agent", "id": ag.id, "name": SYSTEM_DEFAULT_AGENT_NAME if spec.is_space_leader else ag.name})
+            targets.append((spec, ag, model, agent_context_ids))
 
     msg_seq = await allocate_space_seq(db, space_id, 1)
     user_msg = CollabMessage(
@@ -631,15 +710,28 @@ async def post_space_message(
             message_seq=msg_seq,
         )
 
+    replied_agent_is_leader = False
+    if replied_msg is not None and replied_msg.sender_type == SpaceSenderType.AGENT.value and replied_msg.sender_agent_id is not None:
+        replied_agent_is_leader = bool(
+            await db.scalar(select(AgentConfig.is_system_default).where(AgentConfig.id == replied_msg.sender_agent_id))
+        )
+
     spawned_runs: list[AgentRun] = []
     active_run_settings = run_settings or RunRuntimeSettings()
     primary_threads = await resolve_primary_space_agent_threads_map(db, space_id, [ag.id for _sa, ag, _m, _cids in targets])
     for sa, ag, model, agent_context_ids in targets:
         # 公开协作默认归入 (space_id, agent_id) 常驻主线程并支持忙时 FIFO 排队串行执行；私密执行则严格隔离为独立私密线程
-        inherited_private = bool(
+        replied_same_agent = bool(
             replied_msg is not None
             and replied_msg.sender_type == SpaceSenderType.AGENT.value
-            and replied_msg.sender_agent_id == ag.id
+            and (
+                replied_msg.sender_agent_id == ag.id
+                or (sa.is_space_leader and replied_agent_is_leader)
+            )
+        )
+        inherited_private = bool(
+            replied_same_agent
+            and replied_msg is not None
             and replied_msg.visibility == SpaceVisibility.PRIVATE_TO_TRIGGER.value
         )
         initial_vis = (
@@ -655,8 +747,7 @@ async def post_space_message(
             use_thread_queue = False
             if (
                 replied_msg is not None
-                and replied_msg.sender_type == SpaceSenderType.AGENT.value
-                and replied_msg.sender_agent_id == ag.id
+                and replied_same_agent
                 and replied_msg.thread_id
                 and replied_msg.visibility == SpaceVisibility.PRIVATE_TO_TRIGGER.value
                 and replied_msg.visible_to_user_id == actor.id
@@ -714,7 +805,8 @@ async def post_space_message(
             read_only_only=(sa.access_tier == SpaceAgentAccessTier.READ_ONLY.value),
         )
         if (
-            sa.credential_mode == SpaceCredentialMode.TRIGGER_USER.value
+            not sa.is_space_leader
+            and sa.credential_mode == SpaceCredentialMode.TRIGGER_USER.value
             and run.space_visibility != SpaceVisibility.PRIVATE_TO_TRIGGER.value
             and await has_non_public_shared_run_mcp_connection(db, run.id)
         ):

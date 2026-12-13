@@ -16,6 +16,7 @@ from app.core.enums.space import (
     SpaceAgentAccessTier,
     SpaceCredentialMode,
     SpaceFileSource,
+    SpaceMemberRole,
     SpaceSenderType,
     SpaceVisibility,
 )
@@ -34,6 +35,7 @@ from app.services.artifacts.access import (
 )
 from app.services.artifacts.store import list_ready_deliverables_by_runs
 from app.services.automations.dispatcher import register_space_automation_launcher, register_space_automation_observer
+from app.services.automations.service import register_space_automation_context_provider
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
 from app.services.mcp.tool_source import register_mcp_call_listener
 from app.services.runs.hooks import (
@@ -198,6 +200,9 @@ async def _space_run_execution_policy(db: AsyncSession, run: AgentRun) -> bool |
         agent = await db.get(AgentConfig, run.agent_id)
         if agent is None or agent.is_deleted != 0 or not agent.enabled:
             return False
+        if agent.is_system_default:
+            trigger_uid = run.triggered_by_user_id or run.owner_id
+            return agent.owner_id == trigger_uid
         sa = await db.scalar(
             select(CollabSpaceAgent).where(
                 CollabSpaceAgent.space_id == run.space_id,
@@ -230,6 +235,12 @@ async def _space_run_claim_guard(db: AsyncSession, run: AgentRun) -> None:
     if space is None or space.archived:
         raise RunConflictError("协作空间已解散或已归档")
     if run.agent_id is not None:
+        agent = await db.get(AgentConfig, run.agent_id)
+        if agent is not None and agent.is_deleted == 0 and agent.enabled and agent.is_system_default:
+            trigger_uid = run.triggered_by_user_id or run.owner_id
+            if agent.owner_id != trigger_uid:
+                raise RunConflictError("默认 Leader Agent 仅允许发起人本人权限执行")
+            return
         sa = await db.scalar(
             select(CollabSpaceAgent).where(
                 CollabSpaceAgent.space_id == run.space_id,
@@ -704,7 +715,10 @@ async def _space_mcp_call_listener(sessions: Any, run: AgentRun, connection: Any
                 CollabSpaceAgent.is_deleted == 0,
             )
         )
-        if sa is not None and sa.credential_mode == SpaceCredentialMode.TRIGGER_USER.value:
+        is_leader = False
+        if sa is None and run.agent_id is not None:
+            is_leader = bool(await db.scalar(select(AgentConfig.is_system_default).where(AgentConfig.id == run.agent_id)))
+        if (sa is not None and sa.credential_mode == SpaceCredentialMode.TRIGGER_USER.value) or is_leader:
             await db.execute(
                 update(AgentRun)
                 .where(AgentRun.id == run.id)
@@ -729,6 +743,7 @@ async def _space_delegation_roster_provider(db: AsyncSession, parent: AgentRun) 
                 CollabSpaceAgent.is_deleted == 0,
                 AgentConfig.is_deleted == 0,
                 AgentConfig.enabled.is_(True),
+                AgentConfig.is_system_default.is_(False),
             )
             .order_by(AgentConfig.name, AgentConfig.id)
         )
@@ -760,12 +775,16 @@ async def _space_delegation_target_resolver(db: AsyncSession, parent: AgentRun, 
     if parent.space_id is None:
         return None
     sa = await db.scalar(
-        select(CollabSpaceAgent).where(
+        select(CollabSpaceAgent)
+        .join(AgentConfig, AgentConfig.id == CollabSpaceAgent.agent_id)
+        .where(
             CollabSpaceAgent.space_id == parent.space_id,
             CollabSpaceAgent.agent_id == target_agent_id,
             CollabSpaceAgent.removed_at.is_(None),
             CollabSpaceAgent.enabled.is_(True),
             CollabSpaceAgent.is_deleted == 0,
+            AgentConfig.is_deleted == 0,
+            AgentConfig.is_system_default.is_(False),
         )
     )
     if sa is None:
@@ -797,6 +816,57 @@ async def _space_run_artifact_access_provider(db: AsyncSession, run: AgentRun, a
     return bool(decision.can_read)
 
 
+async def _space_automation_context_lookup(
+    db: AsyncSession,
+    space_ids: Any,
+    actor_id: int | None,
+) -> dict[str, tuple[str, bool]]:
+    ids = sorted({str(sid) for sid in space_ids if sid})
+    if not ids:
+        return {}
+    spaces = {
+        str(sid): str(title)
+        for sid, title in (
+            await db.execute(select(CollabSpace.id, CollabSpace.title).where(CollabSpace.id.in_(ids), CollabSpace.is_deleted == 0))
+        ).all()
+    }
+    admin_spaces: set[str] = set()
+    if actor_id is not None:
+        admin_spaces = {
+            str(sid)
+            for sid in (
+                await db.scalars(
+                    select(CollabSpaceMember.space_id).where(
+                        CollabSpaceMember.space_id.in_(ids),
+                        CollabSpaceMember.user_id == actor_id,
+                        CollabSpaceMember.role.in_((SpaceMemberRole.OWNER.value, SpaceMemberRole.ADMIN.value)),
+                        CollabSpaceMember.removed_at.is_(None),
+                        CollabSpaceMember.is_deleted == 0,
+                    )
+                )
+            ).all()
+        }
+    return {sid: (title, sid in admin_spaces) for sid, title in spaces.items()}
+
+
+async def _space_member_ids_lookup(db: AsyncSession, actor_id: int) -> list[str]:
+    return [
+        str(sid)
+        for sid in (
+            await db.scalars(
+                select(CollabSpaceMember.space_id)
+                .join(CollabSpace, CollabSpace.id == CollabSpaceMember.space_id)
+                .where(
+                    CollabSpace.is_deleted == 0,
+                    CollabSpaceMember.user_id == actor_id,
+                    CollabSpaceMember.removed_at.is_(None),
+                    CollabSpaceMember.is_deleted == 0,
+                )
+            )
+        ).all()
+    ]
+
+
 def register_space_plugins(*, redis_enabled: bool = False) -> None:
     """幂等注册协作空间域全部解耦扩展钩子（API 与 Worker 对称调用）。"""
     global _space_redis_enabled
@@ -823,3 +893,7 @@ def register_space_plugins(*, redis_enabled: bool = False) -> None:
     register_agent_deleted_listener(SPACE_PLUGIN_NAME, _on_agent_deleted)
     register_space_automation_launcher(launch_space_automation_run)
     register_space_automation_observer(SPACE_PLUGIN_NAME, make_space_automation_observer(redis_enabled=_space_redis_enabled))
+    register_space_automation_context_provider(
+        context_lookup=_space_automation_context_lookup,
+        member_ids_lookup=_space_member_ids_lookup,
+    )

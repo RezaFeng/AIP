@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Agent 自动化（Automations）请求与响应契约 Schema。"""
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -106,7 +106,24 @@ class AutomationOut(BaseModel):
 
     id: str = Field(description="自动化规则 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     owner_id: int = Field(description="所属用户 ID", examples=[1])
+    owner_name: str | None = Field(default=None, description="任务创建人展示名称", examples=["张三"])
+    scope: Literal["personal", "space"] = Field(
+        default="personal",
+        description="自动化归属域：personal 个人任务，space 协作群任务",
+        examples=["personal", "space"],
+    )
     space_id: str | None = Field(default=None, description="关联协作空间 ID；空值表示个人自动化规则", examples=[None, "550e8400-e29b-41d4-a716-446655440000"])
+    space_title: str | None = Field(default=None, description="所属协作空间名称（仅协作群任务有值）", examples=["迎峰度冬保电协同群", None])
+    can_manage: bool = Field(
+        default=True,
+        description="当前用户是否有权编辑、启停、试跑、停止运行或删除该任务",
+        examples=[True, False],
+    )
+    active_run_id: str | None = Field(
+        default=None,
+        description="当前正在运行或待审批的关联根运行 ID（无在途运行时为空）",
+        examples=["550e8400-e29b-41d4-a716-446655440000", None],
+    )
     name: str = Field(description="自动化名称", examples=["每日竞品简报"])
     description: str | None = Field(default=None, description="自动化补充说明", examples=["每天上午汇总行业动态"])
     prompt: str = Field(description="执行指令原文", examples=["汇总过去 24 小时重要更新"])

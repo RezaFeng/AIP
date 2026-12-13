@@ -85,7 +85,7 @@ def upgrade() -> None:
     op.create_index(
         "uq_yp_agent_config_system_default",
         "yp_agent_config",
-        ["is_system_default"],
+        ["owner_id", "is_system_default"],
         unique=True,
         sqlite_where=sa.text("is_system_default = 1 AND is_deleted = 0"),
         postgresql_where=sa.text("is_system_default IS TRUE AND is_deleted = 0"),

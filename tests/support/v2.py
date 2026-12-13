@@ -196,8 +196,9 @@ async def v2_test_env(
                 await result
 
     if seed_default_agent:
-        async with sessions() as db:
-            await ensure_system_default_agent(db, fallback_owner_id=1)
+        async with sessions.begin() as db:
+            for spec in users:
+                await ensure_system_default_agent(db, owner_id=spec.id)
 
     async def override_db():
         async with sessions() as db:

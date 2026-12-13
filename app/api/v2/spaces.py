@@ -46,6 +46,7 @@ from app.schemas.space import (
     SpaceUpdateIn,
 )
 from app.services.spaces.automations import (
+    cancel_space_automation_run,
     create_space_automation,
     delete_space_automation,
     get_space_automation,
@@ -535,6 +536,25 @@ async def delete_space_automation_route(
         redis_enabled=get_config().REDIS_ENABLED,
     )
     return Response(status_code=204)
+
+
+@router.post("/{space_id}/automations/{automation_id}/cancel-run", response_model=AutomationOut, summary="停止协作空间自动任务当前在途运行")
+async def cancel_space_automation_run_route(
+    space_id: str,
+    automation_id: str,
+    response: Response,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> AutomationOut:
+    out = await cancel_space_automation_run(
+        db,
+        space_id,
+        automation_id,
+        actor.id,
+        redis_enabled=get_config().REDIS_ENABLED,
+    )
+    set_etag(response, out.version)
+    return out
 
 
 @router.post("/{space_id}/automations/{automation_id}/trigger", response_model=AutomationDispatchOut, status_code=201, summary="手动立即试跑协作空间自动任务")

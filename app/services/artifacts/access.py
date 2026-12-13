@@ -73,7 +73,7 @@ async def _can_read_run_agent(db: AsyncSession, agent_id: int | None, actor_id: 
     agent = await db.get(AgentConfig, agent_id)
     return agent is not None and (
         agent.owner_id == actor_id
-        or (agent.is_deleted == 0 and (agent.is_system_default or agent.visibility == Visibility.PUBLIC.value))
+        or (agent.is_deleted == 0 and agent.visibility == Visibility.PUBLIC.value)
     )
 
 

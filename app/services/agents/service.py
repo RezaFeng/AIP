@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
-from app.core.enums.common import UserRole, Visibility
+from app.core.enums.common import Visibility
 from app.core.enums.model import ModelCapability, ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
 from app.models.agent import AgentConfig
@@ -56,7 +56,7 @@ SYSTEM_DEFAULT_AGENT_PERSONA_PROMPT = (
     "仅在用户显式 @ 指定、任务强命中专职智能体职责或确有必要隔离上下文时再协作调度子代理。"
 )
 
-_SYSTEM_DEFAULT_ID_CACHE: dict[int, int] = {}
+_SYSTEM_DEFAULT_ID_CACHE: dict[tuple[int, int], int] = {}
 AgentDeletedListener = Callable[[AsyncSession, int], Awaitable[None]]
 _AGENT_DELETED_LISTENERS: dict[str, AgentDeletedListener] = {}
 
@@ -136,13 +136,13 @@ def render_agent_prompt(
 
 
 async def can_invoke_agent(db: AsyncSession, agent_id: int, user_id: int) -> bool:
-    """检查用户是否可发起调用：必须未删除且启用，且为所有者、公开智能体或系统默认主控。"""
+    """检查用户是否可发起调用：必须未删除且启用，且为所有者或全员公开专职智能体（各人 Leader Agent 严格私有）。"""
     agent = await db.get(AgentConfig, agent_id)
     return (
         agent is not None
         and agent.is_deleted == 0
         and bool(agent.enabled)
-        and (agent.is_system_default or agent.owner_id == user_id or agent.visibility == Visibility.PUBLIC.value)
+        and (agent.owner_id == user_id or agent.visibility == Visibility.PUBLIC.value)
     )
 
 
@@ -151,7 +151,7 @@ async def can_read_agent_history(db: AsyncSession, agent_id: int, user_id: int) 
     agent = await db.get(AgentConfig, agent_id)
     return agent is not None and (
         agent.owner_id == user_id
-        or (agent.is_deleted == 0 and (agent.is_system_default or agent.visibility == Visibility.PUBLIC.value))
+        or (agent.is_deleted == 0 and agent.visibility == Visibility.PUBLIC.value)
     )
 
 
@@ -162,12 +162,11 @@ async def can_edit_agent(
     *,
     is_admin: bool = False,
 ) -> bool:
-    """检查用户是否可编辑智能体配置：系统默认主控仅管理员可编辑；专职智能体仅所有者可编辑。"""
+    """检查用户是否可编辑智能体配置：所有智能体（含个人专属 Leader Agent）均仅所有者可编辑。"""
+    del is_admin
     agent = await db.get(AgentConfig, agent_id)
     if agent is None or agent.is_deleted != 0:
         return False
-    if agent.is_system_default:
-        return is_admin
     return agent.owner_id == user_id
 
 
@@ -177,7 +176,6 @@ def accessible_agent_filter(user_id: int):
         AgentConfig.is_deleted == 0,
         AgentConfig.enabled.is_(True),
         or_(
-            AgentConfig.is_system_default.is_(True),
             AgentConfig.owner_id == user_id,
             AgentConfig.visibility == Visibility.PUBLIC.value,
         ),
@@ -298,46 +296,55 @@ async def _validate_auxiliary_models(
             await require_available_text_model(db, fallback_id, max_output_tokens, thinking_mode)
 
 
-async def ensure_system_default_agent(db: AsyncSession, *, fallback_owner_id: int = 0) -> AgentConfig:
-    """幂等读取或初始化全局唯一的平台默认主控智能体（热路径走进程内 ID 缓存 + PK 查询）。"""
+async def ensure_system_default_agent(
+    db: AsyncSession,
+    *,
+    owner_id: int | None = None,
+    fallback_owner_id: int = 0,
+) -> AgentConfig:
+    """幂等读取或初始化指定用户专属的个人默认主控智能体（热路径走进程内 (bind, owner_id) 缓存 + PK 查询）。"""
+    target_owner = int(owner_id) if owner_id is not None else int(fallback_owner_id)
+    if target_owner <= 0:
+        active_user_ids = list(
+            (await db.scalars(select(Admin.id).where(Admin.is_deleted == 0, Admin.status == 1).order_by(Admin.id.asc()))).all()
+        )
+        if active_user_ids:
+            first_agent: AgentConfig | None = None
+            for uid in active_user_ids:
+                ensured = await ensure_system_default_agent(db, owner_id=int(uid))
+                if first_agent is None:
+                    first_agent = ensured
+            assert first_agent is not None
+            return first_agent
+        target_owner = 0
+
     bind_key = id(db.bind) if db.bind is not None else id(db)
-    cached_id = _SYSTEM_DEFAULT_ID_CACHE.get(bind_key)
+    cache_key = (bind_key, target_owner)
+    cached_id = _SYSTEM_DEFAULT_ID_CACHE.get(cache_key)
     if cached_id is not None:
         cached = await db.get(AgentConfig, cached_id)
-        if cached is not None and cached.is_system_default and cached.is_deleted == 0:
-            if cached.owner_id == 0 and fallback_owner_id > 0:
-                cached.owner_id = int(fallback_owner_id)
-                await db.flush()
+        if cached is not None and cached.owner_id == target_owner and cached.is_system_default and cached.is_deleted == 0:
             return cached
-        _SYSTEM_DEFAULT_ID_CACHE.pop(bind_key, None)
+        _SYSTEM_DEFAULT_ID_CACHE.pop(cache_key, None)
 
     existing = await db.scalar(
         select(AgentConfig)
-        .where(AgentConfig.is_system_default.is_(True), AgentConfig.is_deleted == 0)
+        .where(
+            AgentConfig.owner_id == target_owner,
+            AgentConfig.is_system_default.is_(True),
+            AgentConfig.is_deleted == 0,
+        )
         .order_by(AgentConfig.id.asc())
         .limit(1)
     )
     if existing is not None:
-        if existing.owner_id == 0 and fallback_owner_id > 0:
-            existing.owner_id = int(fallback_owner_id)
-            await db.flush()
-        _SYSTEM_DEFAULT_ID_CACHE[bind_key] = existing.id
+        _SYSTEM_DEFAULT_ID_CACHE[cache_key] = existing.id
         return existing
-
-    owner_id = await db.scalar(
-        select(Admin.id)
-        .where(Admin.role == UserRole.ADMIN, Admin.is_deleted == 0)
-        .order_by(Admin.id.asc())
-        .limit(1)
-    )
-    if owner_id is None:
-        owner_id = await db.scalar(select(Admin.id).where(Admin.is_deleted == 0).order_by(Admin.id.asc()).limit(1))
-    resolved_owner = int(owner_id) if owner_id is not None else int(fallback_owner_id)
 
     try:
         async with db.begin_nested():
             agent = AgentConfig(
-                owner_id=resolved_owner,
+                owner_id=target_owner,
                 name=SYSTEM_DEFAULT_AGENT_NAME,
                 description=SYSTEM_DEFAULT_AGENT_DESCRIPTION,
                 icon="sparkles",
@@ -354,6 +361,7 @@ async def ensure_system_default_agent(db: AsyncSession, *, fallback_owner_id: in
                 model_timeout_seconds=None,
                 tool_timeout_seconds=60,
                 enabled=True,
+                visibility=Visibility.PRIVATE.value,
                 is_system_default=True,
                 builtin_capabilities=[
                     BuiltinCapability.CODE_EXECUTION.value,
@@ -367,33 +375,47 @@ async def ensure_system_default_agent(db: AsyncSession, *, fallback_owner_id: in
             )
             db.add(agent)
             await db.flush()
-            _SYSTEM_DEFAULT_ID_CACHE[bind_key] = agent.id
+            _SYSTEM_DEFAULT_ID_CACHE[cache_key] = agent.id
             return agent
     except IntegrityError:
         existing = await db.scalar(
             select(AgentConfig)
-            .where(AgentConfig.is_system_default.is_(True), AgentConfig.is_deleted == 0)
+            .where(
+                AgentConfig.owner_id == target_owner,
+                AgentConfig.is_system_default.is_(True),
+                AgentConfig.is_deleted == 0,
+            )
             .order_by(AgentConfig.id.asc())
             .limit(1)
         )
         if existing is not None:
-            _SYSTEM_DEFAULT_ID_CACHE[bind_key] = existing.id
+            _SYSTEM_DEFAULT_ID_CACHE[cache_key] = existing.id
             return existing
         raise
 
 
+async def ensure_user_default_agent(db: AsyncSession, user_id: int) -> AgentConfig:
+    """读取或懒初始化指定用户专属的私有 Leader Agent。"""
+    return await ensure_system_default_agent(db, owner_id=user_id)
+
+
 async def get_default_agent_summary(db: AsyncSession, actor: Admin) -> DefaultAgentSummaryOut:
-    """只读返回平台默认主控智能体摘要（管理员附带完整配置）；绝不在 GET 路径写库。"""
+    """返回当前用户专属 Leader Agent 的摘要与完整配置（每人均可编辑自己的 Leader Agent）。"""
     agent = await db.scalar(
         select(AgentConfig)
-        .where(AgentConfig.is_system_default.is_(True), AgentConfig.is_deleted == 0)
+        .where(
+            AgentConfig.owner_id == actor.id,
+            AgentConfig.is_system_default.is_(True),
+            AgentConfig.is_deleted == 0,
+        )
         .order_by(AgentConfig.id.asc())
         .limit(1)
     )
     if agent is None:
-        raise CustomException(status_code=503, error_code="DEFAULT_AGENT_UNINITIALIZED", detail="系统默认主控智能体尚未初始化")
-    is_admin = actor.role == UserRole.ADMIN
-    full_config = AgentOut.model_validate(await serialize_agent(db, agent)) if is_admin else None
+        agent = await ensure_user_default_agent(db, actor.id)
+        await db.commit()
+        await db.refresh(agent)
+    full_config = AgentOut.model_validate(await serialize_agent(db, agent))
     return DefaultAgentSummaryOut(
         id=agent.id,
         name=agent.name,
@@ -402,7 +424,7 @@ async def get_default_agent_summary(db: AsyncSession, actor: Admin) -> DefaultAg
         default_model_id=agent.default_model_id,
         is_system_default=True,
         enabled=agent.enabled,
-        can_edit=is_admin,
+        can_edit=True,
         version=agent.version,
         config=full_config,
     )
@@ -415,35 +437,35 @@ async def update_default_agent_config(
     *,
     expected_version: int,
 ) -> dict[str, Any]:
-    """由管理员更新平台默认主控智能体配置。"""
+    """更新当前用户专属 Leader Agent 配置。"""
     agent = await db.scalar(
         select(AgentConfig)
-        .where(AgentConfig.is_system_default.is_(True), AgentConfig.is_deleted == 0)
+        .where(
+            AgentConfig.owner_id == actor_id,
+            AgentConfig.is_system_default.is_(True),
+            AgentConfig.is_deleted == 0,
+        )
         .order_by(AgentConfig.id.asc())
         .limit(1)
     )
     if agent is None:
-        raise CustomException(status_code=503, error_code="DEFAULT_AGENT_UNINITIALIZED", detail="系统默认主控智能体尚未初始化")
+        agent = await ensure_user_default_agent(db, actor_id)
+        await db.commit()
+        await db.refresh(agent)
     return await update_agent_config(
         db,
         agent.id,
         actor_id,
         body,
         expected_version=expected_version,
-        is_admin=True,
     )
 
 
 async def get_owned_agent(db: AsyncSession, agent_id: int, owner_id: int, *, is_admin: bool = False) -> AgentConfig:
-    """读取当前用户拥有完全所有权的 Agent；系统默认主控仅允许管理员管理。"""
+    """读取当前用户拥有完全所有权的 Agent（含其个人专属 Leader Agent）。"""
+    del is_admin
     agent = await db.scalar(select(AgentConfig).where(AgentConfig.id == agent_id, AgentConfig.is_deleted == 0))
-    if agent is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
-    if agent.is_system_default:
-        if not is_admin:
-            raise CustomException(status_code=403, custom_code=10003, detail="仅管理员可配置系统默认主控智能体")
-        return agent
-    if agent.owner_id != owner_id:
+    if agent is None or agent.owner_id != owner_id:
         raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
     return agent
 
@@ -502,10 +524,14 @@ async def list_owned_agents(
     if scope == "public":
         scope_cond = and_(AgentConfig.visibility == Visibility.PUBLIC.value, AgentConfig.enabled.is_(True))
     elif scope == "usable":
+        await ensure_user_default_agent(db, actor_id)
         scope_cond = or_(
             AgentConfig.owner_id == actor_id,
-            and_(AgentConfig.visibility == Visibility.PUBLIC.value, AgentConfig.enabled.is_(True)),
-            and_(AgentConfig.is_system_default.is_(True), AgentConfig.enabled.is_(True)),
+            and_(
+                AgentConfig.visibility == Visibility.PUBLIC.value,
+                AgentConfig.enabled.is_(True),
+                AgentConfig.is_system_default.is_(False),
+            ),
         )
     else:
         scope_cond = AgentConfig.owner_id == actor_id
@@ -635,9 +661,11 @@ async def update_agent_config(
 
     if agent.is_system_default:
         if changes.get("enabled") is False:
-            raise CustomException(status_code=400, custom_code=10006, detail="系统默认主控智能体不可停用")
+            raise CustomException(status_code=400, custom_code=10006, detail="个人默认主控智能体不可停用")
+        if changes.get("visibility") == Visibility.PUBLIC.value:
+            raise CustomException(status_code=400, custom_code=10006, detail="个人默认主控智能体不支持设为全员公开")
         if "builtin_capabilities" in changes and BuiltinCapability.SUBAGENT_DELEGATION.value not in changes["builtin_capabilities"]:
-            raise CustomException(status_code=400, custom_code=10006, detail="系统默认主控智能体必须保留子代理委派能力")
+            raise CustomException(status_code=400, custom_code=10006, detail="个人默认主控智能体必须保留子代理委派能力")
 
     resolved_model_id = changes["default_model_id"] if "default_model_id" in changes else agent.default_model_id
     resolved_max_tokens = changes.get("max_output_tokens", agent.max_output_tokens)
@@ -667,13 +695,10 @@ async def update_agent_config(
     if has_mutation:
         where_clauses = [
             AgentConfig.id == agent_id,
+            AgentConfig.owner_id == actor_id,
             AgentConfig.is_deleted == 0,
             AgentConfig.version == expected_version,
         ]
-        if agent.is_system_default:
-            where_clauses.append(AgentConfig.is_system_default.is_(True))
-        else:
-            where_clauses.append(AgentConfig.owner_id == actor_id)
 
         result = await db.execute(
             update(AgentConfig)

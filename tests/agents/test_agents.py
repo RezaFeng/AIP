@@ -82,15 +82,27 @@ async def test_agent_crud_bindings_health_and_isolation(tmp_path: Path):
         assert upgrade.status_code == 200, upgrade.text
         assert upgrade.json()["upgraded_skills"] == 0
 
-        # 平台默认助手：普通用户只读摘要，管理员可编辑
+        # 个人专属默认主控 Leader Agent：每人拥有独立私有实例且均可编辑，互不可见
         u_def = await client.get("/api/v2/platform/default-agent", headers=owner_h)
         assert u_def.status_code == 200
-        assert u_def.json()["can_edit"] is False
-        assert u_def.json()["config"] is None
+        assert u_def.json()["can_edit"] is True
+        assert u_def.json()["config"] is not None
 
         a_def = await client.get("/api/v2/platform/default-agent", headers=admin_h)
         assert a_def.status_code == 200
         assert a_def.json()["can_edit"] is True
+        assert a_def.json()["id"] != u_def.json()["id"]
+
+        # 普通用户可更新自己的 Leader Agent，不影响管理员的 Leader Agent
+        u_def_upd = await client.post(
+            "/api/v2/platform/default-agent/update",
+            headers={**owner_h, "If-Match": u_def.headers["etag"]},
+            json={"welcome_message": "普通用户的专属主控欢迎语"},
+        )
+        assert u_def_upd.status_code == 200, u_def_upd.text
+        assert u_def_upd.json()["welcome_message"] == "普通用户的专属主控欢迎语"
+
+        # 管理员更新自己的 Leader Agent
         a_def_upd = await client.post(
             "/api/v2/platform/default-agent/update",
             headers={**admin_h, "If-Match": a_def.headers["etag"]},
@@ -98,6 +110,16 @@ async def test_agent_crud_bindings_health_and_isolation(tmp_path: Path):
         )
         assert a_def_upd.status_code == 200
         assert a_def_upd.json()["welcome_message"] == "欢迎使用 Y-Point v2"
+
+        # 互不可访问或编辑对方的个人 Leader Agent
+        assert (await client.get(f"/api/v2/agents/{a_def.json()['id']}", headers=owner_h)).status_code == 404
+        assert (
+            await client.post(
+                f"/api/v2/agents/{a_def.json()['id']}/update",
+                headers={**owner_h, "If-Match": a_def_upd.headers["etag"]},
+                json={"welcome_message": "越权修改"},
+            )
+        ).status_code == 404
 
         # 软删除智能体（需 If-Match）
         deleted = await client.post(

@@ -43,6 +43,7 @@ from app.services.automations.dispatcher import (
     trigger_space_automation_manual,
 )
 from app.services.automations.service import (
+    cancel_space_automation_run_record,
     create_space_automation_record,
     delete_space_automation_record,
     get_space_automation_record,
@@ -62,21 +63,61 @@ from app.services.spaces.streaming import publish_space_event
 from app.services.tools.registry import snapshot_run_tools
 
 
-def _require_automation_manager(space: CollabSpace, member: CollabSpaceMember) -> None:
+def _require_automation_creator(space: CollabSpace, member: CollabSpaceMember) -> None:
     if space.automation_manage_policy == SpaceAutomationManagePolicy.ALL_MEMBERS.value:
         return
     if member.role not in (SpaceMemberRole.OWNER.value, SpaceMemberRole.ADMIN.value):
-        raise CustomException(status_code=403, error_code="FORBIDDEN", detail="当前空间仅允许群主或管理员管理自动任务")
+        raise CustomException(status_code=403, error_code="FORBIDDEN", detail="当前空间仅允许群主或管理员创建自动任务")
+
+
+def _require_space_automation_item_manager(
+    automation_owner_id: int,
+    actor_id: int,
+    member: CollabSpaceMember,
+) -> None:
+    """群自动任务细粒度治理：仅任务发起人、空间群主或空间管理员可编辑、启停、试跑、停止或删除。"""
+    if actor_id == automation_owner_id:
+        return
+    if member.role in (SpaceMemberRole.OWNER.value, SpaceMemberRole.ADMIN.value):
+        return
+    raise CustomException(
+        status_code=403,
+        error_code="FORBIDDEN",
+        detail="仅任务发起人、空间群主或管理员可修改或操作该群自动任务",
+    )
+
+
+async def _is_active_space_member(db: AsyncSession, space_id: str, user_id: int) -> bool:
+    hit = await db.scalar(
+        select(CollabSpaceMember.id).where(
+            CollabSpaceMember.space_id == space_id,
+            CollabSpaceMember.user_id == user_id,
+            CollabSpaceMember.removed_at.is_(None),
+            CollabSpaceMember.is_deleted == 0,
+        )
+    )
+    return hit is not None
 
 
 async def _validate_space_automation_agent(
     db: AsyncSession,
     space_id: str,
     agent_id: int | None,
+    *,
+    credential_owner_id: int,
 ) -> tuple[CollabSpaceAgent, AgentConfig]:
-    """校验空间自动任务绑定的智能体：必须已入驻启用且处于 shared_delegated 托管凭据模式。"""
+    """校验空间自动任务绑定的专职智能体：允许本群所有已启用的专职智能体（shared_delegated 或 trigger_user），禁止绑定内置 Leader Agent。"""
     if agent_id is None:
-        raise CustomException(status_code=422, error_code="AGENT_REQUIRED", detail="空间自动任务必须显式指定已入驻的智能体")
+        raise CustomException(status_code=422, error_code="AGENT_REQUIRED", detail="空间自动任务必须显式指定已入驻的专职智能体")
+    ag = await db.get(AgentConfig, agent_id)
+    if ag is None or ag.is_deleted != 0 or not ag.enabled:
+        raise CustomException(status_code=409, error_code="AGENT_DISABLED", detail="目标智能体已被停用或删除")
+    if ag.is_system_default:
+        raise CustomException(
+            status_code=409,
+            error_code="SPACE_AUTOMATION_LEADER_FORBIDDEN",
+            detail="群自动任务仅支持绑定本群已入驻的专职智能体，不支持绑定内置 Leader Agent",
+        )
     sa = await db.scalar(
         select(CollabSpaceAgent).where(
             CollabSpaceAgent.space_id == space_id,
@@ -87,29 +128,20 @@ async def _validate_space_automation_agent(
     )
     if sa is None or not sa.enabled:
         raise CustomException(status_code=409, error_code="SPACE_AGENT_UNAVAILABLE", detail="指定的智能体未入驻或已在当前空间停用")
-    if sa.credential_mode != SpaceCredentialMode.SHARED_DELEGATED.value or sa.delegated_by_user_id is None:
-        raise CustomException(
-            status_code=409,
-            error_code="SPACE_AUTOMATION_REQUIRES_SHARED_AGENT",
-            detail="空间自动任务仅支持绑定「共享托管凭据（shared_delegated）」模式的智能体，无法在无人值守时借用离线成员个人凭据",
-        )
-    delegator = await db.scalar(
-        select(CollabSpaceMember).where(
-            CollabSpaceMember.space_id == space_id,
-            CollabSpaceMember.user_id == sa.delegated_by_user_id,
-            CollabSpaceMember.removed_at.is_(None),
-            CollabSpaceMember.is_deleted == 0,
-        )
-    )
-    if delegator is None:
-        raise CustomException(
-            status_code=409,
-            error_code="SPACE_CREDENTIAL_DELEGATOR_MISSING",
-            detail="该智能体的共享凭据托管人已离开空间，请重新授权后再启用自动任务",
-        )
-    ag = await db.get(AgentConfig, agent_id)
-    if ag is None or ag.is_deleted != 0 or not ag.enabled:
-        raise CustomException(status_code=409, error_code="AGENT_DISABLED", detail="目标智能体已被停用或删除")
+    if sa.credential_mode == SpaceCredentialMode.SHARED_DELEGATED.value:
+        if sa.delegated_by_user_id is None or not await _is_active_space_member(db, space_id, sa.delegated_by_user_id):
+            raise CustomException(
+                status_code=409,
+                error_code="SPACE_CREDENTIAL_DELEGATOR_MISSING",
+                detail="该智能体的共享凭据托管人已离开空间，请重新授权后再启用自动任务",
+            )
+    else:
+        if not await _is_active_space_member(db, space_id, credential_owner_id):
+            raise CustomException(
+                status_code=409,
+                error_code="SPACE_AUTOMATION_OWNER_LEFT",
+                detail="该自动任务原发起人已离开协作空间，请由群主或管理员编辑接管后再启用",
+            )
     return sa, ag
 
 
@@ -124,8 +156,8 @@ async def create_space_automation(
     space, member = await get_active_space_and_member(db, space_id, actor.id)
     if space.archived:
         raise CustomException(status_code=409, error_code="SPACE_ARCHIVED", detail="协作空间已归档，无法创建自动任务")
-    _require_automation_manager(space, member)
-    await _validate_space_automation_agent(db, space_id, body.agent_id)
+    _require_automation_creator(space, member)
+    await _validate_space_automation_agent(db, space_id, body.agent_id, credential_owner_id=actor.id)
     return await create_space_automation_record(db, space_id, body, actor.id, settings=settings)
 
 
@@ -144,6 +176,7 @@ async def list_space_automations(
     return await list_space_automation_records(
         db,
         space_id,
+        actor_id=actor_id,
         state=state,
         trigger_type=trigger_type,
         search=search,
@@ -159,7 +192,7 @@ async def get_space_automation(
     actor_id: int,
 ) -> AutomationOut:
     await get_active_space_and_member(db, space_id, actor_id)
-    return await get_space_automation_record(db, space_id, automation_id)
+    return await get_space_automation_record(db, space_id, automation_id, actor_id=actor_id)
 
 
 async def update_space_automation(
@@ -175,10 +208,15 @@ async def update_space_automation(
     space, member = await get_active_space_and_member(db, space_id, actor_id)
     if space.archived:
         raise CustomException(status_code=409, error_code="SPACE_ARCHIVED", detail="协作空间已归档，无法修改自动任务")
-    _require_automation_manager(space, member)
+    current = await get_space_automation_record(db, space_id, automation_id, actor_id=actor_id)
+    _require_space_automation_item_manager(current.owner_id, actor_id, member)
+    owner_still_active = await _is_active_space_member(db, space_id, current.owner_id)
+    new_owner_id = actor_id if not owner_still_active else None
+    effective_owner = new_owner_id or current.owner_id
     changes = body.model_dump(exclude_unset=True)
-    if "agent_id" in changes:
-        await _validate_space_automation_agent(db, space_id, changes["agent_id"])
+    if "agent_id" in changes or new_owner_id is not None:
+        target_aid = changes["agent_id"] if "agent_id" in changes else current.agent_id
+        await _validate_space_automation_agent(db, space_id, target_aid, credential_owner_id=effective_owner)
     return await update_space_automation_record(
         db,
         space_id,
@@ -186,6 +224,7 @@ async def update_space_automation(
         body,
         actor_id,
         expected_version=expected_version,
+        new_owner_id=new_owner_id,
         settings=settings,
     )
 
@@ -198,8 +237,9 @@ async def pause_space_automation(
     *,
     expected_version: int,
 ) -> AutomationOut:
-    space, member = await get_active_space_and_member(db, space_id, actor_id)
-    _require_automation_manager(space, member)
+    _space, member = await get_active_space_and_member(db, space_id, actor_id)
+    current = await get_space_automation_record(db, space_id, automation_id, actor_id=actor_id)
+    _require_space_automation_item_manager(current.owner_id, actor_id, member)
     return await set_space_automation_state(
         db,
         space_id,
@@ -221,9 +261,12 @@ async def resume_space_automation(
     space, member = await get_active_space_and_member(db, space_id, actor_id)
     if space.archived:
         raise CustomException(status_code=409, error_code="SPACE_ARCHIVED", detail="协作空间已归档，无法启用自动任务")
-    _require_automation_manager(space, member)
-    current = await get_space_automation_record(db, space_id, automation_id)
-    await _validate_space_automation_agent(db, space_id, current.agent_id)
+    current = await get_space_automation_record(db, space_id, automation_id, actor_id=actor_id)
+    _require_space_automation_item_manager(current.owner_id, actor_id, member)
+    owner_still_active = await _is_active_space_member(db, space_id, current.owner_id)
+    new_owner_id = actor_id if not owner_still_active else None
+    effective_owner = new_owner_id or current.owner_id
+    await _validate_space_automation_agent(db, space_id, current.agent_id, credential_owner_id=effective_owner)
     return await set_space_automation_state(
         db,
         space_id,
@@ -231,6 +274,7 @@ async def resume_space_automation(
         actor_id,
         paused=False,
         expected_version=expected_version,
+        new_owner_id=new_owner_id,
     )
 
 
@@ -243,14 +287,35 @@ async def delete_space_automation(
     expected_version: int,
     redis_enabled: bool = False,
 ) -> None:
-    space, member = await get_active_space_and_member(db, space_id, actor_id)
-    _require_automation_manager(space, member)
+    _space, member = await get_active_space_and_member(db, space_id, actor_id)
+    current = await get_space_automation_record(db, space_id, automation_id, actor_id=actor_id)
+    _require_space_automation_item_manager(current.owner_id, actor_id, member)
     await delete_space_automation_record(
         db,
         space_id,
         automation_id,
         actor_id,
         expected_version=expected_version,
+        redis_enabled=redis_enabled,
+    )
+
+
+async def cancel_space_automation_run(
+    db: AsyncSession,
+    space_id: str,
+    automation_id: str,
+    actor_id: int,
+    *,
+    redis_enabled: bool = False,
+) -> AutomationOut:
+    _space, member = await get_active_space_and_member(db, space_id, actor_id)
+    current = await get_space_automation_record(db, space_id, automation_id, actor_id=actor_id)
+    _require_space_automation_item_manager(current.owner_id, actor_id, member)
+    return await cancel_space_automation_run_record(
+        db,
+        space_id,
+        automation_id,
+        actor_id,
         redis_enabled=redis_enabled,
     )
 
@@ -267,7 +332,8 @@ async def trigger_space_automation(
     space, member = await get_active_space_and_member(db, space_id, actor.id)
     if space.archived:
         raise CustomException(status_code=409, error_code="SPACE_ARCHIVED", detail="协作空间已归档，无法试跑自动任务")
-    _require_automation_manager(space, member)
+    current = await get_space_automation_record(db, space_id, automation_id, actor_id=actor.id)
+    _require_space_automation_item_manager(current.owner_id, actor.id, member)
     return await trigger_space_automation_manual(
         db,
         space_id,
@@ -300,8 +366,9 @@ async def revoke_space_standing_grants(
     expected_grants_version: int,
     tool_id: int | None = None,
 ) -> AutomationOut:
-    space, member = await get_active_space_and_member(db, space_id, actor_id)
-    _require_automation_manager(space, member)
+    _space, member = await get_active_space_and_member(db, space_id, actor_id)
+    current = await get_space_automation_record(db, space_id, automation_id, actor_id=actor_id)
+    _require_space_automation_item_manager(current.owner_id, actor_id, member)
     return await revoke_space_automation_standing_grants(
         db,
         space_id,
@@ -320,8 +387,9 @@ async def rotate_space_webhook_secret(
     *,
     expected_version: int,
 ) -> WebhookSecretRotateOut:
-    space, member = await get_active_space_and_member(db, space_id, actor_id)
-    _require_automation_manager(space, member)
+    _space, member = await get_active_space_and_member(db, space_id, actor_id)
+    current = await get_space_automation_record(db, space_id, automation_id, actor_id=actor_id)
+    _require_space_automation_item_manager(current.owner_id, actor_id, member)
     return await rotate_space_automation_webhook_secret(
         db,
         space_id,
@@ -342,12 +410,17 @@ async def launch_space_automation_run(
     request_key: str,
     settings: AppSettings,
 ) -> AgentRun:
-    """在协作空间上下文内创建无头自动任务标准 AgentRun（使用 shared_delegated 托管凭据）。"""
+    """在协作空间上下文内创建无头自动任务标准 AgentRun（shared_delegated 走委托人凭据，trigger_user 走任务发起人凭据）。"""
     space = await db.get(CollabSpace, spec.space_id)
     if space is None or space.is_deleted != 0 or space.archived:
         raise CustomException(status_code=409, error_code="SPACE_UNAVAILABLE", detail="协作空间不可用或已归档")
 
-    sa, ag = await _validate_space_automation_agent(db, spec.space_id, spec.agent_id)
+    sa, ag = await _validate_space_automation_agent(
+        db,
+        spec.space_id,
+        spec.agent_id,
+        credential_owner_id=spec.owner_id,
+    )
     model_id = spec.model_id or ag.default_model_id or space.default_model_id
     if model_id is not None:
         model = await require_available_text_model(
@@ -357,11 +430,16 @@ async def launch_space_automation_run(
             thinking_mode=ag.thinking_mode,
         )
     else:
-        model = await resolve_default_model(db, ModelDefaultSlot.CHAT, required_capability=ModelCapability.TEXT)
-        if model is None:
+        resolved = await resolve_default_model(db, ModelDefaultSlot.CHAT, required_capability=ModelCapability.TEXT)
+        if resolved is None:
             raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail="未配置可用默认模型")
+        model = resolved[0]
 
-    cred_actor_id = int(sa.delegated_by_user_id or spec.owner_id)
+    cred_actor_id = (
+        int(sa.delegated_by_user_id)
+        if sa.credential_mode == SpaceCredentialMode.SHARED_DELEGATED.value and sa.delegated_by_user_id is not None
+        else int(spec.owner_id)
+    )
     frozen_prompt = (
         render_agent_prompt(
             ag.system_prompt or "",

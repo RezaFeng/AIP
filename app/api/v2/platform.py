@@ -70,12 +70,12 @@ async def get_default_agent(
     return summary
 
 
-@router.post("/default-agent/update", response_model=AgentOut, summary="更新系统默认助手配置")
+@router.post("/default-agent/update", response_model=AgentOut, summary="更新个人默认助手配置")
 async def update_default_agent(
     body: AgentUpdateIn,
     response: Response,
     expected_version: int = Depends(require_if_match),
-    actor: Admin = Depends(require_admin_user),
+    actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> AgentOut:
     raw = await update_default_agent_config(db, actor.id, body, expected_version=expected_version)

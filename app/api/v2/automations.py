@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """自动化域薄路由：规则 CRUD、日程预览、启停、立即运行、Standing Grants、站内收件箱与 Inbound Webhook（v2）。"""
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -131,6 +133,11 @@ async def create_automation_route(
 
 @router.get("", response_model=AutomationPageOut, summary="分页查询当前用户的自动化规则列表")
 async def list_automations_route(
+    scope: Literal["personal", "space", "all"] = Query(
+        default="personal",
+        description="归属域筛选：personal 个人任务，space 我所在协作群任务，all 全部",
+    ),
+    space_id: str | None = Query(default=None, max_length=64, description="按指定协作空间 ID 筛选群任务"),
     state: AutomationState | None = Query(default=None, description="按状态筛选：active / paused / completed"),
     trigger_type: AutomationTriggerType | None = Query(default=None, description="按触发器类型筛选"),
     q: str | None = Query(default=None, max_length=128, description="按名称或指令关键词搜索"),
@@ -142,6 +149,8 @@ async def list_automations_route(
     return await list_automations(
         db,
         actor.id,
+        scope=scope,
+        space_id=space_id,
         state=state,
         trigger_type=trigger_type,
         search=q,
