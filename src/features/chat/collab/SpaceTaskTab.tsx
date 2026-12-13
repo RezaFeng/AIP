@@ -1,5 +1,13 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, ArrowUp, Bot, MessageSquarePlus, Paperclip, Square } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  ArrowUp,
+  Bot,
+  MessageSquarePlus,
+  Paperclip,
+  Square,
+} from 'lucide-react';
 import { useEffect, useMemo, useState, type KeyboardEvent } from 'react';
 import { toast } from 'sonner';
 import {
@@ -11,6 +19,7 @@ import {
 } from '@/api/chat';
 import type { SpaceMessage, SpaceRunSummary } from '@/api/spaces';
 import { EmptyState } from '@/components/EmptyState';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -18,6 +27,7 @@ import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { ApprovalCard } from '../ApprovalCard';
 import { FileChips } from '../FileChip';
+import { failureDisplay } from '../labels';
 import { Markdown } from '../Markdown';
 import {
   answerOf,
@@ -37,6 +47,7 @@ import {
   workspaceModeLabel,
 } from '../subagentStatus';
 import { resolveInterrupt, type ApprovalDecision } from '../submit';
+import { ThinkingIndicator } from '../ThinkingIndicator';
 import { useSpaceCache } from './queries';
 
 interface Props {
@@ -169,6 +180,14 @@ export function SpaceTaskTab({
   const canApprove =
     pendingInterrupt?.can_current_user_approve ?? runSummary?.can_current_user_approve ?? false;
   const approverLabel = canApprove ? '待你审批' : '仅指定审批人可确认';
+  const failureCode = run?.failure_code ?? runSummary?.failure_code ?? effectiveReply.failureCode;
+  const failure = failureDisplay(failureCode, effectiveReply.failureMessage);
+  const isFailed = state === 'failed' || state === 'timed_out';
+  const showThinking =
+    isRunning &&
+    !answerText &&
+    effectiveReply.steps.length === 0 &&
+    !isHumanInterrupt(state, interruptKind);
 
   const handleDecide = async (decision: ApprovalDecision) => {
     if (!approval) return;
@@ -284,7 +303,22 @@ export function SpaceTaskTab({
 
             <RunProcess reply={effectiveReply} />
 
+            {showThinking && <ThinkingIndicator />}
+
             {answerText && <Markdown content={answerText} streaming={isRunning} />}
+
+            {isFailed && (
+              <Alert
+                variant="destructive"
+                className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]"
+              >
+                <AlertCircle />
+                <AlertTitle>{failure.title}</AlertTitle>
+                {failure.detail && <AlertDescription>{failure.detail}</AlertDescription>}
+              </Alert>
+            )}
+
+            {state === 'cancelled' && <p className="text-xs text-muted-foreground">已停止生成</p>}
 
             {artifacts.length > 0 && <FileChips files={artifacts} />}
           </div>

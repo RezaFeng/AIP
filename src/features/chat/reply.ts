@@ -83,6 +83,7 @@ export interface SubagentReply {
   executionMode?: ExecutionMode;
   state: RunState;
   failureCode: string | null;
+  failureMessage?: string | null;
   interruptKind?: InterruptKind | null;
   answer: string;
   reasoning: string;
@@ -97,6 +98,7 @@ export interface Reply {
   runId: string;
   state: RunState;
   failureCode: string | null;
+  failureMessage?: string | null;
   interruptKind?: InterruptKind | null;
   steps: Step[];
   /** 作为回答展示的文本消息；其余文本消息属于过程中的说明。 */
@@ -782,6 +784,8 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
         steps: settleRunningCalls(next.steps, 'failed', event.timestamp),
         state: event.code && TIMEOUT_CODES.has(event.code) ? 'timed_out' : 'failed',
         failureCode: event.code ?? null,
+        failureMessage:
+          typeof event.message === 'string' && event.message.trim() ? event.message.trim() : null,
         interruptKind: null,
         approval: undefined,
       };

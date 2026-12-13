@@ -23,6 +23,7 @@ import type {
   SpaceRunSummary,
 } from '@/api/spaces';
 import { CopyActionButton } from '@/components/CopyActionButton';
+import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -210,7 +211,35 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
     );
   }
 
+  const rawPayload = msg.payload as Record<string, unknown> | null | undefined;
   if (msg.sender_type === 'system') {
+    if (rawPayload?.kind === 'run_failed') {
+      const failedRunId =
+        (typeof rawPayload.run_id === 'string' && rawPayload.run_id) || msg.run_id || undefined;
+      return (
+        <MessagePrimitive.Root data-space-seq={msg.seq} className="scroll-mt-6">
+          <Alert
+            variant="destructive"
+            className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]"
+          >
+            <CircleAlert />
+            <AlertTitle className="flex items-center justify-between gap-2 font-normal">
+              <span className="min-w-0 flex-1 leading-relaxed">{msg.content}</span>
+              {failedRunId && (
+                <button
+                  type="button"
+                  onClick={() => actions.onOpenTask(failedRunId, '失败任务', 'error')}
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 text-xs font-medium text-[var(--nw-error)] hover:underline"
+                >
+                  查看详情
+                  <ChevronRight className="size-3.5" />
+                </button>
+              )}
+            </AlertTitle>
+          </Alert>
+        </MessagePrimitive.Root>
+      );
+    }
     return (
       <MessagePrimitive.Root data-space-seq={msg.seq} className="flex scroll-mt-6 justify-center">
         <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/70 px-3 py-1 text-xs text-muted-foreground">
@@ -221,7 +250,6 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
     );
   }
 
-  const rawPayload = msg.payload as Record<string, unknown> | null | undefined;
   if (msg.sender_type === 'automation' && rawPayload?.kind === 'automation_dispatch') {
     return (
       <MessagePrimitive.Root data-space-seq={msg.seq} className="scroll-mt-6">

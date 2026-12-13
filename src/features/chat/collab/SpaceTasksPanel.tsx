@@ -1,4 +1,4 @@
-import { Bot, ChevronRight, RefreshCw } from 'lucide-react';
+import { Bot, ChevronRight, CircleAlert, RefreshCw } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { terminalStates } from '@/api/chat';
 import type { SpaceMessage, SpaceRunSummary } from '@/api/spaces';
@@ -7,6 +7,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
+import { failureLabel } from '../labels';
 import {
   isHumanInterrupt,
   subagentStateLabel,
@@ -149,9 +150,11 @@ export function SpaceTasksPanel({ runs, messagesBySeq, refreshing, onRefresh, on
                     'flex w-full cursor-pointer flex-col gap-2 rounded-xl border p-3 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
                     tone === 'warning'
                       ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)]/50 hover:bg-[var(--nw-warning-bg)]'
-                      : tone === 'running'
-                        ? 'border-[var(--nw-primary-border)] bg-card hover:bg-[var(--nw-primary-subtle)]/30'
-                        : 'border-border bg-card hover:bg-muted/40',
+                      : tone === 'error'
+                        ? 'border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]/40 hover:bg-[var(--nw-error-bg)]/70'
+                        : tone === 'running'
+                          ? 'border-[var(--nw-primary-border)] bg-card hover:bg-[var(--nw-primary-subtle)]/30'
+                          : 'border-border bg-card hover:bg-muted/40',
                   )}
                 >
                   <div className="flex w-full items-start justify-between gap-2">
@@ -183,6 +186,13 @@ export function SpaceTasksPanel({ runs, messagesBySeq, refreshing, onRefresh, on
                     </Badge>
                   </div>
 
+                  {tone === 'error' && (
+                    <p className="flex items-start gap-1.5 text-xs leading-relaxed text-[var(--nw-error)]">
+                      <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+                      <span className="line-clamp-2">{failureLabel(run.failure_code ?? null)}</span>
+                    </p>
+                  )}
+
                   <div className="flex w-full items-center justify-between gap-2 text-xs">
                     <span className="truncate text-[var(--nw-text-tertiary)]">{footLeft}</span>
                     <span
@@ -190,7 +200,9 @@ export function SpaceTasksPanel({ runs, messagesBySeq, refreshing, onRefresh, on
                         'inline-flex shrink-0 items-center gap-0.5 font-medium',
                         tone === 'warning'
                           ? 'text-[var(--nw-warning-strong)]'
-                          : 'text-[var(--nw-type-accent)]',
+                          : tone === 'error'
+                            ? 'text-[var(--nw-error)]'
+                            : 'text-[var(--nw-type-accent)]',
                       )}
                     >
                       {actionText}
