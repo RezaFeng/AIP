@@ -52,7 +52,7 @@ function AlertDialogContent({
   return (
     <AlertDialogPortal>
       <AlertDialogOverlay />
-      <AlertDialogPrimitive.Viewport className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto p-4">
+      <AlertDialogPrimitive.Viewport className="fixed inset-0 z-50 flex justify-center overflow-y-auto p-4">
         <BaseAlertDialog.Popup
           data-slot="alert-dialog-content"
           data-size={size}
@@ -68,7 +68,7 @@ function AlertDialogContent({
             />
           }
           className={cn(
-            'group/alert-dialog-content relative z-50 grid w-full gap-4 rounded-xl bg-popover p-4 text-popover-foreground shadow-lg ring-1 ring-foreground/10 outline-none data-[size=default]:max-w-xs data-[size=sm]:max-w-xs data-[size=default]:sm:max-w-sm',
+            'group/alert-dialog-content relative z-50 my-auto grid w-full grid-cols-1 gap-4 rounded-xl bg-popover p-4 text-popover-foreground shadow-lg ring-1 ring-foreground/10 outline-none data-[size=default]:max-w-xs data-[size=sm]:max-w-xs data-[size=default]:sm:max-w-sm',
             className,
           )}
           {...props}

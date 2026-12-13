@@ -75,7 +75,7 @@ function DialogContent({
   return (
     <DialogPortal>
       <DialogOverlay />
-      <DialogPrimitive.Viewport className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto p-4">
+      <DialogPrimitive.Viewport className="fixed inset-0 z-50 flex justify-center overflow-y-auto p-4">
         <BaseDialog.Popup
           data-slot="dialog-content"
           render={
@@ -90,7 +90,7 @@ function DialogContent({
             />
           }
           className={cn(
-            'relative z-50 grid w-full max-w-[calc(100%-2rem)] gap-4 rounded-xl bg-popover p-4 text-sm text-popover-foreground shadow-lg ring-1 ring-foreground/10 outline-none sm:max-w-sm',
+            'relative z-50 my-auto grid w-full max-w-full grid-cols-1 gap-4 rounded-xl bg-popover p-4 text-sm text-popover-foreground shadow-lg ring-1 ring-foreground/10 outline-none sm:max-w-sm',
             className,
           )}
           {...props}

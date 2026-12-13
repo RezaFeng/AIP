@@ -42,7 +42,7 @@ function isZipFile(file: File): boolean {
 export function SkillUploadModal({ open, skill, sessionKey, onOpenChange }: Props) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent className="sm:max-w-lg">
         <SkillUploadBody
           key={`${sessionKey}-${skill?.id ?? 'new'}`}
           skill={skill}
@@ -190,7 +190,7 @@ function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: ()
         </DialogDescription>
       </DialogHeader>
 
-      <div className="flex flex-col gap-3">
+      <div className="flex min-w-0 flex-col gap-3">
         <input
           ref={inputRef}
           type="file"
@@ -213,7 +213,7 @@ function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: ()
           onDragLeave={() => setDragging(false)}
           onDrop={onDrop}
           className={cn(
-            'flex cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-muted/40 px-4 py-7 text-center transition-colors hover:border-primary/60 hover:bg-[var(--nw-primary-subtle)]/50 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none',
+            'flex w-full min-w-0 cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-muted/40 px-4 py-7 text-center transition-colors hover:border-primary/60 hover:bg-[var(--nw-primary-subtle)]/50 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none',
             dragging && 'border-primary bg-[var(--nw-primary-subtle)]',
             error && 'border-destructive',
           )}
@@ -227,7 +227,7 @@ function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: ()
         </button>
 
         {files.length > 0 && (
-          <div className="flex flex-col gap-1.5">
+          <div className="flex min-w-0 flex-col gap-1.5">
             {!isVersionUpload && (
               <div className="flex items-center justify-between text-xs text-muted-foreground">
                 <span className="tabular-nums">
@@ -245,14 +245,19 @@ function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: ()
                 )}
               </div>
             )}
-            <div className="flex max-h-52 flex-col gap-1.5 overflow-y-auto">
+            <div className="flex max-h-52 min-w-0 flex-col gap-1.5 overflow-y-auto">
               {files.map((file) => (
                 <div
                   key={fileKey(file)}
                   data-skill-file={file.name}
-                  className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted px-3 py-2 text-sm"
+                  className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-border bg-muted px-3 py-2 text-sm"
                 >
-                  <span className="min-w-0 truncate font-medium text-foreground">{file.name}</span>
+                  <span
+                    title={file.name}
+                    className="min-w-0 flex-1 truncate font-medium text-foreground"
+                  >
+                    {file.name}
+                  </span>
                   <div className="flex shrink-0 items-center gap-2">
                     <span className="text-xs text-muted-foreground tabular-nums">
                       {formatBytes(file.size)}
@@ -275,7 +280,7 @@ function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: ()
 
         {batchResult && <BatchImportResultPanel result={batchResult} />}
 
-        {error && <p className="text-xs text-destructive">{error}</p>}
+        {error && <p className="text-xs break-words text-destructive">{error}</p>}
       </div>
 
       <DialogFooter>
@@ -300,31 +305,35 @@ function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: ()
 
 function BatchImportResultPanel({ result }: { result: SkillBatchImportResult }) {
   return (
-    <div className="flex flex-col gap-2" data-batch-import-result>
+    <div className="flex min-w-0 flex-col gap-2" data-batch-import-result>
       {result.items.length > 0 && (
-        <div className="flex items-start gap-2 rounded-md border border-[var(--nw-success-border)] bg-[var(--nw-success-bg)] px-3 py-2 text-xs text-[var(--nw-success)]">
+        <div className="flex min-w-0 items-start gap-2 rounded-md border border-[var(--nw-success-border)] bg-[var(--nw-success-bg)] px-3 py-2 text-xs text-[var(--nw-success)]">
           <CheckCircle2 className="mt-0.5 size-3.5 shrink-0" />
-          <div className="min-w-0 leading-relaxed">
+          <div className="min-w-0 leading-relaxed break-words">
             已成功导入 {result.items.length} 个技能：{result.items.map((s) => s.name).join('、')}
           </div>
         </div>
       )}
 
       {result.failed.length > 0 && (
-        <div className="flex max-h-44 flex-col gap-1.5 overflow-y-auto rounded-md border border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] px-3 py-2">
+        <div className="flex max-h-44 min-w-0 flex-col gap-1.5 overflow-y-auto rounded-md border border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] px-3 py-2">
           <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--nw-error)]">
             <CircleAlert className="size-3.5 shrink-0" />
             <span>{result.failed.length} 个文件导入失败</span>
           </div>
-          <ul className="flex flex-col gap-1 text-xs">
+          <ul className="flex min-w-0 flex-col gap-1 text-xs">
             {result.failed.map((item, idx) => (
               <li
                 key={`${item.filename}-${idx}`}
                 data-import-failed-item={item.filename}
-                className="flex flex-col gap-0.5 text-foreground"
+                className="flex min-w-0 flex-col gap-0.5 text-foreground"
               >
-                <span className="truncate font-medium">{item.filename}</span>
-                <span className="text-[var(--nw-error)]">{formatImportFailureDetail(item)}</span>
+                <span title={item.filename} className="truncate font-medium">
+                  {item.filename}
+                </span>
+                <span className="break-words text-[var(--nw-error)]">
+                  {formatImportFailureDetail(item)}
+                </span>
               </li>
             ))}
           </ul>
