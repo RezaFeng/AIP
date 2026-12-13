@@ -146,7 +146,9 @@ export function SpaceList() {
                   space.current_user_role === 'owner' || space.current_user_role === 'admin';
                 const isOwner = space.current_user_role === 'owner';
                 const showUnread = !active && space.unread_count > 0;
-                const showSecondRow = Boolean(space.last_message_preview) || showUnread;
+                const showMention = !active && space.has_mention_me;
+                const showSecondRow =
+                  Boolean(space.last_message_preview) || showUnread || showMention;
 
                 return (
                   <ContextMenu key={space.id} disabled={!canManage}>
@@ -192,12 +194,23 @@ export function SpaceList() {
 
                           {showSecondRow && (
                             <div className="flex w-full items-center justify-between gap-2">
-                              <span
-                                data-space-preview={space.id}
-                                className="min-w-0 flex-1 truncate text-xs leading-4.5 text-muted-foreground"
-                              >
-                                {space.last_message_preview || '\u00A0'}
-                              </span>
+                              <div className="flex min-w-0 flex-1 items-center gap-1">
+                                {showMention && (
+                                  <Badge
+                                    variant="outline"
+                                    data-space-mention={space.id}
+                                    className="h-4 shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-medium text-[var(--nw-type-accent)]"
+                                  >
+                                    @我
+                                  </Badge>
+                                )}
+                                <span
+                                  data-space-preview={space.id}
+                                  className="min-w-0 flex-1 truncate text-xs leading-4.5 text-muted-foreground"
+                                >
+                                  {space.last_message_preview || '\u00A0'}
+                                </span>
+                              </div>
                               {showUnread && (
                                 <span
                                   data-space-unread={space.id}
@@ -271,7 +284,6 @@ export function SpaceList() {
 function SpaceStatusTags({ space }: { space: Space }) {
   const hasTags =
     space.pending_approval_count > 0 ||
-    space.has_mention_me ||
     space.active_run_count > 0 ||
     space.failed_automation_count > 0;
 
@@ -285,14 +297,6 @@ function SpaceStatusTags({ space }: { space: Space }) {
           className="h-4 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] px-1.5 text-[10px] font-medium text-[var(--nw-warning-strong)]"
         >
           待审批
-        </Badge>
-      )}
-      {space.has_mention_me && (
-        <Badge
-          variant="outline"
-          className="h-4 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-medium text-[var(--nw-type-accent)]"
-        >
-          @我
         </Badge>
       )}
       {space.active_run_count > 0 && (
