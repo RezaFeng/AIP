@@ -1,5 +1,5 @@
 import { Bell, BellOff, BellRing } from 'lucide-react';
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -8,6 +8,7 @@ import {
   getDesktopNotificationStatus,
   requestDesktopNotificationPermission,
   showDesktopNotification,
+  subscribeDesktopNotificationStatus,
   type DesktopNotificationStatus,
 } from '@/utils/desktopNotify';
 import { useUiStore } from './uiStore';
@@ -20,7 +21,18 @@ export function useDesktopNotifyControl() {
     getDesktopNotificationStatus(),
   );
 
+  useEffect(() => {
+    const sync = () => setStatus(getDesktopNotificationStatus());
+    const unsub = subscribeDesktopNotificationStatus(sync);
+    window.addEventListener('focus', sync);
+    return () => {
+      unsub();
+      window.removeEventListener('focus', sync);
+    };
+  }, []);
+
   const isActive = status === 'granted' && enabled;
+  const needsPermission = status === 'default' && enabled;
 
   const toggle = useCallback(async () => {
     const current = getDesktopNotificationStatus();
@@ -69,16 +81,16 @@ export function useDesktopNotifyControl() {
           ? '桌面通知已被浏览器屏蔽'
           : isActive
             ? '桌面消息提醒已开启（点击关闭）'
-            : '开启系统桌面消息提醒';
+            : '开启系统桌面弹窗提醒（离开页面/浏览器也能收到）';
 
   const menuLabel = isActive ? '关闭桌面提醒' : '开启桌面提醒';
 
-  return { status, isActive, toggle, tooltip, menuLabel };
+  return { status, isActive, needsPermission, toggle, tooltip, menuLabel };
 }
 
 /** 侧栏底部的系统桌面提醒开关图标按钮。 */
 export function DesktopNotifyButton() {
-  const { status, isActive, toggle, tooltip } = useDesktopNotifyControl();
+  const { status, isActive, needsPermission, toggle, tooltip } = useDesktopNotifyControl();
   const Icon =
     status === 'denied' || status === 'insecure' || status === 'unsupported'
       ? BellOff
@@ -99,7 +111,7 @@ export function DesktopNotifyButton() {
             data-desktop-notify-toggle
             onClick={() => void toggle()}
             className={cn(
-              'size-7 group-data-[collapsible=icon]:hidden',
+              'relative size-7 group-data-[collapsible=icon]:hidden',
               isActive
                 ? 'text-primary hover:bg-[var(--nw-primary-subtle)] hover:text-primary'
                 : 'text-muted-foreground hover:text-foreground',
@@ -108,6 +120,12 @@ export function DesktopNotifyButton() {
         }
       >
         <Icon className="size-4" />
+        {needsPermission && (
+          <span
+            aria-hidden="true"
+            className="absolute top-1 right-1 size-1.5 rounded-full bg-primary"
+          />
+        )}
       </TooltipTrigger>
       <TooltipContent side="right" sideOffset={8}>
         {tooltip}

@@ -21,7 +21,6 @@ import type {
   SpaceAutomation,
   SpaceFile,
   SpaceMember,
-  SpaceMention,
   SpaceMessage,
   SpaceRole,
   SpaceRunSummary,
@@ -124,82 +123,7 @@ function resolveFileRefs(
   return refs;
 }
 
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-/** 渲染群聊消息正文并按结构化 mentions 内联高亮 `@用户` 与 `@AI员工`（命中本人时额外突出）。 */
-function SpaceMentionText({
-  content,
-  mentions,
-  currentUserId,
-  inverted = false,
-}: {
-  content: string;
-  mentions?: SpaceMention[] | null;
-  currentUserId?: number;
-  inverted?: boolean;
-}) {
-  if (!content) return null;
-  const list = (mentions ?? []).filter((m) => m.name.trim().length > 0);
-  if (list.length === 0) return <>{content}</>;
-
-  const byToken = new Map<string, SpaceMention>();
-  const sorted = [...list].sort((a, b) => b.name.length - a.name.length);
-  for (const item of sorted) {
-    const token = `@${item.name}`;
-    if (!byToken.has(token)) byToken.set(token, item);
-  }
-  const tokens = [...byToken.keys()];
-  if (tokens.length === 0) return <>{content}</>;
-
-  const pattern = new RegExp(`(${tokens.map(escapeRegExp).join('|')})`, 'g');
-  const parts = content.split(pattern);
-
-  return (
-    <>
-      {parts.map((part, idx) => {
-        const mention = byToken.get(part);
-        if (!mention) return part ? <span key={idx}>{part}</span> : null;
-        if (inverted) {
-          return (
-            <span
-              key={idx}
-              data-space-mention={mention.type}
-              className="mx-0.5 inline rounded-sm bg-primary-foreground/20 px-1 py-0.5 font-semibold text-primary-foreground"
-            >
-              {part}
-            </span>
-          );
-        }
-        const isMe =
-          mention.type === 'user' && currentUserId !== undefined && mention.id === currentUserId;
-        if (isMe) {
-          return (
-            <span
-              key={idx}
-              data-space-mention="me"
-              className="mx-0.5 inline rounded-sm bg-primary px-1.5 py-0.5 font-semibold text-primary-foreground"
-            >
-              {part}
-            </span>
-          );
-        }
-        return (
-          <span
-            key={idx}
-            data-space-mention={mention.type}
-            className="mx-0.5 inline rounded-sm bg-[var(--nw-primary-subtle)] px-1 py-0.5 font-medium text-[var(--nw-type-accent)]"
-          >
-            {part}
-          </span>
-        );
-      })}
-    </>
-  );
-}
-
-/** 当前用户发出的群聊气泡（右对齐主蓝底白字，自适应内容宽度，内联高亮 @用户 与 @AI员工）。 */
+/** 当前用户发出的群聊气泡（右对齐主蓝底白字，自适应内容宽度）。 */
 export const SpaceUserMessage = memo(function SpaceUserMessage() {
   const msg = useAuiState((s) => s.message.metadata.custom?.spaceMsg as SpaceMessage | undefined);
   const actions = useContext(SpaceMessageActionsContext);
@@ -265,12 +189,7 @@ export const SpaceUserMessage = memo(function SpaceUserMessage() {
           data-space-bubble="self"
           className="w-fit max-w-[85%] rounded-2xl rounded-br-xs bg-primary px-4 py-2.5 text-sm leading-relaxed break-words whitespace-pre-wrap text-primary-foreground shadow-xs"
         >
-          <SpaceMentionText
-            content={msg.content}
-            mentions={msg.mentions}
-            currentUserId={actions.currentUserId}
-            inverted
-          />
+          {msg.content}
         </div>
       )}
 
@@ -486,11 +405,7 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
             data-space-bubble="peer"
             className="w-fit max-w-[85%] rounded-2xl rounded-tl-xs border border-[var(--nw-bubble-peer-border)] bg-[var(--nw-bubble-peer-bg)] px-3.5 py-2.5 text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground"
           >
-            <SpaceMentionText
-              content={msg.content}
-              mentions={msg.mentions}
-              currentUserId={actions.currentUserId}
-            />
+            {msg.content}
           </div>
         )}
 

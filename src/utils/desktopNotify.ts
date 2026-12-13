@@ -6,6 +6,17 @@ export type DesktopNotificationStatus =
 
 const DEDUP_TTL_MS = 10_000;
 const recentTags = new Map<string, number>();
+const statusListeners = new Set<() => void>();
+
+function notifyStatusChanged() {
+  for (const listener of statusListeners) listener();
+}
+
+/** 订阅系统桌面通知授权状态变化，供侧栏铃铛与账号菜单实时同步。 */
+export function subscribeDesktopNotificationStatus(listener: () => void): () => void {
+  statusListeners.add(listener);
+  return () => statusListeners.delete(listener);
+}
 
 function isDuplicateTag(tag?: string): boolean {
   if (!tag) return false;
@@ -43,8 +54,10 @@ export async function requestDesktopNotificationPermission(): Promise<DesktopNot
         void maybePromise.then(resolve).catch(() => resolve(window.Notification.permission));
       }
     });
+    notifyStatusChanged();
     return result;
   } catch {
+    notifyStatusChanged();
     return getDesktopNotificationStatus();
   }
 }
@@ -68,7 +81,8 @@ export function showDesktopNotification({
     const notification = new window.Notification(title, {
       body,
       tag,
-      icon: '/favicon.svg',
+      icon: '/notification-icon.png',
+      silent: false,
     });
     notification.onclick = () => {
       window.focus();
@@ -83,8 +97,9 @@ export function showDesktopNotification({
 
 /**
  * 全局消息提醒统一入口：
- * - 页面后台/失焦（或 forceDesktop）且已授权开启桌面提醒时，优先调用浏览器原生 OS 系统弹窗；
- * - 页面前台可见时，通过 Sonner 展示带一键跳转的全局站内提醒。
+ * - 已授权且开启系统桌面提醒时，无论用户切到站内其他页面、其他标签页还是离开浏览器切到其他软件，
+ *   均直接弹出操作系统原生桌面通知（Windows / macOS / Linux）；
+ * - 仅在未授权、已关闭或非安全 HTTP 环境下，降级为站内 Sonner 全局 Toast。
  * 同一 tag 在 10 秒内自动去重（避免 SSE 与后台列表轮询重复提示）。
  */
 export function notifyGlobalMessage(
@@ -92,18 +107,12 @@ export function notifyGlobalMessage(
 ): void {
   if (isDuplicateTag(payload.tag)) return;
 
-  const isBackgroundOrUnfocused =
-    typeof document !== 'undefined' &&
-    (document.visibilityState !== 'visible' || !document.hasFocus());
   const desktopEnabled = useUiStore.getState().desktopNotificationsEnabled;
+  const status = getDesktopNotificationStatus();
 
-  if (
-    (payload.forceDesktop || isBackgroundOrUnfocused) &&
-    desktopEnabled &&
-    getDesktopNotificationStatus() === 'granted'
-  ) {
+  if (desktopEnabled && status === 'granted') {
     const shown = showDesktopNotification(payload);
-    if (shown && isBackgroundOrUnfocused) return;
+    if (shown) return;
   }
 
   if (typeof document === 'undefined' || document.visibilityState === 'visible') {

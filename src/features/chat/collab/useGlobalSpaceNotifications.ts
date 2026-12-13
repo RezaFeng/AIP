@@ -1,9 +1,16 @@
 import { useQuery } from '@tanstack/react-query';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { matchPath, useLocation, useNavigate } from 'react-router';
+import { toast } from 'sonner';
 import { spaceApi } from '@/api/spaces';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
-import { notifyGlobalMessage } from '@/utils/desktopNotify';
+import { useUiStore } from '@/layouts/uiStore';
+import {
+  getDesktopNotificationStatus,
+  notifyGlobalMessage,
+  requestDesktopNotificationPermission,
+  showDesktopNotification,
+} from '@/utils/desktopNotify';
 import { spaceKeys } from './queries';
 
 interface SpaceSnapshot {
@@ -15,6 +22,7 @@ interface SpaceSnapshot {
 
 const POLL_INTERVAL_MS = 8_000;
 const BASE_TITLE = '南枢';
+const PROMPTED_SESSION_KEY = 'nashu.desktopNotifyPrompted';
 
 /**
  * 全局协作群消息监听（挂在 AppLayout，覆盖全站任意页面与后台标签页）：
@@ -26,6 +34,59 @@ export function useGlobalSpaceNotifications() {
   const { pathname } = useLocation();
   const navigate = useNavigate();
   const baselineRef = useRef<Map<string, SpaceSnapshot> | null>(null);
+  const [pageActive, setPageActive] = useState(
+    () =>
+      typeof document === 'undefined' ||
+      (document.visibilityState === 'visible' && document.hasFocus()),
+  );
+
+  useEffect(() => {
+    const syncActive = () =>
+      setPageActive(document.visibilityState === 'visible' && document.hasFocus());
+    document.addEventListener('visibilitychange', syncActive);
+    window.addEventListener('focus', syncActive);
+    window.addEventListener('blur', syncActive);
+    return () => {
+      document.removeEventListener('visibilitychange', syncActive);
+      window.removeEventListener('focus', syncActive);
+      window.removeEventListener('blur', syncActive);
+    };
+  }, []);
+
+  // 登录后若当前处于安全上下文且尚未向浏览器申请通知权限，每会话提醒一次引导用户一键开启系统桌面弹窗
+  useEffect(() => {
+    if (!currentUser) return;
+    if (!useUiStore.getState().desktopNotificationsEnabled) return;
+    if (getDesktopNotificationStatus() !== 'default') return;
+    try {
+      if (sessionStorage.getItem(PROMPTED_SESSION_KEY) === '1') return;
+      sessionStorage.setItem(PROMPTED_SESSION_KEY, '1');
+    } catch {
+      // 隐私模式禁用 sessionStorage 时忽略持久化
+    }
+    toast('开启系统桌面消息提醒', {
+      description: '授权后离开页面或切换其他软件也能收到系统弹窗提醒',
+      duration: 12_000,
+      action: {
+        label: '立即开启',
+        onClick: () => {
+          void requestDesktopNotificationPermission().then((nextStatus) => {
+            if (nextStatus === 'granted') {
+              useUiStore.getState().setDesktopNotificationsEnabled(true);
+              showDesktopNotification({
+                title: '南枢桌面消息提醒已开启',
+                body: '离开页面或切换其他软件时也会收到系统弹窗提醒',
+                tag: 'desktop-notify-welcome',
+              });
+              toast.success('已开启系统桌面消息提醒');
+            } else if (nextStatus === 'denied') {
+              toast.error('你已拒绝桌面通知权限，可随时在浏览器地址栏站点权限中重新开启');
+            }
+          });
+        },
+      },
+    });
+  }, [currentUser]);
 
   const match = matchPath('/chat/spaces/:spaceId', pathname);
   const activeSpaceId = match?.params.spaceId;
@@ -47,7 +108,8 @@ export function useGlobalSpaceNotifications() {
     }
     if (!spaces) return;
 
-    const pageVisibleAndFocused = document.visibilityState === 'visible' && document.hasFocus();
+    const pageVisibleAndFocused =
+      pageActive && document.visibilityState === 'visible' && document.hasFocus();
 
     let totalUnread = 0;
     for (const space of spaces) {
@@ -83,6 +145,8 @@ export function useGlobalSpaceNotifications() {
       const currApproval = space.pending_approval_count ?? 0;
       const prevUnread = prev?.unreadCount ?? 0;
       const currUnread = space.unread_count ?? 0;
+      const prevLastSeq = prev?.lastSeq ?? 0;
+      const currLastSeq = space.last_seq ?? 0;
 
       if (currApproval > prevApproval) {
         notifyGlobalMessage({
@@ -94,8 +158,8 @@ export function useGlobalSpaceNotifications() {
         continue;
       }
 
-      if (currUnread > prevUnread) {
-        const delta = currUnread - prevUnread;
+      if (currUnread > prevUnread || (currLastSeq > prevLastSeq && currUnread > 0)) {
+        const delta = Math.max(1, currUnread - prevUnread);
         const mentionedMe = Boolean(space.has_mention_me);
         notifyGlobalMessage({
           title: mentionedMe ? `${space.title}（有人 @ 了你）` : space.title,
@@ -107,7 +171,7 @@ export function useGlobalSpaceNotifications() {
     }
 
     baselineRef.current = nextMap;
-  }, [activeSpaceId, currentUser, navigate, spaces]);
+  }, [activeSpaceId, currentUser, navigate, pageActive, spaces]);
 
   useEffect(() => {
     return () => {

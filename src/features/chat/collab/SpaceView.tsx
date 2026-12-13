@@ -335,8 +335,10 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const lastMarkedSeqRef = useRef(0);
   const prevNotifiedSeqRef = useRef<number | null>(null);
-  const [tabVisible, setTabVisible] = useState(
-    () => typeof document === 'undefined' || document.visibilityState === 'visible',
+  const [pageActive, setPageActive] = useState(
+    () =>
+      typeof document === 'undefined' ||
+      (document.visibilityState === 'visible' && document.hasFocus()),
   );
   const tabs = useSpaceWorkspaceTabs();
 
@@ -485,21 +487,28 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   useEffect(() => () => stopSpaceLiveRuns(spaceId), [spaceId]);
 
   useEffect(() => {
-    const onVisibilityChange = () => setTabVisible(document.visibilityState === 'visible');
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+    const syncActive = () =>
+      setPageActive(document.visibilityState === 'visible' && document.hasFocus());
+    document.addEventListener('visibilitychange', syncActive);
+    window.addEventListener('focus', syncActive);
+    window.addEventListener('blur', syncActive);
+    return () => {
+      document.removeEventListener('visibilitychange', syncActive);
+      window.removeEventListener('focus', syncActive);
+      window.removeEventListener('blur', syncActive);
+    };
   }, []);
 
-  // 自动上报当前用户已读游标（仅页面可见时标已读，切回标签页时自动补标）
+  // 自动上报当前用户已读游标（仅窗口可见且聚焦时标已读，切回窗口后自动补标）
   useEffect(() => {
     const maxSeq = spaceMessages.reduce((acc, m) => Math.max(acc, m.seq), 0);
-    if (!space || !tabVisible || maxSeq === 0) return;
+    if (!space || !pageActive || maxSeq === 0) return;
     if (maxSeq <= lastMarkedSeqRef.current && (space.unread_count ?? 0) === 0) return;
     lastMarkedSeqRef.current = maxSeq;
     void spaceApi.markRead(space.id, maxSeq).then(() => {
       void cache.refreshList();
     });
-  }, [cache, space, spaceMessages, tabVisible]);
+  }, [cache, pageActive, space, spaceMessages]);
 
   // 当前群处于后台/失焦时收到他人或 AI 新消息，立即通过 SSE 触发原生系统桌面提醒
   useEffect(() => {
