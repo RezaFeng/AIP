@@ -1,6 +1,5 @@
 import * as SidebarPrimitive from '@animate-ui/react/primitives/sidebar';
 import { ArrowLeftRight } from 'lucide-react';
-import type { ReactNode } from 'react';
 import { Link, useLocation } from 'react-router';
 import { PanelLeftClose } from '@/components/animate-ui/icons/panel-left-close';
 import { PanelLeftOpen } from '@/components/animate-ui/icons/panel-left-open';
@@ -29,11 +28,10 @@ interface Props {
   collapsed: boolean;
   /** 不传时不显示折叠按钮。 */
   onToggle?: () => void;
-  badge?: ReactNode;
   switchTo?: ShellSwitch;
 }
 
-export function SideNav({ items, collapsed, onToggle, badge, switchTo }: Props) {
+export function SideNav({ items, collapsed, onToggle, switchTo }: Props) {
   const { pathname } = useLocation();
   const selected = items.find((item) => pathname.startsWith(item.path))?.path;
   const { isMobile } = useSidebar();
@@ -52,12 +50,6 @@ export function SideNav({ items, collapsed, onToggle, badge, switchTo }: Props) 
           </div>
           <span className="truncate text-base font-bold text-foreground">南枢</span>
         </div>
-
-        {badge && (
-          <div data-sidebar="badge" className="px-2 group-data-[collapsible=icon]:hidden">
-            {badge}
-          </div>
-        )}
       </SidebarHeader>
 
       <SidebarContent>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useRef, type CSSProperties } from 'react';
 import { Outlet, useLocation } from 'react-router';
 import { BrandMark } from '@/components/BrandMark';
 import {
@@ -17,7 +17,6 @@ import { useUiStore } from './uiStore';
 interface Props {
   items: NavItem[];
   navWidth: number;
-  badge?: ReactNode;
   switchTo?: ShellSwitch;
 }
 
