@@ -1,20 +1,18 @@
 import { Bot, ChevronRight, RefreshCw } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { terminalStates } from '@/api/chat';
-import type { SpaceRunSummary } from '@/api/spaces';
+import type { SpaceMessage, SpaceRunSummary } from '@/api/spaces';
 import { EmptyState } from '@/components/EmptyState';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
-import { formatDuration } from '../format';
 import {
   isHumanInterrupt,
   subagentStateLabel,
   subagentStateTone,
   TONE_BADGE_CLASS,
   TONE_DOT_CLASS,
-  workspaceModeLabel,
   type SubagentTone,
 } from '../subagentStatus';
 
@@ -22,13 +20,29 @@ type TaskFilter = 'all' | 'approval' | 'running' | 'completed';
 
 interface Props {
   runs: SpaceRunSummary[];
+  messagesBySeq: Map<number, SpaceMessage>;
   refreshing?: boolean;
   onRefresh: () => void;
   onOpenTask: (runId: string, title: string, tone: SubagentTone) => void;
 }
 
+export function deriveRunTitle(
+  run: SpaceRunSummary,
+  messagesBySeq: Map<number, SpaceMessage>,
+): string {
+  const triggerMsg =
+    run.trigger_message_seq !== null && run.trigger_message_seq !== undefined
+      ? messagesBySeq.get(run.trigger_message_seq)
+      : undefined;
+  const snippet = triggerMsg?.content?.trim().replace(/\s+/g, ' ');
+  if (snippet) {
+    return snippet.length > 32 ? `${snippet.slice(0, 32)}…` : snippet;
+  }
+  return `${run.agent_name} 任务`;
+}
+
 /** 协作群右侧「任务」根标签：按待确认 > 运行中 > 异常 > 已完成聚合展示全部并发 AI员工任务。 */
-export function SpaceTasksPanel({ runs, refreshing, onRefresh, onOpenTask }: Props) {
+export function SpaceTasksPanel({ runs, messagesBySeq, refreshing, onRefresh, onOpenTask }: Props) {
   const [filter, setFilter] = useState<TaskFilter>('all');
 
   const counts = useMemo(() => {
@@ -110,30 +124,27 @@ export function SpaceTasksPanel({ runs, refreshing, onRefresh, onOpenTask }: Pro
             {visible.map((run) => {
               const tone = subagentStateTone(run.state, run.interrupt_kind);
               const needsApproval = isHumanInterrupt(run.state, run.interrupt_kind);
+              const title = deriveRunTitle(run, messagesBySeq);
               const actionText = needsApproval
                 ? '进入审批'
                 : !terminalStates.has(run.state)
                   ? '打开标签页'
-                  : '查看对话';
+                  : '查看详情';
               const metaParts = [
                 run.agent_name,
-                run.trigger_label ||
-                  (run.triggered_by_name ? `${run.triggered_by_name}发起` : '自动任务触发'),
-                run.execution_mode === 'background'
-                  ? '后台运行'
-                  : workspaceModeLabel(run.workspace_mode),
-              ];
+                run.triggered_by_name ? `${run.triggered_by_name}发起` : '自动任务触发',
+                run.execution_identity,
+              ].filter(Boolean);
+              const artifactCount = run.artifact_count ?? 0;
               const footLeft = needsApproval
-                ? `${formatTime(run.updated_at)} · 已生成草稿 ${run.deliverable_count} 份`
-                : !terminalStates.has(run.state)
-                  ? `已调用 ${run.call_count} 项能力`
-                  : `${run.elapsed_ms ? `用时 ${formatDuration(run.elapsed_ms)} · ` : ''}${run.deliverable_count} 份交付物`;
+                ? `${formatTime(run.updated_at)}${artifactCount > 0 ? ` · ${artifactCount} 份交付物` : ''}`
+                : `${formatTime(run.updated_at)}${artifactCount > 0 ? ` · ${artifactCount} 份交付物` : ''}`;
 
               return (
                 <button
                   key={run.run_id}
                   type="button"
-                  onClick={() => onOpenTask(run.run_id, run.title, tone)}
+                  onClick={() => onOpenTask(run.run_id, title, tone)}
                   className={cn(
                     'flex w-full cursor-pointer flex-col gap-2 rounded-xl border p-3 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
                     tone === 'warning'
@@ -155,7 +166,7 @@ export function SpaceTasksPanel({ runs, refreshing, onRefresh, onOpenTask }: Pro
                       </span>
                       <div className="flex min-w-0 flex-col">
                         <span className="truncate text-sm font-semibold text-foreground">
-                          {run.title}
+                          {title}
                         </span>
                         <span className="truncate text-xs text-muted-foreground">
                           {metaParts.join(' · ')}
@@ -172,17 +183,11 @@ export function SpaceTasksPanel({ runs, refreshing, onRefresh, onOpenTask }: Pro
                     </Badge>
                   </div>
 
-                  {run.summary && (
-                    <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-                      {run.summary}
-                    </p>
-                  )}
-
                   <div className="flex w-full items-center justify-between gap-2 text-xs">
-                    <span className="text-[var(--nw-text-tertiary)]">{footLeft}</span>
+                    <span className="truncate text-[var(--nw-text-tertiary)]">{footLeft}</span>
                     <span
                       className={cn(
-                        'inline-flex items-center gap-0.5 font-medium',
+                        'inline-flex shrink-0 items-center gap-0.5 font-medium',
                         tone === 'warning'
                           ? 'text-[var(--nw-warning-strong)]'
                           : 'text-[var(--nw-type-accent)]',

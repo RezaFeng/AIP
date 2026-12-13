@@ -5,6 +5,7 @@ import {
   spaceApi,
   type SpaceAgent,
   type SpaceAutomation,
+  type SpaceAutomationApprovalPolicy,
   type SpaceTriggerType,
 } from '@/api/spaces';
 import { EmptyState } from '@/components/EmptyState';
@@ -27,6 +28,20 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
+import {
+  APPROVAL_POLICY_OPTIONS,
+  buildCronExpression,
+  CRON_PRESET_OPTIONS,
+  DEFAULT_TIMEZONE,
+  defaultOnceDatetimeLocal,
+  fromDatetimeLocal,
+  INTERVAL_UNIT_OPTIONS,
+  PAUSE_REASON_LABELS,
+  toIntervalMinutes,
+  TRIGGER_TYPE_LABELS,
+  type CronPresetKind,
+  type IntervalUnit,
+} from '@/features/automations/schedule';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { TONE_BADGE_CLASS, TONE_DOT_CLASS, type SubagentTone } from '../subagentStatus';
@@ -37,10 +52,10 @@ export function automationStatusView(item: SpaceAutomation): {
   tone: SubagentTone;
   actionLabel: string;
 } {
-  if (item.last_dispatch_state === 'waiting_approval') {
+  if ((item.waiting_approval_count ?? 0) > 0 || item.last_dispatch_status === 'waiting_approval') {
     return { label: '待审批', tone: 'warning', actionLabel: '去审批' };
   }
-  if (item.last_dispatch_state === 'running' || item.last_dispatch_state === 'dispatched') {
+  if (item.last_dispatch_status === 'running' || item.last_dispatch_status === 'dispatched') {
     return { label: '运行中', tone: 'running', actionLabel: '查看运行' };
   }
   if (item.state === 'paused' && item.pause_reason === 'consecutive_failures') {
@@ -48,6 +63,9 @@ export function automationStatusView(item: SpaceAutomation): {
   }
   if (item.state === 'paused') {
     return { label: '已暂停', tone: 'muted', actionLabel: '详情与记录' };
+  }
+  if (item.state === 'completed') {
+    return { label: '已结束', tone: 'muted', actionLabel: '详情与记录' };
   }
   return { label: '已开启', tone: 'success', actionLabel: '详情与记录' };
 }
@@ -122,6 +140,7 @@ export function SpaceAutomationsPanel({
           <div className="flex flex-col gap-2.5">
             {automations.map((item) => {
               const status = automationStatusView(item);
+              const grantCount = item.standing_grants?.tools?.length ?? 0;
               const footLeft =
                 status.tone === 'running'
                   ? '刚刚触发'
@@ -133,12 +152,12 @@ export function SpaceAutomationsPanel({
                         : `连续失败 ${item.consecutive_failures} 次`
                       : [
                           item.next_run_at ? `下次：${formatTime(item.next_run_at)}` : null,
-                          item.standing_grants.length > 0
-                            ? `常驻授权 ${item.standing_grants.length} 项`
-                            : null,
+                          grantCount > 0 ? `常驻授权 ${grantCount} 项` : null,
                         ]
                           .filter(Boolean)
                           .join(' · ');
+
+              const pauseLabel = item.pause_reason ? PAUSE_REASON_LABELS[item.pause_reason] : null;
 
               return (
                 <button
@@ -162,7 +181,7 @@ export function SpaceAutomationsPanel({
                         {item.name}
                       </span>
                       <span className="truncate text-xs text-muted-foreground">
-                        {item.trigger_description} · {item.agent_name}
+                        {item.schedule_summary} · {item.agent_name || 'AI员工'}
                       </span>
                     </div>
                     <Badge
@@ -174,21 +193,28 @@ export function SpaceAutomationsPanel({
                     </Badge>
                   </div>
 
-                  {item.summary && (
-                    <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-                      {item.summary}
+                  {(item.description || pauseLabel) && (
+                    <p
+                      className={cn(
+                        'line-clamp-2 text-xs leading-relaxed',
+                        status.tone === 'error'
+                          ? 'text-[var(--nw-error)]'
+                          : 'text-muted-foreground',
+                      )}
+                    >
+                      {status.tone === 'error' && pauseLabel ? pauseLabel : item.description}
                     </p>
                   )}
 
                   <div className="flex w-full items-center justify-between gap-2 text-xs">
-                    <span className="text-[var(--nw-text-tertiary)]">{footLeft}</span>
+                    <span className="truncate text-[var(--nw-text-tertiary)]">{footLeft}</span>
                     <span
                       className={cn(
-                        'inline-flex items-center gap-0.5 font-medium',
-                        status.tone === 'error'
-                          ? 'text-[var(--nw-error)]'
-                          : status.tone === 'warning'
-                            ? 'text-[var(--nw-warning-strong)]'
+                        'inline-flex shrink-0 items-center gap-0.5 font-medium',
+                        status.tone === 'warning'
+                          ? 'text-[var(--nw-warning-strong)]'
+                          : status.tone === 'error'
+                            ? 'text-[var(--nw-error)]'
                             : 'text-[var(--nw-type-accent)]',
                       )}
                     >
@@ -213,13 +239,6 @@ export function SpaceAutomationsPanel({
   );
 }
 
-const TRIGGER_LABELS: Record<SpaceTriggerType, string> = {
-  cron: '定时计划',
-  interval: '固定间隔',
-  webhook: '外部回调',
-  once: '一次性执行',
-};
-
 function CreateSpaceAutomationDialog({
   spaceId,
   agents,
@@ -232,21 +251,59 @@ function CreateSpaceAutomationDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const cache = useSpaceCache();
+  const eligibleAgents = agents.filter(
+    (a) => a.enabled && a.credential_mode === 'shared_delegated',
+  );
   const [name, setName] = useState('');
-  const [agentId, setAgentId] = useState<string>(agents[0] ? String(agents[0].agent_id) : '');
+  const [agentId, setAgentId] = useState<string>('');
   const [triggerType, setTriggerType] = useState<SpaceTriggerType>('cron');
-  const [triggerDesc, setTriggerDesc] = useState('每天 08:00');
+  const [cronPreset, setCronPreset] = useState<CronPresetKind>('daily');
+  const [cronTime, setCronTime] = useState('08:00');
+  const [cronExpression, setCronExpression] = useState('0 8 * * *');
+  const [intervalValue, setIntervalValue] = useState(30);
+  const [intervalUnit, setIntervalUnit] = useState<IntervalUnit>('minutes');
+  const [onceRunAt, setOnceRunAt] = useState(() => defaultOnceDatetimeLocal());
+  const [approvalPolicy, setApprovalPolicy] =
+    useState<SpaceAutomationApprovalPolicy>('wait_approval');
   const [prompt, setPrompt] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  const effectiveAgentId =
+    agentId && eligibleAgents.some((a) => String(a.agent_id) === agentId)
+      ? agentId
+      : eligibleAgents[0]
+        ? String(eligibleAgents[0].agent_id)
+        : '';
+
+  const buildTriggerConfig = (): Record<string, unknown> => {
+    if (triggerType === 'cron') {
+      return {
+        expression: buildCronExpression({
+          cron_preset: cronPreset,
+          cron_time: cronTime,
+          cron_weekdays: [1, 2, 3, 4, 5],
+          cron_month_day: 1,
+          cron_expression: cronExpression,
+        }),
+      };
+    }
+    if (triggerType === 'interval') {
+      return { every_minutes: Math.max(1, toIntervalMinutes(intervalValue, intervalUnit)) };
+    }
+    if (triggerType === 'once') {
+      return { run_at: fromDatetimeLocal(onceRunAt) };
+    }
+    return { auth_mode: 'bearer_token', header_name: 'Authorization' };
+  };
 
   const handleSubmit = async () => {
     if (!name.trim() || !prompt.trim()) {
       toast.warning('请填写自动任务名称与执行指令');
       return;
     }
-    const targetAgent = Number(agentId || agents[0]?.agent_id);
+    const targetAgent = Number(effectiveAgentId);
     if (!targetAgent) {
-      toast.warning('请先在群内添加 AI员工');
+      toast.warning('请先在「成员」中将至少一位 AI员工设为「授权全群共用」');
       return;
     }
     setSubmitting(true);
@@ -255,9 +312,11 @@ function CreateSpaceAutomationDialog({
         name: name.trim(),
         agent_id: targetAgent,
         trigger_type: triggerType,
-        trigger_description: triggerDesc.trim() || TRIGGER_LABELS[triggerType],
+        trigger_config: buildTriggerConfig(),
+        timezone: DEFAULT_TIMEZONE,
+        session_mode: 'fresh',
+        approval_policy: approvalPolicy,
         prompt: prompt.trim(),
-        approval_policy: 'wait_approval',
       });
       await cache.refreshAutomations(spaceId);
       setName('');
@@ -273,7 +332,7 @@ function CreateSpaceAutomationDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[480px]">
+      <DialogContent className="sm:max-w-[500px]">
         <DialogHeader>
           <DialogTitle>新建群自动任务</DialogTitle>
         </DialogHeader>
@@ -292,18 +351,21 @@ function CreateSpaceAutomationDialog({
           <div className="grid grid-cols-2 gap-3">
             <div className="flex flex-col gap-1.5">
               <Label>执行 AI员工</Label>
-              <Select value={agentId} onValueChange={(v) => v && setAgentId(v)}>
+              <Select
+                value={effectiveAgentId}
+                disabled={eligibleAgents.length === 0}
+                onValueChange={(v) => v && setAgentId(v)}
+              >
                 <SelectTrigger className="w-full">
                   <SelectValue>
-                    {agents.find((a) => String(a.agent_id) === agentId)?.agent_name ??
-                      agents[0]?.agent_name ??
-                      '选择 AI员工'}
+                    {eligibleAgents.find((a) => String(a.agent_id) === effectiveAgentId)?.name ??
+                      '需先设 AI员工为授权共用'}
                   </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  {agents.map((a) => (
+                  {eligibleAgents.map((a) => (
                     <SelectItem key={a.agent_id} value={String(a.agent_id)}>
-                      {a.agent_name}
+                      {a.name}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -317,26 +379,130 @@ function CreateSpaceAutomationDialog({
                 onValueChange={(v) => v && setTriggerType(v as SpaceTriggerType)}
               >
                 <SelectTrigger className="w-full">
-                  <SelectValue>{TRIGGER_LABELS[triggerType]}</SelectValue>
+                  <SelectValue>{TRIGGER_TYPE_LABELS[triggerType]}</SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="cron">定时计划</SelectItem>
+                  <SelectItem value="cron">定时周期</SelectItem>
                   <SelectItem value="interval">固定间隔</SelectItem>
+                  <SelectItem value="once">仅一次</SelectItem>
                   <SelectItem value="webhook">外部回调</SelectItem>
-                  <SelectItem value="once">一次性执行</SelectItem>
                 </SelectContent>
               </Select>
             </div>
           </div>
 
+          {triggerType === 'cron' && (
+            <div className="grid grid-cols-2 gap-3">
+              <div className="flex flex-col gap-1.5">
+                <Label>周期</Label>
+                <Select
+                  value={cronPreset}
+                  onValueChange={(v) => v && setCronPreset(v as CronPresetKind)}
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue>
+                      {CRON_PRESET_OPTIONS.find((o) => o.value === cronPreset)?.label ?? '每天'}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {CRON_PRESET_OPTIONS.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              {cronPreset === 'custom' ? (
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="auto-cron-expr">Cron 表达式</Label>
+                  <Input
+                    id="auto-cron-expr"
+                    value={cronExpression}
+                    onChange={(e) => setCronExpression(e.target.value)}
+                    placeholder="0 8 * * *"
+                  />
+                </div>
+              ) : (
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="auto-cron-time">执行时间</Label>
+                  <Input
+                    id="auto-cron-time"
+                    type="time"
+                    value={cronTime}
+                    onChange={(e) => setCronTime(e.target.value)}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {triggerType === 'interval' && (
+            <div className="grid grid-cols-2 gap-3">
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="auto-interval-val">间隔数值</Label>
+                <Input
+                  id="auto-interval-val"
+                  type="number"
+                  min={1}
+                  value={intervalValue}
+                  onChange={(e) => setIntervalValue(Math.max(1, Number(e.target.value) || 1))}
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label>单位</Label>
+                <Select
+                  value={intervalUnit}
+                  onValueChange={(v) => v && setIntervalUnit(v as IntervalUnit)}
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue>
+                      {INTERVAL_UNIT_OPTIONS.find((o) => o.value === intervalUnit)?.label ?? '分钟'}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {INTERVAL_UNIT_OPTIONS.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+          )}
+
+          {triggerType === 'once' && (
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="auto-once-at">执行时间</Label>
+              <Input
+                id="auto-once-at"
+                type="datetime-local"
+                value={onceRunAt}
+                onChange={(e) => setOnceRunAt(e.target.value)}
+              />
+            </div>
+          )}
+
           <div className="flex flex-col gap-1.5">
-            <Label htmlFor="auto-trigger">触发节奏</Label>
-            <Input
-              id="auto-trigger"
-              value={triggerDesc}
-              onChange={(e) => setTriggerDesc(e.target.value)}
-              placeholder="例如：每天 08:00 / 每 30 分钟"
-            />
+            <Label>写操作审批策略</Label>
+            <Select
+              value={approvalPolicy}
+              onValueChange={(v) => v && setApprovalPolicy(v as SpaceAutomationApprovalPolicy)}
+            >
+              <SelectTrigger className="w-full">
+                <SelectValue>
+                  {APPROVAL_POLICY_OPTIONS.find((o) => o.value === approvalPolicy)?.label}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {APPROVAL_POLICY_OPTIONS.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
 
           <div className="flex flex-col gap-1.5">
@@ -355,7 +521,12 @@ function CreateSpaceAutomationDialog({
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
             取消
           </Button>
-          <Button type="button" loading={submitting} onClick={() => void handleSubmit()}>
+          <Button
+            type="button"
+            disabled={eligibleAgents.length === 0}
+            loading={submitting}
+            onClick={() => void handleSubmit()}
+          >
             创建
           </Button>
         </DialogFooter>

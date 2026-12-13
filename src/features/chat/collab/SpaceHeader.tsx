@@ -1,6 +1,6 @@
 import { Bot, FolderOpen, Menu, Search, Timer, Users } from 'lucide-react';
 import { toast } from 'sonner';
-import type { SpaceDetail } from '@/api/spaces';
+import type { Space } from '@/api/spaces';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
@@ -9,7 +9,7 @@ import { TONE_BADGE_CLASS, TONE_DOT_CLASS, type SubagentTone } from '../subagent
 import type { SpaceRootTab } from './SpaceWorkspace';
 
 interface Props {
-  space: SpaceDetail;
+  space: Space;
   activeRootTab?: SpaceRootTab;
   workspaceOpen: boolean;
   taskCount: number;

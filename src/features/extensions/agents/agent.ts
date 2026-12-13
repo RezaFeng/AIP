@@ -102,6 +102,7 @@ export function saveAgent(values: AgentValues, current?: Agent) {
     temperature: '1.00',
     thinking_mode: 'auto',
     tool_timeout_seconds: 30,
+    visibility: 'private',
   };
   return agentApi.create(draft);
 }

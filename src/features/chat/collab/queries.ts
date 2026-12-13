@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useMemo } from 'react';
+import { agentApi } from '@/api/agents';
 import { spaceApi } from '@/api/spaces';
 
 export const spaceKeys = {
@@ -8,7 +9,6 @@ export const spaceKeys = {
   detail: (spaceId: string) => ['space-detail', spaceId] as const,
   messages: (spaceId: string) => ['space-messages', spaceId] as const,
   runs: (spaceId: string) => ['space-runs', spaceId] as const,
-  runDetail: (spaceId: string, runId: string) => ['space-run-detail', spaceId, runId] as const,
   files: (spaceId: string) => ['space-files', spaceId] as const,
   fileVersions: (spaceId: string, fileId: string) =>
     ['space-file-versions', spaceId, fileId] as const,
@@ -17,6 +17,8 @@ export const spaceKeys = {
     ['space-automation-dispatches', spaceId, automationId] as const,
   members: (spaceId: string) => ['space-members', spaceId] as const,
   agents: (spaceId: string) => ['space-agents', spaceId] as const,
+  usableAgents: ['space-usable-agents'] as const,
+  userDirectory: (q: string) => ['user-directory', q] as const,
 };
 
 export const useSpaces = (archived = false) =>
@@ -36,21 +38,14 @@ export const useSpaceMessages = (spaceId: string | undefined) =>
   useQuery({
     queryKey: spaceKeys.messages(spaceId ?? ''),
     enabled: Boolean(spaceId),
-    queryFn: ({ signal }) => spaceApi.messages(spaceId!, signal),
+    queryFn: ({ signal }) => spaceApi.messages(spaceId!, { limit: 100 }, signal),
   });
 
 export const useSpaceRuns = (spaceId: string | undefined) =>
   useQuery({
     queryKey: spaceKeys.runs(spaceId ?? ''),
     enabled: Boolean(spaceId),
-    queryFn: ({ signal }) => spaceApi.runs(spaceId!, signal),
-  });
-
-export const useSpaceRunDetail = (spaceId: string | undefined, runId: string | undefined) =>
-  useQuery({
-    queryKey: spaceKeys.runDetail(spaceId ?? '', runId ?? ''),
-    enabled: Boolean(spaceId && runId),
-    queryFn: ({ signal }) => spaceApi.runDetail(spaceId!, runId!, signal),
+    queryFn: ({ signal }) => spaceApi.runs(spaceId!, false, signal),
   });
 
 export const useSpaceFiles = (spaceId: string | undefined) =>
@@ -102,6 +97,22 @@ export const useSpaceAgents = (spaceId: string | undefined) =>
     queryFn: ({ signal }) => spaceApi.agents(spaceId!, signal),
   });
 
+export const useUsableAgents = () =>
+  useQuery({
+    queryKey: spaceKeys.usableAgents,
+    queryFn: () => agentApi.listUsable(),
+  });
+
+export const useUserDirectory = (keyword: string) => {
+  const q = keyword.trim();
+  return useQuery({
+    queryKey: spaceKeys.userDirectory(q),
+    enabled: q.length >= 1,
+    queryFn: ({ signal }) => spaceApi.searchUsers(q, 20, signal),
+    staleTime: 15_000,
+  });
+};
+
 export function useSpaceCache() {
   const client = useQueryClient();
   return useMemo(
@@ -121,8 +132,6 @@ export function useSpaceCache() {
         client.invalidateQueries({ queryKey: spaceKeys.messages(spaceId) }),
       refreshRuns: (spaceId: string) =>
         client.invalidateQueries({ queryKey: spaceKeys.runs(spaceId) }),
-      refreshRunDetail: (spaceId: string, runId: string) =>
-        client.invalidateQueries({ queryKey: spaceKeys.runDetail(spaceId, runId) }),
       refreshFiles: (spaceId: string) =>
         client.invalidateQueries({ queryKey: spaceKeys.files(spaceId) }),
       refreshAutomations: (spaceId: string) =>

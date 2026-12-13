@@ -4,7 +4,7 @@ import {
   useExternalStoreRuntime,
   type ThreadMessageLike,
 } from '@assistant-ui/react';
-import { FileText, MessageSquareOff, Users, X } from 'lucide-react';
+import { FileText, Reply, Users, X } from 'lucide-react';
 import {
   createContext,
   useCallback,
@@ -17,14 +17,9 @@ import {
 import { useParams } from 'react-router';
 import { toast } from 'sonner';
 import type { Agent } from '@/api/agents';
-import { terminalStates, type FileRef, type TaskListSnapshot } from '@/api/chat';
+import { terminalStates, type FileRef } from '@/api/chat';
 import type { SkillSummary } from '@/api/extensions';
-import {
-  spaceApi,
-  type SpaceAutomationCard,
-  type SpaceFileItem,
-  type SpaceMessage,
-} from '@/api/spaces';
+import { spaceApi, type SpaceFile, type SpaceMessage } from '@/api/spaces';
 import { breakpoints } from '@/app/breakpoints';
 import { Thread, type ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
 import { EmptyState } from '@/components/EmptyState';
@@ -41,7 +36,6 @@ import { ComposerStartControls } from '../Composer';
 import { downloadFile } from '../download';
 import { ComposerMentionInput, type MentionMember } from '../MentionInput';
 import { ModelPicker, type ModelOption } from '../ModelPicker';
-import { PinnedTaskList } from '../PinnedTaskList';
 import { useChatSkills, useSessionModels } from '../queries';
 import { ScrollToBottom } from '../ScrollToBottom';
 import { isHumanInterrupt, type SubagentTone } from '../subagentStatus';
@@ -62,7 +56,7 @@ import { SpaceAutomationDetailTab } from './SpaceAutomationDetailTab';
 import { automationStatusView, SpaceAutomationsPanel } from './SpaceAutomationsPanel';
 import { SpaceFilesPanel } from './SpaceFilesPanel';
 import { SpaceHeader } from './SpaceHeader';
-import { SpaceMembersPanel } from './SpaceMembersPanel';
+import { memberDisplayName, SpaceMembersPanel } from './SpaceMembersPanel';
 import {
   SpaceMessageActionsContext,
   SpaceTimelineItem,
@@ -87,12 +81,12 @@ interface SpaceComposerContextValue {
   models: ModelOption[];
   modelId?: number;
   onModelChange: (id: number) => void;
-  referencedFiles: SpaceFileItem[];
-  onRemoveReferencedFile: (id: string) => void;
+  referencedFiles: SpaceFile[];
+  onRemoveReferencedFile: (fileId: string) => void;
+  replyTarget?: SpaceMessage;
+  onClearReplyTarget: () => void;
   pendingQuoteText: string | null;
   onConsumeQuoteText: () => void;
-  taskList?: TaskListSnapshot;
-  onOpenTasks: () => void;
 }
 
 const SpaceComposerContext = createContext<SpaceComposerContextValue>({
@@ -109,9 +103,9 @@ const SpaceComposerContext = createContext<SpaceComposerContextValue>({
   onModelChange: () => undefined,
   referencedFiles: [],
   onRemoveReferencedFile: () => undefined,
+  onClearReplyTarget: () => undefined,
   pendingQuoteText: null,
   onConsumeQuoteText: () => undefined,
-  onOpenTasks: () => undefined,
 });
 
 function SpaceScrollToBottom() {
@@ -119,37 +113,51 @@ function SpaceScrollToBottom() {
 }
 
 function SpaceComposerTop() {
-  const { referencedFiles, onRemoveReferencedFile, taskList, onOpenTasks } =
+  const { referencedFiles, onRemoveReferencedFile, replyTarget, onClearReplyTarget } =
     useContext(SpaceComposerContext);
 
+  if (!replyTarget && referencedFiles.length === 0) return null;
+
   return (
-    <>
-      {taskList?.items && taskList.items.length > 0 && (
-        <PinnedTaskList taskList={taskList} onOpenSubagentList={onOpenTasks} />
+    <div className="mb-2 flex flex-wrap items-center gap-1.5">
+      {replyTarget && (
+        <Badge
+          variant="outline"
+          className="gap-1.5 border-border bg-muted font-normal text-foreground"
+        >
+          <Reply className="size-3 text-muted-foreground" />
+          <span className="max-w-56 truncate">
+            回复 {replyTarget.sender_name}：{replyTarget.content.slice(0, 28)}
+          </span>
+          <button
+            type="button"
+            aria-label="取消回复"
+            onClick={onClearReplyTarget}
+            className="cursor-pointer opacity-75 hover:opacity-100"
+          >
+            <X className="size-3" />
+          </button>
+        </Badge>
       )}
-      {referencedFiles.length > 0 && (
-        <div className="mb-2 flex flex-wrap items-center gap-1.5">
-          {referencedFiles.map((file) => (
-            <Badge
-              key={file.id}
-              variant="outline"
-              className="gap-1.5 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
-            >
-              <FileText className="size-3" />
-              <span className="max-w-44 truncate">{file.filename}</span>
-              <button
-                type="button"
-                aria-label={`取消引用 ${file.filename}`}
-                onClick={() => onRemoveReferencedFile(file.id)}
-                className="cursor-pointer opacity-75 hover:opacity-100"
-              >
-                <X className="size-3" />
-              </button>
-            </Badge>
-          ))}
-        </div>
-      )}
-    </>
+      {referencedFiles.map((file) => (
+        <Badge
+          key={file.id}
+          variant="outline"
+          className="gap-1.5 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+        >
+          <FileText className="size-3" />
+          <span className="max-w-44 truncate">{file.filename}</span>
+          <button
+            type="button"
+            aria-label={`取消引用 ${file.filename}`}
+            onClick={() => onRemoveReferencedFile(file.id)}
+            className="cursor-pointer opacity-75 hover:opacity-100"
+          >
+            <X className="size-3" />
+          </button>
+        </Badge>
+      ))}
+    </div>
   );
 }
 
@@ -177,25 +185,23 @@ function SpaceComposerInput({
 
   useEffect(() => {
     if (!pendingQuoteText) return;
-    const current = aui.composer().getState().text;
-    const next = current ? `${current}\n${pendingQuoteText}` : pendingQuoteText;
-    aui.composer().setText(next);
+    aui.composer().setText(pendingQuoteText);
     onConsumeQuoteText();
   }, [aui, onConsumeQuoteText, pendingQuoteText]);
 
   return (
     <ComposerMentionInput
-      autoFocus={autoFocus}
-      placeholder={placeholder}
       employees={employees}
+      members={members}
       mentionedAgentIds={mentionedAgentIds}
       onMentionIdsChange={onMentionIdsChange}
-      members={members}
       mentionedUserIds={mentionedUserIds}
       onMentionUserIdsChange={onMentionUserIdsChange}
       skills={skills}
       selectedSkillIds={selectedSkillIds}
       onSkillIdsChange={onSkillIdsChange}
+      autoFocus={autoFocus}
+      placeholder={placeholder}
     />
   );
 }
@@ -215,10 +221,10 @@ function SpaceComposerStart() {
 
 function SpaceComposerEnd() {
   const { models, modelId, onModelChange } = useContext(SpaceComposerContext);
+  if (models.length === 0) return null;
   return <ModelPicker models={models} modelId={modelId} onModelChange={onModelChange} />;
 }
 
-/** 模块级稳定引用，防止 Thread 消息子树重挂载。 */
 const SPACE_THREAD_COMPONENTS: ThreadComponents = {
   UserMessage: SpaceUserMessage,
   AssistantMessage: SpaceTimelineItem,
@@ -229,20 +235,20 @@ const SPACE_THREAD_COMPONENTS: ThreadComponents = {
   ComposerActionEnd: SpaceComposerEnd,
 };
 
-/** 协作群聊主视图入口：未选中时展示引导空态，选中后挂载具体协作群实例。 */
+/** 协作群聊主容器：未选中群时展示空态与快捷建群入口，选中后渲染群聊与右侧四标签统一工作区。 */
 export function SpaceView() {
   const { spaceId } = useParams<{ spaceId?: string }>();
   const [createOpen, setCreateOpen] = useState(false);
 
   if (!spaceId) {
     return (
-      <div className="grid h-full place-items-center p-6">
+      <div className="flex h-full min-h-0 flex-1 items-center justify-center bg-background p-8">
         <EmptyState
-          icon={<Users className="size-6" />}
-          title="协作群聊"
-          description="在左侧选择协作群，或新建多人多AI员工协作群"
+          title="选择一个协作群或新建协作群"
+          description="支持多位同事与多位 AI员工并发协作、共享群文件版本与全状态自动任务播报"
           action={
-            <Button type="button" onClick={() => setCreateOpen(true)}>
+            <Button type="button" onClick={() => setCreateOpen(true)} className="gap-2">
+              <Users className="size-4" />
               新建协作群
             </Button>
           }
@@ -263,6 +269,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const resizeChatPanel = useUiStore((s) => s.resizeChatPanel);
   const workspaceWidthRef = useRef(workspaceWidth);
   const viewportRef = useRef<HTMLDivElement>(null);
+  const lastMarkedSeqRef = useRef(0);
   const tabs = useSpaceWorkspaceTabs();
 
   const { data: currentUser } = useCurrentUser();
@@ -282,7 +289,8 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const [mentionedAgentIds, setMentionedAgentIds] = useState<number[]>([]);
   const [mentionedUserIds, setMentionedUserIds] = useState<number[]>([]);
   const [selectedSkillIds, setSelectedSkillIds] = useState<number[]>([]);
-  const [referencedFiles, setReferencedFiles] = useState<SpaceFileItem[]>([]);
+  const [referencedFiles, setReferencedFiles] = useState<SpaceFile[]>([]);
+  const [replyToSeq, setReplyToSeq] = useState<number | null>(null);
   const [pendingQuoteText, setPendingQuoteText] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
@@ -295,17 +303,48 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const spaceAutomations = useMemo(() => automationsQuery.data ?? [], [automationsQuery.data]);
   const spaceMessages = useMemo(() => messagesQuery.data?.items ?? [], [messagesQuery.data]);
 
+  const filesByArtifactId = useMemo(
+    () => new Map(spaceFiles.map((f) => [f.artifact_id, f])),
+    [spaceFiles],
+  );
+  const membersByUserId = useMemo(
+    () => new Map(spaceMembers.map((m) => [m.user_id, m])),
+    [spaceMembers],
+  );
+  const messagesBySeq = useMemo(
+    () => new Map(spaceMessages.map((m) => [m.seq, m])),
+    [spaceMessages],
+  );
+  const runsById = useMemo(() => new Map(spaceRuns.map((r) => [r.run_id, r])), [spaceRuns]);
+  const automationsById = useMemo(
+    () => new Map(spaceAutomations.map((a) => [a.id, a])),
+    [spaceAutomations],
+  );
+
+  // 自动上报当前用户已读游标
+  useEffect(() => {
+    const maxSeq = spaceMessages.reduce((acc, m) => Math.max(acc, m.seq), 0);
+    if (!space || maxSeq === 0) return;
+    if (maxSeq <= lastMarkedSeqRef.current && (space.unread_count ?? 0) === 0) return;
+    lastMarkedSeqRef.current = maxSeq;
+    void spaceApi.markRead(space.id, maxSeq).then(() => {
+      if ((space.unread_count ?? 0) > 0) void cache.refreshList();
+    });
+  }, [cache, space, spaceMessages]);
+
   const mentionEmployees = useMemo<Agent[]>(
     () =>
-      spaceAgents.map(
-        (a) =>
-          ({
-            id: a.agent_id,
-            name: a.agent_name,
-            description: a.description ?? null,
-            enabled: a.enabled,
-          }) as Agent,
-      ),
+      spaceAgents
+        .filter((a) => a.enabled)
+        .map(
+          (a) =>
+            ({
+              id: a.agent_id,
+              name: a.name,
+              description: a.description ?? null,
+              enabled: a.enabled,
+            }) as Agent,
+        ),
     [spaceAgents],
   );
 
@@ -313,8 +352,8 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     () =>
       spaceMembers.map((m) => ({
         id: m.user_id,
-        name: m.display_name,
-        department: m.department ?? null,
+        name: memberDisplayName(m),
+        department: null,
       })),
     [spaceMembers],
   );
@@ -355,7 +394,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     mentionedUserIds,
     selectedSkillIds,
     referencedFiles,
-    modelId: space?.default_model_id ?? undefined,
+    replyToSeq,
   });
   useEffect(() => {
     sendStateRef.current = {
@@ -363,15 +402,9 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       mentionedUserIds,
       selectedSkillIds,
       referencedFiles,
-      modelId: space?.default_model_id ?? undefined,
+      replyToSeq,
     };
-  }, [
-    mentionedAgentIds,
-    mentionedUserIds,
-    referencedFiles,
-    selectedSkillIds,
-    space?.default_model_id,
-  ]);
+  }, [mentionedAgentIds, mentionedUserIds, referencedFiles, replyToSeq, selectedSkillIds]);
 
   const runtime = useExternalStoreRuntime<SpaceMessage>({
     isLoading: messagesQuery.isPending && spaceMessages.length === 0,
@@ -384,7 +417,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       const snap = sendStateRef.current;
       const { input } = extractAppendPayload(
         msg,
-        snap.modelId,
+        undefined,
         snap.mentionedAgentIds,
         snap.selectedSkillIds,
       );
@@ -392,24 +425,36 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       setSending(true);
       try {
         const artifactIds = [
-          ...input.files.map((f) => f.id),
-          ...snap.referencedFiles.map((f) => f.artifact_id),
+          ...new Set([
+            ...input.files.map((f) => f.id),
+            ...snap.referencedFiles.map((f) => f.artifact_id),
+          ]),
+        ];
+        const contextArtifactIds = [
+          ...new Set([
+            ...input.files.filter((f) => f.inContext).map((f) => f.id),
+            ...snap.referencedFiles.map((f) => f.artifact_id),
+          ]),
         ];
         await spaceApi.sendMessage(spaceId, {
           content: input.text,
           mention_agent_ids: snap.mentionedAgentIds,
           mention_user_ids: snap.mentionedUserIds,
-          artifact_ids: artifactIds.length > 0 ? [...new Set(artifactIds)] : undefined,
-          skill_ids: snap.selectedSkillIds.length > 0 ? snap.selectedSkillIds : undefined,
-          model_id: snap.modelId,
+          reply_to_seq: snap.replyToSeq ?? undefined,
+          artifact_ids: artifactIds,
+          context_artifact_ids: contextArtifactIds,
+          skill_ids: snap.selectedSkillIds,
+          require_mcp_approval: false,
         });
         setMentionedAgentIds([]);
         setMentionedUserIds([]);
         setSelectedSkillIds([]);
         setReferencedFiles([]);
+        setReplyToSeq(null);
         await Promise.all([
           cache.refreshMessages(spaceId),
           cache.refreshRuns(spaceId),
+          cache.refreshFiles(spaceId),
           cache.refreshList(),
         ]);
       } catch (error) {
@@ -440,16 +485,38 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, []);
 
-  const handleApproveAutomation = useCallback(
-    async (card: SpaceAutomationCard, decision: 'once' | 'standing_grant' | 'reject') => {
-      if (!card.approval_run_id || !card.approval_interrupt_id) {
-        toast.error('缺少审批标识');
-        return;
+  const handlePublishMessage = useCallback(
+    async (messageId: string) => {
+      try {
+        await spaceApi.publishMessage(spaceId, messageId, true);
+        await Promise.all([cache.refreshMessages(spaceId), cache.refreshFiles(spaceId)]);
+        toast.success('已公开到全群');
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : '公开消息失败');
       }
+    },
+    [cache, spaceId],
+  );
+
+  const handleWithdrawMessage = useCallback(
+    async (messageId: string) => {
+      try {
+        await spaceApi.withdrawMessage(spaceId, messageId);
+        await Promise.all([cache.refreshMessages(spaceId), cache.refreshList()]);
+        toast.success('已撤回消息');
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : '撤回消息失败');
+      }
+    },
+    [cache, spaceId],
+  );
+
+  const handleApproveAutomation = useCallback(
+    async (runId: string, interruptId: string, decision: 'once' | 'standing_grant' | 'reject') => {
       try {
         await resolveInterrupt(
-          card.approval_run_id,
-          card.approval_interrupt_id,
+          runId,
+          interruptId,
           decision === 'reject'
             ? { kind: 'tool_approval', decision: 'reject_continue' }
             : {
@@ -460,6 +527,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         );
         await Promise.all([
           cache.refreshAutomations(spaceId),
+          cache.refreshRuns(spaceId),
           cache.refreshMessages(spaceId),
           cache.refreshList(),
         ]);
@@ -480,7 +548,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const handleRetryAutomation = useCallback(
     async (automationId: string) => {
       try {
-        await spaceApi.toggleAutomation(spaceId, automationId, 'trigger');
+        await spaceApi.triggerAutomation(spaceId, automationId);
         await Promise.all([cache.refreshAutomations(spaceId), cache.refreshMessages(spaceId)]);
         toast.success('已发起重试');
       } catch (error) {
@@ -489,6 +557,16 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     },
     [cache, spaceId],
   );
+
+  const handleQuoteFollowUp = useCallback((msg: SpaceMessage) => {
+    setReplyToSeq(msg.seq);
+    if (msg.sender_agent_id) {
+      setMentionedAgentIds((prev) =>
+        prev.includes(msg.sender_agent_id!) ? prev : [...prev, msg.sender_agent_id!],
+      );
+      setPendingQuoteText(`@${msg.sender_name} `);
+    }
+  }, []);
 
   const modelOptions = useMemo<ModelOption[]>(
     () =>
@@ -518,22 +596,40 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
 
   const messageActions = useMemo<SpaceMessageActions>(
     () => ({
+      currentUserId: currentUser?.id,
+      filesByArtifactId,
+      membersByUserId,
+      messagesBySeq,
+      runsById,
+      automationsById,
       onOpenTask: openTaskTab,
       onOpenAutomation: openAutomationTab,
-      onQuoteFollowUp: (agentName, summaryTitle) =>
-        setPendingQuoteText(`@${agentName} 关于「${summaryTitle}」，`),
+      onLocateMessage: locateMessage,
+      onQuoteFollowUp: handleQuoteFollowUp,
+      onPublishMessage: handlePublishMessage,
+      onWithdrawMessage: handleWithdrawMessage,
       onApproveAutomation: handleApproveAutomation,
       onRetryAutomation: handleRetryAutomation,
-      onPreviewFile: openFilePreview,
     }),
     [
+      automationsById,
+      currentUser?.id,
+      filesByArtifactId,
       handleApproveAutomation,
+      handlePublishMessage,
+      handleQuoteFollowUp,
       handleRetryAutomation,
+      handleWithdrawMessage,
+      locateMessage,
+      membersByUserId,
+      messagesBySeq,
       openAutomationTab,
-      openFilePreview,
       openTaskTab,
+      runsById,
     ],
   );
+
+  const replyTarget = replyToSeq !== null ? messagesBySeq.get(replyToSeq) : undefined;
 
   const composerCtx = useMemo<SpaceComposerContextValue>(
     () => ({
@@ -550,12 +646,12 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       modelId: space?.default_model_id ?? undefined,
       onModelChange: (id) => void handleModelChange(id),
       referencedFiles,
-      onRemoveReferencedFile: (id) =>
-        setReferencedFiles((prev) => prev.filter((item) => item.id !== id)),
+      onRemoveReferencedFile: (fileId) =>
+        setReferencedFiles((prev) => prev.filter((f) => f.id !== fileId)),
+      replyTarget,
+      onClearReplyTarget: () => setReplyToSeq(null),
       pendingQuoteText,
       onConsumeQuoteText: () => setPendingQuoteText(null),
-      taskList: messagesQuery.data?.task_list ?? undefined,
-      onOpenTasks: () => tabs.openRoot('tasks'),
     }),
     [
       handleModelChange,
@@ -563,25 +659,34 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       mentionMembers,
       mentionedAgentIds,
       mentionedUserIds,
-      messagesQuery.data?.task_list,
       modelOptions,
       pendingQuoteText,
       referencedFiles,
+      replyTarget,
       selectedSkillIds,
       skills,
       space?.default_model_id,
-      tabs,
     ],
   );
 
-  if (spaceQuery.error) {
+  if (spaceQuery.isPending && !space) {
     return (
-      <div className="grid h-full place-items-center p-6">
+      <div className="flex h-full min-h-0 flex-1 flex-col gap-4 p-6">
+        <Skeleton className="h-10 w-64" />
+        <Skeleton className="h-24 w-full rounded-xl" />
+        <Skeleton className="h-24 w-3/4 rounded-xl" />
+      </div>
+    );
+  }
+
+  if (!space) {
+    return (
+      <div className="flex h-full min-h-0 flex-1 items-center justify-center bg-background p-8">
         <EmptyState
-          icon={<MessageSquareOff className="size-6" />}
-          title="协作群不存在或后端接口暂未开放"
+          title="协作群暂未就绪"
+          description="协作群不存在或后端接口暂未开放"
           action={
-            <Button type="button" onClick={() => setCreateOpen(true)}>
+            <Button type="button" variant="outline" onClick={() => setCreateOpen(true)}>
               新建协作群
             </Button>
           }
@@ -591,23 +696,11 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     );
   }
 
-  if (!space) {
-    return (
-      <div className="flex flex-col gap-4 p-6">
-        <Skeleton className="h-8 w-56" />
-        <Skeleton className="h-20 w-full rounded-xl" />
-        <Skeleton className="h-28 w-4/5 rounded-xl" />
-      </div>
-    );
-  }
-
-  const canManageAutomations =
-    space.automation_manage_policy === 'all_members' ||
-    space.my_role === 'owner' ||
-    space.my_role === 'admin';
+  const isAdmin = space.current_user_role === 'owner' || space.current_user_role === 'admin';
+  const canManageAutomations = space.automation_manage_policy === 'all_members' || isAdmin;
 
   const mainPane = (
-    <section className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background">
+    <section className="relative flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background">
       <SpaceHeader
         space={space}
         activeRootTab={tabs.activeRootTab}
@@ -648,6 +741,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       tasksPanel={
         <SpaceTasksPanel
           runs={spaceRuns}
+          messagesBySeq={messagesBySeq}
           refreshing={runsQuery.isFetching}
           onRefresh={() => void cache.refreshRuns(spaceId)}
           onOpenTask={tabs.openTaskTab}
@@ -657,6 +751,9 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         <SpaceFilesPanel
           spaceId={spaceId}
           files={spaceFiles}
+          members={spaceMembers}
+          currentUserId={currentUser?.id}
+          canManage={isAdmin}
           refreshing={filesQuery.isFetching}
           onRefresh={() => void cache.refreshFiles(spaceId)}
           onPreview={tabs.openFilePreview}
@@ -679,15 +776,24 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         />
       }
       membersPanel={<SpaceMembersPanel space={space} agents={spaceAgents} members={spaceMembers} />}
-      renderTaskTab={(runId, title) => (
-        <SpaceTaskTab
-          key={runId}
-          spaceId={spaceId}
-          runId={runId}
-          fallbackTitle={title}
-          onBack={() => tabs.openRoot('tasks')}
-        />
-      )}
+      renderTaskTab={(runId, title) => {
+        const summary = runsById.get(runId);
+        const triggerMsg =
+          summary?.trigger_message_seq !== null && summary?.trigger_message_seq !== undefined
+            ? messagesBySeq.get(summary.trigger_message_seq)
+            : undefined;
+        return (
+          <SpaceTaskTab
+            key={runId}
+            spaceId={spaceId}
+            runId={runId}
+            fallbackTitle={title}
+            runSummary={summary}
+            triggerMessage={triggerMsg}
+            onBack={() => tabs.openRoot('tasks')}
+          />
+        );
+      }}
       renderAutomationTab={(automationId, title) => (
         <SpaceAutomationDetailTab
           key={automationId}

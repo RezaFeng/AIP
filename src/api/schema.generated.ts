@@ -1258,6 +1258,538 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/spaces": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 分页查询当前用户所在的协作空间 */
+        get: operations["list_spaces_route_api_v2_spaces_get"];
+        put?: never;
+        /** 创建多人多 Agent 协作空间 */
+        post: operations["create_space_route_api_v2_spaces_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看协作空间详情 */
+        get: operations["get_space_route_api_v2_spaces__space_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 更新协作空间配置 */
+        post: operations["update_space_route_api_v2_spaces__space_id__update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 解散协作空间（仅群主） */
+        post: operations["delete_space_route_api_v2_spaces__space_id__delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 上报当前用户已读消息游标 */
+        post: operations["mark_space_read_route_api_v2_spaces__space_id__read_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看空间真人成员列表 */
+        get: operations["list_space_members_route_api_v2_spaces__space_id__members_get"];
+        put?: never;
+        /** 邀请成员加入协作空间 */
+        post: operations["add_space_members_route_api_v2_spaces__space_id__members_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/members/{user_id}/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 调整空间成员角色或转让群主 */
+        post: operations["update_space_member_route_api_v2_spaces__space_id__members__user_id__update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/members/{user_id}/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 移出空间成员并级联校验凭据委托 */
+        post: operations["remove_space_member_route_api_v2_spaces__space_id__members__user_id__remove_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/agents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看群内入驻智能体及单员权限健康态 */
+        get: operations["list_space_agents_route_api_v2_spaces__space_id__agents_get"];
+        put?: never;
+        /** 拉入智能体并配置单员细粒度权限 */
+        post: operations["add_space_agent_route_api_v2_spaces__space_id__agents_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/agents/{agent_id}/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 调整单个群内智能体的凭据与审批策略 */
+        post: operations["update_space_agent_route_api_v2_spaces__space_id__agents__agent_id__update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/agents/{agent_id}/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 移出群内智能体并终止在途任务 */
+        post: operations["remove_space_agent_route_api_v2_spaces__space_id__agents__agent_id__remove_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 按 seq 游标分页读取空间消息 */
+        get: operations["list_space_messages_route_api_v2_spaces__space_id__messages_get"];
+        put?: never;
+        /** 发送群消息并并发唤醒 @ 智能体 */
+        post: operations["post_space_message_route_api_v2_spaces__space_id__messages_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/messages/{message_id}/withdraw": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 撤回群消息 */
+        post: operations["withdraw_space_message_route_api_v2_spaces__space_id__messages__message_id__withdraw_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/messages/{message_id}/publish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 将私密回复一键公开至全群 */
+        post: operations["publish_space_message_route_api_v2_spaces__space_id__messages__message_id__publish_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 订阅协作空间统一实时 SSE 事件流 */
+        get: operations["stream_space_events_route_api_v2_spaces__space_id__events_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看协作空间任务总览（按关注优先级排序） */
+        get: operations["list_space_runs_route_api_v2_spaces__space_id__runs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看协作空间群文件总览（按文件名收敛最新版） */
+        get: operations["list_space_files_route_api_v2_spaces__space_id__files_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/files/{file_id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看同名群文件的完整版本演进链 */
+        get: operations["list_space_file_versions_route_api_v2_spaces__space_id__files__file_id__versions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/files/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 直传文件至协作空间群文件库 */
+        post: operations["upload_space_files_route_api_v2_spaces__space_id__files_upload_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/files/{file_id}/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 移除协作空间群文件 */
+        post: operations["delete_space_file_route_api_v2_spaces__space_id__files__file_id__delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/files/{file_id}/publish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 将私密群文件一键公开至全群 */
+        post: operations["publish_space_file_route_api_v2_spaces__space_id__files__file_id__publish_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/automations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 分页查询协作空间自动任务列表 */
+        get: operations["list_space_automations_route_api_v2_spaces__space_id__automations_get"];
+        put?: never;
+        /** 创建协作空间自动任务 */
+        post: operations["create_space_automation_route_api_v2_spaces__space_id__automations_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/automations/{automation_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看协作空间自动任务详情 */
+        get: operations["get_space_automation_route_api_v2_spaces__space_id__automations__automation_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/automations/{automation_id}/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 更新协作空间自动任务 */
+        post: operations["update_space_automation_route_api_v2_spaces__space_id__automations__automation_id__update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/automations/{automation_id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 暂停协作空间自动任务 */
+        post: operations["pause_space_automation_route_api_v2_spaces__space_id__automations__automation_id__pause_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/automations/{automation_id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 恢复协作空间自动任务 */
+        post: operations["resume_space_automation_route_api_v2_spaces__space_id__automations__automation_id__resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/automations/{automation_id}/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 删除协作空间自动任务 */
+        post: operations["delete_space_automation_route_api_v2_spaces__space_id__automations__automation_id__delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/automations/{automation_id}/trigger": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 手动立即试跑协作空间自动任务 */
+        post: operations["trigger_space_automation_route_api_v2_spaces__space_id__automations__automation_id__trigger_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/automations/{automation_id}/dispatches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看协作空间自动任务派发历史 */
+        get: operations["list_space_automation_dispatches_route_api_v2_spaces__space_id__automations__automation_id__dispatches_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/automations/{automation_id}/standing-grants/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 撤销协作空间自动任务的常驻免审批授权（Standing Grants） */
+        post: operations["revoke_space_standing_grants_route_api_v2_spaces__space_id__automations__automation_id__standing_grants_revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/automations/{automation_id}/webhook/rotate-secret": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 轮换协作空间 Webhook 自动任务密钥 */
+        post: operations["rotate_space_webhook_secret_route_api_v2_spaces__space_id__automations__automation_id__webhook_rotate_secret_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/runs": {
         parameters: {
             query?: never;
@@ -2043,6 +2575,13 @@ export interface components {
              */
             enabled: boolean;
             /**
+             * @description 智能体可见范围：private 仅创建者私有，public 平台内公开可用
+             * @default private
+             * @example private
+             * @example public
+             */
+            visibility: components["schemas"]["Visibility"];
+            /**
              * Builtin Capabilities
              * @description Agent 启用的平台内置能力列表
              * @example [
@@ -2235,6 +2774,12 @@ export interface components {
              * @example true
              */
             enabled: boolean;
+            /**
+             * @description 智能体可见范围：private 仅创建者私有，public 平台内公开可用
+             * @default private
+             * @example private
+             */
+            visibility: components["schemas"]["Visibility"];
             /**
              * Is System Default
              * @description 是否为平台默认主控智能体
@@ -2476,6 +3021,11 @@ export interface components {
              * @example true
              */
             enabled?: boolean | null;
+            /**
+             * @description 更新智能体可见范围：private 仅创建者私有，public 平台内公开可用
+             * @example public
+             */
+            visibility?: components["schemas"]["Visibility"] | null;
             /**
              * Builtin Capabilities
              * @description 替换平台内置能力开关
@@ -2923,6 +3473,13 @@ export interface components {
              */
             owner_id: number;
             /**
+             * Space Id
+             * @description 关联协作空间 ID；空值表示个人自动化规则
+             * @example null
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            space_id?: string | null;
+            /**
              * Name
              * @description 自动化名称
              * @example 每日竞品简报
@@ -2950,7 +3507,7 @@ export interface components {
             /**
              * Agent Name
              * @description 目标智能体可读名称
-             * @example Y-Point 主控助手
+             * @example Leader Agent
              */
             agent_name?: string | null;
             /**
@@ -3190,6 +3747,13 @@ export interface components {
              */
             result_summary?: string | null;
             /**
+             * Broadcast Message Seq
+             * @description 协作空间时间线关联播报消息序号
+             * @example null
+             * @example 42
+             */
+            broadcast_message_seq?: number | null;
+            /**
              * Is Read
              * @description 用户在站内收件箱是否已读
              * @example false
@@ -3331,6 +3895,13 @@ export interface components {
              */
             owner_id: number;
             /**
+             * Space Id
+             * @description 关联协作空间 ID；空值表示个人自动化规则
+             * @example null
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            space_id?: string | null;
+            /**
              * Name
              * @description 自动化名称
              * @example 每日竞品简报
@@ -3358,7 +3929,7 @@ export interface components {
             /**
              * Agent Name
              * @description 目标智能体可读名称
-             * @example Y-Point 主控助手
+             * @example Leader Agent
              */
             agent_name?: string | null;
             /**
@@ -3833,6 +4404,14 @@ export interface components {
              */
             files: string[];
         };
+        /** Body_upload_space_files_route_api_v2_spaces__space_id__files_upload_post */
+        Body_upload_space_files_route_api_v2_spaces__space_id__files_upload_post: {
+            /**
+             * Files
+             * @description 待上传文件，最多 5 个
+             */
+            files: string[];
+        };
         /** BrowserSessionOut */
         BrowserSessionOut: {
             /**
@@ -3968,7 +4547,7 @@ export interface components {
             /**
              * Name
              * @description 默认主控展示名称
-             * @example Y-Point 主控助手
+             * @example Leader Agent
              */
             name: string;
             /**
@@ -4004,6 +4583,13 @@ export interface components {
              * @example true
              */
             enabled: boolean;
+            /**
+             * @description 智能体可见范围：private 仅创建者私有，public 平台内公开可用
+             * @default private
+             * @example private
+             * @example public
+             */
+            visibility: components["schemas"]["Visibility"];
             /**
              * Can Edit
              * @description 当前用户是否具有编辑权限（仅管理员）
@@ -4298,6 +4884,13 @@ export interface components {
              *     ]
              */
             allowed_scopes?: components["schemas"]["SessionApprovalScope"][];
+            /**
+             * Can Current User Approve
+             * @description 当前请求用户是否具有审批或处置该中断的权限
+             * @default true
+             * @example true
+             */
+            can_current_user_approve: boolean;
             /**
              * Expires At
              * @description 中断到期时间（UTC），空值表示无超时倒计时
@@ -5472,6 +6065,13 @@ export interface components {
              */
             reasoning_tokens?: number | null;
             /**
+             * Reasoning Detected
+             * @description 本次探测响应是否观测到推理思考输出
+             * @default false
+             * @example false
+             */
+            reasoning_detected: boolean;
+            /**
              * Embedding Dimensions
              * @description Embedding 实测维度
              * @example 1024
@@ -6119,6 +6719,37 @@ export interface components {
              */
             session_id: string | null;
             /**
+             * Space Id
+             * @description 所属协作空间 ID；个人会话运行为空
+             * @example null
+             */
+            space_id?: string | null;
+            /**
+             * Triggered By User Id
+             * @description 协作空间内发起本次运行的用户 ID
+             * @example null
+             */
+            triggered_by_user_id?: number | null;
+            /**
+             * Credential Actor Id
+             * @description 工具与连接器凭据执行主体用户 ID
+             * @example null
+             */
+            credential_actor_id?: number | null;
+            /**
+             * Trigger Message Seq
+             * @description 触发本次运行的空间消息序号
+             * @example null
+             */
+            trigger_message_seq?: number | null;
+            /**
+             * Space Visibility
+             * @description 空间运行可见范围：space_public 或 private_to_trigger
+             * @default space_public
+             * @example space_public
+             */
+            space_visibility: string;
+            /**
              * Parent Run Id
              * @description 发起委派的父运行 ID
              * @example null
@@ -6348,6 +6979,18 @@ export interface components {
              * @example 请重点核对 2026 年 Q4 华东区数据
              */
             content: string;
+            /**
+             * Sender User Id
+             * @description 提交该引导消息的用户 ID
+             * @example 1
+             */
+            sender_user_id?: number | null;
+            /**
+             * Sender Name
+             * @description 提交该引导消息的用户展示名
+             * @example 张工
+             */
+            sender_name?: string | null;
             /**
              * Created At
              * @description 引导消息入队时间戳
@@ -6873,7 +7516,7 @@ export interface components {
             /**
              * Agent Name
              * @description 所属智能体展示名称
-             * @example Y-Point 主控助手
+             * @example Leader Agent
              * @example null
              */
             agent_name?: string | null;
@@ -7418,6 +8061,1030 @@ export interface components {
              */
             created_at?: string | null;
         };
+        /**
+         * SpaceAgentAccessTier
+         * @description 空间入驻智能体的工具读写权限档位。
+         * @enum {string}
+         */
+        SpaceAgentAccessTier: "read_only" | "controlled_write";
+        /** SpaceAgentAttachIn */
+        SpaceAgentAttachIn: {
+            /**
+             * Agent Id
+             * @description 待拉入空间的智能体 ID
+             * @example 1
+             */
+            agent_id: number;
+            /**
+             * @description 单员凭据模式：trigger_user 按发起人权限，shared_delegated 借用授权委托人凭据
+             * @default trigger_user
+             * @example trigger_user
+             * @example shared_delegated
+             */
+            credential_mode: components["schemas"]["SpaceCredentialMode"];
+            /**
+             * @description 单员工具读写档位：read_only 仅只读工具，controlled_write 受控写操作需审批
+             * @default read_only
+             * @example read_only
+             * @example controlled_write
+             */
+            access_tier: components["schemas"]["SpaceAgentAccessTier"];
+            /**
+             * @description 单员审批策略覆写；留空继承空间默认审批策略
+             * @example trigger_user
+             * @example space_admin
+             * @example null
+             */
+            approval_policy?: components["schemas"]["SpaceApprovalPolicy"] | null;
+            /**
+             * Workspace Mode
+             * @description 群内任务沙箱工作区模式：isolated 隔离读写，readonly 只读隔离
+             * @default isolated
+             * @example isolated
+             * @example readonly
+             * @enum {string}
+             */
+            workspace_mode: "isolated" | "readonly";
+        };
+        /** SpaceAgentOut */
+        SpaceAgentOut: {
+            /**
+             * Agent Id
+             * @description 智能体 ID
+             * @example 1
+             */
+            agent_id: number;
+            /**
+             * Name
+             * @description 智能体名称
+             * @example 电网调度助手
+             */
+            name: string;
+            /**
+             * Description
+             * @description 智能体简介
+             * @example 电网负荷分析与台账查询
+             */
+            description?: string | null;
+            /**
+             * Icon
+             * @description 智能体图标标识
+             * @example bot
+             */
+            icon?: string | null;
+            /**
+             * Added By User Id
+             * @description 引入人用户 ID
+             * @example 1
+             */
+            added_by_user_id: number;
+            /**
+             * @description 单员执行凭据模式
+             * @example shared_delegated
+             */
+            credential_mode: components["schemas"]["SpaceCredentialMode"];
+            /**
+             * Delegated By User Id
+             * @description shared_delegated 模式下的授权委托人 ID
+             * @example 1
+             * @example null
+             */
+            delegated_by_user_id?: number | null;
+            /**
+             * Delegated By Name
+             * @description 授权委托人展示名称
+             * @example 管理员
+             * @example null
+             */
+            delegated_by_name?: string | null;
+            /**
+             * @description 单员工具读写档位
+             * @example read_only
+             */
+            access_tier: components["schemas"]["SpaceAgentAccessTier"];
+            /**
+             * @description 单员写操作审批策略
+             * @example trigger_user
+             */
+            approval_policy: components["schemas"]["SpaceApprovalPolicy"];
+            /**
+             * Workspace Mode
+             * @description 群内任务沙箱工作区模式
+             * @example isolated
+             * @enum {string}
+             */
+            workspace_mode: "isolated" | "readonly";
+            /**
+             * Enabled
+             * @description 是否在群内启用
+             * @example true
+             */
+            enabled: boolean;
+            /**
+             * Credential Healthy
+             * @description 当前凭据委托与连接器配置是否健康可用
+             * @default true
+             * @example true
+             */
+            credential_healthy: boolean;
+            /**
+             * Credential Notice
+             * @description 凭据不可用时的原因提示
+             * @example null
+             */
+            credential_notice?: string | null;
+        };
+        /** SpaceAgentUpdateIn */
+        SpaceAgentUpdateIn: {
+            /**
+             * @description 调整单员凭据模式
+             * @example shared_delegated
+             */
+            credential_mode?: components["schemas"]["SpaceCredentialMode"] | null;
+            /**
+             * @description 调整工具读写档位
+             * @example controlled_write
+             */
+            access_tier?: components["schemas"]["SpaceAgentAccessTier"] | null;
+            /**
+             * @description 调整写操作审批策略
+             * @example space_admin
+             */
+            approval_policy?: components["schemas"]["SpaceApprovalPolicy"] | null;
+            /**
+             * Workspace Mode
+             * @description 调整沙箱工作区模式
+             * @example isolated
+             */
+            workspace_mode?: ("isolated" | "readonly") | null;
+            /**
+             * Enabled
+             * @description 是否在群内启用该智能体
+             * @example true
+             */
+            enabled?: boolean | null;
+        };
+        /**
+         * SpaceApprovalPolicy
+         * @description 空间内写操作审批人门禁策略。
+         * @enum {string}
+         */
+        SpaceApprovalPolicy: "trigger_user" | "space_admin" | "agent_owner";
+        /**
+         * SpaceAutomationManagePolicy
+         * @description 空间自动任务管理权限策略。
+         * @enum {string}
+         */
+        SpaceAutomationManagePolicy: "admins_only" | "all_members";
+        /** SpaceCreateIn */
+        SpaceCreateIn: {
+            /**
+             * Title
+             * @description 协作空间名称
+             * @example 迎峰度冬保电协同群
+             */
+            title: string;
+            /**
+             * Context Prompt
+             * @description 群协作背景与目标，自动注入群内 Agent 上下文
+             * @default
+             * @example 围绕华东片区迎峰度冬负荷预测与检修安排协同工作
+             */
+            context_prompt: string;
+            /**
+             * Default Model Id
+             * @description 空间默认模型 ID
+             * @example 1
+             * @example null
+             */
+            default_model_id?: number | null;
+            /**
+             * @description 空间默认写操作审批策略
+             * @default trigger_user
+             * @example trigger_user
+             */
+            default_approval_policy: components["schemas"]["SpaceApprovalPolicy"];
+            /**
+             * @description 群自动任务管理权限策略
+             * @default admins_only
+             * @example admins_only
+             */
+            automation_manage_policy: components["schemas"]["SpaceAutomationManagePolicy"];
+            /**
+             * Member User Ids
+             * @description 建群时同步邀请的真人成员用户 ID 列表
+             * @example [
+             *       2,
+             *       3
+             *     ]
+             */
+            member_user_ids?: number[];
+            /**
+             * Agents
+             * @description 建群时同步拉入的智能体及单员权限列表
+             * @example []
+             */
+            agents?: components["schemas"]["SpaceAgentAttachIn"][];
+        };
+        /**
+         * SpaceCredentialMode
+         * @description 空间入驻智能体执行连接器时的凭据模式。
+         * @enum {string}
+         */
+        SpaceCredentialMode: "trigger_user" | "shared_delegated";
+        /** SpaceFileOut */
+        SpaceFileOut: {
+            /**
+             * Id
+             * @description 群文件记录 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            id: string;
+            /**
+             * Space Id
+             * @description 所属协作空间 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            space_id: string;
+            /**
+             * Artifact Id
+             * @description 底层对象存储产物 ID（用于下载与预览）
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            artifact_id: string;
+            /**
+             * Filename
+             * @description 文件名
+             * @example 负荷分析报告.docx
+             */
+            filename: string;
+            /**
+             * Media Type
+             * @description 文件媒体类型
+             * @example application/vnd.openxmlformats-officedocument.wordprocessingml.document
+             */
+            media_type: string;
+            /**
+             * Byte Size
+             * @description 文件大小（字节）
+             * @example 20480
+             */
+            byte_size: number;
+            /**
+             * Version No
+             * @description 当前版本号
+             * @example 2
+             */
+            version_no: number;
+            /**
+             * Version Count
+             * @description 同名文件累计版本数
+             * @default 1
+             * @example 2
+             */
+            version_count: number;
+            /**
+             * @description 文件来源
+             * @example agent_generated
+             */
+            source_type: components["schemas"]["SpaceFileSource"];
+            /**
+             * @description 文件可见性
+             * @example space_public
+             */
+            visibility: components["schemas"]["SpaceVisibility"];
+            /**
+             * Visible To User Id
+             * @description 私密文件唯一可见用户 ID
+             * @example null
+             */
+            visible_to_user_id?: number | null;
+            /**
+             * Producer User Id
+             * @description 上传人或触发人用户 ID
+             * @example 1
+             * @example null
+             */
+            producer_user_id?: number | null;
+            /**
+             * Producer Agent Id
+             * @description 产出智能体 ID
+             * @example 1
+             * @example null
+             */
+            producer_agent_id?: number | null;
+            /**
+             * Producer Name
+             * @description 产出者展示名称
+             * @example 电网调度助手
+             */
+            producer_name: string;
+            /**
+             * Run Id
+             * @description 关联运行 ID
+             * @example null
+             */
+            run_id?: string | null;
+            /**
+             * Message Seq
+             * @description 关联消息序号
+             * @example 6
+             * @example null
+             */
+            message_seq?: number | null;
+            /**
+             * Change Summary
+             * @description 本版本变更摘要
+             * @example 更新 12 月华东区负荷明细
+             * @example null
+             */
+            change_summary?: string | null;
+            /**
+             * Created At
+             * @description 创建时间（UTC）
+             * @example 2026-12-13T00:00:00Z
+             */
+            created_at: string;
+        };
+        /**
+         * SpaceFileSource
+         * @description 空间群文件来源分类。
+         * @enum {string}
+         */
+        SpaceFileSource: "user_upload" | "agent_generated" | "automation_generated";
+        /** SpaceMemberAddIn */
+        SpaceMemberAddIn: {
+            /**
+             * User Ids
+             * @description 待邀请的用户 ID 列表
+             * @example [
+             *       2,
+             *       3
+             *     ]
+             */
+            user_ids: number[];
+            /**
+             * Role
+             * @description 邀请成员初始角色（admin 或 member）
+             * @default member
+             * @example member
+             * @enum {string}
+             */
+            role: "admin" | "member";
+        };
+        /** SpaceMemberOut */
+        SpaceMemberOut: {
+            /**
+             * User Id
+             * @description 成员用户 ID
+             * @example 2
+             */
+            user_id: number;
+            /**
+             * Username
+             * @description 成员用户名
+             * @example zhanggong
+             */
+            username: string;
+            /**
+             * Nickname
+             * @description 成员昵称
+             * @example 张工
+             */
+            nickname?: string | null;
+            /**
+             * @description 空间角色
+             * @example member
+             */
+            role: components["schemas"]["SpaceMemberRole"];
+            /**
+             * Last Read Seq
+             * @description 成员已读消息序号
+             * @example 10
+             */
+            last_read_seq: number;
+            /**
+             * Joined At
+             * @description 入群时间（UTC）
+             * @example 2026-12-13T00:00:00Z
+             */
+            joined_at: string;
+        };
+        /**
+         * SpaceMemberRole
+         * @description 协作空间真人成员角色。
+         * @enum {string}
+         */
+        SpaceMemberRole: "owner" | "admin" | "member";
+        /** SpaceMemberUpdateIn */
+        SpaceMemberUpdateIn: {
+            /**
+             * @description 调整后的空间角色（设为 owner 表示转让群主）
+             * @example admin
+             */
+            role: components["schemas"]["SpaceMemberRole"];
+        };
+        /** SpaceMentionItemOut */
+        SpaceMentionItemOut: {
+            /**
+             * Type
+             * @description 提及目标类型：user 或 agent
+             * @example agent
+             * @enum {string}
+             */
+            type: "user" | "agent";
+            /**
+             * Id
+             * @description 被提及对象 ID
+             * @example 1
+             */
+            id: number;
+            /**
+             * Name
+             * @description 被提及对象展示名
+             * @example 电网调度助手
+             */
+            name: string;
+        };
+        /** SpaceMessageCreateIn */
+        SpaceMessageCreateIn: {
+            /**
+             * Content
+             * @description 群消息正文内容
+             * @example @电网调度助手 请分析今日负荷峰谷
+             */
+            content: string;
+            /**
+             * Mention Agent Ids
+             * @description 本轮显式 @ 唤醒的群内 Agent ID 列表
+             * @example [
+             *       1
+             *     ]
+             */
+            mention_agent_ids?: number[];
+            /**
+             * Mention User Ids
+             * @description 本轮显式 @ 提醒的真人成员 ID 列表
+             * @example [
+             *       2
+             *     ]
+             */
+            mention_user_ids?: number[];
+            /**
+             * Reply To Seq
+             * @description 引用的前置消息序号（指向同 Agent 回复时自动续接原任务线程）
+             * @example 5
+             * @example null
+             */
+            reply_to_seq?: number | null;
+            /**
+             * Artifact Ids
+             * @description 关联的新上传或既有群文件产物 ID 列表
+             * @example []
+             */
+            artifact_ids?: string[];
+            /**
+             * Context Artifact Ids
+             * @description 需注入模型上下文的文件产物 ID 子集
+             * @example []
+             */
+            context_artifact_ids?: string[];
+            /**
+             * Skill Ids
+             * @description 本轮临时附加的 Skill ID 列表
+             * @example []
+             */
+            skill_ids?: number[];
+            /**
+             * Require Mcp Approval
+             * @description 本轮是否强制所有 MCP 调用均走审批
+             * @default false
+             * @example false
+             */
+            require_mcp_approval: boolean;
+        };
+        /** SpaceMessageCreateOut */
+        SpaceMessageCreateOut: {
+            /**
+             * @description 新持久化的群消息
+             * @example {}
+             */
+            message: components["schemas"]["SpaceMessageOut"];
+            /**
+             * Runs
+             * @description 本次 @ 并发派生的 Agent 运行句柄列表
+             * @example []
+             */
+            runs?: components["schemas"]["SpaceRunSummaryOut"][];
+        };
+        /** SpaceMessageOut */
+        SpaceMessageOut: {
+            /**
+             * Id
+             * @description 消息 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            id: string;
+            /**
+             * Space Id
+             * @description 所属协作空间 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            space_id: string;
+            /**
+             * Seq
+             * @description 空间内单调消息序号
+             * @example 1
+             */
+            seq: number;
+            /**
+             * @description 发送方类型
+             * @example user
+             */
+            sender_type: components["schemas"]["SpaceSenderType"];
+            /**
+             * Sender User Id
+             * @description 发送方人类用户 ID
+             * @example 1
+             * @example null
+             */
+            sender_user_id?: number | null;
+            /**
+             * Sender Agent Id
+             * @description 发送方智能体 ID
+             * @example null
+             */
+            sender_agent_id?: number | null;
+            /**
+             * Sender Name
+             * @description 发送方展示名称
+             * @example 张工
+             */
+            sender_name: string;
+            /**
+             * @description 消息可见性
+             * @example space_public
+             */
+            visibility: components["schemas"]["SpaceVisibility"];
+            /**
+             * Visible To User Id
+             * @description 私密消息唯一可见用户 ID
+             * @example null
+             */
+            visible_to_user_id?: number | null;
+            /**
+             * Content
+             * @description 消息正文（已撤回时为空字符串）
+             * @example 请汇总今日负荷报告
+             */
+            content: string;
+            /**
+             * Mentions
+             * @description 结构化 @ 提及清单
+             * @example []
+             */
+            mentions?: components["schemas"]["SpaceMentionItemOut"][];
+            /**
+             * Artifact Ids
+             * @description 关联产物 ID 列表
+             * @example []
+             */
+            artifact_ids?: string[];
+            /**
+             * Reply To Seq
+             * @description 引用的前置消息序号
+             * @example null
+             */
+            reply_to_seq?: number | null;
+            /**
+             * Thread Id
+             * @description 关联任务检查点线程 ID
+             * @example null
+             */
+            thread_id?: string | null;
+            /**
+             * Run Id
+             * @description 关联运行 ID
+             * @example null
+             */
+            run_id?: string | null;
+            /**
+             * Automation Id
+             * @description 关联自动任务规则 ID
+             * @example null
+             */
+            automation_id?: string | null;
+            /**
+             * Automation Dispatch Id
+             * @description 关联自动任务派发 ID
+             * @example null
+             */
+            automation_dispatch_id?: string | null;
+            /**
+             * Payload
+             * @description 结构化扩展载荷
+             * @example null
+             */
+            payload?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Withdrawn
+             * @description 是否已撤回
+             * @default false
+             * @example false
+             */
+            withdrawn: boolean;
+            /**
+             * Created At
+             * @description 创建时间（UTC）
+             * @example 2026-12-13T00:00:00Z
+             */
+            created_at: string;
+        };
+        /** SpaceMessagePublishIn */
+        SpaceMessagePublishIn: {
+            /**
+             * Include Files
+             * @description 公开私密回复时是否一并公开同运行产出的私密文件
+             * @default true
+             * @example true
+             */
+            include_files: boolean;
+        };
+        /** SpaceMessagesPageOut */
+        SpaceMessagesPageOut: {
+            /**
+             * Items
+             * @description 按 seq 升序排列的消息列表
+             * @example []
+             */
+            items: components["schemas"]["SpaceMessageOut"][];
+            /**
+             * Has More
+             * @description 是否还有更多历史或后续消息
+             * @example false
+             */
+            has_more: boolean;
+            /**
+             * Next Cursor
+             * @description 下一页查询游标序号
+             * @example null
+             */
+            next_cursor?: number | null;
+        };
+        /** SpaceOut */
+        SpaceOut: {
+            /**
+             * Id
+             * @description 协作空间 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            id: string;
+            /**
+             * Owner Id
+             * @description 群主用户 ID
+             * @example 1
+             */
+            owner_id: number;
+            /**
+             * Title
+             * @description 协作空间名称
+             * @example 迎峰度冬保电协同群
+             */
+            title: string;
+            /**
+             * Context Prompt
+             * @description 群协作背景与目标
+             * @example 聚焦迎峰度冬保电协同
+             */
+            context_prompt: string;
+            /**
+             * Default Model Id
+             * @description 空间默认模型 ID
+             * @example 1
+             * @example null
+             */
+            default_model_id?: number | null;
+            /**
+             * @description 空间默认审批策略
+             * @example trigger_user
+             */
+            default_approval_policy: components["schemas"]["SpaceApprovalPolicy"];
+            /**
+             * @description 空间自动任务管理策略
+             * @example admins_only
+             */
+            automation_manage_policy: components["schemas"]["SpaceAutomationManagePolicy"];
+            /**
+             * Last Seq
+             * @description 空间最新消息序号
+             * @example 12
+             */
+            last_seq: number;
+            /**
+             * Archived
+             * @description 是否已归档
+             * @example false
+             */
+            archived: boolean;
+            /**
+             * Version
+             * @description 并发乐观锁版本号
+             * @example 1
+             */
+            version: number;
+            /**
+             * @description 当前登录用户在该空间的角色
+             * @example owner
+             */
+            current_user_role: components["schemas"]["SpaceMemberRole"];
+            /**
+             * Unread Count
+             * @description 当前用户未读消息数
+             * @default 0
+             * @example 3
+             */
+            unread_count: number;
+            /**
+             * Has Mention Me
+             * @description 未读消息中是否存在 @ 当前用户
+             * @default false
+             * @example false
+             */
+            has_mention_me: boolean;
+            /**
+             * Pending Approval Count
+             * @description 当前空间待审批中断数
+             * @default 0
+             * @example 1
+             */
+            pending_approval_count: number;
+            /**
+             * Active Run Count
+             * @description 当前空间运行中或排队中的任务数
+             * @default 0
+             * @example 2
+             */
+            active_run_count: number;
+            /**
+             * Failed Automation Count
+             * @description 当前空间异常熔断暂停的自动任务数
+             * @default 0
+             * @example 0
+             */
+            failed_automation_count: number;
+            /**
+             * Member Count
+             * @description 群内有效真人成员数
+             * @default 1
+             * @example 4
+             */
+            member_count: number;
+            /**
+             * Agent Count
+             * @description 群内有效入驻智能体数
+             * @default 0
+             * @example 2
+             */
+            agent_count: number;
+            /**
+             * Last Message Preview
+             * @description 最新公开消息预览摘要
+             * @example @电网调度助手 汇总今日负荷
+             */
+            last_message_preview?: string | null;
+            /**
+             * Last Message At
+             * @description 最新消息时间（UTC）
+             * @example 2026-12-13T00:00:00Z
+             * @example null
+             */
+            last_message_at?: string | null;
+            /**
+             * Created At
+             * @description 创建时间（UTC）
+             * @example 2026-12-13T00:00:00Z
+             */
+            created_at: string;
+            /**
+             * Updated At
+             * @description 更新时间（UTC）
+             * @example 2026-12-13T00:00:00Z
+             */
+            updated_at: string;
+        };
+        /** SpacePageOut */
+        SpacePageOut: {
+            /**
+             * Items
+             * @description 当前页协作空间列表
+             * @example []
+             */
+            items: components["schemas"]["SpaceOut"][];
+            /**
+             * Total
+             * @description 协作空间总数
+             * @example 1
+             */
+            total: number;
+            /**
+             * Page
+             * @description 页码
+             * @example 1
+             */
+            page: number;
+            /**
+             * Page Size
+             * @description 每页数量
+             * @example 20
+             */
+            page_size: number;
+        };
+        /** SpaceReadIn */
+        SpaceReadIn: {
+            /**
+             * Last Read Seq
+             * @description 上报当前用户已读到的最大消息序号
+             * @example 12
+             */
+            last_read_seq: number;
+        };
+        /** SpaceReadOut */
+        SpaceReadOut: {
+            /**
+             * Space Id
+             * @description 协作空间 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            space_id: string;
+            /**
+             * Last Read Seq
+             * @description 保存后的已读游标序号
+             * @example 12
+             */
+            last_read_seq: number;
+        };
+        /** SpaceRunSummaryOut */
+        SpaceRunSummaryOut: {
+            /**
+             * Run Id
+             * @description 运行 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            run_id: string;
+            /**
+             * Thread Id
+             * @description 任务检查点线程 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            thread_id: string;
+            /**
+             * Agent Id
+             * @description 执行智能体 ID
+             * @example 1
+             */
+            agent_id?: number | null;
+            /**
+             * Agent Name
+             * @description 执行智能体名称
+             * @example 电网调度助手
+             */
+            agent_name: string;
+            /**
+             * Triggered By User Id
+             * @description 发起人用户 ID
+             * @example 1
+             */
+            triggered_by_user_id?: number | null;
+            /**
+             * Triggered By Name
+             * @description 发起人展示名
+             * @example 张工
+             */
+            triggered_by_name: string;
+            /**
+             * @description 本次任务使用的凭据模式
+             * @example trigger_user
+             */
+            credential_mode: components["schemas"]["SpaceCredentialMode"];
+            /**
+             * Execution Identity
+             * @description 实际凭据执行身份说明
+             * @example 按发起人张工权限执行
+             */
+            execution_identity: string;
+            /**
+             * Trigger Message Seq
+             * @description 触发消息序号
+             * @example 5
+             */
+            trigger_message_seq?: number | null;
+            /**
+             * @description 运行状态
+             * @example running
+             */
+            state: components["schemas"]["RunState"];
+            /**
+             * Failure Code
+             * @description 脱敏故障码
+             * @example null
+             */
+            failure_code?: string | null;
+            /**
+             * @description 当前挂起中断类型
+             * @example null
+             */
+            interrupt_kind?: components["schemas"]["InterruptKind"] | null;
+            /**
+             * Pending Interrupt Id
+             * @description 当前挂起中断 ID
+             * @example null
+             */
+            pending_interrupt_id?: string | null;
+            /**
+             * Can Current User Approve
+             * @description 当前用户是否有权审批挂起中断
+             * @default false
+             * @example false
+             */
+            can_current_user_approve: boolean;
+            /**
+             * @description 任务可见性
+             * @default space_public
+             * @example space_public
+             */
+            visibility: components["schemas"]["SpaceVisibility"];
+            /**
+             * Artifact Count
+             * @description 该任务产出的群文件数量
+             * @default 0
+             * @example 0
+             */
+            artifact_count: number;
+            /**
+             * Created At
+             * @description 创建时间（UTC）
+             * @example 2026-12-13T00:00:00Z
+             */
+            created_at: string;
+            /**
+             * Updated At
+             * @description 更新时间（UTC）
+             * @example 2026-12-13T00:00:00Z
+             */
+            updated_at: string;
+        };
+        /**
+         * SpaceSenderType
+         * @description 空间时间线消息发送方类型。
+         * @enum {string}
+         */
+        SpaceSenderType: "user" | "agent" | "system" | "automation";
+        /** SpaceUpdateIn */
+        SpaceUpdateIn: {
+            /**
+             * Title
+             * @description 更新空间名称
+             * @example 华东保电专项群
+             */
+            title?: string | null;
+            /**
+             * Context Prompt
+             * @description 更新群协作背景与目标
+             * @example 更新后的保电背景
+             */
+            context_prompt?: string | null;
+            /**
+             * Default Model Id
+             * @description 更新空间默认模型 ID；null 清除
+             * @example 1
+             * @example null
+             */
+            default_model_id?: number | null;
+            /**
+             * @description 更新默认审批策略
+             * @example space_admin
+             */
+            default_approval_policy?: components["schemas"]["SpaceApprovalPolicy"] | null;
+            /**
+             * @description 更新自动任务管理策略
+             * @example all_members
+             */
+            automation_manage_policy?: components["schemas"]["SpaceAutomationManagePolicy"] | null;
+            /**
+             * Archived
+             * @description 归档或取消归档协作空间
+             * @example false
+             */
+            archived?: boolean | null;
+        };
+        /**
+         * SpaceVisibility
+         * @description 空间消息、运行与文件的可见性范围。
+         * @enum {string}
+         */
+        SpaceVisibility: "space_public" | "private_to_trigger";
         /**
          * StandingGrantRevokeIn
          * @description 撤销自动化常驻工具授权请求体。
@@ -9880,6 +11547,8 @@ export interface operations {
                 enabled?: boolean | null;
                 /** @description 按是否允许被委派筛选 */
                 delegatable?: boolean | null;
+                /** @description 可见范围筛选：mine 本人创建，public 平台公开，usable 本人或公开可用 */
+                scope?: "mine" | "public" | "usable";
                 /** @description 页码 */
                 page?: number;
                 /** @description 每页数量 */
@@ -11392,6 +13061,1493 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_spaces_route_api_v2_spaces_get: {
+        parameters: {
+            query?: {
+                /** @description 按归档状态筛选；留空返回全部 */
+                archived?: boolean | null;
+                /** @description 页码 */
+                page?: number;
+                /** @description 每页数量 */
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpacePageOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_space_route_api_v2_spaces_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpaceCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_space_route_api_v2_spaces__space_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_space_route_api_v2_spaces__space_id__update_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpaceUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_space_route_api_v2_spaces__space_id__delete_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    mark_space_read_route_api_v2_spaces__space_id__read_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpaceReadIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceReadOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_space_members_route_api_v2_spaces__space_id__members_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceMemberOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_space_members_route_api_v2_spaces__space_id__members_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpaceMemberAddIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceMemberOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_space_member_route_api_v2_spaces__space_id__members__user_id__update_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+                user_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpaceMemberUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceMemberOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_space_member_route_api_v2_spaces__space_id__members__user_id__remove_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+                user_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_space_agents_route_api_v2_spaces__space_id__agents_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceAgentOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_space_agent_route_api_v2_spaces__space_id__agents_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpaceAgentAttachIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceAgentOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_space_agent_route_api_v2_spaces__space_id__agents__agent_id__update_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+                agent_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpaceAgentUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceAgentOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_space_agent_route_api_v2_spaces__space_id__agents__agent_id__remove_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+                agent_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_space_messages_route_api_v2_spaces__space_id__messages_get: {
+        parameters: {
+            query?: {
+                /** @description 向上拉取早于该序号的历史消息 */
+                before_seq?: number | null;
+                /** @description 向下拉取晚于该序号的增量消息 */
+                after_seq?: number | null;
+                /** @description 单页最大条数 */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceMessagesPageOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_space_message_route_api_v2_spaces__space_id__messages_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpaceMessageCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceMessageCreateOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    withdraw_space_message_route_api_v2_spaces__space_id__messages__message_id__withdraw_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceMessageOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    publish_space_message_route_api_v2_spaces__space_id__messages__message_id__publish_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["SpaceMessagePublishIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceMessageOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    stream_space_events_route_api_v2_spaces__space_id__events_get: {
+        parameters: {
+            query?: {
+                /** @description 起始重放消息序号 */
+                after_seq?: number;
+            };
+            header?: {
+                "Last-Event-ID"?: string | null;
+            };
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_space_runs_route_api_v2_spaces__space_id__runs_get: {
+        parameters: {
+            query?: {
+                /** @description 是否仅返回未结束的活跃任务 */
+                active_only?: boolean;
+                /** @description 返回最大任务数 */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceRunSummaryOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_space_files_route_api_v2_spaces__space_id__files_get: {
+        parameters: {
+            query?: {
+                /** @description 按文件来源筛选 */
+                source_type?: components["schemas"]["SpaceFileSource"] | null;
+                /** @description 按文件名关键词检索 */
+                q?: string | null;
+            };
+            header?: never;
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceFileOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_space_file_versions_route_api_v2_spaces__space_id__files__file_id__versions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceFileOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_space_files_route_api_v2_spaces__space_id__files_upload_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_space_files_route_api_v2_spaces__space_id__files_upload_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceFileOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_space_file_route_api_v2_spaces__space_id__files__file_id__delete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    publish_space_file_route_api_v2_spaces__space_id__files__file_id__publish_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceFileOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_space_automations_route_api_v2_spaces__space_id__automations_get: {
+        parameters: {
+            query?: {
+                /** @description 按自动任务状态筛选 */
+                state?: components["schemas"]["AutomationState"] | null;
+                /** @description 按触发器类型筛选 */
+                trigger_type?: components["schemas"]["AutomationTriggerType"] | null;
+                /** @description 按名称或指令关键词检索 */
+                search?: string | null;
+                /** @description 页码 */
+                page?: number;
+                /** @description 每页数量 */
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationPageOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_space_automation_route_api_v2_spaces__space_id__automations_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutomationCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationCreateOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_space_automation_route_api_v2_spaces__space_id__automations__automation_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_space_automation_route_api_v2_spaces__space_id__automations__automation_id__update_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                space_id: string;
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutomationUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    pause_space_automation_route_api_v2_spaces__space_id__automations__automation_id__pause_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                space_id: string;
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resume_space_automation_route_api_v2_spaces__space_id__automations__automation_id__resume_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                space_id: string;
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_space_automation_route_api_v2_spaces__space_id__automations__automation_id__delete_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                space_id: string;
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    trigger_space_automation_route_api_v2_spaces__space_id__automations__automation_id__trigger_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path: {
+                space_id: string;
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationDispatchOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_space_automation_dispatches_route_api_v2_spaces__space_id__automations__automation_id__dispatches_get: {
+        parameters: {
+            query?: {
+                /** @description 页码 */
+                page?: number;
+                /** @description 每页数量 */
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                space_id: string;
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationDispatchPageOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_space_standing_grants_route_api_v2_spaces__space_id__automations__automation_id__standing_grants_revoke_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                space_id: string;
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StandingGrantRevokeIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rotate_space_webhook_secret_route_api_v2_spaces__space_id__automations__automation_id__webhook_rotate_secret_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                space_id: string;
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookSecretRotateOut"];
+                };
             };
             /** @description Not found */
             404: {

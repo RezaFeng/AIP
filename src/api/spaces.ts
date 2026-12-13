@@ -1,360 +1,81 @@
 import type {
-  ExecutionMode,
-  FileRef,
-  InterruptKind,
-  RunState,
-  TaskListSnapshot,
-  WorkspaceMode,
-} from './chat';
-import {
-  ApiError,
-  authorizedFetch,
-  idempotencyKey,
-  ifMatch,
-  request,
-  type CursorPage,
-  type Page,
-} from './client';
+  Automation,
+  AutomationApprovalPolicy,
+  AutomationCreateInput,
+  AutomationDispatch,
+  AutomationDispatchState,
+  AutomationStandingGrantTool,
+  AutomationState,
+  AutomationTriggerType,
+} from './automations';
+import { ApiError, authorizedFetch, idempotencyKey, ifMatch, request, type Page } from './client';
+import type { components } from './schema.generated';
 import { parseSseStream } from './sse';
 
-export type SpaceRole = 'owner' | 'admin' | 'member';
-export type SpaceCredentialMode = 'trigger_user' | 'shared_delegated';
-export type SpaceAccessTier = 'read_only' | 'controlled_write';
-export type SpaceApprovalPolicy = 'trigger_user' | 'space_admin' | 'agent_owner';
-export type SpaceAutomationManagePolicy = 'admins_only' | 'all_members';
-export type SpaceVisibility = 'space_public' | 'private_to_trigger';
-export type SpaceFileSourceType = 'user_upload' | 'agent_generated' | 'automation_generated';
-export type SpaceTriggerType = 'once' | 'cron' | 'interval' | 'webhook';
-export type SpaceAutomationState = 'active' | 'paused' | 'completed';
-export type SpaceAutomationDispatchState =
-  | 'dispatched'
-  | 'running'
-  | 'waiting_approval'
-  | 'completed'
-  | 'failed'
-  | 'skipped'
-  | 'missed'
-  | 'cancelled';
+export type Space = components['schemas']['SpaceOut'];
+export type SpaceCreateInput = components['schemas']['SpaceCreateIn'];
+export type SpaceUpdateInput = components['schemas']['SpaceUpdateIn'];
+export type SpaceRole = components['schemas']['SpaceMemberRole'];
+export type SpaceCredentialMode = components['schemas']['SpaceCredentialMode'];
+export type SpaceAccessTier = components['schemas']['SpaceAgentAccessTier'];
+export type SpaceApprovalPolicy = components['schemas']['SpaceApprovalPolicy'];
+export type SpaceAutomationManagePolicy = components['schemas']['SpaceAutomationManagePolicy'];
+export type SpaceVisibility = components['schemas']['SpaceVisibility'];
+export type SpaceFileSourceType = components['schemas']['SpaceFileSource'];
+export type SpaceMember = components['schemas']['SpaceMemberOut'];
+export type SpaceMemberAddInput = components['schemas']['SpaceMemberAddIn'];
+export type SpaceAgent = components['schemas']['SpaceAgentOut'];
+export type SpaceAgentAttachInput = components['schemas']['SpaceAgentAttachIn'];
+export type SpaceAgentUpdateInput = components['schemas']['SpaceAgentUpdateIn'];
+export type SpaceMention = components['schemas']['SpaceMentionItemOut'];
+export type SpaceMessage = components['schemas']['SpaceMessageOut'];
+export type SpaceMessageCreateInput = components['schemas']['SpaceMessageCreateIn'];
+export type SpaceMessageCreateResult = components['schemas']['SpaceMessageCreateOut'];
+export type SpaceMessagesPage = components['schemas']['SpaceMessagesPageOut'];
+export type SpaceRunSummary = components['schemas']['SpaceRunSummaryOut'];
+export type SpaceFile = components['schemas']['SpaceFileOut'];
+export type UserDirectoryItem = components['schemas']['UserDirectoryItemOut'];
 
-export interface SpaceSummary {
-  id: string;
-  title: string;
-  pinned?: boolean;
-  archived: boolean;
-  member_count: number;
-  agent_count: number;
-  unread_count: number;
-  has_mention_me: boolean;
-  pending_approval_count: number;
-  active_run_count: number;
-  failed_automation_count: number;
-  last_message_preview?: string | null;
-  last_message_at?: string | null;
-  updated_at: string;
-  created_at: string;
-}
+export type SpaceAutomation = Automation;
+export type SpaceAutomationCreateInput = AutomationCreateInput;
+export type SpaceAutomationDispatch = AutomationDispatch;
+export type SpaceAutomationDispatchState = AutomationDispatchState;
+export type SpaceAutomationApprovalPolicy = AutomationApprovalPolicy;
+export type SpaceAutomationState = AutomationState;
+export type SpaceTriggerType = AutomationTriggerType;
+export type SpaceStandingGrantTool = AutomationStandingGrantTool;
 
-export interface SpaceDetail extends SpaceSummary {
-  context_prompt: string;
-  default_model_id: number | null;
-  lead_agent_id: number | null;
-  default_approval_policy: SpaceApprovalPolicy;
-  automation_manage_policy: SpaceAutomationManagePolicy;
-  my_role: SpaceRole;
-  last_seq: number;
-  version: number;
-}
-
-export interface SpaceMember {
-  user_id: number;
-  username: string;
-  display_name: string;
-  department?: string | null;
-  role: SpaceRole;
-  joined_at: string;
-}
-
-export interface SpaceAgent {
-  agent_id: number;
-  agent_name: string;
-  description?: string | null;
-  credential_mode: SpaceCredentialMode;
-  delegated_by_user_id?: number | null;
-  delegated_by_name?: string | null;
-  access_tier: SpaceAccessTier;
-  approval_policy: SpaceApprovalPolicy;
-  workspace_mode: WorkspaceMode;
-  connector_names?: string[];
-  enabled: boolean;
-  added_by_user_id: number;
-  added_by_name?: string | null;
-}
-
-export interface SpaceMention {
-  type: 'user' | 'agent';
-  id: number;
-  name: string;
-}
-
-export interface SpaceAutomationKpi {
-  label: string;
-  value: string;
-  tone?: 'default' | 'success' | 'warning' | 'error';
-}
-
-export interface SpaceAutomationCard {
-  automation_id: string;
-  automation_name: string;
-  dispatch_id: string;
-  trigger_label: string;
-  agent_name: string;
-  dispatch_state: SpaceAutomationDispatchState;
-  elapsed_ms?: number | null;
-  summary?: string | null;
-  kpis?: SpaceAutomationKpi[];
-  deliverables?: FileRef[];
-  responsible_name?: string | null;
-  approval_interrupt_id?: string | null;
-  approval_run_id?: string | null;
-  approval_tool_label?: string | null;
-  can_current_user_approve?: boolean;
-  failure_count?: number;
-  error_message?: string | null;
-}
-
-export interface SpaceMessageProcessSummary {
-  run_id: string;
-  state: RunState;
-  elapsed_ms?: number | null;
-  call_count?: number;
-  execution_identity?: string | null;
-  credential_mode?: SpaceCredentialMode;
-}
-
-export interface SpaceMessagePendingApproval {
-  run_id: string;
-  interrupt_id: string;
-  summary: string;
-  approver_label: string;
-  can_current_user_approve: boolean;
-}
-
-export interface SpaceMessage {
-  id: string;
-  space_id: string;
-  seq: number;
-  sender_type: 'user' | 'agent' | 'system' | 'automation';
-  sender_user_id?: number | null;
-  sender_agent_id?: number | null;
-  sender_name: string;
-  sender_role?: SpaceRole | null;
-  visibility: SpaceVisibility;
-  visible_to_user_id?: number | null;
-  content: string;
-  mentions: SpaceMention[];
-  reply_to_seq?: number | null;
-  reply_to_author?: string | null;
-  reply_to_time?: string | null;
-  run_id?: string | null;
-  attachments: FileRef[];
-  artifacts: FileRef[];
-  process_summary?: SpaceMessageProcessSummary | null;
-  pending_approval?: SpaceMessagePendingApproval | null;
-  automation_card?: SpaceAutomationCard | null;
-  withdrawn_at?: string | null;
-  created_at: string;
-}
-
-export interface SpaceRunSummary {
-  run_id: string;
-  space_id: string;
-  title: string;
-  agent_id: number | null;
-  agent_name: string;
-  triggered_by_user_id?: number | null;
-  triggered_by_name?: string | null;
-  trigger_source: 'user' | 'delegation' | 'automation';
-  trigger_label?: string | null;
-  workspace_mode: WorkspaceMode;
-  execution_mode: ExecutionMode;
-  credential_mode: SpaceCredentialMode;
-  execution_identity?: string | null;
-  state: RunState;
-  interrupt_kind?: InterruptKind | null;
-  can_current_user_approve: boolean;
-  approver_label?: string | null;
-  summary?: string | null;
-  call_count: number;
-  deliverable_count: number;
-  elapsed_ms?: number | null;
-  created_at: string;
-  updated_at: string;
-  finished_at?: string | null;
-}
-
-export interface SpaceRunSteering {
-  id: string;
-  sender_user_id: number;
-  sender_name: string;
-  content: string;
-  created_at: string;
-}
-
-export interface SpaceRunDetail extends SpaceRunSummary {
-  prompt_text: string;
-  prompt_created_at?: string | null;
-  answer?: string | null;
-  steps: Array<{
-    id: string;
-    label: string;
-    status: 'running' | 'succeeded' | 'failed';
-    duration_ms?: number | null;
-  }>;
-  steerings: SpaceRunSteering[];
-  artifacts: FileRef[];
-  pending_interrupt?: {
-    id: string;
-    kind: 'tool_approval' | 'user_question';
-    tool_name: string;
-    resource_name?: string | null;
-    preview?: Record<string, unknown> | null;
-    identity_note?: string | null;
-    approver_label: string;
-    can_current_user_approve: boolean;
-  } | null;
-}
-
-export interface SpaceFileItem {
-  id: string;
-  artifact_id: string;
-  filename: string;
-  media_type: string;
-  byte_size: number;
-  version_no: number;
-  version_count: number;
-  source_type: SpaceFileSourceType;
-  visibility: SpaceVisibility;
-  visible_to_user_id?: number | null;
-  visible_to_name?: string | null;
-  producer_name: string;
-  source_label?: string | null;
-  draft?: boolean;
-  in_context?: boolean;
-  run_id?: string | null;
-  message_seq?: number | null;
-  available: boolean;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface SpaceFileVersion {
-  id: string;
-  artifact_id: string;
-  version_no: number;
-  byte_size: number;
-  producer_name: string;
-  change_summary?: string | null;
-  run_id?: string | null;
-  message_seq?: number | null;
-  created_at: string;
-}
-
-export interface SpaceStandingGrant {
-  id: string;
-  tool_id: string;
-  tool_label: string;
-  granted_by_name: string;
-  granted_at: string;
-}
-
-export interface SpaceAutomation {
-  id: string;
-  space_id: string;
-  name: string;
-  prompt: string;
-  agent_id: number | null;
-  agent_name: string;
-  trigger_type: SpaceTriggerType;
-  trigger_description: string;
-  state: SpaceAutomationState;
-  last_dispatch_state?: SpaceAutomationDispatchState | null;
-  pause_reason?: string | null;
-  consecutive_failures: number;
-  next_run_at?: string | null;
-  last_triggered_at?: string | null;
-  approval_policy: 'wait_approval' | 'deny_unapproved' | 'auto_approve';
-  standing_grants: SpaceStandingGrant[];
-  summary?: string | null;
-  version: number;
-}
-
-export interface SpaceAutomationDispatch {
-  id: string;
-  automation_id: string;
-  dispatch_state: SpaceAutomationDispatchState;
-  triggered_at: string;
-  finished_at?: string | null;
-  elapsed_ms?: number | null;
-  result_summary?: string | null;
-  reason_code?: string | null;
-  error_message?: string | null;
-  run_id?: string | null;
-  broadcast_message_seq?: number | null;
-  deliverable_filename?: string | null;
-}
-
-export interface SpaceTaskListSnapshot extends TaskListSnapshot {
-  space_id?: string;
-}
+export type SpaceStreamEventType =
+  | 'message.created'
+  | 'message.withdrawn'
+  | 'message.published'
+  | 'run.snapshot'
+  | 'run.state'
+  | 'run.interrupt'
+  | 'file.updated'
+  | 'automation.dispatch'
+  | 'member.updated';
 
 export interface SpaceStreamEvent {
-  type:
-    | 'message.created'
-    | 'message.withdrawn'
-    | 'run.state'
-    | 'run.interrupt'
-    | 'file.updated'
-    | 'automation.dispatch'
-    | 'member.updated';
+  type: SpaceStreamEventType;
+  id?: string;
   seq?: number;
-  payload?: Record<string, unknown>;
-}
-
-export interface CreateSpaceInput {
-  title: string;
-  context_prompt?: string;
-  default_model_id?: number | null;
-  default_approval_policy: SpaceApprovalPolicy;
-  automation_manage_policy: SpaceAutomationManagePolicy;
-  member_user_ids: number[];
-  agents: Array<{
-    agent_id: number;
-    credential_mode: SpaceCredentialMode;
-    access_tier?: SpaceAccessTier;
-    approval_policy?: SpaceApprovalPolicy;
-  }>;
-}
-
-export interface SendSpaceMessageInput {
-  content: string;
-  mention_agent_ids?: number[];
-  mention_user_ids?: number[];
-  reply_to_seq?: number;
-  artifact_ids?: string[];
-  skill_ids?: number[];
-  model_id?: number;
-}
-
-export interface CreateSpaceAutomationInput {
-  name: string;
-  agent_id: number;
-  trigger_type: SpaceTriggerType;
-  trigger_description: string;
-  prompt: string;
-  approval_policy: 'wait_approval' | 'deny_unapproved' | 'auto_approve';
+  payload: Record<string, unknown>;
 }
 
 const NOT_IMPLEMENTED_STATUSES = new Set([404, 405, 501]);
+const STOP_STREAM_STATUSES = new Set([401, 403, 404, 405, 501]);
+const KNOWN_STREAM_EVENTS = new Set<string>([
+  'message.created',
+  'message.withdrawn',
+  'message.published',
+  'run.snapshot',
+  'run.state',
+  'run.interrupt',
+  'file.updated',
+  'automation.dispatch',
+  'member.updated',
+]);
 
 function isNotImplemented(error: unknown): error is ApiError {
   return error instanceof ApiError && NOT_IMPLEMENTED_STATUSES.has(error.status);
@@ -383,113 +104,127 @@ async function writeOrNotify<T>(task: () => Promise<T>): Promise<T> {
 const spacePath = (spaceId = '') => `/spaces${spaceId ? `/${encodeURIComponent(spaceId)}` : ''}`;
 
 export const spaceApi = {
+  searchUsers: (q: string, limit = 20, signal?: AbortSignal) =>
+    readOrEmpty(
+      () =>
+        request<UserDirectoryItem[]>(`/users/directory?q=${encodeURIComponent(q)}&limit=${limit}`, {
+          signal,
+        }),
+      [],
+    ),
+
   list: (archived = false, signal?: AbortSignal) =>
     readOrEmpty(
       () =>
-        request<Page<SpaceSummary>>(`/spaces?archived=${archived}&page=1&page_size=100`, {
+        request<Page<Space>>(`/spaces?archived=${archived}&page=1&page_size=100`, {
           signal,
         }).then((p) => p.items),
       [],
     ),
 
-  get: (spaceId: string, signal?: AbortSignal) =>
-    request<SpaceDetail>(spacePath(spaceId), { signal }),
+  get: (spaceId: string, signal?: AbortSignal) => request<Space>(spacePath(spaceId), { signal }),
 
-  create: (body: CreateSpaceInput) =>
+  create: (body: SpaceCreateInput) =>
     writeOrNotify(() =>
-      request<SpaceDetail>('/spaces', {
+      request<Space>('/spaces', {
         method: 'POST',
         json: body,
-        headers: idempotencyKey(),
       }),
     ),
 
-  update: (
-    space: Pick<SpaceDetail, 'id' | 'version'>,
-    patch: Partial<{
-      title: string;
-      context_prompt: string;
-      default_model_id: number | null;
-      default_approval_policy: SpaceApprovalPolicy;
-      automation_manage_policy: SpaceAutomationManagePolicy;
-      pinned: boolean;
-      archived: boolean;
-    }>,
-  ) =>
+  update: (space: Pick<Space, 'id' | 'version'>, patch: SpaceUpdateInput) =>
     writeOrNotify(() =>
-      request<SpaceDetail>(`${spacePath(space.id)}/update`, {
+      request<Space>(`${spacePath(space.id)}/update`, {
         method: 'POST',
         json: patch,
         headers: ifMatch(space.version),
       }),
     ),
 
-  delete: (spaceId: string) =>
-    writeOrNotify(() => request<void>(`${spacePath(spaceId)}/delete`, { method: 'POST' })),
+  delete: (space: Pick<Space, 'id' | 'version'>) =>
+    writeOrNotify(() =>
+      request<void>(`${spacePath(space.id)}/delete`, {
+        method: 'POST',
+        headers: ifMatch(space.version),
+      }),
+    ),
 
   markRead: (spaceId: string, lastReadSeq: number) =>
     readOrEmpty(
       () =>
-        request<void>(`${spacePath(spaceId)}/read`, {
+        request<{ space_id: string; last_read_seq: number }>(`${spacePath(spaceId)}/read`, {
           method: 'POST',
           json: { last_read_seq: lastReadSeq },
         }),
       undefined,
     ),
 
-  messages: (spaceId: string, signal?: AbortSignal) =>
-    readOrEmpty(
-      () =>
-        request<CursorPage<SpaceMessage> & { task_list?: SpaceTaskListSnapshot | null }>(
-          `${spacePath(spaceId)}/messages?limit=100`,
-          { signal },
-        ),
-      { items: [], next_cursor: null, has_more: false, task_list: null },
-    ),
+  messages: (
+    spaceId: string,
+    params?: { before_seq?: number; after_seq?: number; limit?: number },
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams({ limit: String(params?.limit ?? 100) });
+    if (params?.before_seq !== undefined) query.set('before_seq', String(params.before_seq));
+    if (params?.after_seq !== undefined) query.set('after_seq', String(params.after_seq));
+    return readOrEmpty(
+      () => request<SpaceMessagesPage>(`${spacePath(spaceId)}/messages?${query}`, { signal }),
+      { items: [], has_more: false, next_cursor: null },
+    );
+  },
 
-  sendMessage: (spaceId: string, body: SendSpaceMessageInput) =>
+  sendMessage: (spaceId: string, body: SpaceMessageCreateInput) =>
     writeOrNotify(() =>
-      request<{ message: SpaceMessage; runs: SpaceRunSummary[] }>(
-        `${spacePath(spaceId)}/messages`,
-        {
-          method: 'POST',
-          json: body,
-          headers: idempotencyKey(),
-        },
-      ),
+      request<SpaceMessageCreateResult>(`${spacePath(spaceId)}/messages`, {
+        method: 'POST',
+        json: body,
+        headers: idempotencyKey(),
+      }),
     ),
 
   withdrawMessage: (spaceId: string, messageId: string) =>
     writeOrNotify(() =>
-      request<void>(`${spacePath(spaceId)}/messages/${encodeURIComponent(messageId)}/withdraw`, {
-        method: 'POST',
-      }),
+      request<SpaceMessage>(
+        `${spacePath(spaceId)}/messages/${encodeURIComponent(messageId)}/withdraw`,
+        { method: 'POST' },
+      ),
     ),
 
-  runs: (spaceId: string, signal?: AbortSignal) =>
-    readOrEmpty(() => request<SpaceRunSummary[]>(`${spacePath(spaceId)}/runs`, { signal }), []),
+  publishMessage: (spaceId: string, messageId: string, includeFiles = true) =>
+    writeOrNotify(() =>
+      request<SpaceMessage>(
+        `${spacePath(spaceId)}/messages/${encodeURIComponent(messageId)}/publish`,
+        { method: 'POST', json: { include_files: includeFiles } },
+      ),
+    ),
 
-  runDetail: (spaceId: string, runId: string, signal?: AbortSignal) =>
-    request<SpaceRunDetail>(`${spacePath(spaceId)}/runs/${encodeURIComponent(runId)}`, { signal }),
-
-  files: (spaceId: string, signal?: AbortSignal) =>
-    readOrEmpty(() => request<SpaceFileItem[]>(`${spacePath(spaceId)}/files`, { signal }), []),
-
-  fileVersions: (spaceId: string, fileId: string, signal?: AbortSignal) =>
+  runs: (spaceId: string, activeOnly = false, signal?: AbortSignal) =>
     readOrEmpty(
       () =>
-        request<SpaceFileVersion[]>(
-          `${spacePath(spaceId)}/files/${encodeURIComponent(fileId)}/versions`,
+        request<SpaceRunSummary[]>(
+          `${spacePath(spaceId)}/runs?active_only=${activeOnly}&limit=100`,
           { signal },
         ),
       [],
     ),
 
-  uploadFile: (spaceId: string, file: File) =>
+  files: (spaceId: string, signal?: AbortSignal) =>
+    readOrEmpty(() => request<SpaceFile[]>(`${spacePath(spaceId)}/files`, { signal }), []),
+
+  fileVersions: (spaceId: string, fileId: string, signal?: AbortSignal) =>
+    readOrEmpty(
+      () =>
+        request<SpaceFile[]>(`${spacePath(spaceId)}/files/${encodeURIComponent(fileId)}/versions`, {
+          signal,
+        }),
+      [],
+    ),
+
+  uploadFiles: (spaceId: string, files: File[]) =>
     writeOrNotify(() => {
       const form = new FormData();
-      form.append('files', file);
-      return request<SpaceFileItem[]>(`${spacePath(spaceId)}/files/upload`, {
+      files.forEach((file) => form.append('files', file));
+      return request<SpaceFile[]>(`${spacePath(spaceId)}/files/upload`, {
         method: 'POST',
         body: form,
       });
@@ -502,59 +237,105 @@ export const spaceApi = {
       }),
     ),
 
+  publishFile: (spaceId: string, fileId: string) =>
+    writeOrNotify(() =>
+      request<SpaceFile>(`${spacePath(spaceId)}/files/${encodeURIComponent(fileId)}/publish`, {
+        method: 'POST',
+      }),
+    ),
+
   automations: (spaceId: string, signal?: AbortSignal) =>
     readOrEmpty(
-      () => request<SpaceAutomation[]>(`${spacePath(spaceId)}/automations`, { signal }),
+      () =>
+        request<Page<SpaceAutomation>>(`${spacePath(spaceId)}/automations?page=1&page_size=100`, {
+          signal,
+        }).then((p) => p.items),
       [],
     ),
 
-  createAutomation: (spaceId: string, body: CreateSpaceAutomationInput) =>
+  createAutomation: (spaceId: string, body: SpaceAutomationCreateInput) =>
     writeOrNotify(() =>
       request<SpaceAutomation>(`${spacePath(spaceId)}/automations`, {
         method: 'POST',
         json: body,
-        headers: idempotencyKey(),
       }),
     ),
 
-  toggleAutomation: (
-    spaceId: string,
-    automationId: string,
-    action: 'pause' | 'resume' | 'trigger',
-  ) =>
+  pauseAutomation: (spaceId: string, target: Pick<SpaceAutomation, 'id' | 'version'>) =>
     writeOrNotify(() =>
       request<SpaceAutomation>(
-        `${spacePath(spaceId)}/automations/${encodeURIComponent(automationId)}/${action}`,
-        { method: 'POST' },
+        `${spacePath(spaceId)}/automations/${encodeURIComponent(target.id)}/pause`,
+        { method: 'POST', headers: ifMatch(target.version) },
+      ),
+    ),
+
+  resumeAutomation: (spaceId: string, target: Pick<SpaceAutomation, 'id' | 'version'>) =>
+    writeOrNotify(() =>
+      request<SpaceAutomation>(
+        `${spacePath(spaceId)}/automations/${encodeURIComponent(target.id)}/resume`,
+        { method: 'POST', headers: ifMatch(target.version) },
+      ),
+    ),
+
+  deleteAutomation: (spaceId: string, target: Pick<SpaceAutomation, 'id' | 'version'>) =>
+    writeOrNotify(() =>
+      request<void>(`${spacePath(spaceId)}/automations/${encodeURIComponent(target.id)}/delete`, {
+        method: 'POST',
+        headers: ifMatch(target.version),
+      }),
+    ),
+
+  triggerAutomation: (spaceId: string, automationId: string) =>
+    writeOrNotify(() =>
+      request<SpaceAutomationDispatch>(
+        `${spacePath(spaceId)}/automations/${encodeURIComponent(automationId)}/trigger`,
+        { method: 'POST', headers: idempotencyKey() },
       ),
     ),
 
   automationDispatches: (spaceId: string, automationId: string, signal?: AbortSignal) =>
     readOrEmpty(
       () =>
-        request<SpaceAutomationDispatch[]>(
-          `${spacePath(spaceId)}/automations/${encodeURIComponent(automationId)}/dispatches?page=1&page_size=20`,
+        request<Page<SpaceAutomationDispatch>>(
+          `${spacePath(spaceId)}/automations/${encodeURIComponent(automationId)}/dispatches?page=1&page_size=50`,
           { signal },
-        ),
+        ).then((p) => p.items),
       [],
     ),
 
-  revokeStandingGrant: (spaceId: string, automationId: string, toolId: string) =>
+  revokeStandingGrant: (
+    spaceId: string,
+    automationId: string,
+    grantsVersion: number,
+    toolId?: number | null,
+  ) =>
     writeOrNotify(() =>
       request<SpaceAutomation>(
         `${spacePath(spaceId)}/automations/${encodeURIComponent(automationId)}/standing-grants/revoke`,
-        { method: 'POST', json: { tool_id: toolId } },
+        {
+          method: 'POST',
+          headers: ifMatch(grantsVersion),
+          json: { tool_id: toolId ?? null },
+        },
       ),
     ),
 
   members: (spaceId: string, signal?: AbortSignal) =>
     readOrEmpty(() => request<SpaceMember[]>(`${spacePath(spaceId)}/members`, { signal }), []),
 
-  addMembers: (spaceId: string, usernames: string[]) =>
+  addMembers: (spaceId: string, userIds: number[], role: 'admin' | 'member' = 'member') =>
     writeOrNotify(() =>
       request<SpaceMember[]>(`${spacePath(spaceId)}/members`, {
         method: 'POST',
-        json: { usernames },
+        json: { user_ids: userIds, role },
+      }),
+    ),
+
+  updateMemberRole: (spaceId: string, userId: number, role: SpaceRole) =>
+    writeOrNotify(() =>
+      request<SpaceMember>(`${spacePath(spaceId)}/members/${userId}/update`, {
+        method: 'POST',
+        json: { role },
       }),
     ),
 
@@ -566,28 +347,12 @@ export const spaceApi = {
   agents: (spaceId: string, signal?: AbortSignal) =>
     readOrEmpty(() => request<SpaceAgent[]>(`${spacePath(spaceId)}/agents`, { signal }), []),
 
-  addAgent: (
-    spaceId: string,
-    body: {
-      agent_id: number;
-      credential_mode: SpaceCredentialMode;
-      access_tier?: SpaceAccessTier;
-      approval_policy?: SpaceApprovalPolicy;
-    },
-  ) =>
+  addAgent: (spaceId: string, body: SpaceAgentAttachInput) =>
     writeOrNotify(() =>
       request<SpaceAgent>(`${spacePath(spaceId)}/agents`, { method: 'POST', json: body }),
     ),
 
-  updateAgent: (
-    spaceId: string,
-    agentId: number,
-    patch: Partial<{
-      credential_mode: SpaceCredentialMode;
-      access_tier: SpaceAccessTier;
-      approval_policy: SpaceApprovalPolicy;
-    }>,
-  ) =>
+  updateAgent: (spaceId: string, agentId: number, patch: SpaceAgentUpdateInput) =>
     writeOrNotify(() =>
       request<SpaceAgent>(`${spacePath(spaceId)}/agents/${agentId}/update`, {
         method: 'POST',
@@ -609,19 +374,36 @@ export const spaceApi = {
       headers: { Accept: 'text/event-stream' },
       signal,
     });
-    if (NOT_IMPLEMENTED_STATUSES.has(response.status) || !response.ok || !response.body) {
-      return;
+    if (STOP_STREAM_STATUSES.has(response.status)) {
+      throw new ApiError('事件流不可用', response.status, 'STREAM_STOP');
+    }
+    if (!response.ok || !response.body) {
+      throw new ApiError('事件流连接失败', response.status);
     }
     for await (const msg of parseSseStream(response.body)) {
       if (!msg.data) continue;
+      let parsed: Record<string, unknown>;
       try {
-        const parsed = JSON.parse(msg.data) as SpaceStreamEvent;
-        if (parsed && typeof parsed.type === 'string') {
-          yield parsed;
-        }
+        parsed = JSON.parse(msg.data) as Record<string, unknown>;
       } catch {
-        // 忽略心跳或非 JSON 注释帧
+        continue;
       }
+      const rawType = msg.event || (typeof parsed.type === 'string' ? parsed.type : '');
+      if (!KNOWN_STREAM_EVENTS.has(rawType)) continue;
+      let seq: number | undefined;
+      if (typeof parsed.seq === 'number') {
+        seq = parsed.seq;
+      } else if (msg.id) {
+        const tail = msg.id.slice(msg.id.lastIndexOf(':') + 1);
+        const num = Number(tail);
+        if (Number.isFinite(num) && num > 0) seq = num;
+      }
+      yield {
+        type: rawType as SpaceStreamEventType,
+        id: msg.id,
+        seq,
+        payload: parsed,
+      };
     }
   },
 };

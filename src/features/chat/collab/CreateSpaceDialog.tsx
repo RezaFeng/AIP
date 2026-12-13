@@ -2,7 +2,13 @@ import { Bot, Plus, Users, X } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
-import { spaceApi, type SpaceApprovalPolicy, type SpaceCredentialMode } from '@/api/spaces';
+import {
+  spaceApi,
+  type SpaceAccessTier,
+  type SpaceApprovalPolicy,
+  type SpaceCredentialMode,
+  type UserDirectoryItem,
+} from '@/api/spaces';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -30,13 +36,14 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/utils';
-import { useChatAgents, useSessionModels } from '../queries';
-import { useSpaceCache } from './queries';
+import { useSessionModels } from '../queries';
+import { useSpaceCache, useUsableAgents, useUserDirectory } from './queries';
 
 interface SelectedAgentConfig {
   agentId: number;
   name: string;
   credentialMode: SpaceCredentialMode;
+  accessTier: SpaceAccessTier;
 }
 
 const APPROVAL_POLICY_LABELS: Record<SpaceApprovalPolicy, string> = {
@@ -50,35 +57,48 @@ const CREDENTIAL_MODE_LABELS: Record<SpaceCredentialMode, string> = {
   trigger_user: '按发起人权限',
 };
 
+const ACCESS_TIER_LABELS: Record<SpaceAccessTier, string> = {
+  read_only: '只读',
+  controlled_write: '受控写',
+};
+
 interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }
 
-/** 新建协作群弹窗：支持群背景、单 AI员工细粒度执行权限、邀请同事与群治理策略。 */
+/** 新建协作群弹窗：支持群背景、单 AI员工细粒度执行权限、基于用户目录邀请同事与群治理策略。 */
 export function CreateSpaceDialog({ open, onOpenChange }: Props) {
   const navigate = useNavigate();
   const cache = useSpaceCache();
-  const { data: employees = [] } = useChatAgents();
+  const { data: employees = [] } = useUsableAgents();
   const { data: models = [] } = useSessionModels();
   const selectableModels = models.filter((m) => m.selectable);
 
   const [title, setTitle] = useState('');
   const [contextPrompt, setContextPrompt] = useState('');
   const [selectedAgents, setSelectedAgents] = useState<SelectedAgentConfig[]>([]);
-  const [memberInput, setMemberInput] = useState('');
-  const [invitedMembers, setInvitedMembers] = useState<string[]>([]);
+  const [memberQuery, setMemberQuery] = useState('');
+  const [invitedMembers, setInvitedMembers] = useState<UserDirectoryItem[]>([]);
   const [modelId, setModelId] = useState<string>('default');
   const [approvalPolicy, setApprovalPolicy] = useState<SpaceApprovalPolicy>('trigger_user');
   const [adminsOnlyAutomation, setAdminsOnlyAutomation] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+
+  const directoryQuery = useUserDirectory(memberQuery);
+  const directoryResults = (directoryQuery.data ?? []).filter(
+    (u) => !invitedMembers.some((m) => m.id === u.id),
+  );
 
   const availableAgents = employees.filter(
     (emp) => !selectedAgents.some((item) => item.agentId === emp.id),
   );
 
   const addAgent = (agentId: number, name: string) => {
-    setSelectedAgents((prev) => [...prev, { agentId, name, credentialMode: 'trigger_user' }]);
+    setSelectedAgents((prev) => [
+      ...prev,
+      { agentId, name, credentialMode: 'trigger_user', accessTier: 'read_only' },
+    ]);
   };
 
   const updateAgentMode = (agentId: number, credentialMode: SpaceCredentialMode) => {
@@ -87,24 +107,26 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
     );
   };
 
+  const updateAgentTier = (agentId: number, accessTier: SpaceAccessTier) => {
+    setSelectedAgents((prev) =>
+      prev.map((item) => (item.agentId === agentId ? { ...item, accessTier } : item)),
+    );
+  };
+
   const removeAgent = (agentId: number) => {
     setSelectedAgents((prev) => prev.filter((item) => item.agentId !== agentId));
   };
 
-  const addMember = () => {
-    const trimmed = memberInput.trim();
-    if (!trimmed) return;
-    if (!invitedMembers.includes(trimmed)) {
-      setInvitedMembers((prev) => [...prev, trimmed]);
-    }
-    setMemberInput('');
+  const selectMember = (user: UserDirectoryItem) => {
+    setInvitedMembers((prev) => (prev.some((m) => m.id === user.id) ? prev : [...prev, user]));
+    setMemberQuery('');
   };
 
   const reset = () => {
     setTitle('');
     setContextPrompt('');
     setSelectedAgents([]);
-    setMemberInput('');
+    setMemberQuery('');
     setInvitedMembers([]);
     setModelId('default');
     setApprovalPolicy('trigger_user');
@@ -121,14 +143,16 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
     try {
       const created = await spaceApi.create({
         title: cleanTitle,
-        context_prompt: contextPrompt.trim() || undefined,
+        context_prompt: contextPrompt.trim(),
         default_model_id: modelId === 'default' ? null : Number(modelId),
         default_approval_policy: approvalPolicy,
         automation_manage_policy: adminsOnlyAutomation ? 'admins_only' : 'all_members',
-        member_user_ids: [],
+        member_user_ids: invitedMembers.map((m) => m.id),
         agents: selectedAgents.map((item) => ({
           agent_id: item.agentId,
           credential_mode: item.credentialMode,
+          access_tier: item.accessTier,
+          workspace_mode: 'isolated' as const,
         })),
       });
       await cache.refreshList();
@@ -243,6 +267,24 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
                           <SelectItem value="trigger_user">按发起人权限</SelectItem>
                         </SelectContent>
                       </Select>
+                      <Select
+                        value={item.accessTier}
+                        onValueChange={(val) =>
+                          val && updateAgentTier(item.agentId, val as SpaceAccessTier)
+                        }
+                      >
+                        <SelectTrigger
+                          size="sm"
+                          aria-label={`${item.name} 读写档位`}
+                          className="h-6 gap-1 rounded-md border border-border bg-muted px-2 text-xs font-normal text-muted-foreground shadow-none"
+                        >
+                          <SelectValue>{ACCESS_TIER_LABELS[item.accessTier]}</SelectValue>
+                        </SelectTrigger>
+                        <SelectContent align="end">
+                          <SelectItem value="read_only">只读</SelectItem>
+                          <SelectItem value="controlled_write">受控写</SelectItem>
+                        </SelectContent>
+                      </Select>
                       <Button
                         type="button"
                         variant="ghost"
@@ -262,45 +304,62 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
 
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="space-member-input">邀请同事</Label>
-            <div className="flex items-center gap-2">
+            <div className="relative">
               <Input
                 id="space-member-input"
-                value={memberInput}
-                onChange={(e) => setMemberInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    addMember();
-                  }
-                }}
-                placeholder="输入同事账号或姓名后回车添加"
+                value={memberQuery}
+                onChange={(e) => setMemberQuery(e.target.value)}
+                placeholder="输入同事账号或姓名搜索"
               />
-              <Button type="button" variant="outline" size="sm" onClick={addMember}>
-                <Users className="size-3.5" />
-                添加
-              </Button>
+              {memberQuery.trim().length > 0 && (
+                <div className="mt-1 max-h-40 overflow-y-auto rounded-lg border border-border bg-popover p-1 shadow-md">
+                  {directoryQuery.isFetching ? (
+                    <div className="px-2.5 py-2 text-xs text-muted-foreground">搜索中…</div>
+                  ) : directoryResults.length === 0 ? (
+                    <div className="px-2.5 py-2 text-xs text-muted-foreground">未找到匹配同事</div>
+                  ) : (
+                    directoryResults.map((user) => (
+                      <button
+                        key={user.id}
+                        type="button"
+                        onClick={() => selectMember(user)}
+                        className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent"
+                      >
+                        <span className="flex items-center gap-1.5 font-medium text-foreground">
+                          <Users className="size-3.5 text-muted-foreground" />
+                          {user.nickname || user.username}
+                        </span>
+                        <span className="text-[11px] text-muted-foreground">{user.username}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
             </div>
             {invitedMembers.length > 0 && (
               <div className="flex flex-wrap gap-1.5 pt-1">
-                {invitedMembers.map((name) => (
-                  <Badge
-                    key={name}
-                    variant="outline"
-                    className="gap-1 bg-muted font-normal text-foreground"
-                  >
-                    <span>{name}</span>
-                    <button
-                      type="button"
-                      aria-label={`移除 ${name}`}
-                      onClick={() =>
-                        setInvitedMembers((prev) => prev.filter((item) => item !== name))
-                      }
-                      className="cursor-pointer text-muted-foreground hover:text-foreground"
+                {invitedMembers.map((user) => {
+                  const displayName = user.nickname || user.username;
+                  return (
+                    <Badge
+                      key={user.id}
+                      variant="outline"
+                      className="gap-1 bg-muted font-normal text-foreground"
                     >
-                      <X className="size-3" />
-                    </button>
-                  </Badge>
-                ))}
+                      <span>{displayName}</span>
+                      <button
+                        type="button"
+                        aria-label={`移除 ${displayName}`}
+                        onClick={() =>
+                          setInvitedMembers((prev) => prev.filter((item) => item.id !== user.id))
+                        }
+                        className="cursor-pointer text-muted-foreground hover:text-foreground"
+                      >
+                        <X className="size-3" />
+                      </button>
+                    </Badge>
+                  );
+                })}
               </div>
             )}
           </div>

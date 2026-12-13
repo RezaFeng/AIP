@@ -1,8 +1,9 @@
-import { ChevronDown, Lock, RefreshCw, Upload } from 'lucide-react';
+import { ChevronDown, Globe, Lock, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { toast } from 'sonner';
 import type { FileRef } from '@/api/chat';
-import { spaceApi, type SpaceFileItem, type SpaceFileSourceType } from '@/api/spaces';
+import { spaceApi, type SpaceFile, type SpaceFileSourceType, type SpaceMember } from '@/api/spaces';
+import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
 import { FileTypeIcon } from '@/components/fileType';
 import { SearchInput } from '@/components/SearchInput';
@@ -12,35 +13,42 @@ import { cn } from '@/lib/utils';
 import { formatBytes, formatTime } from '@/utils/format';
 import { matchesKeyword } from '@/utils/search';
 import { useSpaceCache, useSpaceFileVersions } from './queries';
+import { memberDisplayName } from './SpaceMembersPanel';
 
 type FileFilter = 'all' | SpaceFileSourceType;
 
 interface Props {
   spaceId: string;
-  files: SpaceFileItem[];
+  files: SpaceFile[];
+  members: SpaceMember[];
+  currentUserId?: number;
+  canManage: boolean;
   refreshing?: boolean;
   onRefresh: () => void;
   onPreview: (file: FileRef) => void;
-  onReference: (file: SpaceFileItem) => void;
+  onReference: (file: SpaceFile) => void;
   onOpenRun: (runId: string, title: string) => void;
 }
 
-function toFileRef(item: SpaceFileItem): FileRef {
+export function spaceFileToRef(item: SpaceFile): FileRef {
   return {
     artifact_id: item.artifact_id,
     filename: item.filename,
     media_type: item.media_type,
     byte_size: item.byte_size,
-    available: item.available,
+    available: true,
     producer_name: item.producer_name,
     version_count: item.version_count,
   };
 }
 
-/** 协作群右侧「文件」根标签：来源筛选、版本演进历史展开、敏感隔离标识与快捷引用/溯源/预览。 */
+/** 协作群右侧「文件」根标签：来源筛选、版本演进历史展开、敏感隔离标识与一键公开、引用/溯源/预览。 */
 export function SpaceFilesPanel({
   spaceId,
   files,
+  members,
+  currentUserId,
+  canManage,
   refreshing,
   onRefresh,
   onPreview,
@@ -53,6 +61,11 @@ export function SpaceFilesPanel({
   const [filter, setFilter] = useState<FileFilter>('all');
   const [expandedFileId, setExpandedFileId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+
+  const memberNameMap = useMemo(
+    () => new Map(members.map((m) => [m.user_id, memberDisplayName(m)])),
+    [members],
+  );
 
   const counts = useMemo(
     () => ({
@@ -75,18 +88,49 @@ export function SpaceFilesPanel({
   );
 
   const handleUpload = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
+    const selected = Array.from(event.target.files ?? []);
     event.target.value = '';
-    if (!file) return;
+    if (selected.length === 0) return;
     setUploading(true);
     try {
-      await spaceApi.uploadFile(spaceId, file);
+      await spaceApi.uploadFiles(spaceId, selected);
       await cache.refreshFiles(spaceId);
-      toast.success(`已上传「${file.name}」`);
+      toast.success(
+        selected.length === 1
+          ? `已上传「${selected[0].name}」`
+          : `已上传 ${selected.length} 个文件`,
+      );
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '上传群文件失败');
     } finally {
       setUploading(false);
+    }
+  };
+
+  const handlePublish = async (item: SpaceFile) => {
+    try {
+      await spaceApi.publishFile(spaceId, item.id);
+      await cache.refreshFiles(spaceId);
+      toast.success(`已将「${item.filename}」公开到全群`);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '公开文件失败');
+    }
+  };
+
+  const handleDelete = async (item: SpaceFile) => {
+    const ok = await confirmDialog({
+      title: `移除群文件「${item.filename}」？`,
+      description: '移除后该文件将不再展示在群文件列表中。',
+      confirmText: '移除',
+      destructive: true,
+    });
+    if (!ok) return;
+    try {
+      await spaceApi.deleteFile(spaceId, item.id);
+      await cache.refreshFiles(spaceId);
+      toast.success('已移除群文件');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '移除群文件失败');
     }
   };
 
@@ -99,7 +143,7 @@ export function SpaceFilesPanel({
 
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden">
-      <input ref={pickerRef} type="file" hidden onChange={(e) => void handleUpload(e)} />
+      <input ref={pickerRef} type="file" multiple hidden onChange={(e) => void handleUpload(e)} />
 
       <div className="flex shrink-0 flex-col gap-2.5 border-b border-border p-3">
         <div className="flex items-center gap-2">
@@ -168,6 +212,15 @@ export function SpaceFilesPanel({
             {visible.map((item) => {
               const isPrivate = item.visibility === 'private_to_trigger';
               const isExpanded = expandedFileId === item.id;
+              const isMine =
+                currentUserId !== undefined &&
+                (item.visible_to_user_id === currentUserId ||
+                  item.producer_user_id === currentUserId);
+              const privateLabel =
+                currentUserId !== undefined && item.visible_to_user_id === currentUserId
+                  ? '仅你可见'
+                  : `仅${(item.visible_to_user_id && memberNameMap.get(item.visible_to_user_id)) || '发起人'}可见`;
+
               return (
                 <div
                   key={item.id}
@@ -201,14 +254,7 @@ export function SpaceFilesPanel({
                           <span className="truncate text-sm font-medium text-foreground">
                             {item.filename}
                           </span>
-                          {item.draft ? (
-                            <Badge
-                              variant="outline"
-                              className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
-                            >
-                              草稿
-                            </Badge>
-                          ) : item.version_count > 1 ? (
+                          {(item.version_count ?? 1) > 1 ? (
                             <button
                               type="button"
                               onClick={() =>
@@ -234,7 +280,7 @@ export function SpaceFilesPanel({
                               variant="outline"
                               className="border-[var(--nw-private-border)] bg-[var(--nw-private-bg)] text-[var(--nw-private)]"
                             >
-                              仅{item.visible_to_name || '发起人'}可见
+                              {privateLabel}
                             </Badge>
                           )}
                           {item.source_type === 'automation_generated' && (
@@ -247,14 +293,25 @@ export function SpaceFilesPanel({
                           )}
                         </div>
                         <span className="truncate text-xs text-muted-foreground">
-                          {item.producer_name}
-                          {item.source_label ? ` · ${item.source_label}` : ''} ·{' '}
-                          {formatBytes(item.byte_size)}
+                          {item.producer_name} · {formatBytes(item.byte_size)} ·{' '}
+                          {formatTime(item.created_at)}
                         </span>
                       </div>
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1">
+                      {isPrivate && isMine && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => void handlePublish(item)}
+                          className="gap-1 text-[var(--nw-private)] hover:text-[var(--nw-private)]"
+                        >
+                          <Globe className="size-3" />
+                          公开
+                        </Button>
+                      )}
                       {!isPrivate && (
                         <Button
                           type="button"
@@ -281,11 +338,23 @@ export function SpaceFilesPanel({
                         type="button"
                         variant="ghost"
                         size="xs"
-                        onClick={() => onPreview(toFileRef(item))}
+                        onClick={() => onPreview(spaceFileToRef(item))}
                         className="text-[var(--nw-type-accent)] hover:text-[var(--nw-type-accent)]"
                       >
                         预览
                       </Button>
+                      {(canManage || isMine) && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={`移除 ${item.filename}`}
+                          onClick={() => void handleDelete(item)}
+                          className="size-6 text-muted-foreground hover:text-[var(--nw-error)]"
+                        >
+                          <Trash2 className="size-3" />
+                        </Button>
+                      )}
                     </div>
                   </div>
 
@@ -293,16 +362,7 @@ export function SpaceFilesPanel({
                     <FileVersionList
                       spaceId={spaceId}
                       file={item}
-                      onPreviewVersion={(ver) =>
-                        onPreview({
-                          artifact_id: ver.artifact_id,
-                          filename: item.filename,
-                          media_type: item.media_type,
-                          byte_size: ver.byte_size,
-                          available: true,
-                          producer_name: ver.producer_name,
-                        })
-                      }
+                      onPreviewVersion={(ver) => onPreview(spaceFileToRef(ver))}
                     />
                   )}
                 </div>
@@ -321,53 +381,44 @@ function FileVersionList({
   onPreviewVersion,
 }: {
   spaceId: string;
-  file: SpaceFileItem;
-  onPreviewVersion: (ver: {
-    artifact_id: string;
-    byte_size: number;
-    producer_name: string;
-  }) => void;
+  file: SpaceFile;
+  onPreviewVersion: (ver: SpaceFile) => void;
 }) {
   const { data: versions = [], isPending } = useSpaceFileVersions(spaceId, file.id, true);
 
-  if (isPending) {
-    return (
-      <div className="rounded-lg bg-[var(--nw-surface-muted)] px-3 py-2 text-xs text-muted-foreground">
-        正在加载版本历史…
-      </div>
-    );
-  }
-
-  if (versions.length === 0) return null;
-
   return (
-    <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-[var(--nw-surface-muted)] p-2">
-      {versions.map((ver) => {
-        const isLatest = ver.version_no === file.version_no;
-        return (
-          <div key={ver.id} className="flex items-center justify-between gap-2 text-xs">
-            <span
-              className={cn(
-                'min-w-0 flex-1 truncate',
-                isLatest ? 'font-medium text-foreground' : 'text-muted-foreground',
-              )}
+    <div className="flex flex-col gap-1.5 border-t border-border pt-2">
+      {isPending ? (
+        <span className="text-xs text-muted-foreground">正在加载版本记录…</span>
+      ) : versions.length === 0 ? (
+        <span className="text-xs text-muted-foreground">暂无历史版本记录</span>
+      ) : (
+        versions.map((ver) => {
+          const isCurrent = ver.version_no === file.version_no;
+          return (
+            <div
+              key={ver.id}
+              className="flex items-center justify-between gap-2 text-xs text-muted-foreground"
             >
-              v{ver.version_no} · {formatTime(ver.created_at)}
-              {ver.change_summary ? ` ${ver.change_summary}` : ` ${ver.producer_name}`}
-            </span>
-            <button
-              type="button"
-              onClick={() => onPreviewVersion(ver)}
-              className={cn(
-                'shrink-0 cursor-pointer text-xs hover:underline',
-                isLatest ? 'font-medium text-[var(--nw-type-accent)]' : 'text-muted-foreground',
+              <span className={cn('min-w-0 truncate', isCurrent && 'font-medium text-foreground')}>
+                v{ver.version_no} · {formatTime(ver.created_at)}
+                {ver.change_summary ? ` ${ver.change_summary}` : ` ${ver.producer_name}`}
+              </span>
+              {isCurrent ? (
+                <span className="shrink-0 font-medium text-[var(--nw-type-accent)]">当前版本</span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onPreviewVersion(ver)}
+                  className="shrink-0 cursor-pointer text-muted-foreground hover:text-foreground"
+                >
+                  查看旧版
+                </button>
               )}
-            >
-              {isLatest ? '当前版本' : '查看旧版'}
-            </button>
-          </div>
-        );
-      })}
+            </div>
+          );
+        })
+      )}
     </div>
   );
 }

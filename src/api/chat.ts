@@ -226,6 +226,11 @@ export const runApi = {
     ),
   children: (runId: string, signal?: AbortSignal) =>
     request<RunSummary[]>(`/runs/${encodeURIComponent(runId)}/children`, { signal }),
+  artifacts: (runId: string, includeChildren = true, signal?: AbortSignal) =>
+    request<Artifact[]>(
+      `/runs/${encodeURIComponent(runId)}/artifacts?include_children=${includeChildren}`,
+      { signal },
+    ),
   /** 观察已有运行：从游标之后回放并跟随实时事件（默认含子代理多路复用）。 */
   async *observe(
     runId: string,

@@ -6,9 +6,12 @@ import { EmptyState } from '@/components/EmptyState';
 import { InfoPanel } from '@/components/InfoPanel';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+  DISPATCH_REASON_LABELS,
+  formatDuration as formatDispatchDuration,
+} from '@/features/automations/schedule';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
-import { formatDuration } from '../format';
 import { TONE_BADGE_CLASS, TONE_DOT_CLASS, type SubagentTone } from '../subagentStatus';
 import { useSpaceAutomationDispatches, useSpaceCache } from './queries';
 import { automationStatusView } from './SpaceAutomationsPanel';
@@ -64,11 +67,18 @@ export function SpaceAutomationDetailTab({
 
   const status = automationStatusView(automation);
   const isPaused = automation.state === 'paused';
+  const grantedTools = automation.standing_grants?.tools ?? [];
 
   const runAction = async (action: 'trigger' | 'pause' | 'resume') => {
     setBusyAction(action);
     try {
-      await spaceApi.toggleAutomation(spaceId, automation.id, action);
+      if (action === 'trigger') {
+        await spaceApi.triggerAutomation(spaceId, automation.id);
+      } else if (action === 'pause') {
+        await spaceApi.pauseAutomation(spaceId, automation);
+      } else {
+        await spaceApi.resumeAutomation(spaceId, automation);
+      }
       await Promise.all([
         cache.refreshAutomations(spaceId),
         cache.refreshAutomationDispatches(spaceId, automation.id),
@@ -87,10 +97,15 @@ export function SpaceAutomationDetailTab({
     }
   };
 
-  const revokeGrant = async (toolId: string) => {
-    setBusyAction(`revoke:${toolId}`);
+  const revokeGrant = async (toolId: number | null) => {
+    setBusyAction(`revoke:${toolId ?? 'all'}`);
     try {
-      await spaceApi.revokeStandingGrant(spaceId, automation.id, toolId);
+      await spaceApi.revokeStandingGrant(
+        spaceId,
+        automation.id,
+        automation.standing_grants.version,
+        toolId,
+      );
       await cache.refreshAutomations(spaceId);
       toast.success('已撤销常驻放行授权');
     } catch (error) {
@@ -166,11 +181,14 @@ export function SpaceAutomationDetailTab({
               items={[
                 {
                   label: '触发规则',
-                  value: `${automation.trigger_description}${
+                  value: `${automation.schedule_summary}${
                     automation.next_run_at ? ` · 下次：${formatTime(automation.next_run_at)}` : ''
                   }`,
                 },
-                { label: '执行 AI员工', value: `${automation.agent_name} · 独立隔离工作区` },
+                {
+                  label: '执行 AI员工',
+                  value: `${automation.agent_name || 'AI员工'} · 独立隔离工作区`,
+                },
                 { label: '群内播报', value: '全状态播报至本群 · 交付物归入群文件' },
                 { label: '审批与防重叠', value: APPROVAL_POLICY_TEXT[automation.approval_policy] },
               ]}
@@ -178,33 +196,49 @@ export function SpaceAutomationDetailTab({
           </section>
 
           <section className="flex flex-col gap-2 rounded-xl border border-border bg-card p-3">
-            <h3 className="text-xs font-semibold text-foreground">
-              常驻放行授权 · {automation.standing_grants.length} 项
-            </h3>
-            {automation.standing_grants.length === 0 ? (
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-foreground">
+                常驻放行授权 · {grantedTools.length} 项
+              </h3>
+              {canManage && grantedTools.length > 0 && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  loading={busyAction === 'revoke:all'}
+                  onClick={() => void revokeGrant(null)}
+                  className="h-6 text-[var(--nw-error)] hover:text-[var(--nw-error)]"
+                >
+                  全部撤销
+                </Button>
+              )}
+            </div>
+            {grantedTools.length === 0 ? (
               <p className="text-xs text-muted-foreground">暂无常驻放行工具</p>
             ) : (
               <div className="flex flex-col gap-2">
-                {automation.standing_grants.map((grant) => (
+                {grantedTools.map((tool, index) => (
                   <div
-                    key={grant.id}
+                    key={`${tool.tool_id ?? 'tool'}-${tool.remote_name ?? index}`}
                     className="flex items-center justify-between gap-2 rounded-lg bg-muted px-3 py-2"
                   >
                     <div className="flex min-w-0 flex-col gap-0.5">
                       <span className="truncate text-xs font-medium text-foreground">
-                        {grant.tool_label}
+                        {tool.name}
                       </span>
-                      <span className="text-[11px] text-muted-foreground">
-                        {grant.granted_by_name}于 {formatTime(grant.granted_at)} 授权
-                      </span>
+                      {tool.remote_name && (
+                        <span className="truncate text-[11px] text-muted-foreground">
+                          {tool.remote_name}
+                        </span>
+                      )}
                     </div>
-                    {canManage && (
+                    {canManage && tool.tool_id !== null && tool.tool_id !== undefined && (
                       <Button
                         type="button"
                         variant="ghost"
                         size="xs"
-                        loading={busyAction === `revoke:${grant.tool_id}`}
-                        onClick={() => void revokeGrant(grant.tool_id)}
+                        loading={busyAction === `revoke:${tool.tool_id}`}
+                        onClick={() => void revokeGrant(tool.tool_id ?? null)}
                         className="shrink-0 text-[var(--nw-error)] hover:text-[var(--nw-error)]"
                       >
                         撤销授权
@@ -224,14 +258,15 @@ export function SpaceAutomationDetailTab({
               <div className="flex flex-col gap-2">
                 {dispatches.map((d) => {
                   const view = DISPATCH_VIEW[d.dispatch_state];
+                  const durationText = formatDispatchDuration(d.triggered_at, d.finished_at);
+                  const reasonText = d.reason_code
+                    ? DISPATCH_REASON_LABELS[d.reason_code] || d.reason_code
+                    : null;
                   const detailLine =
                     d.dispatch_state === 'completed'
-                      ? `${d.elapsed_ms ? `用时 ${formatDuration(d.elapsed_ms)} · ` : ''}${
-                          d.deliverable_filename
-                            ? `产出《${d.deliverable_filename}》`
-                            : d.result_summary || '已完成'
-                        }`
-                      : d.error_message || d.result_summary || '—';
+                      ? `${durationText ? `${durationText} · ` : ''}${d.result_summary || '已完成'}`
+                      : d.error_message || reasonText || d.result_summary || '—';
+                  const targetRunId = d.pending_interrupt_run_id || d.run_id;
 
                   return (
                     <div
@@ -253,29 +288,31 @@ export function SpaceAutomationDetailTab({
                         <span className="truncate text-xs text-muted-foreground">{detailLine}</span>
                       </div>
 
-                      {d.broadcast_message_seq ? (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="xs"
-                          onClick={() => onLocateMessage(d.broadcast_message_seq!)}
-                          className="shrink-0 gap-0.5 text-[var(--nw-type-accent)]"
-                        >
-                          定位播报
-                          <ChevronRight className="size-3" />
-                        </Button>
-                      ) : d.run_id ? (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="xs"
-                          onClick={() => onOpenRun(d.run_id!, automation.name, view.tone)}
-                          className="shrink-0 gap-0.5 text-[var(--nw-type-accent)]"
-                        >
-                          查看详情
-                          <ChevronRight className="size-3" />
-                        </Button>
-                      ) : null}
+                      <div className="flex shrink-0 items-center gap-1">
+                        {d.broadcast_message_seq ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => onLocateMessage(d.broadcast_message_seq!)}
+                            className="gap-0.5 text-[var(--nw-type-accent)]"
+                          >
+                            定位播报
+                            <ChevronRight className="size-3" />
+                          </Button>
+                        ) : targetRunId ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => onOpenRun(targetRunId, automation.name, view.tone)}
+                            className="gap-0.5 text-[var(--nw-type-accent)]"
+                          >
+                            查看详情
+                            <ChevronRight className="size-3" />
+                          </Button>
+                        ) : null}
+                      </div>
                     </div>
                   );
                 })}

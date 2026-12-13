@@ -1,26 +1,46 @@
-import { Bot, Check, PencilLine, Plus, UserPlus, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Bot,
+  Check,
+  PencilLine,
+  Plus,
+  Trash2,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
 import {
   spaceApi,
+  type Space,
+  type SpaceAccessTier,
   type SpaceAgent,
   type SpaceApprovalPolicy,
   type SpaceCredentialMode,
-  type SpaceDetail,
   type SpaceMember,
   type SpaceRole,
+  type UserDirectoryItem,
 } from '@/api/spaces';
-import { promptDialog } from '@/components/ConfirmDialog';
+import { confirmDialog } from '@/components/ConfirmDialog';
 import { InfoPanel } from '@/components/InfoPanel';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { Input } from '@/components/ui/input';
 import {
   Select,
   SelectContent,
@@ -29,10 +49,11 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
-import { useChatAgents, useSessionModels } from '../queries';
+import { useSessionModels } from '../queries';
 import { workspaceModeLabel } from '../subagentStatus';
-import { useSpaceCache } from './queries';
+import { useSpaceCache, useUsableAgents, useUserDirectory } from './queries';
 
 const ROLE_LABELS: Record<SpaceRole, string> = {
   owner: '群主',
@@ -46,8 +67,12 @@ const APPROVAL_LABELS: Record<SpaceApprovalPolicy, string> = {
   agent_owner: '仅 AI员工所有者可确认',
 };
 
+export function memberDisplayName(member: Pick<SpaceMember, 'nickname' | 'username'>): string {
+  return (member.nickname || member.username).trim();
+}
+
 interface Props {
-  space: SpaceDetail;
+  space: Space;
   agents: SpaceAgent[];
   members: SpaceMember[];
 }
@@ -55,13 +80,14 @@ interface Props {
 /** 协作群右侧「成员」根标签：群协作背景、单 AI员工细粒度权限切换、同事角色与群治理策略。 */
 export function SpaceMembersPanel({ space, agents, members }: Props) {
   const cache = useSpaceCache();
-  const { data: allEmployees = [] } = useChatAgents();
+  const { data: allEmployees = [] } = useUsableAgents();
   const { data: models = [] } = useSessionModels();
   const [editingContext, setEditingContext] = useState(false);
   const [contextDraft, setContextDraft] = useState(space.context_prompt);
   const [savingContext, setSavingContext] = useState(false);
+  const [inviteOpen, setInviteOpen] = useState(false);
 
-  const canManage = space.my_role === 'owner' || space.my_role === 'admin';
+  const canManage = space.current_user_role === 'owner' || space.current_user_role === 'admin';
   const availableToAdd = allEmployees.filter((emp) => !agents.some((a) => a.agent_id === emp.id));
   const defaultModelName =
     models.find((m) => m.id === space.default_model_id)?.display_name ?? '沿用平台默认';
@@ -85,6 +111,8 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
       await spaceApi.addAgent(space.id, {
         agent_id: agentId,
         credential_mode: 'trigger_user',
+        access_tier: 'read_only',
+        workspace_mode: 'isolated',
       });
       await cache.refreshMembers(space.id);
       toast.success('已添加 AI员工');
@@ -98,30 +126,58 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
     try {
       await spaceApi.updateAgent(space.id, agent.agent_id, { credential_mode: mode });
       await cache.refreshMembers(space.id);
-      toast.success(`已调整「${agent.agent_name}」执行权限`);
+      toast.success(`已调整「${agent.name}」执行权限`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '修改执行权限失败');
     }
   };
 
-  const handleInviteMember = async () => {
-    const input = await promptDialog({
-      title: '邀请同事加入协作群',
-      placeholder: '输入同事账号（多人可用逗号分隔）',
-      confirmText: '邀请',
-    });
-    if (!input) return;
-    const usernames = input
-      .split(/[,，\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (usernames.length === 0) return;
+  const handleTierToggle = async (agent: SpaceAgent) => {
+    const next: SpaceAccessTier =
+      agent.access_tier === 'controlled_write' ? 'read_only' : 'controlled_write';
     try {
-      await spaceApi.addMembers(space.id, usernames);
+      await spaceApi.updateAgent(space.id, agent.agent_id, { access_tier: next });
       await cache.refreshMembers(space.id);
-      toast.success('已发送邀请');
+      toast.success(
+        `已将「${agent.name}」调整为${next === 'controlled_write' ? '受控写操作' : '只读调研'}`,
+      );
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '邀请同事失败');
+      toast.error(error instanceof Error ? error.message : '修改读写档位失败');
+    }
+  };
+
+  const handleRemoveAgent = async (agent: SpaceAgent) => {
+    const ok = await confirmDialog({
+      title: `移出「${agent.name}」？`,
+      description: '移出后将终止该 AI员工在当前群的在途任务。',
+      confirmText: '移出',
+      destructive: true,
+    });
+    if (!ok) return;
+    try {
+      await spaceApi.removeAgent(space.id, agent.agent_id);
+      await cache.refreshMembers(space.id);
+      toast.success(`已移出「${agent.name}」`);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '移出 AI员工失败');
+    }
+  };
+
+  const handleRemoveMember = async (member: SpaceMember) => {
+    const name = memberDisplayName(member);
+    const ok = await confirmDialog({
+      title: `移出成员「${name}」？`,
+      description: '移出后该同事将无法访问此协作群，由其授权共用的 AI员工凭据也将失效。',
+      confirmText: '移出',
+      destructive: true,
+    });
+    if (!ok) return;
+    try {
+      await spaceApi.removeMember(space.id, member.user_id);
+      await cache.refreshMembers(space.id);
+      toast.success(`已移出「${name}」`);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '移出成员失败');
     }
   };
 
@@ -220,67 +276,108 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
               const modeLabel = isShared
                 ? `${agent.delegated_by_name || '群主'}授权共用`
                 : '按发起人权限';
-              const meta = [
-                workspaceModeLabel(agent.workspace_mode),
-                agent.connector_names?.length
-                  ? `连接器：${agent.connector_names.join(' / ')}`
-                  : agent.access_tier === 'controlled_write'
-                    ? '含写操作审批'
-                    : '只读调研',
-              ].join(' · ');
+              const tierLabel = agent.access_tier === 'controlled_write' ? '受控写' : '只读调研';
+              const unhealthy = agent.credential_healthy === false;
 
               return (
                 <div
                   key={agent.agent_id}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-2"
+                  className={cn(
+                    'flex flex-col gap-1.5 rounded-lg border bg-card px-2.5 py-2',
+                    unhealthy ? 'border-[var(--nw-warning-border)]' : 'border-border',
+                  )}
                 >
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span
-                      className={cn(
-                        'inline-flex size-7 shrink-0 items-center justify-center rounded-lg',
-                        isShared
-                          ? 'bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
-                          : agent.access_tier === 'controlled_write'
-                            ? 'bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]'
-                            : 'bg-[var(--nw-private-bg)] text-[var(--nw-private)]',
-                      )}
-                    >
-                      <Bot className="size-3.5" />
-                    </span>
-                    <div className="flex min-w-0 flex-col">
-                      <span className="truncate text-xs font-semibold text-foreground">
-                        {agent.agent_name}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className={cn(
+                          'inline-flex size-7 shrink-0 items-center justify-center rounded-lg',
+                          isShared
+                            ? 'bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
+                            : agent.access_tier === 'controlled_write'
+                              ? 'bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]'
+                              : 'bg-[var(--nw-private-bg)] text-[var(--nw-private)]',
+                        )}
+                      >
+                        <Bot className="size-3.5" />
                       </span>
-                      <span className="truncate text-[11px] text-muted-foreground">{meta}</span>
+                      <div className="flex min-w-0 flex-col">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-xs font-semibold text-foreground">
+                            {agent.name}
+                          </span>
+                          {unhealthy && (
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={<span className="inline-flex text-[var(--nw-warning)]" />}
+                              >
+                                <AlertTriangle className="size-3.5" />
+                              </TooltipTrigger>
+                              <TooltipContent>
+                                {agent.credential_notice || '凭据状态异常，请重新授权'}
+                              </TooltipContent>
+                            </Tooltip>
+                          )}
+                        </div>
+                        <span className="truncate text-[11px] text-muted-foreground">
+                          {workspaceModeLabel(agent.workspace_mode)} ·{' '}
+                          {canManage ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleTierToggle(agent)}
+                              className="cursor-pointer underline-offset-2 hover:text-foreground hover:underline"
+                            >
+                              {tierLabel}
+                            </button>
+                          ) : (
+                            tierLabel
+                          )}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Select
+                        value={agent.credential_mode}
+                        disabled={!canManage}
+                        onValueChange={(val) =>
+                          val && void handleModeChange(agent, val as SpaceCredentialMode)
+                        }
+                      >
+                        <SelectTrigger
+                          size="sm"
+                          aria-label={`${agent.name} 权限模式`}
+                          className={cn(
+                            'h-6 shrink-0 gap-1 rounded-full border px-2 text-[11px] font-medium shadow-none',
+                            isShared
+                              ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
+                              : agent.access_tier === 'controlled_write'
+                                ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]'
+                                : 'border-[var(--nw-private-border)] bg-[var(--nw-private-bg)] text-[var(--nw-private)]',
+                          )}
+                        >
+                          <SelectValue>{modeLabel}</SelectValue>
+                        </SelectTrigger>
+                        <SelectContent align="end">
+                          <SelectItem value="shared_delegated">授权全群共用</SelectItem>
+                          <SelectItem value="trigger_user">按发起人权限</SelectItem>
+                        </SelectContent>
+                      </Select>
+
+                      {canManage && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={`移出 ${agent.name}`}
+                          onClick={() => void handleRemoveAgent(agent)}
+                          className="size-6 text-muted-foreground hover:text-[var(--nw-error)]"
+                        >
+                          <Trash2 className="size-3" />
+                        </Button>
+                      )}
                     </div>
                   </div>
-
-                  <Select
-                    value={agent.credential_mode}
-                    disabled={!canManage}
-                    onValueChange={(val) =>
-                      val && void handleModeChange(agent, val as SpaceCredentialMode)
-                    }
-                  >
-                    <SelectTrigger
-                      size="sm"
-                      aria-label={`${agent.agent_name} 权限模式`}
-                      className={cn(
-                        'h-6 shrink-0 gap-1 rounded-full border px-2 text-[11px] font-medium shadow-none',
-                        isShared
-                          ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
-                          : agent.access_tier === 'controlled_write'
-                            ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]'
-                            : 'border-[var(--nw-private-border)] bg-[var(--nw-private-bg)] text-[var(--nw-private)]',
-                      )}
-                    >
-                      <SelectValue>{modeLabel}</SelectValue>
-                    </SelectTrigger>
-                    <SelectContent align="end">
-                      <SelectItem value="shared_delegated">授权全群共用</SelectItem>
-                      <SelectItem value="trigger_user">按发起人权限</SelectItem>
-                    </SelectContent>
-                  </Select>
                 </div>
               );
             })}
@@ -295,7 +392,7 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
                 type="button"
                 variant="ghost"
                 size="xs"
-                onClick={() => void handleInviteMember()}
+                onClick={() => setInviteOpen(true)}
                 className="h-6 gap-1 text-[var(--nw-type-accent)]"
               >
                 <UserPlus className="size-3" />
@@ -305,44 +402,59 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
           </div>
 
           <div className="grid grid-cols-2 gap-2">
-            {members.map((member) => (
-              <div
-                key={member.user_id}
-                className="flex items-center justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-2"
-              >
-                <div className="flex min-w-0 items-center gap-2">
-                  <Avatar size="sm">
-                    <AvatarFallback className="bg-[var(--nw-avatar-bg)] text-[11px] font-semibold text-[var(--nw-type-accent)]">
-                      {member.display_name.slice(0, 1)}
-                    </AvatarFallback>
-                  </Avatar>
-                  <div className="flex min-w-0 flex-col">
-                    <span className="truncate text-xs font-medium text-foreground">
-                      {member.display_name}
-                    </span>
-                    {member.department && (
-                      <span className="truncate text-[11px] text-muted-foreground">
-                        {member.department}
+            {members.map((member) => {
+              const displayName = memberDisplayName(member);
+              return (
+                <div
+                  key={member.user_id}
+                  className="group flex items-center justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-2"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Avatar size="sm">
+                      <AvatarFallback className="bg-[var(--nw-avatar-bg)] text-[11px] font-semibold text-[var(--nw-type-accent)]">
+                        {displayName.slice(0, 1)}
+                      </AvatarFallback>
+                    </Avatar>
+                    <div className="flex min-w-0 flex-col">
+                      <span className="truncate text-xs font-medium text-foreground">
+                        {displayName}
                       </span>
+                      <span className="truncate text-[11px] text-muted-foreground">
+                        {member.username}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Badge
+                      variant="outline"
+                      className={cn(
+                        'shrink-0 px-1.5 text-[10px]',
+                        member.role === 'owner'
+                          ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
+                          : member.role === 'admin'
+                            ? 'border-[var(--nw-success-border)] bg-[var(--nw-success-bg)] text-[var(--nw-success)]'
+                            : 'bg-muted text-muted-foreground',
+                      )}
+                    >
+                      {ROLE_LABELS[member.role]}
+                    </Badge>
+                    {canManage && member.role !== 'owner' && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={`移出 ${displayName}`}
+                        onClick={() => void handleRemoveMember(member)}
+                        className="size-5 opacity-0 transition-opacity group-hover:opacity-100 hover:text-[var(--nw-error)]"
+                      >
+                        <X className="size-3" />
+                      </Button>
                     )}
                   </div>
                 </div>
-
-                <Badge
-                  variant="outline"
-                  className={cn(
-                    'shrink-0 px-1.5 text-[10px]',
-                    member.role === 'owner'
-                      ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
-                      : member.role === 'admin'
-                        ? 'border-[var(--nw-success-border)] bg-[var(--nw-success-bg)] text-[var(--nw-success)]'
-                        : 'bg-muted text-muted-foreground',
-                  )}
-                >
-                  {ROLE_LABELS[member.role]}
-                </Badge>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
 
@@ -359,6 +471,143 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
           />
         </section>
       </div>
+
+      <InviteMembersDialog
+        spaceId={space.id}
+        existingUserIds={members.map((m) => m.user_id)}
+        open={inviteOpen}
+        onOpenChange={setInviteOpen}
+      />
     </div>
+  );
+}
+
+function InviteMembersDialog({
+  spaceId,
+  existingUserIds,
+  open,
+  onOpenChange,
+}: {
+  spaceId: string;
+  existingUserIds: number[];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const cache = useSpaceCache();
+  const [query, setQuery] = useState('');
+  const [selected, setSelected] = useState<UserDirectoryItem[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+
+  const directory = useUserDirectory(query);
+  const existingSet = new Set(existingUserIds);
+  const candidates = (directory.data ?? []).filter(
+    (u) => !existingSet.has(u.id) && !selected.some((s) => s.id === u.id),
+  );
+
+  const handleInvite = async () => {
+    if (selected.length === 0) return;
+    setSubmitting(true);
+    try {
+      await spaceApi.addMembers(
+        spaceId,
+        selected.map((u) => u.id),
+      );
+      await cache.refreshMembers(spaceId);
+      setSelected([]);
+      setQuery('');
+      onOpenChange(false);
+      toast.success('已邀请同事加入协作群');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '邀请同事失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-[440px]">
+        <DialogHeader>
+          <DialogTitle>邀请同事加入协作群</DialogTitle>
+        </DialogHeader>
+
+        <div className="flex flex-col gap-3 py-1">
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="输入同事账号或姓名搜索"
+          />
+
+          {query.trim().length > 0 && (
+            <div className="max-h-44 overflow-y-auto rounded-lg border border-border bg-card p-1">
+              {directory.isFetching ? (
+                <div className="px-2.5 py-2 text-xs text-muted-foreground">搜索中…</div>
+              ) : candidates.length === 0 ? (
+                <div className="px-2.5 py-2 text-xs text-muted-foreground">未找到可邀请的同事</div>
+              ) : (
+                candidates.map((user) => (
+                  <button
+                    key={user.id}
+                    type="button"
+                    onClick={() => {
+                      setSelected((prev) => [...prev, user]);
+                      setQuery('');
+                    }}
+                    className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent"
+                  >
+                    <span className="flex items-center gap-1.5 font-medium text-foreground">
+                      <Users className="size-3.5 text-muted-foreground" />
+                      {user.nickname || user.username}
+                    </span>
+                    <span className="text-[11px] text-muted-foreground">{user.username}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+
+          {selected.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {selected.map((user) => {
+                const name = user.nickname || user.username;
+                return (
+                  <Badge
+                    key={user.id}
+                    variant="outline"
+                    className="gap-1 bg-muted font-normal text-foreground"
+                  >
+                    <span>{name}</span>
+                    <button
+                      type="button"
+                      aria-label={`移除 ${name}`}
+                      onClick={() =>
+                        setSelected((prev) => prev.filter((item) => item.id !== user.id))
+                      }
+                      className="cursor-pointer text-muted-foreground hover:text-foreground"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  </Badge>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+            取消
+          </Button>
+          <Button
+            type="button"
+            disabled={selected.length === 0}
+            loading={submitting}
+            onClick={() => void handleInvite()}
+          >
+            邀请
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

@@ -20,6 +20,10 @@ export type AvailableModel = Model;
 
 export const agentApi = {
   listMine: () => request<Page<Agent>>('/agents?page=1&page_size=100').then((p) => p.items),
+  listUsable: () =>
+    request<Page<Agent>>('/agents?scope=usable&enabled=true&page=1&page_size=100').then(
+      (p) => p.items,
+    ),
   get: (id: number) => request<Agent>(`/agents/${id}`),
   create: (draft: AgentCreateInput) => request<Agent>('/agents', { method: 'POST', json: draft }),
   update: (agent: Pick<Agent, 'id' | 'version'>, changes: AgentUpdateInput) =>
