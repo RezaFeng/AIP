@@ -2,7 +2,18 @@
 
 南枢前端（`nashu-aip`）对接 y-point 后端。决策与术语见 `GLOSSARY.md`、`docs/adr/`、`docs/backlog.md`。
 
-## 〇、当前状态（2026-12-13：自动任务页面功能）
+## 〇、当前状态（2026-12-13：个人对话项目工作区联调接入）
+
+已完成单人项目工作区（Projects）前端接入（对齐 y-point `f36a9bf9` `/api/v2/projects*` 与 `/api/v2/sessions?project_id=...` / `unassigned=true`，通过 `prettier` / `typecheck` / `lint` / `build` 与 Playwright 端到端及视觉截图校验，**待用户验收**）：
+
+- **OpenAPI 与 API 封装**：重新执行 `pnpm gen:api` 更新 `src/api/schema.generated.ts`；新增 `src/api/projects.ts` 封装项目 CRUD（`If-Match`）、归档/置顶、软删除（可选 `delete_sessions`）与共享参考文件管理（列表、绑定、直传、移除）；扩展 `src/api/chat.ts` 支持 `sessionApi.list({ archived, projectId, unassigned })`、`create(..., projectId)` 与 `update(..., { project_id })`；`labels.ts` 补充 `update_project_instructions` 与 `pin_project_file` 中文名称。
+- **侧栏项目树与默认工作区隔离**：新增 `src/features/chat/projects/`（`queries.ts`、`ProjectSidebarSection.tsx`、`ProjectDrawer.tsx`、`DeleteProjectDialog.tsx`）；替换个人对话侧栏原 `项目` 占位，支持按需展开加载项目内对话（`/sessions?project_id=...`）、查看已归档项目、右键/悬停菜单（新建项目内对话、项目设置、共享文件、置顶、归档、删除）；默认工作区对话列表调用 `/sessions?archived=false&unassigned=true` 与项目严格隔离，搜索与归档态跨全部工作区检索并标注所属项目。
+- **对话创建、头部直达、会话迁移与自动任务联动**：新建对话输入框 `默认工作区` 按钮升级为真实的 `WorkspacePicker`（支持 `?project=` 预选、项目默认模型自动跟随与快捷新建项目）；对话菜单新增 `移动到工作区` 子菜单；对话头部展示可点击的项目工作区徽标直达配置/共享文件抽屉；自动任务表单 `关联个人项目` 同步从占位升级为真实的 `project_id` 选择器并适配 `project_archived` / `project_deleted` 暂停原因。
+- **回归脚本**：`/tmp/pw/projects-workspace-e2e.mjs`（覆盖 `unassigned=true`、`project_id` 过滤、项目 CRUD + `If-Match`、共享文件上传/移除、工作区新建对话、对话跨工作区迁移与 `delete_sessions=false` 删除确认，0 报错与 1440px/390px 截图复检）。
+
+---
+
+### 2026-12-13：自动任务页面功能 & 管理台用户管理
 
 已完成高度解耦的自动任务模块（对接 Pencil `03.01`~`03.03` 与 y-point v2 `/api/v2/automations/*` 全部接口，已通过 `prettier` / `typecheck` / `lint` / `build` 与 Playwright 契约/全态视觉 E2E 校验，**待用户验收**）：
 

@@ -3,6 +3,7 @@ import {
   Archive,
   ArrowLeft,
   Ellipsis,
+  Folder,
   LoaderCircle,
   MessageSquare,
   ShieldAlert,
@@ -11,25 +12,41 @@ import {
 import { Fragment, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router';
 import type { Session } from '@/api/chat';
+import type { Project } from '@/api/projects';
 import { EmptyState } from '@/components/EmptyState';
 import { SearchInput } from '@/components/SearchInput';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { Button } from '@/components/ui/button';
-import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from '@/components/ui/context-menu';
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
+  ContextMenuTrigger,
+} from '@/components/ui/context-menu';
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { matchesKeyword } from '@/utils/search';
 import { SpaceList } from './collab/SpaceList';
-import { useConversationMenu } from './conversationActions';
+import { useConversationMenu, type ConversationMenuItem } from './conversationActions';
 import { useLiveRuns } from './liveRuns';
-import { useConversations } from './queries';
+import { DeleteProjectDialog } from './projects/DeleteProjectDialog';
+import { ProjectDrawer } from './projects/ProjectDrawer';
+import { ProjectSidebarSection } from './projects/ProjectSidebarSection';
+import { useConversations, useSession } from './queries';
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -54,10 +71,22 @@ function PersonalConversationList() {
   const { sessionId } = useParams();
   const [archived, setArchived] = useState(false);
   const [keyword, setKeyword] = useState('');
-  const { data = [], isPending } = useConversations(archived);
+
+  const [projectDrawerOpen, setProjectDrawerOpen] = useState(false);
+  const [projectDrawerId, setProjectDrawerId] = useState<string | undefined>();
+  const [projectDrawerTab, setProjectDrawerTab] = useState<'config' | 'files'>('config');
+  const [projectDrawerKey, setProjectDrawerKey] = useState(0);
+  const [deletingProject, setDeletingProject] = useState<Project | null>(null);
+
+  const isSearching = Boolean(keyword.trim());
+  const listScope = !archived && !isSearching ? 'unassigned' : 'all';
+  const { data = [], isPending } = useConversations(archived, listScope);
+  const currentSession = useSession(sessionId).data;
   const menuFor = useConversationMenu();
 
-  const visible = data.filter((session) => matchesKeyword(keyword, session.title));
+  const visible = data.filter((session) =>
+    matchesKeyword(keyword, session.title, session.project_name ?? ''),
+  );
   const open = (session: Session) => navigate(`/chat/${session.id}`);
 
   const groups: { label: string; items: Session[] }[] = [];
@@ -67,6 +96,87 @@ function PersonalConversationList() {
     if (existing) existing.items.push(session);
     else groups.push({ label, items: [session] });
   }
+
+  const openCreateProject = () => {
+    setProjectDrawerId(undefined);
+    setProjectDrawerTab('config');
+    setProjectDrawerKey((k) => k + 1);
+    setProjectDrawerOpen(true);
+  };
+
+  const openEditProject = (project: Project, tab: 'config' | 'files' = 'config') => {
+    setProjectDrawerId(project.id);
+    setProjectDrawerTab(tab);
+    setProjectDrawerKey((k) => k + 1);
+    setProjectDrawerOpen(true);
+  };
+
+  const renderSessionRow = (session: Session, showProjectTag = false) => {
+    const active = session.id === sessionId;
+    const menuItems = menuFor(session);
+
+    return (
+      <ContextMenu key={session.id}>
+        <HighlightItem value={session.id}>
+          <ContextMenuTrigger
+            render={
+              <div
+                className={cn(
+                  'group relative flex items-center gap-1 rounded-md transition-colors',
+                  active
+                    ? 'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]'
+                    : 'text-foreground',
+                )}
+              />
+            }
+          >
+            <button
+              type="button"
+              title={session.title}
+              onClick={() => open(session)}
+              className={cn(
+                'flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-2 pr-8 pl-2 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                active ? 'font-medium text-[var(--nw-type-accent)]' : 'font-normal',
+              )}
+            >
+              <ConversationIcon sessionId={session.id} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate">{session.title}</span>
+                {showProjectTag && session.project_name && (
+                  <span className="mt-0.5 flex items-center gap-1 truncate text-xs font-normal text-[var(--nw-text-tertiary)]">
+                    <Folder className="size-3 shrink-0" />
+                    <span className="truncate">{session.project_name}</span>
+                  </span>
+                )}
+              </span>
+            </button>
+
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label={`${session.title} 更多操作`}
+                    className="absolute right-1.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 data-popup-open:opacity-100"
+                  />
+                }
+              >
+                <Ellipsis className="size-3.5" />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItems items={menuItems} />
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </ContextMenuTrigger>
+        </HighlightItem>
+        <ContextMenuContent>
+          <ContextMenuItems items={menuItems} />
+        </ContextMenuContent>
+      </ContextMenu>
+    );
+  };
 
   return (
     <aside className="flex h-full flex-col gap-3 border-r border-border bg-[var(--nw-surface-muted)] p-3">
@@ -94,133 +204,75 @@ function PersonalConversationList() {
           已归档对话
         </Button>
       ) : (
-        <>
-          <SegmentedControl
-            block
-            size="sm"
-            value="personal"
-            aria-label="对话范围"
-            onChange={(next) => next === 'team' && void navigate('/chat/spaces')}
-            options={[
-              { value: 'personal', label: '个人' },
-              { value: 'team', label: '协作' },
-            ]}
-          />
-          <Placeholder label="置顶" />
-          <Placeholder label="项目" />
-        </>
+        <SegmentedControl
+          block
+          size="sm"
+          value="personal"
+          aria-label="对话范围"
+          onChange={(next) => next === 'team' && void navigate('/chat/spaces')}
+          options={[
+            { value: 'personal', label: '个人' },
+            { value: 'team', label: '协作' },
+          ]}
+        />
       )}
 
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {isPending ? (
-          <div className="flex flex-col gap-2 px-1 py-2">
-            {Array.from({ length: 6 }, (_, i) => (
-              <Skeleton key={i} className="h-9 w-full rounded-md" />
-            ))}
-          </div>
-        ) : groups.length > 0 ? (
-          <Highlight
-            mode="parent"
-            hover
-            click={false}
-            controlledItems
-            exitDelay={0}
-            className="rounded-md bg-accent"
-          >
-            <div className="flex flex-col gap-3">
-              {groups.map((group) => (
-                <section key={group.label} className="flex flex-col gap-1">
-                  <div className="px-2 py-1 text-xs font-medium text-[var(--nw-text-tertiary)]">
-                    {group.label}
-                  </div>
-                  {group.items.map((session) => {
-                    const active = session.id === sessionId;
-                    const menuItems = menuFor(session);
+        <div className="flex flex-col gap-3">
+          {!archived && !isSearching && (
+            <ProjectSidebarSection
+              activeProjectId={currentSession?.project_id}
+              onCreateProject={openCreateProject}
+              onEditProject={openEditProject}
+              onDeleteProject={setDeletingProject}
+              onNewChatInProject={(project) =>
+                void navigate(`/chat?project=${encodeURIComponent(project.id)}`)
+              }
+              renderSessionRow={(session) => renderSessionRow(session, false)}
+            />
+          )}
 
-                    return (
-                      <ContextMenu key={session.id}>
-                        <HighlightItem value={session.id}>
-                          <ContextMenuTrigger
-                            render={
-                              <div
-                                className={cn(
-                                  'group relative flex items-center gap-1 rounded-md transition-colors',
-                                  active
-                                    ? 'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]'
-                                    : 'text-foreground',
-                                )}
-                              />
-                            }
-                          >
-                            <button
-                              type="button"
-                              title={session.title}
-                              onClick={() => open(session)}
-                              className={cn(
-                                'flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-2 pr-8 pl-2 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                                active ? 'font-medium text-[var(--nw-type-accent)]' : 'font-normal',
-                              )}
-                            >
-                              <ConversationIcon sessionId={session.id} />
-                              <span className="min-w-0 flex-1 truncate">{session.title}</span>
-                            </button>
-
-                            <DropdownMenu>
-                              <DropdownMenuTrigger
-                                render={
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="icon-xs"
-                                    aria-label={`${session.title} 更多操作`}
-                                    className="absolute right-1.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 data-popup-open:opacity-100"
-                                  />
-                                }
-                              >
-                                <Ellipsis className="size-3.5" />
-                              </DropdownMenuTrigger>
-                              <DropdownMenuContent align="end">
-                                {menuItems.map((m, idx) => (
-                                  <Fragment key={m.key}>
-                                    {m.destructive && idx > 0 && <DropdownMenuSeparator />}
-                                    <DropdownMenuItem
-                                      variant={m.destructive ? 'destructive' : 'default'}
-                                      onClick={m.onSelect}
-                                    >
-                                      {m.label}
-                                    </DropdownMenuItem>
-                                  </Fragment>
-                                ))}
-                              </DropdownMenuContent>
-                            </DropdownMenu>
-                          </ContextMenuTrigger>
-                        </HighlightItem>
-                        <ContextMenuContent>
-                          {menuItems.map((m, idx) => (
-                            <Fragment key={m.key}>
-                              {m.destructive && idx > 0 && <DropdownMenuSeparator />}
-                              <DropdownMenuItem
-                                variant={m.destructive ? 'destructive' : 'default'}
-                                onClick={m.onSelect}
-                              >
-                                {m.label}
-                              </DropdownMenuItem>
-                            </Fragment>
-                          ))}
-                        </ContextMenuContent>
-                      </ContextMenu>
-                    );
-                  })}
-                </section>
+          {isPending ? (
+            <div className="flex flex-col gap-2 px-1 py-2">
+              {Array.from({ length: 6 }, (_, i) => (
+                <Skeleton key={i} className="h-9 w-full rounded-md" />
               ))}
             </div>
-          </Highlight>
-        ) : (
-          <EmptyState
-            compact
-            description={keyword ? '没有匹配的对话' : archived ? '没有已归档的对话' : '还没有对话'}
-          />
-        )}
+          ) : groups.length > 0 ? (
+            <Highlight
+              mode="parent"
+              hover
+              click={false}
+              controlledItems
+              exitDelay={0}
+              className="rounded-md bg-accent"
+            >
+              <div className="flex flex-col gap-3">
+                {groups.map((group) => (
+                  <section key={group.label} className="flex flex-col gap-1">
+                    <div className="px-2 py-1 text-xs font-medium text-[var(--nw-text-tertiary)]">
+                      {group.label}
+                    </div>
+                    {group.items.map((session) =>
+                      renderSessionRow(session, archived || isSearching),
+                    )}
+                  </section>
+                ))}
+              </div>
+            </Highlight>
+          ) : (
+            <EmptyState
+              compact
+              description={
+                isSearching
+                  ? '没有匹配的对话'
+                  : archived
+                    ? '没有已归档的对话'
+                    : '默认工作区暂无对话'
+              }
+            />
+          )}
+        </div>
       </div>
 
       {!archived && (
@@ -235,7 +287,100 @@ function PersonalConversationList() {
           已归档对话
         </Button>
       )}
+
+      <ProjectDrawer
+        open={projectDrawerOpen}
+        projectId={projectDrawerId}
+        initialTab={projectDrawerTab}
+        sessionKey={projectDrawerKey}
+        onOpenChange={setProjectDrawerOpen}
+        onRequestDelete={setDeletingProject}
+      />
+
+      <DeleteProjectDialog
+        project={deletingProject}
+        onClose={() => setDeletingProject(null)}
+        onDeleted={(project, deletedSessions) => {
+          if (deletedSessions && currentSession?.project_id === project.id) {
+            void navigate('/chat');
+          }
+        }}
+      />
     </aside>
+  );
+}
+
+function DropdownMenuItems({ items }: { items: ConversationMenuItem[] }) {
+  return (
+    <>
+      {items.map((m, idx) => (
+        <Fragment key={m.key}>
+          {m.destructive && idx > 0 && <DropdownMenuSeparator />}
+          {m.children ? (
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger>{m.label}</DropdownMenuSubTrigger>
+              <DropdownMenuSubContent className="max-h-64 w-52">
+                {m.children.map((child) => (
+                  <DropdownMenuItem
+                    key={child.key}
+                    disabled={child.disabled}
+                    variant={child.destructive ? 'destructive' : 'default'}
+                    onClick={child.onSelect}
+                  >
+                    <span className="truncate">{child.label}</span>
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
+          ) : (
+            <DropdownMenuItem
+              disabled={m.disabled}
+              variant={m.destructive ? 'destructive' : 'default'}
+              onClick={m.onSelect}
+            >
+              {m.label}
+            </DropdownMenuItem>
+          )}
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
+function ContextMenuItems({ items }: { items: ConversationMenuItem[] }) {
+  return (
+    <>
+      {items.map((m, idx) => (
+        <Fragment key={m.key}>
+          {m.destructive && idx > 0 && <ContextMenuSeparator />}
+          {m.children ? (
+            <ContextMenuSub>
+              <ContextMenuSubTrigger>{m.label}</ContextMenuSubTrigger>
+              <ContextMenuSubContent className="max-h-64 w-52">
+                {m.children.map((child) => (
+                  <ContextMenuItem
+                    key={child.key}
+                    disabled={child.disabled}
+                    variant={child.destructive ? 'destructive' : 'default'}
+                    onClick={child.onSelect}
+                  >
+                    <span className="truncate">{child.label}</span>
+                  </ContextMenuItem>
+                ))}
+              </ContextMenuSubContent>
+            </ContextMenuSub>
+          ) : (
+            <ContextMenuItem
+              disabled={m.disabled}
+              variant={m.destructive ? 'destructive' : 'default'}
+              onClick={m.onSelect}
+            >
+              {m.label}
+            </ContextMenuItem>
+          )}
+        </Fragment>
+      ))}
+    </>
   );
 }
 
@@ -257,13 +402,4 @@ function ConversationIcon({ sessionId }: { sessionId: string }) {
     );
   }
   return <MessageSquare className="size-4 shrink-0 text-muted-foreground" />;
-}
-
-function Placeholder({ label }: { label: string }) {
-  return (
-    <div className="flex items-center justify-between px-2 py-0.5 text-xs text-muted-foreground">
-      <span>{label}</span>
-      <span className="text-[11px] text-[var(--nw-text-tertiary)]">暂未开放</span>
-    </div>
-  );
 }

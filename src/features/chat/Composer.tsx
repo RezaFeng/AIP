@@ -3,6 +3,7 @@ import {
   AtSign,
   BookOpen,
   Bot,
+  Check,
   ChevronDown,
   Folder,
   PanelsTopLeft,
@@ -23,6 +24,7 @@ import {
 import { toast } from 'sonner';
 import type { Agent } from '@/api/agents';
 import type { SkillSummary } from '@/api/extensions';
+import type { Project } from '@/api/projects';
 import { breakpoints } from '@/app/breakpoints';
 import { Button } from '@/components/ui/button';
 import {
@@ -81,12 +83,20 @@ export function ComposerStartControls({
   skills,
   selectedSkillIds,
   showWorkspace = false,
+  projects = [],
+  projectId = null,
+  onProjectChange,
+  onCreateProject,
 }: {
   employees: Agent[];
   mentionedAgentIds: number[];
   skills: SkillSummary[];
   selectedSkillIds: number[];
   showWorkspace?: boolean;
+  projects?: Project[];
+  projectId?: string | null;
+  onProjectChange?: (projectId: string | null) => void;
+  onCreateProject?: () => void;
 }) {
   const aui = useAui();
   const attachmentCount = useAuiState((s) => s.composer.attachments.length);
@@ -145,6 +155,10 @@ export function ComposerStartControls({
         onToggleSkill={toggleSkill}
         onPickFiles={openFilePicker}
         showWorkspace={Boolean(showWorkspace && compactWorkspace)}
+        projects={projects}
+        projectId={projectId}
+        onProjectChange={onProjectChange}
+        onCreateProject={onCreateProject}
       />
       <MentionAgentPicker
         employees={employees}
@@ -152,22 +166,84 @@ export function ComposerStartControls({
         onToggleEmployee={toggleEmployee}
       />
       {showWorkspace && !compactWorkspace && (
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          aria-label="默认工作区"
-          onClick={() => toast.info('工作区暂未开放')}
-          className="h-8 gap-1.5 px-2 text-xs font-normal text-muted-foreground hover:text-foreground @sm/composer:px-2.5"
-        >
-          <Folder className="size-3.5" />
-          <span>默认工作区</span>
-          <ChevronDown className="size-3.5" />
-        </Button>
+        <WorkspacePicker
+          projects={projects}
+          projectId={projectId}
+          onProjectChange={onProjectChange}
+          onCreateProject={onCreateProject}
+        />
       )}
     </div>
   );
 }
+
+const WorkspacePicker = memo(function WorkspacePicker({
+  projects,
+  projectId,
+  onProjectChange,
+  onCreateProject,
+}: {
+  projects: Project[];
+  projectId: string | null;
+  onProjectChange?: (projectId: string | null) => void;
+  onCreateProject?: () => void;
+}) {
+  const selected = projects.find((p) => p.id === projectId);
+  const label = selected?.name ?? '默认工作区';
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        render={
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label={`选择工作区：${label}`}
+            className={cn(
+              'h-8 max-w-[180px] gap-1.5 px-2 text-xs font-normal @sm/composer:px-2.5',
+              selected
+                ? 'text-primary hover:text-primary'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+          />
+        }
+      >
+        <Folder className="size-3.5 shrink-0" />
+        <span className="truncate">{label}</span>
+        <ChevronDown className="size-3.5 shrink-0" />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent
+        side="top"
+        align="start"
+        className="max-h-72 w-56 max-w-[calc(100vw-1rem)]"
+      >
+        <DropdownMenuItem onClick={() => onProjectChange?.(null)}>
+          <Folder className="size-4 text-muted-foreground" />
+          <span className="flex-1 truncate">默认工作区</span>
+          {projectId == null && <Check className="size-4 text-primary" />}
+        </DropdownMenuItem>
+        {projects.length > 0 && <DropdownMenuSeparator />}
+        {projects.map((project) => (
+          <DropdownMenuItem key={project.id} onClick={() => onProjectChange?.(project.id)}>
+            <Folder className="size-4 text-[var(--nw-folder)]" />
+            <span className="flex-1 truncate">{project.name}</span>
+            {projectId === project.id && <Check className="size-4 text-primary" />}
+          </DropdownMenuItem>
+        ))}
+        {onCreateProject && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onClick={onCreateProject}>
+              <Plus className="size-4 text-primary" />
+              <span>新建项目</span>
+            </DropdownMenuItem>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+});
 
 /** 快捷 @ AI员工 下拉选择器：选中后在输入框内主题色内联高亮。 */
 const MentionAgentPicker = memo(function MentionAgentPicker({
@@ -233,6 +309,10 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
   onToggleSkill,
   onPickFiles,
   showWorkspace,
+  projects = [],
+  projectId = null,
+  onProjectChange,
+  onCreateProject,
 }: {
   employees: Agent[];
   mentionedAgentIds: number[];
@@ -242,6 +322,10 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
   onToggleSkill: (skill: SkillSummary) => void;
   onPickFiles: () => void;
   showWorkspace?: boolean;
+  projects?: Project[];
+  projectId?: string | null;
+  onProjectChange?: (projectId: string | null) => void;
+  onCreateProject?: () => void;
 }) {
   const confirmTools = useUiStore((s) => s.confirmTools);
   const toggleConfirmTools = useUiStore((s) => s.toggleConfirmTools);
@@ -268,10 +352,34 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
           附件
         </DropdownMenuItem>
         {showWorkspace && (
-          <DropdownMenuItem onClick={() => toast.info('工作区暂未开放')}>
-            <Folder className="size-4" />
-            默认工作区
-          </DropdownMenuItem>
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger>
+              <Folder className="size-4" />
+              {projects.find((p) => p.id === projectId)?.name ?? '默认工作区'}
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent className="max-h-64 w-52 max-w-[calc(100vw-1rem)]">
+              <DropdownMenuItem onClick={() => onProjectChange?.(null)}>
+                <span className="flex-1 truncate">默认工作区</span>
+                {projectId == null && <Check className="size-4 text-primary" />}
+              </DropdownMenuItem>
+              {projects.length > 0 && <DropdownMenuSeparator />}
+              {projects.map((project) => (
+                <DropdownMenuItem key={project.id} onClick={() => onProjectChange?.(project.id)}>
+                  <span className="flex-1 truncate">{project.name}</span>
+                  {projectId === project.id && <Check className="size-4 text-primary" />}
+                </DropdownMenuItem>
+              ))}
+              {onCreateProject && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onClick={onCreateProject}>
+                    <Plus className="size-4 text-primary" />
+                    新建项目
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
         )}
         <DropdownMenuSeparator />
         <DropdownMenuItem onClick={pending}>

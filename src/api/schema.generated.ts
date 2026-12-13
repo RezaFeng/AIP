@@ -1080,7 +1080,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 局部更新对话会话（标题/归档/模型） */
+        /** 局部更新对话会话（标题/归档/模型/归属项目） */
         post: operations["update_session_route_api_v2_sessions__session_id__update_post"];
         delete?: never;
         options?: never;
@@ -1252,6 +1252,127 @@ export interface paths {
         put?: never;
         /** 撤销会话内单个工具的免审批授权 */
         post: operations["revoke_single_session_grant_route_api_v2_sessions__session_id__approval_grants__tool_id__revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 分页查询当前用户的项目工作区 */
+        get: operations["list_projects_route_api_v2_projects_get"];
+        put?: never;
+        /** 创建单人项目工作区 */
+        post: operations["create_project_route_api_v2_projects_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/projects/{project_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看项目工作区详情 */
+        get: operations["get_project_route_api_v2_projects__project_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/projects/{project_id}/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 局部更新项目工作区配置 */
+        post: operations["update_project_route_api_v2_projects__project_id__update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/projects/{project_id}/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 软删除项目工作区 */
+        post: operations["delete_project_route_api_v2_projects__project_id__delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/projects/{project_id}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看项目工作区共享参考文件列表 */
+        get: operations["list_project_files_route_api_v2_projects__project_id__files_get"];
+        put?: never;
+        /** 绑定已有文件到项目工作区 */
+        post: operations["bind_project_files_route_api_v2_projects__project_id__files_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/projects/{project_id}/files/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 直传文件并绑定为项目工作区共享参考文件 */
+        post: operations["upload_project_files_route_api_v2_projects__project_id__files_upload_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/projects/{project_id}/files/{artifact_id}/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 从项目工作区解绑共享参考文件 */
+        post: operations["remove_project_file_route_api_v2_projects__project_id__files__artifact_id__remove_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3488,6 +3609,13 @@ export interface components {
              * @example 550e8400-e29b-41d4-a716-446655440000
              */
             source_session_id?: string | null;
+            /**
+             * Project Id
+             * @description 所属个人项目工作区 ID；留空表示默认工作区
+             * @example null
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            project_id?: string | null;
         };
         /**
          * AutomationCreateOut
@@ -3535,6 +3663,20 @@ export interface components {
              * @example null
              */
             space_title?: string | null;
+            /**
+             * Project Id
+             * @description 所属个人项目工作区 ID；空值表示默认工作区
+             * @example null
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            project_id?: string | null;
+            /**
+             * Project Name
+             * @description 所属个人项目工作区名称；空值表示默认工作区
+             * @example 产品研发工作区
+             * @example null
+             */
+            project_name?: string | null;
             /**
              * Can Manage
              * @description 当前用户是否有权编辑、启停、试跑、停止运行或删除该任务
@@ -3747,6 +3889,20 @@ export interface components {
              * @example 每日竞品简报
              */
             automation_name: string;
+            /**
+             * Project Id
+             * @description 所属个人项目工作区 ID；空值表示默认工作区
+             * @example null
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            project_id?: string | null;
+            /**
+             * Project Name
+             * @description 所属个人项目工作区名称；空值表示默认工作区
+             * @example 产品研发工作区
+             * @example null
+             */
+            project_name?: string | null;
             /**
              * @description 触发来源：schedule / manual / webhook
              * @example schedule
@@ -3995,6 +4151,20 @@ export interface components {
              */
             space_title?: string | null;
             /**
+             * Project Id
+             * @description 所属个人项目工作区 ID；空值表示默认工作区
+             * @example null
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            project_id?: string | null;
+            /**
+             * Project Name
+             * @description 所属个人项目工作区名称；空值表示默认工作区
+             * @example 产品研发工作区
+             * @example null
+             */
+            project_name?: string | null;
+            /**
              * Can Manage
              * @description 当前用户是否有权编辑、启停、试跑、停止运行或删除该任务
              * @default true
@@ -4211,7 +4381,7 @@ export interface components {
          * @description 自动化暂停原因。
          * @enum {string}
          */
-        AutomationPauseReason: "manual" | "consecutive_failures" | "agent_deleted" | "owner_inactive";
+        AutomationPauseReason: "manual" | "consecutive_failures" | "agent_deleted" | "owner_inactive" | "project_archived" | "project_deleted";
         /**
          * AutomationSchedulePreviewIn
          * @description 触发规则预览请求体。
@@ -4430,6 +4600,13 @@ export interface components {
              * @example wait_approval
              */
             approval_policy?: components["schemas"]["AutomationApprovalPolicy"] | null;
+            /**
+             * Project Id
+             * @description 移动所属项目工作区 ID；显式传 null 移回默认工作区
+             * @example null
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            project_id?: string | null;
         };
         /**
          * AutomationWebhookConfigOut
@@ -4511,6 +4688,19 @@ export interface components {
              * @description 本批上传文件，最多 5 个
              */
             files: string[];
+        };
+        /** Body_upload_project_files_route_api_v2_projects__project_id__files_upload_post */
+        Body_upload_project_files_route_api_v2_projects__project_id__files_upload_post: {
+            /**
+             * Files
+             * @description 待上传文件，最多 5 个
+             */
+            files: string[];
+            /**
+             * Note
+             * @description 可选文件用途简注
+             */
+            note?: string | null;
         };
         /** Body_upload_space_files_route_api_v2_spaces__space_id__files_upload_post */
         Body_upload_space_files_route_api_v2_spaces__space_id__files_upload_post: {
@@ -6316,6 +6506,365 @@ export interface components {
             mail?: string | null;
         };
         /**
+         * ProjectCreateIn
+         * @description 创建单人项目工作区请求体。
+         */
+        ProjectCreateIn: {
+            /**
+             * Name
+             * @description 工作区名称
+             * @example 年度电力负荷预测专项
+             */
+            name: string;
+            /**
+             * Description
+             * @description 工作区简要描述
+             * @example 整理华东区域历史负荷数据与预测模型说明
+             * @example null
+             */
+            description?: string | null;
+            /**
+             * Icon
+             * @description 工作区图标标识
+             * @example folder-kanban
+             * @example null
+             */
+            icon?: string | null;
+            /**
+             * Instructions
+             * @description 项目工作区规范指令（Markdown），提交运行时自动冻结并注入系统提示词
+             * @default
+             * @example 回答需使用中文，所有数据引用注明来源文件。
+             */
+            instructions: string;
+            /**
+             * Default Agent Id
+             * @description 工作区可选默认首选智能体 ID
+             * @example 1
+             * @example null
+             */
+            default_agent_id?: number | null;
+            /**
+             * Default Model Id
+             * @description 工作区可选默认首选模型 ID
+             * @example 2
+             * @example null
+             */
+            default_model_id?: number | null;
+            /**
+             * Pinned
+             * @description 是否在侧栏置顶展示
+             * @default false
+             * @example false
+             */
+            pinned: boolean;
+        };
+        /**
+         * ProjectDeleteIn
+         * @description 删除单人项目工作区选项。
+         */
+        ProjectDeleteIn: {
+            /**
+             * Delete Sessions
+             * @description 是否同时逻辑删除工作区下所有会话；为 false 时将会话移回默认工作区
+             * @default false
+             * @example false
+             */
+            delete_sessions: boolean;
+        };
+        /**
+         * ProjectFileBindIn
+         * @description 向项目工作区批量挂载共享参考文件请求体。
+         */
+        ProjectFileBindIn: {
+            /**
+             * Artifact Ids
+             * @description 待挂载的正式产物或上传附件 ID 列表（单次 1 至 25 个）
+             * @example [
+             *       "550e8400-e29b-41d4-a716-446655440000"
+             *     ]
+             */
+            artifact_ids: string[];
+            /**
+             * Note
+             * @description 文件用途简注
+             * @example 2025 年华东片区负荷基准表
+             * @example null
+             */
+            note?: string | null;
+        };
+        /**
+         * ProjectFileOut
+         * @description 项目工作区共享参考文件展示信息。
+         */
+        ProjectFileOut: {
+            /**
+             * Artifact Id
+             * @description 关联正式产物或上传附件 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            artifact_id: string;
+            /**
+             * Filename
+             * @description 原始文件名
+             * @example 负荷基准表.xlsx
+             */
+            filename: string;
+            /**
+             * Media Type
+             * @description 服务端核验后的媒体类型
+             * @example application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+             */
+            media_type: string;
+            /**
+             * Byte Size
+             * @description 文件字节数
+             * @example 4096
+             */
+            byte_size: number;
+            /**
+             * @description 文件来源类型
+             * @example upload
+             */
+            source: components["schemas"]["ArtifactOrigin"];
+            /**
+             * Note
+             * @description 文件用途简注
+             * @example 2025 年华东片区负荷基准表
+             * @example null
+             */
+            note?: string | null;
+            /**
+             * Position
+             * @description 工作区内展示与挂载排序序号
+             * @example 0
+             */
+            position: number;
+            /**
+             * Sandbox Path
+             * @description 沙箱运行期挂载只读路径
+             * @example /input/负荷基准表.xlsx
+             */
+            sandbox_path: string;
+            /**
+             * Created At
+             * @description 挂载时间（UTC）
+             * @example 2026-12-13T07:30:00Z
+             */
+            created_at: string;
+        };
+        /**
+         * ProjectOut
+         * @description 单人项目工作区详情与汇总计数响应。
+         */
+        ProjectOut: {
+            /**
+             * Id
+             * @description 项目工作区 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            id: string;
+            /**
+             * Name
+             * @description 工作区名称
+             * @example 年度电力负荷预测专项
+             */
+            name: string;
+            /**
+             * Description
+             * @description 工作区简要描述
+             * @example 整理华东区域历史负荷数据与预测模型说明
+             * @example null
+             */
+            description?: string | null;
+            /**
+             * Icon
+             * @description 工作区图标标识
+             * @example folder-kanban
+             * @example null
+             */
+            icon?: string | null;
+            /**
+             * Instructions
+             * @description 项目工作区规范指令（Markdown）
+             * @example 回答需使用中文，所有数据引用注明来源文件。
+             */
+            instructions: string;
+            /**
+             * Default Agent Id
+             * @description 工作区默认首选智能体 ID
+             * @example 1
+             * @example null
+             */
+            default_agent_id?: number | null;
+            /**
+             * Default Agent Name
+             * @description 工作区默认首选智能体名称
+             * @example 数据分析助手
+             * @example null
+             */
+            default_agent_name?: string | null;
+            /**
+             * Default Model Id
+             * @description 工作区默认首选模型 ID
+             * @example 2
+             * @example null
+             */
+            default_model_id?: number | null;
+            /**
+             * Default Model Name
+             * @description 工作区默认首选模型名称
+             * @example gpt-4.1
+             * @example null
+             */
+            default_model_name?: string | null;
+            /**
+             * Pinned
+             * @description 是否在侧栏置顶
+             * @example false
+             */
+            pinned: boolean;
+            /**
+             * Archived
+             * @description 是否已归档
+             * @example false
+             */
+            archived: boolean;
+            /**
+             * Session Count
+             * @description 工作区内未删除会话数量
+             * @default 0
+             * @example 3
+             */
+            session_count: number;
+            /**
+             * File Count
+             * @description 工作区已挂载共享参考文件数量
+             * @default 0
+             * @example 2
+             */
+            file_count: number;
+            /**
+             * Active Automation Count
+             * @description 工作区绑定且处于激活状态的自动化规则数量
+             * @default 0
+             * @example 1
+             */
+            active_automation_count: number;
+            /**
+             * Version
+             * @description 并发乐观锁版本号
+             * @example 1
+             */
+            version: number;
+            /**
+             * Last Activity At
+             * @description 工作区最近活跃时间（UTC）
+             * @example 2026-12-13T08:00:00Z
+             */
+            last_activity_at: string;
+            /**
+             * Created At
+             * @description 创建时间（UTC）
+             * @example 2026-12-13T07:00:00Z
+             */
+            created_at: string;
+            /**
+             * Updated At
+             * @description 更新时间（UTC）
+             * @example 2026-12-13T08:00:00Z
+             */
+            updated_at: string;
+        };
+        /**
+         * ProjectPageOut
+         * @description 单人项目工作区分页列表响应。
+         */
+        ProjectPageOut: {
+            /**
+             * Items
+             * @description 当前页项目工作区列表
+             * @example []
+             */
+            items: components["schemas"]["ProjectOut"][];
+            /**
+             * Total
+             * @description 符合条件的工作区总数
+             * @example 5
+             */
+            total: number;
+            /**
+             * Page
+             * @description 当前页码
+             * @example 1
+             */
+            page: number;
+            /**
+             * Page Size
+             * @description 每页数量
+             * @example 20
+             */
+            page_size: number;
+        };
+        /**
+         * ProjectUpdateIn
+         * @description 局部更新单人项目工作区请求体。
+         */
+        ProjectUpdateIn: {
+            /**
+             * Name
+             * @description 更新工作区名称
+             * @example 华东负荷预测 2026
+             */
+            name?: string | null;
+            /**
+             * Description
+             * @description 更新工作区简要描述；显式传 null 清除
+             * @example 更新后的项目说明
+             * @example null
+             */
+            description?: string | null;
+            /**
+             * Icon
+             * @description 更新工作区图标标识；显式传 null 清除
+             * @example sparkles
+             * @example null
+             */
+            icon?: string | null;
+            /**
+             * Instructions
+             * @description 更新项目工作区规范指令（Markdown）
+             * @example 优先引用共享参考目录中的最新报表。
+             */
+            instructions?: string | null;
+            /**
+             * Default Agent Id
+             * @description 更新默认首选智能体 ID；显式传 null 清除
+             * @example 1
+             * @example null
+             */
+            default_agent_id?: number | null;
+            /**
+             * Default Model Id
+             * @description 更新默认首选模型 ID；显式传 null 清除
+             * @example 2
+             * @example null
+             */
+            default_model_id?: number | null;
+            /**
+             * Pinned
+             * @description 是否置顶展示
+             * @example true
+             */
+            pinned?: boolean | null;
+            /**
+             * Archived
+             * @description 是否归档该工作区
+             * @example false
+             */
+            archived?: boolean | null;
+        };
+        /**
          * ProviderAuthType
          * @description 模型通道支持的认证策略。
          * @enum {string}
@@ -7355,7 +7904,7 @@ export interface components {
         SessionCreateIn: {
             /**
              * Model Id
-             * @description 对话初始模型 ID；省略时跟随平台默认主控智能体或平台默认模型
+             * @description 对话初始模型 ID；省略时跟随项目默认模型、智能体默认模型或平台默认模型
              * @example 1
              * @example null
              */
@@ -7367,6 +7916,20 @@ export interface components {
              * @example 产品需求讨论
              */
             title: string;
+            /**
+             * Project Id
+             * @description 所属项目工作区 ID；留空表示默认工作区
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             * @example null
+             */
+            project_id?: string | null;
+            /**
+             * Agent Id
+             * @description 指定对话绑定的智能体 ID；省略时按项目默认智能体或平台默认主控解析
+             * @example 1
+             * @example null
+             */
+            agent_id?: number | null;
         };
         /**
          * SessionFileOut
@@ -7615,6 +8178,20 @@ export interface components {
              */
             id: string;
             /**
+             * Project Id
+             * @description 所属项目工作区 ID；为空表示默认工作区
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             * @example null
+             */
+            project_id?: string | null;
+            /**
+             * Project Name
+             * @description 所属项目工作区名称；为空表示默认工作区
+             * @example 产品研发工作区
+             * @example null
+             */
+            project_name?: string | null;
+            /**
              * Agent Id
              * @description 所属智能体 ID
              * @example 1
@@ -7791,6 +8368,13 @@ export interface components {
              * @example 2
              */
             model_id?: number | null;
+            /**
+             * Project Id
+             * @description 移动会话所属项目工作区 ID；显式传 null 移回默认工作区
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             * @example null
+             */
+            project_id?: string | null;
         };
         /** SetupAdminIn */
         SetupAdminIn: {
@@ -12061,6 +12645,10 @@ export interface operations {
             query?: {
                 /** @description 收件箱筛选视图 */
                 filter?: string;
+                /** @description 按所属个人项目工作区 ID 筛选 */
+                project_id?: string | null;
+                /** @description 仅筛选未归属任何项目工作区的默认工作区记录 */
+                unassigned?: boolean;
                 /** @description 页码 */
                 page?: number;
                 /** @description 每页数量 */
@@ -12205,6 +12793,10 @@ export interface operations {
                 scope?: "personal" | "space" | "all";
                 /** @description 按指定协作空间 ID 筛选群任务 */
                 space_id?: string | null;
+                /** @description 按所属个人项目工作区 ID 筛选 */
+                project_id?: string | null;
+                /** @description 仅筛选未归属任何项目工作区与协作空间的默认工作区任务 */
+                unassigned?: boolean;
                 /** @description 按状态筛选：active / paused / completed */
                 state?: components["schemas"]["AutomationState"] | null;
                 /** @description 按触发器类型筛选 */
@@ -12665,6 +13257,10 @@ export interface operations {
                 q?: string | null;
                 /** @description 是否包含自动化创建的隐藏会话 */
                 include_automated?: boolean;
+                /** @description 按所属项目工作区 ID 筛选 */
+                project_id?: string | null;
+                /** @description 仅筛选未归属任何项目工作区的默认工作区会话 */
+                unassigned?: boolean;
                 /** @description 页码 */
                 page?: number;
                 /** @description 每页数量 */
@@ -13214,6 +13810,376 @@ export interface operations {
             path: {
                 session_id: string;
                 tool_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_projects_route_api_v2_projects_get: {
+        parameters: {
+            query?: {
+                /** @description 按归档状态筛选；留空返回全部 */
+                archived?: boolean | null;
+                /** @description 按置顶状态筛选；留空返回全部 */
+                pinned?: boolean | null;
+                /** @description 按工作区名称或描述检索 */
+                q?: string | null;
+                /** @description 页码 */
+                page?: number;
+                /** @description 每页数量 */
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectPageOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_project_route_api_v2_projects_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_project_route_api_v2_projects__project_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_project_route_api_v2_projects__project_id__update_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_project_route_api_v2_projects__project_id__delete_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ProjectDeleteIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_project_files_route_api_v2_projects__project_id__files_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectFileOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    bind_project_files_route_api_v2_projects__project_id__files_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectFileBindIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectFileOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_project_files_route_api_v2_projects__project_id__files_upload_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_project_files_route_api_v2_projects__project_id__files_upload_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectFileOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_project_file_route_api_v2_projects__project_id__files__artifact_id__remove_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                artifact_id: string;
             };
             cookie?: never;
         };

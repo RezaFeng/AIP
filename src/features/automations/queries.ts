@@ -7,6 +7,7 @@ import {
   type AutomationListParams,
   type AutomationSchedulePreviewInput,
 } from '@/api/automations';
+import { projectApi } from '@/api/projects';
 
 export const automationKeys = {
   all: ['automations'] as const,
@@ -23,6 +24,7 @@ export const automationKeys = {
   agents: () => [...automationKeys.all, 'agents'] as const,
   defaultAgent: () => [...automationKeys.all, 'default-agent'] as const,
   models: () => [...automationKeys.all, 'models'] as const,
+  projects: () => [...automationKeys.all, 'projects'] as const,
 };
 
 export function useAutomationsList(params: AutomationListParams) {
@@ -115,6 +117,14 @@ export function useAutomationModels() {
   return useQuery({
     queryKey: automationKeys.models(),
     queryFn: agentApi.availableModels,
+    staleTime: 60_000,
+  });
+}
+
+export function useAutomationProjects() {
+  return useQuery({
+    queryKey: automationKeys.projects(),
+    queryFn: () => projectApi.list({ archived: false, page_size: 100 }).then((p) => p.items),
     staleTime: 60_000,
   });
 }

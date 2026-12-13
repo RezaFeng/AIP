@@ -91,6 +91,8 @@ const builtinToolLabels: Record<string, string> = {
   ask_user: '向用户确认',
   read_tool_result: '读取工具结果',
   tool_search: '检索工具',
+  update_project_instructions: '更新项目指令',
+  pin_project_file: '添加到项目共享文件',
 };
 
 /** 内置工具的中文名称；连接器工具的名称由连接目录提供（见 useCallLabel）。 */

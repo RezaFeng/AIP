@@ -14,6 +14,7 @@ import { useNavigate } from 'react-router';
 import { z } from 'zod';
 import type { Agent, AvailableModel } from '@/api/agents';
 import type { Automation, AutomationTriggerType } from '@/api/automations';
+import type { Project } from '@/api/projects';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { CopyActionButton } from '@/components/CopyActionButton';
 import { InfoPanel } from '@/components/InfoPanel';
@@ -53,6 +54,7 @@ import {
 
 const DEFAULT_AGENT_VALUE = '__default__';
 const DEFAULT_MODEL_VALUE = '__inherit__';
+const DEFAULT_PROJECT_VALUE = '__default_workspace__';
 
 const MONTH_DAY_OPTIONS = Array.from({ length: 31 }, (_, i) => ({
   value: String(i + 1),
@@ -71,6 +73,7 @@ const formSchema = z
     name: z.string().trim().min(1, '请输入自动任务名称').max(128, '最多 128 个字'),
     description: z.string().max(512, '最多 512 个字'),
     prompt: z.string().trim().min(1, '请输入自动任务内容').max(16384, '最多 16384 个字'),
+    project_id: z.string().nullable(),
     agent_id: z.number().int().positive().nullable(),
     model_id: z.number().int().positive().nullable(),
     session_mode: z.enum(['fresh', 'reuse']),
@@ -149,6 +152,7 @@ interface Props {
   agents: Agent[];
   defaultAgentName?: string | null;
   models: AvailableModel[];
+  projects?: Project[];
   disabled?: boolean;
   onSubmit: (values: AutomationFormValues) => Promise<void> | void;
   onDirtyChange?: (dirty: boolean) => void;
@@ -162,6 +166,7 @@ export function AutomationRuleForm({
   agents,
   defaultAgentName,
   models,
+  projects = [],
   disabled = false,
   onSubmit,
   onDirtyChange,
@@ -288,6 +293,20 @@ export function AutomationRuleForm({
     }
     return base;
   }, [models, current]);
+
+  const projectItems = useMemo(() => {
+    const base = [
+      { value: DEFAULT_PROJECT_VALUE, label: '默认工作区' },
+      ...projects.map((p) => ({ value: p.id, label: p.name })),
+    ];
+    if (current?.project_id && !projects.some((p) => p.id === current.project_id)) {
+      base.push({
+        value: current.project_id,
+        label: current.project_name ? `${current.project_name}（不可用）` : '原关联项目（不可用）',
+      });
+    }
+    return base;
+  }, [projects, current]);
 
   const timezoneItems = useMemo(() => {
     if (TIMEZONE_OPTIONS.some((tz) => tz.value === timezone)) return TIMEZONE_OPTIONS;
@@ -481,11 +500,39 @@ export function AutomationRuleForm({
           />
         </div>
 
-        <div className="flex items-center justify-between gap-4 px-4 py-2.5 opacity-60">
-          <span className="text-sm font-medium text-foreground">关联个人项目</span>
-          <Badge variant="secondary" className="font-normal">
-            暂未开放
-          </Badge>
+        <div className="flex items-center justify-between gap-4 px-4 py-2.5">
+          <FieldLabel htmlFor={`${formId}-project`} label="关联个人项目" />
+          <Controller
+            control={control}
+            name="project_id"
+            render={({ field }) => (
+              <Select
+                disabled={disabled}
+                value={field.value ?? DEFAULT_PROJECT_VALUE}
+                items={projectItems}
+                onValueChange={(val) => {
+                  if (!val || val === DEFAULT_PROJECT_VALUE) field.onChange(null);
+                  else field.onChange(val);
+                }}
+              >
+                <SelectTrigger
+                  id={`${formId}-project`}
+                  size="sm"
+                  className="w-[180px] sm:w-[220px]"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align="end">
+                  <SelectItem value={DEFAULT_PROJECT_VALUE}>默认工作区</SelectItem>
+                  {projects.map((p) => (
+                    <SelectItem key={p.id} value={p.id}>
+                      {p.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+          />
         </div>
 
         <div className="flex items-center justify-between gap-4 px-4 py-2.5 opacity-60">

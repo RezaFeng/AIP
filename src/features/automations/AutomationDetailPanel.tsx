@@ -44,6 +44,7 @@ import {
   useAutomationDetail,
   useAutomationDispatches,
   useAutomationModels,
+  useAutomationProjects,
   useRefreshAutomations,
 } from './queries';
 import { AUTOMATION_STATE_META, formValuesToUpdateInput, PAUSE_REASON_LABELS } from './schedule';
@@ -78,6 +79,7 @@ export function AutomationDetailPanel({
   const agentsQuery = useAutomationAgents();
   const defaultAgentQuery = useAutomationDefaultAgent();
   const modelsQuery = useAutomationModels();
+  const projectsQuery = useAutomationProjects();
   const dispatchesQuery = useAutomationDispatches(
     tab === 'dispatches' ? automationId : undefined,
     dispatchPage,
@@ -404,6 +406,19 @@ export function AutomationDetailPanel({
               </Alert>
             )}
 
+            {automation.state === 'paused' &&
+              (automation.pause_reason === 'project_archived' ||
+                automation.pause_reason === 'project_deleted') && (
+                <Alert className="mb-5 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]">
+                  <AlertTriangle className="size-4" />
+                  <AlertTitle>
+                    {automation.pause_reason === 'project_archived'
+                      ? '所属项目已归档，请取消归档或调整工作区后恢复启用'
+                      : '原所属项目已删除，请重新选择工作区后保存并启用'}
+                  </AlertTitle>
+                </Alert>
+              )}
+
             {tab === 'rules' && automation.waiting_approval_count > 0 && (
               <Alert className="mb-5 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]">
                 <AlertTriangle className="size-4" />
@@ -431,6 +446,7 @@ export function AutomationDetailPanel({
                   agents={agentsQuery.data}
                   defaultAgentName={defaultAgentQuery.data?.name}
                   models={modelsQuery.data}
+                  projects={projectsQuery.data ?? []}
                   disabled={pending}
                   onDirtyChange={handleDirtyChange}
                   onRotateWebhookSecret={() => handleRotateWebhookSecret(automation)}

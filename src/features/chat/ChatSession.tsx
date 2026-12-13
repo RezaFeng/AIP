@@ -25,8 +25,11 @@ import { ChatHeader } from './ChatHeader';
 import { ChatComposerContext, THREAD_COMPONENTS, type ChatComposerState } from './ChatThreadSlots';
 import { useConversationMenu } from './conversationActions';
 import { downloadFile } from './download';
-import { isBusy, trackRun, useLiveRuns, useRunning } from './liveRuns';
+import { useLiveRuns, useRunning, isBusy, trackRun } from './liveRuns';
 import type { ModelOption } from './ModelPicker';
+import { DeleteProjectDialog } from './projects/DeleteProjectDialog';
+import { ProjectDrawer } from './projects/ProjectDrawer';
+import { useProjectCache, useProjects } from './projects/queries';
 import {
   useChatAgents,
   useChatCache,
@@ -167,18 +170,34 @@ function ChatConversation({
   const { data: defaultAgent } = useDefaultAgent();
   const { data: employees = [] } = useChatAgents();
   const { data: skills = [] } = useChatSkills();
+  const { data: projects = [] } = useProjects(false);
+  const projectCache = useProjectCache();
   const sessionModels = useSessionModels();
   const menuFor = useConversationMenu();
 
   const rawInitialMention = Number(searchParams.get('mention') || searchParams.get('agent'));
   const initialMentionId =
     Number.isInteger(rawInitialMention) && rawInitialMention > 0 ? rawInitialMention : undefined;
+  const queryProjectId = searchParams.get('project') || null;
   const [mentionedAgentIds, setMentionedAgentIds] = useState<number[]>(() =>
     initialMentionId ? [initialMentionId] : [],
   );
   const [selectedSkillIds, setSelectedSkillIds] = useState<number[]>([]);
   const [pendingDraft, setPendingDraft] = useState<PendingDraft | null>(null);
   const [draftModelId, setDraftModelId] = useState<number>();
+  const [draftProjectId, setDraftProjectId] = useState<string | null>(queryProjectId);
+  const [lastQueryProjectId, setLastQueryProjectId] = useState<string | null>(queryProjectId);
+  const [projectDrawerOpen, setProjectDrawerOpen] = useState(false);
+  const [projectDrawerId, setProjectDrawerId] = useState<string | undefined>();
+  const [projectDrawerKey, setProjectDrawerKey] = useState(0);
+  const [deletingProject, setDeletingProject] = useState<import('@/api/projects').Project | null>(
+    null,
+  );
+
+  if (queryProjectId !== lastQueryProjectId) {
+    setLastQueryProjectId(queryProjectId);
+    setDraftProjectId(queryProjectId);
+  }
 
   const effectiveSession = session ?? pendingDraft?.session ?? undefined;
   const effectiveSessionId = effectiveSession?.id;
@@ -202,8 +221,17 @@ function ChatConversation({
   const activeDraft = hasLoadedTurns ? null : pendingDraft;
 
   const usableModels = sessionModels.data?.filter((m) => m.selectable);
+  const selectedDraftProject = draftProjectId
+    ? projects.find((p) => p.id === draftProjectId)
+    : undefined;
+  const projectDefaultModelId =
+    selectedDraftProject?.default_model_id &&
+    usableModels?.some((m) => m.id === selectedDraftProject.default_model_id)
+      ? selectedDraftProject.default_model_id
+      : undefined;
   const draftSelectedModel =
     draftModelId ??
+    projectDefaultModelId ??
     (usableModels?.some((m) => m.id === defaultAgent?.default_model_id)
       ? (defaultAgent?.default_model_id ?? undefined)
       : usableModels?.[0]?.id);
@@ -345,7 +373,7 @@ function ChatConversation({
       setPendingDraft({ session: null, title, turn: optimisticTurn });
 
       try {
-        const created = await sessionApi.create(title, input.modelId ?? null);
+        const created = await sessionApi.create(title, input.modelId ?? null, draftProjectId);
         const stream = await submitMessage(created.id, input, {
           expectedVersion: created.version,
         });
@@ -353,7 +381,12 @@ function ChatConversation({
           created.id,
           emptyReply(stream.runId),
           stream,
-          () => Promise.all([cache.refreshSession(created.id), cache.refreshConversations()]),
+          () =>
+            Promise.all([
+              cache.refreshSession(created.id),
+              cache.refreshConversations(),
+              projectCache.refreshAll(),
+            ]),
           () => void cache.refreshSubagents(created.id),
         );
         cache.putSession(created);
@@ -377,13 +410,17 @@ function ChatConversation({
           onClaimSession(created.id);
           void navigate(`/chat/${created.id}`);
         }
-        void Promise.all([cache.refreshSession(created.id), cache.refreshConversations()]);
+        void Promise.all([
+          cache.refreshSession(created.id),
+          cache.refreshConversations(),
+          projectCache.refreshAll(),
+        ]);
       } catch (error) {
         if (!unmountedRef.current) setPendingDraft(null);
         throw error;
       }
     },
-    [cache, employees, navigate, onClaimSession],
+    [cache, draftProjectId, employees, navigate, onClaimSession, projectCache],
   );
 
   const handleNewMessage = useCallback(
@@ -489,6 +526,20 @@ function ChatConversation({
     [sessionModels.data],
   );
 
+  const openCreateProjectDrawer = useCallback(() => {
+    setProjectDrawerId(undefined);
+    setProjectDrawerKey((k) => k + 1);
+    setProjectDrawerOpen(true);
+  }, []);
+
+  const currentProjectId = effectiveSession?.project_id;
+  const openCurrentProjectDrawer = useCallback(() => {
+    if (!currentProjectId) return;
+    setProjectDrawerId(currentProjectId);
+    setProjectDrawerKey((k) => k + 1);
+    setProjectDrawerOpen(true);
+  }, [currentProjectId]);
+
   const composerState = useMemo<ChatComposerState>(
     () => ({
       defaultAgent,
@@ -504,6 +555,10 @@ function ChatConversation({
       onModelChange: changeModel,
       running,
       isNewChat,
+      projects,
+      projectId: draftProjectId,
+      onProjectChange: setDraftProjectId,
+      onCreateProject: openCreateProjectDrawer,
       pendingApproval,
       activeTaskList,
       subagents: mergedSubagents,
@@ -524,6 +579,9 @@ function ChatConversation({
       changeModel,
       running,
       isNewChat,
+      projects,
+      draftProjectId,
+      openCreateProjectDrawer,
       pendingApproval,
       activeTaskList,
       mergedSubagents,
@@ -539,6 +597,8 @@ function ChatConversation({
       <ChatHeader
         bordered={!isNewChat}
         title={isNewChat ? undefined : (effectiveSession?.title ?? activeDraft?.title)}
+        projectName={!isNewChat ? effectiveSession?.project_name : null}
+        onOpenProject={effectiveSession?.project_id ? openCurrentProjectDrawer : undefined}
         menu={effectiveSession ? menuFor(effectiveSession) : undefined}
         subagentSummary={effectiveSession ? subagentAggregate : undefined}
         onOpenSubagents={effectiveSession ? tabs.openSubagents : undefined}
@@ -683,6 +743,24 @@ function ChatConversation({
               )}
             </>
           )}
+          <ProjectDrawer
+            open={projectDrawerOpen}
+            projectId={projectDrawerId}
+            sessionKey={projectDrawerKey}
+            onOpenChange={setProjectDrawerOpen}
+            onCreated={(created) => setDraftProjectId(created.id)}
+            onRequestDelete={setDeletingProject}
+          />
+          <DeleteProjectDialog
+            project={deletingProject}
+            onClose={() => setDeletingProject(null)}
+            onDeleted={(project, deletedSessions) => {
+              if (draftProjectId === project.id) setDraftProjectId(null);
+              if (deletedSessions && effectiveSession?.project_id === project.id) {
+                void navigate('/chat');
+              }
+            }}
+          />
         </ChatComposerContext.Provider>
       </ChatActionsContext.Provider>
     </AssistantRuntimeProvider>

@@ -19,6 +19,7 @@ export interface AutomationFormValues {
   name: string;
   description: string;
   prompt: string;
+  project_id: string | null;
   agent_id: number | null;
   model_id: number | null;
   session_mode: AutomationSessionMode;
@@ -143,6 +144,8 @@ export const PAUSE_REASON_LABELS: Record<AutomationPauseReason, string> = {
   consecutive_failures: '连续失败已自动暂停',
   agent_deleted: '关联 AI员工已删除',
   owner_inactive: '账号状态不可用',
+  project_archived: '所属项目已归档',
+  project_deleted: '所属项目已删除',
 };
 
 export const DISPATCH_REASON_LABELS: Record<string, string> = {
@@ -348,6 +351,7 @@ export function automationToFormValues(item?: Automation): AutomationFormValues 
     name: item?.name ?? '',
     description: item?.description ?? '',
     prompt: item?.prompt ?? '',
+    project_id: item?.project_id ?? null,
     agent_id: item?.agent_id ?? null,
     model_id: item?.model_id ?? null,
     session_mode: item?.session_mode ?? 'fresh',
@@ -388,6 +392,7 @@ export function formValuesToCreateInput(values: AutomationFormValues): Automatio
     name: values.name.trim(),
     description: values.description.trim() || null,
     prompt: values.prompt.trim(),
+    project_id: values.project_id,
     agent_id: values.agent_id,
     model_id: values.model_id,
     trigger_type: values.trigger_type,
@@ -403,6 +408,7 @@ export function formValuesToUpdateInput(values: AutomationFormValues): Automatio
     name: values.name.trim(),
     description: values.description.trim() || null,
     prompt: values.prompt.trim(),
+    project_id: values.project_id,
     agent_id: values.agent_id,
     model_id: values.model_id,
     trigger_type: values.trigger_type,

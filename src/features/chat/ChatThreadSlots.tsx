@@ -5,6 +5,7 @@ import { createContext, useContext } from 'react';
 import type { Agent, DefaultAgentSummary } from '@/api/agents';
 import type { TaskListSnapshot } from '@/api/chat';
 import type { SkillSummary } from '@/api/extensions';
+import type { Project } from '@/api/projects';
 import type { ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
 import { ApprovalCard } from './ApprovalCard';
 import { ComposerStartControls } from './Composer';
@@ -31,6 +32,10 @@ export interface ChatComposerState {
   onModelChange: (id: number) => void;
   running: boolean;
   isNewChat: boolean;
+  projects?: Project[];
+  projectId?: string | null;
+  onProjectChange?: (projectId: string | null) => void;
+  onCreateProject?: () => void;
   pendingApproval?: Approval;
   activeTaskList?: TaskListSnapshot;
   subagents?: SubagentThreadView[];
@@ -148,8 +153,17 @@ function SessionComposerInput({
 }
 
 function SessionComposerStart() {
-  const { employees, mentionedAgentIds, skills, selectedSkillIds, isNewChat } =
-    useContext(ChatComposerContext);
+  const {
+    employees,
+    mentionedAgentIds,
+    skills,
+    selectedSkillIds,
+    isNewChat,
+    projects,
+    projectId,
+    onProjectChange,
+    onCreateProject,
+  } = useContext(ChatComposerContext);
   return (
     <ComposerStartControls
       employees={employees}
@@ -157,6 +171,10 @@ function SessionComposerStart() {
       skills={skills}
       selectedSkillIds={selectedSkillIds}
       showWorkspace={isNewChat}
+      projects={projects}
+      projectId={projectId}
+      onProjectChange={onProjectChange}
+      onCreateProject={onCreateProject}
     />
   );
 }

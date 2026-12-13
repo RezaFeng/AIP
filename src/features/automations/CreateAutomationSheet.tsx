@@ -16,6 +16,7 @@ import {
   useAutomationAgents,
   useAutomationDefaultAgent,
   useAutomationModels,
+  useAutomationProjects,
   useRefreshAutomations,
 } from './queries';
 import { formValuesToCreateInput } from './schedule';
@@ -54,6 +55,7 @@ function CreateAutomationBody({
   const agents = useAutomationAgents();
   const defaultAgent = useAutomationDefaultAgent();
   const models = useAutomationModels();
+  const projects = useAutomationProjects();
   const ready = Boolean(agents.data && models.data);
 
   const createMutation = useMutation({
@@ -85,6 +87,7 @@ function CreateAutomationBody({
             agents={agents.data!}
             defaultAgentName={defaultAgent.data?.name}
             models={models.data!}
+            projects={projects.data ?? []}
             disabled={createMutation.isPending}
             onSubmit={async (values) => {
               await createMutation.mutateAsync(formValuesToCreateInput(values));

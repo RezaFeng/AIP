@@ -124,20 +124,40 @@ async function openStreamRun(
   return { runId, after, events: readRunStream(response.body, runId) };
 }
 
+export interface SessionListOptions {
+  archived?: boolean;
+  projectId?: string;
+  unassigned?: boolean;
+  q?: string;
+  pageSize?: number;
+}
+
 export const sessionApi = {
-  list: (archived: boolean) =>
-    request<Page<Session>>(`/sessions?page=1&page_size=100&archived=${archived}`).then(
-      (p) => p.items,
-    ),
+  list: (options: boolean | SessionListOptions = false) => {
+    const opts: SessionListOptions = typeof options === 'boolean' ? { archived: options } : options;
+    const query = new URLSearchParams({
+      page: '1',
+      page_size: String(opts.pageSize ?? 100),
+    });
+    if (opts.archived !== undefined) query.set('archived', String(opts.archived));
+    if (opts.projectId) query.set('project_id', opts.projectId);
+    else if (opts.unassigned) query.set('unassigned', 'true');
+    if (opts.q?.trim()) query.set('q', opts.q.trim());
+    return request<Page<Session>>(`/sessions?${query}`).then((p) => p.items);
+  },
   get: (sessionId: string) => request<Session>(sessionPath(sessionId)),
-  create: (title: string, modelId?: number | null) =>
+  create: (title: string, modelId?: number | null, projectId?: string | null) =>
     request<Session>('/sessions', {
       method: 'POST',
-      json: { title, ...(modelId !== undefined ? { model_id: modelId } : {}) },
+      json: {
+        title,
+        ...(modelId !== undefined ? { model_id: modelId } : {}),
+        ...(projectId !== undefined ? { project_id: projectId } : {}),
+      },
     }),
   update: (
     session: Pick<Session, 'id' | 'version'>,
-    changes: Partial<Pick<Session, 'title' | 'archived' | 'model_id'>>,
+    changes: Partial<Pick<Session, 'title' | 'archived' | 'model_id' | 'project_id'>>,
   ) =>
     request<Session>(`${sessionPath(session.id)}/update`, {
       method: 'POST',

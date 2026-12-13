@@ -11,7 +11,11 @@ export const chatKeys = {
   agents: ['chat-agents'],
   /** 全部对话列表（含已归档），刷新时使用。 */
   allConversations: ['conversations'],
-  conversations: (archived: boolean) => ['conversations', archived],
+  conversations: (archived: boolean, scope: 'unassigned' | 'all' = 'all') => [
+    'conversations',
+    archived,
+    scope,
+  ],
   session: (id: string) => ['session', id],
   messages: (id: string) => ['session-messages', id],
   files: (id: string) => ['session-files', id],
@@ -52,13 +56,13 @@ export const useChatSkills = () =>
     staleTime: 60_000,
   });
 
-/** 顶层统一对话列表，按更新时间倒序。 */
-export function useConversations(archived: boolean) {
+/** 顶层统一对话列表，按更新时间倒序；scope='unassigned' 仅加载未归属项目的默认工作区对话。 */
+export function useConversations(archived: boolean, scope: 'unassigned' | 'all' = 'all') {
   return useQuery({
-    queryKey: chatKeys.conversations(archived),
+    queryKey: chatKeys.conversations(archived, scope),
     queryFn: () =>
       sessionApi
-        .list(archived)
+        .list({ archived, unassigned: scope === 'unassigned' })
         .then((items) => [...items].sort((a, b) => b.updated_at.localeCompare(a.updated_at))),
   });
 }

@@ -1,4 +1,4 @@
-import { Bot, Ellipsis, Menu, PanelRightOpen, Search } from 'lucide-react';
+import { Bot, Ellipsis, Folder, Menu, PanelRightOpen, Search } from 'lucide-react';
 import { Fragment, type ReactNode } from 'react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -7,6 +7,9 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -28,6 +31,8 @@ export interface HeaderSubagentSummary {
 
 interface Props {
   title?: ReactNode;
+  projectName?: string | null;
+  onOpenProject?: () => void;
   menu?: ConversationMenuItem[];
   /** 当前对话的协作成员聚合状态；存在成员时在右上角展示协作入口。 */
   subagentSummary?: HeaderSubagentSummary;
@@ -42,6 +47,8 @@ interface Props {
 
 export function ChatHeader({
   title,
+  projectName,
+  onOpenProject,
   menu,
   subagentSummary,
   onOpenSubagents,
@@ -72,7 +79,21 @@ export function ChatHeader({
           <Menu className="size-[18px]" />
         </Button>
       )}
-      <h1 className="min-w-0 flex-1 truncate text-base font-semibold text-foreground">{title}</h1>
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        {projectName && (
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            onClick={onOpenProject}
+            className="h-7 max-w-[180px] shrink-0 gap-1.5 rounded-md px-2 text-xs font-normal text-muted-foreground hover:text-foreground"
+          >
+            <Folder className="size-3.5 shrink-0 text-[var(--nw-folder)]" />
+            <span className="truncate">{projectName}</span>
+          </Button>
+        )}
+        <h1 className="min-w-0 flex-1 truncate text-base font-semibold text-foreground">{title}</h1>
+      </div>
       {menu && (
         <>
           <Button
@@ -94,12 +115,31 @@ export function ChatHeader({
               {menu.map((item, idx) => (
                 <Fragment key={item.key}>
                   {item.destructive && idx > 0 && <DropdownMenuSeparator />}
-                  <DropdownMenuItem
-                    variant={item.destructive ? 'destructive' : 'default'}
-                    onClick={item.onSelect}
-                  >
-                    {item.label}
-                  </DropdownMenuItem>
+                  {item.children ? (
+                    <DropdownMenuSub>
+                      <DropdownMenuSubTrigger>{item.label}</DropdownMenuSubTrigger>
+                      <DropdownMenuSubContent className="max-h-64 w-52">
+                        {item.children.map((child) => (
+                          <DropdownMenuItem
+                            key={child.key}
+                            disabled={child.disabled}
+                            variant={child.destructive ? 'destructive' : 'default'}
+                            onClick={child.onSelect}
+                          >
+                            <span className="truncate">{child.label}</span>
+                          </DropdownMenuItem>
+                        ))}
+                      </DropdownMenuSubContent>
+                    </DropdownMenuSub>
+                  ) : (
+                    <DropdownMenuItem
+                      disabled={item.disabled}
+                      variant={item.destructive ? 'destructive' : 'default'}
+                      onClick={item.onSelect}
+                    >
+                      {item.label}
+                    </DropdownMenuItem>
+                  )}
                 </Fragment>
               ))}
             </DropdownMenuContent>
