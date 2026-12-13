@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from sqlalchemy import and_, or_, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement
 
@@ -196,7 +197,7 @@ class DatabaseRunQueue:
                             lease_seconds=lease_seconds,
                         )
                     claimed.append(ClaimedRun(run=run, resumed=is_resume))
-                except RunConflictError:
+                except (RunConflictError, IntegrityError):
                     continue
             signals = pop_post_commit_signals(db)
         if signals:

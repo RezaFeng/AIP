@@ -26,6 +26,7 @@ from app.schemas.automation import (
 from app.schemas.space import (
     SpaceAgentAttachIn,
     SpaceAgentOut,
+    SpaceAgentThreadResetOut,
     SpaceAgentUpdateIn,
     SpaceCreateIn,
     SpaceFileOut,
@@ -76,6 +77,7 @@ from app.services.spaces.service import (
     mark_space_read,
     remove_space_agent,
     remove_space_member,
+    reset_space_agent_thread,
     update_space,
     update_space_agent,
     update_space_member_role,
@@ -252,6 +254,16 @@ async def remove_space_agent_route(
     return Response(status_code=204)
 
 
+@router.post("/{space_id}/agents/{agent_id}/reset-thread", response_model=SpaceAgentThreadResetOut, summary="重置群内智能体常驻主线程并开启新话题")
+async def reset_space_agent_thread_route(
+    space_id: str,
+    agent_id: int,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SpaceAgentThreadResetOut:
+    return await reset_space_agent_thread(db, space_id, agent_id, actor.id, redis_enabled=get_config().REDIS_ENABLED)
+
+
 @router.get("/{space_id}/messages", response_model=SpaceMessagesPageOut, summary="按 seq 游标分页读取空间消息")
 async def list_space_messages_route(
     space_id: str,
@@ -329,15 +341,16 @@ async def stream_space_events_route(
     )
 
 
-@router.get("/{space_id}/runs", response_model=list[SpaceRunSummaryOut], summary="查看协作空间任务总览（按关注优先级排序）")
+@router.get("/{space_id}/runs", response_model=list[SpaceRunSummaryOut], summary="查看协作空间任务总览（按关注优先级排序，支持按 Agent 筛选）")
 async def list_space_runs_route(
     space_id: str,
     active_only: bool = Query(default=False, description="是否仅返回未结束的活跃任务"),
-    limit: int = Query(default=50, ge=1, le=100, description="返回最大任务数"),
+    agent_id: int | None = Query(default=None, gt=0, description="按执行智能体筛选该员工在群内的历史与排队任务"),
+    limit: int = Query(default=80, ge=1, le=200, description="返回最大任务数"),
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> list[SpaceRunSummaryOut]:
-    return await list_space_runs(db, space_id, actor.id, active_only=active_only, limit=limit)
+    return await list_space_runs(db, space_id, actor.id, active_only=active_only, agent_id=agent_id, limit=limit)
 
 
 @router.get("/{space_id}/files", response_model=list[SpaceFileOut], summary="查看协作空间群文件总览（按文件名收敛最新版）")

@@ -27,8 +27,10 @@ MAX_EXTRA_INPUT_ARTIFACTS = 10
 
 ArtifactAccessProvider = Callable[[AsyncSession, int, Sequence[str]], Awaitable[set[str]]]
 RunArtifactAccessProvider = Callable[[AsyncSession, AgentRun, int], Awaitable[bool | None]]
+ScopedArtifactIdsProvider = Callable[[AsyncSession, AgentRun], Awaitable[list[str] | None]]
 _ARTIFACT_ACCESS_PROVIDERS: dict[str, ArtifactAccessProvider] = {}
 _RUN_ARTIFACT_ACCESS_PROVIDERS: dict[str, RunArtifactAccessProvider] = {}
+_SCOPED_ARTIFACT_IDS_PROVIDERS: dict[str, ScopedArtifactIdsProvider] = {}
 
 
 def register_artifact_access_provider(name: str, provider: ArtifactAccessProvider) -> None:
@@ -45,6 +47,23 @@ def register_run_artifact_access_provider(name: str, provider: RunArtifactAccess
 
 def unregister_run_artifact_access_provider(name: str) -> None:
     _RUN_ARTIFACT_ACCESS_PROVIDERS.pop(name, None)
+
+
+def register_scoped_artifact_ids_provider(name: str, provider: ScopedArtifactIdsProvider) -> None:
+    _SCOPED_ARTIFACT_IDS_PROVIDERS[name] = provider
+
+
+def unregister_scoped_artifact_ids_provider(name: str) -> None:
+    _SCOPED_ARTIFACT_IDS_PROVIDERS.pop(name, None)
+
+
+async def load_scoped_artifact_ids(db: AsyncSession, run: AgentRun) -> list[str] | None:
+    """调用已注册跨域提供方拉取当前运行所属共享作用域（如协作空间群文件库）的有序可见产物 ID 列表。"""
+    for provider in tuple(_SCOPED_ARTIFACT_IDS_PROVIDERS.values()):
+        ids = await provider(db, run)
+        if ids is not None:
+            return ids
+    return None
 
 
 async def _can_read_run_agent(db: AsyncSession, agent_id: int | None, actor_id: int) -> bool:
@@ -242,6 +261,21 @@ async def find_readable_session_file(
     active_scope = scope if scope is not None else await session_file_run_scope(db, run)
     now = shanghai_now(naive=True)
     limit = artifact_read_max_bytes(settings) if max_bytes is None else max_bytes
+    scoped_ids = await load_scoped_artifact_ids(db, run)
+    if scoped_ids is not None and artifact_id in set(scoped_ids):
+        scoped_conds = [
+            Artifact.id == artifact_id,
+            Artifact.state == ArtifactState.READY,
+            Artifact.status == 1,
+            Artifact.is_deleted == 0,
+            Artifact.byte_size <= limit,
+            or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+        ]
+        if media_types is not None:
+            scoped_conds.append(Artifact.media_type.in_(media_types))
+        scoped_item = await db.scalar(select(Artifact).where(*scoped_conds).limit(1))
+        if scoped_item is not None:
+            return scoped_item
     common = [
         Artifact.id == artifact_id,
         Artifact.owner_id == owner_id,
@@ -312,6 +346,25 @@ async def _find_readable_session_files_batch(
     if not unique_ids or scope is None:
         return {}
     now = shanghai_now(naive=True)
+    found: dict[str, Artifact] = {}
+    scoped_ids = await load_scoped_artifact_ids(db, run)
+    if scoped_ids is not None:
+        scoped_allowed = [aid for aid in unique_ids if aid in set(scoped_ids)]
+        if scoped_allowed:
+            scoped_rows = (
+                await db.scalars(
+                    select(Artifact).where(
+                        Artifact.id.in_(scoped_allowed),
+                        Artifact.state == ArtifactState.READY,
+                        Artifact.status == 1,
+                        Artifact.is_deleted == 0,
+                        Artifact.byte_size <= max_bytes,
+                        or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+                    )
+                )
+            ).all()
+            for item in scoped_rows:
+                found[item.id] = item
     common = [
         Artifact.id.in_(unique_ids),
         Artifact.owner_id == owner_id,
@@ -367,7 +420,6 @@ async def _find_readable_session_files_batch(
         check_run=False,
         check_validity=False,
     )
-    found: dict[str, Artifact] = {}
     for item in visible_generated:
         if item.id in allowed_generated_ids:
             found[item.id] = item
@@ -386,6 +438,24 @@ async def list_scoped_session_files(
 ) -> list[Artifact]:
     scope = await session_file_run_scope(db, run)
     now = shanghai_now(naive=True)
+    scoped_ids = await load_scoped_artifact_ids(db, run)
+    if scoped_ids is not None:
+        if not scoped_ids:
+            return []
+        scoped_rows = (
+            await db.scalars(
+                select(Artifact).where(
+                    Artifact.id.in_(scoped_ids),
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.status == 1,
+                    Artifact.is_deleted == 0,
+                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+                )
+            )
+        ).all()
+        by_id = {item.id: item for item in scoped_rows}
+        ordered_scoped = [by_id[aid] for aid in scoped_ids if aid in by_id]
+        return ordered_scoped[:limit]
     generated_rows = (
         await db.execute(
             select(Artifact, AgentRun)
@@ -555,7 +625,33 @@ async def resolve_sandbox_input_artifacts(
             raise ValueError(f"挂载到 /input 的文件总大小超过 {max_input_bytes} 字节限制")
         running_bytes = mandatory_bytes
 
-        if scope is not None:
+        scoped_ids = await load_scoped_artifact_ids(db, run)
+        if scoped_ids:
+            scoped_candidates = [aid for aid in scoped_ids if aid not in seen_ids]
+            if scoped_candidates:
+                scoped_rows = (
+                    await db.scalars(
+                        select(Artifact).where(
+                            Artifact.id.in_(scoped_candidates),
+                            Artifact.state == ArtifactState.READY,
+                            Artifact.status == 1,
+                            Artifact.is_deleted == 0,
+                            Artifact.byte_size <= max_input_bytes,
+                            or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+                        )
+                    )
+                ).all()
+                scoped_by_id = {item.id: item for item in scoped_rows}
+                for aid in scoped_candidates:
+                    item = scoped_by_id.get(aid)
+                    if item is None or item.id in seen_ids:
+                        continue
+                    if running_bytes + item.byte_size <= max_input_bytes:
+                        seen_ids.add(item.id)
+                        ordered_artifacts.append(item)
+                        running_bytes += item.byte_size
+
+        if scope is not None and scoped_ids is None:
             history_uploads = (
                 await db.execute(
                     select(Artifact, AgentRun)

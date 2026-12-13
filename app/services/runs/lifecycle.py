@@ -126,6 +126,7 @@ async def create_run(
     credential_actor_id: int | None = None,
     trigger_message_seq: int | None = None,
     space_visibility: str = "space_public",
+    allow_thread_queue: bool = False,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
     if owner_id <= 0 or request_key is not None and (not request_key or len(request_key) > 128):
@@ -208,6 +209,7 @@ async def create_run(
             thread_id,
             session_id=session_id,
             agent_id=agent_id,
+            space_id=space_id,
         )
         if owner_verdict is False:
             raise RunConflictError("会话或检查点线程不可用")
@@ -222,9 +224,10 @@ async def create_run(
             )
             if other_run is not None:
                 raise RunConflictError("检查点线程不属于当前会话")
-        active_run = await db.scalar(select(AgentRun.id).where(AgentRun.thread_id == thread_id, AgentRun.state.not_in(TERMINAL_STATES)).limit(1))
-        if active_run is not None:
-            raise RunConflictError("同一检查点线程已有未结束的运行")
+        if not allow_thread_queue:
+            active_run = await db.scalar(select(AgentRun.id).where(AgentRun.thread_id == thread_id, AgentRun.state.not_in(TERMINAL_STATES)).limit(1))
+            if active_run is not None:
+                raise RunConflictError("同一检查点线程已有未结束的运行")
     now = shanghai_now(naive=True)
     trace_id: str | None = None
     if parent_run_id is not None:
@@ -272,7 +275,7 @@ async def create_run(
         trigger_message_seq=trigger_message_seq,
         space_visibility=space_visibility,
     )
-    run.active_thread_id = run.thread_id
+    run.active_thread_id = None if allow_thread_queue else run.thread_id
     db.add(run)
     db.add(AgentRunEventSequence(run_id=run.id, latest_seq=1))
     db.add(AgentRunEvent(run_id=run.id, sequence=1, protocol_version=1, event_type=RunEventType.STATE, state=RunState.QUEUED))
@@ -378,7 +381,7 @@ async def transition_run_state(
         "heartbeat_at": now if state == RunState.RUNNING else run.heartbeat_at,
         "checkpoint_id": checkpoint_id if checkpoint_id is not None else run.checkpoint_id,
         "failure_code": failure_code,
-        "active_thread_id": None if state in TERMINAL_STATES else run.active_thread_id,
+        "active_thread_id": None if state in TERMINAL_STATES else (run.active_thread_id or run.thread_id),
         "finished_at": (run.finished_at or now) if state in TERMINAL_STATES else run.finished_at,
     }
     if state in TERMINAL_STATES and run.task_list is not None:
@@ -424,6 +427,12 @@ async def claim_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
+    if run.active_thread_id is None:
+        busy = await db.scalar(
+            select(AgentRun.id).where(AgentRun.active_thread_id == run.thread_id, AgentRun.id != run.id).limit(1)
+        )
+        if busy is not None:
+            raise RunConflictError("同一检查点线程已有运行中的任务")
     for guard in iter_run_claim_guards():
         await guard(db, run)
     return await transition_run_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)

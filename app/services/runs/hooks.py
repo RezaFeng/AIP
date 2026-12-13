@@ -110,6 +110,7 @@ class CheckpointPointerStore(Protocol):
         *,
         session_id: str | None,
         agent_id: int | None,
+        space_id: str | None = None,
     ) -> bool | None: ...
 
 
@@ -277,6 +278,7 @@ async def validate_checkpoint_thread_owner(
     *,
     session_id: str | None,
     agent_id: int | None,
+    space_id: str | None = None,
 ) -> bool | None:
     """校验 thread_id 归属；返回 True 表示已由某业务域确认合法，False 表示明确拒绝，None 表示未命中任何域记录。"""
     for store in tuple(_CHECKPOINT_POINTER_STORES.values()):
@@ -286,6 +288,7 @@ async def validate_checkpoint_thread_owner(
             thread_id,
             session_id=session_id,
             agent_id=agent_id,
+            space_id=space_id,
         )
         if verdict is not None:
             return verdict

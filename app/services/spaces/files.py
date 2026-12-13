@@ -16,6 +16,7 @@ from app.core.settings import ArtifactStorageSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
+from app.models.run import AgentRun
 from app.models.space import CollabFile, CollabSpace, CollabSpaceMember
 from app.schemas.space import SpaceFileOut
 from app.services.artifacts.store import upload_user_artifacts
@@ -417,3 +418,48 @@ async def check_space_artifacts_access(
         )
     ).all()
     return set(rows)
+
+
+async def list_run_visible_space_files(db: AsyncSession, run: AgentRun) -> list[CollabFile]:
+    """按运行可见性返回本空间最新版本的共享群文件列表（public 运行绝不自动挂载他人或本人私密文件）。"""
+    if not run.space_id:
+        return []
+    space_exists = await db.scalar(select(CollabSpace.id).where(CollabSpace.id == run.space_id, CollabSpace.is_deleted == 0))
+    if space_exists is None:
+        return []
+    conds = [
+        CollabFile.space_id == run.space_id,
+        CollabFile.removed_at.is_(None),
+        CollabFile.is_deleted == 0,
+    ]
+    if run.space_visibility == SpaceVisibility.PRIVATE_TO_TRIGGER.value:
+        trigger_uid = run.triggered_by_user_id or run.owner_id
+        conds.append(
+            or_(
+                CollabFile.visibility == SpaceVisibility.SPACE_PUBLIC.value,
+                CollabFile.visible_to_user_id == trigger_uid,
+            )
+        )
+    else:
+        conds.append(CollabFile.visibility == SpaceVisibility.SPACE_PUBLIC.value)
+
+    rows = list(
+        (await db.scalars(select(CollabFile).where(*conds).order_by(CollabFile.version_no.desc(), CollabFile.create_time.desc(), CollabFile.id.desc()))).all()
+    )
+    if not rows:
+        return []
+    grouped: dict[tuple[str, str, int | None], CollabFile] = {}
+    for row in rows:
+        key = (row.filename, row.visibility, row.visible_to_user_id)
+        grouped.setdefault(key, row)
+    latest_items = list(grouped.values())
+    latest_items.sort(key=lambda item: (item.create_time, item.id), reverse=True)
+    return latest_items
+
+
+async def list_run_scoped_space_artifact_ids(db: AsyncSession, run: AgentRun) -> list[str] | None:
+    """供产物域自动挂载本空间可见群文件至 /input 目录（非空间运行返回 None）。"""
+    if not run.space_id:
+        return None
+    files = await list_run_visible_space_files(db, run)
+    return [item.artifact_id for item in files]

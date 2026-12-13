@@ -39,6 +39,7 @@ from app.services.agents.service import (
     normalize_delegation_card,
     render_agent_prompt,
 )
+from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import ArtifactConflictError, ArtifactError, ArtifactNotFoundError, ArtifactTooLargeError
 from app.services.artifacts.context import check_context_files, save_run_attachments, uploaded_artifacts
 from app.services.artifacts.store import list_ready_deliverables_by_runs, save_deliverable_text
@@ -607,7 +608,11 @@ def make_delegation_tool(context: ToolContext, *, allowed_agent_ids: frozenset[i
                 user_msg = parent_msg.content if parent_msg is not None else ""
                 art_ids, ctx_ids = [a.artifact_id for a in atts], {a.artifact_id for a in atts if a.included_in_context}
                 try:
-                    loaded_arts = await uploaded_artifacts(db, actor.id, art_ids) if art_ids else []
+                    loaded_arts = (
+                        await load_accessible_artifacts_by_ids(db, actor.id, art_ids)
+                        if (art_ids and parent.space_id is not None)
+                        else (await uploaded_artifacts(db, actor.id, art_ids) if art_ids else [])
+                    )
                 except (CustomException, ArtifactError) as exc:
                     raise ModelRetry(str(exc.detail if isinstance(exc, CustomException) else exc)) from None
 

@@ -59,7 +59,7 @@ async def has_workspace_file_access(db: AsyncSession, run: AgentRun, *, context:
     del db
     if not supports_tools(context.model):
         return False
-    has_scope = run.session_id is not None
+    has_scope = run.session_id is not None or run.space_id is not None
     has_code_exec = (
         context.settings.code_sandbox.enabled
         and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())

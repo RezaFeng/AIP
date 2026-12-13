@@ -186,6 +186,25 @@ def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
             session_id=run.session_id,
             persistent=True,
         )
+    if run.space_id:
+        if (
+            run.parent_run_id is None
+            and run.automation_id is None
+            and run.space_visibility == "space_public"
+        ):
+            return SandboxScope(
+                scope_key=_safe_scope_token(f"space:{run.space_id}:thread:{run.thread_id}"),
+                owner_id=run.owner_id,
+                session_id=None,
+                persistent=True,
+            )
+        if run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value:
+            return SandboxScope(
+                scope_key=_safe_scope_token(f"space:{run.space_id}:sub:{run.thread_id}"),
+                owner_id=run.owner_id,
+                session_id=None,
+                persistent=True,
+            )
     return SandboxScope(
         scope_key=_safe_scope_token(f"u{run.owner_id}:run:{run.id}"),
         owner_id=run.owner_id,

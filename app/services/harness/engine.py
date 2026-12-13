@@ -527,11 +527,18 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
 
     async with ctx.sessions() as db:
         expected_checkpoint_id = await read_committed_checkpoint(db, ctx.run)
-        snapshot = (
-            await load_step_snapshot(db, expected_checkpoint_id, thread_id=ctx.thread_id)
-            if expected_checkpoint_id is not None
-            else await load_latest_thread_snapshot(db, ctx.thread_id)
-        )
+        if ctx.run.space_id is not None:
+            snapshot = (
+                await load_step_snapshot(db, expected_checkpoint_id, thread_id=ctx.thread_id)
+                if expected_checkpoint_id is not None
+                else None
+            )
+        else:
+            snapshot = (
+                await load_step_snapshot(db, expected_checkpoint_id, thread_id=ctx.thread_id)
+                if expected_checkpoint_id is not None
+                else await load_latest_thread_snapshot(db, ctx.thread_id)
+            )
         prior_filters = [
             AgentRun.thread_id == ctx.thread_id,
             AgentRun.id != ctx.run_id,
@@ -539,6 +546,10 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
         ]
         if ctx.run.space_id is None:
             prior_filters.append(AgentRun.owner_id == ctx.run.owner_id)
+        elif ctx.run.space_visibility == "space_public":
+            prior_filters.append(AgentRun.space_visibility == "space_public")
+        else:
+            prior_filters.append(AgentRun.triggered_by_user_id == ctx.run.triggered_by_user_id)
         prior_run = await db.scalar(
             select(AgentRun)
             .where(*prior_filters)

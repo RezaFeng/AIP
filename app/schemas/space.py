@@ -197,6 +197,17 @@ class SpaceAgentOut(BaseModel):
     enabled: bool = Field(description="是否在群内启用", examples=[True])
     credential_healthy: bool = Field(default=True, description="当前凭据委托与连接器配置是否健康可用", examples=[True])
     credential_notice: str | None = Field(default=None, description="凭据不可用时的原因提示", examples=[None])
+    primary_thread_id: str | None = Field(
+        default=None,
+        description="该智能体在当前空间的常驻公开主线程 ID",
+        examples=["550e8400-e29b-41d4-a716-446655440000", None],
+    )
+
+
+class SpaceAgentThreadResetOut(BaseModel):
+    agent_id: int = Field(description="已重置群内主线程的智能体 ID", examples=[1])
+    new_thread_id: str = Field(description="新开启的常驻公开主线程 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    reset_seq: int = Field(ge=1, description="写入群时间线的重置系统消息序号", examples=[15])
 
 
 class SpaceMentionItemOut(BaseModel):
@@ -271,6 +282,7 @@ class SpaceRunSummaryOut(BaseModel):
     trigger_message_seq: int | None = Field(default=None, description="触发消息序号", examples=[5])
     state: RunState = Field(description="运行状态", examples=["running"])
     failure_code: str | None = Field(default=None, description="脱敏故障码", examples=[None])
+    failure_message: str | None = Field(default=None, description="可安全展示的中文失败原因说明", examples=["模型请求失败，请稍后重试或切换模型", None])
     interrupt_kind: InterruptKind | None = Field(default=None, description="当前挂起中断类型", examples=[None])
     pending_interrupt_id: str | None = Field(default=None, description="当前挂起中断 ID", examples=[None])
     can_current_user_approve: bool = Field(default=False, description="当前用户是否有权审批挂起中断", examples=[False])

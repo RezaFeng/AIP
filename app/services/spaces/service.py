@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from typing import Any
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,6 +30,7 @@ from app.models.space import CollabMessage, CollabSpace, CollabSpaceAgent, Colla
 from app.schemas.space import (
     SpaceAgentAttachIn,
     SpaceAgentOut,
+    SpaceAgentThreadResetOut,
     SpaceAgentUpdateIn,
     SpaceCreateIn,
     SpaceMemberAddIn,
@@ -767,6 +768,7 @@ async def list_space_agents(db: AsyncSession, space_id: str, actor_id: int) -> l
     if delegator_ids:
         for uid, nick, uname in (await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(delegator_ids)))).all():
             delegator_names[int(uid)] = (nick or uname or f"用户#{uid}").strip()
+    primary_threads = await resolve_primary_space_agent_threads_map(db, space_id, [agent.id for _item, agent in rows])
 
     out: list[SpaceAgentOut] = []
     for item, agent in rows:
@@ -787,6 +789,7 @@ async def list_space_agents(db: AsyncSession, space_id: str, actor_id: int) -> l
                 enabled=bool(item.enabled and agent.enabled),
                 credential_healthy=healthy,
                 credential_notice=notice,
+                primary_thread_id=primary_threads.get(agent.id),
             )
         )
     return out
@@ -933,3 +936,116 @@ async def remove_space_agent(
     await db.commit()
     await drain_run_notifications(db, redis_enabled=redis_enabled)
     await publish_space_event(space_id, "member.updated", payload={"action": "agent_removed", "agent_id": agent_id}, redis_enabled=redis_enabled)
+
+
+def _format_primary_space_agent_thread_id(space_id: str, agent_id: int, reset_seq: int) -> str:
+    return str(uuid5(NAMESPACE_URL, f"y-point:space:{space_id}:agent:{agent_id}:reset:{reset_seq}"))
+
+
+async def resolve_primary_space_agent_threads_map(
+    db: AsyncSession,
+    space_id: str,
+    agent_ids: Sequence[int],
+) -> dict[int, str]:
+    """批量解析空间内各入驻 Agent 当前的常驻公开主线程 ID（基于最近一次 agent_thread_reset 序号派生，零表结构迁移）。"""
+    unique_ids = sorted({int(aid) for aid in agent_ids if aid is not None})
+    if not unique_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(CollabMessage.sender_agent_id, CollabMessage.seq, CollabMessage.payload)
+            .where(
+                CollabMessage.space_id == space_id,
+                CollabMessage.sender_type == SpaceSenderType.SYSTEM.value,
+                CollabMessage.sender_agent_id.in_(unique_ids),
+                CollabMessage.is_deleted == 0,
+            )
+            .order_by(CollabMessage.seq.desc())
+        )
+    ).all()
+    reset_seqs: dict[int, int] = {}
+    for aid, seq, payload in rows:
+        if aid is None or int(aid) in reset_seqs:
+            continue
+        if isinstance(payload, dict) and payload.get("kind") == "agent_thread_reset":
+            reset_seqs[int(aid)] = int(seq)
+    return {aid: _format_primary_space_agent_thread_id(space_id, aid, reset_seqs.get(aid, 0)) for aid in unique_ids}
+
+
+async def resolve_primary_space_agent_thread_id(db: AsyncSession, space_id: str, agent_id: int) -> str:
+    mapping = await resolve_primary_space_agent_threads_map(db, space_id, [agent_id])
+    return mapping[int(agent_id)]
+
+
+async def reset_space_agent_thread(
+    db: AsyncSession,
+    space_id: str,
+    agent_id: int,
+    actor_id: int,
+    *,
+    redis_enabled: bool = False,
+) -> SpaceAgentThreadResetOut:
+    """为空间内指定空闲 Agent 开启全新常驻公开主线程与全新工作台沙箱作用域。"""
+    space, _member = await get_active_space_and_member(db, space_id, actor_id)
+    if space.archived:
+        raise CustomException(status_code=409, custom_code=10005, detail="协作空间已归档，无法重置智能体上下文")
+    pair = (
+        await db.execute(
+            select(CollabSpaceAgent, AgentConfig)
+            .join(AgentConfig, AgentConfig.id == CollabSpaceAgent.agent_id)
+            .where(
+                CollabSpaceAgent.space_id == space_id,
+                CollabSpaceAgent.agent_id == agent_id,
+                CollabSpaceAgent.removed_at.is_(None),
+                CollabSpaceAgent.is_deleted == 0,
+                AgentConfig.is_deleted == 0,
+            )
+        )
+    ).first()
+    if pair is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="该智能体不在协作空间中")
+    _sa, agent = pair[0], pair[1]
+    busy = await db.scalar(
+        select(AgentRun.id).where(
+            AgentRun.space_id == space_id,
+            AgentRun.agent_id == agent_id,
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.space_visibility == SpaceVisibility.SPACE_PUBLIC.value,
+            AgentRun.state.not_in(TERMINAL_STATES),
+            AgentRun.is_deleted == 0,
+        ).limit(1)
+    )
+    if busy is not None:
+        raise CustomException(
+            status_code=409,
+            custom_code=10005,
+            detail="该智能体当前有正在执行或排队中的任务，请等待完成或停止后再开启新话题",
+        )
+    seq = await allocate_space_seq(db, space_id, 1)
+    new_tid = _format_primary_space_agent_thread_id(space_id, agent_id, seq)
+    db.add(
+        CollabMessage(
+            id=str(uuid4()),
+            space_id=space_id,
+            seq=seq,
+            sender_type=SpaceSenderType.SYSTEM.value,
+            sender_agent_id=agent_id,
+            visibility=SpaceVisibility.SPACE_PUBLIC.value,
+            content=f"已为 @{agent.name} 开启全新群内话题并重置工作台上下文。",
+            mentions=[],
+            artifact_ids=[],
+            thread_id=new_tid,
+            payload={"kind": "agent_thread_reset", "agent_id": agent_id, "new_thread_id": new_tid, "reset_by_user_id": actor_id},
+            is_deleted=0,
+            status=1,
+        )
+    )
+    await db.commit()
+    await publish_space_event(space_id, "message.created", seq=seq, redis_enabled=redis_enabled)
+    await publish_space_event(
+        space_id,
+        "member.updated",
+        payload={"action": "agent_thread_reset", "agent_id": agent_id, "new_thread_id": new_tid},
+        redis_enabled=redis_enabled,
+    )
+    return SpaceAgentThreadResetOut(agent_id=agent_id, new_thread_id=new_tid, reset_seq=seq)

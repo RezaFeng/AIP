@@ -64,7 +64,9 @@ class _SessionCheckpointPointerStore:
         *,
         session_id: str | None,
         agent_id: int | None,
+        space_id: str | None = None,
     ) -> bool | None:
+        del space_id
         session = await db.scalar(select(AgentSession).where(AgentSession.thread_id == thread_id))
         if session is None:
             if session_id is None:

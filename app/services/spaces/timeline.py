@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability, ModelDefaultSlot
-from app.core.enums.run import InterruptKind, InterruptState, RunState
+from app.core.enums.run import InterruptKind, InterruptState, RunState, describe_run_failure
 from app.core.enums.space import (
     SpaceAgentAccessTier,
     SpaceApprovalPolicy,
@@ -39,7 +39,14 @@ from app.schemas.space import (
 )
 from app.services.agents.service import render_agent_prompt
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
-from app.services.artifacts.codecs import ArtifactConflictError, ArtifactError, ArtifactNotFoundError, ArtifactTooLargeError
+from app.services.artifacts.codecs import (
+    CONTEXT_MEDIA_TYPES,
+    IMAGE_CONTEXT_MEDIA_TYPES,
+    ArtifactConflictError,
+    ArtifactError,
+    ArtifactNotFoundError,
+    ArtifactTooLargeError,
+)
 from app.services.artifacts.context import check_context_files, save_run_attachments
 from app.services.mcp.bindings import has_non_public_shared_run_mcp_connection
 from app.services.providers.availability import check_model_eligibility, effective_capabilities, resolve_default_model
@@ -48,7 +55,7 @@ from app.services.runs.lifecycle import TERMINAL_STATES, create_run
 from app.services.runs.streaming.bus import notify_worker_wakeup
 from app.services.skills.bindings import snapshot_run_skills
 from app.services.spaces.files import archive_artifact_to_space
-from app.services.spaces.service import allocate_space_seq, get_active_space_and_member
+from app.services.spaces.service import allocate_space_seq, get_active_space_and_member, resolve_primary_space_agent_threads_map
 from app.services.spaces.streaming import publish_space_event
 from app.services.tools.registry import snapshot_run_tools
 
@@ -316,6 +323,11 @@ async def _serialize_space_runs(
                 trigger_message_seq=run.trigger_message_seq,
                 state=RunState(run.state),
                 failure_code=run.failure_code,
+                failure_message=(
+                    describe_run_failure(run.failure_code)
+                    if (run.failure_code or run.state in (RunState.FAILED, RunState.TIMED_OUT))
+                    else None
+                ),
                 interrupt_kind=InterruptKind(pend[1]) if pend is not None else None,
                 pending_interrupt_id=pend[0] if pend is not None else None,
                 can_current_user_approve=can_approve,
@@ -346,9 +358,10 @@ async def list_space_runs(
     actor_id: int,
     *,
     active_only: bool = False,
-    limit: int = 50,
+    agent_id: int | None = None,
+    limit: int = 80,
 ) -> list[SpaceRunSummaryOut]:
-    """空间任务总览：按「待确认 > 运行中 > 异常 > 已完成」排序，自动隔离他人 private_to_trigger 运行。"""
+    """空间任务总览：按「待确认 > 运行中 > 异常 > 已完成」排序，支持按 Agent 筛选并自动隔离他人 private_to_trigger 运行。"""
     await get_active_space_and_member(db, space_id, actor_id)
     conds = [
         AgentRun.space_id == space_id,
@@ -361,6 +374,8 @@ async def list_space_runs(
     ]
     if active_only:
         conds.append(AgentRun.state.not_in(TERMINAL_STATES))
+    if agent_id is not None:
+        conds.append(AgentRun.agent_id == agent_id)
     rows = list((await db.scalars(select(AgentRun).where(*conds).order_by(AgentRun.create_time.desc(), AgentRun.id.desc()).limit(limit))).all())
     items = await _serialize_space_runs(db, space_id, rows, actor_id)
     items.sort(key=_run_priority_key)
@@ -516,7 +531,7 @@ async def post_space_message(
                 mentions.append({"type": "user", "id": uid, "name": user_map[uid]})
 
     # 校验 @ 的群内 Agent 及凭据委托人有效态
-    targets: list[tuple[CollabSpaceAgent, AgentConfig, ModelCatalog]] = []
+    targets: list[tuple[CollabSpaceAgent, AgentConfig, ModelCatalog, set[str]]] = []
     if effective_agent_ids:
         rows = (
             await db.execute(
@@ -554,12 +569,24 @@ async def post_space_message(
                 if sa.delegated_by_user_id is None or sa.delegated_by_user_id not in active_member_ids:
                     raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{ag.name}」的凭据委托人已离开空间，请重新授权")
             model = await _resolve_space_agent_model(db, space, ag)
-            if artifacts:
+            supports_vis = ModelCapability.VISION in effective_capabilities(model)
+            agent_context_ids: set[str] = set()
+            if artifacts and context_ids:
+                image_count = 0
+                for art in artifacts:
+                    if art.id not in context_ids:
+                        continue
+                    if art.media_type in CONTEXT_MEDIA_TYPES:
+                        agent_context_ids.add(art.id)
+                    elif supports_vis and art.media_type in IMAGE_CONTEXT_MEDIA_TYPES and image_count < 2:
+                        agent_context_ids.add(art.id)
+                        image_count += 1
+            if artifacts and agent_context_ids:
                 try:
                     await check_context_files(
                         artifacts,
-                        context_ids,
-                        supports_vision=ModelCapability.VISION in effective_capabilities(model),
+                        agent_context_ids,
+                        supports_vision=supports_vis,
                         settings=artifact_settings,
                     )
                 except ArtifactConflictError as exc:
@@ -569,7 +596,7 @@ async def post_space_message(
                 except ArtifactError as exc:
                     raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
             mentions.append({"type": "agent", "id": ag.id, "name": ag.name})
-            targets.append((sa, ag, model))
+            targets.append((sa, ag, model, agent_context_ids))
 
     msg_seq = await allocate_space_seq(db, space_id, 1)
     user_msg = CollabMessage(
@@ -606,20 +633,37 @@ async def post_space_message(
 
     spawned_runs: list[AgentRun] = []
     active_run_settings = run_settings or RunRuntimeSettings()
-    for sa, ag, model in targets:
-        # 默认按任务独立 thread_id（传 None 由 create_run 自动生成）；仅当 reply_to_seq 指向同一 Agent 已完成回复且该线程空闲时续接原 thread_id
-        task_thread_id: str | None = None
-        inherited_private = False
-        if (
+    primary_threads = await resolve_primary_space_agent_threads_map(db, space_id, [ag.id for _sa, ag, _m, _cids in targets])
+    for sa, ag, model, agent_context_ids in targets:
+        # 公开协作默认归入 (space_id, agent_id) 常驻主线程并支持忙时 FIFO 排队串行执行；私密执行则严格隔离为独立私密线程
+        inherited_private = bool(
             replied_msg is not None
             and replied_msg.sender_type == SpaceSenderType.AGENT.value
             and replied_msg.sender_agent_id == ag.id
-            and replied_msg.thread_id
-        ):
-            busy = await db.scalar(select(AgentRun.id).where(AgentRun.thread_id == replied_msg.thread_id, AgentRun.state.not_in(TERMINAL_STATES)).limit(1))
-            if busy is None:
-                task_thread_id = replied_msg.thread_id
-                inherited_private = replied_msg.visibility == SpaceVisibility.PRIVATE_TO_TRIGGER.value
+            and replied_msg.visibility == SpaceVisibility.PRIVATE_TO_TRIGGER.value
+        )
+        initial_vis = (
+            SpaceVisibility.PRIVATE_TO_TRIGGER.value
+            if (inherited_private or (sa.credential_mode == SpaceCredentialMode.TRIGGER_USER.value and has_private_input_file))
+            else SpaceVisibility.SPACE_PUBLIC.value
+        )
+        if initial_vis == SpaceVisibility.SPACE_PUBLIC.value:
+            task_thread_id: str | None = primary_threads[ag.id]
+            use_thread_queue = True
+        else:
+            task_thread_id = None
+            use_thread_queue = False
+            if (
+                replied_msg is not None
+                and replied_msg.sender_type == SpaceSenderType.AGENT.value
+                and replied_msg.sender_agent_id == ag.id
+                and replied_msg.thread_id
+                and replied_msg.visibility == SpaceVisibility.PRIVATE_TO_TRIGGER.value
+                and replied_msg.visible_to_user_id == actor.id
+            ):
+                busy = await db.scalar(select(AgentRun.id).where(AgentRun.thread_id == replied_msg.thread_id, AgentRun.state.not_in(TERMINAL_STATES)).limit(1))
+                if busy is None:
+                    task_thread_id = replied_msg.thread_id
 
         cred_actor_id = sa.delegated_by_user_id if sa.credential_mode == SpaceCredentialMode.SHARED_DELEGATED.value else actor.id
         assert cred_actor_id is not None
@@ -632,11 +676,6 @@ async def post_space_message(
             )
             if ag.prompt_variables
             else (ag.system_prompt or "")
-        )
-        initial_vis = (
-            SpaceVisibility.PRIVATE_TO_TRIGGER.value
-            if (inherited_private or (sa.credential_mode == SpaceCredentialMode.TRIGGER_USER.value and has_private_input_file))
-            else SpaceVisibility.SPACE_PUBLIC.value
         )
         run = await create_run(
             db,
@@ -662,6 +701,7 @@ async def post_space_message(
             credential_actor_id=cred_actor_id,
             trigger_message_seq=msg_seq,
             space_visibility=initial_vis,
+            allow_thread_queue=use_thread_queue,
             run_settings=active_run_settings,
         )
         await snapshot_run_skills(db, run.id, ag.id, actor.id, extra_skill_ids=body.skill_ids, agent_owner_id=ag.owner_id)
@@ -679,8 +719,12 @@ async def post_space_message(
             and await has_non_public_shared_run_mcp_connection(db, run.id)
         ):
             run.space_visibility = SpaceVisibility.PRIVATE_TO_TRIGGER.value
+            # 涉及个人非公开凭据时剥离出全群共享主线程，避免私密工具返回写入公共检查点
+            isolated_tid = str(uuid4())
+            run.thread_id = isolated_tid
+            run.active_thread_id = isolated_tid
         if artifacts:
-            await save_run_attachments(db, run.id, artifacts, context_ids)
+            await save_run_attachments(db, run.id, artifacts, agent_context_ids)
         spawned_runs.append(run)
 
     await db.commit()
