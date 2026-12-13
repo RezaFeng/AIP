@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
-import re
 from typing import Any, Literal
 
 from loguru import logger
@@ -19,6 +18,7 @@ from app.core.enums.model import ModelDefaultSlot, ModelThinkingMode
 from app.core.enums.space import SpaceAutoRespondMode, SpaceSenderType
 from app.db.session import AsyncSessionLocal
 from app.models.agent import AgentConfig
+from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.models.space import CollabMessage, CollabSpace, CollabSpaceAgent
@@ -37,7 +37,7 @@ AMBIENT_DEFAULT_DEBOUNCE_SECONDS = 1.5
 AMBIENT_DEFAULT_MIN_CONFIDENCE = 0.75
 _ROUTER_TIMEOUT_SECONDS = 12.0
 
-_CHATTER_EXACT: frozenset[str] = frozenset(
+_BACKCHANNEL_EXACT: frozenset[str] = frozenset(
     {
         "收到",
         "好的",
@@ -81,38 +81,7 @@ _CHATTER_EXACT: frozenset[str] = frozenset(
         "nope",
         "是",
         "否",
-        "👍",
-        "👌",
-        "👏",
-        "🙏",
-        "🤝",
     }
-)
-_PUNCT_RE = re.compile(r"[\s\.,!?;:，。！？；：、~～·…\-—_\"'“”‘’()（）\[\]【】]+")
-_TASK_INTENT_HINTS = (
-    "?",
-    "？",
-    "帮",
-    "查",
-    "总结",
-    "汇总",
-    "分析",
-    "写",
-    "生成",
-    "统计",
-    "定时",
-    "提醒",
-    "怎么",
-    "如何",
-    "为什么",
-    "对比",
-    "整理",
-    "排查",
-    "计算",
-    "翻译",
-    "评估",
-    "建议",
-    "报告",
 )
 
 _BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
@@ -152,16 +121,36 @@ def _derive_topic_title(content: str, fallback_name: str) -> str:
     return cleaned[:48]
 
 
-def should_skip_ambient_prefilter(content: str, mention_user_ids: Sequence[int] = ()) -> bool:
-    """0-Token 规则预过滤：跳过寒暄确认短语及纯同事间短沟通，零模型开销。"""
+def should_skip_ambient_prefilter(
+    content: str,
+    mention_user_ids: Sequence[int] = (),
+    *,
+    has_artifacts: bool = False,
+    replied_sender_type: str | None = None,
+    prev_sender_type: str | None = None,
+) -> bool:
+    """基于 IM 协议结构与话轮邻接状态的 0-Token 预过滤（零业务关键词猜测、零字数魔法阈值）。
+
+    1. 显式仅 @ 真人成员（无 @AI）：明确锁定真人受话人，AI 不抢话；
+    2. 带有文件附件：不跳过，交给上下文路由模型结合附件与对话判断；
+    3. 无附件且无任何文字/数字字符（空串、纯标点、纯 Emoji 表情回应）：直接静默；
+    4. 无附件、未引用 AI、且上一条群消息非 AI 发言时，命中纯附和确认短语（收到/好的/+1 等）：静默；
+       若上一条是 AI 发言（如 AI 刚提问确认），短确认词放行交由上下文路由模型判断续接。
+    """
+    if mention_user_ids:
+        return True
     raw = (content or "").strip()
-    if not raw:
+    if has_artifacts:
+        return False
+    if not raw or not any(ch.isalnum() for ch in raw):
         return True
-    normalized = _PUNCT_RE.sub("", raw).lower()
-    if not normalized or normalized in _CHATTER_EXACT:
-        return True
-    if mention_user_ids and len(raw) <= 28 and not any(hint in raw for hint in _TASK_INTENT_HINTS):
-        return True
+    if (
+        replied_sender_type not in (SpaceSenderType.AGENT.value, SpaceSenderType.AUTOMATION.value)
+        and prev_sender_type != SpaceSenderType.AGENT.value
+    ):
+        normalized = "".join(ch.lower() for ch in raw if ch.isalnum() or ch == "+")
+        if normalized in _BACKCHANNEL_EXACT:
+            return True
     return False
 
 
@@ -219,7 +208,7 @@ async def route_space_target_session(
 
     if replied_msg is not None and replied_msg.session_id:
         sess = await get_space_topic_session(db, space.id, replied_msg.session_id)
-        if sess is not None and not sess.archived and sess.agent_id == target_agent_id:
+        if sess is not None and not sess.archived and sess.automation_id is None and sess.agent_id == target_agent_id:
             return sess, True, sess.title
 
     open_sessions = await list_space_topic_sessions(
@@ -378,7 +367,44 @@ async def evaluate_ambient_space_routing(
         return []
 
     mention_user_ids = [int(m["id"]) for m in (trigger_msg.mentions or ()) if isinstance(m, dict) and m.get("type") == "user" and isinstance(m.get("id"), int)]
-    if decision_override is None and should_skip_ambient_prefilter(trigger_msg.content, mention_user_ids):
+    recent_msgs = list(
+        reversed(
+            (
+                await db.scalars(
+                    select(CollabMessage)
+                    .where(
+                        CollabMessage.space_id == space_id,
+                        CollabMessage.seq <= trigger_seq,
+                        CollabMessage.withdrawn_at.is_(None),
+                        CollabMessage.is_deleted == 0,
+                    )
+                    .order_by(CollabMessage.seq.desc())
+                    .limit(12)
+                )
+            ).all()
+        )
+    )
+    prev_sender_type: str | None = recent_msgs[-2].sender_type if len(recent_msgs) >= 2 else None
+    replied_sender_type: str | None = None
+    if trigger_msg.reply_to_seq is not None:
+        replied_in_window = next((m for m in recent_msgs if m.seq == trigger_msg.reply_to_seq), None)
+        if replied_in_window is not None:
+            replied_sender_type = replied_in_window.sender_type
+        else:
+            replied_sender_type = await db.scalar(
+                select(CollabMessage.sender_type).where(
+                    CollabMessage.space_id == space_id,
+                    CollabMessage.seq == trigger_msg.reply_to_seq,
+                    CollabMessage.is_deleted == 0,
+                )
+            )
+    if decision_override is None and should_skip_ambient_prefilter(
+        trigger_msg.content,
+        mention_user_ids,
+        has_artifacts=bool(trigger_msg.artifact_ids),
+        replied_sender_type=replied_sender_type,
+        prev_sender_type=prev_sender_type,
+    ):
         return []
 
     if decision_override is not None:
@@ -389,23 +415,6 @@ async def evaluate_ambient_space_routing(
             return []
         router_model, router_provider = resolved_pair
 
-        recent_msgs = list(
-            reversed(
-                (
-                    await db.scalars(
-                        select(CollabMessage)
-                        .where(
-                            CollabMessage.space_id == space_id,
-                            CollabMessage.seq <= trigger_seq,
-                            CollabMessage.withdrawn_at.is_(None),
-                            CollabMessage.is_deleted == 0,
-                        )
-                        .order_by(CollabMessage.seq.desc())
-                        .limit(12)
-                    )
-                ).all()
-            )
-        )
         specialist_rows = (
             await db.execute(
                 select(CollabSpaceAgent.agent_id, AgentConfig.name, AgentConfig.description)
@@ -433,13 +442,50 @@ async def evaluate_ambient_space_routing(
         for aid, aname, adesc in specialist_rows:
             roster_lines.append(f"- kind=specialist | agent_id={aid} | name={aname} | {(adesc or '').strip()[:120]}")
         session_lines = [f"- session_id={s.id} | agent_id={s.agent_id} | title={s.title}" for s in open_sessions[:8]]
-        history_lines = [f"[#{m.seq}]({m.sender_type}): {(m.content or '').strip()[:300]}" for m in recent_msgs]
+
+        hist_user_ids = sorted({int(m.sender_user_id) for m in recent_msgs if m.sender_user_id is not None})
+        hist_agent_ids = sorted({int(m.sender_agent_id) for m in recent_msgs if m.sender_agent_id is not None})
+        user_name_map = (
+            {
+                int(uid): (nick or uname or f"用户#{uid}").strip()
+                for uid, nick, uname in (await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(hist_user_ids)))).all()
+            }
+            if hist_user_ids
+            else {}
+        )
+        agent_name_map = (
+            {int(aid): aname for aid, aname in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(hist_agent_ids)))).all()}
+            if hist_agent_ids
+            else {}
+        )
+        history_lines: list[str] = []
+        for m in recent_msgs:
+            if m.sender_type == SpaceSenderType.USER.value:
+                speaker = f"user:{user_name_map.get(int(m.sender_user_id), f'用户#{m.sender_user_id}') if m.sender_user_id is not None else '用户'}"
+            elif m.sender_type == SpaceSenderType.AGENT.value:
+                aname = SPACE_ASSISTANT_NAME if m.sender_agent_id is None else agent_name_map.get(int(m.sender_agent_id), f"智能体#{m.sender_agent_id}")
+                speaker = f"agent:{aname}"
+            else:
+                speaker = str(m.sender_type)
+            meta_tags: list[str] = []
+            if m.reply_to_seq is not None:
+                meta_tags.append(f"reply_to=#{m.reply_to_seq}")
+            mentioned_users = [str(item.get("name") or item.get("id")) for item in (m.mentions or ()) if isinstance(item, dict) and item.get("type") == "user"]
+            if mentioned_users:
+                meta_tags.append(f"@真人:{','.join(mentioned_users)}")
+            if m.artifact_ids:
+                meta_tags.append(f"附带文件x{len(m.artifact_ids)}")
+            tag_suffix = f" {' '.join(meta_tags)}" if meta_tags else ""
+            history_lines.append(f"[#{m.seq}]({speaker}{tag_suffix}): {(m.content or '').strip()[:300]}")
+
         custom_hint = f"\n空间自定义路由提示词：\n{space.router_prompt.strip()}" if (space.router_prompt or "").strip() else ""
         space_ctx = f"\n空间背景：{space.context_prompt.strip()[:1000]}" if (space.context_prompt or "").strip() else ""
         instructions = (
-            "你是多人协作空间的智能感知路由器。群成员在未显式 @ 智能体时发言，你需要判断 AI 是否应该主动介入帮忙。\n"
-            "仅当消息包含明确的问题求解、资料分析、总结整理、代码/文档产出或可由入驻专职智能体解决的任务意图时，才返回 should_respond=true；\n"
-            "如果只是真人成员之间的闲聊、确认、情绪表达或无需 AI 参与的沟通，返回 should_respond=false。\n"
+            "你是多人协作空间的智能感知与话轮路由器。群成员在未显式 @ 智能体时发言，请结合近期对话的发言人身份与上下文判断 AI 是否应该介入响应：\n"
+            "1. 若消息提出了问题求解、资料分析、总结整理、方案产出或匹配入驻专职智能体职责的任务，返回 should_respond=true；\n"
+            "2. 若上一轮正是某个智能体提问确认或给出下一步提议，而用户在当前轮做出确认、选择或追问（如“好的”“可以”“按这个来”），"
+            "返回 should_respond=true，并将对应智能体目标设为 session_action='continue' 续接其开放 session_id；\n"
+            "3. 若只是真人同事之间的日常交流、工作同步、确认寒暄或无需 AI 介入的讨论，返回 should_respond=false。\n"
             "confidence 表示介入把握度（0~1），仅高把握时给 >= 0.75。"
             f"{space_ctx}{custom_hint}"
         )

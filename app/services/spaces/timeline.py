@@ -894,6 +894,71 @@ async def post_space_message(
                 )
             )
 
+    # 协议级确定性续接：未显式 @ 任何目标且未 @ 真人同事时，引用回复 AI 消息直接唤醒对应智能体并续接原话题
+    if (
+        not resolved_targets
+        and not valid_mentioned_user_ids
+        and replied_msg is not None
+        and replied_msg.withdrawn_at is None
+        and replied_msg.sender_type in (SpaceSenderType.AGENT.value, SpaceSenderType.AUTOMATION.value)
+    ):
+        if replied_msg.sender_agent_id is None:
+            assistant_model = await resolve_space_assistant_model(db, space)
+            supports_vis = ModelCapability.VISION in effective_capabilities(assistant_model)
+            assistant_ctx_ids = await _filter_and_check_context_files(artifacts, context_ids, supports_vis, artifact_settings)
+            resolved_targets.append(
+                _ResolvedTarget(
+                    agent_id=None,
+                    agent=None,
+                    space_agent=None,
+                    display_name=SPACE_ASSISTANT_NAME,
+                    model=assistant_model,
+                    context_artifact_ids=assistant_ctx_ids,
+                )
+            )
+        else:
+            quoted_aid = int(replied_msg.sender_agent_id)
+            quoted_pair = (
+                await db.execute(
+                    select(CollabSpaceAgent, AgentConfig)
+                    .join(AgentConfig, AgentConfig.id == CollabSpaceAgent.agent_id)
+                    .where(
+                        CollabSpaceAgent.space_id == space_id,
+                        CollabSpaceAgent.agent_id == quoted_aid,
+                        CollabSpaceAgent.removed_at.is_(None),
+                        CollabSpaceAgent.enabled.is_(True),
+                        CollabSpaceAgent.is_deleted == 0,
+                        AgentConfig.is_deleted == 0,
+                        AgentConfig.enabled.is_(True),
+                        AgentConfig.is_system_default.is_(False),
+                    )
+                )
+            ).first()
+            if quoted_pair is not None:
+                sa, ag = quoted_pair
+                delegator_active = await db.scalar(
+                    select(CollabSpaceMember.id).where(
+                        CollabSpaceMember.space_id == space_id,
+                        CollabSpaceMember.user_id == sa.delegated_by_user_id,
+                        CollabSpaceMember.removed_at.is_(None),
+                        CollabSpaceMember.is_deleted == 0,
+                    )
+                )
+                if delegator_active is not None:
+                    model = await resolve_space_specialist_model(db, space, ag)
+                    supports_vis = ModelCapability.VISION in effective_capabilities(model)
+                    agent_ctx_ids = await _filter_and_check_context_files(artifacts, context_ids, supports_vis, artifact_settings)
+                    resolved_targets.append(
+                        _ResolvedTarget(
+                            agent_id=ag.id,
+                            agent=ag,
+                            space_agent=sa,
+                            display_name=ag.name,
+                            model=model,
+                            context_artifact_ids=agent_ctx_ids,
+                        )
+                    )
+
     if body.session_id and len(resolved_targets) > 1:
         raise CustomException(status_code=400, custom_code=10006, detail="显式指定 session_id 时仅支持单目标唤醒")
 
@@ -1030,32 +1095,46 @@ async def post_space_message(
     await drain_space_events(db, redis_enabled=redis_enabled)
 
     # 无显式 @ 智能体且开启智能感知模式：零延迟返回后在后台防抖评估
-    if (
-        not resolved_targets
-        and space.auto_respond_mode == SpaceAutoRespondMode.SMART_ASSIST.value
-        and not should_skip_ambient_prefilter(body.content, valid_mentioned_user_ids)
-    ):
+    if not resolved_targets and space.auto_respond_mode == SpaceAutoRespondMode.SMART_ASSIST.value:
+        prev_sender_type = await db.scalar(
+            select(CollabMessage.sender_type)
+            .where(
+                CollabMessage.space_id == space_id,
+                CollabMessage.seq < msg_seq,
+                CollabMessage.withdrawn_at.is_(None),
+                CollabMessage.is_deleted == 0,
+            )
+            .order_by(CollabMessage.seq.desc())
+            .limit(1)
+        )
+        if not should_skip_ambient_prefilter(
+            body.content,
+            valid_mentioned_user_ids,
+            has_artifacts=bool(artifacts),
+            replied_sender_type=(replied_msg.sender_type if replied_msg is not None else None),
+            prev_sender_type=prev_sender_type,
+        ):
 
-        async def _ambient_dispatch(
-            bg_db: AsyncSession,
-            bg_space: CollabSpace,
-            bg_msg: CollabMessage,
-            decisions: list[AmbientTargetDecision],
-        ) -> list[AgentRun]:
-            return await dispatch_ambient_space_targets(
-                bg_db,
-                bg_space,
-                bg_msg,
-                decisions,
+            async def _ambient_dispatch(
+                bg_db: AsyncSession,
+                bg_space: CollabSpace,
+                bg_msg: CollabMessage,
+                decisions: list[AmbientTargetDecision],
+            ) -> list[AgentRun]:
+                return await dispatch_ambient_space_targets(
+                    bg_db,
+                    bg_space,
+                    bg_msg,
+                    decisions,
+                    redis_enabled=redis_enabled,
+                )
+
+            schedule_ambient_space_routing(
+                space_id,
+                msg_seq,
+                dispatch_fn=_ambient_dispatch,
                 redis_enabled=redis_enabled,
             )
-
-        schedule_ambient_space_routing(
-            space_id,
-            msg_seq,
-            dispatch_fn=_ambient_dispatch,
-            redis_enabled=redis_enabled,
-        )
 
     return SpaceMessageCreateOut(
         message=(await serialize_space_messages(db, [user_msg]))[0],
