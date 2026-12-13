@@ -5,14 +5,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import json
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import Tool
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-
 from app.core.enums.automation import (
     AutomationApprovalPolicy,
     AutomationSessionMode,
@@ -20,8 +20,15 @@ from app.core.enums.automation import (
 )
 from app.core.enums.run import RunCallKind
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.core.settings import AutomationSettings
 from app.models.run import AgentRun
-from app.schemas.automation import AutomationCreateIn, AutomationUpdateIn
+from app.schemas.automation import (
+    AutomationCreateIn,
+    AutomationCreateOut,
+    AutomationOut,
+    AutomationPageOut,
+    AutomationUpdateIn,
+)
 from app.services.automations.service import (
     create_automation,
     delete_automation,
@@ -49,6 +56,76 @@ AUTOMATION_PROMPT_FRAGMENT = (
     "- 所有写操作均会向用户展示确认卡片，经用户确认后才会落库生效；"
     "切勿在对话中索要或编造 Webhook 密钥，创建后引导用户前往自动化详情页查看或轮换一次性密钥。"
 )
+
+
+class SpaceAutomationToolBridge(Protocol):
+    """协作空间对话内自动化工具桥接协议（由 spaces 域单向注册，保持 automations 域零反向依赖）。"""
+
+    async def list_items(
+        self,
+        db: AsyncSession,
+        space_id: str,
+        actor_id: int,
+        search: str | None = None,
+    ) -> AutomationPageOut: ...
+
+    async def create_item(
+        self,
+        db: AsyncSession,
+        space_id: str,
+        body: AutomationCreateIn,
+        actor_id: int,
+        settings: AutomationSettings,
+        generate_secret_now: bool = True,
+    ) -> AutomationCreateOut: ...
+
+    async def update_item(
+        self,
+        db: AsyncSession,
+        space_id: str,
+        automation_id: str,
+        body: AutomationUpdateIn,
+        actor_id: int,
+        settings: AutomationSettings,
+    ) -> AutomationOut: ...
+
+    async def toggle_item(
+        self,
+        db: AsyncSession,
+        space_id: str,
+        automation_id: str,
+        action: Literal["pause", "resume"],
+        actor_id: int,
+    ) -> AutomationOut: ...
+
+    async def delete_item(
+        self,
+        db: AsyncSession,
+        space_id: str,
+        automation_id: str,
+        actor_id: int,
+        redis_enabled: bool = False,
+    ) -> None: ...
+
+
+_SPACE_AUTOMATION_TOOL_BRIDGE: SpaceAutomationToolBridge | None = None
+
+
+def register_space_automation_tool_bridge(bridge: SpaceAutomationToolBridge | None) -> None:
+    """由 spaces 域注册协作空间自动化工具桥接器。"""
+    global _SPACE_AUTOMATION_TOOL_BRIDGE
+    _SPACE_AUTOMATION_TOOL_BRIDGE = bridge
+
+
+def _require_space_bridge() -> SpaceAutomationToolBridge:
+    if _SPACE_AUTOMATION_TOOL_BRIDGE is None:
+        raise ModelRetry("协作空间自动化服务尚未初始化，暂不可用")
+    return _SPACE_AUTOMATION_TOOL_BRIDGE
+
+
+def _space_detail_path(space_id: str) -> str:
+    return f"/spaces/{space_id}?panel=automations"
+
 
 LIST_AUTOMATIONS_ENTRY = ToolCatalogEntry(
     model_name="list_automations",
@@ -133,21 +210,48 @@ def _make_list_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
         search: str | None = args["search"]
         current_project_only: bool = bool(args["current_project_only"])
-        async with ctx.sessions() as db:
-            project_id: str | None = None
-            if current_project_only:
+        try:
+            async with ctx.sessions() as db:
                 current_run = await db.get(AgentRun, ctx.run_id)
-                if current_run is None or current_run.project_id is None:
-                    return _dump({"total": 0, "items": []})
-                project_id = current_run.project_id
-            page = await list_automations(
-                db,
-                ctx.owner_id,
-                project_id=project_id,
-                search=search,
-                page=1,
-                page_size=50,
-            )
+                if current_run is not None and current_run.space_id is not None:
+                    space_id = current_run.space_id
+                    actor_id = int(current_run.triggered_by_user_id or ctx.owner_id)
+                    page = await _require_space_bridge().list_items(db, space_id, actor_id, search)
+                    detail_path = _space_detail_path(space_id)
+                    return _dump(
+                        {
+                            "total": page.total,
+                            "items": [
+                                {
+                                    "id": item.id,
+                                    "name": item.name,
+                                    "space_id": space_id,
+                                    "state": item.state.value,
+                                    "trigger_type": item.trigger_type.value,
+                                    "schedule_summary": item.schedule_summary,
+                                    "next_run_at": item.next_run_at.isoformat() if item.next_run_at else None,
+                                    "agent_name": item.agent_name,
+                                    "detail_path": detail_path,
+                                }
+                                for item in page.items
+                            ],
+                        }
+                    )
+                project_id: str | None = None
+                if current_project_only:
+                    if current_run is None or current_run.project_id is None:
+                        return _dump({"total": 0, "items": []})
+                    project_id = current_run.project_id
+                page = await list_automations(
+                    db,
+                    ctx.owner_id,
+                    project_id=project_id,
+                    search=search,
+                    page=1,
+                    page_size=50,
+                )
+        except CustomException as exc:
+            raise ModelRetry(str(exc.detail)) from None
         return _dump(
             {
                 "total": page.total,
@@ -190,40 +294,64 @@ def _make_create_tool(context: ToolContext) -> Tool[Any]:
         description: str | None = args["description"]
         project_id: str | None = args["project_id"]
         use_default_workspace: bool = bool(args["use_default_workspace"])
+        space_id: str | None = None
         try:
             async with ctx.sessions() as db:
                 current_run = await db.get(AgentRun, ctx.run_id)
-                source_session_id = current_run.session_id if current_run is not None else None
-                resolved_project_id: str | None = None
-                if not use_default_workspace:
-                    resolved_project_id = (
-                        project_id
-                        if project_id is not None
-                        else (current_run.project_id if current_run is not None else None)
+                if current_run is not None and current_run.space_id is not None:
+                    space_id = current_run.space_id
+                    actor_id = int(current_run.triggered_by_user_id or ctx.owner_id)
+                    resolved_agent_id = agent_id if agent_id is not None else current_run.agent_id
+                    body = AutomationCreateIn(
+                        name=name,
+                        description=description,
+                        prompt=prompt,
+                        agent_id=resolved_agent_id,
+                        trigger_type=AutomationTriggerType(trigger_type),
+                        trigger_config=trigger_config,
+                        timezone=timezone,
+                        session_mode=AutomationSessionMode(session_mode),
+                        approval_policy=AutomationApprovalPolicy.WAIT_APPROVAL,
+                        source_session_id=None,
+                        project_id=None,
                     )
-                body = AutomationCreateIn(
-                    name=name,
-                    description=description,
-                    prompt=prompt,
-                    agent_id=agent_id,
-                    trigger_type=AutomationTriggerType(trigger_type),
-                    trigger_config=trigger_config,
-                    timezone=timezone,
-                    session_mode=AutomationSessionMode(session_mode),
-                    approval_policy=AutomationApprovalPolicy.WAIT_APPROVAL,
-                    source_session_id=source_session_id,
-                    project_id=resolved_project_id,
-                )
-                # 安全红线：对话内创建的 Webhook 自动化不在 LLM 上下文中生成或回传明文密钥
-                created = await create_automation(
-                    db,
-                    body,
-                    ctx.owner_id,
-                    settings=ctx.settings.automation,
-                    generate_secret_now=(trigger_type != "webhook"),
-                )
+                    created = await _require_space_bridge().create_item(
+                        db,
+                        space_id,
+                        body,
+                        actor_id,
+                        ctx.settings.automation,
+                        trigger_type != "webhook",
+                    )
+                else:
+                    source_session_id = current_run.session_id if current_run is not None else None
+                    resolved_project_id: str | None = None
+                    if not use_default_workspace:
+                        resolved_project_id = project_id if project_id is not None else (current_run.project_id if current_run is not None else None)
+                    body = AutomationCreateIn(
+                        name=name,
+                        description=description,
+                        prompt=prompt,
+                        agent_id=agent_id,
+                        trigger_type=AutomationTriggerType(trigger_type),
+                        trigger_config=trigger_config,
+                        timezone=timezone,
+                        session_mode=AutomationSessionMode(session_mode),
+                        approval_policy=AutomationApprovalPolicy.WAIT_APPROVAL,
+                        source_session_id=source_session_id,
+                        project_id=resolved_project_id,
+                    )
+                    # 安全红线：对话内创建的 Webhook 自动化不在 LLM 上下文中生成或回传明文密钥
+                    created = await create_automation(
+                        db,
+                        body,
+                        ctx.owner_id,
+                        settings=ctx.settings.automation,
+                        generate_secret_now=(trigger_type != "webhook"),
+                    )
         except CustomException as exc:
             raise ModelRetry(str(exc.detail)) from None
+        detail_path = _space_detail_path(space_id) if space_id is not None else f"/automations/{created.id}"
         payload: dict[str, Any] = {
             "id": created.id,
             "name": created.name,
@@ -231,12 +359,10 @@ def _make_create_tool(context: ToolContext) -> Tool[Any]:
             "trigger_type": created.trigger_type.value,
             "schedule_summary": created.schedule_summary,
             "next_run_at": created.next_run_at.isoformat() if created.next_run_at else None,
-            "detail_path": f"/automations/{created.id}",
+            "detail_path": detail_path,
         }
         if created.trigger_type == AutomationTriggerType.WEBHOOK:
-            payload["webhook_notice"] = (
-                f"Webhook 自动化已创建。出于安全原因，回调密钥不会出现在对话中，请前往 /automations/{created.id} 生成并复制一次性密钥。"
-            )
+            payload["webhook_notice"] = f"Webhook 自动化已创建。出于安全原因，回调密钥不会出现在对话中，请前往 {detail_path} 生成并复制一次性密钥。"
         return _dump(payload)
 
     return make_native_tool(
@@ -257,8 +383,10 @@ def _make_update_tool(context: ToolContext) -> Tool[Any]:
         trigger_config: dict[str, Any] | None = args["trigger_config"]
         timezone: str | None = args["timezone"]
         session_mode: Literal["fresh", "reuse"] | None = args["session_mode"]
+        space_id: str | None = None
         try:
             async with ctx.sessions() as db:
+                current_run = await db.get(AgentRun, ctx.run_id)
                 raw_updates: dict[str, Any] = {}
                 if name is not None:
                     raw_updates["name"] = name
@@ -272,15 +400,29 @@ def _make_update_tool(context: ToolContext) -> Tool[Any]:
                     raw_updates["timezone"] = timezone
                 if session_mode is not None:
                     raw_updates["session_mode"] = AutomationSessionMode(session_mode)
-                updated = await update_automation(
-                    db,
-                    automation_id,
-                    AutomationUpdateIn(**raw_updates),
-                    ctx.owner_id,
-                    settings=ctx.settings.automation,
-                )
+                body = AutomationUpdateIn(**raw_updates)
+                if current_run is not None and current_run.space_id is not None:
+                    space_id = current_run.space_id
+                    actor_id = int(current_run.triggered_by_user_id or ctx.owner_id)
+                    updated = await _require_space_bridge().update_item(
+                        db,
+                        space_id,
+                        automation_id,
+                        body,
+                        actor_id,
+                        ctx.settings.automation,
+                    )
+                else:
+                    updated = await update_automation(
+                        db,
+                        automation_id,
+                        body,
+                        ctx.owner_id,
+                        settings=ctx.settings.automation,
+                    )
         except CustomException as exc:
             raise ModelRetry(str(exc.detail)) from None
+        detail_path = _space_detail_path(space_id) if space_id is not None else f"/automations/{updated.id}"
         return _dump(
             {
                 "id": updated.id,
@@ -288,7 +430,7 @@ def _make_update_tool(context: ToolContext) -> Tool[Any]:
                 "state": updated.state.value,
                 "schedule_summary": updated.schedule_summary,
                 "next_run_at": updated.next_run_at.isoformat() if updated.next_run_at else None,
-                "detail_path": f"/automations/{updated.id}",
+                "detail_path": detail_path,
             }
         )
 
@@ -305,21 +447,34 @@ def _make_toggle_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
         automation_id: str = args["automation_id"]
         action: Literal["pause", "resume"] = args["action"]
+        space_id: str | None = None
         try:
             async with ctx.sessions() as db:
-                if action == "pause":
+                current_run = await db.get(AgentRun, ctx.run_id)
+                if current_run is not None and current_run.space_id is not None:
+                    space_id = current_run.space_id
+                    actor_id = int(current_run.triggered_by_user_id or ctx.owner_id)
+                    updated = await _require_space_bridge().toggle_item(
+                        db,
+                        space_id,
+                        automation_id,
+                        action,
+                        actor_id,
+                    )
+                elif action == "pause":
                     updated = await pause_automation(db, automation_id, ctx.owner_id)
                 else:
                     updated = await resume_automation(db, automation_id, ctx.owner_id)
         except CustomException as exc:
             raise ModelRetry(str(exc.detail)) from None
+        detail_path = _space_detail_path(space_id) if space_id is not None else f"/automations/{updated.id}"
         return _dump(
             {
                 "id": updated.id,
                 "name": updated.name,
                 "state": updated.state.value,
                 "next_run_at": updated.next_run_at.isoformat() if updated.next_run_at else None,
-                "detail_path": f"/automations/{updated.id}",
+                "detail_path": detail_path,
             }
         )
 
@@ -335,17 +490,33 @@ def _make_toggle_tool(context: ToolContext) -> Tool[Any]:
 def _make_delete_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
         automation_id: str = args["automation_id"]
+        space_id: str | None = None
         try:
             async with ctx.sessions() as db:
-                await delete_automation(
-                    db,
-                    automation_id,
-                    ctx.owner_id,
-                    redis_enabled=ctx.settings.run.redis_enabled,
-                )
+                current_run = await db.get(AgentRun, ctx.run_id)
+                if current_run is not None and current_run.space_id is not None:
+                    space_id = current_run.space_id
+                    actor_id = int(current_run.triggered_by_user_id or ctx.owner_id)
+                    await _require_space_bridge().delete_item(
+                        db,
+                        space_id,
+                        automation_id,
+                        actor_id,
+                        ctx.settings.run.redis_enabled,
+                    )
+                else:
+                    await delete_automation(
+                        db,
+                        automation_id,
+                        ctx.owner_id,
+                        redis_enabled=ctx.settings.run.redis_enabled,
+                    )
         except CustomException as exc:
             raise ModelRetry(str(exc.detail)) from None
-        return _dump({"deleted": True, "automation_id": automation_id})
+        payload: dict[str, Any] = {"deleted": True, "automation_id": automation_id}
+        if space_id is not None:
+            payload["detail_path"] = _space_detail_path(space_id)
+        return _dump(payload)
 
     return make_native_tool(
         name=DELETE_AUTOMATION_ENTRY.model_name,

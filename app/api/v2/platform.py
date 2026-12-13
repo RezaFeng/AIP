@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""平台运维域路由：运行限额、内置能力目录、审计日志与系统默认智能体。"""
+"""平台运维域路由：运行限额、内置能力目录、审计日志与用户个人专属默认主控智能体。"""
 
 from datetime import datetime
 
@@ -59,7 +59,7 @@ async def get_audit_events(
     return await list_audit_events(db, action=action, actor_id=actor_id, since=since, until=until, cursor=cursor, limit=limit)
 
 
-@router.get("/default-agent", response_model=DefaultAgentSummaryOut, summary="查看系统默认助手配置")
+@router.get("/default-agent", response_model=DefaultAgentSummaryOut, summary="查看个人默认助手配置")
 async def get_default_agent(
     response: Response,
     actor: Admin = Depends(get_current_user),

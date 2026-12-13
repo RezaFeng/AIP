@@ -16,7 +16,7 @@ from app.models.session import AgentSession
 from app.schemas.agent_session import SessionRunCreateIn
 from app.services.agents.service import (
     can_invoke_agent,
-    ensure_system_default_agent,
+    ensure_user_default_agent,
     normalize_delegation_card,
     render_agent_prompt,
 )
@@ -59,11 +59,7 @@ async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body:
     message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
     saved_references = (
         (
-            await db.scalars(
-                select(AgentMessageAttachment)
-                .where(AgentMessageAttachment.message_id == message.id)
-                .order_by(AgentMessageAttachment.position)
-            )
+            await db.scalars(select(AgentMessageAttachment).where(AgentMessageAttachment.message_id == message.id).order_by(AgentMessageAttachment.position))
         ).all()
         if message is not None
         else []
@@ -173,7 +169,7 @@ async def create_session_run(
     if agent is None or agent.is_deleted != 0:
         if require_explicit_agent and session.agent_id is not None:
             raise CustomException(status_code=404, custom_code=10002, detail="绑定的智能体已删除")
-        agent = await ensure_system_default_agent(db, fallback_owner_id=owner_id)
+        agent = await ensure_user_default_agent(db, owner_id)
     elif not await can_invoke_agent(db, agent.id, owner_id):
         if agent.owner_id == owner_id and not agent.enabled:
             raise CustomException(status_code=409, custom_code=10005, detail="智能体不可用")
@@ -291,9 +287,7 @@ async def create_session_run(
         run = await create_run(db, owner_id, **options, run_settings=active_run)
         run.ag_ui_run_id = protocol_run_id
         if protocol_user_message_id is not None:
-            user_message = await db.scalar(
-                select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER)
-            )
+            user_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
             if user_message is not None:
                 user_message.ag_ui_message_id = protocol_user_message_id
         await snapshot_run_skills(db, run.id, agent.id, owner_id, extra_skill_ids=body.skill_ids)
@@ -318,9 +312,7 @@ async def create_session_run(
         if existing is not None:
             await db.refresh(actor)
             return existing
-        current_version = await db.scalar(
-            select(AgentSession.version).where(AgentSession.id == session_id, AgentSession.owner_id == owner_id)
-        )
+        current_version = await db.scalar(select(AgentSession.version).where(AgentSession.id == session_id, AgentSession.owner_id == owner_id))
         reason = (
             SessionModelReason.VERSION
             if body.expected_session_version is not None and current_version != body.expected_session_version

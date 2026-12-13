@@ -53,6 +53,8 @@ class AutomationWebhookConfigOut(BaseModel):
 class AutomationCreateIn(BaseModel):
     """创建自动化规则请求体。"""
 
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(min_length=1, max_length=128, description="自动化名称", examples=["每日竞品简报"])
     description: str | None = Field(default=None, max_length=512, description="自动化补充说明", examples=["每天上午汇总行业动态并生成报告"])
     prompt: str = Field(
@@ -92,6 +94,8 @@ class AutomationCreateIn(BaseModel):
 
 class AutomationUpdateIn(BaseModel):
     """局部更新自动化规则请求体。"""
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, min_length=1, max_length=128, description="自动化名称", examples=["工作日早报"])
     description: str | None = Field(default=None, max_length=512, description="自动化补充说明", examples=["工作日 9 点汇总"])
