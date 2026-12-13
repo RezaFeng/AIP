@@ -55,6 +55,8 @@
   --nw-scrollbar-hover: #b8c4d4;
   --nw-primary-subtle: #eaf1ff;
   --nw-primary-border: #b9cdf7;
+  --nw-bubble-peer-bg: #eef2f7;
+  --nw-bubble-peer-border: #dce4f0;
   --nw-text-tertiary: #65758c;
   --nw-composer-shadow: 0 4px 18px rgb(25 42 66 / 0.05);
   --nw-composer-focus-shadow: 0 0 0 3px rgb(34 100 229 / 0.08), 0 6px 22px rgb(25 42 66 / 0.07);

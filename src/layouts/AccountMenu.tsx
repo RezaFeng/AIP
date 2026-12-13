@@ -1,4 +1,4 @@
-import { LogOut, Repeat } from 'lucide-react';
+import { Bell, BellOff, LogOut, Repeat } from 'lucide-react';
 import { useNavigate } from 'react-router';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import {
@@ -9,6 +9,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from '@/components/ui/sidebar';
 import { displayName, useCurrentUser, useSignOut } from '@/features/auth/useCurrentUser';
+import { useDesktopNotifyControl } from './DesktopNotifyControl';
 
 export interface ShellSwitch {
   label: string;
@@ -25,6 +26,7 @@ export function AccountMenu({ switchTo }: Props) {
   const navigate = useNavigate();
   const signOut = useSignOut();
   const { data: user } = useCurrentUser();
+  const desktopNotify = useDesktopNotifyControl();
   if (!user) return null;
 
   const name = displayName(user);
@@ -44,7 +46,15 @@ export function AccountMenu({ switchTo }: Props) {
               <span className="truncate text-xs text-muted-foreground">{roleLabel[user.role]}</span>
             </span>
           </DropdownMenuTrigger>
-          <DropdownMenuContent side="top" align="start" sideOffset={8} className="min-w-40">
+          <DropdownMenuContent side="top" align="start" sideOffset={8} className="min-w-44">
+            <DropdownMenuItem onClick={() => void desktopNotify.toggle()}>
+              {desktopNotify.isActive ? (
+                <BellOff className="size-4" />
+              ) : (
+                <Bell className="size-4" />
+              )}
+              {desktopNotify.menuLabel}
+            </DropdownMenuItem>
             {switchTo && (
               <DropdownMenuItem onClick={() => navigate(switchTo.path)}>
                 <Repeat className="size-4" />

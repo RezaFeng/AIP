@@ -21,6 +21,7 @@ import type {
   SpaceAutomation,
   SpaceFile,
   SpaceMember,
+  SpaceMention,
   SpaceMessage,
   SpaceRole,
   SpaceRunSummary,
@@ -123,7 +124,82 @@ function resolveFileRefs(
   return refs;
 }
 
-/** 当前用户发出的群聊气泡（右对齐，带 @AI员工 徽标、附件、复制与撤回）。 */
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** 渲染群聊消息正文并按结构化 mentions 内联高亮 `@用户` 与 `@AI员工`（命中本人时额外突出）。 */
+function SpaceMentionText({
+  content,
+  mentions,
+  currentUserId,
+  inverted = false,
+}: {
+  content: string;
+  mentions?: SpaceMention[] | null;
+  currentUserId?: number;
+  inverted?: boolean;
+}) {
+  if (!content) return null;
+  const list = (mentions ?? []).filter((m) => m.name.trim().length > 0);
+  if (list.length === 0) return <>{content}</>;
+
+  const byToken = new Map<string, SpaceMention>();
+  const sorted = [...list].sort((a, b) => b.name.length - a.name.length);
+  for (const item of sorted) {
+    const token = `@${item.name}`;
+    if (!byToken.has(token)) byToken.set(token, item);
+  }
+  const tokens = [...byToken.keys()];
+  if (tokens.length === 0) return <>{content}</>;
+
+  const pattern = new RegExp(`(${tokens.map(escapeRegExp).join('|')})`, 'g');
+  const parts = content.split(pattern);
+
+  return (
+    <>
+      {parts.map((part, idx) => {
+        const mention = byToken.get(part);
+        if (!mention) return part ? <span key={idx}>{part}</span> : null;
+        if (inverted) {
+          return (
+            <span
+              key={idx}
+              data-space-mention={mention.type}
+              className="mx-0.5 inline rounded-sm bg-primary-foreground/20 px-1 py-0.5 font-semibold text-primary-foreground"
+            >
+              {part}
+            </span>
+          );
+        }
+        const isMe =
+          mention.type === 'user' && currentUserId !== undefined && mention.id === currentUserId;
+        if (isMe) {
+          return (
+            <span
+              key={idx}
+              data-space-mention="me"
+              className="mx-0.5 inline rounded-sm bg-primary px-1.5 py-0.5 font-semibold text-primary-foreground"
+            >
+              {part}
+            </span>
+          );
+        }
+        return (
+          <span
+            key={idx}
+            data-space-mention={mention.type}
+            className="mx-0.5 inline rounded-sm bg-[var(--nw-primary-subtle)] px-1 py-0.5 font-medium text-[var(--nw-type-accent)]"
+          >
+            {part}
+          </span>
+        );
+      })}
+    </>
+  );
+}
+
+/** 当前用户发出的群聊气泡（右对齐主蓝底白字，自适应内容宽度，内联高亮 @用户 与 @AI员工）。 */
 export const SpaceUserMessage = memo(function SpaceUserMessage() {
   const msg = useAuiState((s) => s.message.metadata.custom?.spaceMsg as SpaceMessage | undefined);
   const actions = useContext(SpaceMessageActionsContext);
@@ -144,6 +220,9 @@ export const SpaceUserMessage = memo(function SpaceUserMessage() {
     msg.reply_to_seq !== null && msg.reply_to_seq !== undefined
       ? actions.messagesBySeq.get(msg.reply_to_seq)
       : undefined;
+  const fallbackMentions = (msg.mentions ?? []).filter(
+    (m) => m.name.trim() && !msg.content.includes(`@${m.name}`),
+  );
 
   return (
     <MessagePrimitive.Root
@@ -161,17 +240,15 @@ export const SpaceUserMessage = memo(function SpaceUserMessage() {
             回复 {replied.sender_name}
           </button>
         )}
-        {(msg.mentions ?? [])
-          .filter((m) => m.type === 'agent')
-          .map((agent) => (
-            <Badge
-              key={`agent-${agent.id}`}
-              variant="outline"
-              className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
-            >
-              @{agent.name}
-            </Badge>
-          ))}
+        {fallbackMentions.map((item) => (
+          <Badge
+            key={`${item.type}-${item.id}`}
+            variant="outline"
+            className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+          >
+            @{item.name}
+          </Badge>
+        ))}
         <span className="text-xs text-[var(--nw-text-tertiary)]">
           我 · {formatTime(msg.created_at)}
         </span>
@@ -183,9 +260,19 @@ export const SpaceUserMessage = memo(function SpaceUserMessage() {
         </div>
       )}
 
-      <div className="max-w-[85%] rounded-2xl rounded-br-xs bg-[var(--nw-primary-subtle)] px-4 py-2.5 text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground">
-        <MessagePrimitive.Parts />
-      </div>
+      {msg.content && (
+        <div
+          data-space-bubble="self"
+          className="w-fit max-w-[85%] rounded-2xl rounded-br-xs bg-primary px-4 py-2.5 text-sm leading-relaxed break-words whitespace-pre-wrap text-primary-foreground shadow-xs"
+        >
+          <SpaceMentionText
+            content={msg.content}
+            mentions={msg.mentions}
+            currentUserId={actions.currentUserId}
+            inverted
+          />
+        </div>
+      )}
 
       <div className="flex min-h-6 items-center gap-1 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
         <CopyActionButton text={msg.content} />
@@ -352,12 +439,16 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
       msg.sender_user_id !== null && msg.sender_user_id !== undefined
         ? actions.membersByUserId.get(msg.sender_user_id)
         : undefined;
+    const replied =
+      msg.reply_to_seq !== null && msg.reply_to_seq !== undefined
+        ? actions.messagesBySeq.get(msg.reply_to_seq)
+        : undefined;
     return (
       <MessagePrimitive.Root
         data-space-seq={msg.seq}
-        className="group flex scroll-mt-6 flex-col gap-1.5"
+        className="group flex scroll-mt-6 flex-col items-start gap-1.5"
       >
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Avatar size="sm">
             <AvatarFallback className="bg-[var(--nw-avatar-bg)] text-[11px] font-semibold text-[var(--nw-type-accent)]">
               {msg.sender_name.slice(0, 1)}
@@ -369,17 +460,45 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
               {ROLE_LABELS[member.role]}
             </Badge>
           )}
+          {replied && (
+            <button
+              type="button"
+              onClick={() => actions.onLocateMessage(replied.seq)}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
+            >
+              <Reply className="size-3" />
+              回复 {replied.sender_name}
+            </button>
+          )}
           <time className="text-xs text-[var(--nw-text-tertiary)]">
             {formatTime(msg.created_at)}
           </time>
         </div>
 
-        <div className="flex max-w-[85%] flex-col gap-2 rounded-2xl rounded-tl-xs border border-border bg-[var(--nw-surface-muted)] px-3.5 py-2.5">
-          <div className="text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground">
-            <MessagePrimitive.Parts />
+        {files.length > 0 && (
+          <div className="max-w-[85%]">
+            <FileChips files={files} />
           </div>
-          {files.length > 0 && <FileChips files={files} />}
-        </div>
+        )}
+
+        {msg.content && (
+          <div
+            data-space-bubble="peer"
+            className="w-fit max-w-[85%] rounded-2xl rounded-tl-xs border border-[var(--nw-bubble-peer-border)] bg-[var(--nw-bubble-peer-bg)] px-3.5 py-2.5 text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground"
+          >
+            <SpaceMentionText
+              content={msg.content}
+              mentions={msg.mentions}
+              currentUserId={actions.currentUserId}
+            />
+          </div>
+        )}
+
+        {msg.content && (
+          <div className="flex min-h-6 items-center gap-1 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+            <CopyActionButton text={msg.content} />
+          </div>
+        )}
       </MessagePrimitive.Root>
     );
   }

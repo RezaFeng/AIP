@@ -21,6 +21,9 @@ interface UiState {
   /** 对话中每次调用连接器工具前都要求确认（只会收紧连接器的审批设置）。 */
   confirmTools: boolean;
   toggleConfirmTools: () => void;
+  /** 是否在浏览器后台/失焦时发送系统级桌面消息弹窗（Windows / macOS / Linux）。 */
+  desktopNotificationsEnabled: boolean;
+  setDesktopNotificationsEnabled: (enabled: boolean) => void;
 }
 
 export const useUiStore = create<UiState>()(
@@ -39,6 +42,8 @@ export const useUiStore = create<UiState>()(
         set((s) => ({ reasoningStrength: { ...s.reasoningStrength, [agentId]: strength } })),
       confirmTools: false,
       toggleConfirmTools: () => set((s) => ({ confirmTools: !s.confirmTools })),
+      desktopNotificationsEnabled: true,
+      setDesktopNotificationsEnabled: (enabled) => set({ desktopNotificationsEnabled: enabled }),
     }),
     {
       name: 'nashu.ui',

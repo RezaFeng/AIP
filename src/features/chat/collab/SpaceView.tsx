@@ -14,7 +14,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { useParams } from 'react-router';
+import { useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
 import type { Agent } from '@/api/agents';
 import { terminalStates, type FileRef } from '@/api/chat';
@@ -31,6 +31,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
+import { notifyGlobalMessage } from '@/utils/desktopNotify';
 import { ChatActionsContext, type ChatActions } from '../chatContext';
 import { ComposerStartControls } from '../Composer';
 import { downloadFile } from '../download';
@@ -324,6 +325,7 @@ export function SpaceView() {
 }
 
 function SpaceConversation({ spaceId }: { spaceId: string }) {
+  const navigate = useNavigate();
   const cache = useSpaceCache();
   const isDesktop = useMinWidth(breakpoints.desktop);
   const isTablet = useMinWidth(breakpoints.tablet);
@@ -332,6 +334,10 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const workspaceWidthRef = useRef(workspaceWidth);
   const viewportRef = useRef<HTMLDivElement>(null);
   const lastMarkedSeqRef = useRef(0);
+  const prevNotifiedSeqRef = useRef<number | null>(null);
+  const [tabVisible, setTabVisible] = useState(
+    () => typeof document === 'undefined' || document.visibilityState === 'visible',
+  );
   const tabs = useSpaceWorkspaceTabs();
 
   const { data: currentUser } = useCurrentUser();
@@ -478,16 +484,53 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
 
   useEffect(() => () => stopSpaceLiveRuns(spaceId), [spaceId]);
 
-  // 自动上报当前用户已读游标
+  useEffect(() => {
+    const onVisibilityChange = () => setTabVisible(document.visibilityState === 'visible');
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
+  // 自动上报当前用户已读游标（仅页面可见时标已读，切回标签页时自动补标）
   useEffect(() => {
     const maxSeq = spaceMessages.reduce((acc, m) => Math.max(acc, m.seq), 0);
-    if (!space || maxSeq === 0) return;
+    if (!space || !tabVisible || maxSeq === 0) return;
     if (maxSeq <= lastMarkedSeqRef.current && (space.unread_count ?? 0) === 0) return;
     lastMarkedSeqRef.current = maxSeq;
     void spaceApi.markRead(space.id, maxSeq).then(() => {
       void cache.refreshList();
     });
-  }, [cache, space, spaceMessages]);
+  }, [cache, space, spaceMessages, tabVisible]);
+
+  // 当前群处于后台/失焦时收到他人或 AI 新消息，立即通过 SSE 触发原生系统桌面提醒
+  useEffect(() => {
+    const maxSeq = spaceMessages.reduce((acc, m) => Math.max(acc, m.seq), 0);
+    if (prevNotifiedSeqRef.current === null) {
+      if (messagesQuery.isFetched) prevNotifiedSeqRef.current = maxSeq;
+      return;
+    }
+    const prevSeq = prevNotifiedSeqRef.current;
+    if (maxSeq <= prevSeq) return;
+    prevNotifiedSeqRef.current = maxSeq;
+
+    if (!space) return;
+    if (document.visibilityState === 'visible' && document.hasFocus()) return;
+
+    const incoming = spaceMessages.filter(
+      (m) => m.seq > prevSeq && !m.withdrawn && m.sender_user_id !== currentUser?.id,
+    );
+    const latest = incoming.at(-1);
+    if (!latest) return;
+
+    const mentionedMe = (latest.mentions ?? []).some(
+      (m) => m.type === 'user' && currentUser?.id !== undefined && m.id === currentUser.id,
+    );
+    notifyGlobalMessage({
+      title: mentionedMe ? `${space.title}（有人 @ 了你）` : space.title,
+      body: `${latest.sender_name}: ${latest.content || '发来一条消息'}`,
+      tag: `space-msg:${space.id}:${latest.seq}`,
+      onClick: () => void navigate(`/chat/spaces/${space.id}`),
+    });
+  }, [currentUser?.id, messagesQuery.isFetched, navigate, space, spaceMessages]);
 
   const mentionEmployees = useMemo<Agent[]>(
     () =>
