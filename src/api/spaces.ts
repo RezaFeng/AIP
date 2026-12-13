@@ -16,28 +16,58 @@ import type { components } from './schema.generated';
 import { parseSseStream } from './sse';
 
 export type Space = components['schemas']['SpaceOut'];
-export type SpaceCreateInput = components['schemas']['SpaceCreateIn'];
+/** 兼容未迁至 y-point fdbca818 Collab Space v2 契约的既有群聊前端类型（后续迁移时清理）。 */
+export type SpaceCredentialMode = 'trigger_user' | 'shared_delegated';
+export type SpaceVisibility = 'space_public' | 'private_to_trigger';
+export type SpaceCreateInput = Omit<
+  components['schemas']['SpaceCreateIn'],
+  'auto_respond_mode' | 'router_prompt'
+> &
+  Partial<Pick<components['schemas']['SpaceCreateIn'], 'auto_respond_mode' | 'router_prompt'>> & {
+    agents?: SpaceAgentAttachInput[];
+  };
 export type SpaceUpdateInput = components['schemas']['SpaceUpdateIn'];
 export type SpaceRole = components['schemas']['SpaceMemberRole'];
-export type SpaceCredentialMode = components['schemas']['SpaceCredentialMode'];
 export type SpaceAccessTier = components['schemas']['SpaceAgentAccessTier'];
 export type SpaceApprovalPolicy = components['schemas']['SpaceApprovalPolicy'];
 export type SpaceAutomationManagePolicy = components['schemas']['SpaceAutomationManagePolicy'];
-export type SpaceVisibility = components['schemas']['SpaceVisibility'];
 export type SpaceFileSourceType = components['schemas']['SpaceFileSource'];
 export type SpaceMember = components['schemas']['SpaceMemberOut'];
 export type SpaceMemberAddInput = components['schemas']['SpaceMemberAddIn'];
-export type SpaceAgent = components['schemas']['SpaceAgentOut'];
-export type SpaceAgentAttachInput = components['schemas']['SpaceAgentAttachIn'];
-export type SpaceAgentUpdateInput = components['schemas']['SpaceAgentUpdateIn'];
+export type SpaceAgent = Omit<components['schemas']['SpaceAgentOut'], 'agent_id'> & {
+  agent_id: number;
+  is_space_leader?: boolean;
+  credential_mode?: SpaceCredentialMode;
+  primary_thread_id?: string | null;
+};
+export type SpaceAgentAttachInput = components['schemas']['SpaceAgentAttachIn'] & {
+  credential_mode?: SpaceCredentialMode;
+};
+export type SpaceAgentUpdateInput = components['schemas']['SpaceAgentUpdateIn'] & {
+  credential_mode?: SpaceCredentialMode | null;
+};
 export type SpaceAgentThreadReset = components['schemas']['SpaceAgentThreadResetOut'];
 export type SpaceMention = components['schemas']['SpaceMentionItemOut'];
-export type SpaceMessage = components['schemas']['SpaceMessageOut'];
-export type SpaceMessageCreateInput = components['schemas']['SpaceMessageCreateIn'];
+export type SpaceMessage = components['schemas']['SpaceMessageOut'] & {
+  visibility?: SpaceVisibility;
+  visible_to_user_id?: number | null;
+};
+export type SpaceMessageCreateInput = Omit<
+  components['schemas']['SpaceMessageCreateIn'],
+  'mention_space_assistant'
+> & {
+  mention_space_assistant?: boolean;
+};
 export type SpaceMessageCreateResult = components['schemas']['SpaceMessageCreateOut'];
 export type SpaceMessagesPage = components['schemas']['SpaceMessagesPageOut'];
-export type SpaceRunSummary = components['schemas']['SpaceRunSummaryOut'];
-export type SpaceFile = components['schemas']['SpaceFileOut'];
+export type SpaceRunSummary = components['schemas']['SpaceRunSummaryOut'] & {
+  is_space_leader?: boolean;
+  visibility?: SpaceVisibility;
+};
+export type SpaceFile = components['schemas']['SpaceFileOut'] & {
+  visibility?: SpaceVisibility;
+  visible_to_user_id?: number | null;
+};
 export type UserDirectoryItem = components['schemas']['UserDirectoryItemOut'];
 
 export type SpaceAutomation = Automation;

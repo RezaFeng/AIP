@@ -1,9 +1,12 @@
 import { Ellipsis, Plug } from 'lucide-react';
 import { useState } from 'react';
 import { createPortal } from 'react-dom';
-import { connectionApi, type McpConnection } from '@/api/extensions';
+import { connectionApi, type McpConnection, type McpConnectionScope } from '@/api/extensions';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
+import { PageFilters } from '@/components/PageShell';
+import { SearchInput } from '@/components/SearchInput';
+import { SegmentedControl, type SegmentedOption } from '@/components/SegmentedControl';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -16,28 +19,35 @@ import {
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useAction } from '@/hooks/useAction';
 import { matchesKeyword } from '@/utils/search';
-import {
-  CardGridSkeleton,
-  ResourceCard,
-  ResourceFilters,
-  ResourceGrid,
-  VisibilityTag,
-  type Scope,
-} from '../ExtensionsLayout';
+import { CardGridSkeleton, ResourceCard, ResourceGrid, VisibilityTag } from '../ExtensionsLayout';
 import { AddConnectorDrawer } from './AddConnectorDrawer';
-import { ConnectorDrawer } from './ConnectorDrawer';
+import { ConnectorDrawer, type ConnectorDrawerTab } from './ConnectorDrawer';
+import {
+  bindingModeOf,
+  hasPersonalBinding,
+  USER_BINDING_MODE_LABELS,
+  visibilityOf,
+} from './connector';
 import { useConnectors, useRefreshConnectors } from './queries';
 
-type Overlay = { type: 'add' } | { type: 'edit'; id: number };
+type Overlay = { type: 'add' } | { type: 'detail'; id: number; tab?: ConnectorDrawerTab };
 
-/** 连接器：个人页为我的连接，共享资源为他人共享给我的连接。 */
+const scopeOptions: SegmentedOption<McpConnectionScope>[] = [
+  { value: 'all', label: '全部' },
+  { value: 'owned', label: '我的' },
+  { value: 'public', label: '公开' },
+  { value: 'shared', label: '共享给我' },
+  { value: 'bindable', label: '需绑定' },
+];
+
+/** 连接器：支持全部 / 我的 / 公开 / 共享给我 / 需绑定筛选，以及所有者编辑与调用者个人绑定。 */
 export function ConnectorsTab({ actionsHost }: { actionsHost: HTMLElement | null }) {
-  const [scope, setScope] = useState<Scope>('mine');
+  const [scope, setScope] = useState<McpConnectionScope>('all');
   const [keyword, setKeyword] = useState('');
   const [overlay, setOverlay] = useState<Overlay>();
   const [overlayOpen, setOverlayOpen] = useState(false);
   const [sessionKey, setSessionKey] = useState(0);
-  const { data: connectors = [], isPending } = useConnectors();
+  const { data: connectors = [], isPending } = useConnectors(scope);
 
   const openOverlay = (next: Overlay) => {
     setOverlay(next);
@@ -45,12 +55,9 @@ export function ConnectorsTab({ actionsHost }: { actionsHost: HTMLElement | null
     setSessionKey((k) => k + 1);
   };
 
-  const editing =
-    overlay?.type === 'edit' ? connectors.find((c) => c.id === overlay.id) : undefined;
-  const scoped = connectors.filter((c) =>
-    scope === 'mine' ? c.can_edit !== false : c.can_edit === false,
-  );
-  const visible = scoped.filter((c) => matchesKeyword(keyword, c.name, c.url ?? ''));
+  const activeConnection =
+    overlay?.type === 'detail' ? connectors.find((c) => c.id === overlay.id) : undefined;
+  const visible = connectors.filter((c) => matchesKeyword(keyword, c.name, c.url ?? ''));
 
   return (
     <>
@@ -61,13 +68,31 @@ export function ConnectorsTab({ actionsHost }: { actionsHost: HTMLElement | null
           </Button>,
           actionsHost,
         )}
-      <ResourceFilters
-        scope={scope}
-        onScopeChange={setScope}
-        keyword={keyword}
-        onKeywordChange={setKeyword}
-        placeholder="搜索连接器名称或地址"
-      />
+
+      <PageFilters>
+        <SegmentedControl<McpConnectionScope>
+          value={scope}
+          onChange={setScope}
+          aria-label="连接器范围"
+          options={scopeOptions}
+        />
+        <SearchInput
+          value={keyword}
+          onChange={setKeyword}
+          placeholder="搜索连接器名称或地址"
+          className="w-full md:w-[260px]"
+        />
+        <Button
+          type="button"
+          variant="outline"
+          onClick={() => {
+            setKeyword('');
+            setScope('all');
+          }}
+        >
+          重置
+        </Button>
+      </PageFilters>
 
       {isPending ? (
         <CardGridSkeleton />
@@ -85,10 +110,22 @@ export function ConnectorsTab({ actionsHost }: { actionsHost: HTMLElement | null
               <MyConnectorCard
                 key={connection.id}
                 connection={connection}
-                onEdit={() => openOverlay({ type: 'edit', id: connection.id })}
+                onEdit={() => openOverlay({ type: 'detail', id: connection.id, tab: 'basic' })}
+                onBind={() => openOverlay({ type: 'detail', id: connection.id, tab: 'binding' })}
               />
             ) : (
-              <SharedConnectorCard key={connection.id} connection={connection} />
+              <ReadOnlyConnectorCard
+                key={connection.id}
+                connection={connection}
+                onOpen={() =>
+                  openOverlay({
+                    type: 'detail',
+                    id: connection.id,
+                    tab: hasPersonalBinding(connection) ? 'binding' : 'tools',
+                  })
+                }
+                onBind={() => openOverlay({ type: 'detail', id: connection.id, tab: 'binding' })}
+              />
             )
           }
         />
@@ -100,8 +137,9 @@ export function ConnectorsTab({ actionsHost }: { actionsHost: HTMLElement | null
         onOpenChange={setOverlayOpen}
       />
       <ConnectorDrawer
-        open={overlayOpen && overlay?.type === 'edit' && Boolean(editing)}
-        connection={editing}
+        open={overlayOpen && overlay?.type === 'detail' && Boolean(activeConnection)}
+        connection={activeConnection}
+        initialTab={overlay?.type === 'detail' ? overlay.tab : undefined}
         sessionKey={sessionKey}
         onOpenChange={setOverlayOpen}
       />
@@ -114,20 +152,56 @@ function statusOf(connection: McpConnection) {
   const tools = connection.tools ?? [];
   const disabled = tools.filter((t) => t.enabled === false).length;
   if (disabled) return `${disabled} 个工具已停用`;
+  const mode = bindingModeOf(connection);
+  if (mode === 'user_secret') {
+    return connection.has_user_credentials ? '已配置个人凭据' : '需配置个人密钥';
+  }
+  if (mode !== 'none') return `${USER_BINDING_MODE_LABELS[mode]}绑定`;
+  if (connection.propagate_user_identity) return '身份透传';
   return connection.has_credentials ? '已配置凭据' : '';
+}
+
+function BindingTag({ connection }: { connection: McpConnection }) {
+  const mode = bindingModeOf(connection);
+  if (mode === 'none') return null;
+  if (mode === 'user_secret') {
+    return connection.has_user_credentials ? (
+      <Badge
+        variant="outline"
+        className="border-[var(--nw-success-border)] bg-[var(--nw-success-bg)] font-normal text-[var(--nw-success)]"
+      >
+        已配置凭据
+      </Badge>
+    ) : (
+      <Badge
+        variant="outline"
+        className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] font-normal text-[var(--nw-warning-strong)]"
+      >
+        需配置密钥
+      </Badge>
+    );
+  }
+  return (
+    <Badge variant="outline" className="border-border bg-muted font-normal text-muted-foreground">
+      {USER_BINDING_MODE_LABELS[mode]}
+    </Badge>
+  );
 }
 
 function MyConnectorCard({
   connection,
   onEdit,
+  onBind,
 }: {
   connection: McpConnection;
   onEdit: () => void;
+  onBind: () => void;
 }) {
   const { data: me } = useCurrentUser();
   const refresh = useRefreshConnectors();
   const { run } = useAction(refresh);
   const tools = connection.tools ?? [];
+  const bindable = hasPersonalBinding(connection);
 
   const remove = () =>
     confirmDialog({
@@ -152,6 +226,7 @@ function MyConnectorCard({
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
             <DropdownMenuItem onClick={onEdit}>编辑</DropdownMenuItem>
+            {bindable && <DropdownMenuItem onClick={onBind}>个人绑定</DropdownMenuItem>}
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" onClick={() => void remove()}>
               删除
@@ -165,30 +240,74 @@ function MyConnectorCard({
           : '还没有同步工具'
       }
       meta={[me ? displayName(me) : '', statusOf(connection)].filter(Boolean).join(' · ')}
-      tag={<VisibilityTag visibility="private" />}
+      tag={
+        <div className="flex shrink-0 items-center gap-1.5">
+          <BindingTag connection={connection} />
+          <VisibilityTag visibility={visibilityOf(connection)} />
+        </div>
+      }
     />
   );
 }
 
-function SharedConnectorCard({ connection }: { connection: McpConnection }) {
+function ReadOnlyConnectorCard({
+  connection,
+  onOpen,
+  onBind,
+}: {
+  connection: McpConnection;
+  onOpen: () => void;
+  onBind: () => void;
+}) {
   const tools = connection.tools ?? [];
+  const visibility = visibilityOf(connection);
+  const bindable = hasPersonalBinding(connection);
+  const mode = bindingModeOf(connection);
+
+  const meta = !connection.enabled
+    ? '已停用'
+    : mode === 'user_secret'
+      ? connection.has_user_credentials
+        ? '已配置个人凭据'
+        : '未配置个人凭据'
+      : mode !== 'none'
+        ? `${USER_BINDING_MODE_LABELS[mode]}绑定`
+        : visibility === 'public'
+          ? '平台公开连接器'
+          : '获共享连接器';
+
   return (
     <ResourceCard
       icon={<Plug className="size-[18px]" />}
       title={connection.name}
+      onOpen={onOpen}
+      extra={
+        bindable ? (
+          <Button type="button" variant="outline" size="xs" onClick={onBind}>
+            个人绑定
+          </Button>
+        ) : undefined
+      }
       description={
         tools.length
           ? `${tools.length} 个工具：${tools.map((t) => t.remote_name).join('、')}`
           : '暂无可用工具'
       }
-      meta={connection.enabled ? '获共享连接' : '已停用'}
+      meta={meta}
       tag={
-        <Badge
-          variant="outline"
-          className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
-        >
-          共享授权
-        </Badge>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <BindingTag connection={connection} />
+          {visibility === 'public' ? (
+            <VisibilityTag visibility="public" />
+          ) : (
+            <Badge
+              variant="outline"
+              className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+            >
+              共享授权
+            </Badge>
+          )}
+        </div>
       }
     />
   );
@@ -199,12 +318,14 @@ function ConnectorsEmpty({
   filtered,
   onAdd,
 }: {
-  scope: Scope;
+  scope: McpConnectionScope;
   filtered: boolean;
   onAdd: () => void;
 }) {
   if (filtered) return <EmptyState description="没有匹配的连接器" />;
+  if (scope === 'public') return <EmptyState description="暂时还没有公开的连接器" />;
   if (scope === 'shared') return <EmptyState description="暂时还没有共享给你的连接器" />;
+  if (scope === 'bindable') return <EmptyState description="当前没有需要个人绑定的连接器" />;
   return (
     <EmptyState
       description="还没有连接器，接入业务系统的远端服务后，AI员工即可调用其中的工具"

@@ -85,7 +85,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 查看系统默认助手配置 */
+        /** 查看个人默认助手配置 */
         get: operations["get_default_agent_api_v2_platform_default_agent_get"];
         put?: never;
         post?: never;
@@ -1524,10 +1524,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 查看群内入驻智能体及单员权限健康态 */
+        /** 查看空间内置群助手及入驻智能体健康态 */
         get: operations["list_space_agents_route_api_v2_spaces__space_id__agents_get"];
         put?: never;
-        /** 拉入智能体并配置单员细粒度权限 */
+        /** 拉入专职智能体并配置单员细粒度权限 */
         post: operations["add_space_agent_route_api_v2_spaces__space_id__agents_post"];
         delete?: never;
         options?: never;
@@ -1544,7 +1544,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 调整单个群内智能体的凭据与审批策略 */
+        /** 调整单个群内智能体的读写与审批策略 */
         post: operations["update_space_agent_route_api_v2_spaces__space_id__agents__agent_id__update_post"];
         delete?: never;
         options?: never;
@@ -1578,8 +1578,25 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 重置群内智能体常驻主线程并开启新话题 */
+        /** 归档空闲话题并开启全新话题会话（agent_id=0 表示内置群助手） */
         post: operations["reset_space_agent_thread_route_api_v2_spaces__space_id__agents__agent_id__reset_thread_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看协作空间话题会话列表 */
+        get: operations["list_space_sessions_route_api_v2_spaces__space_id__sessions_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1621,23 +1638,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v2/spaces/{space_id}/messages/{message_id}/publish": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** 将私密回复一键公开至全群 */
-        post: operations["publish_space_message_route_api_v2_spaces__space_id__messages__message_id__publish_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v2/spaces/{space_id}/events": {
         parameters: {
             query?: never;
@@ -1666,6 +1666,23 @@ export interface paths {
         get: operations["list_space_runs_route_api_v2_spaces__space_id__runs_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/runs/{run_id}/update-queued": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 修改排队中的空间任务指令正文 */
+        post: operations["update_queued_space_run_route_api_v2_spaces__space_id__runs__run_id__update_queued_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1734,23 +1751,6 @@ export interface paths {
         put?: never;
         /** 移除协作空间群文件 */
         post: operations["delete_space_file_route_api_v2_spaces__space_id__files__file_id__delete_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v2/spaces/{space_id}/files/{file_id}/publish": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** 将私密群文件一键公开至全群 */
-        post: operations["publish_space_file_route_api_v2_spaces__space_id__files__file_id__publish_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2262,7 +2262,7 @@ export interface paths {
         /** 分页查询可见 Skill */
         get: operations["list_skills_route_api_v2_skills_get"];
         put?: never;
-        /** 导入标准 Skill ZIP 并发布 v1 */
+        /** 批量导入标准 Skill ZIP 并发布 v1 */
         post: operations["import_skill_route_api_v2_skills_post"];
         delete?: never;
         options?: never;
@@ -2431,7 +2431,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 分页查询本人或获共享的 MCP 连接 */
+        /** 分页查询本人、获共享或公开的 MCP 连接 */
         get: operations["list_mcp_connections_route_api_v2_mcp_connections_get"];
         put?: never;
         /** 创建远端 MCP 连接 */
@@ -2555,6 +2555,74 @@ export interface paths {
         put?: never;
         /** 撤销指定用户的 MCP 共享授权 */
         post: operations["delete_mcp_connection_share_route_api_v2_mcp_connections__connection_id__shares__user_id__delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/mcp-connections/{connection_id}/binding": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查询当前用户在 MCP 连接上的个人绑定状态 */
+        get: operations["get_mcp_connection_user_binding_route_api_v2_mcp_connections__connection_id__binding_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/mcp-connections/{connection_id}/binding/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 发起当前用户的远端 MCP 个人绑定流程 */
+        post: operations["start_mcp_connection_user_binding_route_api_v2_mcp_connections__connection_id__binding_start_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/mcp-connections/{connection_id}/binding/secret": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 保存或更新当前用户在 MCP 连接上的个人凭据 */
+        post: operations["save_mcp_connection_user_secret_route_api_v2_mcp_connections__connection_id__binding_secret_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/mcp-connections/{connection_id}/binding/unbind": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 解除当前用户在 MCP 连接上的个人绑定 */
+        post: operations["unbind_mcp_connection_user_route_api_v2_mcp_connections__connection_id__binding_unbind_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2937,7 +3005,7 @@ export interface components {
             visibility: components["schemas"]["Visibility"];
             /**
              * Is System Default
-             * @description 是否为平台默认主控智能体
+             * @description 是否为用户个人专属默认主控智能体
              * @default false
              * @example false
              */
@@ -4653,10 +4721,10 @@ export interface components {
         /** Body_import_skill_route_api_v2_skills_post */
         Body_import_skill_route_api_v2_skills_post: {
             /**
-             * File
-             * @description 最多 32 MiB 的标准 Skill ZIP（须含 SKILL.md）
+             * Files
+             * @description 1 至 10 个标准 Skill ZIP（单包最多 32 MiB，须含 SKILL.md）
              */
-            file: string;
+            files: string[];
             /**
              * Category
              * @description 可选分组名称
@@ -4838,7 +4906,7 @@ export interface components {
         DefaultAgentSummaryOut: {
             /**
              * Id
-             * @description 系统默认主控智能体 ID
+             * @description 用户个人专属默认主控智能体 ID
              * @example 1
              */
             id: number;
@@ -4851,7 +4919,7 @@ export interface components {
             /**
              * Description
              * @description 默认主控简介
-             * @example 平台默认主控智能体
+             * @example 用户个人专属默认主控智能体
              */
             description: string | null;
             /**
@@ -4869,7 +4937,7 @@ export interface components {
             default_model_id?: number | null;
             /**
              * Is System Default
-             * @description 系统默认主控标记
+             * @description 用户个人专属默认主控标记
              * @default true
              * @example true
              */
@@ -4890,7 +4958,7 @@ export interface components {
             visibility: components["schemas"]["Visibility"];
             /**
              * Can Edit
-             * @description 当前用户是否具有编辑权限（仅管理员）
+             * @description 当前用户是否具有编辑权限（个人默认主控仅本人可编辑）
              * @default false
              * @example true
              */
@@ -4903,7 +4971,7 @@ export interface components {
              */
             version: number;
             /**
-             * @description 管理员可见的完整默认主控配置
+             * @description 用户个人专属默认主控的完整配置
              * @example null
              */
             config?: components["schemas"]["AgentOut"] | null;
@@ -5315,6 +5383,31 @@ export interface components {
              * @example writes
              */
             approval_mode: components["schemas"]["ToolApprovalMode"];
+            /**
+             * @description 连接可见范围：private 私有或按人共享，public 平台全员可用（仅管理员）
+             * @default private
+             * @example private
+             */
+            visibility: components["schemas"]["Visibility"];
+            /**
+             * Propagate User Identity
+             * @description 是否向远端服务注入平台 HMAC 签名的调用者身份请求头（仅管理员）
+             * @default false
+             * @example false
+             */
+            propagate_user_identity: boolean;
+            /**
+             * @description 调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，oauth_redirect 网页授权跳转，user_secret 个人密钥托管
+             * @default none
+             * @example none
+             */
+            user_binding_mode: components["schemas"]["McpUserBindingMode"];
+            /**
+             * Binding Url
+             * @description 远端个人绑定委托基地址（pairing_code 或 oauth_redirect 模式下必填）
+             * @example null
+             */
+            binding_url?: string | null;
         };
         /** McpConnectionOut */
         McpConnectionOut: {
@@ -5428,6 +5521,40 @@ export interface components {
              * @example writes
              */
             approval_mode: string;
+            /**
+             * Visibility
+             * @description 连接可见范围（private 或 public）
+             * @default private
+             * @example private
+             */
+            visibility: string;
+            /**
+             * Propagate User Identity
+             * @description 是否启用调用者身份签名透传
+             * @default false
+             * @example false
+             */
+            propagate_user_identity: boolean;
+            /**
+             * User Binding Mode
+             * @description 调用者个人绑定模式
+             * @default none
+             * @example none
+             */
+            user_binding_mode: string;
+            /**
+             * Binding Url
+             * @description 远端绑定委托基地址（仅所有者可见）
+             * @example null
+             */
+            binding_url?: string | null;
+            /**
+             * Has User Credentials
+             * @description 当前用户是否已配置个人凭据（user_secret 模式）
+             * @default false
+             * @example false
+             */
+            has_user_credentials: boolean;
             /**
              * Share Version
              * @description 共享给当前用户时的授权版本
@@ -5709,6 +5836,28 @@ export interface components {
              * @example writes
              */
             approval_mode?: components["schemas"]["ToolApprovalMode"] | null;
+            /**
+             * @description 连接可见范围：private 私有或按人共享，public 平台全员可用（仅管理员）
+             * @example private
+             */
+            visibility?: components["schemas"]["Visibility"] | null;
+            /**
+             * Propagate User Identity
+             * @description 是否向远端服务注入平台 HMAC 签名的调用者身份请求头（仅管理员）
+             * @example false
+             */
+            propagate_user_identity?: boolean | null;
+            /**
+             * @description 调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，oauth_redirect 网页授权跳转，user_secret 个人密钥托管
+             * @example none
+             */
+            user_binding_mode?: components["schemas"]["McpUserBindingMode"] | null;
+            /**
+             * Binding Url
+             * @description 远端个人绑定委托基地址；省略保留，传 null 清空
+             * @example null
+             */
+            binding_url?: string | null;
         };
         /**
          * McpSelectionMode
@@ -5769,6 +5918,172 @@ export interface components {
          * @enum {string}
          */
         McpTransport: "streamable_http";
+        /**
+         * McpUserBindingMode
+         * @enum {string}
+         */
+        McpUserBindingMode: "none" | "pairing_code" | "oauth_redirect" | "user_secret";
+        /** McpUserBindingStartIn */
+        McpUserBindingStartIn: {
+            /**
+             * Redirect Uri
+             * @description OAuth 授权完成后的前端回跳地址（仅 oauth_redirect 模式使用）
+             * @example https://app.example.com/settings/mcp
+             */
+            redirect_uri?: string | null;
+        };
+        /** McpUserBindingStartOut */
+        McpUserBindingStartOut: {
+            /**
+             * Connection Id
+             * @description MCP 连接 ID
+             * @example 1
+             */
+            connection_id: number;
+            /**
+             * @description 调用者个人绑定模式
+             * @example pairing_code
+             */
+            mode: components["schemas"]["McpUserBindingMode"];
+            /**
+             * Pairing Code
+             * @description 一次性配对码（pairing_code 模式返回）
+             * @example PAIR-123456
+             */
+            pairing_code?: string | null;
+            /**
+             * Authorize Url
+             * @description 远端网页授权跳转地址（oauth_redirect 模式返回）
+             * @example https://auth.example.com/authorize?state=xyz
+             */
+            authorize_url?: string | null;
+            /**
+             * Ws Url
+             * @description 远端本地桥接 WebSocket 地址
+             * @example null
+             */
+            ws_url?: string | null;
+            /**
+             * State
+             * @description 远端绑定流程状态标识
+             * @example state-abc
+             */
+            state?: string | null;
+            /**
+             * Expires In
+             * @description 配对码或授权会话有效秒数
+             * @example 300
+             */
+            expires_in?: number | null;
+            /**
+             * Expires At
+             * @description 配对码或授权会话过期时间
+             * @example null
+             */
+            expires_at?: string | null;
+            /**
+             * Instruction
+             * @description 向用户展示的绑定操作说明
+             * @example 请在客户端输入配对码完成绑定
+             */
+            instruction?: string | null;
+        };
+        /** McpUserBindingStatusOut */
+        McpUserBindingStatusOut: {
+            /**
+             * Connection Id
+             * @description MCP 连接 ID
+             * @example 1
+             */
+            connection_id: number;
+            /**
+             * @description 调用者个人绑定模式
+             * @example pairing_code
+             */
+            mode: components["schemas"]["McpUserBindingMode"];
+            /**
+             * Bound
+             * @description 当前用户是否已完成个人绑定
+             * @example true
+             */
+            bound: boolean;
+            /**
+             * Online
+             * @description 远端个人会话或终端是否在线
+             * @example true
+             */
+            online?: boolean | null;
+            /**
+             * Account Label
+             * @description 已绑定远端账号或设备标签
+             * @example alice@example.com
+             */
+            account_label?: string | null;
+            /**
+             * Expires At
+             * @description 个人绑定凭据过期时间
+             * @example null
+             */
+            expires_at?: string | null;
+            /**
+             * Has User Credentials
+             * @description 当前用户是否已配置个人托管凭据
+             * @default false
+             * @example false
+             */
+            has_user_credentials: boolean;
+            /**
+             * Sensitive Header Names
+             * @description 当前用户已配置的个人敏感请求头名称列表
+             * @example []
+             */
+            sensitive_header_names?: string[];
+        };
+        /** McpUserBindingUnbindOut */
+        McpUserBindingUnbindOut: {
+            /**
+             * Connection Id
+             * @description MCP 连接 ID
+             * @example 1
+             */
+            connection_id: number;
+            /**
+             * @description 调用者个人绑定模式
+             * @example pairing_code
+             */
+            mode: components["schemas"]["McpUserBindingMode"];
+            /**
+             * Unbound
+             * @description 是否已解除当前用户的个人绑定
+             * @default true
+             * @example true
+             */
+            unbound: boolean;
+        };
+        /** McpUserSecretUpdateIn */
+        McpUserSecretUpdateIn: {
+            /**
+             * Secret
+             * @description 个人主鉴权密钥；省略保留，传 null 清空
+             * @example null
+             */
+            secret?: string | null;
+            /**
+             * Sensitive Headers
+             * @description 更新或按 null 删除个人敏感请求头；整个对象传 null 清空全部个人敏感头
+             * @example {}
+             */
+            sensitive_headers?: {
+                [key: string]: string | null;
+            } | null;
+            /**
+             * Clear Credentials
+             * @description 是否一次性清空当前用户在该连接上的全部个人凭据
+             * @default false
+             * @example false
+             */
+            clear_credentials: boolean;
+        };
         /** MentionedAgentOut */
         MentionedAgentOut: {
             /**
@@ -7400,13 +7715,6 @@ export interface components {
              */
             trigger_message_seq?: number | null;
             /**
-             * Space Visibility
-             * @description 空间运行可见范围：space_public 或 private_to_trigger
-             * @default space_public
-             * @example space_public
-             */
-            space_visibility: string;
-            /**
              * Parent Run Id
              * @description 发起委派的父运行 ID
              * @example null
@@ -8412,6 +8720,21 @@ export interface components {
              */
             needs_setup: boolean;
         };
+        /** SkillBatchImportOut */
+        SkillBatchImportOut: {
+            /**
+             * Items
+             * @description 本次成功导入并发布 v1 的 Skill 列表
+             * @example []
+             */
+            items?: components["schemas"]["SkillOut"][];
+            /**
+             * Failed
+             * @description 导入失败的文件及原因明细
+             * @example []
+             */
+            failed?: components["schemas"]["SkillImportFailureOut"][];
+        };
         /** SkillFileOut */
         SkillFileOut: {
             /**
@@ -8457,6 +8780,33 @@ export interface components {
              * @example 42
              */
             lines?: number | null;
+        };
+        /** SkillImportFailureOut */
+        SkillImportFailureOut: {
+            /**
+             * Filename
+             * @description 上传的原始文件名
+             * @example broken.zip
+             */
+            filename: string;
+            /**
+             * Status
+             * @description 对应 HTTP 错误状态码
+             * @example 409
+             */
+            status: number;
+            /**
+             * Code
+             * @description 机器可读错误码
+             * @example CONFLICT
+             */
+            code: string;
+            /**
+             * Detail
+             * @description 具体失败原因
+             * @example 已存在同名 Skill，如需更新请上传新版本
+             */
+            detail: string;
         };
         /** SkillOut */
         SkillOut: {
@@ -8763,17 +9113,10 @@ export interface components {
         SpaceAgentAttachIn: {
             /**
              * Agent Id
-             * @description 待拉入空间的智能体 ID
+             * @description 待拉入空间的专职智能体 ID
              * @example 1
              */
             agent_id: number;
-            /**
-             * @description 单员凭据模式：trigger_user 按发起人权限，shared_delegated 借用授权委托人凭据
-             * @default trigger_user
-             * @example trigger_user
-             * @example shared_delegated
-             */
-            credential_mode: components["schemas"]["SpaceCredentialMode"];
             /**
              * @description 单员工具读写档位：read_only 仅只读工具，controlled_write 受控写操作需审批
              * @default read_only
@@ -8802,20 +9145,21 @@ export interface components {
         SpaceAgentOut: {
             /**
              * Agent Id
-             * @description 智能体 ID
+             * @description 智能体 ID；空值表示协作空间内置群助手
              * @example 1
+             * @example null
              */
-            agent_id: number;
+            agent_id?: number | null;
             /**
              * Name
              * @description 智能体名称
-             * @example 电网调度助手
+             * @example 群助手
              */
             name: string;
             /**
              * Description
              * @description 智能体简介
-             * @example 电网负荷分析与台账查询
+             * @example 协作空间内置任务调度与群聊助手
              */
             description?: string | null;
             /**
@@ -8825,13 +9169,13 @@ export interface components {
              */
             icon?: string | null;
             /**
-             * Is Space Leader
-             * @description 是否为协作空间内置并跟随发起人权限执行的默认 Leader Agent
+             * Is Space Assistant
+             * @description 是否为协作空间内置群助手（零个人凭据，负责多话题编排与群内协作）
              * @default false
              * @example false
              * @example true
              */
-            is_space_leader: boolean;
+            is_space_assistant: boolean;
             /**
              * Added By User Id
              * @description 引入人用户 ID
@@ -8839,20 +9183,15 @@ export interface components {
              */
             added_by_user_id: number;
             /**
-             * @description 单员执行凭据模式
-             * @example shared_delegated
-             */
-            credential_mode: components["schemas"]["SpaceCredentialMode"];
-            /**
              * Delegated By User Id
-             * @description shared_delegated 模式下的授权委托人 ID
+             * @description 群共用智能体的凭据授权委托人用户 ID
              * @example 1
              * @example null
              */
             delegated_by_user_id?: number | null;
             /**
              * Delegated By Name
-             * @description 授权委托人展示名称
+             * @description 凭据授权委托人展示名称
              * @example 管理员
              * @example null
              */
@@ -8894,27 +9233,41 @@ export interface components {
              */
             credential_notice?: string | null;
             /**
-             * Primary Thread Id
-             * @description 该智能体在当前空间的常驻公开主线程 ID
+             * Latest Session Id
+             * @description 该智能体在当前空间最近活跃的话题会话 ID
              * @example 550e8400-e29b-41d4-a716-446655440000
              * @example null
              */
-            primary_thread_id?: string | null;
+            latest_session_id?: string | null;
         };
         /** SpaceAgentThreadResetOut */
         SpaceAgentThreadResetOut: {
             /**
              * Agent Id
-             * @description 已重置群内主线程的智能体 ID
+             * @description 已开启新话题的智能体 ID；空值表示内置群助手
              * @example 1
+             * @example null
              */
-            agent_id: number;
+            agent_id?: number | null;
+            /**
+             * New Session Id
+             * @description 新创建的话题会话 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            new_session_id: string;
             /**
              * New Thread Id
-             * @description 新开启的常驻公开主线程 ID
+             * @description 新话题会话对应的检查点线程 ID
              * @example 550e8400-e29b-41d4-a716-446655440000
              */
             new_thread_id: string;
+            /**
+             * Archived Session Count
+             * @description 本次归档的旧空闲话题会话数
+             * @default 0
+             * @example 1
+             */
+            archived_session_count: number;
             /**
              * Reset Seq
              * @description 写入群时间线的重置系统消息序号
@@ -8924,11 +9277,6 @@ export interface components {
         };
         /** SpaceAgentUpdateIn */
         SpaceAgentUpdateIn: {
-            /**
-             * @description 调整单员凭据模式
-             * @example shared_delegated
-             */
-            credential_mode?: components["schemas"]["SpaceCredentialMode"] | null;
             /**
              * @description 调整工具读写档位
              * @example controlled_write
@@ -8959,6 +9307,12 @@ export interface components {
          */
         SpaceApprovalPolicy: "trigger_user" | "space_admin" | "agent_owner";
         /**
+         * SpaceAutoRespondMode
+         * @description 协作空间智能感知自动响应模式。
+         * @enum {string}
+         */
+        SpaceAutoRespondMode: "smart_assist" | "mention_only";
+        /**
          * SpaceAutomationManagePolicy
          * @description 空间自动任务管理权限策略。
          * @enum {string}
@@ -8974,7 +9328,7 @@ export interface components {
             title: string;
             /**
              * Context Prompt
-             * @description 群协作背景与目标，自动注入群内 Agent 上下文
+             * @description 群协作背景与目标，自动注入群内智能体上下文
              * @default
              * @example 围绕华东片区迎峰度冬负荷预测与检修安排协同工作
              */
@@ -9000,6 +9354,27 @@ export interface components {
              */
             automation_manage_policy: components["schemas"]["SpaceAutomationManagePolicy"];
             /**
+             * @description 智能感知自动响应模式：smart_assist 智能感知介入，mention_only 仅显式 @ 触发
+             * @default smart_assist
+             * @example smart_assist
+             * @example mention_only
+             */
+            auto_respond_mode: components["schemas"]["SpaceAutoRespondMode"];
+            /**
+             * Router Prompt
+             * @description 话题路由与智能感知自定义路由提示词
+             * @default
+             * @example 涉及电网负荷或报表统计时优先由数据分析助手响应
+             */
+            router_prompt: string;
+            /**
+             * Router Model Id
+             * @description 话题路由与智能感知专用模型 ID
+             * @example 1
+             * @example null
+             */
+            router_model_id?: number | null;
+            /**
              * Member User Ids
              * @description 建群时同步邀请的真人成员用户 ID 列表
              * @example [
@@ -9010,17 +9385,11 @@ export interface components {
             member_user_ids?: number[];
             /**
              * Agents
-             * @description 建群时同步拉入的智能体及单员权限列表
+             * @description 建群时同步拉入的专职智能体及单员权限列表
              * @example []
              */
             agents?: components["schemas"]["SpaceAgentAttachIn"][];
         };
-        /**
-         * SpaceCredentialMode
-         * @description 空间入驻智能体执行连接器时的凭据模式。
-         * @enum {string}
-         */
-        SpaceCredentialMode: "trigger_user" | "shared_delegated";
         /** SpaceFileOut */
         SpaceFileOut: {
             /**
@@ -9078,17 +9447,6 @@ export interface components {
              */
             source_type: components["schemas"]["SpaceFileSource"];
             /**
-             * @description 文件可见性
-             * @example space_public
-             */
-            visibility: components["schemas"]["SpaceVisibility"];
-            /**
-             * Visible To User Id
-             * @description 私密文件唯一可见用户 ID
-             * @example null
-             */
-            visible_to_user_id?: number | null;
-            /**
              * Producer User Id
              * @description 上传人或触发人用户 ID
              * @example 1
@@ -9097,7 +9455,7 @@ export interface components {
             producer_user_id?: number | null;
             /**
              * Producer Agent Id
-             * @description 产出智能体 ID
+             * @description 产出智能体 ID；空值表示内置群助手
              * @example 1
              * @example null
              */
@@ -9217,17 +9575,19 @@ export interface components {
         SpaceMentionItemOut: {
             /**
              * Type
-             * @description 提及目标类型：user 或 agent
+             * @description 提及目标类型：user 真人成员、agent 专职智能体、space_assistant 内置群助手
              * @example agent
+             * @example space_assistant
              * @enum {string}
              */
-            type: "user" | "agent";
+            type: "user" | "agent" | "space_assistant";
             /**
              * Id
-             * @description 被提及对象 ID
+             * @description 被提及对象 ID；space_assistant 时为空
              * @example 1
+             * @example null
              */
-            id: number;
+            id?: number | null;
             /**
              * Name
              * @description 被提及对象展示名
@@ -9245,12 +9605,20 @@ export interface components {
             content: string;
             /**
              * Mention Agent Ids
-             * @description 本轮显式 @ 唤醒的群内 Agent ID 列表
+             * @description 本轮显式 @ 唤醒的专职智能体 ID 列表
              * @example [
              *       1
              *     ]
              */
             mention_agent_ids?: number[];
+            /**
+             * Mention Space Assistant
+             * @description 本轮是否显式 @ 唤醒空间内置群助手
+             * @default false
+             * @example false
+             * @example true
+             */
+            mention_space_assistant: boolean;
             /**
              * Mention User Ids
              * @description 本轮显式 @ 提醒的真人成员 ID 列表
@@ -9260,8 +9628,14 @@ export interface components {
              */
             mention_user_ids?: number[];
             /**
+             * Session Id
+             * @description 显式指定续接的空间话题会话 ID
+             * @example null
+             */
+            session_id?: string | null;
+            /**
              * Reply To Seq
-             * @description 引用的前置消息序号（指向同 Agent 回复时自动续接原任务线程）
+             * @description 引用的前置消息序号（指向同目标回复时自动续接原话题会话）
              * @example 5
              * @example null
              */
@@ -9340,7 +9714,7 @@ export interface components {
             sender_user_id?: number | null;
             /**
              * Sender Agent Id
-             * @description 发送方智能体 ID
+             * @description 发送方智能体 ID；空值表示内置群助手
              * @example null
              */
             sender_agent_id?: number | null;
@@ -9350,17 +9724,6 @@ export interface components {
              * @example 张工
              */
             sender_name: string;
-            /**
-             * @description 消息可见性
-             * @example space_public
-             */
-            visibility: components["schemas"]["SpaceVisibility"];
-            /**
-             * Visible To User Id
-             * @description 私密消息唯一可见用户 ID
-             * @example null
-             */
-            visible_to_user_id?: number | null;
             /**
              * Content
              * @description 消息正文（已撤回时为空字符串）
@@ -9385,6 +9748,12 @@ export interface components {
              * @example null
              */
             reply_to_seq?: number | null;
+            /**
+             * Session Id
+             * @description 关联空间话题会话 ID
+             * @example null
+             */
+            session_id?: string | null;
             /**
              * Thread Id
              * @description 关联任务检查点线程 ID
@@ -9430,16 +9799,6 @@ export interface components {
              * @example 2026-12-13T00:00:00Z
              */
             created_at: string;
-        };
-        /** SpaceMessagePublishIn */
-        SpaceMessagePublishIn: {
-            /**
-             * Include Files
-             * @description 公开私密回复时是否一并公开同运行产出的私密文件
-             * @default true
-             * @example true
-             */
-            include_files: boolean;
         };
         /** SpaceMessagesPageOut */
         SpaceMessagesPageOut: {
@@ -9502,9 +9861,27 @@ export interface components {
             default_approval_policy: components["schemas"]["SpaceApprovalPolicy"];
             /**
              * @description 空间自动任务管理策略
-             * @example admins_only
+             * @example all_members
              */
             automation_manage_policy: components["schemas"]["SpaceAutomationManagePolicy"];
+            /**
+             * @description 智能感知自动响应模式
+             * @example smart_assist
+             */
+            auto_respond_mode: components["schemas"]["SpaceAutoRespondMode"];
+            /**
+             * Router Prompt
+             * @description 话题路由与智能感知自定义路由提示词
+             * @default
+             * @example
+             */
+            router_prompt: string;
+            /**
+             * Router Model Id
+             * @description 话题路由与智能感知专用模型 ID
+             * @example null
+             */
+            router_model_id?: number | null;
             /**
              * Last Seq
              * @description 空间最新消息序号
@@ -9530,7 +9907,7 @@ export interface components {
             current_user_role: components["schemas"]["SpaceMemberRole"];
             /**
              * Unread Count
-             * @description 当前用户未读消息数
+             * @description 当前用户未读消息数（上限封顶 100）
              * @default 0
              * @example 3
              */
@@ -9572,8 +9949,8 @@ export interface components {
             member_count: number;
             /**
              * Agent Count
-             * @description 群内有效入驻智能体数
-             * @default 0
+             * @description 群内有效智能体数（含内置群助手）
+             * @default 1
              * @example 2
              */
             agent_count: number;
@@ -9630,6 +10007,15 @@ export interface components {
              */
             page_size: number;
         };
+        /** SpaceQueuedRunUpdateIn */
+        SpaceQueuedRunUpdateIn: {
+            /**
+             * Input Text
+             * @description 修改后的排队任务指令正文
+             * @example 补充按电压等级拆分华东负荷数据
+             */
+            input_text: string;
+        };
         /** SpaceReadIn */
         SpaceReadIn: {
             /**
@@ -9663,6 +10049,12 @@ export interface components {
              */
             run_id: string;
             /**
+             * Session Id
+             * @description 关联空间话题会话 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            session_id?: string | null;
+            /**
              * Thread Id
              * @description 任务检查点线程 ID
              * @example 550e8400-e29b-41d4-a716-446655440000
@@ -9670,8 +10062,9 @@ export interface components {
             thread_id: string;
             /**
              * Agent Id
-             * @description 执行智能体 ID
+             * @description 执行智能体 ID；空值表示内置群助手
              * @example 1
+             * @example null
              */
             agent_id?: number | null;
             /**
@@ -9681,13 +10074,13 @@ export interface components {
              */
             agent_name: string;
             /**
-             * Is Space Leader
-             * @description 是否由协作空间内置默认 Leader Agent 跟随发起人权限执行
+             * Is Space Assistant
+             * @description 是否由协作空间内置群助手执行
              * @default false
              * @example false
              * @example true
              */
-            is_space_leader: boolean;
+            is_space_assistant: boolean;
             /**
              * Triggered By User Id
              * @description 发起人用户 ID
@@ -9701,14 +10094,9 @@ export interface components {
              */
             triggered_by_name: string;
             /**
-             * @description 本次任务使用的凭据模式
-             * @example trigger_user
-             */
-            credential_mode: components["schemas"]["SpaceCredentialMode"];
-            /**
              * Execution Identity
              * @description 实际凭据执行身份说明
-             * @example 按发起人张工权限执行
+             * @example 借用 张工 委托凭据执行
              */
             execution_identity: string;
             /**
@@ -9722,6 +10110,13 @@ export interface components {
              * @example running
              */
             state: components["schemas"]["RunState"];
+            /**
+             * Version
+             * @description 运行乐观锁版本号
+             * @default 0
+             * @example 1
+             */
+            version: number;
             /**
              * Failure Code
              * @description 脱敏故障码
@@ -9754,12 +10149,6 @@ export interface components {
              */
             can_current_user_approve: boolean;
             /**
-             * @description 任务可见性
-             * @default space_public
-             * @example space_public
-             */
-            visibility: components["schemas"]["SpaceVisibility"];
-            /**
              * Artifact Count
              * @description 该任务产出的群文件数量
              * @default 0
@@ -9785,6 +10174,92 @@ export interface components {
          * @enum {string}
          */
         SpaceSenderType: "user" | "agent" | "system" | "automation";
+        /** SpaceSessionOut */
+        SpaceSessionOut: {
+            /**
+             * Id
+             * @description 空间话题会话 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            id: string;
+            /**
+             * Space Id
+             * @description 所属协作空间 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            space_id: string;
+            /**
+             * Agent Id
+             * @description 绑定的智能体 ID；空值表示内置群助手
+             * @example 1
+             * @example null
+             */
+            agent_id?: number | null;
+            /**
+             * Agent Name
+             * @description 绑定智能体展示名称
+             * @example 群助手
+             */
+            agent_name: string;
+            /**
+             * Is Space Assistant
+             * @description 是否属于内置群助手的话题会话
+             * @default false
+             * @example true
+             * @example false
+             */
+            is_space_assistant: boolean;
+            /**
+             * Thread Id
+             * @description 专属检查点线程 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            thread_id: string;
+            /**
+             * Title
+             * @description 话题会话标题
+             * @example 今日华东负荷汇总
+             */
+            title: string;
+            /**
+             * Archived
+             * @description 是否已归档
+             * @default false
+             * @example false
+             */
+            archived: boolean;
+            /**
+             * Automation Id
+             * @description 关联自动任务规则 ID（非空表示自动任务专属会话）
+             * @example null
+             */
+            automation_id?: string | null;
+            /**
+             * Active Run Count
+             * @description 该话题会话当前正在执行或排队中的任务数
+             * @default 0
+             * @example 0
+             */
+            active_run_count: number;
+            /**
+             * Version
+             * @description 会话乐观锁版本号
+             * @example 1
+             */
+            version: number;
+            /**
+             * Created At
+             * @description 创建时间（UTC）
+             * @example 2026-12-13T00:00:00Z
+             */
+            created_at: string;
+            /**
+             * Updated At
+             * @description 更新时间（UTC）
+             * @example 2026-12-13T00:00:00Z
+             */
+            updated_at: string;
+        };
         /** SpaceUpdateIn */
         SpaceUpdateIn: {
             /**
@@ -9817,18 +10292,30 @@ export interface components {
              */
             automation_manage_policy?: components["schemas"]["SpaceAutomationManagePolicy"] | null;
             /**
+             * @description 更新智能感知自动响应模式
+             * @example smart_assist
+             */
+            auto_respond_mode?: components["schemas"]["SpaceAutoRespondMode"] | null;
+            /**
+             * Router Prompt
+             * @description 更新话题路由与智能感知自定义提示词
+             * @example 优先由群助手统一分派
+             */
+            router_prompt?: string | null;
+            /**
+             * Router Model Id
+             * @description 更新话题路由与智能感知专用模型 ID；null 清除
+             * @example 1
+             * @example null
+             */
+            router_model_id?: number | null;
+            /**
              * Archived
              * @description 归档或取消归档协作空间
              * @example false
              */
             archived?: boolean | null;
         };
-        /**
-         * SpaceVisibility
-         * @description 空间消息、运行与文件的可见性范围。
-         * @enum {string}
-         */
-        SpaceVisibility: "space_public" | "private_to_trigger";
         /**
          * StandingGrantRevokeIn
          * @description 撤销自动化常驻工具授权请求体。
@@ -14781,6 +15268,7 @@ export interface operations {
             header?: never;
             path: {
                 space_id: string;
+                /** @description 目标智能体 ID；0 表示空间内置群助手 */
                 agent_id: number;
             };
             cookie?: never;
@@ -14814,6 +15302,51 @@ export interface operations {
             };
         };
     };
+    list_space_sessions_route_api_v2_spaces__space_id__sessions_get: {
+        parameters: {
+            query?: {
+                /** @description 按智能体筛选；0 表示内置群助手，留空返回全部 */
+                agent_id?: number | null;
+                /** @description 是否包含已归档话题会话 */
+                include_archived?: boolean;
+                /** @description 返回最大会话数 */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceSessionOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_space_messages_route_api_v2_spaces__space_id__messages_get: {
         parameters: {
             query?: {
@@ -14821,6 +15354,8 @@ export interface operations {
                 before_seq?: number | null;
                 /** @description 向下拉取晚于该序号的增量消息 */
                 after_seq?: number | null;
+                /** @description 围绕指定消息序号定位上下文窗口 */
+                around_seq?: number | null;
                 /** @description 单页最大条数 */
                 limit?: number;
             };
@@ -14942,49 +15477,6 @@ export interface operations {
             };
         };
     };
-    publish_space_message_route_api_v2_spaces__space_id__messages__message_id__publish_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                space_id: string;
-                message_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["SpaceMessagePublishIn"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SpaceMessageOut"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     stream_space_events_route_api_v2_spaces__space_id__events_get: {
         parameters: {
             query?: {
@@ -15031,7 +15523,7 @@ export interface operations {
             query?: {
                 /** @description 是否仅返回未结束的活跃任务 */
                 active_only?: boolean;
-                /** @description 按执行智能体筛选该员工在群内的历史与排队任务 */
+                /** @description 按执行智能体筛选；0 表示内置群助手 */
                 agent_id?: number | null;
                 /** @description 返回最大任务数 */
                 limit?: number;
@@ -15071,6 +15563,51 @@ export interface operations {
             };
         };
     };
+    update_queued_space_run_route_api_v2_spaces__space_id__runs__run_id__update_queued_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                space_id: string;
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpaceQueuedRunUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceRunSummaryOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_space_files_route_api_v2_spaces__space_id__files_get: {
         parameters: {
             query?: {
@@ -15078,6 +15615,10 @@ export interface operations {
                 source_type?: components["schemas"]["SpaceFileSource"] | null;
                 /** @description 按文件名关键词检索 */
                 q?: string | null;
+                /** @description 返回最大文件数 */
+                limit?: number;
+                /** @description 分页偏移量 */
+                offset?: number;
             };
             header?: never;
             path: {
@@ -15213,45 +15754,6 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    publish_space_file_route_api_v2_spaces__space_id__files__file_id__publish_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                space_id: string;
-                file_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SpaceFileOut"];
-                };
             };
             /** @description Not found */
             404: {
@@ -15621,7 +16123,7 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Successful Response */
-            201: {
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -16615,7 +17117,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SkillOut"];
+                    "application/json": components["schemas"]["SkillBatchImportOut"];
                 };
             };
             /** @description Not found */
@@ -17014,7 +17516,7 @@ export interface operations {
     list_mcp_connections_route_api_v2_mcp_connections_get: {
         parameters: {
             query?: {
-                /** @description 范围筛选：owned/shared/all */
+                /** @description 范围筛选：owned/shared/public/bindable/all */
                 scope?: string;
                 /** @description 是否附带已同步工具目录 */
                 include_tools?: boolean;
@@ -17361,6 +17863,166 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_mcp_connection_user_binding_route_api_v2_mcp_connections__connection_id__binding_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connection_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpUserBindingStatusOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_mcp_connection_user_binding_route_api_v2_mcp_connections__connection_id__binding_start_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connection_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["McpUserBindingStartIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpUserBindingStartOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    save_mcp_connection_user_secret_route_api_v2_mcp_connections__connection_id__binding_secret_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connection_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpUserSecretUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpUserBindingStatusOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unbind_mcp_connection_user_route_api_v2_mcp_connections__connection_id__binding_unbind_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connection_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpUserBindingUnbindOut"];
+                };
             };
             /** @description Not found */
             404: {

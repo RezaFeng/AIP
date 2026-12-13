@@ -4,6 +4,7 @@ import { agentApi } from '@/api/agents';
 import type { SkillSummary } from '@/api/extensions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { chatKeys } from '@/features/chat/queries';
+import { bindingModeOf, visibilityOf } from '../connectors/connector';
 import { useConnectors } from '../connectors/queries';
 import { useSkills } from '../skills/queries';
 import type { ConnectorOption } from './agent';
@@ -35,9 +36,9 @@ export function useRefreshAgents() {
   );
 }
 
-/** AI员工可关联的连接器：已启用且至少包含一个已同步工具的连接。 */
+/** AI员工可关联的连接器：已启用且至少包含一个已同步工具的连接（含平台公开连接器）。 */
 export function useSelectableConnectors(): ConnectorOption[] | undefined {
-  const connectors = useConnectors();
+  const connectors = useConnectors('all');
   return useMemo(() => {
     if (!connectors.data) return undefined;
     return connectors.data
@@ -46,6 +47,8 @@ export function useSelectableConnectors(): ConnectorOption[] | undefined {
         id: c.id,
         name: c.name,
         shared: c.can_edit === false,
+        visibility: visibilityOf(c),
+        userBindingMode: bindingModeOf(c),
         tools: c.tools ?? [],
       }));
   }, [connectors.data]);

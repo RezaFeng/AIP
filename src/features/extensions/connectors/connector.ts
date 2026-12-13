@@ -6,11 +6,31 @@ import type {
   McpConnectionCreateInput,
   McpConnectionTool,
   McpConnectionUpdateInput,
+  McpUserBindingMode,
   ToolEffect,
+  Visibility,
 } from '@/api/extensions';
 
 /** 工具列表每页条数（远端工具可能多达上百个）。 */
 export const TOOL_PAGE_SIZE = 10;
+
+/** 后端合计最多 16 个额外 Header。 */
+export const MAX_HEADERS = 16;
+
+export const DEFAULT_API_KEY_HEADER = 'X-API-Key';
+
+export const USER_BINDING_MODE_LABELS: Record<McpUserBindingMode, string> = {
+  none: '免绑定',
+  pairing_code: '配对码',
+  oauth_redirect: '网页授权',
+  user_secret: '个人密钥',
+};
+
+export const APPROVAL_MODE_LABELS: Record<ConnectionApprovalMode, string> = {
+  writes: '写操作需审批',
+  always: '全部需审批',
+  never: '无需审批',
+};
 
 /**
  * 额外 Header：值只写不回显。新增的一律作为敏感 Header 保存；saved 为已保存项的类型，
@@ -33,11 +53,57 @@ export interface ConnectionValues {
   headers: HeaderValue[];
   approvalMode: ConnectionApprovalMode;
   stateful: boolean;
+  visibility: Visibility;
+  propagateUserIdentity: boolean;
+  userBindingMode: McpUserBindingMode;
+  bindingUrl?: string;
+  shareCredentials: boolean;
   /** 只在编辑时显示，添加的连接器默认启用。 */
   enabled?: boolean;
 }
 
-export const DEFAULT_API_KEY_HEADER = 'X-API-Key';
+/** 安全解析连接器可见范围。 */
+export const visibilityOf = (connection: Pick<McpConnection, 'visibility'>): Visibility =>
+  connection.visibility === 'public' ? 'public' : 'private';
+
+/** 安全解析连接器调用者个人绑定模式。 */
+export function bindingModeOf(
+  connection: Pick<McpConnection, 'user_binding_mode'>,
+): McpUserBindingMode {
+  const mode = connection.user_binding_mode;
+  if (mode === 'pairing_code' || mode === 'oauth_redirect' || mode === 'user_secret') {
+    return mode;
+  }
+  return 'none';
+}
+
+/** 是否为远端委托个人绑定模式（需开启身份透传并配置绑定地址）。 */
+export const isRemoteBindingMode = (mode: McpUserBindingMode) =>
+  mode === 'pairing_code' || mode === 'oauth_redirect';
+
+/** 是否启用了个人绑定（为 false 时前端不展示个人绑定入口）。 */
+export const hasPersonalBinding = (connection: Pick<McpConnection, 'user_binding_mode'>) =>
+  bindingModeOf(connection) !== 'none';
+
+/** 是否按调用者身份运行（开启身份透传或启用个人绑定，均自动禁用共享连接凭据）。 */
+export const isPerUserMode = (
+  values: Pick<ConnectionValues, 'propagateUserIdentity' | 'userBindingMode'>,
+) => values.propagateUserIdentity || values.userBindingMode !== 'none';
+
+/** 表单提交后该连接器是否包含主密钥或敏感请求头等静态连接凭据。 */
+export function hasStaticCredentials(
+  values: Pick<ConnectionValues, 'auth' | 'secret' | 'headers'>,
+  connection?: McpConnection,
+) {
+  const hasPrimaryKey =
+    values.auth !== 'none' &&
+    (Boolean(values.secret?.trim()) ||
+      Boolean(connection?.has_auth_key && connection.auth_type === values.auth));
+  const hasSensitiveHeaders = values.headers.some(
+    (h) => h.saved === 'secret' || (h.saved !== 'plain' && Boolean(h.value?.trim())),
+  );
+  return hasPrimaryKey || hasSensitiveHeaders;
+}
 
 /** 表单初始值：添加时为空白配置，编辑时取连接当前配置。 */
 export const connectionValuesOf = (connection?: McpConnection): ConnectionValues =>
@@ -46,6 +112,7 @@ export const connectionValuesOf = (connection?: McpConnection): ConnectionValues
         name: connection.name,
         url: connection.url ?? '',
         auth: (connection.auth_type as McpAuthType | null | undefined) ?? 'none',
+        secret: '',
         apiKeyHeader: connection.api_key_header ?? DEFAULT_API_KEY_HEADER,
         headers: [
           ...(connection.header_names ?? []).map((name) => ({ name, saved: 'plain' as const })),
@@ -56,26 +123,88 @@ export const connectionValuesOf = (connection?: McpConnection): ConnectionValues
         ],
         approvalMode: (connection.approval_mode as ConnectionApprovalMode | undefined) ?? 'writes',
         stateful: Boolean(connection.stateful),
+        visibility: visibilityOf(connection),
+        propagateUserIdentity: Boolean(connection.propagate_user_identity),
+        userBindingMode: bindingModeOf(connection),
+        bindingUrl: connection.binding_url ?? '',
+        shareCredentials: Boolean(connection.share_credentials),
         enabled: connection.enabled,
       }
     : {
         name: '',
         url: '',
         auth: 'none',
+        secret: '',
         apiKeyHeader: DEFAULT_API_KEY_HEADER,
         headers: [],
         approvalMode: 'writes',
         stateful: false,
+        visibility: 'private',
+        propagateUserIdentity: false,
+        userBindingMode: 'none',
+        bindingUrl: '',
+        shareCredentials: false,
       };
 
-/** 是否须重新填写密钥：首次使用该鉴权方式，或更换了鉴权方式（后端会丢弃原密钥）。 */
-export const needsSecret = (auth: McpAuthType, connection?: McpConnection) =>
-  auth !== 'none' && !(connection?.has_auth_key && connection.auth_type === auth);
+/**
+ * 是否须填写主密钥：
+ * - 无鉴权不需密钥；
+ * - 编辑时保持同一种鉴权方式且已保存密钥，可留空保持不变；
+ * - 个人密钥模式（未开身份透传）下连接级主密钥选填；
+ * - 开启调用者身份透传或常规鉴权连接首次配置/更换鉴权方式时必填。
+ */
+export function needsSecret(
+  auth: McpAuthType,
+  connection?: McpConnection,
+  userBindingMode: McpUserBindingMode = 'none',
+  propagateUserIdentity = false,
+) {
+  if (auth === 'none') return false;
+  if (connection?.has_auth_key && connection.auth_type === auth) return false;
+  if (propagateUserIdentity) return true;
+  if (userBindingMode === 'user_secret') return false;
+  return true;
+}
+
+/** 校验 HTTP/HTTPS 服务地址或绑定地址（与后端 _validate_mcp_url 规则一致）。 */
+export function validateEndpointUrl(value: string, label = '地址') {
+  const raw = value.trim();
+  if (!raw) return `请输入${label}`;
+  if (raw.length > 512) return `${label}最多 512 个字符`;
+  if (/\s/.test(raw) || [...raw].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)) {
+    return `${label}不能包含空白或控制字符`;
+  }
+  if (raw.includes('#')) return `${label}不能包含 # 片段`;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '仅支持 HTTP 或 HTTPS 地址';
+    }
+    if (!parsed.hostname) return `${label}格式不正确`;
+    if (parsed.username || parsed.password) return `${label}不能包含内嵌凭据`;
+    if (parsed.port) {
+      const port = Number(parsed.port);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return `${label}端口范围为 1–65535`;
+    }
+    return undefined;
+  } catch {
+    return `${label}格式不正确`;
+  }
+}
+
+const SECRET_ASCII = /^[\x21-\x7E]+$/;
+
+/** 校验主密钥字符集与字节上限（与后端规则一致：可打印非空 ASCII，≤ 8192 字节）。 */
+export function validateSecretValue(value: string) {
+  if (!SECRET_ASCII.test(value)) return '密钥须为不含空格的英文字母、数字或符号';
+  if (new TextEncoder().encode(value).length > 8192) return '密钥长度超过上限';
+  return undefined;
+}
 
 /** Header 名称不区分大小写，后端按小写保存。 */
-const headerKey = (name: string) => name.trim().toLowerCase();
+export const headerKey = (name: string) => name.trim().toLowerCase();
 
-/** 后端保留的 Header（协议控制、代理与同源相关），不能自定义。 */
+/** 后端保留的 Header（协议控制、代理、同源与平台身份透传相关），不能自定义。 */
 const RESERVED_HEADERS = new Set([
   'authorization',
   'proxy-authorization',
@@ -96,7 +225,7 @@ const RESERVED_HEADERS = new Set([
   'referer',
   'user-agent',
 ]);
-const RESERVED_PREFIXES = ['mcp-', 'sec-', 'proxy-', 'x-forwarded-', 'forwarded'];
+const RESERVED_PREFIXES = ['mcp-', 'sec-', 'proxy-', 'x-forwarded-', 'forwarded', 'x-y-point-'];
 
 /** Header 名称的校验（与后端规则一致）：合法字符、保留字段、大小写重复、与 API Key 同名。 */
 export function headerNameError(name: string, others: string[], apiKeyHeader?: string) {
@@ -135,9 +264,28 @@ function headerChanges(values: ConnectionValues, connection?: McpConnection) {
 }
 
 /** 构造新建连接请求体。 */
-export function connectionCreateInput(values: ConnectionValues): McpConnectionCreateInput {
+export function connectionCreateInput(
+  values: ConnectionValues,
+  isAdmin = false,
+): McpConnectionCreateInput {
   const secret = values.secret?.trim() || undefined;
   const { sensitive_headers, headers } = headerChanges(values);
+  const visibility: Visibility = isAdmin ? values.visibility : 'private';
+  const userBindingMode: McpUserBindingMode =
+    !isAdmin && isRemoteBindingMode(values.userBindingMode) ? 'none' : values.userBindingMode;
+  const propagateUserIdentity =
+    isAdmin && userBindingMode !== 'user_secret'
+      ? isRemoteBindingMode(userBindingMode) || values.propagateUserIdentity
+      : false;
+  const perUser = propagateUserIdentity || userBindingMode !== 'none';
+  const bindingUrl =
+    isAdmin && isRemoteBindingMode(userBindingMode) ? values.bindingUrl?.trim() || null : null;
+  const shareCredentials = perUser
+    ? false
+    : visibility === 'public' && hasStaticCredentials(values)
+      ? values.shareCredentials
+      : false;
+
   return {
     name: values.name.trim(),
     transport: 'streamable_http',
@@ -148,10 +296,14 @@ export function connectionCreateInput(values: ConnectionValues): McpConnectionCr
       values.auth === 'api_key' && values.apiKeyHeader ? headerKey(values.apiKeyHeader) : null,
     headers: headers ?? {},
     sensitive_headers,
-    share_credentials: false,
+    share_credentials: shareCredentials,
     enabled: true,
     stateful: values.stateful,
     approval_mode: values.approvalMode,
+    visibility,
+    propagate_user_identity: propagateUserIdentity,
+    user_binding_mode: userBindingMode,
+    binding_url: bindingUrl,
   };
 }
 
@@ -159,9 +311,32 @@ export function connectionCreateInput(values: ConnectionValues): McpConnectionCr
 export function connectionUpdateInput(
   values: ConnectionValues,
   connection: McpConnection,
+  isAdmin = false,
 ): McpConnectionUpdateInput {
   const secret = values.secret?.trim() || undefined;
   const { sensitive_headers, headers } = headerChanges(values, connection);
+  const userBindingMode: McpUserBindingMode =
+    !isAdmin && isRemoteBindingMode(values.userBindingMode)
+      ? bindingModeOf(connection)
+      : values.userBindingMode;
+  const visibility: Visibility = isAdmin ? values.visibility : visibilityOf(connection);
+  const propagateUserIdentity = isAdmin
+    ? userBindingMode === 'user_secret'
+      ? false
+      : isRemoteBindingMode(userBindingMode) || values.propagateUserIdentity
+    : Boolean(connection.propagate_user_identity);
+  const perUser = propagateUserIdentity || userBindingMode !== 'none';
+  const bindingUrl = isRemoteBindingMode(userBindingMode)
+    ? values.bindingUrl?.trim() || null
+    : null;
+  const shareCredentials = perUser
+    ? false
+    : isAdmin && visibility === 'public'
+      ? hasStaticCredentials(values, connection)
+        ? values.shareCredentials
+        : false
+      : connection.share_credentials;
+
   return {
     name: values.name.trim(),
     url: values.url.trim(),
@@ -174,12 +349,25 @@ export function connectionUpdateInput(
     enabled: values.enabled ?? connection.enabled,
     stateful: values.stateful,
     approval_mode: values.approvalMode,
+    share_credentials: shareCredentials,
+    user_binding_mode: userBindingMode,
+    ...(isAdmin
+      ? {
+          visibility,
+          propagate_user_identity: propagateUserIdentity,
+          binding_url: bindingUrl,
+        }
+      : {}),
   };
 }
 
 /** 表单相对已保存连接是否有修改（填写密钥或 Header 值即视为修改）。 */
-export function connectionChanged(values: ConnectionValues, connection: McpConnection) {
-  const input = connectionUpdateInput(values, connection);
+export function connectionChanged(
+  values: ConnectionValues,
+  connection: McpConnection,
+  isAdmin = false,
+) {
+  const input = connectionUpdateInput(values, connection, isAdmin);
   return (
     Boolean(input.secret) ||
     Boolean(input.sensitive_headers && Object.keys(input.sensitive_headers).length > 0) ||
@@ -190,7 +378,13 @@ export function connectionChanged(values: ConnectionValues, connection: McpConne
     (input.auth_type === 'api_key' && input.api_key_header !== connection.api_key_header) ||
     input.enabled !== connection.enabled ||
     input.stateful !== Boolean(connection.stateful) ||
-    input.approval_mode !== connection.approval_mode
+    input.approval_mode !== connection.approval_mode ||
+    input.share_credentials !== Boolean(connection.share_credentials) ||
+    input.user_binding_mode !== bindingModeOf(connection) ||
+    (isAdmin &&
+      (input.visibility !== visibilityOf(connection) ||
+        input.propagate_user_identity !== Boolean(connection.propagate_user_identity) ||
+        (input.binding_url ?? null) !== (connection.binding_url ?? null)))
   );
 }
 

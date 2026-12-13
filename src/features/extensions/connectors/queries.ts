@@ -1,16 +1,26 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback } from 'react';
-import { connectionApi, type McpConnection } from '@/api/extensions';
+import {
+  connectionApi,
+  type McpConnection,
+  type McpConnectionScope,
+  type McpUserBindingStartInput,
+  type McpUserSecretUpdateInput,
+} from '@/api/extensions';
 import { chatKeys } from '@/features/chat/queries';
 import { connectionCreateInput, connectionUpdateInput, type ConnectionValues } from './connector';
 
-const CONNECTOR_KEY = ['connectors'];
+export const connectorKeys = {
+  all: ['connectors'] as const,
+  list: (scope: McpConnectionScope) => ['connectors', scope] as const,
+  binding: (connectionId: number) => ['connector-binding', connectionId] as const,
+};
 
-/** 获取本人与获共享的全部 MCP 连接（v2 直接内嵌已同步工具目录）。 */
-export function useConnectors() {
+/** 按范围获取连接器列表（v2 直接内嵌已同步工具目录）。 */
+export function useConnectors(scope: McpConnectionScope = 'all') {
   return useQuery({
-    queryKey: CONNECTOR_KEY,
-    queryFn: () => connectionApi.list('all'),
+    queryKey: connectorKeys.list(scope),
+    queryFn: () => connectionApi.list(scope),
   });
 }
 
@@ -19,16 +29,65 @@ export function useRefreshConnectors() {
   return useCallback(
     () =>
       Promise.all([
-        client.invalidateQueries({ queryKey: CONNECTOR_KEY }),
+        client.invalidateQueries({ queryKey: connectorKeys.all }),
         client.invalidateQueries({ queryKey: chatKeys.catalog }),
       ]),
     [client],
   );
 }
 
-/** 新建或更新 MCP 连接。 */
-export function saveConnection(values: ConnectionValues, existing?: McpConnection) {
+/** 查询当前用户在指定连接器上的个人绑定状态。 */
+export function useConnectorBinding(connectionId: number | undefined, enabled = true) {
+  return useQuery({
+    queryKey: connectorKeys.binding(connectionId ?? 0),
+    queryFn: () => connectionApi.getBindingStatus(connectionId!),
+    enabled: connectionId !== undefined && enabled,
+    retry: false,
+  });
+}
+
+/** 发起远端个人绑定流程（生成配对码或获取网页授权跳转地址）。 */
+export function useStartConnectorBinding(connectionId: number) {
+  return useMutation({
+    mutationFn: (input?: McpUserBindingStartInput) =>
+      connectionApi.startBinding(connectionId, input),
+  });
+}
+
+/** 保存或更新个人密钥 / 敏感请求头，成功后同步刷新绑定状态与连接器列表。 */
+export function useSaveUserSecret(connectionId: number) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: McpUserSecretUpdateInput) =>
+      connectionApi.saveUserSecret(connectionId, input),
+    onSuccess: (status) => {
+      client.setQueryData(connectorKeys.binding(connectionId), status);
+      void client.invalidateQueries({ queryKey: connectorKeys.all });
+      void client.invalidateQueries({ queryKey: chatKeys.catalog });
+    },
+  });
+}
+
+/** 解除当前用户在连接器上的个人绑定（或清除个人凭据）。 */
+export function useUnbindConnector(connectionId: number) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: () => connectionApi.unbindUser(connectionId),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: connectorKeys.binding(connectionId) });
+      void client.invalidateQueries({ queryKey: connectorKeys.all });
+      void client.invalidateQueries({ queryKey: chatKeys.catalog });
+    },
+  });
+}
+
+/** 新建或更新连接器。 */
+export function saveConnection(
+  values: ConnectionValues,
+  existing?: McpConnection,
+  isAdmin = false,
+) {
   return existing
-    ? connectionApi.update(existing, connectionUpdateInput(values, existing))
-    : connectionApi.create(connectionCreateInput(values));
+    ? connectionApi.update(existing, connectionUpdateInput(values, existing, isAdmin))
+    : connectionApi.create(connectionCreateInput(values, isAdmin));
 }

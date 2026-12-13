@@ -24,7 +24,7 @@ export const extensionTabs = [
   {
     key: 'connectors',
     label: '连接器',
-    description: '接入业务系统的 MCP 服务，让 AI员工调用其中的工具。',
+    description: '接入业务系统的远端服务，让 AI员工调用其中的工具。',
   },
 ] as const;
 

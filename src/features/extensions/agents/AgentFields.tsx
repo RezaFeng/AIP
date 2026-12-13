@@ -1,6 +1,7 @@
 import { Controller, useFormContext } from 'react-hook-form';
 import type { AvailableModel } from '@/api/agents';
 import { MultiSelect, type MultiSelectGroup } from '@/components/MultiSelect';
+import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
@@ -237,11 +238,24 @@ export function CapabilityFields({
     sharedSkills.map((s) => ({ value: s.id, label: s.name, description: s.description })),
   );
 
-  const connectorGroups = byOwner(
-    '我的连接器',
-    connectors.filter((c) => !c.shared).map((c) => connectorOption(c, toolCount(c.id))),
-    connectors.filter((c) => c.shared).map((c) => connectorOption(c, toolCount(c.id))),
-  );
+  const connectorGroups: MultiSelectGroup<number>[] = [
+    {
+      label: '我的连接器',
+      options: connectors.filter((c) => !c.shared).map((c) => connectorOption(c, toolCount(c.id))),
+    },
+    {
+      label: '公开连接器',
+      options: connectors
+        .filter((c) => c.shared && c.visibility === 'public')
+        .map((c) => connectorOption(c, toolCount(c.id))),
+    },
+    {
+      label: '共享资源',
+      options: connectors
+        .filter((c) => c.shared && c.visibility !== 'public')
+        .map((c) => connectorOption(c, toolCount(c.id))),
+    },
+  ].filter((g) => g.options.length > 0);
 
   return (
     <div className="flex flex-col gap-4">
@@ -307,5 +321,25 @@ const byOwner = <T extends string | number>(
 const connectorOption = (connector: ConnectorOption, tools: number) => ({
   value: connector.id,
   label: connector.name,
-  extra: <span className="shrink-0 text-xs text-[var(--nw-text-tertiary)]">{tools} 个工具</span>,
+  extra: (
+    <span className="inline-flex shrink-0 items-center gap-1.5">
+      {!connector.shared && connector.visibility === 'public' && (
+        <Badge
+          variant="outline"
+          className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 py-0 text-xs font-normal text-[var(--nw-type-accent)]"
+        >
+          公开
+        </Badge>
+      )}
+      {connector.userBindingMode !== 'none' && (
+        <Badge
+          variant="outline"
+          className="border-border bg-muted px-1.5 py-0 text-xs font-normal text-muted-foreground"
+        >
+          需绑定
+        </Badge>
+      )}
+      <span className="text-xs text-[var(--nw-text-tertiary)]">{tools} 个工具</span>
+    </span>
+  ),
 });

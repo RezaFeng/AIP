@@ -5,7 +5,7 @@ import {
   type AgentCreateInput,
   type AgentUpdateInput,
 } from '@/api/agents';
-import type { McpConnectionTool } from '@/api/extensions';
+import type { McpConnectionTool, McpUserBindingMode, Visibility } from '@/api/extensions';
 
 /** 编辑抽屉的表单值。工具以连接器为单位选择，v2 直接按连接声明 selection_mode: 'all'。 */
 export interface AgentValues {
@@ -24,6 +24,8 @@ export interface ConnectorOption {
   id: number;
   name: string;
   shared: boolean;
+  visibility: Visibility;
+  userBindingMode: McpUserBindingMode;
   tools: McpConnectionTool[];
 }
 

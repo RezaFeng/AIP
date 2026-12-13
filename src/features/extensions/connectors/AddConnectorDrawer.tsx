@@ -20,6 +20,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
+import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { usePagination } from '@/hooks/usePagination';
 import { buildConnectionSchema, ConnectionFields } from './ConnectionFields';
 import {
@@ -52,9 +53,12 @@ export function AddConnectorDrawer({ open, sessionKey, onOpenChange }: Props) {
 }
 
 function AddConnectorBody({ onClose }: { onClose: () => void }) {
+  const { data: me } = useCurrentUser();
+  const isAdmin = me?.role === 'admin';
   const refresh = useRefreshConnectors();
   const form = useForm<ConnectionValues>({
-    resolver: zodResolver(buildConnectionSchema()),
+    resolver: (values, context, options) =>
+      zodResolver(buildConnectionSchema(undefined, isAdmin))(values, context, options),
     defaultValues: connectionValuesOf(),
   });
   const [preview, setPreview] = useState<McpSyncResult>();
@@ -82,9 +86,9 @@ function AddConnectorBody({ onClose }: { onClose: () => void }) {
   const { pageItems, pagination } = usePagination(tools, TOOL_PAGE_SIZE);
 
   const save = async (values: ConnectionValues) => {
-    const snapshot = JSON.stringify(values);
+    const snapshot = JSON.stringify({ values, isAdmin });
     if (connection.current && snapshot === savedValues.current) return connection.current;
-    connection.current = await saveConnection(values, connection.current);
+    connection.current = await saveConnection(values, connection.current, isAdmin);
     savedValues.current = snapshot;
     return connection.current;
   };
@@ -125,7 +129,7 @@ function AddConnectorBody({ onClose }: { onClose: () => void }) {
             onSubmit={form.handleSubmit((values) => probe.mutate(values))}
             className="flex flex-col gap-4"
           >
-            <ConnectionFields disabled={probe.isPending || commit.isPending} />
+            <ConnectionFields isAdmin={isAdmin} disabled={probe.isPending || commit.isPending} />
             <div>
               <Button type="submit" variant="outline" loading={probe.isPending}>
                 {preview ? '重新探测工具' : '连接并探测工具'}

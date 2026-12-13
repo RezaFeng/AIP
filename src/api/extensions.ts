@@ -35,6 +35,8 @@ export type ToolEffect = 'read' | 'write';
 export type ApprovalMode = components['schemas']['ToolApprovalMode'];
 export type ConnectionApprovalMode = Exclude<ApprovalMode, 'inherit'>;
 export type McpAuthType = components['schemas']['McpAuthType'];
+export type McpUserBindingMode = components['schemas']['McpUserBindingMode'];
+export type McpConnectionScope = 'owned' | 'shared' | 'public' | 'bindable' | 'all';
 
 /** 工具对当前用户的可调用状态：可直接调用 / 调用前需审批 / 不可调用。 */
 export interface Callability {
@@ -49,6 +51,11 @@ export type McpConnectionTool = components['schemas']['McpConnectionToolOut'];
 export type McpConnectionCreateInput = components['schemas']['McpConnectionCreateIn'];
 export type McpConnectionUpdateInput = components['schemas']['McpConnectionUpdateIn'];
 export type McpSyncResult = components['schemas']['McpSyncResultOut'];
+export type McpUserBindingStatus = components['schemas']['McpUserBindingStatusOut'];
+export type McpUserBindingStartInput = components['schemas']['McpUserBindingStartIn'];
+export type McpUserBindingStart = components['schemas']['McpUserBindingStartOut'];
+export type McpUserSecretUpdateInput = components['schemas']['McpUserSecretUpdateIn'];
+export type McpUserBindingUnbind = components['schemas']['McpUserBindingUnbindOut'];
 
 /** 技能统一使用 v2 不可变包仓库接口：导入即发布 v1，修改元数据直接局部更新。 */
 export const skillApi = {
@@ -84,9 +91,9 @@ export const skillApi = {
     }),
 };
 
-/** 远端 MCP 连接管理（v2 内嵌工具目录，支持一键同步与 If-Match 并发保护）。 */
+/** 远端 MCP 连接管理（v2 内嵌工具目录，支持一键同步、If-Match 并发保护与调用者个人绑定）。 */
 export const connectionApi = {
-  list: (scope: 'owned' | 'shared' | 'all' = 'all') =>
+  list: (scope: McpConnectionScope = 'all') =>
     request<Page<McpConnection>>(
       `/mcp-connections?scope=${scope}&include_tools=true&page=1&page_size=100`,
     ).then((p) => p.items),
@@ -108,5 +115,21 @@ export const connectionApi = {
     request<McpSyncResult>(`/mcp-connections/${id}/sync`, {
       method: 'POST',
       json: { dry_run: dryRun },
+    }),
+  getBindingStatus: (connectionId: number) =>
+    request<McpUserBindingStatus>(`/mcp-connections/${connectionId}/binding`),
+  startBinding: (connectionId: number, input?: McpUserBindingStartInput) =>
+    request<McpUserBindingStart>(`/mcp-connections/${connectionId}/binding/start`, {
+      method: 'POST',
+      json: input ?? {},
+    }),
+  saveUserSecret: (connectionId: number, input: McpUserSecretUpdateInput) =>
+    request<McpUserBindingStatus>(`/mcp-connections/${connectionId}/binding/secret`, {
+      method: 'POST',
+      json: input,
+    }),
+  unbindUser: (connectionId: number) =>
+    request<McpUserBindingUnbind>(`/mcp-connections/${connectionId}/binding/unbind`, {
+      method: 'POST',
     }),
 };
