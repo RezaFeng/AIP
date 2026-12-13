@@ -12,11 +12,11 @@ class SpaceMemberRole(StrEnum):
     MEMBER = "member"
 
 
-class SpaceCredentialMode(StrEnum):
-    """空间入驻智能体执行连接器时的凭据模式。"""
+class SpaceAutoRespondMode(StrEnum):
+    """协作空间智能感知自动响应模式。"""
 
-    TRIGGER_USER = "trigger_user"
-    SHARED_DELEGATED = "shared_delegated"
+    SMART_ASSIST = "smart_assist"
+    MENTION_ONLY = "mention_only"
 
 
 class SpaceAgentAccessTier(StrEnum):
@@ -48,13 +48,6 @@ class SpaceSenderType(StrEnum):
     AGENT = "agent"
     SYSTEM = "system"
     AUTOMATION = "automation"
-
-
-class SpaceVisibility(StrEnum):
-    """空间消息、运行与文件的可见性范围。"""
-
-    SPACE_PUBLIC = "space_public"
-    PRIVATE_TO_TRIGGER = "private_to_trigger"
 
 
 class SpaceFileSource(StrEnum):
