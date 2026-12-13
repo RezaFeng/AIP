@@ -638,6 +638,13 @@ def upgrade() -> None:
         ),
         sa.Column("router_prompt", sa.Text(), server_default="", nullable=False, comment="协作空间话题路由与智能感知自定义路由提示词"),
         sa.Column("router_model_id", sa.Integer(), nullable=True, comment="协作空间路由与智能感知专用模型 ID；空值时回退 SUMMARY 或空间默认模型"),
+        sa.Column(
+            "router_thinking_mode",
+            sa.String(length=16),
+            server_default="disabled",
+            nullable=False,
+            comment="协作空间路由与智能感知模型的思考模式与强度档位（默认 disabled）",
+        ),
         sa.Column("last_seq", sa.BigInteger(), server_default="0", nullable=False, comment="空间内消息单调递增序号"),
         sa.Column("last_message_seq", sa.BigInteger(), server_default="0", nullable=False, comment="空间最新有效消息序号（反范式冗余用于 O(1) 列表渲染）"),
         sa.Column("last_message_preview", sa.String(length=160), nullable=True, comment="空间最新有效消息预览摘要（反范式冗余用于 O(1) 列表渲染）"),

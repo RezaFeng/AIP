@@ -242,6 +242,7 @@ async def test_router_uses_disabled_thinking_mode_and_per_turn_thinking_override
         )
         assert created.status_code == 201, created.text
         space_id = created.json()["id"]
+        assert created.json()["router_thinking_mode"] == "disabled"
 
         monkeypatch.setattr(space_router, "schedule_ambient_space_routing", lambda *a, **kw: None)
 
@@ -292,6 +293,30 @@ async def test_router_uses_disabled_thinking_mode_and_per_turn_thinking_override
             )
         assert captured_thinking_modes == [ModelThinkingMode.DISABLED]
         assert dispatched == [spec_id]
+
+        # 1b) 更新空间 router_thinking_mode 为 low 后，路由器使用新强度档位
+        upd_router = await client.post(
+            f"/api/v2/spaces/{space_id}/update",
+            headers={**alice_h, "If-Match": created.headers["etag"]},
+            json={"router_thinking_mode": "low"},
+        )
+        assert upd_router.status_code == 200, upd_router.text
+        assert upd_router.json()["router_thinking_mode"] == "low"
+
+        msg_unmentioned_2 = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "再帮我评估一下产品路线图"},
+        )
+        assert msg_unmentioned_2.status_code == 201, msg_unmentioned_2.text
+        async with env.sessions() as db:
+            await evaluate_ambient_space_routing(
+                db,
+                space_id,
+                trigger_seq=msg_unmentioned_2.json()["message"]["seq"],
+                dispatch_fn=_capture_dispatch,
+            )
+        assert captured_thinking_modes[-1] == ModelThinkingMode.LOW
 
         # 2) 群聊显式 @：省略 thinking_mode 保持 auto；显式传 high 时覆盖该次 Run
         msg_default = await client.post(

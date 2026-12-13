@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.tool import BuiltinCapability
 from app.core.enums.common import Visibility
+from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import InterruptKind, InterruptState, RunState
 from app.core.enums.space import (
     SpaceAgentAccessTier,
@@ -349,6 +350,7 @@ async def _serialize_spaces_batch(
                 auto_respond_mode=SpaceAutoRespondMode(space.auto_respond_mode or SpaceAutoRespondMode.SMART_ASSIST.value),
                 router_prompt=space.router_prompt or "",
                 router_model_id=space.router_model_id,
+                router_thinking_mode=ModelThinkingMode(space.router_thinking_mode or ModelThinkingMode.DISABLED.value),
                 last_seq=int(space.last_seq or 0),
                 archived=bool(space.archived),
                 version=int(space.version),
@@ -404,6 +406,7 @@ async def create_space(
         auto_respond_mode=body.auto_respond_mode.value,
         router_prompt=body.router_prompt,
         router_model_id=body.router_model_id,
+        router_thinking_mode=body.router_thinking_mode.value,
         last_seq=0,
         last_message_seq=0,
         archived=False,
@@ -524,6 +527,8 @@ async def update_space(
         updates["automation_manage_policy"] = SpaceAutomationManagePolicy(changes["automation_manage_policy"]).value
     if "auto_respond_mode" in changes and changes["auto_respond_mode"] is not None:
         updates["auto_respond_mode"] = SpaceAutoRespondMode(changes["auto_respond_mode"]).value
+    if "router_thinking_mode" in changes and changes["router_thinking_mode"] is not None:
+        updates["router_thinking_mode"] = ModelThinkingMode(changes["router_thinking_mode"]).value
 
     res = await db.execute(
         update(CollabSpace)

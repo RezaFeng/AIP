@@ -84,6 +84,11 @@ class SpaceCreateIn(BaseModel):
         examples=["涉及电网负荷或报表统计时优先由数据分析助手响应"],
     )
     router_model_id: int | None = Field(default=None, gt=0, description="话题路由与智能感知专用模型 ID", examples=[1, None])
+    router_thinking_mode: ModelThinkingMode = Field(
+        default=ModelThinkingMode.DISABLED,
+        description="话题路由与智能感知专用模型的思考模式与强度（默认 disabled）",
+        examples=["disabled", "auto", "low", "medium", "high"],
+    )
     member_user_ids: list[int] = Field(
         default_factory=list,
         max_length=200,
@@ -125,6 +130,11 @@ class SpaceUpdateIn(BaseModel):
     auto_respond_mode: SpaceAutoRespondMode | None = Field(default=None, description="更新智能感知自动响应模式", examples=["smart_assist"])
     router_prompt: str | None = Field(default=None, max_length=4096, description="更新话题路由与智能感知自定义提示词", examples=["优先由群助手统一分派"])
     router_model_id: int | None = Field(default=None, gt=0, description="更新话题路由与智能感知专用模型 ID；null 清除", examples=[1, None])
+    router_thinking_mode: ModelThinkingMode | None = Field(
+        default=None,
+        description="更新话题路由与智能感知专用模型的思考模式与强度",
+        examples=["disabled", "low"],
+    )
     archived: bool | None = Field(default=None, description="归档或取消归档协作空间", examples=[False])
 
 
@@ -150,6 +160,11 @@ class SpaceOut(BaseModel):
     auto_respond_mode: SpaceAutoRespondMode = Field(description="智能感知自动响应模式", examples=["smart_assist"])
     router_prompt: str = Field(default="", description="话题路由与智能感知自定义路由提示词", examples=[""])
     router_model_id: int | None = Field(default=None, description="话题路由与智能感知专用模型 ID", examples=[None])
+    router_thinking_mode: ModelThinkingMode = Field(
+        default=ModelThinkingMode.DISABLED,
+        description="话题路由与智能感知专用模型的思考模式与强度",
+        examples=["disabled"],
+    )
     last_seq: int = Field(ge=0, description="空间最新消息序号", examples=[12])
     archived: bool = Field(description="是否已归档", examples=[False])
     version: int = Field(ge=1, description="并发乐观锁版本号", examples=[1])

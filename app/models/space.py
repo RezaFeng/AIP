@@ -7,6 +7,7 @@ from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, String, Text, 
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.agent import AgentWorkspaceMode
+from app.core.enums.model import ModelThinkingMode
 from app.core.enums.space import (
     SpaceAgentAccessTier,
     SpaceApprovalPolicy,
@@ -66,6 +67,13 @@ class CollabSpace(CustomBaseModel):
         Integer,
         nullable=True,
         comment="协作空间路由与智能感知专用模型 ID；空值时回退 SUMMARY 或空间默认模型",
+    )
+    router_thinking_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=ModelThinkingMode.DISABLED.value,
+        server_default=ModelThinkingMode.DISABLED.value,
+        comment="协作空间路由与智能感知模型的思考模式与强度档位（默认 disabled）",
     )
     last_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0", comment="空间内消息单调递增序号")
     last_message_seq: Mapped[int] = mapped_column(
