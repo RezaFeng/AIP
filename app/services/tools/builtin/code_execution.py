@@ -49,10 +49,7 @@ def _code_sandbox_timeout_cap(active: AppSettings) -> int:
 
 
 def _code_execution_enabled(run: AgentRun, settings: AppSettings) -> bool:
-    return (
-        settings.code_sandbox.enabled
-        and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
-    )
+    return settings.code_sandbox.enabled and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
 
 
 class _ExecutePythonArgs(BaseModel):
@@ -70,7 +67,7 @@ def code_execution_tool(context: ToolContext) -> Tool[Any]:
     async def execute_python(ctx: ToolContext, args: dict[str, Any]) -> str:
         code: str = args["code"]
         input_artifact_ids: list[str] | None = args["input_artifact_ids"]
-        active_settings = getattr(ctx, "settings", None) or AppSettings()
+        active_settings = ctx.settings
         active_manager = ctx.sandbox_manager if ctx.sandbox_manager is not None else manager
         try:
             extra_ids = normalize_extra_input_ids(input_artifact_ids)
@@ -78,11 +75,15 @@ def code_execution_tool(context: ToolContext) -> Tool[Any]:
             raise ModelRetry(str(exc)) from None
 
         async with ctx.sessions() as db:
-            run = await ctx.require_active(
-                db,
-                enabled=lambda current: current.id == ctx.run_id
-                and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
-            )
+            if ctx.runtime.active_run_verified:
+                run = await db.get(AgentRun, ctx.run_id)
+                if run is None:
+                    raise PermissionError("运行已失效")
+            else:
+                run = await ctx.require_active(
+                    db,
+                    enabled=lambda current: current.id == ctx.run_id and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
+                )
         timeout_seconds = effective_tool_timeout(
             run.tool_timeout_seconds,
             timeout_cap=_code_sandbox_timeout_cap,
@@ -105,16 +106,7 @@ def code_execution_tool(context: ToolContext) -> Tool[Any]:
         except ValueError as exc:
             raise ModelRetry(str(exc)) from None
         after_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
-        workspace_changed_files = sorted(
-            rel_path for rel_path, sig in after_files.items() if before_files.get(rel_path) != sig
-        )
-
-        async with ctx.sessions() as db:
-            await ctx.require_active(
-                db,
-                enabled=lambda current: current.id == ctx.run_id
-                and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
-            )
+        workspace_changed_files = sorted(rel_path for rel_path, sig in after_files.items() if before_files.get(rel_path) != sig)
 
         payload: dict[str, object] = {
             "exit_code": execution.exit_code,
@@ -178,8 +170,7 @@ class CodeExecutionToolSource:
             ToolSpec(
                 name=_EXECUTE_PYTHON_ENTRY.model_name,
                 factory=code_execution_tool,
-                enabled=lambda current: current.model_id is not None
-                and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
+                enabled=lambda current: current.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
                 requires_approval=False,
                 effect=ToolEffect.READ,
                 recovery=RecoveryPolicy.IDEMPOTENT,
@@ -195,8 +186,9 @@ class CodeExecutionToolSource:
                 ToolSpec(
                     name=_RUN_COMMAND_ENTRY.model_name,
                     factory=None,
-                    enabled=lambda current: current.model_id is not None
-                    and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
+                    enabled=lambda current: (
+                        current.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ())
+                    ),
                     requires_approval=False,
                     effect=ToolEffect.READ,
                     recovery=RecoveryPolicy.IDEMPOTENT,

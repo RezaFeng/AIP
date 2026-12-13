@@ -1,5 +1,7 @@
 from collections.abc import Sequence
 from contextlib import suppress
+from dataclasses import dataclass
+from datetime import datetime
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from pydantic_ai.messages import ModelResponse
@@ -13,6 +15,7 @@ from app.core.enums.common import MessageRole
 from app.core.enums.run import InterruptKind, InterruptState, RunState, SessionModelReason
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
+from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
 from app.models.session import AgentSession
@@ -22,7 +25,7 @@ from app.schemas.agent_session import (
     SessionPageOut,
     SessionUpdateIn,
 )
-from app.services.agents.service import can_invoke_agent, can_read_agent_history, ensure_system_default_agent
+from app.services.agents.service import can_invoke_agent, can_read_agent_history, ensure_user_default_agent
 from app.services.auth.identity import audit
 from app.services.harness.loop import fork_checkpoint_state
 from app.services.mcp.bindings import has_active_agent_mcp_bindings
@@ -47,6 +50,148 @@ from app.services.tools.approval import (
 
 MAX_HANDOFF_TURNS = 100
 SESSION_PLUGIN_NAME = "sessions"
+
+
+@dataclass(frozen=True, slots=True)
+class SpaceTopicSessionSummary:
+    """协作空间话题会话的只读摘要，供 spaces 域跨边界消费而无需直接依赖 AgentSession ORM。"""
+
+    id: str
+    space_id: str
+    owner_id: int
+    agent_id: int | None
+    model_id: int | None
+    thread_id: str
+    title: str
+    archived: bool
+    automation_id: str | None
+    version: int
+    created_at: datetime
+    updated_at: datetime
+
+
+def _to_space_topic_summary(session: AgentSession) -> SpaceTopicSessionSummary:
+    now = shanghai_now(naive=True)
+    return SpaceTopicSessionSummary(
+        id=session.id,
+        space_id=str(session.space_id or ""),
+        owner_id=session.owner_id,
+        agent_id=session.agent_id,
+        model_id=session.model_id,
+        thread_id=session.thread_id,
+        title=session.title,
+        archived=bool(session.archived),
+        automation_id=session.automation_id,
+        version=session.version,
+        created_at=session.create_time or now,
+        updated_at=session.update_time or now,
+    )
+
+
+async def create_space_topic_session(
+    db: AsyncSession,
+    *,
+    space_id: str,
+    creator_id: int,
+    agent_id: int | None,
+    model_id: int | None,
+    title: str,
+    automation_id: str | None = None,
+) -> SpaceTopicSessionSummary:
+    """在当前事务内刷新创建一条归属于协作空间的隐藏话题会话（不自动提交）。"""
+    clean_title = (title or "").strip()[:128] or "协作话题"
+    session = AgentSession(
+        id=str(uuid4()),
+        owner_id=creator_id,
+        space_id=space_id,
+        agent_id=agent_id,
+        model_id=model_id,
+        thread_id=str(uuid4()),
+        title=clean_title,
+        archived=False,
+        automation_id=automation_id,
+        hidden_in_chat=True,
+        version=1,
+        is_deleted=0,
+        status=1,
+    )
+    db.add(session)
+    await db.flush()
+    return _to_space_topic_summary(session)
+
+
+async def get_space_topic_session(
+    db: AsyncSession,
+    space_id: str,
+    session_id: str,
+) -> SpaceTopicSessionSummary | None:
+    """按 space_id 与 session_id 查询未删除的协作空间话题会话摘要。"""
+    session = await db.scalar(
+        select(AgentSession).where(
+            AgentSession.id == session_id,
+            AgentSession.space_id == space_id,
+            AgentSession.is_deleted == 0,
+        )
+    )
+    return _to_space_topic_summary(session) if session is not None else None
+
+
+async def list_space_topic_sessions(
+    db: AsyncSession,
+    space_id: str,
+    *,
+    agent_id: int | None = None,
+    filter_by_agent: bool = False,
+    include_archived: bool = False,
+    include_automations: bool = False,
+    limit: int = 50,
+) -> list[SpaceTopicSessionSummary]:
+    """按最近活跃时间倒序列出协作空间内的话题会话摘要。"""
+    conditions = [
+        AgentSession.space_id == space_id,
+        AgentSession.is_deleted == 0,
+    ]
+    if filter_by_agent:
+        if agent_id is None:
+            conditions.append(AgentSession.agent_id.is_(None))
+        else:
+            conditions.append(AgentSession.agent_id == agent_id)
+    elif agent_id is not None:
+        conditions.append(AgentSession.agent_id == agent_id)
+    if not include_archived:
+        conditions.append(AgentSession.archived.is_(False))
+    if not include_automations:
+        conditions.append(AgentSession.automation_id.is_(None))
+    rows = (
+        await db.scalars(select(AgentSession).where(*conditions).order_by(AgentSession.update_time.desc(), AgentSession.id.desc()).limit(max(1, int(limit))))
+    ).all()
+    return [_to_space_topic_summary(item) for item in rows]
+
+
+async def archive_space_topic_sessions(
+    db: AsyncSession,
+    space_id: str,
+    *,
+    session_ids: Sequence[str] | None = None,
+    agent_id: int | None = None,
+) -> int:
+    """批量归档协作空间内的话题会话（不自动提交），返回实际更新行数。"""
+    conditions = [
+        AgentSession.space_id == space_id,
+        AgentSession.is_deleted == 0,
+        AgentSession.archived.is_(False),
+    ]
+    if session_ids is not None:
+        ids = [sid for sid in session_ids if sid]
+        if not ids:
+            return 0
+        conditions.append(AgentSession.id.in_(ids))
+    if agent_id is not None:
+        conditions.append(AgentSession.agent_id == agent_id)
+    result = await db.execute(
+        update(AgentSession).where(*conditions).values(archived=True, version=AgentSession.version + 1).execution_options(synchronize_session=False)
+    )
+    return int(result.rowcount or 0)
 
 
 class _SessionCheckpointPointerStore:
@@ -75,40 +220,45 @@ class _SessionCheckpointPointerStore:
         agent_id: int | None,
         space_id: str | None = None,
     ) -> bool | None:
-        del space_id
         session = await db.scalar(select(AgentSession).where(AgentSession.thread_id == thread_id))
         if session is None:
             if session_id is None:
                 return None
-            parent_session = await db.scalar(
-                select(AgentSession).where(
-                    AgentSession.id == session_id,
-                    AgentSession.owner_id == owner_id,
-                    AgentSession.is_deleted == 0,
-                    AgentSession.archived.is_(False),
-                )
-            )
+            parent_conditions = [
+                AgentSession.id == session_id,
+                AgentSession.is_deleted == 0,
+                AgentSession.archived.is_(False),
+            ]
+            if space_id is not None:
+                parent_conditions.append(AgentSession.space_id == space_id)
+            else:
+                parent_conditions.extend([AgentSession.space_id.is_(None), AgentSession.owner_id == owner_id])
+            parent_session = await db.scalar(select(AgentSession).where(*parent_conditions))
             if parent_session is None:
                 return False
-            prior_child = await db.scalar(
-                select(AgentRun)
-                .where(
-                    AgentRun.thread_id == thread_id,
-                    AgentRun.owner_id == owner_id,
-                    AgentRun.session_id == session_id,
-                    AgentRun.parent_run_id.is_not(None),
-                    AgentRun.is_deleted == 0,
-                )
-                .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
-                .limit(1)
-            )
+            child_conditions = [
+                AgentRun.thread_id == thread_id,
+                AgentRun.session_id == session_id,
+                AgentRun.parent_run_id.is_not(None),
+                AgentRun.is_deleted == 0,
+            ]
+            if space_id is not None:
+                child_conditions.append(AgentRun.space_id == space_id)
+            else:
+                child_conditions.append(AgentRun.owner_id == owner_id)
+            prior_child = await db.scalar(select(AgentRun).where(*child_conditions).order_by(AgentRun.create_time.desc(), AgentRun.id.desc()).limit(1))
             if prior_child is None or prior_child.agent_id != agent_id:
                 return False
             return True
         if session_id is None:
             return False
+        if session.space_id is not None:
+            return (
+                session.id == session_id and space_id == session.space_id and session.agent_id == agent_id and session.is_deleted == 0 and not session.archived
+            )
         return (
             session.id == session_id
+            and space_id is None
             and session.owner_id == owner_id
             and session.agent_id == agent_id
             and session.is_deleted == 0
@@ -121,7 +271,12 @@ class _SessionApprovalPolicyStore:
         if run.session_id is None or run.automation_id is not None:
             return None
         session = await db.get(AgentSession, run.session_id, populate_existing=True)
-        if session is None or session.owner_id != run.owner_id or session.is_deleted != 0 or session.archived:
+        if session is None or session.is_deleted != 0 or session.archived:
+            return None
+        if session.space_id is not None:
+            if run.space_id != session.space_id:
+                return None
+        elif session.owner_id != run.owner_id or run.space_id is not None:
             return None
         if run.parent_run_id is None and session.agent_id != run.agent_id:
             return None
@@ -137,13 +292,17 @@ class _SessionApprovalPolicyStore:
     ) -> bool:
         if run.session_id is None or run.session_id != scope_id:
             return False
+        where_clauses = [
+            AgentSession.id == scope_id,
+            AgentSession.approval_policy_version == expected_version,
+        ]
+        if run.space_id is not None:
+            where_clauses.append(AgentSession.space_id == run.space_id)
+        else:
+            where_clauses.extend([AgentSession.space_id.is_(None), AgentSession.owner_id == run.owner_id])
         result = await db.execute(
             update(AgentSession)
-            .where(
-                AgentSession.id == scope_id,
-                AgentSession.owner_id == run.owner_id,
-                AgentSession.approval_policy_version == expected_version,
-            )
+            .where(*where_clauses)
             .values(approval_policy=policy, approval_policy_version=AgentSession.approval_policy_version + 1)
             .execution_options(synchronize_session=False),
         )
@@ -163,6 +322,7 @@ async def _count_project_sessions(
             select(AgentSession.project_id, func.count(AgentSession.id))
             .where(
                 AgentSession.owner_id == owner_id,
+                AgentSession.space_id.is_(None),
                 AgentSession.project_id.in_(ids),
                 AgentSession.is_deleted == 0,
                 AgentSession.archived.is_(False),
@@ -268,6 +428,7 @@ async def get_visible_session(
     conditions = [
         AgentSession.id == session_id,
         AgentSession.owner_id == owner_id,
+        AgentSession.space_id.is_(None),
         AgentSession.is_deleted == 0,
     ]
     if agent_id is not None:
@@ -282,11 +443,7 @@ async def get_visible_session(
 
 async def ensure_session_idle(db: AsyncSession, session: AgentSession) -> None:
     """整会话级空闲校验：用于归档、删除会话与切换模型，要求主运行与全部子代理均已终态。"""
-    active = await db.scalar(
-        select(AgentRun.id)
-        .where(AgentRun.session_id == session.id, AgentRun.state.not_in(TERMINAL_STATES))
-        .limit(1)
-    )
+    active = await db.scalar(select(AgentRun.id).where(AgentRun.session_id == session.id, AgentRun.state.not_in(TERMINAL_STATES)).limit(1))
     if active is not None:
         raise session_model_conflict(SessionModelReason.BUSY, "会话仍有未结束的运行，请等待本轮结束后操作")
 
@@ -475,12 +632,7 @@ async def create_agent_session(
         target_agent = await get_usable_agent(db, body.agent_id, owner_id)
     elif project is not None and project.default_agent_id is not None:
         candidate = await db.get(AgentConfig, project.default_agent_id)
-        if (
-            candidate is None
-            or candidate.is_deleted != 0
-            or not candidate.enabled
-            or not await can_invoke_agent(db, candidate.id, owner_id)
-        ):
+        if candidate is None or candidate.is_deleted != 0 or not candidate.enabled or not await can_invoke_agent(db, candidate.id, owner_id):
             raise CustomException(
                 status_code=409,
                 custom_code=10005,
@@ -488,7 +640,7 @@ async def create_agent_session(
             )
         target_agent = candidate
     else:
-        target_agent = await ensure_system_default_agent(db, fallback_owner_id=owner_id)
+        target_agent = await ensure_user_default_agent(db, owner_id)
 
     target_model_id: int | None = body.model_id
     if target_model_id is not None:
@@ -544,7 +696,7 @@ async def create_automation_session(
 ) -> AgentSession:
     """为自动化创建隐藏于普通 /chat 侧栏的专属会话（不自动提交事务，由派发事务统一落库）。"""
     if agent_id is None:
-        resolved_agent = await ensure_system_default_agent(db, fallback_owner_id=owner_id)
+        resolved_agent = await ensure_user_default_agent(db, owner_id)
     else:
         resolved_agent = await db.get(AgentConfig, agent_id)
         if resolved_agent is None or resolved_agent.is_deleted != 0:
@@ -586,7 +738,7 @@ async def sync_automation_session_project(
 ) -> None:
     """在 reuse 模式自动化派发前同步专属会话的项目工作区归属。"""
     session = await db.get(AgentSession, session_id, populate_existing=True)
-    if session is None or session.owner_id != owner_id or session.is_deleted != 0:
+    if session is None or session.owner_id != owner_id or session.space_id is not None or session.is_deleted != 0:
         return
     if session.project_id != project_id:
         session.project_id = project_id
@@ -610,6 +762,7 @@ async def list_agent_sessions(
         raise CustomException(status_code=422, custom_code=10004, detail="不能同时指定 project_id 与 unassigned")
     conditions = [
         AgentSession.owner_id == owner_id,
+        AgentSession.space_id.is_(None),
         AgentSession.is_deleted == 0,
     ]
     if not include_automated:
@@ -688,9 +841,7 @@ async def update_agent_session(
         if target_project_id != session.project_id:
             await ensure_session_idle(db, session)
             if target_project_id is not None:
-                moved_to_project = await get_owned_project_summary(
-                    db, target_project_id, owner_id, require_unarchived=True
-                )
+                moved_to_project = await get_owned_project_summary(db, target_project_id, owner_id, require_unarchived=True)
     if "model_id" in changes:
         await ensure_session_idle(db, session)
         if session.archived or changes.get("archived") is True or (agent is not None and (agent.is_deleted != 0 or not agent.enabled)):
@@ -772,14 +923,7 @@ async def delete_agent_session(
     if session.version != target_version:
         raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="会话版本已变化，请刷新后重试")
     await lock_branch_source(db, session)
-    if (
-        await db.scalar(
-            select(AgentSession.id)
-            .where(AgentSession.source_session_id == session_id, AgentSession.is_deleted == 0)
-            .limit(1)
-        )
-        is not None
-    ):
+    if await db.scalar(select(AgentSession.id).where(AgentSession.source_session_id == session_id, AgentSession.is_deleted == 0).limit(1)) is not None:
         raise CustomException(status_code=409, error_code="SESSION_HAS_BRANCHES", detail="此会话仍有分支引用，请先删除其分支或归档此会话")
     await ensure_session_idle(db, session)
     result = await db.execute(
@@ -835,12 +979,7 @@ async def _load_prior_branch_history(
     include_cutoff: bool,
     require_completed: bool,
 ) -> list[dict]:
-    inherited = list(
-        await db.scalar(
-            select(AgentSession.branch_messages).where(AgentSession.id == source.id, AgentSession.owner_id == source.owner_id)
-        )
-        or []
-    )
+    inherited = list(await db.scalar(select(AgentSession.branch_messages).where(AgentSession.id == source.id, AgentSession.owner_id == source.owner_id)) or [])
     cutoff_cond = AgentRunMessage.id <= cutoff_message_id if include_cutoff else AgentRunMessage.id < cutoff_message_id
     run_rows = (
         await db.execute(
@@ -965,7 +1104,7 @@ async def fork_run_step_to_session(
     if not clean_cp or len(clean_cp) > 128:
         raise branch_conflict("无效的步骤检查点标识")
     run = await db.get(AgentRun, run_id)
-    if run is None or run.owner_id != owner_id or run.is_deleted != 0 or not run.session_id or run.parent_run_id is not None:
+    if run is None or run.owner_id != owner_id or run.space_id is not None or run.is_deleted != 0 or not run.session_id or run.parent_run_id is not None:
         raise CustomException(status_code=404, custom_code=10002, detail="来源运行不存在")
     if run.state not in TERMINAL_STATES:
         raise branch_conflict("运行尚未结束，请等待到达终态后再从步骤分叉")

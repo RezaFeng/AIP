@@ -42,9 +42,7 @@ async def agent_mcp_connections(db: AsyncSession, agent_id: int) -> list[AgentMc
     return list(
         (
             await db.scalars(
-                select(AgentMcpConnection)
-                .where(AgentMcpConnection.agent_id == agent_id, AgentMcpConnection.is_deleted == 0)
-                .order_by(AgentMcpConnection.id)
+                select(AgentMcpConnection).where(AgentMcpConnection.agent_id == agent_id, AgentMcpConnection.is_deleted == 0).order_by(AgentMcpConnection.id)
             )
         ).all()
     )
@@ -52,12 +50,7 @@ async def agent_mcp_connections(db: AsyncSession, agent_id: int) -> list[AgentMc
 
 async def has_active_agent_mcp_bindings(db: AsyncSession, agent_id: int) -> bool:
     return (
-        await db.scalar(
-            select(AgentMcpConnection.id)
-            .where(AgentMcpConnection.agent_id == agent_id, AgentMcpConnection.is_deleted == 0)
-            .limit(1)
-        )
-        is not None
+        await db.scalar(select(AgentMcpConnection.id).where(AgentMcpConnection.agent_id == agent_id, AgentMcpConnection.is_deleted == 0).limit(1)) is not None
     )
 
 
@@ -252,8 +245,7 @@ async def validate_agent_mcp_connections(
             if not allowed_names:
                 raise CustomException(status_code=400, custom_code=10005, detail="指定白名单模式至少需要选择一个工具")
             authorized_names = {
-                tool.remote_name
-                for tool in filter_authorized_connection_tools(catalog_by_conn.get(connection_id, []), is_owner=is_owner, share=share)
+                tool.remote_name for tool in filter_authorized_connection_tools(catalog_by_conn.get(connection_id, []), is_owner=is_owner, share=share)
             }
             missing = [name for name in allowed_names if name not in authorized_names]
             if missing:
@@ -424,20 +416,11 @@ async def _validate_run_mcp_tool(
     else:
         resolved_catalog = catalog_tool
     if row.connection_tool_id is not None:
-        if (
-            resolved_catalog is None
-            or resolved_catalog.connection_id != row.connection_id
-            or resolved_catalog.is_deleted != 0
-            or not resolved_catalog.enabled
-        ):
+        if resolved_catalog is None or resolved_catalog.connection_id != row.connection_id or resolved_catalog.is_deleted != 0 or not resolved_catalog.enabled:
             raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具已停用或下线，请重新同步连接")
     elif resolved_catalog is not None and (resolved_catalog.is_deleted != 0 or not resolved_catalog.enabled):
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具已停用或下线，请重新同步连接")
-    effective_effect = (
-        ToolEffect.WRITE
-        if resolved_catalog is not None and resolved_catalog.effect == ToolEffect.WRITE
-        else row.effect
-    )
+    effective_effect = ToolEffect.WRITE if resolved_catalog is not None and resolved_catalog.effect == ToolEffect.WRITE else row.effect
     active_run = run if run is not None else await db.get(AgentRun, row.run_id)
     binding_mode = (row.approval_policy or {}).get("mode") if (row.approval_policy or {}).get("source") == "agent" else ToolApprovalMode.INHERIT
     policy = mcp_approval_policy(
@@ -467,9 +450,7 @@ async def load_run_mcp_tools(
     active_run = run if run is not None else await db.get(AgentRun, run_id)
     conn_ids = [row.connection_id for row in rows]
     connections_by_id, shares_by_conn = await _load_connections_and_shares(db, conn_ids, actor_id)
-    catalog_rows = (
-        await db.scalars(select(McpConnectionTool).where(McpConnectionTool.connection_id.in_(list(dict.fromkeys(conn_ids)))))
-    ).all()
+    catalog_rows = (await db.scalars(select(McpConnectionTool).where(McpConnectionTool.connection_id.in_(list(dict.fromkeys(conn_ids)))))).all()
     catalog_by_id = {tool.id: tool for tool in catalog_rows}
     catalog_by_pair = {(tool.connection_id, tool.remote_name): tool for tool in catalog_rows}
     return [
@@ -482,9 +463,7 @@ async def load_run_mcp_tools(
             connection=connections_by_id.get(row.connection_id),
             share=shares_by_conn.get(row.connection_id),
             catalog_tool=(
-                catalog_by_id.get(row.connection_tool_id)
-                if row.connection_tool_id is not None
-                else catalog_by_pair.get((row.connection_id, row.remote_name))
+                catalog_by_id.get(row.connection_tool_id) if row.connection_tool_id is not None else catalog_by_pair.get((row.connection_id, row.remote_name))
             ),
         )
         for row in rows
@@ -511,18 +490,3 @@ async def load_run_mcp_tool(
     if row is None:
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具授权已失效")
     return await _validate_run_mcp_tool(db, row, actor_id, run=run, settings=settings)
-
-
-async def has_non_public_shared_run_mcp_connection(db: AsyncSession, run_id: str) -> bool:
-    """检查本次运行已快照的 MCP 工具中是否包含未开启公开共享凭据（share_credentials=False）的连接。"""
-    hit = await db.scalar(
-        select(RunMcpTool.id)
-        .join(McpConnection, McpConnection.id == RunMcpTool.connection_id)
-        .where(
-            RunMcpTool.run_id == run_id,
-            RunMcpTool.is_deleted == 0,
-            McpConnection.share_credentials.is_(False),
-        )
-        .limit(1)
-    )
-    return hit is not None

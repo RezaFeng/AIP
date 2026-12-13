@@ -24,11 +24,6 @@ class RunOut(BaseModel):
     triggered_by_user_id: int | None = Field(default=None, description="协作空间内发起本次运行的用户 ID", examples=[None])
     credential_actor_id: int | None = Field(default=None, description="工具与连接器凭据执行主体用户 ID", examples=[None])
     trigger_message_seq: int | None = Field(default=None, description="触发本次运行的空间消息序号", examples=[None])
-    space_visibility: str = Field(
-        default="space_public",
-        description="空间运行可见范围：space_public 或 private_to_trigger",
-        examples=["space_public"],
-    )
     parent_run_id: str | None = Field(default=None, description="发起委派的父运行 ID", examples=[None])
     display_name: str | None = Field(default=None, description="运行时展示名称（如子代理角色或任务名）", examples=[None])
     run_kind: Literal["main", "subagent"] = Field(default="main", description="运行角色：main 主运行或 subagent 委派子代理", examples=["main"])

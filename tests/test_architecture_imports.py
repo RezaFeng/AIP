@@ -135,9 +135,7 @@ def test_purified_backend_architecture_invariants() -> None:
             if "verified_capabilities" in line and rel not in verified_cap_allowed:
                 verified_cap_bypass.append(f"{rel}:{lineno}")
     assert not hits, "生产代码检测到已删除遗留符号:\n" + "\n".join(hits)
-    assert not verified_cap_bypass, (
-        "禁止绕过 effective_capabilities() 直接读取 verified_capabilities:\n" + "\n".join(verified_cap_bypass)
-    )
+    assert not verified_cap_bypass, "禁止绕过 effective_capabilities() 直接读取 verified_capabilities:\n" + "\n".join(verified_cap_bypass)
 
 
 def test_app_never_imports_pydantic_ai_test_models() -> None:
@@ -413,9 +411,7 @@ def test_enums_package_has_no_barrel_reexports() -> None:
     assert init_path.is_file()
     init_tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
     non_doc_nodes = [
-        node
-        for node in init_tree.body
-        if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str))
+        node for node in init_tree.body if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str))
     ]
     assert not non_doc_nodes, "app/core/enums/__init__.py 必须为空且禁止重导出"
     violations: list[str] = []
@@ -481,9 +477,7 @@ def _assert_empty_init(init_path: Path) -> None:
     assert init_path.is_file(), f"缺少 __init__.py: {init_path}"
     init_tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
     non_doc = [
-        node
-        for node in init_tree.body
-        if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str))
+        node for node in init_tree.body if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str))
     ]
     assert not non_doc, f"{init_path.relative_to(APP_ROOT.parent)} 必须保持为空且禁止桶式重导出"
 
@@ -778,11 +772,7 @@ def test_harness_stays_pure_and_decoupled() -> None:
 
 def test_foundation_service_domains_never_depend_upward() -> None:
     services_dir = APP_ROOT / "services"
-    auth_forbidden = tuple(
-        f"app.services.{p.name}"
-        for p in sorted(services_dir.iterdir())
-        if p.is_dir() and p.name not in ("__pycache__", "auth")
-    )
+    auth_forbidden = tuple(f"app.services.{p.name}" for p in sorted(services_dir.iterdir()) if p.is_dir() and p.name not in ("__pycache__", "auth"))
     _assert_no_forbidden_imports(services_dir / "auth", auth_forbidden)
     _assert_no_forbidden_imports(
         services_dir / "providers",
@@ -992,7 +982,32 @@ def test_spaces_stays_pure_and_encapsulated() -> None:
     subdirs = [p.name for p in spaces_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
     assert not subdirs, f"app/services/spaces/ 禁止子目录: {subdirs}"
     _assert_empty_init(spaces_dir / "__init__.py")
-    _assert_no_forbidden_imports(spaces_dir, ("app.services.worker", "app.services.projects", "app.models.project"))
+    files = {p.name for p in spaces_dir.glob("*.py")}
+    expected = {
+        "__init__.py",
+        "service.py",
+        "timeline.py",
+        "files.py",
+        "hooks.py",
+        "automations.py",
+        "streaming.py",
+        "router.py",
+        "tool_source.py",
+    }
+    assert files == expected, f"app/services/spaces/ 仅允许 8 个平铺领域模块: {files ^ expected}"
+    _assert_no_forbidden_imports(
+        spaces_dir,
+        (
+            "app.services.harness",
+            "app.services.sandbox",
+            "app.services.worker",
+            "app.services.projects",
+            "app.models.session",
+            "app.models.automation",
+            "app.models.project",
+            "app.models.artifact",
+        ),
+    )
 
     model_violations: list[str] = []
     for path in sorted(APP_ROOT.rglob("*.py")):
@@ -1061,7 +1076,9 @@ def test_base_config_and_app_settings_defaults_match() -> None:
 
 
 def test_markdown_pointers_and_domain_lists_stay_valid() -> None:
-    md_files = [REPO_ROOT / "README.md", REPO_ROOT / "CONTRIBUTING.md"] + sorted((REPO_ROOT / "docs").glob("*.md"))
+    md_files = (
+        [REPO_ROOT / "README.md", REPO_ROOT / "CONTRIBUTING.md"] + sorted((REPO_ROOT / "docs").glob("*.md")) + sorted((REPO_ROOT / "docs" / "adr").glob("*.md"))
+    )
 
     def slugify(heading: str) -> str:
         s = re.sub(r"[`*_~]", "", heading.strip().lower())

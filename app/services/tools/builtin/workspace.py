@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import Tool
-from pydantic_ai.workspaces import FileEntry, ReadOnlyWorkspace, Workspace
+from pydantic_ai.workspaces import FileEntry, ReadOnlyWorkspace, Workspace, WorkspaceReadOnlyError
 from pydantic_ai_harness import FileSystem
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -25,11 +25,12 @@ from app.services.artifacts.codecs import (
 )
 from app.services.artifacts.store import stage_generated_artifact
 from app.services.providers.availability import effective_capabilities
-from app.services.sandbox.contract import MAX_WORKSPACE_IMAGE_BYTES, SandboxInstance, normalize_workspace_relpath
+from app.services.sandbox.contract import MAX_WORKSPACE_IMAGE_BYTES, normalize_workspace_relpath
 from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
     SandboxWorkspaceCapability,
+    resolve_run_skill_path_authority,
     wrap_run_workspace,
 )
 from app.services.tools.registry import (
@@ -60,10 +61,7 @@ async def has_workspace_file_access(db: AsyncSession, run: AgentRun, *, context:
     if not supports_tools(context.model):
         return False
     has_scope = run.session_id is not None or run.space_id is not None
-    has_code_exec = (
-        context.settings.code_sandbox.enabled
-        and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
-    )
+    has_code_exec = context.settings.code_sandbox.enabled and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
     return has_scope or has_code_exec
 
 
@@ -121,15 +119,19 @@ def _resolve_writable_relpath(raw_path: str) -> str:
         raise ModelRetry(str(exc)) from None
 
 
-async def acquire_workspace_instance(
+async def _acquire_run_workspace(
     context: ToolContext,
     manager: SandboxSessionManager,
-    settings: AppSettings,
-) -> SandboxInstance:
+) -> Workspace:
     async with context.sessions() as db:
         run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
-    handle = await manager.acquire_for_run(context.sessions, run, settings)
-    return handle.instance
+    backend = SandboxWorkspaceBackend(
+        manager=manager,
+        sessions=context.sessions,
+        run=run,
+        settings=context.settings,
+    )
+    return wrap_run_workspace(backend, readonly=is_readonly_workspace_run(run))
 
 
 def _resolve_publishable_workspace(
@@ -278,17 +280,22 @@ def delete_workspace_file_tool(context: ToolContext) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def delete_workspace_file(ctx: ToolContext, args: dict[str, Any]) -> str:
-        active_settings = getattr(ctx, "settings", None) or AppSettings()
         active_manager = ctx.sandbox_manager if ctx.sandbox_manager is not None else manager
         rel_posix = _resolve_writable_relpath(args["path"])
-        instance = await acquire_workspace_instance(ctx, active_manager, active_settings)
+        workspace_path = f"/workspace/{rel_posix}"
+        workspace = await _acquire_run_workspace(ctx, active_manager)
         try:
-            await instance.delete_file(rel_posix)
+            entry = await workspace.stat(workspace_path)
+            if entry.is_dir:
+                raise ModelRetry(f"不支持删除目录：{rel_posix}")
+            await workspace.remove(workspace_path)
+        except WorkspaceReadOnlyError as exc:
+            raise ModelRetry(str(exc)) from None
         except FileNotFoundError:
             raise ModelRetry(f"工作区文件不存在：{rel_posix}") from None
         except ValueError as exc:
             raise ModelRetry(str(exc)) from None
-        return json.dumps({"deleted": True, "path": rel_posix, "workspace_path": f"/workspace/{rel_posix}"}, ensure_ascii=False)
+        return json.dumps({"deleted": True, "path": rel_posix, "workspace_path": workspace_path}, ensure_ascii=False)
 
     return make_native_tool(
         name=_DELETE_WORKSPACE_ENTRY.model_name,
@@ -306,14 +313,23 @@ def move_workspace_file_tool(context: ToolContext) -> Tool[Any]:
     manager = context.require_sandbox_manager()
 
     async def move_workspace_file(ctx: ToolContext, args: dict[str, Any]) -> str:
-        active_settings = getattr(ctx, "settings", None) or AppSettings()
         active_manager = ctx.sandbox_manager if ctx.sandbox_manager is not None else manager
         src_rel = _resolve_writable_relpath(args["source_path"])
         dst_rel = _resolve_writable_relpath(args["destination_path"])
+        src_ws = f"/workspace/{src_rel}"
+        dst_ws = f"/workspace/{dst_rel}"
         overwrite = bool(args["overwrite"])
-        instance = await acquire_workspace_instance(ctx, active_manager, active_settings)
+        workspace = await _acquire_run_workspace(ctx, active_manager)
         try:
-            byte_size = await instance.move_file(src_rel, dst_rel, overwrite=overwrite)
+            src_stat = await workspace.stat(src_ws)
+            if src_stat.is_dir:
+                raise ModelRetry(f"不支持移动目录：{src_rel}")
+            if not overwrite and await workspace.exists(dst_ws):
+                raise ModelRetry(f"目标文件已存在：{dst_rel}（如需覆盖请传 overwrite=True）")
+            await workspace.move(src_ws, dst_ws)
+            byte_size = int(src_stat.size or 0)
+        except WorkspaceReadOnlyError as exc:
+            raise ModelRetry(str(exc)) from None
         except FileNotFoundError:
             raise ModelRetry(f"工作区源文件不存在：{src_rel}") from None
         except ValueError as exc:
@@ -322,9 +338,9 @@ def move_workspace_file_tool(context: ToolContext) -> Tool[Any]:
             {
                 "moved": True,
                 "source_path": src_rel,
-                "source_workspace_path": f"/workspace/{src_rel}",
+                "source_workspace_path": src_ws,
                 "destination_path": dst_rel,
-                "destination_workspace_path": f"/workspace/{dst_rel}",
+                "destination_workspace_path": dst_ws,
                 "byte_size": byte_size,
                 "overwrite": overwrite,
             },
@@ -365,7 +381,12 @@ class WorkspaceToolSource:
             run=run,
             settings=context.settings,
         )
-        workspace = wrap_run_workspace(backend, readonly=readonly)
+        skill_path_authority = await resolve_run_skill_path_authority(db, run)
+        workspace = wrap_run_workspace(
+            backend,
+            readonly=readonly,
+            skill_path_authority=skill_path_authority,
+        )
         fs_capability = FileSystem(
             root_dir="/",
             allowed_patterns=_WORKSPACE_ALLOWED_PATTERNS,
@@ -407,8 +428,9 @@ class WorkspaceToolSource:
                 factory=None,
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
-                effect=ToolEffect.READ,
+                effect=ToolEffect.WRITE,
                 recovery=RecoveryPolicy.IDEMPOTENT,
+                staged=True,
                 display_name=entry.display_name,
                 prompt_group=entry.prompt_group,
                 require_active_on_resolve=False,
@@ -423,8 +445,9 @@ class WorkspaceToolSource:
                     factory=delete_workspace_file_tool,
                     enabled=lambda current: current.id == run.id,
                     requires_approval=False,
-                    effect=ToolEffect.READ,
+                    effect=ToolEffect.WRITE,
                     recovery=RecoveryPolicy.IDEMPOTENT,
+                    staged=True,
                     display_name=_DELETE_WORKSPACE_ENTRY.display_name,
                     prompt_group=_DELETE_WORKSPACE_ENTRY.prompt_group,
                     uses_execution_slot=False,
@@ -434,8 +457,9 @@ class WorkspaceToolSource:
                     factory=move_workspace_file_tool,
                     enabled=lambda current: current.id == run.id,
                     requires_approval=False,
-                    effect=ToolEffect.READ,
+                    effect=ToolEffect.WRITE,
                     recovery=RecoveryPolicy.IDEMPOTENT,
+                    staged=True,
                     display_name=_MOVE_WORKSPACE_ENTRY.display_name,
                     prompt_group=_MOVE_WORKSPACE_ENTRY.prompt_group,
                     uses_execution_slot=False,

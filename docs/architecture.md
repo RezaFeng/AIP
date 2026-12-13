@@ -19,7 +19,7 @@ Y-Point 是纯后端 API + 独立 Worker 仓库，外部前端工作台（如独
 | 文件与多模态产物 | 纯 S3 私有对象存储（Compose 默认配套 Apache 2.0 协议 RustFS，亦可直连企业 Ceph RGW / OBS / OSS），零本地持久化磁盘依赖；支持 `Range`/`ETag` 流式下载与文本分段切片读取；图片经原生 `BinaryContent` 注入模型上下文，TXT/PDF/DOCX/XLSX/PPTX 提取文本供模型阅读。 |
 | 自动化调度 | 集群 Leader 定时扫表与 Webhook 回调触发（`once`/`cron`/`interval`/`webhook`），具备无头审批策略、连续失败熔断与站内运行收件箱。 |
 | 单人项目工作区 | 个人长期上下文容器（[单人项目工作区](projects.md)）：冻结注入 `<project_instructions>`、最多 25 个共享参考文件跨会话只读 `/input` 挂载与保留期锁定、默认首选 Agent/Model 继承、审批受控自演进工具（`update_project_instructions` / `pin_project_file`）及会话/自动化归档删除级联。 |
-| 多人多 Agent 协作空间 | 基于共享 `_RedisStreamHub` 的统一群聊 SSE、按任务独立 `thread_id` + 过滤群上下文窗口、单员双模凭据（`trigger_user` / `shared_delegated`）、双闸门写操作审批、内核确定性 `private_to_trigger` 隐私隔离与一键公开、群文件版本链及全状态时间线播报的空间自动任务。 |
+| 多人多 Agent 协作空间 | 100% 共享协作空间（[ADR-0004](adr/0004-collab-space-multi-agent-architecture.md)）：内置零凭据 `群助手`（`agent_id=None` + `SpaceTaskToolSource`）、多话题 `AgentSession(space_id=...)` 并发路由、Qianwen 风格环境感知路由（`auto_respond_mode`）、共享 `_RedisStreamHub` 统一 SSE、委托凭据专职 Agent、O(1) 空间摘要与 `around_seq` 分页、`is_latest` 群文件版本链及全状态播报与群聊自管理空间自动任务。 |
 | 原生 OTLP 遥测 | 通过 `app/core/telemetry.py` 启用 Pydantic AI 原生 OpenTelemetry 上报（`OTEL_EXPORTER_OTLP_ENDPOINT`），跨 Worker 共享 W3C TraceContext，可选搭配离线 Arize Phoenix（`--profile observability`）在本地 `:6006` 追踪分析。 |
 
 ### 核心业务闭环（V2 原生 SSE + AG-UI 1.0）
@@ -50,7 +50,7 @@ Y-Point 是纯后端 API + 独立 Worker 仓库，外部前端工作台（如独
 | `app/services/artifacts/`（`blob.py`、`codecs.py`、`derived.py`、`access.py`、`store.py`、`context.py`） | 6 文件私有产物与多模态上下文域：`blob.py` 实现纯 S3（`boto3`）池化对象存储、`/tmp` 上传暂存、命名空间隔离与 `ensure_s3_bucket` 幂等建桶；`codecs.py` 与 `derived.py` 负责媒体校验、文档文本提取与 L1/L2（S3 CAS）派生缓存；`access.py`、`store.py`、`context.py` 负责配额、下载/切片、交付物发布与原生 `BinaryContent` 上下文注入。 |
 | `app/services/automations/`（`spec.py`、`service.py`、`dispatcher.py`、`tool_source.py`） | 4 文件自动化域：`spec.py` 为零 DB 触发规范与 Webhook 验签叶子；`service.py` 管理规则、Standing Grants 与站内收件箱；`dispatcher.py` 承担集群 Leader 定时派发与 Webhook 受理；`tool_source.py` 仅向交互式主运行暴露受审批保护的自动化管理工具。 |
 | `app/services/projects/`（`service.py`、`files.py`、`tool_source.py`、`hooks.py`） | 4 文件单人项目工作区域：`service.py` 管理项目 CRUD、乐观锁、置顶活跃排序、零 N+1 聚合与归档/删除注册表；`files.py` 管理共享参考文件绑定、直传、25 文件上限与保留期联动；`tool_source.py` 仅向项目内交互式主运行开放受审批保护的自演进工具；`hooks.py` 单向注册跨域运行时扩展钩子。 |
-| `app/services/spaces/`（`service.py`、`timeline.py`、`streaming.py`、`files.py`、`automations.py`、`hooks.py`） | 6 文件多人多智能体协作空间域：`service.py` 管理空间、成员、入驻智能体与单员凭据委托；`timeline.py` 负责群消息流、结构化 `@` 并发派发与按任务独立 `thread_id`；`streaming.py` 复用 `_RedisStreamHub` 提供按用户过滤的空间 SSE；`files.py` 管理群文件版本链与跨成员访问授权；`automations.py` 承载空间自动任务与全状态播报卡片；`hooks.py` 单向注册跨域运行时扩展钩子。 |
+| `app/services/spaces/`（`service.py`、`timeline.py`、`router.py`、`tool_source.py`、`streaming.py`、`files.py`、`automations.py`、`hooks.py`） | 8 文件多人多智能体协作空间域：`service.py` 管理空间、O(1) 聚合、成员治理、委托入驻 Agent 与话题会话；`timeline.py` 负责群消息流、结构化 `@` 派发、`around_seq` 分页与排队改单；`router.py` 负责多话题路由与环境感知自动介入；`tool_source.py` 为内置 `群助手` 提供群任务治理工具；`streaming.py` 复用 `_RedisStreamHub` 提供事务后空间 SSE；`files.py` 管理 `is_latest` 群文件版本链；`automations.py` 承载空间自动任务与对话管理桥接；`hooks.py` 单向注册跨域运行时扩展钩子。 |
 | `app/worker.py`、`app/ops.py`、`app/services/worker/`（`queue.py`、`lease.py`、`executor.py`、`maintenance.py`、`monitor.py`、`runtime.py`） | 独立 Worker 执行进程、容器运维入口（仅保留 `create-admin`）与 6 文件后台内核：`FOR UPDATE SKIP LOCKED` 公平认领、批量租约续期、集群选主运维循环、心跳监控与两阶段优雅排空。 |
 | `app/models/`、`app/db/`、`migrations/versions/001_initial.py` | 12 个单层扁平领域 ORM 模型（共 38 张业务表）、PostgreSQL/SQLite 异步连接与单一 squashed 基线迁移。 |
 

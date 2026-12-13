@@ -304,7 +304,7 @@ async def get_artifact_detail(db: AsyncSession, artifact_id: str, owner_id: int)
     item = await get_owned_artifact(db, artifact_id, owner_id)
     context_ids: list[str] = []
     if item.source == ArtifactOrigin.GENERATED and item.run_id is not None:
-        context_ids = (await load_run_context_artifact_ids(db, owner_id, [item.run_id])).get(item.run_id, [])
+        context_ids = (await load_run_context_artifact_ids(db, item.owner_id, [item.run_id])).get(item.run_id, [])
     return ArtifactDetail(artifact=item, context_artifact_ids=context_ids)
 
 
@@ -319,23 +319,18 @@ async def list_run_artifacts_detail(
     if run is None or not await can_read_artifact_run(db, run, owner_id):
         raise ArtifactNotFoundError("运行不存在")
     now = shanghai_now(naive=True)
-    items = list(
-        (
-            await db.scalars(
-                select(Artifact)
-                .where(
-                    Artifact.run_id == run_id,
-                    Artifact.owner_id == run.owner_id,
-                    Artifact.source == ArtifactOrigin.GENERATED,
-                    Artifact.state == ArtifactState.READY,
-                    Artifact.status == 1,
-                    Artifact.is_deleted == 0,
-                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
-                )
-                .order_by(Artifact.create_time, Artifact.id)
-            )
-        ).all()
-    )
+    main_conditions: list[Any] = [
+        Artifact.run_id == run_id,
+        Artifact.owner_id == run.owner_id,
+        Artifact.source == ArtifactOrigin.GENERATED,
+        Artifact.state == ArtifactState.READY,
+        Artifact.status == 1,
+        Artifact.is_deleted == 0,
+        or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+    ]
+    if owner_id != run.owner_id:
+        main_conditions.append(Artifact.visibility == ArtifactVisibility.DELIVERABLE)
+    items = list((await db.scalars(select(Artifact).where(*main_conditions).order_by(Artifact.create_time, Artifact.id))).all())
     child_runs_by_id: dict[str, AgentRun] = {}
     child_items: list[Artifact] = []
     if include_children and run.parent_run_id is None:
@@ -375,18 +370,14 @@ async def list_run_artifacts_detail(
 
     all_items = [*items, *child_items]
     allowed_ids = await filter_accessible_artifacts(db, owner_id, all_items, check_run=False, check_validity=False)
-    visible_pairs: list[tuple[Artifact, AgentRun | None]] = [
-        (item, None) for item in items if item.id in allowed_ids
-    ] + [
-        (item, child_runs_by_id.get(item.run_id))
-        for item in child_items
-        if item.id in allowed_ids and item.run_id is not None
+    visible_pairs: list[tuple[Artifact, AgentRun | None]] = [(item, None) for item in items if item.id in allowed_ids] + [
+        (item, child_runs_by_id.get(item.run_id)) for item in child_items if item.id in allowed_ids and item.run_id is not None
     ]
     if include_children and run.parent_run_id is None:
         visible_pairs = converge_turn_deliverable_items(run_id, visible_pairs)
 
     visible_run_ids = sorted({pair[0].run_id for pair in visible_pairs if pair[0].run_id is not None})
-    context_by_run = await load_run_context_artifact_ids(db, owner_id, visible_run_ids)
+    context_by_run = await load_run_context_artifact_ids(db, run.owner_id, visible_run_ids)
     agent_names = await resolve_agent_names(
         db,
         [pair[1].agent_id for pair in visible_pairs if pair[1] is not None and pair[1].agent_id is not None],
@@ -396,11 +387,9 @@ async def list_run_artifacts_detail(
         producer_name: str | None = None
         producer_thread_id: str | None = None
         if child_run is not None:
-            producer_name = (
-                agent_names.get(child_run.agent_id)
-                if child_run.agent_id is not None
-                else (child_run.display_name or "临时子代理")
-            ) or (child_run.display_name or "子代理")
+            producer_name = (agent_names.get(child_run.agent_id) if child_run.agent_id is not None else (child_run.display_name or "临时子代理")) or (
+                child_run.display_name or "子代理"
+            )
             producer_thread_id = child_run.thread_id
         results.append(
             ArtifactDetail(
@@ -466,7 +455,7 @@ async def open_artifact_download(
     return ArtifactDownloadResult(artifact=item, not_modified=False, etag=etag, stream=stream)
 
 
-async def _has_active_run_referencing_artifact(db: AsyncSession, artifact_id: str, owner_id: int) -> bool:
+async def _has_active_run_referencing_artifact(db: AsyncSession, artifact_id: str) -> bool:
     related_runs = union(
         select(Artifact.run_id.label("run_id")).where(Artifact.id == artifact_id, Artifact.run_id.is_not(None)),
         select(AgentRunMessage.run_id.label("run_id"))
@@ -476,7 +465,6 @@ async def _has_active_run_referencing_artifact(db: AsyncSession, artifact_id: st
     active = await db.scalar(
         select(AgentRun.id)
         .where(
-            AgentRun.owner_id == owner_id,
             AgentRun.state.in_((RunState.RUNNING, RunState.INTERRUPTED, RunState.CANCEL_REQUESTED)),
             AgentRun.id.in_(related_runs),
         )
@@ -497,7 +485,7 @@ async def delete_owned_artifact(
     item = await get_owned_artifact(db, artifact_id, owner_id)
     if item.source == ArtifactOrigin.SKILL_RESOURCE:
         raise ArtifactConflictError("Skill 包资源是不可变版本文件，不能单独删除")
-    if await _has_active_run_referencing_artifact(db, item.id, owner_id):
+    if await _has_active_run_referencing_artifact(db, item.id):
         raise ArtifactConflictError("文件正在被未结束运行使用，请等待任务结束后再删除")
     storage_key = item.storage_key
     item.state = ArtifactState.DELETED
@@ -572,10 +560,7 @@ async def upload_user_artifacts(
     active = settings if settings is not None else ArtifactStorageSettings()
     if content_length is not None and content_length.isdecimal() and int(content_length) > MAX_FILES * upload_max_bytes(active) + 1024 * 1024:
         raise CustomException(status_code=413, custom_code=10005, detail="上传请求超过大小限制")
-    payloads = [
-        UploadPayload(filename=file.filename or "", chunks=_iter_upload_chunks(file), content_length=getattr(file, "size", None))
-        for file in files
-    ]
+    payloads = [UploadPayload(filename=file.filename or "", chunks=_iter_upload_chunks(file), content_length=getattr(file, "size", None)) for file in files]
     try:
         saved = await upload_artifact_batch(db, owner_id, payloads, settings=active)
     except ArtifactError as exc:
@@ -609,11 +594,7 @@ async def list_user_artifacts(
     rows = list(
         (
             await db.scalars(
-                select(Artifact)
-                .where(*conditions)
-                .order_by(Artifact.create_time.desc(), Artifact.id.desc())
-                .offset((page - 1) * page_size)
-                .limit(page_size)
+                select(Artifact).where(*conditions).order_by(Artifact.create_time.desc(), Artifact.id.desc()).offset((page - 1) * page_size).limit(page_size)
             )
         ).all()
     )
@@ -928,12 +909,7 @@ async def stage_generated_artifact(
     target_state = ArtifactState.READY if immediate_ready else ArtifactState.PENDING
     existing = await existing_artifact()
     if existing is not None:
-        can_replace = (
-            replace_pending
-            and existing.state == ArtifactState.PENDING
-            and target_state == ArtifactState.PENDING
-            and existing.filename == filename
-        )
+        can_replace = replace_pending and existing.state == ArtifactState.PENDING and target_state == ArtifactState.PENDING and existing.filename == filename
         if (
             existing.sha256 == digest
             and existing.filename == filename
@@ -948,6 +924,7 @@ async def stage_generated_artifact(
     key = uuid4().hex
     remote_attempted = False
     try:
+
         def _write_tmp() -> Path:
             with tempfile.NamedTemporaryFile(
                 mode="wb",
@@ -1066,12 +1043,7 @@ async def stage_generated_artifact(
         if remote_attempted:
             await _cleanup_uncommitted_blob(key, settings=active)
         existing = await existing_artifact()
-        if (
-            existing is not None
-            and existing.sha256 == digest
-            and existing.filename == filename
-            and existing.state == target_state
-        ):
+        if existing is not None and existing.sha256 == digest and existing.filename == filename and existing.state == target_state:
             return existing
         raise ArtifactValidationError("同名生成文件内容冲突") from None
     except BaseException:
@@ -1220,11 +1192,9 @@ async def list_session_files_overview(
             producer_name = "主控助手"
             producer_thread_id = None
         else:
-            producer_name = (
-                agent_names.get(owner_run.agent_id)
-                if owner_run.agent_id is not None
-                else (owner_run.display_name or "临时子代理")
-            ) or (owner_run.display_name or "子代理")
+            producer_name = (agent_names.get(owner_run.agent_id) if owner_run.agent_id is not None else (owner_run.display_name or "临时子代理")) or (
+                owner_run.display_name or "子代理"
+            )
             producer_thread_id = owner_run.thread_id
         deliverable_entries.append(
             {
@@ -1317,9 +1287,7 @@ async def save_deliverable_text(
         raise ArtifactValidationError("交付文本为空或超过 10 MiB")
     publication_key = "delivery-" + hashlib.sha256(f"{run_id}:{filename}".encode("utf-8")).hexdigest()
     digest = hashlib.sha256(data).hexdigest()
-    existing = await db.scalar(
-        select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key, Artifact.is_deleted == 0)
-    )
+    existing = await db.scalar(select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key, Artifact.is_deleted == 0))
     if existing is not None:
         return {
             "artifact_id": existing.id,
@@ -1355,9 +1323,7 @@ async def save_deliverable_text(
             await db.flush()
     except IntegrityError:
         await _cleanup_uncommitted_blob(key, settings=active)
-        raced = await db.scalar(
-            select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key, Artifact.is_deleted == 0)
-        )
+        raced = await db.scalar(select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key, Artifact.is_deleted == 0))
         if raced is not None:
             return {
                 "artifact_id": raced.id,
@@ -1523,10 +1489,7 @@ async def prune_artifacts(
                             Artifact.expires_at <= now,
                             or_(
                                 Artifact.state == ArtifactState.READY,
-                                (
-                                    (Artifact.state == ArtifactState.PENDING)
-                                    & or_(Artifact.run_id.is_(None), Artifact.run_id.not_in(active_run_ids_subquery))
-                                ),
+                                ((Artifact.state == ArtifactState.PENDING) & or_(Artifact.run_id.is_(None), Artifact.run_id.not_in(active_run_ids_subquery))),
                             ),
                         )
                         .order_by(Artifact.expires_at, Artifact.id)

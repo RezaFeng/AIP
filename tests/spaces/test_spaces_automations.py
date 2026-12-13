@@ -24,7 +24,8 @@ from app.services.harness.engine import execute_text_run
 from app.services.mcp.bindings import mcp_model_tool_name
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import claim_run, fail_run
-from tests.support.models import ScriptedChatModel, ai_text
+from app.services.tools.assembly import make_worker_tool_resolver
+from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 _AUTO_USERS = (
@@ -35,6 +36,7 @@ _AUTO_USERS = (
 )
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_space_automation_lifecycle_broadcasts_artifacts_and_personal_isolation(tmp_path: Path):
     async with v2_test_env(
@@ -115,7 +117,6 @@ async def test_space_automation_lifecycle_broadcasts_artifacts_and_personal_isol
             headers=alice_h,
             json={
                 "agent_id": ag_shared,
-                "credential_mode": "shared_delegated",
                 "access_tier": "controlled_write",
                 "approval_policy": "space_admin",
             },
@@ -123,7 +124,7 @@ async def test_space_automation_lifecycle_broadcasts_artifacts_and_personal_isol
         await client.post(
             f"/api/v2/spaces/{space_id}/agents",
             headers=alice_h,
-            json={"agent_id": ag_trigger, "credential_mode": "trigger_user"},
+            json={"agent_id": ag_trigger},
         )
 
         # 1) 绑定内置 Leader Agent 创建空间自动任务 -> 409 拒绝
@@ -191,7 +192,7 @@ async def test_space_automation_lifecycle_broadcasts_artifacts_and_personal_isol
             f"/api/v2/spaces/{space_id}/automations/{auto_id}/trigger",
             headers={**carol_h, "Idempotency-Key": str(uuid4())},
         )
-        assert trig_resp.status_code == 201, trig_resp.text
+        assert trig_resp.status_code == 202, trig_resp.text
         dispatch = trig_resp.json()
         assert dispatch["broadcast_message_seq"] is not None
         run_id = dispatch["run_id"]
@@ -247,7 +248,7 @@ async def test_space_automation_lifecycle_broadcasts_artifacts_and_personal_isol
             f"/api/v2/spaces/{space_id}/automations/{auto_id}/trigger",
             headers={**carol_h, "Idempotency-Key": str(uuid4())},
         )
-        assert trig2.status_code == 201, trig2.text
+        assert trig2.status_code == 202, trig2.text
         run2_id = trig2.json()["run_id"]
         async with env.sessions.begin() as db:
             claimed2 = await claim_run(db, run2_id)
@@ -287,6 +288,7 @@ async def test_space_automation_lifecycle_broadcasts_artifacts_and_personal_isol
         assert space_files[0]["filename"] == "daily-load-report.md"
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
 async def test_space_automation_schedule_failure_circuit_breaker_and_summary_badge(tmp_path: Path):
     # 配置连续失败 2 次自动熔断暂停
@@ -313,7 +315,7 @@ async def test_space_automation_schedule_failure_circuit_breaker_and_summary_bad
             await client.post(
                 f"/api/v2/spaces/{space_id}/agents",
                 headers=alice_h,
-                json={"agent_id": ag_id, "credential_mode": "shared_delegated"},
+                json={"agent_id": ag_id},
             )
             create_resp = await client.post(
                 f"/api/v2/spaces/{space_id}/automations",
@@ -373,9 +375,10 @@ async def test_space_automation_schedule_failure_circuit_breaker_and_summary_bad
         register_automation_plugins(settings=AutomationSettings())
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
-async def test_space_automation_governance_trigger_user_cancel_run_and_owner_removal(tmp_path: Path):
-    """验证默认 all_members 建群、trigger_user 专职员工绑定、发起人/群主/管理员治理边界、停止在途运行与退群暂停接管。"""
+async def test_space_automation_governance_cancel_run_owner_removal_and_chat_tool_source(tmp_path: Path):
+    """验证默认 all_members 建群、发起人/群主/管理员治理边界、停止在途运行、退群暂停接管与群聊内 AutomationToolSource 管理。"""
     async with v2_test_env(
         tmp_path,
         db_name="spaces-auto-governance.db",
@@ -398,7 +401,7 @@ async def test_space_automation_governance_trigger_user_cancel_run_and_owner_rem
         ).json()["id"]
 
         # 新建空间默认 automation_manage_policy == all_members
-        space_resp = await client.post("/api/v2/spaces", headers=alice_h, json={"title": "全员协同自动任务群"})
+        space_resp = await client.post("/api/v2/spaces", headers=alice_h, json={"title": "全员协同自动任务群", "default_model_id": 1})
         assert space_resp.status_code == 201, space_resp.text
         space_id = space_resp.json()["id"]
         assert space_resp.json()["automation_manage_policy"] == "all_members"
@@ -408,7 +411,7 @@ async def test_space_automation_governance_trigger_user_cancel_run_and_owner_rem
         await client.post(
             f"/api/v2/spaces/{space_id}/agents",
             headers=alice_h,
-            json={"agent_id": ag_trigger, "credential_mode": "trigger_user"},
+            json={"agent_id": ag_trigger},
         )
 
         # 普通成员 Bob 绑定 trigger_user 专职 Agent 创建群自动任务 -> 201
@@ -447,9 +450,7 @@ async def test_space_automation_governance_trigger_user_cancel_run_and_owner_rem
                 headers={**dave_h, "If-Match": etag},
             )
         ).status_code == 403
-        assert (
-            await client.post(f"/api/v2/spaces/{space_id}/automations/{auto_id}/cancel-run", headers=dave_h)
-        ).status_code == 403
+        assert (await client.post(f"/api/v2/spaces/{space_id}/automations/{auto_id}/cancel-run", headers=dave_h)).status_code == 403
 
         # 发起人 Bob 可编辑自己的任务
         bob_upd = await client.post(
@@ -465,7 +466,7 @@ async def test_space_automation_governance_trigger_user_cancel_run_and_owner_rem
             f"/api/v2/spaces/{space_id}/automations/{auto_id}/trigger",
             headers={**carol_h, "Idempotency-Key": str(uuid4())},
         )
-        assert trig.status_code == 201, trig.text
+        assert trig.status_code == 202, trig.text
         run_id = trig.json()["run_id"]
         assert run_id is not None
 
@@ -476,19 +477,60 @@ async def test_space_automation_governance_trigger_user_cancel_run_and_owner_rem
         assert stopped.status_code == 200, stopped.text
         assert stopped.json()["active_run_id"] is None
 
-        # 移出 Bob 后，Bob 创建的 trigger_user 群自动任务自动暂停（owner_inactive），管理员 Carol 恢复后自动接管 owner_id
+        # 移出 Bob 后，共享委托专职 Agent 的自动任务仍保持 active（不依赖 Bob 个人凭据）；移除该 Agent 才会级联暂停
         rm = await client.post(f"/api/v2/spaces/{space_id}/members/2/remove", headers=alice_h)
         assert rm.status_code == 204, rm.text
 
         after_rm = await client.get(f"/api/v2/spaces/{space_id}/automations/{auto_id}", headers=carol_h)
         assert after_rm.status_code == 200
-        assert after_rm.json()["state"] == "paused"
-        assert after_rm.json()["pause_reason"] == "owner_inactive"
+        assert after_rm.json()["state"] == "active"
 
-        resumed = await client.post(
-            f"/api/v2/spaces/{space_id}/automations/{auto_id}/resume",
-            headers={**carol_h, "If-Match": after_rm.headers["etag"]},
+        # 群聊中通过内置群助手调用 AutomationToolSource（经 SpaceAutomationToolBridge）创建与查询空间自动任务
+        chat_msg = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "帮我在本群建一个每小时巡检自动任务并列出当前群自动任务", "mention_space_assistant": True},
         )
-        assert resumed.status_code == 200, resumed.text
-        assert resumed.json()["state"] == "active"
-        assert resumed.json()["owner_id"] == 3
+        assert chat_msg.status_code == 201, chat_msg.text
+        chat_run_id = chat_msg.json()["runs"][0]["run_id"]
+        model = ScriptedChatModel(
+            responses=[
+                ai_tool_calls(
+                    [
+                        {
+                            "name": "create_automation",
+                            "args": {
+                                "name": "群聊创建的巡检任务",
+                                "prompt": "汇总本群最新文件",
+                                "agent_id": ag_trigger,
+                                "trigger_type": "interval",
+                                "trigger_config": {"every_minutes": 60},
+                            },
+                            "id": "auto-create-1",
+                        }
+                    ]
+                ),
+                ai_tool_calls([{"name": "list_automations", "args": {}, "id": "auto-list-1"}]),
+                ai_text("已为您在当前协作空间创建自动任务。"),
+            ]
+        )
+        # create_automation 默认走审批中断 -> 批准后恢复执行完成
+        resolver = make_worker_tool_resolver(env.sessions, settings=AppSettings())
+        paused = await execute_text_run(env.sessions, chat_run_id, model, resolve_tools=resolver)
+        assert paused.state == RunState.INTERRUPTED, paused.failure_code
+        runs_now = (await client.get(f"/api/v2/spaces/{space_id}/runs", headers=alice_h)).json()
+        chat_summary = next(r for r in runs_now if r["run_id"] == chat_run_id)
+        assert chat_summary["pending_interrupt_id"] is not None
+        res_ok = await client.post(
+            f"/api/v2/runs/{chat_run_id}/interrupts/{chat_summary['pending_interrupt_id']}/resolve",
+            headers=alice_h,
+            json={"kind": "tool_approval", "decision": "approve", "scope": "once"},
+        )
+        assert res_ok.status_code == 200, res_ok.text
+        finished = await execute_text_run(env.sessions, chat_run_id, model, resolve_tools=resolver, resume=True)
+        assert finished.state == RunState.COMPLETED, finished.failure_code
+
+        space_autos = (await client.get(f"/api/v2/spaces/{space_id}/automations", headers=alice_h)).json()
+        assert any(a["name"] == "群聊创建的巡检任务" for a in space_autos["items"])
+        # 确认没有泄漏进个人自动任务列表
+        assert (await client.get("/api/v2/automations", headers=alice_h)).json()["total"] == 0

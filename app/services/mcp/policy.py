@@ -1,7 +1,8 @@
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.mcp import McpApprovalConstraint, McpSelectionMode, McpTransport
@@ -9,7 +10,7 @@ from app.core.enums.tool import ToolApprovalMode, ToolBlockReason, ToolCallabili
 from app.core.settings import McpSettings
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun
-from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
+from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, RunNotFoundError, request_cancel_by_system
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,10 +203,11 @@ async def cancel_affected_mcp_runs(
             AgentRun.state.not_in(TERMINAL_STATES),
         )
     )
+    effective_actor_expr = func.coalesce(AgentRun.credential_actor_id, AgentRun.owner_id)
     if user_id is not None:
-        query = query.where(AgentRun.owner_id == user_id)
+        query = query.where(effective_actor_expr == user_id)
     elif others_only:
-        query = query.where(AgentRun.owner_id != connection.owner_id)
+        query = query.where(effective_actor_expr != connection.owner_id)
     if remote_names is not None:
         query = query.where(RunMcpTool.remote_name.in_(list(remote_names)))
     rows = (await db.execute(query)).all()
@@ -213,24 +215,22 @@ async def cancel_affected_mcp_runs(
     for run, fixed in rows:
         if run.id in cancelled:
             continue
+        effective_actor_id = int(run.credential_actor_id or run.owner_id)
         if only_newly_requiring_approval:
             if fixed.requires_approval:
                 continue
-            binding_mode = (
-                (fixed.approval_policy or {}).get("mode")
-                if (fixed.approval_policy or {}).get("source") == "agent"
-                else ToolApprovalMode.INHERIT
-            )
+            binding_mode = (fixed.approval_policy or {}).get("mode") if (fixed.approval_policy or {}).get("source") == "agent" else ToolApprovalMode.INHERIT
             effective_effect = (effect_overrides or {}).get(fixed.remote_name, fixed.effect)
             policy = mcp_approval_policy(
                 connection,
                 effect=effective_effect,
-                actor_id=run.owner_id,
+                actor_id=effective_actor_id,
                 binding_approval_mode=binding_mode or ToolApprovalMode.INHERIT,
                 require_all=run.require_mcp_approval,
                 settings=settings,
             )
             if not policy["requires_approval"]:
                 continue
-        await request_cancel(db, run.id, run.owner_id)
+        with suppress(RunNotFoundError, RunConflictError):
+            await request_cancel_by_system(db, run.id)
         cancelled.add(run.id)

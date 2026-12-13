@@ -70,11 +70,7 @@ _REDIS_SCOPE_LOCK_TTL_SECONDS = 120
 _REDIS_SCOPE_LOCK_WAIT_SECONDS = 20.0
 _HIBERNATING_WAIT_SECONDS = 30.0
 _HIBERNATING_STALE_SECONDS = 300
-_REDIS_UNLOCK_LUA = (
-    "if redis.call('get', KEYS[1]) == ARGV[1] then "
-    "return redis.call('del', KEYS[1]) "
-    "else return 0 end"
-)
+_REDIS_UNLOCK_LUA = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
 
 
 def register_sandbox_skill_package_loader(loader: SandboxSkillPackageLoader) -> None:
@@ -172,6 +168,28 @@ class ManagedSandboxHandle:
 
 
 def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
+    if run.space_id:
+        if run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value:
+            return SandboxScope(
+                scope_key=_safe_scope_token(f"space:{run.space_id}:sub:{run.thread_id}"),
+                owner_id=run.owner_id,
+                session_id=run.session_id,
+                persistent=True,
+            )
+        if run.session_id:
+            return SandboxScope(
+                scope_key=_safe_scope_token(f"space:{run.space_id}:session:{run.session_id}"),
+                owner_id=run.owner_id,
+                session_id=run.session_id,
+                persistent=True,
+            )
+        if run.parent_run_id is None and run.automation_id is None:
+            return SandboxScope(
+                scope_key=_safe_scope_token(f"space:{run.space_id}:thread:{run.thread_id}"),
+                owner_id=run.owner_id,
+                session_id=None,
+                persistent=True,
+            )
     if run.session_id:
         if run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value:
             return SandboxScope(
@@ -186,31 +204,18 @@ def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
             session_id=run.session_id,
             persistent=True,
         )
-    if run.space_id:
-        if (
-            run.parent_run_id is None
-            and run.automation_id is None
-            and run.space_visibility == "space_public"
-        ):
-            return SandboxScope(
-                scope_key=_safe_scope_token(f"space:{run.space_id}:thread:{run.thread_id}"),
-                owner_id=run.owner_id,
-                session_id=None,
-                persistent=True,
-            )
-        if run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value:
-            return SandboxScope(
-                scope_key=_safe_scope_token(f"space:{run.space_id}:sub:{run.thread_id}"),
-                owner_id=run.owner_id,
-                session_id=None,
-                persistent=True,
-            )
     return SandboxScope(
         scope_key=_safe_scope_token(f"u{run.owner_id}:run:{run.id}"),
         owner_id=run.owner_id,
         session_id=None,
         persistent=False,
     )
+
+
+def _is_persistent_scope_key(scope_key: str, session_id: str | None) -> bool:
+    if session_id:
+        return True
+    return ":run:" not in scope_key and (":thread:" in scope_key or ":sub:" in scope_key)
 
 
 class SandboxSessionManager:
@@ -316,11 +321,7 @@ class SandboxSessionManager:
             if cached_handle is not None:
                 # 轻量核对 DB 租约活性，避免外部销毁会话后继续复用失效句柄
                 async with sessions() as db:
-                    row = (
-                        await db.execute(
-                            select(SandboxLease.state, SandboxLease.sandbox_id).where(SandboxLease.id == cached_handle.lease_id)
-                        )
-                    ).first()
+                    row = (await db.execute(select(SandboxLease.state, SandboxLease.sandbox_id).where(SandboxLease.id == cached_handle.lease_id))).first()
                 if row is None or row[0] != SandboxLeaseState.ACTIVE or row[1] != cached_handle.instance.sandbox_id:
                     self._run_handles.pop(run.id, None)
                     await _close_client_if_supported(cached_handle.instance)
@@ -459,19 +460,15 @@ class SandboxSessionManager:
         # 多子代理共享会话沙箱时，不删除其他活跃运行的只读 /input 与 /skills 文件（并集挂载防踩踏）；
         # isolated 子代理按 thread_id 拥有独立沙箱，只需核查同 thread_id 下的并发兄弟（正常同一时间至多一个运行）。
         has_concurrent_siblings = False
-        if handle.scope.session_id:
-            sibling_handles = sum(
-                1 for rid, item in self._run_handles.items() if rid != run.id and item.scope.scope_key == handle.scope.scope_key
-            )
+        if handle.scope.persistent:
+            sibling_handles = sum(1 for rid, item in self._run_handles.items() if rid != run.id and item.scope.scope_key == handle.scope.scope_key)
             if sibling_handles > 0:
                 has_concurrent_siblings = True
             else:
-                is_isolated_sub = (
-                    run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value
-                )
+                is_isolated_sub = run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value
                 sibling_filter = (
                     (AgentRun.thread_id == run.thread_id,)
-                    if is_isolated_sub
+                    if (is_isolated_sub or not handle.scope.session_id)
                     else (
                         AgentRun.session_id == handle.scope.session_id,
                         AgentRun.workspace_mode != AgentWorkspaceMode.ISOLATED.value,
@@ -507,9 +504,7 @@ class SandboxSessionManager:
                 and existing.get("sha256") == item.sha256
                 and existing.get("byte_size") == item.byte_size
             ):
-                mounted_summary.append(
-                    {"artifact_id": item.id, "filename": safe_name, "path": f"/input/{safe_name}", "byte_size": item.byte_size}
-                )
+                mounted_summary.append({"artifact_id": item.id, "filename": safe_name, "path": f"/input/{safe_name}", "byte_size": item.byte_size})
                 continue
             try:
                 blob = await read_blob(item.storage_key, max_bytes=max_input_bytes, settings=settings.artifact)
@@ -524,9 +519,7 @@ class SandboxSessionManager:
                 "byte_size": item.byte_size,
             }
             changed = True
-            mounted_summary.append(
-                {"artifact_id": item.id, "filename": safe_name, "path": f"/input/{safe_name}", "byte_size": item.byte_size}
-            )
+            mounted_summary.append({"artifact_id": item.id, "filename": safe_name, "path": f"/input/{safe_name}", "byte_size": item.byte_size})
 
         if need_skill_sync:
             desired_skill_keys = {f"skill:{spec.rel_path.lstrip('/')}" for spec in skill_specs}
@@ -544,11 +537,7 @@ class SandboxSessionManager:
                 rel_skill_path = spec.rel_path.lstrip("/")
                 sync_key = f"skill:{rel_skill_path}"
                 existing_skill = new_synced.get(sync_key)
-                if (
-                    isinstance(existing_skill, dict)
-                    and existing_skill.get("sha256") == spec.sha256
-                    and existing_skill.get("byte_size") == spec.byte_size
-                ):
+                if isinstance(existing_skill, dict) and existing_skill.get("sha256") == spec.sha256 and existing_skill.get("byte_size") == spec.byte_size:
                     continue
                 pending_specs.append((sync_key, rel_skill_path, spec))
 
@@ -677,21 +666,23 @@ class SandboxSessionManager:
 
 async def _is_lease_busy(db: AsyncSession, lease: SandboxLease) -> bool:
     active_states = (RunState.RUNNING, RunState.QUEUED, RunState.INTERRUPTED, RunState.CANCEL_REQUESTED)
+    if ":sub:" in lease.scope_key:
+        thread_id = lease.scope_key.rsplit(":sub:", 1)[1]
+        if thread_id:
+            busy = await db.scalar(select(AgentRun.id).where(AgentRun.thread_id == thread_id, AgentRun.state.in_(active_states)).limit(1))
+            return busy is not None
     if lease.session_id:
-        busy = await db.scalar(
-            select(AgentRun.id)
-            .where(AgentRun.session_id == lease.session_id, AgentRun.state.in_(active_states))
-            .limit(1)
-        )
+        busy = await db.scalar(select(AgentRun.id).where(AgentRun.session_id == lease.session_id, AgentRun.state.in_(active_states)).limit(1))
         return busy is not None
+    if ":thread:" in lease.scope_key:
+        thread_id = lease.scope_key.rsplit(":thread:", 1)[1]
+        if thread_id:
+            busy = await db.scalar(select(AgentRun.id).where(AgentRun.thread_id == thread_id, AgentRun.state.in_(active_states)).limit(1))
+            return busy is not None
     if ":run:" in lease.scope_key:
         run_id = lease.scope_key.split(":run:", 1)[1]
         if run_id:
-            busy = await db.scalar(
-                select(AgentRun.id)
-                .where(AgentRun.id == run_id, AgentRun.state.in_(active_states))
-                .limit(1)
-            )
+            busy = await db.scalar(select(AgentRun.id).where(AgentRun.id == run_id, AgentRun.state.in_(active_states)).limit(1))
             return busy is not None
     return False
 
@@ -738,13 +729,13 @@ async def hibernate_expired_sandboxes(
     # 自愈回收上次 Worker 崩溃遗留的超时 HIBERNATING 租约
     for lease_id in stale_hibernating_ids:
         stale_sandbox_id: str | None = None
-        stale_session_id: str | None = None
+        stale_persistent = False
         async with sessions.begin() as db:
             row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
             if row is None or row.state != SandboxLeaseState.HIBERNATING or row.update_time > stale_hibernating_before:
                 continue
             stale_sandbox_id = row.sandbox_id
-            stale_session_id = row.session_id
+            stale_persistent = _is_persistent_scope_key(row.scope_key, row.session_id)
         if stale_sandbox_id:
             inst = None
             with suppress(Exception):
@@ -752,7 +743,7 @@ async def hibernate_expired_sandboxes(
             if inst is not None:
                 with suppress(Exception):
                     await inst.destroy()
-        target_state = SandboxLeaseState.HIBERNATED if stale_session_id else SandboxLeaseState.DESTROYED
+        target_state = SandboxLeaseState.HIBERNATED if stale_persistent else SandboxLeaseState.DESTROYED
         async with sessions.begin() as db:
             row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
             if row is None or row.state != SandboxLeaseState.HIBERNATING:
@@ -766,24 +757,19 @@ async def hibernate_expired_sandboxes(
     for lease_id in candidate_ids:
         # 原子 CAS 抢占 ACTIVE -> HIBERNATING，防止新请求在导出 tar 期间并发写入或续期丢失数据
         claimed_scope: str | None = None
-        claimed_session_id: str | None = None
+        claimed_persistent = False
         claimed_sandbox_id: str | None = None
         old_snapshot_key: str | None = None
         async with sessions.begin() as db:
             row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
-            if (
-                row is None
-                or row.state != SandboxLeaseState.ACTIVE
-                or row.idle_expires_at is None
-                or row.idle_expires_at > now
-            ):
+            if row is None or row.state != SandboxLeaseState.ACTIVE or row.idle_expires_at is None or row.idle_expires_at > now:
                 continue
             if await _is_lease_busy(db, row):
                 counts["skipped_busy"] += 1
                 continue
             row.state = SandboxLeaseState.HIBERNATING
             claimed_scope = row.scope_key
-            claimed_session_id = row.session_id
+            claimed_persistent = _is_persistent_scope_key(row.scope_key, row.session_id)
             claimed_sandbox_id = row.sandbox_id
             old_snapshot_key = row.snapshot_storage_key
 
@@ -803,7 +789,7 @@ async def hibernate_expired_sandboxes(
                     type(exc).__name__,
                 )
             if inst is not None:
-                if claimed_session_id:
+                if claimed_persistent:
                     try:
                         archive = await inst.export_workspace_tar()
                         if archive:
@@ -838,7 +824,7 @@ async def hibernate_expired_sandboxes(
             counts["export_failed"] += 1
             continue
 
-        target_state = SandboxLeaseState.HIBERNATED if claimed_session_id else SandboxLeaseState.DESTROYED
+        target_state = SandboxLeaseState.HIBERNATED if claimed_persistent else SandboxLeaseState.DESTROYED
         async with sessions.begin() as db:
             row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
             if row is None or row.state != SandboxLeaseState.HIBERNATING:
@@ -933,13 +919,7 @@ async def destroy_scope_sandbox(
 async def _referenced_sandbox_snapshot_keys(db: AsyncSession, keys: list[str]) -> set[str]:
     if not keys:
         return set()
-    return set(
-        (
-            await db.scalars(
-                select(SandboxLease.snapshot_storage_key).where(SandboxLease.snapshot_storage_key.in_(keys))
-            )
-        ).all()
-    )
+    return set((await db.scalars(select(SandboxLease.snapshot_storage_key).where(SandboxLease.snapshot_storage_key.in_(keys)))).all())
 
 
 def register_sandbox_plugins() -> None:

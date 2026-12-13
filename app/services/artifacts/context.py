@@ -197,9 +197,7 @@ async def _build_attachment_chunks(
         chunks.append((item.id, json.dumps(payload, ensure_ascii=False)))
 
     if chunks and sum(len(chunk.encode("utf-8")) for _, chunk in chunks) + len(chunks) - 1 > max_context:
-        raise ArtifactTooLargeError(
-            f"模型上下文附件提取文本超过 {max_context / (1024 * 1024):g} MiB 限制，请拆分文档或取消勾选「供模型读取」后重试"
-        )
+        raise ArtifactTooLargeError(f"模型上下文附件提取文本超过 {max_context / (1024 * 1024):g} MiB 限制，请拆分文档或取消勾选「供模型读取」后重试")
     return chunks, max_context
 
 
@@ -213,6 +211,43 @@ async def build_attachment_context(
         return None
     chunks, _ = await _build_attachment_chunks(items, settings=settings)
     return "\n".join(chunk for _, chunk in chunks)
+
+
+async def _load_run_referenced_artifacts(
+    db: AsyncSession,
+    run_id: str,
+    owner_id: int,
+    artifact_ids: Sequence[str],
+    *,
+    media_types: Sequence[str] | set[str] | frozenset[str] | None = None,
+) -> list[Artifact]:
+    """统一加载本轮消息引用的有效产物（空间运行走共享文件鉴权，个人运行限定自有上传）。"""
+    unique_ids = list(dict.fromkeys(artifact_ids))
+    if not unique_ids:
+        return []
+    now = shanghai_now(naive=True)
+    run_space_id = await db.scalar(select(AgentRun.space_id).where(AgentRun.id == run_id))
+    conds: list[Any] = [
+        Artifact.id.in_(unique_ids),
+        Artifact.state == ArtifactState.READY,
+        Artifact.status == 1,
+        Artifact.is_deleted == 0,
+        or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+    ]
+    if media_types is not None:
+        conds.append(Artifact.media_type.in_(media_types))
+    if run_space_id is not None:
+        raw_items = list((await db.scalars(select(Artifact).where(*conds))).all())
+        allowed_ids = await filter_accessible_artifacts(db, owner_id, raw_items, check_run=False, check_validity=True)
+        return [item for item in raw_items if item.id in allowed_ids]
+    conds.extend(
+        (
+            Artifact.owner_id == owner_id,
+            Artifact.source == ArtifactOrigin.UPLOAD,
+            Artifact.run_id.is_(None),
+        )
+    )
+    return list((await db.scalars(select(Artifact).where(*conds))).all())
 
 
 async def load_model_attachment_context(
@@ -240,46 +275,18 @@ async def load_model_attachment_context(
     # 与 resolve_sandbox_input_artifacts 保持一致：按本轮全部附件 position 顺序分配 /input 文件名。
     used_names: set[str] = set()
     sandbox_names = {ref.artifact_id: safe_input_filename(ref.filename, used_names) for ref in all_references}
-    references = [
-        ref
-        for ref in all_references
-        if not (ref.included_in_context and ref.media_type in IMAGE_CONTEXT_MEDIA_TYPES)
-    ]
+    references = [ref for ref in all_references if not (ref.included_in_context and ref.media_type in IMAGE_CONTEXT_MEDIA_TYPES)]
     if not references:
         return None
     inline_refs = [ref for ref in references if ref.included_in_context and ref.media_type in CONTEXT_MEDIA_TYPES]
     if len(inline_refs) > 5:
         raise AttachmentContextUnavailable("模型上下文附件超出限制")
-    run_space_id = await db.scalar(select(AgentRun.space_id).where(AgentRun.id == run_id))
-    if run_space_id is not None:
-        raw_items = (
-            await db.scalars(
-                select(Artifact).where(
-                    Artifact.id.in_([item.artifact_id for item in references]),
-                    Artifact.state == ArtifactState.READY,
-                    Artifact.status == 1,
-                    Artifact.is_deleted == 0,
-                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > shanghai_now(naive=True)),
-                ),
-            )
-        ).all()
-        allowed_ids = await filter_accessible_artifacts(db, owner_id, raw_items, check_run=False, check_validity=True)
-        items = [item for item in raw_items if item.id in allowed_ids]
-    else:
-        items = (
-            await db.scalars(
-                select(Artifact).where(
-                    Artifact.id.in_([item.artifact_id for item in references]),
-                    Artifact.owner_id == owner_id,
-                    Artifact.source == ArtifactOrigin.UPLOAD,
-                    Artifact.run_id.is_(None),
-                    Artifact.state == ArtifactState.READY,
-                    Artifact.status == 1,
-                    Artifact.is_deleted == 0,
-                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > shanghai_now(naive=True)),
-                ),
-            )
-        ).all()
+    items = await _load_run_referenced_artifacts(
+        db,
+        run_id,
+        owner_id,
+        [item.artifact_id for item in references],
+    )
     by_id = {item.id: item for item in items}
     inline_items: list[Artifact] = []
     for reference in inline_refs:
@@ -290,11 +297,7 @@ async def load_model_attachment_context(
             raise AttachmentContextUnavailable("模型上下文附件已变化")
         inline_items.append(item)
 
-    inline_chunks, _ = (
-        await _build_attachment_chunks(inline_items, settings=settings, sandbox_names=sandbox_names)
-        if inline_items
-        else ([], 0)
-    )
+    inline_chunks, _ = await _build_attachment_chunks(inline_items, settings=settings, sandbox_names=sandbox_names) if inline_items else ([], 0)
     inline_chunks_by_id = dict(inline_chunks)
 
     ordered_chunks: list[str] = []
@@ -334,38 +337,13 @@ async def load_model_image_context(
         return []
     if len(references) > 2:
         raise AttachmentContextUnavailable("单轮最多读取两张图片")
-    run_space_id = await db.scalar(select(AgentRun.space_id).where(AgentRun.id == run_id))
-    if run_space_id is not None:
-        raw_items = (
-            await db.scalars(
-                select(Artifact).where(
-                    Artifact.id.in_([item.artifact_id for item in references]),
-                    Artifact.state == ArtifactState.READY,
-                    Artifact.status == 1,
-                    Artifact.is_deleted == 0,
-                    Artifact.media_type.in_(IMAGE_CONTEXT_MEDIA_TYPES),
-                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > shanghai_now(naive=True)),
-                ),
-            )
-        ).all()
-        allowed_ids = await filter_accessible_artifacts(db, owner_id, raw_items, check_run=False, check_validity=True)
-        items = [item for item in raw_items if item.id in allowed_ids]
-    else:
-        items = (
-            await db.scalars(
-                select(Artifact).where(
-                    Artifact.id.in_([item.artifact_id for item in references]),
-                    Artifact.owner_id == owner_id,
-                    Artifact.source == ArtifactOrigin.UPLOAD,
-                    Artifact.run_id.is_(None),
-                    Artifact.state == ArtifactState.READY,
-                    Artifact.status == 1,
-                    Artifact.is_deleted == 0,
-                    Artifact.media_type.in_(IMAGE_CONTEXT_MEDIA_TYPES),
-                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > shanghai_now(naive=True)),
-                ),
-            )
-        ).all()
+    items = await _load_run_referenced_artifacts(
+        db,
+        run_id,
+        owner_id,
+        [item.artifact_id for item in references],
+        media_types=IMAGE_CONTEXT_MEDIA_TYPES,
+    )
     by_id = {item.id: item for item in items}
     if len(by_id) != len(references):
         raise AttachmentContextUnavailable("模型上下文图片不可用")
@@ -460,10 +438,7 @@ async def resolve_agent_names(db: AsyncSession, agent_ids: Sequence[int]) -> dic
     distinct_ids = sorted({int(aid) for aid in agent_ids if aid is not None})
     if not distinct_ids:
         return {}
-    return {
-        row.id: row.name
-        for row in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(distinct_ids)))).all()
-    }
+    return {row.id: row.name for row in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(distinct_ids)))).all()}
 
 
 def converge_turn_deliverable_items(
@@ -593,11 +568,9 @@ async def load_message_artifacts(
             producer_name: str | None = None
             producer_thread_id: str | None = None
             if child_run is not None:
-                producer_name = (
-                    agent_names.get(child_run.agent_id)
-                    if child_run.agent_id is not None
-                    else (child_run.display_name or "临时子代理")
-                ) or (child_run.display_name or "子代理")
+                producer_name = (agent_names.get(child_run.agent_id) if child_run.agent_id is not None else (child_run.display_name or "临时子代理")) or (
+                    child_run.display_name or "子代理"
+                )
                 producer_thread_id = child_run.thread_id
             entry: dict[str, Any] = {
                 "artifact_id": item.id,

@@ -9,9 +9,11 @@ from typing import Any
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
     FileEntry,
     SupportsFilesystem,
     SupportsRealpath,
+    Workspace,
     WorkspaceBackend,
     WorkspaceReadOnlyError,
 )
@@ -22,8 +24,10 @@ from app.core.enums.run import RunCallKind
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.models.run import AgentRun
 from app.services.sandbox.sessions import register_sandbox_skill_package_loader
+from app.services.sandbox.workspace import register_skill_authority_loader
 from app.services.skills.bindings import (
     list_run_mounted_skill_ids,
+    load_run_mounted_skill_authorities,
     load_run_mounted_skill_dirs,
     load_sandbox_skill_manifest,
 )
@@ -175,10 +179,16 @@ class SkillToolSource:
         skill_dirs = await load_run_mounted_skill_dirs(db, run.id, run.owner_id, settings=context.settings)
         if not skill_dirs:
             return ()
+        skill_path_authority = await load_run_mounted_skill_authorities(db, run, prefix="")
+        skill_workspace = AuthorityWorkspace(
+            Workspace(_MountedSkillPackagesBackend(skill_dirs)),
+            authority="operator",
+            path_authority={"/": "user", **skill_path_authority},
+        )
         return (
             Skills(
                 directories=("/",),
-                workspace=_MountedSkillPackagesBackend(skill_dirs),
+                workspace=skill_workspace,
                 read_files=True,
                 missing_directories="skip",
                 duplicate_names="keep_first",
@@ -213,3 +223,4 @@ class SkillToolSource:
 def register_skill_tool_sources() -> None:
     register_tool_source("skills", SkillToolSource())
     register_sandbox_skill_package_loader(load_sandbox_skill_manifest)
+    register_skill_authority_loader(load_run_mounted_skill_authorities)

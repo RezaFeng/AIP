@@ -12,6 +12,7 @@ from app.core.enums.run import InterruptKind, InterruptState
 from app.core.settings import RunRuntimeSettings
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 
+
 class AgentRun(CustomBaseModel):
     __table_name__ = "agent_run"
     __table_args__ = (
@@ -24,6 +25,7 @@ class AgentRun(CustomBaseModel):
         Index("ix_yp_agent_run_state_created_id", "state", "create_time", "id"),
         Index("ix_yp_agent_run_state_lease_expires", "state", "lease_expires_at"),
         Index("ix_yp_agent_run_state_queue_expires", "state", "queue_expires_at"),
+        Index("ix_yp_agent_run_space_state_created", "space_id", "parent_run_id", "state", "create_time"),
         {
             "comment": "智能体运行任务表",
         },
@@ -134,21 +136,6 @@ class AgentRun(CustomBaseModel):
     triggered_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="协作空间内发起本次唤醒的用户 ID")
     credential_actor_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="执行连接器与工具快照时使用的凭据主体用户 ID")
     trigger_message_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="触发本次运行的空间消息单调序号")
-    space_visibility: Mapped[str] = mapped_column(
-        String(24),
-        nullable=False,
-        default="space_public",
-        server_default="space_public",
-        comment="空间运行结果可见范围：space_public 全群可见，private_to_trigger 仅发起人可见",
-    )
-    thread_approval_policy: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="无个人会话绑定的空间任务线程级工具免审策略快照")
-    thread_approval_version: Mapped[int] = mapped_column(
-        Integer,
-        nullable=False,
-        default=1,
-        server_default="1",
-        comment="空间任务线程级工具免审策略乐观锁版本号",
-    )
 
 
 class AgentRunEvent(CustomBaseModel):

@@ -65,7 +65,11 @@ class ArtifactUploadLimitMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """拒绝超限请求，包括未声明 Content-Length 的流式上传。"""
         path, method = scope.get("path", ""), scope.get("method")
-        artifact_upload = path == "/api/v2/artifacts" and method == "POST"
+        artifact_upload = (
+            path == "/api/v2/artifacts"
+            or (path.startswith("/api/v2/spaces/") and path.endswith("/files/upload"))
+            or (path.startswith("/api/v2/projects/") and path.endswith("/files/upload"))
+        ) and method == "POST"
         skill_batch_upload = path == "/api/v2/skills" and method == "POST"
         skill_version_upload = path.startswith("/api/v2/skills/") and path.endswith("/versions") and method == "POST"
         if scope["type"] != "http" or not (artifact_upload or skill_batch_upload or skill_version_upload):
@@ -268,7 +272,16 @@ class RequestLoggingMiddleware:
 
         body = b""
         route = path.rstrip("/")
-        private_body = route.startswith("/api/v2/protocols/ag-ui") or route.startswith("/api/v2/sessions")
+        private_body = route.startswith(
+            (
+                "/api/v2/protocols/ag-ui",
+                "/api/v2/sessions",
+                "/api/v2/spaces",
+                "/api/v2/runs",
+                "/api/v2/automations",
+                "/api/v2/projects",
+            )
+        )
         if not private_body and self._should_read_body(method, headers):
             body, disconnected = await self._receive_body(receive)
             receive = self._build_receive(body, receive, disconnected)

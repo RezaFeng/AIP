@@ -5,12 +5,14 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import CustomBaseModel
 
+
 class AgentSession(CustomBaseModel):
     __table_name__ = "agent_session"
     __table_args__ = (
         UniqueConstraint("thread_id", name="uq_yp_agent_session_thread_id"),
         Index("ix_yp_agent_session_owner_list", "owner_id", "is_deleted", "archived", "update_time", "id"),
         Index("ix_yp_agent_session_owner_project_list", "owner_id", "project_id", "is_deleted", "archived", "update_time", "id"),
+        Index("ix_yp_agent_session_space_active", "space_id", "agent_id", "is_deleted", "archived", "update_time"),
         {
             "comment": "智能体与通用对话会话表",
         },
@@ -35,6 +37,7 @@ class AgentSession(CustomBaseModel):
     approval_policy_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="会话审批放行策略并发版本")
     automation_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="创建该会话的自动化规则 ID；空值表示普通对话会话")
     project_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="所属项目工作区 ID；空值表示默认工作区")
+    space_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="所属协作空间 ID；空值表示个人会话")
     hidden_in_chat: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,

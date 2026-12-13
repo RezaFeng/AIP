@@ -9,7 +9,7 @@ from pathlib import Path
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums.artifact import ArtifactOrigin, ArtifactState
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import Visibility
 from app.core.enums.run import RunState
 from app.core.settings import ArtifactStorageSettings
@@ -72,8 +72,7 @@ async def _can_read_run_agent(db: AsyncSession, agent_id: int | None, actor_id: 
         return True
     agent = await db.get(AgentConfig, agent_id)
     return agent is not None and (
-        agent.owner_id == actor_id
-        or (agent.is_deleted == 0 and agent.visibility == Visibility.PUBLIC.value)
+        agent.owner_id == actor_id or (agent.is_deleted == 0 and (agent.is_system_default or agent.visibility == Visibility.PUBLIC.value))
     )
 
 
@@ -126,15 +125,12 @@ async def filter_accessible_artifacts(
     cross_owner_candidates: list[Artifact] = []
     for item in artifacts:
         if check_validity and (
-            item.state != ArtifactState.READY
-            or item.status != 1
-            or item.is_deleted != 0
-            or (item.expires_at is not None and item.expires_at <= now)
+            item.state != ArtifactState.READY or item.status != 1 or item.is_deleted != 0 or (item.expires_at is not None and item.expires_at <= now)
         ):
             continue
         if item.owner_id == owner_id:
             candidates.append(item)
-        else:
+        elif item.visibility != ArtifactVisibility.INTERNAL:
             cross_owner_candidates.append(item)
 
     allowed: set[str] = set()
@@ -142,18 +138,6 @@ async def filter_accessible_artifacts(
         cross_ids = [item.id for item in cross_owner_candidates]
         for provider in tuple(_ARTIFACT_ACCESS_PROVIDERS.values()):
             allowed.update(await provider(db, owner_id, cross_ids))
-
-    if cross_owner_candidates and _RUN_ARTIFACT_ACCESS_PROVIDERS:
-        remaining_run_ids = sorted({item.run_id for item in cross_owner_candidates if item.id not in allowed and item.run_id is not None})
-        if remaining_run_ids:
-            cross_runs = (await db.scalars(select(AgentRun).where(AgentRun.id.in_(remaining_run_ids)))).all()
-            readable_cross_runs: set[str] = set()
-            for cr in cross_runs:
-                if await can_read_artifact_run(db, cr, owner_id):
-                    readable_cross_runs.add(cr.id)
-            for item in cross_owner_candidates:
-                if item.run_id is not None and item.run_id in readable_cross_runs:
-                    allowed.add(item.id)
 
     if not candidates:
         return allowed
@@ -454,114 +438,6 @@ async def _find_readable_session_files_batch(
     return found
 
 
-async def list_scoped_session_files(
-    db: AsyncSession,
-    run: AgentRun,
-    owner_id: int,
-    *,
-    limit: int = 50,
-) -> list[Artifact]:
-    scope = await session_file_run_scope(db, run)
-    now = shanghai_now(naive=True)
-    scoped_ids = await load_scoped_artifact_ids(db, run)
-    if scoped_ids is not None and run.session_id is None:
-        if not scoped_ids:
-            return []
-        scoped_rows = (
-            await db.scalars(
-                select(Artifact).where(
-                    Artifact.id.in_(scoped_ids),
-                    Artifact.state == ArtifactState.READY,
-                    Artifact.status == 1,
-                    Artifact.is_deleted == 0,
-                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
-                )
-            )
-        ).all()
-        by_id = {item.id: item for item in scoped_rows}
-        ordered_scoped = [by_id[aid] for aid in scoped_ids if aid in by_id]
-        return ordered_scoped[:limit]
-    generated_rows = (
-        await db.execute(
-            select(Artifact, AgentRun)
-            .join(AgentRun, Artifact.run_id == AgentRun.id)
-            .where(
-                scope,
-                AgentRun.owner_id == owner_id,
-                or_(
-                    and_(AgentRun.state == RunState.COMPLETED, Artifact.state == ArtifactState.READY),
-                    and_(AgentRun.id == run.id, Artifact.state.in_((ArtifactState.READY, ArtifactState.PENDING))),
-                ),
-                Artifact.owner_id == owner_id,
-                Artifact.source == ArtifactOrigin.GENERATED,
-                Artifact.status == 1,
-                Artifact.is_deleted == 0,
-                or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
-            )
-            .order_by(Artifact.create_time.desc(), Artifact.id.desc())
-            .limit(limit),
-        )
-    ).all()
-    upload_rows = (
-        await db.execute(
-            select(Artifact, AgentRun)
-            .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
-            .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
-            .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
-            .where(
-                scope,
-                AgentRun.owner_id == owner_id,
-                Artifact.owner_id == owner_id,
-                Artifact.source == ArtifactOrigin.UPLOAD,
-                Artifact.state == ArtifactState.READY,
-                Artifact.status == 1,
-                Artifact.is_deleted == 0,
-                or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
-            )
-            .order_by(Artifact.create_time.desc(), Artifact.id.desc())
-            .limit(limit),
-        )
-    ).all()
-    runs_by_id: dict[str, AgentRun] = {}
-    for _, owner_run in generated_rows:
-        runs_by_id.setdefault(owner_run.id, owner_run)
-    for _, owner_run in upload_rows:
-        runs_by_id.setdefault(owner_run.id, owner_run)
-    visible_ids = await _visible_run_ids(db, runs_by_id)
-
-    visible_generated = [item for item, owner_run in generated_rows if owner_run.id in visible_ids]
-    allowed_generated_ids = await filter_accessible_artifacts(
-        db,
-        owner_id,
-        visible_generated,
-        check_run=False,
-        check_validity=False,
-    )
-    candidates: dict[str, Artifact] = {}
-    for item in visible_generated:
-        if item.id in allowed_generated_ids:
-            candidates[item.id] = item
-    for item, owner_run in upload_rows:
-        if owner_run.id in visible_ids:
-            candidates.setdefault(item.id, item)
-    if scoped_ids:
-        scoped_rows = (
-            await db.scalars(
-                select(Artifact).where(
-                    Artifact.id.in_(scoped_ids),
-                    Artifact.state == ArtifactState.READY,
-                    Artifact.status == 1,
-                    Artifact.is_deleted == 0,
-                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
-                )
-            )
-        ).all()
-        for item in scoped_rows:
-            candidates.setdefault(item.id, item)
-    ordered = sorted(candidates.values(), key=lambda item: (item.create_time, item.id), reverse=True)
-    return ordered[:limit]
-
-
 async def resolve_sandbox_input_artifacts(
     sessions: async_sessionmaker[AsyncSession],
     run: AgentRun,
@@ -636,20 +512,12 @@ async def resolve_sandbox_input_artifacts(
         )
 
         if requested_extra:
-            raw_by_id = {
-                art.id: art
-                for art in (await db.scalars(select(Artifact).where(Artifact.id.in_(requested_extra)))).all()
-            }
+            raw_by_id = {art.id: art for art in (await db.scalars(select(Artifact).where(Artifact.id.in_(requested_extra)))).all()}
             for requested_id in requested_extra:
                 if requested_id in seen_ids:
                     continue
                 raw_art = raw_by_id.get(requested_id)
-                if (
-                    raw_art is not None
-                    and raw_art.run_id == run.id
-                    and raw_art.owner_id == run.owner_id
-                    and raw_art.source == ArtifactOrigin.GENERATED
-                ):
+                if raw_art is not None and raw_art.run_id == run.id and raw_art.owner_id == run.owner_id and raw_art.source == ArtifactOrigin.GENERATED:
                     raise ValueError(f"文件 {raw_art.filename} 是本轮工作区生成的产物，请直接在 /workspace 中读写，无需挂载到 /input")
                 found = readable_batch.get(requested_id)
                 if found is None:
