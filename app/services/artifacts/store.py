@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
@@ -1421,6 +1421,56 @@ async def promote_pending_run_artifacts(
 
 def register_artifact_plugins() -> None:
     register_run_completion_hook("artifacts_promotion", promote_pending_run_artifacts)
+
+
+async def pin_artifacts_retention(
+    db: AsyncSession,
+    owner_id: int,
+    artifact_ids: Sequence[str],
+) -> list[Artifact]:
+    """校验归属与有效性后，将指定产物设为永久保留（expires_at=None）并按去重输入顺序返回。"""
+    ordered = list(dict.fromkeys(aid for aid in artifact_ids if aid))
+    if not ordered:
+        return []
+    pinned: list[Artifact] = []
+    for aid in ordered:
+        artifact = await get_owned_artifact(db, aid, owner_id)
+        if artifact.owner_id != owner_id:
+            raise ArtifactNotFoundError("文件不存在")
+        if artifact.expires_at is not None:
+            artifact.expires_at = None
+        pinned.append(artifact)
+    await db.flush()
+    return pinned
+
+
+async def release_artifacts_retention(
+    db: AsyncSession,
+    owner_id: int,
+    artifact_ids: Sequence[str],
+    *,
+    still_retained_ids: AbstractSet[str] = frozenset(),
+    settings: ArtifactStorageSettings | None = None,
+) -> None:
+    """为不再被其他工作区保留的自有产物恢复标准过期时间。"""
+    release_ids = [aid for aid in dict.fromkeys(artifact_ids) if aid and aid not in still_retained_ids]
+    if not release_ids:
+        return
+    active = settings if settings is not None else ArtifactStorageSettings()
+    restored_expires_at = shanghai_now(naive=True) + timedelta(days=max(1, active.retention_days))
+    await db.execute(
+        update(Artifact)
+        .where(
+            Artifact.id.in_(release_ids),
+            Artifact.owner_id == owner_id,
+            Artifact.is_deleted == 0,
+            Artifact.state == ArtifactState.READY,
+            Artifact.expires_at.is_(None),
+        )
+        .values(expires_at=restored_expires_at)
+        .execution_options(synchronize_session="fetch")
+    )
+    await db.flush()
 
 
 # ── 后台 GC（保护活跃 PENDING、分布式锁、命名空间插件化与派生缓存回收） ──

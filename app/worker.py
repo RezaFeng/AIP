@@ -48,6 +48,7 @@ from app.services.automations.dispatcher import (
     register_automation_plugins,
 )
 from app.services.mcp.tool_source import create_worker_mcp_tool_source, register_mcp_tool_source
+from app.services.projects.hooks import register_project_plugins
 from app.services.providers.gateway import shutdown_provider_gateway
 from app.services.runs.lifecycle import (
     PostCommitSignals,
@@ -91,6 +92,7 @@ register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
 register_automation_plugins()
 register_space_plugins()
+register_project_plugins()
 
 
 def _build_maintenance_tasks(

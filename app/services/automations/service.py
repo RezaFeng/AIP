@@ -62,6 +62,12 @@ from app.services.automations.spec import (
     preview_next_fires,
     webhook_secret_hint,
 )
+from app.services.projects.service import (
+    ProjectSummary,
+    get_owned_project_summary,
+    get_project_names_map,
+    touch_project_activity,
+)
 from app.services.providers.availability import check_model_eligibility
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
@@ -236,6 +242,14 @@ async def serialize_automations_batch(
     if space_ids and _SPACE_AUTOMATION_CONTEXT_LOOKUP is not None:
         space_ctx = await _SPACE_AUTOMATION_CONTEXT_LOOKUP(db, space_ids, actor_id)
 
+    project_ids_by_owner: dict[int, list[str]] = {}
+    for item in rows:
+        if item.project_id is not None:
+            project_ids_by_owner.setdefault(int(item.owner_id), []).append(str(item.project_id))
+    project_names: dict[str, str] = {}
+    for proj_owner_id, pids in project_ids_by_owner.items():
+        project_names.update(await get_project_names_map(db, proj_owner_id, pids))
+
     active_runs_map: dict[str, str] = {}
     for aid, rid in (
         await db.execute(
@@ -296,6 +310,8 @@ async def serialize_automations_batch(
                 scope=scope_val,
                 space_id=item.space_id,
                 space_title=space_title,
+                project_id=item.project_id,
+                project_name=project_names.get(item.project_id) if item.project_id is not None else None,
                 can_manage=can_manage,
                 active_run_id=active_runs_map.get(item.id),
                 name=item.name,
@@ -402,7 +418,13 @@ async def create_automation(
     if not cleaned_prompt:
         raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="执行指令不能为空")
 
-    await _validate_target_agent_and_model(db, owner_id, agent_id=body.agent_id, model_id=body.model_id)
+    project: ProjectSummary | None = None
+    if body.project_id is not None:
+        project = await get_owned_project_summary(db, body.project_id, owner_id, require_unarchived=True)
+
+    resolved_agent_id = body.agent_id if body.agent_id is not None else (project.default_agent_id if project is not None else None)
+    resolved_model_id = body.model_id if body.model_id is not None else (project.default_model_id if project is not None else None)
+    await _validate_target_agent_and_model(db, owner_id, agent_id=resolved_agent_id, model_id=resolved_model_id)
 
     try:
         trigger_type, normalized_config, tz = normalize_trigger_spec(
@@ -422,11 +444,12 @@ async def create_automation(
     automation = Automation(
         id=str(uuid4()),
         owner_id=owner_id,
+        project_id=project.id if project is not None else None,
         name=cleaned_name,
         description=body.description.strip() if body.description and body.description.strip() else None,
         prompt=cleaned_prompt,
-        agent_id=body.agent_id,
-        model_id=body.model_id,
+        agent_id=resolved_agent_id,
+        model_id=resolved_model_id,
         trigger_type=trigger_type.value,
         trigger_config=normalized_config,
         timezone=tz,
@@ -455,7 +478,9 @@ async def create_automation(
             automation.webhook_secret_encrypted = secret_values["webhook_secret_encrypted"]
 
     db.add(automation)
-    audit(db, "automation.created", actor_id=owner_id, target_id=body.agent_id, subject=automation.id)
+    if project is not None:
+        await touch_project_activity(db, project.id, owner_id)
+    audit(db, "automation.created", actor_id=owner_id, target_id=resolved_agent_id, subject=automation.id)
     await db.commit()
     await db.refresh(automation)
     out = await serialize_automation(db, automation)
@@ -468,12 +493,18 @@ async def list_automations(
     *,
     scope: Literal["personal", "space", "all"] = "personal",
     space_id: str | None = None,
+    project_id: str | None = None,
+    unassigned: bool = False,
     state: AutomationState | None = None,
     trigger_type: AutomationTriggerType | None = None,
     search: str | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> AutomationPageOut:
+    if project_id is not None and unassigned:
+        raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="不能同时指定 project_id 与 unassigned")
+    if space_id is not None and project_id is not None:
+        raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="自动化不能同时归属协作空间与个人项目工作区")
     conditions: list[Any] = [Automation.is_deleted == 0]
     if scope == "personal":
         conditions.extend([Automation.owner_id == owner_id, Automation.space_id.is_(None)])
@@ -491,6 +522,10 @@ async def list_automations(
                 conditions.append(or_(personal_cond, Automation.space_id.in_(member_space_ids)))
             else:
                 conditions.append(personal_cond)
+    if project_id is not None:
+        conditions.append(Automation.project_id == project_id)
+    elif unassigned:
+        conditions.append(and_(Automation.project_id.is_(None), Automation.space_id.is_(None)))
     if state is not None:
         conditions.append(Automation.state == state.value)
     if trigger_type is not None:
@@ -538,6 +573,22 @@ async def update_automation(
         await _validate_target_agent_and_model(db, owner_id, agent_id=target_agent_id, model_id=target_model_id)
 
     updates: dict[str, Any] = {}
+    moved_to_project: ProjectSummary | None = None
+    if "project_id" in body.model_fields_set:
+        target_project_id = body.project_id
+        if target_project_id is not None:
+            if item.space_id is not None:
+                raise CustomException(
+                    status_code=422,
+                    error_code="VALIDATION_ERROR",
+                    detail="自动化不能同时归属协作空间与个人项目工作区",
+                )
+            moved_to_project = await get_owned_project_summary(
+                db, target_project_id, owner_id, require_unarchived=True
+            )
+            updates["project_id"] = moved_to_project.id
+        else:
+            updates["project_id"] = None
     if "name" in changes:
         if not changes["name"] or not str(changes["name"]).strip():
             raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="自动化名称不能为空")
@@ -616,6 +667,8 @@ async def update_automation(
         return await serialize_automation(db, item)
 
     await _cas_update_automation(db, automation_id, owner_id, expected_version=target_version, values=updates)
+    if moved_to_project is not None:
+        await touch_project_activity(db, moved_to_project.id, owner_id)
     audit(db, "automation.updated", actor_id=owner_id, target_id=target_agent_id, subject=automation_id)
     await db.commit()
     await db.refresh(item)
@@ -664,6 +717,8 @@ async def resume_automation(
     if item.version != target_version:
         raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="自动化配置版本已变化，请刷新后重试")
     await _validate_target_agent_and_model(db, owner_id, agent_id=item.agent_id, model_id=item.model_id)
+    if item.project_id is not None:
+        await get_owned_project_summary(db, item.project_id, owner_id, require_unarchived=True)
     now = shanghai_now(naive=True)
     next_at = compute_next_run_at(item.trigger_type, item.trigger_config or {}, item.timezone, after_dt=now)
     if item.trigger_type == AutomationTriggerType.ONCE.value and next_at is None:
@@ -827,6 +882,8 @@ def serialize_dispatch(
     row: AutomationDispatch,
     *,
     automation_name: str,
+    project_id: str | None = None,
+    project_name: str | None = None,
     pending_interrupt_run_id: str | None = None,
     pending_interrupt_kind: str | None = None,
 ) -> AutomationDispatchOut:
@@ -834,6 +891,8 @@ def serialize_dispatch(
         id=row.id,
         automation_id=row.automation_id,
         automation_name=automation_name,
+        project_id=project_id,
+        project_name=project_name,
         trigger_source=AutomationDispatchSource(row.trigger_source),
         scheduled_at=row.scheduled_at,
         triggered_at=row.triggered_at,
@@ -856,15 +915,36 @@ async def _serialize_dispatches(
     dispatches: Sequence[AutomationDispatch],
     *,
     automation_name_override: str | None = None,
+    project_id_override: str | None = None,
+    project_owner_id: int | None = None,
 ) -> list[AutomationDispatchOut]:
     rows = list(dispatches)
     if not rows:
         return []
     auto_names: dict[str, str] = {}
+    auto_projects: dict[str, str | None] = {}
+    project_ids_by_owner: dict[int, list[str]] = {}
     if automation_name_override is None:
         auto_ids = sorted({row.automation_id for row in rows})
-        auto_rows = (await db.execute(select(Automation.id, Automation.name).where(Automation.id.in_(auto_ids)))).all()
-        auto_names = {str(aid): str(name) for aid, name in auto_rows}
+        auto_rows = (
+            await db.execute(
+                select(Automation.id, Automation.name, Automation.project_id, Automation.owner_id).where(
+                    Automation.id.in_(auto_ids)
+                )
+            )
+        ).all()
+        for aid, name, pid, a_owner_id in auto_rows:
+            auto_names[str(aid)] = str(name)
+            auto_projects[str(aid)] = str(pid) if pid is not None else None
+            if pid is not None:
+                project_ids_by_owner.setdefault(int(a_owner_id), []).append(str(pid))
+    elif project_id_override is not None and project_owner_id is not None:
+        project_ids_by_owner[int(project_owner_id)] = [str(project_id_override)]
+
+    project_names: dict[str, str] = {}
+    for proj_owner_id, pids in project_ids_by_owner.items():
+        project_names.update(await get_project_names_map(db, proj_owner_id, pids))
+
     waiting_root_ids = [
         row.run_id
         for row in rows
@@ -878,6 +958,20 @@ async def _serialize_dispatches(
                 automation_name_override
                 if automation_name_override is not None
                 else auto_names.get(row.automation_id, "已删除自动化")
+            ),
+            project_id=(
+                project_id_override
+                if automation_name_override is not None
+                else auto_projects.get(row.automation_id)
+            ),
+            project_name=(
+                project_names.get(project_id_override)
+                if automation_name_override is not None and project_id_override is not None
+                else (
+                    project_names.get(auto_projects[row.automation_id])
+                    if row.automation_id in auto_projects and auto_projects[row.automation_id] is not None
+                    else None
+                )
             ),
             pending_interrupt_run_id=pending_map[row.run_id][0] if row.run_id and row.run_id in pending_map else None,
             pending_interrupt_kind=pending_map[row.run_id][1] if row.run_id and row.run_id in pending_map else None,
@@ -940,7 +1034,13 @@ async def list_automation_dispatches(
         )
     ).all()
     return AutomationDispatchPageOut(
-        items=await _serialize_dispatches(db, rows, automation_name_override=automation.name),
+        items=await _serialize_dispatches(
+            db,
+            rows,
+            automation_name_override=automation.name,
+            project_id_override=automation.project_id,
+            project_owner_id=automation.owner_id,
+        ),
         total=int(total or 0),
         page=page,
         page_size=page_size,
@@ -952,14 +1052,22 @@ async def list_inbox(
     owner_id: int,
     *,
     filter_kind: str = "all",
+    project_id: str | None = None,
+    unassigned: bool = False,
     page: int = 1,
     page_size: int = 20,
 ) -> AutomationInboxPageOut:
+    if project_id is not None and unassigned:
+        raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="不能同时指定 project_id 与 unassigned")
     conditions = [
         AutomationDispatch.owner_id == owner_id,
         AutomationDispatch.is_deleted == 0,
         Automation.space_id.is_(None),
     ]
+    if project_id is not None:
+        conditions.append(Automation.project_id == project_id)
+    elif unassigned:
+        conditions.append(and_(Automation.project_id.is_(None), Automation.space_id.is_(None)))
     if filter_kind == "unread":
         conditions.append(AutomationDispatch.is_read.is_(False))
     elif filter_kind == "waiting_approval":
@@ -1142,6 +1250,12 @@ async def create_space_automation_record(
     *,
     settings: AutomationSettings | None = None,
 ) -> AutomationCreateOut:
+    if body.project_id is not None:
+        raise CustomException(
+            status_code=422,
+            error_code="VALIDATION_ERROR",
+            detail="自动化不能同时归属协作空间与个人项目工作区",
+        )
     cfg = settings or AutomationSettings()
     existing_count = await db.scalar(
         select(func.count(Automation.id)).where(Automation.space_id == space_id, Automation.is_deleted == 0)
@@ -1283,6 +1397,12 @@ async def update_space_automation_record(
     if item.version != target_version:
         raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="空间自动任务版本已变化，请刷新后重试")
     changes = body.model_dump(exclude_unset=True)
+    if "project_id" in changes and changes["project_id"] is not None:
+        raise CustomException(
+            status_code=422,
+            error_code="VALIDATION_ERROR",
+            detail="自动化不能同时归属协作空间与个人项目工作区",
+        )
     if not changes and new_owner_id is None:
         return await serialize_automation(db, item, actor_id=actor_id)
     target_agent_id = changes["agent_id"] if "agent_id" in changes else item.agent_id

@@ -63,6 +63,8 @@ async def list_sessions_route(
     archived: bool | None = Query(default=None, description="按归档状态筛选"),
     q: str | None = Query(default=None, max_length=128, description="按会话标题检索"),
     include_automated: bool = Query(default=False, description="是否包含自动化创建的隐藏会话"),
+    project_id: str | None = Query(default=None, max_length=36, description="按所属项目工作区 ID 筛选"),
+    unassigned: bool = Query(default=False, description="仅筛选未归属任何项目工作区的默认工作区会话"),
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
     actor: Admin = Depends(get_current_user),
@@ -76,6 +78,8 @@ async def list_sessions_route(
         archived=archived,
         search=q,
         include_automated=include_automated,
+        project_id=project_id,
+        unassigned=unassigned,
         run_settings=get_config().to_run_runtime_settings(),
     )
 
@@ -93,7 +97,7 @@ async def get_session_route(
     return out
 
 
-@router.post("/{session_id}/update", response_model=SessionOut, summary="局部更新对话会话（标题/归档/模型）")
+@router.post("/{session_id}/update", response_model=SessionOut, summary="局部更新对话会话（标题/归档/模型/归属项目）")
 async def update_session_route(
     session_id: str,
     body: SessionUpdateIn,

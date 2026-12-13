@@ -37,7 +37,7 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml u
 | 目录 | 内容 |
 | --- | --- |
 | `app/api/v2`、`app/schemas` | HTTP v2 薄路由、认证授权与强类型契约（单层扁平，禁止子包；仅使用 `GET` / `POST`）。 |
-| `app/services/<domain>` | 按 14 个核心业务域分包的业务逻辑层（`agents`、`artifacts`、`auth`、`automations`、`harness`、`mcp`、`providers`、`runs`、`sandbox`、`sessions`、`skills`、`spaces`、`tools`、`worker`）。 |
+| `app/services/<domain>` | 按 15 个核心业务域分包的业务逻辑层（`agents`、`artifacts`、`auth`、`automations`、`harness`、`mcp`、`projects`、`providers`、`runs`、`sandbox`、`sessions`、`skills`、`spaces`、`tools`、`worker`）。 |
 | `app/core` | 12-Factor 配置（`app/core/config.py`）、冻结领域配置快照（`app/core/settings.py`）、分布式并发限流（`app/core/concurrency.py`）、原生 OTLP 遥测（`app/core/telemetry.py`）、鉴权加解密与按域拆分的 `app/core/enums/`。 |
 | `app/models`、`app/db` | 按领域聚合根收拢的业务模型（单层扁平）与异步数据库/Redis 连接。 |
 | `migrations` | Alembic 迁移脚本（单一基线 `migrations/versions/001_initial.py`）与结构对比。 |
@@ -54,7 +54,7 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml u
 - **API 契约红线**：所有 v2 路由仅使用 `GET` 与 `POST`（内网安全规范禁用 `PUT`/`PATCH`/`DELETE`），JSON 路由必须显式声明 `response_model`；路由层保持薄封装，禁止直接编写 SQLAlchemy 查询或导入业务 ORM（认证模型除外）。
 - **单一真相源与配置注入**：跨模块枚举按领域放于 `app/core/enums/<domain>.py`（`app/core/enums/__init__.py` 保持空白）；新增配置统一登记到 `app/core/config.py` 与 `.env.example`，并映射进 `app/core/settings.py` 冻结配置对象，由 `app/api/`、`app/worker.py` 或 `app/ops.py` 注入 `app/services/`（服务层禁止导入或调用 `get_config()`）。
 - **元数据注释**：Schema 字段提供中文 `description` 与有效 `examples`；ORM 模型表与列均须提供中文注释（由 `tests/test_architecture_imports.py` 强制校验）。
-- **领域隔离与防环**：持久化模型单层扁平放于 `app/models/<domain>.py`（除 `base.py` 外禁止模型间互导）；服务层严格归属 14 个业务域子包，禁止在 `app/services/` 根目录平铺业务文件，`app/services/__init__.py` 及全部子包 `__init__.py` 保持空白禁止桶式重导出；跨模块禁止导入私有符号、函数内延迟导入或引入循环依赖（全部守卫见 `tests/test_architecture_imports.py`）。
+- **领域隔离与防环**：持久化模型单层扁平放于 `app/models/<domain>.py`（除 `base.py` 外禁止模型间互导）；服务层严格归属 15 个业务域子包，禁止在 `app/services/` 根目录平铺业务文件，`app/services/__init__.py` 及全部子包 `__init__.py` 保持空白禁止桶式重导出；跨模块禁止导入私有符号、函数内延迟导入或引入循环依赖（全部守卫见 `tests/test_architecture_imports.py`）。
 - **数据库兼容**：仅支持 PostgreSQL（生产）与 SQLite（本地/测试），不引入 MySQL 方言分支或驱动依赖。
 
 ## 验证变更

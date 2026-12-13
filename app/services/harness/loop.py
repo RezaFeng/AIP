@@ -236,6 +236,7 @@ class HarnessDeps:
         self.tool_call_semaphore = asyncio.Semaphore(self.settings.run.tool_call_concurrency)
         self.static_system_prompt = build_system_prompt(
             agent_instructions=cfg.system_prompt,
+            project_instructions=cfg.project_instructions,
             tool_names=cfg.tool_names,
             tool_prompt_groups=cfg.tool_prompt_groups,
             tool_prompt_fragments=cfg.tool_prompt_fragments,

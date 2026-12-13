@@ -1,0 +1,543 @@
+# -*- coding: utf-8 -*-
+"""单人项目工作区领域服务：生命周期 CRUD、并发版本控制、零 N+1 批量聚合与跨域解耦注册表。"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from typing import Any
+from uuid import uuid4
+
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.custom_exception import CustomException
+from app.core.enums.common import Visibility
+from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
+from app.models.agent import AgentConfig
+from app.models.base import shanghai_now
+from app.models.project import Project, ProjectFile
+from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.run import AgentRun
+from app.schemas.project import ProjectCreateIn, ProjectOut, ProjectPageOut, ProjectUpdateIn
+from app.services.agents.service import can_invoke_agent
+from app.services.auth.identity import audit
+from app.services.projects.files import release_all_project_files_on_delete
+from app.services.providers.availability import check_model_eligibility
+from app.services.runs.lifecycle import TERMINAL_STATES
+from app.services.sandbox.sessions import destroy_scope_sandbox
+
+MAX_PROJECT_INSTRUCTIONS_CHARS = 16384
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectSummary:
+    id: str
+    owner_id: int
+    name: str
+    instructions: str
+    default_agent_id: int | None
+    default_model_id: int | None
+    archived: bool
+    version: int
+
+
+ProjectArchiveListener = Callable[[AsyncSession, str, int], Awaitable[None]]
+ProjectDeleteListener = Callable[[AsyncSession, str, int, bool], Awaitable[list[str]]]
+ProjectCountsProvider = Callable[[AsyncSession, int, Sequence[str]], Awaitable[dict[str, int]]]
+
+_PROJECT_ARCHIVE_LISTENERS: dict[str, ProjectArchiveListener] = {}
+_PROJECT_DELETE_LISTENERS: dict[str, ProjectDeleteListener] = {}
+_PROJECT_COUNTS_PROVIDERS: dict[str, ProjectCountsProvider] = {}
+
+
+def register_project_archive_listener(name: str, listener: ProjectArchiveListener) -> None:
+    _PROJECT_ARCHIVE_LISTENERS[name] = listener
+
+
+def register_project_delete_listener(name: str, listener: ProjectDeleteListener) -> None:
+    _PROJECT_DELETE_LISTENERS[name] = listener
+
+
+def register_project_counts_provider(name: str, provider: ProjectCountsProvider) -> None:
+    _PROJECT_COUNTS_PROVIDERS[name] = provider
+
+
+async def _get_owned_project(db: AsyncSession, project_id: str, owner_id: int) -> Project:
+    project = await db.scalar(
+        select(Project).where(
+            Project.id == project_id,
+            Project.owner_id == owner_id,
+            Project.is_deleted == 0,
+        )
+    )
+    if project is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="项目工作区不存在")
+    return project
+
+
+async def get_owned_project_summary(
+    db: AsyncSession,
+    project_id: str,
+    owner_id: int,
+    *,
+    require_unarchived: bool = False,
+) -> ProjectSummary:
+    """供会话域与自动化域查询归属项目摘要，避免直接耦合 ORM 内部结构。"""
+    project = await _get_owned_project(db, project_id, owner_id)
+    if require_unarchived and project.archived:
+        raise CustomException(status_code=409, custom_code=10005, detail="项目工作区已归档，无法继续关联新操作")
+    return ProjectSummary(
+        id=project.id,
+        owner_id=project.owner_id,
+        name=project.name,
+        instructions=project.instructions or "",
+        default_agent_id=project.default_agent_id,
+        default_model_id=project.default_model_id,
+        archived=bool(project.archived),
+        version=int(project.version),
+    )
+
+
+async def get_project_names_map(
+    db: AsyncSession,
+    owner_id: int,
+    project_ids: Sequence[str],
+) -> dict[str, str]:
+    """零 N+1 批量解析用户项目工作区名称映射。"""
+    unique_ids = sorted({str(pid) for pid in project_ids if pid})
+    if not unique_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(Project.id, Project.name).where(
+                Project.owner_id == owner_id,
+                Project.id.in_(unique_ids),
+                Project.is_deleted == 0,
+            )
+        )
+    ).all()
+    return {str(pid): str(name) for pid, name in rows}
+
+
+async def touch_project_activity(
+    db: AsyncSession,
+    project_id: str | None,
+    owner_id: int,
+) -> None:
+    """刷新项目工作区最近活跃时间（用于侧栏置顶与最近活跃排序）。"""
+    if not project_id:
+        return
+    await db.execute(
+        update(Project)
+        .where(
+            Project.id == project_id,
+            Project.owner_id == owner_id,
+            Project.is_deleted == 0,
+        )
+        .values(last_activity_at=shanghai_now(naive=True))
+        .execution_options(synchronize_session=False)
+    )
+
+
+async def clear_deleted_agent_from_projects(db: AsyncSession, agent_id: int) -> None:
+    """智能体软删除时清空各项目工作区对该智能体的默认绑定。"""
+    await db.execute(
+        update(Project)
+        .where(Project.default_agent_id == agent_id, Project.is_deleted == 0)
+        .values(default_agent_id=None)
+        .execution_options(synchronize_session=False)
+    )
+
+
+async def _validate_default_agent(db: AsyncSession, agent_id: int | None, owner_id: int) -> None:
+    if agent_id is None:
+        return
+    agent = await db.get(AgentConfig, agent_id)
+    if agent is None or agent.is_deleted != 0:
+        raise CustomException(status_code=404, custom_code=10002, detail="默认智能体不存在")
+    if agent.owner_id != owner_id and agent.visibility != Visibility.PUBLIC.value:
+        raise CustomException(status_code=404, custom_code=10002, detail="默认智能体不存在")
+    if not await can_invoke_agent(db, agent_id, owner_id):
+        raise CustomException(status_code=409, custom_code=10005, detail="默认智能体不可调用")
+
+
+async def _validate_default_model(
+    db: AsyncSession,
+    model_id: int | None,
+    *,
+    run_settings: RunRuntimeSettings | None = None,
+) -> None:
+    if model_id is None:
+        return
+    model = await db.get(ModelCatalog, model_id)
+    provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
+    active_run = run_settings or RunRuntimeSettings()
+    issue = check_model_eligibility(
+        model,
+        provider,
+        max_output_tokens=active_run.agent_default_max_output_tokens,
+    )
+    if issue is not None:
+        reason, detail = issue
+        raise CustomException(status_code=409, custom_code=10005, detail=detail, data={"reason": reason})
+
+
+async def _ensure_project_idle(db: AsyncSession, project_id: str) -> None:
+    active = await db.scalar(
+        select(AgentRun.id)
+        .where(
+            AgentRun.project_id == project_id,
+            AgentRun.is_deleted == 0,
+            AgentRun.state.not_in(TERMINAL_STATES),
+        )
+        .limit(1)
+    )
+    if active is not None:
+        raise CustomException(
+            status_code=409,
+            custom_code=10005,
+            detail="项目工作区仍有未结束的运行，请等待运行结束后再操作",
+        )
+
+
+async def _serialize_projects_batch(
+    db: AsyncSession,
+    owner_id: int,
+    projects: Sequence[Project],
+) -> list[ProjectOut]:
+    project_list = list(projects)
+    if not project_list:
+        return []
+    project_ids = [item.id for item in project_list]
+
+    file_counts = {
+        str(pid): int(cnt)
+        for pid, cnt in (
+            await db.execute(
+                select(ProjectFile.project_id, func.count(ProjectFile.id))
+                .where(
+                    ProjectFile.project_id.in_(project_ids),
+                    ProjectFile.owner_id == owner_id,
+                    ProjectFile.is_deleted == 0,
+                )
+                .group_by(ProjectFile.project_id)
+            )
+        ).all()
+    }
+
+    sessions_provider = _PROJECT_COUNTS_PROVIDERS.get("sessions")
+    session_counts = await sessions_provider(db, owner_id, project_ids) if sessions_provider is not None else {}
+
+    automations_provider = _PROJECT_COUNTS_PROVIDERS.get("automations")
+    automation_counts = (
+        await automations_provider(db, owner_id, project_ids) if automations_provider is not None else {}
+    )
+
+    agent_ids = sorted({item.default_agent_id for item in project_list if item.default_agent_id is not None})
+    agent_names = (
+        {
+            int(aid): str(name)
+            for aid, name in (
+                await db.execute(
+                    select(AgentConfig.id, AgentConfig.name).where(
+                        AgentConfig.id.in_(agent_ids),
+                        AgentConfig.is_deleted == 0,
+                    )
+                )
+            ).all()
+        }
+        if agent_ids
+        else {}
+    )
+
+    model_ids = sorted({item.default_model_id for item in project_list if item.default_model_id is not None})
+    model_names = (
+        {
+            int(mid): str(display_name)
+            for mid, display_name in (
+                await db.execute(
+                    select(ModelCatalog.id, ModelCatalog.display_name).where(
+                        ModelCatalog.id.in_(model_ids),
+                        ModelCatalog.is_deleted == 0,
+                    )
+                )
+            ).all()
+        }
+        if model_ids
+        else {}
+    )
+
+    return [
+        ProjectOut.model_validate(
+            {
+                "id": item.id,
+                "name": item.name,
+                "description": item.description,
+                "icon": item.icon,
+                "instructions": item.instructions or "",
+                "default_agent_id": item.default_agent_id,
+                "default_agent_name": (
+                    agent_names.get(item.default_agent_id) if item.default_agent_id is not None else None
+                ),
+                "default_model_id": item.default_model_id,
+                "default_model_name": (
+                    model_names.get(item.default_model_id) if item.default_model_id is not None else None
+                ),
+                "pinned": bool(item.pinned),
+                "archived": bool(item.archived),
+                "session_count": int(session_counts.get(item.id, 0)),
+                "file_count": int(file_counts.get(item.id, 0)),
+                "active_automation_count": int(automation_counts.get(item.id, 0)),
+                "version": int(item.version),
+                "last_activity_at": item.last_activity_at,
+                "create_time": item.create_time,
+                "update_time": item.update_time,
+            }
+        )
+        for item in project_list
+    ]
+
+
+async def create_project(
+    db: AsyncSession,
+    body: ProjectCreateIn,
+    owner_id: int,
+    *,
+    run_settings: RunRuntimeSettings | None = None,
+) -> ProjectOut:
+    """创建单人项目工作区。"""
+    await _validate_default_agent(db, body.default_agent_id, owner_id)
+    await _validate_default_model(db, body.default_model_id, run_settings=run_settings)
+    now = shanghai_now(naive=True)
+    project = Project(
+        id=str(uuid4()),
+        owner_id=owner_id,
+        name=body.name.strip(),
+        description=body.description.strip() if body.description and body.description.strip() else None,
+        icon=body.icon.strip() if body.icon and body.icon.strip() else None,
+        instructions=body.instructions or "",
+        default_agent_id=body.default_agent_id,
+        default_model_id=body.default_model_id,
+        pinned=bool(body.pinned),
+        archived=False,
+        last_activity_at=now,
+        version=1,
+        is_deleted=0,
+        status=1,
+    )
+    db.add(project)
+    await db.flush()
+    audit(db, "project.created", actor_id=owner_id, target_id=None, subject=project.id)
+    await db.commit()
+    await db.refresh(project)
+    return (await _serialize_projects_batch(db, owner_id, [project]))[0]
+
+
+async def get_project_detail(
+    db: AsyncSession,
+    project_id: str,
+    owner_id: int,
+) -> ProjectOut:
+    """获取单个项目工作区详情与聚合统计。"""
+    project = await _get_owned_project(db, project_id, owner_id)
+    return (await _serialize_projects_batch(db, owner_id, [project]))[0]
+
+
+async def list_projects(
+    db: AsyncSession,
+    owner_id: int,
+    *,
+    archived: bool | None = None,
+    pinned: bool | None = None,
+    search: str | None = None,
+    page: int = 1,
+    page_size: int = 50,
+) -> ProjectPageOut:
+    """分页查询当前用户的项目工作区（置顶优先、按最近活跃时间倒序、零 N+1 聚合）。"""
+    conditions = [
+        Project.owner_id == owner_id,
+        Project.is_deleted == 0,
+    ]
+    if archived is not None:
+        conditions.append(Project.archived.is_(archived))
+    if pinned is not None:
+        conditions.append(Project.pinned.is_(pinned))
+    if search and search.strip():
+        needle = f"%{search.strip().lower()}%"
+        conditions.append(
+            or_(
+                func.lower(Project.name).like(needle),
+                func.lower(func.coalesce(Project.description, "")).like(needle),
+            )
+        )
+
+    total = int(await db.scalar(select(func.count(Project.id)).where(*conditions)) or 0)
+    rows = list(
+        (
+            await db.scalars(
+                select(Project)
+                .where(*conditions)
+                .order_by(Project.pinned.desc(), Project.last_activity_at.desc(), Project.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).all()
+    )
+    items = await _serialize_projects_batch(db, owner_id, rows)
+    return ProjectPageOut(items=items, total=total, page=page, page_size=page_size)
+
+
+async def update_project(
+    db: AsyncSession,
+    project_id: str,
+    body: ProjectUpdateIn,
+    owner_id: int,
+    *,
+    expected_version: int,
+    run_settings: RunRuntimeSettings | None = None,
+) -> ProjectOut:
+    """局部更新项目工作区配置（支持 If-Match 乐观锁与归档级联通知）。"""
+    project = await _get_owned_project(db, project_id, owner_id)
+    if project.version != expected_version:
+        raise CustomException(
+            status_code=412,
+            error_code="ETAG_MISMATCH",
+            detail="项目工作区版本已变化，请刷新后重试",
+        )
+
+    fields = body.model_fields_set
+    for required_field in ("name", "instructions", "pinned", "archived"):
+        if required_field in fields and getattr(body, required_field) is None:
+            raise CustomException(
+                status_code=422,
+                custom_code=10004,
+                detail=f"字段 {required_field} 不允许置空",
+            )
+
+    changes: dict[str, Any] = {}
+    if "name" in fields and body.name is not None:
+        clean_name = body.name.strip()
+        if not clean_name:
+            raise CustomException(status_code=422, custom_code=10004, detail="项目工作区名称不能为空")
+        changes["name"] = clean_name
+    if "description" in fields:
+        changes["description"] = body.description.strip() if body.description and body.description.strip() else None
+    if "icon" in fields:
+        changes["icon"] = body.icon.strip() if body.icon and body.icon.strip() else None
+    if "instructions" in fields and body.instructions is not None:
+        if len(body.instructions) > MAX_PROJECT_INSTRUCTIONS_CHARS:
+            raise CustomException(
+                status_code=422,
+                custom_code=10004,
+                detail=f"项目工作区指令长度不能超过 {MAX_PROJECT_INSTRUCTIONS_CHARS} 字符",
+            )
+        changes["instructions"] = body.instructions
+    if "default_agent_id" in fields:
+        await _validate_default_agent(db, body.default_agent_id, owner_id)
+        changes["default_agent_id"] = body.default_agent_id
+    if "default_model_id" in fields:
+        await _validate_default_model(db, body.default_model_id, run_settings=run_settings)
+        changes["default_model_id"] = body.default_model_id
+    if "pinned" in fields and body.pinned is not None:
+        changes["pinned"] = bool(body.pinned)
+    if "archived" in fields and body.archived is not None:
+        changes["archived"] = bool(body.archived)
+
+    if changes:
+        archiving = (not project.archived) and (changes.get("archived") is True)
+        if archiving:
+            await _ensure_project_idle(db, project_id)
+        result = await db.execute(
+            update(Project)
+            .where(
+                Project.id == project_id,
+                Project.owner_id == owner_id,
+                Project.is_deleted == 0,
+                Project.version == expected_version,
+            )
+            .values(**changes, version=Project.version + 1)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount != 1:
+            await db.rollback()
+            raise CustomException(
+                status_code=412,
+                error_code="ETAG_MISMATCH",
+                detail="项目工作区版本已变化，请刷新后重试",
+            )
+        if archiving:
+            for listener in tuple(_PROJECT_ARCHIVE_LISTENERS.values()):
+                await listener(db, project_id, owner_id)
+        audit(db, "project.updated", actor_id=owner_id, target_id=None, subject=project_id)
+        await db.commit()
+        await db.refresh(project)
+    return (await _serialize_projects_batch(db, owner_id, [project]))[0]
+
+
+async def delete_project(
+    db: AsyncSession,
+    project_id: str,
+    owner_id: int,
+    *,
+    expected_version: int,
+    delete_sessions: bool = False,
+    artifact_settings: ArtifactStorageSettings | None = None,
+    sandbox_sessions: async_sessionmaker[AsyncSession] | None = None,
+    app_settings: AppSettings | None = None,
+) -> None:
+    """软删除项目工作区，释放共享文件保留期、联动清理关联域并尽力销毁被删会话的沙箱。"""
+    project = await _get_owned_project(db, project_id, owner_id)
+    if project.version != expected_version:
+        raise CustomException(
+            status_code=412,
+            error_code="ETAG_MISMATCH",
+            detail="项目工作区版本已变化，请刷新后重试",
+        )
+    await _ensure_project_idle(db, project_id)
+
+    result = await db.execute(
+        update(Project)
+        .where(
+            Project.id == project_id,
+            Project.owner_id == owner_id,
+            Project.is_deleted == 0,
+            Project.version == expected_version,
+        )
+        .values(is_deleted=1, archived=True, version=Project.version + 1)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        await db.rollback()
+        raise CustomException(
+            status_code=412,
+            error_code="ETAG_MISMATCH",
+            detail="项目工作区版本已变化，请刷新后重试",
+        )
+
+    await release_all_project_files_on_delete(
+        db,
+        project_id,
+        owner_id,
+        artifact_settings=artifact_settings,
+    )
+
+    deleted_session_ids: list[str] = []
+    for listener in tuple(_PROJECT_DELETE_LISTENERS.values()):
+        sids = await listener(db, project_id, owner_id, delete_sessions)
+        if sids:
+            deleted_session_ids.extend(sids)
+
+    audit(db, "project.deleted", actor_id=owner_id, target_id=None, subject=project_id)
+    await db.commit()
+
+    if sandbox_sessions is not None:
+        for sid in dict.fromkeys(deleted_session_ids):
+            with suppress(Exception):
+                await destroy_scope_sandbox(
+                    sandbox_sessions,
+                    owner_id=owner_id,
+                    session_id=sid,
+                    settings=app_settings,
+                )

@@ -82,6 +82,12 @@ class AutomationCreateIn(BaseModel):
         description="在对话中创建时关联的来源会话 ID",
         examples=[None, "550e8400-e29b-41d4-a716-446655440000"],
     )
+    project_id: str | None = Field(
+        default=None,
+        max_length=36,
+        description="所属个人项目工作区 ID；留空表示默认工作区",
+        examples=[None, "550e8400-e29b-41d4-a716-446655440000"],
+    )
 
 
 class AutomationUpdateIn(BaseModel):
@@ -97,6 +103,12 @@ class AutomationUpdateIn(BaseModel):
     timezone: str | None = Field(default=None, min_length=1, max_length=64, description="IANA 时区名称", examples=["Asia/Shanghai"])
     session_mode: AutomationSessionMode | None = Field(default=None, description="执行会话模式", examples=[AutomationSessionMode.FRESH])
     approval_policy: AutomationApprovalPolicy | None = Field(default=None, description="无人值守审批策略", examples=[AutomationApprovalPolicy.WAIT_APPROVAL])
+    project_id: str | None = Field(
+        default=None,
+        max_length=36,
+        description="移动所属项目工作区 ID；显式传 null 移回默认工作区",
+        examples=[None, "550e8400-e29b-41d4-a716-446655440000"],
+    )
 
 
 class AutomationOut(BaseModel):
@@ -114,6 +126,12 @@ class AutomationOut(BaseModel):
     )
     space_id: str | None = Field(default=None, description="关联协作空间 ID；空值表示个人自动化规则", examples=[None, "550e8400-e29b-41d4-a716-446655440000"])
     space_title: str | None = Field(default=None, description="所属协作空间名称（仅协作群任务有值）", examples=["迎峰度冬保电协同群", None])
+    project_id: str | None = Field(
+        default=None,
+        description="所属个人项目工作区 ID；空值表示默认工作区",
+        examples=[None, "550e8400-e29b-41d4-a716-446655440000"],
+    )
+    project_name: str | None = Field(default=None, description="所属个人项目工作区名称；空值表示默认工作区", examples=["产品研发工作区", None])
     can_manage: bool = Field(
         default=True,
         description="当前用户是否有权编辑、启停、试跑、停止运行或删除该任务",
@@ -199,6 +217,12 @@ class AutomationDispatchOut(BaseModel):
     id: str = Field(description="触发记录 ID", examples=["660e8400-e29b-41d4-a716-446655440000"])
     automation_id: str = Field(description="所属自动化 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     automation_name: str = Field(description="所属自动化名称", examples=["每日竞品简报"])
+    project_id: str | None = Field(
+        default=None,
+        description="所属个人项目工作区 ID；空值表示默认工作区",
+        examples=[None, "550e8400-e29b-41d4-a716-446655440000"],
+    )
+    project_name: str | None = Field(default=None, description="所属个人项目工作区名称；空值表示默认工作区", examples=["产品研发工作区", None])
     trigger_source: AutomationDispatchSource = Field(description="触发来源：schedule / manual / webhook", examples=[AutomationDispatchSource.SCHEDULE])
     scheduled_at: UtcDatetime | None = Field(default=None, description="计划触发时间（UTC）", examples=["2026-12-11T01:00:00Z"])
     triggered_at: UtcDatetime = Field(description="实际触发时间（UTC）", examples=["2026-12-11T01:00:01Z"])

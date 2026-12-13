@@ -23,6 +23,7 @@ from app.services.agents.service import ensure_system_default_agent
 from app.services.artifacts.store import register_artifact_plugins
 from app.services.automations.dispatcher import register_automation_plugins
 from app.services.mcp.tool_source import register_mcp_tool_source
+from app.services.projects.hooks import register_project_plugins
 from app.services.providers.gateway import register_provider_lifecycle
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.sandbox.sessions import register_sandbox_plugins
@@ -52,6 +53,7 @@ register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
 register_automation_plugins(settings=project_config.to_automation_settings())
 register_space_plugins(redis_enabled=project_config.REDIS_ENABLED)
+register_project_plugins()
 register_provider_lifecycle()
 register_shutdown_hook("shutdown_telemetry", shutdown_telemetry)
 

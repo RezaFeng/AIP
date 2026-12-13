@@ -19,6 +19,7 @@ class Automation(CustomBaseModel):
     __table_args__ = (
         UniqueConstraint("webhook_key", name="uq_yp_automation_webhook_key"),
         Index("ix_yp_automation_owner_list", "owner_id", "is_deleted", "state", "update_time"),
+        Index("ix_yp_automation_owner_project_list", "owner_id", "project_id", "is_deleted", "state", "update_time"),
         Index("ix_yp_automation_due_scan", "state", "is_deleted", "next_run_at"),
         {
             "comment": "用户持久化 Agent 自动化规则表",
@@ -30,6 +31,7 @@ class Automation(CustomBaseModel):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="自动化规则 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="自动化所属用户 ID")
     space_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联的协作空间 ID；空值表示个人自动化规则")
+    project_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联的单人项目工作区 ID；空值表示未绑定项目工作区")
     name: Mapped[str] = mapped_column(String(128), nullable=False, comment="自动化名称")
     description: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="自动化补充说明")
     prompt: Mapped[str] = mapped_column(Text, nullable=False, comment="触发时下发给目标智能体的执行指令")

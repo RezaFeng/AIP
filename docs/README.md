@@ -11,7 +11,7 @@ Y-Point 是基于 Pydantic AI 2.81.0 与 `pydantic-ai-harness` 0.81.0 的纯后�
 | 使用 `.env` + Docker Compose 快速启动 | [项目快速开始](../README.md#快速开始) · [部署手册](deployment-guide.md) |
 | 本地开发与配套 RustFS 启动 API 与 Worker | [本地开发](local-development.md) |
 | 了解 12-Factor 配置与运行限额 | [配置与运行限额](configuration.md) |
-| 了解后端 14 域架构与核心数据流 | [架构与核心业务](architecture.md) |
+| 了解后端 15 域架构与核心数据流 | [架构与核心业务](architecture.md) |
 | 配置管理员、供应商与模型目录 | [认证、授权与模型配置](authentication-and-models.md) |
 
 ## 核心运行与扩展专题
@@ -22,6 +22,7 @@ Y-Point 是基于 Pydantic AI 2.81.0 与 `pydantic-ai-harness` 0.81.0 的纯后�
 | [独立沙箱与工具架构规范](sandbox-architecture-spec-261209.md) | OpenSandbox / `bwrap` 双模隔离、原生 `pydantic_ai.workspaces` 权限分级、`FileSystem` / `Shell` / `execute_python`、`/workspace/output/` 自动交付、纯 S3 会话休眠状态机与原生 MCP 工具治理。 |
 | [Skill 不可变包与原生加载](skills.md) | 单规范 ZIP 不可变版本发布、O(1) 回滚、只读 `/skills/<skill_name>/` 水合与原生 `pydantic_ai_harness.Skills` 渐进披露。 |
 | [文件存储与附件](artifacts.md) | 纯 S3 对象存储（默认 RustFS / 兼容 Ceph RGW、OBS、OSS）、流式下载与切片读取、`BinaryContent` 多模态上下文、办公文档提取与交付物自动发布。 |
+| [单人项目工作区](projects.md) | 个人长期上下文容器、项目规范指令注入、共享参考文件保留期与沙箱挂载、审批受控自演进工具及会话/自动化级联联动。 |
 | [Agent 自动化](automations.md) | 定时 / 间隔 / 一次性 / Webhook 触发、集群 Leader 派发、无头治理、Standing Grant 与站内收件箱。 |
 
 ## 开发、测试与决策记录

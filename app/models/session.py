@@ -10,6 +10,7 @@ class AgentSession(CustomBaseModel):
     __table_args__ = (
         UniqueConstraint("thread_id", name="uq_yp_agent_session_thread_id"),
         Index("ix_yp_agent_session_owner_list", "owner_id", "is_deleted", "archived", "update_time", "id"),
+        Index("ix_yp_agent_session_owner_project_list", "owner_id", "project_id", "is_deleted", "archived", "update_time", "id"),
         {
             "comment": "智能体与通用对话会话表",
         },
@@ -33,6 +34,7 @@ class AgentSession(CustomBaseModel):
     approval_policy: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="会话批准的 MCP 工具身份与版本集合；空值表示逐次询问")
     approval_policy_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="会话审批放行策略并发版本")
     automation_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="创建该会话的自动化规则 ID；空值表示普通对话会话")
+    project_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="所属项目工作区 ID；空值表示默认工作区")
     hidden_in_chat: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,

@@ -31,6 +31,7 @@ from app.services.artifacts.context import (
     save_run_attachments,
     uploaded_artifacts,
 )
+from app.services.projects.service import ProjectSummary, get_owned_project_summary, touch_project_activity
 from app.services.providers.availability import check_model_eligibility, effective_capabilities
 from app.services.runs.lifecycle import RunConflictError, create_run, get_event_seq
 from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
@@ -181,6 +182,9 @@ async def create_session_run(
         raise CustomException(status_code=409, custom_code=10005, detail="智能体不可用")
     if session.archived:
         raise CustomException(status_code=409, custom_code=10005, detail="会话已归档，请先取消归档")
+    project: ProjectSummary | None = None
+    if session.project_id is not None:
+        project = await get_owned_project_summary(db, session.project_id, owner_id, require_unarchived=True)
     await ensure_main_thread_idle(db, session, allow_detachable_delegation=True)
     if body.expected_session_version is not None and session.version != body.expected_session_version:
         raise session_model_conflict(SessionModelReason.VERSION, "会话版本已变化，请刷新后重试", version=session.version)
@@ -248,6 +252,8 @@ async def create_session_run(
         tool_timeout_seconds=agent.tool_timeout_seconds,
         automation_id=automation_id,
         automation_approval_policy=automation_approval_policy,
+        project_id=project.id if project is not None else None,
+        project_instructions=project.instructions if project is not None else None,
     )
 
     session_updates: dict = {
@@ -294,6 +300,8 @@ async def create_session_run(
         await snapshot_run_tools(db, run.id, agent.id, owner_id, settings=mcp_settings)
         if artifacts:
             await save_run_attachments(db, run.id, artifacts, context_ids)
+        if project is not None:
+            await touch_project_activity(db, project.id, owner_id)
         if commit:
             await db.commit()
             if detached_run_id is not None:

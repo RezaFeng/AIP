@@ -5,6 +5,7 @@ from app.models.artifact import Artifact
 from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession
 from app.models.automation import Automation, AutomationDispatch
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
+from app.models.project import Project, ProjectFile
 from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ProviderConnection
 from app.models.run import (
     AgentMessageAttachment,
@@ -50,6 +51,8 @@ __all__ = [
     "McpConnectionTool",
     "ModelCatalog",
     "ModelDefaultSlotBinding",
+    "Project",
+    "ProjectFile",
     "ProviderConnection",
     "RunInterrupt",
     "RunMcpTool",

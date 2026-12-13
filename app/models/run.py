@@ -129,6 +129,8 @@ class AgentRun(CustomBaseModel):
         comment="自动化运行提交时固定的审批策略快照（wait_approval / deny_unapproved / auto_approve）",
     )
     space_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="所属协作空间 ID；空值表示个人会话或独立运行")
+    project_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="提交时冻结的所属项目工作区 ID；空值表示非项目工作区运行")
+    project_instructions: Mapped[str | None] = mapped_column(Text, nullable=True, comment="提交时冻结的项目工作区指令快照")
     triggered_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="协作空间内发起本次唤醒的用户 ID")
     credential_actor_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="执行连接器与工具快照时使用的凭据主体用户 ID")
     trigger_message_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="触发本次运行的空间消息单调序号")

@@ -103,8 +103,10 @@ def test_purified_backend_architecture_invariants() -> None:
     assert (APP_ROOT / "core" / "concurrency.py").is_file()
     assert (APP_ROOT / "core" / "telemetry.py").is_file()
 
-    # ORM 模型表集合精确收口为 36 张，已删除配额锁/血缘表不得回潮
-    assert len(Base.metadata.tables) == 36, f"ORM 表数量应为 36，实际 {len(Base.metadata.tables)}: {sorted(Base.metadata.tables)}"
+    # ORM 模型表集合精确收口为 38 张（含 yp_project、yp_project_file），已删除配额锁/血缘表不得回潮
+    assert len(Base.metadata.tables) == 38, f"ORM 表数量应为 38，实际 {len(Base.metadata.tables)}: {sorted(Base.metadata.tables)}"
+    for required_table in ("yp_project", "yp_project_file"):
+        assert required_table in Base.metadata.tables, f"缺少项目工作区表: {required_table}"
     for removed_table in ("yp_artifact_owner_lock", "yp_artifact_source", "yp_run_artifact_read"):
         assert removed_table not in Base.metadata.tables, f"已删除表不应存在于 ORM 元数据: {removed_table}"
 
@@ -163,9 +165,11 @@ def test_run_core_and_worker_boundaries() -> None:
             "app.services.artifacts",
             "app.services.sandbox",
             "app.services.spaces",
+            "app.services.projects",
             "app.models.orchestration",
             "app.models.session",
             "app.models.space",
+            "app.models.project",
             "app.models.mcp",
             "app.models.skill",
             "app.models.artifact",
@@ -219,6 +223,8 @@ def test_worker_stays_pure_and_encapsulated() -> None:
             "app.models.skill",
             "app.services.spaces",
             "app.models.space",
+            "app.services.projects",
+            "app.models.project",
         ),
     )
 
@@ -490,6 +496,7 @@ def test_services_organized_into_domain_subpackages() -> None:
         "automations",
         "harness",
         "mcp",
+        "projects",
         "providers",
         "runs",
         "sandbox",
@@ -642,6 +649,8 @@ def test_tools_domain_and_api_boundaries() -> None:
             "app.models.skill",
             "app.services.spaces",
             "app.models.space",
+            "app.services.projects",
+            "app.models.project",
         ),
     )
     assert not (APP_ROOT / "api" / "v2" / "tools.py").exists(), "app/api/v2/tools.py 已并入 platform.py"
@@ -671,6 +680,8 @@ def test_mcp_stays_pure_and_encapsulated() -> None:
             "app.services.skills",
             "app.services.spaces",
             "app.models.space",
+            "app.services.projects",
+            "app.models.project",
             "app.services.worker",
         ),
     )
@@ -713,6 +724,8 @@ def test_skills_stays_pure_and_encapsulated() -> None:
             "app.services.mcp",
             "app.services.spaces",
             "app.models.space",
+            "app.services.projects",
+            "app.models.project",
             "app.services.worker",
         ),
     )
@@ -757,6 +770,8 @@ def test_harness_stays_pure_and_decoupled() -> None:
             "app.services.skills",
             "app.services.spaces",
             "app.models.space",
+            "app.services.projects",
+            "app.models.project",
         ),
     )
 
@@ -785,6 +800,8 @@ def test_foundation_service_domains_never_depend_upward() -> None:
             "app.services.sandbox",
             "app.services.spaces",
             "app.models.space",
+            "app.services.projects",
+            "app.models.project",
         ),
     )
     _assert_no_forbidden_imports(
@@ -803,6 +820,8 @@ def test_foundation_service_domains_never_depend_upward() -> None:
             "app.services.skills",
             "app.services.spaces",
             "app.models.space",
+            "app.services.projects",
+            "app.models.project",
         ),
     )
     _assert_no_forbidden_imports(
@@ -821,6 +840,8 @@ def test_foundation_service_domains_never_depend_upward() -> None:
             "app.services.skills",
             "app.services.spaces",
             "app.models.space",
+            "app.services.projects",
+            "app.models.project",
         ),
     )
 
@@ -971,7 +992,7 @@ def test_spaces_stays_pure_and_encapsulated() -> None:
     subdirs = [p.name for p in spaces_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
     assert not subdirs, f"app/services/spaces/ 禁止子目录: {subdirs}"
     _assert_empty_init(spaces_dir / "__init__.py")
-    _assert_no_forbidden_imports(spaces_dir, ("app.services.worker",))
+    _assert_no_forbidden_imports(spaces_dir, ("app.services.worker", "app.services.projects", "app.models.project"))
 
     model_violations: list[str] = []
     for path in sorted(APP_ROOT.rglob("*.py")):
@@ -985,6 +1006,43 @@ def test_spaces_stays_pure_and_encapsulated() -> None:
             if module_name == "app.models.space" or module_name.startswith("app.models.space."):
                 model_violations.append(f"{rel}:{lineno} -> {module_name}")
     assert not model_violations, "app.models.space 仅允许在 app/services/spaces/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
+
+
+def test_projects_stays_pure_and_encapsulated() -> None:
+    projects_dir = APP_ROOT / "services" / "projects"
+    subdirs = [p.name for p in projects_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/projects/ 禁止子目录: {subdirs}"
+    _assert_empty_init(projects_dir / "__init__.py")
+    files = {p.name for p in projects_dir.glob("*.py")}
+    expected = {"__init__.py", "service.py", "files.py", "tool_source.py", "hooks.py"}
+    assert files == expected, f"app/services/projects/ 仅允许 4 个平铺领域模块: {files ^ expected}"
+    _assert_no_forbidden_imports(
+        projects_dir,
+        (
+            "app.services.worker",
+            "app.services.harness",
+            "app.services.sessions",
+            "app.services.automations",
+            "app.services.spaces",
+            "app.models.session",
+            "app.models.automation",
+            "app.models.artifact",
+            "app.models.space",
+        ),
+    )
+
+    model_violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        parts = rel.parts
+        if len(parts) >= 3 and parts[1] == "models":
+            continue
+        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "projects":
+            continue
+        for lineno, module_name in _imported_modules(path):
+            if module_name == "app.models.project" or module_name.startswith("app.models.project."):
+                model_violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not model_violations, "app.models.project 仅允许在 app/services/projects/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
 
 
 def test_base_config_and_app_settings_defaults_match() -> None:

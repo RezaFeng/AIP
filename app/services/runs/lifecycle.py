@@ -122,6 +122,8 @@ async def create_run(
     automation_id: str | None = None,
     automation_approval_policy: str | None = None,
     space_id: str | None = None,
+    project_id: str | None = None,
+    project_instructions: str | None = None,
     triggered_by_user_id: int | None = None,
     credential_actor_id: int | None = None,
     trigger_message_seq: int | None = None,
@@ -176,6 +178,8 @@ async def create_run(
                 or existing.session_id != session_id
                 or existing.agent_config_version != agent_config_version
                 or existing.agent_system_prompt != agent_system_prompt
+                or existing.project_id != project_id
+                or existing.project_instructions != project_instructions
                 or existing.agent_temperature != agent_temperature
                 or existing.agent_max_output_tokens != agent_max_output_tokens
                 or existing.agent_thinking_mode != agent_thinking_mode
@@ -231,7 +235,17 @@ async def create_run(
     now = shanghai_now(naive=True)
     trace_id: str | None = None
     if parent_run_id is not None:
-        trace_id = await db.scalar(select(AgentRun.trace_id).where(AgentRun.id == parent_run_id))
+        parent_row = (
+            await db.execute(
+                select(AgentRun.trace_id, AgentRun.project_id, AgentRun.project_instructions).where(AgentRun.id == parent_run_id)
+            )
+        ).first()
+        if parent_row is not None:
+            trace_id = parent_row[0]
+            if project_id is None:
+                project_id = parent_row[1]
+                if project_instructions is None:
+                    project_instructions = parent_row[2]
     if not trace_id:
         trace_id = new_trace_id()
     run = AgentRun(
@@ -270,6 +284,8 @@ async def create_run(
         automation_id=automation_id,
         automation_approval_policy=automation_approval_policy,
         space_id=space_id,
+        project_id=project_id,
+        project_instructions=project_instructions,
         triggered_by_user_id=triggered_by_user_id,
         credential_actor_id=credential_actor_id,
         trigger_message_seq=trigger_message_seq,

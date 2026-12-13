@@ -102,6 +102,8 @@ class RuntimeRunConfig:
     session_id: str | None = None
     agent_id: int | None = None
     automation_id: str | None = None
+    project_id: str | None = None
+    project_instructions: str | None = None
 
     @classmethod
     def from_run(
@@ -138,6 +140,8 @@ class RuntimeRunConfig:
             session_id=run.session_id,
             agent_id=run.agent_id,
             automation_id=run.automation_id,
+            project_id=run.project_id,
+            project_instructions=run.project_instructions,
         )
 
     def input_budget(self) -> int | None:

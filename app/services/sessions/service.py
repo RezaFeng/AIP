@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from contextlib import suppress
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -25,6 +26,14 @@ from app.services.agents.service import can_invoke_agent, can_read_agent_history
 from app.services.auth.identity import audit
 from app.services.harness.loop import fork_checkpoint_state
 from app.services.mcp.bindings import has_active_agent_mcp_bindings
+from app.services.projects.service import (
+    ProjectSummary,
+    get_owned_project_summary,
+    get_project_names_map,
+    register_project_counts_provider,
+    register_project_delete_listener,
+    touch_project_activity,
+)
 from app.services.providers.availability import check_model_eligibility, list_eligible_text_models
 from app.services.runs.hooks import register_checkpoint_pointer_store
 from app.services.runs.lifecycle import TERMINAL_STATES
@@ -141,9 +150,94 @@ class _SessionApprovalPolicyStore:
         return result.rowcount == 1
 
 
+async def _count_project_sessions(
+    db: AsyncSession,
+    owner_id: int,
+    project_ids: Sequence[str],
+) -> dict[str, int]:
+    ids = sorted({str(pid) for pid in project_ids if pid})
+    if not ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(AgentSession.project_id, func.count(AgentSession.id))
+            .where(
+                AgentSession.owner_id == owner_id,
+                AgentSession.project_id.in_(ids),
+                AgentSession.is_deleted == 0,
+                AgentSession.archived.is_(False),
+                AgentSession.hidden_in_chat.is_(False),
+            )
+            .group_by(AgentSession.project_id)
+        )
+    ).all()
+    return {str(pid): int(cnt or 0) for pid, cnt in rows if pid is not None}
+
+
+async def _on_project_deleted(
+    db: AsyncSession,
+    project_id: str,
+    owner_id: int,
+    delete_sessions: bool,
+) -> list[str]:
+    if not delete_sessions:
+        await db.execute(
+            update(AgentSession)
+            .where(
+                AgentSession.owner_id == owner_id,
+                AgentSession.project_id == project_id,
+                AgentSession.is_deleted == 0,
+            )
+            .values(project_id=None, version=AgentSession.version + 1)
+            .execution_options(synchronize_session=False)
+        )
+        return []
+    proj_sids = list(
+        (
+            await db.scalars(
+                select(AgentSession.id).where(
+                    AgentSession.owner_id == owner_id,
+                    AgentSession.project_id == project_id,
+                    AgentSession.is_deleted == 0,
+                )
+            )
+        ).all()
+    )
+    if not proj_sids:
+        return []
+    external_branch = await db.scalar(
+        select(AgentSession.id)
+        .where(
+            AgentSession.is_deleted == 0,
+            AgentSession.source_session_id.in_(proj_sids),
+            AgentSession.id.not_in(proj_sids),
+        )
+        .limit(1)
+    )
+    if external_branch is not None:
+        raise CustomException(
+            status_code=409,
+            error_code="SESSION_HAS_BRANCHES",
+            detail="项目工作区内存在被外部会话分叉引用的会话，无法一并删除会话，请先删除外部分支或选择保留会话",
+        )
+    await db.execute(
+        update(AgentSession)
+        .where(
+            AgentSession.id.in_(proj_sids),
+            AgentSession.owner_id == owner_id,
+            AgentSession.is_deleted == 0,
+        )
+        .values(is_deleted=1, archived=True, version=AgentSession.version + 1)
+        .execution_options(synchronize_session=False)
+    )
+    return list(proj_sids)
+
+
 def register_session_plugins() -> None:
     register_checkpoint_pointer_store(SESSION_PLUGIN_NAME, _SessionCheckpointPointerStore())
     register_approval_policy_store(SESSION_PLUGIN_NAME, _SessionApprovalPolicyStore())
+    register_project_counts_provider(SESSION_PLUGIN_NAME, _count_project_sessions)
+    register_project_delete_listener(SESSION_PLUGIN_NAME, _on_project_deleted)
 
 
 def session_model_conflict(reason: SessionModelReason, detail: str, *, version: int | None = None) -> CustomException:
@@ -331,12 +425,13 @@ async def serialize_session_out(
     *,
     agent: AgentConfig | None = None,
     agent_names: dict[int, str] | None = None,
+    project_names: dict[str, str] | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> SessionOut:
     data = {
         name: getattr(session, "create_time" if name == "created_at" else "update_time" if name == "updated_at" else name)
         for name in SessionOut.model_fields
-        if name not in ("approval_policy", "agent_name")
+        if name not in ("approval_policy", "agent_name", "project_name")
     }
     data["approval_policy"] = session_policy_output(session, run_settings=run_settings)
     resolved_agent = agent
@@ -349,6 +444,14 @@ async def serialize_session_out(
             data["agent_name"] = resolved_agent.name if resolved_agent is not None else None
     else:
         data["agent_name"] = None
+    if session.project_id is not None:
+        if project_names is not None:
+            data["project_name"] = project_names.get(session.project_id)
+        else:
+            resolved_projects = await get_project_names_map(db, session.owner_id, [session.project_id])
+            data["project_name"] = resolved_projects.get(session.project_id)
+    else:
+        data["project_name"] = None
     result = SessionOut.model_validate(data)
     if result.model_id is None:
         if session.agent_id is not None and resolved_agent is None:
@@ -364,12 +467,37 @@ async def create_agent_session(
     *,
     run_settings: RunRuntimeSettings | None = None,
 ) -> SessionOut:
-    default_agent = await ensure_system_default_agent(db, fallback_owner_id=owner_id)
+    project: ProjectSummary | None = None
+    if body.project_id is not None:
+        project = await get_owned_project_summary(db, body.project_id, owner_id, require_unarchived=True)
+
+    if body.agent_id is not None:
+        target_agent = await get_usable_agent(db, body.agent_id, owner_id)
+    elif project is not None and project.default_agent_id is not None:
+        candidate = await db.get(AgentConfig, project.default_agent_id)
+        if (
+            candidate is None
+            or candidate.is_deleted != 0
+            or not candidate.enabled
+            or not await can_invoke_agent(db, candidate.id, owner_id)
+        ):
+            raise CustomException(
+                status_code=409,
+                custom_code=10005,
+                detail="项目工作区默认智能体已停用或不可用，请在项目设置中更换默认智能体",
+            )
+        target_agent = candidate
+    else:
+        target_agent = await ensure_system_default_agent(db, fallback_owner_id=owner_id)
+
     target_model_id: int | None = body.model_id
     if target_model_id is not None:
-        await validate_session_model(db, default_agent, target_model_id, run_settings=run_settings)
-    elif default_agent.default_model_id is not None:
-        target_model_id = default_agent.default_model_id
+        await validate_session_model(db, target_agent, target_model_id, run_settings=run_settings)
+    elif project is not None and project.default_model_id is not None:
+        target_model_id = project.default_model_id
+        await validate_session_model(db, target_agent, target_model_id, run_settings=run_settings)
+    elif target_agent.default_model_id is not None:
+        target_model_id = target_agent.default_model_id
     else:
         active_run = run_settings or RunRuntimeSettings()
         eligible = await list_eligible_text_models(db, default_max_output_tokens=active_run.agent_default_max_output_tokens)
@@ -378,7 +506,8 @@ async def create_agent_session(
     session = AgentSession(
         id=str(uuid4()),
         owner_id=owner_id,
-        agent_id=default_agent.id,
+        project_id=project.id if project is not None else None,
+        agent_id=target_agent.id,
         thread_id=str(uuid4()),
         model_id=target_model_id,
         title=body.title,
@@ -388,10 +517,18 @@ async def create_agent_session(
         status=1,
     )
     db.add(session)
-    audit(db, "session.created", actor_id=owner_id, target_id=default_agent.id, subject=session.id)
+    if project is not None:
+        await touch_project_activity(db, project.id, owner_id)
+    audit(db, "session.created", actor_id=owner_id, target_id=target_agent.id, subject=session.id)
     await db.commit()
     await db.refresh(session)
-    return await serialize_session_out(db, session, agent=default_agent, run_settings=run_settings)
+    return await serialize_session_out(
+        db,
+        session,
+        agent=target_agent,
+        project_names=({project.id: project.name} if project is not None else None),
+        run_settings=run_settings,
+    )
 
 
 async def create_automation_session(
@@ -402,6 +539,7 @@ async def create_automation_session(
     model_id: int | None,
     title: str,
     automation_id: str,
+    project_id: str | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentSession:
     """为自动化创建隐藏于普通 /chat 侧栏的专属会话（不自动提交事务，由派发事务统一落库）。"""
@@ -423,6 +561,7 @@ async def create_automation_session(
     session = AgentSession(
         id=str(uuid4()),
         owner_id=owner_id,
+        project_id=project_id,
         agent_id=resolved_agent.id,
         thread_id=str(uuid4()),
         model_id=target_model_id,
@@ -439,6 +578,21 @@ async def create_automation_session(
     return session
 
 
+async def sync_automation_session_project(
+    db: AsyncSession,
+    session_id: str,
+    owner_id: int,
+    project_id: str | None,
+) -> None:
+    """在 reuse 模式自动化派发前同步专属会话的项目工作区归属。"""
+    session = await db.get(AgentSession, session_id, populate_existing=True)
+    if session is None or session.owner_id != owner_id or session.is_deleted != 0:
+        return
+    if session.project_id != project_id:
+        session.project_id = project_id
+        await db.flush()
+
+
 async def list_agent_sessions(
     db: AsyncSession,
     owner_id: int,
@@ -448,8 +602,12 @@ async def list_agent_sessions(
     archived: bool | None = None,
     search: str | None = None,
     include_automated: bool = False,
+    project_id: str | None = None,
+    unassigned: bool = False,
     run_settings: RunRuntimeSettings | None = None,
 ) -> SessionPageOut:
+    if project_id is not None and unassigned:
+        raise CustomException(status_code=422, custom_code=10004, detail="不能同时指定 project_id 与 unassigned")
     conditions = [
         AgentSession.owner_id == owner_id,
         AgentSession.is_deleted == 0,
@@ -458,6 +616,10 @@ async def list_agent_sessions(
         conditions.append(AgentSession.hidden_in_chat.is_(False))
     if archived is not None:
         conditions.append(AgentSession.archived == archived)
+    if project_id is not None:
+        conditions.append(AgentSession.project_id == project_id)
+    elif unassigned:
+        conditions.append(AgentSession.project_id.is_(None))
     if search:
         conditions.append(AgentSession.title.contains(search))
     total = await db.scalar(select(func.count()).select_from(AgentSession).where(*conditions))
@@ -475,9 +637,17 @@ async def list_agent_sessions(
     if needed_agent_ids:
         rows = (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(needed_agent_ids)))).all()
         agent_names = {row.id: row.name for row in rows}
+    needed_project_ids = sorted({item.project_id for item in items if item.project_id is not None})
+    project_names = await get_project_names_map(db, owner_id, needed_project_ids) if needed_project_ids else {}
     return SessionPageOut(
         items=[
-            await serialize_session_out(db, item, agent_names=agent_names, run_settings=run_settings)
+            await serialize_session_out(
+                db,
+                item,
+                agent_names=agent_names,
+                project_names=project_names,
+                run_settings=run_settings,
+            )
             for item in items
         ],
         total=total or 0,
@@ -501,8 +671,9 @@ async def update_agent_session(
         agent = await db.get(AgentConfig, session.agent_id)
         if agent is None or not await can_read_agent_history(db, session.agent_id, owner_id):
             raise CustomException(status_code=404, error_code="NOT_FOUND", detail="智能体不存在")
+    fields = body.model_fields_set
     changes = body.model_dump(exclude_unset=True)
-    if any(value is None for value in changes.values()):
+    if any(key in fields and changes.get(key) is None for key in ("title", "archived", "model_id")):
         raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="会话标题、归档状态和模型不能为空")
     if session.version != expected_version:
         raise CustomException(
@@ -511,6 +682,15 @@ async def update_agent_session(
             detail="会话版本已变化，请刷新后重试",
             data={"reason": SessionModelReason.VERSION, "version": session.version},
         )
+    moved_to_project: ProjectSummary | None = None
+    if "project_id" in fields:
+        target_project_id = body.project_id
+        if target_project_id != session.project_id:
+            await ensure_session_idle(db, session)
+            if target_project_id is not None:
+                moved_to_project = await get_owned_project_summary(
+                    db, target_project_id, owner_id, require_unarchived=True
+                )
     if "model_id" in changes:
         await ensure_session_idle(db, session)
         if session.archived or changes.get("archived") is True or (agent is not None and (agent.is_deleted != 0 or not agent.enabled)):
@@ -541,10 +721,18 @@ async def update_agent_session(
                 detail="会话版本已变化，请刷新后重试",
                 data={"reason": SessionModelReason.VERSION, "version": session.version},
             )
+        if moved_to_project is not None:
+            await touch_project_activity(db, moved_to_project.id, owner_id)
         audit(db, "session.updated", actor_id=owner_id, target_id=session.agent_id, subject=session_id)
         await db.commit()
         await db.refresh(session)
-    return await serialize_session_out(db, session, agent=agent, run_settings=run_settings)
+    return await serialize_session_out(
+        db,
+        session,
+        agent=agent,
+        project_names=({moved_to_project.id: moved_to_project.name} if moved_to_project is not None else None),
+        run_settings=run_settings,
+    )
 
 
 async def revoke_agent_session_grants(
@@ -700,6 +888,24 @@ async def _load_prior_branch_history(
     return history
 
 
+async def _resolve_branch_project_id(
+    db: AsyncSession,
+    source: AgentSession,
+    owner_id: int,
+) -> str | None:
+    if source.project_id is None:
+        return None
+    try:
+        summary = await get_owned_project_summary(db, source.project_id, owner_id, require_unarchived=False)
+    except CustomException as exc:
+        if exc.status_code == 404:
+            return None
+        raise
+    if summary.archived:
+        raise branch_conflict("所属项目工作区已归档，请先取消归档后再分叉")
+    return summary.id
+
+
 async def _persist_branch_session(
     db: AsyncSession,
     *,
@@ -714,11 +920,13 @@ async def _persist_branch_session(
     history: list[dict],
     audit_action: str,
     agent: AgentConfig | None,
+    project_id: str | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> SessionOut:
     branch = AgentSession(
         id=branch_id,
         thread_id=new_thread_id,
+        project_id=project_id,
         agent_id=source.agent_id,
         owner_id=owner_id,
         model_id=run.model_id,
@@ -730,6 +938,8 @@ async def _persist_branch_session(
         branch_messages=history,
     )
     db.add(branch)
+    if project_id is not None:
+        await touch_project_activity(db, project_id, owner_id)
     audit(db, audit_action, actor_id=owner_id, target_id=source.agent_id, subject=branch_id)
     try:
         await db.commit()
@@ -779,6 +989,7 @@ async def fork_run_step_to_session(
         return await serialize_session_out(db, existing, run_settings=run_settings), False
 
     agent = await _validate_branch_target(db, source, run, owner_id, run_settings=run_settings)
+    inherited_project_id = await _resolve_branch_project_id(db, source, owner_id)
     current_user_msg = await db.scalar(
         select(AgentRunMessage).where(
             AgentRunMessage.run_id == run.id,
@@ -834,6 +1045,7 @@ async def fork_run_step_to_session(
         history=history,
         audit_action="session.step_branched",
         agent=agent,
+        project_id=inherited_project_id,
         run_settings=run_settings,
     )
     return out, True

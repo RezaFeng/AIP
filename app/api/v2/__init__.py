@@ -10,6 +10,7 @@ from app.api.v2.automations import router as automations_router
 from app.api.v2.mcp_connections import router as mcp_connections_router
 from app.api.v2.models import router as models_router
 from app.api.v2.platform import router as platform_router, tools_catalog_router
+from app.api.v2.projects import router as projects_router
 from app.api.v2.providers import router as providers_router
 from app.api.v2.runs import router as runs_router
 from app.api.v2.sessions import router as sessions_router
@@ -27,6 +28,7 @@ api_router.include_router(models_router)
 api_router.include_router(agents_router)
 api_router.include_router(automations_router)
 api_router.include_router(sessions_router)
+api_router.include_router(projects_router)
 api_router.include_router(spaces_router)
 api_router.include_router(runs_router)
 api_router.include_router(artifacts_router)

@@ -84,6 +84,7 @@ DELETE_AUTOMATION_ENTRY = ToolCatalogEntry(
 
 class _ListAutomationsArgs(BaseModel):
     search: str | None = Field(default=None, description="按名称或指令关键词筛选")
+    current_project_only: bool = Field(default=False, description="为 true 时仅列出当前对话所属项目工作区内的自动化规则")
 
 
 class _CreateAutomationArgs(BaseModel):
@@ -98,9 +99,11 @@ class _CreateAutomationArgs(BaseModel):
         ),
     )
     timezone: str = Field(default=DEFAULT_TIMEZONE, description="IANA 时区，默认 Asia/Shanghai")
-    agent_id: int | None = Field(default=None, description="可选目标专职智能体 ID；留空使用平台默认主控")
+    agent_id: int | None = Field(default=None, description="可选目标专职智能体 ID；留空使用项目默认智能体或平台默认主控")
     session_mode: Literal["fresh", "reuse"] = Field(default="fresh", description="会话模式：fresh 每次新会话，reuse 复用专属会话")
     description: str | None = Field(default=None, max_length=512, description="可选补充说明")
+    project_id: str | None = Field(default=None, max_length=36, description="可选归属项目工作区 ID；留空且未指定默认工作区时继承当前对话所属项目")
+    use_default_workspace: bool = Field(default=False, description="为 true 时强制创建在默认工作区，不继承当前对话所属项目工作区")
 
 
 class _UpdateAutomationArgs(BaseModel):
@@ -129,8 +132,22 @@ def _dump(payload: dict[str, Any]) -> str:
 def _make_list_tool(context: ToolContext) -> Tool[Any]:
     async def _run(ctx: ToolContext, args: dict[str, Any]) -> str:
         search: str | None = args["search"]
+        current_project_only: bool = bool(args["current_project_only"])
         async with ctx.sessions() as db:
-            page = await list_automations(db, ctx.owner_id, search=search, page=1, page_size=50)
+            project_id: str | None = None
+            if current_project_only:
+                current_run = await db.get(AgentRun, ctx.run_id)
+                if current_run is None or current_run.project_id is None:
+                    return _dump({"total": 0, "items": []})
+                project_id = current_run.project_id
+            page = await list_automations(
+                db,
+                ctx.owner_id,
+                project_id=project_id,
+                search=search,
+                page=1,
+                page_size=50,
+            )
         return _dump(
             {
                 "total": page.total,
@@ -138,6 +155,8 @@ def _make_list_tool(context: ToolContext) -> Tool[Any]:
                     {
                         "id": item.id,
                         "name": item.name,
+                        "project_id": item.project_id,
+                        "project_name": item.project_name,
                         "state": item.state.value,
                         "trigger_type": item.trigger_type.value,
                         "schedule_summary": item.schedule_summary,
@@ -169,10 +188,19 @@ def _make_create_tool(context: ToolContext) -> Tool[Any]:
         agent_id: int | None = args["agent_id"]
         session_mode: Literal["fresh", "reuse"] = args["session_mode"]
         description: str | None = args["description"]
+        project_id: str | None = args["project_id"]
+        use_default_workspace: bool = bool(args["use_default_workspace"])
         try:
             async with ctx.sessions() as db:
                 current_run = await db.get(AgentRun, ctx.run_id)
                 source_session_id = current_run.session_id if current_run is not None else None
+                resolved_project_id: str | None = None
+                if not use_default_workspace:
+                    resolved_project_id = (
+                        project_id
+                        if project_id is not None
+                        else (current_run.project_id if current_run is not None else None)
+                    )
                 body = AutomationCreateIn(
                     name=name,
                     description=description,
@@ -184,6 +212,7 @@ def _make_create_tool(context: ToolContext) -> Tool[Any]:
                     session_mode=AutomationSessionMode(session_mode),
                     approval_policy=AutomationApprovalPolicy.WAIT_APPROVAL,
                     source_session_id=source_session_id,
+                    project_id=resolved_project_id,
                 )
                 # 安全红线：对话内创建的 Webhook 自动化不在 LLM 上下文中生成或回传明文密钥
                 created = await create_automation(

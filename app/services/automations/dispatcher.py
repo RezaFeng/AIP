@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
@@ -52,6 +52,12 @@ from app.services.automations.spec import (
     verify_bearer_token,
     verify_hmac_signature,
 )
+from app.services.projects.service import (
+    get_owned_project_summary,
+    register_project_archive_listener,
+    register_project_counts_provider,
+    register_project_delete_listener,
+)
 from app.services.runs.hooks import (
     ContextDocumentItem,
     RunContextContribution,
@@ -63,7 +69,7 @@ from app.services.runs.hooks import (
 from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError
 from app.services.runs.streaming.bus import notify_worker_wakeup
 from app.services.sessions.execution import create_session_run
-from app.services.sessions.service import create_automation_session
+from app.services.sessions.service import create_automation_session, sync_automation_session_project
 from app.services.tools.approval import register_approval_policy_store, register_approval_preview_provider
 from app.services.tools.registry import register_tool_source
 from app.services.automations.tool_source import (
@@ -209,6 +215,7 @@ async def _launch_dispatch_run(
     else:
         async with db.begin_nested():
             if existing_dedicated:
+                await sync_automation_session_project(db, existing_dedicated, auto_owner_id, automation.project_id)
                 session_id = existing_dedicated
             else:
                 session = await create_automation_session(
@@ -218,6 +225,7 @@ async def _launch_dispatch_run(
                     model_id=auto_model_id,
                     title=f"[自动化] {auto_name}",
                     automation_id=auto_id,
+                    project_id=automation.project_id,
                     run_settings=settings.run,
                 )
                 session_id = session.id
@@ -439,6 +447,42 @@ async def dispatch_due_automations(
                         )
                         continue
 
+                # 校验所属项目工作区状态（归档或删除则自动暂停并记录跳过）
+                if automation.project_id is not None:
+                    try:
+                        await get_owned_project_summary(
+                            db, automation.project_id, automation.owner_id, require_unarchived=True
+                        )
+                    except CustomException as exc:
+                        if exc.status_code in (404, 409):
+                            is_deleted = exc.status_code == 404
+                            automation.state = AutomationState.PAUSED.value
+                            automation.pause_reason = (
+                                AutomationPauseReason.PROJECT_DELETED.value
+                                if is_deleted
+                                else AutomationPauseReason.PROJECT_ARCHIVED.value
+                            )
+                            automation.next_run_at = None
+                            if is_deleted:
+                                automation.project_id = None
+                            await _record_non_run_dispatch(
+                                db,
+                                automation,
+                                trigger_source=AutomationDispatchSource.SCHEDULE,
+                                slot_key=slot_key,
+                                scheduled_at=scheduled_at,
+                                state=AutomationDispatchState.SKIPPED,
+                                reason_code="project_deleted" if is_deleted else "project_archived",
+                                error_message=(
+                                    "所属项目工作区已删除，自动化已自动暂停"
+                                    if is_deleted
+                                    else "所属项目工作区已归档，自动化已自动暂停"
+                                ),
+                                mark_unread=True,
+                            )
+                            continue
+                        raise
+
                 # 检查 Misfire 宽限窗口
                 delay_seconds = (item_now - scheduled_at).total_seconds()
                 grace = (
@@ -556,6 +600,9 @@ async def trigger_automation_manual(
     if existing is not None:
         return serialize_dispatch(existing, automation_name=auto_name)
 
+    if automation.project_id is not None:
+        await get_owned_project_summary(db, automation.project_id, actor.id, require_unarchived=True)
+
     if automation.session_mode == AutomationSessionMode.REUSE.value and await _count_active_runs_for_automation(db, auto_id) > 0:
         raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话仍有未结束的运行，请等待结束后再试跑")
 
@@ -620,6 +667,9 @@ async def trigger_space_automation_manual(
     )
     if existing is not None:
         return serialize_dispatch(existing, automation_name=auto_name)
+
+    if automation.project_id is not None:
+        await get_owned_project_summary(db, automation.project_id, actor.id, require_unarchived=True)
 
     if automation.session_mode == AutomationSessionMode.REUSE.value and await _count_active_runs_for_automation(db, auto_id) > 0:
         raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属线程仍有未结束的运行，请等待结束后再试跑")
@@ -760,6 +810,48 @@ async def trigger_automation_webhook(
             dispatch_state=AutomationDispatchState(existing.dispatch_state),
             deduplicated=True,
         )
+
+    if automation.project_id is not None:
+        try:
+            await get_owned_project_summary(
+                db, automation.project_id, automation.owner_id, require_unarchived=True
+            )
+        except CustomException as exc:
+            if exc.status_code in (404, 409):
+                is_deleted = exc.status_code == 404
+                automation.state = AutomationState.PAUSED.value
+                automation.pause_reason = (
+                    AutomationPauseReason.PROJECT_DELETED.value
+                    if is_deleted
+                    else AutomationPauseReason.PROJECT_ARCHIVED.value
+                )
+                automation.next_run_at = None
+                if is_deleted:
+                    automation.project_id = None
+                skipped_dispatch = await _record_non_run_dispatch(
+                    db,
+                    automation,
+                    trigger_source=AutomationDispatchSource.WEBHOOK,
+                    slot_key=slot_key,
+                    scheduled_at=None,
+                    state=AutomationDispatchState.SKIPPED,
+                    reason_code="project_deleted" if is_deleted else "project_archived",
+                    error_message=(
+                        "所属项目工作区已删除，自动化已自动暂停"
+                        if is_deleted
+                        else "所属项目工作区已归档，自动化已自动暂停"
+                    ),
+                    mark_unread=True,
+                )
+                await db.commit()
+                return WebhookTriggerAcceptedOut(
+                    dispatch_id=skipped_dispatch.id,
+                    automation_id=skipped_dispatch.automation_id,
+                    run_id=None,
+                    dispatch_state=AutomationDispatchState.SKIPPED,
+                    deduplicated=False,
+                )
+            raise
 
     await _check_webhook_rate_limit(
         db,
@@ -1082,11 +1174,98 @@ async def prune_automation_dispatches(
         return int(result.rowcount or 0)
 
 
+async def _count_project_automations(
+    db: AsyncSession,
+    owner_id: int,
+    project_ids: Sequence[str],
+) -> dict[str, int]:
+    ids = sorted({str(pid) for pid in project_ids if pid})
+    if not ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(Automation.project_id, func.count(Automation.id))
+            .where(
+                Automation.owner_id == owner_id,
+                Automation.project_id.in_(ids),
+                Automation.is_deleted == 0,
+                Automation.state == AutomationState.ACTIVE.value,
+            )
+            .group_by(Automation.project_id)
+        )
+    ).all()
+    return {str(pid): int(cnt or 0) for pid, cnt in rows if pid is not None}
+
+
+async def _on_project_archived(db: AsyncSession, project_id: str, owner_id: int) -> None:
+    """项目工作区归档时自动暂停该工作区下全部活跃自动化。"""
+    await db.execute(
+        update(Automation)
+        .where(
+            Automation.owner_id == owner_id,
+            Automation.project_id == project_id,
+            Automation.is_deleted == 0,
+            Automation.state == AutomationState.ACTIVE.value,
+        )
+        .values(
+            state=AutomationState.PAUSED.value,
+            pause_reason=AutomationPauseReason.PROJECT_ARCHIVED.value,
+            next_run_at=None,
+            version=Automation.version + 1,
+        )
+        .execution_options(synchronize_session=False)
+    )
+
+
+async def _on_project_deleted(
+    db: AsyncSession,
+    project_id: str,
+    owner_id: int,
+    delete_sessions: bool,
+) -> list[str]:
+    """项目工作区软删除时暂停活跃自动化并清空该工作区下全部未删除自动化的项目关联。"""
+    del delete_sessions
+    await db.execute(
+        update(Automation)
+        .where(
+            Automation.owner_id == owner_id,
+            Automation.project_id == project_id,
+            Automation.is_deleted == 0,
+            Automation.state == AutomationState.ACTIVE.value,
+        )
+        .values(
+            state=AutomationState.PAUSED.value,
+            pause_reason=AutomationPauseReason.PROJECT_DELETED.value,
+            next_run_at=None,
+            project_id=None,
+            version=Automation.version + 1,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    await db.execute(
+        update(Automation)
+        .where(
+            Automation.owner_id == owner_id,
+            Automation.project_id == project_id,
+            Automation.is_deleted == 0,
+        )
+        .values(
+            project_id=None,
+            version=Automation.version + 1,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return []
+
+
 def register_automation_plugins(*, settings: AutomationSettings | None = None) -> None:
-    """将自动化领域的所有插件单向注册到工具、审批、运行与智能体生命周期钩子。"""
+    """将自动化领域的所有插件单向注册到工具、审批、运行、项目工作区与智能体生命周期钩子。"""
     max_failures = max(1, int((settings or AutomationSettings()).max_consecutive_failures))
     register_approval_policy_store(AUTOMATION_PLUGIN_NAME, AutomationApprovalPolicyStore())
     register_agent_deleted_listener(AUTOMATION_PLUGIN_NAME, _on_agent_deleted)
+    register_project_counts_provider(AUTOMATION_PLUGIN_NAME, _count_project_automations)
+    register_project_archive_listener(AUTOMATION_PLUGIN_NAME, _on_project_archived)
+    register_project_delete_listener(AUTOMATION_PLUGIN_NAME, _on_project_deleted)
     register_run_state_listener(AUTOMATION_PLUGIN_NAME, _make_run_state_listener(max_failures))
     register_interrupt_persisted_listener(AUTOMATION_PLUGIN_NAME, _on_interrupt_persisted)
     register_interrupt_resolved_listener(AUTOMATION_PLUGIN_NAME, _on_interrupt_resolved)

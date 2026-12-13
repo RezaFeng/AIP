@@ -21,8 +21,15 @@ PositiveId = Annotated[StrictInt, Field(gt=0)]
 class SessionCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    model_id: PositiveId | None = Field(default=None, description="对话初始模型 ID；省略时跟随平台默认主控智能体或平台默认模型", examples=[1, None])
+    model_id: PositiveId | None = Field(default=None, description="对话初始模型 ID；省略时跟随项目默认模型、智能体默认模型或平台默认模型", examples=[1, None])
     title: SessionTitle = Field(default="新对话", description="会话标题", examples=["产品需求讨论"])
+    project_id: str | None = Field(
+        default=None,
+        max_length=36,
+        description="所属项目工作区 ID；留空表示默认工作区",
+        examples=["550e8400-e29b-41d4-a716-446655440000", None],
+    )
+    agent_id: PositiveId | None = Field(default=None, description="指定对话绑定的智能体 ID；省略时按项目默认智能体或平台默认主控解析", examples=[1, None])
 
 
 class SessionUpdateIn(BaseModel):
@@ -31,6 +38,12 @@ class SessionUpdateIn(BaseModel):
     title: SessionTitle | None = Field(default=None, description="新会话标题", examples=["需求评审"])
     archived: bool | None = Field(default=None, description="是否归档；可取消归档", examples=[True])
     model_id: PositiveId | None = Field(default=None, description="切换会话后续轮次使用的模型", examples=[2])
+    project_id: str | None = Field(
+        default=None,
+        max_length=36,
+        description="移动会话所属项目工作区 ID；显式传 null 移回默认工作区",
+        examples=["550e8400-e29b-41d4-a716-446655440000", None],
+    )
 
 
 class SessionApprovalToolOut(BaseModel):
@@ -51,6 +64,8 @@ class SessionOut(BaseModel):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
     id: str = Field(description="会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    project_id: str | None = Field(default=None, description="所属项目工作区 ID；为空表示默认工作区", examples=["550e8400-e29b-41d4-a716-446655440000", None])
+    project_name: str | None = Field(default=None, description="所属项目工作区名称；为空表示默认工作区", examples=["产品研发工作区", None])
     agent_id: int | None = Field(default=None, description="所属智能体 ID", examples=[1, None])
     agent_name: str | None = Field(default=None, description="所属智能体展示名称", examples=["Leader Agent", None])
     source_session_id: str | None = Field(default=None, description="分支来源会话 ID", examples=[None])

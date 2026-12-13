@@ -203,6 +203,7 @@ def build_tool_usage_section(prompt_groups: Sequence[str] = ()) -> str:
 def build_system_prompt(
     *,
     agent_instructions: str | None = None,
+    project_instructions: str | None = None,
     tool_names: Sequence[str] = (),
     tool_prompt_groups: Sequence[str] = (),
     tool_prompt_fragments: Sequence[str] = (),
@@ -228,6 +229,8 @@ def build_system_prompt(
             sections.append(cleaned)
     if agent_instructions and agent_instructions.strip():
         sections.append(f"# 智能体指令\n<agent_instructions>\n{agent_instructions.strip()}\n</agent_instructions>")
+    if project_instructions and project_instructions.strip():
+        sections.append(f"# 项目工作区指令\n<project_instructions>\n{project_instructions.strip()}\n</project_instructions>")
     return "\n\n".join(sections)
 
 

@@ -74,6 +74,8 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_mcp_connection_tool",
             "yp_model_catalog",
             "yp_model_default_slot",
+            "yp_project",
+            "yp_project_file",
             "yp_provider_connection",
             "yp_run_interrupt",
             "yp_run_mcp_tool",
@@ -85,7 +87,7 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_skill_version",
         }
         business_tables = tables - {"alembic_version"}
-        assert len(business_tables) == 36, f"业务表应精确收口为 36 张，实际 {len(business_tables)}: {sorted(business_tables)}"
+        assert len(business_tables) == 38, f"业务表应精确收口为 38 张，实际 {len(business_tables)}: {sorted(business_tables)}"
         assert business_tables == expected_business_tables, f"业务表集合漂移: {business_tables ^ expected_business_tables}"
 
         # 已彻底删除的过渡/过度设计表不得存在

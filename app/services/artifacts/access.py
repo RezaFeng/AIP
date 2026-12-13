@@ -195,6 +195,31 @@ async def get_owned_artifact(
     return artifact
 
 
+async def load_owned_ready_artifacts_map(
+    db: AsyncSession,
+    owner_id: int,
+    artifact_ids: Sequence[str],
+) -> dict[str, Artifact]:
+    """批量加载当前用户自有且有效未过期的 READY 产物映射。"""
+    unique_ids = list(dict.fromkeys(aid for aid in artifact_ids if aid))
+    if not unique_ids:
+        return {}
+    now = shanghai_now(naive=True)
+    rows = (
+        await db.scalars(
+            select(Artifact).where(
+                Artifact.id.in_(unique_ids),
+                Artifact.owner_id == owner_id,
+                Artifact.state == ArtifactState.READY,
+                Artifact.status == 1,
+                Artifact.is_deleted == 0,
+                or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+            )
+        )
+    ).all()
+    return {item.id: item for item in rows}
+
+
 async def load_accessible_artifacts_by_ids(
     db: AsyncSession,
     actor_id: int,
@@ -439,7 +464,7 @@ async def list_scoped_session_files(
     scope = await session_file_run_scope(db, run)
     now = shanghai_now(naive=True)
     scoped_ids = await load_scoped_artifact_ids(db, run)
-    if scoped_ids is not None:
+    if scoped_ids is not None and run.session_id is None:
         if not scoped_ids:
             return []
         scoped_rows = (
@@ -518,6 +543,20 @@ async def list_scoped_session_files(
             candidates[item.id] = item
     for item, owner_run in upload_rows:
         if owner_run.id in visible_ids:
+            candidates.setdefault(item.id, item)
+    if scoped_ids:
+        scoped_rows = (
+            await db.scalars(
+                select(Artifact).where(
+                    Artifact.id.in_(scoped_ids),
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.status == 1,
+                    Artifact.is_deleted == 0,
+                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+                )
+            )
+        ).all()
+        for item in scoped_rows:
             candidates.setdefault(item.id, item)
     ordered = sorted(candidates.values(), key=lambda item: (item.create_time, item.id), reverse=True)
     return ordered[:limit]
@@ -651,7 +690,7 @@ async def resolve_sandbox_input_artifacts(
                         ordered_artifacts.append(item)
                         running_bytes += item.byte_size
 
-        if scope is not None and scoped_ids is None:
+        if scope is not None and (scoped_ids is None or run.session_id is not None):
             history_uploads = (
                 await db.execute(
                     select(Artifact, AgentRun)

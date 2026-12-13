@@ -43,6 +43,8 @@ class AutomationPauseReason(StrEnum):
     CONSECUTIVE_FAILURES = "consecutive_failures"
     AGENT_DELETED = "agent_deleted"
     OWNER_INACTIVE = "owner_inactive"
+    PROJECT_ARCHIVED = "project_archived"
+    PROJECT_DELETED = "project_deleted"
 
 
 class AutomationDispatchSource(StrEnum):

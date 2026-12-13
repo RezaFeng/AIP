@@ -70,12 +70,22 @@ async def get_inbox_summary_route(
 @router.get("/inbox", response_model=AutomationInboxPageOut, summary="分页查询跨全部自动化的站内运行收件箱")
 async def list_inbox_route(
     filter_kind: str = Query(default="all", alias="filter", pattern="^(all|unread|waiting_approval|failed)$", description="收件箱筛选视图"),
+    project_id: str | None = Query(default=None, max_length=36, description="按所属个人项目工作区 ID 筛选"),
+    unassigned: bool = Query(default=False, description="仅筛选未归属任何项目工作区的默认工作区记录"),
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> AutomationInboxPageOut:
-    return await list_inbox(db, actor.id, filter_kind=filter_kind, page=page, page_size=page_size)
+    return await list_inbox(
+        db,
+        actor.id,
+        filter_kind=filter_kind,
+        project_id=project_id,
+        unassigned=unassigned,
+        page=page,
+        page_size=page_size,
+    )
 
 
 @router.post("/inbox/read-all", status_code=204, response_class=Response, summary="将当前用户全部自动化收件箱记录标记为已读")
@@ -138,6 +148,8 @@ async def list_automations_route(
         description="归属域筛选：personal 个人任务，space 我所在协作群任务，all 全部",
     ),
     space_id: str | None = Query(default=None, max_length=64, description="按指定协作空间 ID 筛选群任务"),
+    project_id: str | None = Query(default=None, max_length=36, description="按所属个人项目工作区 ID 筛选"),
+    unassigned: bool = Query(default=False, description="仅筛选未归属任何项目工作区与协作空间的默认工作区任务"),
     state: AutomationState | None = Query(default=None, description="按状态筛选：active / paused / completed"),
     trigger_type: AutomationTriggerType | None = Query(default=None, description="按触发器类型筛选"),
     q: str | None = Query(default=None, max_length=128, description="按名称或指令关键词搜索"),
@@ -151,6 +163,8 @@ async def list_automations_route(
         actor.id,
         scope=scope,
         space_id=space_id,
+        project_id=project_id,
+        unassigned=unassigned,
         state=state,
         trigger_type=trigger_type,
         search=q,
