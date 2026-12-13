@@ -243,7 +243,13 @@ def unregister_run_completion_hook(name: str) -> None:
 
 
 def iter_run_completion_hooks() -> tuple[RunCompletionHook, ...]:
-    return tuple(_RUN_COMPLETION_HOOKS.values())
+    ordered: list[RunCompletionHook] = []
+    if "artifacts" in _RUN_COMPLETION_HOOKS:
+        ordered.append(_RUN_COMPLETION_HOOKS["artifacts"])
+    for name, hook in _RUN_COMPLETION_HOOKS.items():
+        if name != "artifacts":
+            ordered.append(hook)
+    return tuple(ordered)
 
 
 def register_run_context_provider(name: str, provider: RunContextProvider) -> None:

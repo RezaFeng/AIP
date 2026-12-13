@@ -21,6 +21,7 @@ from app.services.runs.events import (
     replay_ag_ui_events,
     replay_published_artifact_events,
 )
+from app.services.runs.hooks import evaluate_run_access
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     RunNotFoundError,
@@ -139,8 +140,10 @@ def _is_delegation_interrupt_finish(event: dict) -> bool:
     if not isinstance(outcome, dict) or outcome.get("type") != "interrupt":
         return False
     interrupts = outcome.get("interrupts")
-    return isinstance(interrupts, list) and bool(interrupts) and all(
-        isinstance(item, dict) and item.get("reason") == InterruptKind.DELEGATION for item in interrupts
+    return (
+        isinstance(interrupts, list)
+        and bool(interrupts)
+        and all(isinstance(item, dict) and item.get("reason") == InterruptKind.DELEGATION for item in interrupts)
     )
 
 
@@ -269,10 +272,7 @@ async def build_run_stream(
                                 continue
                             emitted, gap = _drain_live_frames(ctracker, batch)
                             if emitted:
-                                outgoing.extend(
-                                    ("y-point.subagent-frame", {"runId": cid, "sequence": f["sequence"], "event": f["event"]})
-                                    for f in emitted
-                                )
+                                outgoing.extend(("y-point.subagent-frame", {"runId": cid, "sequence": f["sequence"], "event": f["event"]}) for f in emitted)
                                 had_activity = True
                             need_pg_sync = need_pg_sync or gap
 
@@ -306,11 +306,7 @@ async def build_run_stream(
 
                         main_iid, main_kind = interrupt_meta.get(run_id, (None, None))
                         main_task_rev = _task_list_revision(current_run)
-                        if (
-                            tracker.last_state != current_run.state
-                            or tracker.last_interrupt_kind != main_kind
-                            or tracker.last_task_rev != main_task_rev
-                        ):
+                        if tracker.last_state != current_run.state or tracker.last_interrupt_kind != main_kind or tracker.last_task_rev != main_task_rev:
                             outgoing.append(
                                 (
                                     "y-point.run-state",
@@ -344,7 +340,12 @@ async def build_run_stream(
                             cid = child.id
                             if cid in completed_child_ids:
                                 continue
-                            if child.space_id is None and not await can_access_run_agent(db, child.agent_id, owner_id):
+                            if child.space_id is not None:
+                                child_decision = await evaluate_run_access(db, child, owner_id)
+                                child_readable = child_decision.can_read if child_decision is not None else (child.owner_id == owner_id)
+                            else:
+                                child_readable = await can_access_run_agent(db, child.agent_id, owner_id)
+                            if not child_readable:
                                 child_trackers.pop(cid, None)
                                 child_live_frames.pop(cid, None)
                                 subscription.remove_stream(run_stream_key(cid))
@@ -360,11 +361,7 @@ async def build_run_stream(
                                     await subscription.add_stream(c_key, last_id=c_tail)
                             c_iid, c_kind = interrupt_meta.get(cid, (None, None))
                             c_task_rev = _task_list_revision(child)
-                            if (
-                                ctracker.last_state != child.state
-                                or ctracker.last_interrupt_kind != c_kind
-                                or ctracker.last_task_rev != c_task_rev
-                            ):
+                            if ctracker.last_state != child.state or ctracker.last_interrupt_kind != c_kind or ctracker.last_task_rev != c_task_rev:
                                 outgoing.append(
                                     (
                                         "y-point.subagent-state",
@@ -390,10 +387,7 @@ async def build_run_stream(
                                 latest_ag_ui_count=ag_ui_counts.get(cid, 0),
                             )
                             had_activity = had_activity or c_activity
-                            outgoing.extend(
-                                ("y-point.subagent-frame", {"runId": cid, "sequence": f["sequence"], "event": f["event"]})
-                                for f in c_frames
-                            )
+                            outgoing.extend(("y-point.subagent-frame", {"runId": cid, "sequence": f["sequence"], "event": f["event"]}) for f in c_frames)
                             outgoing.extend(("y-point.subagent-resource", {"runId": cid, "artifactId": aid}) for aid in c_artifacts)
                             if child.state in TERMINAL_STATES and ctracker.terminal_drained:
                                 child_trackers.pop(cid, None)

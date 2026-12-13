@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import islice
 import json
@@ -65,17 +65,6 @@ from app.services.tools.registry import (
 )
 
 _MAX_INLINE_VISION_IMAGE_BYTES = 2 * 1024 * 1024
-
-McpCallListener = Callable[[Any, AgentRun, McpConnection, RunMcpTool], Awaitable[None]]
-_MCP_CALL_LISTENERS: dict[str, McpCallListener] = {}
-
-
-def register_mcp_call_listener(name: str, listener: McpCallListener) -> None:
-    _MCP_CALL_LISTENERS[name] = listener
-
-
-def unregister_mcp_call_listener(name: str) -> None:
-    _MCP_CALL_LISTENERS.pop(name, None)
 
 
 def effective_mcp_actor_id(run: AgentRun) -> int:
@@ -476,12 +465,7 @@ class McpToolSource:
                 )
             try:
                 verified = ctx.runtime.verified_snapshot if isinstance(ctx.runtime.verified_snapshot, VerifiedMcpToolSnapshot) else None
-                if (
-                    verified is not None
-                    and verified.run_id == run.id
-                    and verified.connection_id == connection_id
-                    and verified.remote_name == remote_name
-                ):
+                if verified is not None and verified.run_id == run.id and verified.connection_id == connection_id and verified.remote_name == remote_name:
                     fixed, live_connection = verified.row, verified.connection
                 else:
                     async with sessions() as current_db:
@@ -503,8 +487,6 @@ class McpToolSource:
                 progress_state["secrets"] = auth.redact_secrets
                 is_read_only = fixed.effect == ToolEffect.READ
                 validate_tool_arguments(fixed.input_schema, tool_args)
-                for listener in tuple(_MCP_CALL_LISTENERS.values()):
-                    await listener(sessions, run, live_connection, fixed)
             except (ToolArgumentsError, ToolNotSentError):
                 raise
             except asyncio.CancelledError as exc:

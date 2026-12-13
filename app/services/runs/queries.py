@@ -8,6 +8,7 @@ from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import RunState
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt, RunStepSnapshot
 from app.schemas.run import RunEvalSampleOut, RunOut, RunPageOut, RunStepListOut, RunStepOut
+from app.services.runs.hooks import evaluate_run_access
 from app.services.runs.lifecycle import TERMINAL_STATES, get_event_seq, get_event_seqs, list_child_runs
 from app.services.runs.streaming.sse import get_authorized_run
 
@@ -29,9 +30,7 @@ async def load_run_presentation(db: AsyncSession, owner_id: int, run_ids: list[s
                     AgentRunEvent.event_type == EventType.REASONING_MESSAGE_CONTENT.value,
                     and_(
                         AgentRunEvent.run_id.in_(text_parts),
-                        AgentRunEvent.event_type.in_(
-                            (EventType.TEXT_MESSAGE_START.value, EventType.TEXT_MESSAGE_CONTENT.value)
-                        ),
+                        AgentRunEvent.event_type.in_((EventType.TEXT_MESSAGE_START.value, EventType.TEXT_MESSAGE_CONTENT.value)),
                     ),
                 ),
             )
@@ -80,11 +79,7 @@ async def list_user_runs(
     runs = list(
         (
             await db.scalars(
-                select(AgentRun)
-                .where(*conditions)
-                .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
-                .offset((page - 1) * page_size)
-                .limit(page_size)
+                select(AgentRun).where(*conditions).order_by(AgentRun.create_time.desc(), AgentRun.id.desc()).offset((page - 1) * page_size).limit(page_size)
             )
         ).all()
     )
@@ -143,8 +138,17 @@ async def read_run_detail(db: AsyncSession, run: AgentRun) -> RunOut:
 
 async def list_run_children_with_interrupts(db: AsyncSession, run: AgentRun, owner_id: int) -> list[RunOut]:
     """查询主运行委派的子代理运行列表及各自挂起中断状态。"""
-    del owner_id
-    children = await list_child_runs(db, run.id, run.owner_id)
+    raw_children = await list_child_runs(db, run.id, run.owner_id)
+    children: list[AgentRun] = []
+    for child in raw_children:
+        if child.space_id is not None:
+            decision = await evaluate_run_access(db, child, owner_id)
+            if decision is not None:
+                if not decision.can_read:
+                    continue
+            elif child.owner_id != owner_id:
+                continue
+        children.append(child)
     child_ids = [item.id for item in children]
     seqs = await get_event_seqs(db, child_ids)
     pending: dict[str, tuple[str, str]] = {}

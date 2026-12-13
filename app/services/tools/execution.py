@@ -25,10 +25,30 @@ DEFAULT_REDACT_PLACEHOLDER = "[已脱敏]"
 _KEY_NORM_RE = re.compile(r"[^a-z0-9]")
 _SENSITIVE_KEY_EXACT = frozenset(
     {
-        "authorization", "proxyauthorization", "cookie", "setcookie", "password", "passwd", "secret",
-        "clientsecret", "apikey", "xapikey", "token", "accesstoken", "refreshtoken", "idtoken",
-        "bearertoken", "authtoken", "sessiontoken", "privatekey", "credential", "credentials",
-        "signature", "headers", "requestheaders", "responseheaders",
+        "authorization",
+        "proxyauthorization",
+        "cookie",
+        "setcookie",
+        "password",
+        "passwd",
+        "secret",
+        "clientsecret",
+        "apikey",
+        "xapikey",
+        "token",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "bearertoken",
+        "authtoken",
+        "sessiontoken",
+        "privatekey",
+        "credential",
+        "credentials",
+        "signature",
+        "headers",
+        "requestheaders",
+        "responseheaders",
     }
 )
 _SENSITIVE_SUFFIX_RE = re.compile(
@@ -424,7 +444,7 @@ def tool_exception_failure(error: BaseException) -> RunCallFailure:
     if isinstance(error, (httpx.TransportError, ConnectionError)):
         return RunCallFailure.CONNECTION_FAILED
     if isinstance(error, ValueError):
-        return RunCallFailure.PERMISSION_DENIED if str(error) == "Tool 授权已失效" else RunCallFailure.EXECUTION_ERROR
+        return RunCallFailure.PERMISSION_DENIED if str(error) == "工具授权已失效" else RunCallFailure.EXECUTION_ERROR
     return RunCallFailure.EXECUTION_ERROR
 
 

@@ -127,7 +127,6 @@ async def create_run(
     triggered_by_user_id: int | None = None,
     credential_actor_id: int | None = None,
     trigger_message_seq: int | None = None,
-    space_visibility: str = "space_public",
     allow_thread_queue: bool = False,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
@@ -145,16 +144,10 @@ async def create_run(
     agent_thinking_mode = ModelThinkingMode(agent_thinking_mode)
     normalized_workspace_mode = AgentWorkspaceMode(workspace_mode).value
     normalized_trigger_source = RunTriggerSource(
-        trigger_source
-        if trigger_source is not None
-        else (RunTriggerSource.DELEGATION.value if parent_run_id is not None else RunTriggerSource.USER.value)
+        trigger_source if trigger_source is not None else (RunTriggerSource.DELEGATION.value if parent_run_id is not None else RunTriggerSource.USER.value)
     ).value
     normalized_execution_mode = RunExecutionMode(execution_mode).value
-    raw_capabilities = (
-        [BuiltinCapability.CODE_EXECUTION.value]
-        if agent_builtin_capabilities is None
-        else agent_builtin_capabilities
-    )
+    raw_capabilities = [BuiltinCapability.CODE_EXECUTION.value] if agent_builtin_capabilities is None else agent_builtin_capabilities
     normalized_capabilities = list(dict.fromkeys(BuiltinCapability(item).value for item in raw_capabilities))
     normalized_mentions = list(dict.fromkeys(int(item) for item in (mentioned_agent_ids or ()) if int(item) > 0))
     active_run = run_settings or RunRuntimeSettings()
@@ -236,9 +229,7 @@ async def create_run(
     trace_id: str | None = None
     if parent_run_id is not None:
         parent_row = (
-            await db.execute(
-                select(AgentRun.trace_id, AgentRun.project_id, AgentRun.project_instructions).where(AgentRun.id == parent_run_id)
-            )
+            await db.execute(select(AgentRun.trace_id, AgentRun.project_id, AgentRun.project_instructions).where(AgentRun.id == parent_run_id))
         ).first()
         if parent_row is not None:
             trace_id = parent_row[0]
@@ -289,7 +280,6 @@ async def create_run(
         triggered_by_user_id=triggered_by_user_id,
         credential_actor_id=credential_actor_id,
         trigger_message_seq=trigger_message_seq,
-        space_visibility=space_visibility,
     )
     run.active_thread_id = None if allow_thread_queue else run.thread_id
     db.add(run)
@@ -297,6 +287,47 @@ async def create_run(
     db.add(AgentRunEvent(run_id=run.id, sequence=1, protocol_version=1, event_type=RunEventType.STATE, state=RunState.QUEUED))
     if input_text is not None:
         db.add(AgentRunMessage(run_id=run.id, owner_id=owner_id, role=MessageRole.USER, content=input_text))
+    await db.flush()
+    return run
+
+
+async def update_queued_run_input(
+    db: AsyncSession,
+    run_id: str,
+    *,
+    input_text: str,
+    expected_version: int | None = None,
+) -> AgentRun:
+    """原子更新排队中（QUEUED）运行的用户输入（CAS 版本号递增）；若已被认领或版本变化则抛出 RunConflictError。"""
+    if not input_text or not input_text.strip() or len(input_text) > 32768:
+        raise ValueError("用户输入为空或超过长度限制")
+    conditions = [AgentRun.id == run_id, AgentRun.state == RunState.QUEUED]
+    if expected_version is not None:
+        conditions.append(AgentRun.version == expected_version)
+    result = await db.execute(update(AgentRun).where(*conditions).values(version=AgentRun.version + 1).execution_options(synchronize_session=False))
+    if result.rowcount != 1:
+        existing = await db.get(AgentRun, run_id)
+        if existing is None:
+            raise RunNotFoundError("运行不存在")
+        raise RunConflictError("运行已被认领或版本已变化，无法修改排队输入")
+    run = await db.get(AgentRun, run_id)
+    if run is None:
+        raise RunNotFoundError("运行不存在")
+    await db.refresh(run)
+    user_msg = await db.scalar(
+        select(AgentRunMessage)
+        .where(
+            AgentRunMessage.run_id == run_id,
+            AgentRunMessage.role == MessageRole.USER,
+            AgentRunMessage.is_deleted == 0,
+        )
+        .order_by(AgentRunMessage.id.asc())
+        .limit(1)
+    )
+    if user_msg is not None:
+        user_msg.content = input_text
+    else:
+        db.add(AgentRunMessage(run_id=run.id, owner_id=run.owner_id, role=MessageRole.USER, content=input_text))
     await db.flush()
     return run
 
@@ -444,9 +475,7 @@ async def claim_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -
     if run is None:
         raise RunNotFoundError("运行不存在")
     if run.active_thread_id is None:
-        busy = await db.scalar(
-            select(AgentRun.id).where(AgentRun.active_thread_id == run.thread_id, AgentRun.id != run.id).limit(1)
-        )
+        busy = await db.scalar(select(AgentRun.id).where(AgentRun.active_thread_id == run.thread_id, AgentRun.id != run.id).limit(1))
         if busy is not None:
             raise RunConflictError("同一检查点线程已有运行中的任务")
     for guard in iter_run_claim_guards():
@@ -701,12 +730,7 @@ async def detach_interrupted_run(
         notify_listeners=False,
     )
     # 显式清空 checkpoint_id 且不写入 committed_checkpoint_id，由下一轮主运行的 reconcile_checkpoint 自动愈合未闭合工具磁带
-    await db.execute(
-        update(AgentRun)
-        .where(AgentRun.id == completed.id)
-        .values(checkpoint_id=None)
-        .execution_options(synchronize_session=False)
-    )
+    await db.execute(update(AgentRun).where(AgentRun.id == completed.id).values(checkpoint_id=None).execution_options(synchronize_session=False))
     completed.checkpoint_id = None
     db.add(AgentRunMessage(run_id=run_id, owner_id=completed.owner_id, role=MessageRole.ASSISTANT, content=final_text))
     await db.flush()
@@ -1072,11 +1096,7 @@ async def peek_run_steering(db: AsyncSession, run_id: str, lease_token: str) -> 
     )
     if not raw:
         return []
-    return [
-        item
-        for item in raw
-        if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("content"), str)
-    ]
+    return [item for item in raw if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("content"), str)]
 
 
 async def ack_run_steering(
