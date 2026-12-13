@@ -6,7 +6,7 @@ Skill 接口契约与字段校验以 [app/api/v2/skills.py](../app/api/v2/skills
 
 ## 1. 不可变标准 ZIP 包仓库
 
-- **标准目录结构**：严格对齐开放 Agent Skills 规范，每个 Skill 包须包含根目录 `SKILL.md`（YAML frontmatter 含 kebab-case `name`、`description` 与可选 `allowed-tools`，禁止 YAML 锚点/别名），按需附带 `references/`、`scripts/` 与 `assets/`。导入解包支持最多 5 层单一外层包裹目录自动剥离直至命中 `SKILL.md`，并自动忽略 `__MACOSX`、`.DS_Store`、`._*`、`Thumbs.db`、`desktop.ini` 等系统压缩杂项；落盘后统一重打包为单根 `<skill-name>/SKILL.md`。可通过 `GET /api/v2/skills/template` 下载入门模板 ZIP。
+- **标准目录结构**：严格对齐开放 Agent Skills 规范，每个 Skill 包须包含根目录 `SKILL.md`（YAML frontmatter 含 kebab-case `name`、`description` 与可选 `allowed-tools`，禁止 YAML 锚点/别名），按需附带 `references/`、`scripts/` 与 `assets/`。导入解包支持最多 5 层单一外层包裹目录自动剥离直至命中 `SKILL.md`，并自动忽略 `__MACOSX`、`__pycache__`、`*.pyc`、`*.pyo`、`.DS_Store`、`._*`、`Thumbs.db`、`desktop.ini` 等系统与编译缓存杂项；落盘后统一重打包为单根 `<skill-name>/SKILL.md`。可通过 `GET /api/v2/skills/template` 下载入门模板 ZIP。
 - **单规范 ZIP 不可变发布与 O(1) 回滚**：平台采用只读包仓库模式（不提供在线文件编辑与草稿）：
   - `POST /api/v2/skills` 批量导入标准 ZIP（`files` 字段，单批 1~10 个，单包最大 32 MiB）并逐包独立原子发布 `v1`，返回 `SkillBatchImportOut(items, failed)`（有成功项时返回 `201`，整批均失败时返回 `200` 及逐文件失败明细）；
   - `POST /api/v2/skills/{skill_id}/versions` 上传新版 ZIP 发布不可变新版本；

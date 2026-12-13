@@ -5,13 +5,13 @@
 import asyncio
 from collections.abc import AsyncIterable, Collection, Sequence
 import hashlib
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
-import tempfile
 from typing import Any
 from weakref import WeakValueDictionary
 import zipfile
 
+from loguru import logger
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,7 +21,7 @@ from app.core.enums.common import Visibility
 from app.core.settings import ArtifactStorageSettings
 from app.models.skill import Skill, SkillVersion
 from app.schemas.skill import SkillUpdateIn
-from app.services.artifacts.codecs import ArtifactValidationError, validate_file
+from app.services.artifacts.codecs import ArtifactValidationError
 from app.services.artifacts.store import (
     StagedPackageArtifact,
     cleanup_revoked_blobs,
@@ -238,42 +238,17 @@ async def search_visible_skills(
     return ranked[:limit] if limit is not None else ranked
 
 
-async def _validate_package_entries(
-    parsed: ParsedSkillPackage,
-    *,
-    artifact_settings: ArtifactStorageSettings | None = None,
-) -> list[dict[str, Any]]:
-    """逐项校验包内二进制格式，返回补全 MIME 的最终清单。"""
-    del artifact_settings
-    if not any(not entry["is_text"] for entry in parsed.manifest):
-        return [dict(entry) for entry in parsed.manifest]
-
-    updated_manifest: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="yp-skill-check-") as temp_dir:
-        tmp_root = Path(temp_dir)
-        for idx, entry in enumerate(parsed.manifest):
-            item = dict(entry)
-            raw = parsed.files[item["path"]]
-            if not item["is_text"]:
-                filename = PurePosixPath(item["path"]).name
-                probe = tmp_root / f"{idx}_{filename}"
-                probe.write_bytes(raw)
-                item["media_type"] = await asyncio.to_thread(validate_file, probe, filename)
-            updated_manifest.append(item)
-    return updated_manifest
-
-
 async def _parse_and_validate_zip(
     raw_zip: bytes,
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> tuple[ParsedSkillPackage, list[dict[str, Any]]]:
+    del artifact_settings
     try:
         parsed = await asyncio.to_thread(parse_skill_zip, raw_zip)
-        final_manifest = await _validate_package_entries(parsed, artifact_settings=artifact_settings)
     except (ValueError, zipfile.BadZipFile, ArtifactValidationError) as exc:
         raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
-    return parsed, final_manifest
+    return parsed, [dict(entry) for entry in parsed.manifest]
 
 
 def _build_skill_version(
@@ -423,6 +398,13 @@ async def import_skill_zip_batch(
             items.append(serialize_skill_output(skill, version, readonly=False, warnings=warnings))
         except CustomException as exc:
             await db.rollback()
+            logger.warning(
+                "Skill 批量导入单包失败 filename={} status={} code={}: {}",
+                clean_name,
+                exc.status_code,
+                exc.error_code,
+                exc.detail,
+            )
             failed.append(
                 {
                     "filename": clean_name,

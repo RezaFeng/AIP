@@ -77,7 +77,7 @@ def test_unpack_package_zip_nested_wrappers_and_os_metadata() -> None:
     with pytest.raises(ValueError, match="单一 Skill 根目录"):
         unpack_package_zip(empty_sibling_buf.getvalue())
 
-    # 自动过滤 __MACOSX / .DS_Store / ._* / Thumbs.db / desktop.ini
+    # 自动过滤 __MACOSX / .DS_Store / ._* / Thumbs.db / desktop.ini / __pycache__ / *.pyc
     macos_buf = io.BytesIO()
     with zipfile.ZipFile(macos_buf, "w") as zf:
         zf.writestr("__MACOSX/outer/._my-skill", b"junk")
@@ -85,6 +85,7 @@ def test_unpack_package_zip_nested_wrappers_and_os_metadata() -> None:
         zf.writestr("outer/my-skill/._SKILL.md", b"junk")
         zf.writestr("outer/my-skill/Thumbs.db", b"junk")
         zf.writestr("outer/my-skill/desktop.ini", b"junk")
+        zf.writestr("outer/my-skill/scripts/__pycache__/helper.cpython-312.pyc", b"\x00\x01compiled")
         zf.writestr("outer/my-skill/SKILL.md", b"---\nname: my-skill\ndescription: ok\n---\n")
         zf.writestr("outer/my-skill/references/a.md", b"# ref")
     unpacked_macos = unpack_package_zip(macos_buf.getvalue())
@@ -304,8 +305,19 @@ async def test_skill_batch_import_nested_and_partial_success(tmp_path: Path, mon
         client = env.client
         headers = env.auth("sk-batch")
 
-        # 1. 一次上传两个合法包（含二层嵌套文件夹 ZIP） -> 201 全部成功
-        z_alpha = _make_skill_zip("alpha-skill", "Alpha 技能", prefix="wrapper/alpha-skill/")
+        # 1. 一次上传两个合法包（含二层嵌套文件夹 ZIP 及无后缀 LICENSE、toml、svg、ttf、自定义二进制资产） -> 201 全部成功
+        z_alpha = _make_skill_zip(
+            "alpha-skill",
+            "Alpha 技能",
+            prefix="wrapper/alpha-skill/",
+            extra_files={
+                "LICENSE": b"MIT License\n",
+                "pyproject.toml": b"[project]\nname = 'alpha'\n",
+                "assets/logo.svg": b"<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+                "assets/font.ttf": b"\x00\x01\x00\x00fake-ttf",
+                "assets/template.bin": b"\x89BIN\x00\xff",
+            },
+        )
         z_beta = _make_skill_zip("beta-skill", "Beta 技能")
         resp_ok = await client.post(
             "/api/v2/skills",
@@ -320,6 +332,22 @@ async def test_skill_batch_import_nested_and_partial_success(tmp_path: Path, mon
         ok_body = resp_ok.json()
         assert [item["name"] for item in ok_body["items"]] == ["alpha-skill", "beta-skill"]
         assert ok_body["failed"] == []
+
+        # 验证非聊天附件白名单文件可安全读取：文本/SVG 统一 text/plain+inline，二进制资产强制 attachment
+        alpha_id = ok_body["items"][0]["id"]
+        lic_resp = await client.get(f"/api/v2/skills/{alpha_id}/versions/current/files?path=LICENSE", headers=headers)
+        assert lic_resp.status_code == 200
+        assert lic_resp.headers["content-type"].startswith("text/plain")
+        assert lic_resp.headers["content-disposition"].startswith("inline;")
+
+        svg_resp = await client.get(f"/api/v2/skills/{alpha_id}/versions/current/files?path=assets/logo.svg", headers=headers)
+        assert svg_resp.status_code == 200
+        assert svg_resp.headers["content-type"].startswith("text/plain")
+        assert svg_resp.headers["x-content-type-options"] == "nosniff"
+
+        font_resp = await client.get(f"/api/v2/skills/{alpha_id}/versions/current/files?path=assets/font.ttf", headers=headers)
+        assert font_resp.status_code == 200
+        assert font_resp.headers["content-disposition"].startswith("attachment;")
 
         # 2. 部分成功：1 个新合法包 + 1 个同批重名包 + 1 个库内已有重名包 + 1 个缺 SKILL.md 坏包 -> 201
         z_gamma = _make_skill_zip("gamma-skill", "Gamma 技能", prefix="outer/inner/gamma-skill/")

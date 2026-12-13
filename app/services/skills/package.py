@@ -11,6 +11,7 @@ from datetime import date, datetime
 import hashlib
 import io
 import json
+import mimetypes
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -39,30 +40,11 @@ MAX_PACKAGE_BYTES = SKILL_MAX_PACKAGE_BYTES
 MAX_IMPORT_FILES = SKILL_MAX_IMPORT_FILES
 MAX_WRAPPER_DEPTH = 5
 MAX_RESOURCE_BYTES = 10 * 1024 * 1024
-MAX_TEXT_BYTES = 128 * 1024
+MAX_TEXT_BYTES = 2 * 1024 * 1024
 _CANONICAL_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 _FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 _MD_LINK_RE = re.compile(r"\]\(([^\s)]+)\)")
 
-TEXT_SUFFIXES = frozenset(
-    {
-        ".md",
-        ".txt",
-        ".py",
-        ".sh",
-        ".json",
-        ".yaml",
-        ".yml",
-        ".csv",
-        ".tsv",
-        ".xml",
-        ".sql",
-        ".html",
-        ".css",
-        ".js",
-        ".ts",
-    }
-)
 SCRIPT_SUFFIXES = frozenset({".py", ".sh"})
 
 TEXT_MEDIA_TYPES: dict[str, str] = {
@@ -70,17 +52,77 @@ TEXT_MEDIA_TYPES: dict[str, str] = {
     ".txt": "text/plain",
     ".py": "text/x-python",
     ".sh": "text/x-shellscript",
+    ".bash": "text/x-shellscript",
+    ".zsh": "text/x-shellscript",
     ".json": "application/json",
     ".yaml": "application/yaml",
     ".yml": "application/yaml",
+    ".toml": "application/toml",
     ".csv": "text/csv",
     ".tsv": "text/tab-separated-values",
     ".xml": "application/xml",
+    ".xsd": "application/xml",
+    ".xsl": "application/xml",
+    ".xslt": "application/xml",
+    ".rng": "application/xml",
+    ".dtd": "application/xml",
     ".sql": "application/sql",
     ".html": "text/html",
     ".css": "text/css",
     ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".cjs": "text/javascript",
+    ".jsx": "text/jsx",
     ".ts": "text/typescript",
+    ".tsx": "text/tsx",
+    ".svg": "image/svg+xml",
+    ".ini": "text/plain",
+    ".cfg": "text/plain",
+    ".conf": "text/plain",
+    ".rst": "text/plain",
+    ".j2": "text/plain",
+    ".jinja": "text/plain",
+    ".jinja2": "text/plain",
+    ".ps1": "text/plain",
+    ".bat": "text/plain",
+    ".rb": "text/plain",
+    ".go": "text/plain",
+    ".rs": "text/plain",
+    ".java": "text/plain",
+    ".c": "text/plain",
+    ".h": "text/plain",
+    ".cpp": "text/plain",
+    ".graphql": "text/plain",
+    ".proto": "text/plain",
+    ".tex": "text/plain",
+}
+TEXT_SUFFIXES = frozenset(TEXT_MEDIA_TYPES)
+
+ASSET_MEDIA_TYPES: dict[str, str] = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".doc": "application/msword",
+    ".xls": "application/vnd.ms-excel",
+    ".ppt": "application/vnd.ms-powerpoint",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".ico": "image/x-icon",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".zip": "application/zip",
+    ".gz": "application/gzip",
+    ".tar": "application/x-tar",
+    ".sqlite": "application/vnd.sqlite3",
+    ".db": "application/octet-stream",
+    ".parquet": "application/vnd.apache.parquet",
 }
 
 TEMPLATE_SKILL_MD = (
@@ -136,7 +178,15 @@ def normalize_package_path(path: str) -> str:
     return value
 
 
-def classify_file_kind(path: str) -> SkillFileKind:
+def _guess_asset_media_type(path: str) -> str:
+    suffix = PurePosixPath(path).suffix.lower()
+    if suffix in ASSET_MEDIA_TYPES:
+        return ASSET_MEDIA_TYPES[suffix]
+    guessed, _ = mimetypes.guess_type(path)
+    return guessed or "application/octet-stream"
+
+
+def classify_file_kind(path: str, *, is_text: bool | None = None) -> SkillFileKind:
     """按开放 Agent Skills 目录约定归类文件角色。"""
     if path == "SKILL.md":
         return SkillFileKind.INSTRUCTION
@@ -144,8 +194,8 @@ def classify_file_kind(path: str) -> SkillFileKind:
         return SkillFileKind.REFERENCE
     if path.startswith("scripts/"):
         return SkillFileKind.SCRIPT
-    suffix = PurePosixPath(path).suffix.lower()
-    return SkillFileKind.TEXT if suffix in TEXT_SUFFIXES else SkillFileKind.ASSET
+    text_flag = (PurePosixPath(path).suffix.lower() in TEXT_SUFFIXES) if is_text is None else is_text
+    return SkillFileKind.TEXT if text_flag else SkillFileKind.ASSET
 
 
 def is_executable_script_path(path: str) -> bool:
@@ -279,15 +329,18 @@ def _validate_archive_entry_path(raw_path: str) -> str:
     return value
 
 
-def _is_ignored_os_entry(clean_path: str) -> bool:
-    """识别常见操作系统压缩附带杂项（macOS/Windows），避免误判根目录或误报隐藏项。"""
+def _is_ignored_archive_entry(clean_path: str) -> bool:
+    """识别操作系统压缩杂项与 Python 本地字节码缓存，避免污染不可变包或误判根目录。"""
     parts = clean_path.split("/")
     leaf = parts[-1]
+    lower_leaf = leaf.lower()
     return (
         "__MACOSX" in parts
+        or "__pycache__" in parts
         or leaf == ".DS_Store"
         or leaf.startswith("._")
-        or leaf.lower() in {"thumbs.db", "desktop.ini"}
+        or lower_leaf in {"thumbs.db", "desktop.ini"}
+        or lower_leaf.endswith((".pyc", ".pyo"))
     )
 
 
@@ -312,7 +365,7 @@ def unpack_package_zip(data: bytes) -> dict[str, bytes]:
             if not raw_name:
                 continue
             safe_name = _validate_archive_entry_path(raw_name)
-            if _is_ignored_os_entry(safe_name):
+            if _is_ignored_archive_entry(safe_name):
                 continue
             clean_name = normalize_package_path(safe_name)
             if item.is_dir():
@@ -392,22 +445,41 @@ def inspect_package_files(raw_files: Mapping[str, bytes]) -> ParsedSkillPackage:
     for path in sorted(normalized_files):
         data = normalized_files[path]
         suffix = PurePosixPath(path).suffix.lower()
-        text_flag = suffix in TEXT_SUFFIXES
+        strict_text = path == "SKILL.md" or suffix == ".md" or is_executable_script_path(path)
+        decoded: str | None = None
+        if strict_text:
+            if len(data) > MAX_TEXT_BYTES or b"\x00" in data:
+                raise ValueError(f"文本文件 {path} 最多 {MAX_TEXT_BYTES // (1024 * 1024)} MiB，且不能含空字符")
+            try:
+                decoded = data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"文本文件 {path} 必须使用 UTF-8 编码") from exc
+            text_flag = True
+            media_type = TEXT_MEDIA_TYPES.get(suffix, "text/plain")
+        elif (suffix in TEXT_SUFFIXES or (not suffix and suffix not in ASSET_MEDIA_TYPES)) and len(data) <= MAX_TEXT_BYTES and b"\x00" not in data:
+            try:
+                decoded = data.decode("utf-8")
+            except UnicodeDecodeError:
+                decoded = None
+            if decoded is not None:
+                text_flag = True
+                media_type = TEXT_MEDIA_TYPES.get(suffix, "text/plain")
+            else:
+                text_flag = False
+                media_type = _guess_asset_media_type(path)
+        else:
+            text_flag = False
+            media_type = _guess_asset_media_type(path)
+
         entry: dict[str, Any] = {
             "path": path,
             "bytes": len(data),
             "sha256": hashlib.sha256(data).hexdigest(),
             "is_text": text_flag,
-            "kind": classify_file_kind(path).value,
-            "media_type": TEXT_MEDIA_TYPES.get(suffix, "application/octet-stream"),
+            "kind": classify_file_kind(path, is_text=text_flag).value,
+            "media_type": media_type,
         }
-        if text_flag:
-            if len(data) > MAX_TEXT_BYTES or b"\x00" in data:
-                raise ValueError(f"文本文件 {path} 最多 128 KiB，且不能含空字符")
-            try:
-                decoded = data.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise ValueError(f"文本文件 {path} 必须使用 UTF-8 编码") from exc
+        if decoded is not None:
             text_bodies[path] = decoded
             entry["lines"] = len(decoded.splitlines())
         if is_executable_script_path(path):
