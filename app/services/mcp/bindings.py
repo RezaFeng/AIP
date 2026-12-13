@@ -16,6 +16,8 @@ from app.services.mcp.policy import (
     connection_share,
     filter_authorized_connection_tools,
     inspect_connection_validity,
+    is_personal_mcp_connection,
+    is_public_connection,
     mcp_approval_policy,
     share_allows_tool,
 )
@@ -117,6 +119,7 @@ async def _load_connections_and_shares(
                 select(McpConnectionShare).where(
                     McpConnectionShare.connection_id.in_(non_owned_ids),
                     McpConnectionShare.user_id == actor_id,
+                    McpConnectionShare.is_shared.is_(True),
                     McpConnectionShare.is_deleted == 0,
                     McpConnectionShare.status == 1,
                 )
@@ -170,8 +173,9 @@ async def list_authorized_agent_mcp_summaries(
             continue
         assert connection is not None
         is_owner = connection.owner_id == actor_id
+        is_public = is_public_connection(connection)
         share = None if is_owner else shares_by_conn.get(connection.id)
-        if not is_owner and share is None:
+        if not is_owner and not is_public and share is None:
             continue
         if not can_borrow_connection_credentials(connection, share, actor_id):
             continue
@@ -180,6 +184,7 @@ async def list_authorized_agent_mcp_summaries(
             is_owner=is_owner,
             share=share,
             binding=binding,
+            is_public=is_public,
         )
         bucket = summaries_by_agent.setdefault(binding.agent_id, [])
         for tool in authorized_tools:
@@ -234,8 +239,9 @@ async def validate_agent_mcp_connections(
             raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{connection_id}：{invalidity.message}")
         assert connection is not None
         is_owner = connection.owner_id == actor_id
+        is_public = is_public_connection(connection)
         share = None if is_owner else shares_by_conn.get(connection_id)
-        if not is_owner and share is None:
+        if not is_owner and not is_public and share is None:
             raise CustomException(status_code=404, custom_code=10002, detail=f"MCP 连接 #{connection_id} 未授权")
         if not can_borrow_connection_credentials(connection, share, actor_id):
             raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{connection_id} 未授权借用凭据")
@@ -245,7 +251,13 @@ async def validate_agent_mcp_connections(
             if not allowed_names:
                 raise CustomException(status_code=400, custom_code=10005, detail="指定白名单模式至少需要选择一个工具")
             authorized_names = {
-                tool.remote_name for tool in filter_authorized_connection_tools(catalog_by_conn.get(connection_id, []), is_owner=is_owner, share=share)
+                tool.remote_name
+                for tool in filter_authorized_connection_tools(
+                    catalog_by_conn.get(connection_id, []),
+                    is_owner=is_owner,
+                    share=share,
+                    is_public=is_public,
+                )
             }
             missing = [name for name in allowed_names if name not in authorized_names]
             if missing:
@@ -299,8 +311,9 @@ async def snapshot_run_mcp_tools(
             raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{binding.connection_id}：{invalidity.message}")
         assert connection is not None
         is_owner = connection.owner_id == actor_id
+        is_public = is_public_connection(connection)
         share = None if is_owner else shares_by_conn.get(connection.id)
-        if not is_owner and share is None:
+        if not is_owner and not is_public and share is None:
             raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{connection.id} 未授权，请所有者共享后重试")
         if not can_borrow_connection_credentials(connection, share, actor_id):
             raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{connection.id} 未授权借用凭据")
@@ -309,6 +322,7 @@ async def snapshot_run_mcp_tools(
             is_owner=is_owner,
             share=share,
             binding=binding,
+            is_public=is_public,
         )
         if binding.selection_mode == McpSelectionMode.SELECTED:
             selected_names = {item.remote_name for item in selected}
@@ -393,13 +407,14 @@ async def _validate_run_mcp_tool(
         raise CustomException(status_code=409, custom_code=10005, detail=invalidity.message)
     assert isinstance(resolved_connection, McpConnection)
     is_owner = resolved_connection.owner_id == actor_id
+    is_public = is_public_connection(resolved_connection)
     if is_owner:
         resolved_share = None
     elif share is _UNSET:
         resolved_share = await connection_share(db, resolved_connection.id, actor_id)
     else:
         resolved_share = share
-    if not is_owner and (resolved_share is None or not share_allows_tool(resolved_share, row.remote_name)):
+    if not is_owner and not is_public and (resolved_share is None or not share_allows_tool(resolved_share, row.remote_name)):
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具授权已失效")
     if not can_borrow_connection_credentials(resolved_connection, resolved_share, actor_id):
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 凭据未授权共享")
@@ -490,3 +505,14 @@ async def load_run_mcp_tool(
     if row is None:
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具授权已失效")
     return await _validate_run_mcp_tool(db, row, actor_id, run=run, settings=settings)
+
+
+async def has_non_public_shared_run_mcp_connection(db: AsyncSession, run_id: str) -> bool:
+    conns = (
+        await db.scalars(
+            select(McpConnection)
+            .join(RunMcpTool, RunMcpTool.connection_id == McpConnection.id)
+            .where(RunMcpTool.run_id == run_id, RunMcpTool.is_deleted == 0)
+        )
+    ).all()
+    return any(is_personal_mcp_connection(conn) for conn in conns)

@@ -2,10 +2,13 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
+import hmac
 import json
 import re
 import ssl
+import time
 from typing import Any
+import urllib.parse
 
 import anyio
 import httpx
@@ -15,7 +18,7 @@ from mcp import McpError, types as mcp_types
 from pydantic_ai.mcp import MCPHeadersFunc, MCPToolset, ProcessToolCallback
 
 from app.core.credentials import decrypt_credentials
-from app.core.enums.mcp import McpAuthType, McpTransport
+from app.core.enums.mcp import McpAuthType, McpTransport, McpUserBindingMode
 from app.core.enums.run import RunCallFailure
 from app.core.settings import McpSettings
 from app.services.tools.execution import ToolNotSentError
@@ -55,9 +58,34 @@ def validate_header_name(value: str) -> str:
     if not _HEADER_NAME_RE.fullmatch(value):
         raise ValueError("MCP Header 名称无效")
     name = value.lower()
-    if name in _RESERVED_HEADERS or name.startswith(("mcp-", "sec-", "proxy-", "x-forwarded-", "forwarded")):
+    if name in _RESERVED_HEADERS or name.startswith(("mcp-", "sec-", "proxy-", "x-forwarded-", "forwarded", "x-y-point-")):
         raise ValueError("MCP Header 名称属于保留字段")
     return name
+
+
+def validate_http_endpoint_url(value: str, *, label: str = "MCP 地址") -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{label}不能为空")
+    if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in value):
+        raise ValueError(f"{label}不能包含空白或控制字符")
+    if "#" in value:
+        raise ValueError(f"{label}不能包含 fragment")
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"{label}仅支持 http 或 https 协议")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{label}不能包含用户名或密码")
+    if parsed.fragment:
+        raise ValueError(f"{label}不能包含 fragment")
+    if not parsed.hostname:
+        raise ValueError(f"{label}必须包含有效主机名")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{label}端口无效") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"{label}端口必须在 1-65535 之间")
+    return value
 
 
 def normalize_headers(values: Mapping[str, Any], *, removal: bool = False) -> dict[str, str | None]:
@@ -78,6 +106,37 @@ def normalize_headers(values: Mapping[str, Any], *, removal: bool = False) -> di
 
 
 @dataclass(frozen=True, slots=True)
+class McpCallerIdentity:
+    user_id: int
+    username: str = ""
+    connection_id: int | None = None
+
+
+def build_caller_identity_headers(
+    identity: McpCallerIdentity,
+    signing_key: str,
+    *,
+    timestamp: int | None = None,
+) -> dict[str, str]:
+    if not signing_key:
+        raise ValueError("启用调用者身份透传时必须配置连接主密钥")
+    ts = int(time.time()) if timestamp is None else int(timestamp)
+    encoded_username = urllib.parse.quote(identity.username or "", safe="-_.~")
+    conn_part = str(identity.connection_id) if identity.connection_id is not None else ""
+    canonical = f"v1:{ts}:{conn_part}:{identity.user_id}:{encoded_username}"
+    sig = "v1=" + hmac.new(signing_key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+    headers: dict[str, str] = {
+        "x-y-point-user-id": str(identity.user_id),
+        "x-y-point-username": encoded_username,
+        "x-y-point-timestamp": str(ts),
+        "x-y-point-signature": sig,
+    }
+    if conn_part:
+        headers["x-y-point-connection-id"] = conn_part
+    return headers
+
+
+@dataclass(frozen=True, slots=True)
 class McpAuthMaterial:
     url: str
     stateful: bool
@@ -90,6 +149,8 @@ def resolve_auth_material(
     config: Mapping[str, Any],
     encrypted_credentials: str | None,
     *,
+    user_encrypted_credentials: str | None = None,
+    caller_identity: McpCallerIdentity | None = None,
     config_version: int | None = None,
     require_key: bool = True,
 ) -> McpAuthMaterial:
@@ -100,10 +161,22 @@ def resolve_auth_material(
     url = config.get("url")
     if not isinstance(url, str) or not url:
         raise ValueError("HTTP 连接必须提供有效的 MCP URL")
-    key, raw_secrets = decrypt_credentials(encrypted_credentials)
+    binding_mode = str(config.get("user_binding_mode") or McpUserBindingMode.NONE.value)
+    propagate = bool(config.get("propagate_user_identity", False))
+    conn_key, conn_raw_secrets = decrypt_credentials(encrypted_credentials)
+    conn_secret_headers = {k: v for k, v in normalize_headers(conn_raw_secrets).items() if v is not None}
+    user_key: str | None = None
+    user_secret_headers: dict[str, str] = {}
+    if binding_mode == McpUserBindingMode.USER_SECRET.value and user_encrypted_credentials is not None:
+        user_key, user_raw_secrets = decrypt_credentials(user_encrypted_credentials)
+        user_secret_headers = {k: v for k, v in normalize_headers(user_raw_secrets).items() if v is not None}
+        key = user_key
+        secret_headers = {**conn_secret_headers, **user_secret_headers}
+    else:
+        key = conn_key
+        secret_headers = dict(conn_secret_headers)
     mode = config.get("auth_type", McpAuthType.BEARER if key else McpAuthType.NONE)
     plain_headers = {k: v for k, v in normalize_headers(config.get("headers") or {}).items() if v is not None}
-    secret_headers = {k: v for k, v in normalize_headers(raw_secrets).items() if v is not None}
     if set(plain_headers) & set(secret_headers):
         raise ValueError("普通和敏感 MCP Header 名称冲突")
     merged_headers: dict[str, str] = {**plain_headers, **secret_headers}
@@ -122,10 +195,23 @@ def resolve_auth_material(
             merged_headers[api_key_header] = key
     elif mode != McpAuthType.NONE:
         raise ValueError("MCP 鉴权方式无效")
-    if len(merged_headers) > 17 or sum(len(k.encode()) + len(v.encode()) + 4 for k, v in merged_headers.items()) > 16384:
+    if propagate:
+        if require_key and not conn_key:
+            raise ValueError("启用调用者身份透传时必须配置连接主密钥")
+        if caller_identity is not None:
+            merged_headers.update(build_caller_identity_headers(caller_identity, conn_key or ""))
+        else:
+            merged_headers["x-y-point-purpose"] = "discovery"
+    if len(merged_headers) > 24 or sum(len(k.encode()) + len(v.encode()) + 4 for k, v in merged_headers.items()) > 16384:
         raise ValueError("MCP 请求头总量超过 16 KiB 或数量上限")
     stateful = bool(config.get("stateful", False))
-    redact_secrets = tuple(sorted({s for s in (key, *secret_headers.values()) if isinstance(s, str) and s}, key=len, reverse=True))
+    redact_candidates = (
+        conn_key,
+        user_key,
+        *conn_secret_headers.values(),
+        *user_secret_headers.values(),
+    )
+    redact_secrets = tuple(sorted({s for s in redact_candidates if isinstance(s, str) and s}, key=len, reverse=True))
     digest_payload = json.dumps([url, stateful, sorted(merged_headers.items()), config_version], ensure_ascii=False, separators=(",", ":"))
     fingerprint = hashlib.sha256(digest_payload.encode()).hexdigest()
     return McpAuthMaterial(
@@ -202,7 +288,12 @@ async def discover_mcp_tools(
 ) -> list[dict[str, Any]]:
     """通过原生 MCPToolset 连接 Streamable HTTP MCP 服务端并发现、校验工具目录。"""
     active = settings or McpSettings()
-    auth = resolve_auth_material(config, encrypted_credentials)
+    binding_mode = str(config.get("user_binding_mode") or McpUserBindingMode.NONE.value)
+    auth = resolve_auth_material(
+        config,
+        encrypted_credentials,
+        require_key=(binding_mode != McpUserBindingMode.USER_SECRET.value),
+    )
     timeout = active.discovery_timeout_seconds
     try:
         async with asyncio.timeout(timeout):
@@ -306,3 +397,91 @@ async def call_mcp_tool(
         if is_mcp_timeout(exc):
             raise TimeoutError("MCP 单次操作超时") from None
         raise
+
+
+async def fetch_remote_user_binding_status(
+    binding_url: str,
+    request_headers: Mapping[str, str],
+    *,
+    timeout_seconds: float = 10.0,
+) -> dict[str, Any]:
+    validated = validate_http_endpoint_url(binding_url, label="用户绑定地址")
+    endpoint = f"{validated.rstrip('/')}/status"
+    async with httpx.AsyncClient(
+        verify=_SHARED_SSL_CONTEXT,
+        trust_env=False,
+        timeout=timeout_seconds,
+    ) as client:
+        response = await client.get(endpoint, headers=dict(request_headers))
+        response.raise_for_status()
+        data = response.json()
+    if not isinstance(data, dict):
+        raise ValueError("远端用户绑定状态响应格式无效")
+    online_raw = data.get("online")
+    account_label = data.get("account_label")
+    expires_at = data.get("expires_at")
+    return {
+        "bound": bool(data.get("bound", False)),
+        "online": bool(online_raw) if online_raw is not None else None,
+        "account_label": str(account_label) if account_label is not None else None,
+        "expires_at": str(expires_at) if expires_at is not None else None,
+    }
+
+
+async def initiate_remote_user_binding(
+    binding_url: str,
+    mode: McpUserBindingMode | str,
+    request_headers: Mapping[str, str],
+    *,
+    redirect_uri: str | None = None,
+    timeout_seconds: float = 10.0,
+) -> dict[str, Any]:
+    validated = validate_http_endpoint_url(binding_url, label="用户绑定地址")
+    mode_value = str(mode)
+    if mode_value == McpUserBindingMode.PAIRING_CODE.value:
+        endpoint = f"{validated.rstrip('/')}/pair"
+        payload: dict[str, Any] = {}
+    elif mode_value == McpUserBindingMode.OAUTH_REDIRECT.value:
+        endpoint = f"{validated.rstrip('/')}/authorize"
+        payload = {"redirect_uri": redirect_uri} if redirect_uri else {}
+    else:
+        raise ValueError("不支持的远端用户绑定模式")
+    async with httpx.AsyncClient(
+        verify=_SHARED_SSL_CONTEXT,
+        trust_env=False,
+        timeout=timeout_seconds,
+    ) as client:
+        response = await client.post(endpoint, headers=dict(request_headers), json=payload)
+        response.raise_for_status()
+        data = response.json()
+    if not isinstance(data, dict):
+        raise ValueError("远端用户绑定发起响应格式无效")
+    return data
+
+
+async def revoke_remote_user_binding(
+    binding_url: str,
+    request_headers: Mapping[str, str],
+    *,
+    timeout_seconds: float = 10.0,
+) -> bool:
+    validated = validate_http_endpoint_url(binding_url, label="用户绑定地址")
+    endpoint = f"{validated.rstrip('/')}/unbind"
+    async with httpx.AsyncClient(
+        verify=_SHARED_SSL_CONTEXT,
+        trust_env=False,
+        timeout=timeout_seconds,
+    ) as client:
+        response = await client.post(endpoint, headers=dict(request_headers))
+        response.raise_for_status()
+        if response.status_code == 204 or not response.content:
+            return True
+        data = response.json()
+    if isinstance(data, dict):
+        if "unbound" in data:
+            return bool(data["unbound"])
+        if "revoked" in data:
+            return bool(data["revoked"])
+        if "ok" in data:
+            return bool(data["ok"])
+    return True

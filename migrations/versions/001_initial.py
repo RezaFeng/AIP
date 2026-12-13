@@ -734,6 +734,13 @@ def upgrade() -> None:
         sa.Column("enabled", sa.Boolean(), nullable=False, comment="是否启用该连接"),
         sa.Column("share_credentials", sa.Boolean(), nullable=False, comment="是否允许共享使用者复用连接凭据"),
         sa.Column("approval_mode", sa.String(length=16), nullable=False, comment="连接默认工具审批策略"),
+        sa.Column(
+            "visibility",
+            sa.String(length=16),
+            server_default="private",
+            nullable=False,
+            comment="连接可见范围：private 仅创建者与获共享用户可用，public 平台内全员可用",
+        ),
         sa.Column("create_time", ShanghaiDateTime(), nullable=False, comment="创建时间"),
         sa.Column("update_time", ShanghaiDateTime(), nullable=False, comment="更新时间"),
         sa.Column("is_deleted", sa.BigInteger(), nullable=True, comment="逻辑删除标识"),
@@ -743,6 +750,7 @@ def upgrade() -> None:
         comment="MCP 服务连接配置（单一真相源）",
     )
     op.create_index(op.f("ix_yp_mcp_connection_owner_id"), "yp_mcp_connection", ["owner_id"], unique=False)
+    op.create_index(op.f("ix_yp_mcp_connection_visibility"), "yp_mcp_connection", ["visibility"], unique=False)
     op.create_table(
         "yp_mcp_connection_share",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
@@ -752,6 +760,8 @@ def upgrade() -> None:
         sa.Column("selection_mode", sa.String(length=16), nullable=False, comment="共享工具选择模式"),
         sa.Column("allowed_tool_names", sa.JSON(), nullable=False, comment="白名单模式下允许调用的工具名列表"),
         sa.Column("allow_credentials", sa.Boolean(), nullable=False, comment="是否授权该用户使用连接凭据"),
+        sa.Column("is_shared", sa.Boolean(), server_default=sa.true(), nullable=False, comment="是否为连接所有者显式授予的私有共享记录"),
+        sa.Column("encrypted_user_credentials", sa.Text(), nullable=True, comment="用户级个人凭据密文（user_secret 绑定模式下由调用用户本人写入）"),
         sa.Column("create_time", ShanghaiDateTime(), nullable=False, comment="创建时间"),
         sa.Column("update_time", ShanghaiDateTime(), nullable=False, comment="更新时间"),
         sa.Column("is_deleted", sa.BigInteger(), nullable=True, comment="逻辑删除标识"),
@@ -1141,6 +1151,7 @@ def downgrade() -> None:
     op.drop_index(op.f("ix_yp_mcp_connection_share_user_id"), table_name="yp_mcp_connection_share")
     op.drop_index(op.f("ix_yp_mcp_connection_share_connection_id"), table_name="yp_mcp_connection_share")
     op.drop_table("yp_mcp_connection_share")
+    op.drop_index(op.f("ix_yp_mcp_connection_visibility"), table_name="yp_mcp_connection")
     op.drop_index(op.f("ix_yp_mcp_connection_owner_id"), table_name="yp_mcp_connection")
     op.drop_table("yp_mcp_connection")
     op.drop_index(op.f("ix_yp_distributed_lease_expires_at"), table_name="yp_distributed_lease")

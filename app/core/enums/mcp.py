@@ -20,3 +20,10 @@ class McpApprovalConstraint(StrEnum):
     UNTRUSTED_TOOL = "untrusted_shared_tool"
     CALLER = "caller_requires_approval"
     DEPLOYMENT = "deployment_requires_approval"
+
+
+class McpUserBindingMode(StrEnum):
+    NONE = "none"
+    PAIRING_CODE = "pairing_code"
+    OAUTH_REDIRECT = "oauth_redirect"
+    USER_SECRET = "user_secret"

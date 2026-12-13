@@ -6,7 +6,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.core.enums.mcp import McpAuthType, McpSelectionMode, McpTransport
+from app.core.enums.common import Visibility
+from app.core.enums.mcp import McpAuthType, McpSelectionMode, McpTransport, McpUserBindingMode
 from app.core.enums.tool import ToolApprovalMode
 
 
@@ -46,6 +47,28 @@ class McpConnectionCreateIn(BaseModel):
     enabled: bool = Field(default=True, strict=True, description="是否启用该 MCP 连接", examples=[True])
     stateful: bool = Field(default=False, strict=True, description="远端服务是否需要维持有状态会话", examples=[False])
     approval_mode: ToolApprovalMode = Field(default=ToolApprovalMode.WRITES, description="连接默认审批策略", examples=["writes"])
+    visibility: Visibility = Field(
+        default=Visibility.PRIVATE,
+        description="连接可见范围：private 私有或按人共享，public 平台全员可用（仅管理员）",
+        examples=["private"],
+    )
+    propagate_user_identity: bool = Field(
+        default=False,
+        strict=True,
+        description="是否向远端服务注入平台 HMAC 签名的调用者身份请求头（仅管理员）",
+        examples=[False],
+    )
+    user_binding_mode: McpUserBindingMode = Field(
+        default=McpUserBindingMode.NONE,
+        description="调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，oauth_redirect 网页授权跳转，user_secret 个人密钥托管",
+        examples=["none"],
+    )
+    binding_url: str | None = Field(
+        default=None,
+        max_length=512,
+        description="远端个人绑定委托基地址（pairing_code 或 oauth_redirect 模式下必填）",
+        examples=[None],
+    )
 
     @field_validator("approval_mode")
     @classmethod
@@ -58,6 +81,11 @@ class McpConnectionCreateIn(BaseModel):
     @classmethod
     def validate_url(cls, value: str) -> str:
         return _validate_mcp_url(value)
+
+    @field_validator("binding_url")
+    @classmethod
+    def validate_binding_url(cls, value: str | None) -> str | None:
+        return None if value is None else _validate_mcp_url(value)
 
     @field_validator("name")
     @classmethod
@@ -88,6 +116,28 @@ class McpConnectionUpdateIn(BaseModel):
     enabled: bool | None = Field(default=None, strict=True, description="是否启用该 MCP 连接", examples=[True])
     stateful: bool | None = Field(default=None, strict=True, description="远端服务是否需要维持有状态会话", examples=[False])
     approval_mode: ToolApprovalMode | None = Field(default=None, description="连接默认审批策略", examples=["writes"])
+    visibility: Visibility | None = Field(
+        default=None,
+        description="连接可见范围：private 私有或按人共享，public 平台全员可用（仅管理员）",
+        examples=["private"],
+    )
+    propagate_user_identity: bool | None = Field(
+        default=None,
+        strict=True,
+        description="是否向远端服务注入平台 HMAC 签名的调用者身份请求头（仅管理员）",
+        examples=[False],
+    )
+    user_binding_mode: McpUserBindingMode | None = Field(
+        default=None,
+        description="调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，oauth_redirect 网页授权跳转，user_secret 个人密钥托管",
+        examples=["none"],
+    )
+    binding_url: str | None = Field(
+        default=None,
+        max_length=512,
+        description="远端个人绑定委托基地址；省略保留，传 null 清空",
+        examples=[None],
+    )
 
     @field_validator("approval_mode")
     @classmethod
@@ -99,6 +149,11 @@ class McpConnectionUpdateIn(BaseModel):
     @field_validator("url")
     @classmethod
     def validate_url(cls, value: str | None) -> str | None:
+        return None if value is None else _validate_mcp_url(value)
+
+    @field_validator("binding_url")
+    @classmethod
+    def validate_binding_url(cls, value: str | None) -> str | None:
         return None if value is None else _validate_mcp_url(value)
 
     @field_validator("name")
@@ -170,6 +225,11 @@ class McpConnectionOut(BaseModel):
     enabled: bool = Field(description="是否启用", examples=[True])
     stateful: bool = Field(default=False, description="是否有状态会话", examples=[False])
     approval_mode: str = Field(default="writes", description="默认审批策略", examples=["writes"])
+    visibility: str = Field(default="private", description="连接可见范围（private 或 public）", examples=["private"])
+    propagate_user_identity: bool = Field(default=False, description="是否启用调用者身份签名透传", examples=[False])
+    user_binding_mode: str = Field(default="none", description="调用者个人绑定模式", examples=["none"])
+    binding_url: str | None = Field(default=None, description="远端绑定委托基地址（仅所有者可见）", examples=[None])
+    has_user_credentials: bool = Field(default=False, description="当前用户是否已配置个人凭据（user_secret 模式）", examples=[False])
     share_version: int | None = Field(default=None, description="共享给当前用户时的授权版本", examples=[None])
     share_selection_mode: str | None = Field(default=None, description="共享工具选择模式", examples=[None])
     allow_credentials: bool | None = Field(default=None, description="当前用户是否获准借用凭据", examples=[None])
@@ -200,3 +260,64 @@ class McpConnectionShareOut(BaseModel):
     selection_mode: McpSelectionMode = Field(description="授权工具选择模式", examples=["all"])
     allowed_tool_names: list[str] = Field(default_factory=list, description="白名单工具列表", examples=[[]])
     allow_credentials: bool = Field(description="是否允许使用连接凭据", examples=[False])
+
+
+class McpUserBindingStatusOut(BaseModel):
+    connection_id: int = Field(description="MCP 连接 ID", examples=[1])
+    mode: McpUserBindingMode = Field(description="调用者个人绑定模式", examples=["pairing_code"])
+    bound: bool = Field(description="当前用户是否已完成个人绑定", examples=[True])
+    online: bool | None = Field(default=None, description="远端个人会话或终端是否在线", examples=[True])
+    account_label: str | None = Field(default=None, description="已绑定远端账号或设备标签", examples=["alice@example.com"])
+    expires_at: str | None = Field(default=None, description="个人绑定凭据过期时间", examples=[None])
+    has_user_credentials: bool = Field(default=False, description="当前用户是否已配置个人托管凭据", examples=[False])
+    sensitive_header_names: list[str] = Field(default_factory=list, description="当前用户已配置的个人敏感请求头名称列表", examples=[[]])
+
+
+class McpUserBindingStartIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    redirect_uri: str | None = Field(
+        default=None,
+        max_length=1024,
+        description="OAuth 授权完成后的前端回跳地址（仅 oauth_redirect 模式使用）",
+        examples=["https://app.example.com/settings/mcp"],
+    )
+
+    @field_validator("redirect_uri")
+    @classmethod
+    def validate_redirect_uri(cls, value: str | None) -> str | None:
+        return None if value is None else _validate_mcp_url(value)
+
+
+class McpUserBindingStartOut(BaseModel):
+    connection_id: int = Field(description="MCP 连接 ID", examples=[1])
+    mode: McpUserBindingMode = Field(description="调用者个人绑定模式", examples=["pairing_code"])
+    pairing_code: str | None = Field(default=None, description="一次性配对码（pairing_code 模式返回）", examples=["PAIR-123456"])
+    authorize_url: str | None = Field(
+        default=None,
+        description="远端网页授权跳转地址（oauth_redirect 模式返回）",
+        examples=["https://auth.example.com/authorize?state=xyz"],
+    )
+    ws_url: str | None = Field(default=None, description="远端本地桥接 WebSocket 地址", examples=[None])
+    state: str | None = Field(default=None, description="远端绑定流程状态标识", examples=["state-abc"])
+    expires_in: int | None = Field(default=None, description="配对码或授权会话有效秒数", examples=[300])
+    expires_at: str | None = Field(default=None, description="配对码或授权会话过期时间", examples=[None])
+    instruction: str | None = Field(default=None, description="向用户展示的绑定操作说明", examples=["请在客户端输入配对码完成绑定"])
+
+
+class McpUserSecretUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    secret: str | None = Field(default=None, max_length=8192, description="个人主鉴权密钥；省略保留，传 null 清空", examples=[None])
+    sensitive_headers: dict[str, str | None] | None = Field(
+        default=None,
+        description="更新或按 null 删除个人敏感请求头；整个对象传 null 清空全部个人敏感头",
+        examples=[{}],
+    )
+    clear_credentials: bool = Field(default=False, strict=True, description="是否一次性清空当前用户在该连接上的全部个人凭据", examples=[False])
+
+
+class McpUserBindingUnbindOut(BaseModel):
+    connection_id: int = Field(description="MCP 连接 ID", examples=[1])
+    mode: McpUserBindingMode = Field(description="调用者个人绑定模式", examples=["pairing_code"])
+    unbound: bool = Field(default=True, description="是否已解除当前用户的个人绑定", examples=[True])

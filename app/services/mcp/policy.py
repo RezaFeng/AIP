@@ -5,7 +5,8 @@ from dataclasses import dataclass
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.mcp import McpApprovalConstraint, McpSelectionMode, McpTransport
+from app.core.enums.common import Visibility
+from app.core.enums.mcp import McpApprovalConstraint, McpSelectionMode, McpTransport, McpUserBindingMode
 from app.core.enums.tool import ToolApprovalMode, ToolBlockReason, ToolCallability, ToolEffect
 from app.core.settings import McpSettings
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
@@ -38,11 +39,47 @@ def inspect_connection_validity(
     return None
 
 
+def is_public_connection(connection: McpConnection) -> bool:
+    return (getattr(connection, "visibility", None) or Visibility.PRIVATE.value) == Visibility.PUBLIC.value
+
+
+def connection_user_binding_mode(connection: McpConnection) -> str:
+    return str((connection.config or {}).get("user_binding_mode") or McpUserBindingMode.NONE.value)
+
+
+def connection_propagates_user_identity(connection: McpConnection) -> bool:
+    return bool((connection.config or {}).get("propagate_user_identity", False))
+
+
+def is_per_user_identity_connection(connection: McpConnection) -> bool:
+    return connection_propagates_user_identity(connection) or connection_user_binding_mode(connection) != McpUserBindingMode.NONE.value
+
+
+def is_personal_mcp_connection(connection: McpConnection) -> bool:
+    return (not bool(connection.share_credentials)) or is_per_user_identity_connection(connection)
+
+
+def can_access_connection(connection: McpConnection, share: McpConnectionShare | None, actor_id: int) -> bool:
+    return connection.owner_id == actor_id or is_public_connection(connection) or (share is not None and bool(share.is_shared))
+
+
+async def user_credential_record(db: AsyncSession, connection_id: int, actor_id: int) -> McpConnectionShare | None:
+    return await db.scalar(
+        select(McpConnectionShare).where(
+            McpConnectionShare.connection_id == connection_id,
+            McpConnectionShare.user_id == actor_id,
+            McpConnectionShare.is_deleted == 0,
+            McpConnectionShare.status == 1,
+        )
+    )
+
+
 async def connection_share(db: AsyncSession, connection_id: int, actor_id: int) -> McpConnectionShare | None:
     return await db.scalar(
         select(McpConnectionShare).where(
             McpConnectionShare.connection_id == connection_id,
             McpConnectionShare.user_id == actor_id,
+            McpConnectionShare.is_shared.is_(True),
             McpConnectionShare.is_deleted == 0,
             McpConnectionShare.status == 1,
         )
@@ -64,9 +101,13 @@ def binding_allows_tool(binding: AgentMcpConnection, remote_name: str) -> bool:
 
 
 def can_borrow_connection_credentials(connection: McpConnection, share: McpConnectionShare | None, actor_id: int) -> bool:
+    if is_per_user_identity_connection(connection):
+        return True
     if connection.owner_id == actor_id or not connection.encrypted_credentials:
         return True
-    if share is not None and share.allow_credentials:
+    if is_public_connection(connection) and connection.share_credentials:
+        return True
+    if share is not None and share.is_shared and share.allow_credentials:
         return True
     return bool(connection.share_credentials)
 
@@ -77,12 +118,13 @@ def filter_authorized_connection_tools(
     is_owner: bool,
     share: McpConnectionShare | None,
     binding: AgentMcpConnection | None = None,
+    is_public: bool = False,
 ) -> list[McpConnectionTool]:
     result: list[McpConnectionTool] = []
     for item in catalog_tools:
         if not item.enabled or item.is_deleted != 0:
             continue
-        if not is_owner and not share_allows_tool(share, item.remote_name):
+        if not is_owner and not is_public and not share_allows_tool(share, item.remote_name):
             continue
         if binding is not None and not binding_allows_tool(binding, item.remote_name):
             continue
@@ -111,7 +153,7 @@ def mcp_approval_policy(
     readonly = effect == ToolEffect.READ
     required = mode == ToolApprovalMode.ALWAYS or (mode == ToolApprovalMode.WRITES and not readonly)
     constraints: list[str] = []
-    if actor_id != connection.owner_id and not readonly:
+    if actor_id != connection.owner_id and not readonly and not is_per_user_identity_connection(connection):
         required = True
         constraints.append(McpApprovalConstraint.UNTRUSTED_TOOL)
     if require_all:

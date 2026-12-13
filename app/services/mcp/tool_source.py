@@ -16,10 +16,12 @@ from pydantic_ai.toolsets import AbstractToolset
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.enums.mcp import McpUserBindingMode
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType
 from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolEffect, ToolKind, ToolResultDelivery
 from app.core.settings import AppSettings, McpSettings, RunRuntimeSettings
+from app.models.auth import Admin
 from app.models.mcp import McpConnection, RunMcpTool
 from app.models.run import AgentRun
 from app.services.mcp.bindings import (
@@ -30,11 +32,20 @@ from app.services.mcp.bindings import (
 )
 from app.services.mcp.client import (
     McpAuthMaterial,
+    McpCallerIdentity,
     build_mcp_toolset,
     is_mcp_timeout,
     resolve_auth_material,
 )
-from app.services.mcp.policy import mcp_approval_policy
+from app.services.mcp.policy import (
+    connection_propagates_user_identity,
+    connection_share,
+    connection_user_binding_mode,
+    is_per_user_identity_connection,
+    is_public_connection,
+    mcp_approval_policy,
+    user_credential_record,
+)
 from app.services.providers.availability import effective_capabilities
 from app.services.runs.events import append_running_event
 from app.services.runs.streaming.bus import notify_run_event
@@ -69,6 +80,40 @@ _MAX_INLINE_VISION_IMAGE_BYTES = 2 * 1024 * 1024
 
 def effective_mcp_actor_id(run: AgentRun) -> int:
     return int(run.credential_actor_id or run.owner_id)
+
+
+async def _load_live_call_auth(
+    db: AsyncSession,
+    connection_id: int,
+    actor_id: int,
+) -> tuple[McpConnection, McpAuthMaterial, bool]:
+    live = await db.get(McpConnection, connection_id)
+    if live is None or live.is_deleted != 0 or not live.enabled:
+        raise PermissionError("MCP 连接已停用或不存在")
+    caller = await db.get(Admin, actor_id)
+    if caller is None or caller.is_deleted != 0 or caller.status != 1:
+        raise PermissionError("MCP 调用用户不可用")
+    caller_identity = (
+        McpCallerIdentity(user_id=caller.id, username=caller.username or "", connection_id=connection_id)
+        if connection_propagates_user_identity(live)
+        else None
+    )
+    if connection_user_binding_mode(live) == McpUserBindingMode.USER_SECRET.value:
+        cred_row = await user_credential_record(db, connection_id, actor_id)
+        user_enc = cred_row.encrypted_user_credentials if cred_row is not None else None
+        missing_user_secret = not bool(user_enc)
+    else:
+        user_enc = None
+        missing_user_secret = False
+    auth = resolve_auth_material(
+        live.config,
+        live.encrypted_credentials,
+        user_encrypted_credentials=user_enc,
+        caller_identity=caller_identity,
+        config_version=live.version,
+        require_key=not missing_user_secret,
+    )
+    return live, auth, missing_user_secret
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,10 +423,12 @@ class McpToolSource:
         sessions = context.sessions
         active_settings = context.settings
         connection_id = connection.id
+        actor_id = effective_mcp_actor_id(run)
         base_auth = resolve_auth_material(
             connection.config,
             connection.encrypted_credentials,
             config_version=connection.version,
+            require_key=False,
         )
         rows_by_remote = {row.remote_name: row for row in conn_rows}
         timeout = effective_tool_timeout(
@@ -402,10 +449,7 @@ class McpToolSource:
 
         async def resolve_headers(_run_ctx: RunContext[Any]) -> dict[str, str]:
             async with sessions() as db:
-                live = await db.get(McpConnection, connection_id)
-                if live is None or live.is_deleted != 0 or not live.enabled:
-                    raise PermissionError("MCP 连接已停用或不存在")
-                fresh = resolve_auth_material(live.config, live.encrypted_credentials, config_version=live.version)
+                _live, fresh, _missing = await _load_live_call_auth(db, connection_id, actor_id)
                 progress_state["secrets"] = fresh.redact_secrets
                 return fresh.request_headers
 
@@ -466,28 +510,48 @@ class McpToolSource:
             try:
                 verified = ctx.runtime.verified_snapshot if isinstance(ctx.runtime.verified_snapshot, VerifiedMcpToolSnapshot) else None
                 if verified is not None and verified.run_id == run.id and verified.connection_id == connection_id and verified.remote_name == remote_name:
-                    fixed, live_connection = verified.row, verified.connection
+                    fixed = verified.row
+                    async with sessions() as current_db:
+                        live_connection, auth, missing_user_secret = await _load_live_call_auth(
+                            current_db,
+                            connection_id,
+                            actor_id,
+                        )
                 else:
                     async with sessions() as current_db:
                         current = await ctx.require_active(current_db, enabled=lambda item: item.id == run.id)
+                        current_actor_id = effective_mcp_actor_id(current)
                         fixed, live_connection = await load_run_mcp_tool(
                             current_db,
                             run.id,
-                            effective_mcp_actor_id(current),
+                            current_actor_id,
                             connection_id,
                             remote_name,
                             run=current,
                             settings=active_settings.mcp,
                         )
-                auth: McpAuthMaterial = resolve_auth_material(
-                    live_connection.config,
-                    live_connection.encrypted_credentials,
-                    config_version=live_connection.version,
-                )
+                        live_connection, auth, missing_user_secret = await _load_live_call_auth(
+                            current_db,
+                            connection_id,
+                            current_actor_id,
+                        )
+                if missing_user_secret:
+                    raise RemoteToolError(
+                        json.dumps(
+                            {
+                                "error": "user_binding_required",
+                                "confirmed_failure": True,
+                                "retryable": True,
+                                "message": f"当前用户尚未配置 MCP 连接「{live_connection.name}」的个人凭据，请先在平台个人连接绑定中填写密钥后再试。",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        failure_code=RunCallFailure.PERMISSION_DENIED,
+                    )
                 progress_state["secrets"] = auth.redact_secrets
                 is_read_only = fixed.effect == ToolEffect.READ
                 validate_tool_arguments(fixed.input_schema, tool_args)
-            except (ToolArgumentsError, ToolNotSentError):
+            except (ToolArgumentsError, ToolNotSentError, RemoteToolError):
                 raise
             except asyncio.CancelledError as exc:
                 mark_request_not_sent(exc)
@@ -568,7 +632,7 @@ def mcp_session_grant_token(
     if run.require_mcp_approval or active.force_tool_approval:
         return None
     actor_id = effective_mcp_actor_id(run)
-    if connection.owner_id != actor_id or not connection.enabled or connection.is_deleted != 0:
+    if (connection.owner_id != actor_id and not is_per_user_identity_connection(connection)) or not connection.enabled or connection.is_deleted != 0:
         return None
     mcp_settings = McpSettings(force_approval=active.force_tool_approval, session_allow_all=active.session_allow_all)
     binding_mode = (row.approval_policy or {}).get("mode") if (row.approval_policy or {}).get("source") == "agent" else ToolApprovalMode.INHERIT
@@ -603,11 +667,17 @@ async def _mcp_session_grant_candidates(
         await db.execute(
             select(RunMcpTool, McpConnection)
             .join(McpConnection, McpConnection.id == RunMcpTool.connection_id)
-            .where(RunMcpTool.run_id == run.id, McpConnection.owner_id == actor_id)
+            .where(RunMcpTool.run_id == run.id)
         )
     ).all()
     result: dict[str, dict] = {}
     for row, connection in rows:
+        if (
+            connection.owner_id != actor_id
+            and not is_public_connection(connection)
+            and await connection_share(db, connection.id, actor_id) is None
+        ):
+            continue
         token = mcp_session_grant_token(run, row, connection, run_settings)
         if token is not None:
             result[mcp_model_tool_name(row.connection_id, row.remote_name)] = token

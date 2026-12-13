@@ -1,8 +1,9 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Integer, JSON, String, Text, UniqueConstraint, true
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.core.enums.common import Visibility
 from app.core.enums.mcp import McpSelectionMode
 from app.core.enums.tool import ToolApprovalMode, ToolEffect
 from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
@@ -23,6 +24,14 @@ class McpConnection(CustomBaseModel):
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用该连接")
     share_credentials: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="是否允许共享使用者复用连接凭据")
     approval_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=ToolApprovalMode.WRITES, comment="连接默认工具审批策略")
+    visibility: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=Visibility.PRIVATE.value,
+        server_default=Visibility.PRIVATE.value,
+        index=True,
+        comment="连接可见范围：private 仅创建者与获共享用户可用，public 平台内全员可用",
+    )
 
 
 class McpConnectionTool(CustomBaseModel):
@@ -61,6 +70,18 @@ class McpConnectionShare(CustomBaseModel):
     selection_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=McpSelectionMode.ALL, comment="共享工具选择模式")
     allowed_tool_names: Mapped[list] = mapped_column(JSON, nullable=False, default=list, comment="白名单模式下允许调用的工具名列表")
     allow_credentials: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="是否授权该用户使用连接凭据")
+    is_shared: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=true(),
+        comment="是否为连接所有者显式授予的私有共享记录",
+    )
+    encrypted_user_credentials: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="用户级个人凭据密文（user_secret 绑定模式下由调用用户本人写入）",
+    )
 
 
 class AgentMcpConnection(CustomBaseModel):
