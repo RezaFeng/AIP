@@ -6,6 +6,7 @@ import {
   Clock,
   RefreshCw,
   RotateCcw,
+  Sparkles,
 } from 'lucide-react';
 import { useMemo, useState, type UIEvent } from 'react';
 import { toast } from 'sonner';
@@ -39,6 +40,7 @@ export interface SpaceAgentTaskGroup {
   agentId: number | null;
   agentName: string;
   agent?: SpaceAgent;
+  isSpaceLeader: boolean;
   runs: SpaceRunSummary[];
   focusRun?: SpaceRunSummary;
   latestRun?: SpaceRunSummary;
@@ -112,6 +114,7 @@ function buildAgentGroup(
   agentName: string,
   agent: SpaceAgent | undefined,
   rawRuns: SpaceRunSummary[],
+  isSpaceLeader = false,
 ): SpaceAgentTaskGroup {
   const sorted = sortSpaceRunsByTimeDesc(rawRuns);
   const approvalRuns = sorted.filter((r) => isHumanInterrupt(r.state, r.interrupt_kind));
@@ -147,6 +150,7 @@ function buildAgentGroup(
     agentId,
     agentName,
     agent,
+    isSpaceLeader,
     runs: sorted,
     focusRun,
     latestRun,
@@ -160,16 +164,20 @@ function buildAgentGroup(
   };
 }
 
-/** 按群内入驻 AI员工聚合任务：同员工多轮次收敛为单张可展开卡片，突出待确认/运行/排队与最近结果。 */
+/** 按群内入驻 AI员工聚合任务：同员工多轮次收敛为单张可展开卡片，不同成员触发的内置主控合并至同一张卡片。 */
 export function aggregateSpaceAgentTasks(
   agents: SpaceAgent[],
   runs: SpaceRunSummary[],
 ): SpaceAgentTaskGroup[] {
+  const leaderAgent = agents.find((a) => a.is_space_leader);
+  const leaderRuns: SpaceRunSummary[] = [];
   const runsByAgentId = new Map<number, SpaceRunSummary[]>();
   const orphanRuns: SpaceRunSummary[] = [];
 
   for (const run of runs) {
-    if (run.agent_id !== null && run.agent_id !== undefined) {
+    if (run.is_space_leader || (leaderAgent && run.agent_id === leaderAgent.agent_id)) {
+      leaderRuns.push(run);
+    } else if (run.agent_id !== null && run.agent_id !== undefined) {
       const list = runsByAgentId.get(run.agent_id);
       if (list) list.push(run);
       else runsByAgentId.set(run.agent_id, [run]);
@@ -181,7 +189,23 @@ export function aggregateSpaceAgentTasks(
   const groups: SpaceAgentTaskGroup[] = [];
   const seenAgentIds = new Set<number>();
 
+  if (leaderAgent || leaderRuns.length > 0) {
+    if (leaderAgent) seenAgentIds.add(leaderAgent.agent_id);
+    const latestLeader = sortSpaceRunsByTimeDesc(leaderRuns)[0];
+    groups.push(
+      buildAgentGroup(
+        'space-leader',
+        leaderAgent?.agent_id ?? latestLeader?.agent_id ?? null,
+        leaderAgent?.name ?? latestLeader?.agent_name ?? 'Leader Agent',
+        leaderAgent,
+        leaderRuns,
+        true,
+      ),
+    );
+  }
+
   for (const agent of agents) {
+    if (agent.is_space_leader) continue;
     seenAgentIds.add(agent.agent_id);
     groups.push(
       buildAgentGroup(
@@ -190,6 +214,7 @@ export function aggregateSpaceAgentTasks(
         agent.name,
         agent,
         runsByAgentId.get(agent.agent_id) ?? [],
+        false,
       ),
     );
   }
@@ -204,12 +229,15 @@ export function aggregateSpaceAgentTasks(
         latest?.agent_name ?? `AI员工 #${agentId}`,
         undefined,
         list,
+        false,
       ),
     );
   }
 
   for (const run of sortSpaceRunsByTimeDesc(orphanRuns)) {
-    groups.push(buildAgentGroup(`run:${run.run_id}`, null, run.agent_name, undefined, [run]));
+    groups.push(
+      buildAgentGroup(`run:${run.run_id}`, null, run.agent_name, undefined, [run], false),
+    );
   }
 
   return groups.sort((a, b) => {
@@ -453,7 +481,9 @@ function AgentTaskGroupCard({
     }
     const confirmed = await confirmDialog({
       title: `为「${group.agentName}」开启新话题？`,
-      description: '将重置该 AI员工在本群的常驻上下文与工作台环境，后续 @ 将在新话题中执行。',
+      description: group.isSpaceLeader
+        ? '仅重置你自己在当前群的主控上下文与工作台环境，不影响群内其他同事。'
+        : '将重置该 AI员工在本群的常驻上下文与工作台环境，后续 @ 将在新话题中执行。',
       confirmText: '开启新话题',
     });
     if (!confirmed) return;
@@ -493,7 +523,9 @@ function AgentTaskGroupCard({
         render={
           <button
             type="button"
-            data-space-agent-card={group.agentId ?? group.key}
+            data-space-agent-card={
+              group.isSpaceLeader ? 'space-leader' : (group.agentId ?? group.key)
+            }
             className="flex w-full cursor-pointer flex-col gap-2 p-3 text-left transition-colors outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring"
           />
         }
@@ -506,13 +538,25 @@ function AgentTaskGroupCard({
                 TONE_BADGE_CLASS[tone],
               )}
             >
-              <Bot className="size-3.5" />
+              {group.isSpaceLeader ? (
+                <Sparkles className="size-3.5" />
+              ) : (
+                <Bot className="size-3.5" />
+              )}
             </span>
             <div className="flex min-w-0 flex-col">
               <div className="flex items-center gap-1.5">
                 <span className="truncate text-sm font-semibold text-foreground">
                   {group.agentName}
                 </span>
+                {group.isSpaceLeader && (
+                  <Badge
+                    variant="outline"
+                    className="h-4 shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1 text-[10px] font-normal text-[var(--nw-type-accent)]"
+                  >
+                    内置主控
+                  </Badge>
+                )}
                 {fullRuns.length > 0 && (
                   <span className="shrink-0 text-[11px] text-[var(--nw-text-tertiary)] tabular-nums">
                     共 {fullRuns.length} 轮
@@ -604,7 +648,9 @@ function AgentTaskGroupCard({
                   <TooltipContent>
                     {hasActiveOrQueued
                       ? '当前有运行中或排队任务，请等待完成或停止后再开启新话题'
-                      : '重置该 AI员工在本群的常驻上下文与工作台环境'}
+                      : group.isSpaceLeader
+                        ? '仅重置你自己在当前群的主控上下文与工作台环境'
+                        : '重置该 AI员工在本群的常驻上下文与工作台环境'}
                   </TooltipContent>
                 </Tooltip>
               )}
@@ -617,7 +663,9 @@ function AgentTaskGroupCard({
             </div>
           ) : (
             <div
-              data-space-agent-runs-scroll={group.agentId ?? group.key}
+              data-space-agent-runs-scroll={
+                group.isSpaceLeader ? 'space-leader' : (group.agentId ?? group.key)
+              }
               onScroll={handleRunsScroll}
               className="max-h-80 divide-y divide-border/60 overflow-y-auto overscroll-contain"
             >
@@ -630,7 +678,11 @@ function AgentTaskGroupCard({
                   : undefined;
                 const title = deriveRunTitle(run, messagesBySeq);
                 const roundNo = roundNoByRunId.get(run.run_id) ?? 1;
-                const isOldTopic = Boolean(primaryThreadId && run.thread_id !== primaryThreadId);
+                const isOldTopic = Boolean(
+                  primaryThreadId &&
+                  run.thread_id !== primaryThreadId &&
+                  (!group.isSpaceLeader || run.agent_id === group.agentId),
+                );
                 const statusText = needsApproval
                   ? run.can_current_user_approve
                     ? '待你审批'
@@ -695,7 +747,9 @@ function AgentTaskGroupCard({
 
                     <div className="flex w-full items-center justify-between gap-2 pl-3 text-[11px]">
                       <span className="truncate text-[var(--nw-text-tertiary)] tabular-nums">
-                        {initiator} · {formatTime(run.updated_at)}
+                        {initiator}
+                        {run.execution_identity ? ` · ${run.execution_identity}` : ''} ·{' '}
+                        {formatTime(run.updated_at)}
                         {artifactCount > 0 ? ` · ${artifactCount} 份交付物` : ''}
                       </span>
                       <span

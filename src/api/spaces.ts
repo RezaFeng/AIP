@@ -2,11 +2,14 @@ import type {
   Automation,
   AutomationApprovalPolicy,
   AutomationCreateInput,
+  AutomationCreateResult,
   AutomationDispatch,
   AutomationDispatchState,
   AutomationStandingGrantTool,
   AutomationState,
   AutomationTriggerType,
+  AutomationUpdateInput,
+  WebhookSecretRotateResult,
 } from './automations';
 import { ApiError, authorizedFetch, idempotencyKey, ifMatch, request, type Page } from './client';
 import type { components } from './schema.generated';
@@ -39,6 +42,8 @@ export type UserDirectoryItem = components['schemas']['UserDirectoryItemOut'];
 
 export type SpaceAutomation = Automation;
 export type SpaceAutomationCreateInput = AutomationCreateInput;
+export type SpaceAutomationCreateResult = AutomationCreateResult;
+export type SpaceAutomationUpdateInput = AutomationUpdateInput;
 export type SpaceAutomationDispatch = AutomationDispatch;
 export type SpaceAutomationDispatchState = AutomationDispatchState;
 export type SpaceAutomationApprovalPolicy = AutomationApprovalPolicy;
@@ -263,12 +268,34 @@ export const spaceApi = {
       [],
     ),
 
+  getAutomation: (spaceId: string, automationId: string, signal?: AbortSignal) =>
+    request<SpaceAutomation>(
+      `${spacePath(spaceId)}/automations/${encodeURIComponent(automationId)}`,
+      { signal },
+    ),
+
   createAutomation: (spaceId: string, body: SpaceAutomationCreateInput) =>
     writeOrNotify(() =>
-      request<SpaceAutomation>(`${spacePath(spaceId)}/automations`, {
+      request<SpaceAutomationCreateResult>(`${spacePath(spaceId)}/automations`, {
         method: 'POST',
         json: body,
       }),
+    ),
+
+  updateAutomation: (
+    spaceId: string,
+    target: Pick<SpaceAutomation, 'id' | 'version'>,
+    body: SpaceAutomationUpdateInput,
+  ) =>
+    writeOrNotify(() =>
+      request<SpaceAutomation>(
+        `${spacePath(spaceId)}/automations/${encodeURIComponent(target.id)}/update`,
+        {
+          method: 'POST',
+          headers: ifMatch(target.version),
+          json: body,
+        },
+      ),
     ),
 
   pauseAutomation: (spaceId: string, target: Pick<SpaceAutomation, 'id' | 'version'>) =>
@@ -295,11 +322,30 @@ export const spaceApi = {
       }),
     ),
 
+  cancelAutomationRun: (spaceId: string, automationId: string) =>
+    writeOrNotify(() =>
+      request<void>(
+        `${spacePath(spaceId)}/automations/${encodeURIComponent(automationId)}/cancel-run`,
+        { method: 'POST' },
+      ),
+    ),
+
   triggerAutomation: (spaceId: string, automationId: string) =>
     writeOrNotify(() =>
       request<SpaceAutomationDispatch>(
         `${spacePath(spaceId)}/automations/${encodeURIComponent(automationId)}/trigger`,
         { method: 'POST', headers: idempotencyKey() },
+      ),
+    ),
+
+  rotateAutomationWebhookSecret: (
+    spaceId: string,
+    target: Pick<SpaceAutomation, 'id' | 'version'>,
+  ) =>
+    writeOrNotify(() =>
+      request<WebhookSecretRotateResult>(
+        `${spacePath(spaceId)}/automations/${encodeURIComponent(target.id)}/webhook/rotate-secret`,
+        { method: 'POST', headers: ifMatch(target.version) },
       ),
     ),
 

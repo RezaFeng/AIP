@@ -1007,10 +1007,13 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         <SpaceAutomationDetailTab
           key={automationId}
           spaceId={spaceId}
+          automationId={automationId}
           automation={spaceAutomations.find((a) => a.id === automationId)}
+          agents={spaceAgents}
           fallbackTitle={title}
           canManage={canManageAutomations}
           onBack={() => tabs.openRoot('automations')}
+          onDeleted={() => tabs.closeTab(`automation:${automationId}`)}
           onLocateMessage={locateMessage}
           onOpenRun={tabs.openTaskTab}
         />

@@ -15,7 +15,7 @@ type Overlay = { type: 'create' } | { type: 'edit'; id: number } | { type: 'edit
 type AgentGridItem =
   { kind: 'default'; agent: DefaultAgentSummary } | { kind: 'custom'; agent: Agent };
 
-/** AI员工：个人页展示平台默认主控助手与我创建的专职 AI员工；共享资源暂未开放。 */
+/** AI员工：个人页展示个人专属主控助手与我创建的专职 AI员工；共享资源暂未开放。 */
 export function AgentsTab({ actionsHost }: { actionsHost: HTMLElement | null }) {
   const [scope, setScope] = useState<Scope>('mine');
   const [keyword, setKeyword] = useState('');

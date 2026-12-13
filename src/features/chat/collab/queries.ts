@@ -15,6 +15,8 @@ export const spaceKeys = {
   fileVersions: (spaceId: string, fileId: string) =>
     ['space-file-versions', spaceId, fileId] as const,
   automations: (spaceId: string) => ['space-automations', spaceId] as const,
+  automationDetail: (spaceId: string, automationId: string) =>
+    ['space-automation-detail', spaceId, automationId] as const,
   automationDispatches: (spaceId: string, automationId: string) =>
     ['space-automation-dispatches', spaceId, automationId] as const,
   members: (spaceId: string) => ['space-members', spaceId] as const,
@@ -83,6 +85,13 @@ export const useSpaceAutomations = (spaceId: string | undefined) =>
     queryFn: ({ signal }) => spaceApi.automations(spaceId!, signal),
   });
 
+export const useSpaceAutomation = (spaceId: string | undefined, automationId: string | undefined) =>
+  useQuery({
+    queryKey: spaceKeys.automationDetail(spaceId ?? '', automationId ?? ''),
+    enabled: Boolean(spaceId && automationId),
+    queryFn: ({ signal }) => spaceApi.getAutomation(spaceId!, automationId!, signal),
+  });
+
 export const useSpaceAutomationDispatches = (
   spaceId: string | undefined,
   automationId: string | undefined,
@@ -145,7 +154,16 @@ export function useSpaceCache() {
       refreshFiles: (spaceId: string) =>
         client.invalidateQueries({ queryKey: spaceKeys.files(spaceId) }),
       refreshAutomations: (spaceId: string) =>
-        client.invalidateQueries({ queryKey: spaceKeys.automations(spaceId) }),
+        Promise.all([
+          client.invalidateQueries({ queryKey: spaceKeys.automations(spaceId) }),
+          client.invalidateQueries({ queryKey: ['automations'] }),
+        ]),
+      refreshAutomationDetail: (spaceId: string, automationId: string) =>
+        Promise.all([
+          client.invalidateQueries({ queryKey: spaceKeys.automationDetail(spaceId, automationId) }),
+          client.invalidateQueries({ queryKey: spaceKeys.automations(spaceId) }),
+          client.invalidateQueries({ queryKey: ['automations'] }),
+        ]),
       refreshAutomationDispatches: (spaceId: string, automationId: string) =>
         client.invalidateQueries({
           queryKey: spaceKeys.automationDispatches(spaceId, automationId),

@@ -75,7 +75,7 @@ export function MyAgentCard({ agent, onEdit }: CardProps) {
   );
 }
 
-/** 平台默认主控助手：管理员点击可编辑配置，普通用户点击直接进入对话；不可删除。 */
+/** 个人专属主控助手：点击可按个人偏好编辑配置；不可删除。 */
 export function DefaultAgentCard({
   agent,
   onEdit,
@@ -112,14 +112,14 @@ export function DefaultAgentCard({
               `技能 ${(agent.config.skill_ids ?? []).length}`,
               `连接器 ${(agent.config.mcp_connections ?? []).length}`,
             ].join(' · ')
-          : '平台默认主控'
+          : '个人专属主控'
       }
       tag={
         <Badge
           variant="outline"
           className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
         >
-          默认主控
+          专属主控
         </Badge>
       }
     />

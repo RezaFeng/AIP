@@ -5,6 +5,7 @@ import {
   ChevronDown,
   PencilLine,
   Plus,
+  Sparkles,
   Trash2,
   UserPlus,
   Users,
@@ -18,6 +19,7 @@ import {
   type SpaceAccessTier,
   type SpaceAgent,
   type SpaceApprovalPolicy,
+  type SpaceAutomationManagePolicy,
   type SpaceCredentialMode,
   type SpaceMember,
   type SpaceRole,
@@ -50,6 +52,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
@@ -87,13 +90,33 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
   const [editingContext, setEditingContext] = useState(false);
   const [contextDraft, setContextDraft] = useState(space.context_prompt);
   const [savingContext, setSavingContext] = useState(false);
+  const [updatingPolicy, setUpdatingPolicy] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
 
   const isOwner = space.current_user_role === 'owner';
   const canManage = isOwner || space.current_user_role === 'admin';
-  const availableToAdd = allEmployees.filter((emp) => !agents.some((a) => a.agent_id === emp.id));
+  const availableToAdd = allEmployees.filter(
+    (emp) => !emp.is_system_default && !agents.some((a) => a.agent_id === emp.id),
+  );
   const defaultModelName =
     models.find((m) => m.id === space.default_model_id)?.display_name ?? '沿用平台默认';
+
+  const handleAutomationPolicyToggle = async (adminsOnly: boolean) => {
+    const nextPolicy: SpaceAutomationManagePolicy = adminsOnly ? 'admins_only' : 'all_members';
+    if (space.automation_manage_policy === nextPolicy) return;
+    setUpdatingPolicy(true);
+    try {
+      await spaceApi.update(space, { automation_manage_policy: nextPolicy });
+      await Promise.all([cache.refreshMembers(space.id), cache.refreshAutomations(space.id)]);
+      toast.success(
+        adminsOnly ? '已设为仅群主与管理员可管理群自动任务' : '已设为全体群成员可管理群自动任务',
+      );
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '修改自动任务权限失败');
+    } finally {
+      setUpdatingPolicy(false);
+    }
+  };
 
   const saveContext = async () => {
     setSavingContext(true);
@@ -299,16 +322,18 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
 
           <div className="flex flex-col gap-2">
             {agents.map((agent) => {
+              const isLeader = Boolean(agent.is_space_leader);
               const isShared = agent.credential_mode === 'shared_delegated';
               const modeLabel = isShared
                 ? `${agent.delegated_by_name || '群主'}授权共用`
                 : '按发起人权限';
               const tierLabel = agent.access_tier === 'controlled_write' ? '受控写' : '只读调研';
-              const unhealthy = agent.credential_healthy === false;
+              const unhealthy = !isLeader && agent.credential_healthy === false;
 
               return (
                 <div
                   key={agent.agent_id}
+                  data-space-member-agent={isLeader ? 'space-leader' : agent.agent_id}
                   className={cn(
                     'flex flex-col gap-1.5 rounded-lg border bg-card px-2.5 py-2',
                     unhealthy ? 'border-[var(--nw-warning-border)]' : 'border-border',
@@ -319,14 +344,18 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
                       <span
                         className={cn(
                           'inline-flex size-7 shrink-0 items-center justify-center rounded-lg',
-                          isShared
+                          isLeader || isShared
                             ? 'bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
                             : agent.access_tier === 'controlled_write'
                               ? 'bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]'
                               : 'bg-[var(--nw-private-bg)] text-[var(--nw-private)]',
                         )}
                       >
-                        <Bot className="size-3.5" />
+                        {isLeader ? (
+                          <Sparkles className="size-3.5" />
+                        ) : (
+                          <Bot className="size-3.5" />
+                        )}
                       </span>
                       <div className="flex min-w-0 flex-col">
                         <div className="flex items-center gap-1.5">
@@ -347,61 +376,78 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
                           )}
                         </div>
                         <span className="truncate text-[11px] text-muted-foreground">
-                          {workspaceModeLabel(agent.workspace_mode)} ·{' '}
-                          {canManage ? (
-                            <button
-                              type="button"
-                              onClick={() => void handleTierToggle(agent)}
-                              className="cursor-pointer underline-offset-2 hover:text-foreground hover:underline"
-                            >
-                              {tierLabel}
-                            </button>
+                          {isLeader ? (
+                            '跟随发起人个人主控权限'
                           ) : (
-                            tierLabel
+                            <>
+                              {workspaceModeLabel(agent.workspace_mode)} ·{' '}
+                              {canManage ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleTierToggle(agent)}
+                                  className="cursor-pointer underline-offset-2 hover:text-foreground hover:underline"
+                                >
+                                  {tierLabel}
+                                </button>
+                              ) : (
+                                tierLabel
+                              )}
+                            </>
                           )}
                         </span>
                       </div>
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1">
-                      <Select
-                        value={agent.credential_mode}
-                        disabled={!canManage}
-                        onValueChange={(val) =>
-                          val && void handleModeChange(agent, val as SpaceCredentialMode)
-                        }
-                      >
-                        <SelectTrigger
-                          size="sm"
-                          aria-label={`${agent.name} 权限模式`}
-                          className={cn(
-                            'h-6 shrink-0 gap-1 rounded-full border px-2 text-[11px] font-medium shadow-none',
-                            isShared
-                              ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
-                              : agent.access_tier === 'controlled_write'
-                                ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]'
-                                : 'border-[var(--nw-private-border)] bg-[var(--nw-private-bg)] text-[var(--nw-private)]',
-                          )}
+                      {isLeader ? (
+                        <Badge
+                          variant="outline"
+                          className="h-6 shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-2 text-[11px] font-medium text-[var(--nw-type-accent)]"
                         >
-                          <SelectValue>{modeLabel}</SelectValue>
-                        </SelectTrigger>
-                        <SelectContent align="end">
-                          <SelectItem value="shared_delegated">授权全群共用</SelectItem>
-                          <SelectItem value="trigger_user">按发起人权限</SelectItem>
-                        </SelectContent>
-                      </Select>
+                          内置主控
+                        </Badge>
+                      ) : (
+                        <>
+                          <Select
+                            value={agent.credential_mode}
+                            disabled={!canManage}
+                            onValueChange={(val) =>
+                              val && void handleModeChange(agent, val as SpaceCredentialMode)
+                            }
+                          >
+                            <SelectTrigger
+                              size="sm"
+                              aria-label={`${agent.name} 权限模式`}
+                              className={cn(
+                                'h-6 shrink-0 gap-1 rounded-full border px-2 text-[11px] font-medium shadow-none',
+                                isShared
+                                  ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
+                                  : agent.access_tier === 'controlled_write'
+                                    ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]'
+                                    : 'border-[var(--nw-private-border)] bg-[var(--nw-private-bg)] text-[var(--nw-private)]',
+                              )}
+                            >
+                              <SelectValue>{modeLabel}</SelectValue>
+                            </SelectTrigger>
+                            <SelectContent align="end">
+                              <SelectItem value="shared_delegated">授权全群共用</SelectItem>
+                              <SelectItem value="trigger_user">按发起人权限</SelectItem>
+                            </SelectContent>
+                          </Select>
 
-                      {canManage && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={`移出 ${agent.name}`}
-                          onClick={() => void handleRemoveAgent(agent)}
-                          className="size-6 text-muted-foreground hover:text-[var(--nw-error)]"
-                        >
-                          <Trash2 className="size-3" />
-                        </Button>
+                          {canManage && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label={`移出 ${agent.name}`}
+                              onClick={() => void handleRemoveAgent(agent)}
+                              className="size-6 text-muted-foreground hover:text-[var(--nw-error)]"
+                            >
+                              <Trash2 className="size-3" />
+                            </Button>
+                          )}
+                        </>
                       )}
                     </div>
                   </div>
@@ -539,6 +585,28 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
             items={[
               { label: '默认模型', value: defaultModelName },
               { label: '工具审批归属', value: APPROVAL_LABELS[space.default_approval_policy] },
+              {
+                label: '自动任务管理',
+                value: canManage ? (
+                  <div className="flex items-center justify-between gap-2">
+                    <span>
+                      {space.automation_manage_policy === 'admins_only'
+                        ? '仅群主与管理员'
+                        : '全体群成员'}
+                    </span>
+                    <Switch
+                      aria-label="仅群主与管理员可管理群自动任务"
+                      checked={space.automation_manage_policy === 'admins_only'}
+                      disabled={updatingPolicy}
+                      onCheckedChange={(checked) => void handleAutomationPolicyToggle(checked)}
+                    />
+                  </div>
+                ) : space.automation_manage_policy === 'admins_only' ? (
+                  '仅群主与管理员'
+                ) : (
+                  '全体群成员'
+                ),
+              },
               { label: '新成员历史可见', value: '可见公开历史消息与群文件' },
               { label: '自动任务播报', value: '全状态播报至群聊' },
             ]}

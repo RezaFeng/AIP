@@ -1,6 +1,7 @@
 import { ChevronRight, Plus } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
+import type { WebhookAuthMode } from '@/api/automations';
 import {
   spaceApi,
   type SpaceAgent,
@@ -30,18 +31,24 @@ import {
 import { Textarea } from '@/components/ui/textarea';
 import {
   APPROVAL_POLICY_OPTIONS,
+  automationToFormValues,
   buildCronExpression,
   CRON_PRESET_OPTIONS,
   DEFAULT_TIMEZONE,
-  defaultOnceDatetimeLocal,
   fromDatetimeLocal,
   INTERVAL_UNIT_OPTIONS,
   PAUSE_REASON_LABELS,
   toIntervalMinutes,
   TRIGGER_TYPE_LABELS,
+  WEBHOOK_AUTH_OPTIONS,
+  WEEKDAY_OPTIONS,
   type CronPresetKind,
   type IntervalUnit,
 } from '@/features/automations/schedule';
+import {
+  WebhookSecretDialog,
+  type WebhookSecretPayload,
+} from '@/features/automations/WebhookSecretDialog';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { TONE_BADGE_CLASS, TONE_DOT_CLASS, type SubagentTone } from '../subagentStatus';
@@ -55,7 +62,11 @@ export function automationStatusView(item: SpaceAutomation): {
   if ((item.waiting_approval_count ?? 0) > 0 || item.last_dispatch_status === 'waiting_approval') {
     return { label: '待审批', tone: 'warning', actionLabel: '去审批' };
   }
-  if (item.last_dispatch_status === 'running' || item.last_dispatch_status === 'dispatched') {
+  if (
+    item.active_run_id ||
+    item.last_dispatch_status === 'running' ||
+    item.last_dispatch_status === 'dispatched'
+  ) {
     return { label: '运行中', tone: 'running', actionLabel: '查看运行' };
   }
   if (item.state === 'paused' && item.pause_reason === 'consecutive_failures') {
@@ -87,6 +98,7 @@ export function SpaceAutomationsPanel({
   onOpenDetail,
 }: Props) {
   const [createOpen, setCreateOpen] = useState(false);
+  const [webhookSecret, setWebhookSecret] = useState<WebhookSecretPayload | null>(null);
 
   const summary = useMemo(() => {
     let running = 0;
@@ -143,7 +155,7 @@ export function SpaceAutomationsPanel({
               const grantCount = item.standing_grants?.tools?.length ?? 0;
               const footLeft =
                 status.tone === 'running'
-                  ? '刚刚触发'
+                  ? '运行中'
                   : status.tone === 'warning'
                     ? '策略：写操作需确认'
                     : status.tone === 'error'
@@ -158,6 +170,13 @@ export function SpaceAutomationsPanel({
                           .join(' · ');
 
               const pauseLabel = item.pause_reason ? PAUSE_REASON_LABELS[item.pause_reason] : null;
+              const subtitle = [
+                item.schedule_summary,
+                item.agent_name || 'AI员工',
+                item.owner_name || null,
+              ]
+                .filter(Boolean)
+                .join(' · ');
 
               return (
                 <button
@@ -180,9 +199,7 @@ export function SpaceAutomationsPanel({
                       <span className="truncate text-sm font-semibold text-foreground">
                         {item.name}
                       </span>
-                      <span className="truncate text-xs text-muted-foreground">
-                        {item.schedule_summary} · {item.agent_name || 'AI员工'}
-                      </span>
+                      <span className="truncate text-xs text-muted-foreground">{subtitle}</span>
                     </div>
                     <Badge
                       variant="outline"
@@ -229,43 +246,70 @@ export function SpaceAutomationsPanel({
         )}
       </div>
 
-      <CreateSpaceAutomationDialog
-        spaceId={spaceId}
-        agents={agents}
-        open={createOpen}
-        onOpenChange={setCreateOpen}
-      />
+      {createOpen && (
+        <SpaceAutomationFormDialog
+          spaceId={spaceId}
+          agents={agents}
+          open={createOpen}
+          onOpenChange={setCreateOpen}
+          onCreatedWebhook={setWebhookSecret}
+        />
+      )}
+
+      <WebhookSecretDialog payload={webhookSecret} onClose={() => setWebhookSecret(null)} />
     </div>
   );
 }
 
-function CreateSpaceAutomationDialog({
-  spaceId,
-  agents,
-  open,
-  onOpenChange,
-}: {
+export interface SpaceAutomationFormDialogProps {
   spaceId: string;
   agents: SpaceAgent[];
+  current?: SpaceAutomation;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-}) {
+  onCreatedWebhook?: (payload: WebhookSecretPayload) => void;
+  onSaved?: (automation: SpaceAutomation) => void;
+}
+
+/** 协作群自动任务创建 / 编辑弹窗：允许选择所有非内置主控的已启用群 AI员工，支持定时/间隔/单次/Webhook。 */
+export function SpaceAutomationFormDialog({
+  spaceId,
+  agents,
+  current,
+  open,
+  onOpenChange,
+  onCreatedWebhook,
+  onSaved,
+}: SpaceAutomationFormDialogProps) {
   const cache = useSpaceCache();
-  const eligibleAgents = agents.filter(
-    (a) => a.enabled && a.credential_mode === 'shared_delegated',
+  const isEdit = Boolean(current);
+  const initial = useMemo(() => automationToFormValues(current), [current]);
+
+  const eligibleAgents = useMemo(
+    () => agents.filter((a) => !a.is_space_leader && a.enabled),
+    [agents],
   );
-  const [name, setName] = useState('');
-  const [agentId, setAgentId] = useState<string>('');
-  const [triggerType, setTriggerType] = useState<SpaceTriggerType>('cron');
-  const [cronPreset, setCronPreset] = useState<CronPresetKind>('daily');
-  const [cronTime, setCronTime] = useState('08:00');
-  const [cronExpression, setCronExpression] = useState('0 8 * * *');
-  const [intervalValue, setIntervalValue] = useState(30);
-  const [intervalUnit, setIntervalUnit] = useState<IntervalUnit>('minutes');
-  const [onceRunAt, setOnceRunAt] = useState(() => defaultOnceDatetimeLocal());
-  const [approvalPolicy, setApprovalPolicy] =
-    useState<SpaceAutomationApprovalPolicy>('wait_approval');
-  const [prompt, setPrompt] = useState('');
+
+  const [name, setName] = useState(initial.name);
+  const [description, setDescription] = useState(initial.description);
+  const [agentId, setAgentId] = useState<string>(initial.agent_id ? String(initial.agent_id) : '');
+  const [triggerType, setTriggerType] = useState<SpaceTriggerType>(initial.trigger_type);
+  const [cronPreset, setCronPreset] = useState<CronPresetKind>(initial.cron_preset);
+  const [cronTime, setCronTime] = useState(initial.cron_time);
+  const [cronWeekdays, setCronWeekdays] = useState<number[]>(initial.cron_weekdays);
+  const [cronMonthDay, setCronMonthDay] = useState<number>(initial.cron_month_day);
+  const [cronExpression, setCronExpression] = useState(initial.cron_expression);
+  const [intervalValue, setIntervalValue] = useState(initial.interval_value);
+  const [intervalUnit, setIntervalUnit] = useState<IntervalUnit>(initial.interval_unit);
+  const [onceRunAt, setOnceRunAt] = useState(initial.once_run_at);
+  const [webhookAuthMode, setWebhookAuthMode] = useState<WebhookAuthMode>(
+    initial.webhook_auth_mode,
+  );
+  const [webhookHeaderName, setWebhookHeaderName] = useState(initial.webhook_header_name);
+  const [approvalPolicy, setApprovalPolicy] = useState<SpaceAutomationApprovalPolicy>(
+    current ? initial.approval_policy : 'wait_approval',
+  );
+  const [prompt, setPrompt] = useState(initial.prompt);
   const [submitting, setSubmitting] = useState(false);
 
   const effectiveAgentId =
@@ -275,14 +319,26 @@ function CreateSpaceAutomationDialog({
         ? String(eligibleAgents[0].agent_id)
         : '';
 
+  const selectedAgent = eligibleAgents.find((a) => String(a.agent_id) === effectiveAgentId);
+
+  const toggleWeekday = (day: number) => {
+    setCronWeekdays((prev) =>
+      prev.includes(day)
+        ? prev.length > 1
+          ? prev.filter((d) => d !== day)
+          : prev
+        : [...prev, day],
+    );
+  };
+
   const buildTriggerConfig = (): Record<string, unknown> => {
     if (triggerType === 'cron') {
       return {
         expression: buildCronExpression({
           cron_preset: cronPreset,
           cron_time: cronTime,
-          cron_weekdays: [1, 2, 3, 4, 5],
-          cron_month_day: 1,
+          cron_weekdays: cronWeekdays,
+          cron_month_day: cronMonthDay,
           cron_expression: cronExpression,
         }),
       };
@@ -293,7 +349,12 @@ function CreateSpaceAutomationDialog({
     if (triggerType === 'once') {
       return { run_at: fromDatetimeLocal(onceRunAt) };
     }
-    return { auth_mode: 'bearer_token', header_name: 'Authorization' };
+    return {
+      auth_mode: webhookAuthMode,
+      header_name:
+        webhookHeaderName.trim() ||
+        (webhookAuthMode === 'hmac_sha256' ? 'X-Webhook-Signature' : 'Authorization'),
+    };
   };
 
   const handleSubmit = async () => {
@@ -303,28 +364,47 @@ function CreateSpaceAutomationDialog({
     }
     const targetAgent = Number(effectiveAgentId);
     if (!targetAgent) {
-      toast.warning('请先在「成员」中将至少一位 AI员工设为「授权全群共用」');
+      toast.warning('请先在「成员」中添加至少一位专职 AI员工');
       return;
     }
     setSubmitting(true);
     try {
-      await spaceApi.createAutomation(spaceId, {
+      const payload = {
         name: name.trim(),
+        description: description.trim() || null,
         agent_id: targetAgent,
         trigger_type: triggerType,
         trigger_config: buildTriggerConfig(),
-        timezone: DEFAULT_TIMEZONE,
-        session_mode: 'fresh',
+        timezone: current?.timezone || DEFAULT_TIMEZONE,
+        session_mode: current?.session_mode || ('fresh' as const),
         approval_policy: approvalPolicy,
         prompt: prompt.trim(),
-      });
-      await cache.refreshAutomations(spaceId);
-      setName('');
-      setPrompt('');
-      onOpenChange(false);
-      toast.success('已创建群自动任务');
+      };
+
+      if (current) {
+        const updated = await spaceApi.updateAutomation(spaceId, current, payload);
+        await cache.refreshAutomationDetail(spaceId, current.id);
+        onSaved?.(updated);
+        onOpenChange(false);
+        toast.success('已更新群自动任务');
+      } else {
+        const created = await spaceApi.createAutomation(spaceId, payload);
+        await cache.refreshAutomations(spaceId);
+        onSaved?.(created);
+        onOpenChange(false);
+        toast.success('已创建群自动任务');
+        if (created.webhook_secret && created.webhook) {
+          onCreatedWebhook?.({
+            automationName: created.name,
+            webhook: created.webhook,
+            secret: created.webhook_secret,
+          });
+        }
+      }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '创建自动任务失败');
+      toast.error(
+        error instanceof Error ? error.message : isEdit ? '更新自动任务失败' : '创建自动任务失败',
+      );
     } finally {
       setSubmitting(false);
     }
@@ -332,12 +412,12 @@ function CreateSpaceAutomationDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[500px]">
+      <DialogContent className="sm:max-w-[520px]">
         <DialogHeader>
-          <DialogTitle>新建群自动任务</DialogTitle>
+          <DialogTitle>{isEdit ? '编辑群自动任务' : '新建群自动任务'}</DialogTitle>
         </DialogHeader>
 
-        <div className="flex flex-col gap-3 py-1">
+        <div className="flex max-h-[68vh] flex-col gap-3 overflow-y-auto py-1 pr-1">
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="auto-name">任务名称</Label>
             <Input
@@ -345,6 +425,16 @@ function CreateSpaceAutomationDialog({
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="例如：每日设备缺陷早报"
+            />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="auto-desc">任务说明</Label>
+            <Input
+              id="auto-desc"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="可选，简述任务用途与播报目标"
             />
           </div>
 
@@ -356,16 +446,20 @@ function CreateSpaceAutomationDialog({
                 disabled={eligibleAgents.length === 0}
                 onValueChange={(v) => v && setAgentId(v)}
               >
-                <SelectTrigger className="w-full">
-                  <SelectValue>
-                    {eligibleAgents.find((a) => String(a.agent_id) === effectiveAgentId)?.name ??
-                      '需先设 AI员工为授权共用'}
-                  </SelectValue>
+                <SelectTrigger className="w-full" aria-label="选择执行 AI员工">
+                  <SelectValue>{selectedAgent?.name ?? '请先在成员中添加专职 AI员工'}</SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   {eligibleAgents.map((a) => (
                     <SelectItem key={a.agent_id} value={String(a.agent_id)}>
-                      {a.name}
+                      <span className="flex flex-col">
+                        <span>{a.name}</span>
+                        <span className="text-[11px] text-muted-foreground">
+                          {a.credential_mode === 'shared_delegated'
+                            ? '共享托管凭据'
+                            : '按任务创建人个人权限执行'}
+                        </span>
+                      </span>
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -378,60 +472,105 @@ function CreateSpaceAutomationDialog({
                 value={triggerType}
                 onValueChange={(v) => v && setTriggerType(v as SpaceTriggerType)}
               >
-                <SelectTrigger className="w-full">
+                <SelectTrigger className="w-full" aria-label="选择触发方式">
                   <SelectValue>{TRIGGER_TYPE_LABELS[triggerType]}</SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="cron">定时周期</SelectItem>
                   <SelectItem value="interval">固定间隔</SelectItem>
                   <SelectItem value="once">仅一次</SelectItem>
-                  <SelectItem value="webhook">外部回调</SelectItem>
+                  <SelectItem value="webhook">Webhook</SelectItem>
                 </SelectContent>
               </Select>
             </div>
           </div>
 
           {triggerType === 'cron' && (
-            <div className="grid grid-cols-2 gap-3">
-              <div className="flex flex-col gap-1.5">
-                <Label>周期</Label>
-                <Select
-                  value={cronPreset}
-                  onValueChange={(v) => v && setCronPreset(v as CronPresetKind)}
-                >
-                  <SelectTrigger className="w-full">
-                    <SelectValue>
-                      {CRON_PRESET_OPTIONS.find((o) => o.value === cronPreset)?.label ?? '每天'}
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectContent>
-                    {CRON_PRESET_OPTIONS.map((opt) => (
-                      <SelectItem key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              {cronPreset === 'custom' ? (
+            <div className="flex flex-col gap-2.5">
+              <div className="grid grid-cols-2 gap-3">
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="auto-cron-expr">Cron 表达式</Label>
-                  <Input
-                    id="auto-cron-expr"
-                    value={cronExpression}
-                    onChange={(e) => setCronExpression(e.target.value)}
-                    placeholder="0 8 * * *"
-                  />
+                  <Label>周期</Label>
+                  <Select
+                    value={cronPreset}
+                    onValueChange={(v) => v && setCronPreset(v as CronPresetKind)}
+                  >
+                    <SelectTrigger className="w-full">
+                      <SelectValue>
+                        {CRON_PRESET_OPTIONS.find((o) => o.value === cronPreset)?.label ?? '每天'}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      {CRON_PRESET_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 </div>
-              ) : (
-                <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="auto-cron-time">执行时间</Label>
+                {cronPreset === 'custom' ? (
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="auto-cron-expr">Cron 表达式</Label>
+                    <Input
+                      id="auto-cron-expr"
+                      value={cronExpression}
+                      onChange={(e) => setCronExpression(e.target.value)}
+                      placeholder="0 8 * * *"
+                    />
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="auto-cron-time">执行时间</Label>
+                    <Input
+                      id="auto-cron-time"
+                      type="time"
+                      value={cronTime}
+                      onChange={(e) => setCronTime(e.target.value)}
+                    />
+                  </div>
+                )}
+              </div>
+
+              {cronPreset === 'weekly' && (
+                <div className="flex flex-wrap gap-1.5">
+                  {WEEKDAY_OPTIONS.map((opt) => {
+                    const active = cronWeekdays.includes(opt.value);
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => toggleWeekday(opt.value)}
+                        className={cn(
+                          'cursor-pointer rounded-md border px-2 py-1 text-xs transition-colors',
+                          active
+                            ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-medium text-[var(--nw-type-accent)]'
+                            : 'border-border bg-muted text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {cronPreset === 'monthly' && (
+                <div className="flex items-center gap-2">
+                  <Label htmlFor="auto-month-day" className="shrink-0">
+                    每月第
+                  </Label>
                   <Input
-                    id="auto-cron-time"
-                    type="time"
-                    value={cronTime}
-                    onChange={(e) => setCronTime(e.target.value)}
+                    id="auto-month-day"
+                    type="number"
+                    min={1}
+                    max={31}
+                    value={cronMonthDay}
+                    onChange={(e) =>
+                      setCronMonthDay(Math.min(31, Math.max(1, Number(e.target.value) || 1)))
+                    }
+                    className="w-24"
                   />
+                  <span className="text-xs text-muted-foreground">日</span>
                 </div>
               )}
             </div>
@@ -484,6 +623,47 @@ function CreateSpaceAutomationDialog({
             </div>
           )}
 
+          {triggerType === 'webhook' && (
+            <div className="grid grid-cols-2 gap-3">
+              <div className="flex flex-col gap-1.5">
+                <Label>鉴权方式</Label>
+                <Select
+                  value={webhookAuthMode}
+                  onValueChange={(v) => {
+                    if (!v) return;
+                    const mode = v as WebhookAuthMode;
+                    setWebhookAuthMode(mode);
+                    setWebhookHeaderName(
+                      mode === 'hmac_sha256' ? 'X-Webhook-Signature' : 'Authorization',
+                    );
+                  }}
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue>
+                      {WEBHOOK_AUTH_OPTIONS.find((o) => o.value === webhookAuthMode)?.label}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {WEBHOOK_AUTH_OPTIONS.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="auto-webhook-header">鉴权请求头</Label>
+                <Input
+                  id="auto-webhook-header"
+                  value={webhookHeaderName}
+                  onChange={(e) => setWebhookHeaderName(e.target.value)}
+                  placeholder="Authorization"
+                />
+              </div>
+            </div>
+          )}
+
           <div className="flex flex-col gap-1.5">
             <Label>写操作审批策略</Label>
             <Select
@@ -527,7 +707,7 @@ function CreateSpaceAutomationDialog({
             loading={submitting}
             onClick={() => void handleSubmit()}
           >
-            创建
+            {isEdit ? '保存' : '创建'}
           </Button>
         </DialogFooter>
       </DialogContent>

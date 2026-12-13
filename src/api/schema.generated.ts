@@ -104,7 +104,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 更新系统默认助手配置 */
+        /** 更新个人默认助手配置 */
         post: operations["update_default_agent_api_v2_platform_default_agent_update_post"];
         delete?: never;
         options?: never;
@@ -1733,6 +1733,23 @@ export interface paths {
         put?: never;
         /** 删除协作空间自动任务 */
         post: operations["delete_space_automation_route_api_v2_spaces__space_id__automations__automation_id__delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/automations/{automation_id}/cancel-run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 停止协作空间自动任务当前在途运行 */
+        post: operations["cancel_space_automation_run_route_api_v2_spaces__space_id__automations__automation_id__cancel_run_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3490,12 +3507,49 @@ export interface components {
              */
             owner_id: number;
             /**
+             * Owner Name
+             * @description 任务创建人展示名称
+             * @example 张三
+             */
+            owner_name?: string | null;
+            /**
+             * Scope
+             * @description 自动化归属域：personal 个人任务，space 协作群任务
+             * @default personal
+             * @example personal
+             * @example space
+             * @enum {string}
+             */
+            scope: "personal" | "space";
+            /**
              * Space Id
              * @description 关联协作空间 ID；空值表示个人自动化规则
              * @example null
              * @example 550e8400-e29b-41d4-a716-446655440000
              */
             space_id?: string | null;
+            /**
+             * Space Title
+             * @description 所属协作空间名称（仅协作群任务有值）
+             * @example 迎峰度冬保电协同群
+             * @example null
+             */
+            space_title?: string | null;
+            /**
+             * Can Manage
+             * @description 当前用户是否有权编辑、启停、试跑、停止运行或删除该任务
+             * @default true
+             * @example true
+             * @example false
+             */
+            can_manage: boolean;
+            /**
+             * Active Run Id
+             * @description 当前正在运行或待审批的关联根运行 ID（无在途运行时为空）
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             * @example null
+             */
+            active_run_id?: string | null;
             /**
              * Name
              * @description 自动化名称
@@ -3912,12 +3966,49 @@ export interface components {
              */
             owner_id: number;
             /**
+             * Owner Name
+             * @description 任务创建人展示名称
+             * @example 张三
+             */
+            owner_name?: string | null;
+            /**
+             * Scope
+             * @description 自动化归属域：personal 个人任务，space 协作群任务
+             * @default personal
+             * @example personal
+             * @example space
+             * @enum {string}
+             */
+            scope: "personal" | "space";
+            /**
              * Space Id
              * @description 关联协作空间 ID；空值表示个人自动化规则
              * @example null
              * @example 550e8400-e29b-41d4-a716-446655440000
              */
             space_id?: string | null;
+            /**
+             * Space Title
+             * @description 所属协作空间名称（仅协作群任务有值）
+             * @example 迎峰度冬保电协同群
+             * @example null
+             */
+            space_title?: string | null;
+            /**
+             * Can Manage
+             * @description 当前用户是否有权编辑、启停、试跑、停止运行或删除该任务
+             * @default true
+             * @example true
+             * @example false
+             */
+            can_manage: boolean;
+            /**
+             * Active Run Id
+             * @description 当前正在运行或待审批的关联根运行 ID（无在途运行时为空）
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             * @example null
+             */
+            active_run_id?: string | null;
             /**
              * Name
              * @description 自动化名称
@@ -8150,6 +8241,14 @@ export interface components {
              */
             icon?: string | null;
             /**
+             * Is Space Leader
+             * @description 是否为协作空间内置并跟随发起人权限执行的默认 Leader Agent
+             * @default false
+             * @example false
+             * @example true
+             */
+            is_space_leader: boolean;
+            /**
              * Added By User Id
              * @description 引入人用户 ID
              * @example 1
@@ -8310,8 +8409,9 @@ export interface components {
              */
             default_approval_policy: components["schemas"]["SpaceApprovalPolicy"];
             /**
-             * @description 群自动任务管理权限策略
-             * @default admins_only
+             * @description 群自动任务创建权限策略：all_members 全员可发起，admins_only 仅群主/管理员可发起
+             * @default all_members
+             * @example all_members
              * @example admins_only
              */
             automation_manage_policy: components["schemas"]["SpaceAutomationManagePolicy"];
@@ -8996,6 +9096,14 @@ export interface components {
              * @example 电网调度助手
              */
             agent_name: string;
+            /**
+             * Is Space Leader
+             * @description 是否由协作空间内置默认 Leader Agent 跟随发起人权限执行
+             * @default false
+             * @example false
+             * @example true
+             */
+            is_space_leader: boolean;
             /**
              * Triggered By User Id
              * @description 发起人用户 ID
@@ -12093,6 +12201,10 @@ export interface operations {
     list_automations_route_api_v2_automations_get: {
         parameters: {
             query?: {
+                /** @description 归属域筛选：personal 个人任务，space 我所在协作群任务，all 全部 */
+                scope?: "personal" | "space" | "all";
+                /** @description 按指定协作空间 ID 筛选群任务 */
+                space_id?: string | null;
                 /** @description 按状态筛选：active / paused / completed */
                 state?: components["schemas"]["AutomationState"] | null;
                 /** @description 按触发器类型筛选 */
@@ -14470,6 +14582,45 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_space_automation_run_route_api_v2_spaces__space_id__automations__automation_id__cancel_run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+                automation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationOut"];
+                };
             };
             /** @description Not found */
             404: {

@@ -82,7 +82,7 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
   const [invitedMembers, setInvitedMembers] = useState<UserDirectoryItem[]>([]);
   const [modelId, setModelId] = useState<string>('default');
   const [approvalPolicy, setApprovalPolicy] = useState<SpaceApprovalPolicy>('trigger_user');
-  const [adminsOnlyAutomation, setAdminsOnlyAutomation] = useState(true);
+  const [adminsOnlyAutomation, setAdminsOnlyAutomation] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const directoryQuery = useUserDirectory(memberQuery);
@@ -91,7 +91,7 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
   );
 
   const availableAgents = employees.filter(
-    (emp) => !selectedAgents.some((item) => item.agentId === emp.id),
+    (emp) => !emp.is_system_default && !selectedAgents.some((item) => item.agentId === emp.id),
   );
 
   const addAgent = (agentId: number, name: string) => {
@@ -130,7 +130,7 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
     setInvitedMembers([]);
     setModelId('default');
     setApprovalPolicy('trigger_user');
-    setAdminsOnlyAutomation(true);
+    setAdminsOnlyAutomation(false);
   };
 
   const handleSubmit = async () => {

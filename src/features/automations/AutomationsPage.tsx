@@ -3,9 +3,11 @@ import {
   CalendarClock,
   CheckCircle2,
   Clock,
+  ExternalLink,
   PauseCircle,
   Plus,
   Repeat,
+  Users,
   Webhook,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -30,6 +32,7 @@ import {
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { SpaceAutomationDetailTab } from '@/features/chat/collab/SpaceAutomationDetailTab';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
@@ -40,6 +43,7 @@ import { useAutomationInboxSummary, useAutomationsList } from './queries';
 import { AUTOMATION_STATE_META, TRIGGER_TYPE_LABELS } from './schedule';
 import { WebhookSecretDialog, type WebhookSecretPayload } from './WebhookSecretDialog';
 
+type AutomationsView = 'personal' | 'space' | 'inbox';
 type StateFilter = 'all' | AutomationState;
 type TriggerFilter = 'all' | AutomationTriggerType;
 
@@ -71,6 +75,9 @@ function formatItemSummary(item: Automation): string {
   }
   if (item.agent_name) {
     parts.push(item.agent_name);
+  }
+  if (item.owner_name) {
+    parts.push(item.owner_name);
   }
   return parts.join(' · ');
 }
@@ -105,7 +112,13 @@ export function AutomationsPage() {
   const { automationId } = useParams<{ automationId?: string }>();
   const isLaptopUp = useMinWidth(breakpoints.laptop);
 
-  const [view, setView] = useState<'list' | 'inbox'>('list');
+  const [view, setView] = useState<AutomationsView>('personal');
+  const [selectedSpaceItem, setSelectedSpaceItem] = useState<{
+    id: string;
+    spaceId: string;
+    title: string;
+    item?: Automation;
+  } | null>(null);
   const [stateFilter, setStateFilter] = useState<StateFilter>('all');
   const [triggerFilter, setTriggerFilter] = useState<TriggerFilter>('all');
   const [keyword, setKeyword] = useState('');
@@ -126,6 +139,7 @@ export function AutomationsPage() {
   }, [keyword]);
 
   const listQuery = useAutomationsList({
+    scope: view === 'space' ? 'space' : 'personal',
     state: stateFilter === 'all' ? undefined : stateFilter,
     trigger_type: triggerFilter === 'all' ? undefined : triggerFilter,
     q: debouncedKeyword || undefined,
@@ -149,19 +163,28 @@ export function AutomationsPage() {
   };
 
   const selectAutomation = async (id: string) => {
-    if (id === automationId && view === 'list') return;
+    if (id === automationId && view === 'personal') return;
     if (!(await confirmDiscardIfDirty())) return;
-    setView('list');
+    setSelectedSpaceItem(null);
+    setView('personal');
     void navigate(`/automation/${id}`);
   };
 
   const closeDetail = async () => {
+    if (view === 'space') {
+      setSelectedSpaceItem(null);
+      return;
+    }
     if (!automationId) return;
     if (!(await confirmDiscardIfDirty())) return;
     void navigate('/automation');
   };
 
   const hasFilters = stateFilter !== 'all' || triggerFilter !== 'all' || Boolean(keyword.trim());
+  const isListView = view === 'personal' || view === 'space';
+  const showPersonalDetail = view === 'personal' && Boolean(automationId);
+  const showSpaceDetail = view === 'space' && Boolean(selectedSpaceItem);
+  const hasActiveDetail = showPersonalDetail || showSpaceDetail;
 
   return (
     <div className="relative flex h-full min-h-0 w-full overflow-hidden">
@@ -170,32 +193,41 @@ export function AutomationsPage() {
           <PageHeader
             title="自动任务"
             actions={
-              <Button
-                type="button"
-                onClick={() => {
-                  setCreateKey((k) => k + 1);
-                  setCreateOpen(true);
-                }}
-              >
-                <Plus className="size-4" />
-                新建
-              </Button>
+              view !== 'space' ? (
+                <Button
+                  type="button"
+                  onClick={() => {
+                    setCreateKey((k) => k + 1);
+                    setCreateOpen(true);
+                  }}
+                >
+                  <Plus className="size-4" />
+                  新建
+                </Button>
+              ) : undefined
             }
           />
 
           <Tabs
             value={view}
             onValueChange={(next) => {
-              const target = next as 'list' | 'inbox';
+              const target = next as AutomationsView;
               if (target === view) return;
               void (async () => {
                 if (!(await confirmDiscardIfDirty())) return;
                 setView(target);
+                setPage(1);
+                if (target === 'space') {
+                  if (automationId) void navigate('/automation');
+                } else {
+                  setSelectedSpaceItem(null);
+                }
               })();
             }}
           >
             <TabsList variant="line">
-              <TabsTrigger value="list">任务列表</TabsTrigger>
+              <TabsTrigger value="personal">个人任务</TabsTrigger>
+              <TabsTrigger value="space">协作群任务</TabsTrigger>
               <TabsTrigger value="inbox">
                 运行收件箱
                 {attentionCount > 0 && (
@@ -218,7 +250,7 @@ export function AutomationsPage() {
 
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-4 px-4 py-4 md:px-8 md:py-5">
-            {view === 'list' ? (
+            {isListView ? (
               <>
                 <PageFilters>
                   <SegmentedControl<StateFilter>
@@ -255,7 +287,7 @@ export function AutomationsPage() {
                   <SearchInput
                     value={keyword}
                     onChange={setKeyword}
-                    placeholder="搜索自动任务"
+                    placeholder={view === 'space' ? '搜索协作群自动任务' : '搜索自动任务'}
                     className="min-w-[200px] flex-1"
                   />
                 </PageFilters>
@@ -268,12 +300,24 @@ export function AutomationsPage() {
                   </div>
                 ) : (listQuery.data?.items.length ?? 0) === 0 ? (
                   <EmptyState
-                    icon={<Clock className="size-6" />}
-                    title={hasFilters ? '没有匹配的自动任务' : '还没有自动任务'}
+                    icon={
+                      view === 'space' ? <Users className="size-6" /> : <Clock className="size-6" />
+                    }
+                    title={
+                      hasFilters
+                        ? view === 'space'
+                          ? '没有匹配的协作群自动任务'
+                          : '没有匹配的自动任务'
+                        : view === 'space'
+                          ? '还没有协作群自动任务'
+                          : '还没有自动任务'
+                    }
                     description={
                       hasFilters
                         ? '可调整状态、触发方式或搜索关键词重试。'
-                        : '创建定时或 Webhook 触发任务，让 AI员工自动按计划完成工作。'
+                        : view === 'space'
+                          ? '在协作群的「自动任务」面板中创建后，可在此统一查看与管理。'
+                          : '创建定时或 Webhook 触发任务，让 AI员工自动按计划完成工作。'
                     }
                     action={
                       hasFilters ? (
@@ -288,6 +332,14 @@ export function AutomationsPage() {
                           }}
                         >
                           重置筛选
+                        </Button>
+                      ) : view === 'space' ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={() => void navigate('/chat')}
+                        >
+                          前往对话协作
                         </Button>
                       ) : (
                         <Button
@@ -307,78 +359,128 @@ export function AutomationsPage() {
                   <>
                     <div className="flex flex-col gap-1">
                       {listQuery.data!.items.map((item) => {
-                        const selected = item.id === automationId;
+                        const isSpaceRow = view === 'space' || item.scope === 'space';
+                        const selected = isSpaceRow
+                          ? selectedSpaceItem?.id === item.id
+                          : item.id === automationId;
                         const stateMeta = AUTOMATION_STATE_META[item.state];
+
+                        const handleSelectRow = () => {
+                          if (isSpaceRow && item.space_id) {
+                            setSelectedSpaceItem({
+                              id: item.id,
+                              spaceId: item.space_id,
+                              title: item.name,
+                              item,
+                            });
+                            return;
+                          }
+                          void selectAutomation(item.id);
+                        };
+
                         return (
-                          <button
+                          <div
                             key={item.id}
-                            type="button"
-                            onClick={() => void selectAutomation(item.id)}
-                            aria-current={selected ? 'true' : undefined}
                             className={cn(
-                              'flex w-full cursor-pointer items-center justify-between gap-4 rounded-lg px-4 py-3.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                              'flex w-full items-center gap-2 rounded-lg transition-colors',
                               selected
                                 ? 'bg-[var(--nw-nav-active-bg)]'
                                 : 'hover:bg-[var(--nw-surface-muted)]',
                             )}
                           >
-                            <div className="flex min-w-0 flex-1 items-start gap-3">
-                              <div className="mt-0.5">
-                                <AutomationRowIcon item={item} />
-                              </div>
-                              <div className="flex min-w-0 flex-1 flex-col gap-1">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="truncate text-sm font-medium text-foreground">
-                                    {item.name}
-                                  </span>
-                                  {item.waiting_approval_count > 0 && (
-                                    <Badge
-                                      variant="outline"
-                                      className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
-                                    >
-                                      待审批 {item.waiting_approval_count}
-                                    </Badge>
-                                  )}
-                                  {item.pause_reason === 'consecutive_failures' && (
-                                    <Badge
-                                      variant="outline"
-                                      className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] text-[var(--nw-error)]"
-                                    >
-                                      连续失败暂停
-                                    </Badge>
-                                  )}
-                                  {item.pause_reason === 'agent_deleted' && (
-                                    <Badge
-                                      variant="outline"
-                                      className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
-                                    >
-                                      AI员工已删除
-                                    </Badge>
-                                  )}
-                                  {item.unread_count > 0 && item.waiting_approval_count === 0 && (
-                                    <span
-                                      className="size-2 shrink-0 rounded-full bg-primary"
-                                      title={`${item.unread_count} 条未读运行记录`}
-                                    />
-                                  )}
-                                </div>
-                                <span className="truncate text-xs text-muted-foreground">
-                                  {formatItemSummary(item)}
-                                </span>
-                              </div>
-                            </div>
-
-                            <span
-                              className={cn(
-                                'shrink-0 text-xs font-medium',
-                                item.pause_reason === 'consecutive_failures'
-                                  ? 'text-[var(--nw-error)]'
-                                  : stateMeta.textClass,
-                              )}
+                            <button
+                              type="button"
+                              onClick={handleSelectRow}
+                              aria-current={selected ? 'true' : undefined}
+                              className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-4 rounded-lg px-4 py-3.5 text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                             >
-                              {stateMeta.label}
-                            </span>
-                          </button>
+                              <div className="flex min-w-0 flex-1 items-start gap-3">
+                                <div className="mt-0.5">
+                                  <AutomationRowIcon item={item} />
+                                </div>
+                                <div className="flex min-w-0 flex-1 flex-col gap-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="truncate text-sm font-medium text-foreground">
+                                      {item.name}
+                                    </span>
+                                    {isSpaceRow && item.space_title && (
+                                      <Badge
+                                        variant="outline"
+                                        className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+                                      >
+                                        {item.space_title}
+                                      </Badge>
+                                    )}
+                                    {item.active_run_id && (
+                                      <Badge
+                                        variant="outline"
+                                        className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]"
+                                      >
+                                        运行中
+                                      </Badge>
+                                    )}
+                                    {item.waiting_approval_count > 0 && (
+                                      <Badge
+                                        variant="outline"
+                                        className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
+                                      >
+                                        待审批 {item.waiting_approval_count}
+                                      </Badge>
+                                    )}
+                                    {item.pause_reason === 'consecutive_failures' && (
+                                      <Badge
+                                        variant="outline"
+                                        className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] text-[var(--nw-error)]"
+                                      >
+                                        连续失败暂停
+                                      </Badge>
+                                    )}
+                                    {item.pause_reason === 'agent_deleted' && (
+                                      <Badge
+                                        variant="outline"
+                                        className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
+                                      >
+                                        AI员工已删除
+                                      </Badge>
+                                    )}
+                                    {item.unread_count > 0 && item.waiting_approval_count === 0 && (
+                                      <span
+                                        className="size-2 shrink-0 rounded-full bg-primary"
+                                        title={`${item.unread_count} 条未读运行记录`}
+                                      />
+                                    )}
+                                  </div>
+                                  <span className="truncate text-xs text-muted-foreground">
+                                    {formatItemSummary(item)}
+                                  </span>
+                                </div>
+                              </div>
+
+                              <span
+                                className={cn(
+                                  'shrink-0 text-xs font-medium',
+                                  item.pause_reason === 'consecutive_failures'
+                                    ? 'text-[var(--nw-error)]'
+                                    : stateMeta.textClass,
+                                )}
+                              >
+                                {stateMeta.label}
+                              </span>
+                            </button>
+
+                            {isSpaceRow && item.space_id && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="xs"
+                                onClick={() => void navigate(`/chat/spaces/${item.space_id}`)}
+                                className="mr-3 shrink-0 gap-1 text-muted-foreground hover:text-[var(--nw-type-accent)]"
+                              >
+                                进入协作群
+                                <ExternalLink className="size-3" />
+                              </Button>
+                            )}
+                          </div>
                         );
                       })}
                     </div>
@@ -404,22 +506,37 @@ export function AutomationsPage() {
         </div>
       </div>
 
-      {isLaptopUp && automationId && view === 'list' && (
+      {isLaptopUp && hasActiveDetail && (
         <aside className="h-full min-h-0 w-[500px] shrink-0 overflow-hidden border-l border-border bg-background xl:w-[540px]">
-          <AutomationDetailPanel
-            key={automationId}
-            automationId={automationId}
-            onClose={() => void closeDetail()}
-            onDeleted={() => void navigate('/automation', { replace: true })}
-            onWebhookSecret={setSecretPayload}
-            onDirtyChange={setDetailDirty}
-          />
+          {showSpaceDetail && selectedSpaceItem ? (
+            <SpaceAutomationDetailTab
+              key={selectedSpaceItem.id}
+              spaceId={selectedSpaceItem.spaceId}
+              automationId={selectedSpaceItem.id}
+              automation={selectedSpaceItem.item}
+              fallbackTitle={selectedSpaceItem.title}
+              onBack={() => setSelectedSpaceItem(null)}
+              onDeleted={() => setSelectedSpaceItem(null)}
+              onEnterSpace={(sid) => void navigate(`/chat/spaces/${sid}`)}
+            />
+          ) : (
+            automationId && (
+              <AutomationDetailPanel
+                key={automationId}
+                automationId={automationId}
+                onClose={() => void closeDetail()}
+                onDeleted={() => void navigate('/automation', { replace: true })}
+                onWebhookSecret={setSecretPayload}
+                onDirtyChange={setDetailDirty}
+              />
+            )
+          )}
         </aside>
       )}
 
       {!isLaptopUp && (
         <Sheet
-          open={Boolean(automationId)}
+          open={hasActiveDetail}
           onOpenChange={(open) => {
             if (!open) void closeDetail();
           }}
@@ -431,15 +548,28 @@ export function AutomationsPage() {
           >
             <SheetTitle className="sr-only">自动任务详情</SheetTitle>
             <SheetDescription className="sr-only">编辑自动任务规则与查看运行记录</SheetDescription>
-            {automationId && (
-              <AutomationDetailPanel
-                key={automationId}
-                automationId={automationId}
-                onClose={() => void closeDetail()}
-                onDeleted={() => void navigate('/automation', { replace: true })}
-                onWebhookSecret={setSecretPayload}
-                onDirtyChange={setDetailDirty}
+            {showSpaceDetail && selectedSpaceItem ? (
+              <SpaceAutomationDetailTab
+                key={selectedSpaceItem.id}
+                spaceId={selectedSpaceItem.spaceId}
+                automationId={selectedSpaceItem.id}
+                automation={selectedSpaceItem.item}
+                fallbackTitle={selectedSpaceItem.title}
+                onBack={() => setSelectedSpaceItem(null)}
+                onDeleted={() => setSelectedSpaceItem(null)}
+                onEnterSpace={(sid) => void navigate(`/chat/spaces/${sid}`)}
               />
+            ) : (
+              automationId && (
+                <AutomationDetailPanel
+                  key={automationId}
+                  automationId={automationId}
+                  onClose={() => void closeDetail()}
+                  onDeleted={() => void navigate('/automation', { replace: true })}
+                  onWebhookSecret={setSecretPayload}
+                  onDirtyChange={setDetailDirty}
+                />
+              )
             )}
           </SheetContent>
         </Sheet>
@@ -450,7 +580,8 @@ export function AutomationsPage() {
         sessionKey={createKey}
         onOpenChange={setCreateOpen}
         onCreated={(created) => {
-          setView('list');
+          setSelectedSpaceItem(null);
+          setView('personal');
           void navigate(`/automation/${created.id}`);
           if (created.webhook_secret && created.webhook) {
             setSecretPayload({

@@ -24,8 +24,11 @@ export type WebhookAuthMode = components['schemas']['WebhookAuthMode'];
 export type WebhookSecretRotateResult = components['schemas']['WebhookSecretRotateOut'];
 
 export type InboxFilter = 'all' | 'unread' | 'waiting_approval' | 'failed';
+export type AutomationScope = 'personal' | 'space' | 'all';
 
 export interface AutomationListParams {
+  scope?: AutomationScope;
+  space_id?: string;
   state?: AutomationState;
   trigger_type?: AutomationTriggerType;
   q?: string;
@@ -52,6 +55,8 @@ export const automationApi = {
   list: (params: AutomationListParams = {}) =>
     request<Page<Automation>>(
       `/automations${buildQuery({
+        scope: params.scope,
+        space_id: params.space_id,
         state: params.state,
         trigger_type: params.trigger_type,
         q: params.q?.trim() || undefined,
