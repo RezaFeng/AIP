@@ -16,58 +16,29 @@ import type { components } from './schema.generated';
 import { parseSseStream } from './sse';
 
 export type Space = components['schemas']['SpaceOut'];
-/** 兼容未迁至 y-point fdbca818 Collab Space v2 契约的既有群聊前端类型（后续迁移时清理）。 */
-export type SpaceCredentialMode = 'trigger_user' | 'shared_delegated';
-export type SpaceVisibility = 'space_public' | 'private_to_trigger';
-export type SpaceCreateInput = Omit<
-  components['schemas']['SpaceCreateIn'],
-  'auto_respond_mode' | 'router_prompt'
-> &
-  Partial<Pick<components['schemas']['SpaceCreateIn'], 'auto_respond_mode' | 'router_prompt'>> & {
-    agents?: SpaceAgentAttachInput[];
-  };
+export type SpaceCreateInput = components['schemas']['SpaceCreateIn'];
 export type SpaceUpdateInput = components['schemas']['SpaceUpdateIn'];
 export type SpaceRole = components['schemas']['SpaceMemberRole'];
 export type SpaceAccessTier = components['schemas']['SpaceAgentAccessTier'];
 export type SpaceApprovalPolicy = components['schemas']['SpaceApprovalPolicy'];
+export type SpaceAutoRespondMode = components['schemas']['SpaceAutoRespondMode'];
 export type SpaceAutomationManagePolicy = components['schemas']['SpaceAutomationManagePolicy'];
 export type SpaceFileSourceType = components['schemas']['SpaceFileSource'];
 export type SpaceMember = components['schemas']['SpaceMemberOut'];
 export type SpaceMemberAddInput = components['schemas']['SpaceMemberAddIn'];
-export type SpaceAgent = Omit<components['schemas']['SpaceAgentOut'], 'agent_id'> & {
-  agent_id: number;
-  is_space_leader?: boolean;
-  credential_mode?: SpaceCredentialMode;
-  primary_thread_id?: string | null;
-};
-export type SpaceAgentAttachInput = components['schemas']['SpaceAgentAttachIn'] & {
-  credential_mode?: SpaceCredentialMode;
-};
-export type SpaceAgentUpdateInput = components['schemas']['SpaceAgentUpdateIn'] & {
-  credential_mode?: SpaceCredentialMode | null;
-};
+export type SpaceAgent = components['schemas']['SpaceAgentOut'];
+export type SpaceAgentAttachInput = components['schemas']['SpaceAgentAttachIn'];
+export type SpaceAgentUpdateInput = components['schemas']['SpaceAgentUpdateIn'];
 export type SpaceAgentThreadReset = components['schemas']['SpaceAgentThreadResetOut'];
+export type SpaceSession = components['schemas']['SpaceSessionOut'];
 export type SpaceMention = components['schemas']['SpaceMentionItemOut'];
-export type SpaceMessage = components['schemas']['SpaceMessageOut'] & {
-  visibility?: SpaceVisibility;
-  visible_to_user_id?: number | null;
-};
-export type SpaceMessageCreateInput = Omit<
-  components['schemas']['SpaceMessageCreateIn'],
-  'mention_space_assistant'
-> & {
-  mention_space_assistant?: boolean;
-};
+export type SpaceMessage = components['schemas']['SpaceMessageOut'];
+export type SpaceMessageCreateInput = components['schemas']['SpaceMessageCreateIn'];
 export type SpaceMessageCreateResult = components['schemas']['SpaceMessageCreateOut'];
 export type SpaceMessagesPage = components['schemas']['SpaceMessagesPageOut'];
-export type SpaceRunSummary = components['schemas']['SpaceRunSummaryOut'] & {
-  is_space_leader?: boolean;
-  visibility?: SpaceVisibility;
-};
-export type SpaceFile = components['schemas']['SpaceFileOut'] & {
-  visibility?: SpaceVisibility;
-  visible_to_user_id?: number | null;
-};
+export type SpaceRunSummary = components['schemas']['SpaceRunSummaryOut'];
+export type SpaceQueuedRunUpdateInput = components['schemas']['SpaceQueuedRunUpdateIn'];
+export type SpaceFile = components['schemas']['SpaceFileOut'];
 export type UserDirectoryItem = components['schemas']['UserDirectoryItemOut'];
 
 export type SpaceAutomation = Automation;
@@ -84,13 +55,14 @@ export type SpaceStandingGrantTool = AutomationStandingGrantTool;
 export type SpaceStreamEventType =
   | 'message.created'
   | 'message.withdrawn'
-  | 'message.published'
   | 'run.snapshot'
   | 'run.state'
   | 'run.interrupt'
   | 'file.updated'
   | 'automation.dispatch'
-  | 'member.updated';
+  | 'member.updated'
+  | 'session.updated'
+  | 'space.deleted';
 
 export interface SpaceRunsParams {
   activeOnly?: boolean;
@@ -110,13 +82,14 @@ const STOP_STREAM_STATUSES = new Set([401, 403, 404, 405, 501]);
 const KNOWN_STREAM_EVENTS = new Set<string>([
   'message.created',
   'message.withdrawn',
-  'message.published',
   'run.snapshot',
   'run.state',
   'run.interrupt',
   'file.updated',
   'automation.dispatch',
   'member.updated',
+  'session.updated',
+  'space.deleted',
 ]);
 
 function isNotImplemented(error: unknown): error is ApiError {
@@ -203,12 +176,13 @@ export const spaceApi = {
 
   messages: (
     spaceId: string,
-    params?: { before_seq?: number; after_seq?: number; limit?: number },
+    params?: { before_seq?: number; after_seq?: number; around_seq?: number; limit?: number },
     signal?: AbortSignal,
   ) => {
-    const query = new URLSearchParams({ limit: String(params?.limit ?? 100) });
+    const query = new URLSearchParams({ limit: String(params?.limit ?? 50) });
     if (params?.before_seq !== undefined) query.set('before_seq', String(params.before_seq));
     if (params?.after_seq !== undefined) query.set('after_seq', String(params.after_seq));
+    if (params?.around_seq !== undefined) query.set('around_seq', String(params.around_seq));
     return readOrEmpty(
       () => request<SpaceMessagesPage>(`${spacePath(spaceId)}/messages?${query}`, { signal }),
       { items: [], has_more: false, next_cursor: null },
@@ -232,13 +206,21 @@ export const spaceApi = {
       ),
     ),
 
-  publishMessage: (spaceId: string, messageId: string, includeFiles = true) =>
-    writeOrNotify(() =>
-      request<SpaceMessage>(
-        `${spacePath(spaceId)}/messages/${encodeURIComponent(messageId)}/publish`,
-        { method: 'POST', json: { include_files: includeFiles } },
-      ),
-    ),
+  sessions: (
+    spaceId: string,
+    params?: { agentId?: number; includeArchived?: boolean; limit?: number },
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams({
+      include_archived: String(params?.includeArchived ?? false),
+      limit: String(params?.limit ?? 100),
+    });
+    if (params?.agentId !== undefined) query.set('agent_id', String(params.agentId));
+    return readOrEmpty(
+      () => request<SpaceSession[]>(`${spacePath(spaceId)}/sessions?${query}`, { signal }),
+      [],
+    );
+  },
 
   runs: (spaceId: string, params: SpaceRunsParams | boolean = {}, signal?: AbortSignal) => {
     const opts: SpaceRunsParams = typeof params === 'boolean' ? { activeOnly: params } : params;
@@ -252,6 +234,22 @@ export const spaceApi = {
       [],
     );
   },
+
+  updateQueuedRun: (
+    spaceId: string,
+    run: Pick<SpaceRunSummary, 'run_id' | 'version'>,
+    inputText: string,
+  ) =>
+    writeOrNotify(() =>
+      request<SpaceRunSummary>(
+        `${spacePath(spaceId)}/runs/${encodeURIComponent(run.run_id)}/update-queued`,
+        {
+          method: 'POST',
+          headers: { 'If-Match': `"${run.version}"` },
+          json: { input_text: inputText } satisfies SpaceQueuedRunUpdateInput,
+        },
+      ),
+    ),
 
   files: (spaceId: string, signal?: AbortSignal) =>
     readOrEmpty(() => request<SpaceFile[]>(`${spacePath(spaceId)}/files`, { signal }), []),
@@ -278,13 +276,6 @@ export const spaceApi = {
   deleteFile: (spaceId: string, fileId: string) =>
     writeOrNotify(() =>
       request<void>(`${spacePath(spaceId)}/files/${encodeURIComponent(fileId)}/delete`, {
-        method: 'POST',
-      }),
-    ),
-
-  publishFile: (spaceId: string, fileId: string) =>
-    writeOrNotify(() =>
-      request<SpaceFile>(`${spacePath(spaceId)}/files/${encodeURIComponent(fileId)}/publish`, {
         method: 'POST',
       }),
     ),

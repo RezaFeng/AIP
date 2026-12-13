@@ -6,12 +6,12 @@ import {
   CheckCircle2,
   ChevronRight,
   CircleAlert,
-  Globe,
   LoaderCircle,
-  Lock,
+  MessageSquare,
   Reply,
   RotateCcw,
   ShieldAlert,
+  Sparkles,
   Timer,
   Undo2,
 } from 'lucide-react';
@@ -24,6 +24,7 @@ import type {
   SpaceMessage,
   SpaceRole,
   SpaceRunSummary,
+  SpaceSession,
 } from '@/api/spaces';
 import { CopyActionButton } from '@/components/CopyActionButton';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -73,16 +74,18 @@ export interface SpaceAutomationDispatchPayload {
 
 export interface SpaceMessageActions {
   currentUserId?: number;
+  highlightedSeq?: number | null;
   filesByArtifactId: Map<string, SpaceFile>;
   membersByUserId: Map<number, SpaceMember>;
   messagesBySeq: Map<number, SpaceMessage>;
+  sessionsById: Map<string, SpaceSession>;
   runsById: Map<string, SpaceRunSummary>;
   automationsById: Map<string, SpaceAutomation>;
   onOpenTask: (runId: string, title: string, tone: SubagentTone) => void;
   onOpenAutomation: (automationId: string, title: string, tone: SubagentTone) => void;
   onLocateMessage: (seq: number) => void;
   onQuoteFollowUp: (msg: SpaceMessage) => void;
-  onPublishMessage: (messageId: string) => Promise<void>;
+  onContinueTopic: (sessionId: string, msg?: SpaceMessage) => void;
   onWithdrawMessage: (messageId: string) => Promise<void>;
   onApproveAutomation: (
     runId: string,
@@ -93,20 +96,105 @@ export interface SpaceMessageActions {
 }
 
 export const SpaceMessageActionsContext = createContext<SpaceMessageActions>({
+  highlightedSeq: null,
   filesByArtifactId: new Map(),
   membersByUserId: new Map(),
   messagesBySeq: new Map(),
+  sessionsById: new Map(),
   runsById: new Map(),
   automationsById: new Map(),
   onOpenTask: () => undefined,
   onOpenAutomation: () => undefined,
   onLocateMessage: () => undefined,
   onQuoteFollowUp: () => undefined,
-  onPublishMessage: async () => undefined,
+  onContinueTopic: () => undefined,
   onWithdrawMessage: async () => undefined,
   onApproveAutomation: async () => undefined,
   onRetryAutomation: async () => undefined,
 });
+
+function resolveTopicMeta(msg: SpaceMessage, actions: SpaceMessageActions) {
+  const rawPayload = msg.payload as Record<string, unknown> | null | undefined;
+  const sessionId =
+    msg.session_id ||
+    (typeof rawPayload?.session_id === 'string' ? rawPayload.session_id : undefined);
+  const session = sessionId ? actions.sessionsById.get(sessionId) : undefined;
+  const replied =
+    msg.reply_to_seq !== null && msg.reply_to_seq !== undefined
+      ? actions.messagesBySeq.get(msg.reply_to_seq)
+      : undefined;
+  const repliedPayload = replied?.payload as Record<string, unknown> | null | undefined;
+  const payloadTitle =
+    typeof rawPayload?.topic_title === 'string' ? rawPayload.topic_title.trim() : '';
+  const repliedTitle =
+    typeof repliedPayload?.topic_title === 'string' ? repliedPayload.topic_title.trim() : '';
+  const topicTitle = session?.title || payloadTitle || repliedTitle || '';
+  const autoSensed =
+    rawPayload?.auto_sensed === true ||
+    (msg.sender_type === 'agent' && repliedPayload?.auto_sensed === true);
+  return {
+    sessionId,
+    session,
+    topicTitle,
+    autoSensed,
+    canContinue: Boolean(sessionId && !session?.archived),
+    replied,
+  };
+}
+
+function TopicAndSenseBadges({
+  msg,
+  actions,
+}: {
+  msg: SpaceMessage;
+  actions: SpaceMessageActions;
+}) {
+  const { sessionId, session, topicTitle, autoSensed, canContinue } = resolveTopicMeta(
+    msg,
+    actions,
+  );
+  if (!sessionId && !topicTitle && !autoSensed) return null;
+
+  return (
+    <>
+      {autoSensed && (
+        <Badge
+          variant="outline"
+          data-auto-sensed="true"
+          className="h-5 gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[11px] font-medium text-[var(--nw-type-accent)]"
+        >
+          <Sparkles className="size-3" />
+          智能感知
+        </Badge>
+      )}
+      {(sessionId || topicTitle) &&
+        (canContinue && sessionId ? (
+          <button
+            type="button"
+            data-topic-session={sessionId}
+            title="点击快捷续接该话题"
+            onClick={() => actions.onContinueTopic(sessionId, msg)}
+            className="inline-flex h-5 max-w-44 cursor-pointer items-center gap-1 rounded-full border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/70 px-2 text-[11px] font-medium text-[var(--nw-type-accent)] transition-colors hover:bg-[var(--nw-primary-subtle)]"
+          >
+            <MessageSquare className="size-3 shrink-0" />
+            <span className="truncate">{topicTitle || '话题'}</span>
+          </button>
+        ) : (
+          <Badge
+            variant="outline"
+            data-topic-session={sessionId ?? undefined}
+            className="h-5 max-w-44 gap-1 border-border bg-muted px-2 text-[11px] font-normal text-muted-foreground"
+          >
+            <MessageSquare className="size-3 shrink-0" />
+            <span className="truncate">
+              {topicTitle || '话题'}
+              {session?.archived ? ' · 已归档' : ''}
+            </span>
+          </Badge>
+        ))}
+    </>
+  );
+}
 
 function resolveFileRefs(
   artifactIds: string[] | undefined,
@@ -140,10 +228,9 @@ export const SpaceUserMessage = memo(function SpaceUserMessage() {
   }
 
   const attachments = resolveFileRefs(msg.artifact_ids, actions.filesByArtifactId);
-  const replied =
-    msg.reply_to_seq !== null && msg.reply_to_seq !== undefined
-      ? actions.messagesBySeq.get(msg.reply_to_seq)
-      : undefined;
+  const { replied } = resolveTopicMeta(msg, actions);
+  const hasReplySeq = msg.reply_to_seq !== null && msg.reply_to_seq !== undefined;
+  const isHighlighted = actions.highlightedSeq === msg.seq;
   const fallbackMentions = (msg.mentions ?? []).filter(
     (m) => m.name.trim() && !msg.content.includes(`@${m.name}`),
   );
@@ -151,22 +238,28 @@ export const SpaceUserMessage = memo(function SpaceUserMessage() {
   return (
     <MessagePrimitive.Root
       data-space-seq={msg.seq}
-      className="group flex scroll-mt-6 flex-col items-end gap-1.5"
+      data-highlighted={isHighlighted ? 'true' : undefined}
+      className={cn(
+        'group flex scroll-mt-6 flex-col items-end gap-1.5 transition-colors',
+        isHighlighted &&
+          '-m-2 rounded-xl bg-[var(--nw-primary-subtle)]/55 p-2 ring-2 ring-primary/50',
+      )}
     >
       <div className="flex max-w-[85%] flex-wrap items-center justify-end gap-1.5">
-        {replied && (
+        <TopicAndSenseBadges msg={msg} actions={actions} />
+        {hasReplySeq && (
           <button
             type="button"
-            onClick={() => actions.onLocateMessage(replied.seq)}
+            onClick={() => actions.onLocateMessage(msg.reply_to_seq!)}
             className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
           >
             <Reply className="size-3" />
-            回复 {replied.sender_name}
+            {replied ? `回复 ${replied.sender_name}` : `引用消息 #${msg.reply_to_seq}`}
           </button>
         )}
         {fallbackMentions.map((item) => (
           <Badge
-            key={`${item.type}-${item.id}`}
+            key={`${item.type}-${item.id ?? item.name}`}
             variant="outline"
             className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
           >
@@ -263,15 +356,18 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
       );
     }
     const isThreadReset = rawPayload?.kind === 'agent_thread_reset';
-    const isPrivateReceipt = rawPayload?.kind === 'private_result_receipt';
     return (
-      <MessagePrimitive.Root data-space-seq={msg.seq} className="flex scroll-mt-6 justify-center">
+      <MessagePrimitive.Root
+        data-space-seq={msg.seq}
+        data-highlighted={actions.highlightedSeq === msg.seq ? 'true' : undefined}
+        className={cn(
+          'flex scroll-mt-6 justify-center transition-colors',
+          actions.highlightedSeq === msg.seq &&
+            'rounded-xl bg-[var(--nw-primary-subtle)]/55 py-1.5 ring-2 ring-primary/50',
+        )}
+      >
         <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/70 px-3 py-1 text-xs text-muted-foreground">
-          {isThreadReset ? (
-            <RotateCcw className="size-3 shrink-0 text-primary" />
-          ) : isPrivateReceipt ? (
-            <Lock className="size-3 shrink-0 text-[var(--nw-private)]" />
-          ) : null}
+          {isThreadReset && <RotateCcw className="size-3 shrink-0 text-primary" />}
           <span>{msg.content}</span>
         </span>
       </MessagePrimitive.Root>
@@ -279,8 +375,16 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
   }
 
   if (msg.sender_type === 'automation' && rawPayload?.kind === 'automation_dispatch') {
+    const isHighlighted = actions.highlightedSeq === msg.seq;
     return (
-      <MessagePrimitive.Root data-space-seq={msg.seq} className="scroll-mt-6">
+      <MessagePrimitive.Root
+        data-space-seq={msg.seq}
+        data-highlighted={isHighlighted ? 'true' : undefined}
+        className={cn(
+          'scroll-mt-6 transition-colors',
+          isHighlighted && 'rounded-xl ring-2 ring-primary/60',
+        )}
+      >
         <AutomationBroadcastCard
           msg={msg}
           payload={rawPayload as unknown as SpaceAutomationDispatchPayload}
@@ -292,80 +396,23 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
 
   const files = resolveFileRefs(msg.artifact_ids, actions.filesByArtifactId);
 
-  if (msg.visibility === 'private_to_trigger') {
-    const canPublish =
-      actions.currentUserId !== undefined && msg.visible_to_user_id === actions.currentUserId;
-    const privateRun = msg.run_id ? actions.runsById.get(msg.run_id) : undefined;
-    const privateTitle = privateRun
-      ? deriveRunTitle(privateRun, actions.messagesBySeq)
-      : msg.sender_name;
-    const privateTone: SubagentTone = privateRun
-      ? subagentStateTone(privateRun.state, privateRun.interrupt_kind)
-      : 'success';
-    return (
-      <MessagePrimitive.Root data-space-seq={msg.seq} className="scroll-mt-6">
-        <div className="flex flex-col gap-2 rounded-xl border border-[var(--nw-private-border)] bg-[var(--nw-private-bg)] px-3.5 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--nw-private)]">
-              <Lock className="size-3.5 shrink-0" />
-              <span>{msg.sender_name} · 敏感隔离，仅你可见</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <time className="text-xs text-[var(--nw-text-tertiary)]">
-                {formatTime(msg.created_at)}
-              </time>
-              {msg.run_id && (
-                <button
-                  type="button"
-                  onClick={() => actions.onOpenTask(msg.run_id!, privateTitle, privateTone)}
-                  className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
-                >
-                  查看对话
-                  <ArrowUpRight className="size-3.5" />
-                </button>
-              )}
-              {canPublish && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  onClick={() => void actions.onPublishMessage(msg.id)}
-                  className="h-6 gap-1 rounded-full border-[var(--nw-private-border)] bg-background text-[var(--nw-private)] hover:text-[var(--nw-private)]"
-                >
-                  <Globe className="size-3" />
-                  公开到全群
-                </Button>
-              )}
-            </div>
-          </div>
-
-          {msg.content && (
-            <div className="min-w-0 text-sm text-foreground">
-              <MessagePrimitive.Parts>
-                {({ part }) => (part.type === 'text' ? <ChatMarkdownText /> : null)}
-              </MessagePrimitive.Parts>
-            </div>
-          )}
-
-          {files.length > 0 && <FileChips files={files} />}
-        </div>
-      </MessagePrimitive.Root>
-    );
-  }
-
   if (msg.sender_type === 'user') {
     const member =
       msg.sender_user_id !== null && msg.sender_user_id !== undefined
         ? actions.membersByUserId.get(msg.sender_user_id)
         : undefined;
-    const replied =
-      msg.reply_to_seq !== null && msg.reply_to_seq !== undefined
-        ? actions.messagesBySeq.get(msg.reply_to_seq)
-        : undefined;
+    const { replied } = resolveTopicMeta(msg, actions);
+    const hasReplySeq = msg.reply_to_seq !== null && msg.reply_to_seq !== undefined;
+    const isHighlighted = actions.highlightedSeq === msg.seq;
     return (
       <MessagePrimitive.Root
         data-space-seq={msg.seq}
-        className="group flex scroll-mt-6 flex-col items-start gap-1.5"
+        data-highlighted={isHighlighted ? 'true' : undefined}
+        className={cn(
+          'group flex scroll-mt-6 flex-col items-start gap-1.5 transition-colors',
+          isHighlighted &&
+            '-m-2 rounded-xl bg-[var(--nw-primary-subtle)]/55 p-2 ring-2 ring-primary/50',
+        )}
       >
         <div className="flex flex-wrap items-center gap-2">
           <Avatar size="sm">
@@ -379,14 +426,15 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
               {ROLE_LABELS[member.role]}
             </Badge>
           )}
-          {replied && (
+          <TopicAndSenseBadges msg={msg} actions={actions} />
+          {hasReplySeq && (
             <button
               type="button"
-              onClick={() => actions.onLocateMessage(replied.seq)}
+              onClick={() => actions.onLocateMessage(msg.reply_to_seq!)}
               className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
             >
               <Reply className="size-3" />
-              回复 {replied.sender_name}
+              {replied ? `回复 ${replied.sender_name}` : `引用消息 #${msg.reply_to_seq}`}
             </button>
           )}
           <time className="text-xs text-[var(--nw-text-tertiary)]">
@@ -470,10 +518,17 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
   const hasProcess = processSteps(effectiveReply).length > 0 || effectiveReply.subagents.length > 0;
   const showThinking = isRunning && !hasProcess && !answerText && !needsApproval;
   const taskTitle = deriveRunTitle(run, actions.messagesBySeq);
+  const triggerSeq = run.trigger_message_seq;
   const triggerMsg =
-    run.trigger_message_seq !== null && run.trigger_message_seq !== undefined
-      ? actions.messagesBySeq.get(run.trigger_message_seq)
+    triggerSeq !== null && triggerSeq !== undefined
+      ? actions.messagesBySeq.get(triggerSeq)
       : undefined;
+  const liveSession = run.session_id ? actions.sessionsById.get(run.session_id) : undefined;
+  const triggerPayload = triggerMsg?.payload as Record<string, unknown> | null | undefined;
+  const isAutoSensed = triggerPayload?.auto_sensed === true;
+  const liveTopicTitle =
+    liveSession?.title ||
+    (typeof triggerPayload?.topic_title === 'string' ? triggerPayload.topic_title : '');
   const backendFailureMessage = run.failure_message?.trim() || undefined;
   const failure = backendFailureMessage
     ? {
@@ -501,27 +556,41 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
               : 'bg-[var(--nw-primary-subtle)] text-primary',
           )}
         >
-          <Bot className="size-3.5" />
+          {run.is_space_assistant ? (
+            <Sparkles className="size-3.5" />
+          ) : (
+            <Bot className="size-3.5" />
+          )}
         </span>
         <span className="text-sm font-semibold text-foreground">{run.agent_name}</span>
-        {triggerMsg && (
+        {isAutoSensed && (
+          <Badge
+            variant="outline"
+            data-auto-sensed="true"
+            className="h-5 gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[11px] font-medium text-[var(--nw-type-accent)]"
+          >
+            <Sparkles className="size-3" />
+            智能感知
+          </Badge>
+        )}
+        {liveTopicTitle && (
+          <Badge
+            variant="outline"
+            className="h-5 max-w-44 gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/70 px-2 text-[11px] font-normal text-[var(--nw-type-accent)]"
+          >
+            <MessageSquare className="size-3 shrink-0" />
+            <span className="truncate">{liveTopicTitle}</span>
+          </Badge>
+        )}
+        {triggerSeq !== null && triggerSeq !== undefined && (
           <button
             type="button"
-            onClick={() => actions.onLocateMessage(triggerMsg.seq)}
+            onClick={() => actions.onLocateMessage(triggerSeq)}
             className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] font-normal text-muted-foreground hover:text-foreground"
           >
             <Reply className="size-3" />
-            回复 {triggerMsg.sender_name}
+            {triggerMsg ? `回复 ${triggerMsg.sender_name}` : `定位消息 #${triggerSeq}`}
           </button>
-        )}
-        {run.visibility === 'private_to_trigger' && (
-          <Badge
-            variant="outline"
-            className="gap-1 border-[var(--nw-private-border)] bg-[var(--nw-private-bg)] font-normal text-[var(--nw-private)]"
-          >
-            <Lock className="size-3" />
-            仅你可见
-          </Badge>
         )}
         {needsApproval && (
           <Badge
@@ -604,10 +673,10 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({
   const needsApproval = Boolean(run && isHumanInterrupt(run.state, run.interrupt_kind));
   const runTone: SubagentTone = run ? subagentStateTone(run.state, run.interrupt_kind) : 'success';
   const taskTitle = run ? deriveRunTitle(run, actions.messagesBySeq) : msg.sender_name;
-  const replied =
-    msg.reply_to_seq !== null && msg.reply_to_seq !== undefined
-      ? actions.messagesBySeq.get(msg.reply_to_seq)
-      : undefined;
+  const { replied } = resolveTopicMeta(msg, actions);
+  const hasReplySeq = msg.reply_to_seq !== null && msg.reply_to_seq !== undefined;
+  const isHighlighted = actions.highlightedSeq === msg.seq;
+  const isAssistant = msg.sender_agent_id === null || msg.sender_agent_id === undefined;
 
   const cachedReply = useMemo<ChatReply | undefined>(() => {
     if (!cachedLive) return undefined;
@@ -624,7 +693,12 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({
   return (
     <MessagePrimitive.Root
       data-space-seq={msg.seq}
-      className="group flex scroll-mt-6 flex-col gap-2"
+      data-highlighted={isHighlighted ? 'true' : undefined}
+      className={cn(
+        'group flex scroll-mt-6 flex-col gap-2 transition-colors',
+        isHighlighted &&
+          '-m-2 rounded-xl bg-[var(--nw-primary-subtle)]/55 p-2 ring-2 ring-primary/50',
+      )}
     >
       <div className="flex flex-wrap items-center gap-2">
         <span
@@ -635,17 +709,18 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({
               : 'bg-[var(--nw-primary-subtle)] text-primary',
           )}
         >
-          <Bot className="size-3.5" />
+          {isAssistant ? <Sparkles className="size-3.5" /> : <Bot className="size-3.5" />}
         </span>
         <span className="text-sm font-semibold text-foreground">{msg.sender_name}</span>
-        {replied && (
+        <TopicAndSenseBadges msg={msg} actions={actions} />
+        {hasReplySeq && (
           <button
             type="button"
-            onClick={() => actions.onLocateMessage(replied.seq)}
+            onClick={() => actions.onLocateMessage(msg.reply_to_seq!)}
             className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] font-normal text-muted-foreground hover:text-foreground"
           >
             <Reply className="size-3" />
-            回复 {replied.sender_name}
+            {replied ? `回复 ${replied.sender_name}` : `引用消息 #${msg.reply_to_seq}`}
           </button>
         )}
         {needsApproval && run && (

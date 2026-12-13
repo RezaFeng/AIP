@@ -216,7 +216,7 @@ export function SpaceList() {
                                   data-space-unread={space.id}
                                   className="inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-[var(--nw-error)] px-1.5 text-[11px] leading-none font-semibold text-primary-foreground tabular-nums"
                                 >
-                                  {space.unread_count > 99 ? '99+' : space.unread_count}
+                                  {space.unread_count >= 100 ? '99+' : space.unread_count}
                                 </span>
                               )}
                             </div>

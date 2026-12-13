@@ -363,7 +363,10 @@ export function SpaceAutomationDetailTab({
                 },
                 {
                   label: '执行 AI员工',
-                  value: `${automation.agent_name || 'AI员工'} · 独立隔离工作区`,
+                  value:
+                    automation.agent_id == null
+                      ? `${automation.agent_name || '群助手'} · 内置群助手（无需个人凭据）`
+                      : `${automation.agent_name || 'AI员工'} · 独立隔离工作区`,
                 },
                 { label: '群内播报', value: '全状态播报至本群 · 交付物归入群文件' },
                 { label: '审批与防重叠', value: APPROVAL_POLICY_TEXT[automation.approval_policy] },

@@ -85,7 +85,7 @@ export function SideNav({ items, collapsed, onToggle, switchTo }: Props) {
                           data-nav-unread
                           className="ml-auto inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-[var(--nw-error)] px-1.5 text-[11px] leading-none font-semibold text-primary-foreground tabular-nums group-data-[collapsible=icon]:hidden"
                         >
-                          {totalSpaceUnread > 99 ? '99+' : totalSpaceUnread}
+                          {totalSpaceUnread >= 100 ? '99+' : totalSpaceUnread}
                         </span>
                       )}
                     </SidebarMenuButton>

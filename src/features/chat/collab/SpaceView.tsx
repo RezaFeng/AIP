@@ -4,7 +4,7 @@ import {
   useExternalStoreRuntime,
   type ThreadMessageLike,
 } from '@assistant-ui/react';
-import { FileText, Reply, Users, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, FileText, MessageSquarePlus, Reply, Users, X } from 'lucide-react';
 import {
   createContext,
   useCallback,
@@ -19,7 +19,14 @@ import { toast } from 'sonner';
 import type { Agent } from '@/api/agents';
 import { terminalStates, type FileRef } from '@/api/chat';
 import type { SkillSummary } from '@/api/extensions';
-import { spaceApi, type SpaceFile, type SpaceMessage, type SpaceRunSummary } from '@/api/spaces';
+import {
+  spaceApi,
+  type SpaceFile,
+  type SpaceMessage,
+  type SpaceRunSummary,
+  type SpaceSession,
+  type SpaceStreamEvent,
+} from '@/api/spaces';
 import { breakpoints } from '@/app/breakpoints';
 import { Thread, type ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
 import { EmptyState } from '@/components/EmptyState';
@@ -35,7 +42,13 @@ import { notifyGlobalMessage } from '@/utils/desktopNotify';
 import { ChatActionsContext, type ChatActions } from '../chatContext';
 import { ComposerStartControls } from '../Composer';
 import { downloadFile } from '../download';
-import { ComposerMentionInput, type MentionFile, type MentionMember } from '../MentionInput';
+import {
+  ComposerMentionInput,
+  parseMentionReferences,
+  type MentionFile,
+  type MentionMember,
+  type MentionSpaceAssistant,
+} from '../MentionInput';
 import { ModelPicker, type ModelOption } from '../ModelPicker';
 import { useChatSkills, useSessionModels } from '../queries';
 import { ScrollToBottom } from '../ScrollToBottom';
@@ -50,8 +63,8 @@ import {
   useSpaceCache,
   useSpaceFiles,
   useSpaceMembers,
-  useSpaceMessages,
   useSpaceRuns,
+  useSpaceSessions,
 } from './queries';
 import { SpaceAutomationDetailTab } from './SpaceAutomationDetailTab';
 import { automationStatusView, SpaceAutomationsPanel } from './SpaceAutomationsPanel';
@@ -75,11 +88,23 @@ import {
 } from './spaceLiveRuns';
 import { SpaceWorkspace, useSpaceWorkspaceTabs } from './SpaceWorkspace';
 import { useSpaceEvents } from './useSpaceEvents';
+import { useSpaceMessageWindow } from './useSpaceMessageWindow';
 
 export type SpaceTimelineEntry =
   { kind: 'message'; msg: SpaceMessage } | { kind: 'live_run'; run: SpaceRunSummary };
 
+export interface ContinuedSpaceSession {
+  sessionId: string;
+  title: string;
+  agentId: number | null;
+  agentName: string;
+  isSpaceAssistant: boolean;
+}
+
 interface SpaceComposerContextValue {
+  spaceAssistant: MentionSpaceAssistant | null;
+  mentionSpaceAssistant: boolean;
+  onMentionSpaceAssistantChange: (next: boolean) => void;
   employees: Agent[];
   members: MentionMember[];
   mentionedAgentIds: number[];
@@ -97,14 +122,21 @@ interface SpaceComposerContextValue {
   onToggleReferencedFile: (file: SpaceFile) => void;
   onRemoveReferencedFile: (fileId: string) => void;
   onClearReferencedFiles: () => void;
+  continuedSession: ContinuedSpaceSession | null;
+  onClearContinuedSession: () => void;
   replyTarget?: SpaceMessage;
   onClearReplyTarget: () => void;
   pendingQuoteText: string | null;
   onConsumeQuoteText: () => void;
+  hasNewerWindow: boolean;
+  onJumpToLatest: () => void;
   disabled?: boolean;
 }
 
 const SpaceComposerContext = createContext<SpaceComposerContextValue>({
+  spaceAssistant: null,
+  mentionSpaceAssistant: false,
+  onMentionSpaceAssistantChange: () => undefined,
   employees: [],
   members: [],
   mentionedAgentIds: [],
@@ -121,24 +153,70 @@ const SpaceComposerContext = createContext<SpaceComposerContextValue>({
   onToggleReferencedFile: () => undefined,
   onRemoveReferencedFile: () => undefined,
   onClearReferencedFiles: () => undefined,
+  continuedSession: null,
+  onClearContinuedSession: () => undefined,
   onClearReplyTarget: () => undefined,
   pendingQuoteText: null,
   onConsumeQuoteText: () => undefined,
+  hasNewerWindow: false,
+  onJumpToLatest: () => undefined,
   disabled: false,
 });
 
 function SpaceScrollToBottom() {
+  const { hasNewerWindow, onJumpToLatest } = useContext(SpaceComposerContext);
+  if (hasNewerWindow) {
+    return (
+      <div className="mb-2 flex justify-center">
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          onClick={onJumpToLatest}
+          className="h-7 gap-1 rounded-full border-[var(--nw-primary-border)] bg-card px-3 text-xs text-[var(--nw-type-accent)] shadow-sm hover:bg-[var(--nw-primary-subtle)]"
+        >
+          <ArrowDown className="size-3" />
+          回到最新消息
+        </Button>
+      </div>
+    );
+  }
   return <ScrollToBottom hasNew={false} />;
 }
 
 function SpaceComposerTop() {
-  const { referencedFiles, onRemoveReferencedFile, replyTarget, onClearReplyTarget } =
-    useContext(SpaceComposerContext);
+  const {
+    continuedSession,
+    onClearContinuedSession,
+    referencedFiles,
+    onRemoveReferencedFile,
+    replyTarget,
+    onClearReplyTarget,
+  } = useContext(SpaceComposerContext);
 
-  if (!replyTarget && referencedFiles.length === 0) return null;
+  if (!continuedSession && !replyTarget && referencedFiles.length === 0) return null;
 
   return (
     <div className="mb-2 flex flex-wrap items-center gap-1.5">
+      {continuedSession && (
+        <Badge
+          variant="outline"
+          className="gap-1.5 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+        >
+          <MessageSquarePlus className="size-3 shrink-0" />
+          <span className="max-w-64 truncate">
+            续接话题 · {continuedSession.agentName}：{continuedSession.title}
+          </span>
+          <button
+            type="button"
+            aria-label="取消续接话题"
+            onClick={onClearContinuedSession}
+            className="cursor-pointer opacity-75 hover:opacity-100"
+          >
+            <X className="size-3" />
+          </button>
+        </Badge>
+      )}
       {replyTarget && (
         <Badge
           variant="outline"
@@ -189,6 +267,9 @@ function SpaceComposerInput({
 }) {
   const aui = useAui();
   const {
+    spaceAssistant,
+    mentionSpaceAssistant,
+    onMentionSpaceAssistantChange,
     employees,
     members,
     mentionedAgentIds,
@@ -227,12 +308,21 @@ function SpaceComposerInput({
 
   useEffect(() => {
     if (!pendingQuoteText) return;
-    aui.composer().setText(pendingQuoteText);
+    const token = pendingQuoteText.trim();
+    const existing = aui.composer().getState().text;
+    if (!existing.trim()) {
+      aui.composer().setText(pendingQuoteText);
+    } else if (token && !existing.includes(token)) {
+      aui.composer().setText(`${token} ${existing}`);
+    }
     onConsumeQuoteText();
   }, [aui, onConsumeQuoteText, pendingQuoteText]);
 
   return (
     <ComposerMentionInput
+      spaceAssistant={spaceAssistant}
+      mentionSpaceAssistant={mentionSpaceAssistant}
+      onMentionSpaceAssistantChange={onMentionSpaceAssistantChange}
       employees={employees}
       members={members}
       mentionedAgentIds={mentionedAgentIds}
@@ -253,6 +343,8 @@ function SpaceComposerInput({
 
 function SpaceComposerStart() {
   const {
+    spaceAssistant,
+    mentionSpaceAssistant,
     employees,
     mentionedAgentIds,
     skills,
@@ -266,6 +358,8 @@ function SpaceComposerStart() {
   return (
     <div className="flex shrink-0 items-center gap-1">
       <ComposerStartControls
+        spaceAssistant={spaceAssistant}
+        mentionSpaceAssistant={mentionSpaceAssistant}
         employees={employees}
         mentionedAgentIds={mentionedAgentIds}
         skills={skills}
@@ -346,20 +440,62 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const { data: skills = [] } = useChatSkills();
   const sessionModels = useSessionModels();
   const spaceQuery = useSpace(spaceId);
-  const messagesQuery = useSpaceMessages(spaceId);
   const runsQuery = useSpaceRuns(spaceId);
   const filesQuery = useSpaceFiles(spaceId);
   const automationsQuery = useSpaceAutomations(spaceId);
   const membersQuery = useSpaceMembers(spaceId);
   const agentsQuery = useSpaceAgents(spaceId);
+  const sessionsQuery = useSpaceSessions(spaceId, true);
 
   const space = spaceQuery.data;
-  useSpaceEvents(space?.id, space?.last_seq ?? 0);
+  const messageWindow = useSpaceMessageWindow({
+    spaceId,
+    spaceLastSeq: space?.last_seq ?? 0,
+    viewportRef,
+  });
 
+  const handleSpaceEvent = useCallback(
+    (event: SpaceStreamEvent) => {
+      if (event.type === 'message.withdrawn') {
+        const messageId =
+          typeof event.payload.message_id === 'string' ? event.payload.message_id : undefined;
+        if (messageId) messageWindow.patchWithdrawn(messageId, event.seq);
+        return;
+      }
+      if (event.type === 'run.state' || event.type === 'run.snapshot') {
+        const seq =
+          typeof event.payload.trigger_message_seq === 'number'
+            ? event.payload.trigger_message_seq
+            : undefined;
+        const autoSensed = event.payload.auto_sensed === true ? true : undefined;
+        const topicTitle =
+          typeof event.payload.topic_title === 'string' ? event.payload.topic_title : undefined;
+        const sessionId =
+          typeof event.payload.session_id === 'string' ? event.payload.session_id : undefined;
+        if (seq !== undefined && (autoSensed || topicTitle || sessionId)) {
+          messageWindow.patchRunAutoSensed(seq, { autoSensed, topicTitle, sessionId });
+        }
+      }
+    },
+    [messageWindow],
+  );
+
+  const handleSpaceDeleted = useCallback(() => {
+    toast.info('当前协作群已被解散');
+    void navigate('/chat/spaces');
+  }, [navigate]);
+
+  useSpaceEvents(space?.id, space?.last_seq ?? 0, {
+    onMessageEvent: handleSpaceEvent,
+    onSpaceDeleted: handleSpaceDeleted,
+  });
+
+  const [mentionSpaceAssistant, setMentionSpaceAssistant] = useState(false);
   const [mentionedAgentIds, setMentionedAgentIds] = useState<number[]>([]);
   const [mentionedUserIds, setMentionedUserIds] = useState<number[]>([]);
   const [selectedSkillIds, setSelectedSkillIds] = useState<number[]>([]);
   const [referencedFiles, setReferencedFiles] = useState<SpaceFile[]>([]);
+  const [continuedSession, setContinuedSession] = useState<ContinuedSpaceSession | null>(null);
   const [replyToSeq, setReplyToSeq] = useState<number | null>(null);
   const [pendingQuoteText, setPendingQuoteText] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
@@ -372,7 +508,9 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const spaceRuns = useMemo(() => runsQuery.data ?? [], [runsQuery.data]);
   const spaceFiles = useMemo(() => filesQuery.data ?? [], [filesQuery.data]);
   const spaceAutomations = useMemo(() => automationsQuery.data ?? [], [automationsQuery.data]);
-  const spaceMessages = useMemo(() => messagesQuery.data?.items ?? [], [messagesQuery.data]);
+  const spaceSessions = useMemo(() => sessionsQuery.data ?? [], [sessionsQuery.data]);
+  const spaceMessages = messageWindow.messages;
+  const sessionsById = useMemo(() => new Map(spaceSessions.map((s) => [s.id, s])), [spaceSessions]);
 
   const filesByArtifactId = useMemo(
     () => new Map(spaceFiles.map((f) => [f.artifact_id, f])),
@@ -499,22 +637,23 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     };
   }, []);
 
-  // 自动上报当前用户已读游标（仅窗口可见且聚焦时标已读，切回窗口后自动补标）
+  // 自动上报当前用户已读游标（仅窗口可见、聚焦且处于最新消息流尾部时标已读）
   useEffect(() => {
     const maxSeq = spaceMessages.reduce((acc, m) => Math.max(acc, m.seq), 0);
-    if (!space || !pageActive || maxSeq === 0) return;
+    if (!space || !pageActive || messageWindow.hasNewer || maxSeq === 0) return;
     if (maxSeq <= lastMarkedSeqRef.current && (space.unread_count ?? 0) === 0) return;
     lastMarkedSeqRef.current = maxSeq;
     void spaceApi.markRead(space.id, maxSeq).then(() => {
       void cache.refreshList();
     });
-  }, [cache, pageActive, space, spaceMessages]);
+  }, [cache, messageWindow.hasNewer, pageActive, space, spaceMessages]);
 
   // 当前群处于后台/失焦时收到他人或 AI 新消息，立即通过 SSE 触发原生系统桌面提醒
   useEffect(() => {
+    if (messageWindow.hasNewer) return;
     const maxSeq = spaceMessages.reduce((acc, m) => Math.max(acc, m.seq), 0);
     if (prevNotifiedSeqRef.current === null) {
-      if (messagesQuery.isFetched) prevNotifiedSeqRef.current = maxSeq;
+      if (!messageWindow.isPending) prevNotifiedSeqRef.current = maxSeq;
       return;
     }
     const prevSeq = prevNotifiedSeqRef.current;
@@ -539,16 +678,39 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       tag: `space-msg:${space.id}:${latest.seq}`,
       onClick: () => void navigate(`/chat/spaces/${space.id}`),
     });
-  }, [currentUser?.id, messagesQuery.isFetched, navigate, space, spaceMessages]);
+  }, [
+    currentUser?.id,
+    messageWindow.hasNewer,
+    messageWindow.isPending,
+    navigate,
+    space,
+    spaceMessages,
+  ]);
+
+  const assistantAgent = useMemo(
+    () => spaceAgents.find((a) => a.is_space_assistant),
+    [spaceAgents],
+  );
+
+  const spaceAssistantMeta = useMemo<MentionSpaceAssistant | null>(
+    () => ({
+      name: assistantAgent?.name ?? '群助手',
+      description: assistantAgent?.description ?? '协作空间内置群助手',
+    }),
+    [assistantAgent],
+  );
 
   const mentionEmployees = useMemo<Agent[]>(
     () =>
       spaceAgents
-        .filter((a) => a.enabled)
+        .filter(
+          (a) =>
+            !a.is_space_assistant && a.enabled && a.agent_id !== null && a.agent_id !== undefined,
+        )
         .map(
           (a) =>
             ({
-              id: a.agent_id,
+              id: a.agent_id as number,
               name: a.name,
               description: a.description ?? null,
               enabled: a.enabled,
@@ -616,24 +778,36 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   );
 
   const sendStateRef = useRef({
+    mentionSpaceAssistant,
     mentionedAgentIds,
     mentionedUserIds,
     selectedSkillIds,
     referencedFiles,
+    continuedSession,
     replyToSeq,
   });
   useEffect(() => {
     sendStateRef.current = {
+      mentionSpaceAssistant,
       mentionedAgentIds,
       mentionedUserIds,
       selectedSkillIds,
       referencedFiles,
+      continuedSession,
       replyToSeq,
     };
-  }, [mentionedAgentIds, mentionedUserIds, referencedFiles, replyToSeq, selectedSkillIds]);
+  }, [
+    continuedSession,
+    mentionSpaceAssistant,
+    mentionedAgentIds,
+    mentionedUserIds,
+    referencedFiles,
+    replyToSeq,
+    selectedSkillIds,
+  ]);
 
   const runtime = useExternalStoreRuntime<SpaceTimelineEntry>({
-    isLoading: messagesQuery.isPending && spaceMessages.length === 0,
+    isLoading: messageWindow.isPending && spaceMessages.length === 0,
     isRunning: false,
     isSendDisabled: Boolean(space?.archived) || sending,
     messages: timelineEntries,
@@ -650,6 +824,39 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       attachmentAdapter.reset();
       setSending(true);
       try {
+        // 提交时 Composer 文本可能先于附件异步上传被清空，因此同步直接从 input.text 二次解析 @/#// 引用，彻底杜绝附件与 @ 丢失
+        const parsed = parseMentionReferences(input.text, {
+          employees: mentionEmployees,
+          skills,
+          members: mentionMembers,
+          spaceAssistantName: spaceAssistantMeta?.name,
+        });
+        const finalMentionAssistant = parsed.mentionSpaceAssistant || snap.mentionSpaceAssistant;
+        const finalMentionAgentIds = Array.from(
+          new Set([...parsed.mentionedIds, ...snap.mentionedAgentIds]),
+        ).filter((id) => Number.isInteger(id) && id > 0);
+        const finalMentionUserIds = Array.from(
+          new Set([...parsed.mentionedUserIds, ...snap.mentionedUserIds]),
+        );
+        const finalSkillIds = Array.from(new Set([...parsed.skillIds, ...snap.selectedSkillIds]));
+
+        let effectiveSessionId: string | undefined;
+        if (snap.continuedSession) {
+          const aiTargetCount = (finalMentionAssistant ? 1 : 0) + finalMentionAgentIds.length;
+          const matchesAssistant =
+            snap.continuedSession.isSpaceAssistant &&
+            finalMentionAssistant &&
+            finalMentionAgentIds.length === 0;
+          const matchesSpecialist =
+            !snap.continuedSession.isSpaceAssistant &&
+            !finalMentionAssistant &&
+            finalMentionAgentIds.length === 1 &&
+            finalMentionAgentIds[0] === snap.continuedSession.agentId;
+          if (aiTargetCount === 1 && (matchesAssistant || matchesSpecialist)) {
+            effectiveSessionId = snap.continuedSession.sessionId;
+          }
+        }
+
         const artifactIds = [
           ...new Set([
             ...input.files.map((f) => f.id),
@@ -664,26 +871,34 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         ];
         const created = await spaceApi.sendMessage(spaceId, {
           content: input.text,
-          mention_agent_ids: snap.mentionedAgentIds,
-          mention_user_ids: snap.mentionedUserIds,
+          mention_space_assistant: finalMentionAssistant,
+          mention_agent_ids: finalMentionAgentIds,
+          mention_user_ids: finalMentionUserIds,
+          session_id: effectiveSessionId,
           reply_to_seq: snap.replyToSeq ?? undefined,
           artifact_ids: artifactIds,
           context_artifact_ids: contextArtifactIds,
-          skill_ids: snap.selectedSkillIds,
+          skill_ids: finalSkillIds,
           require_mcp_approval: false,
         });
+        setMentionSpaceAssistant(false);
         setMentionedAgentIds([]);
         setMentionedUserIds([]);
         setSelectedSkillIds([]);
         setReferencedFiles([]);
+        setContinuedSession(null);
         setReplyToSeq(null);
         for (const spawned of created.runs ?? []) {
           ensureSpaceRunObserved(spaceId, spawned.run_id, {
             initialStartedAt: Date.parse(spawned.created_at) || undefined,
           });
         }
+        if (messageWindow.hasNewer) {
+          messageWindow.jumpToLatest();
+        }
         await Promise.all([
           cache.refreshMessages(spaceId),
+          cache.refreshSessions(spaceId),
           cache.refreshRuns(spaceId),
           cache.refreshFiles(spaceId),
           cache.refreshList(),
@@ -711,35 +926,25 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     [cache, space],
   );
 
-  const locateMessage = useCallback((seq: number) => {
-    const el = viewportRef.current?.querySelector<HTMLElement>(`[data-space-seq="${seq}"]`);
-    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, []);
-
-  const handlePublishMessage = useCallback(
-    async (messageId: string) => {
-      try {
-        await spaceApi.publishMessage(spaceId, messageId, true);
-        await Promise.all([cache.refreshMessages(spaceId), cache.refreshFiles(spaceId)]);
-        toast.success('已公开到全群');
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : '公开消息失败');
-      }
+  const locateMessage = useCallback(
+    (seq: number) => {
+      void messageWindow.locateMessage(seq);
     },
-    [cache, spaceId],
+    [messageWindow],
   );
 
   const handleWithdrawMessage = useCallback(
     async (messageId: string) => {
       try {
-        await spaceApi.withdrawMessage(spaceId, messageId);
+        const updated = await spaceApi.withdrawMessage(spaceId, messageId);
+        messageWindow.patchWithdrawn(messageId, updated.seq);
         await Promise.all([cache.refreshMessages(spaceId), cache.refreshList()]);
         toast.success('已撤回消息');
       } catch (error) {
         toast.error(error instanceof Error ? error.message : '撤回消息失败');
       }
     },
-    [cache, spaceId],
+    [cache, messageWindow, spaceId],
   );
 
   const handleApproveAutomation = useCallback(
@@ -789,15 +994,93 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     [cache, spaceId],
   );
 
-  const handleQuoteFollowUp = useCallback((msg: SpaceMessage) => {
-    setReplyToSeq(msg.seq);
-    if (msg.sender_agent_id) {
-      setMentionedAgentIds((prev) =>
-        prev.includes(msg.sender_agent_id!) ? prev : [...prev, msg.sender_agent_id!],
-      );
-      setPendingQuoteText(`@${msg.sender_name} `);
-    }
-  }, []);
+  const handleContinueTopic = useCallback(
+    (sessionId: string, sourceMsg?: SpaceMessage) => {
+      const session = sessionsById.get(sessionId);
+      const isAssistant = session
+        ? session.is_space_assistant
+        : sourceMsg?.sender_type === 'agent' && sourceMsg.sender_agent_id == null;
+      const agentId = session ? (session.agent_id ?? null) : (sourceMsg?.sender_agent_id ?? null);
+      const agentName = session
+        ? session.agent_name
+        : isAssistant
+          ? (assistantAgent?.name ?? '群助手')
+          : (sourceMsg?.sender_name ?? 'AI员工');
+      const payloadTitle =
+        sourceMsg?.payload && typeof sourceMsg.payload.topic_title === 'string'
+          ? sourceMsg.payload.topic_title
+          : undefined;
+      const title = session?.title || payloadTitle || '当前话题';
+
+      setContinuedSession({
+        sessionId,
+        title,
+        agentId,
+        agentName,
+        isSpaceAssistant: isAssistant,
+      });
+      if (isAssistant) {
+        setMentionSpaceAssistant(true);
+        setMentionedAgentIds([]);
+        setPendingQuoteText(`@${agentName} `);
+      } else if (agentId !== null) {
+        setMentionSpaceAssistant(false);
+        setMentionedAgentIds([agentId]);
+        setPendingQuoteText(`@${agentName} `);
+      }
+      toast.success(`已选定话题「${title}」，发送消息将直接续接该话题`);
+    },
+    [assistantAgent?.name, sessionsById],
+  );
+
+  const handleContinueSession = useCallback(
+    (session: SpaceSession) => {
+      if (session.archived) {
+        toast.info('该话题已归档，请点击「开启新话题」或选其他活跃话题');
+        return;
+      }
+      handleContinueTopic(session.id);
+    },
+    [handleContinueTopic],
+  );
+
+  const handleQuoteFollowUp = useCallback(
+    (msg: SpaceMessage) => {
+      setReplyToSeq(msg.seq);
+      if (msg.sender_type === 'agent') {
+        if (msg.sender_agent_id === null || msg.sender_agent_id === undefined) {
+          const assistantName = assistantAgent?.name ?? msg.sender_name ?? '群助手';
+          setMentionSpaceAssistant(true);
+          setMentionedAgentIds([]);
+          setPendingQuoteText(`@${assistantName} `);
+        } else {
+          setMentionSpaceAssistant(false);
+          setMentionedAgentIds((prev) =>
+            prev.includes(msg.sender_agent_id!) ? prev : [...prev, msg.sender_agent_id!],
+          );
+          setPendingQuoteText(`@${msg.sender_name} `);
+        }
+        if (msg.session_id) {
+          const session = sessionsById.get(msg.session_id);
+          if (!session?.archived) {
+            const payloadTitle =
+              msg.payload && typeof msg.payload.topic_title === 'string'
+                ? msg.payload.topic_title
+                : undefined;
+            setContinuedSession({
+              sessionId: msg.session_id,
+              title: session?.title || payloadTitle || '当前话题',
+              agentId: msg.sender_agent_id ?? null,
+              agentName:
+                msg.sender_agent_id == null ? (assistantAgent?.name ?? '群助手') : msg.sender_name,
+              isSpaceAssistant: msg.sender_agent_id == null,
+            });
+          }
+        }
+      }
+    },
+    [assistantAgent?.name, sessionsById],
+  );
 
   const modelOptions = useMemo<ModelOption[]>(
     () =>
@@ -810,7 +1093,18 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     [sessionModels.data],
   );
 
-  const { openFilePreview, openTaskTab, openAutomationTab } = tabs;
+  const { openFilePreview, openTaskTab, openAutomationTab, openRoot } = tabs;
+
+  const handleOpenSettings = useCallback(() => {
+    openRoot('members');
+    window.requestAnimationFrame(() => {
+      window.setTimeout(() => {
+        document
+          .getElementById('space-settings-section')
+          ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
+    });
+  }, [openRoot]);
 
   const handleToggleAgentExpand = useCallback((key: string, nextOpen: boolean) => {
     setExpandedAgentKeys((prev) => ({ ...prev, [key]: nextOpen }));
@@ -839,16 +1133,18 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const messageActions = useMemo<SpaceMessageActions>(
     () => ({
       currentUserId: currentUser?.id,
+      highlightedSeq: messageWindow.highlightedSeq,
       filesByArtifactId,
       membersByUserId,
       messagesBySeq,
+      sessionsById,
       runsById,
       automationsById,
       onOpenTask: openTaskTab,
       onOpenAutomation: openAutomationTab,
       onLocateMessage: locateMessage,
       onQuoteFollowUp: handleQuoteFollowUp,
-      onPublishMessage: handlePublishMessage,
+      onContinueTopic: handleContinueTopic,
       onWithdrawMessage: handleWithdrawMessage,
       onApproveAutomation: handleApproveAutomation,
       onRetryAutomation: handleRetryAutomation,
@@ -858,16 +1154,18 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       currentUser?.id,
       filesByArtifactId,
       handleApproveAutomation,
-      handlePublishMessage,
+      handleContinueTopic,
       handleQuoteFollowUp,
       handleRetryAutomation,
       handleWithdrawMessage,
       locateMessage,
       membersByUserId,
+      messageWindow.highlightedSeq,
       messagesBySeq,
       openAutomationTab,
       openTaskTab,
       runsById,
+      sessionsById,
     ],
   );
 
@@ -875,6 +1173,9 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
 
   const composerCtx = useMemo<SpaceComposerContextValue>(
     () => ({
+      spaceAssistant: spaceAssistantMeta,
+      mentionSpaceAssistant,
+      onMentionSpaceAssistantChange: setMentionSpaceAssistant,
       employees: mentionEmployees,
       members: mentionMembers,
       mentionedAgentIds,
@@ -893,19 +1194,27 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       onRemoveReferencedFile: (fileId) =>
         setReferencedFiles((prev) => prev.filter((f) => f.id !== fileId)),
       onClearReferencedFiles: () => setReferencedFiles([]),
+      continuedSession,
+      onClearContinuedSession: () => setContinuedSession(null),
       replyTarget,
       onClearReplyTarget: () => setReplyToSeq(null),
       pendingQuoteText,
       onConsumeQuoteText: () => setPendingQuoteText(null),
+      hasNewerWindow: messageWindow.hasNewer,
+      onJumpToLatest: messageWindow.jumpToLatest,
       disabled: Boolean(space?.archived) || sending,
     }),
     [
+      continuedSession,
       handleModelChange,
       handleToggleReferencedFile,
       mentionEmployees,
       mentionMembers,
+      mentionSpaceAssistant,
       mentionedAgentIds,
       mentionedUserIds,
+      messageWindow.hasNewer,
+      messageWindow.jumpToLatest,
       modelOptions,
       pendingQuoteText,
       referencedFiles,
@@ -915,6 +1224,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       skills,
       space?.archived,
       space?.default_model_id,
+      spaceAssistantMeta,
       spaceFiles,
     ],
   );
@@ -962,6 +1272,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         fileCount={spaceFiles.length}
         memberCount={spaceMembers.length + spaceAgents.length}
         onOpenRootTab={tabs.openRoot}
+        onOpenSettings={handleOpenSettings}
       />
       <div className="relative min-h-0 flex-1 overflow-hidden">
         <Thread
@@ -970,10 +1281,37 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
           placeholder={
             space.archived
               ? '当前协作群已归档，请取消归档后再发送消息'
-              : '发送消息，@ AI员工或同事，# 引用群文件，/ 使用技能'
+              : '发送消息，@群助手 或同事/AI员工，# 引用群文件，/ 使用技能'
           }
           components={SPACE_THREAD_COMPONENTS}
           viewportRef={viewportRef}
+          onViewportScroll={(e) => messageWindow.handleViewportScroll(e.currentTarget)}
+          beforeMessages={
+            messageWindow.hasOlder && (
+              <div className="mb-4 flex justify-center">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  loading={messageWindow.loadingOlder}
+                  onClick={() => void messageWindow.loadOlder()}
+                  className="h-7 rounded-full border-border bg-card px-3 text-xs shadow-xs hover:bg-muted"
+                >
+                  <ArrowUp className="size-3" />
+                  加载更早消息
+                </Button>
+              </div>
+            )
+          }
+          overlay={
+            messageWindow.locating && (
+              <div className="pointer-events-none absolute inset-x-0 top-2 z-10 flex justify-center">
+                <div className="pointer-events-auto rounded-full border border-border bg-card/95 px-3 py-1 text-xs text-muted-foreground shadow-xs">
+                  正在定位历史消息…
+                </div>
+              </div>
+            )
+          }
         />
       </div>
     </section>
@@ -996,21 +1334,28 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         <SpaceTasksPanel
           spaceId={spaceId}
           spaceArchived={Boolean(space.archived)}
+          currentUserId={currentUser?.id}
+          isAdmin={isAdmin}
           agents={spaceAgents}
+          sessions={spaceSessions}
           runs={spaceRuns}
           messagesBySeq={messagesBySeq}
           expandedKeys={expandedAgentKeys}
           onToggleExpand={handleToggleAgentExpand}
-          refreshing={runsQuery.isFetching}
-          onRefresh={() => void cache.refreshRuns(spaceId)}
+          refreshing={runsQuery.isFetching || sessionsQuery.isFetching}
+          onRefresh={() => {
+            void cache.refreshRuns(spaceId);
+            void cache.refreshSessions(spaceId);
+          }}
           onOpenTask={tabs.openTaskTab}
+          onContinueSession={handleContinueSession}
+          onLocateMessage={locateMessage}
         />
       }
       filesPanel={
         <SpaceFilesPanel
           spaceId={spaceId}
           files={spaceFiles}
-          members={spaceMembers}
           currentUserId={currentUser?.id}
           canManage={isAdmin}
           refreshing={filesQuery.isFetching}
@@ -1047,11 +1392,14 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
             spaceId={spaceId}
             runId={runId}
             fallbackTitle={title}
+            currentUserId={currentUser?.id}
+            isAdmin={isAdmin}
             runSummary={summary}
             triggerMessage={triggerMsg}
             replyMessage={agentMessagesByRunId.get(runId)}
             onBack={() => tabs.openRoot('tasks')}
             onOpenFiles={() => tabs.openRoot('files')}
+            onLocateMessage={locateMessage}
           />
         );
       }}

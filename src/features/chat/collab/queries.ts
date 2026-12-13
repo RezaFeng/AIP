@@ -8,9 +8,12 @@ export const spaceKeys = {
   list: (archived: boolean) => ['spaces', archived] as const,
   detail: (spaceId: string) => ['space-detail', spaceId] as const,
   messages: (spaceId: string) => ['space-messages', spaceId] as const,
+  sessionsRoot: (spaceId: string) => ['space-sessions', spaceId] as const,
+  sessions: (spaceId: string, includeArchived = false) =>
+    ['space-sessions', spaceId, includeArchived] as const,
   runs: (spaceId: string) => ['space-runs', spaceId] as const,
-  agentRuns: (spaceId: string, agentId: number) =>
-    ['space-runs', spaceId, 'agent', agentId] as const,
+  agentRuns: (spaceId: string, agentKey: number | 'assistant') =>
+    ['space-runs', spaceId, 'agent', agentKey] as const,
   files: (spaceId: string) => ['space-files', spaceId] as const,
   fileVersions: (spaceId: string, fileId: string) =>
     ['space-file-versions', spaceId, fileId] as const,
@@ -42,7 +45,14 @@ export const useSpaceMessages = (spaceId: string | undefined) =>
   useQuery({
     queryKey: spaceKeys.messages(spaceId ?? ''),
     enabled: Boolean(spaceId),
-    queryFn: ({ signal }) => spaceApi.messages(spaceId!, { limit: 100 }, signal),
+    queryFn: ({ signal }) => spaceApi.messages(spaceId!, { limit: 50 }, signal),
+  });
+
+export const useSpaceSessions = (spaceId: string | undefined, includeArchived = false) =>
+  useQuery({
+    queryKey: spaceKeys.sessions(spaceId ?? '', includeArchived),
+    enabled: Boolean(spaceId),
+    queryFn: ({ signal }) => spaceApi.sessions(spaceId!, { includeArchived, limit: 100 }, signal),
   });
 
 export const useSpaceRuns = (spaceId: string | undefined) =>
@@ -52,12 +62,23 @@ export const useSpaceRuns = (spaceId: string | undefined) =>
     queryFn: ({ signal }) => spaceApi.runs(spaceId!, { activeOnly: false, limit: 100 }, signal),
   });
 
-export const useSpaceAgentRuns = (spaceId: string | undefined, agentId: number | undefined) =>
+export const useSpaceAgentRuns = (
+  spaceId: string | undefined,
+  agentKey: number | 'assistant' | undefined,
+) =>
   useQuery({
-    queryKey: spaceKeys.agentRuns(spaceId ?? '', agentId ?? 0),
-    enabled: Boolean(spaceId && agentId !== undefined),
+    queryKey: spaceKeys.agentRuns(spaceId ?? '', agentKey ?? 0),
+    enabled: Boolean(spaceId && agentKey !== undefined),
     queryFn: ({ signal }) =>
-      spaceApi.runs(spaceId!, { activeOnly: false, agentId: agentId!, limit: 100 }, signal),
+      spaceApi.runs(
+        spaceId!,
+        {
+          activeOnly: false,
+          agentId: agentKey === 'assistant' ? 0 : agentKey!,
+          limit: 100,
+        },
+        signal,
+      ),
   });
 
 export const useSpaceFiles = (spaceId: string | undefined) =>
@@ -141,6 +162,7 @@ export function useSpaceCache() {
         Promise.all([
           client.invalidateQueries({ queryKey: spaceKeys.detail(spaceId) }),
           client.invalidateQueries({ queryKey: spaceKeys.messages(spaceId) }),
+          client.invalidateQueries({ queryKey: spaceKeys.sessionsRoot(spaceId) }),
           client.invalidateQueries({ queryKey: spaceKeys.runs(spaceId) }),
           client.invalidateQueries({ queryKey: spaceKeys.files(spaceId) }),
           client.invalidateQueries({ queryKey: spaceKeys.automations(spaceId) }),
@@ -149,6 +171,8 @@ export function useSpaceCache() {
         ]),
       refreshMessages: (spaceId: string) =>
         client.invalidateQueries({ queryKey: spaceKeys.messages(spaceId) }),
+      refreshSessions: (spaceId: string) =>
+        client.invalidateQueries({ queryKey: spaceKeys.sessionsRoot(spaceId) }),
       refreshRuns: (spaceId: string) =>
         client.invalidateQueries({ queryKey: spaceKeys.runs(spaceId) }),
       refreshFiles: (spaceId: string) =>

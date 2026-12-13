@@ -117,7 +117,7 @@ export function useGlobalSpaceNotifications() {
       totalUnread += space.unread_count ?? 0;
     }
     document.title =
-      totalUnread > 0 ? `(${totalUnread > 99 ? '99+' : totalUnread}) ${BASE_TITLE}` : BASE_TITLE;
+      totalUnread > 0 ? `(${totalUnread >= 100 ? '99+' : totalUnread}) ${BASE_TITLE}` : BASE_TITLE;
 
     const prevMap = baselineRef.current;
     const nextMap = new Map<string, SpaceSnapshot>();

@@ -1,8 +1,8 @@
-import { ChevronDown, Globe, Lock, RefreshCw, Trash2, Upload } from 'lucide-react';
+import { ChevronDown, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { toast } from 'sonner';
 import type { FileRef } from '@/api/chat';
-import { spaceApi, type SpaceFile, type SpaceFileSourceType, type SpaceMember } from '@/api/spaces';
+import { spaceApi, type SpaceFile, type SpaceFileSourceType } from '@/api/spaces';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
 import { FileTypeIcon } from '@/components/fileType';
@@ -13,14 +13,12 @@ import { cn } from '@/lib/utils';
 import { formatBytes, formatTime } from '@/utils/format';
 import { matchesKeyword } from '@/utils/search';
 import { useSpaceCache, useSpaceFileVersions } from './queries';
-import { memberDisplayName } from './SpaceMembersPanel';
 
 type FileFilter = 'all' | SpaceFileSourceType;
 
 interface Props {
   spaceId: string;
   files: SpaceFile[];
-  members: SpaceMember[];
   currentUserId?: number;
   canManage: boolean;
   refreshing?: boolean;
@@ -42,11 +40,10 @@ export function spaceFileToRef(item: SpaceFile): FileRef {
   };
 }
 
-/** 协作群右侧「文件」根标签：来源筛选、版本演进历史展开、敏感隔离标识与一键公开、引用/溯源/预览。 */
+/** 协作群右侧「文件」根标签：来源筛选、版本演进历史展开、引用/溯源/预览。 */
 export function SpaceFilesPanel({
   spaceId,
   files,
-  members,
   currentUserId,
   canManage,
   refreshing,
@@ -61,11 +58,6 @@ export function SpaceFilesPanel({
   const [filter, setFilter] = useState<FileFilter>('all');
   const [expandedFileId, setExpandedFileId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
-
-  const memberNameMap = useMemo(
-    () => new Map(members.map((m) => [m.user_id, memberDisplayName(m)])),
-    [members],
-  );
 
   const counts = useMemo(
     () => ({
@@ -104,16 +96,6 @@ export function SpaceFilesPanel({
       toast.error(error instanceof Error ? error.message : '上传群文件失败');
     } finally {
       setUploading(false);
-    }
-  };
-
-  const handlePublish = async (item: SpaceFile) => {
-    try {
-      await spaceApi.publishFile(spaceId, item.id);
-      await cache.refreshFiles(spaceId);
-      toast.success(`已将「${item.filename}」公开到全群`);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '公开文件失败');
     }
   };
 
@@ -210,44 +192,21 @@ export function SpaceFilesPanel({
         ) : (
           <div className="flex flex-col gap-2.5">
             {visible.map((item) => {
-              const isPrivate = item.visibility === 'private_to_trigger';
               const isExpanded = expandedFileId === item.id;
-              const isMine =
-                currentUserId !== undefined &&
-                (item.visible_to_user_id === currentUserId ||
-                  item.producer_user_id === currentUserId);
-              const privateLabel =
-                currentUserId !== undefined && item.visible_to_user_id === currentUserId
-                  ? '仅你可见'
-                  : `仅${(item.visible_to_user_id && memberNameMap.get(item.visible_to_user_id)) || '发起人'}可见`;
+              const isMine = currentUserId !== undefined && item.producer_user_id === currentUserId;
 
               return (
                 <div
                   key={item.id}
                   className={cn(
-                    'flex flex-col gap-2 rounded-xl border p-3 transition-colors',
-                    isPrivate
-                      ? 'border-[var(--nw-private-border)] bg-[var(--nw-private-bg)]/60'
-                      : isExpanded
-                        ? 'border-[var(--nw-primary-border)] bg-card'
-                        : 'border-border bg-card',
+                    'flex flex-col gap-2 rounded-xl border bg-card p-3 transition-colors',
+                    isExpanded ? 'border-[var(--nw-primary-border)]' : 'border-border',
                   )}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2.5">
-                      <span
-                        className={cn(
-                          'inline-flex size-8 shrink-0 items-center justify-center rounded-lg',
-                          isPrivate
-                            ? 'bg-[var(--nw-private-bg)] text-[var(--nw-private)]'
-                            : 'bg-muted',
-                        )}
-                      >
-                        {isPrivate ? (
-                          <Lock className="size-4" />
-                        ) : (
-                          <FileTypeIcon name={item.filename} size={16} />
-                        )}
+                      <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted">
+                        <FileTypeIcon name={item.filename} size={16} />
                       </span>
                       <div className="flex min-w-0 flex-col gap-0.5">
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -275,14 +234,6 @@ export function SpaceFilesPanel({
                               v{item.version_no}
                             </Badge>
                           )}
-                          {isPrivate && (
-                            <Badge
-                              variant="outline"
-                              className="border-[var(--nw-private-border)] bg-[var(--nw-private-bg)] text-[var(--nw-private)]"
-                            >
-                              {privateLabel}
-                            </Badge>
-                          )}
                           {item.source_type === 'automation_generated' && (
                             <Badge
                               variant="outline"
@@ -300,29 +251,15 @@ export function SpaceFilesPanel({
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1">
-                      {isPrivate && isMine && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="xs"
-                          onClick={() => void handlePublish(item)}
-                          className="gap-1 text-[var(--nw-private)] hover:text-[var(--nw-private)]"
-                        >
-                          <Globe className="size-3" />
-                          公开
-                        </Button>
-                      )}
-                      {!isPrivate && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="xs"
-                          onClick={() => onReference(item)}
-                          className="text-muted-foreground hover:text-foreground"
-                        >
-                          引用
-                        </Button>
-                      )}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => onReference(item)}
+                        className="text-muted-foreground hover:text-foreground"
+                      >
+                        引用
+                      </Button>
                       {item.run_id && (
                         <Button
                           type="button"

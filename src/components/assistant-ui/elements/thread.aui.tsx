@@ -68,6 +68,7 @@ export type ThreadProps = {
   cancelAction?: ComposerCancelAction | undefined;
   viewportRef?: Ref<HTMLDivElement> | undefined;
   onViewportScroll?: UIEventHandler<HTMLDivElement> | undefined;
+  beforeMessages?: ReactNode | undefined;
   overlay?: ReactNode | undefined;
 };
 
@@ -108,6 +109,7 @@ export const Thread: FC<ThreadProps> = ({
   cancelAction,
   viewportRef,
   onViewportScroll,
+  beforeMessages,
   overlay,
 }) => {
   const isEmpty = useAuiState(isNewChatView);
@@ -122,6 +124,7 @@ export const Thread: FC<ThreadProps> = ({
         cancelAction={cancelAction}
         viewportRef={viewportRef}
         onViewportScroll={onViewportScroll}
+        beforeMessages={beforeMessages}
         overlay={overlay}
       />
     </ThreadComponentsContext.Provider>
@@ -136,6 +139,7 @@ const ThreadRoot: FC<{
   cancelAction?: ComposerCancelAction | undefined;
   viewportRef?: Ref<HTMLDivElement> | undefined;
   onViewportScroll?: UIEventHandler<HTMLDivElement> | undefined;
+  beforeMessages?: ReactNode | undefined;
   overlay?: ReactNode | undefined;
 }> = ({
   isEmpty,
@@ -145,6 +149,7 @@ const ThreadRoot: FC<{
   cancelAction,
   viewportRef,
   onViewportScroll,
+  beforeMessages,
   overlay,
 }) => {
   const { Welcome, ScrollToBottom, ComposerTop } = useContext(ThreadComponentsContext);
@@ -255,6 +260,7 @@ const ThreadRoot: FC<{
           <AuiIf condition={isHistoryLoadingView}>
             <ThreadHistorySkeleton />
           </AuiIf>
+          {beforeMessages}
 
           <div
             ref={messagesRef}

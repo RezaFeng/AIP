@@ -5,8 +5,11 @@ import {
   ArrowUp,
   Bot,
   FolderOpen,
+  MapPin,
   MessageSquarePlus,
   Paperclip,
+  Pencil,
+  Sparkles,
   Square,
   Upload,
 } from 'lucide-react';
@@ -25,12 +28,21 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { ApprovalCard } from '../ApprovalCard';
@@ -68,11 +80,14 @@ interface Props {
   spaceId: string;
   runId: string;
   fallbackTitle: string;
+  currentUserId?: number;
+  isAdmin?: boolean;
   runSummary?: SpaceRunSummary;
   triggerMessage?: SpaceMessage;
   replyMessage?: SpaceMessage;
   onBack: () => void;
   onOpenFiles?: () => void;
+  onLocateMessage?: (seq: number) => void;
 }
 
 function artifactToFileRef(item: Artifact): FileRef {
@@ -90,11 +105,14 @@ export function SpaceTaskTab({
   spaceId,
   runId,
   fallbackTitle,
+  currentUserId,
+  isAdmin = false,
   runSummary,
   triggerMessage,
   replyMessage,
   onBack,
   onOpenFiles,
+  onLocateMessage,
 }: Props) {
   const queryClient = useQueryClient();
   const cache = useSpaceCache();
@@ -104,6 +122,10 @@ export function SpaceTaskTab({
   const [cancelling, setCancelling] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [steerings, setSteerings] = useState<RunSteerResult[]>([]);
+  const [queuedEditOpen, setQueuedEditOpen] = useState(false);
+  const [queuedDraft, setQueuedDraft] = useState('');
+  const [savingQueued, setSavingQueued] = useState(false);
+  const [queuedEditedText, setQueuedEditedText] = useState<string | null>(null);
   const liveEntry = useSpaceLiveRuns((s) => s.entries[runId]);
 
   const runQuery = useQuery({
@@ -239,7 +261,17 @@ export function SpaceTaskTab({
   const tone = subagentStateTone(state, interruptKind);
   const isRunning = !terminalStates.has(state);
   const hasText = input.trim().length > 0;
-  const agentName = runSummary?.agent_name ?? run?.display_name ?? 'AI员工';
+  const isSpaceAssistant = Boolean(
+    runSummary?.is_space_assistant || (run && run.agent_id === null),
+  );
+  const agentName =
+    runSummary?.agent_name ?? run?.display_name ?? (isSpaceAssistant ? '群助手' : 'AI员工');
+  const runVersion = run?.version ?? runSummary?.version ?? 0;
+  const canEditQueued = Boolean(
+    state === 'queued' &&
+    (currentUserId === undefined || isAdmin || runSummary?.triggered_by_user_id === currentUserId),
+  );
+  const triggerSeq = triggerMessage?.seq ?? runSummary?.trigger_message_seq ?? null;
   const answerText =
     answerOf(effectiveReply) || (state === 'completed' ? (replyMessage?.content ?? '') : '');
   const canApprove =
@@ -262,6 +294,31 @@ export function SpaceTaskTab({
   const hasProcess = processSteps(effectiveReply).length > 0 || effectiveReply.subagents.length > 0;
   const showThinking =
     isRunning && !answerText && !hasProcess && !isHumanInterrupt(state, interruptKind);
+
+  const handleSaveQueuedInput = async () => {
+    const trimmed = queuedDraft.trim();
+    if (!trimmed || savingQueued) return;
+    setSavingQueued(true);
+    try {
+      await spaceApi.updateQueuedRun(spaceId, { run_id: runId, version: runVersion }, trimmed);
+      setQueuedEditedText(trimmed);
+      setQueuedEditOpen(false);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['space-run-v2', runId] }),
+        cache.refreshRuns(spaceId),
+        cache.refreshSessions(spaceId),
+      ]);
+      toast.success('已更新排队任务指令');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '更新排队任务指令失败');
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['space-run-v2', runId] }),
+        cache.refreshRuns(spaceId),
+      ]);
+    } finally {
+      setSavingQueued(false);
+    }
+  };
 
   const handleDecide = async (decision: ApprovalDecision) => {
     if (!approval) return;
@@ -380,21 +437,60 @@ export function SpaceTaskTab({
 
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         <div className="flex flex-col gap-4">
-          {triggerMessage && (
+          {(triggerMessage || triggerSeq !== null) && (
             <div className="flex flex-col items-end gap-1">
-              <Badge variant="outline" className="bg-muted font-normal text-muted-foreground">
-                来自群聊 · {triggerMessage.sender_name} · {formatTime(triggerMessage.created_at)}
-              </Badge>
-              <div className="max-w-[90%] rounded-2xl rounded-br-xs bg-[var(--nw-primary-subtle)] px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
-                {triggerMessage.content}
+              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                {canEditQueued && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => {
+                      setQueuedDraft(queuedEditedText ?? triggerMessage?.content ?? '');
+                      setQueuedEditOpen(true);
+                    }}
+                    className="h-6 gap-1 px-2 text-xs"
+                  >
+                    <Pencil className="size-3" />
+                    编辑排队指令
+                  </Button>
+                )}
+                {triggerSeq !== null && onLocateMessage ? (
+                  <button
+                    type="button"
+                    onClick={() => onLocateMessage(triggerSeq)}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:border-[var(--nw-primary-border)] hover:text-foreground"
+                  >
+                    <MapPin className="size-3" />
+                    {triggerMessage
+                      ? `来自群聊 · ${triggerMessage.sender_name} · ${formatTime(triggerMessage.created_at)}`
+                      : `来自群聊 · 定位消息 #${triggerSeq}`}
+                  </button>
+                ) : (
+                  triggerMessage && (
+                    <Badge variant="outline" className="bg-muted font-normal text-muted-foreground">
+                      来自群聊 · {triggerMessage.sender_name} ·{' '}
+                      {formatTime(triggerMessage.created_at)}
+                    </Badge>
+                  )
+                )}
               </div>
+              {(queuedEditedText ?? triggerMessage?.content) && (
+                <div className="max-w-[90%] rounded-2xl rounded-br-xs bg-[var(--nw-primary-subtle)] px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
+                  {queuedEditedText ?? triggerMessage?.content}
+                </div>
+              )}
             </div>
           )}
 
           <div className="flex flex-col gap-2.5">
             <div className="flex items-center gap-2">
               <span className="inline-flex size-6 items-center justify-center rounded-md bg-[var(--nw-primary-subtle)] text-primary">
-                <Bot className="size-3.5" />
+                {isSpaceAssistant ? (
+                  <Sparkles className="size-3.5" />
+                ) : (
+                  <Bot className="size-3.5" />
+                )}
               </span>
               <span className="text-sm font-semibold text-foreground">{agentName}</span>
               {runSummary?.execution_identity && (
@@ -543,6 +639,49 @@ export function SpaceTaskTab({
           </div>
         </div>
       </div>
+
+      <Dialog
+        open={queuedEditOpen}
+        onOpenChange={(next) => {
+          if (!next && !savingQueued) setQueuedEditOpen(false);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>编辑排队任务指令</DialogTitle>
+            <DialogDescription>
+              修改尚未开始执行的任务指令（版本号 v{runVersion}）。
+            </DialogDescription>
+          </DialogHeader>
+          <Textarea
+            value={queuedDraft}
+            onChange={(e) => setQueuedDraft(e.target.value)}
+            rows={5}
+            disabled={savingQueued}
+            placeholder="输入更新后的任务指令正文…"
+            className="min-h-28 resize-y"
+            autoFocus
+          />
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setQueuedEditOpen(false)}
+              disabled={savingQueued}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              loading={savingQueued}
+              disabled={!queuedDraft.trim()}
+              onClick={() => void handleSaveQueuedInput()}
+            >
+              保存修改
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

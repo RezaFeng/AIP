@@ -11,6 +11,7 @@ import {
   Plug,
   Plus,
   SlidersHorizontal,
+  Sparkles,
 } from 'lucide-react';
 import {
   memo,
@@ -41,7 +42,7 @@ import {
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { cn } from '@/lib/utils';
-import { toggleInlineToken } from './MentionInput';
+import { toggleInlineToken, type MentionSpaceAssistant } from './MentionInput';
 
 export const ACCEPT = '.txt,.md,.pdf,.docx,.xlsx,.pptx,.png,.jpg,.jpeg';
 export const MAX_FILES = 5;
@@ -78,6 +79,8 @@ function useCompactContainer(
 
 /** 输入框左侧通用操作区：+ 菜单、@ AI员工 选择器与可选工作区按钮。 */
 export function ComposerStartControls({
+  spaceAssistant = null,
+  mentionSpaceAssistant = false,
   employees,
   mentionedAgentIds,
   skills,
@@ -88,6 +91,8 @@ export function ComposerStartControls({
   onProjectChange,
   onCreateProject,
 }: {
+  spaceAssistant?: MentionSpaceAssistant | null;
+  mentionSpaceAssistant?: boolean;
   employees: Agent[];
   mentionedAgentIds: number[];
   skills: SkillSummary[];
@@ -108,6 +113,17 @@ export function ComposerStartControls({
   const openFilePicker = useCallback(() => {
     pickerRef.current?.click();
   }, []);
+
+  const toggleSpaceAssistant = useCallback(() => {
+    if (!spaceAssistant) return;
+    const active = Boolean(mentionSpaceAssistant);
+    const next = toggleInlineToken(
+      aui.composer().getState().text,
+      `@${spaceAssistant.name}`,
+      !active,
+    );
+    aui.composer().setText(next);
+  }, [aui, mentionSpaceAssistant, spaceAssistant]);
 
   const toggleEmployee = useCallback(
     (employee: Agent) => {
@@ -147,6 +163,9 @@ export function ComposerStartControls({
     <div ref={controlsRef} className="flex shrink-0 items-center gap-1.5">
       <input ref={pickerRef} type="file" accept={ACCEPT} multiple hidden onChange={pick} />
       <ComposerPlusMenu
+        spaceAssistant={spaceAssistant}
+        mentionSpaceAssistant={mentionSpaceAssistant}
+        onToggleSpaceAssistant={toggleSpaceAssistant}
         employees={employees}
         mentionedAgentIds={mentionedAgentIds}
         onToggleEmployee={toggleEmployee}
@@ -161,6 +180,9 @@ export function ComposerStartControls({
         onCreateProject={onCreateProject}
       />
       <MentionAgentPicker
+        spaceAssistant={spaceAssistant}
+        mentionSpaceAssistant={mentionSpaceAssistant}
+        onToggleSpaceAssistant={toggleSpaceAssistant}
         employees={employees}
         mentionedAgentIds={mentionedAgentIds}
         onToggleEmployee={toggleEmployee}
@@ -247,15 +269,21 @@ const WorkspacePicker = memo(function WorkspacePicker({
 
 /** 快捷 @ AI员工 下拉选择器：选中后在输入框内主题色内联高亮。 */
 const MentionAgentPicker = memo(function MentionAgentPicker({
+  spaceAssistant,
+  mentionSpaceAssistant,
+  onToggleSpaceAssistant,
   employees,
   mentionedAgentIds,
   onToggleEmployee,
 }: {
+  spaceAssistant?: MentionSpaceAssistant | null;
+  mentionSpaceAssistant?: boolean;
+  onToggleSpaceAssistant?: () => void;
   employees: Agent[];
   mentionedAgentIds: number[];
   onToggleEmployee: (employee: Agent) => void;
 }) {
-  const count = mentionedAgentIds.length;
+  const count = mentionedAgentIds.length + (mentionSpaceAssistant ? 1 : 0);
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -282,7 +310,20 @@ const MentionAgentPicker = memo(function MentionAgentPicker({
         align="start"
         className="max-h-72 w-56 max-w-[calc(100vw-1rem)]"
       >
-        {employees.length === 0 ? (
+        {spaceAssistant && (
+          <>
+            <DropdownMenuCheckboxItem
+              checked={Boolean(mentionSpaceAssistant)}
+              onCheckedChange={() => onToggleSpaceAssistant?.()}
+            >
+              <Sparkles className="size-3.5 shrink-0 text-primary" />
+              <span className="truncate">{spaceAssistant.name}</span>
+              <span className="ml-auto text-[10px] text-[var(--nw-text-tertiary)]">内置</span>
+            </DropdownMenuCheckboxItem>
+            {employees.length > 0 && <DropdownMenuSeparator />}
+          </>
+        )}
+        {employees.length === 0 && !spaceAssistant ? (
           <DropdownMenuItem disabled>暂无已启用的 AI员工</DropdownMenuItem>
         ) : (
           employees.map((employee) => (
@@ -301,6 +342,9 @@ const MentionAgentPicker = memo(function MentionAgentPicker({
 });
 
 const ComposerPlusMenu = memo(function ComposerPlusMenu({
+  spaceAssistant,
+  mentionSpaceAssistant,
+  onToggleSpaceAssistant,
   employees,
   mentionedAgentIds,
   onToggleEmployee,
@@ -314,6 +358,9 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
   onProjectChange,
   onCreateProject,
 }: {
+  spaceAssistant?: MentionSpaceAssistant | null;
+  mentionSpaceAssistant?: boolean;
+  onToggleSpaceAssistant?: () => void;
   employees: Agent[];
   mentionedAgentIds: number[];
   onToggleEmployee: (employee: Agent) => void;
@@ -396,7 +443,19 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
             AI员工
           </DropdownMenuSubTrigger>
           <DropdownMenuSubContent className="max-h-64 w-48 max-w-[calc(100vw-1rem)]">
-            {employees.length === 0 ? (
+            {spaceAssistant && (
+              <>
+                <DropdownMenuCheckboxItem
+                  checked={Boolean(mentionSpaceAssistant)}
+                  onCheckedChange={() => onToggleSpaceAssistant?.()}
+                >
+                  <Sparkles className="size-3.5 shrink-0 text-primary" />
+                  <span className="truncate">{spaceAssistant.name}</span>
+                </DropdownMenuCheckboxItem>
+                {employees.length > 0 && <DropdownMenuSeparator />}
+              </>
+            )}
+            {employees.length === 0 && !spaceAssistant ? (
               <DropdownMenuItem disabled>暂无已启用的 AI员工</DropdownMenuItem>
             ) : (
               employees.map((employee) => (

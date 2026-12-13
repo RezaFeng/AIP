@@ -172,7 +172,7 @@ export function SpaceAutomationsPanel({
               const pauseLabel = item.pause_reason ? PAUSE_REASON_LABELS[item.pause_reason] : null;
               const subtitle = [
                 item.schedule_summary,
-                item.agent_name || 'AI员工',
+                item.agent_name || (item.agent_id == null ? '群助手' : 'AI员工'),
                 item.owner_name || null,
               ]
                 .filter(Boolean)
@@ -271,7 +271,9 @@ export interface SpaceAutomationFormDialogProps {
   onSaved?: (automation: SpaceAutomation) => void;
 }
 
-/** 协作群自动任务创建 / 编辑弹窗：允许选择所有非内置主控的已启用群 AI员工，支持定时/间隔/单次/Webhook。 */
+const SPACE_ASSISTANT_VALUE = 'space_assistant';
+
+/** 协作群自动任务创建 / 编辑弹窗：支持内置「群助手」（agent_id: null）与本群已启用专职 AI员工，支持定时/间隔/单次/Webhook。 */
 export function SpaceAutomationFormDialog({
   spaceId,
   agents,
@@ -285,14 +287,20 @@ export function SpaceAutomationFormDialog({
   const isEdit = Boolean(current);
   const initial = useMemo(() => automationToFormValues(current), [current]);
 
-  const eligibleAgents = useMemo(
-    () => agents.filter((a) => !a.is_space_leader && a.enabled),
+  const assistantAgent = useMemo(() => agents.find((a) => a.is_space_assistant), [agents]);
+  const specialistAgents = useMemo(
+    () => agents.filter((a) => !a.is_space_assistant && a.enabled && a.agent_id != null),
     [agents],
   );
 
   const [name, setName] = useState(initial.name);
   const [description, setDescription] = useState(initial.description);
-  const [agentId, setAgentId] = useState<string>(initial.agent_id ? String(initial.agent_id) : '');
+  const [agentValue, setAgentValue] = useState<string>(() => {
+    if (current) {
+      return current.agent_id == null ? SPACE_ASSISTANT_VALUE : String(current.agent_id);
+    }
+    return SPACE_ASSISTANT_VALUE;
+  });
   const [triggerType, setTriggerType] = useState<SpaceTriggerType>(initial.trigger_type);
   const [cronPreset, setCronPreset] = useState<CronPresetKind>(initial.cron_preset);
   const [cronTime, setCronTime] = useState(initial.cron_time);
@@ -312,14 +320,19 @@ export function SpaceAutomationFormDialog({
   const [prompt, setPrompt] = useState(initial.prompt);
   const [submitting, setSubmitting] = useState(false);
 
-  const effectiveAgentId =
-    agentId && eligibleAgents.some((a) => String(a.agent_id) === agentId)
-      ? agentId
-      : eligibleAgents[0]
-        ? String(eligibleAgents[0].agent_id)
-        : '';
+  const effectiveAgentValue =
+    agentValue === SPACE_ASSISTANT_VALUE ||
+    specialistAgents.some((a) => String(a.agent_id) === agentValue)
+      ? agentValue
+      : SPACE_ASSISTANT_VALUE;
 
-  const selectedAgent = eligibleAgents.find((a) => String(a.agent_id) === effectiveAgentId);
+  const selectedSpecialist = specialistAgents.find(
+    (a) => String(a.agent_id) === effectiveAgentValue,
+  );
+  const selectedAgentLabel =
+    effectiveAgentValue === SPACE_ASSISTANT_VALUE
+      ? (assistantAgent?.name ?? '群助手')
+      : (selectedSpecialist?.name ?? assistantAgent?.name ?? '群助手');
 
   const toggleWeekday = (day: number) => {
     setCronWeekdays((prev) =>
@@ -362,17 +375,14 @@ export function SpaceAutomationFormDialog({
       toast.warning('请填写自动任务名称与执行指令');
       return;
     }
-    const targetAgent = Number(effectiveAgentId);
-    if (!targetAgent) {
-      toast.warning('请先在「成员」中添加至少一位专职 AI员工');
-      return;
-    }
+    const targetAgentId =
+      effectiveAgentValue === SPACE_ASSISTANT_VALUE ? null : Number(effectiveAgentValue);
     setSubmitting(true);
     try {
       const payload = {
         name: name.trim(),
         description: description.trim() || null,
-        agent_id: targetAgent,
+        agent_id: targetAgentId,
         trigger_type: triggerType,
         trigger_config: buildTriggerConfig(),
         timezone: current?.timezone || DEFAULT_TIMEZONE,
@@ -441,23 +451,25 @@ export function SpaceAutomationFormDialog({
           <div className="grid grid-cols-2 gap-3">
             <div className="flex flex-col gap-1.5">
               <Label>执行 AI员工</Label>
-              <Select
-                value={effectiveAgentId}
-                disabled={eligibleAgents.length === 0}
-                onValueChange={(v) => v && setAgentId(v)}
-              >
+              <Select value={effectiveAgentValue} onValueChange={(v) => v && setAgentValue(v)}>
                 <SelectTrigger className="w-full" aria-label="选择执行 AI员工">
-                  <SelectValue>{selectedAgent?.name ?? '请先在成员中添加专职 AI员工'}</SelectValue>
+                  <SelectValue>{selectedAgentLabel}</SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  {eligibleAgents.map((a) => (
+                  <SelectItem value={SPACE_ASSISTANT_VALUE}>
+                    <span className="flex flex-col">
+                      <span>{assistantAgent?.name ?? '群助手'}</span>
+                      <span className="text-[11px] text-muted-foreground">
+                        内置群助手 · 无需个人凭据
+                      </span>
+                    </span>
+                  </SelectItem>
+                  {specialistAgents.map((a) => (
                     <SelectItem key={a.agent_id} value={String(a.agent_id)}>
                       <span className="flex flex-col">
                         <span>{a.name}</span>
                         <span className="text-[11px] text-muted-foreground">
-                          {a.credential_mode === 'shared_delegated'
-                            ? '共享托管凭据'
-                            : '按任务创建人个人权限执行'}
+                          {a.delegated_by_name ? `${a.delegated_by_name}委托共用` : '全群共享'}
                         </span>
                       </span>
                     </SelectItem>
@@ -701,12 +713,7 @@ export function SpaceAutomationFormDialog({
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
             取消
           </Button>
-          <Button
-            type="button"
-            disabled={eligibleAgents.length === 0}
-            loading={submitting}
-            onClick={() => void handleSubmit()}
-          >
+          <Button type="button" loading={submitting} onClick={() => void handleSubmit()}>
             {isEdit ? '保存' : '创建'}
           </Button>
         </DialogFooter>

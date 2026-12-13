@@ -1,4 +1,4 @@
-import { FolderOpen, Lock } from 'lucide-react';
+import { FolderOpen } from 'lucide-react';
 import { memo, useMemo, useState } from 'react';
 import type { SpaceFile, SpaceFileSourceType } from '@/api/spaces';
 import { FileTypeIcon } from '@/components/fileType';
@@ -95,7 +95,6 @@ export const SpaceFilePicker = memo(function SpaceFilePicker({
             <ul className="flex flex-col gap-0.5">
               {filtered.map((file) => {
                 const checked = selectedIds.has(file.id);
-                const isPrivate = file.visibility === 'private_to_trigger';
                 return (
                   <li key={file.id}>
                     <button
@@ -114,11 +113,7 @@ export const SpaceFilePicker = memo(function SpaceFilePicker({
                         className="pointer-events-none mt-1 shrink-0"
                       />
                       <span className="mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-muted">
-                        {isPrivate ? (
-                          <Lock className="size-3.5 text-[var(--nw-private)]" />
-                        ) : (
-                          <FileTypeIcon name={file.filename} size={15} />
-                        )}
+                        <FileTypeIcon name={file.filename} size={15} />
                       </span>
                       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                         <span className="flex items-center gap-1.5">
@@ -138,9 +133,6 @@ export const SpaceFilePicker = memo(function SpaceFilePicker({
                           <span className="truncate">{file.producer_name}</span>
                           <span aria-hidden="true">·</span>
                           <span className="tabular-nums">{formatBytes(file.byte_size)}</span>
-                          {isPrivate && (
-                            <span className="text-[var(--nw-private)]">· 仅你可见</span>
-                          )}
                         </span>
                       </span>
                     </button>

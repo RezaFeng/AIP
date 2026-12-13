@@ -1,5 +1,5 @@
 import { ComposerPrimitive, useAui, useAuiState } from '@assistant-ui/react';
-import { BookOpen, Bot, Check, User } from 'lucide-react';
+import { BookOpen, Bot, Check, Sparkles, User } from 'lucide-react';
 import {
   useCallback,
   useEffect,
@@ -83,6 +83,11 @@ export function toggleInlineToken(text: string, token: string, enable: boolean):
   return `${prefix}${token} `;
 }
 
+export interface MentionSpaceAssistant {
+  name: string;
+  description?: string | null;
+}
+
 export interface MentionMember {
   id: number;
   name: string;
@@ -106,8 +111,10 @@ function buildTokenRegex(
   employees: Agent[],
   skills: SkillSummary[],
   members: MentionMember[],
+  spaceAssistantName?: string | null,
 ): RegExp | null {
   const tokens = [
+    ...(spaceAssistantName ? [`@${spaceAssistantName}`] : []),
     ...employees.map((e) => `@${e.name}`),
     ...members.map((m) => `@${m.name}`),
     ...skills.map((s) => `/${s.name}`),
@@ -118,22 +125,43 @@ function buildTokenRegex(
   return new RegExp(`(${tokens.map(escapeRegExp).join('|')})`, 'g');
 }
 
-function parseReferencedIds(
+export function parseMentionReferences(
   text: string,
-  employees: Agent[],
-  skills: SkillSummary[],
-  members: MentionMember[],
-): { mentionedIds: number[]; mentionedUserIds: number[]; skillIds: number[] } {
-  const regex = buildTokenRegex(employees, skills, members);
-  if (!regex || !text) return { mentionedIds: [], mentionedUserIds: [], skillIds: [] };
+  {
+    employees,
+    skills,
+    members = EMPTY_MEMBERS,
+    spaceAssistantName,
+  }: {
+    employees: Agent[];
+    skills: SkillSummary[];
+    members?: MentionMember[];
+    spaceAssistantName?: string | null;
+  },
+): {
+  mentionSpaceAssistant: boolean;
+  mentionedIds: number[];
+  mentionedUserIds: number[];
+  skillIds: number[];
+} {
+  const regex = buildTokenRegex(employees, skills, members, spaceAssistantName);
+  if (!regex || !text) {
+    return { mentionSpaceAssistant: false, mentionedIds: [], mentionedUserIds: [], skillIds: [] };
+  }
+  const assistantToken = spaceAssistantName ? `@${spaceAssistantName}` : null;
   const agentByToken = new Map(employees.map((e) => [`@${e.name}`, e.id]));
   const memberByToken = new Map(members.map((m) => [`@${m.name}`, m.id]));
   const skillByToken = new Map(skills.map((s) => [`/${s.name}`, s.id]));
+  let mentionSpaceAssistant = false;
   const mentionedIds: number[] = [];
   const mentionedUserIds: number[] = [];
   const skillIds: number[] = [];
   for (const match of text.matchAll(regex)) {
     const token = match[0];
+    if (assistantToken && token === assistantToken) {
+      mentionSpaceAssistant = true;
+      continue;
+    }
     const agentId = agentByToken.get(token);
     if (agentId !== undefined && !mentionedIds.includes(agentId) && mentionedIds.length < 8) {
       mentionedIds.push(agentId);
@@ -149,7 +177,7 @@ function parseReferencedIds(
       skillIds.push(skillId);
     }
   }
-  return { mentionedIds, mentionedUserIds, skillIds };
+  return { mentionSpaceAssistant, mentionedIds, mentionedUserIds, skillIds };
 }
 
 function sameIds(a: number[], b: number[]): boolean {
@@ -159,6 +187,9 @@ function sameIds(a: number[], b: number[]): boolean {
 interface Props {
   autoFocus: boolean;
   placeholder?: string | undefined;
+  spaceAssistant?: MentionSpaceAssistant | null;
+  mentionSpaceAssistant?: boolean;
+  onMentionSpaceAssistantChange?: (mentioned: boolean) => void;
   employees: Agent[];
   mentionedAgentIds: number[];
   onMentionIdsChange: (ids: number[]) => void;
@@ -177,11 +208,14 @@ interface Props {
 /**
  * 对话输入框：
  * - 在输入框内以主题色内联高亮已选 `@AI员工`、`@同事` 与 `/技能`，不再堆叠外置胶囊栏；
- * - 键入 `@` 自动联想 AI员工（协作群同时联想同事）、键入 `#` 联想群文件、键入 `/` 自动联想技能，支持键盘 `↑`/`↓`/`Enter`/`Tab`/`Esc`。
+ * - 键入 `@` 自动联想 AI员工（协作群含内置群助手与同事）、键入 `#` 联想群文件、键入 `/` 自动联想技能，支持键盘 `↑`/`↓`/`Enter`/`Tab`/`Esc`。
  */
 export function ComposerMentionInput({
   autoFocus,
   placeholder,
+  spaceAssistant = null,
+  mentionSpaceAssistant = false,
+  onMentionSpaceAssistantChange,
   employees,
   mentionedAgentIds,
   onMentionIdsChange,
@@ -215,13 +249,22 @@ export function ComposerMentionInput({
     if (next !== current) aui.composer().setText(next);
   }, [aui, employees, initialMentionId]);
 
-  // 文本内容变化时反向同步 mentionedAgentIds、mentionedUserIds 与 selectedSkillIds
+  // 文本内容变化时反向同步 mentionSpaceAssistant、mentionedAgentIds、mentionedUserIds 与 selectedSkillIds
   useEffect(() => {
     const {
+      mentionSpaceAssistant: nextAssistant,
       mentionedIds,
       mentionedUserIds: nextUserIds,
       skillIds,
-    } = parseReferencedIds(composerText, employees, skills, members);
+    } = parseMentionReferences(composerText, {
+      employees,
+      skills,
+      members,
+      spaceAssistantName: spaceAssistant?.name,
+    });
+    if (onMentionSpaceAssistantChange && nextAssistant !== Boolean(mentionSpaceAssistant)) {
+      onMentionSpaceAssistantChange(nextAssistant);
+    }
     if (!sameIds(mentionedIds, mentionedAgentIds)) onMentionIdsChange(mentionedIds);
     if (onMentionUserIdsChange && !sameIds(nextUserIds, mentionedUserIds)) {
       onMentionUserIdsChange(nextUserIds);
@@ -231,18 +274,21 @@ export function ComposerMentionInput({
     composerText,
     employees,
     members,
+    mentionSpaceAssistant,
     skills,
+    spaceAssistant?.name,
     mentionedAgentIds,
     mentionedUserIds,
     selectedSkillIds,
+    onMentionSpaceAssistantChange,
     onMentionIdsChange,
     onMentionUserIdsChange,
     onSkillIdsChange,
   ]);
 
   const tokenRegex = useMemo(
-    () => buildTokenRegex(employees, skills, members),
-    [employees, skills, members],
+    () => buildTokenRegex(employees, skills, members, spaceAssistant?.name),
+    [employees, skills, members, spaceAssistant?.name],
   );
   const segments = useMemo(() => {
     if (!composerText) return [];
@@ -267,6 +313,11 @@ export function ComposerMentionInput({
   const options = useMemo(() => {
     if (!trigger) return [];
     if (trigger.kind === 'agent') {
+      const assistantMatches =
+        spaceAssistant &&
+        (!query ||
+          spaceAssistant.name.toLowerCase().includes(query) ||
+          (spaceAssistant.description ?? '').toLowerCase().includes(query));
       const agentList = query
         ? employees.filter(
             (a) =>
@@ -282,6 +333,18 @@ export function ComposerMentionInput({
           )
         : members;
       return [
+        ...(assistantMatches
+          ? [
+              {
+                kind: 'space_assistant' as const,
+                id: 0,
+                name: spaceAssistant.name,
+                description: spaceAssistant.description ?? '协作空间内置群助手',
+                token: `@${spaceAssistant.name}`,
+                selected: Boolean(mentionSpaceAssistant),
+              },
+            ]
+          : []),
         ...agentList.map((a) => ({
           kind: 'agent' as const,
           id: a.id,
@@ -338,12 +401,14 @@ export function ComposerMentionInput({
   }, [
     employees,
     members,
+    mentionSpaceAssistant,
     mentionedAgentIds,
     mentionedUserIds,
     query,
     selectedFileIds,
     selectedSkillIds,
     skills,
+    spaceAssistant,
     spaceFiles,
     trigger,
   ]);
@@ -471,7 +536,7 @@ export function ComposerMentionInput({
           {options.length === 0 ? (
             <div className="px-3 py-3 text-center text-xs text-muted-foreground">
               {trigger.kind === 'agent'
-                ? employees.length === 0
+                ? employees.length === 0 && !spaceAssistant
                   ? '暂无已启用的 AI员工'
                   : '未找到匹配的 AI员工'
                 : trigger.kind === 'file'
@@ -512,7 +577,9 @@ export function ComposerMentionInput({
                             : 'bg-[var(--nw-primary-subtle)] text-primary',
                         )}
                       >
-                        {option.kind === 'agent' ? (
+                        {option.kind === 'space_assistant' ? (
+                          <Sparkles className="size-4" />
+                        ) : option.kind === 'agent' ? (
                           <Bot className="size-4" />
                         ) : option.kind === 'member' ? (
                           <User className="size-4" />
@@ -525,6 +592,14 @@ export function ComposerMentionInput({
                       <span className="flex min-w-0 flex-1 flex-col">
                         <span className="flex items-center gap-1.5">
                           <span className="min-w-0 truncate font-medium">{option.name}</span>
+                          {option.kind === 'space_assistant' && (
+                            <Badge
+                              variant="outline"
+                              className="h-4 shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-normal text-[var(--nw-type-accent)]"
+                            >
+                              内置
+                            </Badge>
+                          )}
                           {option.kind === 'file' && (
                             <Badge
                               variant="outline"

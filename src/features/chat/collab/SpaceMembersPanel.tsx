@@ -19,8 +19,8 @@ import {
   type SpaceAccessTier,
   type SpaceAgent,
   type SpaceApprovalPolicy,
+  type SpaceAutoRespondMode,
   type SpaceAutomationManagePolicy,
-  type SpaceCredentialMode,
   type SpaceMember,
   type SpaceRole,
   type UserDirectoryItem,
@@ -72,6 +72,11 @@ const APPROVAL_LABELS: Record<SpaceApprovalPolicy, string> = {
   agent_owner: '仅 AI员工所有者可确认',
 };
 
+const AUTO_RESPOND_LABELS: Record<SpaceAutoRespondMode, string> = {
+  smart_assist: '智能感知自动响应',
+  mention_only: '仅 @ 时响应',
+};
+
 export function memberDisplayName(member: Pick<SpaceMember, 'nickname' | 'username'>): string {
   return (member.nickname || member.username).trim();
 }
@@ -90,6 +95,9 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
   const [editingContext, setEditingContext] = useState(false);
   const [contextDraft, setContextDraft] = useState(space.context_prompt);
   const [savingContext, setSavingContext] = useState(false);
+  const [editingRouterPrompt, setEditingRouterPrompt] = useState(false);
+  const [routerPromptDraft, setRouterPromptDraft] = useState(space.router_prompt ?? '');
+  const [savingRouterPrompt, setSavingRouterPrompt] = useState(false);
   const [updatingPolicy, setUpdatingPolicy] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
 
@@ -98,8 +106,57 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
   const availableToAdd = allEmployees.filter(
     (emp) => !emp.is_system_default && !agents.some((a) => a.agent_id === emp.id),
   );
+  const selectableModels = models.filter((m) => m.selectable);
   const defaultModelName =
     models.find((m) => m.id === space.default_model_id)?.display_name ?? '沿用平台默认';
+  const routerModelName =
+    space.router_model_id != null
+      ? (models.find((m) => m.id === space.router_model_id)?.display_name ??
+        `模型 #${space.router_model_id}`)
+      : '自动跟随轻量/群默认模型';
+
+  const handleAutoRespondChange = async (mode: SpaceAutoRespondMode) => {
+    if (space.auto_respond_mode === mode) return;
+    setUpdatingPolicy(true);
+    try {
+      await spaceApi.update(space, { auto_respond_mode: mode });
+      await cache.refreshMembers(space.id);
+      toast.success(mode === 'smart_assist' ? '已开启智能感知自动响应' : '已切换为仅 @ 时响应');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '更新响应模式失败');
+    } finally {
+      setUpdatingPolicy(false);
+    }
+  };
+
+  const handleRouterModelChange = async (value: string) => {
+    const nextModelId = value === 'auto' ? null : Number(value);
+    if ((space.router_model_id ?? null) === nextModelId) return;
+    setUpdatingPolicy(true);
+    try {
+      await spaceApi.update(space, { router_model_id: nextModelId });
+      await cache.refreshMembers(space.id);
+      toast.success(nextModelId === null ? '路由模型已恢复自动选择' : '已更新路由专用模型');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '更新路由模型失败');
+    } finally {
+      setUpdatingPolicy(false);
+    }
+  };
+
+  const saveRouterPrompt = async () => {
+    setSavingRouterPrompt(true);
+    try {
+      await spaceApi.update(space, { router_prompt: routerPromptDraft.trim() });
+      await cache.refreshMembers(space.id);
+      setEditingRouterPrompt(false);
+      toast.success('已更新话题路由与智能感知指令');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '更新路由指令失败');
+    } finally {
+      setSavingRouterPrompt(false);
+    }
+  };
 
   const handleAutomationPolicyToggle = async (adminsOnly: boolean) => {
     const nextPolicy: SpaceAutomationManagePolicy = adminsOnly ? 'admins_only' : 'all_members';
@@ -136,7 +193,6 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
     try {
       await spaceApi.addAgent(space.id, {
         agent_id: agentId,
-        credential_mode: 'trigger_user',
         access_tier: 'read_only',
         workspace_mode: 'isolated',
       });
@@ -147,18 +203,19 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
     }
   };
 
-  const handleModeChange = async (agent: SpaceAgent, mode: SpaceCredentialMode) => {
-    if (agent.credential_mode === mode) return;
+  const handleEnableAgent = async (agent: SpaceAgent) => {
+    if (agent.agent_id === null || agent.agent_id === undefined) return;
     try {
-      await spaceApi.updateAgent(space.id, agent.agent_id, { credential_mode: mode });
+      await spaceApi.updateAgent(space.id, agent.agent_id, { enabled: true });
       await cache.refreshMembers(space.id);
-      toast.success(`已调整「${agent.name}」执行权限`);
+      toast.success(`已重新授权并启用「${agent.name}」`);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '修改执行权限失败');
+      toast.error(error instanceof Error ? error.message : '重新启用失败');
     }
   };
 
   const handleTierToggle = async (agent: SpaceAgent) => {
+    if (agent.agent_id === null || agent.agent_id === undefined) return;
     const next: SpaceAccessTier =
       agent.access_tier === 'controlled_write' ? 'read_only' : 'controlled_write';
     try {
@@ -173,6 +230,8 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
   };
 
   const handleRemoveAgent = async (agent: SpaceAgent) => {
+    if (agent.agent_id === null || agent.agent_id === undefined) return;
+    const targetAgentId = agent.agent_id;
     const ok = await confirmDialog({
       title: `移出「${agent.name}」？`,
       description: '移出后将终止该 AI员工在当前群的在途任务。',
@@ -181,7 +240,7 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
     });
     if (!ok) return;
     try {
-      await spaceApi.removeAgent(space.id, agent.agent_id);
+      await spaceApi.removeAgent(space.id, targetAgentId);
       await cache.refreshMembers(space.id);
       toast.success(`已移出「${agent.name}」`);
     } catch (error) {
@@ -322,18 +381,19 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
 
           <div className="flex flex-col gap-2">
             {agents.map((agent) => {
-              const isLeader = Boolean(agent.is_space_leader);
-              const isShared = agent.credential_mode === 'shared_delegated';
-              const modeLabel = isShared
-                ? `${agent.delegated_by_name || '群主'}授权共用`
-                : '按发起人权限';
+              const isAssistant = Boolean(agent.is_space_assistant);
+              const sharedLabel = agent.delegated_by_name
+                ? `${agent.delegated_by_name}委托共用`
+                : '全群共享';
               const tierLabel = agent.access_tier === 'controlled_write' ? '受控写' : '只读调研';
-              const unhealthy = !isLeader && agent.credential_healthy === false;
+              const unhealthy = !isAssistant && agent.credential_healthy === false;
 
               return (
                 <div
-                  key={agent.agent_id}
-                  data-space-member-agent={isLeader ? 'space-leader' : agent.agent_id}
+                  key={isAssistant ? 'space-assistant' : agent.agent_id}
+                  data-space-member-agent={
+                    isAssistant ? 'space-assistant' : (agent.agent_id ?? undefined)
+                  }
                   className={cn(
                     'flex flex-col gap-1.5 rounded-lg border bg-card px-2.5 py-2',
                     unhealthy ? 'border-[var(--nw-warning-border)]' : 'border-border',
@@ -344,14 +404,14 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
                       <span
                         className={cn(
                           'inline-flex size-7 shrink-0 items-center justify-center rounded-lg',
-                          isLeader || isShared
+                          isAssistant
                             ? 'bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
                             : agent.access_tier === 'controlled_write'
                               ? 'bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]'
-                              : 'bg-[var(--nw-private-bg)] text-[var(--nw-private)]',
+                              : 'bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]',
                         )}
                       >
-                        {isLeader ? (
+                        {isAssistant ? (
                           <Sparkles className="size-3.5" />
                         ) : (
                           <Bot className="size-3.5" />
@@ -376,8 +436,8 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
                           )}
                         </div>
                         <span className="truncate text-[11px] text-muted-foreground">
-                          {isLeader ? (
-                            '跟随发起人个人主控权限'
+                          {isAssistant ? (
+                            '零个人凭据 · 多话题编排与智能感知'
                           ) : (
                             <>
                               {workspaceModeLabel(agent.workspace_mode)} ·{' '}
@@ -399,41 +459,38 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1">
-                      {isLeader ? (
+                      {isAssistant ? (
                         <Badge
                           variant="outline"
                           className="h-6 shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-2 text-[11px] font-medium text-[var(--nw-type-accent)]"
                         >
-                          内置主控
+                          内置群助手
                         </Badge>
                       ) : (
                         <>
-                          <Select
-                            value={agent.credential_mode}
-                            disabled={!canManage}
-                            onValueChange={(val) =>
-                              val && void handleModeChange(agent, val as SpaceCredentialMode)
-                            }
-                          >
-                            <SelectTrigger
-                              size="sm"
-                              aria-label={`${agent.name} 权限模式`}
+                          {!agent.enabled && canManage ? (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="xs"
+                              onClick={() => void handleEnableAgent(agent)}
+                              className="h-6 rounded-full border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] px-2 text-[11px] text-[var(--nw-warning-strong)]"
+                            >
+                              重新授权启用
+                            </Button>
+                          ) : (
+                            <Badge
+                              variant="outline"
                               className={cn(
-                                'h-6 shrink-0 gap-1 rounded-full border px-2 text-[11px] font-medium shadow-none',
-                                isShared
-                                  ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
-                                  : agent.access_tier === 'controlled_write'
-                                    ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]'
-                                    : 'border-[var(--nw-private-border)] bg-[var(--nw-private-bg)] text-[var(--nw-private)]',
+                                'h-6 shrink-0 px-2 text-[11px] font-medium',
+                                unhealthy
+                                  ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]'
+                                  : 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]',
                               )}
                             >
-                              <SelectValue>{modeLabel}</SelectValue>
-                            </SelectTrigger>
-                            <SelectContent align="end">
-                              <SelectItem value="shared_delegated">授权全群共用</SelectItem>
-                              <SelectItem value="trigger_user">按发起人权限</SelectItem>
-                            </SelectContent>
-                          </Select>
+                              {unhealthy ? '凭据异常' : sharedLabel}
+                            </Badge>
+                          )}
 
                           {canManage && (
                             <Button
@@ -578,6 +635,135 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
           </div>
         </section>
 
+        <section id="space-settings-section" className="flex flex-col gap-2">
+          <h3 className="text-xs font-semibold text-foreground">智能感知与话题路由</h3>
+          <div className="flex flex-col gap-2.5 rounded-xl border border-border bg-[var(--nw-surface-muted)] p-3">
+            <InfoPanel
+              className="border-0 bg-transparent p-0 text-xs shadow-none"
+              items={[
+                {
+                  label: '智能感知模式',
+                  value: canManage ? (
+                    <Select
+                      value={space.auto_respond_mode}
+                      disabled={updatingPolicy}
+                      onValueChange={(val) =>
+                        val && void handleAutoRespondChange(val as SpaceAutoRespondMode)
+                      }
+                    >
+                      <SelectTrigger
+                        size="sm"
+                        aria-label="智能感知响应模式"
+                        className="h-7 min-w-36 bg-background text-xs"
+                      >
+                        <SelectValue>{AUTO_RESPOND_LABELS[space.auto_respond_mode]}</SelectValue>
+                      </SelectTrigger>
+                      <SelectContent align="end">
+                        <SelectItem value="smart_assist">智能感知自动响应</SelectItem>
+                        <SelectItem value="mention_only">仅 @ 时响应</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  ) : (
+                    AUTO_RESPOND_LABELS[space.auto_respond_mode]
+                  ),
+                },
+                {
+                  label: '路由专用模型',
+                  value: canManage ? (
+                    <Select
+                      value={space.router_model_id != null ? String(space.router_model_id) : 'auto'}
+                      disabled={updatingPolicy}
+                      onValueChange={(val) => val && void handleRouterModelChange(val)}
+                    >
+                      <SelectTrigger
+                        size="sm"
+                        aria-label="路由专用轻量模型"
+                        className="h-7 min-w-36 bg-background text-xs"
+                      >
+                        <SelectValue>{routerModelName}</SelectValue>
+                      </SelectTrigger>
+                      <SelectContent align="end">
+                        <SelectItem value="auto">自动跟随轻量/群默认模型</SelectItem>
+                        {selectableModels.map((m) => (
+                          <SelectItem key={m.id} value={String(m.id)}>
+                            {m.display_name}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  ) : (
+                    routerModelName
+                  ),
+                },
+              ]}
+            />
+
+            <div className="flex flex-col gap-1.5 border-t border-border/70 pt-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-foreground">话题路由与智能感知指令</span>
+                {canManage && !editingRouterPrompt && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => {
+                      setRouterPromptDraft(space.router_prompt ?? '');
+                      setEditingRouterPrompt(true);
+                    }}
+                    className="h-6 gap-1 text-[var(--nw-type-accent)]"
+                  >
+                    <PencilLine className="size-3" />
+                    编辑
+                  </Button>
+                )}
+              </div>
+
+              {editingRouterPrompt ? (
+                <div className="flex flex-col gap-2">
+                  <Textarea
+                    aria-label="话题路由与智能感知指令"
+                    value={routerPromptDraft}
+                    onChange={(e) => setRouterPromptDraft(e.target.value)}
+                    placeholder="描述智能感知介入条件与专职员工路由规则（最多 4096 字）"
+                    maxLength={4096}
+                    rows={3}
+                    className="bg-background text-xs"
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-[var(--nw-text-tertiary)] tabular-nums">
+                      {routerPromptDraft.length}/4096
+                    </span>
+                    <div className="flex gap-1.5">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => setEditingRouterPrompt(false)}
+                      >
+                        <X className="size-3" />
+                        取消
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        loading={savingRouterPrompt}
+                        onClick={() => void saveRouterPrompt()}
+                      >
+                        <Check className="size-3" />
+                        保存
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {space.router_prompt || '未设置自定义路由指令，由系统默认话题路由器决策'}
+                </p>
+              )}
+            </div>
+          </div>
+        </section>
+
         <section className="flex flex-col gap-2">
           <h3 className="text-xs font-semibold text-foreground">群治理策略</h3>
           <InfoPanel
@@ -607,7 +793,7 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
                   '全体群成员'
                 ),
               },
-              { label: '新成员历史可见', value: '可见公开历史消息与群文件' },
+              { label: '新成员历史可见', value: '可见群历史消息、话题与文件' },
               { label: '自动任务播报', value: '全状态播报至群聊' },
             ]}
           />

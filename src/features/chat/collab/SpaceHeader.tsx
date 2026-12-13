@@ -1,4 +1,4 @@
-import { Bot, FolderOpen, Menu, Search, Timer, Users } from 'lucide-react';
+import { Bot, FolderOpen, Menu, Search, Settings, Timer, Users } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Space } from '@/api/spaces';
 import { Badge } from '@/components/ui/badge';
@@ -19,6 +19,7 @@ interface Props {
   fileCount: number;
   memberCount: number;
   onOpenRootTab: (tab: SpaceRootTab) => void;
+  onOpenSettings?: () => void;
 }
 
 /** 协作群顶部栏：展示群名、人/AI规模与 4 个工作区快捷状态入口。 */
@@ -33,6 +34,7 @@ export function SpaceHeader({
   fileCount,
   memberCount,
   onOpenRootTab,
+  onOpenSettings,
 }: Props) {
   const { openConversations } = useChatLayout();
 
@@ -91,6 +93,17 @@ export function SpaceHeader({
           active={workspaceOpen && activeRootTab === 'members'}
           onClick={() => onOpenRootTab('members')}
         />
+        {onOpenSettings && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            onClick={onOpenSettings}
+            aria-label="空间设置"
+          >
+            <Settings className="size-4" />
+          </Button>
+        )}
         <Button
           type="button"
           variant="ghost"

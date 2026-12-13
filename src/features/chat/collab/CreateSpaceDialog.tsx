@@ -1,4 +1,4 @@
-import { Bot, Plus, Users, X } from 'lucide-react';
+import { Bot, Plus, Sparkles, Users, X } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
@@ -6,7 +6,7 @@ import {
   spaceApi,
   type SpaceAccessTier,
   type SpaceApprovalPolicy,
-  type SpaceCredentialMode,
+  type SpaceAutoRespondMode,
   type UserDirectoryItem,
 } from '@/api/spaces';
 import { Badge } from '@/components/ui/badge';
@@ -35,14 +35,12 @@ import {
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
-import { cn } from '@/lib/utils';
 import { useSessionModels } from '../queries';
 import { useSpaceCache, useUsableAgents, useUserDirectory } from './queries';
 
 interface SelectedAgentConfig {
   agentId: number;
   name: string;
-  credentialMode: SpaceCredentialMode;
   accessTier: SpaceAccessTier;
 }
 
@@ -52,9 +50,9 @@ const APPROVAL_POLICY_LABELS: Record<SpaceApprovalPolicy, string> = {
   agent_owner: 'AI员工所有者',
 };
 
-const CREDENTIAL_MODE_LABELS: Record<SpaceCredentialMode, string> = {
-  shared_delegated: '我授权共用',
-  trigger_user: '按发起人权限',
+const AUTO_RESPOND_MODE_LABELS: Record<SpaceAutoRespondMode, string> = {
+  smart_assist: '智能感知自动响应（默认）',
+  mention_only: '仅 @ 时响应',
 };
 
 const ACCESS_TIER_LABELS: Record<SpaceAccessTier, string> = {
@@ -82,6 +80,9 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
   const [invitedMembers, setInvitedMembers] = useState<UserDirectoryItem[]>([]);
   const [modelId, setModelId] = useState<string>('default');
   const [approvalPolicy, setApprovalPolicy] = useState<SpaceApprovalPolicy>('trigger_user');
+  const [autoRespondMode, setAutoRespondMode] = useState<SpaceAutoRespondMode>('smart_assist');
+  const [routerModelId, setRouterModelId] = useState<string>('auto');
+  const [routerPrompt, setRouterPrompt] = useState('');
   const [adminsOnlyAutomation, setAdminsOnlyAutomation] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
@@ -95,16 +96,7 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
   );
 
   const addAgent = (agentId: number, name: string) => {
-    setSelectedAgents((prev) => [
-      ...prev,
-      { agentId, name, credentialMode: 'trigger_user', accessTier: 'read_only' },
-    ]);
-  };
-
-  const updateAgentMode = (agentId: number, credentialMode: SpaceCredentialMode) => {
-    setSelectedAgents((prev) =>
-      prev.map((item) => (item.agentId === agentId ? { ...item, credentialMode } : item)),
-    );
+    setSelectedAgents((prev) => [...prev, { agentId, name, accessTier: 'read_only' }]);
   };
 
   const updateAgentTier = (agentId: number, accessTier: SpaceAccessTier) => {
@@ -130,6 +122,9 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
     setInvitedMembers([]);
     setModelId('default');
     setApprovalPolicy('trigger_user');
+    setAutoRespondMode('smart_assist');
+    setRouterModelId('auto');
+    setRouterPrompt('');
     setAdminsOnlyAutomation(false);
   };
 
@@ -147,10 +142,12 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
         default_model_id: modelId === 'default' ? null : Number(modelId),
         default_approval_policy: approvalPolicy,
         automation_manage_policy: adminsOnlyAutomation ? 'admins_only' : 'all_members',
+        auto_respond_mode: autoRespondMode,
+        router_prompt: routerPrompt.trim(),
+        router_model_id: routerModelId === 'auto' ? null : Number(routerModelId),
         member_user_ids: invitedMembers.map((m) => m.id),
         agents: selectedAgents.map((item) => ({
           agent_id: item.agentId,
-          credential_mode: item.credentialMode,
           access_tier: item.accessTier,
           workspace_mode: 'isolated' as const,
         })),
@@ -227,9 +224,21 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
             </div>
 
             <div className="flex flex-col gap-2 rounded-lg border border-border bg-[var(--nw-surface-muted)] p-2">
+              <div className="flex items-center justify-between gap-2 rounded-md border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/50 px-2.5 py-1.5">
+                <div className="flex min-w-0 items-center gap-2">
+                  <Sparkles className="size-3.5 shrink-0 text-primary" />
+                  <span className="truncate text-xs font-medium text-foreground">群助手</span>
+                </div>
+                <Badge
+                  variant="outline"
+                  className="h-5 border-[var(--nw-primary-border)] bg-background px-2 text-[11px] font-normal text-[var(--nw-type-accent)]"
+                >
+                  内置默认 · 无个人凭据
+                </Badge>
+              </div>
               {selectedAgents.length === 0 ? (
-                <div className="py-2 text-center text-xs text-muted-foreground">
-                  暂未添加 AI员工
+                <div className="py-1.5 text-center text-xs text-muted-foreground">
+                  可按需添加专职 AI员工（默认由创建人委托全群共享）
                 </div>
               ) : (
                 selectedAgents.map((item) => (
@@ -244,29 +253,12 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
                       </span>
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
-                      <Select
-                        value={item.credentialMode}
-                        onValueChange={(val) =>
-                          val && updateAgentMode(item.agentId, val as SpaceCredentialMode)
-                        }
+                      <Badge
+                        variant="outline"
+                        className="h-6 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-2 text-[11px] font-normal text-[var(--nw-type-accent)]"
                       >
-                        <SelectTrigger
-                          size="sm"
-                          aria-label={`${item.name} 执行权限`}
-                          className={cn(
-                            'h-6 gap-1 rounded-md border px-2 text-xs font-medium shadow-none',
-                            item.credentialMode === 'shared_delegated'
-                              ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
-                              : 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]',
-                          )}
-                        >
-                          <SelectValue>{CREDENTIAL_MODE_LABELS[item.credentialMode]}</SelectValue>
-                        </SelectTrigger>
-                        <SelectContent align="end">
-                          <SelectItem value="shared_delegated">我授权共用</SelectItem>
-                          <SelectItem value="trigger_user">按发起人权限</SelectItem>
-                        </SelectContent>
-                      </Select>
+                        全群共享
+                      </Badge>
                       <Select
                         value={item.accessTier}
                         onValueChange={(val) =>
@@ -403,6 +395,63 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
                 </SelectContent>
               </Select>
             </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <Label>智能感知响应模式</Label>
+              <Select
+                value={autoRespondMode}
+                onValueChange={(v) => v && setAutoRespondMode(v as SpaceAutoRespondMode)}
+              >
+                <SelectTrigger className="w-full" aria-label="智能感知响应模式">
+                  <SelectValue>{AUTO_RESPOND_MODE_LABELS[autoRespondMode]}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="smart_assist">智能感知自动响应（默认）</SelectItem>
+                  <SelectItem value="mention_only">仅 @ 时响应</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <Label>路由专用轻量模型</Label>
+              <Select value={routerModelId} onValueChange={(v) => v && setRouterModelId(v)}>
+                <SelectTrigger className="w-full" aria-label="路由专用轻量模型">
+                  <SelectValue>
+                    {routerModelId === 'auto'
+                      ? '自动跟随轻量/群默认模型'
+                      : (selectableModels.find((m) => String(m.id) === routerModelId)
+                          ?.display_name ?? '自动跟随轻量/群默认模型')}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="auto">自动跟随轻量/群默认模型</SelectItem>
+                  {selectableModels.map((m) => (
+                    <SelectItem key={m.id} value={String(m.id)}>
+                      {m.display_name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <Label htmlFor="space-router-prompt">话题路由与智能感知指令</Label>
+              <span className="text-[11px] text-[var(--nw-text-tertiary)] tabular-nums">
+                {routerPrompt.length}/4096
+              </span>
+            </div>
+            <Textarea
+              id="space-router-prompt"
+              value={routerPrompt}
+              onChange={(e) => setRouterPrompt(e.target.value)}
+              placeholder="可选，例如：涉及电网负荷预测或报表统计时优先由对应专职 AI员工响应"
+              maxLength={4096}
+              rows={2}
+            />
           </div>
 
           <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-[var(--nw-surface-muted)] px-3 py-2.5">
