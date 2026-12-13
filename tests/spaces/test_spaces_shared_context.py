@@ -1,34 +1,49 @@
 # -*- coding: utf-8 -*-
-"""协作空间共享群文件自动挂载、常驻主线程 FIFO 排队、持久沙箱作用域与上下文重置测试。"""
+"""协作空间共享文件 is_latest 版本链、话题 FIFO 排队、24K 最新优先上下文裁剪、Approval ALL 封禁与持久沙箱保护测试。"""
 
 from __future__ import annotations
 
+from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
 from openpyxl import Workbook
 import pytest
+from sqlalchemy import select, update
 
 from app.core.enums.common import UserRole
-from app.core.enums.run import RunState
+from app.core.enums.run import InterruptKind, RunState
+from app.core.enums.tool import SandboxLeaseState
+from app.core.settings import AppSettings, CodeSandboxSettings
+from app.models.base import shanghai_now
+from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
 from app.models.run import AgentRun
+from app.models.sandbox import SandboxLease
+from app.models.space import CollabFile
 from app.services.artifacts.access import resolve_sandbox_input_artifacts
 from app.services.harness.engine import execute_text_run
+from app.services.mcp.bindings import mcp_model_tool_name
 from app.services.runs.hooks import iter_run_context_providers
-from app.services.sandbox.sessions import resolve_sandbox_scope
+from app.services.runs.interrupts import persist_interrupt
+from app.services.runs.lifecycle import claim_run
+from app.services.sandbox.contract import SandboxExecResult
+from app.services.sandbox.sessions import hibernate_expired_sandboxes, resolve_sandbox_scope
 from app.services.worker.queue import DatabaseRunQueue
 from tests.support.models import ScriptedChatModel, ai_text
+from tests.support.artifacts import StaticCodeSandbox
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 _USERS = (
-    TestUserSpec(id=1, username="alice", role=UserRole.ADMIN),
-    TestUserSpec(id=2, username="bob", role=UserRole.USER),
+    TestUserSpec(id=1, username="alice", role=UserRole.ADMIN, nickname="Alice"),
+    TestUserSpec(id=2, username="bob", role=UserRole.USER, nickname="Bob"),
 )
 
 
+@pytest.mark.slow
 @pytest.mark.anyio
-async def test_space_shared_files_auto_mount_and_primary_agent_thread_fifo_queue(tmp_path: Path):
+async def test_space_shared_files_is_latest_fifo_queue_and_persistent_sandbox_protection(tmp_path: Path):
+    """验证群文件自动挂载 /input、CollabFile.is_latest 版本演进、同话题 FIFO 排队与持久沙箱防误销毁。"""
     async with v2_test_env(
         tmp_path,
         db_name="spaces-shared-context.db",
@@ -60,24 +75,21 @@ async def test_space_shared_files_auto_mount_and_primary_agent_thread_fifo_queue
                 headers=alice_h,
                 json={
                     "title": "共享上下文与群文件测试群",
+                    "default_model_id": 1,
+                    "auto_respond_mode": "mention_only",
                     "member_user_ids": [2],
-                    "agents": [{"agent_id": priv_agent_id, "credential_mode": "shared_delegated"}],
+                    "agents": [{"agent_id": priv_agent_id}],
                 },
             )
         ).json()["id"]
 
-        agents_before = (await client.get(f"/api/v2/spaces/{space_id}/agents", headers=bob_h)).json()
-        expert = next(a for a in agents_before if a["agent_id"] == priv_agent_id)
-        primary_tid = expert["primary_thread_id"]
-        assert primary_tid
-
-        # 1) Alice 上传两个群文件（Markdown + 合法的 xlsx 表格）
+        # 1) Alice 上传 v1 群文件（Markdown + xlsx），再上传 plan.md v2，验证 CollabFile.is_latest 精确翻转
         wb = Workbook()
         wb.active.append(["项目", "预算"])
         wb.active.append(["吊装工程", 120000])
         xlsx_buf = BytesIO()
         wb.save(xlsx_buf)
-        up = await client.post(
+        up1 = await client.post(
             f"/api/v2/spaces/{space_id}/files/upload",
             headers=alice_h,
             files=[
@@ -92,29 +104,45 @@ async def test_space_shared_files_auto_mount_and_primary_agent_thread_fifo_queue
                 ),
             ],
         )
-        assert up.status_code == 201, up.text
-        uploaded = {item["filename"]: item for item in up.json()}
-        xlsx_art_id = uploaded["budget.xlsx"]["artifact_id"]
+        assert up1.status_code == 201, up1.text
+        up2 = await client.post(
+            f"/api/v2/spaces/{space_id}/files/upload",
+            headers=bob_h,
+            files=[("files", ("plan.md", b"# Plan v2\nUpdated lifting procedure", "text/markdown"))],
+        )
+        assert up2.status_code == 201, up2.text
+        assert up2.json()[0]["version_no"] == 2
 
-        # 2) Bob 不传 artifact_ids 直接 @方案审核专家 -> 应自动挂载群共享文件至 /input 并注入文件目录上下文
+        files_list = (await client.get(f"/api/v2/spaces/{space_id}/files", headers=bob_h)).json()
+        plan_entry = next(f for f in files_list if f["filename"] == "plan.md")
+        assert plan_entry["version_no"] == 2
+        assert plan_entry["version_count"] == 2
+        async with env.sessions() as db:
+            plan_rows = (
+                (await db.execute(select(CollabFile).where(CollabFile.space_id == space_id, CollabFile.filename == "plan.md").order_by(CollabFile.version_no)))
+                .scalars()
+                .all()
+            )
+            assert [r.is_latest for r in plan_rows] == [False, True]
+
+        # 2) Bob @方案审核专家 -> 自动挂载共享群文件至 /input 并注入上下文
         send_1 = await client.post(
             f"/api/v2/spaces/{space_id}/messages",
             headers={**bob_h, "Idempotency-Key": str(uuid4())},
-            json={"content": "@方案审核专家 请审核群里的方案和预算表", "mention_agent_ids": [priv_agent_id]},
+            json={"content": "请审核群里的方案和预算表", "mention_agent_ids": [priv_agent_id]},
         )
         assert send_1.status_code == 201, send_1.text
         run_1_info = send_1.json()["runs"][0]
         run_1_id = run_1_info["run_id"]
-        assert run_1_info["thread_id"] == primary_tid
+        topic_sid = run_1_info["session_id"]
+        topic_tid = run_1_info["thread_id"]
 
         async with env.sessions() as db:
             run_1 = await db.get(AgentRun, run_1_id)
             assert run_1 is not None
-            assert run_1.active_thread_id is None
-            # 持久沙箱作用域归属到 (space_id, thread_id)
             scope_1 = resolve_sandbox_scope(run_1)
             assert scope_1.persistent is True
-            assert f"space:{space_id}:thread:{primary_tid}" in scope_1.scope_key
+            assert f"space:{space_id}:session:{topic_sid}" in scope_1.scope_key
 
             mounted = await resolve_sandbox_input_artifacts(env.sessions, run_1, max_input_bytes=10 * 1024 * 1024)
             mounted_names = [name for name, _art in mounted]
@@ -129,32 +157,49 @@ async def test_space_shared_files_auto_mount_and_primary_agent_thread_fifo_queue
             assert "/input/plan.md" in files_doc.content
             assert "/input/budget.xlsx" in files_doc.content
 
-        # 3) Worker 认领 run_1 进入 RUNNING 后，Alice 直接发第二条 @方案审核专家（不传 reply_to_seq，且把 xlsx 放进 context_artifact_ids）
+        # 3) Worker 认领 run_1 进入 RUNNING，验证持久沙箱在活跃期不会被 hibernate_expired_sandboxes 误销毁
         queue = DatabaseRunQueue(env.sessions)
         batch_1 = await queue.claim_batch(4, include_approved=True)
         assert [c.run.id for c in batch_1] == [run_1_id]
 
+        sbx_settings = AppSettings(code_sandbox=CodeSandboxSettings(storage_dir=str(tmp_path / "sbx"), idle_ttl_seconds=1))
+        sbx_provider = StaticCodeSandbox([SandboxExecResult(0, "ok", "", False, False, 5)])
+        sbx_mgr = sbx_provider.manager(settings=sbx_settings)
+        try:
+            async with env.sessions() as db:
+                r1_loaded = await db.get(AgentRun, run_1_id)
+                assert r1_loaded is not None
+            handle = await sbx_mgr.acquire_for_run(env.sessions, r1_loaded, sbx_settings, hydrate=False)
+            # 人为过期租约时间，由于 run_1 处于 RUNNING，hibernate_expired_sandboxes 必须跳过而不销毁
+            async with env.sessions.begin() as db:
+                await db.execute(
+                    update(SandboxLease)
+                    .where(SandboxLease.scope_key == handle.scope.scope_key)
+                    .values(
+                        last_active_at=shanghai_now(naive=True) - timedelta(hours=2),
+                        idle_expires_at=shanghai_now(naive=True) - timedelta(hours=1),
+                    )
+                )
+            counts = await hibernate_expired_sandboxes(env.sessions, backend=sbx_provider, settings=sbx_settings)
+            assert counts["skipped_busy"] == 1
+            assert counts["destroyed"] == 0
+            async with env.sessions() as db:
+                lease_row = (await db.execute(select(SandboxLease).where(SandboxLease.scope_key == handle.scope.scope_key))).scalar_one()
+                assert lease_row.state == SandboxLeaseState.ACTIVE
+        finally:
+            await sbx_mgr.aclose()
+
+        # 4) 同话题续接（传 session_id）必须 FIFO 排队等待 run_1 完成
         send_2 = await client.post(
             f"/api/v2/spaces/{space_id}/messages",
             headers={**alice_h, "Idempotency-Key": str(uuid4())},
-            json={
-                "content": "@方案审核专家 顺便把脚手架章节和预算表核对一下",
-                "mention_agent_ids": [priv_agent_id],
-                "artifact_ids": [xlsx_art_id],
-                "context_artifact_ids": [xlsx_art_id],
-            },
+            json={"content": "顺便核对脚手架章节", "mention_agent_ids": [priv_agent_id], "session_id": topic_sid},
         )
         assert send_2.status_code == 201, send_2.text
-        run_2_info = send_2.json()["runs"][0]
-        run_2_id = run_2_info["run_id"]
-        assert run_2_info["thread_id"] == primary_tid
-        assert run_2_info["state"] == "queued"
+        run_2_id = send_2.json()["runs"][0]["run_id"]
+        assert send_2.json()["runs"][0]["thread_id"] == topic_tid
+        assert await queue.claim_batch(4, include_approved=True) == []
 
-        # 4) run_1 仍在 RUNNING 时，DatabaseRunQueue 必须阻塞 run_2，不能并发抢占同一主线程
-        batch_while_busy = await queue.claim_batch(4, include_approved=True)
-        assert batch_while_busy == []
-
-        # 5) 完成 run_1 后，DatabaseRunQueue 立刻可认领 run_2 并续接同一主线程完成执行
         done_1 = await execute_text_run(
             env.sessions,
             run_1_id,
@@ -162,25 +207,179 @@ async def test_space_shared_files_auto_mount_and_primary_agent_thread_fifo_queue
             claimed_run=batch_1[0].run,
         )
         assert done_1.state == RunState.COMPLETED
-
         batch_2 = await queue.claim_batch(4, include_approved=True)
         assert [c.run.id for c in batch_2] == [run_2_id]
         done_2 = await execute_text_run(
             env.sessions,
             run_2_id,
-            ScriptedChatModel(responses=[ai_text("补充审核完成：脚手架与预算表已核对")]),
+            ScriptedChatModel(responses=[ai_text("补充审核完成")]),
             claimed_run=batch_2[0].run,
         )
         assert done_2.state == RunState.COMPLETED
 
-        # 按 agent_id 筛选任务列表返回该 Agent 的两条历史运行
-        filtered_runs = (await client.get(f"/api/v2/spaces/{space_id}/runs?agent_id={priv_agent_id}", headers=bob_h)).json()
-        assert {r["run_id"] for r in filtered_runs} == {run_1_id, run_2_id}
 
-        # 6) 重置该 Agent 群内主线程后，primary_thread_id 轮换为新线程 ID
-        reset_resp = await client.post(f"/api/v2/spaces/{space_id}/agents/{priv_agent_id}/reset-thread", headers=bob_h)
-        assert reset_resp.status_code == 200, reset_resp.text
-        new_tid = reset_resp.json()["new_thread_id"]
-        assert new_tid != primary_tid
-        agents_after = (await client.get(f"/api/v2/spaces/{space_id}/agents", headers=bob_h)).json()
-        assert next(a for a in agents_after if a["agent_id"] == priv_agent_id)["primary_thread_id"] == new_tid
+@pytest.mark.anyio
+async def test_space_context_newest_first_24k_trim_watermark_and_approval_all_blocked(tmp_path: Path):
+    """验证 Audit P0 回归：24K 最新优先裁剪、并发消息不被 watermark_seq 吞掉、空间禁止 SessionApprovalScope.ALL 及多人署名 steer。"""
+    async with v2_test_env(
+        tmp_path,
+        db_name="spaces-p0-regressions.db",
+        users=_USERS,
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        client = env.client
+        alice_h = env.auth("alice")
+        bob_h = env.auth("bob")
+
+        spec_id = (
+            await client.post(
+                "/api/v2/agents",
+                headers=alice_h,
+                json={"name": "审批测试专员", "system_prompt": "你是审批测试专员", "default_model_id": 1, "visibility": "public"},
+            )
+        ).json()["id"]
+        async with env.sessions.begin() as db:
+            conn = McpConnection(
+                owner_id=1,
+                name="Space Write MCP",
+                config={"transport": "streamable_http", "url": "http://127.0.0.1:9996/mcp"},
+                encrypted_credentials=None,
+                share_credentials=True,
+                approval_mode="writes",
+                enabled=True,
+                status=1,
+                is_deleted=0,
+            )
+            db.add(conn)
+            await db.flush()
+            conn_id = conn.id
+            db.add(
+                McpConnectionTool(
+                    connection_id=conn_id,
+                    remote_name="update_plan",
+                    description="更新方案",
+                    input_schema={"type": "object", "properties": {}},
+                    effect="write",
+                    enabled=True,
+                    status=1,
+                    is_deleted=0,
+                )
+            )
+            db.add(AgentMcpConnection(agent_id=spec_id, connection_id=conn_id, status=1, is_deleted=0))
+
+        space_id = (
+            await client.post(
+                "/api/v2/spaces",
+                headers=alice_h,
+                json={
+                    "title": "P0 回归验证群",
+                    "default_model_id": 1,
+                    "auto_respond_mode": "mention_only",
+                    "member_user_ids": [2],
+                    "agents": [{"agent_id": spec_id, "access_tier": "controlled_write", "approval_policy": "space_admin"}],
+                },
+            )
+        ).json()["id"]
+
+        # 1) 发送 18 条超长历史消息（总计 >24K）+ 1 条最新关键短消息，验证 24K 裁剪保留最新消息、丢弃最早历史
+        for i in range(18):
+            await client.post(
+                f"/api/v2/spaces/{space_id}/messages",
+                headers={**alice_h, "Idempotency-Key": str(uuid4())},
+                json={"content": f"OLD_LONG_BLOCK_{i}_" + ("甲" * 1600)},
+            )
+        await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**bob_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "LATEST_CRITICAL_TOKEN_999 紧邻本轮任务的最新讨论"},
+        )
+        m_latest = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**bob_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "请立刻处理上面最新讨论", "mention_agent_ids": [spec_id]},
+        )
+        assert m_latest.status_code == 201, m_latest.text
+        run_id = m_latest.json()["runs"][0]["run_id"]
+        topic_sid = m_latest.json()["runs"][0]["session_id"]
+
+        async with env.sessions() as db:
+            run_row = await db.get(AgentRun, run_id)
+            assert run_row is not None
+            contribs = []
+            for provider in iter_run_context_providers():
+                contribs.extend(await provider(db, run_row, catalog_model=None, resume=False))
+            ctx_doc = next(d for c in contribs for d in c.documents if d.source == "collab_space_timeline")
+            assert "LATEST_CRITICAL_TOKEN_999" in ctx_doc.content
+            assert "OLD_LONG_BLOCK_0_" not in ctx_doc.content
+
+        # 2) 验证执行期间产生的并发讨论消息，在下一轮同话题上下文中不会被 watermark_seq 跳过
+        async with env.sessions.begin() as db:
+            claimed = await claim_run(db, run_id)
+            assert claimed.lease_token is not None
+            lease_tok = claimed.lease_token
+
+        # 2a) 验证多人署名 steer + 审批中断禁止 SessionApprovalScope.ALL
+        steer_resp = await client.post(f"/api/v2/runs/{run_id}/steer", headers=alice_h, json={"content": "请重点核对边界条件"})
+        assert steer_resp.status_code == 200, steer_resp.text
+
+        async with env.sessions.begin() as db:
+            interrupt = await persist_interrupt(
+                db,
+                run_id,
+                lease_tok,
+                "cp-space-1",
+                InterruptKind.TOOL_APPROVAL,
+                {"actions": [{"call_id": "call-sp-1", "name": mcp_model_tool_name(conn_id, "update_plan"), "arguments": {}}]},
+            )
+            int_id = interrupt.id
+
+        # Bob（普通成员）在 space_admin 策略下无权审批 -> 403
+        bob_deny = await client.post(
+            f"/api/v2/runs/{run_id}/interrupts/{int_id}/resolve",
+            headers=bob_h,
+            json={"kind": "tool_approval", "decision": "approve", "scope": "once"},
+        )
+        assert bob_deny.status_code == 403
+
+        # Alice（群主）尝试授予 scope="all" -> 必须被空间拦截（400/422）
+        all_blocked = await client.post(
+            f"/api/v2/runs/{run_id}/interrupts/{int_id}/resolve",
+            headers=alice_h,
+            json={"kind": "tool_approval", "decision": "approve", "scope": "all"},
+        )
+        assert all_blocked.status_code in (400, 422), all_blocked.text
+
+        # Alice 以 scope="once" 批准 -> 成功
+        ok_approve = await client.post(
+            f"/api/v2/runs/{run_id}/interrupts/{int_id}/resolve",
+            headers=alice_h,
+            json={"kind": "tool_approval", "decision": "approve", "scope": "once"},
+        )
+        assert ok_approve.status_code == 200, ok_approve.text
+
+        # 在 run_1 尚未结束时群内发出并发消息 CONCURRENT_DISCUSSION_777，再完成 run_1
+        await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**bob_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "CONCURRENT_DISCUSSION_777 期间补充说明"},
+        )
+        done_1 = await execute_text_run(env.sessions, run_id, ScriptedChatModel(responses=[ai_text("第一轮已完成")]))
+        assert done_1.state == RunState.COMPLETED, done_1.failure_code
+
+        # 下一轮同话题提问，必须能看到 CONCURRENT_DISCUSSION_777
+        m_next = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "继续下一轮", "mention_agent_ids": [spec_id], "session_id": topic_sid},
+        )
+        assert m_next.status_code == 201, m_next.text
+        run_2_id = m_next.json()["runs"][0]["run_id"]
+        async with env.sessions() as db:
+            run_2_row = await db.get(AgentRun, run_2_id)
+            assert run_2_row is not None
+            contribs2 = []
+            for provider in iter_run_context_providers():
+                contribs2.extend(await provider(db, run_2_row, catalog_model=None, resume=False))
+            ctx_doc2 = next(d for c in contribs2 for d in c.documents if d.source == "collab_space_timeline")
+            assert "CONCURRENT_DISCUSSION_777" in ctx_doc2.content

@@ -12,7 +12,7 @@ from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums.agent import BuiltinCapability
+from app.core.enums.tool import BuiltinCapability
 from app.core.enums.common import Visibility
 from app.core.enums.run import InterruptKind, InterruptState, RunState
 from app.core.enums.space import (

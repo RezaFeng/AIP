@@ -17,9 +17,9 @@
 [app/services/sandbox/workspace.py](../app/services/sandbox/workspace.py) 将 `SandboxSessionManager` 适配为原生 `WorkspaceBackend`（`SandboxWorkspaceBackend`），并叠加原生权限包装：
 
 - **三根域虚拟路径与内容权威分级（`AuthorityWorkspace`）**：
-  - `/input`（`user` 级权威、只读）：本轮上传附件与额外指定的历史交付物，禁止写入；
-  - `/skills`（`operator` 级权威、只读）：本轮挂载的不可变 Skill 包水合目录，禁止写入；
-  - `/workspace`（`none` 级权威、可写）：会话持久化工作区，预创建 `/workspace/output/` 用于存放最终交付物。
+  - `/input`（`user` 级权威、只读）：本轮上传附件、项目/空间共享文件与额外指定的历史交付物，禁止写入；
+  - `/skills`（按 Skill 来源分级：`operator` 或 `user` 级权威、只读）：本轮挂载的不可变 Skill 包水合目录，禁止写入；
+  - `/workspace`（`none` 级权威、可写）：会话或空间话题持久化工作区，预创建 `/workspace/output/` 用于存放最终交付物。
 - **只读工作区模式（`ReadOnlyWorkspace`）**：当 Agent 或子代理处于 `workspace_mode=readonly` 时，在工具装配层经原生 `ReadOnlyWorkspace` 结构化剥离写/编辑/建目录/删文件与 Shell 写入能力，同时保留只读文件检索及 `execute_python` 分析执行能力。
 - **原生 `pydantic_ai_harness` 工具能力**（装配于 [app/services/tools/assembly.py](../app/services/tools/assembly.py)）：
   - `FileSystem`（[app/services/tools/builtin/workspace.py](../app/services/tools/builtin/workspace.py)）：`read_file`（支持视觉模型看图）、`list_directory`、`search_files`、`find_files`、`file_info`、`write_file`、`edit_file`、`create_directory`，配合 `delete_workspace_file`；
@@ -43,7 +43,7 @@ stateDiagram-v2
     Destroyed --> [*]
 ```
 
-- 作用域键为 `u{owner_id}:session:{session_id}`（子代理处于 `isolated` 模式时按独立子线程隔离）；无会话的一次性运行在 `close_run` 时立即释放。休眠快照统一通过纯 S3 对象存储（默认 Compose RustFS 或外部企业 S3/Ceph RGW/OBS/OSS）跨 Worker 节点共享，`SANDBOX_STORAGE_DIR` 仅承载当前节点本地 `bwrap` 运行态临时目录。
+- 作用域键为个人会话 `u{owner_id}:session:{session_id}` 或协作空间话题 `space:{space_id}:thread:{thread_id}`（子代理处于 `isolated` 模式时按独立子线程隔离）；所有 `persistent=True` 租约统一由 `hibernate_expired_sandboxes` 判定活跃运行并执行 S3 快照休眠恢复，无持久作用域的一次性运行在 `close_run` 时立即释放。休眠快照统一通过纯 S3 对象存储（默认 Compose RustFS 或外部企业 S3/Ceph RGW/OBS/OSS）跨 Worker 节点共享，`SANDBOX_STORAGE_DIR` 仅承载当前节点本地 `bwrap` 运行态临时目录。
 - 独立 Worker 定时运行 `hibernate_expired_sandboxes` 回收空闲沙箱，并同步核对活跃主/子运行及中断状态，避免误休眠仍在等待审批或子代理的会话；删除会话时闭环销毁沙箱与休眠快照。
 
 ## 4. 原生 MCP 接入与单调用治理

@@ -82,12 +82,16 @@ async def test_authority_workspace_and_readonly_workspace_isolation(tmp_path: Pa
             await handle.instance.write_input_file("brief.txt", b"user-upload")
             await handle.instance.write_skill_file("audit/SKILL.md", b"operator-skill")
 
-            # 1) 读写模式：AuthorityWorkspace 包装 + 拒绝写 /input 与 /skills
+            # 1) 读写模式：AuthorityWorkspace 包装 + 默认 /skills 为 user 级权威 + 支持按目录提升 operator + 拒绝写 /input 与 /skills
             rw_ws = wrap_run_workspace(backend, readonly=False)
             assert isinstance(rw_ws, AuthorityWorkspace)
             assert await rw_ws.authority_of("/input/brief.txt") == "user"
-            assert await rw_ws.authority_of("/skills/audit/SKILL.md") == "operator"
+            assert await rw_ws.authority_of("/skills/audit/SKILL.md") == "user"
             assert await rw_ws.authority_of("/workspace/draft.md") == "none"
+
+            graded_ws = wrap_run_workspace(backend, readonly=False, skill_path_authority={"/skills/audit": "operator"})
+            assert await graded_ws.authority_of("/skills/audit/SKILL.md") == "operator"
+            assert await graded_ws.authority_of("/skills/other/SKILL.md") == "user"
 
             await rw_ws.write_bytes("/workspace/draft.md", b"hello")
             assert await rw_ws.read_bytes("/workspace/draft.md") == b"hello"

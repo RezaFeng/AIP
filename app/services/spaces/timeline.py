@@ -526,6 +526,7 @@ async def launch_space_task_run(
             thread_id=topic_session.thread_id,
             display_name=SPACE_ASSISTANT_NAME,
             agent_system_prompt=SPACE_ASSISTANT_SYSTEM_PROMPT,
+            agent_max_output_tokens=None,
             agent_thinking_mode=ModelThinkingMode.AUTO,
             agent_builtin_capabilities=list(SPACE_ASSISTANT_BUILTIN_CAPABILITIES),
             workspace_mode="isolated",

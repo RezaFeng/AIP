@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_config
 from app.core.enums.automation import AutomationState, AutomationTriggerType
 from app.core.enums.space import SpaceFileSource
-from app.core.http import require_idempotency_key, require_if_match, set_etag
+from app.core.http import require_idempotency_key, require_if_match, require_if_match_allow_zero, set_etag
 from app.core.security import get_current_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
@@ -377,7 +377,7 @@ async def update_queued_space_run_route(
     run_id: str,
     body: SpaceQueuedRunUpdateIn,
     response: Response,
-    expected_version: int = Depends(require_if_match),
+    expected_version: int = Depends(require_if_match_allow_zero),
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> SpaceRunSummaryOut:

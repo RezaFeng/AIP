@@ -10,9 +10,9 @@
 
 - `app/models/automation.py`：持久化 `yp_automation` 与 `yp_automation_dispatch` 表（仅 `app/services/automations/` 与 `app/models/` 可访问）。
 - `app/services/automations/spec.py`：零数据库纯规则叶子，提供 `once` / `cron` / `interval` / `webhook` 规范校验、`croniter` 未来时间计算、中文调度描述与 Webhook 验签（含强制时间戳防重放）。
-- `app/services/automations/service.py`：自动化 CRUD、配额校验、Webhook 密钥轮换、常驻工具授权（**Standing Grant**）与站内运行收件箱查询。
-- `app/services/automations/dispatcher.py`：集群 Leader 扫表派发、手动与 Inbound Webhook 触发、Misfire / Overlap / 连续失败熔断控制，以及 `RunStateListener` / `RunContextProvider` / Agent 删除监听器。
-- `app/services/automations/tool_source.py`：`AutomationToolSource` 插件，仅向人类发起的交互式主运行暴露 5 个管理工具（子代理与自动化运行自身禁用防递归），写操作默认走 `RunInterrupt` 审批确认且永不向模型暴露 Webhook 明文密钥。
+- `app/services/automations/service.py`：基于统一 `_AutomationScope` 核心的个人与协作空间自动化 CRUD、配额校验、Webhook 密钥轮换与清理、常驻工具授权（**Standing Grant**）与站内运行收件箱查询。
+- `app/services/automations/dispatcher.py`：集群 Leader 扫表派发、手动与 Inbound Webhook 触发、Misfire / Overlap / 连续失败熔断控制，以及 `RunStateListener` / `RunContextProvider` / Agent 删除监听器（含协作空间 `space_run_created` 唤醒与全状态播报）。
+- `app/services/automations/tool_source.py`：`AutomationToolSource` 插件，向个人会话与协作空间（经 `SpaceAutomationToolBridge`）的人类交互式主运行暴露 5 个管理工具（子代理与自动化运行自身禁用防递归），写操作默认走 `RunInterrupt` 审批确认且永不向模型暴露 Webhook 明文密钥。
 - `app/api/v2/automations.py` 与 `app/schemas/automation.py`：薄路由（仅 `GET` / `POST`）与强类型契约。
 
 ## 2. 触发器与可靠派发
