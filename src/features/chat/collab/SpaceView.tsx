@@ -16,7 +16,7 @@ import {
 } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
-import type { Agent } from '@/api/agents';
+import type { Agent, ThinkingMode } from '@/api/agents';
 import { terminalStates, type FileRef } from '@/api/chat';
 import type { SkillSummary } from '@/api/extensions';
 import {
@@ -51,6 +51,12 @@ import {
 } from '../MentionInput';
 import { ModelPicker, type ModelOption } from '../ModelPicker';
 import { useChatSkills, useSessionModels } from '../queries';
+import {
+  modelThinkingCapabilities,
+  normalizeThinkingMode,
+  toRunThinkingMode,
+  type ModelThinkingCapabilities,
+} from '../reasoning';
 import { ScrollToBottom } from '../ScrollToBottom';
 import { subagentStateTone, type SubagentTone } from '../subagentStatus';
 import { resolveInterrupt } from '../submit';
@@ -117,6 +123,9 @@ interface SpaceComposerContextValue {
   models: ModelOption[];
   modelId?: number;
   onModelChange: (id: number) => void;
+  thinkingCapabilities: ModelThinkingCapabilities;
+  thinkingMode: ThinkingMode;
+  onThinkingModeChange: (mode: ThinkingMode) => void;
   spaceFiles: SpaceFile[];
   referencedFiles: SpaceFile[];
   onToggleReferencedFile: (file: SpaceFile) => void;
@@ -148,6 +157,9 @@ const SpaceComposerContext = createContext<SpaceComposerContextValue>({
   onSkillIdsChange: () => undefined,
   models: [],
   onModelChange: () => undefined,
+  thinkingCapabilities: { supportsReasoning: false, supportsReasoningEffort: false },
+  thinkingMode: 'auto',
+  onThinkingModeChange: () => undefined,
   spaceFiles: [],
   referencedFiles: [],
   onToggleReferencedFile: () => undefined,
@@ -377,9 +389,27 @@ function SpaceComposerStart() {
 }
 
 function SpaceComposerEnd() {
-  const { models, modelId, onModelChange } = useContext(SpaceComposerContext);
+  const {
+    models,
+    modelId,
+    onModelChange,
+    thinkingCapabilities,
+    thinkingMode,
+    onThinkingModeChange,
+    disabled,
+  } = useContext(SpaceComposerContext);
   if (models.length === 0) return null;
-  return <ModelPicker models={models} modelId={modelId} onModelChange={onModelChange} />;
+  return (
+    <ModelPicker
+      models={models}
+      modelId={modelId}
+      onModelChange={onModelChange}
+      thinkingMode={thinkingMode}
+      onThinkingModeChange={onThinkingModeChange}
+      thinkingCapabilities={thinkingCapabilities}
+      disabled={disabled}
+    />
+  );
 }
 
 const SPACE_THREAD_COMPONENTS: ThreadComponents = {
@@ -499,6 +529,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const [replyToSeq, setReplyToSeq] = useState<number | null>(null);
   const [pendingQuoteText, setPendingQuoteText] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [thinkingMode, setThinkingMode] = useState<ThinkingMode>('auto');
   const [createOpen, setCreateOpen] = useState(false);
   const [expandedAgentKeys, setExpandedAgentKeys] = useState<Record<string, boolean>>({});
   const [attachmentAdapter] = useState(() => createYPointAttachmentAdapter());
@@ -777,6 +808,28 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     [currentUser?.id],
   );
 
+  const spaceDefaultModelId = space?.default_model_id;
+  const sessionModelList = useMemo(() => sessionModels.data ?? [], [sessionModels.data]);
+  const defaultSpaceModel = useMemo(
+    () =>
+      sessionModelList.find((m) => m.default_slots.includes('chat_default')) ??
+      sessionModelList.find((m) => m.selectable),
+    [sessionModelList],
+  );
+  const activeSpaceModel = useMemo(
+    () =>
+      (spaceDefaultModelId != null
+        ? sessionModelList.find((m) => m.id === spaceDefaultModelId)
+        : undefined) ?? defaultSpaceModel,
+    [defaultSpaceModel, sessionModelList, spaceDefaultModelId],
+  );
+  const thinkingCaps = useMemo(
+    () => modelThinkingCapabilities(activeSpaceModel),
+    [activeSpaceModel],
+  );
+  const effectiveThinkingMode = normalizeThinkingMode(thinkingMode, thinkingCaps);
+  const submittedThinkingMode = toRunThinkingMode(thinkingMode, thinkingCaps);
+
   const sendStateRef = useRef({
     mentionSpaceAssistant,
     mentionedAgentIds,
@@ -785,6 +838,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     referencedFiles,
     continuedSession,
     replyToSeq,
+    thinkingMode: submittedThinkingMode,
   });
   useEffect(() => {
     sendStateRef.current = {
@@ -795,6 +849,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       referencedFiles,
       continuedSession,
       replyToSeq,
+      thinkingMode: submittedThinkingMode,
     };
   }, [
     continuedSession,
@@ -804,6 +859,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     referencedFiles,
     replyToSeq,
     selectedSkillIds,
+    submittedThinkingMode,
   ]);
 
   const runtime = useExternalStoreRuntime<SpaceTimelineEntry>({
@@ -880,6 +936,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
           context_artifact_ids: contextArtifactIds,
           skill_ids: finalSkillIds,
           require_mcp_approval: false,
+          thinking_mode: snap.thinkingMode ?? null,
         });
         setMentionSpaceAssistant(false);
         setMentionedAgentIds([]);
@@ -917,13 +974,17 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       if (!space) return;
       try {
         await spaceApi.update(space, { default_model_id: nextModelId });
+        const nextModel = sessionModelList.find((m) => m.id === nextModelId);
+        setThinkingMode((prev) =>
+          normalizeThinkingMode(prev, modelThinkingCapabilities(nextModel)),
+        );
         await cache.refreshMembers(space.id);
         toast.success('已切换群默认模型');
       } catch (error) {
         toast.error(error instanceof Error ? error.message : '切换模型失败');
       }
     },
-    [cache, space],
+    [cache, sessionModelList, space],
   );
 
   const locateMessage = useCallback(
@@ -1188,6 +1249,9 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       models: modelOptions,
       modelId: space?.default_model_id ?? undefined,
       onModelChange: (id) => void handleModelChange(id),
+      thinkingCapabilities: thinkingCaps,
+      thinkingMode: effectiveThinkingMode,
+      onThinkingModeChange: setThinkingMode,
       spaceFiles,
       referencedFiles,
       onToggleReferencedFile: handleToggleReferencedFile,
@@ -1206,6 +1270,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     }),
     [
       continuedSession,
+      effectiveThinkingMode,
       handleModelChange,
       handleToggleReferencedFile,
       mentionEmployees,
@@ -1226,6 +1291,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       space?.default_model_id,
       spaceAssistantMeta,
       spaceFiles,
+      thinkingCaps,
     ],
   );
 
@@ -1263,7 +1329,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     <section className="relative flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background">
       <SpaceHeader
         space={space}
-        activeRootTab={tabs.activeRootTab}
+        activeSection={tabs.section}
         workspaceOpen={tabs.open}
         taskCount={spaceRuns.length}
         taskTone={taskTone}
@@ -1271,7 +1337,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         automationTone={automationTone}
         fileCount={spaceFiles.length}
         memberCount={spaceMembers.length + spaceAgents.length}
-        onOpenRootTab={tabs.openRoot}
+        onToggleSection={tabs.toggleSection}
         onOpenSettings={handleOpenSettings}
       />
       <div className="relative min-h-0 flex-1 overflow-hidden">

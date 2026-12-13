@@ -3,6 +3,7 @@ import { toast } from 'sonner';
 import type { Space } from '@/api/spaces';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { useChatLayout } from '../ChatPage';
 import { TONE_BADGE_CLASS, TONE_DOT_CLASS, type SubagentTone } from '../subagentStatus';
@@ -10,7 +11,7 @@ import type { SpaceRootTab } from './SpaceWorkspace';
 
 interface Props {
   space: Space;
-  activeRootTab?: SpaceRootTab;
+  activeSection: SpaceRootTab;
   workspaceOpen: boolean;
   taskCount: number;
   taskTone: SubagentTone;
@@ -18,14 +19,14 @@ interface Props {
   automationTone: SubagentTone;
   fileCount: number;
   memberCount: number;
-  onOpenRootTab: (tab: SpaceRootTab) => void;
+  onToggleSection: (section: SpaceRootTab) => void;
   onOpenSettings?: () => void;
 }
 
-/** 协作群顶部栏：展示群名、人/AI规模与 4 个工作区快捷状态入口。 */
+/** 协作群顶部栏：展示群名、人/AI规模与 4 个独立右侧侧边栏切换入口。 */
 export function SpaceHeader({
   space,
-  activeRootTab,
+  activeSection,
   workspaceOpen,
   taskCount,
   taskTone,
@@ -33,7 +34,7 @@ export function SpaceHeader({
   automationTone,
   fileCount,
   memberCount,
-  onOpenRootTab,
+  onToggleSection,
   onOpenSettings,
 }: Props) {
   const { openConversations } = useChatLayout();
@@ -67,31 +68,35 @@ export function SpaceHeader({
           icon={<Bot className="size-3.5 shrink-0" />}
           label={workspaceOpen ? String(taskCount) : `任务 ${taskCount}`}
           ariaLabel={`任务 ${taskCount}`}
-          active={workspaceOpen && activeRootTab === 'tasks'}
+          tooltip={`任务（${taskCount}）`}
+          active={workspaceOpen && activeSection === 'tasks'}
           tone={taskCount > 0 ? taskTone : undefined}
-          onClick={() => onOpenRootTab('tasks')}
+          onClick={() => onToggleSection('tasks')}
         />
         <HeaderEntryButton
           icon={<Timer className="size-3.5 shrink-0" />}
           label={workspaceOpen ? String(automationCount) : `自动 ${automationCount}`}
           ariaLabel={`自动 ${automationCount}`}
-          active={workspaceOpen && activeRootTab === 'automations'}
+          tooltip={`自动任务（${automationCount}）`}
+          active={workspaceOpen && activeSection === 'automations'}
           tone={automationCount > 0 ? automationTone : undefined}
-          onClick={() => onOpenRootTab('automations')}
+          onClick={() => onToggleSection('automations')}
         />
         <HeaderEntryButton
           icon={<FolderOpen className="size-3.5 shrink-0" />}
           label={workspaceOpen ? String(fileCount) : `文件 ${fileCount}`}
           ariaLabel={`文件 ${fileCount}`}
-          active={workspaceOpen && activeRootTab === 'files'}
-          onClick={() => onOpenRootTab('files')}
+          tooltip={`群文件（${fileCount}）`}
+          active={workspaceOpen && activeSection === 'files'}
+          onClick={() => onToggleSection('files')}
         />
         <HeaderEntryButton
           icon={<Users className="size-3.5 shrink-0" />}
           label={String(memberCount)}
           ariaLabel={`成员 ${memberCount}`}
-          active={workspaceOpen && activeRootTab === 'members'}
-          onClick={() => onOpenRootTab('members')}
+          tooltip={`成员与设置（${memberCount}）`}
+          active={workspaceOpen && activeSection === 'members'}
+          onClick={() => onToggleSection('members')}
         />
         {onOpenSettings && (
           <Button
@@ -122,6 +127,7 @@ function HeaderEntryButton({
   icon,
   label,
   ariaLabel,
+  tooltip,
   active,
   tone,
   onClick,
@@ -129,6 +135,7 @@ function HeaderEntryButton({
   icon: React.ReactNode;
   label: string;
   ariaLabel?: string;
+  tooltip: string;
   active: boolean;
   tone?: SubagentTone;
   onClick: () => void;
@@ -136,35 +143,42 @@ function HeaderEntryButton({
   const showDot = tone === 'warning' || tone === 'running' || tone === 'error';
 
   return (
-    <Button
-      type="button"
-      variant="outline"
-      size="sm"
-      aria-label={ariaLabel ?? label}
-      aria-pressed={active}
-      onClick={onClick}
-      className={cn(
-        'h-8 gap-1.5 rounded-lg px-2.5 text-xs font-medium shadow-none',
-        active
-          ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
-          : tone && showDot
-            ? TONE_BADGE_CLASS[tone]
-            : 'border-border bg-background text-muted-foreground hover:text-foreground',
-      )}
-    >
-      {icon}
-      <span className="tabular-nums">{label}</span>
-      {showDot && tone && (
-        <span
-          aria-hidden="true"
-          className={cn(
-            'size-1.5 shrink-0 rounded-full',
-            TONE_DOT_CLASS[tone],
-            (tone === 'running' || tone === 'warning') &&
-              'animate-pulse motion-reduce:animate-none',
-          )}
-        />
-      )}
-    </Button>
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-label={ariaLabel ?? label}
+            aria-pressed={active}
+            onClick={onClick}
+            className={cn(
+              'h-8 gap-1.5 rounded-lg px-2.5 text-xs font-medium shadow-none',
+              active
+                ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
+                : tone && showDot
+                  ? TONE_BADGE_CLASS[tone]
+                  : 'border-border bg-background text-muted-foreground hover:text-foreground',
+            )}
+          />
+        }
+      >
+        {icon}
+        <span className="tabular-nums">{label}</span>
+        {showDot && tone && (
+          <span
+            aria-hidden="true"
+            className={cn(
+              'size-1.5 shrink-0 rounded-full',
+              TONE_DOT_CLASS[tone],
+              (tone === 'running' || tone === 'warning') &&
+                'animate-pulse motion-reduce:animate-none',
+            )}
+          />
+        )}
+      </TooltipTrigger>
+      <TooltipContent>{tooltip}</TooltipContent>
+    </Tooltip>
   );
 }
