@@ -14,6 +14,7 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
 import { automationApi, type Automation } from '@/api/automations';
+import { breakpoints } from '@/app/breakpoints';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
 import { PaginationBar } from '@/components/PaginationBar';
@@ -31,6 +32,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useAction } from '@/hooks/useAction';
+import { useMinWidth } from '@/hooks/useMediaQuery';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { AutomationRuleForm } from './AutomationRuleForm';
@@ -66,9 +68,9 @@ export function AutomationDetailPanel({
 }: Props) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const isTabletUp = useMinWidth(breakpoints.tablet);
   const [tab, setTab] = useState<'rules' | 'dispatches'>('rules');
   const [dispatchPage, setDispatchPage] = useState(1);
-  const [resetTick, setResetTick] = useState(0);
   const [isDirty, setIsDirty] = useState(false);
 
   const detailQuery = useAutomationDetail(automationId);
@@ -191,27 +193,9 @@ export function AutomationDetailPanel({
         </Tabs>
 
         <div className="flex items-center gap-1 pb-2">
-          {automation && (
-            <>
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-sm"
-                      disabled={pending}
-                      aria-label="立即试跑"
-                      onClick={() => void handleTrigger(automation)}
-                    />
-                  }
-                >
-                  <Play className="size-4" />
-                </TooltipTrigger>
-                <TooltipContent>立即试跑</TooltipContent>
-              </Tooltip>
-
-              {automation.state !== 'completed' && (
+          {automation &&
+            (isTabletUp ? (
+              <>
                 <Tooltip>
                   <TooltipTrigger
                     render={
@@ -220,23 +204,62 @@ export function AutomationDetailPanel({
                         variant="ghost"
                         size="icon-sm"
                         disabled={pending}
-                        aria-label={automation.state === 'active' ? '暂停任务' : '恢复启用'}
-                        onClick={() => void handlePauseOrResume(automation)}
+                        aria-label="立即试跑"
+                        onClick={() => void handleTrigger(automation)}
                       />
                     }
                   >
-                    {automation.state === 'active' ? (
-                      <PauseCircle className="size-4" />
-                    ) : (
-                      <PlayCircle className="size-4" />
-                    )}
+                    <Play className="size-4" />
                   </TooltipTrigger>
-                  <TooltipContent>
-                    {automation.state === 'active' ? '暂停任务' : '恢复启用'}
-                  </TooltipContent>
+                  <TooltipContent>立即试跑</TooltipContent>
                 </Tooltip>
-              )}
 
+                {automation.state !== 'completed' && (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          disabled={pending}
+                          aria-label={automation.state === 'active' ? '暂停任务' : '恢复启用'}
+                          onClick={() => void handlePauseOrResume(automation)}
+                        />
+                      }
+                    >
+                      {automation.state === 'active' ? (
+                        <PauseCircle className="size-4" />
+                      ) : (
+                        <PlayCircle className="size-4" />
+                      )}
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {automation.state === 'active' ? '暂停任务' : '恢复启用'}
+                    </TooltipContent>
+                  </Tooltip>
+                )}
+
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        disabled={pending}
+                        aria-label="删除任务"
+                        className="text-muted-foreground hover:text-destructive"
+                        onClick={() => void handleDelete(automation)}
+                      />
+                    }
+                  >
+                    <Trash2 className="size-4" />
+                  </TooltipTrigger>
+                  <TooltipContent>删除</TooltipContent>
+                </Tooltip>
+              </>
+            ) : (
               <DropdownMenu>
                 <DropdownMenuTrigger
                   render={
@@ -287,8 +310,7 @@ export function AutomationDetailPanel({
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
-            </>
-          )}
+            ))}
 
           <Tooltip>
             <TooltipTrigger
@@ -401,7 +423,7 @@ export function AutomationDetailPanel({
             {tab === 'rules' ? (
               agentsQuery.data && modelsQuery.data ? (
                 <AutomationRuleForm
-                  key={`${automation.id}-${automation.version}-${resetTick}`}
+                  key={`${automation.id}-${automation.version}`}
                   formId={EDIT_FORM_ID}
                   current={automation}
                   agents={agentsQuery.data}
@@ -473,19 +495,8 @@ export function AutomationDetailPanel({
 
           {tab === 'rules' && (
             <div className="flex shrink-0 items-center justify-end gap-3 border-t border-border bg-background px-6 py-4">
-              <Button
-                type="button"
-                variant="ghost"
-                disabled={!isDirty || pending}
-                onClick={() => {
-                  setResetTick((n) => n + 1);
-                  handleDirtyChange(false);
-                }}
-              >
-                放弃
-              </Button>
               <Button type="submit" form={EDIT_FORM_ID} disabled={!isDirty} loading={pending}>
-                保存修改
+                保存
               </Button>
             </div>
           )}

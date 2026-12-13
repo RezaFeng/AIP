@@ -125,9 +125,9 @@ export const APPROVAL_POLICY_OPTIONS: {
   value: AutomationApprovalPolicy;
   label: string;
 }[] = [
+  { value: 'auto_approve', label: '自动放行' },
   { value: 'wait_approval', label: '写操作等待审批' },
   { value: 'deny_unapproved', label: '自动拒绝未放行' },
-  { value: 'auto_approve', label: '自动放行' },
 ];
 
 export const APPROVAL_POLICY_HINT =
@@ -351,7 +351,7 @@ export function automationToFormValues(item?: Automation): AutomationFormValues 
     agent_id: item?.agent_id ?? null,
     model_id: item?.model_id ?? null,
     session_mode: item?.session_mode ?? 'fresh',
-    approval_policy: item?.approval_policy ?? 'wait_approval',
+    approval_policy: item?.approval_policy ?? 'auto_approve',
     trigger_type: item?.trigger_type ?? 'cron',
     timezone: item?.timezone ?? DEFAULT_TIMEZONE,
     cron_preset: parsedCron.preset,
