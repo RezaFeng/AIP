@@ -761,12 +761,18 @@ async def test_default_leader_agent_auto_attached_private_agent_worker_resolve_a
         usable = (await client.get("/api/v2/agents?scope=usable&enabled=true", headers=bob_h)).json()["items"]
         assert any(item["is_system_default"] is True and item["name"] == "Leader Agent" for item in usable)
 
-        # 2) Alice 创建私有 Agent（visibility=private）并建群（不手动指定 Leader Agent），建群后自动包含 Leader Agent
+        # 2) Alice 创建私有 Agent（visibility=private，含代码执行与委派能力）并建群（不手动指定 Leader Agent），建群后自动包含 Leader Agent
         priv_agent_id = (
             await client.post(
                 "/api/v2/agents",
                 headers=alice_h,
-                json={"name": "私有施工审核员", "system_prompt": "你是施工审核员", "default_model_id": 1, "visibility": "private"},
+                json={
+                    "name": "私有施工审核员",
+                    "system_prompt": "你是施工审核员",
+                    "default_model_id": 1,
+                    "visibility": "private",
+                    "builtin_capabilities": ["code_execution", "subagent_delegation"],
+                },
             )
         ).json()["id"]
 
@@ -810,7 +816,11 @@ async def test_default_leader_agent_auto_attached_private_agent_worker_resolve_a
         assert len(runs) == 1
         run_id = runs[0]["run_id"]
 
-        # 4) 验证 Worker 的 resolve_stored_model 不再误杀普通成员调用群内私有 Agent，且 skill 目录水合不报错
+        # 4) 验证 Worker 的 resolve_stored_model、ToolRegistry/ToolContext.check_active 与 BatchLeaseManager 均不再误杀普通成员调用群内私有 Agent
+        import asyncio
+        from app.services.tools.assembly import make_worker_tool_resolver
+        from app.services.worker.lease import BatchLeaseManager
+
         async with env.sessions() as db:
             run_row = await db.get(AgentRun, run_id)
             assert run_row is not None
@@ -819,11 +829,31 @@ async def test_default_leader_agent_auto_attached_private_agent_worker_resolve_a
             mounted_dirs = await load_run_mounted_skill_dirs(db, run_id, run_row.owner_id)
             assert isinstance(mounted_dirs, dict)
 
-        # 5) 预置该私有 Agent 产出的交付物并执行完成，Bob 可正常下载自己的生成产物
+        # 5) 预置该私有 Agent 产出的交付物，并在运行中验证 BatchLeaseManager 权限巡检通过 + 完整 WorkerToolResolver 执行完成
         async with env.sessions.begin() as db:
             claimed = await claim_run(db, run_id)
             assert claimed.lease_token is not None
             lease_tok = claimed.lease_token
+
+        sleeper = asyncio.create_task(asyncio.sleep(30))
+        try:
+            lease_mgr = BatchLeaseManager(env.sessions, lease_seconds=30, renew_seconds=10.0, access_check_seconds=10.0)
+            lease_mgr.register(
+                run_id=run_id,
+                lease_token=lease_tok,
+                owner_id=2,
+                model_id=1,
+                agent_id=priv_agent_id,
+                space_id=space_id,
+                task=sleeper,
+            )
+            renewed, cancelled = await lease_mgr.tick(force_access_check=True)
+            assert run_id in renewed
+            assert cancelled == set()
+        finally:
+            sleeper.cancel()
+            await asyncio.gather(sleeper, return_exceptions=True)
+
         report = await stage_generated_artifact(
             env.sessions,
             run_id,
@@ -841,13 +871,19 @@ async def test_default_leader_agent_auto_attached_private_agent_worker_resolve_a
             run_row.lease_token = None
             run_row.lease_expires_at = None
 
-        done = await execute_text_run(env.sessions, run_id, ScriptedChatModel(responses=[ai_text("审核完成：方案通过")]))
+        tool_resolver = make_worker_tool_resolver(env.sessions)
+        done = await execute_text_run(
+            env.sessions,
+            run_id,
+            ScriptedChatModel(responses=[ai_text("审核完成：方案通过")]),
+            resolve_tools=tool_resolver,
+        )
         assert done.state == RunState.COMPLETED, done.failure_code
         dl = await client.get(f"/api/v2/artifacts/{report.id}/content", headers=bob_h)
         assert dl.status_code == 200
         assert dl.content == b"audit-pass"
 
-        # 6) 失败任务在群时间线写入系统失败提示（不再静默无回复）
+        # 6) 失败任务在群时间线写入带中文原因的系统失败提示（不再静默或仅显示英文码）
         send_fail = await client.post(
             f"/api/v2/spaces/{space_id}/messages",
             headers={**bob_h, "Idempotency-Key": str(uuid4())},
@@ -861,4 +897,24 @@ async def test_default_leader_agent_auto_attached_private_agent_worker_resolve_a
             await fail_run(db, fail_run_id, claimed_fail.lease_token, failure_code="model_error")
 
         msgs = (await client.get(f"/api/v2/spaces/{space_id}/messages", headers=bob_h)).json()["items"]
-        assert any(m["run_id"] == fail_run_id and m["sender_type"] == "system" and "model_error" in m["content"] for m in msgs)
+        assert any(
+            m["run_id"] == fail_run_id
+            and m["sender_type"] == "system"
+            and "模型请求失败" in m["content"]
+            and "model_error" in m["content"]
+            for m in msgs
+        )
+
+        # 7) 群主停用该私有 Agent 后，持续执行授权立即撤销
+        disable_resp = await client.post(
+            f"/api/v2/spaces/{space_id}/agents/{priv_agent_id}/update",
+            headers=alice_h,
+            json={"enabled": False},
+        )
+        assert disable_resp.status_code == 200
+        from app.services.agents.service import can_execute_run_agent
+
+        async with env.sessions() as db:
+            fail_run_row = await db.get(AgentRun, fail_run_id)
+            assert fail_run_row is not None
+            assert await can_execute_run_agent(db, fail_run_row) is False

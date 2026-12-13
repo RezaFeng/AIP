@@ -21,7 +21,7 @@ from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
-from app.services.agents.service import can_access_run_agent
+from app.services.agents.service import can_execute_run_agent
 from app.services.providers.availability import effective_capabilities
 from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.tools.execution import (
@@ -125,7 +125,7 @@ class ToolContext:
             or owner.is_deleted != 0
         ):
             return None
-        if not skip_agent_access and not await can_access_run_agent(db, resolved.agent_id, self.owner_id):
+        if not skip_agent_access and not await can_execute_run_agent(db, resolved):
             return None
         if resolved.model_id is not None:
             model = await db.get(ModelCatalog, resolved.model_id)

@@ -11,7 +11,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.common import MessageRole
-from app.core.enums.run import InterruptKind, RunState
+from app.core.enums.run import InterruptKind, RunState, describe_run_failure
 from app.core.enums.space import (
     SpaceAgentAccessTier,
     SpaceCredentialMode,
@@ -42,6 +42,7 @@ from app.services.runs.hooks import (
     register_run_claim_guard,
     register_run_completion_hook,
     register_run_context_provider,
+    register_run_execution_policy,
     register_run_state_listener,
 )
 from app.services.runs.lifecycle import RunConflictError
@@ -127,6 +128,52 @@ async def _space_run_access_policy(db: AsyncSession, run: AgentRun, actor_id: in
     if run.space_id is None:
         return None
     return await evaluate_space_run_access(db, run, actor_id)
+
+
+async def _space_run_execution_policy(db: AsyncSession, run: AgentRun) -> bool | None:
+    """复核协作空间在跑任务的持续执行授权（空间活跃、发起人仍在群、入驻 Agent 与委托人有效）。"""
+    if run.space_id is None:
+        return None
+    space = await db.scalar(select(CollabSpace).where(CollabSpace.id == run.space_id, CollabSpace.is_deleted == 0))
+    if space is None or space.archived:
+        return False
+    if run.triggered_by_user_id is not None:
+        member_id = await db.scalar(
+            select(CollabSpaceMember.id).where(
+                CollabSpaceMember.space_id == run.space_id,
+                CollabSpaceMember.user_id == run.triggered_by_user_id,
+                CollabSpaceMember.removed_at.is_(None),
+                CollabSpaceMember.is_deleted == 0,
+            )
+        )
+        if member_id is None:
+            return False
+    if run.agent_id is not None:
+        agent = await db.get(AgentConfig, run.agent_id)
+        if agent is None or agent.is_deleted != 0 or not agent.enabled:
+            return False
+        sa = await db.scalar(
+            select(CollabSpaceAgent).where(
+                CollabSpaceAgent.space_id == run.space_id,
+                CollabSpaceAgent.agent_id == run.agent_id,
+                CollabSpaceAgent.removed_at.is_(None),
+                CollabSpaceAgent.is_deleted == 0,
+            )
+        )
+        if sa is None or not sa.enabled:
+            return False
+        if sa.credential_mode == SpaceCredentialMode.SHARED_DELEGATED.value:
+            delegator_member = await db.scalar(
+                select(CollabSpaceMember.id).where(
+                    CollabSpaceMember.space_id == run.space_id,
+                    CollabSpaceMember.user_id == sa.delegated_by_user_id,
+                    CollabSpaceMember.removed_at.is_(None),
+                    CollabSpaceMember.is_deleted == 0,
+                )
+            )
+            if delegator_member is None:
+                return False
+    return True
 
 
 async def _space_run_claim_guard(db: AsyncSession, run: AgentRun) -> None:
@@ -368,7 +415,8 @@ async def _space_run_state_listener(db: AsyncSession, run: AgentRun, state: str,
                 ag_name = await db.scalar(select(AgentConfig.name).where(AgentConfig.id == run.agent_id))
                 if ag_name:
                     agent_name = str(ag_name)
-            reason = run.failure_code or str(state)
+            reason_code = run.failure_code or str(state)
+            reason_text = describe_run_failure(run.failure_code)
             seq = await allocate_space_seq(db, run.space_id, 1)
             db.add(
                 CollabMessage(
@@ -379,13 +427,19 @@ async def _space_run_state_listener(db: AsyncSession, run: AgentRun, state: str,
                     sender_agent_id=run.agent_id,
                     visibility=run.space_visibility,
                     visible_to_user_id=target_uid,
-                    content=f"@{agent_name} 本次任务执行未完成（原因：{reason}），可在右侧「任务」面板查看详情后重试。",
+                    content=f"@{agent_name} 本次任务执行未完成：{reason_text}（故障码：{reason_code}），可在右侧「任务」面板查看详情后重试。",
                     mentions=[],
                     artifact_ids=[],
                     reply_to_seq=run.trigger_message_seq,
                     thread_id=run.thread_id,
                     run_id=run.id,
-                    payload={"kind": "run_failed", "run_id": run.id, "state": str(state), "failure_code": reason},
+                    payload={
+                        "kind": "run_failed",
+                        "run_id": run.id,
+                        "state": str(state),
+                        "failure_code": reason_code,
+                        "failure_message": reason_text,
+                    },
                     is_deleted=0,
                     status=1,
                 )
@@ -562,6 +616,7 @@ def register_space_plugins(*, redis_enabled: bool = False) -> None:
     global _space_redis_enabled
     _space_redis_enabled = bool(redis_enabled)
     register_run_access_policy(SPACE_PLUGIN_NAME, _space_run_access_policy)
+    register_run_execution_policy(SPACE_PLUGIN_NAME, _space_run_execution_policy)
     register_run_claim_guard(SPACE_PLUGIN_NAME, _space_run_claim_guard)
     register_run_context_provider(SPACE_PLUGIN_NAME, _space_run_context_provider)
     register_run_completion_hook(SPACE_PLUGIN_NAME, _space_run_completion_hook)

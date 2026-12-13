@@ -17,7 +17,7 @@ from app.core.enums.run import RunCallFailure, RunCallKind, call_failure_message
 from app.core.enums.tool import ToolEffect, ToolFeedbackFailure
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
-from app.services.agents.service import can_access_run_agent
+from app.services.agents.service import can_execute_run_agent
 from app.services.runs.lifecycle import RunConflictError
 from app.services.tools.approval import revoke_session_tool_grant
 from app.services.tools.execution import (
@@ -234,7 +234,7 @@ async def _execute_governed_call(
 
     async with sessions.begin() as db:
         run = await db.get(AgentRun, run_id)
-        if run is None or not await can_access_run_agent(db, run.agent_id, run.owner_id):
+        if run is None or not await can_execute_run_agent(db, run):
             raise PermissionError("运行授权已失效")
         owner_id = run.owner_id
         active_run_verified = (

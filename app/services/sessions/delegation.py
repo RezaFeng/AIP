@@ -320,9 +320,29 @@ def _filter_vision_context_ids(model: ModelCatalog, artifacts: Sequence[Any], co
     return set(context_ids)
 
 
-async def _latest_thread_subagent(db: AsyncSession, session_id: str | None, owner_id: int, thread_id: str) -> AgentRun | None:
+def _same_run_container_clause(current: AgentRun):
+    if current.session_id is not None:
+        return AgentRun.session_id == current.session_id
+    if current.space_id is not None:
+        return and_(AgentRun.session_id.is_(None), AgentRun.space_id == current.space_id)
+    return AgentRun.parent_run_id == current.id
+
+
+async def _latest_thread_subagent(
+    db: AsyncSession,
+    session_id: str | None,
+    owner_id: int,
+    thread_id: str,
+    *,
+    space_id: str | None = None,
+) -> AgentRun | None:
+    scope = (
+        AgentRun.session_id == session_id
+        if session_id is not None
+        else and_(AgentRun.session_id.is_(None), AgentRun.space_id == space_id)
+    )
     return await db.scalar(select(AgentRun).where(
-        AgentRun.session_id == session_id, AgentRun.owner_id == owner_id, AgentRun.thread_id == thread_id,
+        scope, AgentRun.owner_id == owner_id, AgentRun.thread_id == thread_id,
         AgentRun.parent_run_id.is_not(None), AgentRun.is_deleted == 0,
     ).order_by(AgentRun.create_time.desc(), AgentRun.id.desc()).limit(1))
 
@@ -339,9 +359,16 @@ async def _load_user_msg_and_attachments(db: AsyncSession, run_id: str) -> tuple
     return msg, list((await db.scalars(q)).all())
 
 
-async def _load_valid_specialist(db: AsyncSession, agent_id: int, actor_id: int, *, as_http: bool = False) -> tuple[AgentConfig, dict]:
+async def _load_valid_specialist(
+    db: AsyncSession,
+    agent_id: int,
+    actor_id: int,
+    *,
+    as_http: bool = False,
+    skip_invoke_check: bool = False,
+) -> tuple[AgentConfig, dict]:
     agent = await db.get(AgentConfig, agent_id)
-    if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_invoke_agent(db, agent.id, actor_id):
+    if agent is None or agent.is_deleted != 0 or not agent.enabled or (not skip_invoke_check and not await can_invoke_agent(db, agent.id, actor_id)):
         _fail_access(f"专职 Agent #{agent_id} 当前不可用或已失去权限", as_http=as_http)
     assert agent is not None
     card = normalize_delegation_card(agent.delegation_card)
@@ -562,7 +589,12 @@ def make_delegation_tool(context: ToolContext, *, allowed_agent_ids: frozenset[i
                     raise ModelRetry("不能将任务委派给当前正在执行的 Agent 自身")
                 agents, cards = {}, {}
                 for aid in sorted(req_ids):
-                    agents[aid], cards[aid] = await _load_valid_specialist(db, aid, actor.id)
+                    agents[aid], cards[aid] = await _load_valid_specialist(
+                        db,
+                        aid,
+                        actor.id,
+                        skip_invoke_check=(parent.space_id is not None),
+                    )
                 if background and any(t.workspace_mode == AgentWorkspaceMode.SHARED for t in tasks):
                     raise ModelRetry("后台异步子代理（background=True）不允许指定 shared 共享工作区，请省略或使用 isolated/readonly")
                 exec_mode = RunExecutionMode.BACKGROUND.value if background else RunExecutionMode.SYNC.value
@@ -639,11 +671,12 @@ def make_await_subagents_tool(context: ToolContext) -> Tool[Any]:
             current = await db.get(AgentRun, ctx.run_id)
             if current is None or current.owner_id != ctx.owner_id:
                 raise ModelRetry("当前主运行不存在")
+            scope = _same_run_container_clause(current)
             if run_ids is not None:
                 if not (cleaned := list(dict.fromkeys(s.strip() for s in run_ids if isinstance(s, str) and s.strip()))):
                     raise ModelRetry("run_ids 不能为空列表；若要等待全部未完成子代理，请省略 run_ids 或传 null")
                 q = select(AgentRun).where(
-                    AgentRun.id.in_(cleaned), AgentRun.owner_id == ctx.owner_id, AgentRun.session_id == current.session_id,
+                    AgentRun.id.in_(cleaned), AgentRun.owner_id == ctx.owner_id, scope,
                     AgentRun.parent_run_id.is_not(None), AgentRun.is_deleted == 0,
                 )
                 by_id = {item.id: item for item in (await db.scalars(q)).all()}
@@ -652,7 +685,7 @@ def make_await_subagents_tool(context: ToolContext) -> Tool[Any]:
                 target_ids = cleaned
             else:
                 q_active = select(AgentRun).where(
-                    AgentRun.owner_id == ctx.owner_id, AgentRun.session_id == current.session_id, AgentRun.parent_run_id.is_not(None),
+                    AgentRun.owner_id == ctx.owner_id, scope, AgentRun.parent_run_id.is_not(None),
                     AgentRun.state.not_in(TERMINAL_STATES), AgentRun.is_deleted == 0,
                 ).order_by(AgentRun.create_time, AgentRun.id)
                 q_own = select(AgentRun).where(
@@ -693,10 +726,17 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> Tool[Any]:
                 assert actor is not None
                 if not target_tid:
                     s = await db.get(AgentRun, target_run_id)
-                    if s is None or s.is_deleted != 0 or s.owner_id != ctx.owner_id or s.session_id != parent.session_id or s.parent_run_id is None:
+                    if (
+                        s is None
+                        or s.is_deleted != 0
+                        or s.owner_id != ctx.owner_id
+                        or s.session_id != parent.session_id
+                        or s.space_id != parent.space_id
+                        or s.parent_run_id is None
+                    ):
                         raise ModelRetry("未找到可续接对话的子代理运行")
                     target_tid = s.thread_id
-                target = await _latest_thread_subagent(db, parent.session_id, ctx.owner_id, target_tid)
+                target = await _latest_thread_subagent(db, parent.session_id, ctx.owner_id, target_tid, space_id=parent.space_id)
                 if target is None:
                     raise ModelRetry("未找到可续接对话的子代理线程")
                 previous_run_id = target.id
@@ -708,7 +748,11 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> Tool[Any]:
                     raise ModelRetry("共享工作区（shared）的子代理不支持 background=True 后台续接")
                 exec_mode = RunExecutionMode.BACKGROUND.value if background else RunExecutionMode.SYNC.value
                 try:
-                    sp = (await _load_valid_specialist(db, target.agent_id, actor.id))[0] if target.agent_id is not None else None
+                    sp = (
+                        (await _load_valid_specialist(db, target.agent_id, actor.id, skip_invoke_check=(parent.space_id is not None)))[0]
+                        if target.agent_id is not None
+                        else None
+                    )
                     followup = await _spawn_child_run(
                         db, parent=parent, actor_id=actor.id, actor_name=actor.username, specialist=sp, source_run=target,
                         text_input=cleaned_msg, request_key=request_key, display_name=target.display_name or (sp.name if sp else "临时子代理"),
@@ -905,7 +949,7 @@ async def detach_delegation_for_new_main_run(db: AsyncSession, session: AgentSes
 
 
 async def on_delegation_run_state_changed(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
-    if run.session_id is None or state not in TERMINAL_STATES:
+    if (run.session_id is None and run.space_id is None) or state not in TERMINAL_STATES:
         return
     if run.parent_run_id is None:
         for child in await list_child_runs(db, run.id, run.owner_id):
@@ -917,6 +961,8 @@ async def on_delegation_run_state_changed(db: AsyncSession, run: AgentRun, state
                     continue
         return
     await _resolve_ready_delegation(db, run.parent_run_id, now)
+    if run.session_id is None:
+        return
     q = select(RunInterrupt.run_id).join(AgentRun, AgentRun.id == RunInterrupt.run_id).where(
         AgentRun.session_id == run.session_id, AgentRun.owner_id == run.owner_id, AgentRun.parent_run_id.is_(None),
         AgentRun.id != run.parent_run_id, AgentRun.state.not_in(TERMINAL_STATES),

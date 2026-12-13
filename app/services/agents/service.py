@@ -38,6 +38,7 @@ from app.services.mcp.bindings import (
     validate_agent_mcp_connections,
 )
 from app.services.providers.availability import check_model_eligibility, effective_capabilities
+from app.services.runs.hooks import evaluate_run_execution_allowed
 from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
 from app.services.skills.bindings import (
     batch_agent_skill_bindings,
@@ -191,6 +192,14 @@ async def can_use_agent(db: AsyncSession, agent_id: int, user_id: int) -> bool:
 async def can_access_run_agent(db: AsyncSession, agent_id: int | None, user_id: int) -> bool:
     """按运行所引用的智能体复核当前用户查看权限（允许所有者查看已删除智能体的历史运行）。"""
     return agent_id is None or await can_read_agent_history(db, agent_id, user_id)
+
+
+async def can_execute_run_agent(db: AsyncSession, run: AgentRun) -> bool:
+    """单一真相源：复核在跑 Run 对其关联智能体及所属协作空间/所有者的持续执行授权。"""
+    policy_allowed = await evaluate_run_execution_allowed(db, run)
+    if policy_allowed is not None:
+        return policy_allowed
+    return await can_access_run_agent(db, run.agent_id, run.owner_id)
 
 
 def register_agent_deleted_listener(name: str, listener: AgentDeletedListener) -> None:

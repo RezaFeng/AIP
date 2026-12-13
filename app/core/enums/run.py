@@ -123,6 +123,43 @@ def call_failure_message(code: str | None) -> str:
     return FAILURE_MESSAGES.get(code, "本次调用失败，历史记录未保存具体原因。")
 
 
+RUN_FAILURE_MESSAGES: dict[str, str] = {
+    "runtime_error": "任务执行环境或工具初始化异常，请稍后重试",
+    "agent_access_revoked": "目标智能体当前不可用或已失去在当前空间的执行权限",
+    "lease_expired": "运行被中断（执行进程未能按时续约），请重新发送",
+    "lease_monitor_error": "执行租约监护异常，请稍后重试",
+    "approval_rejected": "人工审批已拒绝本次调用，本轮运行已结束",
+    "approval_expired": "人工审批已超时过期，请重新发起请求",
+    "queue_wait_timeout": "任务排队等待超时，请稍后重试",
+    "checkpoint_mismatch": "检查点状态不一致，请重新发起任务",
+    "attachment_unavailable": "本轮引用的附件不可用或模型不支持该类型附件",
+    "artifact_required": "缺少必需的文件输入",
+    RunTimeoutReason.PROVIDER.value: "模型供应商响应超时，可稍后重试或切换模型",
+    RunTimeoutReason.MODEL.value: "本次模型调用超时，可稍后重试或切换模型",
+    RunTimeoutReason.EXECUTION.value: "运行超过执行时限保护，可稍后重试",
+    RunTimeoutReason.TOOL.value: "工具调用超时，请稍后重试",
+    RunRuntimeFailureReason.GRAPH_STEP_LIMIT.value: "执行步数已达上限，模型可能在重复调用工具",
+    RunRuntimeFailureReason.DOOM_LOOP.value: "检测到连续重复调用循环，已自动中止",
+    RunRuntimeFailureReason.TOOL_CAPACITY.value: "单轮工具调用次数超过上限",
+    RunRuntimeFailureReason.TOOL.value: "工具执行失败，请查看任务过程明细",
+    RunRuntimeFailureReason.MCP_SESSION_LOST.value: "与外部连接器的会话已中断，请重试",
+    RunRuntimeFailureReason.DELEGATION_UNAVAILABLE.value: "子代理协作上下文不可用，请重试",
+    RunModelFailureReason.UPSTREAM.value: "模型请求失败，请稍后重试或切换模型",
+    RunModelFailureReason.NOT_FOUND.value: "供应商未找到该模型（404），请联系管理员检查配置",
+    RunModelFailureReason.AUTHENTICATION.value: "模型供应商认证失败（401），请联系管理员更新凭据",
+    RunModelFailureReason.ACCESS_DENIED.value: "当前凭据无权调用该模型（403），请联系管理员检查授权",
+    RunModelFailureReason.CONTEXT.value: "超出模型上下文窗口限制，请精简输入后重试",
+    RunModelFailureReason.EMPTY.value: "模型未返回有效正文，请重试或切换模型",
+    RunModelFailureReason.SUMMARY.value: "上下文摘要失败，请稍后重试",
+    RunModelFailureReason.OUTPUT_LIMIT.value: "模型已达单次输出长度上限，回答可能未完整",
+}
+
+
+def describe_run_failure(failure_code: str | None) -> str:
+    """将运行级故障码映射为可安全向终端用户展示的中文说明（SSOT）。"""
+    return RUN_FAILURE_MESSAGES.get(failure_code or "", "运行过程中发生未预期异常，请稍后重试")
+
+
 class RunEventType(StrEnum):
     """平台公开运行事件类型。"""
 

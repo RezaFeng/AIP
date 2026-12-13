@@ -6,6 +6,7 @@ import time
 from typing import Any, Protocol
 
 from httpx import TimeoutException as HttpTimeoutError
+from loguru import logger
 from openai import APITimeoutError as OpenAITimeoutError
 from pydantic_ai.exceptions import (
     ModelContextWindowExceededError,
@@ -35,7 +36,7 @@ from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot
 from app.schemas.task_list import prepare_inherited_task_list
-from app.services.agents.service import can_access_run_agent
+from app.services.agents.service import can_execute_run_agent
 from app.services.artifacts.context import (
     AttachmentContextUnavailable,
     load_model_attachment_context,
@@ -357,7 +358,7 @@ async def prepare_run_context(
                     agent = await db.get(AgentConfig, run.agent_id)
                     if agent is None or agent.is_deleted != 0 or not agent.enabled:
                         return await fail_run(db, run_id, lease_token, "agent_access_revoked")
-                    if run.space_id is None and not await can_access_run_agent(db, run.agent_id, run.owner_id):
+                    if not await can_execute_run_agent(db, run):
                         return await fail_run(db, run_id, lease_token, "agent_access_revoked")
                 image_blocks: list[str | BinaryContent] = []
                 try:
@@ -401,7 +402,8 @@ async def prepare_run_context(
                 signals = pop_post_commit_signals(db)
     except RunConflictError:
         raise
-    except Exception:
+    except Exception as exc:
+        logger.error("准备运行上下文异常 run_id={} error_type={}", run_id, type(exc).__name__)
         if claimed:
             return await finish_interrupted(sessions, run_id, lease_token, "runtime_error", redis_enabled=active_settings.run.redis_enabled)
         raise

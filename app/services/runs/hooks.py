@@ -93,6 +93,10 @@ class RunAccessPolicy(Protocol):
     async def __call__(self, db: AsyncSession, run: AgentRun, actor_id: int) -> RunAccessDecision | None: ...
 
 
+class RunExecutionPolicy(Protocol):
+    async def __call__(self, db: AsyncSession, run: AgentRun) -> bool | None: ...
+
+
 class CheckpointPointerStore(Protocol):
     async def read(self, db: AsyncSession, run: AgentRun) -> str | None: ...
 
@@ -124,6 +128,7 @@ _RUN_COMPLETION_HOOKS: dict[str, RunCompletionHook] = {}
 _RUN_CONTEXT_PROVIDERS: dict[str, RunContextProvider] = {}
 _CHECKPOINT_POINTER_STORES: dict[str, CheckpointPointerStore] = {}
 _RUN_ACCESS_POLICIES: dict[str, RunAccessPolicy] = {}
+_RUN_EXECUTION_POLICIES: dict[str, RunExecutionPolicy] = {}
 
 
 def register_run_access_policy(name: str, policy: RunAccessPolicy) -> None:
@@ -140,6 +145,23 @@ async def evaluate_run_access(db: AsyncSession, run: AgentRun, actor_id: int) ->
         decision = await policy(db, run, actor_id)
         if decision is not None:
             return decision
+    return None
+
+
+def register_run_execution_policy(name: str, policy: RunExecutionPolicy) -> None:
+    _RUN_EXECUTION_POLICIES[name] = policy
+
+
+def unregister_run_execution_policy(name: str) -> None:
+    _RUN_EXECUTION_POLICIES.pop(name, None)
+
+
+async def evaluate_run_execution_allowed(db: AsyncSession, run: AgentRun) -> bool | None:
+    """调用已注册跨域策略校验在跑 Run 是否仍具备执行授权；返回 None 表示走默认 1v1 所有者规则。"""
+    for policy in tuple(_RUN_EXECUTION_POLICIES.values()):
+        allowed = await policy(db, run)
+        if allowed is not None:
+            return allowed
     return None
 
 

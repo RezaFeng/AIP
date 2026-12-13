@@ -4,6 +4,7 @@ from dataclasses import replace
 import re
 from typing import Any
 
+from loguru import logger
 from pydantic_ai.capabilities import AbstractCapability, ToolSearchFunc
 from pydantic_ai.tools import RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
@@ -481,7 +482,8 @@ async def resolve_run_toolset(
     if resolve_tools is not None:
         try:
             resolved = await resolve_tools(db, run)
-        except Exception:
+        except Exception as exc:
+            logger.warning("解析运行工具集失败 run_id={} error_type={}", run.id, type(exc).__name__)
             return "runtime_error"
         if resume and not (resolved.tools or resolved.extra_toolsets or resolved.capabilities):
             return "runtime_error"

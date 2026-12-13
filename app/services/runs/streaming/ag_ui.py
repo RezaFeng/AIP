@@ -39,7 +39,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.common import MessageRole
-from app.core.enums.run import InterruptKind, InterruptState, RunState
+from app.core.enums.run import InterruptKind, InterruptState, RunState, describe_run_failure
 from app.core.enums.tool import SessionApprovalScope
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
 from app.services.providers.availability import MODEL_AVAILABILITY_MESSAGES
@@ -436,7 +436,7 @@ async def emit_terminal_ag_ui_events(db: AsyncSession, run: AgentRun, state: str
             out.append(RunStartedEvent(thread_id=thread_id, run_id=proto_run_id, timestamp=ts, protocol_version="1.0"))
         out.append(
             RunErrorEvent(
-                message=MODEL_AVAILABILITY_MESSAGES.get(run.failure_code, "本轮运行未完成"),
+                message=MODEL_AVAILABILITY_MESSAGES.get(run.failure_code or "") or describe_run_failure(run.failure_code),
                 code=run.failure_code or str(state),
                 timestamp=ts,
             )

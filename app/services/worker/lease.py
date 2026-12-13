@@ -13,7 +13,7 @@ from app.core.enums.run import RunState
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
-from app.services.agents.service import can_access_run_agent
+from app.services.agents.service import can_access_run_agent, can_execute_run_agent
 from app.services.runs.lifecycle import (
     PostCommitSignals,
     RunConflictError,
@@ -32,6 +32,7 @@ class TrackedRun:
     model_id: int | None
     agent_id: int | None
     task: asyncio.Task
+    space_id: str | None = None
 
 
 class BatchLeaseManager:
@@ -71,6 +72,7 @@ class BatchLeaseManager:
         model_id: int | None,
         agent_id: int | None,
         task: asyncio.Task,
+        space_id: str | None = None,
     ) -> None:
         self._tracked[run_id] = TrackedRun(
             run_id=run_id,
@@ -79,6 +81,7 @@ class BatchLeaseManager:
             model_id=model_id,
             agent_id=agent_id,
             task=task,
+            space_id=space_id,
         )
 
     def unregister(self, run_id: str) -> None:
@@ -182,6 +185,15 @@ class BatchLeaseManager:
                         ).all()
                     )
                 agent_cache: dict[tuple[int | None, int], bool] = {}
+                space_run_ids = [entry.run_id for entry in entries if entry.space_id is not None]
+                space_runs_by_id = (
+                    {
+                        item.id: item
+                        for item in (await db.scalars(select(AgentRun).where(AgentRun.id.in_(space_run_ids)))).all()
+                    }
+                    if space_run_ids
+                    else {}
+                )
 
                 for entry in entries:
                     if entry.owner_id not in valid_owners:
@@ -189,6 +201,11 @@ class BatchLeaseManager:
                         continue
                     if entry.model_id is not None and entry.model_id not in valid_models:
                         revoked.append(entry)
+                        continue
+                    if entry.space_id is not None:
+                        space_run = space_runs_by_id.get(entry.run_id)
+                        if space_run is None or not await can_execute_run_agent(db, space_run):
+                            revoked.append(entry)
                         continue
                     cache_key = (entry.agent_id, entry.owner_id)
                     allowed_agent = agent_cache.get(cache_key)
@@ -233,7 +250,7 @@ async def make_single_run_lease_watcher(
         if run is None or run.state != RunState.RUNNING or run.lease_token != lease_token:
             task.cancel()
             return
-        owner_id, model_id, agent_id = run.owner_id, run.model_id, run.agent_id
+        owner_id, model_id, agent_id, space_id = run.owner_id, run.model_id, run.agent_id, run.space_id
     manager = BatchLeaseManager(
         sessions,
         lease_seconds=lease_seconds,
@@ -246,6 +263,7 @@ async def make_single_run_lease_watcher(
         owner_id=owner_id,
         model_id=model_id,
         agent_id=agent_id,
+        space_id=space_id,
         task=task,
     )
     while not task.done() and (stop_event is None or not stop_event.is_set()):

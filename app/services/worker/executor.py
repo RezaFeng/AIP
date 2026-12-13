@@ -10,7 +10,7 @@ from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
-from app.services.agents.service import can_access_run_agent
+from app.services.agents.service import can_execute_run_agent
 from app.services.harness.engine import ModelResolver, execute_text_run
 from app.services.providers.availability import check_model_eligibility
 from app.services.providers.gateway import RequestContext, build_chat_model, resolve_model_targets
@@ -102,7 +102,7 @@ async def resolve_stored_model(
     user = await db.get(Admin, run.owner_id)
     if user is None or user.status != 1 or user.is_deleted != 0 or run.model_id is None:
         raise RunConflictError("用户或模型不可用")
-    if run.space_id is None and not await can_access_run_agent(db, run.agent_id, run.owner_id):
+    if not await can_execute_run_agent(db, run):
         raise RunConflictError("智能体授权已撤销")
     model, provider, fallback_ids = await _pick_run_model_and_provider(db, run)
     max_output_tokens = run.agent_max_output_tokens
@@ -160,6 +160,7 @@ async def execute_claimed_run(
             owner_id=run.owner_id,
             model_id=run.model_id,
             agent_id=run.agent_id,
+            space_id=run.space_id,
             task=current_task,
         )
         registered = True
