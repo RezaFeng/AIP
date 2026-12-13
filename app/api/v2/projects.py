@@ -10,6 +10,7 @@ from app.core.security import get_current_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.project import (
+    OptionalProjectNote,
     ProjectCreateIn,
     ProjectDeleteIn,
     ProjectFileBindIn,
@@ -165,7 +166,7 @@ async def upload_project_files_route(
     project_id: str,
     request: Request,
     files: list[UploadFile] = File(..., description="待上传文件，最多 5 个"),
-    note: str | None = Form(default=None, max_length=255, description="可选文件用途简注"),
+    note: OptionalProjectNote = Form(default=None, description="可选文件用途简注"),
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> list[ProjectFileOut]:

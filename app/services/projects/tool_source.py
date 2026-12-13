@@ -10,18 +10,16 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import Tool
-from sqlalchemy import select
 
 from app.core.custom_exception import CustomException
 from app.core.enums.run import RunCallKind
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.models.base import shanghai_now
-from app.models.project import Project
 from app.models.run import AgentRun
-from app.services.artifacts.access import find_readable_session_file, get_owned_artifact
-from app.services.artifacts.codecs import ArtifactNotFoundError
+from app.schemas.project import OptionalProjectNote
+from app.services.artifacts.access import find_readable_session_file
 from app.services.auth.identity import audit
-from app.services.projects.files import bind_project_files
+from app.services.projects.files import bind_project_files, find_owned_project
 from app.services.projects.service import MAX_PROJECT_INSTRUCTIONS_CHARS
 from app.services.tools.registry import (
     ToolCatalogEntry,
@@ -77,9 +75,8 @@ class _PinProjectFileArgs(BaseModel):
         max_length=64,
         description="要固定到项目工作区的产物或附件 ID",
     )
-    note: str | None = Field(
+    note: OptionalProjectNote = Field(
         default=None,
-        max_length=255,
         description="可选文件用途简注",
     )
 
@@ -100,15 +97,7 @@ def _make_update_instructions_tool(context: ToolContext) -> Tool[Any]:
             current_run = await db.get(AgentRun, ctx.run_id)
             if current_run is None or not current_run.project_id:
                 raise ModelRetry("当前运行未关联项目工作区，无法更新项目指令")
-            project = await db.scalar(
-                select(Project)
-                .where(
-                    Project.id == current_run.project_id,
-                    Project.owner_id == ctx.owner_id,
-                    Project.is_deleted == 0,
-                )
-                .with_for_update()
-            )
+            project = await find_owned_project(db, current_run.project_id, ctx.owner_id, for_update=True)
             if project is None:
                 raise ModelRetry("所属项目工作区不存在或已删除")
             if project.archived:
@@ -117,7 +106,7 @@ def _make_update_instructions_tool(context: ToolContext) -> Tool[Any]:
             if mode == "replace":
                 new_instructions = cleaned_content
             else:
-                existing = (project.instructions or "").rstrip()
+                existing = project.instructions.rstrip()
                 new_instructions = f"{existing}\n\n{cleaned_content}" if existing else cleaned_content
 
             if len(new_instructions) > MAX_PROJECT_INSTRUCTIONS_CHARS:
@@ -127,7 +116,7 @@ def _make_update_instructions_tool(context: ToolContext) -> Tool[Any]:
                 )
 
             project.instructions = new_instructions
-            project.version = int(project.version or 1) + 1
+            project.version += 1
             project.last_activity_at = shanghai_now(naive=True)
             audit(
                 db,
@@ -175,10 +164,7 @@ def _make_pin_file_tool(context: ToolContext) -> Tool[Any]:
                 settings=ctx.settings.artifact,
             )
             if readable is None:
-                try:
-                    readable = await get_owned_artifact(db, artifact_id, ctx.owner_id)
-                except ArtifactNotFoundError:
-                    raise ModelRetry("指定文件不存在或当前无权访问，请核对 artifact_id 后重试") from None
+                raise ModelRetry("指定文件不存在或不在当前会话可见范围内，请核对当前会话可用文件的 artifact_id 后重试")
             try:
                 files = await bind_project_files(
                     db,
@@ -192,14 +178,14 @@ def _make_pin_file_tool(context: ToolContext) -> Tool[Any]:
             except CustomException as exc:
                 raise ModelRetry(str(exc.detail)) from None
 
-        matched = next((item for item in files if item.artifact_id == readable.id), None)
+        matched = next(item for item in files if item.artifact_id == readable.id)
         return _dump(
             {
                 "project_id": current_run.project_id,
                 "artifact_id": readable.id,
-                "filename": matched.filename if matched is not None else readable.filename,
-                "sandbox_path": matched.sandbox_path if matched is not None else f"/input/{readable.filename}",
-                "note": matched.note if matched is not None else note,
+                "filename": matched.filename,
+                "sandbox_path": matched.sandbox_path,
+                "note": matched.note,
             }
         )
 
@@ -265,7 +251,6 @@ class ProjectToolSource:
                 call_kind=RunCallKind.TOOL,
                 display_name=UPDATE_PROJECT_INSTRUCTIONS_ENTRY.display_name,
                 prompt_fragment=PROJECT_PROMPT_FRAGMENT,
-                prompt_group="projects",
             ),
             ToolSpec(
                 name=PIN_PROJECT_FILE_ENTRY.model_name,

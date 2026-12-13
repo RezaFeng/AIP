@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from pydantic_ai.exceptions import ModelRetry
 
 from app.core.enums.automation import AutomationPauseReason, AutomationState
 from app.core.enums.common import UserRole
@@ -267,6 +268,21 @@ async def test_project_tool_source_scoping_approval_preview_and_persistence(tmp_
         )
         assert pin_res["project_id"] == pid
         assert pin_res["artifact_id"] == artifact_id
+
+        # 跨会话未关联的文件不可通过 pin_project_file 越界固定，必须抛出 ModelRetry
+        unrelated_upload = await env.client.post(
+            "/api/v2/artifacts",
+            headers=h1,
+            files=[("files", ("other_session.txt", b"unrelated body", "text/plain"))],
+        )
+        assert unrelated_upload.status_code == 201
+        unrelated_artifact_id = unrelated_upload.json()[0]["id"]
+        with pytest.raises(ModelRetry):
+            await invoke_tool(
+                pin_tool,
+                tool_ctx,
+                {"artifact_id": unrelated_artifact_id, "note": "越界尝试"},
+            )
 
         files_resp = await env.client.get(f"/api/v2/projects/{pid}/files", headers=h1)
         assert files_resp.status_code == 200

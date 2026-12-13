@@ -13,6 +13,7 @@ from app.core.enums.common import UserRole
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.project import Project
+from app.models.skill import AgentSkill
 from app.services.artifacts.blob import commit_temp_blob
 from app.services.artifacts.store import prune_artifacts
 from app.services.harness.engine import execute_text_run
@@ -151,6 +152,16 @@ async def test_project_default_agent_model_inheritance_and_agent_delete_cleanup(
             creator_id=1,
             add_provider=False,
         )
+        seed_model(
+            db,
+            model_id=3,
+            provider_id=1,
+            external_id="text-only-model",
+            display_name="Text Only",
+            verified_capabilities=("text",),
+            creator_id=1,
+            add_provider=False,
+        )
 
     async with v2_test_env(
         tmp_path,
@@ -205,6 +216,26 @@ async def test_project_default_agent_model_inheritance_and_agent_delete_cleanup(
         assert sess["project_name"] == "财报专项"
         assert sess["agent_id"] == custom_agent_id
         assert sess["model_id"] == 2
+
+        # 绑定 Skill 后，专职 Agent 与无工具能力模型组合在创建与更新项目时均立即返回 409
+        async with env.sessions.begin() as db:
+            db.add(AgentSkill(agent_id=custom_agent_id, skill_id=999, skill_version=1, is_deleted=0, status=1))
+        bad_create = await env.client.post(
+            "/api/v2/projects",
+            headers=h1,
+            json={
+                "name": "不兼容组合项目",
+                "default_agent_id": custom_agent_id,
+                "default_model_id": 3,
+            },
+        )
+        assert bad_create.status_code == 409, bad_create.text
+        bad_update = await env.client.post(
+            f"/api/v2/projects/{proj['id']}/update",
+            headers={**h1, "If-Match": proj_resp.headers["etag"]},
+            json={"default_model_id": 3},
+        )
+        assert bad_update.status_code == 409, bad_update.text
 
         # 软删除专职 Agent 后，AgentDeletedListener 自动清空项目的 default_agent_id
         del_agent = await env.client.post(

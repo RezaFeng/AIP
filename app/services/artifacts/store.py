@@ -20,6 +20,7 @@ from loguru import logger
 from sqlalchemy import func, or_, select, text, union, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.core.custom_exception import CustomException
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
@@ -1398,15 +1399,41 @@ async def pin_artifacts_retention(
     ordered = list(dict.fromkeys(aid for aid in artifact_ids if aid))
     if not ordered:
         return []
-    pinned: list[Artifact] = []
-    for aid in ordered:
-        artifact = await get_owned_artifact(db, aid, owner_id)
-        if artifact.owner_id != owner_id:
-            raise ArtifactNotFoundError("文件不存在")
-        if artifact.expires_at is not None:
-            artifact.expires_at = None
-        pinned.append(artifact)
-    await db.flush()
+    rows = list(
+        (
+            await db.scalars(
+                select(Artifact).where(
+                    Artifact.id.in_(ordered),
+                    Artifact.owner_id == owner_id,
+                )
+            )
+        ).all()
+    )
+    allowed_ids = await filter_accessible_artifacts(
+        db,
+        owner_id,
+        rows,
+        check_run=True,
+        check_validity=True,
+    )
+    by_id = {item.id: item for item in rows if item.id in allowed_ids}
+    if len(by_id) != len(ordered):
+        raise ArtifactNotFoundError("文件不存在")
+    pinned = [by_id[aid] for aid in ordered]
+    to_pin_ids = [item.id for item in pinned if item.expires_at is not None]
+    if to_pin_ids:
+        await db.execute(
+            update(Artifact)
+            .where(
+                Artifact.id.in_(to_pin_ids),
+                Artifact.owner_id == owner_id,
+            )
+            .values(expires_at=None)
+            .execution_options(synchronize_session=False)
+        )
+        for item in pinned:
+            if item.expires_at is not None:
+                set_committed_value(item, "expires_at", None)
     return pinned
 
 

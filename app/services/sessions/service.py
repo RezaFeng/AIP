@@ -25,10 +25,15 @@ from app.schemas.agent_session import (
     SessionPageOut,
     SessionUpdateIn,
 )
-from app.services.agents.service import can_invoke_agent, can_read_agent_history, ensure_user_default_agent
+from app.services.agents.service import (
+    agent_requires_tools,
+    can_invoke_agent,
+    can_read_agent_history,
+    ensure_user_default_agent,
+    load_invokable_agent,
+)
 from app.services.auth.identity import audit
 from app.services.harness.loop import fork_checkpoint_state
-from app.services.mcp.bindings import has_active_agent_mcp_bindings
 from app.services.projects.service import (
     ProjectSummary,
     get_owned_project_summary,
@@ -41,7 +46,6 @@ from app.services.providers.availability import check_model_eligibility, list_el
 from app.services.runs.hooks import register_checkpoint_pointer_store
 from app.services.runs.lifecycle import TERMINAL_STATES
 from app.services.sandbox.sessions import destroy_scope_sandbox
-from app.services.skills.bindings import has_active_agent_skills
 from app.services.tools.approval import (
     build_revoked_policy,
     register_approval_policy_store,
@@ -412,10 +416,12 @@ def branch_conflict(detail: str) -> CustomException:
 
 
 async def get_usable_agent(db: AsyncSession, agent_id: int, owner_id: int) -> AgentConfig:
-    agent = await db.get(AgentConfig, agent_id)
-    if agent is None or not await can_invoke_agent(db, agent_id, owner_id):
-        raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
-    return agent
+    try:
+        return await load_invokable_agent(db, agent_id, owner_id)
+    except CustomException as exc:
+        if exc.status_code == 409:
+            raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在") from None
+        raise
 
 
 async def get_visible_session(
@@ -545,9 +551,7 @@ async def effective_session_model(
 
 
 async def requires_tools(db: AsyncSession, agent_id: int) -> bool:
-    if await has_active_agent_skills(db, agent_id):
-        return True
-    return await has_active_agent_mcp_bindings(db, agent_id)
+    return await agent_requires_tools(db, agent_id)
 
 
 async def validate_session_model(
@@ -631,14 +635,21 @@ async def create_agent_session(
     if body.agent_id is not None:
         target_agent = await get_usable_agent(db, body.agent_id, owner_id)
     elif project is not None and project.default_agent_id is not None:
-        candidate = await db.get(AgentConfig, project.default_agent_id)
-        if candidate is None or candidate.is_deleted != 0 or not candidate.enabled or not await can_invoke_agent(db, candidate.id, owner_id):
-            raise CustomException(
-                status_code=409,
-                custom_code=10005,
-                detail="项目工作区默认智能体已停用或不可用，请在项目设置中更换默认智能体",
+        try:
+            target_agent = await load_invokable_agent(
+                db,
+                project.default_agent_id,
+                owner_id,
+                unavailable_detail="项目工作区默认智能体已停用或不可用，请在项目设置中更换默认智能体",
             )
-        target_agent = candidate
+        except CustomException as exc:
+            if exc.status_code == 404:
+                raise CustomException(
+                    status_code=409,
+                    custom_code=10005,
+                    detail="项目工作区默认智能体已停用或不可用，请在项目设置中更换默认智能体",
+                ) from None
+            raise
     else:
         target_agent = await ensure_user_default_agent(db, owner_id)
 
@@ -698,11 +709,13 @@ async def create_automation_session(
     if agent_id is None:
         resolved_agent = await ensure_user_default_agent(db, owner_id)
     else:
-        resolved_agent = await db.get(AgentConfig, agent_id)
-        if resolved_agent is None or resolved_agent.is_deleted != 0:
-            raise CustomException(status_code=404, custom_code=10002, detail="目标智能体不存在或已删除")
-        if not resolved_agent.enabled or not await can_invoke_agent(db, resolved_agent.id, owner_id):
-            raise CustomException(status_code=409, custom_code=10005, detail="目标智能体当前不可用")
+        resolved_agent = await load_invokable_agent(
+            db,
+            agent_id,
+            owner_id,
+            not_found_detail="目标智能体不存在或已删除",
+            unavailable_detail="目标智能体当前不可用",
+        )
     target_model_id = model_id
     if target_model_id is None and resolved_agent.default_model_id is not None:
         target_model_id = resolved_agent.default_model_id

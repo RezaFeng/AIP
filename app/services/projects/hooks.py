@@ -3,19 +3,17 @@
 
 from __future__ import annotations
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.project import Project, ProjectFile
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.services.agents.service import register_agent_deleted_listener
-from app.services.artifacts.access import (
-    load_owned_ready_artifacts_map,
-    register_scoped_artifact_ids_provider,
-    safe_input_filename,
+from app.services.artifacts.access import register_scoped_artifact_ids_provider
+from app.services.projects.files import (
+    find_owned_project,
+    load_active_project_file_items,
+    load_project_active_artifact_ids,
 )
-from app.services.projects.files import load_project_active_artifact_ids
 from app.services.projects.service import clear_deleted_agent_from_projects
 from app.services.projects.tool_source import (
     PIN_PROJECT_FILE_ENTRY,
@@ -52,47 +50,21 @@ async def _project_run_context_provider(
     del catalog_model, resume
     if run.project_id is None:
         return []
-    project = await db.scalar(
-        select(Project).where(
-            Project.id == run.project_id,
-            Project.owner_id == run.owner_id,
-            Project.is_deleted == 0,
-        )
-    )
+    project = await find_owned_project(db, run.project_id, run.owner_id)
     if project is None:
         return []
-    rows = list(
-        (
-            await db.scalars(
-                select(ProjectFile)
-                .where(
-                    ProjectFile.project_id == run.project_id,
-                    ProjectFile.owner_id == run.owner_id,
-                    ProjectFile.is_deleted == 0,
-                )
-                .order_by(ProjectFile.position.asc(), ProjectFile.id.asc())
-            )
-        ).all()
-    )
-    if not rows:
+    file_items = await load_active_project_file_items(db, run.project_id, run.owner_id)
+    if not file_items:
         return []
-    artifacts = await load_owned_ready_artifacts_map(db, run.owner_id, [row.artifact_id for row in rows])
-    used_names: set[str] = set()
     lines: list[str] = []
-    for row in rows:
-        art = artifacts.get(row.artifact_id)
-        if art is None:
-            continue
-        safe_name = safe_input_filename(art.filename, used_names)
+    for item in file_items:
         entry = (
-            f"- /input/{safe_name} | 文件名={art.filename} | 类型={art.media_type}"
-            f" | 大小={art.byte_size} B | artifact_id={art.id}"
+            f"- {item.sandbox_path} | 文件名={item.filename} | 类型={item.media_type}"
+            f" | 大小={item.byte_size} B | artifact_id={item.artifact_id}"
         )
-        if row.note:
-            entry = f"{entry} | 备注={row.note}"
+        if item.note:
+            entry = f"{entry} | 备注={item.note}"
         lines.append(entry)
-    if not lines:
-        return []
     return [
         RunContextContribution(
             header=f"项目工作区共享文件（{project.name}）",

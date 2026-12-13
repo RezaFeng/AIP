@@ -601,7 +601,10 @@ async def list_automations(
     if project_id is not None:
         conditions.append(Automation.project_id == project_id)
     elif unassigned:
-        conditions.append(and_(Automation.project_id.is_(None), Automation.space_id.is_(None)))
+        if scope == "personal":
+            conditions.append(Automation.project_id.is_(None))
+        else:
+            conditions.append(and_(Automation.project_id.is_(None), Automation.space_id.is_(None)))
     if state is not None:
         conditions.append(Automation.state == state.value)
     if trigger_type is not None:
@@ -1240,7 +1243,7 @@ async def list_inbox(
     if project_id is not None:
         conditions.append(Automation.project_id == project_id)
     elif unassigned:
-        conditions.append(and_(Automation.project_id.is_(None), Automation.space_id.is_(None)))
+        conditions.append(Automation.project_id.is_(None))
     if filter_kind == "unread":
         conditions.append(AutomationDispatch.is_read.is_(False))
     elif filter_kind == "waiting_approval":

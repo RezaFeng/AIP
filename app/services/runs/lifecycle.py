@@ -132,6 +132,8 @@ async def create_run(
 ) -> AgentRun:
     if owner_id <= 0 or request_key is not None and (not request_key or len(request_key) > 128):
         raise ValueError("无效的运行所有者或提交键")
+    if space_id is not None and project_id is not None:
+        raise ValueError("运行不能同时归属协作空间与个人项目工作区")
     if thread_id is not None and (not thread_id or len(thread_id) > 36):
         raise ValueError("无效的检查点线程 ID")
     if session_id is not None and parent_run_id is None:

@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from fastapi import UploadFile
 from sqlalchemy import select, update
@@ -27,14 +28,14 @@ from app.services.auth.identity import audit
 MAX_PROJECT_FILES = 25
 
 
-async def _require_owned_project(
+async def find_owned_project(
     db: AsyncSession,
     project_id: str,
     owner_id: int,
     *,
     for_update: bool = False,
-    require_unarchived: bool = False,
-) -> Project:
+) -> Project | None:
+    """按主键与所有者查询未删除的项目工作区（不存在返回 None）。"""
     stmt = select(Project).where(
         Project.id == project_id,
         Project.owner_id == owner_id,
@@ -42,21 +43,61 @@ async def _require_owned_project(
     )
     if for_update:
         stmt = stmt.with_for_update()
-    project = await db.scalar(stmt)
+    return await db.scalar(stmt)
+
+
+async def require_owned_project(
+    db: AsyncSession,
+    project_id: str,
+    owner_id: int,
+    *,
+    for_update: bool = False,
+    require_unarchived: bool = False,
+    archived_detail: str = "项目工作区已归档，无法继续关联新操作",
+) -> Project:
+    """查询并校验当前用户拥有的未删除项目工作区，可选校验未归档。"""
+    project = await find_owned_project(db, project_id, owner_id, for_update=for_update)
     if project is None:
         raise CustomException(status_code=404, custom_code=10002, detail="项目工作区不存在")
     if require_unarchived and project.archived:
-        raise CustomException(status_code=409, custom_code=10005, detail="项目工作区已归档，无法修改共享文件")
+        raise CustomException(status_code=409, custom_code=10005, detail=archived_detail)
     return project
 
 
-async def list_project_files(
+def _build_project_file_outputs(
+    active_rows: Sequence[ProjectFile],
+    artifacts_map: Mapping[str, Any],
+) -> list[ProjectFileOut]:
+    ordered_rows = sorted(active_rows, key=lambda row: (row.position, row.id))
+    used: set[str] = set()
+    items: list[ProjectFileOut] = []
+    for row in ordered_rows:
+        art = artifacts_map.get(row.artifact_id)
+        if art is None:
+            continue
+        safe_name = safe_input_filename(art.filename, used)
+        items.append(
+            ProjectFileOut(
+                artifact_id=art.id,
+                filename=art.filename,
+                media_type=art.media_type,
+                byte_size=art.byte_size,
+                source=art.source,
+                note=row.note,
+                position=row.position,
+                sandbox_path=f"/input/{safe_name}",
+                created_at=row.create_time,
+            )
+        )
+    return items
+
+
+async def load_active_project_file_items(
     db: AsyncSession,
     project_id: str,
     owner_id: int,
 ) -> list[ProjectFileOut]:
-    """按挂载顺序返回项目工作区当前有效的共享参考文件列表。"""
-    await _require_owned_project(db, project_id, owner_id)
+    """非抛错助手：按挂载顺序加载项目工作区当前有效的共享参考文件列表。"""
     rows = list(
         (
             await db.scalars(
@@ -73,27 +114,17 @@ async def list_project_files(
     if not rows:
         return []
     artifacts = await load_owned_ready_artifacts_map(db, owner_id, [row.artifact_id for row in rows])
-    used: set[str] = set()
-    items: list[ProjectFileOut] = []
-    for row in rows:
-        art = artifacts.get(row.artifact_id)
-        if art is None:
-            continue
-        safe_name = safe_input_filename(art.filename, used)
-        items.append(
-            ProjectFileOut(
-                artifact_id=art.id,
-                filename=art.filename,
-                media_type=art.media_type,
-                byte_size=int(art.byte_size),
-                source=art.source,
-                note=row.note,
-                position=int(row.position),
-                sandbox_path=f"/input/{safe_name}",
-                created_at=row.create_time,
-            )
-        )
-    return items
+    return _build_project_file_outputs(rows, artifacts)
+
+
+async def list_project_files(
+    db: AsyncSession,
+    project_id: str,
+    owner_id: int,
+) -> list[ProjectFileOut]:
+    """按挂载顺序返回项目工作区当前有效的共享参考文件列表。"""
+    await require_owned_project(db, project_id, owner_id)
+    return await load_active_project_file_items(db, project_id, owner_id)
 
 
 async def bind_project_files(
@@ -107,14 +138,15 @@ async def bind_project_files(
     commit: bool = True,
 ) -> list[ProjectFileOut]:
     """将用户自有有效文件绑定到项目工作区并锁定保留期（行锁串行化同项目并发绑定）。"""
-    project = await _require_owned_project(
+    project = await require_owned_project(
         db,
         project_id,
         owner_id,
         for_update=True,
         require_unarchived=True,
+        archived_detail="项目工作区已归档，无法修改共享文件",
     )
-    ordered_ids = list(dict.fromkeys(aid.strip() for aid in artifact_ids if isinstance(aid, str) and aid.strip()))
+    ordered_ids = list(dict.fromkeys(aid.strip() for aid in artifact_ids if aid.strip()))
     if not ordered_ids:
         raise CustomException(status_code=422, custom_code=10004, detail="至少需要指定一个有效文件")
 
@@ -156,7 +188,7 @@ async def bind_project_files(
     combined_artifacts = dict(existing_active_map)
     for art in pinned_artifacts:
         combined_artifacts[art.id] = art
-    total_bytes = sum(int(art.byte_size) for art in combined_artifacts.values())
+    total_bytes = sum(art.byte_size for art in combined_artifacts.values())
     if total_bytes > max_input_bytes:
         raise CustomException(
             status_code=409,
@@ -164,8 +196,8 @@ async def bind_project_files(
             detail="项目工作区共享文件总大小超过沙箱挂载上限",
         )
 
-    clean_note = note.strip()[:255] if isinstance(note, str) and note.strip() else None
-    next_position = max((int(row.position) for row in active_rows), default=-1) + 1
+    final_active_rows = list(active_rows)
+    next_position = max((row.position for row in active_rows), default=-1) + 1
     for aid in ordered_ids:
         existing = existing_by_artifact.get(aid)
         if existing is not None:
@@ -174,31 +206,32 @@ async def bind_project_files(
                 existing.status = 1
                 existing.position = next_position
                 next_position += 1
-                existing.note = clean_note
+                existing.note = note
+                final_active_rows.append(existing)
             elif note is not None:
-                existing.note = clean_note
+                existing.note = note
         else:
-            db.add(
-                ProjectFile(
-                    project_id=project_id,
-                    owner_id=owner_id,
-                    artifact_id=aid,
-                    note=clean_note,
-                    position=next_position,
-                    is_deleted=0,
-                    status=1,
-                )
+            new_row = ProjectFile(
+                project_id=project_id,
+                owner_id=owner_id,
+                artifact_id=aid,
+                note=note,
+                position=next_position,
+                is_deleted=0,
+                status=1,
             )
+            db.add(new_row)
+            final_active_rows.append(new_row)
             next_position += 1
 
     project.last_activity_at = shanghai_now(naive=True)
-    project.version = int(project.version or 1) + 1
+    project.version += 1
     audit(db, "project.files_bound", actor_id=owner_id, target_id=None, subject=project_id)
+    await db.flush()
+    result = _build_project_file_outputs(final_active_rows, combined_artifacts)
     if commit:
         await db.commit()
-    else:
-        await db.flush()
-    return await list_project_files(db, project_id, owner_id)
+    return result
 
 
 async def upload_project_files(
@@ -213,7 +246,13 @@ async def upload_project_files(
     max_input_bytes: int,
 ) -> list[ProjectFileOut]:
     """直传文件至对象存储并立即绑定为项目工作区共享参考文件。"""
-    await _require_owned_project(db, project_id, actor.id, require_unarchived=True)
+    await require_owned_project(
+        db,
+        project_id,
+        actor.id,
+        require_unarchived=True,
+        archived_detail="项目工作区已归档，无法修改共享文件",
+    )
     uploaded = await upload_user_artifacts(
         db,
         list(files),
@@ -242,12 +281,13 @@ async def remove_project_file(
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> None:
     """从项目工作区解绑单个共享文件，并在无其他活跃项目引用时恢复其默认过期回收策略。"""
-    project = await _require_owned_project(
+    project = await require_owned_project(
         db,
         project_id,
         owner_id,
         for_update=True,
         require_unarchived=True,
+        archived_detail="项目工作区已归档，无法修改共享文件",
     )
     target = await db.scalar(
         select(ProjectFile).where(
@@ -284,7 +324,7 @@ async def remove_project_file(
         settings=artifact_settings,
     )
 
-    project.version = int(project.version or 1) + 1
+    project.version += 1
     project.last_activity_at = shanghai_now(naive=True)
     audit(db, "project.file_removed", actor_id=owner_id, target_id=None, subject=project_id)
     await db.commit()

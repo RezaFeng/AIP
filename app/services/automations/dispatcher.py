@@ -11,7 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 from loguru import logger
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -343,6 +343,38 @@ async def _record_non_run_dispatch(
     return dispatch
 
 
+async def _pause_for_unavailable_project(
+    db: AsyncSession,
+    automation: Automation,
+    *,
+    exc: CustomException,
+    trigger_source: AutomationDispatchSource,
+    slot_key: str,
+    scheduled_at: datetime | None,
+) -> AutomationDispatch:
+    is_deleted = exc.status_code == 404
+    automation.state = AutomationState.PAUSED.value
+    automation.pause_reason = (
+        AutomationPauseReason.PROJECT_DELETED.value if is_deleted else AutomationPauseReason.PROJECT_ARCHIVED.value
+    )
+    automation.next_run_at = None
+    if is_deleted:
+        automation.project_id = None
+    return await _record_non_run_dispatch(
+        db,
+        automation,
+        trigger_source=trigger_source,
+        slot_key=slot_key,
+        scheduled_at=scheduled_at,
+        state=AutomationDispatchState.SKIPPED,
+        reason_code="project_deleted" if is_deleted else "project_archived",
+        error_message=(
+            "所属项目工作区已删除，自动化已自动暂停" if is_deleted else "所属项目工作区已归档，自动化已自动暂停"
+        ),
+        mark_unread=True,
+    )
+
+
 async def dispatch_due_automations(
     sessions: async_sessionmaker[AsyncSession],
     *,
@@ -450,24 +482,13 @@ async def dispatch_due_automations(
                         await get_owned_project_summary(db, automation.project_id, automation.owner_id, require_unarchived=True)
                     except CustomException as exc:
                         if exc.status_code in (404, 409):
-                            is_deleted = exc.status_code == 404
-                            automation.state = AutomationState.PAUSED.value
-                            automation.pause_reason = (
-                                AutomationPauseReason.PROJECT_DELETED.value if is_deleted else AutomationPauseReason.PROJECT_ARCHIVED.value
-                            )
-                            automation.next_run_at = None
-                            if is_deleted:
-                                automation.project_id = None
-                            await _record_non_run_dispatch(
+                            await _pause_for_unavailable_project(
                                 db,
                                 automation,
+                                exc=exc,
                                 trigger_source=AutomationDispatchSource.SCHEDULE,
                                 slot_key=slot_key,
                                 scheduled_at=scheduled_at,
-                                state=AutomationDispatchState.SKIPPED,
-                                reason_code="project_deleted" if is_deleted else "project_archived",
-                                error_message=("所属项目工作区已删除，自动化已自动暂停" if is_deleted else "所属项目工作区已归档，自动化已自动暂停"),
-                                mark_unread=True,
                             )
                             continue
                         raise
@@ -795,22 +816,13 @@ async def trigger_automation_webhook(
             await get_owned_project_summary(db, automation.project_id, automation.owner_id, require_unarchived=True)
         except CustomException as exc:
             if exc.status_code in (404, 409):
-                is_deleted = exc.status_code == 404
-                automation.state = AutomationState.PAUSED.value
-                automation.pause_reason = AutomationPauseReason.PROJECT_DELETED.value if is_deleted else AutomationPauseReason.PROJECT_ARCHIVED.value
-                automation.next_run_at = None
-                if is_deleted:
-                    automation.project_id = None
-                skipped_dispatch = await _record_non_run_dispatch(
+                skipped_dispatch = await _pause_for_unavailable_project(
                     db,
                     automation,
+                    exc=exc,
                     trigger_source=AutomationDispatchSource.WEBHOOK,
                     slot_key=slot_key,
                     scheduled_at=None,
-                    state=AutomationDispatchState.SKIPPED,
-                    reason_code="project_deleted" if is_deleted else "project_archived",
-                    error_message=("所属项目工作区已删除，自动化已自动暂停" if is_deleted else "所属项目工作区已归档，自动化已自动暂停"),
-                    mark_unread=True,
                 )
                 await db.commit()
                 return WebhookTriggerAcceptedOut(
@@ -1222,23 +1234,7 @@ async def _on_project_deleted(
 ) -> list[str]:
     """项目工作区软删除时暂停活跃自动化并清空该工作区下全部未删除自动化的项目关联。"""
     del delete_sessions
-    await db.execute(
-        update(Automation)
-        .where(
-            Automation.owner_id == owner_id,
-            Automation.project_id == project_id,
-            Automation.is_deleted == 0,
-            Automation.state == AutomationState.ACTIVE.value,
-        )
-        .values(
-            state=AutomationState.PAUSED.value,
-            pause_reason=AutomationPauseReason.PROJECT_DELETED.value,
-            next_run_at=None,
-            project_id=None,
-            version=Automation.version + 1,
-        )
-        .execution_options(synchronize_session=False)
-    )
+    is_active = Automation.state == AutomationState.ACTIVE.value
     await db.execute(
         update(Automation)
         .where(
@@ -1247,6 +1243,9 @@ async def _on_project_deleted(
             Automation.is_deleted == 0,
         )
         .values(
+            state=case((is_active, AutomationState.PAUSED.value), else_=Automation.state),
+            pause_reason=case((is_active, AutomationPauseReason.PROJECT_DELETED.value), else_=Automation.pause_reason),
+            next_run_at=case((is_active, None), else_=Automation.next_run_at),
             project_id=None,
             version=Automation.version + 1,
         )

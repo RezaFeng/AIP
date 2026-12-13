@@ -34,6 +34,7 @@ from app.services.auth.identity import audit
 from app.services.mcp.bindings import (
     agent_mcp_connections,
     batch_agent_mcp_connection_outputs,
+    has_active_agent_mcp_bindings,
     replace_agent_mcp_connections,
     validate_agent_mcp_connections,
 )
@@ -42,6 +43,7 @@ from app.services.runs.hooks import evaluate_run_execution_allowed
 from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
 from app.services.skills.bindings import (
     batch_agent_skill_bindings,
+    has_active_agent_skills,
     inspect_agent_skill_upgrades,
     replace_agent_skills,
     upgrade_agent_skill_bindings,
@@ -135,6 +137,28 @@ async def can_invoke_agent(db: AsyncSession, agent_id: int, user_id: int) -> boo
     """检查用户是否可发起调用：必须未删除且启用，且为所有者或全员公开专职智能体（各人 Leader Agent 严格私有）。"""
     agent = await db.get(AgentConfig, agent_id)
     return agent is not None and agent.is_deleted == 0 and bool(agent.enabled) and (agent.owner_id == user_id or agent.visibility == Visibility.PUBLIC.value)
+
+
+async def load_invokable_agent(
+    db: AsyncSession,
+    agent_id: int,
+    user_id: int,
+    *,
+    not_found_detail: str = "智能体不存在",
+    unavailable_detail: str = "智能体不可用",
+) -> AgentConfig:
+    """单次主键查询加载当前用户可调用的智能体：不存在/已删除/不可见返 404，已停用返 409。"""
+    agent = await db.get(AgentConfig, agent_id)
+    if agent is None or agent.is_deleted != 0 or (agent.owner_id != user_id and agent.visibility != Visibility.PUBLIC.value):
+        raise CustomException(status_code=404, custom_code=10002, detail=not_found_detail)
+    if not agent.enabled:
+        raise CustomException(status_code=409, custom_code=10005, detail=unavailable_detail)
+    return agent
+
+
+async def agent_requires_tools(db: AsyncSession, agent_id: int) -> bool:
+    """判断智能体是否绑定了 Skill 或活跃 MCP 连接，从而要求模型具备工具调用能力。"""
+    return await has_active_agent_skills(db, agent_id) or await has_active_agent_mcp_bindings(db, agent_id)
 
 
 async def can_read_agent_history(db: AsyncSession, agent_id: int, user_id: int) -> bool:

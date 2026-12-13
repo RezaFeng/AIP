@@ -1,16 +1,28 @@
 # -*- coding: utf-8 -*-
 """单人项目工作区（Projects）及工作区共享参考文件接口契约（v2）。"""
 
-from typing import Annotated
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints
 
 from app.core.enums.artifact import ArtifactOrigin
 from app.core.http import UtcDatetime
 from app.schemas.agent_session import PositiveId
 from app.schemas.artifact import ArtifactId
 
+
+def _normalize_optional_text(value: Any) -> Any:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    return value
+
+
 ProjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+OptionalProjectDescription = Annotated[str | None, BeforeValidator(_normalize_optional_text), Field(max_length=512)]
+OptionalProjectIcon = Annotated[str | None, BeforeValidator(_normalize_optional_text), Field(max_length=64)]
+OptionalProjectNote = Annotated[str | None, BeforeValidator(_normalize_optional_text), Field(max_length=255)]
+ProjectInstructions = Annotated[str, Field(max_length=16384)]
 
 
 class ProjectCreateIn(BaseModel):
@@ -19,16 +31,14 @@ class ProjectCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: ProjectName = Field(description="工作区名称", examples=["年度电力负荷预测专项"])
-    description: str | None = Field(
+    description: OptionalProjectDescription = Field(
         default=None,
-        max_length=512,
         description="工作区简要描述",
         examples=["整理华东区域历史负荷数据与预测模型说明", None],
     )
-    icon: str | None = Field(default=None, max_length=64, description="工作区图标标识", examples=["folder-kanban", None])
-    instructions: str = Field(
+    icon: OptionalProjectIcon = Field(default=None, description="工作区图标标识", examples=["folder-kanban", None])
+    instructions: ProjectInstructions = Field(
         default="",
-        max_length=16384,
         description="项目工作区规范指令（Markdown），提交运行时自动冻结并注入系统提示词",
         examples=["回答需使用中文，所有数据引用注明来源文件。"],
     )
@@ -51,21 +61,18 @@ class ProjectUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: ProjectName | None = Field(default=None, description="更新工作区名称", examples=["华东负荷预测 2026"])
-    description: str | None = Field(
+    description: OptionalProjectDescription = Field(
         default=None,
-        max_length=512,
         description="更新工作区简要描述；显式传 null 清除",
         examples=["更新后的项目说明", None],
     )
-    icon: str | None = Field(
+    icon: OptionalProjectIcon = Field(
         default=None,
-        max_length=64,
         description="更新工作区图标标识；显式传 null 清除",
         examples=["sparkles", None],
     )
-    instructions: str | None = Field(
+    instructions: ProjectInstructions | None = Field(
         default=None,
-        max_length=16384,
         description="更新项目工作区规范指令（Markdown）",
         examples=["优先引用共享参考目录中的最新报表。"],
     )
@@ -141,9 +148,8 @@ class ProjectFileBindIn(BaseModel):
         description="待挂载的正式产物或上传附件 ID 列表（单次 1 至 25 个）",
         examples=[["550e8400-e29b-41d4-a716-446655440000"]],
     )
-    note: str | None = Field(
+    note: OptionalProjectNote = Field(
         default=None,
-        max_length=255,
         description="文件用途简注",
         examples=["2025 年华东片区负荷基准表", None],
     )

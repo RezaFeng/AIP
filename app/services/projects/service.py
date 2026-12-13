@@ -6,14 +6,13 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
-from app.core.enums.common import Visibility
 from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
@@ -21,9 +20,9 @@ from app.models.project import Project, ProjectFile
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.schemas.project import ProjectCreateIn, ProjectOut, ProjectPageOut, ProjectUpdateIn
-from app.services.agents.service import can_invoke_agent
+from app.services.agents.service import agent_requires_tools, load_invokable_agent
 from app.services.auth.identity import audit
-from app.services.projects.files import release_all_project_files_on_delete
+from app.services.projects.files import release_all_project_files_on_delete, require_owned_project
 from app.services.providers.availability import check_model_eligibility
 from app.services.runs.lifecycle import TERMINAL_STATES
 from app.services.sandbox.sessions import destroy_scope_sandbox
@@ -34,22 +33,22 @@ MAX_PROJECT_INSTRUCTIONS_CHARS = 16384
 @dataclass(frozen=True, slots=True)
 class ProjectSummary:
     id: str
-    owner_id: int
     name: str
     instructions: str
     default_agent_id: int | None
     default_model_id: int | None
     archived: bool
-    version: int
 
 
 ProjectArchiveListener = Callable[[AsyncSession, str, int], Awaitable[None]]
 ProjectDeleteListener = Callable[[AsyncSession, str, int, bool], Awaitable[list[str]]]
 ProjectCountsProvider = Callable[[AsyncSession, int, Sequence[str]], Awaitable[dict[str, int]]]
+ProjectCountKind = Literal["sessions", "automations"]
 
+_PROJECT_COUNT_KINDS: frozenset[str] = frozenset({"sessions", "automations"})
 _PROJECT_ARCHIVE_LISTENERS: dict[str, ProjectArchiveListener] = {}
 _PROJECT_DELETE_LISTENERS: dict[str, ProjectDeleteListener] = {}
-_PROJECT_COUNTS_PROVIDERS: dict[str, ProjectCountsProvider] = {}
+_PROJECT_COUNTS_PROVIDERS: dict[ProjectCountKind, ProjectCountsProvider] = {}
 
 
 def register_project_archive_listener(name: str, listener: ProjectArchiveListener) -> None:
@@ -60,21 +59,10 @@ def register_project_delete_listener(name: str, listener: ProjectDeleteListener)
     _PROJECT_DELETE_LISTENERS[name] = listener
 
 
-def register_project_counts_provider(name: str, provider: ProjectCountsProvider) -> None:
+def register_project_counts_provider(name: ProjectCountKind, provider: ProjectCountsProvider) -> None:
+    if name not in _PROJECT_COUNT_KINDS:
+        raise ValueError(f"未知的项目计数提供方类型：{name!r}")
     _PROJECT_COUNTS_PROVIDERS[name] = provider
-
-
-async def _get_owned_project(db: AsyncSession, project_id: str, owner_id: int) -> Project:
-    project = await db.scalar(
-        select(Project).where(
-            Project.id == project_id,
-            Project.owner_id == owner_id,
-            Project.is_deleted == 0,
-        )
-    )
-    if project is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="项目工作区不存在")
-    return project
 
 
 async def get_owned_project_summary(
@@ -85,18 +73,19 @@ async def get_owned_project_summary(
     require_unarchived: bool = False,
 ) -> ProjectSummary:
     """供会话域与自动化域查询归属项目摘要，避免直接耦合 ORM 内部结构。"""
-    project = await _get_owned_project(db, project_id, owner_id)
-    if require_unarchived and project.archived:
-        raise CustomException(status_code=409, custom_code=10005, detail="项目工作区已归档，无法继续关联新操作")
+    project = await require_owned_project(
+        db,
+        project_id,
+        owner_id,
+        require_unarchived=require_unarchived,
+    )
     return ProjectSummary(
         id=project.id,
-        owner_id=project.owner_id,
         name=project.name,
-        instructions=project.instructions or "",
+        instructions=project.instructions,
         default_agent_id=project.default_agent_id,
         default_model_id=project.default_model_id,
-        archived=bool(project.archived),
-        version=int(project.version),
+        archived=project.archived,
     )
 
 
@@ -151,37 +140,39 @@ async def clear_deleted_agent_from_projects(db: AsyncSession, agent_id: int) -> 
     )
 
 
-async def _validate_default_agent(db: AsyncSession, agent_id: int | None, owner_id: int) -> None:
-    if agent_id is None:
-        return
-    agent = await db.get(AgentConfig, agent_id)
-    if agent is None or agent.is_deleted != 0:
-        raise CustomException(status_code=404, custom_code=10002, detail="默认智能体不存在")
-    if agent.owner_id != owner_id and agent.visibility != Visibility.PUBLIC.value:
-        raise CustomException(status_code=404, custom_code=10002, detail="默认智能体不存在")
-    if not await can_invoke_agent(db, agent_id, owner_id):
-        raise CustomException(status_code=409, custom_code=10005, detail="默认智能体不可调用")
-
-
-async def _validate_default_model(
+async def _validate_project_defaults(
     db: AsyncSession,
-    model_id: int | None,
     *,
+    agent_id: int | None,
+    model_id: int | None,
+    owner_id: int,
     run_settings: RunRuntimeSettings | None = None,
 ) -> None:
-    if model_id is None:
-        return
-    model = await db.get(ModelCatalog, model_id)
-    provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
-    active_run = run_settings or RunRuntimeSettings()
-    issue = check_model_eligibility(
-        model,
-        provider,
-        max_output_tokens=active_run.agent_default_max_output_tokens,
-    )
-    if issue is not None:
-        reason, detail = issue
-        raise CustomException(status_code=409, custom_code=10005, detail=detail, data={"reason": reason})
+    agent: AgentConfig | None = None
+    if agent_id is not None:
+        agent = await load_invokable_agent(
+            db,
+            agent_id,
+            owner_id,
+            not_found_detail="默认智能体不存在",
+            unavailable_detail="默认智能体不可调用",
+        )
+    if model_id is not None:
+        model = await db.get(ModelCatalog, model_id)
+        provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
+        active_run = run_settings or RunRuntimeSettings()
+        issue = check_model_eligibility(
+            model,
+            provider,
+            max_output_tokens=(
+                agent.max_output_tokens if agent is not None else active_run.agent_default_max_output_tokens
+            ),
+            thinking_mode=agent.thinking_mode if agent is not None else None,
+            requires_tools=(await agent_requires_tools(db, agent.id)) if agent is not None else False,
+        )
+        if issue is not None:
+            reason, detail = issue
+            raise CustomException(status_code=409, custom_code=10005, detail=detail, data={"reason": reason})
 
 
 async def _ensure_project_idle(db: AsyncSession, project_id: str) -> None:
@@ -276,7 +267,7 @@ async def _serialize_projects_batch(
                 "name": item.name,
                 "description": item.description,
                 "icon": item.icon,
-                "instructions": item.instructions or "",
+                "instructions": item.instructions,
                 "default_agent_id": item.default_agent_id,
                 "default_agent_name": (
                     agent_names.get(item.default_agent_id) if item.default_agent_id is not None else None
@@ -285,12 +276,12 @@ async def _serialize_projects_batch(
                 "default_model_name": (
                     model_names.get(item.default_model_id) if item.default_model_id is not None else None
                 ),
-                "pinned": bool(item.pinned),
-                "archived": bool(item.archived),
+                "pinned": item.pinned,
+                "archived": item.archived,
                 "session_count": int(session_counts.get(item.id, 0)),
                 "file_count": int(file_counts.get(item.id, 0)),
                 "active_automation_count": int(automation_counts.get(item.id, 0)),
-                "version": int(item.version),
+                "version": item.version,
                 "last_activity_at": item.last_activity_at,
                 "create_time": item.create_time,
                 "update_time": item.update_time,
@@ -308,19 +299,24 @@ async def create_project(
     run_settings: RunRuntimeSettings | None = None,
 ) -> ProjectOut:
     """创建单人项目工作区。"""
-    await _validate_default_agent(db, body.default_agent_id, owner_id)
-    await _validate_default_model(db, body.default_model_id, run_settings=run_settings)
+    await _validate_project_defaults(
+        db,
+        agent_id=body.default_agent_id,
+        model_id=body.default_model_id,
+        owner_id=owner_id,
+        run_settings=run_settings,
+    )
     now = shanghai_now(naive=True)
     project = Project(
         id=str(uuid4()),
         owner_id=owner_id,
-        name=body.name.strip(),
-        description=body.description.strip() if body.description and body.description.strip() else None,
-        icon=body.icon.strip() if body.icon and body.icon.strip() else None,
-        instructions=body.instructions or "",
+        name=body.name,
+        description=body.description,
+        icon=body.icon,
+        instructions=body.instructions,
         default_agent_id=body.default_agent_id,
         default_model_id=body.default_model_id,
-        pinned=bool(body.pinned),
+        pinned=body.pinned,
         archived=False,
         last_activity_at=now,
         version=1,
@@ -341,7 +337,7 @@ async def get_project_detail(
     owner_id: int,
 ) -> ProjectOut:
     """获取单个项目工作区详情与聚合统计。"""
-    project = await _get_owned_project(db, project_id, owner_id)
+    project = await require_owned_project(db, project_id, owner_id)
     return (await _serialize_projects_batch(db, owner_id, [project]))[0]
 
 
@@ -399,7 +395,7 @@ async def update_project(
     run_settings: RunRuntimeSettings | None = None,
 ) -> ProjectOut:
     """局部更新项目工作区配置（支持 If-Match 乐观锁与归档级联通知）。"""
-    project = await _get_owned_project(db, project_id, owner_id)
+    project = await require_owned_project(db, project_id, owner_id)
     if project.version != expected_version:
         raise CustomException(
             status_code=412,
@@ -418,32 +414,31 @@ async def update_project(
 
     changes: dict[str, Any] = {}
     if "name" in fields and body.name is not None:
-        clean_name = body.name.strip()
-        if not clean_name:
-            raise CustomException(status_code=422, custom_code=10004, detail="项目工作区名称不能为空")
-        changes["name"] = clean_name
+        changes["name"] = body.name
     if "description" in fields:
-        changes["description"] = body.description.strip() if body.description and body.description.strip() else None
+        changes["description"] = body.description
     if "icon" in fields:
-        changes["icon"] = body.icon.strip() if body.icon and body.icon.strip() else None
+        changes["icon"] = body.icon
     if "instructions" in fields and body.instructions is not None:
-        if len(body.instructions) > MAX_PROJECT_INSTRUCTIONS_CHARS:
-            raise CustomException(
-                status_code=422,
-                custom_code=10004,
-                detail=f"项目工作区指令长度不能超过 {MAX_PROJECT_INSTRUCTIONS_CHARS} 字符",
-            )
         changes["instructions"] = body.instructions
+    if "default_agent_id" in fields or ("default_model_id" in fields and body.default_model_id is not None):
+        effective_agent_id = body.default_agent_id if "default_agent_id" in fields else project.default_agent_id
+        effective_model_id = body.default_model_id if "default_model_id" in fields else project.default_model_id
+        await _validate_project_defaults(
+            db,
+            agent_id=effective_agent_id,
+            model_id=effective_model_id,
+            owner_id=owner_id,
+            run_settings=run_settings,
+        )
     if "default_agent_id" in fields:
-        await _validate_default_agent(db, body.default_agent_id, owner_id)
         changes["default_agent_id"] = body.default_agent_id
     if "default_model_id" in fields:
-        await _validate_default_model(db, body.default_model_id, run_settings=run_settings)
         changes["default_model_id"] = body.default_model_id
     if "pinned" in fields and body.pinned is not None:
-        changes["pinned"] = bool(body.pinned)
+        changes["pinned"] = body.pinned
     if "archived" in fields and body.archived is not None:
-        changes["archived"] = bool(body.archived)
+        changes["archived"] = body.archived
 
     if changes:
         archiving = (not project.archived) and (changes.get("archived") is True)
@@ -488,7 +483,7 @@ async def delete_project(
     app_settings: AppSettings | None = None,
 ) -> None:
     """软删除项目工作区，释放共享文件保留期、联动清理关联域并尽力销毁被删会话的沙箱。"""
-    project = await _get_owned_project(db, project_id, owner_id)
+    project = await require_owned_project(db, project_id, owner_id)
     if project.version != expected_version:
         raise CustomException(
             status_code=412,
