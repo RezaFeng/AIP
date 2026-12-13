@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   Bot,
   Check,
+  ChevronDown,
   PencilLine,
   Plus,
   Trash2,
@@ -38,6 +39,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
@@ -87,7 +89,8 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
   const [savingContext, setSavingContext] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
 
-  const canManage = space.current_user_role === 'owner' || space.current_user_role === 'admin';
+  const isOwner = space.current_user_role === 'owner';
+  const canManage = isOwner || space.current_user_role === 'admin';
   const availableToAdd = allEmployees.filter((emp) => !agents.some((a) => a.agent_id === emp.id));
   const defaultModelName =
     models.find((m) => m.id === space.default_model_id)?.display_name ?? '沿用平台默认';
@@ -160,6 +163,30 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
       toast.success(`已移出「${agent.name}」`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '移出 AI员工失败');
+    }
+  };
+
+  const handleRoleChange = async (member: SpaceMember, nextRole: SpaceRole) => {
+    if (member.role === nextRole) return;
+    const displayName = memberDisplayName(member);
+    if (nextRole === 'owner') {
+      const ok = await confirmDialog({
+        title: `将群主转让给「${displayName}」？`,
+        description: '转让后你的角色将变为管理员，且对方将拥有解散协作群与成员角色管理权限。',
+        confirmText: '确认转让',
+      });
+      if (!ok) return;
+    }
+    try {
+      await spaceApi.updateMemberRole(space.id, member.user_id, nextRole);
+      await Promise.all([cache.refreshMembers(space.id), cache.refreshList()]);
+      toast.success(
+        nextRole === 'owner'
+          ? `已将群主转让给「${displayName}」`
+          : `已将「${displayName}」设为${ROLE_LABELS[nextRole]}`,
+      );
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '调整成员角色失败');
     }
   };
 
@@ -426,19 +453,66 @@ export function SpaceMembersPanel({ space, agents, members }: Props) {
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1">
-                    <Badge
-                      variant="outline"
-                      className={cn(
-                        'shrink-0 px-1.5 text-[10px]',
-                        member.role === 'owner'
-                          ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
-                          : member.role === 'admin'
-                            ? 'border-[var(--nw-success-border)] bg-[var(--nw-success-bg)] text-[var(--nw-success)]'
-                            : 'bg-muted text-muted-foreground',
-                      )}
-                    >
-                      {ROLE_LABELS[member.role]}
-                    </Badge>
+                    {isOwner && member.role !== 'owner' ? (
+                      <DropdownMenu>
+                        <DropdownMenuTrigger
+                          render={
+                            <button
+                              type="button"
+                              aria-label={`调整 ${displayName} 角色`}
+                              className={cn(
+                                'inline-flex h-5 shrink-0 cursor-pointer items-center gap-0.5 rounded-full border px-1.5 text-[10px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                                member.role === 'admin'
+                                  ? 'border-[var(--nw-success-border)] bg-[var(--nw-success-bg)] text-[var(--nw-success)] hover:bg-[var(--nw-success-bg)]/80'
+                                  : 'border-border bg-muted text-muted-foreground hover:text-foreground',
+                              )}
+                            />
+                          }
+                        >
+                          <span>{ROLE_LABELS[member.role]}</span>
+                          <ChevronDown className="size-2.5 opacity-70" />
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="min-w-28">
+                          <DropdownMenuItem
+                            onClick={() => void handleRoleChange(member, 'admin')}
+                            className="justify-between"
+                          >
+                            <span>管理员</span>
+                            {member.role === 'admin' && <Check className="size-3.5 text-primary" />}
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            onClick={() => void handleRoleChange(member, 'member')}
+                            className="justify-between"
+                          >
+                            <span>成员</span>
+                            {member.role === 'member' && (
+                              <Check className="size-3.5 text-primary" />
+                            )}
+                          </DropdownMenuItem>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem
+                            onClick={() => void handleRoleChange(member, 'owner')}
+                            className="text-[var(--nw-type-accent)]"
+                          >
+                            转让群主
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    ) : (
+                      <Badge
+                        variant="outline"
+                        className={cn(
+                          'shrink-0 px-1.5 text-[10px]',
+                          member.role === 'owner'
+                            ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
+                            : member.role === 'admin'
+                              ? 'border-[var(--nw-success-border)] bg-[var(--nw-success-bg)] text-[var(--nw-success)]'
+                              : 'bg-muted text-muted-foreground',
+                        )}
+                      >
+                        {ROLE_LABELS[member.role]}
+                      </Badge>
+                    )}
                     {canManage && member.role !== 'owner' && (
                       <Button
                         type="button"
