@@ -82,6 +82,7 @@ class ModelTarget:
     embedding_dimensions: int | None = None
     dialect: DialectProfile = field(default_factory=DialectProfile)
     has_reasoning: bool | None = None
+    capabilities: frozenset[str] | None = None
 
     def transport_profile(self) -> TransportProfile:
         return TransportProfile(
@@ -120,6 +121,7 @@ class RerankResult:
 
 def build_model_target(model: ModelCatalog, provider: ProviderConnection) -> ModelTarget:
     """将 ModelCatalog 与 ProviderConnection 组装为不可变执行目标。"""
+    caps = frozenset(effective_capabilities(model))
     return ModelTarget(
         model_id=int(model.id or 0),
         provider_id=int(provider.id or 0),
@@ -138,7 +140,8 @@ def build_model_target(model: ModelCatalog, provider: ProviderConnection) -> Mod
         max_output_tokens=getattr(model, "max_output_tokens", None),
         embedding_dimensions=getattr(model, "embedding_dimensions", None),
         dialect=resolve_dialect(getattr(model, "dialect_config", None)),
-        has_reasoning=(ModelCapability.REASONING.value in effective_capabilities(model)),
+        has_reasoning=(ModelCapability.REASONING.value in caps),
+        capabilities=caps or None,
     )
 
 
@@ -210,17 +213,28 @@ def _safe_header_text(value: str | None) -> str | None:
 
 def _build_target_profile(target: ModelTarget) -> OpenAIModelProfile:
     d = target.dialect
+    has_structured = target.capabilities is None or ModelCapability.STRUCTURED_OUTPUT.value in target.capabilities
+    has_tools = target.capabilities is None or ModelCapability.TOOLS.value in target.capabilities
+    if d.structured_output_mode == "prompted":
+        structured_mode = "prompted"
+    elif d.structured_output_mode in {"json_schema", "native"}:
+        structured_mode = "native" if has_structured else ("tool" if has_tools else "prompted")
+    else:
+        structured_mode = "tool" if has_tools else "prompted"
     return cast(
         OpenAIModelProfile,
         {
             **_DEFAULT_PROFILE,
-            "default_structured_output_mode": "native" if d.structured_output_mode in {"json_schema", "native"} else "tool",
+            "supports_tools": has_tools,
+            "supports_json_schema_output": bool(has_structured and d.structured_output_mode in {"json_schema", "native"}),
+            "default_structured_output_mode": structured_mode,
             "thinking_tags": (d.think_open_tag, d.think_close_tag) if d.parse_inline_think_tags else _NO_THINK_TAGS,
             "context_window": target.context_window,
+            "openai_supports_reasoning": bool(target.has_reasoning),
             "openai_chat_thinking_field": "reasoning_content",
             "openai_chat_send_back_thinking_parts": "field" if d.reasoning_history_policy == "keep_in_turn_strip_cross_turn" else False,
             "openai_supports_strict_tool_definition": False,
-            "openai_chat_supports_max_completion_tokens": target.external_id.lower().startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")),
+            "openai_chat_supports_max_completion_tokens": target.external_id.rsplit("/", 1)[-1].lower().startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")),
             "openai_chat_function_tools_require_reasoning_off": False,
             "openai_chat_supports_allowed_tools": False,
         },

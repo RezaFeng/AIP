@@ -24,7 +24,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import ToolDefinition
 
-from app.core.enums.model import ModelThinkingMode, ProviderKind
+from app.core.enums.model import ModelCapability, ModelThinkingMode, ProviderKind
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.services.harness.context import sanitize_messages_for_model
 from app.services.providers.client_pool import get_provider_client_pool
@@ -698,42 +698,154 @@ def test_auto_inferred_thinking_payload_and_effort_support() -> None:
     auto_profile = resolve_dialect()
 
     # 1) DeepSeek openai_chat 推理模型：支持 disabled 与 low/medium/high，auto 不注入
-    assert infer_thinking_param_style(auto_profile, provider_kind=ProviderKind.OPENAI_CHAT, external_id="deepseek-flash", has_reasoning=True) == "deepseek"
-    assert supports_reasoning_effort(auto_profile, provider_kind=ProviderKind.OPENAI_CHAT, external_id="deepseek-flash", has_reasoning=True) is True
-    assert build_thinking_payload(auto_profile, ModelThinkingMode.AUTO, provider_kind=ProviderKind.OPENAI_CHAT, external_id="deepseek-flash", has_reasoning=True) == {}
-    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, provider_kind=ProviderKind.OPENAI_CHAT, external_id="deepseek-flash", has_reasoning=True) == {
+    ds_chat = {"provider_kind": ProviderKind.OPENAI_CHAT, "external_id": "deepseek-flash", "has_reasoning": True}
+    assert infer_thinking_param_style(auto_profile, **ds_chat) == "deepseek"
+    assert supports_reasoning_effort(auto_profile, **ds_chat) is True
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.AUTO, **ds_chat) == {}
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, **ds_chat) == {
         "thinking": {"type": "disabled"}
     }
-    assert build_thinking_payload(auto_profile, ModelThinkingMode.LOW, provider_kind=ProviderKind.OPENAI_CHAT, external_id="deepseek-flash", has_reasoning=True) == {
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.LOW, **ds_chat) == {
         "thinking": {"type": "enabled"},
         "reasoning_effort": "low",
     }
-    assert build_thinking_payload(auto_profile, ModelThinkingMode.HIGH, provider_kind=ProviderKind.OPENAI_CHAT, external_id="deepseek-flash", has_reasoning=True) == {
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.HIGH, **ds_chat) == {
         "thinking": {"type": "enabled"},
         "reasoning_effort": "high",
     }
 
     # 2) Qwen3 / vLLM openai_chat 推理模型：自动走 chat_template_kwargs 二值开关
-    assert infer_thinking_param_style(auto_profile, provider_kind=ProviderKind.OPENAI_CHAT, external_id="Qwen3_5", has_reasoning=True) == "chat_template_kwargs"
-    assert supports_reasoning_effort(auto_profile, provider_kind=ProviderKind.OPENAI_CHAT, external_id="Qwen3_5", has_reasoning=True) is False
-    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, provider_kind=ProviderKind.OPENAI_CHAT, external_id="Qwen3_5", has_reasoning=True) == {
+    qwen_chat = {"provider_kind": ProviderKind.OPENAI_CHAT, "external_id": "Qwen3_5", "has_reasoning": True}
+    assert infer_thinking_param_style(auto_profile, **qwen_chat) == "chat_template_kwargs"
+    assert supports_reasoning_effort(auto_profile, **qwen_chat) is False
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, **qwen_chat) == {
         "chat_template_kwargs": {"enable_thinking": False}
     }
-    assert build_thinking_payload(auto_profile, ModelThinkingMode.HIGH, provider_kind=ProviderKind.OPENAI_CHAT, external_id="Qwen3_5", has_reasoning=True) == {
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.HIGH, **qwen_chat) == {
         "chat_template_kwargs": {"enable_thinking": True}
     }
 
     # 3) OpenAI Responses 推理模型：原生 reasoning_effort
-    assert infer_thinking_param_style(auto_profile, provider_kind=ProviderKind.OPENAI_RESPONSES, external_id="workbuddy-ai/deepseek-v4.1-flash", has_reasoning=True) == "reasoning_effort"
-    assert supports_reasoning_effort(auto_profile, provider_kind=ProviderKind.OPENAI_RESPONSES, external_id="workbuddy-ai/deepseek-v4.1-flash", has_reasoning=True) is True
-    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, provider_kind=ProviderKind.OPENAI_RESPONSES, external_id="workbuddy-ai/deepseek-v4.1-flash", has_reasoning=True) == {
+    resp_ds = {
+        "provider_kind": ProviderKind.OPENAI_RESPONSES,
+        "external_id": "workbuddy-ai/deepseek-v4.1-flash",
+        "has_reasoning": True,
+    }
+    assert infer_thinking_param_style(auto_profile, **resp_ds) == "reasoning_effort"
+    assert supports_reasoning_effort(auto_profile, **resp_ds) is True
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, **resp_ds) == {
         "reasoning_effort": "none"
     }
-    assert build_thinking_payload(auto_profile, ModelThinkingMode.MEDIUM, provider_kind=ProviderKind.OPENAI_RESPONSES, external_id="workbuddy-ai/deepseek-v4.1-flash", has_reasoning=True) == {
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.MEDIUM, **resp_ds) == {
         "reasoning_effort": "medium"
     }
 
     # 4) 非推理模型：无论传什么思考档位都绝不注入思考字段
     assert supports_reasoning_effort(auto_profile, provider_kind=ProviderKind.OPENAI_CHAT, external_id="gpt-4o", has_reasoning=False) is False
-    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, provider_kind=ProviderKind.OPENAI_CHAT, external_id="deepseek-flash", has_reasoning=False) == {}
-    assert build_thinking_payload(auto_profile, ModelThinkingMode.HIGH, provider_kind=ProviderKind.OPENAI_RESPONSES, external_id="gpt-5", has_reasoning=False) == {}
+    assert (
+        build_thinking_payload(
+            auto_profile, ModelThinkingMode.DISABLED, provider_kind=ProviderKind.OPENAI_CHAT, external_id="deepseek-flash", has_reasoning=False
+        )
+        == {}
+    )
+    assert (
+        build_thinking_payload(
+            auto_profile, ModelThinkingMode.HIGH, provider_kind=ProviderKind.OPENAI_RESPONSES, external_id="gpt-5", has_reasoning=False
+        )
+        == {}
+    )
+
+
+def test_openai_o_series_clamps_disabled_to_low_vs_gpt5_and_responses_none() -> None:
+    """验证 o1/o3/o4（含 Responses 与带前缀模型 ID）在 DISABLED 时钳位为 low，而 gpt-5 / Responses deepseek 保持 none。"""
+    from app.services.providers.dialects import infer_thinking_param_style, supports_reasoning_effort
+
+    auto_profile = resolve_dialect()
+
+    for kind in (ProviderKind.OPENAI_CHAT, ProviderKind.OPENAI_RESPONSES):
+        for ext_id in ("o1", "o3-mini", "openai/o4-mini"):
+            kw = {"provider_kind": kind, "external_id": ext_id, "has_reasoning": True}
+            assert infer_thinking_param_style(auto_profile, **kw) == "openai_o_series"
+            assert supports_reasoning_effort(auto_profile, **kw) is True
+            assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, **kw) == {"reasoning_effort": "low"}
+            assert build_thinking_payload(auto_profile, ModelThinkingMode.ENABLED, **kw) == {"reasoning_effort": "medium"}
+            assert build_thinking_payload(auto_profile, ModelThinkingMode.HIGH, **kw) == {"reasoning_effort": "high"}
+
+    gpt5_kw = {"provider_kind": ProviderKind.OPENAI_CHAT, "external_id": "gpt-5", "has_reasoning": True}
+    assert infer_thinking_param_style(auto_profile, **gpt5_kw) == "reasoning_effort"
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, **gpt5_kw) == {"reasoning_effort": "none"}
+
+    resp_ds_kw = {"provider_kind": ProviderKind.OPENAI_RESPONSES, "external_id": "deepseek-reasoner", "has_reasoning": True}
+    assert infer_thinking_param_style(auto_profile, **resp_ds_kw) == "reasoning_effort"
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, **resp_ds_kw) == {"reasoning_effort": "none"}
+
+
+def test_auto_thinking_unknown_family_does_not_inject_chat_template_kwargs() -> None:
+    """验证未知商业兼容模型在 auto 下返回空负载，仅已知开源家族（如 Qwen / GLM）注入 chat_template_kwargs。"""
+    from app.services.providers.dialects import infer_thinking_param_style
+
+    auto_profile = resolve_dialect()
+
+    for unknown_id in ("claude-sonnet-4", "gemini-2.5-pro", "mistral-large-latest"):
+        kw = {"provider_kind": ProviderKind.OPENAI_CHAT, "external_id": unknown_id, "has_reasoning": True}
+        assert infer_thinking_param_style(auto_profile, **kw) == "none"
+        assert build_thinking_payload(auto_profile, ModelThinkingMode.ENABLED, **kw) == {}
+        assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, **kw) == {}
+
+    for known_id in ("Qwen/Qwen3-32B", "glm-4.5"):
+        kw = {"provider_kind": ProviderKind.OPENAI_CHAT, "external_id": known_id, "has_reasoning": True}
+        assert infer_thinking_param_style(auto_profile, **kw) == "chat_template_kwargs"
+        assert build_thinking_payload(auto_profile, ModelThinkingMode.ENABLED, **kw) == {
+            "chat_template_kwargs": {"enable_thinking": True}
+        }
+        assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, **kw) == {
+            "chat_template_kwargs": {"enable_thinking": False}
+        }
+
+
+def test_build_target_profile_capability_honest_structured_output_fallback() -> None:
+    """验证 _build_target_profile 按真实能力降级结构化输出模式，并正确设置推理与 max_completion_tokens 标记。"""
+    from app.services.providers.gateway import _build_target_profile
+
+    base_kwargs = dict(
+        model_id=901,
+        provider_id=91,
+        provider_kind=ProviderKind.OPENAI_CHAT,
+        base_url="http://10.0.9.1/v1",
+        external_id="openai/o3-mini",
+        auth_type="none",
+        has_reasoning=True,
+    )
+
+    # 1) 缺 STRUCTURED_OUTPUT 但有 TOOLS -> 降级为 tool
+    tool_only = _build_target_profile(ModelTarget(**base_kwargs, capabilities=frozenset({ModelCapability.TOOLS.value, ModelCapability.REASONING.value})))
+    assert tool_only["supports_tools"] is True
+    assert tool_only["supports_json_schema_output"] is False
+    assert tool_only["default_structured_output_mode"] == "tool"
+    assert tool_only["openai_supports_reasoning"] is True
+    assert tool_only["openai_chat_supports_max_completion_tokens"] is True
+
+    # 2) 既缺 STRUCTURED_OUTPUT 又缺 TOOLS -> 降级为 prompted
+    prompted_only = _build_target_profile(ModelTarget(**base_kwargs, capabilities=frozenset({ModelCapability.REASONING.value})))
+    assert prompted_only["supports_tools"] is False
+    assert prompted_only["supports_json_schema_output"] is False
+    assert prompted_only["default_structured_output_mode"] == "prompted"
+
+    # 3) 显式方言 prompted 优先于能力
+    explicit_prompted = _build_target_profile(
+        ModelTarget(
+            **base_kwargs,
+            dialect=resolve_dialect({"structured_output_mode": "prompted"}),
+            capabilities=frozenset({ModelCapability.STRUCTURED_OUTPUT.value, ModelCapability.TOOLS.value}),
+        )
+    )
+    assert explicit_prompted["default_structured_output_mode"] == "prompted"
+    assert explicit_prompted["supports_json_schema_output"] is False
+
+    # 4) capabilities=None 保持传统默认不限制
+    legacy_default = _build_target_profile(ModelTarget(**{**base_kwargs, "external_id": "gpt-4o", "has_reasoning": False}))
+    assert legacy_default["supports_tools"] is True
+    assert legacy_default["supports_json_schema_output"] is True
+    assert legacy_default["default_structured_output_mode"] == "native"
+    assert legacy_default["openai_supports_reasoning"] is False
+    assert legacy_default["openai_chat_supports_max_completion_tokens"] is False

@@ -73,17 +73,71 @@ SPACE_ASSISTANT_DESCRIPTION = "协作空间内置群助手（零个人凭据，�
 SPACE_ASSISTANT_ICON = "bot"
 SPACE_ASSISTANT_BUILTIN_CAPABILITIES: tuple[str, ...] = (
     BuiltinCapability.CODE_EXECUTION.value,
-    BuiltinCapability.SUBAGENT_DELEGATION.value,
 )
 SPACE_ASSISTANT_SYSTEM_PROMPT = (
     "你是当前协作空间内置的「群助手」。你不持有任何成员的个人凭据、个人连接器或私有技能，所有输出与文件均对全群共享。\n"
     "你可以：\n"
     "1. 直接回答群内问题、整理讨论纪要、分析 `/input` 中的共享群文件并生成交付文档；\n"
-    "2. 将需要外部系统能力或特定专业领域的子任务委派给本群已入驻的专职智能体；\n"
-    "3. 使用空间任务编排工具查看任务队列、发起后台并行任务、修改排队中的任务或取消任务；\n"
+    "2. 通过空间公开任务编排工具 `dispatch_space_task` 将需要外部系统能力或特定专业领域的子任务派发给本群已入驻的专职智能体"
+    "（协作空间统一使用公开多智能体任务编排引擎，所有任务进度与产物对全群透明可见）；\n"
+    "3. 通过 `list_space_tasks`、`update_queued_space_task`、`cancel_space_task` 查看任务队列、调整排队中的任务或取消任务；\n"
     "4. 使用自动化工具为当前协作空间创建、调整、启停或删除群级定时/Webhook 自动任务。"
 )
 _UNREAD_COUNT_CAP = 100
+
+
+async def load_runnable_space_specialists(
+    db: AsyncSession,
+    space_id: str,
+    *,
+    agent_ids: Sequence[int] | None = None,
+) -> list[tuple[CollabSpaceAgent, AgentConfig]]:
+    """单一真相源：查询协作空间内当前有效、已启用且凭据授权人仍在群且账号有效的可运行专职智能体。"""
+    conditions = [
+        CollabSpaceAgent.space_id == space_id,
+        CollabSpaceAgent.removed_at.is_(None),
+        CollabSpaceAgent.enabled.is_(True),
+        CollabSpaceAgent.is_deleted == 0,
+        AgentConfig.is_deleted == 0,
+        AgentConfig.enabled.is_(True),
+        AgentConfig.is_system_default.is_(False),
+        CollabSpaceMember.removed_at.is_(None),
+        CollabSpaceMember.is_deleted == 0,
+        Admin.is_deleted == 0,
+        Admin.status == 1,
+    ]
+    if agent_ids is not None:
+        ids = list(agent_ids)
+        if not ids:
+            return []
+        conditions.append(CollabSpaceAgent.agent_id.in_(ids))
+    rows = (
+        await db.execute(
+            select(CollabSpaceAgent, AgentConfig)
+            .join(AgentConfig, AgentConfig.id == CollabSpaceAgent.agent_id)
+            .join(
+                CollabSpaceMember,
+                and_(
+                    CollabSpaceMember.space_id == CollabSpaceAgent.space_id,
+                    CollabSpaceMember.user_id == CollabSpaceAgent.delegated_by_user_id,
+                ),
+            )
+            .join(Admin, Admin.id == CollabSpaceAgent.delegated_by_user_id)
+            .where(*conditions)
+            .order_by(AgentConfig.name.asc(), AgentConfig.id.asc())
+        )
+    ).all()
+    return [(row[0], row[1]) for row in rows]
+
+
+async def get_runnable_space_specialist(
+    db: AsyncSession,
+    space_id: str,
+    agent_id: int,
+) -> tuple[CollabSpaceAgent, AgentConfig] | None:
+    """按 space_id 与 agent_id 查询单个可运行专职智能体，不存在或不可运行返回 None。"""
+    rows = await load_runnable_space_specialists(db, space_id, agent_ids=(agent_id,))
+    return rows[0] if rows else None
 
 
 async def get_active_space_and_member(

@@ -18,7 +18,7 @@ from app.core.enums.automation import (
     AutomationSessionMode,
     AutomationTriggerType,
 )
-from app.core.enums.run import RunCallKind
+from app.core.enums.run import RunCallKind, RunTriggerSource
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AutomationSettings
 from app.models.run import AgentRun
@@ -544,19 +544,22 @@ class AutomationToolSource:
         # 防套娃硬红线：仅向人类发起的交互式主运行开放；子代理与自动化运行自身一律不装配
         if not supports_tools(context.model) or run.parent_run_id is not None or run.automation_id is not None:
             return ()
+        list_spec = ToolSpec(
+            name=LIST_AUTOMATIONS_ENTRY.model_name,
+            factory=_make_list_tool,
+            enabled=lambda current: current.id == run.id,
+            requires_approval=False,
+            effect=ToolEffect.READ,
+            recovery=RecoveryPolicy.SAFE,
+            call_kind=RunCallKind.TOOL,
+            display_name=LIST_AUTOMATIONS_ENTRY.display_name,
+            prompt_fragment=AUTOMATION_PROMPT_FRAGMENT,
+            prompt_group="automations",
+        )
+        if run.trigger_source == RunTriggerSource.AMBIENT.value:
+            return (list_spec,)
         return (
-            ToolSpec(
-                name=LIST_AUTOMATIONS_ENTRY.model_name,
-                factory=_make_list_tool,
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                call_kind=RunCallKind.TOOL,
-                display_name=LIST_AUTOMATIONS_ENTRY.display_name,
-                prompt_fragment=AUTOMATION_PROMPT_FRAGMENT,
-                prompt_group="automations",
-            ),
+            list_spec,
             ToolSpec(
                 name=CREATE_AUTOMATION_ENTRY.model_name,
                 factory=_make_create_tool,

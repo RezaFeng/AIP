@@ -125,6 +125,10 @@ def resolve_dialect(overrides: Mapping[str, Any] | None = None) -> DialectProfil
     return replace(DialectProfile(), **patch) if patch else DialectProfile()
 
 
+_CHAT_TEMPLATE_KWARGS_FAMILIES = ("qwen", "qwq", "glm", "internlm", "minimax", "yi", "baichuan", "hunyuan")
+_OPENAI_O_SERIES_PREFIXES = ("o1", "o3", "o4")
+
+
 def infer_thinking_param_style(
     dialect: DialectProfile,
     *,
@@ -137,17 +141,19 @@ def infer_thinking_param_style(
         return dialect.thinking_param_style
     if not has_reasoning:
         return "none"
-    if provider_kind == ProviderKind.OPENAI_RESPONSES:
-        return "reasoning_effort"
     ext = (external_id or "").strip().lower()
     leaf = ext.rsplit("/", 1)[-1]
-    if leaf.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")):
+    if leaf.startswith(_OPENAI_O_SERIES_PREFIXES):
+        return "openai_o_series"
+    if provider_kind == ProviderKind.OPENAI_RESPONSES or leaf.startswith(("gpt-5", "gpt-6")):
         return "reasoning_effort"
     if "deepseek" in ext:
         return "deepseek"
     if "doubao" in ext or "seed" in ext:
         return "thinking_object"
-    return "chat_template_kwargs"
+    if any(fam in ext for fam in _CHAT_TEMPLATE_KWARGS_FAMILIES):
+        return "chat_template_kwargs"
+    return "none"
 
 
 def supports_reasoning_effort(
@@ -165,7 +171,7 @@ def supports_reasoning_effort(
             external_id=external_id,
             has_reasoning=has_reasoning,
         )
-        in {"reasoning_effort", "deepseek"}
+        in {"reasoning_effort", "openai_o_series", "deepseek"}
     )
 
 
@@ -207,6 +213,14 @@ def build_thinking_payload(
         if mode in {ModelThinkingMode.LOW, ModelThinkingMode.MEDIUM, ModelThinkingMode.HIGH}:
             return {"thinking": {"type": "enabled"}, "reasoning_effort": mode.value}
         return {"thinking": {"type": "enabled"}}
+    if style == "openai_o_series":
+        if mode == ModelThinkingMode.DISABLED:
+            return {"reasoning_effort": "low"}
+        if mode == ModelThinkingMode.ENABLED:
+            return {"reasoning_effort": "medium"}
+        if mode in {ModelThinkingMode.LOW, ModelThinkingMode.MEDIUM, ModelThinkingMode.HIGH}:
+            return {"reasoning_effort": mode.value}
+        return {}
     if style == "reasoning_effort":
         return {"reasoning_effort": effort}
     return {}

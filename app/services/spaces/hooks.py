@@ -11,7 +11,8 @@ from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.common import MessageRole
-from app.core.enums.run import InterruptKind, RunState, describe_run_failure
+from app.core.enums.run import InterruptKind, RunState, RunTriggerSource, describe_run_failure
+from app.core.enums.tool import BuiltinCapability
 from app.core.enums.space import (
     SpaceAgentAccessTier,
     SpaceFileSource,
@@ -69,6 +70,8 @@ from app.services.spaces.router import build_peer_in_flight_blackboard_lines
 from app.services.spaces.service import (
     SPACE_ASSISTANT_NAME,
     allocate_space_seq,
+    get_runnable_space_specialist,
+    load_runnable_space_specialists,
     update_space_last_message_metadata,
 )
 from app.services.spaces.streaming import queue_space_event
@@ -107,32 +110,34 @@ async def _validate_space_run_active(db: AsyncSession, run: AgentRun) -> str | N
         if member_id is None:
             return "发起该任务的成员已离开协作空间"
     if run.agent_id is not None:
-        agent = await db.get(AgentConfig, run.agent_id)
-        if agent is None or agent.is_deleted != 0 or not agent.enabled or agent.is_system_default:
-            return "目标智能体已停用、删除或不可在协作空间执行"
-        sa = await db.scalar(
-            select(CollabSpaceAgent).where(
-                CollabSpaceAgent.space_id == run.space_id,
-                CollabSpaceAgent.agent_id == run.agent_id,
-                CollabSpaceAgent.removed_at.is_(None),
-                CollabSpaceAgent.is_deleted == 0,
+        if await get_runnable_space_specialist(db, run.space_id, run.agent_id) is None:
+            agent = await db.get(AgentConfig, run.agent_id)
+            if agent is None or agent.is_deleted != 0 or not agent.enabled or agent.is_system_default:
+                return "目标智能体已停用、删除或不可在协作空间执行"
+            sa = await db.scalar(
+                select(CollabSpaceAgent).where(
+                    CollabSpaceAgent.space_id == run.space_id,
+                    CollabSpaceAgent.agent_id == run.agent_id,
+                    CollabSpaceAgent.removed_at.is_(None),
+                    CollabSpaceAgent.is_deleted == 0,
+                )
             )
-        )
-        if sa is None or not sa.enabled:
-            return "目标智能体已在协作空间中停用或移出"
-        delegator_member = await db.scalar(
-            select(CollabSpaceMember.id).where(
-                CollabSpaceMember.space_id == run.space_id,
-                CollabSpaceMember.user_id == sa.delegated_by_user_id,
-                CollabSpaceMember.removed_at.is_(None),
-                CollabSpaceMember.is_deleted == 0,
+            if sa is None or not sa.enabled:
+                return "目标智能体已在协作空间中停用或移出"
+            delegator_member = await db.scalar(
+                select(CollabSpaceMember.id).where(
+                    CollabSpaceMember.space_id == run.space_id,
+                    CollabSpaceMember.user_id == sa.delegated_by_user_id,
+                    CollabSpaceMember.removed_at.is_(None),
+                    CollabSpaceMember.is_deleted == 0,
+                )
             )
-        )
-        if delegator_member is None:
-            return "该智能体的凭据授权委托人已离开协作空间"
-        delegator = await db.get(Admin, sa.delegated_by_user_id)
-        if delegator is None or delegator.is_deleted != 0 or delegator.status != 1:
-            return "该智能体的凭据授权委托人账号已停用"
+            if delegator_member is None:
+                return "该智能体的凭据授权委托人已离开协作空间"
+            delegator = await db.get(Admin, sa.delegated_by_user_id)
+            if delegator is None or delegator.is_deleted != 0 or delegator.status != 1:
+                return "该智能体的凭据授权委托人账号已停用"
+            return "目标智能体当前不可在协作空间执行"
     return None
 
 
@@ -195,13 +200,13 @@ async def _space_run_context_provider(
         raise RunContextUnavailableError("协作空间已不存在", failure_code="agent_access_revoked")
 
     trigger_uid = run.triggered_by_user_id or run.owner_id
-    # 以带有效检查点的上一轮 trigger_message_seq 为水位线，并仅排除上一轮自身回复，确保期间并发讨论零遗漏
+    # 严格锚定带有效检查点的上一轮 COMPLETED 运行的 trigger_message_seq 为水位线，避免失败/取消/超时轮次跳过未消费群消息
     prior_run = await db.scalar(
         select(AgentRun)
         .where(
             AgentRun.thread_id == run.thread_id,
             AgentRun.id != run.id,
-            AgentRun.state.in_(TERMINAL_STATES),
+            AgentRun.state == RunState.COMPLETED,
             AgentRun.checkpoint_id.is_not(None),
             AgentRun.is_deleted == 0,
         )
@@ -237,11 +242,20 @@ async def _space_run_context_provider(
 
     speaker_row = (await db.execute(select(Admin.nickname, Admin.username).where(Admin.id == trigger_uid))).first()
     speaker_name = ((speaker_row[0] or speaker_row[1]) if speaker_row is not None else None) or f"用户#{trigger_uid}"
+    speaker_display = str(speaker_name).strip()
+    if run.trigger_source == RunTriggerSource.AMBIENT.value:
+        speaker_content = (
+            f"当前在协作群中公开发言（未显式 @ 任何 AI）的成员是：{speaker_display}（user_id={trigger_uid}）。"
+            "本轮由协作空间智能感知低打扰主动协助模式触发：请直接、简洁地回应问题、补充分析或提出建议，"
+            "除非成员明确要求，否则不要擅自发起耗时繁重的多文件沙箱构建或变更群任务状态。"
+        )
+    else:
+        speaker_content = f"当前在协作群中向你发言的成员是：{speaker_display}（user_id={trigger_uid}）"
     docs.append(
         ContextDocumentItem(
             source="collab_trigger_speaker",
             title="本轮触发成员",
-            content=f"当前在协作群中向你发言的成员是：{str(speaker_name).strip()}（user_id={trigger_uid}）",
+            content=speaker_content,
         )
     )
 
@@ -352,7 +366,7 @@ async def _space_run_context_provider(
             docs.append(
                 ContextDocumentItem(
                     source="collab_space_timeline",
-                    title=("自你上一轮回复后群内新增的讨论记录" if watermark_seq is not None else "近期群聊上下文"),
+                    title=("自你上一轮回复后群内新增的讨论记录" if (watermark_seq is not None and watermark_seq > 0) else "近期群聊上下文"),
                     content="\n".join(reversed(selected_newest_first)),
                 )
             )
@@ -558,22 +572,9 @@ async def _space_delegation_roster_provider(db: AsyncSession, parent: AgentRun) 
     """将空间内具备委派能力 Agent 的可委派名册收敛为本空间已启用的入驻专职智能体，并按各自委托人汇总技能与 MCP。"""
     if parent.space_id is None:
         return None
-    rows = (
-        await db.execute(
-            select(CollabSpaceAgent, AgentConfig)
-            .join(AgentConfig, AgentConfig.id == CollabSpaceAgent.agent_id)
-            .where(
-                CollabSpaceAgent.space_id == parent.space_id,
-                CollabSpaceAgent.removed_at.is_(None),
-                CollabSpaceAgent.enabled.is_(True),
-                CollabSpaceAgent.is_deleted == 0,
-                AgentConfig.is_deleted == 0,
-                AgentConfig.enabled.is_(True),
-                AgentConfig.is_system_default.is_(False),
-            )
-            .order_by(AgentConfig.name, AgentConfig.id)
-        )
-    ).all()
+    if BuiltinCapability.SUBAGENT_DELEGATION.value not in (parent.agent_builtin_capabilities or ()):
+        return []
+    rows = await load_runnable_space_specialists(db, parent.space_id)
     filtered = [(sa, ag) for sa, ag in rows if ag.id != parent.agent_id]
     if not filtered:
         return []
@@ -608,32 +609,28 @@ async def _space_delegation_roster_provider(db: AsyncSession, parent: AgentRun) 
 async def _space_delegation_target_resolver(db: AsyncSession, parent: AgentRun, target_agent_id: int) -> SpaceDelegationTarget | None:
     if parent.space_id is None:
         return None
-    pair = (
+    if BuiltinCapability.SUBAGENT_DELEGATION.value not in (parent.agent_builtin_capabilities or ()):
+        return None
+    space_row = (
         await db.execute(
-            select(CollabSpaceAgent, CollabSpace.default_model_id)
-            .join(CollabSpace, CollabSpace.id == CollabSpaceAgent.space_id)
-            .join(AgentConfig, AgentConfig.id == CollabSpaceAgent.agent_id)
-            .where(
-                CollabSpaceAgent.space_id == parent.space_id,
-                CollabSpaceAgent.agent_id == target_agent_id,
-                CollabSpaceAgent.removed_at.is_(None),
-                CollabSpaceAgent.enabled.is_(True),
-                CollabSpaceAgent.is_deleted == 0,
+            select(CollabSpace.id, CollabSpace.default_model_id).where(
+                CollabSpace.id == parent.space_id,
                 CollabSpace.is_deleted == 0,
-                AgentConfig.is_deleted == 0,
-                AgentConfig.is_system_default.is_(False),
             )
         )
     ).first()
+    if space_row is None:
+        return None
+    pair = await get_runnable_space_specialist(db, parent.space_id, target_agent_id)
     if pair is None:
         return None
-    sa, space_default_model_id = pair[0], pair[1]
+    sa, _ag = pair
     return SpaceDelegationTarget(
         agent_id=target_agent_id,
         credential_actor_id=int(sa.delegated_by_user_id),
         workspace_mode=("readonly" if sa.workspace_mode == "readonly" else "isolated"),
         read_only_only=(sa.access_tier == SpaceAgentAccessTier.READ_ONLY.value),
-        fallback_model_id=space_default_model_id,
+        fallback_model_id=space_row[1],
     )
 
 

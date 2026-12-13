@@ -127,6 +127,13 @@ async def _validate_space_automation_agent(
             error_code="SPACE_CREDENTIAL_DELEGATOR_MISSING",
             detail="该智能体的共享凭据托管人已离开空间，请重新授权后再启用自动任务",
         )
+    delegator = await db.get(Admin, sa.delegated_by_user_id)
+    if delegator is None or delegator.is_deleted != 0 or delegator.status != 1:
+        raise CustomException(
+            status_code=409,
+            error_code="SPACE_CREDENTIAL_DELEGATOR_DISABLED",
+            detail="该智能体的共享凭据托管人账号已停用或删除，请重新授权后再启用自动任务",
+        )
     return sa, ag
 
 

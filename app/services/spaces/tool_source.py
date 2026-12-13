@@ -14,7 +14,7 @@ from pydantic_ai.tools import Tool
 from sqlalchemy import select
 
 from app.core.custom_exception import CustomException
-from app.core.enums.run import RunCallKind
+from app.core.enums.run import RunCallKind, RunTriggerSource
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
@@ -35,9 +35,13 @@ from app.services.sessions.service import (
     get_space_topic_session,
     list_space_topic_sessions,
 )
-from app.services.spaces.service import SPACE_ASSISTANT_NAME
+from app.services.spaces.service import SPACE_ASSISTANT_NAME, get_runnable_space_specialist
 from app.services.spaces.streaming import drain_space_events, queue_space_event
-from app.services.spaces.timeline import build_space_run_request_key, launch_space_task_run
+from app.services.spaces.timeline import (
+    build_space_run_request_key,
+    evaluate_space_run_access,
+    launch_space_task_run,
+)
 from app.services.tools.registry import (
     ToolCatalogEntry,
     ToolContext,
@@ -186,12 +190,17 @@ def _make_dispatch_space_task_tool(context: ToolContext) -> Tool[Any]:
             actor = await db.get(Admin, trigger_uid)
             actor_name = ((actor.nickname or actor.username) if actor is not None else None) or f"用户#{trigger_uid}"
 
+            if target_agent_id is not None and (await get_runnable_space_specialist(db, space.id, target_agent_id)) is None:
+                raise ModelRetry("目标专职智能体未入驻、已停用或其凭据委托人已失效")
+
             topic_session = None
             allow_queue = False
             if explicit_session_id:
                 cand = await get_space_topic_session(db, space.id, explicit_session_id)
                 if cand is None or cand.archived:
                     raise ModelRetry("指定的空间话题会话不存在或已归档")
+                if cand.automation_id is not None:
+                    raise ModelRetry("不能向群自动任务专属会话派发交互式任务")
                 if cand.agent_id != target_agent_id:
                     raise ModelRetry("指定的话题会话与目标智能体不匹配")
                 topic_session = cand
@@ -274,6 +283,8 @@ def _make_update_queued_space_task_tool(context: ToolContext) -> Tool[Any]:
             current_run = await db.get(AgentRun, ctx.run_id)
             if current_run is None or not current_run.space_id:
                 raise ModelRetry("当前运行不在协作空间内")
+            if current_run.trigger_source == RunTriggerSource.AMBIENT.value:
+                raise ModelRetry("当前为未显式 @ 的智能感知主动协助模式，禁止修改或取消群任务；请提醒成员显式 @群助手 确认后再执行")
             target = await db.scalar(
                 select(AgentRun).where(
                     AgentRun.id == run_id,
@@ -284,6 +295,9 @@ def _make_update_queued_space_task_tool(context: ToolContext) -> Tool[Any]:
             )
             if target is None:
                 raise ModelRetry(f"未在当前协作空间找到任务 {run_id}")
+            access = await evaluate_space_run_access(db, target, int(current_run.triggered_by_user_id or current_run.owner_id))
+            if not access.can_cancel:
+                raise ModelRetry("当前发言成员无权修改或取消他人发起的空间任务（仅任务发起人、空间群主/管理员或对应智能体授权人可操作）")
             try:
                 updated = await update_queued_run_input(db, run_id, input_text=input_text)
             except (RunNotFoundError, RunConflictError) as exc:
@@ -320,6 +334,8 @@ def _make_cancel_space_task_tool(context: ToolContext) -> Tool[Any]:
             current_run = await db.get(AgentRun, ctx.run_id)
             if current_run is None or not current_run.space_id:
                 raise ModelRetry("当前运行不在协作空间内")
+            if current_run.trigger_source == RunTriggerSource.AMBIENT.value:
+                raise ModelRetry("当前为未显式 @ 的智能感知主动协助模式，禁止修改或取消群任务；请提醒成员显式 @群助手 确认后再执行")
             target = await db.scalar(
                 select(AgentRun).where(
                     AgentRun.id == run_id,
@@ -330,6 +346,9 @@ def _make_cancel_space_task_tool(context: ToolContext) -> Tool[Any]:
             )
             if target is None:
                 raise ModelRetry(f"未在当前协作空间找到任务 {run_id}")
+            access = await evaluate_space_run_access(db, target, int(current_run.triggered_by_user_id or current_run.owner_id))
+            if not access.can_cancel:
+                raise ModelRetry("当前发言成员无权修改或取消他人发起的空间任务（仅任务发起人、空间群主/管理员或对应智能体授权人可操作）")
             try:
                 cancelled = await request_cancel_by_system(db, target.id)
             except (RunNotFoundError, RunConflictError) as exc:
@@ -369,30 +388,34 @@ class SpaceTaskToolSource:
             or run.automation_id is not None
         ):
             return ()
+        list_spec = ToolSpec(
+            name=LIST_SPACE_TASKS_ENTRY.model_name,
+            factory=_make_list_space_tasks_tool,
+            enabled=lambda current: current.id == run.id,
+            requires_approval=False,
+            effect=ToolEffect.READ,
+            recovery=RecoveryPolicy.SAFE,
+            call_kind=RunCallKind.TOOL,
+            display_name=LIST_SPACE_TASKS_ENTRY.display_name,
+            prompt_fragment=SPACE_TASK_PROMPT_FRAGMENT,
+            prompt_group="spaces",
+        )
+        dispatch_spec = ToolSpec(
+            name=DISPATCH_SPACE_TASK_ENTRY.model_name,
+            factory=_make_dispatch_space_task_tool,
+            enabled=lambda current: current.id == run.id,
+            requires_approval=False,
+            effect=ToolEffect.WRITE,
+            recovery=RecoveryPolicy.MANUAL,
+            policy_verified=True,
+            call_kind=RunCallKind.TOOL,
+            display_name=DISPATCH_SPACE_TASK_ENTRY.display_name,
+        )
+        if run.trigger_source == RunTriggerSource.AMBIENT.value:
+            return (list_spec, dispatch_spec)
         return (
-            ToolSpec(
-                name=LIST_SPACE_TASKS_ENTRY.model_name,
-                factory=_make_list_space_tasks_tool,
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                call_kind=RunCallKind.TOOL,
-                display_name=LIST_SPACE_TASKS_ENTRY.display_name,
-                prompt_fragment=SPACE_TASK_PROMPT_FRAGMENT,
-                prompt_group="spaces",
-            ),
-            ToolSpec(
-                name=DISPATCH_SPACE_TASK_ENTRY.model_name,
-                factory=_make_dispatch_space_task_tool,
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.WRITE,
-                recovery=RecoveryPolicy.MANUAL,
-                policy_verified=True,
-                call_kind=RunCallKind.TOOL,
-                display_name=DISPATCH_SPACE_TASK_ENTRY.display_name,
-            ),
+            list_spec,
+            dispatch_spec,
             ToolSpec(
                 name=UPDATE_QUEUED_SPACE_TASK_ENTRY.model_name,
                 factory=_make_update_queued_space_task_tool,
