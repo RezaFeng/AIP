@@ -1,10 +1,22 @@
-import { Bot, ChevronRight, CircleAlert, RefreshCw } from 'lucide-react';
+import {
+  Bot,
+  ChevronDown,
+  ChevronRight,
+  CircleAlert,
+  Clock,
+  RefreshCw,
+  RotateCcw,
+} from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { toast } from 'sonner';
 import { terminalStates } from '@/api/chat';
-import type { SpaceAgent, SpaceMessage, SpaceRunSummary } from '@/api/spaces';
+import { spaceApi, type SpaceAgent, type SpaceMessage, type SpaceRunSummary } from '@/api/spaces';
+import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { failureLabel } from '../labels';
@@ -16,6 +28,7 @@ import {
   TONE_DOT_CLASS,
   type SubagentTone,
 } from '../subagentStatus';
+import { useSpaceAgentRuns, useSpaceCache } from './queries';
 
 type TaskFilter = 'all' | 'approval' | 'running' | 'failed' | 'completed';
 
@@ -37,17 +50,15 @@ export interface SpaceAgentTaskGroup {
 }
 
 interface Props {
+  spaceId: string;
+  spaceArchived?: boolean;
   agents: SpaceAgent[];
   runs: SpaceRunSummary[];
   messagesBySeq: Map<number, SpaceMessage>;
+  expandedKeys: Record<string, boolean>;
+  onToggleExpand: (key: string, nextOpen: boolean) => void;
   refreshing?: boolean;
   onRefresh: () => void;
-  onOpenAgent: (
-    agentId: number,
-    agentName: string,
-    tone: SubagentTone,
-    focusRunId?: string,
-  ) => void;
   onOpenTask: (runId: string, title: string, tone: SubagentTone) => void;
 }
 
@@ -81,6 +92,16 @@ export function sortSpaceRunsByTimeDesc(runs: SpaceRunSummary[]): SpaceRunSummar
     if (createdDiff !== 0) return createdDiff;
     return b.run_id.localeCompare(a.run_id);
   });
+}
+
+function matchesRunFilter(run: SpaceRunSummary, filter: TaskFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'approval') return isHumanInterrupt(run.state, run.interrupt_kind);
+  if (filter === 'running') {
+    return !terminalStates.has(run.state) && !isHumanInterrupt(run.state, run.interrupt_kind);
+  }
+  if (filter === 'failed') return run.state === 'failed' || run.state === 'timed_out';
+  return run.state === 'completed';
 }
 
 function buildAgentGroup(
@@ -137,7 +158,7 @@ function buildAgentGroup(
   };
 }
 
-/** 按群内入驻 AI员工聚合任务：同员工多轮次收敛为单张卡片，突出待确认/运行/排队与最近结果。 */
+/** 按群内入驻 AI员工聚合任务：同员工多轮次收敛为单张可展开卡片，突出待确认/运行/排队与最近结果。 */
 export function aggregateSpaceAgentTasks(
   agents: SpaceAgent[],
   runs: SpaceRunSummary[],
@@ -200,17 +221,21 @@ export function aggregateSpaceAgentTasks(
   });
 }
 
-/** 协作群右侧「任务」根标签：按群内 AI员工聚合展示常驻主线程状态、排队数量与最近一轮执行摘要。 */
+/** 协作群右侧「任务」根标签：按群内 AI员工聚合展示，点击员工卡片下拉展开垂直轮次列表并直跳具体任务详情。 */
 export function SpaceTasksPanel({
+  spaceId,
+  spaceArchived = false,
   agents,
   runs,
   messagesBySeq,
+  expandedKeys,
+  onToggleExpand,
   refreshing,
   onRefresh,
-  onOpenAgent,
   onOpenTask,
 }: Props) {
   const [filter, setFilter] = useState<TaskFilter>('all');
+  const [filterCollapsed, setFilterCollapsed] = useState<Record<string, boolean>>({});
 
   const groups = useMemo(() => aggregateSpaceAgentTasks(agents, runs), [agents, runs]);
 
@@ -219,23 +244,18 @@ export function SpaceTasksPanel({
     let running = 0;
     let failed = 0;
     let completed = 0;
-    for (const group of groups) {
-      if (group.approvalCount > 0) approval += 1;
-      else if (group.runningCount > 0 || group.queuedCount > 0) running += 1;
-      else if (group.tone === 'error') failed += 1;
-      else if (group.tone === 'success') completed += 1;
+    for (const run of runs) {
+      if (isHumanInterrupt(run.state, run.interrupt_kind)) approval += 1;
+      else if (!terminalStates.has(run.state)) running += 1;
+      else if (run.state === 'failed' || run.state === 'timed_out') failed += 1;
+      else if (run.state === 'completed') completed += 1;
     }
-    return { all: groups.length, approval, running, failed, completed };
-  }, [groups]);
+    return { all: runs.length, approval, running, failed, completed };
+  }, [runs]);
 
-  const visible = useMemo(() => {
+  const visibleGroups = useMemo(() => {
     if (filter === 'all') return groups;
-    return groups.filter((group) => {
-      if (filter === 'approval') return group.approvalCount > 0;
-      if (filter === 'running') return group.runningCount > 0 || group.queuedCount > 0;
-      if (filter === 'failed') return group.tone === 'error';
-      return group.tone === 'success';
-    });
+    return groups.filter((group) => group.runs.some((run) => matchesRunFilter(run, filter)));
   }, [filter, groups]);
 
   const filterItems: Array<{ key: TaskFilter; label: string }> = [
@@ -245,6 +265,11 @@ export function SpaceTasksPanel({
     { key: 'failed', label: `异常 ${counts.failed}` },
     { key: 'completed', label: `已完成 ${counts.completed}` },
   ];
+
+  const handleSelectFilter = (next: TaskFilter) => {
+    setFilter(next);
+    setFilterCollapsed({});
+  };
 
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden">
@@ -256,7 +281,7 @@ export function SpaceTasksPanel({
               <button
                 key={item.key}
                 type="button"
-                onClick={() => setFilter(item.key)}
+                onClick={() => handleSelectFilter(item.key)}
                 className={cn(
                   'cursor-pointer rounded-md px-2 py-1 text-xs transition-colors',
                   active
@@ -284,7 +309,7 @@ export function SpaceTasksPanel({
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
-        {visible.length === 0 ? (
+        {visibleGroups.length === 0 ? (
           <EmptyState
             compact
             title="暂无任务"
@@ -292,139 +317,370 @@ export function SpaceTasksPanel({
           />
         ) : (
           <div className="flex flex-col gap-3">
-            {visible.map((group) => {
-              const focus = group.focusRun;
-              const tone = group.tone;
-              const isFocusFailed =
-                focus !== undefined && (focus.state === 'failed' || focus.state === 'timed_out');
-              const failureText = isFocusFailed
-                ? focus.failure_message?.trim() || failureLabel(focus.failure_code ?? null)
-                : undefined;
-              const summaryTitle = focus
-                ? deriveRunTitle(focus, messagesBySeq)
-                : group.agent?.description?.trim() || '在群聊中 @该 AI员工 即可发起协作';
-              const metaParts = focus
-                ? [
-                    focus.triggered_by_name ? `${focus.triggered_by_name}发起` : '自动任务触发',
-                    focus.execution_identity,
-                  ].filter(Boolean)
-                : [];
-              const footLeft = focus
-                ? `${formatTime(focus.updated_at)}${group.totalArtifacts > 0 ? ` · ${group.totalArtifacts} 份交付物` : ''}`
-                : '暂无运行记录';
-              const actionText =
-                group.approvalCount > 0
-                  ? '进入审批'
-                  : focus && !terminalStates.has(focus.state)
-                    ? '查看进度'
-                    : group.runs.length > 0
-                      ? '查看记录'
-                      : '查看详情';
-
+            {visibleGroups.map((group) => {
+              const isOpen =
+                filter !== 'all' ? !filterCollapsed[group.key] : Boolean(expandedKeys[group.key]);
+              const handleOpenChange = (nextOpen: boolean) => {
+                if (filter !== 'all') {
+                  setFilterCollapsed((prev) => ({ ...prev, [group.key]: !nextOpen }));
+                } else {
+                  onToggleExpand(group.key, nextOpen);
+                }
+              };
               return (
-                <button
+                <AgentTaskGroupCard
                   key={group.key}
-                  type="button"
-                  data-space-agent-card={group.agentId ?? group.key}
-                  onClick={() => {
-                    if (group.agentId !== null) {
-                      onOpenAgent(group.agentId, group.agentName, tone, focus?.run_id);
-                    } else if (focus) {
-                      onOpenTask(focus.run_id, summaryTitle, tone);
-                    }
-                  }}
-                  className={cn(
-                    'flex w-full cursor-pointer flex-col gap-2 rounded-xl border p-3 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                    tone === 'warning'
-                      ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)]/50 hover:bg-[var(--nw-warning-bg)]'
-                      : tone === 'error'
-                        ? 'border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]/40 hover:bg-[var(--nw-error-bg)]/70'
-                        : tone === 'running'
-                          ? 'border-[var(--nw-primary-border)] bg-card hover:bg-[var(--nw-primary-subtle)]/30'
-                          : 'border-border bg-card hover:bg-muted/40',
-                  )}
-                >
-                  <div className="flex w-full items-start justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span
-                        className={cn(
-                          'inline-flex size-7 shrink-0 items-center justify-center rounded-lg border',
-                          TONE_BADGE_CLASS[tone],
-                        )}
-                      >
-                        <Bot className="size-3.5" />
-                      </span>
-                      <div className="flex min-w-0 flex-col">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate text-sm font-semibold text-foreground">
-                            {group.agentName}
-                          </span>
-                          {group.runs.length > 0 && (
-                            <span className="shrink-0 text-[11px] text-[var(--nw-text-tertiary)] tabular-nums">
-                              共 {group.runs.length} 轮
-                            </span>
-                          )}
-                        </div>
-                        <span className="truncate text-xs text-muted-foreground">
-                          {summaryTitle}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {group.queuedCount > 0 && (
-                        <Badge
-                          variant="outline"
-                          className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-medium text-[var(--nw-type-accent)] tabular-nums"
-                        >
-                          排队 {group.queuedCount}
-                        </Badge>
-                      )}
-                      <Badge
-                        variant="outline"
-                        className={cn('gap-1.5 font-medium', TONE_BADGE_CLASS[tone])}
-                      >
-                        <span className={cn('size-1.5 rounded-full', TONE_DOT_CLASS[tone])} />
-                        {group.statusLabel}
-                      </Badge>
-                    </div>
-                  </div>
-
-                  {metaParts.length > 0 && (
-                    <span className="truncate text-xs text-muted-foreground">
-                      {metaParts.join(' · ')}
-                    </span>
-                  )}
-
-                  {failureText && (
-                    <p className="flex items-start gap-1.5 text-xs leading-relaxed text-[var(--nw-error)]">
-                      <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
-                      <span className="line-clamp-2">{failureText}</span>
-                    </p>
-                  )}
-
-                  <div className="flex w-full items-center justify-between gap-2 text-xs">
-                    <span className="truncate text-[var(--nw-text-tertiary)]">{footLeft}</span>
-                    <span
-                      className={cn(
-                        'inline-flex shrink-0 items-center gap-0.5 font-medium',
-                        tone === 'warning'
-                          ? 'text-[var(--nw-warning-strong)]'
-                          : tone === 'error'
-                            ? 'text-[var(--nw-error)]'
-                            : 'text-[var(--nw-type-accent)]',
-                      )}
-                    >
-                      {actionText}
-                      <ChevronRight className="size-3.5" />
-                    </span>
-                  </div>
-                </button>
+                  spaceId={spaceId}
+                  spaceArchived={spaceArchived}
+                  group={group}
+                  filter={filter}
+                  open={isOpen}
+                  onOpenChange={handleOpenChange}
+                  messagesBySeq={messagesBySeq}
+                  onOpenTask={onOpenTask}
+                />
               );
             })}
           </div>
         )}
       </div>
     </div>
+  );
+}
+
+function AgentTaskGroupCard({
+  spaceId,
+  spaceArchived,
+  group,
+  filter,
+  open,
+  onOpenChange,
+  messagesBySeq,
+  onOpenTask,
+}: {
+  spaceId: string;
+  spaceArchived: boolean;
+  group: SpaceAgentTaskGroup;
+  filter: TaskFilter;
+  open: boolean;
+  onOpenChange: (nextOpen: boolean) => void;
+  messagesBySeq: Map<number, SpaceMessage>;
+  onOpenTask: (runId: string, title: string, tone: SubagentTone) => void;
+}) {
+  const cache = useSpaceCache();
+  const [resetting, setResetting] = useState(false);
+
+  // 展开时懒拉取该 AI员工的完整轮次（突破群全局 100 条窗口限制），收起态零额外请求
+  const agentRunsQuery = useSpaceAgentRuns(
+    spaceId,
+    open && group.agentId !== null ? group.agentId : undefined,
+  );
+
+  const fullRuns = useMemo(() => {
+    const merged = agentRunsQuery.data ?? group.runs;
+    return sortSpaceRunsByTimeDesc(merged);
+  }, [agentRunsQuery.data, group.runs]);
+
+  const roundNoByRunId = useMemo(() => {
+    const map = new Map<string, number>();
+    fullRuns.forEach((run, idx) => {
+      map.set(run.run_id, fullRuns.length - idx);
+    });
+    return map;
+  }, [fullRuns]);
+
+  const displayedRuns = useMemo(
+    () => (filter === 'all' ? fullRuns : fullRuns.filter((run) => matchesRunFilter(run, filter))),
+    [filter, fullRuns],
+  );
+
+  const focus = group.focusRun;
+  const tone = group.tone;
+  const isFocusFailed =
+    focus !== undefined && (focus.state === 'failed' || focus.state === 'timed_out');
+  const focusFailureText = isFocusFailed
+    ? focus.failure_message?.trim() || failureLabel(focus.failure_code ?? null)
+    : undefined;
+  const summaryTitle = focus
+    ? deriveRunTitle(focus, messagesBySeq)
+    : group.agent?.description?.trim() || '在群聊中 @该 AI员工 即可发起协作';
+  const footLeft = focus
+    ? `${formatTime(focus.updated_at)}${group.totalArtifacts > 0 ? ` · ${group.totalArtifacts} 份交付物` : ''}`
+    : '暂无运行记录';
+  const primaryThreadId = group.agent?.primary_thread_id ?? null;
+  const hasActiveOrQueued = fullRuns.some((r) => !terminalStates.has(r.state));
+  const canShowReset = Boolean(
+    group.agent && group.agentId !== null && !spaceArchived && fullRuns.length > 0,
+  );
+
+  const handleResetThread = async () => {
+    if (resetting || hasActiveOrQueued || !group.agent || group.agentId === null || spaceArchived) {
+      return;
+    }
+    const confirmed = await confirmDialog({
+      title: `为「${group.agentName}」开启新话题？`,
+      description: '将重置该 AI员工在本群的常驻上下文与工作台环境，后续 @ 将在新话题中执行。',
+      confirmText: '开启新话题',
+    });
+    if (!confirmed) return;
+    setResetting(true);
+    try {
+      await spaceApi.resetAgentThread(spaceId, group.agentId);
+      await Promise.all([
+        cache.refreshMembers(spaceId),
+        cache.refreshMessages(spaceId),
+        cache.refreshRuns(spaceId),
+        cache.refreshList(),
+      ]);
+      toast.success(`已为「${group.agentName}」开启新话题`);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '开启新话题失败');
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  return (
+    <Collapsible
+      open={open}
+      onOpenChange={onOpenChange}
+      className={cn(
+        'overflow-hidden rounded-xl border transition-colors',
+        tone === 'warning'
+          ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)]/35'
+          : tone === 'error'
+            ? 'border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]/25'
+            : tone === 'running'
+              ? 'border-[var(--nw-primary-border)] bg-card'
+              : 'border-border bg-card',
+      )}
+    >
+      <CollapsibleTrigger
+        render={
+          <button
+            type="button"
+            data-space-agent-card={group.agentId ?? group.key}
+            className="flex w-full cursor-pointer flex-col gap-2 p-3 text-left transition-colors outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring"
+          />
+        }
+      >
+        <div className="flex w-full items-start justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              className={cn(
+                'inline-flex size-7 shrink-0 items-center justify-center rounded-lg border',
+                TONE_BADGE_CLASS[tone],
+              )}
+            >
+              <Bot className="size-3.5" />
+            </span>
+            <div className="flex min-w-0 flex-col">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate text-sm font-semibold text-foreground">
+                  {group.agentName}
+                </span>
+                {fullRuns.length > 0 && (
+                  <span className="shrink-0 text-[11px] text-[var(--nw-text-tertiary)] tabular-nums">
+                    共 {fullRuns.length} 轮
+                  </span>
+                )}
+              </div>
+              <span className="truncate text-xs text-muted-foreground">{summaryTitle}</span>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {group.queuedCount > 0 && (
+              <Badge
+                variant="outline"
+                className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-medium text-[var(--nw-type-accent)] tabular-nums"
+              >
+                排队 {group.queuedCount}
+              </Badge>
+            )}
+            <Badge variant="outline" className={cn('gap-1.5 font-medium', TONE_BADGE_CLASS[tone])}>
+              <span className={cn('size-1.5 rounded-full', TONE_DOT_CLASS[tone])} />
+              {group.statusLabel}
+            </Badge>
+            <ChevronDown
+              className={cn(
+                'size-4 shrink-0 text-muted-foreground transition-transform duration-200',
+                open && 'rotate-180',
+              )}
+            />
+          </div>
+        </div>
+
+        {!open && focusFailureText && (
+          <p className="flex items-start gap-1.5 text-xs leading-relaxed text-[var(--nw-error)]">
+            <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+            <span className="line-clamp-2">{focusFailureText}</span>
+          </p>
+        )}
+
+        <div className="flex w-full items-center justify-between gap-2 text-xs">
+          <span className="truncate text-[var(--nw-text-tertiary)]">{footLeft}</span>
+          <span className="shrink-0 text-[var(--nw-text-tertiary)]">
+            {open ? '收起记录' : fullRuns.length > 0 ? '展开记录' : '暂无记录'}
+          </span>
+        </div>
+      </CollapsibleTrigger>
+
+      <CollapsibleContent>
+        <div className="border-t border-border/70 bg-background">
+          {(group.queuedCount > 0 || canShowReset) && (
+            <div className="flex items-center justify-between gap-2 border-b border-border/60 bg-[var(--nw-surface-muted)]/60 px-3 py-1.5 text-xs">
+              <div className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
+                {group.queuedCount > 0 ? (
+                  <>
+                    <Clock className="size-3.5 shrink-0 text-[var(--nw-type-accent)]" />
+                    <span className="truncate text-[var(--nw-type-accent)]">
+                      {group.queuedCount} 项排队中，将按顺序执行
+                    </span>
+                  </>
+                ) : (
+                  <span className="truncate tabular-nums">
+                    {filter === 'all'
+                      ? `共 ${fullRuns.length} 条记录`
+                      : `筛选结果 ${displayedRuns.length} 条`}
+                  </span>
+                )}
+              </div>
+
+              {canShowReset && (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <span className="inline-flex shrink-0">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          disabled={hasActiveOrQueued || resetting}
+                          loading={resetting}
+                          onClick={() => void handleResetThread()}
+                          className="h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                        >
+                          {!resetting && <RotateCcw className="size-3" />}
+                          开启新话题
+                        </Button>
+                      </span>
+                    }
+                  />
+                  <TooltipContent>
+                    {hasActiveOrQueued
+                      ? '当前有运行中或排队任务，请等待完成或停止后再开启新话题'
+                      : '重置该 AI员工在本群的常驻上下文与工作台环境'}
+                  </TooltipContent>
+                </Tooltip>
+              )}
+            </div>
+          )}
+
+          {displayedRuns.length === 0 ? (
+            <div className="px-3 py-4 text-center text-xs text-muted-foreground">
+              在群聊中 @{group.agentName} 即可发起协作
+            </div>
+          ) : (
+            <div className="flex flex-col divide-y divide-border/60">
+              {displayedRuns.map((run) => {
+                const runTone = subagentStateTone(run.state, run.interrupt_kind);
+                const needsApproval = isHumanInterrupt(run.state, run.interrupt_kind);
+                const isFailed = run.state === 'failed' || run.state === 'timed_out';
+                const failureText = isFailed
+                  ? run.failure_message?.trim() || failureLabel(run.failure_code ?? null)
+                  : undefined;
+                const title = deriveRunTitle(run, messagesBySeq);
+                const roundNo = roundNoByRunId.get(run.run_id) ?? 1;
+                const isOldTopic = Boolean(primaryThreadId && run.thread_id !== primaryThreadId);
+                const statusText = needsApproval
+                  ? run.can_current_user_approve
+                    ? '待你审批'
+                    : '待审批'
+                  : subagentStateLabel(run.state, run.interrupt_kind);
+                const initiator = run.triggered_by_name
+                  ? `${run.triggered_by_name}发起`
+                  : '自动任务触发';
+                const artifactCount = run.artifact_count ?? 0;
+                const actionText = needsApproval
+                  ? '进入审批'
+                  : !terminalStates.has(run.state)
+                    ? '查看进度'
+                    : '查看详情';
+
+                return (
+                  <button
+                    key={run.run_id}
+                    type="button"
+                    data-space-run-row={run.run_id}
+                    onClick={() => onOpenTask(run.run_id, title, runTone)}
+                    className="flex w-full cursor-pointer flex-col gap-1.5 px-3 py-2.5 text-left transition-colors outline-none hover:bg-muted/50 focus-visible:bg-muted/60"
+                  >
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className={cn('size-1.5 shrink-0 rounded-full', TONE_DOT_CLASS[runTone])}
+                        />
+                        <span className="shrink-0 text-[11px] text-[var(--nw-text-tertiary)] tabular-nums">
+                          #{roundNo}
+                        </span>
+                        <span className="min-w-0 truncate text-xs font-medium text-foreground">
+                          {title}
+                        </span>
+                        {isOldTopic && (
+                          <Badge
+                            variant="outline"
+                            className="h-4 shrink-0 border-border bg-muted px-1 text-[10px] font-normal text-[var(--nw-text-tertiary)]"
+                          >
+                            旧话题
+                          </Badge>
+                        )}
+                      </div>
+
+                      <Badge
+                        variant="outline"
+                        className={cn(
+                          'h-5 shrink-0 gap-1 px-1.5 text-[11px] font-medium',
+                          TONE_BADGE_CLASS[runTone],
+                        )}
+                      >
+                        {statusText}
+                      </Badge>
+                    </div>
+
+                    {failureText && (
+                      <p className="flex items-start gap-1.5 pl-3 text-xs leading-relaxed text-[var(--nw-error)]">
+                        <CircleAlert className="mt-0.5 size-3 shrink-0" />
+                        <span className="line-clamp-2">{failureText}</span>
+                      </p>
+                    )}
+
+                    <div className="flex w-full items-center justify-between gap-2 pl-3 text-[11px]">
+                      <span className="truncate text-[var(--nw-text-tertiary)] tabular-nums">
+                        {initiator} · {formatTime(run.updated_at)}
+                        {artifactCount > 0 ? ` · ${artifactCount} 份交付物` : ''}
+                      </span>
+                      <span
+                        className={cn(
+                          'inline-flex shrink-0 items-center gap-0.5 font-medium',
+                          runTone === 'warning'
+                            ? 'text-[var(--nw-warning-strong)]'
+                            : runTone === 'error'
+                              ? 'text-[var(--nw-error)]'
+                              : 'text-[var(--nw-type-accent)]',
+                        )}
+                      >
+                        {actionText}
+                        <ChevronRight className="size-3" />
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
   );
 }

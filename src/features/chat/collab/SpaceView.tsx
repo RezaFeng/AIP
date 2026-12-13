@@ -52,7 +52,6 @@ import {
   useSpaceMessages,
   useSpaceRuns,
 } from './queries';
-import { SpaceAgentTaskTab } from './SpaceAgentTaskTab';
 import { SpaceAutomationDetailTab } from './SpaceAutomationDetailTab';
 import { automationStatusView, SpaceAutomationsPanel } from './SpaceAutomationsPanel';
 import { SpaceFilePicker, spaceFileSourceLabel } from './SpaceFilePicker';
@@ -357,6 +356,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const [pendingQuoteText, setPendingQuoteText] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [expandedAgentKeys, setExpandedAgentKeys] = useState<Record<string, boolean>>({});
   const [attachmentAdapter] = useState(() => createYPointAttachmentAdapter());
 
   const spaceAgents = useMemo(() => agentsQuery.data ?? [], [agentsQuery.data]);
@@ -518,15 +518,6 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const agentTaskGroups = useMemo(
     () => aggregateSpaceAgentTasks(spaceAgents, spaceRuns),
     [spaceAgents, spaceRuns],
-  );
-  const agentTaskGroupsByAgentId = useMemo(
-    () =>
-      new Map(
-        agentTaskGroups
-          .filter((g): g is typeof g & { agentId: number } => g.agentId !== null)
-          .map((g) => [g.agentId, g]),
-      ),
-    [agentTaskGroups],
   );
 
   const taskTone = useMemo<SubagentTone>(() => {
@@ -767,19 +758,11 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     [sessionModels.data],
   );
 
-  const { openFilePreview, openTaskTab, openAgentTab, openAutomationTab } = tabs;
+  const { openFilePreview, openTaskTab, openAutomationTab } = tabs;
 
-  const openRunOrAgentTab = useCallback(
-    (runId: string, title: string, tone: SubagentTone) => {
-      const summary = runsById.get(runId);
-      if (summary && summary.agent_id !== null && summary.agent_id !== undefined) {
-        openAgentTab(summary.agent_id, summary.agent_name, tone, runId);
-        return;
-      }
-      openTaskTab(runId, title, tone);
-    },
-    [openAgentTab, openTaskTab, runsById],
-  );
+  const handleToggleAgentExpand = useCallback((key: string, nextOpen: boolean) => {
+    setExpandedAgentKeys((prev) => ({ ...prev, [key]: nextOpen }));
+  }, []);
 
   const handleToggleReferencedFile = useCallback((file: SpaceFile) => {
     setReferencedFiles((prev) =>
@@ -809,7 +792,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       messagesBySeq,
       runsById,
       automationsById,
-      onOpenTask: openRunOrAgentTab,
+      onOpenTask: openTaskTab,
       onOpenAutomation: openAutomationTab,
       onLocateMessage: locateMessage,
       onQuoteFollowUp: handleQuoteFollowUp,
@@ -831,7 +814,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       membersByUserId,
       messagesBySeq,
       openAutomationTab,
-      openRunOrAgentTab,
+      openTaskTab,
       runsById,
     ],
   );
@@ -957,17 +940,17 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         const summary = runsById.get(runId);
         return summary ? subagentStateTone(summary.state, summary.interrupt_kind) : fallback;
       }}
-      resolveAgentTone={(agentId, fallback) =>
-        agentTaskGroupsByAgentId.get(agentId)?.tone ?? fallback
-      }
       tasksPanel={
         <SpaceTasksPanel
+          spaceId={spaceId}
+          spaceArchived={Boolean(space.archived)}
           agents={spaceAgents}
           runs={spaceRuns}
           messagesBySeq={messagesBySeq}
+          expandedKeys={expandedAgentKeys}
+          onToggleExpand={handleToggleAgentExpand}
           refreshing={runsQuery.isFetching}
           onRefresh={() => void cache.refreshRuns(spaceId)}
-          onOpenAgent={tabs.openAgentTab}
           onOpenTask={tabs.openTaskTab}
         />
       }
@@ -987,7 +970,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
             );
             toast.success(`已引用「${file.filename}」`);
           }}
-          onOpenRun={(runId, title) => openRunOrAgentTab(runId, title, 'success')}
+          onOpenRun={(runId, title) => tabs.openTaskTab(runId, title, 'success')}
         />
       }
       automationsPanel={
@@ -1020,22 +1003,6 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
           />
         );
       }}
-      renderAgentTab={(agentId, title, focusRunId) => (
-        <SpaceAgentTaskTab
-          key={agentId}
-          spaceId={spaceId}
-          agentId={agentId}
-          fallbackName={title}
-          focusRunId={focusRunId}
-          spaceArchived={Boolean(space.archived)}
-          spaceAgent={spaceAgents.find((a) => a.agent_id === agentId)}
-          fallbackRuns={spaceRuns.filter((r) => r.agent_id === agentId)}
-          messagesBySeq={messagesBySeq}
-          agentMessagesByRunId={agentMessagesByRunId}
-          onBack={() => tabs.openRoot('tasks')}
-          onOpenFiles={() => tabs.openRoot('files')}
-        />
-      )}
       renderAutomationTab={(automationId, title) => (
         <SpaceAutomationDetailTab
           key={automationId}
