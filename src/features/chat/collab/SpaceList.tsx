@@ -1,5 +1,5 @@
 import { Highlight, HighlightItem } from '@animate-ui/react/primitives/effects/highlight';
-import { Archive, ArrowLeft, Ellipsis, Users } from 'lucide-react';
+import { Archive, ArrowLeft, Users } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
@@ -11,12 +11,12 @@ import { SegmentedControl } from '@/components/SegmentedControl';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu';
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from '@/components/ui/context-menu';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
@@ -145,86 +145,97 @@ export function SpaceList() {
                 const canManage =
                   space.current_user_role === 'owner' || space.current_user_role === 'admin';
                 const isOwner = space.current_user_role === 'owner';
+                const showUnread = !active && space.unread_count > 0;
+                const showSecondRow = Boolean(space.last_message_preview) || showUnread;
+
                 return (
-                  <HighlightItem key={space.id} value={space.id}>
-                    <div
-                      className={cn(
-                        'group relative flex items-start rounded-lg transition-colors',
-                        active
-                          ? 'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]'
-                          : 'text-foreground',
-                      )}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => void navigate(`/chat/spaces/${space.id}`)}
-                        className="flex min-w-0 flex-1 cursor-pointer flex-col gap-1 rounded-lg px-2.5 py-2 pr-8 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      >
-                        <div className="flex w-full items-center justify-between gap-2">
-                          <span
+                  <ContextMenu key={space.id} disabled={!canManage}>
+                    <HighlightItem value={space.id}>
+                      <ContextMenuTrigger
+                        render={
+                          <div
+                            data-space-item={space.id}
                             className={cn(
-                              'min-w-0 flex-1 truncate text-sm',
+                              'group relative flex items-start rounded-lg transition-colors',
                               active
-                                ? 'font-semibold text-[var(--nw-type-accent)]'
-                                : 'font-medium text-foreground',
+                                ? 'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]'
+                                : 'text-foreground',
                             )}
-                          >
-                            {space.title}
-                          </span>
-                          {space.last_message_at && (
-                            <span className="shrink-0 text-[11px] text-[var(--nw-text-tertiary)] tabular-nums">
-                              {formatTime(space.last_message_at)}
+                          />
+                        }
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void navigate(`/chat/spaces/${space.id}`)}
+                          className="flex min-w-0 flex-1 cursor-pointer flex-col gap-1 rounded-lg px-2.5 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          <div className="flex w-full items-center justify-between gap-2">
+                            <span
+                              className={cn(
+                                'min-w-0 flex-1 truncate text-sm leading-5',
+                                active
+                                  ? 'font-semibold text-[var(--nw-type-accent)]'
+                                  : 'font-medium text-foreground',
+                              )}
+                            >
+                              {space.title}
                             </span>
-                          )}
-                        </div>
-
-                        {space.last_message_preview && (
-                          <span className="w-full truncate text-xs text-muted-foreground">
-                            {space.last_message_preview}
-                          </span>
-                        )}
-
-                        <SpaceStatusRow space={space} active={active} />
-                      </button>
-
-                      {canManage && (
-                        <DropdownMenu>
-                          <DropdownMenuTrigger
-                            render={
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-xs"
-                                aria-label={`${space.title} 更多操作`}
-                                className="absolute top-1.5 right-1.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 data-popup-open:opacity-100"
-                              />
-                            }
-                          >
-                            <Ellipsis className="size-3.5" />
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end">
-                            <DropdownMenuItem onClick={() => void renameSpace(space)}>
-                              重命名
-                            </DropdownMenuItem>
-                            <DropdownMenuItem onClick={() => void toggleArchive(space)}>
-                              {space.archived ? '取消归档' : '归档'}
-                            </DropdownMenuItem>
-                            {isOwner && (
-                              <>
-                                <DropdownMenuSeparator />
-                                <DropdownMenuItem
-                                  variant="destructive"
-                                  onClick={() => void deleteSpace(space)}
-                                >
-                                  解散协作群
-                                </DropdownMenuItem>
-                              </>
+                            {space.last_message_at && (
+                              <span
+                                data-space-time={space.id}
+                                className="shrink-0 text-[11px] leading-5 text-[var(--nw-text-tertiary)] tabular-nums"
+                              >
+                                {formatTime(space.last_message_at)}
+                              </span>
                             )}
-                          </DropdownMenuContent>
-                        </DropdownMenu>
-                      )}
-                    </div>
-                  </HighlightItem>
+                          </div>
+
+                          {showSecondRow && (
+                            <div className="flex w-full items-center justify-between gap-2">
+                              <span
+                                data-space-preview={space.id}
+                                className="min-w-0 flex-1 truncate text-xs leading-4.5 text-muted-foreground"
+                              >
+                                {space.last_message_preview || '\u00A0'}
+                              </span>
+                              {showUnread && (
+                                <span
+                                  data-space-unread={space.id}
+                                  className="inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-[var(--nw-error)] px-1.5 text-[11px] leading-none font-semibold text-primary-foreground tabular-nums"
+                                >
+                                  {space.unread_count > 99 ? '99+' : space.unread_count}
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          <SpaceStatusTags space={space} />
+                        </button>
+                      </ContextMenuTrigger>
+                    </HighlightItem>
+
+                    {canManage && (
+                      <ContextMenuContent>
+                        <ContextMenuItem onClick={() => void renameSpace(space)}>
+                          重命名
+                        </ContextMenuItem>
+                        <ContextMenuItem onClick={() => void toggleArchive(space)}>
+                          {space.archived ? '取消归档' : '归档'}
+                        </ContextMenuItem>
+                        {isOwner && (
+                          <>
+                            <ContextMenuSeparator />
+                            <ContextMenuItem
+                              variant="destructive"
+                              onClick={() => void deleteSpace(space)}
+                            >
+                              解散协作群
+                            </ContextMenuItem>
+                          </>
+                        )}
+                      </ContextMenuContent>
+                    )}
+                  </ContextMenu>
                 );
               })}
             </section>
@@ -257,58 +268,48 @@ export function SpaceList() {
   );
 }
 
-function SpaceStatusRow({ space, active }: { space: Space; active: boolean }) {
-  const showUnread = !active && space.unread_count > 0;
+function SpaceStatusTags({ space }: { space: Space }) {
   const hasTags =
     space.pending_approval_count > 0 ||
     space.has_mention_me ||
     space.active_run_count > 0 ||
-    space.failed_automation_count > 0 ||
-    showUnread;
+    space.failed_automation_count > 0;
 
   if (!hasTags) return null;
 
   return (
-    <div className="mt-0.5 flex w-full items-center justify-between gap-1.5">
-      <div className="flex flex-wrap items-center gap-1">
-        {space.pending_approval_count > 0 && (
-          <Badge
-            variant="outline"
-            className="h-4 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] px-1.5 text-[10px] font-medium text-[var(--nw-warning-strong)]"
-          >
-            待审批
-          </Badge>
-        )}
-        {space.has_mention_me && (
-          <Badge
-            variant="outline"
-            className="h-4 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-medium text-[var(--nw-type-accent)]"
-          >
-            @我
-          </Badge>
-        )}
-        {space.active_run_count > 0 && (
-          <Badge
-            variant="outline"
-            className="h-4 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-medium text-[var(--nw-type-accent)] tabular-nums"
-          >
-            {space.active_run_count}运行中
-          </Badge>
-        )}
-        {space.failed_automation_count > 0 && (
-          <Badge
-            variant="outline"
-            className="h-4 border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] px-1.5 text-[10px] font-medium text-[var(--nw-error)]"
-          >
-            自动异常
-          </Badge>
-        )}
-      </div>
-
-      {showUnread && (
-        <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-[var(--nw-error)] px-1 text-[10px] font-semibold text-primary-foreground tabular-nums">
-          {space.unread_count > 99 ? '99+' : space.unread_count}
-        </span>
+    <div className="mt-0.5 flex flex-wrap items-center gap-1">
+      {space.pending_approval_count > 0 && (
+        <Badge
+          variant="outline"
+          className="h-4 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] px-1.5 text-[10px] font-medium text-[var(--nw-warning-strong)]"
+        >
+          待审批
+        </Badge>
+      )}
+      {space.has_mention_me && (
+        <Badge
+          variant="outline"
+          className="h-4 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-medium text-[var(--nw-type-accent)]"
+        >
+          @我
+        </Badge>
+      )}
+      {space.active_run_count > 0 && (
+        <Badge
+          variant="outline"
+          className="h-4 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-medium text-[var(--nw-type-accent)] tabular-nums"
+        >
+          {space.active_run_count}运行中
+        </Badge>
+      )}
+      {space.failed_automation_count > 0 && (
+        <Badge
+          variant="outline"
+          className="h-4 border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] px-1.5 text-[10px] font-medium text-[var(--nw-error)]"
+        >
+          自动异常
+        </Badge>
       )}
     </div>
   );
