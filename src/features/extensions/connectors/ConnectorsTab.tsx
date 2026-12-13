@@ -156,7 +156,8 @@ function statusOf(connection: McpConnection) {
   if (mode === 'user_secret') {
     return connection.has_user_credentials ? '已配置个人凭据' : '需配置个人密钥';
   }
-  if (mode !== 'none') return `${USER_BINDING_MODE_LABELS[mode]}绑定`;
+  if (mode === 'pairing_code') return `${USER_BINDING_MODE_LABELS[mode]}绑定`;
+  if (mode === 'oauth_redirect') return USER_BINDING_MODE_LABELS[mode];
   if (connection.propagate_user_identity) return '身份透传';
   return connection.has_credentials ? '已配置凭据' : '';
 }
@@ -270,11 +271,13 @@ function ReadOnlyConnectorCard({
       ? connection.has_user_credentials
         ? '已配置个人凭据'
         : '未配置个人凭据'
-      : mode !== 'none'
+      : mode === 'pairing_code'
         ? `${USER_BINDING_MODE_LABELS[mode]}绑定`
-        : visibility === 'public'
-          ? '平台公开连接器'
-          : '获共享连接器';
+        : mode === 'oauth_redirect'
+          ? USER_BINDING_MODE_LABELS[mode]
+          : visibility === 'public'
+            ? '平台公开连接器'
+            : '获共享连接器';
 
   return (
     <ResourceCard

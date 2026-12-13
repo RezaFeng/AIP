@@ -22,7 +22,7 @@ export const DEFAULT_API_KEY_HEADER = 'X-API-Key';
 export const USER_BINDING_MODE_LABELS: Record<McpUserBindingMode, string> = {
   none: '免绑定',
   pairing_code: '配对码',
-  oauth_redirect: '网页授权',
+  oauth_redirect: 'OAuth 授权',
   user_secret: '个人密钥',
 };
 

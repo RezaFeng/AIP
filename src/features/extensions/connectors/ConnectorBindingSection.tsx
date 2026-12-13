@@ -336,13 +336,13 @@ function OAuthRedirectBinding({ connection, active }: Props) {
         }
       }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '发起网页授权失败');
+      toast.error(error instanceof Error ? error.message : '发起 OAuth 授权失败');
     }
   };
 
   const handleUnbind = () =>
     confirmDialog({
-      title: `解除“${connection.name}”的网页授权？`,
+      title: `解除“${connection.name}”的 OAuth 授权？`,
       description: '解除后将撤销当前账号在该连接器上的个人授权，进行中的相关任务会被取消。',
       confirmText: '解除绑定',
       destructive: true,
@@ -376,7 +376,9 @@ function OAuthRedirectBinding({ connection, active }: Props) {
       {!connection.enabled && (
         <Alert className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-foreground">
           <AlertTriangle className="text-[var(--nw-warning)]" />
-          <AlertTitle className="line-clamp-none">连接器已停用，启用后才能发起网页授权</AlertTitle>
+          <AlertTitle className="line-clamp-none">
+            连接器已停用，启用后才能发起 OAuth 授权
+          </AlertTitle>
         </Alert>
       )}
 

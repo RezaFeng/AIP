@@ -106,7 +106,7 @@ export function buildConnectionSchema(connection?: McpConnection, isAdmin = fals
             ctx.addIssue({
               code: 'custom',
               path: ['propagateUserIdentity'],
-              message: '配对码或网页授权模式须开启调用者身份透传',
+              message: '配对码或 OAuth 授权模式须开启调用者身份透传',
             });
           }
           const bindingErr = validateEndpointUrl(values.bindingUrl ?? '', '绑定地址');
@@ -450,7 +450,7 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
           <FieldHint
             htmlFor="conn-propagate-identity"
             label="调用者身份透传"
-            hint="向远端服务注入平台签名的调用者身份请求头，须配置主密钥且不可与个人密钥模式同时开启；配对码与网页授权模式自动开启。"
+            hint="向远端服务注入平台签名的调用者身份请求头，须配置主密钥且不可与个人密钥模式同时开启；配对码与 OAuth 授权模式自动开启。"
           />
           <Controller
             control={control}
@@ -478,7 +478,7 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
           label="个人绑定方式"
           hint={
             isAdmin
-              ? '免绑定直接可用；配对码或网页授权通过远端服务关联个人账号；个人密钥由每位调用者各自保管凭据。'
+              ? '免绑定直接可用；配对码或 OAuth 授权通过远端服务关联个人账号；个人密钥由每位调用者各自保管凭据。'
               : '免绑定直接可用；选择“个人密钥”时，每位调用者需各自配置个人凭据。'
           }
         />
@@ -519,7 +519,7 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
           <FieldHint
             htmlFor="conn-binding-url"
             label="绑定地址"
-            hint="远端个人绑定委托基地址，平台将向该地址查询绑定状态、生成配对码或发起网页授权。"
+            hint="远端个人绑定委托基地址，平台将向该地址查询绑定状态、生成配对码或发起 OAuth 授权。"
           />
           <Input
             id="conn-binding-url"

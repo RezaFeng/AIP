@@ -46,7 +46,7 @@ export function useConnectorBinding(connectionId: number | undefined, enabled = 
   });
 }
 
-/** 发起远端个人绑定流程（生成配对码或获取网页授权跳转地址）。 */
+/** 发起远端个人绑定流程（生成配对码或获取 OAuth 授权跳转地址）。 */
 export function useStartConnectorBinding(connectionId: number) {
   return useMutation({
     mutationFn: (input?: McpUserBindingStartInput) =>
