@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Skill 不可变包仓库、版本子资源与包内只读浏览路由（v2）。"""
 
+from collections.abc import AsyncIterator
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
@@ -14,14 +15,21 @@ from app.core.http import require_if_match, set_etag
 from app.core.security import get_current_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
-from app.schemas.skill import SkillOut, SkillPageOut, SkillUpdateIn, SkillVersionDetailOut, SkillVersionPageOut
-from app.services.skills.package import MAX_PACKAGE_BYTES, build_starter_template_zip
+from app.schemas.skill import (
+    SkillBatchImportOut,
+    SkillOut,
+    SkillPageOut,
+    SkillUpdateIn,
+    SkillVersionDetailOut,
+    SkillVersionPageOut,
+)
+from app.services.skills.package import MAX_IMPORT_FILES, MAX_PACKAGE_BYTES, build_starter_template_zip
 from app.services.skills.registry import (
     build_skill_export_zip,
     delete_owned_skill,
     get_skill_summary,
     get_skill_version_detail,
-    import_skill_zip,
+    import_skill_zip_batch,
     list_skill_versions_page,
     list_visible_skills_page,
     parse_skill_version_ref,
@@ -78,33 +86,42 @@ async def download_template_route(_: Admin = Depends(get_current_user)) -> Respo
     )
 
 
-@router.post("", response_model=SkillOut, status_code=201, summary="导入标准 Skill ZIP 并发布 v1")
+@router.post("", response_model=SkillBatchImportOut, status_code=201, summary="批量导入标准 Skill ZIP 并发布 v1")
 async def import_skill_route(
     response: Response,
-    file: UploadFile = File(description="最多 32 MiB 的标准 Skill ZIP（须含 SKILL.md）"),
+    files: list[UploadFile] = File(description=f"1 至 {MAX_IMPORT_FILES} 个标准 Skill ZIP（单包最多 32 MiB，须含 SKILL.md）"),
     category: str | None = Form(default=None, max_length=64, description="可选分组名称"),
     visibility: Visibility = Form(default=Visibility.PRIVATE, description="初始可见性（private 或 public）"),
     enabled: str | None = Form(default=None, description="发布后是否立即启用（true/false，默认 true）"),
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
-) -> SkillOut:
-    enabled_flag = _parse_form_bool(enabled, default=True)
+) -> SkillBatchImportOut:
+    async def _iter_uploads() -> AsyncIterator[tuple[str, bytes]]:
+        for upload in files:
+            try:
+                raw = await upload.read(MAX_PACKAGE_BYTES + 1)
+            finally:
+                await upload.close()
+            yield upload.filename or "", raw
+
     try:
-        raw = await file.read(MAX_PACKAGE_BYTES + 1)
+        enabled_flag = _parse_form_bool(enabled, default=True)
+        app_settings = get_config().to_app_settings()
+        raw_result = await import_skill_zip_batch(
+            db,
+            actor.id,
+            len(files),
+            _iter_uploads(),
+            category=category,
+            visibility=visibility,
+            enabled=enabled_flag,
+            artifact_settings=app_settings.artifact,
+        )
     finally:
-        await file.close()
-    app_settings = get_config().to_app_settings()
-    skill, version, warnings = await import_skill_zip(
-        db,
-        actor.id,
-        raw,
-        category=category,
-        visibility=visibility,
-        enabled=enabled_flag,
-        artifact_settings=app_settings.artifact,
-    )
-    out = SkillOut.model_validate(serialize_skill_output(skill, version, readonly=False, warnings=warnings))
-    set_etag(response, out.version)
+        for upload in files:
+            await upload.close()
+    out = SkillBatchImportOut.model_validate(raw_result)
+    response.status_code = 201 if out.items else 200
     return out
 
 

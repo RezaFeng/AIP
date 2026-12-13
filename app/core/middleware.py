@@ -14,6 +14,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.config import get_config
 from app.core.http import problem_response
+from app.core.settings import SKILL_MAX_IMPORT_FILES, SKILL_MAX_PACKAGE_BYTES
 
 
 SENSITIVE_FIELDS = {
@@ -65,15 +66,18 @@ class ArtifactUploadLimitMiddleware:
         """拒绝超限请求，包括未声明 Content-Length 的流式上传。"""
         path, method = scope.get("path", ""), scope.get("method")
         artifact_upload = path == "/api/v2/artifacts" and method == "POST"
-        skill_upload = (path == "/api/v2/skills" or (path.startswith("/api/v2/skills/") and path.endswith("/versions"))) and method == "POST"
-        if scope["type"] != "http" or not (artifact_upload or skill_upload):
+        skill_batch_upload = path == "/api/v2/skills" and method == "POST"
+        skill_version_upload = path.startswith("/api/v2/skills/") and path.endswith("/versions") and method == "POST"
+        if scope["type"] != "http" or not (artifact_upload or skill_batch_upload or skill_version_upload):
             await self.app(scope, receive, send)
             return
         headers = _decode_headers(scope.get("headers", []))
         content_length = headers.get("content-length")
         request_limit = 5 * get_config().ARTIFACT_UPLOAD_MAX_BYTES + 1024 * 1024
-        if skill_upload:
-            request_limit = 33 * 1024 * 1024
+        if skill_batch_upload:
+            request_limit = SKILL_MAX_IMPORT_FILES * SKILL_MAX_PACKAGE_BYTES + 1024 * 1024
+        elif skill_version_upload:
+            request_limit = SKILL_MAX_PACKAGE_BYTES + 1024 * 1024
         if self.max_bytes is not None:
             request_limit = min(self.max_bytes, request_limit)
         if content_length and content_length.isdecimal() and int(content_length) > request_limit:

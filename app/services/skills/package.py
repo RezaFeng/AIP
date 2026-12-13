@@ -24,13 +24,20 @@ import zipfile
 import yaml
 
 from app.core.enums.skill import SkillFileKind
-from app.core.settings import SKILL_PACKAGE_CACHE_SUBDIR, resolve_sandbox_root
+from app.core.settings import (
+    SKILL_MAX_IMPORT_FILES,
+    SKILL_MAX_PACKAGE_BYTES,
+    SKILL_PACKAGE_CACHE_SUBDIR,
+    resolve_sandbox_root,
+)
 
 NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 MAX_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024
 MAX_PACKAGE_FILES = 128
-MAX_PACKAGE_BYTES = 32 * 1024 * 1024
+MAX_PACKAGE_BYTES = SKILL_MAX_PACKAGE_BYTES
+MAX_IMPORT_FILES = SKILL_MAX_IMPORT_FILES
+MAX_WRAPPER_DEPTH = 5
 MAX_RESOURCE_BYTES = 10 * 1024 * 1024
 MAX_TEXT_BYTES = 128 * 1024
 _CANONICAL_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
@@ -253,8 +260,39 @@ def _check_path_conflicts(paths: Sequence[str]) -> None:
             raise ValueError("文件与目录路径冲突")
 
 
+def _validate_archive_entry_path(raw_path: str) -> str:
+    """在过滤系统杂项前校验归档条目基础路径安全，防止通过系统文件名绕过目录穿越检查。"""
+    if not isinstance(raw_path, str):
+        raise ValueError("文件路径必须是字符串")
+    value = unicodedata.normalize("NFC", raw_path)
+    parts = value.split("/")
+    if (
+        not value
+        or len(value) > 255
+        or PurePosixPath(value).as_posix() != value
+        or "\\" in value
+        or value.startswith("/")
+        or any(not part or part in {".", ".."} or ":" in part or len(part) > 128 for part in parts)
+        or any(ord(char) < 32 or ord(char) == 127 for char in value)
+    ):
+        raise ValueError("文件路径必须是无隐藏项、无目录跳转的相对路径")
+    return value
+
+
+def _is_ignored_os_entry(clean_path: str) -> bool:
+    """识别常见操作系统压缩附带杂项（macOS/Windows），避免误判根目录或误报隐藏项。"""
+    parts = clean_path.split("/")
+    leaf = parts[-1]
+    return (
+        "__MACOSX" in parts
+        or leaf == ".DS_Store"
+        or leaf.startswith("._")
+        or leaf.lower() in {"thumbs.db", "desktop.ini"}
+    )
+
+
 def unpack_package_zip(data: bytes) -> dict[str, bytes]:
-    """流式有界解包标准 Skill ZIP，防御目录逃逸、软链接、重复路径与伪造头压缩炸弹。"""
+    """流式有界解包标准 Skill ZIP，支持有界单链外层目录剥离与系统杂项过滤，防御压缩炸弹与路径穿越。"""
     if not data:
         raise ValueError("ZIP 文件不能为空")
     if len(data) > MAX_PACKAGE_BYTES:
@@ -263,28 +301,49 @@ def unpack_package_zip(data: bytes) -> dict[str, bytes]:
     total_unpacked = 0
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         entries = archive.infolist()
-        if len(entries) > MAX_PACKAGE_FILES * 2 or sum(item.file_size for item in entries) > MAX_PACKAGE_BYTES:
+        if len(entries) > MAX_PACKAGE_FILES * 4:
             raise ValueError("ZIP 文件数或解压总量超过限制")
-        names = [item.filename for item in entries if not item.is_dir()]
-        if not names:
-            raise ValueError("ZIP 不能为空，必须包含 SKILL.md")
-        prefix = ""
-        if "SKILL.md" not in names:
-            roots = {name.split("/")[0] for name in names}
-            if len(roots) != 1:
-                raise ValueError("ZIP 必须包含单一 Skill 根目录和 SKILL.md")
-            prefix = next(iter(roots)) + "/"
-            if prefix + "SKILL.md" not in names:
-                raise ValueError("ZIP 根目录缺少 SKILL.md")
+        dir_names: set[str] = set()
+        file_entries: list[tuple[zipfile.ZipInfo, str]] = []
         for item in entries:
             if stat.S_IFMT(item.external_attr >> 16) not in {0, stat.S_IFREG, stat.S_IFDIR} or item.flag_bits & 1:
                 raise ValueError("ZIP 不支持加密、符号链接或特殊文件")
             raw_name = item.filename.rstrip("/")
-            if raw_name:
-                normalize_package_path(raw_name)
-            if item.is_dir():
+            if not raw_name:
                 continue
-            rel_path = normalize_package_path(item.filename.removeprefix(prefix))
+            safe_name = _validate_archive_entry_path(raw_name)
+            if _is_ignored_os_entry(safe_name):
+                continue
+            clean_name = normalize_package_path(safe_name)
+            if item.is_dir():
+                dir_names.add(clean_name)
+            else:
+                file_entries.append((item, clean_name))
+        if len(file_entries) > MAX_PACKAGE_FILES or sum(item.file_size for item, _ in file_entries) > MAX_PACKAGE_BYTES:
+            raise ValueError("ZIP 文件数或解压总量超过限制")
+        if not file_entries:
+            raise ValueError("ZIP 不能为空，必须包含 SKILL.md")
+        names = {path for _, path in file_entries}
+        prefix = ""
+        depth = 0
+        while f"{prefix}SKILL.md" not in names:
+            if depth >= MAX_WRAPPER_DEPTH:
+                raise ValueError(f"ZIP 目录嵌套超过 {MAX_WRAPPER_DEPTH} 层，未找到 SKILL.md")
+            rel_names = [name.removeprefix(prefix) for name in names]
+            if any("/" not in rel for rel in rel_names):
+                raise ValueError("ZIP 根目录缺少 SKILL.md")
+            roots = {rel.split("/", 1)[0] for rel in rel_names}
+            if len(roots) != 1:
+                raise ValueError("ZIP 必须包含单一 Skill 根目录和 SKILL.md")
+            prefix = f"{prefix}{next(iter(roots))}/"
+            depth += 1
+        if prefix:
+            for directory in dir_names:
+                dir_prefix = f"{directory}/"
+                if not (prefix.startswith(dir_prefix) or dir_prefix.startswith(prefix)):
+                    raise ValueError("ZIP 必须包含单一 Skill 根目录和 SKILL.md")
+        for item, clean_name in file_entries:
+            rel_path = normalize_package_path(clean_name.removeprefix(prefix))
             if rel_path in result or item.file_size > MAX_RESOURCE_BYTES:
                 raise ValueError("ZIP 包含重复路径或超大文件")
             with archive.open(item, "r") as stream:

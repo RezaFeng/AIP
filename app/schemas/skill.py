@@ -69,6 +69,18 @@ class SkillOut(BaseModel):
     updated_at: UtcDatetime | None = Field(default=None, description="更新时间（UTC）", examples=["2026-12-10T10:00:00Z"])
 
 
+class SkillImportFailureOut(BaseModel):
+    filename: str = Field(description="上传的原始文件名", examples=["broken.zip"])
+    status: int = Field(ge=400, le=599, description="对应 HTTP 错误状态码", examples=[409])
+    code: str = Field(description="机器可读错误码", examples=["CONFLICT"])
+    detail: str = Field(description="具体失败原因", examples=["已存在同名 Skill，如需更新请上传新版本"])
+
+
+class SkillBatchImportOut(BaseModel):
+    items: list[SkillOut] = Field(default_factory=list, description="本次成功导入并发布 v1 的 Skill 列表", examples=[[]])
+    failed: list[SkillImportFailureOut] = Field(default_factory=list, description="导入失败的文件及原因明细", examples=[[]])
+
+
 class SkillPageOut(BaseModel):
     items: list[SkillOut] = Field(description="当前页 Skill 列表", examples=[[]])
     total: int = Field(ge=0, description="符合条件的 Skill 总数", examples=[5])

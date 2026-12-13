@@ -3,7 +3,7 @@
 """Skill 不可变包仓库服务：导入发布、O(1) 版本回滚与导出、进程内单飞缓存与资源配额回收。"""
 
 import asyncio
-from collections.abc import Collection, Sequence
+from collections.abc import AsyncIterable, Collection, Sequence
 import hashlib
 from pathlib import Path, PurePosixPath
 import re
@@ -32,6 +32,7 @@ from app.services.artifacts.store import (
 )
 from app.services.auth.identity import audit
 from app.services.skills.package import (
+    MAX_IMPORT_FILES,
     MAX_PACKAGE_BYTES,
     ParsedSkillPackage,
     has_cached_package,
@@ -383,6 +384,54 @@ async def import_skill_zip(
     await db.refresh(skill)
     await db.refresh(version)
     return skill, version, parsed.warnings
+
+
+async def import_skill_zip_batch(
+    db: AsyncSession,
+    owner_id: int,
+    file_count: int,
+    payload_iter: AsyncIterable[tuple[str, bytes]],
+    *,
+    category: str | None = None,
+    visibility: Visibility = Visibility.PRIVATE,
+    enabled: bool = True,
+    artifact_settings: ArtifactStorageSettings | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """逐包独立原子导入多个 Skill ZIP（允许部分成功，失败项独立回滚并记录原因）。"""
+    if file_count < 1 or file_count > MAX_IMPORT_FILES:
+        raise CustomException(
+            status_code=400,
+            custom_code=10006,
+            detail=f"单次须上传 1 至 {MAX_IMPORT_FILES} 个 Skill ZIP 文件",
+        )
+    items: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    idx = 0
+    async for filename, raw_zip in payload_iter:
+        idx += 1
+        clean_name = (filename or "").strip() or f"skill-{idx}.zip"
+        try:
+            skill, version, warnings = await import_skill_zip(
+                db,
+                owner_id,
+                raw_zip,
+                category=category,
+                visibility=visibility,
+                enabled=enabled,
+                artifact_settings=artifact_settings,
+            )
+            items.append(serialize_skill_output(skill, version, readonly=False, warnings=warnings))
+        except CustomException as exc:
+            await db.rollback()
+            failed.append(
+                {
+                    "filename": clean_name,
+                    "status": exc.status_code,
+                    "code": exc.error_code,
+                    "detail": str(exc.detail),
+                }
+            )
+    return {"items": items, "failed": failed}
 
 
 async def publish_skill_version(

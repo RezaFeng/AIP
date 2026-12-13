@@ -15,19 +15,89 @@ from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxS
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.models.skill import RunSkill
+from app.services.skills.package import MAX_IMPORT_FILES, unpack_package_zip
 from app.services.skills.tool_source import SkillToolSource, _MountedSkillPackagesBackend
 from app.services.tools.registry import ToolSourceContext
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
 
 
-def _make_skill_zip(name: str, description: str, *, extra_files: dict[str, bytes] | None = None) -> bytes:
+def _make_skill_zip(
+    name: str,
+    description: str,
+    *,
+    extra_files: dict[str, bytes] | None = None,
+    prefix: str | None = None,
+) -> bytes:
     buf = io.BytesIO()
     skill_md = f"---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n\n{description}\n"
+    root = f"{name}/" if prefix is None else prefix
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(f"{name}/SKILL.md", skill_md.encode("utf-8"))
+        zf.writestr(f"{root}SKILL.md", skill_md.encode("utf-8"))
         for rel, data in (extra_files or {}).items():
-            zf.writestr(f"{name}/{rel}", data)
+            zf.writestr(f"{root}{rel}", data)
     return buf.getvalue()
+
+
+def test_unpack_package_zip_nested_wrappers_and_os_metadata() -> None:
+    """验证有界单链目录剥离（最多 5 层）与系统杂项过滤，同时守住路径穿越与隐藏文件安全边界。"""
+    # 2 层包裹（外层文件夹 + Skill 目录）与 5 层包裹均可自动剥离
+    nested_2 = _make_skill_zip("nested-two", "两层目录", extra_files={"references/guide.md": b"# G"}, prefix="outer/nested-two/")
+    files_2 = unpack_package_zip(nested_2)
+    assert set(files_2) == {"SKILL.md", "references/guide.md"}
+
+    nested_5 = _make_skill_zip("nested-five", "五层目录", prefix="a/b/c/d/nested-five/")
+    assert set(unpack_package_zip(nested_5)) == {"SKILL.md"}
+
+    # 超过 5 层嵌套拒绝
+    nested_6 = _make_skill_zip("nested-six", "六层目录", prefix="a/b/c/d/e/nested-six/")
+    with pytest.raises(ValueError, match="嵌套超过 5 层"):
+        unpack_package_zip(nested_6)
+
+    # 包裹层存在散落文件却无 SKILL.md -> 拒绝，不静默丢弃
+    stray_buf = io.BytesIO()
+    with zipfile.ZipFile(stray_buf, "w") as zf:
+        zf.writestr("outer/README.md", b"readme")
+        zf.writestr("outer/my-skill/SKILL.md", b"---\nname: my-skill\ndescription: d\n---\n")
+    with pytest.raises(ValueError, match="根目录缺少 SKILL.md"):
+        unpack_package_zip(stray_buf.getvalue())
+
+    # 包裹层下存在多个并列子目录 -> 拒绝
+    multi_buf = io.BytesIO()
+    with zipfile.ZipFile(multi_buf, "w") as zf:
+        zf.writestr("outer/skill-a/SKILL.md", b"---\nname: skill-a\ndescription: a\n---\n")
+        zf.writestr("outer/skill-b/SKILL.md", b"---\nname: skill-b\ndescription: b\n---\n")
+    with pytest.raises(ValueError, match="单一 Skill 根目录"):
+        unpack_package_zip(multi_buf.getvalue())
+
+    # 包裹层下存在游离并列空目录 -> 拒绝
+    empty_sibling_buf = io.BytesIO()
+    with zipfile.ZipFile(empty_sibling_buf, "w") as zf:
+        zf.writestr("outer/other-empty/", b"")
+        zf.writestr("outer/my-skill/SKILL.md", b"---\nname: my-skill\ndescription: d\n---\n")
+    with pytest.raises(ValueError, match="单一 Skill 根目录"):
+        unpack_package_zip(empty_sibling_buf.getvalue())
+
+    # 自动过滤 __MACOSX / .DS_Store / ._* / Thumbs.db / desktop.ini
+    macos_buf = io.BytesIO()
+    with zipfile.ZipFile(macos_buf, "w") as zf:
+        zf.writestr("__MACOSX/outer/._my-skill", b"junk")
+        zf.writestr("outer/.DS_Store", b"junk")
+        zf.writestr("outer/my-skill/._SKILL.md", b"junk")
+        zf.writestr("outer/my-skill/Thumbs.db", b"junk")
+        zf.writestr("outer/my-skill/desktop.ini", b"junk")
+        zf.writestr("outer/my-skill/SKILL.md", b"---\nname: my-skill\ndescription: ok\n---\n")
+        zf.writestr("outer/my-skill/references/a.md", b"# ref")
+    unpacked_macos = unpack_package_zip(macos_buf.getvalue())
+    assert set(unpacked_macos) == {"SKILL.md", "references/a.md"}
+
+    # 借系统杂项名伪装的路径穿越以及普通隐藏文件/目录仍严格拦截
+    for bad_path in ("../.DS_Store", "my-skill/.env", "my-skill/.git/config", "my-skill/.hidden/"):
+        bad_buf = io.BytesIO()
+        with zipfile.ZipFile(bad_buf, "w") as zf:
+            zf.writestr("my-skill/SKILL.md", b"---\nname: my-skill\ndescription: ok\n---\n")
+            zf.writestr(bad_path, b"bad")
+        with pytest.raises(ValueError, match="相对路径"):
+            unpack_package_zip(bad_buf.getvalue())
 
 
 @pytest.mark.anyio
@@ -49,26 +119,34 @@ async def test_skill_import_versions_rollback_export_visibility_and_delete(tmp_p
         tpl = await client.get("/api/v2/skills/template", headers=h1)
         assert tpl.status_code == 200 and tpl.headers["content-type"] == "application/zip"
 
-        # 拒绝路径穿越 ZIP
+        # 拒绝路径穿越 ZIP（整批均失败返回 200 及 failed 明细）
         bad_buf = io.BytesIO()
         with zipfile.ZipFile(bad_buf, "w") as zf:
             zf.writestr("../escape.txt", b"bad")
-        bad = await client.post("/api/v2/skills", headers=h1, files={"file": ("bad.zip", bad_buf.getvalue(), "application/zip")})
-        assert bad.status_code == 400
+        bad = await client.post("/api/v2/skills", headers=h1, files=[("files", ("bad.zip", bad_buf.getvalue(), "application/zip"))])
+        assert bad.status_code == 200
+        bad_body = bad.json()
+        assert bad_body["items"] == []
+        assert len(bad_body["failed"]) == 1
+        assert bad_body["failed"][0]["filename"] == "bad.zip"
+        assert bad_body["failed"][0]["status"] == 400
 
         # 导入 v1
         z1 = _make_skill_zip("contract-check", "合同条款核查 v1", extra_files={"references/guide.md": b"# Guide v1"})
         imp = await client.post(
             "/api/v2/skills",
             headers=h1,
-            files={"file": ("contract-check.zip", z1, "application/zip")},
+            files=[("files", ("contract-check.zip", z1, "application/zip"))],
             data={"category": "法务", "visibility": "private", "enabled": "true"},
         )
         assert imp.status_code == 201, imp.text
-        skill = imp.json()
+        imp_body = imp.json()
+        assert imp_body["failed"] == []
+        assert len(imp_body["items"]) == 1
+        skill = imp_body["items"][0]
         sid = skill["id"]
         assert skill["current_version"] == 1
-        assert imp.headers["etag"] == '"v1"'
+        assert skill["version"] == 1
 
         # 私有 Skill 对其他用户不可见
         assert (await client.get(f"/api/v2/skills/{sid}", headers=h2)).status_code == 404
@@ -163,10 +241,10 @@ async def test_mounted_skill_packages_backend_readonly_and_native_skills_source(
         imp = await env.client.post(
             "/api/v2/skills",
             headers=env.auth("sk-run"),
-            files={"file": ("audit-skill.zip", z, "application/zip")},
+            files=[("files", ("audit-skill.zip", z, "application/zip"))],
         )
         assert imp.status_code == 201
-        skill_id = imp.json()["id"]
+        skill_id = imp.json()["items"][0]["id"]
 
         async with env.sessions.begin() as db:
             seed_model(db, model_id=1, provider_id=1, verified_capabilities=("text", "tools"))
@@ -211,3 +289,83 @@ async def test_mounted_skill_packages_backend_readonly_and_native_skills_source(
 
             specs = await source.specs(db, loaded_run, context=no_sandbox_ctx)
             assert {s.name for s in specs} == {"load_capability", "read_skill_file"}
+
+
+@pytest.mark.anyio
+async def test_skill_batch_import_nested_and_partial_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证多文件批量导入支持嵌套目录包、逐包独立入库（部分成功）、全败 200 明细及单批数量上限拦截。"""
+    async with v2_test_env(
+        tmp_path,
+        db_name="skills-batch.db",
+        users=(TestUserSpec(id=1, username="sk-batch", role=UserRole.USER),),
+        monkeypatch=monkeypatch,
+        sandbox_storage=True,
+    ) as env:
+        client = env.client
+        headers = env.auth("sk-batch")
+
+        # 1. 一次上传两个合法包（含二层嵌套文件夹 ZIP） -> 201 全部成功
+        z_alpha = _make_skill_zip("alpha-skill", "Alpha 技能", prefix="wrapper/alpha-skill/")
+        z_beta = _make_skill_zip("beta-skill", "Beta 技能")
+        resp_ok = await client.post(
+            "/api/v2/skills",
+            headers=headers,
+            files=[
+                ("files", ("alpha.zip", z_alpha, "application/zip")),
+                ("files", ("beta.zip", z_beta, "application/zip")),
+            ],
+            data={"category": "通用", "visibility": "private", "enabled": "true"},
+        )
+        assert resp_ok.status_code == 201, resp_ok.text
+        ok_body = resp_ok.json()
+        assert [item["name"] for item in ok_body["items"]] == ["alpha-skill", "beta-skill"]
+        assert ok_body["failed"] == []
+
+        # 2. 部分成功：1 个新合法包 + 1 个同批重名包 + 1 个库内已有重名包 + 1 个缺 SKILL.md 坏包 -> 201
+        z_gamma = _make_skill_zip("gamma-skill", "Gamma 技能", prefix="outer/inner/gamma-skill/")
+        broken_buf = io.BytesIO()
+        with zipfile.ZipFile(broken_buf, "w") as zf:
+            zf.writestr("broken/README.md", b"no skill md")
+        resp_partial = await client.post(
+            "/api/v2/skills",
+            headers=headers,
+            files=[
+                ("files", ("gamma-1.zip", z_gamma, "application/zip")),
+                ("files", ("gamma-dup.zip", z_gamma, "application/zip")),
+                ("files", ("alpha-existing.zip", z_alpha, "application/zip")),
+                ("files", ("broken.zip", broken_buf.getvalue(), "application/zip")),
+            ],
+        )
+        assert resp_partial.status_code == 201, resp_partial.text
+        partial = resp_partial.json()
+        assert [item["name"] for item in partial["items"]] == ["gamma-skill"]
+        failed_map = {row["filename"]: row for row in partial["failed"]}
+        assert set(failed_map) == {"gamma-dup.zip", "alpha-existing.zip", "broken.zip"}
+        assert failed_map["gamma-dup.zip"]["status"] == 409
+        assert failed_map["gamma-dup.zip"]["code"] == "CONFLICT"
+        assert failed_map["alpha-existing.zip"]["status"] == 409
+        assert failed_map["broken.zip"]["status"] == 400
+        assert failed_map["broken.zip"]["code"] == "BAD_REQUEST"
+
+        # 确认成功项独立提交且可正常读取
+        gamma_id = partial["items"][0]["id"]
+        assert (await client.get(f"/api/v2/skills/{gamma_id}", headers=headers)).status_code == 200
+
+        # 3. 整批全部失败 -> 返回 200 + 完整 failed 明细
+        resp_all_fail = await client.post(
+            "/api/v2/skills",
+            headers=headers,
+            files=[
+                ("files", ("alpha-again.zip", z_alpha, "application/zip")),
+                ("files", ("broken-again.zip", broken_buf.getvalue(), "application/zip")),
+            ],
+        )
+        assert resp_all_fail.status_code == 200, resp_all_fail.text
+        all_fail = resp_all_fail.json()
+        assert all_fail["items"] == []
+        assert len(all_fail["failed"]) == 2
+
+        # 4. 超出单批文件数上限（MAX_IMPORT_FILES + 1） -> 400
+        too_many = [("files", (f"s-{i}.zip", z_alpha, "application/zip")) for i in range(MAX_IMPORT_FILES + 1)]
+        resp_limit = await client.post("/api/v2/skills", headers=headers, files=too_many)
+        assert resp_limit.status_code == 400
