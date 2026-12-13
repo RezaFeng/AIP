@@ -74,7 +74,12 @@ export const router = createBrowserRouter([
             .ModelManagementPage,
         }),
       },
-      { path: 'users', element: <PendingPage title="用户管理" /> },
+      {
+        path: 'users',
+        lazy: async () => ({
+          Component: (await import('@/features/user-admin/UserManagementPage')).UserManagementPage,
+        }),
+      },
     ],
   },
   { path: '*', element: <Navigate to="/" replace /> },
