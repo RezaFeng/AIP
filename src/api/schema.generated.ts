@@ -5318,8 +5318,8 @@ export interface components {
             transport: components["schemas"]["McpTransport"];
             /**
              * Url
-             * @description 远端 MCP 服务地址
-             * @example https://mcp.example.com/mcp
+             * @description 远端 MCP 服务地址（支持不带 /mcp 的服务基地址或完整端点地址）
+             * @example https://mcp.example.com
              */
             url: string;
             /**
@@ -5402,12 +5402,6 @@ export interface components {
              * @example none
              */
             user_binding_mode: components["schemas"]["McpUserBindingMode"];
-            /**
-             * Binding Url
-             * @description 远端个人绑定委托基地址（pairing_code 或 oauth_redirect 模式下必填）
-             * @example null
-             */
-            binding_url?: string | null;
         };
         /** McpConnectionOut */
         McpConnectionOut: {
@@ -5542,12 +5536,6 @@ export interface components {
              * @example none
              */
             user_binding_mode: string;
-            /**
-             * Binding Url
-             * @description 远端绑定委托基地址（仅所有者可见）
-             * @example null
-             */
-            binding_url?: string | null;
             /**
              * Has User Credentials
              * @description 当前用户是否已配置个人凭据（user_secret 模式）
@@ -5776,8 +5764,8 @@ export interface components {
             name?: string | null;
             /**
              * Url
-             * @description 远端 MCP 服务地址
-             * @example https://mcp.example.com/mcp
+             * @description 远端 MCP 服务地址（支持不带 /mcp 的服务基地址或完整端点地址）
+             * @example https://mcp.example.com
              */
             url?: string | null;
             /**
@@ -5852,12 +5840,6 @@ export interface components {
              * @example none
              */
             user_binding_mode?: components["schemas"]["McpUserBindingMode"] | null;
-            /**
-             * Binding Url
-             * @description 远端个人绑定委托基地址；省略保留，传 null 清空
-             * @example null
-             */
-            binding_url?: string | null;
         };
         /**
          * McpSelectionMode
@@ -6519,6 +6501,14 @@ export interface components {
                 [key: string]: unknown;
             };
             /**
+             * Supports Reasoning Effort
+             * @description 推理模型是否支持 low/medium/high 三档思考强度调节
+             * @default false
+             * @example true
+             * @example false
+             */
+            supports_reasoning_effort: boolean;
+            /**
              * Default Slots
              * @description 该模型当前绑定的平台默认槽位列表
              * @example [
@@ -6698,10 +6688,10 @@ export interface components {
         };
         /**
          * ModelThinkingMode
-         * @description 单次模型调用的思考偏好，默认遵循上游或方言预设。
+         * @description 单次模型调用的思考偏好与推理强度档位，默认 auto 遵循上游或方言预设。
          * @enum {string}
          */
-        ModelThinkingMode: "auto" | "enabled" | "disabled";
+        ModelThinkingMode: "auto" | "enabled" | "disabled" | "low" | "medium" | "high";
         /** ModelUpdateIn */
         ModelUpdateIn: {
             /**
@@ -8644,6 +8634,16 @@ export interface components {
              */
             context_artifact_ids?: string[];
             /**
+             * @description 本轮思考模式与强度覆盖；省略时跟随智能体默认配置（默认 auto）
+             * @example auto
+             * @example disabled
+             * @example low
+             * @example medium
+             * @example high
+             * @example null
+             */
+            thinking_mode?: components["schemas"]["ModelThinkingMode"] | null;
+            /**
              * Skill Ids
              * @description 本轮临时挂载的 Skill ID 列表
              * @example []
@@ -8735,6 +8735,12 @@ export interface components {
              */
             failed?: components["schemas"]["SkillImportFailureOut"][];
         };
+        /**
+         * SkillFileKind
+         * @description Skill 文件包中用于界面和能力分类的资源类别。
+         * @enum {string}
+         */
+        SkillFileKind: "instruction" | "reference" | "script" | "asset" | "text";
         /** SkillFileOut */
         SkillFileOut: {
             /**
@@ -8760,7 +8766,7 @@ export interface components {
              * @description 媒体类型
              * @example text/markdown
              */
-            media_type?: string | null;
+            media_type: string;
             /**
              * Is Text
              * @description 是否为文本文件
@@ -8769,11 +8775,10 @@ export interface components {
              */
             is_text: boolean;
             /**
-             * Kind
              * @description 文件分类
-             * @example doc
+             * @example instruction
              */
-            kind?: string | null;
+            kind: components["schemas"]["SkillFileKind"];
             /**
              * Lines
              * @description 文本行数
@@ -9665,6 +9670,16 @@ export interface components {
              * @example false
              */
             require_mcp_approval: boolean;
+            /**
+             * @description 本轮思考模式与强度覆盖；省略时跟随智能体默认配置（默认 auto）
+             * @example auto
+             * @example disabled
+             * @example low
+             * @example medium
+             * @example high
+             * @example null
+             */
+            thinking_mode?: components["schemas"]["ModelThinkingMode"] | null;
         };
         /** SpaceMessageCreateOut */
         SpaceMessageCreateOut: {
@@ -10359,6 +10374,16 @@ export interface components {
              * @example []
              */
             context_artifact_ids?: string[];
+            /**
+             * @description 本轮思考模式与强度覆盖；省略时跟随智能体默认配置（默认 auto）
+             * @example auto
+             * @example disabled
+             * @example low
+             * @example medium
+             * @example high
+             * @example null
+             */
+            thinking_mode?: components["schemas"]["ModelThinkingMode"] | null;
         };
         /** SubagentRunSummaryOut */
         SubagentRunSummaryOut: {

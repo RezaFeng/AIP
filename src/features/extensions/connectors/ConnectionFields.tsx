@@ -82,7 +82,6 @@ export function buildConnectionSchema(connection?: McpConnection, isAdmin = fals
       visibility: z.enum(['private', 'public']),
       propagateUserIdentity: z.boolean(),
       userBindingMode: z.enum(['none', 'pairing_code', 'oauth_redirect', 'user_secret']),
-      bindingUrl: z.string().optional(),
       shareCredentials: z.boolean(),
       enabled: z.boolean().optional(),
     })
@@ -91,6 +90,11 @@ export function buildConnectionSchema(connection?: McpConnection, isAdmin = fals
       if (urlErr) {
         ctx.addIssue({ code: 'custom', path: ['url'], message: urlErr });
       }
+
+      const effectivePropagate =
+        isAdmin &&
+        (isRemoteBindingMode(values.userBindingMode) ||
+          (values.userBindingMode !== 'user_secret' && values.propagateUserIdentity));
 
       if (isAdmin) {
         if (values.userBindingMode === 'user_secret' && values.propagateUserIdentity) {
@@ -101,21 +105,7 @@ export function buildConnectionSchema(connection?: McpConnection, isAdmin = fals
           });
         }
 
-        if (isRemoteBindingMode(values.userBindingMode)) {
-          if (!values.propagateUserIdentity) {
-            ctx.addIssue({
-              code: 'custom',
-              path: ['propagateUserIdentity'],
-              message: '配对码或 OAuth 授权模式须开启调用者身份透传',
-            });
-          }
-          const bindingErr = validateEndpointUrl(values.bindingUrl ?? '', '绑定地址');
-          if (bindingErr) {
-            ctx.addIssue({ code: 'custom', path: ['bindingUrl'], message: bindingErr });
-          }
-        }
-
-        if (values.propagateUserIdentity && values.auth === 'none') {
+        if (effectivePropagate && values.auth === 'none') {
           ctx.addIssue({
             code: 'custom',
             path: ['auth'],
@@ -125,7 +115,10 @@ export function buildConnectionSchema(connection?: McpConnection, isAdmin = fals
 
         if (
           values.visibility === 'public' &&
-          !isPerUserMode(values) &&
+          !isPerUserMode({
+            propagateUserIdentity: effectivePropagate,
+            userBindingMode: values.userBindingMode,
+          }) &&
           hasStaticCredentials(values, connection) &&
           !values.shareCredentials
         ) {
@@ -149,12 +142,7 @@ export function buildConnectionSchema(connection?: McpConnection, isAdmin = fals
 
       const trimmedSecret = values.secret?.trim() ?? '';
       if (
-        needsSecret(
-          values.auth,
-          connection,
-          values.userBindingMode,
-          isAdmin && values.propagateUserIdentity,
-        ) &&
+        needsSecret(values.auth, connection, values.userBindingMode, effectivePropagate) &&
         !trimmedSecret
       ) {
         ctx.addIssue({ code: 'custom', path: ['secret'], message: '请输入密钥' });
@@ -220,18 +208,17 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
   const propagateUserIdentity = useWatch({ control, name: 'propagateUserIdentity' });
   const userBindingMode = useWatch({ control, name: 'userBindingMode' });
 
+  const effectivePropagate =
+    isAdmin &&
+    (isRemoteBindingMode(userBindingMode) ||
+      (userBindingMode !== 'user_secret' && propagateUserIdentity));
   const perUser = isPerUserMode({
-    propagateUserIdentity: isAdmin && propagateUserIdentity,
+    propagateUserIdentity: effectivePropagate,
     userBindingMode,
   });
   const hasCreds = hasStaticCredentials({ auth, secret, headers }, connection);
   const showShareCredentials = isAdmin && visibility === 'public' && !perUser && hasCreds;
-  const secretRequired = needsSecret(
-    auth,
-    connection,
-    userBindingMode,
-    isAdmin && propagateUserIdentity,
-  );
+  const secretRequired = needsSecret(auth, connection, userBindingMode, effectivePropagate);
   const bindingOptions = isAdmin ? adminBindingOptions : userBindingOptions;
   const propagateLocked = isRemoteBindingMode(userBindingMode) || userBindingMode === 'user_secret';
 
@@ -270,7 +257,7 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
 
   const handleBindingModeChange = (next: McpUserBindingMode) => {
     setValue('userBindingMode', next, { shouldDirty: true });
-    clearErrors(['userBindingMode', 'propagateUserIdentity', 'bindingUrl', 'auth', 'secret']);
+    clearErrors(['userBindingMode', 'propagateUserIdentity', 'auth', 'secret']);
     if (isRemoteBindingMode(next)) {
       setValue('propagateUserIdentity', true, { shouldDirty: true });
       setValue('shareCredentials', false, { shouldDirty: true });
@@ -309,7 +296,11 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
       </div>
 
       <div className="flex flex-col gap-2">
-        <Label htmlFor="conn-url">服务地址</Label>
+        <FieldHint
+          htmlFor="conn-url"
+          label="服务地址"
+          hint="支持填写服务基地址（如 https://example.com 或 http://10.0.0.12:8080）或完整端点地址；配对码与 OAuth 授权模式将按服务基地址自动派生绑定接口。"
+        />
         <Input
           id="conn-url"
           type="url"
@@ -317,7 +308,7 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
           autoCapitalize="none"
           spellCheck={false}
           disabled={disabled}
-          placeholder="https://example.com/service"
+          placeholder="https://example.com"
           aria-invalid={Boolean(errors.url)}
           {...register('url')}
         />
@@ -452,20 +443,14 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
             label="调用者身份透传"
             hint="向远端服务注入平台签名的调用者身份请求头，须配置主密钥且不可与个人密钥模式同时开启；配对码与 OAuth 授权模式自动开启。"
           />
-          <Controller
-            control={control}
-            name="propagateUserIdentity"
-            render={({ field }) => (
-              <div>
-                <Switch
-                  id="conn-propagate-identity"
-                  disabled={disabled || propagateLocked}
-                  checked={field.value}
-                  onCheckedChange={handlePropagateChange}
-                />
-              </div>
-            )}
-          />
+          <div>
+            <Switch
+              id="conn-propagate-identity"
+              disabled={disabled || propagateLocked}
+              checked={effectivePropagate}
+              onCheckedChange={handlePropagateChange}
+            />
+          </div>
           {errors.propagateUserIdentity && (
             <p className="text-xs text-destructive">{errors.propagateUserIdentity.message}</p>
           )}
@@ -513,30 +498,6 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
           <p className="text-xs text-destructive">{errors.userBindingMode.message}</p>
         )}
       </div>
-
-      {isAdmin && isRemoteBindingMode(userBindingMode) && (
-        <div className="flex flex-col gap-2">
-          <FieldHint
-            htmlFor="conn-binding-url"
-            label="绑定地址"
-            hint="远端个人绑定委托基地址，平台将向该地址查询绑定状态、生成配对码或发起 OAuth 授权。"
-          />
-          <Input
-            id="conn-binding-url"
-            type="url"
-            autoCorrect="off"
-            autoCapitalize="none"
-            spellCheck={false}
-            disabled={disabled}
-            placeholder="https://example.com/binding"
-            aria-invalid={Boolean(errors.bindingUrl)}
-            {...register('bindingUrl')}
-          />
-          {errors.bindingUrl && (
-            <p className="text-xs text-destructive">{errors.bindingUrl.message}</p>
-          )}
-        </div>
-      )}
 
       <div className="flex flex-col gap-2">
         <FieldHint

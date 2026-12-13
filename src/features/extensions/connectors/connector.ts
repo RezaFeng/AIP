@@ -56,7 +56,6 @@ export interface ConnectionValues {
   visibility: Visibility;
   propagateUserIdentity: boolean;
   userBindingMode: McpUserBindingMode;
-  bindingUrl?: string;
   shareCredentials: boolean;
   /** 只在编辑时显示，添加的连接器默认启用。 */
   enabled?: boolean;
@@ -77,7 +76,7 @@ export function bindingModeOf(
   return 'none';
 }
 
-/** 是否为远端委托个人绑定模式（需开启身份透传并配置绑定地址）。 */
+/** 是否为远端委托个人绑定模式（后端自动隐含开启身份透传，并按服务基地址派生绑定接口）。 */
 export const isRemoteBindingMode = (mode: McpUserBindingMode) =>
   mode === 'pairing_code' || mode === 'oauth_redirect';
 
@@ -126,7 +125,6 @@ export const connectionValuesOf = (connection?: McpConnection): ConnectionValues
         visibility: visibilityOf(connection),
         propagateUserIdentity: Boolean(connection.propagate_user_identity),
         userBindingMode: bindingModeOf(connection),
-        bindingUrl: connection.binding_url ?? '',
         shareCredentials: Boolean(connection.share_credentials),
         enabled: connection.enabled,
       }
@@ -142,7 +140,6 @@ export const connectionValuesOf = (connection?: McpConnection): ConnectionValues
         visibility: 'private',
         propagateUserIdentity: false,
         userBindingMode: 'none',
-        bindingUrl: '',
         shareCredentials: false,
       };
 
@@ -166,7 +163,7 @@ export function needsSecret(
   return true;
 }
 
-/** 校验 HTTP/HTTPS 服务地址或绑定地址（与后端 _validate_mcp_url 规则一致）。 */
+/** 校验 HTTP/HTTPS 服务地址（支持不带路径的基地址或完整端点地址，与后端 _validate_mcp_url 规则一致）。 */
 export function validateEndpointUrl(value: string, label = '地址') {
   const raw = value.trim();
   if (!raw) return `请输入${label}`;
@@ -278,8 +275,6 @@ export function connectionCreateInput(
       ? isRemoteBindingMode(userBindingMode) || values.propagateUserIdentity
       : false;
   const perUser = propagateUserIdentity || userBindingMode !== 'none';
-  const bindingUrl =
-    isAdmin && isRemoteBindingMode(userBindingMode) ? values.bindingUrl?.trim() || null : null;
   const shareCredentials = perUser
     ? false
     : visibility === 'public' && hasStaticCredentials(values)
@@ -303,7 +298,6 @@ export function connectionCreateInput(
     visibility,
     propagate_user_identity: propagateUserIdentity,
     user_binding_mode: userBindingMode,
-    binding_url: bindingUrl,
   };
 }
 
@@ -326,9 +320,6 @@ export function connectionUpdateInput(
       : isRemoteBindingMode(userBindingMode) || values.propagateUserIdentity
     : Boolean(connection.propagate_user_identity);
   const perUser = propagateUserIdentity || userBindingMode !== 'none';
-  const bindingUrl = isRemoteBindingMode(userBindingMode)
-    ? values.bindingUrl?.trim() || null
-    : null;
   const shareCredentials = perUser
     ? false
     : isAdmin && visibility === 'public'
@@ -355,7 +346,6 @@ export function connectionUpdateInput(
       ? {
           visibility,
           propagate_user_identity: propagateUserIdentity,
-          binding_url: bindingUrl,
         }
       : {}),
   };
@@ -383,8 +373,7 @@ export function connectionChanged(
     input.user_binding_mode !== bindingModeOf(connection) ||
     (isAdmin &&
       (input.visibility !== visibilityOf(connection) ||
-        input.propagate_user_identity !== Boolean(connection.propagate_user_identity) ||
-        (input.binding_url ?? null) !== (connection.binding_url ?? null)))
+        input.propagate_user_identity !== Boolean(connection.propagate_user_identity)))
   );
 }
 
