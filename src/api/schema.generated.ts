@@ -1448,6 +1448,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/spaces/{space_id}/agents/{agent_id}/reset-thread": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 重置群内智能体常驻主线程并开启新话题 */
+        post: operations["reset_space_agent_thread_route_api_v2_spaces__space_id__agents__agent_id__reset_thread_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/spaces/{space_id}/messages": {
         parameters: {
             query?: never;
@@ -1524,7 +1541,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 查看协作空间任务总览（按关注优先级排序） */
+        /** 查看协作空间任务总览（按关注优先级排序，支持按 Agent 筛选） */
         get: operations["list_space_runs_route_api_v2_spaces__space_id__runs_get"];
         put?: never;
         post?: never;
@@ -8193,6 +8210,34 @@ export interface components {
              * @example null
              */
             credential_notice?: string | null;
+            /**
+             * Primary Thread Id
+             * @description 该智能体在当前空间的常驻公开主线程 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             * @example null
+             */
+            primary_thread_id?: string | null;
+        };
+        /** SpaceAgentThreadResetOut */
+        SpaceAgentThreadResetOut: {
+            /**
+             * Agent Id
+             * @description 已重置群内主线程的智能体 ID
+             * @example 1
+             */
+            agent_id: number;
+            /**
+             * New Thread Id
+             * @description 新开启的常驻公开主线程 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            new_thread_id: string;
+            /**
+             * Reset Seq
+             * @description 写入群时间线的重置系统消息序号
+             * @example 15
+             */
+            reset_seq: number;
         };
         /** SpaceAgentUpdateIn */
         SpaceAgentUpdateIn: {
@@ -8991,6 +9036,13 @@ export interface components {
              * @example null
              */
             failure_code?: string | null;
+            /**
+             * Failure Message
+             * @description 可安全展示的中文失败原因说明
+             * @example 模型请求失败，请稍后重试或切换模型
+             * @example null
+             */
+            failure_message?: string | null;
             /**
              * @description 当前挂起中断类型
              * @example null
@@ -13645,6 +13697,45 @@ export interface operations {
             };
         };
     };
+    reset_space_agent_thread_route_api_v2_spaces__space_id__agents__agent_id__reset_thread_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+                agent_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpaceAgentThreadResetOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_space_messages_route_api_v2_spaces__space_id__messages_get: {
         parameters: {
             query?: {
@@ -13862,6 +13953,8 @@ export interface operations {
             query?: {
                 /** @description 是否仅返回未结束的活跃任务 */
                 active_only?: boolean;
+                /** @description 按执行智能体筛选该员工在群内的历史与排队任务 */
+                agent_id?: number | null;
                 /** @description 返回最大任务数 */
                 limit?: number;
             };

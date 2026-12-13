@@ -1,5 +1,5 @@
 import { ComposerPrimitive, useAui, useAuiState } from '@assistant-ui/react';
-import { BookOpen, Bot, User } from 'lucide-react';
+import { BookOpen, Bot, Check, User } from 'lucide-react';
 import {
   useCallback,
   useEffect,
@@ -13,9 +13,11 @@ import {
 import { toast } from 'sonner';
 import type { Agent } from '@/api/agents';
 import type { SkillSummary } from '@/api/extensions';
+import { FileTypeIcon } from '@/components/fileType';
+import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 
-type TriggerKind = 'agent' | 'skill';
+type TriggerKind = 'agent' | 'skill' | 'file';
 
 interface InlineTrigger {
   kind: TriggerKind;
@@ -27,11 +29,16 @@ interface InlineTrigger {
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
- * 识别光标前的 `@`（AI员工）或 `/`（技能）联想片段：
+ * 识别光标前的 `@`（AI员工/同事）、`/`（技能）或 `#`（协作群文件）联想片段：
  * - `@` 支持行首、空白或中文字符后直接输入（如 `请@调度`），排除邮箱（`a@b.com`）。
  * - `/` 仅在行首或空白后触发，避免路径（`/api/v2`）误触。
+ * - `#` 仅在启用群文件时触发，排除 URL 锚点（`https://a#b`）。
  */
-function detectInlineTrigger(text: string, cursor: number): InlineTrigger | null {
+function detectInlineTrigger(
+  text: string,
+  cursor: number,
+  allowFiles: boolean,
+): InlineTrigger | null {
   const before = text.slice(0, cursor);
   const atMatch = /(?:^|[^a-zA-Z0-9._-])@([^\s@]*)$/.exec(before);
   if (atMatch) {
@@ -47,6 +54,16 @@ function detectInlineTrigger(text: string, cursor: number): InlineTrigger | null
     const start = cursor - query.length - 1;
     if (start >= 0 && text[start] === '/') {
       return { kind: 'skill', start, end: cursor, query };
+    }
+  }
+  if (allowFiles) {
+    const hashMatch = /(?:^|[^a-zA-Z0-9._:/-])#([^\s#]*)$/.exec(before);
+    if (hashMatch) {
+      const query = hashMatch[1] ?? '';
+      const start = cursor - query.length - 1;
+      if (start >= 0 && text[start] === '#') {
+        return { kind: 'file', start, end: cursor, query };
+      }
     }
   }
   return null;
@@ -72,8 +89,18 @@ export interface MentionMember {
   department?: string | null;
 }
 
+export interface MentionFile {
+  id: string;
+  filename: string;
+  versionNo: number;
+  sourceLabel: string;
+  description?: string;
+}
+
 const EMPTY_MEMBERS: MentionMember[] = [];
+const EMPTY_FILES: MentionFile[] = [];
 const EMPTY_IDS: number[] = [];
+const EMPTY_STRING_IDS: string[] = [];
 
 function buildTokenRegex(
   employees: Agent[],
@@ -141,13 +168,16 @@ interface Props {
   skills: SkillSummary[];
   selectedSkillIds: number[];
   onSkillIdsChange: (ids: number[]) => void;
+  spaceFiles?: MentionFile[];
+  selectedFileIds?: string[];
+  onToggleSpaceFile?: (fileId: string) => void;
   initialMentionId?: number;
 }
 
 /**
  * 对话输入框：
  * - 在输入框内以主题色内联高亮已选 `@AI员工`、`@同事` 与 `/技能`，不再堆叠外置胶囊栏；
- * - 键入 `@` 自动联想 AI员工（协作群同时联想同事）、键入 `/` 自动联想技能，支持键盘 `↑`/`↓`/`Enter`/`Tab`/`Esc`。
+ * - 键入 `@` 自动联想 AI员工（协作群同时联想同事）、键入 `#` 联想群文件、键入 `/` 自动联想技能，支持键盘 `↑`/`↓`/`Enter`/`Tab`/`Esc`。
  */
 export function ComposerMentionInput({
   autoFocus,
@@ -161,6 +191,9 @@ export function ComposerMentionInput({
   skills,
   selectedSkillIds,
   onSkillIdsChange,
+  spaceFiles = EMPTY_FILES,
+  selectedFileIds = EMPTY_STRING_IDS,
+  onToggleSpaceFile,
   initialMentionId,
 }: Props) {
   const aui = useAui();
@@ -267,6 +300,26 @@ export function ComposerMentionInput({
         })),
       ];
     }
+    if (trigger.kind === 'file') {
+      const list = query
+        ? spaceFiles.filter(
+            (f) =>
+              f.filename.toLowerCase().includes(query) ||
+              f.sourceLabel.toLowerCase().includes(query) ||
+              (f.description ?? '').toLowerCase().includes(query),
+          )
+        : spaceFiles;
+      return list.map((f) => ({
+        kind: 'file' as const,
+        id: f.id,
+        name: f.filename,
+        versionNo: f.versionNo,
+        sourceLabel: f.sourceLabel,
+        description: f.description,
+        token: '',
+        selected: selectedFileIds.includes(f.id),
+      }));
+    }
     const list = query
       ? skills.filter(
           (s) =>
@@ -288,20 +341,26 @@ export function ComposerMentionInput({
     mentionedAgentIds,
     mentionedUserIds,
     query,
+    selectedFileIds,
     selectedSkillIds,
     skills,
+    spaceFiles,
     trigger,
   ]);
 
   const safeIndex = options.length > 0 ? Math.min(activeIndex, options.length - 1) : 0;
   const open = trigger !== null;
+  const allowFiles = Boolean(onToggleSpaceFile);
 
-  const syncTrigger = useCallback((el: HTMLTextAreaElement) => {
-    const cursor = el.selectionStart ?? el.value.length;
-    const next = detectInlineTrigger(el.value, cursor);
-    setTrigger(next);
-    if (!next) setActiveIndex(0);
-  }, []);
+  const syncTrigger = useCallback(
+    (el: HTMLTextAreaElement) => {
+      const cursor = el.selectionStart ?? el.value.length;
+      const next = detectInlineTrigger(el.value, cursor, allowFiles);
+      setTrigger(next);
+      if (!next) setActiveIndex(0);
+    },
+    [allowFiles],
+  );
 
   const handleCursorEvent = useCallback(
     (event: SyntheticEvent<HTMLTextAreaElement>) => {
@@ -319,6 +378,23 @@ export function ComposerMentionInput({
   const selectOption = useCallback(
     (option: (typeof options)[number]) => {
       if (!trigger) return;
+      if (option.kind === 'file') {
+        const el = textareaRef.current;
+        const currentText = el?.value ?? aui.composer().getState().text;
+        const nextText = `${currentText.slice(0, trigger.start)}${currentText.slice(trigger.end)}`;
+        const nextCaret = trigger.start;
+        aui.composer().setText(nextText);
+        onToggleSpaceFile?.(option.id);
+        setTrigger(null);
+        setActiveIndex(0);
+        requestAnimationFrame(() => {
+          const target = textareaRef.current;
+          if (!target) return;
+          target.focus();
+          target.setSelectionRange(nextCaret, nextCaret);
+        });
+        return;
+      }
       if (
         option.kind === 'agent' &&
         !mentionedAgentIds.includes(option.id) &&
@@ -345,7 +421,7 @@ export function ComposerMentionInput({
         target.setSelectionRange(nextCaret, nextCaret);
       });
     },
-    [aui, mentionedAgentIds, trigger],
+    [aui, mentionedAgentIds, onToggleSpaceFile, trigger],
   );
 
   const handleKeyDown = useCallback(
@@ -383,7 +459,13 @@ export function ComposerMentionInput({
       {open && (
         <div
           role="listbox"
-          aria-label={trigger.kind === 'agent' ? '选择 AI员工' : '选择技能'}
+          aria-label={
+            trigger.kind === 'agent'
+              ? '选择 AI员工'
+              : trigger.kind === 'file'
+                ? '选择群文件'
+                : '选择技能'
+          }
           className="absolute inset-x-0 bottom-full z-30 mb-2 overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-md"
         >
           {options.length === 0 ? (
@@ -392,9 +474,13 @@ export function ComposerMentionInput({
                 ? employees.length === 0
                   ? '暂无已启用的 AI员工'
                   : '未找到匹配的 AI员工'
-                : skills.length === 0
-                  ? '暂无可用技能'
-                  : '未找到匹配的技能'}
+                : trigger.kind === 'file'
+                  ? spaceFiles.length === 0
+                    ? '暂无群文件'
+                    : '未找到匹配的群文件'
+                  : skills.length === 0
+                    ? '暂无可用技能'
+                    : '未找到匹配的技能'}
             </div>
           ) : (
             <ul className="max-h-60 overflow-y-auto p-1">
@@ -418,23 +504,52 @@ export function ComposerMentionInput({
                           : 'text-foreground hover:bg-accent/60',
                       )}
                     >
-                      <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-md bg-[var(--nw-primary-subtle)] text-primary">
+                      <span
+                        className={cn(
+                          'inline-flex size-7 shrink-0 items-center justify-center rounded-md',
+                          option.kind === 'file'
+                            ? 'bg-muted'
+                            : 'bg-[var(--nw-primary-subtle)] text-primary',
+                        )}
+                      >
                         {option.kind === 'agent' ? (
                           <Bot className="size-4" />
                         ) : option.kind === 'member' ? (
                           <User className="size-4" />
+                        ) : option.kind === 'file' ? (
+                          <FileTypeIcon name={option.name} size={16} />
                         ) : (
                           <BookOpen className="size-4" />
                         )}
                       </span>
                       <span className="flex min-w-0 flex-1 flex-col">
-                        <span className="truncate font-medium">{option.name}</span>
-                        {option.description && (
+                        <span className="flex items-center gap-1.5">
+                          <span className="min-w-0 truncate font-medium">{option.name}</span>
+                          {option.kind === 'file' && (
+                            <Badge
+                              variant="outline"
+                              className="h-4 shrink-0 bg-muted px-1.5 text-[10px] font-normal text-muted-foreground"
+                            >
+                              v{option.versionNo}
+                            </Badge>
+                          )}
+                        </span>
+                        {option.kind === 'file' ? (
                           <span className="truncate text-xs text-muted-foreground">
-                            {option.description}
+                            {option.sourceLabel}
+                            {option.description ? ` · ${option.description}` : ''}
                           </span>
+                        ) : (
+                          option.description && (
+                            <span className="truncate text-xs text-muted-foreground">
+                              {option.description}
+                            </span>
+                          )
                         )}
                       </span>
+                      {option.kind === 'file' && option.selected && (
+                        <Check className="size-4 shrink-0 text-primary" />
+                      )}
                     </button>
                   </li>
                 );

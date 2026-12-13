@@ -27,6 +27,7 @@ export type SpaceMemberAddInput = components['schemas']['SpaceMemberAddIn'];
 export type SpaceAgent = components['schemas']['SpaceAgentOut'];
 export type SpaceAgentAttachInput = components['schemas']['SpaceAgentAttachIn'];
 export type SpaceAgentUpdateInput = components['schemas']['SpaceAgentUpdateIn'];
+export type SpaceAgentThreadReset = components['schemas']['SpaceAgentThreadResetOut'];
 export type SpaceMention = components['schemas']['SpaceMentionItemOut'];
 export type SpaceMessage = components['schemas']['SpaceMessageOut'];
 export type SpaceMessageCreateInput = components['schemas']['SpaceMessageCreateIn'];
@@ -55,6 +56,12 @@ export type SpaceStreamEventType =
   | 'file.updated'
   | 'automation.dispatch'
   | 'member.updated';
+
+export interface SpaceRunsParams {
+  activeOnly?: boolean;
+  agentId?: number;
+  limit?: number;
+}
 
 export interface SpaceStreamEvent {
   type: SpaceStreamEventType;
@@ -198,15 +205,18 @@ export const spaceApi = {
       ),
     ),
 
-  runs: (spaceId: string, activeOnly = false, signal?: AbortSignal) =>
-    readOrEmpty(
-      () =>
-        request<SpaceRunSummary[]>(
-          `${spacePath(spaceId)}/runs?active_only=${activeOnly}&limit=100`,
-          { signal },
-        ),
+  runs: (spaceId: string, params: SpaceRunsParams | boolean = {}, signal?: AbortSignal) => {
+    const opts: SpaceRunsParams = typeof params === 'boolean' ? { activeOnly: params } : params;
+    const query = new URLSearchParams({
+      active_only: String(opts.activeOnly ?? false),
+      limit: String(opts.limit ?? 100),
+    });
+    if (opts.agentId !== undefined) query.set('agent_id', String(opts.agentId));
+    return readOrEmpty(
+      () => request<SpaceRunSummary[]>(`${spacePath(spaceId)}/runs?${query}`, { signal }),
       [],
-    ),
+    );
+  },
 
   files: (spaceId: string, signal?: AbortSignal) =>
     readOrEmpty(() => request<SpaceFile[]>(`${spacePath(spaceId)}/files`, { signal }), []),
@@ -363,6 +373,13 @@ export const spaceApi = {
   removeAgent: (spaceId: string, agentId: number) =>
     writeOrNotify(() =>
       request<void>(`${spacePath(spaceId)}/agents/${agentId}/remove`, { method: 'POST' }),
+    ),
+
+  resetAgentThread: (spaceId: string, agentId: number) =>
+    writeOrNotify(() =>
+      request<SpaceAgentThreadReset>(`${spacePath(spaceId)}/agents/${agentId}/reset-thread`, {
+        method: 'POST',
+      }),
     ),
 
   async *observeEvents(

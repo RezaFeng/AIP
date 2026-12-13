@@ -4,11 +4,13 @@ import {
   ArrowLeft,
   ArrowUp,
   Bot,
+  FolderOpen,
   MessageSquarePlus,
   Paperclip,
   Square,
+  Upload,
 } from 'lucide-react';
-import { useEffect, useMemo, useState, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import { toast } from 'sonner';
 import {
   runApi,
@@ -17,15 +19,22 @@ import {
   type FileRef,
   type RunSteerResult,
 } from '@/api/chat';
-import type { SpaceMessage, SpaceRunSummary } from '@/api/spaces';
+import { spaceApi, type SpaceMessage, type SpaceRunSummary } from '@/api/spaces';
 import { EmptyState } from '@/components/EmptyState';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { ApprovalCard } from '../ApprovalCard';
+import { ACCEPT } from '../Composer';
 import { FileChips } from '../FileChip';
 import { failureDisplay } from '../labels';
 import { Markdown } from '../Markdown';
@@ -62,7 +71,9 @@ interface Props {
   runSummary?: SpaceRunSummary;
   triggerMessage?: SpaceMessage;
   replyMessage?: SpaceMessage;
+  embedded?: boolean;
   onBack: () => void;
+  onOpenFiles?: () => void;
 }
 
 function artifactToFileRef(item: Artifact): FileRef {
@@ -83,13 +94,17 @@ export function SpaceTaskTab({
   runSummary,
   triggerMessage,
   replyMessage,
+  embedded = false,
   onBack,
+  onOpenFiles,
 }: Props) {
   const queryClient = useQueryClient();
   const cache = useSpaceCache();
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [steerings, setSteerings] = useState<RunSteerResult[]>([]);
   const liveEntry = useSpaceLiveRuns((s) => s.entries[runId]);
 
@@ -233,7 +248,18 @@ export function SpaceTaskTab({
     pendingInterrupt?.can_current_user_approve ?? runSummary?.can_current_user_approve ?? false;
   const approverLabel = canApprove ? '待你审批' : '仅指定审批人可确认';
   const failureCode = effectiveReply.failureCode ?? run?.failure_code ?? runSummary?.failure_code;
-  const failure = failureDisplay(failureCode, effectiveReply.failureMessage);
+  const backendFailureMessage = runSummary?.failure_message?.trim() || undefined;
+  const failure = backendFailureMessage
+    ? {
+        title: backendFailureMessage,
+        detail:
+          effectiveReply.failureMessage &&
+          effectiveReply.failureMessage !== backendFailureMessage &&
+          effectiveReply.failureMessage !== failureCode
+            ? effectiveReply.failureMessage
+            : undefined,
+      }
+    : failureDisplay(failureCode, effectiveReply.failureMessage);
   const isFailed = state === 'failed' || state === 'timed_out';
   const hasProcess = processSteps(effectiveReply).length > 0 || effectiveReply.subagents.length > 0;
   const showThinking =
@@ -295,40 +321,66 @@ export function SpaceTaskTab({
     }
   };
 
+  const handleUploadSpaceFiles = async (event: ChangeEvent<HTMLInputElement>) => {
+    const selected = Array.from(event.target.files ?? []);
+    event.target.value = '';
+    if (selected.length === 0 || uploading) return;
+    setUploading(true);
+    try {
+      await spaceApi.uploadFiles(spaceId, selected);
+      await cache.refreshFiles(spaceId);
+      const names = selected.map((f) => `「${f.name}」`).join('、');
+      if (isRunning) {
+        setInput((prev) => `${prev ? `${prev} ` : ''}请参考刚上传的群文件${names}`);
+      }
+      toast.success(
+        selected.length === 1
+          ? `已上传「${selected[0].name}」到群共享文件`
+          : `已上传 ${selected.length} 个文件到群共享文件`,
+      );
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '上传群文件失败');
+    } finally {
+      setUploading(false);
+    }
+  };
+
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background">
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2.5">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            onClick={onBack}
-            aria-label="返回任务列表"
-          >
-            <ArrowLeft className="size-4" />
-          </Button>
-          <span className="truncate text-sm font-semibold text-foreground">{fallbackTitle}</span>
-          <span className="truncate text-xs text-muted-foreground">· {agentName}</span>
-        </div>
+      {!embedded && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2.5">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              onClick={onBack}
+              aria-label="返回任务列表"
+            >
+              <ArrowLeft className="size-4" />
+            </Button>
+            <span className="truncate text-sm font-semibold text-foreground">{fallbackTitle}</span>
+            <span className="truncate text-xs text-muted-foreground">· {agentName}</span>
+          </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          {runSummary?.triggered_by_name && (
-            <Badge variant="outline" className="bg-muted font-normal text-muted-foreground">
-              {runSummary.triggered_by_name}发起
+          <div className="flex shrink-0 items-center gap-1.5">
+            {runSummary?.triggered_by_name && (
+              <Badge variant="outline" className="bg-muted font-normal text-muted-foreground">
+                {runSummary.triggered_by_name}发起
+              </Badge>
+            )}
+            {run?.workspace_mode && (
+              <Badge variant="outline" className="bg-muted font-normal text-muted-foreground">
+                {workspaceModeLabel(run.workspace_mode)}
+              </Badge>
+            )}
+            <Badge variant="outline" className={cn('gap-1.5 font-medium', TONE_BADGE_CLASS[tone])}>
+              <span className={cn('size-1.5 rounded-full', TONE_DOT_CLASS[tone])} />
+              {subagentStateLabel(state, interruptKind)}
             </Badge>
-          )}
-          {run?.workspace_mode && (
-            <Badge variant="outline" className="bg-muted font-normal text-muted-foreground">
-              {workspaceModeLabel(run.workspace_mode)}
-            </Badge>
-          )}
-          <Badge variant="outline" className={cn('gap-1.5 font-medium', TONE_BADGE_CLASS[tone])}>
-            <span className={cn('size-1.5 rounded-full', TONE_DOT_CLASS[tone])} />
-            {subagentStateLabel(state, interruptKind)}
-          </Badge>
+          </div>
         </div>
-      </div>
+      )}
 
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         <div className="flex flex-col gap-4">
@@ -429,16 +481,42 @@ export function SpaceTaskTab({
             className="max-h-32 w-full resize-none bg-transparent text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-60"
           />
           <div className="flex items-center justify-between gap-2">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              onClick={() => toast.info('可直接在群文件上传后引用')}
-              aria-label="添加附件"
-              className="rounded-full text-muted-foreground hover:text-foreground"
-            >
-              <Paperclip className="size-4" />
-            </Button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept={ACCEPT}
+              multiple
+              hidden
+              onChange={(event) => void handleUploadSpaceFiles(event)}
+            />
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    loading={uploading}
+                    aria-label="添加附件"
+                    className="rounded-full text-muted-foreground hover:text-foreground"
+                  />
+                }
+              >
+                {!uploading && <Paperclip className="size-4" />}
+              </DropdownMenuTrigger>
+              <DropdownMenuContent side="top" align="start" className="w-48">
+                <DropdownMenuItem onClick={() => fileInputRef.current?.click()}>
+                  <Upload className="size-4" />
+                  上传本地文件到群文件
+                </DropdownMenuItem>
+                {onOpenFiles && (
+                  <DropdownMenuItem onClick={onOpenFiles}>
+                    <FolderOpen className="size-4" />
+                    打开群文件目录
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
 
             {isRunning && !hasText ? (
               <Button

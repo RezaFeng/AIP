@@ -14,11 +14,20 @@ export type SpaceRootTab = 'tasks' | 'files' | 'automations' | 'members';
 
 const FILE_PREFIX = 'file:';
 const TASK_PREFIX = 'task:';
+const AGENT_PREFIX = 'agent:';
 const AUTO_PREFIX = 'automation:';
 
 export type SpaceDynamicTab =
   | { kind: 'file'; key: string; file: FileRef }
   | { kind: 'task'; key: string; runId: string; title: string; tone: SubagentTone }
+  | {
+      kind: 'agent_tasks';
+      key: string;
+      agentId: number;
+      title: string;
+      tone: SubagentTone;
+      focusRunId?: string;
+    }
   | { kind: 'automation'; key: string; automationId: string; title: string; tone: SubagentTone };
 
 export function useSpaceWorkspaceTabs() {
@@ -51,6 +60,24 @@ export function useSpaceWorkspaceTabs() {
     setOpen(true);
   }, []);
 
+  const openAgentTab = useCallback(
+    (agentId: number, title: string, tone: SubagentTone, focusRunId?: string) => {
+      const key = `${AGENT_PREFIX}${agentId}`;
+      setDynamicTabs((prev) =>
+        prev.some((t) => t.key === key)
+          ? prev.map((t) =>
+              t.key === key && t.kind === 'agent_tasks'
+                ? { ...t, title, tone, focusRunId: focusRunId ?? t.focusRunId }
+                : t,
+            )
+          : [...prev, { kind: 'agent_tasks', key, agentId, title, tone, focusRunId }],
+      );
+      setActive(key);
+      setOpen(true);
+    },
+    [],
+  );
+
   const openAutomationTab = useCallback(
     (automationId: string, title: string, tone: SubagentTone) => {
       const key = `${AUTO_PREFIX}${automationId}`;
@@ -74,7 +101,7 @@ export function useSpaceWorkspaceTabs() {
       if (active === key) {
         if (rest.length > 0) {
           setActive(rest[Math.min(idx, rest.length - 1)].key);
-        } else if (key.startsWith(TASK_PREFIX)) {
+        } else if (key.startsWith(TASK_PREFIX) || key.startsWith(AGENT_PREFIX)) {
           setActive('tasks');
         } else if (key.startsWith(AUTO_PREFIX)) {
           setActive('automations');
@@ -102,6 +129,7 @@ export function useSpaceWorkspaceTabs() {
     openRoot,
     openFilePreview,
     openTaskTab,
+    openAgentTab,
     openAutomationTab,
     closeTab,
     collapse,
@@ -119,11 +147,13 @@ interface Props {
   automationTone: SubagentTone;
   memberCount: number;
   resolveTaskTone?: (runId: string, fallback: SubagentTone) => SubagentTone;
+  resolveAgentTone?: (agentId: number, fallback: SubagentTone) => SubagentTone;
   tasksPanel: ReactNode;
   filesPanel: ReactNode;
   automationsPanel: ReactNode;
   membersPanel: ReactNode;
   renderTaskTab: (runId: string, title: string) => ReactNode;
+  renderAgentTab?: (agentId: number, title: string, focusRunId?: string) => ReactNode;
   renderAutomationTab: (automationId: string, title: string) => ReactNode;
   onDownloadFile: (file: FileRef) => void;
 }
@@ -138,11 +168,13 @@ export function SpaceWorkspace({
   automationTone,
   memberCount,
   resolveTaskTone,
+  resolveAgentTone,
   tasksPanel,
   filesPanel,
   automationsPanel,
   membersPanel,
   renderTaskTab,
+  renderAgentTab,
   renderAutomationTab,
   onDownloadFile,
 }: Props) {
@@ -230,6 +262,18 @@ export function SpaceWorkspace({
           dotClass: TONE_DOT_CLASS[liveTone],
           closable: true,
           content: renderTaskTab(tab.runId, tab.title),
+        };
+      }
+      if (tab.kind === 'agent_tasks') {
+        const liveTone = resolveAgentTone ? resolveAgentTone(tab.agentId, tab.tone) : tab.tone;
+        return {
+          key: tab.key,
+          label: tab.title,
+          count: undefined as number | undefined,
+          icon: <Bot className="size-3.5 shrink-0 text-primary" />,
+          dotClass: TONE_DOT_CLASS[liveTone],
+          closable: true,
+          content: renderAgentTab?.(tab.agentId, tab.title, tab.focusRunId),
         };
       }
       return {

@@ -34,11 +34,11 @@ import { useUiStore } from '@/layouts/uiStore';
 import { ChatActionsContext, type ChatActions } from '../chatContext';
 import { ComposerStartControls } from '../Composer';
 import { downloadFile } from '../download';
-import { ComposerMentionInput, type MentionMember } from '../MentionInput';
+import { ComposerMentionInput, type MentionFile, type MentionMember } from '../MentionInput';
 import { ModelPicker, type ModelOption } from '../ModelPicker';
 import { useChatSkills, useSessionModels } from '../queries';
 import { ScrollToBottom } from '../ScrollToBottom';
-import { isHumanInterrupt, subagentStateTone, type SubagentTone } from '../subagentStatus';
+import { subagentStateTone, type SubagentTone } from '../subagentStatus';
 import { resolveInterrupt } from '../submit';
 import { createYPointAttachmentAdapter, extractAppendPayload } from '../yPointRuntime';
 import { CreateSpaceDialog } from './CreateSpaceDialog';
@@ -52,8 +52,10 @@ import {
   useSpaceMessages,
   useSpaceRuns,
 } from './queries';
+import { SpaceAgentTaskTab } from './SpaceAgentTaskTab';
 import { SpaceAutomationDetailTab } from './SpaceAutomationDetailTab';
 import { automationStatusView, SpaceAutomationsPanel } from './SpaceAutomationsPanel';
+import { SpaceFilePicker, spaceFileSourceLabel } from './SpaceFilePicker';
 import { SpaceFilesPanel } from './SpaceFilesPanel';
 import { SpaceHeader } from './SpaceHeader';
 import { memberDisplayName, SpaceMembersPanel } from './SpaceMembersPanel';
@@ -63,7 +65,7 @@ import {
   SpaceUserMessage,
   type SpaceMessageActions,
 } from './SpaceMessages';
-import { SpaceTasksPanel } from './SpaceTasksPanel';
+import { aggregateSpaceAgentTasks, SpaceTasksPanel } from './SpaceTasksPanel';
 import { SpaceTaskTab } from './SpaceTaskTab';
 import {
   ensureSpaceRunObserved,
@@ -90,12 +92,16 @@ interface SpaceComposerContextValue {
   models: ModelOption[];
   modelId?: number;
   onModelChange: (id: number) => void;
+  spaceFiles: SpaceFile[];
   referencedFiles: SpaceFile[];
+  onToggleReferencedFile: (file: SpaceFile) => void;
   onRemoveReferencedFile: (fileId: string) => void;
+  onClearReferencedFiles: () => void;
   replyTarget?: SpaceMessage;
   onClearReplyTarget: () => void;
   pendingQuoteText: string | null;
   onConsumeQuoteText: () => void;
+  disabled?: boolean;
 }
 
 const SpaceComposerContext = createContext<SpaceComposerContextValue>({
@@ -110,11 +116,15 @@ const SpaceComposerContext = createContext<SpaceComposerContextValue>({
   onSkillIdsChange: () => undefined,
   models: [],
   onModelChange: () => undefined,
+  spaceFiles: [],
   referencedFiles: [],
+  onToggleReferencedFile: () => undefined,
   onRemoveReferencedFile: () => undefined,
+  onClearReferencedFiles: () => undefined,
   onClearReplyTarget: () => undefined,
   pendingQuoteText: null,
   onConsumeQuoteText: () => undefined,
+  disabled: false,
 });
 
 function SpaceScrollToBottom() {
@@ -188,9 +198,32 @@ function SpaceComposerInput({
     skills,
     selectedSkillIds,
     onSkillIdsChange,
+    spaceFiles,
+    referencedFiles,
+    onToggleReferencedFile,
     pendingQuoteText,
     onConsumeQuoteText,
   } = useContext(SpaceComposerContext);
+
+  const mentionFiles = useMemo<MentionFile[]>(
+    () =>
+      spaceFiles.map((file) => ({
+        id: file.id,
+        filename: file.filename,
+        versionNo: file.version_no,
+        sourceLabel: spaceFileSourceLabel(file.source_type),
+        description: file.producer_name,
+      })),
+    [spaceFiles],
+  );
+  const selectedFileIds = useMemo(() => referencedFiles.map((f) => f.id), [referencedFiles]);
+  const handleToggleFileById = useCallback(
+    (fileId: string) => {
+      const target = spaceFiles.find((f) => f.id === fileId);
+      if (target) onToggleReferencedFile(target);
+    },
+    [onToggleReferencedFile, spaceFiles],
+  );
 
   useEffect(() => {
     if (!pendingQuoteText) return;
@@ -209,6 +242,9 @@ function SpaceComposerInput({
       skills={skills}
       selectedSkillIds={selectedSkillIds}
       onSkillIdsChange={onSkillIdsChange}
+      spaceFiles={mentionFiles}
+      selectedFileIds={selectedFileIds}
+      onToggleSpaceFile={handleToggleFileById}
       autoFocus={autoFocus}
       placeholder={placeholder}
     />
@@ -216,15 +252,33 @@ function SpaceComposerInput({
 }
 
 function SpaceComposerStart() {
-  const { employees, mentionedAgentIds, skills, selectedSkillIds } =
-    useContext(SpaceComposerContext);
+  const {
+    employees,
+    mentionedAgentIds,
+    skills,
+    selectedSkillIds,
+    spaceFiles,
+    referencedFiles,
+    onToggleReferencedFile,
+    onClearReferencedFiles,
+    disabled,
+  } = useContext(SpaceComposerContext);
   return (
-    <ComposerStartControls
-      employees={employees}
-      mentionedAgentIds={mentionedAgentIds}
-      skills={skills}
-      selectedSkillIds={selectedSkillIds}
-    />
+    <div className="flex shrink-0 items-center gap-1">
+      <ComposerStartControls
+        employees={employees}
+        mentionedAgentIds={mentionedAgentIds}
+        skills={skills}
+        selectedSkillIds={selectedSkillIds}
+      />
+      <SpaceFilePicker
+        files={spaceFiles}
+        selectedFiles={referencedFiles}
+        onToggleFile={onToggleReferencedFile}
+        onClearSelected={onClearReferencedFiles}
+        disabled={disabled}
+      />
+    </div>
   );
 }
 
@@ -461,12 +515,26 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     [spaceMembers],
   );
 
+  const agentTaskGroups = useMemo(
+    () => aggregateSpaceAgentTasks(spaceAgents, spaceRuns),
+    [spaceAgents, spaceRuns],
+  );
+  const agentTaskGroupsByAgentId = useMemo(
+    () =>
+      new Map(
+        agentTaskGroups
+          .filter((g): g is typeof g & { agentId: number } => g.agentId !== null)
+          .map((g) => [g.agentId, g]),
+      ),
+    [agentTaskGroups],
+  );
+
   const taskTone = useMemo<SubagentTone>(() => {
-    if (spaceRuns.some((r) => isHumanInterrupt(r.state, r.interrupt_kind))) return 'warning';
-    if (spaceRuns.some((r) => !terminalStates.has(r.state))) return 'running';
-    if (spaceRuns.some((r) => r.state === 'failed' || r.state === 'timed_out')) return 'error';
+    if (agentTaskGroups.some((g) => g.tone === 'warning')) return 'warning';
+    if (agentTaskGroups.some((g) => g.tone === 'running')) return 'running';
+    if (agentTaskGroups.some((g) => g.tone === 'error')) return 'error';
     return spaceRuns.length > 0 ? 'success' : 'muted';
-  }, [spaceRuns]);
+  }, [agentTaskGroups, spaceRuns.length]);
 
   const automationTone = useMemo<SubagentTone>(() => {
     const tones = spaceAutomations.map((a) => automationStatusView(a).tone);
@@ -699,7 +767,25 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     [sessionModels.data],
   );
 
-  const { openFilePreview, openTaskTab, openAutomationTab } = tabs;
+  const { openFilePreview, openTaskTab, openAgentTab, openAutomationTab } = tabs;
+
+  const openRunOrAgentTab = useCallback(
+    (runId: string, title: string, tone: SubagentTone) => {
+      const summary = runsById.get(runId);
+      if (summary && summary.agent_id !== null && summary.agent_id !== undefined) {
+        openAgentTab(summary.agent_id, summary.agent_name, tone, runId);
+        return;
+      }
+      openTaskTab(runId, title, tone);
+    },
+    [openAgentTab, openTaskTab, runsById],
+  );
+
+  const handleToggleReferencedFile = useCallback((file: SpaceFile) => {
+    setReferencedFiles((prev) =>
+      prev.some((f) => f.id === file.id) ? prev.filter((f) => f.id !== file.id) : [...prev, file],
+    );
+  }, []);
 
   const chatActions = useMemo<ChatActions>(
     () => ({
@@ -723,7 +809,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       messagesBySeq,
       runsById,
       automationsById,
-      onOpenTask: openTaskTab,
+      onOpenTask: openRunOrAgentTab,
       onOpenAutomation: openAutomationTab,
       onLocateMessage: locateMessage,
       onQuoteFollowUp: handleQuoteFollowUp,
@@ -745,7 +831,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       membersByUserId,
       messagesBySeq,
       openAutomationTab,
-      openTaskTab,
+      openRunOrAgentTab,
       runsById,
     ],
   );
@@ -766,16 +852,21 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       models: modelOptions,
       modelId: space?.default_model_id ?? undefined,
       onModelChange: (id) => void handleModelChange(id),
+      spaceFiles,
       referencedFiles,
+      onToggleReferencedFile: handleToggleReferencedFile,
       onRemoveReferencedFile: (fileId) =>
         setReferencedFiles((prev) => prev.filter((f) => f.id !== fileId)),
+      onClearReferencedFiles: () => setReferencedFiles([]),
       replyTarget,
       onClearReplyTarget: () => setReplyToSeq(null),
       pendingQuoteText,
       onConsumeQuoteText: () => setPendingQuoteText(null),
+      disabled: Boolean(space?.archived) || sending,
     }),
     [
       handleModelChange,
+      handleToggleReferencedFile,
       mentionEmployees,
       mentionMembers,
       mentionedAgentIds,
@@ -785,8 +876,11 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       referencedFiles,
       replyTarget,
       selectedSkillIds,
+      sending,
       skills,
+      space?.archived,
       space?.default_model_id,
+      spaceFiles,
     ],
   );
 
@@ -841,7 +935,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
           placeholder={
             space.archived
               ? '当前协作群已归档，请取消归档后再发送消息'
-              : '发送消息，@ AI员工或同事，/ 使用技能'
+              : '发送消息，@ AI员工或同事，# 引用群文件，/ 使用技能'
           }
           components={SPACE_THREAD_COMPONENTS}
           viewportRef={viewportRef}
@@ -863,12 +957,17 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         const summary = runsById.get(runId);
         return summary ? subagentStateTone(summary.state, summary.interrupt_kind) : fallback;
       }}
+      resolveAgentTone={(agentId, fallback) =>
+        agentTaskGroupsByAgentId.get(agentId)?.tone ?? fallback
+      }
       tasksPanel={
         <SpaceTasksPanel
+          agents={spaceAgents}
           runs={spaceRuns}
           messagesBySeq={messagesBySeq}
           refreshing={runsQuery.isFetching}
           onRefresh={() => void cache.refreshRuns(spaceId)}
+          onOpenAgent={tabs.openAgentTab}
           onOpenTask={tabs.openTaskTab}
         />
       }
@@ -888,7 +987,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
             );
             toast.success(`已引用「${file.filename}」`);
           }}
-          onOpenRun={(runId, title) => tabs.openTaskTab(runId, title, 'success')}
+          onOpenRun={(runId, title) => openRunOrAgentTab(runId, title, 'success')}
         />
       }
       automationsPanel={
@@ -917,9 +1016,26 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
             triggerMessage={triggerMsg}
             replyMessage={agentMessagesByRunId.get(runId)}
             onBack={() => tabs.openRoot('tasks')}
+            onOpenFiles={() => tabs.openRoot('files')}
           />
         );
       }}
+      renderAgentTab={(agentId, title, focusRunId) => (
+        <SpaceAgentTaskTab
+          key={agentId}
+          spaceId={spaceId}
+          agentId={agentId}
+          fallbackName={title}
+          focusRunId={focusRunId}
+          spaceArchived={Boolean(space.archived)}
+          spaceAgent={spaceAgents.find((a) => a.agent_id === agentId)}
+          fallbackRuns={spaceRuns.filter((r) => r.agent_id === agentId)}
+          messagesBySeq={messagesBySeq}
+          agentMessagesByRunId={agentMessagesByRunId}
+          onBack={() => tabs.openRoot('tasks')}
+          onOpenFiles={() => tabs.openRoot('files')}
+        />
+      )}
       renderAutomationTab={(automationId, title) => (
         <SpaceAutomationDetailTab
           key={automationId}

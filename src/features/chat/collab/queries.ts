@@ -9,6 +9,8 @@ export const spaceKeys = {
   detail: (spaceId: string) => ['space-detail', spaceId] as const,
   messages: (spaceId: string) => ['space-messages', spaceId] as const,
   runs: (spaceId: string) => ['space-runs', spaceId] as const,
+  agentRuns: (spaceId: string, agentId: number) =>
+    ['space-runs', spaceId, 'agent', agentId] as const,
   files: (spaceId: string) => ['space-files', spaceId] as const,
   fileVersions: (spaceId: string, fileId: string) =>
     ['space-file-versions', spaceId, fileId] as const,
@@ -45,7 +47,15 @@ export const useSpaceRuns = (spaceId: string | undefined) =>
   useQuery({
     queryKey: spaceKeys.runs(spaceId ?? ''),
     enabled: Boolean(spaceId),
-    queryFn: ({ signal }) => spaceApi.runs(spaceId!, false, signal),
+    queryFn: ({ signal }) => spaceApi.runs(spaceId!, { activeOnly: false, limit: 100 }, signal),
+  });
+
+export const useSpaceAgentRuns = (spaceId: string | undefined, agentId: number | undefined) =>
+  useQuery({
+    queryKey: spaceKeys.agentRuns(spaceId ?? '', agentId ?? 0),
+    enabled: Boolean(spaceId && agentId !== undefined),
+    queryFn: ({ signal }) =>
+      spaceApi.runs(spaceId!, { activeOnly: false, agentId: agentId!, limit: 100 }, signal),
   });
 
 export const useSpaceFiles = (spaceId: string | undefined) =>

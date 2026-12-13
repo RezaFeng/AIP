@@ -10,6 +10,7 @@ import {
   LoaderCircle,
   Lock,
   Reply,
+  RotateCcw,
   ShieldAlert,
   Timer,
   Undo2,
@@ -255,10 +256,16 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
         </MessagePrimitive.Root>
       );
     }
+    const isThreadReset = rawPayload?.kind === 'agent_thread_reset';
+    const isPrivateReceipt = rawPayload?.kind === 'private_result_receipt';
     return (
       <MessagePrimitive.Root data-space-seq={msg.seq} className="flex scroll-mt-6 justify-center">
         <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/70 px-3 py-1 text-xs text-muted-foreground">
-          <Lock className="size-3 shrink-0 text-[var(--nw-private)]" />
+          {isThreadReset ? (
+            <RotateCcw className="size-3 shrink-0 text-primary" />
+          ) : isPrivateReceipt ? (
+            <Lock className="size-3 shrink-0 text-[var(--nw-private)]" />
+          ) : null}
           <span>{msg.content}</span>
         </span>
       </MessagePrimitive.Root>
@@ -433,7 +440,18 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
     run.trigger_message_seq !== null && run.trigger_message_seq !== undefined
       ? actions.messagesBySeq.get(run.trigger_message_seq)
       : undefined;
-  const failure = failureDisplay(effectiveReply.failureCode, effectiveReply.failureMessage);
+  const backendFailureMessage = run.failure_message?.trim() || undefined;
+  const failure = backendFailureMessage
+    ? {
+        title: backendFailureMessage,
+        detail:
+          effectiveReply.failureMessage &&
+          effectiveReply.failureMessage !== backendFailureMessage &&
+          effectiveReply.failureMessage !== effectiveReply.failureCode
+            ? effectiveReply.failureMessage
+            : undefined,
+      }
+    : failureDisplay(effectiveReply.failureCode, effectiveReply.failureMessage);
 
   return (
     <MessagePrimitive.Root
