@@ -1,6 +1,7 @@
 import { useCallback, useEffect } from 'react';
 import { toast } from 'sonner';
 import { runApi, terminalStates, type RunState } from '@/api/chat';
+import { ApiError } from '@/api/client';
 import { dropRun, isTrackingRun, liveRunOf, observeRun, submitting, trackRun } from './liveRuns';
 import { useChatCache } from './queries';
 import { emptyReply } from './reply';
@@ -40,9 +41,17 @@ export function useLiveRun(sessionId: string | undefined, activeRunId?: string) 
     (input: ChatInput) => {
       if (!sessionId) return Promise.resolve();
       return submitting(sessionId, async () => {
-        const stream = await submitMessage(sessionId, input, {
-          expectedVersion: cache.sessionVersion(sessionId),
-        });
+        let stream;
+        try {
+          stream = await submitMessage(sessionId, input, {
+            expectedVersion: cache.sessionVersion(sessionId),
+          });
+        } catch (error) {
+          if (error instanceof ApiError && (error.status === 409 || error.status === 412)) {
+            void cache.refreshSession(sessionId);
+          }
+          throw error;
+        }
         void trackRun(sessionId, emptyReply(stream.runId), stream, finish, onSubagentChange);
         void Promise.all([cache.refreshSession(sessionId), cache.refreshConversations()]);
       });

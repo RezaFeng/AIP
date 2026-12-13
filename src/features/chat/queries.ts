@@ -144,10 +144,23 @@ export function useChatCache() {
         client.invalidateQueries({ queryKey: chatKeys.subagents(id) }),
       refreshSubagentDetail: (sessionId: string, threadId: string) =>
         client.invalidateQueries({ queryKey: chatKeys.subagentDetail(sessionId, threadId) }),
-      putSession: (session: Session) => client.setQueryData(chatKeys.session(session.id), session),
-      sessionVersion: (id: string) =>
-        client.getQueryData<SessionMessagesPage>(chatKeys.messages(id))?.session_version ??
-        client.getQueryData<Session>(chatKeys.session(id))?.version,
+      putSession: (session: Session) => {
+        client.setQueryData(chatKeys.session(session.id), session);
+        client.setQueryData<SessionMessagesPage>(chatKeys.messages(session.id), (prev) =>
+          prev && session.version > prev.session_version
+            ? { ...prev, session_version: session.version }
+            : prev,
+        );
+      },
+      sessionVersion: (id: string) => {
+        const msgVer = client.getQueryData<SessionMessagesPage>(
+          chatKeys.messages(id),
+        )?.session_version;
+        const sessVer = client.getQueryData<Session>(chatKeys.session(id))?.version;
+        if (msgVer === undefined) return sessVer;
+        if (sessVer === undefined) return msgVer;
+        return Math.max(msgVer, sessVer);
+      },
     }),
     [client],
   );

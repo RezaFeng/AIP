@@ -344,6 +344,7 @@ function ChatConversation({
       try {
         cache.putSession(await sessionApi.update(effectiveSession, { model_id: modelId }));
       } catch (error) {
+        void cache.refreshSession(effectiveSession.id);
         toast.error((error as Error).message);
       }
     },
@@ -389,7 +390,8 @@ function ChatConversation({
             ]),
           () => void cache.refreshSubagents(created.id),
         );
-        cache.putSession(created);
+        const submittedSession: Session = { ...created, version: created.version + 1 };
+        cache.putSession(submittedSession);
         if (!unmountedRef.current) {
           setMentionedAgentIds([]);
           setSelectedSkillIds([]);
@@ -397,8 +399,8 @@ function ChatConversation({
             prev
               ? {
                   ...prev,
-                  session: created,
-                  title: created.title,
+                  session: submittedSession,
+                  title: submittedSession.title,
                   turn: {
                     ...prev.turn,
                     runId: stream.runId,
