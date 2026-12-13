@@ -140,8 +140,6 @@ class AppSettings:
 
 
 SKILL_PACKAGE_CACHE_SUBDIR = "packages"
-SKILL_MAX_PACKAGE_BYTES = 32 * 1024 * 1024
-SKILL_MAX_IMPORT_FILES = 10
 
 
 def resolve_sandbox_root(storage_dir: str | Path = ".run-private/tool-sandbox") -> Path:

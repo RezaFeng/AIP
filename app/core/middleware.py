@@ -3,6 +3,7 @@
 # @Author  : yangyuexiong
 # @File    : middleware.py
 
+from collections.abc import Callable
 import json
 import time
 from typing import Iterable, Optional, Union
@@ -12,9 +13,7 @@ from uuid import uuid4
 from loguru import logger
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from app.core.config import get_config
 from app.core.http import problem_response
-from app.core.settings import SKILL_MAX_IMPORT_FILES, SKILL_MAX_PACKAGE_BYTES
 
 
 SENSITIVE_FIELDS = {
@@ -57,31 +56,28 @@ class UploadTooLargeError(Exception):
 class ArtifactUploadLimitMiddleware:
     """在 multipart 解析前限制文件上传请求的实际接收字节数。"""
 
-    def __init__(self, app: ASGIApp, max_bytes: int | None = None):
-        """保存下游应用和上传请求总上限。"""
+    def __init__(
+        self,
+        app: ASGIApp,
+        limit_resolver: Callable[[str, str], int | None],
+        max_bytes: int | None = None,
+    ):
+        """保存下游应用、路由限额解析器与可选全局上限。"""
         self.app = app
+        self.limit_resolver = limit_resolver
         self.max_bytes = max_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """拒绝超限请求，包括未声明 Content-Length 的流式上传。"""
-        path, method = scope.get("path", ""), scope.get("method")
-        artifact_upload = (
-            path == "/api/v2/artifacts"
-            or (path.startswith("/api/v2/spaces/") and path.endswith("/files/upload"))
-            or (path.startswith("/api/v2/projects/") and path.endswith("/files/upload"))
-        ) and method == "POST"
-        skill_batch_upload = path == "/api/v2/skills" and method == "POST"
-        skill_version_upload = path.startswith("/api/v2/skills/") and path.endswith("/versions") and method == "POST"
-        if scope["type"] != "http" or not (artifact_upload or skill_batch_upload or skill_version_upload):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request_limit = self.limit_resolver(scope.get("method", ""), scope.get("path", ""))
+        if request_limit is None:
             await self.app(scope, receive, send)
             return
         headers = _decode_headers(scope.get("headers", []))
         content_length = headers.get("content-length")
-        request_limit = 5 * get_config().ARTIFACT_UPLOAD_MAX_BYTES + 1024 * 1024
-        if skill_batch_upload:
-            request_limit = SKILL_MAX_IMPORT_FILES * SKILL_MAX_PACKAGE_BYTES + 1024 * 1024
-        elif skill_version_upload:
-            request_limit = SKILL_MAX_PACKAGE_BYTES + 1024 * 1024
         if self.max_bytes is not None:
             request_limit = min(self.max_bytes, request_limit)
         if content_length and content_length.isdecimal() and int(content_length) > request_limit:

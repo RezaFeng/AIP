@@ -6,6 +6,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.enums.common import Visibility
+from app.core.enums.skill import SkillFileKind
 from app.core.http import UtcDatetime
 
 
@@ -30,9 +31,9 @@ class SkillFileOut(BaseModel):
     path: str = Field(description="包内相对逻辑路径", examples=["SKILL.md"])
     bytes: int = Field(ge=0, description="文件字节数", examples=[1024])
     sha256: str = Field(description="文件内容 SHA-256", examples=["a" * 64])
-    media_type: str | None = Field(default=None, description="媒体类型", examples=["text/markdown"])
+    media_type: str = Field(description="媒体类型", examples=["text/markdown"])
     is_text: bool = Field(default=True, description="是否为文本文件", examples=[True])
-    kind: str | None = Field(default=None, description="文件分类", examples=["doc"])
+    kind: SkillFileKind = Field(description="文件分类", examples=[SkillFileKind.INSTRUCTION])
     lines: int | None = Field(default=None, description="文本行数", examples=[42])
 
 

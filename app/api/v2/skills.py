@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """Skill 不可变包仓库、版本子资源与包内只读浏览路由（v2）。"""
 
-from collections.abc import AsyncIterator
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
@@ -23,8 +22,9 @@ from app.schemas.skill import (
     SkillVersionDetailOut,
     SkillVersionPageOut,
 )
-from app.services.skills.package import MAX_IMPORT_FILES, MAX_PACKAGE_BYTES, build_starter_template_zip
+from app.services.skills.package import build_starter_template_zip
 from app.services.skills.registry import (
+    MAX_IMPORT_FILES,
     build_skill_export_zip,
     delete_owned_skill,
     get_skill_summary,
@@ -35,7 +35,6 @@ from app.services.skills.registry import (
     parse_skill_version_ref,
     publish_skill_version,
     read_skill_file_payload,
-    serialize_skill_output,
     update_skill_metadata,
 )
 
@@ -96,30 +95,21 @@ async def import_skill_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> SkillBatchImportOut:
-    async def _iter_uploads() -> AsyncIterator[tuple[str, bytes]]:
-        for upload in files:
-            try:
-                raw = await upload.read(MAX_PACKAGE_BYTES + 1)
-            finally:
-                await upload.close()
-            yield upload.filename or "", raw
-
     try:
         enabled_flag = _parse_form_bool(enabled, default=True)
-        app_settings = get_config().to_app_settings()
-        raw_result = await import_skill_zip_batch(
-            db,
-            actor.id,
-            len(files),
-            _iter_uploads(),
-            category=category,
-            visibility=visibility,
-            enabled=enabled_flag,
-            artifact_settings=app_settings.artifact,
-        )
-    finally:
+    except BaseException:
         for upload in files:
             await upload.close()
+        raise
+    raw_result = await import_skill_zip_batch(
+        db,
+        actor.id,
+        files,
+        category=category,
+        visibility=visibility,
+        enabled=enabled_flag,
+        artifact_settings=get_config().to_artifact_settings(),
+    )
     out = SkillBatchImportOut.model_validate(raw_result)
     response.status_code = 201 if out.items else 200
     return out
@@ -132,8 +122,7 @@ async def get_skill_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> SkillOut:
-    _skill, raw = await get_skill_summary(db, skill_id, actor.id)
-    out = SkillOut.model_validate(raw)
+    out = SkillOut.model_validate(await get_skill_summary(db, skill_id, actor.id))
     set_etag(response, out.version)
     return out
 
@@ -147,8 +136,8 @@ async def update_skill_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> SkillOut:
-    skill, version = await update_skill_metadata(db, skill_id, actor.id, body, expected_version=expected_version)
-    out = SkillOut.model_validate(serialize_skill_output(skill, version, readonly=False))
+    raw = await update_skill_metadata(db, skill_id, actor.id, body, expected_version=expected_version)
+    out = SkillOut.model_validate(raw)
     set_etag(response, out.version)
     return out
 
@@ -190,19 +179,14 @@ async def publish_skill_version_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> SkillOut:
-    try:
-        raw = await file.read(MAX_PACKAGE_BYTES + 1)
-    finally:
-        await file.close()
-    app_settings = get_config().to_app_settings()
-    skill, version, warnings = await publish_skill_version(
+    raw = await publish_skill_version(
         db,
         skill_id,
         actor.id,
-        raw,
-        artifact_settings=app_settings.artifact,
+        file,
+        artifact_settings=get_config().to_artifact_settings(),
     )
-    out = SkillOut.model_validate(serialize_skill_output(skill, version, readonly=False, warnings=warnings))
+    out = SkillOut.model_validate(raw)
     set_etag(response, out.version)
     return out
 

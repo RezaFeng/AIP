@@ -20,6 +20,7 @@ from app.core.telemetry import configure_telemetry, shutdown_telemetry
 from app.db.session import AsyncSessionLocal
 from app.schemas.runtime_limits import HealthLiveOut
 from app.services.agents.service import ensure_system_default_agent
+from app.services.artifacts.codecs import MAX_FILES
 from app.services.artifacts.store import register_artifact_plugins
 from app.services.automations.dispatcher import register_automation_plugins
 from app.services.mcp.tool_source import register_mcp_tool_source
@@ -33,6 +34,8 @@ from app.services.sessions.delegation import (
     set_max_parallel_subagents,
 )
 from app.services.sessions.service import register_session_plugins
+from app.services.skills.package import MAX_PACKAGE_BYTES
+from app.services.skills.registry import MAX_IMPORT_FILES
 from app.services.skills.tool_source import register_skill_tool_sources
 from app.services.spaces.hooks import register_space_plugins
 from app.services.tools.approval import register_tool_approval_interrupt_handler
@@ -79,6 +82,22 @@ async def _bootstrap_system_default_agent() -> None:
 register_startup_hook("bootstrap_system_default_agent", _bootstrap_system_default_agent)
 
 
+def _resolve_upload_limit(method: str, path: str) -> int | None:
+    if method != "POST":
+        return None
+    if (
+        path == "/api/v2/artifacts"
+        or (path.startswith("/api/v2/spaces/") and path.endswith("/files/upload"))
+        or (path.startswith("/api/v2/projects/") and path.endswith("/files/upload"))
+    ):
+        return MAX_FILES * get_config().ARTIFACT_UPLOAD_MAX_BYTES + 1024 * 1024
+    if path == "/api/v2/skills":
+        return MAX_IMPORT_FILES * MAX_PACKAGE_BYTES + 1024 * 1024
+    if path.startswith("/api/v2/skills/") and path.endswith("/versions"):
+        return MAX_PACKAGE_BYTES + 1024 * 1024
+    return None
+
+
 def create_app() -> FastAPI:
     """创建 FastAPI 应用并注册中间件、路由及静态资源。"""
     debug = project_config.DEBUG
@@ -112,7 +131,7 @@ def create_app() -> FastAPI:
         mask_sensitive_headers=True,
     )
 
-    app.add_middleware(ArtifactUploadLimitMiddleware)
+    app.add_middleware(ArtifactUploadLimitMiddleware, limit_resolver=_resolve_upload_limit)
 
     register_exception_handlers(app, debug)
 

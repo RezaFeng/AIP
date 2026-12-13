@@ -15,7 +15,8 @@ from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxS
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.models.skill import RunSkill
-from app.services.skills.package import MAX_IMPORT_FILES, unpack_package_zip
+from app.services.skills.package import pack_package_zip, unpack_package_zip
+from app.services.skills.registry import MAX_IMPORT_FILES
 from app.services.skills.tool_source import SkillToolSource, _MountedSkillPackagesBackend
 from app.services.tools.registry import ToolSourceContext
 from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
@@ -28,14 +29,9 @@ def _make_skill_zip(
     extra_files: dict[str, bytes] | None = None,
     prefix: str | None = None,
 ) -> bytes:
-    buf = io.BytesIO()
     skill_md = f"---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n\n{description}\n"
     root = f"{name}/" if prefix is None else prefix
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(f"{root}SKILL.md", skill_md.encode("utf-8"))
-        for rel, data in (extra_files or {}).items():
-            zf.writestr(f"{root}{rel}", data)
-    return buf.getvalue()
+    return pack_package_zip({"SKILL.md": skill_md, **(extra_files or {})}, root_prefix=root)
 
 
 def test_unpack_package_zip_nested_wrappers_and_os_metadata() -> None:

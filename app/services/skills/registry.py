@@ -3,7 +3,7 @@
 """Skill 不可变包仓库服务：导入发布、O(1) 版本回滚与导出、进程内单飞缓存与资源配额回收。"""
 
 import asyncio
-from collections.abc import AsyncIterable, Collection, Sequence
+from collections.abc import Sequence
 import hashlib
 from pathlib import Path
 import re
@@ -11,10 +11,12 @@ from typing import Any
 from weakref import WeakValueDictionary
 import zipfile
 
+from fastapi import UploadFile
 from loguru import logger
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
@@ -32,7 +34,6 @@ from app.services.artifacts.store import (
 )
 from app.services.auth.identity import audit
 from app.services.skills.package import (
-    MAX_IMPORT_FILES,
     MAX_PACKAGE_BYTES,
     ParsedSkillPackage,
     has_cached_package,
@@ -43,6 +44,7 @@ from app.services.skills.package import (
     read_cached_file_bytes,
 )
 
+MAX_IMPORT_FILES = 10
 _QUERY_SPLIT_RE = re.compile(r"[\s,/|;:：，、]+")
 
 # 进程内按 (storage_dir, content_hash) 维度的单飞锁表：
@@ -68,8 +70,8 @@ def serialize_version_summary_output(version: SkillVersion) -> dict[str, Any]:
         "file_count": version.file_count,
         "total_bytes": version.total_bytes,
         "has_scripts": version.has_scripts,
-        "allowed_tools": list(version.allowed_tools or ()),
-        "frontmatter_meta": dict(version.frontmatter_meta or {}),
+        "allowed_tools": list(version.allowed_tools),
+        "frontmatter_meta": dict(version.frontmatter_meta),
         "created_at": version.create_time,
     }
 
@@ -103,7 +105,7 @@ def serialize_skill_output(
 def serialize_version_output(version: SkillVersion) -> dict[str, Any]:
     return {
         **serialize_version_summary_output(version),
-        "manifest": list(version.manifest or ()),
+        "manifest": list(version.manifest),
     }
 
 
@@ -154,101 +156,11 @@ def _tokenize_query(query: str | None) -> list[str]:
     return list(dict.fromkeys(tokens))[:8]
 
 
-def _score_skill_match(skill: Skill, raw_query: str, tokens: Sequence[str], mounted_ids: Collection[int]) -> tuple[int, int]:
-    name = (skill.name or "").lower()
-    desc = (skill.description or "").lower()
-    category = (skill.category or "").lower()
-    score = 0
-    if name == raw_query:
-        score += 120
-    elif name.startswith(raw_query):
-        score += 70
-    elif raw_query in name:
-        score += 45
-    matched_tokens = 0
-    for token in tokens:
-        hit = False
-        if token in name:
-            score += 30
-            hit = True
-        if category and token in category:
-            score += 20
-            hit = True
-        if token in desc:
-            score += 10
-            hit = True
-        if hit:
-            matched_tokens += 1
-    if tokens and matched_tokens == len(tokens):
-        score += 40
-    if skill.id in mounted_ids:
-        score += 15
-    return score, skill.id
-
-
-async def search_visible_skills(
-    db: AsyncSession,
-    actor_id: int,
-    *,
-    query: str | None = None,
-    limit: int | None = None,
-    published_only: bool = False,
-    mounted_ids: Collection[int] = (),
-) -> list[Skill]:
-    """多关键词分词检索可见 Skill，按名称/分组/简介相关度与挂载状态排序。"""
-    conditions = [
-        Skill.is_deleted == 0,
-        Skill.current_version >= 1,
-    ]
-    if published_only:
-        conditions.append(Skill.enabled.is_(True))
-        conditions.append(or_(Skill.owner_id == actor_id, Skill.visibility == Visibility.PUBLIC))
-    else:
-        conditions.append(or_(Skill.owner_id == actor_id, (Skill.visibility == Visibility.PUBLIC) & Skill.enabled.is_(True)))
-
-    tokens = _tokenize_query(query)
-    statement = select(Skill).where(*conditions)
-    if tokens:
-        token_clauses = []
-        for token in tokens:
-            pattern = f"%{token}%"
-            token_clauses.append(
-                or_(
-                    Skill.name.ilike(pattern),
-                    Skill.description.ilike(pattern),
-                    Skill.category.ilike(pattern),
-                )
-            )
-        statement = statement.where(or_(*token_clauses))
-
-    statement = statement.order_by(Skill.id.desc())
-    if not tokens:
-        if limit is not None:
-            statement = statement.limit(limit)
-        return list((await db.scalars(statement)).all())
-
-    fetch_cap = max((limit or 50) * 4, 200)
-    candidates = list((await db.scalars(statement.limit(fetch_cap))).all())
-    raw_query = (query or "").strip().lower()
-    ranked = sorted(
-        candidates,
-        key=lambda item: _score_skill_match(item, raw_query, tokens, mounted_ids),
-        reverse=True,
-    )
-    return ranked[:limit] if limit is not None else ranked
-
-
-async def _parse_and_validate_zip(
-    raw_zip: bytes,
-    *,
-    artifact_settings: ArtifactStorageSettings | None = None,
-) -> tuple[ParsedSkillPackage, list[dict[str, Any]]]:
-    del artifact_settings
+async def _parse_and_validate_zip(raw_zip: bytes) -> ParsedSkillPackage:
     try:
-        parsed = await asyncio.to_thread(parse_skill_zip, raw_zip)
-    except (ValueError, zipfile.BadZipFile, ArtifactValidationError) as exc:
+        return await asyncio.to_thread(parse_skill_zip, raw_zip)
+    except (ValueError, zipfile.BadZipFile) as exc:
         raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
-    return parsed, [dict(entry) for entry in parsed.manifest]
 
 
 def _build_skill_version(
@@ -256,7 +168,6 @@ def _build_skill_version(
     version_num: int,
     artifact_id: str,
     parsed: ParsedSkillPackage,
-    final_manifest: list[dict[str, Any]],
 ) -> SkillVersion:
     return SkillVersion(
         skill_id=skill_id,
@@ -264,7 +175,7 @@ def _build_skill_version(
         description=parsed.frontmatter.description,
         content_hash=parsed.content_hash,
         package_artifact_id=artifact_id,
-        manifest=final_manifest,
+        manifest=parsed.manifest,
         allowed_tools=list(parsed.frontmatter.allowed_tools),
         has_scripts=parsed.has_scripts,
         frontmatter_meta=dict(parsed.frontmatter.extra_metadata),
@@ -273,32 +184,6 @@ def _build_skill_version(
         status=1,
         is_deleted=0,
     )
-
-
-async def _store_canonical_bundle(
-    db: AsyncSession,
-    owner_id: int,
-    skill_name: str,
-    canonical_zip: bytes,
-    *,
-    artifact_settings: ArtifactStorageSettings | None = None,
-) -> StagedPackageArtifact:
-    """将规范化不可变单根 ZIP 作为单一私有资源落盘/上传，并返回待提交实体。"""
-    return await stage_immutable_package_artifact(
-        db,
-        owner_id,
-        f"{skill_name}.zip",
-        canonical_zip,
-        settings=artifact_settings,
-    )
-
-
-async def _cleanup_bundle_blob(
-    staged: StagedPackageArtifact | None,
-    *,
-    artifact_settings: ArtifactStorageSettings | None = None,
-) -> None:
-    await cleanup_staged_package_artifact(staged, settings=artifact_settings)
 
 
 async def import_skill_zip(
@@ -312,7 +197,7 @@ async def import_skill_zip(
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> tuple[Skill, SkillVersion, tuple[str, ...]]:
     """直接导入标准 Skill ZIP 并原子发布 v1，无草稿中间态。"""
-    parsed, final_manifest = await _parse_and_validate_zip(raw_zip, artifact_settings=artifact_settings)
+    parsed = await _parse_and_validate_zip(raw_zip)
     clean_category = category.strip() if isinstance(category, str) and category.strip() else None
 
     existing_id = await db.scalar(
@@ -323,12 +208,12 @@ async def import_skill_zip(
 
     staged: StagedPackageArtifact | None = None
     try:
-        staged = await _store_canonical_bundle(
+        staged = await stage_immutable_package_artifact(
             db,
             owner_id,
-            parsed.frontmatter.name,
+            f"{parsed.frontmatter.name}.zip",
             parsed.canonical_zip,
-            artifact_settings=artifact_settings,
+            settings=artifact_settings,
         )
         skill = Skill(
             owner_id=owner_id,
@@ -344,13 +229,13 @@ async def import_skill_zip(
         db.add(staged.artifact)
         db.add(skill)
         await db.flush()
-        version = _build_skill_version(skill.id, 1, staged.artifact.id, parsed, final_manifest)
+        version = _build_skill_version(skill.id, 1, staged.artifact.id, parsed)
         db.add(version)
         audit(db, "skill.published", actor_id=owner_id, target_id=skill.id)
         await db.commit()
     except BaseException as exc:
         await db.rollback()
-        await _cleanup_bundle_blob(staged, artifact_settings=artifact_settings)
+        await cleanup_staged_package_artifact(staged, settings=artifact_settings)
         if isinstance(exc, ArtifactValidationError):
             raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
         if isinstance(exc, IntegrityError):
@@ -364,8 +249,7 @@ async def import_skill_zip(
 async def import_skill_zip_batch(
     db: AsyncSession,
     owner_id: int,
-    file_count: int,
-    payload_iter: AsyncIterable[tuple[str, bytes]],
+    files: Sequence[UploadFile],
     *,
     category: str | None = None,
     visibility: Visibility = Visibility.PRIVATE,
@@ -373,59 +257,71 @@ async def import_skill_zip_batch(
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """逐包独立原子导入多个 Skill ZIP（允许部分成功，失败项独立回滚并记录原因）。"""
-    if file_count < 1 or file_count > MAX_IMPORT_FILES:
-        raise CustomException(
-            status_code=400,
-            custom_code=10006,
-            detail=f"单次须上传 1 至 {MAX_IMPORT_FILES} 个 Skill ZIP 文件",
-        )
-    items: list[dict[str, Any]] = []
-    failed: list[dict[str, Any]] = []
-    idx = 0
-    async for filename, raw_zip in payload_iter:
-        idx += 1
-        clean_name = (filename or "").strip() or f"skill-{idx}.zip"
-        try:
-            skill, version, warnings = await import_skill_zip(
-                db,
-                owner_id,
-                raw_zip,
-                category=category,
-                visibility=visibility,
-                enabled=enabled,
-                artifact_settings=artifact_settings,
+    closed_count = 0
+    try:
+        if len(files) < 1 or len(files) > MAX_IMPORT_FILES:
+            raise CustomException(
+                status_code=400,
+                custom_code=10006,
+                detail=f"单次须上传 1 至 {MAX_IMPORT_FILES} 个 Skill ZIP 文件",
             )
-            items.append(serialize_skill_output(skill, version, readonly=False, warnings=warnings))
-        except CustomException as exc:
-            await db.rollback()
-            logger.warning(
-                "Skill 批量导入单包失败 filename={} status={} code={}: {}",
-                clean_name,
-                exc.status_code,
-                exc.error_code,
-                exc.detail,
-            )
-            failed.append(
-                {
-                    "filename": clean_name,
-                    "status": exc.status_code,
-                    "code": exc.error_code,
-                    "detail": str(exc.detail),
-                }
-            )
-    return {"items": items, "failed": failed}
+        items: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        for idx, upload in enumerate(files, start=1):
+            clean_name = (upload.filename or "").strip() or f"skill-{idx}.zip"
+            try:
+                raw_zip = await upload.read(MAX_PACKAGE_BYTES + 1)
+            finally:
+                await upload.close()
+                closed_count = idx
+            try:
+                skill, version, warnings = await import_skill_zip(
+                    db,
+                    owner_id,
+                    raw_zip,
+                    category=category,
+                    visibility=visibility,
+                    enabled=enabled,
+                    artifact_settings=artifact_settings,
+                )
+                items.append(serialize_skill_output(skill, version, readonly=False, warnings=warnings))
+            except CustomException as exc:
+                await db.rollback()
+                logger.warning(
+                    "Skill 批量导入单包失败 filename={} status={} code={}: {}",
+                    clean_name,
+                    exc.status_code,
+                    exc.error_code,
+                    exc.detail,
+                )
+                failed.append(
+                    {
+                        "filename": clean_name,
+                        "status": exc.status_code,
+                        "code": exc.error_code,
+                        "detail": str(exc.detail),
+                    }
+                )
+        return {"items": items, "failed": failed}
+    finally:
+        for upload in files[closed_count:]:
+            await upload.close()
 
 
 async def publish_skill_version(
     db: AsyncSession,
     skill_id: int,
     owner_id: int,
-    raw_zip: bytes,
+    file: UploadFile,
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
-) -> tuple[Skill, SkillVersion, tuple[str, ...]]:
+) -> dict[str, Any]:
     """上传新 ZIP 为已有 Skill 原子发布不可变新版本 v(N+1)。"""
-    parsed, final_manifest = await _parse_and_validate_zip(raw_zip, artifact_settings=artifact_settings)
+    try:
+        raw_zip = await file.read(MAX_PACKAGE_BYTES + 1)
+    finally:
+        await file.close()
+    parsed = await _parse_and_validate_zip(raw_zip)
 
     staged: StagedPackageArtifact | None = None
     try:
@@ -442,24 +338,24 @@ async def publish_skill_version(
         latest_num = await db.scalar(select(func.max(SkillVersion.version)).where(SkillVersion.skill_id == skill.id)) or 0
         next_version = int(latest_num) + 1
 
-        staged = await _store_canonical_bundle(
+        staged = await stage_immutable_package_artifact(
             db,
             owner_id,
-            skill.name,
+            f"{skill.name}.zip",
             parsed.canonical_zip,
-            artifact_settings=artifact_settings,
+            settings=artifact_settings,
         )
         db.add(staged.artifact)
-        version = _build_skill_version(skill.id, next_version, staged.artifact.id, parsed, final_manifest)
+        version = _build_skill_version(skill.id, next_version, staged.artifact.id, parsed)
         db.add(version)
         skill.description = parsed.frontmatter.description
         skill.current_version = next_version
-        skill.version = (skill.version or 1) + 1
+        skill.version += 1
         audit(db, "skill.version_published", actor_id=owner_id, target_id=skill.id)
         await db.commit()
     except BaseException as exc:
         await db.rollback()
-        await _cleanup_bundle_blob(staged, artifact_settings=artifact_settings)
+        await cleanup_staged_package_artifact(staged, settings=artifact_settings)
         if isinstance(exc, ArtifactValidationError):
             raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
         if isinstance(exc, IntegrityError):
@@ -467,7 +363,7 @@ async def publish_skill_version(
         raise
     await db.refresh(skill)
     await db.refresh(version)
-    return skill, version, parsed.warnings
+    return serialize_skill_output(skill, version, readonly=False, warnings=parsed.warnings)
 
 
 async def update_skill_metadata(
@@ -477,7 +373,7 @@ async def update_skill_metadata(
     body: SkillUpdateIn,
     *,
     expected_version: int | None = None,
-) -> tuple[Skill, SkillVersion]:
+) -> dict[str, Any]:
     """更新 Skill 分组、可见性、启停状态或 O(1) 零 IO 回滚 current_version。"""
     skill = await get_owned_skill(db, skill_id, owner_id, lock=True)
     if expected_version is not None and skill.version != expected_version:
@@ -504,11 +400,11 @@ async def update_skill_metadata(
         if version.description:
             skill.description = version.description
 
-    skill.version = (skill.version or 1) + 1
+    skill.version += 1
     audit(db, "skill.updated", actor_id=owner_id, target_id=skill.id)
     await db.commit()
     await db.refresh(skill)
-    return skill, version
+    return serialize_skill_output(skill, version, readonly=False)
 
 
 async def delete_owned_skill(
@@ -529,29 +425,12 @@ async def delete_owned_skill(
     storage_keys = await revoke_immutable_package_artifacts(db, artifact_ids, actor_id)
     item.is_deleted = 1
     item.enabled = False
-    item.version = (item.version or 1) + 1
+    item.version += 1
     item.name = f"_deleted_{item.id}"
     audit(db, "skill.deleted", actor_id=actor_id, target_id=item.id)
     await db.commit()
 
     await cleanup_revoked_blobs(storage_keys, settings=artifact_settings)
-
-
-async def read_version_zip_bytes(
-    db: AsyncSession,
-    owner_id: int,
-    version: SkillVersion,
-    *,
-    artifact_settings: ArtifactStorageSettings | None = None,
-) -> bytes:
-    """读取并校验不可变版本的规范化单根 ZIP 原始字节。"""
-    return await read_immutable_package_bytes(
-        db,
-        version.package_artifact_id,
-        owner_id,
-        max_bytes=MAX_PACKAGE_BYTES,
-        settings=artifact_settings,
-    )
 
 
 async def ensure_version_package_dir(
@@ -570,30 +449,19 @@ async def ensure_version_package_dir(
     async with lock:
         if await asyncio.to_thread(has_cached_package, target, version.content_hash):
             return target
-        canonical_zip = await read_version_zip_bytes(db, owner_id, version, artifact_settings=artifact_settings)
+        canonical_zip = await read_immutable_package_bytes(
+            db,
+            version.package_artifact_id,
+            owner_id,
+            max_bytes=MAX_PACKAGE_BYTES,
+            settings=artifact_settings,
+        )
         return await asyncio.to_thread(
             materialize_package_cache,
             version.content_hash,
             canonical_zip,
             storage_dir=sandbox_storage_dir,
         )
-
-
-async def load_skill_detail(db: AsyncSession, skill_id: int, actor_id: int) -> dict[str, Any]:
-    """加载 Skill 详情、文件清单与版本历史（非所有者仅可见当前公开启用版本）。"""
-    item = await get_visible_skill(db, skill_id, actor_id)
-    versions = list(
-        (await db.scalars(select(SkillVersion).where(SkillVersion.skill_id == skill_id).order_by(SkillVersion.version.desc()))).all()
-    )
-    readonly = item.owner_id != actor_id
-    if readonly:
-        versions = [v for v in versions if v.version == item.current_version]
-    current = next((v for v in versions if v.version == item.current_version), None)
-    return {
-        "skill": serialize_skill_output(item, current),
-        "versions": [serialize_version_output(v) for v in versions],
-        "readonly": readonly,
-    }
 
 
 async def build_skill_export_zip(
@@ -607,7 +475,13 @@ async def build_skill_export_zip(
     """O(1) 零解压、零重压缩直出不可变规范单根 ZIP。"""
     item, fixed = await _resolve_visible_version(db, skill_id, version_number, actor_id)
     try:
-        payload = await read_version_zip_bytes(db, item.owner_id, fixed, artifact_settings=artifact_settings)
+        payload = await read_immutable_package_bytes(
+            db,
+            fixed.package_artifact_id,
+            item.owner_id,
+            max_bytes=MAX_PACKAGE_BYTES,
+            settings=artifact_settings,
+        )
     except ValueError as exc:
         raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
     filename = f"{item.name}.zip" if version_number is None else f"{item.name}-v{fixed.version}.zip"
@@ -630,7 +504,7 @@ async def read_skill_file_payload(
     except ValueError as exc:
         raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
     item, fixed = await _resolve_visible_version(db, skill_id, version_number, actor_id)
-    entry = next((row for row in (fixed.manifest or ()) if isinstance(row, dict) and row.get("path") == clean_path), None)
+    entry = next((row for row in fixed.manifest if row.get("path") == clean_path), None)
     if entry is None:
         raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
     try:
@@ -696,9 +570,13 @@ async def list_visible_skills_page(
     )
     version_map: dict[tuple[int, int], SkillVersion] = {}
     if rows:
-        skill_ids = [item.id for item in rows]
+        version_pairs = [(item.id, item.current_version) for item in rows]
         versions = (
-            await db.scalars(select(SkillVersion).where(SkillVersion.skill_id.in_(skill_ids)))
+            await db.scalars(
+                select(SkillVersion)
+                .options(defer(SkillVersion.manifest))
+                .where(tuple_(SkillVersion.skill_id, SkillVersion.version).in_(version_pairs))
+            )
         ).all()
         version_map = {(v.skill_id, v.version): v for v in versions}
     return {
@@ -716,10 +594,10 @@ async def list_visible_skills_page(
     }
 
 
-async def get_skill_summary(db: AsyncSession, skill_id: int, actor_id: int) -> tuple[Skill, dict[str, Any]]:
+async def get_skill_summary(db: AsyncSession, skill_id: int, actor_id: int) -> dict[str, Any]:
     item = await get_visible_skill(db, skill_id, actor_id)
     current = await get_skill_version(db, item.id, item.current_version)
-    return item, serialize_skill_output(item, current, readonly=item.owner_id != actor_id)
+    return serialize_skill_output(item, current, readonly=item.owner_id != actor_id)
 
 
 async def list_skill_versions_page(
@@ -739,6 +617,7 @@ async def list_skill_versions_page(
         (
             await db.scalars(
                 select(SkillVersion)
+                .options(defer(SkillVersion.manifest))
                 .where(*conditions)
                 .order_by(SkillVersion.version.desc())
                 .offset((page - 1) * page_size)
