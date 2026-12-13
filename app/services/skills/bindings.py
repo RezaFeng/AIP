@@ -18,6 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
 from app.core.settings import AppSettings
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.services.sandbox.sessions import SandboxSkillFileSpec
 from app.services.skills.package import read_cached_file_bytes
@@ -463,8 +465,23 @@ async def has_unmounted_visible_skills(db: AsyncSession, run_id: str, owner_id: 
     return hit is not None
 
 
+async def _allowed_skill_owners_for_run(db: AsyncSession, run_id: str, owner_id: int) -> set[int]:
+    """返回允许读取本轮已挂载 Skill 的所有者集合（触发者本人 + 该运行绑定 Agent 的所有者）。"""
+    allowed = {owner_id}
+    agent_owner_id = await db.scalar(
+        select(AgentConfig.owner_id)
+        .join(AgentRun, AgentRun.agent_id == AgentConfig.id)
+        .where(AgentRun.id == run_id)
+        .limit(1)
+    )
+    if agent_owner_id is not None:
+        allowed.add(int(agent_owner_id))
+    return allowed
+
+
 async def has_accessible_skill_scripts(db: AsyncSession, run_id: str, owner_id: int) -> bool:
     """检查当前运行挂载或可见的已发布 Skill 中是否存在可执行脚本（支持动态激活执行）。"""
+    allowed_owners = await _allowed_skill_owners_for_run(db, run_id, owner_id)
     mounted_hit = await db.scalar(
         select(SkillVersion.id)
         .join(
@@ -477,7 +494,7 @@ async def has_accessible_skill_scripts(db: AsyncSession, run_id: str, owner_id: 
             SkillVersion.has_scripts.is_(True),
             Skill.is_deleted == 0,
             Skill.enabled.is_(True),
-            or_(Skill.owner_id == owner_id, Skill.visibility == Visibility.PUBLIC),
+            or_(Skill.owner_id.in_(allowed_owners), Skill.visibility == Visibility.PUBLIC),
         )
         .limit(1)
     )
@@ -509,25 +526,33 @@ async def resolve_run_skill(db: AsyncSession, run_id: str, actor_id: int, select
 
     if isinstance(selector, int) or (isinstance(selector, str) and selector.strip().isdigit()):
         target_id = int(selector)
-        item = await db.scalar(
-            select(Skill).where(
-                Skill.id == target_id,
-                Skill.is_deleted == 0,
-                Skill.enabled.is_(True),
-                Skill.current_version >= 1,
-                or_(Skill.owner_id == actor_id, Skill.visibility == Visibility.PUBLIC),
-            )
-        )
-        if item is not None:
-            pinned_row = (
-                await db.execute(
-                    select(RunSkill.skill_version, RunSkill.activated)
-                    .where(RunSkill.run_id == run_id, RunSkill.skill_id == item.id)
-                    .limit(1)
+        allowed_owners = await _allowed_skill_owners_for_run(db, run_id, actor_id)
+        mounted_by_id = (
+            await db.execute(
+                select(Skill, RunSkill.skill_version, RunSkill.activated)
+                .join(RunSkill, RunSkill.skill_id == Skill.id)
+                .where(
+                    RunSkill.run_id == run_id,
+                    Skill.id == target_id,
+                    Skill.is_deleted == 0,
+                    Skill.enabled.is_(True),
+                    or_(Skill.owner_id.in_(allowed_owners), Skill.visibility == Visibility.PUBLIC),
                 )
-            ).first()
-            if pinned_row is not None:
-                pinned_version, activated = int(pinned_row[0]), bool(pinned_row[1])
+                .limit(1)
+            )
+        ).first()
+        if mounted_by_id is not None:
+            item, pinned_version, activated = mounted_by_id[0], int(mounted_by_id[1]), bool(mounted_by_id[2])
+        else:
+            item = await db.scalar(
+                select(Skill).where(
+                    Skill.id == target_id,
+                    Skill.is_deleted == 0,
+                    Skill.enabled.is_(True),
+                    Skill.current_version >= 1,
+                    or_(Skill.owner_id == actor_id, Skill.visibility == Visibility.PUBLIC),
+                )
+            )
     else:
         target_name = str(selector).strip()
         if not target_name:
@@ -640,6 +665,7 @@ async def _load_run_mounted_skill_rows(
     run_id: str,
     owner_id: int,
 ) -> list[tuple[Skill, SkillVersion]]:
+    allowed_owners = await _allowed_skill_owners_for_run(db, run_id, owner_id)
     rows = (
         await db.execute(
             select(Skill, SkillVersion)
@@ -653,7 +679,7 @@ async def _load_run_mounted_skill_rows(
                 Skill.is_deleted == 0,
                 Skill.enabled.is_(True),
                 Skill.current_version >= 1,
-                or_(Skill.owner_id == owner_id, Skill.visibility == Visibility.PUBLIC),
+                or_(Skill.owner_id.in_(allowed_owners), Skill.visibility == Visibility.PUBLIC),
             )
             .order_by(RunSkill.id)
         )

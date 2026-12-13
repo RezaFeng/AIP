@@ -496,14 +496,16 @@ async def list_owned_agents(
         scope_cond = or_(
             AgentConfig.owner_id == actor_id,
             and_(AgentConfig.visibility == Visibility.PUBLIC.value, AgentConfig.enabled.is_(True)),
+            and_(AgentConfig.is_system_default.is_(True), AgentConfig.enabled.is_(True)),
         )
     else:
         scope_cond = AgentConfig.owner_id == actor_id
     conditions = [
         scope_cond,
         AgentConfig.is_deleted == 0,
-        AgentConfig.is_system_default.is_(False),
     ]
+    if scope != "usable":
+        conditions.append(AgentConfig.is_system_default.is_(False))
     if q and q.strip():
         pattern = f"%{q.strip().lower()}%"
         conditions.append(
@@ -524,7 +526,7 @@ async def list_owned_agents(
                 await db.scalars(
                     select(AgentConfig)
                     .where(*conditions)
-                    .order_by(AgentConfig.id.desc())
+                    .order_by(AgentConfig.is_system_default.desc(), AgentConfig.id.desc())
                     .offset((page - 1) * page_size)
                     .limit(page_size)
                 )

@@ -102,7 +102,7 @@ async def resolve_stored_model(
     user = await db.get(Admin, run.owner_id)
     if user is None or user.status != 1 or user.is_deleted != 0 or run.model_id is None:
         raise RunConflictError("用户或模型不可用")
-    if not await can_access_run_agent(db, run.agent_id, run.owner_id):
+    if run.space_id is None and not await can_access_run_agent(db, run.agent_id, run.owner_id):
         raise RunConflictError("智能体授权已撤销")
     model, provider, fallback_ids = await _pick_run_model_and_provider(db, run)
     max_output_tokens = run.agent_max_output_tokens

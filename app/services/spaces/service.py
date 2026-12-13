@@ -367,6 +367,26 @@ async def create_space(
                 status=1,
             )
         )
+    # 默认自动入驻平台系统主控智能体（Leader Agent），确保新建协作群开箱即具备总控与协调能力
+    default_agent = await db.scalar(
+        select(AgentConfig).where(AgentConfig.is_system_default.is_(True), AgentConfig.is_deleted == 0, AgentConfig.enabled.is_(True)).limit(1)
+    )
+    if default_agent is not None and default_agent.id not in seen_agents:
+        db.add(
+            CollabSpaceAgent(
+                space_id=space.id,
+                agent_id=default_agent.id,
+                added_by_user_id=actor.id,
+                credential_mode=SpaceCredentialMode.TRIGGER_USER.value,
+                delegated_by_user_id=None,
+                access_tier=SpaceAgentAccessTier.READ_ONLY.value,
+                approval_policy=body.default_approval_policy.value,
+                workspace_mode="isolated",
+                enabled=True,
+                is_deleted=0,
+                status=1,
+            )
+        )
     audit(db, "space.created", actor_id=actor.id, target_id=None, subject=space.id)
     await db.commit()
     await db.refresh(space)

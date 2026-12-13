@@ -250,20 +250,36 @@ async def load_model_attachment_context(
     inline_refs = [ref for ref in references if ref.included_in_context and ref.media_type in CONTEXT_MEDIA_TYPES]
     if len(inline_refs) > 5:
         raise AttachmentContextUnavailable("模型上下文附件超出限制")
-    items = (
-        await db.scalars(
-            select(Artifact).where(
-                Artifact.id.in_([item.artifact_id for item in references]),
-                Artifact.owner_id == owner_id,
-                Artifact.source == ArtifactOrigin.UPLOAD,
-                Artifact.run_id.is_(None),
-                Artifact.state == ArtifactState.READY,
-                Artifact.status == 1,
-                Artifact.is_deleted == 0,
-                or_(Artifact.expires_at.is_(None), Artifact.expires_at > shanghai_now(naive=True)),
-            ),
-        )
-    ).all()
+    run_space_id = await db.scalar(select(AgentRun.space_id).where(AgentRun.id == run_id))
+    if run_space_id is not None:
+        raw_items = (
+            await db.scalars(
+                select(Artifact).where(
+                    Artifact.id.in_([item.artifact_id for item in references]),
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.status == 1,
+                    Artifact.is_deleted == 0,
+                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > shanghai_now(naive=True)),
+                ),
+            )
+        ).all()
+        allowed_ids = await filter_accessible_artifacts(db, owner_id, raw_items, check_run=False, check_validity=True)
+        items = [item for item in raw_items if item.id in allowed_ids]
+    else:
+        items = (
+            await db.scalars(
+                select(Artifact).where(
+                    Artifact.id.in_([item.artifact_id for item in references]),
+                    Artifact.owner_id == owner_id,
+                    Artifact.source == ArtifactOrigin.UPLOAD,
+                    Artifact.run_id.is_(None),
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.status == 1,
+                    Artifact.is_deleted == 0,
+                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > shanghai_now(naive=True)),
+                ),
+            )
+        ).all()
     by_id = {item.id: item for item in items}
     inline_items: list[Artifact] = []
     for reference in inline_refs:
@@ -318,21 +334,38 @@ async def load_model_image_context(
         return []
     if len(references) > 2:
         raise AttachmentContextUnavailable("单轮最多读取两张图片")
-    items = (
-        await db.scalars(
-            select(Artifact).where(
-                Artifact.id.in_([item.artifact_id for item in references]),
-                Artifact.owner_id == owner_id,
-                Artifact.source == ArtifactOrigin.UPLOAD,
-                Artifact.run_id.is_(None),
-                Artifact.state == ArtifactState.READY,
-                Artifact.status == 1,
-                Artifact.is_deleted == 0,
-                Artifact.media_type.in_(IMAGE_CONTEXT_MEDIA_TYPES),
-                or_(Artifact.expires_at.is_(None), Artifact.expires_at > shanghai_now(naive=True)),
-            ),
-        )
-    ).all()
+    run_space_id = await db.scalar(select(AgentRun.space_id).where(AgentRun.id == run_id))
+    if run_space_id is not None:
+        raw_items = (
+            await db.scalars(
+                select(Artifact).where(
+                    Artifact.id.in_([item.artifact_id for item in references]),
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.status == 1,
+                    Artifact.is_deleted == 0,
+                    Artifact.media_type.in_(IMAGE_CONTEXT_MEDIA_TYPES),
+                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > shanghai_now(naive=True)),
+                ),
+            )
+        ).all()
+        allowed_ids = await filter_accessible_artifacts(db, owner_id, raw_items, check_run=False, check_validity=True)
+        items = [item for item in raw_items if item.id in allowed_ids]
+    else:
+        items = (
+            await db.scalars(
+                select(Artifact).where(
+                    Artifact.id.in_([item.artifact_id for item in references]),
+                    Artifact.owner_id == owner_id,
+                    Artifact.source == ArtifactOrigin.UPLOAD,
+                    Artifact.run_id.is_(None),
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.status == 1,
+                    Artifact.is_deleted == 0,
+                    Artifact.media_type.in_(IMAGE_CONTEXT_MEDIA_TYPES),
+                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > shanghai_now(naive=True)),
+                ),
+            )
+        ).all()
     by_id = {item.id: item for item in items}
     if len(by_id) != len(references):
         raise AttachmentContextUnavailable("模型上下文图片不可用")

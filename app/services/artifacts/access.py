@@ -77,6 +77,10 @@ async def _visible_run_ids(db: AsyncSession, runs_by_id: Mapping[str, AgentRun],
         if owner_run is None or owner_run.is_deleted:
             continue
         effective_actor = owner_run.owner_id if actor_id is None else actor_id
+        if owner_run.space_id is not None and _RUN_ARTIFACT_ACCESS_PROVIDERS:
+            if await can_read_artifact_run(db, owner_run, effective_actor):
+                visible.add(rid)
+            continue
         cache_key = (effective_actor, owner_run.agent_id)
         allowed = agent_access_cache.get(cache_key)
         if allowed is None:
@@ -465,23 +469,42 @@ async def resolve_sandbox_input_artifacts(
     seen_ids: set[str] = set()
 
     async with sessions() as db:
-        current_uploads = (
-            await db.scalars(
-                select(Artifact)
-                .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
-                .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
-                .where(
-                    AgentRunMessage.run_id == run.id,
-                    Artifact.owner_id == run.owner_id,
-                    Artifact.source == ArtifactOrigin.UPLOAD,
-                    Artifact.state == ArtifactState.READY,
-                    Artifact.status == 1,
-                    Artifact.is_deleted == 0,
-                    Artifact.byte_size <= max_input_bytes,
+        if run.space_id is not None:
+            raw_attached = (
+                await db.scalars(
+                    select(Artifact)
+                    .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
+                    .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
+                    .where(
+                        AgentRunMessage.run_id == run.id,
+                        Artifact.state == ArtifactState.READY,
+                        Artifact.status == 1,
+                        Artifact.is_deleted == 0,
+                        Artifact.byte_size <= max_input_bytes,
+                    )
+                    .order_by(AgentMessageAttachment.position),
                 )
-                .order_by(AgentMessageAttachment.position),
-            )
-        ).all()
+            ).all()
+            allowed_attached = await filter_accessible_artifacts(db, run.owner_id, raw_attached, check_run=False, check_validity=True)
+            current_uploads = [item for item in raw_attached if item.id in allowed_attached]
+        else:
+            current_uploads = (
+                await db.scalars(
+                    select(Artifact)
+                    .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
+                    .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
+                    .where(
+                        AgentRunMessage.run_id == run.id,
+                        Artifact.owner_id == run.owner_id,
+                        Artifact.source == ArtifactOrigin.UPLOAD,
+                        Artifact.state == ArtifactState.READY,
+                        Artifact.status == 1,
+                        Artifact.is_deleted == 0,
+                        Artifact.byte_size <= max_input_bytes,
+                    )
+                    .order_by(AgentMessageAttachment.position),
+                )
+            ).all()
         for item in current_uploads:
             if item.expires_at is not None and item.expires_at <= now:
                 continue

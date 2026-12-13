@@ -457,36 +457,74 @@ async def post_space_message(
         )
         has_private_input_file = priv_hit is not None
 
-    # 构造结构化 mentions（人 + 群内 Agent）
+    # 构造结构化 mentions（人 + 群内 Agent）：以结构化 ID 为主，同时仅对人类发消息兜底合并正文精确 @名称（避免前端附件上传竞态清空 mention_agent_ids）
+    effective_user_ids: list[int] = list(body.mention_user_ids)
+    effective_agent_ids: list[int] = list(body.mention_agent_ids)
+    if "@" in body.content:
+        space_agent_rows = (
+            await db.execute(
+                select(CollabSpaceAgent.agent_id, AgentConfig.name)
+                .join(AgentConfig, AgentConfig.id == CollabSpaceAgent.agent_id)
+                .where(
+                    CollabSpaceAgent.space_id == space_id,
+                    CollabSpaceAgent.removed_at.is_(None),
+                    CollabSpaceAgent.enabled.is_(True),
+                    CollabSpaceAgent.is_deleted == 0,
+                    AgentConfig.is_deleted == 0,
+                    AgentConfig.enabled.is_(True),
+                )
+            )
+        ).all()
+        for aid, aname in sorted(space_agent_rows, key=lambda item: len(str(item[1] or "")), reverse=True):
+            token = f"@{str(aname or '').strip()}"
+            if len(token) > 1 and token in body.content and int(aid) not in effective_agent_ids and len(effective_agent_ids) < 8:
+                effective_agent_ids.append(int(aid))
+
+        space_member_rows = (
+            await db.execute(
+                select(Admin.id, Admin.nickname, Admin.username)
+                .join(CollabSpaceMember, CollabSpaceMember.user_id == Admin.id)
+                .where(
+                    CollabSpaceMember.space_id == space_id,
+                    CollabSpaceMember.removed_at.is_(None),
+                    CollabSpaceMember.is_deleted == 0,
+                )
+            )
+        ).all()
+        for uid, nick, uname in sorted(space_member_rows, key=lambda item: len(str(item[1] or item[2] or "")), reverse=True):
+            display = (nick or uname or "").strip()
+            if display and f"@{display}" in body.content and int(uid) not in effective_user_ids and len(effective_user_ids) < 50:
+                effective_user_ids.append(int(uid))
+
     mentions: list[dict] = []
-    if body.mention_user_ids:
+    if effective_user_ids:
         valid_members = (
             await db.execute(
                 select(Admin.id, Admin.nickname, Admin.username)
                 .join(CollabSpaceMember, CollabSpaceMember.user_id == Admin.id)
                 .where(
                     CollabSpaceMember.space_id == space_id,
-                    CollabSpaceMember.user_id.in_(body.mention_user_ids),
+                    CollabSpaceMember.user_id.in_(effective_user_ids),
                     CollabSpaceMember.removed_at.is_(None),
                     CollabSpaceMember.is_deleted == 0,
                 )
             )
         ).all()
         user_map = {int(uid): (nick or uname or f"用户#{uid}").strip() for uid, nick, uname in valid_members}
-        for uid in body.mention_user_ids:
+        for uid in effective_user_ids:
             if uid in user_map:
                 mentions.append({"type": "user", "id": uid, "name": user_map[uid]})
 
     # 校验 @ 的群内 Agent 及凭据委托人有效态
     targets: list[tuple[CollabSpaceAgent, AgentConfig, ModelCatalog]] = []
-    if body.mention_agent_ids:
+    if effective_agent_ids:
         rows = (
             await db.execute(
                 select(CollabSpaceAgent, AgentConfig)
                 .join(AgentConfig, AgentConfig.id == CollabSpaceAgent.agent_id)
                 .where(
                     CollabSpaceAgent.space_id == space_id,
-                    CollabSpaceAgent.agent_id.in_(body.mention_agent_ids),
+                    CollabSpaceAgent.agent_id.in_(effective_agent_ids),
                     CollabSpaceAgent.removed_at.is_(None),
                     CollabSpaceAgent.is_deleted == 0,
                     AgentConfig.is_deleted == 0,
@@ -505,7 +543,7 @@ async def post_space_message(
                 )
             ).all()
         )
-        for aid in body.mention_agent_ids:
+        for aid in effective_agent_ids:
             pair = by_aid.get(aid)
             if pair is None:
                 raise CustomException(status_code=404, custom_code=10002, detail=f"智能体 #{aid} 未加入当前协作空间")

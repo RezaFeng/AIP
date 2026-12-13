@@ -348,11 +348,51 @@ async def _space_run_completion_hook(
 
 
 async def _space_run_state_listener(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
-    del db, now
+    del now
     if run.space_id is None:
         return
     is_private = run.space_visibility == SpaceVisibility.PRIVATE_TO_TRIGGER.value
     target_uid = (run.triggered_by_user_id or run.owner_id) if is_private else None
+    emitted_failure_msg = False
+    if state in (RunState.FAILED, RunState.TIMED_OUT) and run.parent_run_id is None and run.automation_id is None:
+        existing_notice = await db.scalar(
+            select(CollabMessage.id).where(
+                CollabMessage.space_id == run.space_id,
+                CollabMessage.run_id == run.id,
+                CollabMessage.is_deleted == 0,
+            )
+        )
+        if existing_notice is None:
+            agent_name = run.display_name or "AI员工"
+            if run.agent_id is not None:
+                ag_name = await db.scalar(select(AgentConfig.name).where(AgentConfig.id == run.agent_id))
+                if ag_name:
+                    agent_name = str(ag_name)
+            reason = run.failure_code or str(state)
+            seq = await allocate_space_seq(db, run.space_id, 1)
+            db.add(
+                CollabMessage(
+                    id=str(uuid4()),
+                    space_id=run.space_id,
+                    seq=seq,
+                    sender_type=SpaceSenderType.SYSTEM.value,
+                    sender_agent_id=run.agent_id,
+                    visibility=run.space_visibility,
+                    visible_to_user_id=target_uid,
+                    content=f"@{agent_name} 本次任务执行未完成（原因：{reason}），可在右侧「任务」面板查看详情后重试。",
+                    mentions=[],
+                    artifact_ids=[],
+                    reply_to_seq=run.trigger_message_seq,
+                    thread_id=run.thread_id,
+                    run_id=run.id,
+                    payload={"kind": "run_failed", "run_id": run.id, "state": str(state), "failure_code": reason},
+                    is_deleted=0,
+                    status=1,
+                )
+            )
+            await db.flush()
+            emitted_failure_msg = True
+
     await publish_space_event(
         run.space_id,
         "run.state",
@@ -361,7 +401,7 @@ async def _space_run_state_listener(db: AsyncSession, run: AgentRun, state: str,
         visible_to_user_id=target_uid,
         redis_enabled=_space_redis_enabled,
     )
-    if state == RunState.COMPLETED and run.parent_run_id is None and run.automation_id is None:
+    if (state == RunState.COMPLETED or emitted_failure_msg) and run.parent_run_id is None and run.automation_id is None:
         await publish_space_event(
             run.space_id,
             "message.created",
@@ -369,7 +409,7 @@ async def _space_run_state_listener(db: AsyncSession, run: AgentRun, state: str,
             visible_to_user_id=target_uid,
             redis_enabled=_space_redis_enabled,
         )
-        if is_private:
+        if state == RunState.COMPLETED and is_private:
             await publish_space_event(
                 run.space_id,
                 "message.created",

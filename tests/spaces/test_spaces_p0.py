@@ -19,7 +19,9 @@ from app.models.space import CollabSpaceAgent
 from app.services.artifacts.store import stage_generated_artifact
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import persist_interrupt
-from app.services.runs.lifecycle import claim_run
+from app.services.runs.lifecycle import claim_run, fail_run
+from app.services.skills.bindings import load_run_mounted_skill_dirs
+from app.services.worker.executor import resolve_stored_model
 import app.services.spaces.streaming as space_streaming_module
 from tests.support.models import ScriptedChatModel, ai_text, extract_all_text
 from tests.support.v2 import TestUserSpec, v2_test_env
@@ -740,3 +742,123 @@ async def test_space_files_upload_version_chain_and_cross_member_download(tmp_pa
         assert alice_dl.status_code == 200
         assert b"# Spec v2" in alice_dl.content
         assert (await client.get(f"/api/v2/artifacts/{f2['artifact_id']}/content", headers=dave_h)).status_code == 404
+
+
+@pytest.mark.anyio
+async def test_default_leader_agent_auto_attached_private_agent_worker_resolve_and_failure_notice(tmp_path: Path):
+    async with v2_test_env(
+        tmp_path,
+        db_name="spaces-cross-member-private-agent.db",
+        users=_SPACE_USERS,
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        client = env.client
+        alice_h = env.auth("alice")
+        bob_h = env.auth("bob")
+
+        # 1) scope=usable 包含系统默认 Leader Agent
+        usable = (await client.get("/api/v2/agents?scope=usable&enabled=true", headers=bob_h)).json()["items"]
+        assert any(item["is_system_default"] is True and item["name"] == "Leader Agent" for item in usable)
+
+        # 2) Alice 创建私有 Agent（visibility=private）并建群（不手动指定 Leader Agent），建群后自动包含 Leader Agent
+        priv_agent_id = (
+            await client.post(
+                "/api/v2/agents",
+                headers=alice_h,
+                json={"name": "私有施工审核员", "system_prompt": "你是施工审核员", "default_model_id": 1, "visibility": "private"},
+            )
+        ).json()["id"]
+
+        space_id = (
+            await client.post(
+                "/api/v2/spaces",
+                headers=alice_h,
+                json={
+                    "title": "默认主控与私有员工群",
+                    "member_user_ids": [2],
+                    "agents": [{"agent_id": priv_agent_id, "credential_mode": "shared_delegated"}],
+                },
+            )
+        ).json()["id"]
+
+        space_agents = (await client.get(f"/api/v2/spaces/{space_id}/agents", headers=bob_h)).json()
+        assert any(a["name"] == "Leader Agent" for a in space_agents)
+        assert any(a["agent_id"] == priv_agent_id for a in space_agents)
+
+        # 3) Alice 上传一份群文件，普通成员 Bob 发送携带 @私有施工审核员 且 mention_agent_ids=[]（模拟前端附件上传竞态）+ 引用群文件
+        up = await client.post(
+            f"/api/v2/spaces/{space_id}/files/upload",
+            headers=alice_h,
+            files=[("files", ("plan.txt", b"plan-body-content", "text/plain"))],
+        )
+        assert up.status_code == 201, up.text
+        shared_art_id = up.json()[0]["artifact_id"]
+
+        send_resp = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**bob_h, "Idempotency-Key": str(uuid4())},
+            json={
+                "content": "@私有施工审核员 请审核这份方案",
+                "mention_agent_ids": [],
+                "artifact_ids": [shared_art_id],
+                "context_artifact_ids": [shared_art_id],
+            },
+        )
+        assert send_resp.status_code == 201, send_resp.text
+        runs = send_resp.json()["runs"]
+        assert len(runs) == 1
+        run_id = runs[0]["run_id"]
+
+        # 4) 验证 Worker 的 resolve_stored_model 不再误杀普通成员调用群内私有 Agent，且 skill 目录水合不报错
+        async with env.sessions() as db:
+            run_row = await db.get(AgentRun, run_id)
+            assert run_row is not None
+            resolved_model = await resolve_stored_model(db, run_row)
+            assert resolved_model is not None
+            mounted_dirs = await load_run_mounted_skill_dirs(db, run_id, run_row.owner_id)
+            assert isinstance(mounted_dirs, dict)
+
+        # 5) 预置该私有 Agent 产出的交付物并执行完成，Bob 可正常下载自己的生成产物
+        async with env.sessions.begin() as db:
+            claimed = await claim_run(db, run_id)
+            assert claimed.lease_token is not None
+            lease_tok = claimed.lease_token
+        report = await stage_generated_artifact(
+            env.sessions,
+            run_id,
+            2,
+            lease_tok,
+            "audit-report.txt",
+            b"audit-pass",
+            publish_ready=True,
+            visibility=ArtifactVisibility.DELIVERABLE,
+        )
+        async with env.sessions.begin() as db:
+            run_row = await db.get(AgentRun, run_id)
+            assert run_row is not None
+            run_row.state = RunState.QUEUED
+            run_row.lease_token = None
+            run_row.lease_expires_at = None
+
+        done = await execute_text_run(env.sessions, run_id, ScriptedChatModel(responses=[ai_text("审核完成：方案通过")]))
+        assert done.state == RunState.COMPLETED, done.failure_code
+        dl = await client.get(f"/api/v2/artifacts/{report.id}/content", headers=bob_h)
+        assert dl.status_code == 200
+        assert dl.content == b"audit-pass"
+
+        # 6) 失败任务在群时间线写入系统失败提示（不再静默无回复）
+        send_fail = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**bob_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "@私有施工审核员 触发一次上游失败测试"},
+        )
+        assert send_fail.status_code == 201
+        fail_run_id = send_fail.json()["runs"][0]["run_id"]
+        async with env.sessions.begin() as db:
+            claimed_fail = await claim_run(db, fail_run_id)
+            assert claimed_fail.lease_token is not None
+            await fail_run(db, fail_run_id, claimed_fail.lease_token, failure_code="model_error")
+
+        msgs = (await client.get(f"/api/v2/spaces/{space_id}/messages", headers=bob_h)).json()["items"]
+        assert any(m["run_id"] == fail_run_id and m["sender_type"] == "system" and "model_error" in m["content"] for m in msgs)
