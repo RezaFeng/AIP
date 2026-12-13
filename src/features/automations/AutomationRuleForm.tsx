@@ -147,6 +147,7 @@ interface Props {
   formId: string;
   current?: Automation;
   agents: Agent[];
+  defaultAgentName?: string | null;
   models: AvailableModel[];
   disabled?: boolean;
   onSubmit: (values: AutomationFormValues) => Promise<void> | void;
@@ -159,6 +160,7 @@ export function AutomationRuleForm({
   formId,
   current,
   agents,
+  defaultAgentName,
   models,
   disabled = false,
   onSubmit,
@@ -245,9 +247,15 @@ export function AutomationRuleForm({
 
   const previewQuery = useSchedulePreview(debouncedPreview, triggerType !== 'webhook');
 
+  const resolvedDefaultAgentName =
+    defaultAgentName || (current?.agent_id == null ? current?.agent_name : null);
+  const defaultAgentLabel = resolvedDefaultAgentName
+    ? `${resolvedDefaultAgentName}（默认）`
+    : '默认 AI员工';
+
   const agentItems = useMemo(() => {
     const base = [
-      { value: DEFAULT_AGENT_VALUE, label: '南枢助手（默认）' },
+      { value: DEFAULT_AGENT_VALUE, label: defaultAgentLabel },
       ...agents.map((a) => ({
         value: String(a.id),
         label: a.enabled ? a.name : `${a.name}（已停用）`,
@@ -262,7 +270,7 @@ export function AutomationRuleForm({
       });
     }
     return base;
-  }, [agents, current]);
+  }, [agents, current, defaultAgentLabel]);
 
   const modelItems = useMemo(() => {
     const base = [
@@ -362,7 +370,7 @@ export function AutomationRuleForm({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent align="end">
-                  <SelectItem value={DEFAULT_AGENT_VALUE}>南枢助手（默认）</SelectItem>
+                  <SelectItem value={DEFAULT_AGENT_VALUE}>{defaultAgentLabel}</SelectItem>
                   {agents.map((a) => (
                     <SelectItem key={a.id} value={String(a.id)} disabled={!a.enabled}>
                       {a.name}

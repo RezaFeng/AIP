@@ -12,7 +12,12 @@ import {
 } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { AutomationRuleForm } from './AutomationRuleForm';
-import { useAutomationAgents, useAutomationModels, useRefreshAutomations } from './queries';
+import {
+  useAutomationAgents,
+  useAutomationDefaultAgent,
+  useAutomationModels,
+  useRefreshAutomations,
+} from './queries';
 import { formValuesToCreateInput } from './schedule';
 
 const CREATE_FORM_ID = 'automation-create-form';
@@ -47,6 +52,7 @@ function CreateAutomationBody({
 }) {
   const refresh = useRefreshAutomations();
   const agents = useAutomationAgents();
+  const defaultAgent = useAutomationDefaultAgent();
   const models = useAutomationModels();
   const ready = Boolean(agents.data && models.data);
 
@@ -77,6 +83,7 @@ function CreateAutomationBody({
           <AutomationRuleForm
             formId={CREATE_FORM_ID}
             agents={agents.data!}
+            defaultAgentName={defaultAgent.data?.name}
             models={models.data!}
             disabled={createMutation.isPending}
             onSubmit={async (values) => {

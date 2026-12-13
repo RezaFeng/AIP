@@ -40,6 +40,7 @@ import { DispatchCard } from './DispatchCard';
 import {
   automationKeys,
   useAutomationAgents,
+  useAutomationDefaultAgent,
   useAutomationDetail,
   useAutomationDispatches,
   useAutomationModels,
@@ -75,6 +76,7 @@ export function AutomationDetailPanel({
 
   const detailQuery = useAutomationDetail(automationId);
   const agentsQuery = useAutomationAgents();
+  const defaultAgentQuery = useAutomationDefaultAgent();
   const modelsQuery = useAutomationModels();
   const dispatchesQuery = useAutomationDispatches(
     tab === 'dispatches' ? automationId : undefined,
@@ -427,6 +429,7 @@ export function AutomationDetailPanel({
                   formId={EDIT_FORM_ID}
                   current={automation}
                   agents={agentsQuery.data}
+                  defaultAgentName={defaultAgentQuery.data?.name}
                   models={modelsQuery.data}
                   disabled={pending}
                   onDirtyChange={handleDirtyChange}

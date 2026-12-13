@@ -21,6 +21,7 @@ export const automationKeys = {
   inboxSummary: () => [...automationKeys.all, 'inbox-summary'] as const,
   preview: (key: string) => [...automationKeys.all, 'preview', key] as const,
   agents: () => [...automationKeys.all, 'agents'] as const,
+  defaultAgent: () => [...automationKeys.all, 'default-agent'] as const,
   models: () => [...automationKeys.all, 'models'] as const,
 };
 
@@ -98,6 +99,14 @@ export function useAutomationAgents() {
       const items = await agentApi.listMine();
       return items.filter((a) => !a.is_system_default);
     },
+    staleTime: 60_000,
+  });
+}
+
+export function useAutomationDefaultAgent() {
+  return useQuery({
+    queryKey: automationKeys.defaultAgent(),
+    queryFn: agentApi.defaultAgent,
     staleTime: 60_000,
   });
 }
