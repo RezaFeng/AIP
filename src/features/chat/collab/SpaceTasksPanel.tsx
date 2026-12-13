@@ -89,6 +89,14 @@ interface Props {
   onLocateMessage: (seq: number) => void;
 }
 
+/** 剥离后端自动截取触发消息作为话题标题时遗留的前导 `@名称 ` 提及前缀。 */
+export function cleanTopicTitle(raw?: string | null, fallback = ''): string {
+  const normalized = (raw ?? '').trim().replace(/\s+/g, ' ');
+  if (!normalized) return fallback;
+  const stripped = normalized.replace(/^(?:@[^\s@]+[\s,，:：]+)+/, '').trim();
+  return stripped || fallback;
+}
+
 export function deriveRunTitle(
   run: SpaceRunSummary,
   messagesBySeq: Map<number, SpaceMessage>,
@@ -97,7 +105,7 @@ export function deriveRunTitle(
     run.trigger_message_seq !== null && run.trigger_message_seq !== undefined
       ? messagesBySeq.get(run.trigger_message_seq)
       : undefined;
-  const snippet = triggerMsg?.content?.trim().replace(/\s+/g, ' ');
+  const snippet = cleanTopicTitle(triggerMsg?.content);
   if (snippet) {
     return snippet.length > 32 ? `${snippet.slice(0, 32)}…` : snippet;
   }
@@ -603,7 +611,7 @@ function AgentTaskGroupCard({
         key: `session:${session.id}`,
         sessionId: session.id,
         session,
-        title: session.title || `${agentName} 话题`,
+        title: cleanTopicTitle(session.title, `${agentName} 话题`),
         archived: session.archived,
         runs: sessionRuns,
       });

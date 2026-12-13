@@ -78,7 +78,7 @@ import {
   SpaceUserMessage,
   type SpaceMessageActions,
 } from './SpaceMessages';
-import { aggregateSpaceAgentTasks, SpaceTasksPanel } from './SpaceTasksPanel';
+import { aggregateSpaceAgentTasks, cleanTopicTitle, SpaceTasksPanel } from './SpaceTasksPanel';
 import { SpaceTaskTab } from './SpaceTaskTab';
 import {
   ensureSpaceRunObserved,
@@ -1010,7 +1010,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         sourceMsg?.payload && typeof sourceMsg.payload.topic_title === 'string'
           ? sourceMsg.payload.topic_title
           : undefined;
-      const title = session?.title || payloadTitle || '当前话题';
+      const title = cleanTopicTitle(session?.title || payloadTitle, '当前话题');
 
       setContinuedSession({
         sessionId,
@@ -1069,7 +1069,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
                 : undefined;
             setContinuedSession({
               sessionId: msg.session_id,
-              title: session?.title || payloadTitle || '当前话题',
+              title: cleanTopicTitle(session?.title || payloadTitle, '当前话题'),
               agentId: msg.sender_agent_id ?? null,
               agentName:
                 msg.sender_agent_id == null ? (assistantAgent?.name ?? '群助手') : msg.sender_name,

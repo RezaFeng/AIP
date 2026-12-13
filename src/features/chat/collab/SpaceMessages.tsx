@@ -124,75 +124,30 @@ function resolveTopicMeta(msg: SpaceMessage, actions: SpaceMessageActions) {
       ? actions.messagesBySeq.get(msg.reply_to_seq)
       : undefined;
   const repliedPayload = replied?.payload as Record<string, unknown> | null | undefined;
-  const payloadTitle =
-    typeof rawPayload?.topic_title === 'string' ? rawPayload.topic_title.trim() : '';
-  const repliedTitle =
-    typeof repliedPayload?.topic_title === 'string' ? repliedPayload.topic_title.trim() : '';
-  const topicTitle = session?.title || payloadTitle || repliedTitle || '';
   const autoSensed =
     rawPayload?.auto_sensed === true ||
     (msg.sender_type === 'agent' && repliedPayload?.auto_sensed === true);
   return {
     sessionId,
-    session,
-    topicTitle,
     autoSensed,
     canContinue: Boolean(sessionId && !session?.archived),
     replied,
   };
 }
 
-function TopicAndSenseBadges({
-  msg,
-  actions,
-}: {
-  msg: SpaceMessage;
-  actions: SpaceMessageActions;
-}) {
-  const { sessionId, session, topicTitle, autoSensed, canContinue } = resolveTopicMeta(
-    msg,
-    actions,
-  );
-  if (!sessionId && !topicTitle && !autoSensed) return null;
+function AutoSensedBadge({ msg, actions }: { msg: SpaceMessage; actions: SpaceMessageActions }) {
+  const { autoSensed } = resolveTopicMeta(msg, actions);
+  if (!autoSensed) return null;
 
   return (
-    <>
-      {autoSensed && (
-        <Badge
-          variant="outline"
-          data-auto-sensed="true"
-          className="h-5 gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[11px] font-medium text-[var(--nw-type-accent)]"
-        >
-          <Sparkles className="size-3" />
-          智能感知
-        </Badge>
-      )}
-      {(sessionId || topicTitle) &&
-        (canContinue && sessionId ? (
-          <button
-            type="button"
-            data-topic-session={sessionId}
-            title="点击快捷续接该话题"
-            onClick={() => actions.onContinueTopic(sessionId, msg)}
-            className="inline-flex h-5 max-w-44 cursor-pointer items-center gap-1 rounded-full border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/70 px-2 text-[11px] font-medium text-[var(--nw-type-accent)] transition-colors hover:bg-[var(--nw-primary-subtle)]"
-          >
-            <MessageSquare className="size-3 shrink-0" />
-            <span className="truncate">{topicTitle || '话题'}</span>
-          </button>
-        ) : (
-          <Badge
-            variant="outline"
-            data-topic-session={sessionId ?? undefined}
-            className="h-5 max-w-44 gap-1 border-border bg-muted px-2 text-[11px] font-normal text-muted-foreground"
-          >
-            <MessageSquare className="size-3 shrink-0" />
-            <span className="truncate">
-              {topicTitle || '话题'}
-              {session?.archived ? ' · 已归档' : ''}
-            </span>
-          </Badge>
-        ))}
-    </>
+    <Badge
+      variant="outline"
+      data-auto-sensed="true"
+      className="h-5 gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[11px] font-medium text-[var(--nw-type-accent)]"
+    >
+      <Sparkles className="size-3" />
+      智能感知
+    </Badge>
   );
 }
 
@@ -228,7 +183,7 @@ export const SpaceUserMessage = memo(function SpaceUserMessage() {
   }
 
   const attachments = resolveFileRefs(msg.artifact_ids, actions.filesByArtifactId);
-  const { replied } = resolveTopicMeta(msg, actions);
+  const { replied, sessionId, canContinue } = resolveTopicMeta(msg, actions);
   const hasReplySeq = msg.reply_to_seq !== null && msg.reply_to_seq !== undefined;
   const isHighlighted = actions.highlightedSeq === msg.seq;
   const fallbackMentions = (msg.mentions ?? []).filter(
@@ -246,7 +201,6 @@ export const SpaceUserMessage = memo(function SpaceUserMessage() {
       )}
     >
       <div className="flex max-w-[85%] flex-wrap items-center justify-end gap-1.5">
-        <TopicAndSenseBadges msg={msg} actions={actions} />
         {hasReplySeq && (
           <button
             type="button"
@@ -286,7 +240,18 @@ export const SpaceUserMessage = memo(function SpaceUserMessage() {
         </div>
       )}
 
-      <div className="flex min-h-6 items-center gap-1 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+      <div className="flex min-h-6 items-center gap-1.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+        {canContinue && sessionId && (
+          <button
+            type="button"
+            data-continue-topic={sessionId}
+            onClick={() => actions.onContinueTopic(sessionId, msg)}
+            className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-[var(--nw-type-accent)] hover:underline"
+          >
+            <MessageSquare className="size-3" />
+            续接话题
+          </button>
+        )}
         <CopyActionButton text={msg.content} />
         <Button
           type="button"
@@ -401,7 +366,7 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
       msg.sender_user_id !== null && msg.sender_user_id !== undefined
         ? actions.membersByUserId.get(msg.sender_user_id)
         : undefined;
-    const { replied } = resolveTopicMeta(msg, actions);
+    const { replied, sessionId, canContinue } = resolveTopicMeta(msg, actions);
     const hasReplySeq = msg.reply_to_seq !== null && msg.reply_to_seq !== undefined;
     const isHighlighted = actions.highlightedSeq === msg.seq;
     return (
@@ -426,7 +391,6 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
               {ROLE_LABELS[member.role]}
             </Badge>
           )}
-          <TopicAndSenseBadges msg={msg} actions={actions} />
           {hasReplySeq && (
             <button
               type="button"
@@ -457,9 +421,20 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
           </div>
         )}
 
-        {msg.content && (
-          <div className="flex min-h-6 items-center gap-1 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
-            <CopyActionButton text={msg.content} />
+        {(msg.content || (canContinue && sessionId)) && (
+          <div className="flex min-h-6 items-center gap-2 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+            {msg.content && <CopyActionButton text={msg.content} />}
+            {canContinue && sessionId && (
+              <button
+                type="button"
+                data-continue-topic={sessionId}
+                onClick={() => actions.onContinueTopic(sessionId, msg)}
+                className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-[var(--nw-type-accent)] hover:underline"
+              >
+                <MessageSquare className="size-3" />
+                续接话题
+              </button>
+            )}
           </div>
         )}
       </MessagePrimitive.Root>
@@ -523,12 +498,8 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
     triggerSeq !== null && triggerSeq !== undefined
       ? actions.messagesBySeq.get(triggerSeq)
       : undefined;
-  const liveSession = run.session_id ? actions.sessionsById.get(run.session_id) : undefined;
   const triggerPayload = triggerMsg?.payload as Record<string, unknown> | null | undefined;
   const isAutoSensed = triggerPayload?.auto_sensed === true;
-  const liveTopicTitle =
-    liveSession?.title ||
-    (typeof triggerPayload?.topic_title === 'string' ? triggerPayload.topic_title : '');
   const backendFailureMessage = run.failure_message?.trim() || undefined;
   const failure = backendFailureMessage
     ? {
@@ -571,15 +542,6 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
           >
             <Sparkles className="size-3" />
             智能感知
-          </Badge>
-        )}
-        {liveTopicTitle && (
-          <Badge
-            variant="outline"
-            className="h-5 max-w-44 gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/70 px-2 text-[11px] font-normal text-[var(--nw-type-accent)]"
-          >
-            <MessageSquare className="size-3 shrink-0" />
-            <span className="truncate">{liveTopicTitle}</span>
           </Badge>
         )}
         {triggerSeq !== null && triggerSeq !== undefined && (
@@ -712,7 +674,7 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({
           {isAssistant ? <Sparkles className="size-3.5" /> : <Bot className="size-3.5" />}
         </span>
         <span className="text-sm font-semibold text-foreground">{msg.sender_name}</span>
-        <TopicAndSenseBadges msg={msg} actions={actions} />
+        <AutoSensedBadge msg={msg} actions={actions} />
         {hasReplySeq && (
           <button
             type="button"
