@@ -19,7 +19,7 @@ import { toast } from 'sonner';
 import type { Agent } from '@/api/agents';
 import { terminalStates, type FileRef } from '@/api/chat';
 import type { SkillSummary } from '@/api/extensions';
-import { spaceApi, type SpaceFile, type SpaceMessage } from '@/api/spaces';
+import { spaceApi, type SpaceFile, type SpaceMessage, type SpaceRunSummary } from '@/api/spaces';
 import { breakpoints } from '@/app/breakpoints';
 import { Thread, type ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
 import { EmptyState } from '@/components/EmptyState';
@@ -38,7 +38,7 @@ import { ComposerMentionInput, type MentionMember } from '../MentionInput';
 import { ModelPicker, type ModelOption } from '../ModelPicker';
 import { useChatSkills, useSessionModels } from '../queries';
 import { ScrollToBottom } from '../ScrollToBottom';
-import { isHumanInterrupt, type SubagentTone } from '../subagentStatus';
+import { isHumanInterrupt, subagentStateTone, type SubagentTone } from '../subagentStatus';
 import { resolveInterrupt } from '../submit';
 import { createYPointAttachmentAdapter, extractAppendPayload } from '../yPointRuntime';
 import { CreateSpaceDialog } from './CreateSpaceDialog';
@@ -65,8 +65,17 @@ import {
 } from './SpaceMessages';
 import { SpaceTasksPanel } from './SpaceTasksPanel';
 import { SpaceTaskTab } from './SpaceTaskTab';
+import {
+  ensureSpaceRunObserved,
+  stopSpaceLiveRuns,
+  subscribeSpaceRunCallbacks,
+  useSpaceLiveRuns,
+} from './spaceLiveRuns';
 import { SpaceWorkspace, useSpaceWorkspaceTabs } from './SpaceWorkspace';
 import { useSpaceEvents } from './useSpaceEvents';
+
+export type SpaceTimelineEntry =
+  { kind: 'message'; msg: SpaceMessage } | { kind: 'live_run'; run: SpaceRunSummary };
 
 interface SpaceComposerContextValue {
   employees: Agent[];
@@ -321,6 +330,91 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     [spaceAutomations],
   );
 
+  // 仅订阅正在落库交接中的 runId 列表，避免流式逐字增量触发整棵时间线重渲染
+  const settlingRunKey = useSpaceLiveRuns((s) =>
+    Object.values(s.entries)
+      .filter((entry) => entry.spaceId === spaceId && entry.settling)
+      .map((entry) => entry.runId)
+      .sort()
+      .join(','),
+  );
+  const settlingRunIds = useMemo(
+    () => new Set(settlingRunKey ? settlingRunKey.split(',') : []),
+    [settlingRunKey],
+  );
+
+  const timelineEntries = useMemo<SpaceTimelineEntry[]>(() => {
+    const persistedRunIds = new Set<string>();
+    const items: SpaceTimelineEntry[] = [];
+    for (const msg of spaceMessages) {
+      if (msg.run_id) persistedRunIds.add(msg.run_id);
+      items.push({ kind: 'message', msg });
+    }
+    const liveRuns = spaceRuns
+      .filter(
+        (run) =>
+          run.trigger_message_seq !== null &&
+          run.trigger_message_seq !== undefined &&
+          !persistedRunIds.has(run.run_id) &&
+          (!terminalStates.has(run.state) || settlingRunIds.has(run.run_id)),
+      )
+      .sort((a, b) => {
+        const diff = Date.parse(a.created_at) - Date.parse(b.created_at);
+        if (Number.isFinite(diff) && diff !== 0) return diff;
+        return a.run_id.localeCompare(b.run_id);
+      });
+    for (const run of liveRuns) {
+      items.push({ kind: 'live_run', run });
+    }
+    return items;
+  }, [settlingRunIds, spaceMessages, spaceRuns]);
+
+  const activeObservedRuns = useMemo(
+    () =>
+      spaceRuns
+        .filter(
+          (run) =>
+            run.trigger_message_seq !== null &&
+            run.trigger_message_seq !== undefined &&
+            !terminalStates.has(run.state),
+        )
+        .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+        .slice(0, 4),
+    [spaceRuns],
+  );
+
+  // 自动订阅当前群内活跃交互任务的共享 AG-UI 流，主时间线与任务标签页共用单连接
+  useEffect(() => {
+    if (activeObservedRuns.length === 0) return;
+    const unsubscribes = activeObservedRuns.map((run) => {
+      const unsub = subscribeSpaceRunCallbacks(run.run_id, {
+        onFinish: () =>
+          Promise.all([
+            cache.refreshMessages(spaceId),
+            cache.refreshRuns(spaceId),
+            cache.refreshFiles(spaceId),
+            cache.refreshList(),
+          ]),
+        onStateChange: () => {
+          void cache.refreshRuns(spaceId);
+          void cache.refreshList();
+        },
+        onResource: () => {
+          void cache.refreshFiles(spaceId);
+        },
+      });
+      ensureSpaceRunObserved(spaceId, run.run_id, {
+        initialStartedAt: Date.parse(run.created_at) || undefined,
+      });
+      return unsub;
+    });
+    return () => {
+      for (const unsub of unsubscribes) unsub();
+    };
+  }, [activeObservedRuns, cache, spaceId]);
+
+  useEffect(() => () => stopSpaceLiveRuns(spaceId), [spaceId]);
+
   // 自动上报当前用户已读游标
   useEffect(() => {
     const maxSeq = spaceMessages.reduce((acc, m) => Math.max(acc, m.seq), 0);
@@ -328,7 +422,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     if (maxSeq <= lastMarkedSeqRef.current && (space.unread_count ?? 0) === 0) return;
     lastMarkedSeqRef.current = maxSeq;
     void spaceApi.markRead(space.id, maxSeq).then(() => {
-      if ((space.unread_count ?? 0) > 0) void cache.refreshList();
+      void cache.refreshList();
     });
   }, [cache, space, spaceMessages]);
 
@@ -374,7 +468,19 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   }, [spaceAutomations]);
 
   const convertMessage = useCallback(
-    (msg: SpaceMessage): ThreadMessageLike => {
+    (entry: SpaceTimelineEntry): ThreadMessageLike => {
+      if (entry.kind === 'live_run') {
+        const createdAt = entry.run.created_at ? new Date(entry.run.created_at) : undefined;
+        return {
+          id: `live-run:${entry.run.run_id}`,
+          role: 'assistant',
+          content: [],
+          createdAt: createdAt && !Number.isNaN(createdAt.getTime()) ? createdAt : undefined,
+          status: { type: 'complete', reason: 'stop' } as const,
+          metadata: { custom: { spaceLiveRun: entry.run } },
+        };
+      }
+      const { msg } = entry;
       const isMe = msg.sender_type === 'user' && msg.sender_user_id === currentUser?.id;
       const createdAt = msg.created_at ? new Date(msg.created_at) : undefined;
       return {
@@ -406,11 +512,11 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     };
   }, [mentionedAgentIds, mentionedUserIds, referencedFiles, replyToSeq, selectedSkillIds]);
 
-  const runtime = useExternalStoreRuntime<SpaceMessage>({
+  const runtime = useExternalStoreRuntime<SpaceTimelineEntry>({
     isLoading: messagesQuery.isPending && spaceMessages.length === 0,
     isRunning: false,
     isSendDisabled: Boolean(space?.archived) || sending,
-    messages: spaceMessages,
+    messages: timelineEntries,
     convertMessage,
     adapters: { attachments: attachmentAdapter },
     onNew: async (msg) => {
@@ -436,7 +542,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
             ...snap.referencedFiles.map((f) => f.artifact_id),
           ]),
         ];
-        await spaceApi.sendMessage(spaceId, {
+        const created = await spaceApi.sendMessage(spaceId, {
           content: input.text,
           mention_agent_ids: snap.mentionedAgentIds,
           mention_user_ids: snap.mentionedUserIds,
@@ -451,6 +557,11 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         setSelectedSkillIds([]);
         setReferencedFiles([]);
         setReplyToSeq(null);
+        for (const spawned of created.runs ?? []) {
+          ensureSpaceRunObserved(spaceId, spawned.run_id, {
+            initialStartedAt: Date.parse(spawned.created_at) || undefined,
+          });
+        }
         await Promise.all([
           cache.refreshMessages(spaceId),
           cache.refreshRuns(spaceId),
@@ -589,7 +700,8 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       previewFile: openFilePreview,
       downloadFile: (file: FileRef) =>
         downloadFile(file).catch((error: Error) => toast.error(error.message)),
-      openSubagent: (target) => openTaskTab(target.threadId, target.title, 'running'),
+      openSubagent: (target) =>
+        openTaskTab(target.runId ?? target.threadId, target.title, 'running'),
     }),
     [openFilePreview, openTaskTab, space?.title, spaceId],
   );
@@ -738,6 +850,10 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       automationCount={spaceAutomations.length}
       automationTone={automationTone}
       memberCount={spaceMembers.length + spaceAgents.length}
+      resolveTaskTone={(runId, fallback) => {
+        const summary = runsById.get(runId);
+        return summary ? subagentStateTone(summary.state, summary.interrupt_kind) : fallback;
+      }}
       tasksPanel={
         <SpaceTasksPanel
           runs={spaceRuns}

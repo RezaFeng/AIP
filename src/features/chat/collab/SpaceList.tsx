@@ -184,7 +184,7 @@ export function SpaceList() {
                           </span>
                         )}
 
-                        <SpaceStatusRow space={space} />
+                        <SpaceStatusRow space={space} active={active} />
                       </button>
 
                       {canManage && (
@@ -257,13 +257,14 @@ export function SpaceList() {
   );
 }
 
-function SpaceStatusRow({ space }: { space: Space }) {
+function SpaceStatusRow({ space, active }: { space: Space; active: boolean }) {
+  const showUnread = !active && space.unread_count > 0;
   const hasTags =
     space.pending_approval_count > 0 ||
     space.has_mention_me ||
     space.active_run_count > 0 ||
     space.failed_automation_count > 0 ||
-    space.unread_count > 0;
+    showUnread;
 
   if (!hasTags) return null;
 
@@ -304,7 +305,7 @@ function SpaceStatusRow({ space }: { space: Space }) {
         )}
       </div>
 
-      {space.unread_count > 0 && (
+      {showUnread && (
         <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-[var(--nw-error)] px-1 text-[10px] font-semibold text-primary-foreground tabular-nums">
           {space.unread_count > 99 ? '99+' : space.unread_count}
         </span>

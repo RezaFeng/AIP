@@ -486,12 +486,16 @@ function SubagentCard({
             />
           )}
         </CollapsibleTrigger>
-        {subagent.threadId && (
+        {(subagent.threadId || subagent.id) && (
           <button
             type="button"
             onClick={(event) => {
               event.stopPropagation();
-              openSubagent({ threadId: subagent.threadId, title: subagent.name });
+              openSubagent({
+                threadId: subagent.threadId,
+                runId: subagent.id,
+                title: subagent.name,
+              });
             }}
             className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
           >

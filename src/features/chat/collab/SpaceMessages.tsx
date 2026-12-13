@@ -1,5 +1,7 @@
 import { MessagePrimitive, useAuiState } from '@assistant-ui/react';
 import {
+  AlertCircle,
+  ArrowUpRight,
   Bot,
   CheckCircle2,
   ChevronRight,
@@ -12,8 +14,8 @@ import {
   Timer,
   Undo2,
 } from 'lucide-react';
-import { createContext, memo, useContext } from 'react';
-import type { FileRef } from '@/api/chat';
+import { createContext, memo, useContext, useMemo } from 'react';
+import { terminalStates, type FileRef } from '@/api/chat';
 import type {
   SpaceAutomation,
   SpaceFile,
@@ -23,14 +25,17 @@ import type {
   SpaceRunSummary,
 } from '@/api/spaces';
 import { CopyActionButton } from '@/components/CopyActionButton';
-import { Alert, AlertTitle } from '@/components/ui/alert';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { FileChips } from '../FileChip';
-import { ChatMarkdownText } from '../Markdown';
+import { failureDisplay } from '../labels';
+import { ChatMarkdownText, Markdown } from '../Markdown';
+import { answerOf, emptyReply, processSteps, type Reply as ChatReply } from '../reply';
+import { RunProcess } from '../RunProcess';
 import {
   isHumanInterrupt,
   subagentStateLabel,
@@ -39,7 +44,10 @@ import {
   TONE_DOT_CLASS,
   type SubagentTone,
 } from '../subagentStatus';
+import { ThinkingIndicator } from '../ThinkingIndicator';
 import { spaceFileToRef } from './SpaceFilesPanel';
+import { useSpaceLiveRuns } from './spaceLiveRuns';
+import { deriveRunTitle } from './SpaceTasksPanel';
 
 const ROLE_LABELS: Record<SpaceRole, string> = {
   owner: '群主',
@@ -195,10 +203,17 @@ export const SpaceUserMessage = memo(function SpaceUserMessage() {
   );
 });
 
-/** 群聊时间线异构条目：同事发言、系统回执、AI员工公开回复、敏感隔离卡片与自动任务全状态播报卡片。 */
+/** 群聊时间线异构条目：在跑 AI员工实时进度、同事发言、系统回执、AI员工公开回复、敏感隔离卡片与自动任务全状态播报卡片。 */
 export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
+  const liveRun = useAuiState(
+    (s) => s.message.metadata.custom?.spaceLiveRun as SpaceRunSummary | undefined,
+  );
   const msg = useAuiState((s) => s.message.metadata.custom?.spaceMsg as SpaceMessage | undefined);
   const actions = useContext(SpaceMessageActionsContext);
+
+  if (liveRun) {
+    return <SpaceLiveRunItem run={liveRun} actions={actions} />;
+  }
   if (!msg) return null;
 
   if (msg.withdrawn) {
@@ -267,6 +282,13 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
   if (msg.visibility === 'private_to_trigger') {
     const canPublish =
       actions.currentUserId !== undefined && msg.visible_to_user_id === actions.currentUserId;
+    const privateRun = msg.run_id ? actions.runsById.get(msg.run_id) : undefined;
+    const privateTitle = privateRun
+      ? deriveRunTitle(privateRun, actions.messagesBySeq)
+      : msg.sender_name;
+    const privateTone: SubagentTone = privateRun
+      ? subagentStateTone(privateRun.state, privateRun.interrupt_kind)
+      : 'success';
     return (
       <MessagePrimitive.Root data-space-seq={msg.seq} className="scroll-mt-6">
         <div className="flex flex-col gap-2 rounded-xl border border-[var(--nw-private-border)] bg-[var(--nw-private-bg)] px-3.5 py-3">
@@ -279,6 +301,16 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
               <time className="text-xs text-[var(--nw-text-tertiary)]">
                 {formatTime(msg.created_at)}
               </time>
+              {msg.run_id && (
+                <button
+                  type="button"
+                  onClick={() => actions.onOpenTask(msg.run_id!, privateTitle, privateTone)}
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
+                >
+                  查看对话
+                  <ArrowUpRight className="size-3.5" />
+                </button>
+              )}
               {canPublish && (
                 <Button
                   type="button"
@@ -345,13 +377,196 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
     );
   }
 
+  return <SpaceAgentMessage msg={msg} files={files} actions={actions} />;
+});
+
+/** 活跃中的 @AI员工 实时进度条目：仅订阅单条 runId，流式更新不触发整棵时间线重渲染。 */
+const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
+  run,
+  actions,
+}: {
+  run: SpaceRunSummary;
+  actions: SpaceMessageActions;
+}) {
+  const liveEntry = useSpaceLiveRuns((s) => s.entries[run.run_id]);
+
+  const effectiveReply = useMemo<ChatReply>(() => {
+    const fallbackStart = Date.parse(run.created_at);
+    const initialStartedAt = Number.isFinite(fallbackStart) ? fallbackStart : undefined;
+    if (
+      liveEntry &&
+      (liveEntry.reply.cursor > 0 || liveEntry.reply.state !== 'queued' || liveEntry.settled)
+    ) {
+      const base = liveEntry.reply;
+      const syncTerminalFromSummary =
+        terminalStates.has(run.state) && !terminalStates.has(base.state);
+      return {
+        ...base,
+        state: syncTerminalFromSummary ? run.state : base.state,
+        failureCode: syncTerminalFromSummary
+          ? (run.failure_code ?? base.failureCode)
+          : (base.failureCode ?? run.failure_code ?? null),
+        interruptKind: base.interruptKind ?? run.interrupt_kind ?? null,
+        startedAt: base.startedAt ?? initialStartedAt,
+      };
+    }
+    return {
+      ...emptyReply(run.run_id),
+      state: run.state,
+      failureCode: run.failure_code ?? null,
+      interruptKind: run.interrupt_kind ?? null,
+      startedAt: initialStartedAt,
+    };
+  }, [liveEntry, run.created_at, run.failure_code, run.interrupt_kind, run.run_id, run.state]);
+
+  const state = effectiveReply.state;
+  const interruptKind = effectiveReply.interruptKind ?? run.interrupt_kind ?? null;
+  const needsApproval = isHumanInterrupt(state, interruptKind);
+  const runTone = subagentStateTone(state, interruptKind);
+  const isRunning = !terminalStates.has(state);
+  const isFailed = state === 'failed' || state === 'timed_out';
+  const answerText = answerOf(effectiveReply);
+  const hasProcess = processSteps(effectiveReply).length > 0 || effectiveReply.subagents.length > 0;
+  const showThinking = isRunning && !hasProcess && !answerText && !needsApproval;
+  const taskTitle = deriveRunTitle(run, actions.messagesBySeq);
+  const triggerMsg =
+    run.trigger_message_seq !== null && run.trigger_message_seq !== undefined
+      ? actions.messagesBySeq.get(run.trigger_message_seq)
+      : undefined;
+  const failure = failureDisplay(effectiveReply.failureCode, effectiveReply.failureMessage);
+
+  return (
+    <MessagePrimitive.Root
+      data-space-live-run={run.run_id}
+      className="group flex scroll-mt-6 flex-col gap-2.5"
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <span
+          className={cn(
+            'inline-flex size-6 items-center justify-center rounded-md',
+            needsApproval
+              ? 'bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]'
+              : 'bg-[var(--nw-primary-subtle)] text-primary',
+          )}
+        >
+          <Bot className="size-3.5" />
+        </span>
+        <span className="text-sm font-semibold text-foreground">{run.agent_name}</span>
+        {triggerMsg && (
+          <button
+            type="button"
+            onClick={() => actions.onLocateMessage(triggerMsg.seq)}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] font-normal text-muted-foreground hover:text-foreground"
+          >
+            回复 {triggerMsg.sender_name} · {formatTime(triggerMsg.created_at)}
+          </button>
+        )}
+        {run.visibility === 'private_to_trigger' && (
+          <Badge
+            variant="outline"
+            className="gap-1 border-[var(--nw-private-border)] bg-[var(--nw-private-bg)] font-normal text-[var(--nw-private)]"
+          >
+            <Lock className="size-3" />
+            仅你可见
+          </Badge>
+        )}
+        {needsApproval && (
+          <Badge
+            variant="outline"
+            className="gap-1.5 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
+          >
+            <span className="size-1.5 rounded-full bg-[var(--nw-warning)]" />
+            {run.can_current_user_approve ? '待你审批' : '待审批'}
+          </Badge>
+        )}
+        <button
+          type="button"
+          onClick={() => actions.onOpenTask(run.run_id, taskTitle, runTone)}
+          className="ml-auto inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
+        >
+          {needsApproval ? '进入审批' : '查看对话'}
+          <ArrowUpRight className="size-3.5" />
+        </button>
+      </div>
+
+      <RunProcess key={run.run_id} reply={effectiveReply} />
+
+      {showThinking && <ThinkingIndicator />}
+
+      {answerText && (
+        <div className="min-w-0">
+          <Markdown content={answerText} streaming={isRunning} />
+        </div>
+      )}
+
+      {needsApproval && (
+        <button
+          type="button"
+          onClick={() => actions.onOpenTask(run.run_id, taskTitle, 'warning')}
+          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--nw-warning-bg)]/80"
+        >
+          <span className="flex min-w-0 items-center gap-2 text-foreground">
+            <ShieldAlert className="size-4 shrink-0 text-[var(--nw-warning)]" />
+            <span className="truncate">
+              {interruptKind === 'user_question'
+                ? '该任务需要你补充信息后继续执行'
+                : '该任务触发了受控写操作，需要人工确认后继续执行'}
+            </span>
+          </span>
+          <span className="inline-flex shrink-0 items-center gap-0.5 font-semibold text-[var(--nw-warning-strong)]">
+            {interruptKind === 'user_question' ? '前往回复' : '打开审批'}
+            <ChevronRight className="size-3.5" />
+          </span>
+        </button>
+      )}
+
+      {isFailed && (
+        <Alert
+          variant="destructive"
+          className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]"
+        >
+          <AlertCircle />
+          <AlertTitle>{failure.title}</AlertTitle>
+          {failure.detail && <AlertDescription>{failure.detail}</AlertDescription>}
+        </Alert>
+      )}
+
+      {state === 'cancelled' && <p className="text-xs text-muted-foreground">已停止生成</p>}
+    </MessagePrimitive.Root>
+  );
+});
+
+/** 持久化 AI员工回复消息：若本会话有缓存过程则展示可折叠 RunProcess，否则展示一键跳转摘要条。 */
+const SpaceAgentMessage = memo(function SpaceAgentMessage({
+  msg,
+  files,
+  actions,
+}: {
+  msg: SpaceMessage;
+  files: FileRef[];
+  actions: SpaceMessageActions;
+}) {
+  const cachedLive = useSpaceLiveRuns((s) => (msg.run_id ? s.entries[msg.run_id] : undefined));
   const run = msg.run_id ? actions.runsById.get(msg.run_id) : undefined;
   const needsApproval = Boolean(run && isHumanInterrupt(run.state, run.interrupt_kind));
   const runTone: SubagentTone = run ? subagentStateTone(run.state, run.interrupt_kind) : 'success';
+  const taskTitle = run ? deriveRunTitle(run, actions.messagesBySeq) : msg.sender_name;
   const replied =
     msg.reply_to_seq !== null && msg.reply_to_seq !== undefined
       ? actions.messagesBySeq.get(msg.reply_to_seq)
       : undefined;
+
+  const cachedReply = useMemo<ChatReply | undefined>(() => {
+    if (!cachedLive) return undefined;
+    const base = cachedLive.reply;
+    if (processSteps(base).length === 0 && base.subagents.length === 0) return undefined;
+    return {
+      ...base,
+      state: run?.state ?? (terminalStates.has(base.state) ? base.state : 'completed'),
+      failureCode: run?.failure_code ?? base.failureCode,
+      interruptKind: run?.interrupt_kind ?? base.interruptKind ?? null,
+    };
+  }, [cachedLive, run?.failure_code, run?.interrupt_kind, run?.state]);
 
   return (
     <MessagePrimitive.Root
@@ -389,29 +604,46 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
           </Badge>
         )}
         <time className="text-xs text-[var(--nw-text-tertiary)]">{formatTime(msg.created_at)}</time>
+        {msg.run_id && (
+          <button
+            type="button"
+            onClick={() => actions.onOpenTask(msg.run_id!, taskTitle, runTone)}
+            className="ml-auto inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
+          >
+            查看对话
+            <ArrowUpRight className="size-3.5" />
+          </button>
+        )}
       </div>
 
-      {msg.run_id && (
-        <button
-          type="button"
-          onClick={() => actions.onOpenTask(msg.run_id!, msg.sender_name, runTone)}
-          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-border bg-[var(--nw-surface-muted)] px-3 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:text-foreground"
-        >
-          <span className="flex min-w-0 items-center gap-1.5 truncate">
-            {runTone === 'running' ? (
-              <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-none" />
-            ) : runTone === 'error' ? (
-              <CircleAlert className="size-3.5 shrink-0 text-[var(--nw-error)]" />
-            ) : (
-              <CheckCircle2 className="size-3.5 shrink-0 text-[var(--nw-success)]" />
-            )}
-            <span className="truncate">
-              {run ? subagentStateLabel(run.state, run.interrupt_kind) : '已完成'}
-              {run?.execution_identity ? ` · ${run.execution_identity}` : ''}
+      {cachedReply ? (
+        <RunProcess key={msg.run_id ?? msg.id} reply={cachedReply} />
+      ) : (
+        msg.run_id && (
+          <button
+            type="button"
+            onClick={() => actions.onOpenTask(msg.run_id!, taskTitle, runTone)}
+            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-border bg-[var(--nw-surface-muted)] px-3 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:text-foreground"
+          >
+            <span className="flex min-w-0 items-center gap-1.5 truncate">
+              {runTone === 'running' ? (
+                <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-none" />
+              ) : runTone === 'error' ? (
+                <CircleAlert className="size-3.5 shrink-0 text-[var(--nw-error)]" />
+              ) : (
+                <CheckCircle2 className="size-3.5 shrink-0 text-[var(--nw-success)]" />
+              )}
+              <span className="truncate">
+                {run ? subagentStateLabel(run.state, run.interrupt_kind) : '已完成'}
+                {run?.execution_identity ? ` · ${run.execution_identity}` : ''}
+              </span>
             </span>
-          </span>
-          <ChevronRight className="size-3.5 shrink-0" />
-        </button>
+            <span className="inline-flex shrink-0 items-center gap-0.5 text-[var(--nw-text-tertiary)]">
+              查看过程
+              <ChevronRight className="size-3.5" />
+            </span>
+          </button>
+        )
       )}
 
       {msg.content && (
@@ -427,7 +659,7 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
       {needsApproval && run && (
         <button
           type="button"
-          onClick={() => actions.onOpenTask(run.run_id, msg.sender_name, 'warning')}
+          onClick={() => actions.onOpenTask(run.run_id, taskTitle, 'warning')}
           className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--nw-warning-bg)]/80"
         >
           <span className="flex min-w-0 items-center gap-2 text-foreground">

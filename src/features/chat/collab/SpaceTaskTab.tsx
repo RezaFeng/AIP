@@ -31,10 +31,10 @@ import { failureDisplay } from '../labels';
 import { Markdown } from '../Markdown';
 import {
   answerOf,
-  applyFrame,
   applyRunState,
   approvalFromInterrupt,
   emptyReply,
+  processSteps,
   type Reply,
 } from '../reply';
 import { RunProcess } from '../RunProcess';
@@ -49,6 +49,11 @@ import {
 import { resolveInterrupt, type ApprovalDecision } from '../submit';
 import { ThinkingIndicator } from '../ThinkingIndicator';
 import { useSpaceCache } from './queries';
+import {
+  ensureSpaceRunObserved,
+  subscribeSpaceRunCallbacks,
+  useSpaceLiveRuns,
+} from './spaceLiveRuns';
 
 interface Props {
   spaceId: string;
@@ -83,8 +88,8 @@ export function SpaceTaskTab({
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [cancelling, setCancelling] = useState(false);
-  const [liveReply, setLiveReply] = useState<Reply>(() => emptyReply(runId));
   const [steerings, setSteerings] = useState<RunSteerResult[]>([]);
+  const liveEntry = useSpaceLiveRuns((s) => s.entries[runId]);
 
   const runQuery = useQuery({
     queryKey: ['space-run-v2', runId],
@@ -101,39 +106,79 @@ export function SpaceTaskTab({
     queryFn: ({ signal }) => runApi.artifacts(runId, true, signal),
   });
 
+  const initialStartedAt = useMemo(() => {
+    const raw = runSummary?.created_at ?? runQuery.data?.created_at;
+    if (!raw) return undefined;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : undefined;
+  }, [runQuery.data?.created_at, runSummary?.created_at]);
+
   useEffect(() => {
-    const abort = new AbortController();
-
-    async function observe() {
-      try {
-        for await (const ev of runApi.observe(runId, 0, abort.signal, true)) {
-          if (abort.signal.aborted) return;
-          if (ev.kind === 'frame') {
-            setLiveReply((prev) => applyFrame(prev, ev.frame));
-          } else if (ev.kind === 'run-state') {
-            setLiveReply((prev) => applyRunState(prev, ev.run));
-          }
-        }
-      } catch {
-        // 断流或取消时交由 runQuery / interruptsQuery 状态兜底
-      } finally {
-        if (!abort.signal.aborted) {
-          void queryClient.invalidateQueries({ queryKey: ['space-run-v2', runId] });
-          void queryClient.invalidateQueries({ queryKey: ['space-run-interrupts', runId] });
-          void queryClient.invalidateQueries({ queryKey: ['space-run-artifacts', runId] });
-        }
-      }
-    }
-
-    void observe();
-    return () => abort.abort();
-  }, [queryClient, runId]);
+    const unsub = subscribeSpaceRunCallbacks(runId, {
+      onFinish: () =>
+        Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['space-run-v2', runId] }),
+          queryClient.invalidateQueries({ queryKey: ['space-run-interrupts', runId] }),
+          queryClient.invalidateQueries({ queryKey: ['space-run-artifacts', runId] }),
+          cache.refreshRuns(spaceId),
+          cache.refreshMessages(spaceId),
+          cache.refreshFiles(spaceId),
+          cache.refreshList(),
+        ]),
+      onStateChange: () => {
+        void queryClient.invalidateQueries({ queryKey: ['space-run-v2', runId] });
+        void queryClient.invalidateQueries({ queryKey: ['space-run-interrupts', runId] });
+        void cache.refreshRuns(spaceId);
+      },
+      onResource: () => {
+        void queryClient.invalidateQueries({ queryKey: ['space-run-artifacts', runId] });
+        void cache.refreshFiles(spaceId);
+      },
+    });
+    ensureSpaceRunObserved(spaceId, runId, {
+      allowTerminalReplay: true,
+      priority: true,
+      initialStartedAt,
+    });
+    return unsub;
+  }, [cache, initialStartedAt, queryClient, runId, spaceId]);
 
   const run = runQuery.data;
-  const effectiveReply = useMemo(() => {
-    if (!run) return liveReply;
-    return applyRunState(liveReply, run);
-  }, [liveReply, run]);
+  const effectiveReply = useMemo<Reply>(() => {
+    const base = liveEntry?.reply ?? emptyReply(runId);
+    const liveHasProgress =
+      Boolean(liveEntry) && (base.cursor > 0 || base.state !== 'queued' || liveEntry!.settled);
+    if (!run) {
+      return {
+        ...base,
+        state: liveHasProgress ? base.state : (runSummary?.state ?? base.state),
+        failureCode: base.failureCode ?? runSummary?.failure_code ?? null,
+        interruptKind: base.interruptKind ?? runSummary?.interrupt_kind ?? null,
+        startedAt: base.startedAt ?? initialStartedAt,
+      };
+    }
+    if (liveHasProgress && !terminalStates.has(run.state)) {
+      return {
+        ...base,
+        failureCode: base.failureCode ?? run.failure_code ?? null,
+        taskList: base.taskList ?? run.task_list ?? undefined,
+        startedAt: base.startedAt ?? initialStartedAt,
+      };
+    }
+    const merged = applyRunState(base, run);
+    return {
+      ...merged,
+      startedAt: merged.startedAt ?? initialStartedAt,
+    };
+  }, [
+    initialStartedAt,
+    liveEntry,
+    run,
+    runId,
+    runSummary?.failure_code,
+    runSummary?.interrupt_kind,
+    runSummary?.state,
+  ]);
 
   const pendingInterrupt = useMemo(
     () =>
@@ -169,9 +214,13 @@ export function SpaceTaskTab({
     );
   }
 
-  const state = run?.state ?? runSummary?.state ?? effectiveReply.state;
+  const state = effectiveReply.state;
   const interruptKind =
-    pendingInterrupt?.kind ?? run?.interrupt_kind ?? runSummary?.interrupt_kind ?? null;
+    pendingInterrupt?.kind ??
+    effectiveReply.interruptKind ??
+    run?.interrupt_kind ??
+    runSummary?.interrupt_kind ??
+    null;
   const tone = subagentStateTone(state, interruptKind);
   const isRunning = !terminalStates.has(state);
   const hasText = input.trim().length > 0;
@@ -180,18 +229,21 @@ export function SpaceTaskTab({
   const canApprove =
     pendingInterrupt?.can_current_user_approve ?? runSummary?.can_current_user_approve ?? false;
   const approverLabel = canApprove ? '待你审批' : '仅指定审批人可确认';
-  const failureCode = run?.failure_code ?? runSummary?.failure_code ?? effectiveReply.failureCode;
+  const failureCode = effectiveReply.failureCode ?? run?.failure_code ?? runSummary?.failure_code;
   const failure = failureDisplay(failureCode, effectiveReply.failureMessage);
   const isFailed = state === 'failed' || state === 'timed_out';
+  const hasProcess = processSteps(effectiveReply).length > 0 || effectiveReply.subagents.length > 0;
   const showThinking =
-    isRunning &&
-    !answerText &&
-    effectiveReply.steps.length === 0 &&
-    !isHumanInterrupt(state, interruptKind);
+    isRunning && !answerText && !hasProcess && !isHumanInterrupt(state, interruptKind);
 
   const handleDecide = async (decision: ApprovalDecision) => {
     if (!approval) return;
     await resolveInterrupt(runId, approval.id, decision);
+    ensureSpaceRunObserved(spaceId, runId, {
+      allowTerminalReplay: true,
+      priority: true,
+      initialStartedAt,
+    });
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['space-run-v2', runId] }),
       queryClient.invalidateQueries({ queryKey: ['space-run-interrupts', runId] }),

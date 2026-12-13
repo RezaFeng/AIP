@@ -118,6 +118,7 @@ interface Props {
   automationCount: number;
   automationTone: SubagentTone;
   memberCount: number;
+  resolveTaskTone?: (runId: string, fallback: SubagentTone) => SubagentTone;
   tasksPanel: ReactNode;
   filesPanel: ReactNode;
   automationsPanel: ReactNode;
@@ -136,6 +137,7 @@ export function SpaceWorkspace({
   automationCount,
   automationTone,
   memberCount,
+  resolveTaskTone,
   tasksPanel,
   filesPanel,
   automationsPanel,
@@ -219,12 +221,13 @@ export function SpaceWorkspace({
         };
       }
       if (tab.kind === 'task') {
+        const liveTone = resolveTaskTone ? resolveTaskTone(tab.runId, tab.tone) : tab.tone;
         return {
           key: tab.key,
           label: tab.title,
           count: undefined as number | undefined,
           icon: <Bot className="size-3.5 shrink-0 text-primary" />,
-          dotClass: TONE_DOT_CLASS[tab.tone],
+          dotClass: TONE_DOT_CLASS[liveTone],
           closable: true,
           content: renderTaskTab(tab.runId, tab.title),
         };

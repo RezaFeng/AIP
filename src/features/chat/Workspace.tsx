@@ -18,6 +18,7 @@ const SUBAGENT_PREFIX = 'subagent:';
 
 export interface SubagentTabTarget {
   threadId: string;
+  runId?: string;
   title: string;
 }
 
