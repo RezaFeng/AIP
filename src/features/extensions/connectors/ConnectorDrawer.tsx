@@ -106,11 +106,6 @@ function ConnectorDrawerBody({
 
   const refresh = useRefreshConnectors();
   const { run, pending } = useAction(refresh);
-  const form = useForm<ConnectionValues>({
-    defaultValues: connectionValuesOf(connection),
-    resolver: (values, context, options) =>
-      zodResolver(buildConnectionSchema(connection, isAdmin))(values, context, options),
-  });
   const [tab, setTab] = useState<ConnectorDrawerTab>(() =>
     resolveDefaultTab(initialTab, canEdit, bindable),
   );
@@ -129,29 +124,12 @@ function ConnectorDrawerBody({
   const stopped = !connection.enabled;
   const tools = connection.tools ?? [];
   const { pageItems, pagination } = usePagination(tools, TOOL_PAGE_SIZE);
-  const showTabs = canEdit || bindable;
-
-  const save = async (values: ConnectionValues) => {
-    if (!connectionChanged(values, connection, isAdmin)) {
-      toast.info('没有需要保存的修改');
-      return;
-    }
-    let updated: McpConnection | undefined;
-    const ok = await run(async () => {
-      updated = await saveConnection(values, connection, isAdmin);
-    }, '连接器已保存');
-    if (ok) {
-      form.reset(
-        updated
-          ? connectionValuesOf(updated)
-          : {
-              ...values,
-              secret: '',
-              headers: values.headers.map((h) => ({ name: h.name, saved: h.saved ?? 'secret' })),
-            },
-      );
-    }
-  };
+  const visibleTabs: { value: ConnectorDrawerTab; label: string }[] = [
+    ...(canEdit ? [{ value: 'basic' as const, label: '基础信息' }] : []),
+    ...(bindable ? [{ value: 'binding' as const, label: '个人绑定' }] : []),
+    { value: 'tools', label: `工具（${tools.length}）` },
+  ];
+  const showTabs = visibleTabs.length > 1;
 
   const syncRemote = () =>
     void run(() => connectionApi.sync(connection.id, false), '已同步远端工具目录');
@@ -205,9 +183,11 @@ function ConnectorDrawerBody({
         {showTabs ? (
           <Tabs value={activeTab} onValueChange={(next) => setTab(next as ConnectorDrawerTab)}>
             <TabsList variant="line" className="mb-6">
-              {canEdit && <TabsTrigger value="basic">基础信息</TabsTrigger>}
-              {bindable && <TabsTrigger value="binding">个人绑定</TabsTrigger>}
-              <TabsTrigger value="tools">工具（{tools.length}）</TabsTrigger>
+              {visibleTabs.map((item) => (
+                <TabsTrigger key={item.value} value={item.value}>
+                  {item.label}
+                </TabsTrigger>
+              ))}
             </TabsList>
           </Tabs>
         ) : (
@@ -216,11 +196,12 @@ function ConnectorDrawerBody({
 
         {canEdit && (
           <div className={cn(activeTab !== 'basic' && 'hidden')}>
-            <FormProvider {...form}>
-              <form id={BASIC_FORM_ID} onSubmit={form.handleSubmit(save)}>
-                <ConnectionFields connection={connection} isAdmin={isAdmin} disabled={pending} />
-              </form>
-            </FormProvider>
+            <ConnectorBasicForm
+              connection={connection}
+              isAdmin={isAdmin}
+              pending={pending}
+              run={run}
+            />
           </div>
         )}
 
@@ -294,6 +275,54 @@ function ConnectorDrawerBody({
         )}
       </SheetFooter>
     </>
+  );
+}
+
+function ConnectorBasicForm({
+  connection,
+  isAdmin,
+  pending,
+  run,
+}: {
+  connection: McpConnection;
+  isAdmin: boolean;
+  pending: boolean;
+  run: ReturnType<typeof useAction>['run'];
+}) {
+  const form = useForm<ConnectionValues>({
+    defaultValues: connectionValuesOf(connection),
+    resolver: (values, context, options) =>
+      zodResolver(buildConnectionSchema(connection, isAdmin))(values, context, options),
+  });
+
+  const save = async (values: ConnectionValues) => {
+    if (!connectionChanged(values, connection, isAdmin)) {
+      toast.info('没有需要保存的修改');
+      return;
+    }
+    let updated: McpConnection | undefined;
+    const ok = await run(async () => {
+      updated = await saveConnection(values, connection, isAdmin);
+    }, '连接器已保存');
+    if (ok) {
+      form.reset(
+        updated
+          ? connectionValuesOf(updated)
+          : {
+              ...values,
+              secret: '',
+              headers: values.headers.map((h) => ({ name: h.name, saved: h.saved ?? 'secret' })),
+            },
+      );
+    }
+  };
+
+  return (
+    <FormProvider {...form}>
+      <form id={BASIC_FORM_ID} onSubmit={form.handleSubmit(save)}>
+        <ConnectionFields connection={connection} isAdmin={isAdmin} disabled={pending} />
+      </form>
+    </FormProvider>
   );
 }
 

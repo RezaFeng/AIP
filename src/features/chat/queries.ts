@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import { agentApi } from '@/api/agents';
 import { sessionApi, type Session, type SessionMessagesPage } from '@/api/chat';
-import { connectionApi, skillApi } from '@/api/extensions';
+import { connectionApi, skillApi, type McpConnection } from '@/api/extensions';
 import { builtinCallLabel } from './labels';
 import { buildTurnsFromMessages } from './reply';
 
@@ -174,16 +174,101 @@ export const useConnectionCatalog = (enabled = true) =>
     enabled,
   });
 
+const MCP_TOOL_NAME_RE = /^mcp_(\d+)_(.+)$/i;
+const HASHED_SUFFIX_RE = /^(.+)_([0-9a-f]{8})$/;
+
+function sanitizeRemoteToolName(remoteName: string): string {
+  return (
+    remoteName
+      .toLowerCase()
+      .replace(/[^a-z0-9_]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'tool'
+  );
+}
+
+/**
+ * 构建能力调用名称解析器（纯函数，不依赖 WebCrypto，兼容局域网 HTTP）：
+ * - 内置工具展示中文名称；
+ * - 连接器工具对齐后端 v2 `mcp_{connection_id}_` 命名规则，展示「连接名 · 原始工具名」；
+ * - 超长或含大小写/特殊字符导致追加 8 位哈希后缀时，在对应连接下按截断前缀匹配原始工具名；
+ * - 连接可见但工具已下线时回退「连接名 · 去前缀工具名」；连接不可见时剥离 `mcp_{id}_` 前缀。
+ */
+export function createCallLabelResolver(
+  connections: readonly Pick<McpConnection, 'id' | 'name' | 'tools'>[],
+): (name: string) => string {
+  const bareNames = new Map<string, string>();
+  const exactMcpNames = new Map<string, string>();
+  const connIndex = new Map<
+    number,
+    {
+      name: string;
+      prefix: string;
+      tools: { remoteName: string; sanitized: string; isHashed: boolean }[];
+    }
+  >();
+
+  for (const conn of connections) {
+    const prefix = `mcp_${conn.id}_`;
+    const indexedTools: { remoteName: string; sanitized: string; isHashed: boolean }[] = [];
+    for (const tool of conn.tools ?? []) {
+      const label = `${conn.name} · ${tool.remote_name}`;
+      const sanitized = sanitizeRemoteToolName(tool.remote_name);
+      const candidate = `${prefix}${sanitized}`;
+      const isHashed = sanitized !== tool.remote_name || candidate.length > 64;
+
+      if (!bareNames.has(tool.remote_name)) {
+        bareNames.set(tool.remote_name, label);
+      }
+      exactMcpNames.set(`${prefix}${tool.remote_name}`, label);
+      if (!isHashed || !exactMcpNames.has(candidate)) {
+        exactMcpNames.set(candidate, label);
+      }
+      indexedTools.push({ remoteName: tool.remote_name, sanitized, isHashed });
+    }
+    connIndex.set(conn.id, { name: conn.name, prefix, tools: indexedTools });
+  }
+
+  return (name: string) => {
+    const builtin = builtinCallLabel(name);
+    if (builtin) return builtin;
+
+    const exactMcp = exactMcpNames.get(name);
+    if (exactMcp) return exactMcp;
+
+    const mcpMatch = MCP_TOOL_NAME_RE.exec(name);
+    if (mcpMatch) {
+      const connId = Number(mcpMatch[1]);
+      const rawSuffix = mcpMatch[2];
+      const conn = connIndex.get(connId);
+      if (!conn) return rawSuffix;
+
+      const hashedMatch = HASHED_SUFFIX_RE.exec(rawSuffix);
+      if (hashedMatch) {
+        const body = hashedMatch[1];
+        const maxBody = Math.max(1, 64 - conn.prefix.length - 9);
+        const hashedCandidate = conn.tools.find(
+          (tool) => tool.isHashed && tool.sanitized.slice(0, maxBody) === body,
+        );
+        if (hashedCandidate) {
+          return `${conn.name} · ${hashedCandidate.remoteName}`;
+        }
+        const fallbackCandidate = conn.tools.find(
+          (tool) => tool.sanitized.slice(0, maxBody) === body,
+        );
+        if (fallbackCandidate) {
+          return `${conn.name} · ${fallbackCandidate.remoteName}`;
+        }
+      }
+
+      return `${conn.name} · ${rawSuffix}`;
+    }
+
+    return bareNames.get(name) ?? name;
+  };
+}
+
 /** 能力调用的显示名称：内置工具用中文名，连接器工具展示“连接名 · 工具名”。 */
 export function useCallLabel() {
   const catalog = useConnectionCatalog();
-  return useMemo(() => {
-    const names = new Map<string, string>();
-    for (const conn of catalog.data ?? []) {
-      for (const tool of conn.tools ?? []) {
-        names.set(tool.remote_name, `${conn.name} · ${tool.remote_name}`);
-      }
-    }
-    return (name: string) => builtinCallLabel(name) ?? names.get(name) ?? name;
-  }, [catalog.data]);
+  return useMemo(() => createCallLabelResolver(catalog.data ?? []), [catalog.data]);
 }

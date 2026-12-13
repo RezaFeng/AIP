@@ -325,11 +325,13 @@ export function approvalFromInterrupt(interrupt: RunInterrupt): Approval | undef
 const MAX_INPUT_PREVIEW = 2000;
 const MAX_OUTPUT_PREVIEW = 240;
 
-function inferCallKind(name: string): CallKind {
+export function inferCallKind(name: string): CallKind {
   const lower = name.toLowerCase();
+  if (/^mcp_\d+_/i.test(name) || lower.startsWith('mcp__') || lower.startsWith('user_tool_')) {
+    return 'mcp';
+  }
   if (lower.includes('skill')) return 'skill';
   if (lower.includes('todo') || lower.includes('task_list')) return 'plan';
-  if (lower.startsWith('mcp__') || lower.startsWith('user_tool_')) return 'mcp';
   return 'tool';
 }
 
