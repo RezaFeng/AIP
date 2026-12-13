@@ -81,18 +81,27 @@ from app.services.worker.maintenance import MaintenanceTask, reconcile_and_recov
 from app.services.worker.monitor import prune_worker_heartbeats
 from app.services.worker.runtime import WorkerRuntime, run_worker_once
 
-register_builtin_tool_sources()
-register_artifact_plugins()
-register_sandbox_plugins()
-register_session_plugins()
-register_delegation_plugins()
-register_skill_tool_sources()
-register_mcp_tool_source()
-register_ag_ui_delivery_hook()
-register_tool_approval_interrupt_handler()
-register_automation_plugins()
-register_space_plugins()
-register_project_plugins()
+
+def _register_worker_plugins(app_settings: AppSettings | None = None) -> None:
+    """幂等装配独立 Worker 所需的全部业务域插件（与 app.main 保持对称）。"""
+    if app_settings is not None:
+        set_max_parallel_subagents(app_settings.run.max_parallel_subagents)
+        set_delegation_artifact_settings(app_settings.artifact)
+    register_builtin_tool_sources()
+    register_artifact_plugins()
+    register_sandbox_plugins()
+    register_session_plugins()
+    register_delegation_plugins()
+    register_skill_tool_sources()
+    register_mcp_tool_source()
+    register_ag_ui_delivery_hook()
+    register_tool_approval_interrupt_handler()
+    register_automation_plugins(settings=app_settings.automation if app_settings is not None else None)
+    register_space_plugins(redis_enabled=app_settings.run.redis_enabled if app_settings is not None else False)
+    register_project_plugins()
+
+
+_register_worker_plugins()
 
 
 def _build_maintenance_tasks(
@@ -226,10 +235,7 @@ async def _serve(
 ) -> None:
     config = get_config()
     app_settings = config.to_app_settings()
-    set_max_parallel_subagents(app_settings.run.max_parallel_subagents)
-    set_delegation_artifact_settings(app_settings.artifact)
-    register_automation_plugins(settings=app_settings.automation)
-    register_space_plugins(redis_enabled=app_settings.run.redis_enabled)
+    _register_worker_plugins(app_settings)
     configure_telemetry(app_settings.telemetry)
     loop = asyncio.get_running_loop()
     terminating_signal: int | None = None
@@ -248,6 +254,7 @@ async def _serve(
         settings=app_settings,
     )
     job_specs = ()
+
     async def _shutdown_telemetry_hook() -> None:
         shutdown_telemetry()
 

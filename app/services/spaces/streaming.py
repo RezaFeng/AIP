@@ -1,27 +1,28 @@
 # -*- coding: utf-8 -*-
-"""协作空间统一实时事件流：复用 _RedisStreamHub 与 LiveStreamSubscription，按连接用户严格过滤 private_to_trigger。"""
+"""协作空间统一实时事件流与事务后置事件广播队列（基于 _RedisStreamHub 与 LiveStreamSubscription）。"""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Any
 
 from fastapi import Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import or_, select
+from loguru import logger
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums.space import SpaceVisibility
 from app.models.auth import Admin
 from app.models.space import CollabMessage, CollabSpace, CollabSpaceMember
 from app.services.runs.streaming.bus import LiveStreamSubscription, current_stream_tail, publish_stream_entry
 from app.services.runs.streaming.sse import SSE_AUTH_RECHECK_SECONDS, verify_auth_session
 
-
 SPACE_SSE_HEARTBEAT_SECONDS = 10.0
 SPACE_SSE_MAX_IDLE_SECONDS = 60.0
+_MESSAGE_BATCH_SIZE = 100
 
 
 def space_stream_key(space_id: str) -> str:
@@ -34,27 +35,95 @@ async def publish_space_event(
     *,
     seq: int | None = None,
     payload: dict[str, Any] | None = None,
-    visibility: str = SpaceVisibility.SPACE_PUBLIC.value,
-    visible_to_user_id: int | None = None,
     redis_enabled: bool = False,
 ) -> str:
-    """向空间共享流发布轻量唤醒与状态元信息（严禁在共享流缓存 private_to_trigger 明文正文）。"""
-    safe_payload = None if visibility == SpaceVisibility.PRIVATE_TO_TRIGGER.value else (dict(payload) if isinstance(payload, dict) else None)
-    entry: dict[str, Any] = {
-        "event_type": event_type,
-        "visibility": visibility,
-        "visible_to_user_id": visible_to_user_id,
-    }
+    """向空间共享事件流发布轻量唤醒与状态元信息。"""
+    entry: dict[str, Any] = {"event_type": event_type}
     if seq is not None:
         entry["seq"] = int(seq)
-    if safe_payload is not None:
-        entry["payload"] = safe_payload
+    if isinstance(payload, dict):
+        entry["payload"] = dict(payload)
     return await publish_stream_entry(
         space_stream_key(space_id),
         entry,
         redis_enabled=redis_enabled,
         terminal=False,
     )
+
+
+async def _flush_space_event_batch(events: list[dict[str, Any]]) -> None:
+    for item in events:
+        try:
+            await publish_space_event(
+                item["space_id"],
+                item["event_type"],
+                seq=item.get("seq"),
+                payload=item.get("payload"),
+                redis_enabled=bool(item.get("redis_enabled", False)),
+            )
+        except Exception as exc:
+            logger.warning("协作空间后置 SSE 事件广播失败 space_id={} type={}: {}", item.get("space_id"), item.get("event_type"), exc)
+
+
+def _ensure_session_event_hooks(db: AsyncSession) -> None:
+    if db.info.get("_space_events_hooked"):
+        return
+    db.info["_space_events_hooked"] = True
+    sync_session = db.sync_session
+
+    def _on_after_commit(session: Any) -> None:
+        pending: list[dict[str, Any]] = session.info.pop("_pending_space_events", [])
+        if not pending:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(_flush_space_event_batch(pending))
+        tasks: list[asyncio.Task[None]] = session.info.setdefault("_space_events_flush_tasks", [])
+        tasks.append(task)
+
+    def _on_after_rollback(session: Any) -> None:
+        session.info.pop("_pending_space_events", None)
+
+    event.listen(sync_session, "after_commit", _on_after_commit)
+    event.listen(sync_session, "after_rollback", _on_after_rollback)
+
+
+def queue_space_event(
+    db: AsyncSession,
+    space_id: str,
+    event_type: str,
+    *,
+    seq: int | None = None,
+    payload: dict[str, Any] | None = None,
+    redis_enabled: bool = False,
+) -> None:
+    """将空间 SSE 事件缓冲至当前事务，仅在事务提交后推送；回滚时自动丢弃。"""
+    _ensure_session_event_hooks(db)
+    pending: list[dict[str, Any]] = db.info.setdefault("_pending_space_events", [])
+    pending.append(
+        {
+            "space_id": space_id,
+            "event_type": event_type,
+            "seq": seq,
+            "payload": dict(payload) if isinstance(payload, dict) else None,
+            "redis_enabled": bool(redis_enabled),
+        }
+    )
+
+
+async def drain_space_events(db: AsyncSession, *, redis_enabled: bool | None = None) -> None:
+    """等待当前事务提交触发的后置空间事件广播完成（并冲刷任何残余缓冲事件）。"""
+    tasks: list[asyncio.Task[None]] = db.info.pop("_space_events_flush_tasks", [])
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    pending: list[dict[str, Any]] = db.info.pop("_pending_space_events", [])
+    if pending:
+        if redis_enabled is not None:
+            for item in pending:
+                item["redis_enabled"] = bool(redis_enabled)
+        await _flush_space_event_batch(pending)
 
 
 async def is_active_space_member(db: AsyncSession, space_id: str, user_id: int) -> bool:
@@ -85,7 +154,7 @@ async def build_space_event_stream(
     list_active_runs_fn: Any,
     redis_enabled: bool = False,
 ) -> StreamingResponse:
-    """构建空间级统一 SSE：先增量补发可见消息与活动任务快照，再通过 O(1) 多路复用流实时推送。"""
+    """构建空间级统一 SSE：按 100 条分批完整补发增量消息与活动任务快照，再通过 O(1) 多路复用流实时推送。"""
     if not await is_active_space_member(db, space_id, actor.id):
         raise CustomException(status_code=404, custom_code=10002, detail="协作空间不存在")
 
@@ -112,7 +181,7 @@ async def build_space_event_stream(
             return False
         return await is_active_space_member(db, space_id, actor_id)
 
-    async def _load_messages_after(cursor_seq: int) -> list[dict[str, Any]]:
+    async def _load_message_batch(cursor_seq: int) -> list[dict[str, Any]]:
         rows = list(
             (
                 await db.scalars(
@@ -121,13 +190,9 @@ async def build_space_event_stream(
                         CollabMessage.space_id == space_id,
                         CollabMessage.is_deleted == 0,
                         CollabMessage.seq > cursor_seq,
-                        or_(
-                            CollabMessage.visibility == SpaceVisibility.SPACE_PUBLIC.value,
-                            CollabMessage.visible_to_user_id == actor_id,
-                        ),
                     )
                     .order_by(CollabMessage.seq.asc())
-                    .limit(100)
+                    .limit(_MESSAGE_BATCH_SIZE)
                 )
             ).all()
         )
@@ -144,11 +209,16 @@ async def build_space_event_stream(
 
         try:
             async with LiveStreamSubscription({stream_key: tail}, redis_enabled=redis_enabled) as subscription:
-                # 首次连接补发增量可见消息与当前活动任务快照
-                initial_msgs = await _load_messages_after(cursor_seq)
-                for msg in initial_msgs:
-                    cursor_seq = max(cursor_seq, int(msg["seq"]))
-                    yield f"id: {space_id}:{cursor_seq}\nevent: message.created\ndata: {json.dumps(msg, ensure_ascii=False)}\n\n"
+                # 首次连接循环分页补发全部增量消息（避免积压超过 100 条丢消息）
+                while True:
+                    batch = await _load_message_batch(cursor_seq)
+                    if not batch:
+                        break
+                    for msg in batch:
+                        cursor_seq = max(cursor_seq, int(msg["seq"]))
+                        yield f"id: {space_id}:{cursor_seq}\nevent: message.created\ndata: {json.dumps(msg, ensure_ascii=False)}\n\n"
+                    if len(batch) < _MESSAGE_BATCH_SIZE:
+                        break
                 active_runs = await list_active_runs_fn(db, space_id, actor_id)
                 if active_runs:
                     runs_data = [item.model_dump(mode="json") for item in active_runs]
@@ -185,29 +255,31 @@ async def build_space_event_stream(
                             break
                         continue
 
-                    if not await _still_authorized():
-                        return
-                    last_auth_at = time.monotonic()
+                    force_auth_recheck = any(str(entry.get("event_type") or "") in ("member.updated", "space.deleted") for _k, entry in items)
+                    if force_auth_recheck or (time.monotonic() - last_auth_at) >= SSE_AUTH_RECHECK_SECONDS:
+                        if not await _still_authorized():
+                            return
+                        last_auth_at = time.monotonic()
+
                     had_event = False
                     need_msg_sync = False
 
                     for _k, entry in items:
-                        ev_vis = str(entry.get("visibility") or SpaceVisibility.SPACE_PUBLIC.value)
-                        ev_target = entry.get("visible_to_user_id")
-                        if ev_vis == SpaceVisibility.PRIVATE_TO_TRIGGER.value and ev_target != actor_id:
-                            continue
                         ev_type = str(entry.get("event_type") or "")
+                        if ev_type == "space.deleted":
+                            yield f"event: space.deleted\ndata: {json.dumps({'space_id': space_id}, ensure_ascii=False)}\n\n"
+                            return
                         if ev_type == "message.created":
                             need_msg_sync = True
                             continue
                         if ev_type in (
                             "message.withdrawn",
-                            "message.published",
                             "run.state",
                             "run.interrupt",
                             "file.updated",
                             "automation.dispatch",
                             "member.updated",
+                            "session.updated",
                         ):
                             payload = entry.get("payload") or {}
                             if entry.get("seq") is not None:
@@ -216,11 +288,16 @@ async def build_space_event_stream(
                             had_event = True
 
                     if need_msg_sync:
-                        new_msgs = await _load_messages_after(cursor_seq)
-                        for msg in new_msgs:
-                            cursor_seq = max(cursor_seq, int(msg["seq"]))
-                            yield f"id: {space_id}:{cursor_seq}\nevent: message.created\ndata: {json.dumps(msg, ensure_ascii=False)}\n\n"
-                            had_event = True
+                        while True:
+                            batch = await _load_message_batch(cursor_seq)
+                            if not batch:
+                                break
+                            for msg in batch:
+                                cursor_seq = max(cursor_seq, int(msg["seq"]))
+                                yield f"id: {space_id}:{cursor_seq}\nevent: message.created\ndata: {json.dumps(msg, ensure_ascii=False)}\n\n"
+                                had_event = True
+                            if len(batch) < _MESSAGE_BATCH_SIZE:
+                                break
 
                     if had_event:
                         last_activity = time.monotonic()

@@ -3,18 +3,17 @@
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from app.core.enums.run import InterruptKind, RunState
 from app.core.enums.space import (
     SpaceAgentAccessTier,
     SpaceApprovalPolicy,
+    SpaceAutoRespondMode,
     SpaceAutomationManagePolicy,
-    SpaceCredentialMode,
     SpaceFileSource,
     SpaceMemberRole,
     SpaceSenderType,
-    SpaceVisibility,
 )
 from app.core.http import UtcDatetime
 
@@ -24,12 +23,7 @@ SpaceTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=
 class SpaceAgentAttachIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    agent_id: int = Field(gt=0, description="待拉入空间的智能体 ID", examples=[1])
-    credential_mode: SpaceCredentialMode = Field(
-        default=SpaceCredentialMode.TRIGGER_USER,
-        description="单员凭据模式：trigger_user 按发起人权限，shared_delegated 借用授权委托人凭据",
-        examples=["trigger_user", "shared_delegated"],
-    )
+    agent_id: int = Field(gt=0, description="待拉入空间的专职智能体 ID", examples=[1])
     access_tier: SpaceAgentAccessTier = Field(
         default=SpaceAgentAccessTier.READ_ONLY,
         description="单员工具读写档位：read_only 仅只读工具，controlled_write 受控写操作需审批",
@@ -50,7 +44,6 @@ class SpaceAgentAttachIn(BaseModel):
 class SpaceAgentUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    credential_mode: SpaceCredentialMode | None = Field(default=None, description="调整单员凭据模式", examples=["shared_delegated"])
     access_tier: SpaceAgentAccessTier | None = Field(default=None, description="调整工具读写档位", examples=["controlled_write"])
     approval_policy: SpaceApprovalPolicy | None = Field(default=None, description="调整写操作审批策略", examples=["space_admin"])
     workspace_mode: Literal["isolated", "readonly"] | None = Field(default=None, description="调整沙箱工作区模式", examples=["isolated"])
@@ -64,7 +57,7 @@ class SpaceCreateIn(BaseModel):
     context_prompt: str = Field(
         default="",
         max_length=16384,
-        description="群协作背景与目标，自动注入群内 Agent 上下文",
+        description="群协作背景与目标，自动注入群内智能体上下文",
         examples=["围绕华东片区迎峰度冬负荷预测与检修安排协同工作"],
     )
     default_model_id: int | None = Field(default=None, gt=0, description="空间默认模型 ID", examples=[1, None])
@@ -78,6 +71,18 @@ class SpaceCreateIn(BaseModel):
         description="群自动任务创建权限策略：all_members 全员可发起，admins_only 仅群主/管理员可发起",
         examples=["all_members", "admins_only"],
     )
+    auto_respond_mode: SpaceAutoRespondMode = Field(
+        default=SpaceAutoRespondMode.SMART_ASSIST,
+        description="智能感知自动响应模式：smart_assist 智能感知介入，mention_only 仅显式 @ 触发",
+        examples=["smart_assist", "mention_only"],
+    )
+    router_prompt: str = Field(
+        default="",
+        max_length=4096,
+        description="话题路由与智能感知自定义路由提示词",
+        examples=["涉及电网负荷或报表统计时优先由数据分析助手响应"],
+    )
+    router_model_id: int | None = Field(default=None, gt=0, description="话题路由与智能感知专用模型 ID", examples=[1, None])
     member_user_ids: list[int] = Field(
         default_factory=list,
         max_length=200,
@@ -87,7 +92,7 @@ class SpaceCreateIn(BaseModel):
     agents: list[SpaceAgentAttachIn] = Field(
         default_factory=list,
         max_length=32,
-        description="建群时同步拉入的智能体及单员权限列表",
+        description="建群时同步拉入的专职智能体及单员权限列表",
         examples=[[]],
     )
 
@@ -98,6 +103,15 @@ class SpaceCreateIn(BaseModel):
             raise ValueError("成员用户 ID 必须为正整数")
         return list(dict.fromkeys(value))
 
+    @model_validator(mode="after")
+    def _check_unique_agents(self) -> "SpaceCreateIn":
+        seen: set[int] = set()
+        for spec in self.agents:
+            if spec.agent_id in seen:
+                raise ValueError("不能重复拉入相同的智能体")
+            seen.add(spec.agent_id)
+        return self
+
 
 class SpaceUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -107,6 +121,9 @@ class SpaceUpdateIn(BaseModel):
     default_model_id: int | None = Field(default=None, gt=0, description="更新空间默认模型 ID；null 清除", examples=[1, None])
     default_approval_policy: SpaceApprovalPolicy | None = Field(default=None, description="更新默认审批策略", examples=["space_admin"])
     automation_manage_policy: SpaceAutomationManagePolicy | None = Field(default=None, description="更新自动任务管理策略", examples=["all_members"])
+    auto_respond_mode: SpaceAutoRespondMode | None = Field(default=None, description="更新智能感知自动响应模式", examples=["smart_assist"])
+    router_prompt: str | None = Field(default=None, max_length=4096, description="更新话题路由与智能感知自定义提示词", examples=["优先由群助手统一分派"])
+    router_model_id: int | None = Field(default=None, gt=0, description="更新话题路由与智能感知专用模型 ID；null 清除", examples=[1, None])
     archived: bool | None = Field(default=None, description="归档或取消归档协作空间", examples=[False])
 
 
@@ -128,18 +145,21 @@ class SpaceOut(BaseModel):
     context_prompt: str = Field(description="群协作背景与目标", examples=["聚焦迎峰度冬保电协同"])
     default_model_id: int | None = Field(default=None, description="空间默认模型 ID", examples=[1, None])
     default_approval_policy: SpaceApprovalPolicy = Field(description="空间默认审批策略", examples=["trigger_user"])
-    automation_manage_policy: SpaceAutomationManagePolicy = Field(description="空间自动任务管理策略", examples=["admins_only"])
+    automation_manage_policy: SpaceAutomationManagePolicy = Field(description="空间自动任务管理策略", examples=["all_members"])
+    auto_respond_mode: SpaceAutoRespondMode = Field(description="智能感知自动响应模式", examples=["smart_assist"])
+    router_prompt: str = Field(default="", description="话题路由与智能感知自定义路由提示词", examples=[""])
+    router_model_id: int | None = Field(default=None, description="话题路由与智能感知专用模型 ID", examples=[None])
     last_seq: int = Field(ge=0, description="空间最新消息序号", examples=[12])
     archived: bool = Field(description="是否已归档", examples=[False])
     version: int = Field(ge=1, description="并发乐观锁版本号", examples=[1])
     current_user_role: SpaceMemberRole = Field(description="当前登录用户在该空间的角色", examples=["owner"])
-    unread_count: int = Field(default=0, ge=0, description="当前用户未读消息数", examples=[3])
+    unread_count: int = Field(default=0, ge=0, description="当前用户未读消息数（上限封顶 100）", examples=[3])
     has_mention_me: bool = Field(default=False, description="未读消息中是否存在 @ 当前用户", examples=[False])
     pending_approval_count: int = Field(default=0, ge=0, description="当前空间待审批中断数", examples=[1])
     active_run_count: int = Field(default=0, ge=0, description="当前空间运行中或排队中的任务数", examples=[2])
     failed_automation_count: int = Field(default=0, ge=0, description="当前空间异常熔断暂停的自动任务数", examples=[0])
     member_count: int = Field(default=1, ge=0, description="群内有效真人成员数", examples=[4])
-    agent_count: int = Field(default=0, ge=0, description="群内有效入驻智能体数", examples=[2])
+    agent_count: int = Field(default=1, ge=0, description="群内有效智能体数（含内置群助手）", examples=[2])
     last_message_preview: str | None = Field(default=None, description="最新公开消息预览摘要", examples=["@电网调度助手 汇总今日负荷"])
     last_message_at: UtcDatetime | None = Field(default=None, description="最新消息时间（UTC）", examples=["2026-12-13T00:00:00Z", None])
     created_at: UtcDatetime = Field(description="创建时间（UTC）", examples=["2026-12-13T00:00:00Z"])
@@ -183,41 +203,61 @@ class SpaceMemberOut(BaseModel):
 
 
 class SpaceAgentOut(BaseModel):
-    agent_id: int = Field(description="智能体 ID", examples=[1])
-    name: str = Field(description="智能体名称", examples=["电网调度助手"])
-    description: str | None = Field(default=None, description="智能体简介", examples=["电网负荷分析与台账查询"])
+    agent_id: int | None = Field(default=None, description="智能体 ID；空值表示协作空间内置群助手", examples=[1, None])
+    name: str = Field(description="智能体名称", examples=["群助手"])
+    description: str | None = Field(default=None, description="智能体简介", examples=["协作空间内置任务调度与群聊助手"])
     icon: str | None = Field(default=None, description="智能体图标标识", examples=["bot"])
-    is_space_leader: bool = Field(
+    is_space_assistant: bool = Field(
         default=False,
-        description="是否为协作空间内置并跟随发起人权限执行的默认 Leader Agent",
+        description="是否为协作空间内置群助手（零个人凭据，负责多话题编排与群内协作）",
         examples=[False, True],
     )
     added_by_user_id: int = Field(description="引入人用户 ID", examples=[1])
-    credential_mode: SpaceCredentialMode = Field(description="单员执行凭据模式", examples=["shared_delegated"])
-    delegated_by_user_id: int | None = Field(default=None, description="shared_delegated 模式下的授权委托人 ID", examples=[1, None])
-    delegated_by_name: str | None = Field(default=None, description="授权委托人展示名称", examples=["管理员", None])
+    delegated_by_user_id: int | None = Field(default=None, description="群共用智能体的凭据授权委托人用户 ID", examples=[1, None])
+    delegated_by_name: str | None = Field(default=None, description="凭据授权委托人展示名称", examples=["管理员", None])
     access_tier: SpaceAgentAccessTier = Field(description="单员工具读写档位", examples=["read_only"])
     approval_policy: SpaceApprovalPolicy = Field(description="单员写操作审批策略", examples=["trigger_user"])
     workspace_mode: Literal["isolated", "readonly"] = Field(description="群内任务沙箱工作区模式", examples=["isolated"])
     enabled: bool = Field(description="是否在群内启用", examples=[True])
     credential_healthy: bool = Field(default=True, description="当前凭据委托与连接器配置是否健康可用", examples=[True])
     credential_notice: str | None = Field(default=None, description="凭据不可用时的原因提示", examples=[None])
-    primary_thread_id: str | None = Field(
+    latest_session_id: str | None = Field(
         default=None,
-        description="该智能体在当前空间的常驻公开主线程 ID",
+        description="该智能体在当前空间最近活跃的话题会话 ID",
         examples=["550e8400-e29b-41d4-a716-446655440000", None],
     )
 
 
 class SpaceAgentThreadResetOut(BaseModel):
-    agent_id: int = Field(description="已重置群内主线程的智能体 ID", examples=[1])
-    new_thread_id: str = Field(description="新开启的常驻公开主线程 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    agent_id: int | None = Field(default=None, description="已开启新话题的智能体 ID；空值表示内置群助手", examples=[1, None])
+    new_session_id: str = Field(description="新创建的话题会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    new_thread_id: str = Field(description="新话题会话对应的检查点线程 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    archived_session_count: int = Field(default=0, ge=0, description="本次归档的旧空闲话题会话数", examples=[1])
     reset_seq: int = Field(ge=1, description="写入群时间线的重置系统消息序号", examples=[15])
 
 
+class SpaceSessionOut(BaseModel):
+    id: str = Field(description="空间话题会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    space_id: str = Field(description="所属协作空间 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    agent_id: int | None = Field(default=None, description="绑定的智能体 ID；空值表示内置群助手", examples=[1, None])
+    agent_name: str = Field(description="绑定智能体展示名称", examples=["群助手"])
+    is_space_assistant: bool = Field(default=False, description="是否属于内置群助手的话题会话", examples=[True, False])
+    thread_id: str = Field(description="专属检查点线程 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    title: str = Field(description="话题会话标题", examples=["今日华东负荷汇总"])
+    archived: bool = Field(default=False, description="是否已归档", examples=[False])
+    automation_id: str | None = Field(default=None, description="关联自动任务规则 ID（非空表示自动任务专属会话）", examples=[None])
+    active_run_count: int = Field(default=0, ge=0, description="该话题会话当前正在执行或排队中的任务数", examples=[0])
+    version: int = Field(ge=1, description="会话乐观锁版本号", examples=[1])
+    created_at: UtcDatetime = Field(description="创建时间（UTC）", examples=["2026-12-13T00:00:00Z"])
+    updated_at: UtcDatetime = Field(description="更新时间（UTC）", examples=["2026-12-13T00:00:00Z"])
+
+
 class SpaceMentionItemOut(BaseModel):
-    type: Literal["user", "agent"] = Field(description="提及目标类型：user 或 agent", examples=["agent"])
-    id: int = Field(gt=0, description="被提及对象 ID", examples=[1])
+    type: Literal["user", "agent", "space_assistant"] = Field(
+        description="提及目标类型：user 真人成员、agent 专职智能体、space_assistant 内置群助手",
+        examples=["agent", "space_assistant"],
+    )
+    id: int | None = Field(default=None, description="被提及对象 ID；space_assistant 时为空", examples=[1, None])
     name: str = Field(description="被提及对象展示名", examples=["电网调度助手"])
 
 
@@ -225,9 +265,11 @@ class SpaceMessageCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     content: str = Field(min_length=1, max_length=32768, description="群消息正文内容", examples=["@电网调度助手 请分析今日负荷峰谷"])
-    mention_agent_ids: list[int] = Field(default_factory=list, max_length=8, description="本轮显式 @ 唤醒的群内 Agent ID 列表", examples=[[1]])
+    mention_agent_ids: list[int] = Field(default_factory=list, max_length=8, description="本轮显式 @ 唤醒的专职智能体 ID 列表", examples=[[1]])
+    mention_space_assistant: bool = Field(default=False, description="本轮是否显式 @ 唤醒空间内置群助手", examples=[False, True])
     mention_user_ids: list[int] = Field(default_factory=list, max_length=50, description="本轮显式 @ 提醒的真人成员 ID 列表", examples=[[2]])
-    reply_to_seq: int | None = Field(default=None, gt=0, description="引用的前置消息序号（指向同 Agent 回复时自动续接原任务线程）", examples=[5, None])
+    session_id: str | None = Field(default=None, max_length=36, description="显式指定续接的空间话题会话 ID", examples=[None])
+    reply_to_seq: int | None = Field(default=None, gt=0, description="引用的前置消息序号（指向同目标回复时自动续接原话题会话）", examples=[5, None])
     artifact_ids: list[str] = Field(default_factory=list, max_length=10, description="关联的新上传或既有群文件产物 ID 列表", examples=[[]])
     context_artifact_ids: list[str] = Field(default_factory=list, max_length=10, description="需注入模型上下文的文件产物 ID 子集", examples=[[]])
     skill_ids: list[int] = Field(default_factory=list, max_length=8, description="本轮临时附加的 Skill ID 列表", examples=[[]])
@@ -245,6 +287,12 @@ class SpaceMessageCreateIn(BaseModel):
     def _dedupe_str_ids(cls, value: list[str]) -> list[str]:
         return list(dict.fromkeys(item.strip() for item in value if item and item.strip()))
 
+    @model_validator(mode="after")
+    def _validate_context_subset(self) -> "SpaceMessageCreateIn":
+        if set(self.context_artifact_ids) - set(self.artifact_ids):
+            raise ValueError("context_artifact_ids 必须是 artifact_ids 的子集")
+        return self
+
 
 class SpaceMessageOut(BaseModel):
     id: str = Field(description="消息 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
@@ -252,14 +300,13 @@ class SpaceMessageOut(BaseModel):
     seq: int = Field(ge=1, description="空间内单调消息序号", examples=[1])
     sender_type: SpaceSenderType = Field(description="发送方类型", examples=["user"])
     sender_user_id: int | None = Field(default=None, description="发送方人类用户 ID", examples=[1, None])
-    sender_agent_id: int | None = Field(default=None, description="发送方智能体 ID", examples=[None])
+    sender_agent_id: int | None = Field(default=None, description="发送方智能体 ID；空值表示内置群助手", examples=[None])
     sender_name: str = Field(description="发送方展示名称", examples=["张工"])
-    visibility: SpaceVisibility = Field(description="消息可见性", examples=["space_public"])
-    visible_to_user_id: int | None = Field(default=None, description="私密消息唯一可见用户 ID", examples=[None])
     content: str = Field(description="消息正文（已撤回时为空字符串）", examples=["请汇总今日负荷报告"])
     mentions: list[SpaceMentionItemOut] = Field(default_factory=list, description="结构化 @ 提及清单", examples=[[]])
     artifact_ids: list[str] = Field(default_factory=list, description="关联产物 ID 列表", examples=[[]])
     reply_to_seq: int | None = Field(default=None, description="引用的前置消息序号", examples=[None])
+    session_id: str | None = Field(default=None, description="关联空间话题会话 ID", examples=[None])
     thread_id: str | None = Field(default=None, description="关联任务检查点线程 ID", examples=[None])
     run_id: str | None = Field(default=None, description="关联运行 ID", examples=[None])
     automation_id: str | None = Field(default=None, description="关联自动任务规则 ID", examples=[None])
@@ -277,40 +324,40 @@ class SpaceMessagesPageOut(BaseModel):
 
 class SpaceRunSummaryOut(BaseModel):
     run_id: str = Field(description="运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    session_id: str | None = Field(default=None, description="关联空间话题会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     thread_id: str = Field(description="任务检查点线程 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    agent_id: int | None = Field(default=None, description="执行智能体 ID", examples=[1])
+    agent_id: int | None = Field(default=None, description="执行智能体 ID；空值表示内置群助手", examples=[1, None])
     agent_name: str = Field(description="执行智能体名称", examples=["电网调度助手"])
-    is_space_leader: bool = Field(
+    is_space_assistant: bool = Field(
         default=False,
-        description="是否由协作空间内置默认 Leader Agent 跟随发起人权限执行",
+        description="是否由协作空间内置群助手执行",
         examples=[False, True],
     )
     triggered_by_user_id: int | None = Field(default=None, description="发起人用户 ID", examples=[1])
     triggered_by_name: str = Field(description="发起人展示名", examples=["张工"])
-    credential_mode: SpaceCredentialMode = Field(description="本次任务使用的凭据模式", examples=["trigger_user"])
-    execution_identity: str = Field(description="实际凭据执行身份说明", examples=["按发起人张工权限执行"])
+    execution_identity: str = Field(description="实际凭据执行身份说明", examples=["借用 张工 委托凭据执行"])
     trigger_message_seq: int | None = Field(default=None, description="触发消息序号", examples=[5])
     state: RunState = Field(description="运行状态", examples=["running"])
+    version: int = Field(default=0, ge=0, description="运行乐观锁版本号", examples=[1])
     failure_code: str | None = Field(default=None, description="脱敏故障码", examples=[None])
     failure_message: str | None = Field(default=None, description="可安全展示的中文失败原因说明", examples=["模型请求失败，请稍后重试或切换模型", None])
     interrupt_kind: InterruptKind | None = Field(default=None, description="当前挂起中断类型", examples=[None])
     pending_interrupt_id: str | None = Field(default=None, description="当前挂起中断 ID", examples=[None])
     can_current_user_approve: bool = Field(default=False, description="当前用户是否有权审批挂起中断", examples=[False])
-    visibility: SpaceVisibility = Field(default=SpaceVisibility.SPACE_PUBLIC, description="任务可见性", examples=["space_public"])
     artifact_count: int = Field(default=0, ge=0, description="该任务产出的群文件数量", examples=[0])
     created_at: UtcDatetime = Field(description="创建时间（UTC）", examples=["2026-12-13T00:00:00Z"])
     updated_at: UtcDatetime = Field(description="更新时间（UTC）", examples=["2026-12-13T00:00:00Z"])
 
 
+class SpaceQueuedRunUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    input_text: str = Field(min_length=1, max_length=32768, description="修改后的排队任务指令正文", examples=["补充按电压等级拆分华东负荷数据"])
+
+
 class SpaceMessageCreateOut(BaseModel):
     message: SpaceMessageOut = Field(description="新持久化的群消息", examples=[{}])
     runs: list[SpaceRunSummaryOut] = Field(default_factory=list, description="本次 @ 并发派生的 Agent 运行句柄列表", examples=[[]])
-
-
-class SpaceMessagePublishIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    include_files: bool = Field(default=True, description="公开私密回复时是否一并公开同运行产出的私密文件", examples=[True])
 
 
 class SpaceFileOut(BaseModel):
@@ -323,10 +370,8 @@ class SpaceFileOut(BaseModel):
     version_no: int = Field(ge=1, description="当前版本号", examples=[2])
     version_count: int = Field(default=1, ge=1, description="同名文件累计版本数", examples=[2])
     source_type: SpaceFileSource = Field(description="文件来源", examples=["agent_generated"])
-    visibility: SpaceVisibility = Field(description="文件可见性", examples=["space_public"])
-    visible_to_user_id: int | None = Field(default=None, description="私密文件唯一可见用户 ID", examples=[None])
     producer_user_id: int | None = Field(default=None, description="上传人或触发人用户 ID", examples=[1, None])
-    producer_agent_id: int | None = Field(default=None, description="产出智能体 ID", examples=[1, None])
+    producer_agent_id: int | None = Field(default=None, description="产出智能体 ID；空值表示内置群助手", examples=[1, None])
     producer_name: str = Field(description="产出者展示名称", examples=["电网调度助手"])
     run_id: str | None = Field(default=None, description="关联运行 ID", examples=[None])
     message_seq: int | None = Field(default=None, description="关联消息序号", examples=[6, None])

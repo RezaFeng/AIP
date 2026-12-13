@@ -247,7 +247,7 @@ class AgentOut(BaseModel):
         description="智能体可见范围：private 仅创建者私有，public 平台内公开可用",
         examples=["private"],
     )
-    is_system_default: bool = Field(default=False, description="是否为平台默认主控智能体", examples=[False])
+    is_system_default: bool = Field(default=False, description="是否为用户个人专属默认主控智能体", examples=[False])
     builtin_capabilities: list[BuiltinCapability] = Field(default_factory=list, description="启用的平台内置能力列表", examples=[["code_execution"]])
     delegation_card: DelegationCardOut = Field(
         default_factory=DelegationCardOut,
@@ -272,21 +272,21 @@ class AgentPageOut(BaseModel):
 
 
 class DefaultAgentSummaryOut(BaseModel):
-    id: int = Field(description="系统默认主控智能体 ID", examples=[1])
+    id: int = Field(description="用户个人专属默认主控智能体 ID", examples=[1])
     name: str = Field(description="默认主控展示名称", examples=["Leader Agent"])
-    description: str | None = Field(description="默认主控简介", examples=["平台默认主控智能体"])
+    description: str | None = Field(description="默认主控简介", examples=["用户个人专属默认主控智能体"])
     welcome_message: str | None = Field(description="欢迎语", examples=["你好！输入问题即可开始对话"])
     default_model_id: int | None = Field(default=None, description="默认模型 ID", examples=[1, None])
-    is_system_default: bool = Field(default=True, description="系统默认主控标记", examples=[True])
+    is_system_default: bool = Field(default=True, description="用户个人专属默认主控标记", examples=[True])
     enabled: bool = Field(default=True, description="是否启用", examples=[True])
     visibility: Visibility = Field(
         default=Visibility.PRIVATE,
         description="智能体可见范围：private 仅创建者私有，public 平台内公开可用",
         examples=["private", "public"],
     )
-    can_edit: bool = Field(default=False, description="当前用户是否具有编辑权限（仅管理员）", examples=[True])
+    can_edit: bool = Field(default=False, description="当前用户是否具有编辑权限（个人默认主控仅本人可编辑）", examples=[True])
     version: int = Field(default=1, description="配置乐观锁版本号", examples=[1])
-    config: AgentOut | None = Field(default=None, description="管理员可见的完整默认主控配置", examples=[None])
+    config: AgentOut | None = Field(default=None, description="用户个人专属默认主控的完整配置", examples=[None])
 
 
 class AgentOutdatedBindingOut(BaseModel):

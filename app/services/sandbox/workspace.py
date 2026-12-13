@@ -2,7 +2,7 @@
 """基于 pydantic_ai.workspaces 的会话沙箱工作区适配器（支持物理隔离、只读隔离与内容权威分级）。"""
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 import posixpath
 from pathlib import Path, PurePosixPath
 import shlex
@@ -42,6 +42,24 @@ from app.services.sandbox.contract import (
 from app.services.sandbox.sessions import SandboxSessionManager, resolve_sandbox_scope
 
 VirtualRoot = Literal["root", "workspace", "input", "skills"]
+AuthorityLevel = Literal["operator", "user", "none"]
+SkillAuthorityLoader = Callable[[AsyncSession, AgentRun], Awaitable[Mapping[str, AuthorityLevel]]]
+_SKILL_AUTHORITY_LOADER: SkillAuthorityLoader | None = None
+
+
+def register_skill_authority_loader(loader: SkillAuthorityLoader) -> None:
+    global _SKILL_AUTHORITY_LOADER
+    _SKILL_AUTHORITY_LOADER = loader
+
+
+async def resolve_run_skill_path_authority(
+    db: AsyncSession,
+    run: AgentRun,
+) -> dict[str, AuthorityLevel]:
+    if _SKILL_AUTHORITY_LOADER is None:
+        return {}
+    return dict(await _SKILL_AUTHORITY_LOADER(db, run))
+
 
 _ROOT_PREFIXES: tuple[tuple[str, VirtualRoot], ...] = (
     ("/workspace", "workspace"),
@@ -356,38 +374,28 @@ class SandboxWorkspaceBackend(
         return await self._run_command(command, cwd=cwd, shell=shell, env=env, timeout=timeout)
 
 
-def wrap_run_workspace(backend: SandboxWorkspaceBackend, *, readonly: bool = False) -> Workspace:
+def wrap_run_workspace(
+    backend: SandboxWorkspaceBackend,
+    *,
+    readonly: bool = False,
+    skill_path_authority: Mapping[str, AuthorityLevel] | None = None,
+) -> Workspace:
     """将 SandboxWorkspaceBackend 包装为 AuthorityWorkspace + 可选 ReadOnlyWorkspace。"""
+    path_authority: dict[str, AuthorityLevel] = {
+        "/input": "user",
+        "/skills": "user",
+        "/workspace": "none",
+    }
+    if skill_path_authority:
+        path_authority.update(skill_path_authority)
     workspace: Workspace = AuthorityWorkspace(
         Workspace(backend),
         authority="operator",
-        path_authority={
-            "/input": "user",
-            "/skills": "operator",
-            "/workspace": "none",
-        },
+        path_authority=path_authority,
     )
     if readonly:
         workspace = ReadOnlyWorkspace(workspace)
     return workspace
-
-
-def build_run_workspace(
-    *,
-    manager: SandboxSessionManager,
-    sessions: async_sessionmaker[AsyncSession],
-    run: AgentRun,
-    settings: AppSettings,
-    readonly: bool = False,
-) -> Workspace:
-    """构造原生 pydantic_ai Workspace：AuthorityWorkspace 分级 + 可选 ReadOnlyWorkspace 隔离。"""
-    backend = SandboxWorkspaceBackend(
-        manager=manager,
-        sessions=sessions,
-        run=run,
-        settings=settings,
-    )
-    return wrap_run_workspace(backend, readonly=readonly)
 
 
 class SandboxWorkspaceCapability(AbstractCapability[Any]):

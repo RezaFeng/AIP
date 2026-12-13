@@ -181,7 +181,7 @@ async def get_automation_route(
     db: AsyncSession = Depends(get_db_session),
 ) -> AutomationOut:
     item = await get_owned_automation(db, automation_id, actor.id)
-    out = await serialize_automation(db, item)
+    out = await serialize_automation(db, item, actor_id=actor.id)
     set_etag(response, out.version)
     return out
 

@@ -17,10 +17,11 @@ from app.services.agents.service import can_access_run_agent, can_execute_run_ag
 from app.services.runs.lifecycle import (
     PostCommitSignals,
     RunConflictError,
+    RunNotFoundError,
     flush_post_commit_signals,
     heartbeat_runs_batch,
     pop_post_commit_signals,
-    request_cancel,
+    request_cancel_by_system,
 )
 
 
@@ -187,12 +188,7 @@ class BatchLeaseManager:
                 agent_cache: dict[tuple[int | None, int], bool] = {}
                 space_run_ids = [entry.run_id for entry in entries if entry.space_id is not None]
                 space_runs_by_id = (
-                    {
-                        item.id: item
-                        for item in (await db.scalars(select(AgentRun).where(AgentRun.id.in_(space_run_ids)))).all()
-                    }
-                    if space_run_ids
-                    else {}
+                    {item.id: item for item in (await db.scalars(select(AgentRun).where(AgentRun.id.in_(space_run_ids)))).all()} if space_run_ids else {}
                 )
 
                 for entry in entries:
@@ -223,8 +219,8 @@ class BatchLeaseManager:
         signals = PostCommitSignals()
         async with self._sessions.begin() as db:
             for entry in revoked:
-                with suppress(RunConflictError):
-                    await request_cancel(db, entry.run_id, entry.owner_id)
+                with suppress(RunNotFoundError, RunConflictError):
+                    await request_cancel_by_system(db, entry.run_id)
             signals = pop_post_commit_signals(db)
         if signals:
             await flush_post_commit_signals(

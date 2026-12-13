@@ -3,18 +3,17 @@
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, String, Text, UniqueConstraint, false, true
+from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, String, Text, UniqueConstraint, false, text, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.space import (
     SpaceAgentAccessTier,
     SpaceApprovalPolicy,
+    SpaceAutoRespondMode,
     SpaceAutomationManagePolicy,
-    SpaceCredentialMode,
     SpaceFileSource,
     SpaceMemberRole,
-    SpaceVisibility,
 )
 from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
 
@@ -45,11 +44,47 @@ class CollabSpace(CustomBaseModel):
     automation_manage_policy: Mapped[str] = mapped_column(
         String(24),
         nullable=False,
-        default=SpaceAutomationManagePolicy.ADMINS_ONLY.value,
-        server_default=SpaceAutomationManagePolicy.ADMINS_ONLY.value,
+        default=SpaceAutomationManagePolicy.ALL_MEMBERS.value,
+        server_default=SpaceAutomationManagePolicy.ALL_MEMBERS.value,
         comment="空间自动任务管理权限策略：admins_only / all_members",
     )
+    auto_respond_mode: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=SpaceAutoRespondMode.SMART_ASSIST.value,
+        server_default=SpaceAutoRespondMode.SMART_ASSIST.value,
+        comment="智能感知自动响应模式：smart_assist 智能感知介入，mention_only 仅显式 @ 触发",
+    )
+    router_prompt: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="",
+        server_default="",
+        comment="协作空间话题路由与智能感知自定义路由提示词",
+    )
+    router_model_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="协作空间路由与智能感知专用模型 ID；空值时回退 SUMMARY 或空间默认模型",
+    )
     last_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0", comment="空间内消息单调递增序号")
+    last_message_seq: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="空间最新有效消息序号（反范式冗余用于 O(1) 列表渲染）",
+    )
+    last_message_preview: Mapped[str | None] = mapped_column(
+        String(160),
+        nullable=True,
+        comment="空间最新有效消息预览摘要（反范式冗余用于 O(1) 列表渲染）",
+    )
+    last_message_at: Mapped[datetime | None] = mapped_column(
+        ShanghaiDateTime(),
+        nullable=True,
+        comment="空间最新有效消息发送时间（反范式冗余用于 O(1) 列表渲染）",
+    )
     archived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false(), comment="是否已归档")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="并发乐观锁版本号")
 
@@ -59,6 +94,13 @@ class CollabSpaceMember(CustomBaseModel):
     __table_args__ = (
         UniqueConstraint("space_id", "user_id", name="uq_yp_collab_space_member_pair"),
         Index("ix_yp_collab_space_member_user_active", "user_id", "removed_at", "space_id"),
+        Index(
+            "uq_yp_collab_space_single_active_owner",
+            "space_id",
+            unique=True,
+            sqlite_where=text("role = 'owner' AND removed_at IS NULL AND is_deleted = 0"),
+            postgresql_where=text("role = 'owner' AND removed_at IS NULL AND is_deleted = 0"),
+        ),
         {
             "comment": "协作空间真人成员与角色表",
         },
@@ -75,6 +117,13 @@ class CollabSpaceMember(CustomBaseModel):
     )
     invited_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="邀请人用户 ID")
     last_read_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0", comment="成员已读消息游标序号")
+    last_mention_seq: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="成员最近一次被 @ 提及的消息序号（用于 O(1) 未读提及红点判定）",
+    )
     joined_at: Mapped[datetime] = mapped_column(
         ShanghaiDateTime(),
         nullable=False,
@@ -96,14 +145,7 @@ class CollabSpaceAgent(CustomBaseModel):
     space_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属协作空间 ID")
     agent_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="入驻智能体 ID")
     added_by_user_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="拉入该智能体的成员用户 ID")
-    credential_mode: Mapped[str] = mapped_column(
-        String(24),
-        nullable=False,
-        default=SpaceCredentialMode.TRIGGER_USER.value,
-        server_default=SpaceCredentialMode.TRIGGER_USER.value,
-        comment="单员执行凭据模式：trigger_user / shared_delegated",
-    )
-    delegated_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="shared_delegated 模式下的凭据授权委托人用户 ID")
+    delegated_by_user_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="群共用智能体的凭据授权委托人用户 ID")
     access_tier: Mapped[str] = mapped_column(
         String(24),
         nullable=False,
@@ -133,7 +175,16 @@ class CollabMessage(CustomBaseModel):
     __table_name__ = "collab_message"
     __table_args__ = (
         UniqueConstraint("space_id", "seq", name="uq_yp_collab_message_space_seq"),
-        Index("ix_yp_collab_message_space_vis_seq", "space_id", "visibility", "visible_to_user_id", "seq"),
+        Index("ix_yp_collab_message_space_seq", "space_id", "is_deleted", "seq"),
+        Index(
+            "uq_yp_collab_message_idem",
+            "space_id",
+            "sender_user_id",
+            "idempotency_key",
+            unique=True,
+            sqlite_where=text("idempotency_key IS NOT NULL AND is_deleted = 0"),
+            postgresql_where=text("idempotency_key IS NOT NULL AND is_deleted = 0"),
+        ),
         {
             "comment": "协作空间统一消息与事件时间线表",
         },
@@ -146,23 +197,17 @@ class CollabMessage(CustomBaseModel):
     seq: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="空间内单调递增消息序号")
     sender_type: Mapped[str] = mapped_column(String(16), nullable=False, comment="发送方类型：user / agent / system / automation")
     sender_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="发送方人类用户 ID")
-    sender_agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="发送方智能体 ID")
-    visibility: Mapped[str] = mapped_column(
-        String(24),
-        nullable=False,
-        default=SpaceVisibility.SPACE_PUBLIC.value,
-        server_default=SpaceVisibility.SPACE_PUBLIC.value,
-        comment="消息可见性：space_public 全群可见，private_to_trigger 仅发起人可见",
-    )
-    visible_to_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="private_to_trigger 时唯一可见的目标用户 ID")
+    sender_agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="发送方智能体 ID；空值表示内置群助手")
     content: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="消息正文内容")
     mentions: Mapped[list[dict]] = mapped_column(JSON, nullable=False, default=list, comment="结构化 @ 提及清单")
     artifact_ids: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list, comment="消息关联的文件产物 ID 列表")
     reply_to_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="引用的前置消息序号")
+    session_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联空间话题会话 ID")
     thread_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联任务检查点线程 ID")
     run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联智能体运行 ID")
     automation_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联群自动任务规则 ID")
     automation_dispatch_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="关联群自动任务派发记录 ID")
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="客户端发送消息幂等键")
     payload: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="结构化扩展载荷（自动任务播报卡片或系统回执元信息）")
     withdrawn_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="撤回时间；空值表示未撤回")
     withdrawn_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="执行撤回操作的用户 ID")
@@ -171,7 +216,9 @@ class CollabMessage(CustomBaseModel):
 class CollabFile(CustomBaseModel):
     __table_name__ = "collab_file"
     __table_args__ = (
-        Index("ix_yp_collab_file_space_name_ver", "space_id", "filename", "visibility", "visible_to_user_id", "version_no"),
+        UniqueConstraint("space_id", "artifact_id", name="uq_yp_collab_file_space_artifact"),
+        Index("ix_yp_collab_file_space_name_ver", "space_id", "filename", "version_no"),
+        Index("ix_yp_collab_file_space_latest", "space_id", "is_latest", "removed_at", "is_deleted"),
         {
             "comment": "协作空间群文件与版本演化记录表",
         },
@@ -186,6 +233,7 @@ class CollabFile(CustomBaseModel):
     media_type: Mapped[str] = mapped_column(String(128), nullable=False, comment="文件媒体类型")
     byte_size: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="文件字节大小")
     version_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="同名文件版本序号（1 起单调递增）")
+    is_latest: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true(), comment="是否为同名文件的当前最新版本")
     source_type: Mapped[str] = mapped_column(
         String(24),
         nullable=False,
@@ -193,16 +241,8 @@ class CollabFile(CustomBaseModel):
         server_default=SpaceFileSource.USER_UPLOAD.value,
         comment="文件来源：user_upload / agent_generated / automation_generated",
     )
-    visibility: Mapped[str] = mapped_column(
-        String(24),
-        nullable=False,
-        default=SpaceVisibility.SPACE_PUBLIC.value,
-        server_default=SpaceVisibility.SPACE_PUBLIC.value,
-        comment="文件可见性：space_public 全群可见，private_to_trigger 仅发起人可见",
-    )
-    visible_to_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="private_to_trigger 时唯一可见的目标用户 ID")
     producer_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="上传或触发产出的用户 ID")
-    producer_agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="产出该文件的智能体 ID")
+    producer_agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="产出该文件的智能体 ID；空值表示内置群助手")
     run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="产出该文件的运行 ID")
     message_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="关联群消息序号")
     change_summary: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="本版本变更摘要")

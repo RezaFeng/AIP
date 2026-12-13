@@ -93,16 +93,18 @@ async def cancel_run_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> RunOut:
-    await get_authorized_run(db, run_id, actor.id)
     try:
         run = await request_cancel(db, run_id, actor.id)
         await db.commit()
+    except RunNotFoundError as exc:
+        await db.rollback()
+        raise CustomException(status_code=404, detail=str(exc)) from None
     except PermissionError as exc:
         await db.rollback()
-        raise CustomException(status_code=403, custom_code=10003, detail=str(exc)) from None
+        raise CustomException(status_code=403, detail=str(exc)) from None
     except RunConflictError as exc:
         await db.rollback()
-        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+        raise CustomException(status_code=409, detail=str(exc)) from None
     redis_enabled = get_config().REDIS_ENABLED
     queue_run_notification(db, run.id, terminal=(run.state in TERMINAL_STATES))
     await drain_run_notifications(db, redis_enabled=redis_enabled)
@@ -119,7 +121,6 @@ async def steer_run_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> RunSteerOut:
-    await get_authorized_run(db, run_id, actor.id)
     try:
         run, entry = await enqueue_run_steering(
             db,
@@ -129,23 +130,26 @@ async def steer_run_route(
             sender_name=(actor.nickname or actor.username),
         )
         await db.commit()
+    except RunNotFoundError as exc:
+        await db.rollback()
+        raise CustomException(status_code=404, detail=str(exc)) from None
     except PermissionError as exc:
         await db.rollback()
-        raise CustomException(status_code=403, custom_code=10003, detail=str(exc)) from None
+        raise CustomException(status_code=403, detail=str(exc)) from None
     except ValueError as exc:
         await db.rollback()
-        raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from None
+        raise CustomException(status_code=400, detail=str(exc)) from None
     except RunConflictError as exc:
         await db.rollback()
-        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+        raise CustomException(status_code=409, detail=str(exc)) from None
     redis_enabled = get_config().REDIS_ENABLED
     await drain_run_notifications(db, redis_enabled=redis_enabled)
     return RunSteerOut(
         id=str(entry["id"]),
         run_id=run.id,
         content=str(entry["content"]),
-        sender_user_id=entry.get("sender_user_id") if isinstance(entry.get("sender_user_id"), int) else None,
-        sender_name=entry.get("sender_name") if isinstance(entry.get("sender_name"), str) else None,
+        sender_user_id=entry.get("sender_user_id"),
+        sender_name=entry.get("sender_name"),
         created_at=str(entry["created_at"]),
         pending_count=len(run.pending_steering_messages or ()),
         state=run.state,
@@ -262,7 +266,7 @@ async def get_run_interrupt_route(
     await get_authorized_run(db, run_id, actor.id)
     row = await get_run_interrupt_by_id(db, run_id, interrupt_id, actor.id)
     if row is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="中断记录不存在")
+        raise CustomException(status_code=404, detail="中断记录不存在")
     return InterruptOut.model_validate(await interrupt_output(db, row, actor.id, run_settings=get_config().to_run_runtime_settings()))
 
 
@@ -274,7 +278,6 @@ async def resolve_run_interrupt_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> InterruptOut:
-    await get_authorized_run(db, run_id, actor.id)
     cfg = get_config()
     run_settings = cfg.to_run_runtime_settings()
     try:
@@ -304,16 +307,16 @@ async def resolve_run_interrupt_route(
         await db.commit()
     except PermissionError as exc:
         await db.rollback()
-        raise CustomException(status_code=403, custom_code=10003, detail=str(exc)) from None
+        raise CustomException(status_code=403, detail=str(exc)) from None
     except RunNotFoundError as exc:
         await db.rollback()
-        raise CustomException(status_code=404, custom_code=10002, detail=str(exc)) from None
+        raise CustomException(status_code=404, detail=str(exc)) from None
     except RunConflictError as exc:
         await db.rollback()
-        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+        raise CustomException(status_code=409, detail=str(exc)) from None
     except ValueError as exc:
         await db.rollback()
-        raise CustomException(status_code=422, custom_code=10006, detail=str(exc)) from None
+        raise CustomException(status_code=422, detail=str(exc)) from None
     queue_run_notification(db, run_id)
     await drain_run_notifications(db, redis_enabled=cfg.REDIS_ENABLED)
     return InterruptOut.model_validate(await interrupt_output(db, row, actor.id, run_settings=run_settings))

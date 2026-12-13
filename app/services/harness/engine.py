@@ -349,9 +349,7 @@ async def prepare_run_context(
                     run.trace_id = new_trace_id()
                 lease_token = run.lease_token or ""
                 catalog_model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
-                input_text = await db.scalar(
-                    select(AgentRunMessage.content).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER)
-                )
+                input_text = await db.scalar(select(AgentRunMessage.content).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER))
                 if not input_text:
                     return await fail_run(db, run_id, lease_token, "runtime_error")
                 if run.agent_id is not None:
@@ -392,9 +390,7 @@ async def prepare_run_context(
                     return await fail_run(db, run_id, lease_token, toolset)
                 interrupt: RunInterrupt | None = None
                 if resume:
-                    interrupt = await db.scalar(
-                        select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.checkpoint_id == run.checkpoint_id)
-                    )
+                    interrupt = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.checkpoint_id == run.checkpoint_id))
                     if interrupt is None:
                         return await fail_run(db, run_id, lease_token, "checkpoint_mismatch")
                 session_allowed_names = frozenset(await allowed_session_tools(db, run, run_settings=active_settings.run))
@@ -528,11 +524,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
     async with ctx.sessions() as db:
         expected_checkpoint_id = await read_committed_checkpoint(db, ctx.run)
         if ctx.run.space_id is not None:
-            snapshot = (
-                await load_step_snapshot(db, expected_checkpoint_id, thread_id=ctx.thread_id)
-                if expected_checkpoint_id is not None
-                else None
-            )
+            snapshot = await load_step_snapshot(db, expected_checkpoint_id, thread_id=ctx.thread_id) if expected_checkpoint_id is not None else None
         else:
             snapshot = (
                 await load_step_snapshot(db, expected_checkpoint_id, thread_id=ctx.thread_id)
@@ -546,16 +538,9 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
         ]
         if ctx.run.space_id is None:
             prior_filters.append(AgentRun.owner_id == ctx.run.owner_id)
-        elif ctx.run.space_visibility == "space_public":
-            prior_filters.append(AgentRun.space_visibility == "space_public")
         else:
-            prior_filters.append(AgentRun.triggered_by_user_id == ctx.run.triggered_by_user_id)
-        prior_run = await db.scalar(
-            select(AgentRun)
-            .where(*prior_filters)
-            .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
-            .limit(1)
-        )
+            prior_filters.append(AgentRun.space_id == ctx.run.space_id)
+        prior_run = await db.scalar(select(AgentRun).where(*prior_filters).order_by(AgentRun.create_time.desc(), AgentRun.id.desc()).limit(1))
 
     if expected_checkpoint_id is not None and snapshot is None:
         return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)

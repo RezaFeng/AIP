@@ -7,7 +7,6 @@ from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
-from app.core.enums.common import UserRole
 from app.core.http import require_if_match, set_etag
 from app.core.security import get_current_user
 from app.db.session import get_db_session
@@ -81,7 +80,7 @@ async def get_agent_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> AgentOut:
-    agent = await get_owned_agent(db, agent_id, actor.id, is_admin=actor.role == UserRole.ADMIN)
+    agent = await get_owned_agent(db, agent_id, actor.id)
     out = AgentOut.model_validate(await serialize_agent(db, agent))
     set_etag(response, out.version)
     return out
@@ -102,7 +101,6 @@ async def update_agent_route(
         actor.id,
         body,
         expected_version=expected_version,
-        is_admin=actor.role == UserRole.ADMIN,
     )
     out = AgentOut.model_validate(raw)
     set_etag(response, out.version)
@@ -121,7 +119,6 @@ async def delete_agent_route(
         agent_id,
         actor.id,
         expected_version=expected_version,
-        is_admin=actor.role == UserRole.ADMIN,
     )
     await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
     return Response(status_code=204)
@@ -137,7 +134,6 @@ async def get_bindings_health_route(
         db,
         agent_id,
         actor.id,
-        is_admin=actor.role == UserRole.ADMIN,
     )
     return AgentBindingsHealthOut.model_validate(raw)
 
@@ -157,7 +153,6 @@ async def upgrade_bindings_route(
         actor.id,
         body,
         expected_version=expected_version,
-        is_admin=actor.role == UserRole.ADMIN,
     )
     out = AgentBindingsUpgradeOut.model_validate(raw)
     set_etag(response, out.agent.version)
