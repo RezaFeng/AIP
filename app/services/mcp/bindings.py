@@ -1,6 +1,8 @@
 from collections.abc import Sequence
+from dataclasses import dataclass
 import hashlib
 import re
+from typing import Any
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,6 +13,7 @@ from app.core.enums.tool import ToolApprovalMode, ToolEffect
 from app.core.settings import McpSettings
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun
+from app.services.mcp.client import compute_mcp_schema_hash
 from app.services.mcp.policy import (
     can_borrow_connection_credentials,
     connection_share,
@@ -23,6 +26,19 @@ from app.services.mcp.policy import (
 )
 
 _UNSET = object()
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedRunMcpTool:
+    """校验通过后的运行态 MCP 工具解析结果（含从连接目录还原的入参 Schema）。"""
+
+    row: RunMcpTool
+    connection: McpConnection
+    input_schema: dict[str, Any]
+
+
+def _catalog_schema_hash(tool: McpConnectionTool) -> str:
+    return tool.input_schema_hash or compute_mcp_schema_hash(tool.input_schema)
 
 
 def mcp_model_tool_name(connection_id: int, remote_name: str) -> str:
@@ -347,7 +363,7 @@ async def snapshot_run_mcp_tools(
                 remote_name=tool.remote_name,
                 display_name=mcp_display_name(connection.name, tool.remote_name),
                 description=tool.description or tool.remote_name,
-                input_schema=tool.input_schema,
+                input_schema_hash=_catalog_schema_hash(tool),
                 output_schema=tool.output_schema,
                 annotations=dict(tool.annotations or {}),
                 effect=tool.effect,
@@ -375,7 +391,7 @@ async def copy_run_mcp_tools(db: AsyncSession, source_run_id: str, target_run_id
                 remote_name=row.remote_name,
                 display_name=row.display_name,
                 description=row.description,
-                input_schema=dict(row.input_schema) if isinstance(row.input_schema, dict) else row.input_schema,
+                input_schema_hash=row.input_schema_hash,
                 output_schema=dict(row.output_schema) if isinstance(row.output_schema, dict) else row.output_schema,
                 annotations=dict(row.annotations or {}),
                 effect=row.effect,
@@ -400,7 +416,7 @@ async def _validate_run_mcp_tool(
     connection: McpConnection | None | object = _UNSET,
     share: McpConnectionShare | None | object = _UNSET,
     catalog_tool: McpConnectionTool | None | object = _UNSET,
-) -> tuple[RunMcpTool, McpConnection]:
+) -> ResolvedRunMcpTool:
     resolved_connection = await db.get(McpConnection, row.connection_id) if connection is _UNSET else connection
     invalidity = inspect_connection_validity(resolved_connection)
     if invalidity is not None:
@@ -430,12 +446,16 @@ async def _validate_run_mcp_tool(
             )
     else:
         resolved_catalog = catalog_tool
-    if row.connection_tool_id is not None:
-        if resolved_catalog is None or resolved_catalog.connection_id != row.connection_id or resolved_catalog.is_deleted != 0 or not resolved_catalog.enabled:
-            raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具已停用或下线，请重新同步连接")
-    elif resolved_catalog is not None and (resolved_catalog.is_deleted != 0 or not resolved_catalog.enabled):
+    if (
+        resolved_catalog is None
+        or resolved_catalog.connection_id != row.connection_id
+        or resolved_catalog.is_deleted != 0
+        or not resolved_catalog.enabled
+    ):
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具已停用或下线，请重新同步连接")
-    effective_effect = ToolEffect.WRITE if resolved_catalog is not None and resolved_catalog.effect == ToolEffect.WRITE else row.effect
+    if row.input_schema_hash != _catalog_schema_hash(resolved_catalog):
+        raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具参数结构已变更，请重新提交运行")
+    effective_effect = ToolEffect.WRITE if resolved_catalog.effect == ToolEffect.WRITE else row.effect
     active_run = run if run is not None else await db.get(AgentRun, row.run_id)
     binding_mode = (row.approval_policy or {}).get("mode") if (row.approval_policy or {}).get("source") == "agent" else ToolApprovalMode.INHERIT
     policy = mcp_approval_policy(
@@ -448,7 +468,11 @@ async def _validate_run_mcp_tool(
     )
     if row.requires_approval is False and policy["requires_approval"]:
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 审批策略已收紧，请重新提交运行")
-    return row, resolved_connection
+    return ResolvedRunMcpTool(
+        row=row,
+        connection=resolved_connection,
+        input_schema=dict(resolved_catalog.input_schema) if isinstance(resolved_catalog.input_schema, dict) else {},
+    )
 
 
 async def load_run_mcp_tools(
@@ -458,7 +482,7 @@ async def load_run_mcp_tools(
     *,
     run: AgentRun | None = None,
     settings: McpSettings | None = None,
-) -> list[tuple[RunMcpTool, McpConnection]]:
+) -> list[ResolvedRunMcpTool]:
     rows = list((await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == run_id).order_by(RunMcpTool.id))).all())
     if not rows:
         return []
@@ -494,7 +518,7 @@ async def load_run_mcp_tool(
     *,
     run: AgentRun | None = None,
     settings: McpSettings | None = None,
-) -> tuple[RunMcpTool, McpConnection]:
+) -> ResolvedRunMcpTool:
     row = await db.scalar(
         select(RunMcpTool).where(
             RunMcpTool.run_id == run_id,

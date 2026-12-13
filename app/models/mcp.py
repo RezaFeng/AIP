@@ -45,6 +45,14 @@ class McpConnectionTool(CustomBaseModel):
     remote_name: Mapped[str] = mapped_column(String(128), nullable=False, comment="远端 MCP 工具名称")
     description: Mapped[str] = mapped_column(String(1024), nullable=False, default="", comment="工具功能描述")
     input_schema: Mapped[dict] = mapped_column(JSON, nullable=False, comment="工具入参 JSON Schema")
+    input_schema_hash: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="",
+        server_default="",
+        index=True,
+        comment="工具入参 JSON Schema 规范化 SHA-256 哈希摘要",
+    )
     output_schema: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="工具可选出参 JSON Schema")
     annotations: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict, comment="远端工具声明的元数据标注")
     effect: Mapped[str] = mapped_column(String(16), nullable=False, default=ToolEffect.WRITE, comment="工具读写副作用分类")
@@ -111,7 +119,12 @@ class RunMcpTool(CustomBaseModel):
     remote_name: Mapped[str] = mapped_column(String(128), nullable=False, comment="远端 MCP 工具名称")
     display_name: Mapped[str] = mapped_column(String(128), nullable=False, comment="本轮对外展示的工具名称")
     description: Mapped[str] = mapped_column(String(1024), nullable=False, default="", comment="本轮固定的工具描述快照")
-    input_schema: Mapped[dict] = mapped_column(JSON, nullable=False, comment="本轮固定的入参 JSON Schema 快照")
+    input_schema_hash: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        index=True,
+        comment="本轮固定的入参 JSON Schema SHA-256 哈希引用",
+    )
     output_schema: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="本轮固定的出参 JSON Schema 快照")
     annotations: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict, comment="本轮固定的工具标注快照")
     effect: Mapped[str] = mapped_column(String(16), nullable=False, default=ToolEffect.WRITE, comment="本轮固定的工具副作用分类")

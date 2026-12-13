@@ -9,12 +9,21 @@ from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import BinaryContent
 import pytest
 
+from app.core.custom_exception import CustomException
 from app.core.enums.common import UserRole
 from app.core.enums.run import RunCallFailure, RunState
 from app.core.settings import AppSettings
-from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
+from app.models.agent import AgentConfig
+from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, RunMcpTool
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
+from app.services.mcp.bindings import (
+    compute_mcp_schema_hash,
+    copy_run_mcp_tools,
+    load_run_mcp_tool,
+    load_run_mcp_tools,
+    snapshot_run_mcp_tools,
+)
 from app.services.mcp.client import build_mcp_toolset, resolve_auth_material
 from app.services.mcp.tool_source import McpToolSource, deliver_mcp_mapped_result
 from app.services.tools.execution import RemoteToolError
@@ -224,7 +233,7 @@ async def test_native_mcp_toolset_and_result_delivery(tmp_path: Path):
                     remote_name="search_docs",
                     display_name="搜索文档",
                     description="检索资料",
-                    input_schema={"type": "object", "properties": {"q": {"type": "string"}}},
+                    input_schema_hash=compute_mcp_schema_hash(conn_tool.input_schema),
                     effect="read",
                     requires_approval=False,
                     approval_policy={},
@@ -241,3 +250,75 @@ async def test_native_mcp_toolset_and_result_delivery(tmp_path: Path):
             assert len(specs) == 1 and specs[0].name == "mcp_5_search_docs"
             extra = await source.extra_toolsets(db, loaded_run, context=src_ctx, defer_loading=True)
             assert len(extra) == 1
+
+
+@pytest.mark.anyio
+async def test_run_mcp_tool_schema_hash_dedup_and_toctou_rejection(tmp_path: Path):
+    schema_a = {"type": "object", "properties": {"q": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["q"]}
+    schema_a_reordered = {"required": ["q"], "properties": {"limit": {"type": "integer"}, "q": {"type": "string"}}, "type": "object"}
+    assert compute_mcp_schema_hash(schema_a) == compute_mcp_schema_hash(schema_a_reordered)
+    assert len(compute_mcp_schema_hash(schema_a)) == 64
+
+    async with v2_test_env(tmp_path, db_name="mcp-schema-hash.db") as env:
+        async with env.sessions.begin() as db:
+            seed_model(db, model_id=1, provider_id=1, verified_capabilities=("text", "tools"))
+            conn = McpConnection(
+                id=8,
+                owner_id=1,
+                name="kb",
+                version=1,
+                config={"transport": "streamable_http", "url": "https://mcp.example.invalid/mcp", "auth_type": "none", "headers": {}},
+                enabled=True,
+                approval_mode="never",
+                share_credentials=False,
+            )
+            conn_tool = McpConnectionTool(
+                id=18,
+                connection_id=8,
+                remote_name="query_kb",
+                description="检索知识库",
+                input_schema=schema_a,
+                input_schema_hash=compute_mcp_schema_hash(schema_a),
+                annotations={},
+                effect="read",
+                enabled=True,
+            )
+            agent = AgentConfig(id=18, owner_id=1, name="检索助手", is_deleted=0, status=1)
+            run1 = AgentRun(id="run-hash-1", owner_id=1, thread_id="t-hash", model_id=1, state=RunState.RUNNING)
+            run2 = AgentRun(id="run-hash-2", owner_id=1, thread_id="t-hash", model_id=1, state=RunState.RUNNING)
+            db.add_all([conn, conn_tool, agent, run1, run2])
+            await db.flush()
+            db.add(AgentMcpConnection(agent_id=18, connection_id=8, is_deleted=0, status=1))
+            await db.flush()
+
+            created = await snapshot_run_mcp_tools(db, run1.id, agent.id, actor_id=1)
+            assert len(created) == 1
+            assert created[0].input_schema_hash == compute_mcp_schema_hash(schema_a)
+            assert not hasattr(created[0], "input_schema")
+
+            copied = await copy_run_mcp_tools(db, run1.id, run2.id)
+            assert copied == 1
+
+        async with env.sessions() as db:
+            resolved_list = await load_run_mcp_tools(db, "run-hash-2", actor_id=1)
+            assert len(resolved_list) == 1
+            assert resolved_list[0].input_schema == schema_a
+
+        # 运行中途远端同步修改了入参 Schema，哈希校验应以 409 安全拦截
+        mutated_schema = {"type": "object", "properties": {"q": {"type": "string"}, "inject": {"type": "boolean"}}}
+        async with env.sessions.begin() as db:
+            live_tool = await db.get(McpConnectionTool, 18)
+            assert live_tool is not None
+            live_tool.input_schema = mutated_schema
+            live_tool.input_schema_hash = compute_mcp_schema_hash(mutated_schema)
+
+        async with env.sessions() as db:
+            with pytest.raises(CustomException) as exc_info:
+                await load_run_mcp_tool(db, "run-hash-1", actor_id=1, connection_id=8, remote_name="query_kb")
+            assert exc_info.value.status_code == 409
+            assert "参数结构已变更" in exc_info.value.detail
+
+            with pytest.raises(CustomException) as exc_list:
+                await load_run_mcp_tools(db, "run-hash-2", actor_id=1)
+            assert exc_list.value.status_code == 409
+            assert "参数结构已变更" in exc_list.value.detail

@@ -19,6 +19,7 @@ from app.schemas.mcp_connection import McpUserBindingStartIn, McpUserSecretUpdat
 from app.services.auth.identity import audit
 from app.services.mcp.client import (
     McpCallerIdentity,
+    compute_mcp_schema_hash,
     derive_remote_binding_base_url,
     discover_mcp_tools,
     fetch_remote_user_binding_status,
@@ -562,6 +563,7 @@ async def sync_connection_tools(
         effect = ToolEffect.READ if read_only is True else ToolEffect.WRITE
         description = (remote.get("description") or "")[:1024]
         input_schema = remote["input_schema"]
+        input_schema_hash = compute_mcp_schema_hash(input_schema)
         output_schema = remote.get("output_schema")
         row = by_name.get(remote_name)
         if row is None:
@@ -570,6 +572,7 @@ async def sync_connection_tools(
                 remote_name=remote_name,
                 description=description,
                 input_schema=input_schema,
+                input_schema_hash=input_schema_hash,
                 output_schema=output_schema,
                 annotations=annotations,
                 effect=effect,
@@ -594,6 +597,7 @@ async def sync_connection_tools(
             )
             row.description = description
             row.input_schema = input_schema
+            row.input_schema_hash = input_schema_hash
             row.output_schema = output_schema
             row.annotations = annotations
             row.effect = effect

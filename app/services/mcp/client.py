@@ -54,6 +54,17 @@ class McpSessionLostError(ToolNotSentError):
         super().__init__(message, failure_code=failure_code)
 
 
+def compute_mcp_schema_hash(schema: dict[str, Any] | None) -> str:
+    """计算工具入参 JSON Schema 的规范化 SHA-256 哈希，用于运行快照去重引用与变更校验。"""
+    canonical = json.dumps(
+        schema if isinstance(schema, dict) else {},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def validate_header_name(value: str) -> str:
     if not _HEADER_NAME_RE.fullmatch(value):
         raise ValueError("MCP Header 名称无效")

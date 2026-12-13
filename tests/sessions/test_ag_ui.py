@@ -205,7 +205,7 @@ async def test_build_ag_ui_interrupt_and_sse_emit_allowed_scopes(tmp_path: Path)
     from app.core.settings import RunRuntimeSettings
     from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
     from app.models.run import RunInterrupt
-    from app.services.mcp.bindings import mcp_model_tool_name
+    from app.services.mcp.bindings import compute_mcp_schema_hash, mcp_model_tool_name
     from app.services.runs.streaming.ag_ui import build_ag_ui_interrupt
 
     # 1. 纯单元：显式传入、payload 回退与默认 ["once"] 兜底
@@ -283,7 +283,7 @@ async def test_build_ag_ui_interrupt_and_sse_emit_allowed_scopes(tmp_path: Path)
                     remote_name="create_ticket",
                     display_name="mcp_create_ticket",
                     description="create ticket",
-                    input_schema={"type": "object", "properties": {}},
+                    input_schema_hash=compute_mcp_schema_hash(ct.input_schema),
                     effect=ToolEffect.WRITE,
                     requires_approval=True,
                     status=1,

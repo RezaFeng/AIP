@@ -786,6 +786,7 @@ def upgrade() -> None:
         sa.Column("remote_name", sa.String(length=128), nullable=False, comment="远端 MCP 工具名称"),
         sa.Column("description", sa.String(length=1024), nullable=False, comment="工具功能描述"),
         sa.Column("input_schema", sa.JSON(), nullable=False, comment="工具入参 JSON Schema"),
+        sa.Column("input_schema_hash", sa.String(length=64), server_default="", nullable=False, comment="工具入参 JSON Schema 规范化 SHA-256 哈希摘要"),
         sa.Column("output_schema", sa.JSON(), nullable=True, comment="工具可选出参 JSON Schema"),
         sa.Column("annotations", sa.JSON(), nullable=False, comment="远端工具声明的元数据标注"),
         sa.Column("effect", sa.String(length=16), nullable=False, comment="工具读写副作用分类"),
@@ -800,6 +801,7 @@ def upgrade() -> None:
         comment="MCP 连接同步的工具目录缓存",
     )
     op.create_index(op.f("ix_yp_mcp_connection_tool_connection_id"), "yp_mcp_connection_tool", ["connection_id"], unique=False)
+    op.create_index(op.f("ix_yp_mcp_connection_tool_input_schema_hash"), "yp_mcp_connection_tool", ["input_schema_hash"], unique=False)
     op.create_table(
         "yp_model_catalog",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
@@ -959,7 +961,7 @@ def upgrade() -> None:
         sa.Column("remote_name", sa.String(length=128), nullable=False, comment="远端 MCP 工具名称"),
         sa.Column("display_name", sa.String(length=128), nullable=False, comment="本轮对外展示的工具名称"),
         sa.Column("description", sa.String(length=1024), nullable=False, comment="本轮固定的工具描述快照"),
-        sa.Column("input_schema", sa.JSON(), nullable=False, comment="本轮固定的入参 JSON Schema 快照"),
+        sa.Column("input_schema_hash", sa.String(length=64), nullable=False, comment="本轮固定的入参 JSON Schema SHA-256 哈希引用"),
         sa.Column("output_schema", sa.JSON(), nullable=True, comment="本轮固定的出参 JSON Schema 快照"),
         sa.Column("annotations", sa.JSON(), nullable=False, comment="本轮固定的工具标注快照"),
         sa.Column("effect", sa.String(length=16), nullable=False, comment="本轮固定的工具副作用分类"),
@@ -974,6 +976,7 @@ def upgrade() -> None:
         comment="单次运行获准使用的 MCP 工具快照",
     )
     op.create_index(op.f("ix_yp_run_mcp_tool_connection_id"), "yp_run_mcp_tool", ["connection_id"], unique=False)
+    op.create_index(op.f("ix_yp_run_mcp_tool_input_schema_hash"), "yp_run_mcp_tool", ["input_schema_hash"], unique=False)
     op.create_index(op.f("ix_yp_run_mcp_tool_run_id"), "yp_run_mcp_tool", ["run_id"], unique=False)
     op.create_table(
         "yp_run_skill",
@@ -1131,6 +1134,7 @@ def downgrade() -> None:
     op.drop_index(op.f("ix_yp_run_skill_run_id"), table_name="yp_run_skill")
     op.drop_table("yp_run_skill")
     op.drop_index(op.f("ix_yp_run_mcp_tool_run_id"), table_name="yp_run_mcp_tool")
+    op.drop_index(op.f("ix_yp_run_mcp_tool_input_schema_hash"), table_name="yp_run_mcp_tool")
     op.drop_index(op.f("ix_yp_run_mcp_tool_connection_id"), table_name="yp_run_mcp_tool")
     op.drop_table("yp_run_mcp_tool")
     op.drop_index("ix_yp_run_interrupt_state_kind_created", table_name="yp_run_interrupt")
@@ -1153,6 +1157,7 @@ def downgrade() -> None:
     op.drop_index(op.f("ix_yp_model_catalog_provider_id"), table_name="yp_model_catalog")
     op.drop_index(op.f("ix_yp_model_catalog_model_kind"), table_name="yp_model_catalog")
     op.drop_table("yp_model_catalog")
+    op.drop_index(op.f("ix_yp_mcp_connection_tool_input_schema_hash"), table_name="yp_mcp_connection_tool")
     op.drop_index(op.f("ix_yp_mcp_connection_tool_connection_id"), table_name="yp_mcp_connection_tool")
     op.drop_table("yp_mcp_connection_tool")
     op.drop_index(op.f("ix_yp_mcp_connection_share_user_id"), table_name="yp_mcp_connection_share")

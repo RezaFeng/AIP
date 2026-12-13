@@ -25,6 +25,7 @@ from app.models.auth import Admin
 from app.models.mcp import McpConnection, RunMcpTool
 from app.models.run import AgentRun
 from app.services.mcp.bindings import (
+    ResolvedRunMcpTool,
     load_run_mcp_tool,
     load_run_mcp_tools,
     mcp_model_tool_name,
@@ -123,6 +124,7 @@ class VerifiedMcpToolSnapshot:
     remote_name: str
     row: RunMcpTool
     connection: McpConnection
+    input_schema: dict[str, Any]
     tool_timeout_seconds: int | None
 
 
@@ -257,7 +259,8 @@ async def authorize_mcp_tool_call(
 ) -> ToolCallAuthResult:
     active = settings if settings is not None else AppSettings()
     try:
-        row, connection = await load_run_mcp_tool(db, run.id, effective_mcp_actor_id(run), connection_id, remote_name, run=run, settings=active.mcp)
+        resolved = await load_run_mcp_tool(db, run.id, effective_mcp_actor_id(run), connection_id, remote_name, run=run, settings=active.mcp)
+        row, connection = resolved.row, resolved.connection
     except Exception as exc:
         raise PermissionError("MCP 工具授权已失效") from exc
     tool_name = mcp_model_tool_name(row.connection_id, row.remote_name)
@@ -285,6 +288,7 @@ async def authorize_mcp_tool_call(
         remote_name=row.remote_name,
         row=row,
         connection=connection,
+        input_schema=resolved.input_schema,
         tool_timeout_seconds=run.tool_timeout_seconds,
     )
     return ToolCallAuthResult(
@@ -315,11 +319,12 @@ class McpToolSource:
         return None
 
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        rows = await load_run_mcp_tools(db, run.id, effective_mcp_actor_id(run), run=run, settings=context.settings.mcp)
-        if not rows:
+        items = await load_run_mcp_tools(db, run.id, effective_mcp_actor_id(run), run=run, settings=context.settings.mcp)
+        if not items:
             return ()
         result: list[ToolSpec] = []
-        for row, _connection in rows:
+        for item in items:
+            row = item.row
             tool_name = mcp_model_tool_name(row.connection_id, row.remote_name)
             conn_id = row.connection_id
             remote_name = row.remote_name
@@ -388,21 +393,21 @@ class McpToolSource:
         context: ToolSourceContext,
         defer_loading: bool = False,
     ) -> Sequence[AbstractToolset[Any]]:
-        rows = await load_run_mcp_tools(db, run.id, effective_mcp_actor_id(run), run=run, settings=context.settings.mcp)
-        if not rows:
+        items = await load_run_mcp_tools(db, run.id, effective_mcp_actor_id(run), run=run, settings=context.settings.mcp)
+        if not items:
             return ()
-        grouped: dict[int, tuple[McpConnection, list[RunMcpTool]]] = {}
-        for row, connection in rows:
-            grouped.setdefault(row.connection_id, (connection, []))[1].append(row)
+        grouped: dict[int, tuple[McpConnection, list[ResolvedRunMcpTool]]] = {}
+        for item in items:
+            grouped.setdefault(item.row.connection_id, (item.connection, []))[1].append(item)
 
         supports_vision = ModelCapability.VISION in effective_capabilities(context.model)
         toolsets: list[AbstractToolset[Any]] = []
-        for connection_id, (connection, conn_rows) in grouped.items():
+        for connection_id, (connection, conn_items) in grouped.items():
             toolsets.append(
                 self._build_connection_toolset(
                     run=run,
                     connection=connection,
-                    conn_rows=conn_rows,
+                    conn_items=conn_items,
                     context=context,
                     supports_vision=supports_vision,
                     defer_loading=defer_loading,
@@ -415,7 +420,7 @@ class McpToolSource:
         *,
         run: AgentRun,
         connection: McpConnection,
-        conn_rows: list[RunMcpTool],
+        conn_items: list[ResolvedRunMcpTool],
         context: ToolSourceContext,
         supports_vision: bool,
         defer_loading: bool,
@@ -430,7 +435,7 @@ class McpToolSource:
             config_version=connection.version,
             require_key=False,
         )
-        rows_by_remote = {row.remote_name: row for row in conn_rows}
+        rows_by_remote = {item.row.remote_name: item.row for item in conn_items}
         timeout = effective_tool_timeout(
             run.tool_timeout_seconds,
             timeout_cap=lambda s: s.mcp.call_timeout_seconds,
@@ -438,12 +443,12 @@ class McpToolSource:
         )
         mcp_tools = [
             mcp_types.Tool(
-                name=row.remote_name,
-                description=f"工具名称：{row.display_name}。{row.description}",
-                inputSchema=dict(row.input_schema),
-                outputSchema=dict(row.output_schema) if isinstance(row.output_schema, dict) else None,
+                name=item.row.remote_name,
+                description=f"工具名称：{item.row.display_name}。{item.row.description}",
+                inputSchema=dict(item.input_schema),
+                outputSchema=dict(item.row.output_schema) if isinstance(item.row.output_schema, dict) else None,
             )
-            for row in conn_rows
+            for item in conn_items
         ]
         progress_state: dict[str, Any] = {"count": 0, "last_at": 0.0, "secrets": base_auth.redact_secrets}
 
@@ -511,6 +516,7 @@ class McpToolSource:
                 verified = ctx.runtime.verified_snapshot if isinstance(ctx.runtime.verified_snapshot, VerifiedMcpToolSnapshot) else None
                 if verified is not None and verified.run_id == run.id and verified.connection_id == connection_id and verified.remote_name == remote_name:
                     fixed = verified.row
+                    fixed_input_schema = verified.input_schema
                     async with sessions() as current_db:
                         live_connection, auth, missing_user_secret = await _load_live_call_auth(
                             current_db,
@@ -521,7 +527,7 @@ class McpToolSource:
                     async with sessions() as current_db:
                         current = await ctx.require_active(current_db, enabled=lambda item: item.id == run.id)
                         current_actor_id = effective_mcp_actor_id(current)
-                        fixed, live_connection = await load_run_mcp_tool(
+                        resolved = await load_run_mcp_tool(
                             current_db,
                             run.id,
                             current_actor_id,
@@ -530,6 +536,8 @@ class McpToolSource:
                             run=current,
                             settings=active_settings.mcp,
                         )
+                        fixed = resolved.row
+                        fixed_input_schema = resolved.input_schema
                         live_connection, auth, missing_user_secret = await _load_live_call_auth(
                             current_db,
                             connection_id,
@@ -550,7 +558,7 @@ class McpToolSource:
                     )
                 progress_state["secrets"] = auth.redact_secrets
                 is_read_only = fixed.effect == ToolEffect.READ
-                validate_tool_arguments(fixed.input_schema, tool_args)
+                validate_tool_arguments(fixed_input_schema, tool_args)
             except (ToolArgumentsError, ToolNotSentError, RemoteToolError):
                 raise
             except asyncio.CancelledError as exc:

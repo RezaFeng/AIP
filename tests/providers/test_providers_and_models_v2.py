@@ -199,6 +199,7 @@ async def test_capability_overrides_respected_across_all_six_sites(
     from app.models.artifact import Artifact
     from app.models.auth import Admin
     from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
+    from app.services.mcp.bindings import compute_mcp_schema_hash
     from app.models.provider import ModelCatalog, ProviderConnection
     from app.schemas.agent import AgentCreateIn, AgentMcpConnectionIn, AgentUpdateIn
     from app.schemas.agent_session import SessionCreateIn, SessionRunCreateIn
@@ -306,6 +307,7 @@ async def test_capability_overrides_respected_across_all_six_sites(
                 is_deleted=0,
             )
             db.add(conn_tool)
+            await db.flush()
 
             img_artifact = Artifact(
                 id=str(uuid4()),
@@ -338,7 +340,7 @@ async def test_capability_overrides_respected_across_all_six_sites(
                     remote_name="remote_ping",
                     display_name="mcp_remote_ping",
                     description="ping",
-                    input_schema={"type": "object", "properties": {}},
+                    input_schema_hash=compute_mcp_schema_hash(conn_tool.input_schema),
                     effect=ToolEffect.READ,
                     requires_approval=False,
                     status=1,
