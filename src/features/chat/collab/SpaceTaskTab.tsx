@@ -11,6 +11,7 @@ import {
   Pencil,
   Sparkles,
   Square,
+  Timer,
   Upload,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
@@ -291,9 +292,12 @@ export function SpaceTaskTab({
       }
     : failureDisplay(failureCode, effectiveReply.failureMessage);
   const isFailed = state === 'failed' || state === 'timed_out';
+  const isQueued = state === 'queued';
   const hasProcess = processSteps(effectiveReply).length > 0 || effectiveReply.subagents.length > 0;
+  const showQueued =
+    isQueued && !answerText && !hasProcess && !isHumanInterrupt(state, interruptKind);
   const showThinking =
-    isRunning && !answerText && !hasProcess && !isHumanInterrupt(state, interruptKind);
+    isRunning && !isQueued && !answerText && !hasProcess && !isHumanInterrupt(state, interruptKind);
 
   const handleSaveQueuedInput = async () => {
     const trimmed = queuedDraft.trim();
@@ -502,9 +506,35 @@ export function SpaceTaskTab({
 
             <RunProcess reply={effectiveReply} />
 
+            {showQueued && (
+              <div
+                data-task-queued-banner
+                role="status"
+                className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-[var(--nw-surface-muted)] px-3 py-2 text-xs text-muted-foreground"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <Timer className="size-3.5 shrink-0 text-[var(--nw-text-tertiary)]" />
+                  <span className="truncate">排队等待中，前方任务完成后将自动开始执行</span>
+                </span>
+                {canEditQueued && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQueuedDraft(queuedEditedText ?? triggerMessage?.content ?? '');
+                      setQueuedEditOpen(true);
+                    }}
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 font-medium text-primary hover:underline"
+                  >
+                    <Pencil className="size-3" />
+                    编辑指令
+                  </button>
+                )}
+              </div>
+            )}
+
             {showThinking && <ThinkingIndicator />}
 
-            {answerText && <Markdown content={answerText} streaming={isRunning} />}
+            {answerText && <Markdown content={answerText} streaming={isRunning && !isQueued} />}
 
             {isFailed && (
               <Alert
@@ -566,9 +596,11 @@ export function SpaceTaskTab({
             disabled={!isRunning}
             aria-label="向任务补充上下文"
             placeholder={
-              isRunning
-                ? '运行中可随时补充上下文或调整要求，Enter 发送…'
-                : '当前任务已结束，请在群聊中基于结果继续追问'
+              isQueued
+                ? '排队等待中，可编辑排队指令或补充说明，Enter 发送…'
+                : isRunning
+                  ? '运行中可随时补充上下文或调整要求，Enter 发送…'
+                  : '当前任务已结束，请在群聊中基于结果继续追问'
             }
             className="max-h-32 w-full resize-none bg-transparent text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-60"
           />

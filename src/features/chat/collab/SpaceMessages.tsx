@@ -488,10 +488,49 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
   const needsApproval = isHumanInterrupt(state, interruptKind);
   const runTone = subagentStateTone(state, interruptKind);
   const isRunning = !terminalStates.has(state);
+  const isQueued = state === 'queued';
   const isFailed = state === 'failed' || state === 'timed_out';
   const answerText = answerOf(effectiveReply);
   const hasProcess = processSteps(effectiveReply).length > 0 || effectiveReply.subagents.length > 0;
-  const showThinking = isRunning && !hasProcess && !answerText && !needsApproval;
+  const showQueued = isQueued && !hasProcess && !answerText && !needsApproval;
+  const showThinking = isRunning && !isQueued && !hasProcess && !answerText && !needsApproval;
+  const queuedHint = useMemo(() => {
+    if (!isQueued) return '';
+    const createdMs = Date.parse(run.created_at);
+    let aheadTotal = 0;
+    for (const other of actions.runsById.values()) {
+      if (other.run_id === run.run_id) continue;
+      const sameScope = run.session_id
+        ? other.session_id === run.session_id
+        : run.is_space_assistant
+          ? other.is_space_assistant
+          : other.agent_id === run.agent_id;
+      if (!sameScope) continue;
+      if (other.state === 'running' || other.state === 'interrupted') {
+        aheadTotal += 1;
+      } else if (other.state === 'queued') {
+        const otherMs = Date.parse(other.created_at);
+        if (Number.isFinite(otherMs) && Number.isFinite(createdMs) && otherMs < createdMs) {
+          aheadTotal += 1;
+        }
+      }
+    }
+    if (aheadTotal === 1) {
+      return '排队等待中 · 前方有 1 项任务正在执行，完成后自动开始';
+    }
+    if (aheadTotal > 1) {
+      return `排队等待中 · 前方有 ${aheadTotal} 项任务，完成后自动开始`;
+    }
+    return '排队等待中 · 等待调度执行';
+  }, [
+    actions.runsById,
+    isQueued,
+    run.agent_id,
+    run.created_at,
+    run.is_space_assistant,
+    run.run_id,
+    run.session_id,
+  ]);
   const taskTitle = deriveRunTitle(run, actions.messagesBySeq);
   const triggerSeq = run.trigger_message_seq;
   const triggerMsg =
@@ -524,7 +563,9 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
             'inline-flex size-6 items-center justify-center rounded-md',
             needsApproval
               ? 'bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]'
-              : 'bg-[var(--nw-primary-subtle)] text-primary',
+              : isQueued
+                ? 'bg-muted text-muted-foreground'
+                : 'bg-[var(--nw-primary-subtle)] text-primary',
           )}
         >
           {run.is_space_assistant ? (
@@ -554,6 +595,16 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
             {triggerMsg ? `回复 ${triggerMsg.sender_name}` : `定位消息 #${triggerSeq}`}
           </button>
         )}
+        {isQueued && (
+          <Badge
+            variant="outline"
+            data-run-queued="true"
+            className="gap-1 border-border bg-muted font-normal text-muted-foreground"
+          >
+            <Timer className="size-3" />
+            排队中
+          </Badge>
+        )}
         {needsApproval && (
           <Badge
             variant="outline"
@@ -575,11 +626,32 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
 
       <RunProcess key={run.run_id} reply={effectiveReply} />
 
+      {showQueued && (
+        <div
+          data-space-queued-banner={run.run_id}
+          role="status"
+          className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-[var(--nw-surface-muted)] px-3 py-2 text-xs text-muted-foreground"
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <Timer className="size-3.5 shrink-0 text-[var(--nw-text-tertiary)]" />
+            <span className="truncate">{queuedHint}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => actions.onOpenTask(run.run_id, taskTitle, runTone)}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 font-medium text-primary hover:underline"
+          >
+            编辑或查看
+            <ChevronRight className="size-3.5" />
+          </button>
+        </div>
+      )}
+
       {showThinking && <ThinkingIndicator />}
 
       {answerText && (
         <div className="min-w-0">
-          <Markdown content={answerText} streaming={isRunning} />
+          <Markdown content={answerText} streaming={isRunning && !isQueued} />
         </div>
       )}
 
