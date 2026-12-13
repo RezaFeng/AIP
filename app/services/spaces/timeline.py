@@ -73,6 +73,7 @@ from app.services.skills.bindings import snapshot_run_skills
 from app.services.spaces.files import archive_artifact_to_space
 from app.services.spaces.router import (
     AmbientTargetDecision,
+    derive_space_topic_title,
     route_space_target_session,
     schedule_ambient_space_routing,
     should_skip_ambient_prefilter,
@@ -667,7 +668,7 @@ async def dispatch_ambient_space_targets(
             if cand is not None and not cand.archived and cand.agent_id == target_aid:
                 topic_sess = cand
         if topic_sess is None:
-            title = (item.topic_title or "").strip()[:64] or (trigger_msg.content or "")[:48] or f"{SPACE_ASSISTANT_NAME} 话题"
+            title = derive_space_topic_title(item.topic_title or trigger_msg.content, SPACE_ASSISTANT_NAME)
             topic_sess = await create_space_topic_session(
                 db,
                 space_id=space.id,

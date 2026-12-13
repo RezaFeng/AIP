@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+import re
 from typing import Any, Literal
 
 from loguru import logger
@@ -14,14 +16,16 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelDefaultSlot, ModelThinkingMode
-from app.core.enums.space import SpaceAutoRespondMode, SpaceSenderType
+from app.core.enums.space import SpaceAutoRespondMode, SpaceFileSource, SpaceSenderType
 from app.db.session import AsyncSessionLocal
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun
-from app.models.space import CollabMessage, CollabSpace, CollabSpaceAgent
+from app.models.run import AgentRun, AgentRunMessage
+from app.models.space import CollabFile, CollabMessage, CollabSpace, CollabSpaceAgent
+from app.services.agents.service import normalize_delegation_card
 from app.services.providers.availability import check_model_eligibility, resolve_default_model
 from app.services.providers.gateway import build_chat_model
 from app.services.runs.lifecycle import TERMINAL_STATES
@@ -114,11 +118,343 @@ class AmbientRouteOut(BaseModel):
     targets: list[AmbientTargetDecision] = Field(default_factory=list, max_length=3, description="建议并行响应的目标列表")
 
 
-def _derive_topic_title(content: str, fallback_name: str) -> str:
+_LEADING_MENTION_RE = re.compile(r"^@\S+[\s,:：，]+")
+
+
+def derive_space_topic_title(content: str, fallback_name: str = SPACE_ASSISTANT_NAME) -> str:
+    """从发言正文提炼简洁干净的话题标题（自动剥离前导 @称呼 前缀）。"""
     cleaned = " ".join((content or "").strip().split())
+    if cleaned and fallback_name:
+        prefix = f"@{fallback_name}"
+        if cleaned.lower().startswith(prefix.lower()):
+            rest = cleaned[len(prefix) :].lstrip(" :：,，")
+            if rest:
+                cleaned = rest
+    while cleaned.startswith("@"):
+        nxt = _LEADING_MENTION_RE.sub("", cleaned, count=1).strip()
+        if not nxt or nxt == cleaned:
+            break
+        cleaned = nxt
     if not cleaned:
         return f"{fallback_name} 新话题"[:64]
     return cleaned[:48]
+
+
+_derive_topic_title = derive_space_topic_title
+
+
+def _summarize_task_list_progress(task_list: Any) -> str:
+    """从 AgentRun.task_list 快照提取紧凑步骤进度（如“进度 2/5（当前：撰写核心PRD）”）。"""
+    if not isinstance(task_list, dict):
+        return ""
+    items = task_list.get("items")
+    if not isinstance(items, list) or not items:
+        return ""
+    total = 0
+    done = 0
+    active_title = ""
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        total += 1
+        st = str(item.get("status") or "")
+        if st in {"completed", "skipped"}:
+            done += 1
+        elif st == "in_progress" and not active_title:
+            active_title = str(item.get("title") or "").strip()[:36]
+    if total == 0:
+        return ""
+    if not active_title:
+        for item in items:
+            if isinstance(item, dict) and str(item.get("status") or "") == "pending":
+                active_title = str(item.get("title") or "").strip()[:36]
+                if active_title:
+                    break
+    return f"进度 {done}/{total}（当前：{active_title}）" if active_title else f"进度 {done}/{total}"
+
+
+@dataclass(frozen=True, slots=True)
+class SpaceBlackboardSnapshot:
+    """单一真相源派生的协作空间实时共享黑板快照（零独立黑板表、零额外工具调用）。"""
+
+    roster_lines: tuple[str, ...]
+    topic_lines: tuple[str, ...]
+    in_flight_lines: tuple[str, ...]
+    deliverable_lines: tuple[str, ...]
+    latest_msg_by_session: dict[str, str]
+
+
+async def _load_latest_message_snippets_by_sessions(
+    db: AsyncSession,
+    space_id: str,
+    session_ids: Sequence[str],
+    *,
+    max_chars: int = 120,
+) -> dict[str, str]:
+    if not session_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(CollabMessage.session_id, CollabMessage.content)
+            .where(
+                CollabMessage.space_id == space_id,
+                CollabMessage.session_id.in_(list(session_ids)),
+                CollabMessage.withdrawn_at.is_(None),
+                CollabMessage.is_deleted == 0,
+            )
+            .order_by(CollabMessage.seq.desc())
+            .limit(max(len(session_ids) * 4, 24))
+        )
+    ).all()
+    latest: dict[str, str] = {}
+    for sid, content in rows:
+        if sid and sid not in latest:
+            snippet = " ".join((content or "").strip().split())[:max_chars]
+            if snippet:
+                latest[str(sid)] = snippet
+    return latest
+
+
+async def build_space_blackboard_snapshot(db: AsyncSession, space_id: str) -> SpaceBlackboardSnapshot:
+    """从现有事务表派生空间共享黑板：团队委派卡 + 开放话题/在途任务实时进度 + 桌面共享成果文件。"""
+    specialist_rows = (
+        await db.execute(
+            select(CollabSpaceAgent.agent_id, AgentConfig.name, AgentConfig.description, AgentConfig.delegation_card)
+            .join(AgentConfig, AgentConfig.id == CollabSpaceAgent.agent_id)
+            .where(
+                CollabSpaceAgent.space_id == space_id,
+                CollabSpaceAgent.removed_at.is_(None),
+                CollabSpaceAgent.enabled.is_(True),
+                CollabSpaceAgent.is_deleted == 0,
+                AgentConfig.is_deleted == 0,
+                AgentConfig.enabled.is_(True),
+                AgentConfig.is_system_default.is_(False),
+            )
+        )
+    ).all()
+    agent_names: dict[int, str] = {int(aid): aname for aid, aname, _adesc, _dcard in specialist_rows}
+
+    roster_lines: list[str] = [
+        f"- kind=space_assistant | name={SPACE_ASSISTANT_NAME} | "
+        "简介=通用群聊解答、共享文档分析整理、查询/修改/取消本群在途与排队任务"
+        "（list_space_tasks/update_queued_space_task/cancel_space_task）、多智能体任务拆解派发与群定时任务管理"
+    ]
+    for aid, aname, adesc, dcard in specialist_rows:
+        card = normalize_delegation_card(dcard)
+        parts: list[str] = []
+        if (adesc or "").strip():
+            parts.append(f"简介={(adesc or '').strip()[:120]}")
+        if card["when_to_use"]:
+            parts.append(f"适用场景={card['when_to_use'][:140]}")
+        if card["non_goals"]:
+            parts.append(f"非职责={card['non_goals'][:100]}")
+        if card["output_contract"]:
+            parts.append(f"交付规范={card['output_contract'][:100]}")
+        detail = " | ".join(parts) if parts else "专职智能体"
+        roster_lines.append(f"- kind=specialist | agent_id={aid} | name={aname} | {detail}")
+
+    open_sessions = await list_space_topic_sessions(
+        db,
+        space_id,
+        include_archived=False,
+        include_automations=False,
+        limit=12,
+    )
+    active_runs = list(
+        (
+            await db.scalars(
+                select(AgentRun)
+                .where(
+                    AgentRun.space_id == space_id,
+                    AgentRun.parent_run_id.is_(None),
+                    AgentRun.state.not_in(TERMINAL_STATES),
+                    AgentRun.is_deleted == 0,
+                )
+                .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+                .limit(20)
+            )
+        ).all()
+    )
+
+    missing_agent_ids = sorted(
+        {
+            int(aid)
+            for aid in [*(s.agent_id for s in open_sessions), *(r.agent_id for r in active_runs)]
+            if aid is not None and int(aid) not in agent_names
+        }
+    )
+    if missing_agent_ids:
+        for aid, aname in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(missing_agent_ids)))).all():
+            agent_names[int(aid)] = aname
+
+    input_by_run_id: dict[str, str] = {}
+    if active_runs:
+        msg_rows = (
+            await db.execute(
+                select(AgentRunMessage.run_id, AgentRunMessage.content).where(
+                    AgentRunMessage.run_id.in_([r.id for r in active_runs]),
+                    AgentRunMessage.role == MessageRole.USER,
+                    AgentRunMessage.is_deleted == 0,
+                )
+            )
+        ).all()
+        input_by_run_id = {str(rid): " ".join((content or "").strip().split())[:90] for rid, content in msg_rows}
+
+    latest_msg_by_session = await _load_latest_message_snippets_by_sessions(db, space_id, [s.id for s in open_sessions])
+    runs_by_session: dict[str, list[AgentRun]] = {}
+    for r in active_runs:
+        if r.session_id:
+            runs_by_session.setdefault(r.session_id, []).append(r)
+
+    session_title_by_id = {s.id: s.title for s in open_sessions}
+    topic_lines: list[str] = []
+    for s in open_sessions[:10]:
+        owner_label = (
+            f"{SPACE_ASSISTANT_NAME}(space_assistant)"
+            if s.agent_id is None
+            else f"{agent_names.get(s.agent_id, f'智能体#{s.agent_id}')}(agent_id={s.agent_id})"
+        )
+        s_runs = runs_by_session.get(s.id, [])
+        if s_runs:
+            head = s_runs[0]
+            extra_q = len(s_runs) - 1
+            state_label = f"{head.state}(+{extra_q}排队)" if extra_q > 0 else str(head.state)
+            prompt_snip = input_by_run_id.get(head.id, "")
+            plan_prog = _summarize_task_list_progress(head.task_list)
+            active_detail = f' | 当前任务="{prompt_snip}"' if prompt_snip else ""
+            if plan_prog:
+                active_detail += f" [{plan_prog}]"
+        else:
+            state_label = "idle(空闲)"
+            active_detail = ""
+        latest_snip = latest_msg_by_session.get(s.id, "")
+        latest_detail = f' | 最近进展="{latest_snip}"' if latest_snip else ""
+        topic_lines.append(f"- session_id={s.id} | 归属={owner_label} | 状态={state_label} | 话题={s.title}{active_detail}{latest_detail}")
+
+    in_flight_lines: list[str] = []
+    for r in active_runs:
+        actor_label = SPACE_ASSISTANT_NAME if r.agent_id is None else agent_names.get(r.agent_id, f"智能体#{r.agent_id}")
+        prompt_snip = input_by_run_id.get(r.id, "")
+        plan_prog = _summarize_task_list_progress(r.task_list)
+        stitle = session_title_by_id.get(r.session_id or "", "")
+        line = f'- run_id={r.id} | session_id={r.session_id} | 执行者={actor_label} | 状态={r.state}'
+        if stitle:
+            line += f" | 话题={stitle}"
+        if prompt_snip:
+            line += f' | 指令="{prompt_snip}"'
+        if plan_prog:
+            line += f" [{plan_prog}]"
+        in_flight_lines.append(line)
+
+    latest_files = list(
+        (
+            await db.scalars(
+                select(CollabFile)
+                .where(
+                    CollabFile.space_id == space_id,
+                    CollabFile.is_latest.is_(True),
+                    CollabFile.removed_at.is_(None),
+                    CollabFile.is_deleted == 0,
+                )
+                .order_by(CollabFile.create_time.desc(), CollabFile.id.desc())
+                .limit(10)
+            )
+        ).all()
+    )
+    deliverable_lines: list[str] = []
+    if latest_files:
+        f_uids = sorted({int(f.producer_user_id) for f in latest_files if f.producer_user_id is not None})
+        f_aids = sorted({int(f.producer_agent_id) for f in latest_files if f.producer_agent_id is not None and int(f.producer_agent_id) not in agent_names})
+        f_unames = (
+            {
+                int(uid): (nick or uname or f"用户#{uid}").strip()
+                for uid, nick, uname in (await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(f_uids)))).all()
+            }
+            if f_uids
+            else {}
+        )
+        if f_aids:
+            for aid, aname in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(f_aids)))).all():
+                agent_names[int(aid)] = aname
+        for fitem in latest_files:
+            if fitem.producer_agent_id is not None:
+                producer = agent_names.get(int(fitem.producer_agent_id), f"智能体#{fitem.producer_agent_id}")
+            elif fitem.source_type in (SpaceFileSource.AGENT_GENERATED.value, SpaceFileSource.AUTOMATION_GENERATED.value):
+                producer = SPACE_ASSISTANT_NAME
+            elif fitem.producer_user_id is not None:
+                producer = f_unames.get(int(fitem.producer_user_id), f"用户#{fitem.producer_user_id}")
+            else:
+                producer = "系统"
+            deliverable_lines.append(f"- {fitem.filename} (v{fitem.version_no}, 来源={producer})")
+
+    return SpaceBlackboardSnapshot(
+        roster_lines=tuple(roster_lines),
+        topic_lines=tuple(topic_lines),
+        in_flight_lines=tuple(in_flight_lines),
+        deliverable_lines=tuple(deliverable_lines),
+        latest_msg_by_session=latest_msg_by_session,
+    )
+
+
+async def build_peer_in_flight_blackboard_lines(
+    db: AsyncSession,
+    space_id: str,
+    *,
+    exclude_run_id: str,
+) -> list[str]:
+    """供空间运行上下文注入：返回同空间内除当前 run 外正在执行/排队/待审批的任务实时状态。"""
+    active_runs = list(
+        (
+            await db.scalars(
+                select(AgentRun)
+                .where(
+                    AgentRun.space_id == space_id,
+                    AgentRun.parent_run_id.is_(None),
+                    AgentRun.id != exclude_run_id,
+                    AgentRun.state.not_in(TERMINAL_STATES),
+                    AgentRun.is_deleted == 0,
+                )
+                .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+                .limit(15)
+            )
+        ).all()
+    )
+    if not active_runs:
+        return []
+    agent_ids = sorted({int(r.agent_id) for r in active_runs if r.agent_id is not None})
+    agent_names = (
+        {int(aid): aname for aid, aname in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(agent_ids)))).all()}
+        if agent_ids
+        else {}
+    )
+    open_sessions = await list_space_topic_sessions(db, space_id, include_archived=False, include_automations=False, limit=20)
+    session_titles = {s.id: s.title for s in open_sessions}
+    msg_rows = (
+        await db.execute(
+            select(AgentRunMessage.run_id, AgentRunMessage.content).where(
+                AgentRunMessage.run_id.in_([r.id for r in active_runs]),
+                AgentRunMessage.role == MessageRole.USER,
+                AgentRunMessage.is_deleted == 0,
+            )
+        )
+    ).all()
+    input_by_run_id = {str(rid): " ".join((content or "").strip().split())[:90] for rid, content in msg_rows}
+
+    lines: list[str] = []
+    for r in active_runs:
+        actor_label = SPACE_ASSISTANT_NAME if r.agent_id is None else agent_names.get(int(r.agent_id), f"智能体#{r.agent_id}")
+        prompt_snip = input_by_run_id.get(r.id, "")
+        plan_prog = _summarize_task_list_progress(r.task_list)
+        stitle = session_titles.get(r.session_id or "", "")
+        line = f"- run_id={r.id} | 执行者={actor_label} | 状态={r.state}"
+        if stitle:
+            line += f" | 话题={stitle}"
+        if prompt_snip:
+            line += f' | 指令="{prompt_snip}"'
+        if plan_prog:
+            line += f" [{plan_prog}]"
+        lines.append(line)
+    return lines
 
 
 def should_skip_ambient_prefilter(
@@ -263,16 +599,55 @@ async def route_space_target_session(
                 thinking_mode=ModelThinkingMode(space.router_thinking_mode or ModelThinkingMode.DISABLED.value),
                 redis_enabled=redis_enabled,
             )
-            candidates_text = "\n".join(f"- session_id={s.id} | title={s.title} | updated_at={s.updated_at.isoformat()}" for s in idle_sessions[:8])
+            latest_by_sid = await _load_latest_message_snippets_by_sessions(db, space.id, [s.id for s in idle_sessions[:8]])
+            recent_ctx_rows = list(
+                reversed(
+                    (
+                        await db.scalars(
+                            select(CollabMessage)
+                            .where(
+                                CollabMessage.space_id == space.id,
+                                CollabMessage.withdrawn_at.is_(None),
+                                CollabMessage.is_deleted == 0,
+                            )
+                            .order_by(CollabMessage.seq.desc())
+                            .limit(6)
+                        )
+                    ).all()
+                )
+            )
+            recent_ctx_text = "\n".join(f"[#{m.seq}]({m.sender_type}): {(m.content or '').strip()[:160]}" for m in recent_ctx_rows)
+            latest_file_names = list(
+                (
+                    await db.scalars(
+                        select(CollabFile.filename)
+                        .where(
+                            CollabFile.space_id == space.id,
+                            CollabFile.is_latest.is_(True),
+                            CollabFile.removed_at.is_(None),
+                            CollabFile.is_deleted == 0,
+                        )
+                        .order_by(CollabFile.create_time.desc(), CollabFile.id.desc())
+                        .limit(8)
+                    )
+                ).all()
+            )
+            candidates_text = "\n".join(
+                f"- session_id={s.id} | title={s.title} | updated_at={s.updated_at.isoformat()}"
+                + (f' | 最近进展="{latest_by_sid[s.id]}"' if s.id in latest_by_sid else "")
+                for s in idle_sessions[:8]
+            )
             custom_hint = f"\n空间自定义路由规则：\n{space.router_prompt.strip()}" if (space.router_prompt or "").strip() else ""
             instructions = (
-                "你是协作空间的话题会话路由器。判断用户新消息是否属于某个现有空闲话题的延续。"
-                "如果明显是同一话题的追问、补充或修改，返回 action='continue' 并填对应 session_id；"
+                "你是协作空间的话题会话路由器。结合候选空闲话题的标题、最近进展与近期群聊上下文，判断用户新消息是否属于某个现有空闲话题的延续。"
+                "如果明显是同一话题的追问、补充、修改或基于该话题产出物的后续操作，返回 action='continue' 并填对应 session_id；"
                 "如果是独立新任务或新主题，返回 action='new' 并生成不超过 24 字的中文 topic_title。"
                 f"{custom_hint}"
             )
             agent = Agent(model=gateway_model, output_type=TopicSessionRouteOut, instructions=instructions)
-            prompt = f"目标智能体：{target_name}\n现有空闲话题：\n{candidates_text}\n\n新消息：\n{message_content[:1500]}"
+            files_block = f"\n桌面共享文件：{', '.join(latest_file_names)}" if latest_file_names else ""
+            ctx_block = f"\n\n近期群聊上下文：\n{recent_ctx_text}" if recent_ctx_text else ""
+            prompt = f"目标智能体：{target_name}{files_block}\n现有空闲话题：\n{candidates_text}{ctx_block}\n\n新消息：\n{message_content[:1500]}"
             result = await asyncio.wait_for(agent.run(prompt), timeout=_ROUTER_TIMEOUT_SECONDS)
             decision = result.output
             if decision.action == "continue" and decision.session_id and decision.session_id in idle_by_id:
@@ -415,33 +790,7 @@ async def evaluate_ambient_space_routing(
             return []
         router_model, router_provider = resolved_pair
 
-        specialist_rows = (
-            await db.execute(
-                select(CollabSpaceAgent.agent_id, AgentConfig.name, AgentConfig.description)
-                .join(AgentConfig, AgentConfig.id == CollabSpaceAgent.agent_id)
-                .where(
-                    CollabSpaceAgent.space_id == space_id,
-                    CollabSpaceAgent.removed_at.is_(None),
-                    CollabSpaceAgent.enabled.is_(True),
-                    CollabSpaceAgent.is_deleted == 0,
-                    AgentConfig.is_deleted == 0,
-                    AgentConfig.enabled.is_(True),
-                    AgentConfig.is_system_default.is_(False),
-                )
-            )
-        ).all()
-        open_sessions = await list_space_topic_sessions(
-            db,
-            space_id,
-            include_archived=False,
-            include_automations=False,
-            limit=12,
-        )
-
-        roster_lines = [f"- kind=space_assistant | name={SPACE_ASSISTANT_NAME} | 通用群聊、文档整理、任务编排与定时任务"]
-        for aid, aname, adesc in specialist_rows:
-            roster_lines.append(f"- kind=specialist | agent_id={aid} | name={aname} | {(adesc or '').strip()[:120]}")
-        session_lines = [f"- session_id={s.id} | agent_id={s.agent_id} | title={s.title}" for s in open_sessions[:8]]
+        blackboard = await build_space_blackboard_snapshot(db, space_id)
 
         hist_user_ids = sorted({int(m.sender_user_id) for m in recent_msgs if m.sender_user_id is not None})
         hist_agent_ids = sorted({int(m.sender_agent_id) for m in recent_msgs if m.sender_agent_id is not None})
@@ -481,18 +830,22 @@ async def evaluate_ambient_space_routing(
         custom_hint = f"\n空间自定义路由提示词：\n{space.router_prompt.strip()}" if (space.router_prompt or "").strip() else ""
         space_ctx = f"\n空间背景：{space.context_prompt.strip()[:1000]}" if (space.context_prompt or "").strip() else ""
         instructions = (
-            "你是多人协作空间的智能感知与话轮路由器。群成员在未显式 @ 智能体时发言，请结合近期对话的发言人身份与上下文判断 AI 是否应该介入响应：\n"
-            "1. 若消息提出了问题求解、资料分析、总结整理、方案产出或匹配入驻专职智能体职责的任务，返回 should_respond=true；\n"
-            "2. 若上一轮正是某个智能体提问确认或给出下一步提议，而用户在当前轮做出确认、选择或追问（如“好的”“可以”“按这个来”），"
-            "返回 should_respond=true，并将对应智能体目标设为 session_action='continue' 续接其开放 session_id；\n"
-            "3. 若只是真人同事之间的日常交流、工作同步、确认寒暄或无需 AI 介入的讨论，返回 should_respond=false。\n"
+            "你是多人协作空间的智能感知与任务黑板路由器。群成员在未显式 @ 智能体时发言，请结合【共享黑板】与【近期群聊时间线】判断是否介入及如何分配：\n"
+            "1. 严格参考入驻智能体的简介、适用场景、非职责与交付规范选择最合适的目标；\n"
+            "2. 先核对【开放话题与在途任务实时看板】：\n"
+            "   - 若用户在询问在途/排队任务进度，或要求修改/取消排队或运行中的任务，路由给 kind='space_assistant'（群助手）；\n"
+            "   - 若用户在追问某个空闲话题，或给同一个正在运行/排队中的话题补充约束条件，设为 session_action='continue' 并填对应 session_id（避免重复新开冲突任务）；\n"
+            "   - 若属于独立新任务或新主题，设为 session_action='new' 并提炼 <= 24 字中文 topic_title；\n"
+            "3. 若上一轮正是某个智能体提问确认或给出提议，而用户做出确认、选择或追问（如“好的”“可以”“按这个来”），返回 should_respond=true 并 continue 对应 session_id；\n"
+            "4. 若只是真人同事之间的日常交流、工作同步、确认寒暄或无需 AI 介入的讨论，返回 should_respond=false。\n"
             "confidence 表示介入把握度（0~1），仅高把握时给 >= 0.75。"
             f"{space_ctx}{custom_hint}"
         )
         prompt = (
-            "可用智能体：\n" + "\n".join(roster_lines) + "\n\n"
-            "当前开放话题会话：\n" + ("\n".join(session_lines) if session_lines else "（无）") + "\n\n"
-            "近期群聊记录：\n" + "\n".join(history_lines)
+            "【共享黑板 · 入驻智能体与职责卡】\n" + "\n".join(blackboard.roster_lines) + "\n\n"
+            "【共享黑板 · 开放话题与在途任务实时看板】\n" + ("\n".join(blackboard.topic_lines) if blackboard.topic_lines else "（当前无开放话题）") + "\n\n"
+            "【共享黑板 · 桌面最新共享文件成果】\n" + ("\n".join(blackboard.deliverable_lines) if blackboard.deliverable_lines else "（暂无共享文件）") + "\n\n"
+            "【近期群聊时间线】\n" + "\n".join(history_lines)
         )
         try:
             gateway_model = build_chat_model(

@@ -65,6 +65,7 @@ from app.services.spaces.files import (
     list_run_scoped_space_artifact_ids,
     list_run_visible_space_files,
 )
+from app.services.spaces.router import build_peer_in_flight_blackboard_lines
 from app.services.spaces.service import (
     SPACE_ASSISTANT_NAME,
     allocate_space_seq,
@@ -243,6 +244,16 @@ async def _space_run_context_provider(
             content=f"当前在协作群中向你发言的成员是：{str(speaker_name).strip()}（user_id={trigger_uid}）",
         )
     )
+
+    peer_task_lines = await build_peer_in_flight_blackboard_lines(db, run.space_id, exclude_run_id=run.id)
+    if peer_task_lines:
+        docs.append(
+            ContextDocumentItem(
+                source="collab_space_blackboard_tasks",
+                title="空间共享黑板：当前群内其他在途与排队任务实时看板",
+                content="\n".join(peer_task_lines),
+            )
+        )
 
     visible_files = await list_run_visible_space_files(db, run, limit=50)
     if visible_files:

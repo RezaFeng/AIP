@@ -552,3 +552,205 @@ async def test_quote_reply_to_agent_continues_session_and_post_agent_ack_reaches
                 dispatch_fn=_capture,
             )
         assert dispatched_targets == ["space_assistant"]
+
+
+@pytest.mark.anyio
+async def test_space_blackboard_snapshot_exposes_delegation_cards_inflight_progress_files_and_peer_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """验证单一真相源派生共享黑板：委派名片、在途任务进度、共享成果文件、路由提示注入与同伴运行上下文感知。"""
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    from app.core.enums.space import SpaceFileSource
+    from app.models.run import AgentRun
+    from app.services.runs.hooks import iter_run_context_providers
+    from app.services.spaces.files import archive_artifact_to_space
+    from app.services.spaces.router import build_space_blackboard_snapshot, derive_space_topic_title
+    from app.services.spaces.timeline import dispatch_ambient_space_targets
+    from app.services.worker.queue import DatabaseRunQueue
+
+    assert derive_space_topic_title("@产品经理 帮我设计一个todolist", "产品经理") == "帮我设计一个todolist"
+
+    async with v2_test_env(
+        tmp_path,
+        db_name="spaces-blackboard.db",
+        users=_USERS,
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        client = env.client
+        alice_h = env.auth("alice")
+
+        spec_resp = await client.post(
+            "/api/v2/agents",
+            headers=alice_h,
+            json={
+                "name": "产品经理",
+                "description": "负责需求分析与产品原型",
+                "system_prompt": "擅长产品设计",
+                "default_model_id": 1,
+                "visibility": "public",
+                "delegation_card": {
+                    "delegation_mode": "auto_routable",
+                    "when_to_use": "PRD撰写、产品功能设计",
+                    "non_goals": "后端数据库运维",
+                    "output_contract": "输出结构化PRD文档",
+                },
+            },
+        )
+        assert spec_resp.status_code == 201, spec_resp.text
+        spec_id = spec_resp.json()["id"]
+
+        created = await client.post(
+            "/api/v2/spaces",
+            headers=alice_h,
+            json={
+                "title": "黑板感知测试群",
+                "default_model_id": 1,
+                "auto_respond_mode": "smart_assist",
+                "router_model_id": 1,
+                "member_user_ids": [2],
+                "agents": [{"agent_id": spec_id}],
+            },
+        )
+        assert created.status_code == 201, created.text
+        space_id = created.json()["id"]
+
+        from app.services.spaces import timeline as space_timeline
+
+        monkeypatch.setattr(space_router, "schedule_ambient_space_routing", lambda *a, **kw: None)
+        monkeypatch.setattr(space_timeline, "schedule_ambient_space_routing", lambda *a, **kw: None)
+
+        # 1) 写入共享成果文件，并启动一个正在运行的「产品经理」任务（带 task_list 进度）
+        async with env.sessions() as db:
+            await archive_artifact_to_space(
+                db,
+                space_id=space_id,
+                artifact_id=str(uuid4()),
+                filename="roadmap_v1.md",
+                media_type="text/markdown",
+                byte_size=1024,
+                source_type=SpaceFileSource.AGENT_GENERATED,
+                producer_agent_id=spec_id,
+            )
+            await db.commit()
+
+        send_pm = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "@产品经理 撰写Todolist产品PRD", "mention_agent_ids": [spec_id]},
+        )
+        assert send_pm.status_code == 201, send_pm.text
+        pm_run_info = send_pm.json()["runs"][0]
+        pm_run_id = pm_run_info["run_id"]
+        pm_session_id = pm_run_info["session_id"]
+
+        queue = DatabaseRunQueue(env.sessions)
+        claimed = await queue.claim_batch(4, include_approved=True)
+        assert [c.run.id for c in claimed] == [pm_run_id]
+
+        async with env.sessions() as db:
+            r1 = await db.get(AgentRun, pm_run_id)
+            assert r1 is not None
+            r1.task_list = {
+                "version": 1,
+                "revision": 1,
+                "items": [
+                    {"id": "1", "title": "梳理用户画像", "status": "completed"},
+                    {"id": "2", "title": "撰写核心PRD", "status": "in_progress"},
+                ],
+            }
+            await db.commit()
+
+        # 2) 验证 build_space_blackboard_snapshot 完整投影委派卡、在途进度与桌面成果文件
+        async with env.sessions() as db:
+            snap = await build_space_blackboard_snapshot(db, space_id)
+        roster_text = "\n".join(snap.roster_lines)
+        topic_text = "\n".join(snap.topic_lines)
+        file_text = "\n".join(snap.deliverable_lines)
+        assert "适用场景=PRD撰写、产品功能设计" in roster_text
+        assert "非职责=后端数据库运维" in roster_text
+        assert "list_space_tasks" in roster_text
+        assert pm_session_id in topic_text
+        assert "running" in topic_text
+        assert "进度 1/2（当前：撰写核心PRD）" in topic_text
+        assert "roadmap_v1.md (v1, 来源=产品经理)" in file_text
+
+        # 3) 验证 evaluate_ambient_space_routing 将四大黑板段送给路由器，并支持补充在途话题排队续接而非撞车新开
+        supp_msg = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "顺便把子任务功能也写进这份PRD里"},
+        )
+        assert supp_msg.status_code == 201, supp_msg.text
+        supp_seq = supp_msg.json()["message"]["seq"]
+
+        captured_prompts: list[str] = []
+
+        def _router_fn(messages, info: AgentInfo) -> ModelResponse:
+            for msg in messages:
+                for pt in getattr(msg, "parts", ()):
+                    if hasattr(pt, "content") and isinstance(pt.content, str):
+                        captured_prompts.append(pt.content)
+            out_tool = info.output_tools[0].name if info.output_tools else "final_result"
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name=out_tool,
+                        args={
+                            "should_respond": True,
+                            "confidence": 0.92,
+                            "reason": "补充正在进行的 PRD 话题要求，排队续接同一会话",
+                            "targets": [
+                                {
+                                    "kind": "specialist",
+                                    "agent_id": spec_id,
+                                    "session_action": "continue",
+                                    "session_id": pm_session_id,
+                                    "topic_title": "",
+                                }
+                            ],
+                        },
+                    )
+                ]
+            )
+
+        monkeypatch.setattr(space_router, "build_chat_model", lambda *a, **kw: FunctionModel(_router_fn))
+
+        async with env.sessions() as db:
+            spawned = await evaluate_ambient_space_routing(
+                db,
+                space_id,
+                trigger_seq=supp_seq,
+                dispatch_fn=dispatch_ambient_space_targets,
+            )
+        assert len(spawned) == 1
+        assert spawned[0].session_id == pm_session_id
+        joined_prompt = "\n".join(captured_prompts)
+        assert "【共享黑板 · 入驻智能体与职责卡】" in joined_prompt
+        assert "【共享黑板 · 开放话题与在途任务实时看板】" in joined_prompt
+        assert "【共享黑板 · 桌面最新共享文件成果】" in joined_prompt
+        assert "进度 1/2（当前：撰写核心PRD）" in joined_prompt
+
+        # 4) 验证同伴运行（群助手）被唤醒时，_space_run_context_provider 自动注入空间其他在途任务看板（不含自身）
+        ask_assistant = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "@群助手 现在产品经理做到哪了", "mention_space_assistant": True},
+        )
+        assert ask_assistant.status_code == 201, ask_assistant.text
+        assistant_run_id = ask_assistant.json()["runs"][0]["run_id"]
+
+        async with env.sessions() as db:
+            run_2 = await db.get(AgentRun, assistant_run_id)
+            assert run_2 is not None
+            contribs = []
+            for provider in iter_run_context_providers():
+                contribs.extend(await provider(db, run_2, catalog_model=None, resume=False))
+            all_docs = [doc for c in contribs for doc in c.documents]
+            bb_doc = next(d for d in all_docs if d.source == "collab_space_blackboard_tasks")
+            assert pm_run_id in bb_doc.content
+            assert "进度 1/2（当前：撰写核心PRD）" in bb_doc.content
+            assert assistant_run_id not in bb_doc.content
