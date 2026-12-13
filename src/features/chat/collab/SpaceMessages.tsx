@@ -49,7 +49,7 @@ import {
 import { ThinkingIndicator } from '../ThinkingIndicator';
 import { spaceFileToRef } from './SpaceFilesPanel';
 import { useSpaceLiveRuns } from './spaceLiveRuns';
-import { deriveRunTitle } from './SpaceTasksPanel';
+import { cleanTopicTitle, deriveRunTitle } from './SpaceTasksPanel';
 
 const ROLE_LABELS: Record<SpaceRole, string> = {
   owner: '群主',
@@ -148,6 +148,55 @@ function AutoSensedBadge({ msg, actions }: { msg: SpaceMessage; actions: SpaceMe
       <Sparkles className="size-3" />
       智能感知
     </Badge>
+  );
+}
+
+/** AI员工回复/运行条目的原提问引用条：清晰标明回复哪位成员的哪条提问，点击定位原消息。 */
+function SpaceReplyQuote({
+  seq,
+  message,
+  fallbackSender,
+  onLocate,
+}: {
+  seq: number;
+  message?: SpaceMessage;
+  fallbackSender?: string | null;
+  onLocate: (seq: number) => void;
+}) {
+  const sender = message?.sender_name || fallbackSender || `消息 #${seq}`;
+  let preview: string;
+  if (!message) {
+    preview = `点击定位原提问（#${seq}）`;
+  } else if (message.withdrawn) {
+    preview = '原消息已撤回';
+  } else {
+    const cleaned = cleanTopicTitle(message.content);
+    if (cleaned) {
+      preview = cleaned;
+    } else if (message.artifact_ids?.length) {
+      preview = `[附件 ${message.artifact_ids.length} 个]`;
+    } else {
+      preview = message.content.trim().replace(/\s+/g, ' ');
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      data-reply-quote={seq}
+      onClick={() => onLocate(seq)}
+      title={preview}
+      className="group/quote flex w-full max-w-full cursor-pointer items-center gap-2 rounded-r-md border-l-2 border-primary/50 bg-muted/50 px-2.5 py-1.5 text-left text-xs transition-colors hover:border-primary hover:bg-muted"
+    >
+      <Reply className="size-3 shrink-0 text-[var(--nw-text-tertiary)] group-hover/quote:text-primary" />
+      <span className="shrink-0 font-medium text-foreground">{sender}</span>
+      <span className="min-w-0 flex-1 truncate text-muted-foreground">{preview}</span>
+      {message?.created_at && (
+        <span className="shrink-0 text-[11px] text-[var(--nw-text-tertiary)] tabular-nums">
+          {formatTime(message.created_at)}
+        </span>
+      )}
+    </button>
   );
 }
 
@@ -585,16 +634,6 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
             智能感知
           </Badge>
         )}
-        {triggerSeq !== null && triggerSeq !== undefined && (
-          <button
-            type="button"
-            onClick={() => actions.onLocateMessage(triggerSeq)}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] font-normal text-muted-foreground hover:text-foreground"
-          >
-            <Reply className="size-3" />
-            {triggerMsg ? `回复 ${triggerMsg.sender_name}` : `定位消息 #${triggerSeq}`}
-          </button>
-        )}
         {isQueued && (
           <Badge
             variant="outline"
@@ -623,6 +662,15 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
           <ArrowUpRight className="size-3.5" />
         </button>
       </div>
+
+      {triggerSeq !== null && triggerSeq !== undefined && (
+        <SpaceReplyQuote
+          seq={triggerSeq}
+          message={triggerMsg}
+          fallbackSender={run.triggered_by_name}
+          onLocate={actions.onLocateMessage}
+        />
+      )}
 
       <RunProcess key={run.run_id} reply={effectiveReply} />
 
@@ -707,8 +755,9 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({
   const needsApproval = Boolean(run && isHumanInterrupt(run.state, run.interrupt_kind));
   const runTone: SubagentTone = run ? subagentStateTone(run.state, run.interrupt_kind) : 'success';
   const taskTitle = run ? deriveRunTitle(run, actions.messagesBySeq) : msg.sender_name;
-  const { replied } = resolveTopicMeta(msg, actions);
-  const hasReplySeq = msg.reply_to_seq !== null && msg.reply_to_seq !== undefined;
+  const replySeq = msg.reply_to_seq ?? run?.trigger_message_seq ?? null;
+  const replied =
+    replySeq !== null && replySeq !== undefined ? actions.messagesBySeq.get(replySeq) : undefined;
   const isHighlighted = actions.highlightedSeq === msg.seq;
   const isAssistant = msg.sender_agent_id === null || msg.sender_agent_id === undefined;
 
@@ -747,16 +796,6 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({
         </span>
         <span className="text-sm font-semibold text-foreground">{msg.sender_name}</span>
         <AutoSensedBadge msg={msg} actions={actions} />
-        {hasReplySeq && (
-          <button
-            type="button"
-            onClick={() => actions.onLocateMessage(msg.reply_to_seq!)}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] font-normal text-muted-foreground hover:text-foreground"
-          >
-            <Reply className="size-3" />
-            {replied ? `回复 ${replied.sender_name}` : `引用消息 #${msg.reply_to_seq}`}
-          </button>
-        )}
         {needsApproval && run && (
           <Badge
             variant="outline"
@@ -778,6 +817,15 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({
           </button>
         )}
       </div>
+
+      {replySeq !== null && (
+        <SpaceReplyQuote
+          seq={replySeq}
+          message={replied}
+          fallbackSender={run?.triggered_by_name}
+          onLocate={actions.onLocateMessage}
+        />
+      )}
 
       {cachedReply ? (
         <RunProcess key={msg.run_id ?? msg.id} reply={cachedReply} />
