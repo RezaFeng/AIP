@@ -2,7 +2,13 @@ import { Eye, EyeOff, Plus, Trash2 } from 'lucide-react';
 import { useState, type ComponentProps } from 'react';
 import { Controller, useFieldArray, useFormContext, useWatch } from 'react-hook-form';
 import { z } from 'zod';
-import type { McpAuthType, McpConnection, McpUserBindingMode, Visibility } from '@/api/extensions';
+import type {
+  ConnectionApprovalMode,
+  McpAuthType,
+  McpConnection,
+  McpUserBindingMode,
+  Visibility,
+} from '@/api/extensions';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -36,11 +42,11 @@ const authOptions: { value: McpAuthType; label: string }[] = [
   { value: 'api_key', label: 'API Key' },
 ];
 
-const approvalOptions = [
+const approvalOptions: { value: ConnectionApprovalMode; label: string }[] = [
   { value: 'writes', label: '写操作需审批' },
   { value: 'always', label: '全部需审批' },
   { value: 'never', label: '无需审批' },
-] as const;
+];
 
 const adminBindingOptions: { value: McpUserBindingMode; label: string }[] = [
   { value: 'none', label: USER_BINDING_MODE_LABELS.none },
@@ -468,6 +474,7 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
 
       <div className="flex flex-col gap-2">
         <FieldHint
+          htmlFor="conn-binding-mode"
           label="个人绑定方式"
           hint={
             isAdmin
@@ -479,22 +486,27 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
           control={control}
           name="userBindingMode"
           render={({ field }) => (
-            <RadioGroup
+            <Select
               disabled={disabled}
               value={field.value}
-              onValueChange={(v) => handleBindingModeChange(v as McpUserBindingMode)}
-              className="flex flex-wrap gap-4 pt-1"
+              items={adminBindingOptions}
+              onValueChange={(v) => v && handleBindingModeChange(v as McpUserBindingMode)}
             >
-              {bindingOptions.map((option) => {
-                const id = `conn-binding-${option.value}`;
-                return (
-                  <Label key={option.value} htmlFor={id} className="cursor-pointer font-normal">
-                    <RadioGroupItem id={id} value={option.value} />
-                    <span>{option.label}</span>
-                  </Label>
-                );
-              })}
-            </RadioGroup>
+              <SelectTrigger
+                id="conn-binding-mode"
+                className="w-full"
+                aria-invalid={Boolean(errors.userBindingMode)}
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {bindingOptions.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           )}
         />
         {errors.userBindingMode && (
@@ -527,27 +539,32 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
       )}
 
       <div className="flex flex-col gap-2">
-        <FieldHint label="调用审批" hint="选“无需审批”时，写操作仍受平台幂等策略保护。" />
+        <FieldHint
+          htmlFor="conn-approval"
+          label="调用审批"
+          hint="选“无需审批”时，写操作仍受平台幂等策略保护。"
+        />
         <Controller
           control={control}
           name="approvalMode"
           render={({ field }) => (
-            <RadioGroup
+            <Select
               disabled={disabled}
               value={field.value}
-              onValueChange={field.onChange}
-              className="flex flex-wrap gap-4 pt-1"
+              items={approvalOptions}
+              onValueChange={(v) => v && field.onChange(v as ConnectionApprovalMode)}
             >
-              {approvalOptions.map((option) => {
-                const id = `conn-approval-${option.value}`;
-                return (
-                  <Label key={option.value} htmlFor={id} className="cursor-pointer font-normal">
-                    <RadioGroupItem id={id} value={option.value} />
-                    <span>{option.label}</span>
-                  </Label>
-                );
-              })}
-            </RadioGroup>
+              <SelectTrigger id="conn-approval" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {approvalOptions.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           )}
         />
       </div>
