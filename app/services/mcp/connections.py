@@ -19,14 +19,15 @@ from app.schemas.mcp_connection import McpUserBindingStartIn, McpUserSecretUpdat
 from app.services.auth.identity import audit
 from app.services.mcp.client import (
     McpCallerIdentity,
+    derive_remote_binding_base_url,
     discover_mcp_tools,
     fetch_remote_user_binding_status,
     initiate_remote_user_binding,
     normalize_headers,
+    normalize_mcp_endpoint_url,
     resolve_auth_material,
     revoke_remote_user_binding,
     validate_header_name,
-    validate_http_endpoint_url,
 )
 from app.services.mcp.policy import (
     can_borrow_connection_credentials,
@@ -160,11 +161,6 @@ def prepare_connection_payload(
         old_config["auth_type"] = McpAuthType.BEARER if old_key else McpAuthType.NONE
 
     provided_fields = fields_set if fields_set is not None else set(data.keys())
-    if "propagate_user_identity" in provided_fields and data.get("propagate_user_identity") is not None:
-        propagate_user_identity = bool(data["propagate_user_identity"])
-    else:
-        propagate_user_identity = bool(old_config.get("propagate_user_identity", False))
-
     if "user_binding_mode" in provided_fields and data.get("user_binding_mode") is not None:
         raw_binding_mode = data["user_binding_mode"]
     else:
@@ -173,22 +169,18 @@ def prepare_connection_payload(
         raise ValueError("MCP 用户绑定模式无效")
     user_binding_mode = McpUserBindingMode(raw_binding_mode)
 
-    if "binding_url" in provided_fields:
-        binding_url = data.get("binding_url")
+    if user_binding_mode in (McpUserBindingMode.PAIRING_CODE, McpUserBindingMode.OAUTH_REDIRECT):
+        propagate_user_identity = True
+    elif user_binding_mode == McpUserBindingMode.USER_SECRET:
+        if "propagate_user_identity" in provided_fields and bool(data.get("propagate_user_identity")):
+            raise ValueError("user_secret 模式不能同时启用 propagate_user_identity")
+        propagate_user_identity = False
+    elif "propagate_user_identity" in provided_fields and data.get("propagate_user_identity") is not None:
+        propagate_user_identity = bool(data["propagate_user_identity"])
     else:
-        binding_url = old_config.get("binding_url")
+        propagate_user_identity = bool(old_config.get("propagate_user_identity", False))
 
-    if user_binding_mode in (McpUserBindingMode.NONE, McpUserBindingMode.USER_SECRET):
-        binding_url = None
-    else:
-        if not binding_url:
-            raise ValueError("pairing_code 或 oauth_redirect 模式必须提供有效的 binding_url")
-        binding_url = validate_http_endpoint_url(binding_url, label="用户绑定地址")
-        if not propagate_user_identity:
-            raise ValueError("pairing_code 或 oauth_redirect 模式必须启用 propagate_user_identity")
-
-    if user_binding_mode == McpUserBindingMode.USER_SECRET and propagate_user_identity:
-        raise ValueError("user_secret 模式不能同时启用 propagate_user_identity")
+    url = normalize_mcp_endpoint_url(url, user_binding_mode=user_binding_mode)
 
     config = {
         "transport": McpTransport.STREAMABLE_HTTP,
@@ -196,7 +188,6 @@ def prepare_connection_payload(
         "stateful": stateful,
         "propagate_user_identity": propagate_user_identity,
         "user_binding_mode": user_binding_mode.value,
-        "binding_url": binding_url,
         **_build_auth_config(data, old_config),
     }
     secret = _build_http_credentials(
@@ -237,7 +228,6 @@ def connection_output(
         "visibility": item.visibility or Visibility.PRIVATE.value,
         "propagate_user_identity": connection_propagates_user_identity(item),
         "user_binding_mode": connection_user_binding_mode(item),
-        "binding_url": item.config.get("binding_url"),
         "has_user_credentials": has_user_credentials,
         "transport": item.config.get("transport"),
         "auth_type": item.config.get("auth_type", McpAuthType.BEARER if http and token else McpAuthType.NONE),
@@ -272,7 +262,6 @@ def _non_owner_connection_output(
         "visibility": item.visibility or Visibility.PRIVATE.value,
         "propagate_user_identity": connection_propagates_user_identity(item),
         "user_binding_mode": connection_user_binding_mode(item),
-        "binding_url": None,
         "has_user_credentials": has_user_credentials,
         "can_edit": False,
         "share_version": share.version if share is not None else None,
@@ -484,7 +473,7 @@ async def update_owned_connection(
     visibility_downgraded = old_visibility == Visibility.PUBLIC.value and effective_visibility != Visibility.PUBLIC.value
     binding_changed = any(
         config.get(key) != item.config.get(key)
-        for key in ("propagate_user_identity", "user_binding_mode", "binding_url")
+        for key in ("url", "propagate_user_identity", "user_binding_mode")
     )
     tightened = not new_enabled or rotated or scope_changed or visibility_downgraded or binding_changed
     shared_revoked = item.share_credentials and not new_share_credentials
@@ -991,7 +980,6 @@ async def connection_directory(db: AsyncSession, actor_id: int, *, settings: Mcp
                 "visibility": item.visibility or Visibility.PRIVATE.value,
                 "propagate_user_identity": connection_propagates_user_identity(item),
                 "user_binding_mode": connection_user_binding_mode(item),
-                "binding_url": item.config.get("binding_url") if is_owner else None,
                 "has_user_credentials": item.id in user_cred_ids,
                 "can_edit": is_owner,
                 "share_version": share.version if share is not None else None,
@@ -1211,10 +1199,8 @@ async def get_connection_user_binding_status(
             "has_user_credentials": has_creds,
             "sensitive_header_names": sorted(user_secret_headers),
         }
-    binding_url = (item.config or {}).get("binding_url")
-    if not binding_url:
-        raise CustomException(status_code=400, custom_code=10005, detail="该连接未配置远端绑定地址")
     config = dict(item.config or {})
+    binding_url = derive_remote_binding_base_url(str(config.get("url") or ""))
     encrypted_credentials = item.encrypted_credentials
     request_headers = _build_remote_binding_headers(
         config,
@@ -1255,10 +1241,8 @@ async def start_connection_user_binding(
     mode = McpUserBindingMode(connection_user_binding_mode(item))
     if mode not in (McpUserBindingMode.PAIRING_CODE, McpUserBindingMode.OAUTH_REDIRECT):
         raise CustomException(status_code=400, custom_code=10005, detail="当前连接模式不支持发起远端个人绑定")
-    binding_url = (item.config or {}).get("binding_url")
-    if not binding_url:
-        raise CustomException(status_code=400, custom_code=10005, detail="该连接未配置远端绑定地址")
     config = dict(item.config or {})
+    binding_url = derive_remote_binding_base_url(str(config.get("url") or ""))
     encrypted_credentials = item.encrypted_credentials
     request_headers = _build_remote_binding_headers(
         config,
@@ -1439,10 +1423,8 @@ async def unbind_connection_user(
             "mode": mode,
             "unbound": True,
         }
-    binding_url = (item.config or {}).get("binding_url")
-    if not binding_url:
-        raise CustomException(status_code=400, custom_code=10005, detail="该连接未配置远端绑定地址")
     config = dict(item.config or {})
+    binding_url = derive_remote_binding_base_url(str(config.get("url") or ""))
     encrypted_credentials = item.encrypted_credentials
     request_headers = _build_remote_binding_headers(
         config,

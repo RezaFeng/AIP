@@ -24,8 +24,10 @@ from app.core.enums.tool import ToolApprovalMode, ToolEffect
 from app.services.mcp.client import (
     McpCallerIdentity,
     build_caller_identity_headers,
+    derive_remote_binding_base_url,
     fetch_remote_user_binding_status,
     initiate_remote_user_binding,
+    normalize_mcp_endpoint_url,
     resolve_auth_material,
     revoke_remote_user_binding,
     validate_header_name,
@@ -146,6 +148,27 @@ def test_validate_http_endpoint_url() -> None:
     ):
         with pytest.raises(ValueError):
             validate_http_endpoint_url(invalid)
+
+
+def test_normalize_mcp_endpoint_url_and_derive_binding_base() -> None:
+    # 裸域名/端口在任意模式下均自动补齐 /mcp
+    assert normalize_mcp_endpoint_url("http://127.0.0.1:9100") == "http://127.0.0.1:9100/mcp"
+    assert normalize_mcp_endpoint_url("https://mcp.deepwiki.com/") == "https://mcp.deepwiki.com/mcp"
+    assert normalize_mcp_endpoint_url("https://mcp.deepwiki.com/mcp/") == "https://mcp.deepwiki.com/mcp"
+
+    # none / user_secret 保留第三方自定义非根路径
+    assert normalize_mcp_endpoint_url("https://api.third.com/v1/sse", user_binding_mode=McpUserBindingMode.NONE) == "https://api.third.com/v1/sse"
+    assert normalize_mcp_endpoint_url("https://api.third.com/v1/custom", user_binding_mode=McpUserBindingMode.USER_SECRET) == "https://api.third.com/v1/custom"
+
+    # pairing_code / oauth_redirect 遵循统一 {base}/mcp 规范（支持反代子路径与幂等末尾 /mcp）
+    assert normalize_mcp_endpoint_url("http://10.0.0.12:8080", user_binding_mode=McpUserBindingMode.PAIRING_CODE) == "http://10.0.0.12:8080/mcp"
+    assert normalize_mcp_endpoint_url("https://gw.corp.com/browser", user_binding_mode=McpUserBindingMode.PAIRING_CODE) == "https://gw.corp.com/browser/mcp"
+    assert normalize_mcp_endpoint_url("https://gw.corp.com/browser/mcp/", user_binding_mode=McpUserBindingMode.OAUTH_REDIRECT) == "https://gw.corp.com/browser/mcp"
+
+    # 自动派生 {base}/bindings
+    assert derive_remote_binding_base_url("http://10.0.0.12:8080/mcp") == "http://10.0.0.12:8080/bindings"
+    assert derive_remote_binding_base_url("https://gw.corp.com/browser/mcp") == "https://gw.corp.com/browser/bindings"
+    assert derive_remote_binding_base_url("https://gw.corp.com/browser") == "https://gw.corp.com/browser/bindings"
 
 
 def test_resolve_auth_material_propagate_identity_caller_and_discovery() -> None:

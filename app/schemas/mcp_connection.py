@@ -37,7 +37,12 @@ class McpConnectionCreateIn(BaseModel):
 
     name: str = Field(min_length=1, max_length=64, description="MCP 连接名称", examples=["internal-docs"])
     transport: McpTransport = Field(default=McpTransport.STREAMABLE_HTTP, description="MCP 传输协议", examples=["streamable_http"])
-    url: str = Field(min_length=1, max_length=512, description="远端 MCP 服务地址", examples=["https://mcp.example.com/mcp"])
+    url: str = Field(
+        min_length=1,
+        max_length=512,
+        description="远端 MCP 服务地址（支持不带 /mcp 的服务基地址或完整端点地址）",
+        examples=["https://mcp.example.com"],
+    )
     auth_type: McpAuthType = Field(default=McpAuthType.NONE, description="HTTP 鉴权类型", examples=["bearer"])
     secret: str | None = Field(default=None, max_length=8192, description="主鉴权密钥（Bearer Token 或 API Key，仅写入）", examples=[None])
     api_key_header: str | None = Field(default=None, max_length=64, description="API Key 请求头名称", examples=["X-API-Key"])
@@ -63,12 +68,6 @@ class McpConnectionCreateIn(BaseModel):
         description="调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，oauth_redirect 网页授权跳转，user_secret 个人密钥托管",
         examples=["none"],
     )
-    binding_url: str | None = Field(
-        default=None,
-        max_length=512,
-        description="远端个人绑定委托基地址（pairing_code 或 oauth_redirect 模式下必填）",
-        examples=[None],
-    )
 
     @field_validator("approval_mode")
     @classmethod
@@ -81,11 +80,6 @@ class McpConnectionCreateIn(BaseModel):
     @classmethod
     def validate_url(cls, value: str) -> str:
         return _validate_mcp_url(value)
-
-    @field_validator("binding_url")
-    @classmethod
-    def validate_binding_url(cls, value: str | None) -> str | None:
-        return None if value is None else _validate_mcp_url(value)
 
     @field_validator("name")
     @classmethod
@@ -102,7 +96,13 @@ class McpConnectionUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, min_length=1, max_length=64, description="MCP 连接名称", examples=["internal-docs"])
-    url: str | None = Field(default=None, min_length=1, max_length=512, description="远端 MCP 服务地址", examples=["https://mcp.example.com/mcp"])
+    url: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=512,
+        description="远端 MCP 服务地址（支持不带 /mcp 的服务基地址或完整端点地址）",
+        examples=["https://mcp.example.com"],
+    )
     auth_type: McpAuthType | None = Field(default=None, description="HTTP 鉴权类型", examples=["bearer"])
     secret: str | None = Field(default=None, max_length=8192, description="主鉴权密钥；省略保留，传 null 清除", examples=[None])
     api_key_header: str | None = Field(default=None, max_length=64, description="API Key 请求头名称", examples=["X-API-Key"])
@@ -132,12 +132,6 @@ class McpConnectionUpdateIn(BaseModel):
         description="调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，oauth_redirect 网页授权跳转，user_secret 个人密钥托管",
         examples=["none"],
     )
-    binding_url: str | None = Field(
-        default=None,
-        max_length=512,
-        description="远端个人绑定委托基地址；省略保留，传 null 清空",
-        examples=[None],
-    )
 
     @field_validator("approval_mode")
     @classmethod
@@ -149,11 +143,6 @@ class McpConnectionUpdateIn(BaseModel):
     @field_validator("url")
     @classmethod
     def validate_url(cls, value: str | None) -> str | None:
-        return None if value is None else _validate_mcp_url(value)
-
-    @field_validator("binding_url")
-    @classmethod
-    def validate_binding_url(cls, value: str | None) -> str | None:
         return None if value is None else _validate_mcp_url(value)
 
     @field_validator("name")
@@ -228,7 +217,6 @@ class McpConnectionOut(BaseModel):
     visibility: str = Field(default="private", description="连接可见范围（private 或 public）", examples=["private"])
     propagate_user_identity: bool = Field(default=False, description="是否启用调用者身份签名透传", examples=[False])
     user_binding_mode: str = Field(default="none", description="调用者个人绑定模式", examples=["none"])
-    binding_url: str | None = Field(default=None, description="远端绑定委托基地址（仅所有者可见）", examples=[None])
     has_user_credentials: bool = Field(default=False, description="当前用户是否已配置个人凭据（user_secret 模式）", examples=[False])
     share_version: int | None = Field(default=None, description="共享给当前用户时的授权版本", examples=[None])
     share_selection_mode: str | None = Field(default=None, description="共享工具选择模式", examples=[None])

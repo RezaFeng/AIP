@@ -88,6 +88,43 @@ def validate_http_endpoint_url(value: str, *, label: str = "MCP 地址") -> str:
     return value
 
 
+def normalize_mcp_endpoint_url(
+    value: str,
+    *,
+    user_binding_mode: McpUserBindingMode | str = McpUserBindingMode.NONE,
+) -> str:
+    raw = validate_http_endpoint_url(value.strip() if isinstance(value, str) else value, label="MCP 地址")
+    parts = urllib.parse.urlsplit(raw)
+    mode_val = str(user_binding_mode or McpUserBindingMode.NONE.value)
+    if mode_val in (McpUserBindingMode.PAIRING_CODE.value, McpUserBindingMode.OAUTH_REDIRECT.value):
+        trimmed = parts.path.rstrip("/")
+        if not trimmed:
+            final_path = "/mcp"
+        elif trimmed.endswith("/mcp"):
+            final_path = trimmed
+        else:
+            final_path = f"{trimmed}/mcp"
+    else:
+        if parts.path in ("", "/"):
+            final_path = "/mcp"
+        elif parts.path.endswith("/mcp/"):
+            final_path = parts.path[:-1]
+        else:
+            final_path = parts.path
+    normalized = urllib.parse.urlunsplit((parts.scheme, parts.netloc, final_path, parts.query, ""))
+    if len(normalized) > 512:
+        raise ValueError("MCP 地址长度不能超过 512 字符")
+    return normalized
+
+
+def derive_remote_binding_base_url(mcp_url: str) -> str:
+    validated = validate_http_endpoint_url(mcp_url, label="MCP 地址")
+    parts = urllib.parse.urlsplit(validated)
+    trimmed = parts.path.rstrip("/")
+    base_path = trimmed[:-4] if trimmed.endswith("/mcp") else trimmed
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, f"{base_path}/bindings", "", ""))
+
+
 def normalize_headers(values: Mapping[str, Any], *, removal: bool = False) -> dict[str, str | None]:
     normalized: dict[str, str | None] = {}
     if len(values) > 16:
