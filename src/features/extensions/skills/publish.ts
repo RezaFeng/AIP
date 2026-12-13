@@ -1,10 +1,23 @@
-import { ApiError } from '@/api/client';
-import { skillApi, type SkillSettings, type SkillSummary } from '@/api/extensions';
+import {
+  skillApi,
+  type SkillBatchImportResult,
+  type SkillImportFailure,
+  type SkillSettings,
+  type SkillSummary,
+} from '@/api/extensions';
 
 const uploadFailed = (error: unknown) => {
   const reason = error instanceof Error ? error.message : String(error);
   return new Error(`上传失败：${reason.replace(/^发布校验未通过：/, '')}`, { cause: error });
 };
+
+/** 将后端逐项导入失败原因规整为面向业务用户的文案。 */
+export function formatImportFailureDetail(failure: SkillImportFailure): string {
+  if (failure.status === 409) {
+    return '已存在同名技能，可在该技能的菜单中上传新版本';
+  }
+  return failure.detail.replace(/^发布校验未通过：/, '').replace(/\bSkill\b/g, '技能');
+}
 
 /** 轻量更新技能启用状态与可见范围（v2 使用元数据乐观锁，不生成新包版本）。 */
 export async function changeSettings(skill: SkillSummary, settings: Partial<SkillSettings>) {
@@ -20,14 +33,11 @@ export async function uploadVersion(skill: SkillSummary, file: File) {
   }
 }
 
-/** 导入标准 Skill ZIP 并直接发布 v1（默认启用、仅自己）。 */
-export async function importSkill(file: File) {
+/** 批量导入标准技能 ZIP 并直接发布 v1（默认启用、仅自己）。 */
+export async function importSkills(files: File[]): Promise<SkillBatchImportResult> {
   try {
-    await skillApi.import(file, { visibility: 'private', enabled: true });
+    return await skillApi.import(files, { visibility: 'private', enabled: true });
   } catch (error) {
-    if (error instanceof ApiError && error.status === 409) {
-      throw new Error('已存在同名技能，可在该技能的菜单中上传新版本', { cause: error });
-    }
     throw uploadFailed(error);
   }
 }

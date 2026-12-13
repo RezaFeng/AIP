@@ -1,8 +1,12 @@
 import { useMutation } from '@tanstack/react-query';
-import { FileArchive, X } from 'lucide-react';
+import { CheckCircle2, CircleAlert, FileArchive, X } from 'lucide-react';
 import { useRef, useState, type DragEvent } from 'react';
 import { toast } from 'sonner';
-import type { SkillSummary } from '@/api/extensions';
+import {
+  SKILL_MAX_IMPORT_FILES,
+  type SkillBatchImportResult,
+  type SkillSummary,
+} from '@/api/extensions';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { Button } from '@/components/ui/button';
 import {
@@ -15,18 +19,26 @@ import {
 } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
 import { formatBytes } from '@/utils/format';
-import { importSkill, uploadVersion } from './publish';
+import { formatImportFailureDetail, importSkills, uploadVersion } from './publish';
 import { useRefreshSkills } from './queries';
 
 interface Props {
   open: boolean;
-  /** 省略时导入新技能，否则为该技能上传新版本。 */
+  /** 省略时支持多文件批量导入新技能，否则为该技能上传单个新版本。 */
   skill?: SkillSummary;
   sessionKey: number;
   onOpenChange: (open: boolean) => void;
 }
 
-/** 导入技能 / 上传新版本：选择 ZIP 上传；失败时弹窗保留，可换文件重试。 */
+function fileKey(file: File): string {
+  return `${file.name}:${file.size}:${file.lastModified}`;
+}
+
+function isZipFile(file: File): boolean {
+  return file.name.toLowerCase().endsWith('.zip');
+}
+
+/** 导入技能（多文件批量）/ 上传新版本（单文件）：失败或部分失败时保留弹窗展示明细。 */
 export function SkillUploadModal({ open, skill, sessionKey, onOpenChange }: Props) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -42,32 +54,100 @@ export function SkillUploadModal({ open, skill, sessionKey, onOpenChange }: Prop
 }
 
 function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: () => void }) {
+  const isVersionUpload = Boolean(skill);
   const refresh = useRefreshSkills();
   const inputRef = useRef<HTMLInputElement>(null);
-  const [file, setFile] = useState<File>();
+  const [files, setFiles] = useState<File[]>([]);
   const [error, setError] = useState<string>();
+  const [batchResult, setBatchResult] = useState<SkillBatchImportResult>();
   const [dragging, setDragging] = useState(false);
 
   const upload = useMutation({
-    mutationFn: (targetFile: File) =>
-      skill ? uploadVersion(skill, targetFile) : importSkill(targetFile),
-    onSuccess: () => {
-      toast.success(skill ? '新版本已上传' : '技能已导入');
-      onClose();
-      void refresh();
+    mutationFn: async (targetFiles: File[]): Promise<SkillBatchImportResult | null> => {
+      if (skill) {
+        await uploadVersion(skill, targetFiles[0]);
+        return null;
+      }
+      return importSkills(targetFiles);
     },
-    // 原因显示在文件框下方，重新选择文件后自动清除
+    onSuccess: (result) => {
+      if (isVersionUpload || !result) {
+        toast.success('新版本已上传');
+        onClose();
+        void refresh();
+        return;
+      }
+
+      const { items, failed } = result;
+      if (items.length > 0) {
+        void refresh();
+      }
+
+      if (failed.length === 0 && items.length > 0) {
+        toast.success(items.length === 1 ? '技能已导入' : `已成功导入 ${items.length} 个技能`);
+        onClose();
+        return;
+      }
+
+      if (items.length > 0 && failed.length > 0) {
+        toast.warning(`已导入 ${items.length} 个技能，${failed.length} 个失败`);
+      }
+      setFiles([]);
+      setBatchResult(result);
+    },
     onError: (err) => setError(err.message),
   });
 
-  const pickFile = (picked?: File | null) => {
-    if (!picked) return;
-    setFile(picked);
+  const pickFiles = (pickedList: FileList | File[] | null | undefined) => {
+    if (!pickedList || pickedList.length === 0) return;
+    const incoming = Array.from(pickedList);
+
+    if (isVersionUpload) {
+      const target = incoming[0];
+      if (!isZipFile(target)) {
+        setError('仅支持 .zip 格式的技能包');
+        return;
+      }
+      setFiles([target]);
+      setError(undefined);
+      return;
+    }
+
+    const validZips = incoming.filter(isZipFile);
+    const hasInvalid = validZips.length < incoming.length;
+    if (validZips.length === 0) {
+      setError('仅支持 .zip 格式的技能包');
+      return;
+    }
+
+    setBatchResult(undefined);
+    setFiles((prev) => {
+      const seen = new Set(prev.map(fileKey));
+      const merged = [...prev];
+      for (const file of validZips) {
+        const key = fileKey(file);
+        if (!seen.has(key)) {
+          seen.add(key);
+          merged.push(file);
+        }
+      }
+      if (merged.length > SKILL_MAX_IMPORT_FILES) {
+        setError(`单次最多导入 ${SKILL_MAX_IMPORT_FILES} 个技能包`);
+        return merged.slice(0, SKILL_MAX_IMPORT_FILES);
+      }
+      setError(hasInvalid ? '已忽略非 .zip 格式的文件' : undefined);
+      return merged;
+    });
+  };
+
+  const removeFile = (target: File) => {
+    const key = fileKey(target);
+    setFiles((prev) => prev.filter((f) => fileKey(f) !== key));
     setError(undefined);
   };
 
-  const clearFile = () => {
-    setFile(undefined);
+  const clearFiles = () => {
+    setFiles([]);
     setError(undefined);
     if (inputRef.current) inputRef.current.value = '';
   };
@@ -75,16 +155,16 @@ function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: ()
   const onDrop = (e: DragEvent<HTMLButtonElement>) => {
     e.preventDefault();
     setDragging(false);
-    pickFile(e.dataTransfer.files[0]);
+    pickFiles(e.dataTransfer.files);
   };
 
   const submit = () => {
-    if (!file) {
+    if (files.length === 0) {
       setError('请选择技能包');
       return;
     }
     if (!skill) {
-      upload.mutate(file);
+      upload.mutate(files);
       return;
     }
     void confirmDialog({
@@ -92,17 +172,21 @@ function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: ()
       description: '上传后将替换当前内容，使用该技能的 AI员工重新保存后生效。',
       confirmText: '覆盖',
       onConfirm: () => {
-        upload.mutate(file);
+        upload.mutate(files);
       },
     });
   };
+
+  const showingResultOnly = !isVersionUpload && Boolean(batchResult) && files.length === 0;
 
   return (
     <>
       <DialogHeader>
         <DialogTitle>{skill ? `上传新版本 · ${skill.name}` : '导入技能'}</DialogTitle>
         <DialogDescription className="sr-only">
-          选择包含 SKILL.md 的 ZIP 压缩包上传
+          {isVersionUpload
+            ? '选择包含 SKILL.md 的 ZIP 压缩包上传新版本'
+            : `选择 1 至 ${SKILL_MAX_IMPORT_FILES} 个包含 SKILL.md 的 ZIP 压缩包批量导入`}
         </DialogDescription>
       </DialogHeader>
 
@@ -111,8 +195,12 @@ function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: ()
           ref={inputRef}
           type="file"
           accept=".zip"
+          multiple={!isVersionUpload}
           className="sr-only"
-          onChange={(e) => pickFile(e.target.files?.[0])}
+          onChange={(e) => {
+            pickFiles(e.target.files);
+            e.target.value = '';
+          }}
         />
         <button
           type="button"
@@ -125,44 +213,123 @@ function SkillUploadBody({ skill, onClose }: { skill?: SkillSummary; onClose: ()
           onDragLeave={() => setDragging(false)}
           onDrop={onDrop}
           className={cn(
-            'flex cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-muted/40 px-4 py-8 text-center transition-colors hover:border-primary/60 hover:bg-[var(--nw-primary-subtle)]/50 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none',
+            'flex cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-muted/40 px-4 py-7 text-center transition-colors hover:border-primary/60 hover:bg-[var(--nw-primary-subtle)]/50 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none',
             dragging && 'border-primary bg-[var(--nw-primary-subtle)]',
             error && 'border-destructive',
           )}
         >
           <FileArchive className="size-9 stroke-[1.5] text-primary" aria-hidden="true" />
-          <span className="text-sm text-foreground">点击或拖入技能包（.zip，含 SKILL.md）</span>
+          <span className="text-sm text-foreground">
+            {isVersionUpload
+              ? '点击或拖入技能包（.zip，含 SKILL.md）'
+              : `点击或拖入技能包（支持多选，最多 ${SKILL_MAX_IMPORT_FILES} 个 .zip）`}
+          </span>
         </button>
 
-        {file && (
-          <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted px-3 py-2 text-sm">
-            <span className="min-w-0 truncate font-medium text-foreground">{file.name}</span>
-            <div className="flex shrink-0 items-center gap-2">
-              <span className="text-xs text-muted-foreground">{formatBytes(file.size)}</span>
-              <button
-                type="button"
-                disabled={upload.isPending}
-                onClick={clearFile}
-                aria-label="清除文件"
-                className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-              >
-                <X className="size-3.5" />
-              </button>
+        {files.length > 0 && (
+          <div className="flex flex-col gap-1.5">
+            {!isVersionUpload && (
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span className="tabular-nums">
+                  已选 {files.length} / {SKILL_MAX_IMPORT_FILES} 个
+                </span>
+                {files.length > 1 && (
+                  <button
+                    type="button"
+                    disabled={upload.isPending}
+                    onClick={clearFiles}
+                    className="cursor-pointer text-muted-foreground hover:text-foreground"
+                  >
+                    清空
+                  </button>
+                )}
+              </div>
+            )}
+            <div className="flex max-h-52 flex-col gap-1.5 overflow-y-auto">
+              {files.map((file) => (
+                <div
+                  key={fileKey(file)}
+                  data-skill-file={file.name}
+                  className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted px-3 py-2 text-sm"
+                >
+                  <span className="min-w-0 truncate font-medium text-foreground">{file.name}</span>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <span className="text-xs text-muted-foreground tabular-nums">
+                      {formatBytes(file.size)}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={upload.isPending}
+                      onClick={() => removeFile(file)}
+                      aria-label={`移除 ${file.name}`}
+                      className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                    >
+                      <X className="size-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         )}
+
+        {batchResult && <BatchImportResultPanel result={batchResult} />}
 
         {error && <p className="text-xs text-destructive">{error}</p>}
       </div>
 
       <DialogFooter>
-        <Button type="button" variant="outline" disabled={upload.isPending} onClick={onClose}>
-          取消
-        </Button>
-        <Button type="button" loading={upload.isPending} onClick={submit}>
-          {skill ? '上传' : '导入'}
-        </Button>
+        {showingResultOnly ? (
+          <Button type="button" onClick={onClose}>
+            {batchResult && batchResult.items.length > 0 ? '完成' : '关闭'}
+          </Button>
+        ) : (
+          <>
+            <Button type="button" variant="outline" disabled={upload.isPending} onClick={onClose}>
+              取消
+            </Button>
+            <Button type="button" loading={upload.isPending} onClick={submit}>
+              {isVersionUpload ? '上传' : files.length > 1 ? `导入（${files.length}）` : '导入'}
+            </Button>
+          </>
+        )}
       </DialogFooter>
     </>
+  );
+}
+
+function BatchImportResultPanel({ result }: { result: SkillBatchImportResult }) {
+  return (
+    <div className="flex flex-col gap-2" data-batch-import-result>
+      {result.items.length > 0 && (
+        <div className="flex items-start gap-2 rounded-md border border-[var(--nw-success-border)] bg-[var(--nw-success-bg)] px-3 py-2 text-xs text-[var(--nw-success)]">
+          <CheckCircle2 className="mt-0.5 size-3.5 shrink-0" />
+          <div className="min-w-0 leading-relaxed">
+            已成功导入 {result.items.length} 个技能：{result.items.map((s) => s.name).join('、')}
+          </div>
+        </div>
+      )}
+
+      {result.failed.length > 0 && (
+        <div className="flex max-h-44 flex-col gap-1.5 overflow-y-auto rounded-md border border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] px-3 py-2">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--nw-error)]">
+            <CircleAlert className="size-3.5 shrink-0" />
+            <span>{result.failed.length} 个文件导入失败</span>
+          </div>
+          <ul className="flex flex-col gap-1 text-xs">
+            {result.failed.map((item, idx) => (
+              <li
+                key={`${item.filename}-${idx}`}
+                data-import-failed-item={item.filename}
+                className="flex flex-col gap-0.5 text-foreground"
+              >
+                <span className="truncate font-medium">{item.filename}</span>
+                <span className="text-[var(--nw-error)]">{formatImportFailureDetail(item)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
   );
 }

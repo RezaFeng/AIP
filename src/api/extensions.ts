@@ -6,6 +6,23 @@ export type Visibility = components['schemas']['Visibility'];
 /** 技能列表条目（v2 不可变包仓库）。 */
 export type SkillSummary = components['schemas']['SkillOut'];
 
+/** 单次批量导入最多允许上传的技能包数量（与后端 SKILL_MAX_IMPORT_FILES 对齐）。 */
+export const SKILL_MAX_IMPORT_FILES = 10;
+
+/** 批量导入技能失败项（对应后端 SkillImportFailureOut）。 */
+export interface SkillImportFailure {
+  filename: string;
+  status: number;
+  code: string;
+  detail: string;
+}
+
+/** 批量导入技能响应（对应后端 SkillBatchImportOut）。 */
+export interface SkillBatchImportResult {
+  items: SkillSummary[];
+  failed: SkillImportFailure[];
+}
+
 /** 技能轻量更新设置（不生成新包版本）。 */
 export interface SkillSettings {
   visibility: Visibility;
@@ -37,15 +54,17 @@ export type McpSyncResult = components['schemas']['McpSyncResultOut'];
 export const skillApi = {
   list: () => request<Page<SkillSummary>>('/skills?page=1&page_size=100').then((p) => p.items),
   import: (
-    file: File,
+    files: File[],
     options: { visibility?: Visibility; enabled?: boolean; category?: string } = {},
   ) => {
     const body = new FormData();
-    body.append('file', file);
+    for (const file of files) {
+      body.append('files', file);
+    }
     if (options.visibility) body.append('visibility', options.visibility);
     if (options.enabled !== undefined) body.append('enabled', String(options.enabled));
     if (options.category) body.append('category', options.category);
-    return request<SkillSummary>('/skills', { method: 'POST', body });
+    return request<SkillBatchImportResult>('/skills', { method: 'POST', body });
   },
   uploadVersion: (id: number, file: File) => {
     const body = new FormData();
