@@ -520,6 +520,7 @@ async def _spawn_child_run(
     source_run: AgentRun | None = None,
     adhoc_prompt: str | None = None,
     adhoc_caps: list[str] | None = None,
+    thinking_mode_override: str | None = None,
 ) -> AgentRun:
     is_deleg = trigger_source == RunTriggerSource.DELEGATION.value
     space_target: SpaceDelegationTarget | None = None
@@ -549,7 +550,7 @@ async def _spawn_child_run(
             agent_config_version=specialist.version,
             agent_temperature=specialist.temperature,
             agent_max_output_tokens=specialist.max_output_tokens,
-            agent_thinking_mode=specialist.thinking_mode,
+            agent_thinking_mode=(thinking_mode_override or specialist.thinking_mode),
             model_timeout_seconds=specialist.model_timeout_seconds,
             tool_timeout_seconds=specialist.tool_timeout_seconds,
             require_mcp_approval=parent.require_mcp_approval if require_mcp_approval is None else require_mcp_approval,
@@ -569,7 +570,7 @@ async def _spawn_child_run(
             agent_id=None,
             agent_temperature=src.agent_temperature,
             agent_max_output_tokens=src.agent_max_output_tokens,
-            agent_thinking_mode=src.agent_thinking_mode,
+            agent_thinking_mode=(thinking_mode_override or src.agent_thinking_mode),
             model_timeout_seconds=src.model_timeout_seconds,
             tool_timeout_seconds=src.tool_timeout_seconds,
             require_mcp_approval=src.require_mcp_approval if require_mcp_approval is None else require_mcp_approval,
@@ -1384,11 +1385,12 @@ async def create_user_subagent_run(
         raise CustomException(404, error_code="NOT_FOUND", detail="关联主运行不存在")
 
     sp = (await _load_valid_specialist(db, latest.agent_id, owner_id, as_http=True))[0] if latest.agent_id is not None else None
+    effective_thinking = body.thinking_mode.value if body.thinking_mode is not None else (sp.thinking_mode if sp else latest.agent_thinking_mode)
     target_model = await _require_eligible_model(
         db,
         sp.default_model_id if sp else latest.model_id,
         max_output_tokens=sp.max_output_tokens if sp else latest.agent_max_output_tokens,
-        thinking_mode=sp.thinking_mode if sp else latest.agent_thinking_mode,
+        thinking_mode=effective_thinking,
         err_prefix="该专职智能体默认模型不可用" if sp else "子代理模型当前不可用",
         as_http=True,
     )
@@ -1419,6 +1421,7 @@ async def create_user_subagent_run(
             artifacts=loaded_arts,
             context_ids=context_ids,
             require_mcp_approval=body.require_mcp_approval,
+            thinking_mode_override=(body.thinking_mode.value if body.thinking_mode is not None else None),
             mcp_settings=mcp_settings,
             run_settings=run_settings,
         )

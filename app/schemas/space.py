@@ -5,6 +5,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
+from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import InterruptKind, RunState
 from app.core.enums.space import (
     SpaceAgentAccessTier,
@@ -274,6 +275,11 @@ class SpaceMessageCreateIn(BaseModel):
     context_artifact_ids: list[str] = Field(default_factory=list, max_length=10, description="需注入模型上下文的文件产物 ID 子集", examples=[[]])
     skill_ids: list[int] = Field(default_factory=list, max_length=8, description="本轮临时附加的 Skill ID 列表", examples=[[]])
     require_mcp_approval: bool = Field(default=False, description="本轮是否强制所有 MCP 调用均走审批", examples=[False])
+    thinking_mode: ModelThinkingMode | None = Field(
+        default=None,
+        description="本轮思考模式与强度覆盖；省略时跟随智能体默认配置（默认 auto）",
+        examples=["auto", "disabled", "low", "medium", "high", None],
+    )
 
     @field_validator("mention_agent_ids", "mention_user_ids", "skill_ids")
     @classmethod

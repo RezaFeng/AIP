@@ -20,7 +20,7 @@ from pydantic_ai.messages import (
 )
 
 from app.core.custom_exception import CustomException
-from app.core.enums.model import ModelKind, ModelThinkingMode
+from app.core.enums.model import ModelKind, ModelThinkingMode, ProviderKind
 from app.core.enums.run import RunModelFailureReason
 
 _FORBIDDEN_HEADER_NAMES = frozenset({"host", "content-length", "transfer-encoding"})
@@ -125,21 +125,90 @@ def resolve_dialect(overrides: Mapping[str, Any] | None = None) -> DialectProfil
     return replace(DialectProfile(), **patch) if patch else DialectProfile()
 
 
-def build_thinking_payload(dialect: DialectProfile, thinking_mode: str | None) -> dict[str, Any]:
-    """根据方言与思考偏好生成注入请求体的思考控制参数（auto 模式不注入非标厂商字段）。"""
+def infer_thinking_param_style(
+    dialect: DialectProfile,
+    *,
+    provider_kind: str = ProviderKind.OPENAI_CHAT,
+    external_id: str = "",
+    has_reasoning: bool = False,
+) -> str:
+    """结合显式方言配置、协议类型与模型族自动推断生效的思考控制参数风格。"""
+    if dialect.thinking_param_style not in {"auto", ""}:
+        return dialect.thinking_param_style
+    if not has_reasoning:
+        return "none"
+    if provider_kind == ProviderKind.OPENAI_RESPONSES:
+        return "reasoning_effort"
+    ext = (external_id or "").strip().lower()
+    leaf = ext.rsplit("/", 1)[-1]
+    if leaf.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")):
+        return "reasoning_effort"
+    if "deepseek" in ext:
+        return "deepseek"
+    if "doubao" in ext or "seed" in ext:
+        return "thinking_object"
+    return "chat_template_kwargs"
+
+
+def supports_reasoning_effort(
+    dialect: DialectProfile,
+    *,
+    provider_kind: str = ProviderKind.OPENAI_CHAT,
+    external_id: str = "",
+    has_reasoning: bool = False,
+) -> bool:
+    """判断推理模型是否支持 low / medium / high 三档思考强度调节。"""
+    return (
+        infer_thinking_param_style(
+            dialect,
+            provider_kind=provider_kind,
+            external_id=external_id,
+            has_reasoning=has_reasoning,
+        )
+        in {"reasoning_effort", "deepseek"}
+    )
+
+
+def build_thinking_payload(
+    dialect: DialectProfile,
+    thinking_mode: str | None,
+    *,
+    provider_kind: str | None = None,
+    external_id: str | None = None,
+    has_reasoning: bool | None = None,
+) -> dict[str, Any]:
+    """根据方言与思考偏好生成注入请求体的思考控制参数（auto 模式与非推理模型不注入字段）。"""
     mode = ModelThinkingMode(thinking_mode or ModelThinkingMode.AUTO)
-    style = dialect.thinking_param_style
-    if mode == ModelThinkingMode.AUTO or style in {"auto", "none"}:
+    if mode == ModelThinkingMode.AUTO:
         return {}
-    enabled = mode == ModelThinkingMode.ENABLED
+    style = dialect.thinking_param_style
+    if style in {"auto", ""}:
+        if has_reasoning is not True:
+            return {}
+        style = infer_thinking_param_style(
+            dialect,
+            provider_kind=provider_kind or ProviderKind.OPENAI_CHAT,
+            external_id=external_id or "",
+            has_reasoning=True,
+        )
+    if style in {"auto", "none"}:
+        return {}
+    enabled = mode != ModelThinkingMode.DISABLED
+    effort = mode.value if mode in {ModelThinkingMode.LOW, ModelThinkingMode.MEDIUM, ModelThinkingMode.HIGH} else ("medium" if enabled else "none")
     if style == "chat_template_kwargs":
         return {"chat_template_kwargs": {"enable_thinking": enabled}}
     if style == "enable_thinking":
         return {"enable_thinking": enabled}
     if style == "thinking_object":
         return {"thinking": {"type": "enabled" if enabled else "disabled"}}
+    if style == "deepseek":
+        if not enabled:
+            return {"thinking": {"type": "disabled"}}
+        if mode in {ModelThinkingMode.LOW, ModelThinkingMode.MEDIUM, ModelThinkingMode.HIGH}:
+            return {"thinking": {"type": "enabled"}, "reasoning_effort": mode.value}
+        return {"thinking": {"type": "enabled"}}
     if style == "reasoning_effort":
-        return {"reasoning_effort": "medium" if enabled else "none"}
+        return {"reasoning_effort": effort}
     return {}
 
 

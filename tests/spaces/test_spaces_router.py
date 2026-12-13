@@ -199,3 +199,135 @@ async def test_ambient_router_config_structured_dispatch_and_debounce(tmp_path: 
             )
         assert runs_skipped == []
         assert dispatched_calls == []
+
+
+@pytest.mark.anyio
+async def test_router_uses_disabled_thinking_mode_and_per_turn_thinking_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """验证路由器真实路径以 ModelThinkingMode.DISABLED 调用，且群聊/个人会话支持单轮 thinking_mode 覆盖而默认保持 auto。"""
+    from pydantic_ai.models.test import TestModel
+    from sqlalchemy import select
+
+    from app.core.enums.model import ModelThinkingMode
+    from app.models.run import AgentRun
+
+    async with v2_test_env(
+        tmp_path,
+        db_name="spaces-router-thinking.db",
+        users=_USERS,
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        client = env.client
+        alice_h = env.auth("alice")
+
+        spec_id = (
+            await client.post(
+                "/api/v2/agents",
+                headers=alice_h,
+                json={"name": "产品经理", "system_prompt": "擅长产品设计", "default_model_id": 1, "visibility": "public"},
+            )
+        ).json()["id"]
+
+        created = await client.post(
+            "/api/v2/spaces",
+            headers=alice_h,
+            json={
+                "title": "思考模式验证群",
+                "default_model_id": 1,
+                "auto_respond_mode": "smart_assist",
+                "router_model_id": 1,
+                "member_user_ids": [2],
+                "agents": [{"agent_id": spec_id}],
+            },
+        )
+        assert created.status_code == 201, created.text
+        space_id = created.json()["id"]
+
+        monkeypatch.setattr(space_router, "schedule_ambient_space_routing", lambda *a, **kw: None)
+
+        # 1) 验证 evaluate_ambient_space_routing 不传 decision_override 时，真实经过 build_chat_model 且使用 ModelThinkingMode.DISABLED
+        captured_thinking_modes: list[object] = []
+
+        def _fake_build_chat_model(*args, **kwargs):
+            captured_thinking_modes.append(kwargs.get("thinking_mode"))
+            return TestModel(
+                custom_output_args={
+                    "should_respond": True,
+                    "confidence": 0.88,
+                    "reason": "命中产品设计需求",
+                    "targets": [
+                        {
+                            "kind": "specialist",
+                            "agent_id": spec_id,
+                            "session_action": "new",
+                            "session_id": None,
+                            "topic_title": "产品设计咨询",
+                        }
+                    ],
+                }
+            )
+
+        monkeypatch.setattr(space_router, "build_chat_model", _fake_build_chat_model)
+
+        msg_unmentioned = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "谁会设计产品的？"},
+        )
+        assert msg_unmentioned.status_code == 201, msg_unmentioned.text
+        unmentioned_seq = msg_unmentioned.json()["message"]["seq"]
+
+        dispatched: list[int | None] = []
+
+        async def _capture_dispatch(db, space, trigger_msg, targets):
+            dispatched.extend(t.agent_id for t in targets)
+            return []
+
+        async with env.sessions() as db:
+            await evaluate_ambient_space_routing(
+                db,
+                space_id,
+                trigger_seq=unmentioned_seq,
+                dispatch_fn=_capture_dispatch,
+            )
+        assert captured_thinking_modes == [ModelThinkingMode.DISABLED]
+        assert dispatched == [spec_id]
+
+        # 2) 群聊显式 @：省略 thinking_mode 保持 auto；显式传 high 时覆盖该次 Run
+        msg_default = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "@群助手 你会啥", "mention_space_assistant": True},
+        )
+        assert msg_default.status_code == 201, msg_default.text
+        run_default_id = msg_default.json()["runs"][0]["run_id"]
+
+        msg_high = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "@产品经理 详细评估竞品", "mention_agent_ids": [spec_id], "thinking_mode": "high"},
+        )
+        assert msg_high.status_code == 201, msg_high.text
+        run_high_id = msg_high.json()["runs"][0]["run_id"]
+
+        # 3) 个人对话提交：支持单轮 thinking_mode 覆盖，省略时默认跟随 Agent（auto）
+        sess_resp = await client.post("/api/v2/sessions", headers=alice_h, json={"title": "单聊思考测试"})
+        assert sess_resp.status_code == 201, sess_resp.text
+        sess_id = sess_resp.json()["id"]
+
+        run_low_resp = await client.post(
+            f"/api/v2/sessions/{sess_id}/runs",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "简要总结", "thinking_mode": "low"},
+        )
+        assert run_low_resp.status_code == 201, run_low_resp.text
+        run_low_id = run_low_resp.json()["id"]
+
+        async with env.sessions() as db:
+            runs = {
+                r.id: r.agent_thinking_mode
+                for r in (await db.scalars(select(AgentRun).where(AgentRun.id.in_([run_default_id, run_high_id, run_low_id])))).all()
+            }
+        assert runs[run_default_id] == ModelThinkingMode.AUTO.value
+        assert runs[run_high_id] == ModelThinkingMode.HIGH.value
+        assert runs[run_low_id] == ModelThinkingMode.LOW.value

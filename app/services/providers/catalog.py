@@ -50,7 +50,7 @@ from app.services.providers.availability import (
     record_model_availability,
 )
 from app.services.providers.client_pool import get_provider_client_pool
-from app.services.providers.dialects import infer_model_kind, validate_base_url, validate_headers
+from app.services.providers.dialects import infer_model_kind, resolve_dialect, supports_reasoning_effort, validate_base_url, validate_headers
 from app.services.providers.gateway import build_model_target
 from app.services.providers.probe import probe_model, probe_provider
 
@@ -542,6 +542,12 @@ async def _serialize_models_batch(
             max_output_tokens=model.max_output_tokens,
             embedding_dimensions=model.embedding_dimensions,
             dialect_config=dict(model.dialect_config or {}),
+            supports_reasoning_effort=supports_reasoning_effort(
+                resolve_dialect(model.dialect_config),
+                provider_kind=(prov.kind if prov is not None else ProviderKind.OPENAI_CHAT),
+                external_id=model.external_id,
+                has_reasoning=(ModelCapability.REASONING in eff),
+            ),
             default_slots=slots_map.get(model.id, []),
             selectable=elig[0] if elig is not None else None,
             reason=elig[1] if elig is not None else None,

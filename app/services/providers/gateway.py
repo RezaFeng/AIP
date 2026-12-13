@@ -36,10 +36,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums.model import ModelKind, ModelThinkingMode, ProviderKind
+from app.core.enums.model import ModelCapability, ModelKind, ModelThinkingMode, ProviderKind
 from app.core.lifespan import register_shutdown_hook
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.services.providers.auth import ProviderHttpxAuth, RequestContext as RequestContext
+from app.services.providers.availability import effective_capabilities
 from app.services.providers.client_pool import TransportProfile, close_all_provider_clients, get_provider_client_pool
 from app.services.providers.dialects import (
     DialectProfile, ModelCircuitOpenError, ProviderConnectionError, ProviderContextOverflowError,
@@ -80,6 +81,7 @@ class ModelTarget:
     max_output_tokens: int | None = None
     embedding_dimensions: int | None = None
     dialect: DialectProfile = field(default_factory=DialectProfile)
+    has_reasoning: bool | None = None
 
     def transport_profile(self) -> TransportProfile:
         return TransportProfile(
@@ -136,6 +138,7 @@ def build_model_target(model: ModelCatalog, provider: ProviderConnection) -> Mod
         max_output_tokens=getattr(model, "max_output_tokens", None),
         embedding_dimensions=getattr(model, "embedding_dimensions", None),
         dialect=resolve_dialect(getattr(model, "dialect_config", None)),
+        has_reasoning=(ModelCapability.REASONING.value in effective_capabilities(model)),
     )
 
 
@@ -720,10 +723,18 @@ class GatewayModel(Model):
             settings["extra_headers"] = extra_headers
 
         extra_body: dict[str, Any] = {}
-        thinking_patch = build_thinking_payload(target.dialect, self._thinking_mode)
+        thinking_patch = dict(
+            build_thinking_payload(
+                target.dialect,
+                self._thinking_mode,
+                provider_kind=target.provider_kind,
+                external_id=target.external_id,
+                has_reasoning=target.has_reasoning,
+            )
+        )
         if "reasoning_effort" in thinking_patch:
-            settings.setdefault("openai_reasoning_effort", thinking_patch["reasoning_effort"])
-        elif thinking_patch:
+            settings.setdefault("openai_reasoning_effort", thinking_patch.pop("reasoning_effort"))
+        if thinking_patch:
             extra_body.update(thinking_patch)
         extra_body.update(self._extra_body)
         if isinstance(settings.get("extra_body"), Mapping):

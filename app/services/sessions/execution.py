@@ -72,6 +72,7 @@ async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body:
         or message is None
         or message.content != body.input_text
         or run.require_mcp_approval != body.require_mcp_approval
+        or (body.thinking_mode is not None and run.agent_thinking_mode != body.thinking_mode.value)
         or [int(item) for item in (run.mentioned_agent_ids or ())] != body.mentioned_agent_ids
         or saved_artifacts != body.artifact_ids
         or saved_context != set(body.context_artifact_ids)
@@ -241,7 +242,7 @@ async def create_session_run(
         agent_system_prompt=frozen_prompt,
         agent_temperature=agent.temperature,
         agent_max_output_tokens=agent.max_output_tokens,
-        agent_thinking_mode=agent.thinking_mode,
+        agent_thinking_mode=(body.thinking_mode.value if body.thinking_mode is not None else agent.thinking_mode),
         agent_builtin_capabilities=list(agent.builtin_capabilities or []),
         mentioned_agent_ids=list(body.mentioned_agent_ids),
         model_timeout_seconds=agent.model_timeout_seconds,

@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints,
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactVisibility
 from app.core.enums.common import MessageRole
+from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import InterruptKind, RunExecutionMode, RunState, RunTriggerSource
 from app.core.enums.tool import SessionApprovalMode
 from app.core.http import UtcDatetime
@@ -98,8 +99,18 @@ class SessionRunSubmitIn(BaseModel):
     require_mcp_approval: bool = Field(default=False, strict=True, description="本轮要求所有 MCP 工具审批", examples=[False])
     artifact_ids: list[ArtifactId] = Field(default_factory=list, max_length=5, description="本轮引用的已上传私有文件 ID", examples=[[]])
     context_artifact_ids: list[ArtifactId] = Field(default_factory=list, max_length=5, description="进入本轮模型上下文的附件 ID", examples=[[]])
+    thinking_mode: ModelThinkingMode | None = Field(
+        default=None,
+        description="本轮思考模式与强度覆盖；省略时跟随智能体默认配置（默认 auto）",
+        examples=["auto", "disabled", "low", "medium", "high", None],
+    )
     skill_ids: list[PositiveId] = Field(default_factory=list, max_length=32, description="本轮临时挂载的 Skill ID 列表", examples=[[]])
     mentioned_agent_ids: list[PositiveId] = Field(default_factory=list, max_length=8, description="本轮显式 @ 指定的专职智能体 ID 列表", examples=[[]])
+    thinking_mode: ModelThinkingMode | None = Field(
+        default=None,
+        description="本轮思考模式与强度覆盖；省略时跟随智能体默认配置（默认 auto）",
+        examples=["auto", "disabled", "low", "medium", "high", None],
+    )
 
     @model_validator(mode="after")
     def _validate_attachments_and_dedupe(self) -> "SessionRunSubmitIn":
@@ -129,6 +140,11 @@ class SubagentRunSubmitIn(BaseModel):
     require_mcp_approval: bool = Field(default=False, strict=True, description="本轮是否要求所有 MCP 调用均审批", examples=[False])
     artifact_ids: list[ArtifactId] = Field(default_factory=list, max_length=5, description="本轮引用的已上传私有文件 ID", examples=[[]])
     context_artifact_ids: list[ArtifactId] = Field(default_factory=list, max_length=5, description="进入本轮模型上下文的附件 ID", examples=[[]])
+    thinking_mode: ModelThinkingMode | None = Field(
+        default=None,
+        description="本轮思考模式与强度覆盖；省略时跟随智能体默认配置（默认 auto）",
+        examples=["auto", "disabled", "low", "medium", "high", None],
+    )
 
     @model_validator(mode="after")
     def _validate_attachments(self) -> "SubagentRunSubmitIn":

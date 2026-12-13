@@ -40,11 +40,14 @@ class ModelDefaultSlot(StrEnum):
 
 
 class ModelThinkingMode(StrEnum):
-    """单次模型调用的思考偏好，默认遵循上游或方言预设。"""
+    """单次模型调用的思考偏好与推理强度档位，默认 auto 遵循上游或方言预设。"""
 
     AUTO = "auto"
     ENABLED = "enabled"
     DISABLED = "disabled"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
 
 
 class UpstreamRetryOperation(StrEnum):

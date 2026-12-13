@@ -689,3 +689,51 @@ def test_embed_texts_uses_native_openai_embedding_model_and_records_breaker(monk
         await mock_client.aclose()
 
     asyncio.run(scenario())
+
+
+def test_auto_inferred_thinking_payload_and_effort_support() -> None:
+    """验证默认 auto 方言在推理模型下按协议/模型族自动推断关闭与强度参数，且非推理模型与 auto 档位不注入字段。"""
+    from app.services.providers.dialects import infer_thinking_param_style, supports_reasoning_effort
+
+    auto_profile = resolve_dialect()
+
+    # 1) DeepSeek openai_chat 推理模型：支持 disabled 与 low/medium/high，auto 不注入
+    assert infer_thinking_param_style(auto_profile, provider_kind=ProviderKind.OPENAI_CHAT, external_id="deepseek-flash", has_reasoning=True) == "deepseek"
+    assert supports_reasoning_effort(auto_profile, provider_kind=ProviderKind.OPENAI_CHAT, external_id="deepseek-flash", has_reasoning=True) is True
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.AUTO, provider_kind=ProviderKind.OPENAI_CHAT, external_id="deepseek-flash", has_reasoning=True) == {}
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, provider_kind=ProviderKind.OPENAI_CHAT, external_id="deepseek-flash", has_reasoning=True) == {
+        "thinking": {"type": "disabled"}
+    }
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.LOW, provider_kind=ProviderKind.OPENAI_CHAT, external_id="deepseek-flash", has_reasoning=True) == {
+        "thinking": {"type": "enabled"},
+        "reasoning_effort": "low",
+    }
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.HIGH, provider_kind=ProviderKind.OPENAI_CHAT, external_id="deepseek-flash", has_reasoning=True) == {
+        "thinking": {"type": "enabled"},
+        "reasoning_effort": "high",
+    }
+
+    # 2) Qwen3 / vLLM openai_chat 推理模型：自动走 chat_template_kwargs 二值开关
+    assert infer_thinking_param_style(auto_profile, provider_kind=ProviderKind.OPENAI_CHAT, external_id="Qwen3_5", has_reasoning=True) == "chat_template_kwargs"
+    assert supports_reasoning_effort(auto_profile, provider_kind=ProviderKind.OPENAI_CHAT, external_id="Qwen3_5", has_reasoning=True) is False
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, provider_kind=ProviderKind.OPENAI_CHAT, external_id="Qwen3_5", has_reasoning=True) == {
+        "chat_template_kwargs": {"enable_thinking": False}
+    }
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.HIGH, provider_kind=ProviderKind.OPENAI_CHAT, external_id="Qwen3_5", has_reasoning=True) == {
+        "chat_template_kwargs": {"enable_thinking": True}
+    }
+
+    # 3) OpenAI Responses 推理模型：原生 reasoning_effort
+    assert infer_thinking_param_style(auto_profile, provider_kind=ProviderKind.OPENAI_RESPONSES, external_id="workbuddy-ai/deepseek-v4.1-flash", has_reasoning=True) == "reasoning_effort"
+    assert supports_reasoning_effort(auto_profile, provider_kind=ProviderKind.OPENAI_RESPONSES, external_id="workbuddy-ai/deepseek-v4.1-flash", has_reasoning=True) is True
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, provider_kind=ProviderKind.OPENAI_RESPONSES, external_id="workbuddy-ai/deepseek-v4.1-flash", has_reasoning=True) == {
+        "reasoning_effort": "none"
+    }
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.MEDIUM, provider_kind=ProviderKind.OPENAI_RESPONSES, external_id="workbuddy-ai/deepseek-v4.1-flash", has_reasoning=True) == {
+        "reasoning_effort": "medium"
+    }
+
+    # 4) 非推理模型：无论传什么思考档位都绝不注入思考字段
+    assert supports_reasoning_effort(auto_profile, provider_kind=ProviderKind.OPENAI_CHAT, external_id="gpt-4o", has_reasoning=False) is False
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.DISABLED, provider_kind=ProviderKind.OPENAI_CHAT, external_id="deepseek-flash", has_reasoning=False) == {}
+    assert build_thinking_payload(auto_profile, ModelThinkingMode.HIGH, provider_kind=ProviderKind.OPENAI_RESPONSES, external_id="gpt-5", has_reasoning=False) == {}

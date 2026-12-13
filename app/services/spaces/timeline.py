@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from fastapi import Request
 from fastapi.responses import StreamingResponse
+from loguru import logger
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -510,6 +511,7 @@ async def launch_space_task_run(
     context_artifact_ids: set[str] | None = None,
     extra_skill_ids: Sequence[int] = (),
     require_mcp_approval: bool = False,
+    thinking_mode_override: ModelThinkingMode | str | None = None,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
@@ -527,7 +529,11 @@ async def launch_space_task_run(
             display_name=SPACE_ASSISTANT_NAME,
             agent_system_prompt=SPACE_ASSISTANT_SYSTEM_PROMPT,
             agent_max_output_tokens=None,
-            agent_thinking_mode=ModelThinkingMode.AUTO,
+            agent_thinking_mode=(
+                ModelThinkingMode(thinking_mode_override).value
+                if thinking_mode_override is not None
+                else ModelThinkingMode.AUTO
+            ),
             agent_builtin_capabilities=list(SPACE_ASSISTANT_BUILTIN_CAPABILITIES),
             workspace_mode="isolated",
             request_key=request_key,
@@ -595,7 +601,11 @@ async def launch_space_task_run(
             agent_system_prompt=frozen_prompt,
             agent_temperature=ag.temperature,
             agent_max_output_tokens=ag.max_output_tokens,
-            agent_thinking_mode=ag.thinking_mode,
+            agent_thinking_mode=(
+                ModelThinkingMode(thinking_mode_override).value
+                if thinking_mode_override is not None
+                else ag.thinking_mode
+            ),
             agent_builtin_capabilities=list(ag.builtin_capabilities or ()),
             workspace_mode=("readonly" if sa.workspace_mode == "readonly" else "isolated"),
             request_key=request_key,
@@ -682,7 +692,14 @@ async def dispatch_ambient_space_targets(
                 allow_thread_queue=(item.session_action == "continue"),
                 trigger_message_seq=int(trigger_msg.seq),
             )
-        except CustomException:
+        except CustomException as exc:
+            logger.warning(
+                "协作空间智能感知派发跳过 space_id={} seq={} agent_id={}: {}",
+                space.id,
+                trigger_msg.seq,
+                target_aid,
+                exc.detail,
+            )
             continue
         spawned.append(run)
         if first_session_id is None:
@@ -982,6 +999,7 @@ async def post_space_message(
             context_artifact_ids=target.context_artifact_ids,
             extra_skill_ids=body.skill_ids,
             require_mcp_approval=body.require_mcp_approval,
+            thinking_mode_override=body.thinking_mode,
             mcp_settings=mcp_settings,
             run_settings=run_settings,
         )

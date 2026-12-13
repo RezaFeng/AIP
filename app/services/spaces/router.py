@@ -270,8 +270,8 @@ async def route_space_target_session(
                 router_model,
                 router_provider,
                 temperature=0.0,
-                max_output_tokens=256,
-                thinking_mode=ModelThinkingMode.OFF,
+                max_output_tokens=1024,
+                thinking_mode=ModelThinkingMode.DISABLED,
                 redis_enabled=redis_enabled,
             )
             candidates_text = "\n".join(f"- session_id={s.id} | title={s.title} | updated_at={s.updated_at.isoformat()}" for s in idle_sessions[:8])
@@ -453,8 +453,8 @@ async def evaluate_ambient_space_routing(
                 router_model,
                 router_provider,
                 temperature=0.0,
-                max_output_tokens=384,
-                thinking_mode=ModelThinkingMode.OFF,
+                max_output_tokens=1024,
+                thinking_mode=ModelThinkingMode.DISABLED,
                 redis_enabled=redis_enabled,
             )
             agent = Agent(model=gateway_model, output_type=AmbientRouteOut, instructions=instructions)

@@ -214,6 +214,11 @@ class ModelOut(BaseModel):
     max_output_tokens: int | None = Field(default=None, description="模型物理最大输出 Token 数", examples=[16384])
     embedding_dimensions: int | None = Field(default=None, description="向量模型输出维度", examples=[1024])
     dialect_config: dict[str, Any] = Field(default_factory=dict, description="协议参数与方言覆盖配置", examples=[{}])
+    supports_reasoning_effort: bool = Field(
+        default=False,
+        description="推理模型是否支持 low/medium/high 三档思考强度调节",
+        examples=[True, False],
+    )
     default_slots: list[ModelDefaultSlot] = Field(default_factory=list, description="该模型当前绑定的平台默认槽位列表", examples=[["chat_default"]])
     selectable: bool | None = Field(default=None, description="当以 usable 视图查询时表示当前上下文是否可选", examples=[True, None])
     reason: SessionModelReason | None = Field(default=None, description="不可选原因码", examples=[None])
