@@ -69,36 +69,9 @@ const availabilityFailures: Record<string, string> = {
 export const availabilityFailureLabel = (failure: string) =>
   `${availabilityFailures[failure] ?? '模型暂不可用'}，修复后重新测试即可恢复`;
 
-export type ModelType = 'text' | 'reasoning' | 'multimodal' | 'embedding' | 'rerank';
-
-export const modelTypeLabels: Record<ModelType, string> = {
-  text: '文本生成',
-  reasoning: '深度推理',
-  multimodal: '多模态',
-  embedding: '向量',
-  rerank: '重排',
-};
-
 export const effectiveCapabilitiesOf = (
   model: Pick<Model, 'effective_capabilities' | 'verified_capabilities'>,
 ): Capability[] => model.effective_capabilities ?? model.verified_capabilities ?? [];
-
-/** 列表中的“模型类型”由模态与生效能力推导。 */
-export function modelType(
-  model: Pick<Model, 'model_kind' | 'effective_capabilities' | 'verified_capabilities'>,
-): ModelType {
-  if (model.model_kind === 'rerank') return 'rerank';
-  if (model.model_kind === 'embedding') return 'embedding';
-  const caps = effectiveCapabilitiesOf(model);
-  if (caps.includes('embedding')) return 'embedding';
-  if (caps.includes('rerank')) return 'rerank';
-  if (caps.includes('reasoning')) return 'reasoning';
-  if (caps.includes('vision')) return 'multimodal';
-  return 'text';
-}
-
-export const unverifiedCapabilities = (model: Model) =>
-  effectiveCapabilitiesOf(model).filter((c) => !model.verified_capabilities.includes(c));
 
 /** 上下文长度：128000 → “128K”，未设置时为“—”。 */
 export const formatContextLength = (value: number | null | undefined) =>

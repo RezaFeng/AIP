@@ -1,7 +1,13 @@
 import { CircleAlert, Ellipsis } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
-import { modelApi, type Model, type ModelDefaultSlot, type Provider } from '@/api/models';
+import {
+  modelApi,
+  type Capability,
+  type Model,
+  type ModelDefaultSlot,
+  type Provider,
+} from '@/api/models';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { InfoPanel } from '@/components/InfoPanel';
 import { PageFilters } from '@/components/PageShell';
@@ -30,12 +36,11 @@ import {
   availabilityFailureLabel,
   availabilityLabel,
   capabilityLabels,
+  capabilityOrder,
   defaultSlotLabels,
+  effectiveCapabilitiesOf,
   formatContextLength,
-  modelType,
-  modelTypeLabels,
-  unverifiedCapabilities,
-  type ModelType,
+  modelKindLabels,
 } from './labels';
 import { useModelAdminCache } from './queries';
 import { describeError, testModel } from './testing';
@@ -51,7 +56,7 @@ interface Filters {
   keyword: string;
   providerId?: number;
   status?: 0 | 1;
-  type?: ModelType;
+  capability?: Capability;
 }
 
 const ALL = '__all__';
@@ -66,7 +71,7 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
       matchesKeyword(filters.keyword, m.display_name, m.external_id) &&
       (filters.providerId === undefined || m.provider_id === filters.providerId) &&
       (filters.status === undefined || m.status === filters.status) &&
-      (filters.type === undefined || modelType(m) === filters.type),
+      (filters.capability === undefined || effectiveCapabilitiesOf(m).includes(filters.capability)),
   );
 
   const { run } = useAction(cache.refreshModels);
@@ -137,34 +142,9 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
     },
     { key: 'provider', title: '供应商', render: (_, m) => providerName(m.provider_id) },
     {
-      key: 'type',
-      title: '模型类型',
-      render: (_, m) => {
-        const pending = unverifiedCapabilities(m);
-        return (
-          <span className="inline-flex items-center gap-1.5">
-            {modelTypeLabels[modelType(m)]}
-            {pending.length > 0 && (
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <span
-                      tabIndex={0}
-                      className="inline-flex cursor-help items-center text-[var(--nw-warning)]"
-                      aria-label={`待验证：${pending.map((c) => capabilityLabels[c]).join('、')}`}
-                    />
-                  }
-                >
-                  <CircleAlert className="size-3.5" />
-                </TooltipTrigger>
-                <TooltipContent>
-                  待验证：{pending.map((c) => capabilityLabels[c]).join('、')}
-                </TooltipContent>
-              </Tooltip>
-            )}
-          </span>
-        );
-      },
+      key: 'capabilities',
+      title: '模型能力',
+      render: (_, m) => <ModelCapabilityTags model={m} />,
     },
     { key: 'context', title: '上下文', render: (_, m) => formatContextLength(m.context_window) },
     {
@@ -344,26 +324,26 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
           </SelectContent>
         </Select>
         <Select
-          value={filters.type ?? ALL}
+          value={filters.capability ?? ALL}
           items={[
-            { value: ALL, label: '全部模型类型' },
-            ...Object.entries(modelTypeLabels).map(([value, label]) => ({ value, label })),
+            { value: ALL, label: '全部能力' },
+            ...capabilityOrder.map((value) => ({ value, label: capabilityLabels[value] })),
           ]}
           onValueChange={(value) =>
             setFilters((prev) => ({
               ...prev,
-              type: value === ALL || !value ? undefined : (value as ModelType),
+              capability: value === ALL || !value ? undefined : (value as Capability),
             }))
           }
         >
-          <SelectTrigger className="w-full sm:w-[150px]" aria-label="按模型类型筛选">
-            <SelectValue placeholder="全部模型类型" />
+          <SelectTrigger className="w-full sm:w-[150px]" aria-label="按能力筛选">
+            <SelectValue placeholder="全部能力" />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value={ALL}>全部模型类型</SelectItem>
-            {Object.entries(modelTypeLabels).map(([value, label]) => (
+            <SelectItem value={ALL}>全部能力</SelectItem>
+            {capabilityOrder.map((value) => (
               <SelectItem key={value} value={value}>
-                {label}
+                {capabilityLabels[value]}
               </SelectItem>
             ))}
           </SelectContent>
@@ -381,6 +361,66 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
         emptyText="没有符合条件的模型"
         summary={`共 ${models.length} 个模型 · ${enabled} 个已启用`}
       />
+    </div>
+  );
+}
+
+function ModelCapabilityTags({ model }: { model: Model }) {
+  const capsSet = new Set(effectiveCapabilitiesOf(model));
+  const capabilities = capabilityOrder.filter((c) => capsSet.has(c));
+  const verifiedSet = new Set(model.verified_capabilities);
+
+  if (capabilities.length === 0) {
+    return (
+      <Badge
+        variant="outline"
+        className="border-border bg-secondary font-normal text-muted-foreground"
+      >
+        {modelKindLabels[model.model_kind]}
+      </Badge>
+    );
+  }
+
+  return (
+    <div
+      data-model-capabilities={model.id}
+      className="flex max-w-[260px] flex-wrap items-center gap-1.5"
+    >
+      {capabilities.map((cap) => {
+        const verified = verifiedSet.has(cap);
+        if (verified) {
+          return (
+            <Badge
+              key={cap}
+              variant="outline"
+              data-capability={cap}
+              data-verified="true"
+              className="border-border bg-secondary font-normal text-foreground"
+            >
+              {capabilityLabels[cap]}
+            </Badge>
+          );
+        }
+        return (
+          <Tooltip key={cap}>
+            <TooltipTrigger
+              render={
+                <Badge
+                  variant="outline"
+                  tabIndex={0}
+                  data-capability={cap}
+                  data-verified="false"
+                  className="cursor-help border-dashed border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] font-normal text-[var(--nw-warning-strong)]"
+                />
+              }
+            >
+              <CircleAlert className="size-3 shrink-0" />
+              {capabilityLabels[cap]}
+            </TooltipTrigger>
+            <TooltipContent>待验证：手动启用，可通过一键测试核验</TooltipContent>
+          </Tooltip>
+        );
+      })}
     </div>
   );
 }
