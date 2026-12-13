@@ -7,7 +7,7 @@ import {
   RefreshCw,
   RotateCcw,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type UIEvent } from 'react';
 import { toast } from 'sonner';
 import { terminalStates } from '@/api/chat';
 import { spaceApi, type SpaceAgent, type SpaceMessage, type SpaceRunSummary } from '@/api/spaces';
@@ -31,6 +31,8 @@ import {
 import { useSpaceAgentRuns, useSpaceCache } from './queries';
 
 type TaskFilter = 'all' | 'approval' | 'running' | 'failed' | 'completed';
+
+const RUNS_BATCH_SIZE = 30;
 
 export interface SpaceAgentTaskGroup {
   key: string;
@@ -369,6 +371,11 @@ function AgentTaskGroupCard({
 }) {
   const cache = useSpaceCache();
   const [resetting, setResetting] = useState(false);
+  const [pagination, setPagination] = useState<{ filter: TaskFilter; limit: number }>({
+    filter,
+    limit: RUNS_BATCH_SIZE,
+  });
+  const visibleLimit = pagination.filter === filter ? pagination.limit : RUNS_BATCH_SIZE;
 
   // 展开时懒拉取该 AI员工的完整轮次（突破群全局 100 条窗口限制），收起态零额外请求
   const agentRunsQuery = useSpaceAgentRuns(
@@ -393,6 +400,33 @@ function AgentTaskGroupCard({
     () => (filter === 'all' ? fullRuns : fullRuns.filter((run) => matchesRunFilter(run, filter))),
     [filter, fullRuns],
   );
+  const visibleRuns = useMemo(
+    () => (open ? displayedRuns.slice(0, visibleLimit) : []),
+    [displayedRuns, open, visibleLimit],
+  );
+  const hasMoreRuns = visibleRuns.length < displayedRuns.length;
+
+  const loadMoreRuns = () => {
+    setPagination({
+      filter,
+      limit: Math.min(displayedRuns.length, visibleLimit + RUNS_BATCH_SIZE),
+    });
+  };
+
+  const handleRunsScroll = (e: UIEvent<HTMLDivElement>) => {
+    if (!hasMoreRuns) return;
+    const el = e.currentTarget;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 120) {
+      loadMoreRuns();
+    }
+  };
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      setPagination({ filter, limit: RUNS_BATCH_SIZE });
+    }
+    onOpenChange(nextOpen);
+  };
 
   const focus = group.focusRun;
   const tone = group.tone;
@@ -443,7 +477,7 @@ function AgentTaskGroupCard({
   return (
     <Collapsible
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={handleOpenChange}
       className={cn(
         'overflow-hidden rounded-xl border transition-colors',
         tone === 'warning'
@@ -582,8 +616,12 @@ function AgentTaskGroupCard({
               在群聊中 @{group.agentName} 即可发起协作
             </div>
           ) : (
-            <div className="flex flex-col divide-y divide-border/60">
-              {displayedRuns.map((run) => {
+            <div
+              data-space-agent-runs-scroll={group.agentId ?? group.key}
+              onScroll={handleRunsScroll}
+              className="max-h-80 divide-y divide-border/60 overflow-y-auto overscroll-contain"
+            >
+              {visibleRuns.map((run) => {
                 const runTone = subagentStateTone(run.state, run.interrupt_kind);
                 const needsApproval = isHumanInterrupt(run.state, run.interrupt_kind);
                 const isFailed = run.state === 'failed' || run.state === 'timed_out';
@@ -677,6 +715,19 @@ function AgentTaskGroupCard({
                   </button>
                 );
               })}
+              {hasMoreRuns && (
+                <div className="flex items-center justify-center py-2">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={loadMoreRuns}
+                    className="h-6 text-xs text-muted-foreground tabular-nums hover:text-foreground"
+                  >
+                    加载更多（已显示 {visibleRuns.length} / {displayedRuns.length}）
+                  </Button>
+                </div>
+              )}
             </div>
           )}
         </div>
