@@ -59,6 +59,26 @@ def is_personal_mcp_connection(connection: McpConnection) -> bool:
     return (not bool(connection.share_credentials)) or is_per_user_identity_connection(connection)
 
 
+def resolve_mcp_actors(
+    *,
+    owner_id: int,
+    credential_actor_id: int | None = None,
+    triggered_by_user_id: int | None = None,
+) -> tuple[int, int]:
+    """解析运行态 MCP 的 (委托凭据主体, 触发调用主体) 二元组。"""
+    return (int(credential_actor_id or owner_id), int(triggered_by_user_id or owner_id))
+
+
+def effective_mcp_actor_for_connection(run: AgentRun, connection: McpConnection) -> int:
+    """按连接身份模式解析生效主体：per-user 连接严格透传触发人，静态连接沿用委托凭据主体。"""
+    delegator_id, caller_id = resolve_mcp_actors(
+        owner_id=run.owner_id,
+        credential_actor_id=run.credential_actor_id,
+        triggered_by_user_id=run.triggered_by_user_id,
+    )
+    return caller_id if is_per_user_identity_connection(connection) else delegator_id
+
+
 def can_access_connection(connection: McpConnection, share: McpConnectionShare | None, actor_id: int) -> bool:
     return connection.owner_id == actor_id or is_public_connection(connection) or (share is not None and bool(share.is_shared))
 
@@ -245,7 +265,11 @@ async def cancel_affected_mcp_runs(
             AgentRun.state.not_in(TERMINAL_STATES),
         )
     )
-    effective_actor_expr = func.coalesce(AgentRun.credential_actor_id, AgentRun.owner_id)
+    effective_actor_expr = (
+        func.coalesce(AgentRun.triggered_by_user_id, AgentRun.owner_id)
+        if is_per_user_identity_connection(connection)
+        else func.coalesce(AgentRun.credential_actor_id, AgentRun.owner_id)
+    )
     if user_id is not None:
         query = query.where(effective_actor_expr == user_id)
     elif others_only:
@@ -257,7 +281,7 @@ async def cancel_affected_mcp_runs(
     for run, fixed in rows:
         if run.id in cancelled:
             continue
-        effective_actor_id = int(run.credential_actor_id or run.owner_id)
+        effective_actor_id = effective_mcp_actor_for_connection(run, connection)
         if only_newly_requiring_approval:
             if fixed.requires_approval:
                 continue

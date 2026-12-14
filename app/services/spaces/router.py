@@ -353,7 +353,12 @@ async def _load_ordered_active_space_runs(
     )
 
 
-async def build_space_blackboard_snapshot(db: AsyncSession, space_id: str) -> SpaceBlackboardSnapshot:
+async def build_space_blackboard_snapshot(
+    db: AsyncSession,
+    space_id: str,
+    *,
+    caller_actor_id: int | None = None,
+) -> SpaceBlackboardSnapshot:
     """从现有事务表派生空间共享黑板：可运行团队委派卡 + 开放话题/在途任务实时进度 + 桌面共享成果文件。"""
     specialist_pairs = await load_runnable_space_specialists(db, space_id)
     runnable_agent_ids = frozenset(int(ag.id) for _sa, ag in specialist_pairs)
@@ -383,11 +388,36 @@ async def build_space_blackboard_snapshot(db: AsyncSession, space_id: str) -> Sp
             else int(assistant_ag.owner_id)
         )
         asst_skills = (await list_authorized_agent_skill_summaries(db, [assistant_ag.id], summary_actor, limit_per_agent=8)).get(assistant_ag.id, [])
-        asst_mcps = (await list_authorized_agent_mcp_summaries(db, [assistant_ag.id], summary_actor, limit_per_agent=8)).get(assistant_ag.id, [])
+        asst_mcps = (
+            await list_authorized_agent_mcp_summaries(
+                db,
+                [assistant_ag.id],
+                summary_actor,
+                caller_actor_id=caller_actor_id,
+                limit_per_agent=8,
+            )
+        ).get(assistant_ag.id, [])
         if asst_skills:
             assistant_parts.append(f"已装备技能={'; '.join(asst_skills)[:180]}")
         if asst_mcps:
             assistant_parts.append(f"已装备工具={'; '.join(asst_mcps)[:180]}")
+
+    spec_by_delegator: dict[int, list[int]] = {}
+    for sa, ag in specialist_pairs:
+        spec_by_delegator.setdefault(int(sa.delegated_by_user_id), []).append(ag.id)
+    spec_skills: dict[int, list[str]] = {}
+    spec_mcps: dict[int, list[str]] = {}
+    for delegator_id, group_agent_ids in spec_by_delegator.items():
+        spec_skills.update(await list_authorized_agent_skill_summaries(db, group_agent_ids, delegator_id, limit_per_agent=6))
+        spec_mcps.update(
+            await list_authorized_agent_mcp_summaries(
+                db,
+                group_agent_ids,
+                delegator_id,
+                caller_actor_id=caller_actor_id,
+                limit_per_agent=6,
+            )
+        )
 
     roster_lines: list[str] = [
         f"- target_ref=space_assistant | name={SPACE_ASSISTANT_NAME} | {' | '.join(assistant_parts)}"
@@ -403,6 +433,12 @@ async def build_space_blackboard_snapshot(db: AsyncSession, space_id: str) -> Sp
             parts.append(f"非职责={card['non_goals'][:100]}")
         if card["output_contract"]:
             parts.append(f"交付规范={card['output_contract'][:100]}")
+        ag_skills = spec_skills.get(ag.id, [])
+        ag_mcps = spec_mcps.get(ag.id, [])
+        if ag_skills:
+            parts.append(f"已装备技能={'; '.join(ag_skills)[:160]}")
+        if ag_mcps:
+            parts.append(f"已装备工具={'; '.join(ag_mcps)[:160]}")
         detail = " | ".join(parts) if parts else "专职智能体"
         roster_lines.append(f"- target_ref=agent:{ag.id} | name={ag.name} | {detail}")
 
@@ -1011,7 +1047,7 @@ async def evaluate_ambient_space_routing(
             return []
         router_model, router_provider = resolved_pair
 
-        blackboard = await build_space_blackboard_snapshot(db, space_id)
+        blackboard = await build_space_blackboard_snapshot(db, space_id, caller_actor_id=trigger_msg.sender_user_id)
         runnable_agent_ids = blackboard.runnable_agent_ids
 
         hist_user_ids = sorted({int(m.sender_user_id) for m in recent_msgs if m.sender_user_id is not None})

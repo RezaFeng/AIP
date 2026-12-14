@@ -776,7 +776,7 @@ async def launch_space_task_run(
             ag.id,
             cred_actor_id,
             settings=mcp_settings,
-            read_only_only=(is_ambient or sa.access_tier == SpaceAgentAccessTier.READ_ONLY.value),
+            read_only_only=(sa.access_tier == SpaceAgentAccessTier.READ_ONLY.value),
         )
 
     if artifacts:

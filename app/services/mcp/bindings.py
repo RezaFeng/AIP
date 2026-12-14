@@ -17,11 +17,14 @@ from app.services.mcp.client import compute_mcp_schema_hash
 from app.services.mcp.policy import (
     can_borrow_connection_credentials,
     connection_share,
+    effective_mcp_actor_for_connection,
     filter_authorized_connection_tools,
     inspect_connection_validity,
+    is_per_user_identity_connection,
     is_personal_mcp_connection,
     is_public_connection,
     mcp_approval_policy,
+    resolve_mcp_actors,
     share_allows_tool,
 )
 
@@ -117,31 +120,44 @@ async def replace_agent_mcp_connections(db: AsyncSession, agent_id: int, binding
         db.add_all([AgentMcpConnection(agent_id=agent_id, **row, is_deleted=0, status=1) for row in bindings])
 
 
-async def _load_connections_and_shares(
+async def _load_connections_and_actor_shares(
     db: AsyncSession,
-    connection_ids: list[int],
-    actor_id: int,
-) -> tuple[dict[int, McpConnection], dict[int, McpConnectionShare]]:
+    connection_ids: Sequence[int],
+    actor_ids: Sequence[int],
+) -> tuple[dict[int, McpConnection], dict[tuple[int, int], McpConnectionShare]]:
+    """批量加载 MCP 连接与多主体共享记录（零 N+1）。"""
     unique_ids = list(dict.fromkeys(connection_ids))
     if not unique_ids:
         return {}, {}
     connections = (await db.scalars(select(McpConnection).where(McpConnection.id.in_(unique_ids)))).all()
     connections_by_id = {conn.id: conn for conn in connections}
-    non_owned_ids = [conn.id for conn in connections if conn.owner_id != actor_id]
-    shares_by_conn: dict[int, McpConnectionShare] = {}
-    if non_owned_ids:
+    unique_actor_ids = list(dict.fromkeys(int(aid) for aid in actor_ids))
+    non_owned_ids = [conn.id for conn in connections if any(conn.owner_id != aid for aid in unique_actor_ids)]
+    unique_non_owner_actor_ids = [aid for aid in unique_actor_ids if any(conn.owner_id != aid for conn in connections)]
+    shares_by_pair: dict[tuple[int, int], McpConnectionShare] = {}
+    if non_owned_ids and unique_non_owner_actor_ids:
         shares = (
             await db.scalars(
                 select(McpConnectionShare).where(
                     McpConnectionShare.connection_id.in_(non_owned_ids),
-                    McpConnectionShare.user_id == actor_id,
+                    McpConnectionShare.user_id.in_(unique_non_owner_actor_ids),
                     McpConnectionShare.is_shared.is_(True),
                     McpConnectionShare.is_deleted == 0,
                     McpConnectionShare.status == 1,
                 )
             )
         ).all()
-        shares_by_conn = {share.connection_id: share for share in shares}
+        shares_by_pair = {(share.connection_id, share.user_id): share for share in shares}
+    return connections_by_id, shares_by_pair
+
+
+async def _load_connections_and_shares(
+    db: AsyncSession,
+    connection_ids: list[int],
+    actor_id: int,
+) -> tuple[dict[int, McpConnection], dict[int, McpConnectionShare]]:
+    connections_by_id, shares_by_pair = await _load_connections_and_actor_shares(db, connection_ids, (actor_id,))
+    shares_by_conn = {conn_id: share for (conn_id, uid), share in shares_by_pair.items() if uid == actor_id}
     return connections_by_id, shares_by_conn
 
 
@@ -150,6 +166,7 @@ async def list_authorized_agent_mcp_summaries(
     agent_ids: Sequence[int],
     actor_id: int,
     *,
+    caller_actor_id: int | None = None,
     limit_per_agent: int = 16,
 ) -> dict[int, list[str]]:
     unique_agents = list(dict.fromkeys(agent_ids))
@@ -166,8 +183,9 @@ async def list_authorized_agent_mcp_summaries(
     )
     if not bindings:
         return {}
+    eff_caller_id = caller_actor_id if caller_actor_id is not None else actor_id
     conn_ids = [binding.connection_id for binding in bindings]
-    connections_by_id, shares_by_conn = await _load_connections_and_shares(db, conn_ids, actor_id)
+    connections_by_id, shares_by_pair = await _load_connections_and_actor_shares(db, conn_ids, (actor_id, eff_caller_id))
     catalog_rows = (
         await db.scalars(
             select(McpConnectionTool)
@@ -188,12 +206,13 @@ async def list_authorized_agent_mcp_summaries(
         if inspect_connection_validity(connection) is not None:
             continue
         assert connection is not None
-        is_owner = connection.owner_id == actor_id
+        conn_actor = eff_caller_id if is_per_user_identity_connection(connection) else actor_id
+        is_owner = connection.owner_id == conn_actor
         is_public = is_public_connection(connection)
-        share = None if is_owner else shares_by_conn.get(connection.id)
+        share = None if is_owner else shares_by_pair.get((connection.id, conn_actor))
         if not is_owner and not is_public and share is None:
             continue
-        if not can_borrow_connection_credentials(connection, share, actor_id):
+        if not can_borrow_connection_credentials(connection, share, conn_actor):
             continue
         authorized_tools = filter_authorized_connection_tools(
             catalog_by_conn.get(connection.id, []),
@@ -296,6 +315,7 @@ async def snapshot_run_mcp_tools(
     actor_id: int,
     settings: McpSettings | None = None,
     *,
+    caller_actor_id: int | None = None,
     read_only_only: bool = False,
     graceful_degrade: bool = False,
     public_shared_only: bool = False,
@@ -305,8 +325,15 @@ async def snapshot_run_mcp_tools(
         return []
     run = await db.get(AgentRun, run_id)
     require_all = bool(run and run.require_mcp_approval)
+    delegator_id = actor_id
+    if caller_actor_id is not None:
+        eff_caller_id = caller_actor_id
+    elif run is not None and (run.triggered_by_user_id is not None or run.credential_actor_id is not None):
+        eff_caller_id = int(run.triggered_by_user_id or run.owner_id)
+    else:
+        eff_caller_id = actor_id
     conn_ids = [binding.connection_id for binding in bindings]
-    connections_by_id, shares_by_conn = await _load_connections_and_shares(db, conn_ids, actor_id)
+    connections_by_id, shares_by_pair = await _load_connections_and_actor_shares(db, conn_ids, (delegator_id, eff_caller_id))
     all_catalog_rows = (
         await db.scalars(
             select(McpConnectionTool)
@@ -330,26 +357,41 @@ async def snapshot_run_mcp_tools(
                 continue
             raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{binding.connection_id}：{invalidity.message}")
         assert connection is not None
-        is_owner = connection.owner_id == actor_id
+        per_user = is_per_user_identity_connection(connection)
+        conn_actor = eff_caller_id if per_user else delegator_id
+        is_owner = connection.owner_id == conn_actor
         is_public = is_public_connection(connection)
-        share = None if is_owner else shares_by_conn.get(connection.id)
+        share = None if is_owner else shares_by_pair.get((connection.id, conn_actor))
         if public_shared_only:
-            if not (is_public and not is_personal_mcp_connection(connection) and can_borrow_connection_credentials(connection, None, actor_id)):
-                continue
-            selected = filter_authorized_connection_tools(
-                catalog_by_conn.get(connection.id, []),
-                is_owner=False,
-                share=None,
-                binding=binding,
-                is_public=True,
-            )
+            if per_user:
+                if not (is_public or is_owner or share is not None):
+                    continue
+                selected = filter_authorized_connection_tools(
+                    catalog_by_conn.get(connection.id, []),
+                    is_owner=is_owner,
+                    share=share,
+                    binding=binding,
+                    is_public=is_public,
+                )
+            else:
+                if not (is_public and not is_personal_mcp_connection(connection) and can_borrow_connection_credentials(connection, None, conn_actor)):
+                    continue
+                selected = filter_authorized_connection_tools(
+                    catalog_by_conn.get(connection.id, []),
+                    is_owner=False,
+                    share=None,
+                    binding=binding,
+                    is_public=True,
+                )
         else:
+            delegated_caller_mismatch = per_user and (eff_caller_id != delegator_id)
+            allow_skip = graceful_degrade or delegated_caller_mismatch
             if not is_owner and not is_public and share is None:
-                if graceful_degrade:
+                if allow_skip:
                     continue
                 raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{connection.id} 未授权，请所有者共享后重试")
-            if not can_borrow_connection_credentials(connection, share, actor_id):
-                if graceful_degrade:
+            if not can_borrow_connection_credentials(connection, share, conn_actor):
+                if allow_skip:
                     continue
                 raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{connection.id} 未授权借用凭据")
             selected = filter_authorized_connection_tools(
@@ -359,7 +401,7 @@ async def snapshot_run_mcp_tools(
                 binding=binding,
                 is_public=is_public,
             )
-            if not graceful_degrade and binding.selection_mode == McpSelectionMode.SELECTED:
+            if not allow_skip and binding.selection_mode == McpSelectionMode.SELECTED:
                 selected_names = {item.remote_name for item in selected}
                 missing = [name for name in (binding.allowed_tool_names or ()) if name not in selected_names]
                 if missing:
@@ -370,7 +412,7 @@ async def snapshot_run_mcp_tools(
             policy = mcp_approval_policy(
                 connection,
                 effect=tool.effect,
-                actor_id=actor_id,
+                actor_id=conn_actor,
                 binding_approval_mode=binding.approval_mode,
                 require_all=require_all,
                 settings=settings,
@@ -430,7 +472,13 @@ async def inspect_space_assistant_mcp_health(
         if inspect_connection_validity(conn) is not None:
             return "群助手绑定的部分 MCP 连接已停用或失效，请管理员在群助手设置中更新"
         assert conn is not None
-        if not (is_public_connection(conn) and not is_personal_mcp_connection(conn) and (conn.share_credentials or not conn.encrypted_credentials)):
+        if not (
+            is_public_connection(conn)
+            and (
+                is_per_user_identity_connection(conn)
+                or (not is_personal_mcp_connection(conn) and (conn.share_credentials or not conn.encrypted_credentials))
+            )
+        ):
             return "原凭据授权管理员已离开空间或已停用，受限 MCP 连接器已自动暂停，请现任群主或管理员重新保存授权"
     return None
 
@@ -464,6 +512,12 @@ async def copy_run_mcp_tools(db: AsyncSession, source_run_id: str, target_run_id
     return len(rows)
 
 
+def _resolve_run_conn_actor(active_run: AgentRun | None, connection: McpConnection, fallback_actor_id: int) -> int:
+    if active_run is not None and (active_run.credential_actor_id is not None or active_run.triggered_by_user_id is not None):
+        return effective_mcp_actor_for_connection(active_run, connection)
+    return fallback_actor_id
+
+
 async def _validate_run_mcp_tool(
     db: AsyncSession,
     row: RunMcpTool,
@@ -480,17 +534,19 @@ async def _validate_run_mcp_tool(
     if invalidity is not None:
         raise CustomException(status_code=409, custom_code=10005, detail=invalidity.message)
     assert isinstance(resolved_connection, McpConnection)
-    is_owner = resolved_connection.owner_id == actor_id
+    active_run = run if run is not None else await db.get(AgentRun, row.run_id)
+    conn_actor = _resolve_run_conn_actor(active_run, resolved_connection, actor_id)
+    is_owner = resolved_connection.owner_id == conn_actor
     is_public = is_public_connection(resolved_connection)
     if is_owner:
         resolved_share = None
     elif share is _UNSET:
-        resolved_share = await connection_share(db, resolved_connection.id, actor_id)
+        resolved_share = await connection_share(db, resolved_connection.id, conn_actor)
     else:
         resolved_share = share
     if not is_owner and not is_public and (resolved_share is None or not share_allows_tool(resolved_share, row.remote_name)):
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具授权已失效")
-    if not can_borrow_connection_credentials(resolved_connection, resolved_share, actor_id):
+    if not can_borrow_connection_credentials(resolved_connection, resolved_share, conn_actor):
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 凭据未授权共享")
     if catalog_tool is _UNSET:
         if row.connection_tool_id is not None:
@@ -514,12 +570,11 @@ async def _validate_run_mcp_tool(
     if row.input_schema_hash != _catalog_schema_hash(resolved_catalog):
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具参数结构已变更，请重新提交运行")
     effective_effect = ToolEffect.WRITE if resolved_catalog.effect == ToolEffect.WRITE else row.effect
-    active_run = run if run is not None else await db.get(AgentRun, row.run_id)
     binding_mode = (row.approval_policy or {}).get("mode") if (row.approval_policy or {}).get("source") == "agent" else ToolApprovalMode.INHERIT
     policy = mcp_approval_policy(
         resolved_connection,
         effect=effective_effect,
-        actor_id=actor_id,
+        actor_id=conn_actor,
         binding_approval_mode=binding_mode or ToolApprovalMode.INHERIT,
         require_all=bool(active_run and active_run.require_mcp_approval),
         settings=settings,
@@ -546,25 +601,41 @@ async def load_run_mcp_tools(
         return []
     active_run = run if run is not None else await db.get(AgentRun, run_id)
     conn_ids = [row.connection_id for row in rows]
-    connections_by_id, shares_by_conn = await _load_connections_and_shares(db, conn_ids, actor_id)
+    if active_run is not None and (active_run.credential_actor_id is not None or active_run.triggered_by_user_id is not None):
+        delegator_id, caller_id = resolve_mcp_actors(
+            owner_id=active_run.owner_id,
+            credential_actor_id=active_run.credential_actor_id,
+            triggered_by_user_id=active_run.triggered_by_user_id,
+        )
+        preload_actor_ids: tuple[int, ...] = (delegator_id, caller_id, actor_id)
+    else:
+        preload_actor_ids = (actor_id,)
+    connections_by_id, shares_by_pair = await _load_connections_and_actor_shares(db, conn_ids, preload_actor_ids)
     catalog_rows = (await db.scalars(select(McpConnectionTool).where(McpConnectionTool.connection_id.in_(list(dict.fromkeys(conn_ids)))))).all()
     catalog_by_id = {tool.id: tool for tool in catalog_rows}
     catalog_by_pair = {(tool.connection_id, tool.remote_name): tool for tool in catalog_rows}
-    return [
-        await _validate_run_mcp_tool(
-            db,
-            row,
-            actor_id,
-            run=active_run,
-            settings=settings,
-            connection=connections_by_id.get(row.connection_id),
-            share=shares_by_conn.get(row.connection_id),
-            catalog_tool=(
-                catalog_by_id.get(row.connection_tool_id) if row.connection_tool_id is not None else catalog_by_pair.get((row.connection_id, row.remote_name))
-            ),
+    resolved_tools: list[ResolvedRunMcpTool] = []
+    for row in rows:
+        conn = connections_by_id.get(row.connection_id)
+        conn_actor = _resolve_run_conn_actor(active_run, conn, actor_id) if conn is not None else actor_id
+        catalog_tool = (
+            catalog_by_id.get(row.connection_tool_id)
+            if row.connection_tool_id is not None
+            else catalog_by_pair.get((row.connection_id, row.remote_name))
         )
-        for row in rows
-    ]
+        resolved_tools.append(
+            await _validate_run_mcp_tool(
+                db,
+                row,
+                actor_id,
+                run=active_run,
+                settings=settings,
+                connection=conn,
+                share=shares_by_pair.get((row.connection_id, conn_actor)),
+                catalog_tool=catalog_tool,
+            )
+        )
+    return resolved_tools
 
 
 async def load_run_mcp_tool(

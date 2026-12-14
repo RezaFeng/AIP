@@ -578,11 +578,19 @@ async def _space_delegation_roster_provider(db: AsyncSession, parent: AgentRun) 
     for sa, ag in filtered:
         by_delegator.setdefault(int(sa.delegated_by_user_id), []).append(ag.id)
 
+    caller_actor_id = int(parent.triggered_by_user_id or parent.owner_id)
     skill_summaries: dict[int, list[str]] = {}
     mcp_summaries: dict[int, list[str]] = {}
     for delegator_id, group_agent_ids in by_delegator.items():
         skill_summaries.update(await list_authorized_agent_skill_summaries(db, group_agent_ids, delegator_id))
-        mcp_summaries.update(await list_authorized_agent_mcp_summaries(db, group_agent_ids, delegator_id))
+        mcp_summaries.update(
+            await list_authorized_agent_mcp_summaries(
+                db,
+                group_agent_ids,
+                delegator_id,
+                caller_actor_id=caller_actor_id,
+            )
+        )
 
     roster: list[dict] = []
     for sa, ag in filtered:
