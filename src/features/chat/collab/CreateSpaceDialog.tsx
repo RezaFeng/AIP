@@ -60,7 +60,7 @@ const AUTO_RESPOND_MODE_LABELS: Record<SpaceAutoRespondMode, string> = {
 
 const ACCESS_TIER_LABELS: Record<SpaceAccessTier, string> = {
   read_only: '只读',
-  controlled_write: '受控写',
+  controlled_write: '手动授权',
 };
 
 interface Props {
@@ -288,7 +288,7 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
                         </SelectTrigger>
                         <SelectContent align="end">
                           <SelectItem value="read_only">只读</SelectItem>
-                          <SelectItem value="controlled_write">受控写</SelectItem>
+                          <SelectItem value="controlled_write">手动授权</SelectItem>
                         </SelectContent>
                       </Select>
                       <Button

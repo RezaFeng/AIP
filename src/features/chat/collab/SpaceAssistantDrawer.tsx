@@ -49,8 +49,8 @@ const FORM_ID = 'space-assistant-form';
 const SPACE_DEFAULT_POLICY_VALUE = '__space_default__';
 
 const ACCESS_TIER_OPTIONS: Array<{ value: SpaceAccessTier; label: string }> = [
-  { value: 'controlled_write', label: '受控写（写操作需审批）' },
-  { value: 'read_only', label: '只读调研（仅限只读工具）' },
+  { value: 'controlled_write', label: '手动授权' },
+  { value: 'read_only', label: '只读' },
 ];
 
 const APPROVAL_SHORT_LABELS: Record<SpaceApprovalPolicy, string> = {

@@ -1,4 +1,4 @@
-import { Bot, FolderOpen, LoaderCircle, RefreshCw, Timer, Upload, X } from 'lucide-react';
+import { Bot, Clock3, FolderOpen, LoaderCircle, RefreshCw, Upload, X } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from 'react';
 import type { FileRef } from '@/api/chat';
 import { FileTypeIcon } from '@/components/fileType';
@@ -183,7 +183,6 @@ interface Props {
   filesPanel: ReactNode;
   automationsPanel: ReactNode;
   membersPanel: ReactNode;
-  settingsPanel: ReactNode;
   renderTaskTab: (runId: string, title: string) => ReactNode;
   renderAutomationTab: (automationId: string, title: string) => ReactNode;
   onDownloadFile: (file: FileRef) => void;
@@ -218,7 +217,6 @@ export function SpaceWorkspace({
   filesPanel,
   automationsPanel,
   membersPanel,
-  settingsPanel,
   renderTaskTab,
   renderAutomationTab,
   onDownloadFile,
@@ -248,7 +246,7 @@ export function SpaceWorkspace({
     </Tooltip>
   );
 
-  if (tabs.section === 'members') {
+  if (tabs.section === 'members' || tabs.section === 'settings') {
     return (
       <div
         data-space-sidebar-section="members"
@@ -259,41 +257,14 @@ export function SpaceWorkspace({
           className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-4"
         >
           <div className="flex min-w-0 items-center gap-2">
-            <span className="truncate text-sm font-semibold text-foreground">群成员</span>
-            <Badge
-              variant="outline"
-              className="shrink-0 rounded-md bg-[var(--nw-surface-muted)] px-1.5 py-0.5 text-xs font-medium text-muted-foreground tabular-nums"
-            >
-              {humanCount}人
-            </Badge>
-            <Badge
-              variant="outline"
-              className="shrink-0 rounded-md border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--nw-type-accent)] tabular-nums"
-            >
-              {agentCount} AI
-            </Badge>
+            <span className="truncate text-sm font-semibold text-foreground">群详情</span>
+            <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+              {humanCount} 人 · {agentCount} AI
+            </span>
           </div>
           {closeButton}
         </div>
         <div className="relative min-h-0 flex-1 overflow-hidden">{membersPanel}</div>
-      </div>
-    );
-  }
-
-  if (tabs.section === 'settings') {
-    return (
-      <div
-        data-space-sidebar-section="settings"
-        className="relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background"
-      >
-        <div
-          data-space-sidebar-header
-          className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-4"
-        >
-          <span className="truncate text-sm font-semibold text-foreground">群设置</span>
-          {closeButton}
-        </div>
-        <div className="relative min-h-0 flex-1 overflow-hidden">{settingsPanel}</div>
       </div>
     );
   }
@@ -326,7 +297,7 @@ export function SpaceWorkspace({
             key: 'automations',
             label: '自动任务',
             count: automationCount,
-            icon: <Timer className="size-3.5 shrink-0" />,
+            icon: <Clock3 className="size-3.5 shrink-0" />,
             dotClass:
               automationCount > 0 &&
               (automationTone === 'warning' ||
@@ -372,7 +343,7 @@ export function SpaceWorkspace({
       return {
         key: tab.key,
         label: tab.title,
-        icon: <Timer className="size-3.5 shrink-0 text-primary" />,
+        icon: <Clock3 className="size-3.5 shrink-0 text-primary" />,
         dotClass: TONE_DOT_CLASS[tab.tone],
         closable: true,
         content: renderAutomationTab(tab.automationId, tab.title),

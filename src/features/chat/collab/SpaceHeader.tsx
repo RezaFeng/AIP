@@ -1,6 +1,7 @@
-import { Bot, FolderOpen, Menu, Search, Settings, Timer, Users } from 'lucide-react';
+import { Bot, Clock3, Ellipsis, FolderOpen, Menu, Search } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Space } from '@/api/spaces';
+import { GroupAvatar, type GroupAvatarSeed } from '@/components/EntityAvatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -20,10 +21,11 @@ interface Props {
   fileCount: number;
   memberCount: number;
   memberTone?: SubagentTone;
+  avatarSeeds?: GroupAvatarSeed[];
   onToggleSection: (section: SpaceRootTab) => void;
 }
 
-/** 协作群顶部栏：群头像、群名与独立规模标签 + 5 个纯图标侧边栏切换入口。 */
+/** 协作群顶部栏：四宫格群头像、群名与人数、智能感知标签 + 纯图标工作区切换入口。 */
 export function SpaceHeader({
   space,
   activeSection,
@@ -35,14 +37,16 @@ export function SpaceHeader({
   fileCount,
   memberCount,
   memberTone,
+  avatarSeeds,
   onToggleSection,
 }: Props) {
   const { openConversations } = useChatLayout();
-  const groupInitial = (space.title.trim() || '群').slice(0, 1);
+  const groupInfoActive =
+    workspaceOpen && (activeSection === 'members' || activeSection === 'settings');
 
   return (
-    <header className="@container flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-4">
-      <div className="flex min-w-0 flex-1 items-center gap-2">
+    <header className="@container flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-5">
+      <div className="flex min-w-0 flex-1 items-center gap-2.5">
         {openConversations && (
           <Button
             type="button"
@@ -55,40 +59,31 @@ export function SpaceHeader({
           </Button>
         )}
 
-        <span
-          aria-hidden="true"
-          className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-sm font-semibold text-[var(--nw-type-accent)]"
-        >
-          {groupInitial}
-        </span>
+        <GroupAvatar
+          title={space.title}
+          members={avatarSeeds}
+          memberCount={space.member_count}
+          agentCount={space.agent_count}
+          size="sm"
+        />
 
         <h1 className="truncate text-base font-semibold text-foreground">{space.title}</h1>
-
-        <Badge
-          variant="outline"
-          className="hidden shrink-0 rounded-md bg-[var(--nw-surface-muted)] px-1.5 py-0.5 text-xs font-medium text-muted-foreground tabular-nums @[480px]:inline-flex"
-        >
-          {space.member_count}人
-        </Badge>
-        <Badge
-          variant="outline"
-          className="hidden shrink-0 rounded-md border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--nw-type-accent)] tabular-nums @[480px]:inline-flex"
-        >
-          {space.agent_count} AI
-        </Badge>
+        <span className="shrink-0 text-sm font-medium text-muted-foreground tabular-nums">
+          ({memberCount})
+        </span>
 
         {space.archived ? (
           <Badge
             variant="outline"
-            className="hidden shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-xs font-medium text-muted-foreground @[560px]:inline-flex"
+            className="hidden shrink-0 rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground @[560px]:inline-flex"
           >
             已归档
           </Badge>
         ) : space.auto_respond_mode === 'smart_assist' ? (
           <button
             type="button"
-            onClick={() => onToggleSection('settings')}
-            className="hidden shrink-0 cursor-pointer items-center gap-1 rounded-md border border-[var(--nw-success-border)] bg-[var(--nw-success-bg)] px-1.5 py-0.5 text-xs font-medium text-[var(--nw-success)] transition-colors hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none @[580px]:inline-flex"
+            onClick={() => onToggleSection('members')}
+            className="hidden shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--nw-success-border)] bg-[var(--nw-success-bg)] px-2 py-0.5 text-xs font-medium text-[var(--nw-success)] transition-colors hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none @[580px]:inline-flex"
           >
             <span aria-hidden="true" className="size-1.5 rounded-full bg-[var(--nw-success)]" />
             <span>智能感知</span>
@@ -113,30 +108,13 @@ export function SpaceHeader({
           onClick={() => onToggleSection('files')}
         />
         <HeaderIconButton
-          icon={<Timer className="size-4" />}
+          icon={<Clock3 className="size-4" />}
           ariaLabel={`自动任务（${automationCount}）`}
           tooltip={`自动任务（${automationCount}）`}
           active={workspaceOpen && activeSection === 'automations'}
           tone={automationCount > 0 ? automationTone : undefined}
           onClick={() => onToggleSection('automations')}
         />
-        <HeaderIconButton
-          icon={<Users className="size-4" />}
-          ariaLabel={`群成员（${memberCount}）`}
-          tooltip={`群成员（${memberCount}）`}
-          active={workspaceOpen && activeSection === 'members'}
-          tone={memberTone === 'warning' ? 'warning' : undefined}
-          onClick={() => onToggleSection('members')}
-        />
-        <HeaderIconButton
-          icon={<Settings className="size-4" />}
-          ariaLabel="群设置"
-          tooltip="群设置"
-          active={workspaceOpen && activeSection === 'settings'}
-          onClick={() => onToggleSection('settings')}
-        />
-
-        <span aria-hidden="true" className="mx-1 h-4 w-px shrink-0 bg-border" />
 
         <Tooltip>
           <TooltipTrigger
@@ -155,6 +133,15 @@ export function SpaceHeader({
           </TooltipTrigger>
           <TooltipContent>搜索群消息</TooltipContent>
         </Tooltip>
+
+        <HeaderIconButton
+          icon={<Ellipsis className="size-4" />}
+          ariaLabel={`群详情（${memberCount}）`}
+          tooltip="群详情与成员"
+          active={groupInfoActive}
+          tone={memberTone === 'warning' ? 'warning' : undefined}
+          onClick={() => onToggleSection('members')}
+        />
       </div>
     </header>
   );

@@ -871,7 +871,7 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
             <span className="truncate">
               {interruptKind === 'user_question'
                 ? '该任务需要你补充信息后继续执行'
-                : '该任务触发了受控写操作，需要人工确认后继续执行'}
+                : '该任务触发了需要手动授权的操作，需要人工确认后继续执行'}
             </span>
           </span>
           <span className="inline-flex shrink-0 items-center gap-0.5 font-semibold text-[var(--nw-warning-strong)]">
@@ -1058,7 +1058,7 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({
         >
           <span className="flex min-w-0 items-center gap-2 text-foreground">
             <ShieldAlert className="size-4 shrink-0 text-[var(--nw-warning)]" />
-            <span className="truncate">该任务触发了受控写操作，需要人工确认后继续执行</span>
+            <span className="truncate">该任务触发了需要手动授权的操作，需要人工确认后继续执行</span>
           </span>
           <span className="inline-flex shrink-0 items-center gap-0.5 font-semibold text-[var(--nw-warning-strong)]">
             打开审批

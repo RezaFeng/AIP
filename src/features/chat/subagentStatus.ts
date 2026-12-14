@@ -68,7 +68,7 @@ export function subagentStateTone(
 }
 
 export function workspaceModeLabel(mode?: WorkspaceMode | null): string {
-  if (mode === 'readonly') return '只读调研';
+  if (mode === 'readonly') return '只读';
   if (mode === 'isolated') return '独立工作区';
   return '共享工作区';
 }

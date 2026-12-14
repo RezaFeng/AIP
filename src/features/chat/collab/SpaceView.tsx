@@ -4,7 +4,18 @@ import {
   useExternalStoreRuntime,
   type ThreadMessageLike,
 } from '@assistant-ui/react';
-import { ArrowDown, ArrowUp, FileText, MessageSquarePlus, Reply, Users, X } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Bot,
+  FileText,
+  MessageSquarePlus,
+  Reply,
+  Sparkles,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
 import {
   createContext,
   useCallback,
@@ -33,6 +44,7 @@ import {
 import { breakpoints } from '@/app/breakpoints';
 import { Thread, type ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
 import { EmptyState } from '@/components/EmptyState';
+import { GroupAvatar, type GroupAvatarSeed } from '@/components/EntityAvatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable';
@@ -80,8 +92,8 @@ import { SpaceAutomationDetailTab } from './SpaceAutomationDetailTab';
 import { automationStatusView, SpaceAutomationsPanel } from './SpaceAutomationsPanel';
 import { SpaceFilePicker, spaceFileSourceLabel } from './SpaceFilePicker';
 import { SpaceFilesPanel } from './SpaceFilesPanel';
+import { memberDisplayName, SpaceGroupInfoPanel } from './SpaceGroupInfoPanel';
 import { SpaceHeader } from './SpaceHeader';
-import { memberDisplayName, SpaceMembersPanel } from './SpaceMembersPanel';
 import {
   SpaceMessageActionsContext,
   SpaceTimelineItem,
@@ -90,7 +102,6 @@ import {
   type SpaceOptimisticMeta,
 } from './SpaceMessages';
 import { aggregateSpaceAgentTasks, cleanTopicTitle, SpaceTasksPanel } from './SpaceTasksPanel';
-import { SpaceSettingsPanel } from './SpaceSettingsPanel';
 import { SpaceTaskTab } from './SpaceTaskTab';
 import {
   ensureSpaceRunObserved,
@@ -157,6 +168,11 @@ interface SpaceComposerContextValue {
   hasNewerWindow: boolean;
   onJumpToLatest: () => void;
   disabled?: boolean;
+  spaceTitle: string;
+  humanCount: number;
+  agentCount: number;
+  avatarSeeds: GroupAvatarSeed[];
+  onOpenMembers: () => void;
 }
 
 const SpaceComposerContext = createContext<SpaceComposerContextValue>({
@@ -190,7 +206,87 @@ const SpaceComposerContext = createContext<SpaceComposerContextValue>({
   hasNewerWindow: false,
   onJumpToLatest: () => undefined,
   disabled: false,
+  spaceTitle: '',
+  humanCount: 0,
+  agentCount: 0,
+  avatarSeeds: [],
+  onOpenMembers: () => undefined,
 });
+
+/** 新建协作群初始空态欢迎区（02.23）：四宫格群头像、成员就绪提示与快捷 @ 提及胶囊。 */
+function SpaceWelcome() {
+  const aui = useAui();
+  const {
+    spaceTitle,
+    humanCount,
+    agentCount,
+    avatarSeeds,
+    spaceAssistant,
+    employees,
+    onOpenMembers,
+  } = useContext(SpaceComposerContext);
+
+  const insertMention = (name: string) => {
+    const token = `@${name} `;
+    const cur = aui.composer().getState().text;
+    if (!cur.includes(`@${name}`)) {
+      aui.composer().setText(cur ? `${cur.trimEnd()} ${token}` : token);
+    }
+  };
+
+  const quickAgents = employees.slice(0, 3);
+  const totalCount = humanCount + agentCount;
+
+  return (
+    <div className="mb-6 flex flex-col items-center gap-3 px-2 text-center">
+      <GroupAvatar
+        title={spaceTitle || '协作群'}
+        members={avatarSeeds}
+        memberCount={humanCount}
+        agentCount={agentCount}
+        size="lg"
+      />
+      <h2 className="text-xl font-semibold tracking-tight text-foreground">
+        {spaceTitle || '新建协作群'}
+      </h2>
+      <p className="max-w-lg text-sm text-muted-foreground">
+        {totalCount} 位成员已就绪（{humanCount} 位同事 · {agentCount} 位 AI员工），@ 对应
+        AI员工或直接发送消息开始协作
+      </p>
+      <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+        {spaceAssistant && (
+          <button
+            type="button"
+            onClick={() => insertMention(spaceAssistant.name)}
+            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-[var(--nw-surface-muted)] px-3 text-xs font-medium text-foreground transition-colors hover:border-[var(--nw-primary-border)] hover:bg-[var(--nw-primary-subtle)] hover:text-[var(--nw-type-accent)]"
+          >
+            <Sparkles className="size-3.5 text-primary" />
+            <span>@{spaceAssistant.name}</span>
+          </button>
+        )}
+        {quickAgents.map((emp) => (
+          <button
+            key={emp.id}
+            type="button"
+            onClick={() => insertMention(emp.name)}
+            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-[var(--nw-surface-muted)] px-3 text-xs font-medium text-foreground transition-colors hover:border-[var(--nw-primary-border)] hover:bg-[var(--nw-primary-subtle)] hover:text-[var(--nw-type-accent)]"
+          >
+            <Bot className="size-3.5 text-primary" />
+            <span>@{emp.name}</span>
+          </button>
+        ))}
+        <button
+          type="button"
+          onClick={onOpenMembers}
+          className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-[var(--nw-surface-muted)] px-3 text-xs font-medium text-muted-foreground transition-colors hover:border-[var(--nw-border-strong)] hover:text-foreground"
+        >
+          <UserPlus className="size-3.5" />
+          <span>邀请同事</span>
+        </button>
+      </div>
+    </div>
+  );
+}
 
 function SpaceScrollToBottom() {
   const { hasNewerWindow, onJumpToLatest } = useContext(SpaceComposerContext);
@@ -430,6 +526,7 @@ function SpaceComposerEnd() {
 }
 
 const SPACE_THREAD_COMPONENTS: ThreadComponents = {
+  Welcome: SpaceWelcome,
   UserMessage: SpaceUserMessage,
   AssistantMessage: SpaceTimelineItem,
   ScrollToBottom: SpaceScrollToBottom,
@@ -1424,6 +1521,21 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     ],
   );
 
+  const avatarSeeds = useMemo<GroupAvatarSeed[]>(() => {
+    const seeds: GroupAvatarSeed[] = [];
+    for (const m of spaceMembers.slice(0, 2)) {
+      seeds.push({ name: memberDisplayName(m), kind: 'human' });
+    }
+    for (const a of spaceAgents) {
+      if (seeds.length >= 4) break;
+      seeds.push({
+        name: a.name,
+        kind: a.is_space_assistant ? 'assistant' : 'agent',
+      });
+    }
+    return seeds;
+  }, [spaceAgents, spaceMembers]);
+
   const replyTarget = replyToSeq !== null ? messagesBySeq.get(replyToSeq) : undefined;
 
   const composerCtx = useMemo<SpaceComposerContextValue>(
@@ -1461,8 +1573,14 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       hasNewerWindow: messageWindow.hasNewer,
       onJumpToLatest: messageWindow.jumpToLatest,
       disabled: Boolean(space?.archived),
+      spaceTitle: space?.title ?? '',
+      humanCount: spaceMembers.length,
+      agentCount: spaceAgents.length,
+      avatarSeeds,
+      onOpenMembers: () => tabs.openRoot('members'),
     }),
     [
+      avatarSeeds,
       continuedSession,
       effectiveThinkingMode,
       handleModelChange,
@@ -1482,8 +1600,12 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       skills,
       space?.archived,
       space?.default_model_id,
+      space?.title,
+      spaceAgents.length,
       spaceAssistantMeta,
       spaceFiles,
+      spaceMembers.length,
+      tabs,
       thinkingCaps,
     ],
   );
@@ -1531,6 +1653,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         fileCount={spaceFiles.length}
         memberCount={spaceMembers.length + spaceAgents.length}
         memberTone={memberTone}
+        avatarSeeds={avatarSeeds}
         onToggleSection={tabs.toggleSection}
       />
       <div className="relative min-h-0 flex-1 overflow-hidden">
@@ -1638,9 +1761,14 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
           onOpenDetail={tabs.openAutomationTab}
         />
       }
-      membersPanel={<SpaceMembersPanel space={space} agents={spaceAgents} members={spaceMembers} />}
-      settingsPanel={
-        <SpaceSettingsPanel space={space} onDeleted={() => void navigate('/chat/spaces')} />
+      membersPanel={
+        <SpaceGroupInfoPanel
+          space={space}
+          agents={spaceAgents}
+          members={spaceMembers}
+          currentUserId={currentUser?.id}
+          onDeleted={() => void navigate('/chat/spaces')}
+        />
       }
       renderTaskTab={(runId, title) => {
         const summary = runsById.get(runId);
