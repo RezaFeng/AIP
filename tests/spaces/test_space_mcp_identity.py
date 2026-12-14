@@ -38,7 +38,7 @@ from app.services.mcp.tool_source import (
 from app.services.spaces import router as space_router
 from app.services.spaces.router import AmbientTargetDecision, build_space_blackboard_snapshot
 from app.services.spaces.timeline import dispatch_ambient_space_targets
-from app.services.spaces.tool_source import _make_dispatch_space_task_tool
+from app.services.sessions.workspace_tasks import _make_dispatch_workspace_task_tool
 from app.services.tools.registry import ToolContext, bind_tool_context
 from tests.support.v2 import TestUserSpec, v2_test_env
 
@@ -248,7 +248,7 @@ async def test_space_specialist_pairing_code_and_static_dual_actor_direct_and_am
         async with env.sessions() as db:
             alice_bb = await build_space_blackboard_snapshot(db, space_id, caller_actor_id=_ALICE_ID)
             pm_line = next(line for line in alice_bb.roster_lines if f"agent:{pm_agent_id}" in line)
-            assert "已装备工具=" in pm_line
+            assert "MCP=" in pm_line
             assert "PublicBrowser/browser_tab_open" in pm_line
             assert "SharedBrowser/browser_click" in pm_line
             assert "StaticService/query_metrics" in pm_line
@@ -726,7 +726,7 @@ async def test_dispatch_space_task_via_assistant_preserves_caller_identity(
         assert asst_resp.status_code == 201, asst_resp.text
         assistant_run_id = asst_resp.json()["runs"][0]["run_id"]
 
-        # 群助手调用 dispatch_space_task 派发给产品经理
+        # 群助手调用 dispatch_workspace_task 派发给产品经理
         ctx = ToolContext(
             env.sessions,
             assistant_run_id,
@@ -734,7 +734,7 @@ async def test_dispatch_space_task_via_assistant_preserves_caller_identity(
             "lease-test",
             settings=AppSettings(),
         )
-        dispatch_tool = _make_dispatch_space_task_tool(ctx)
+        dispatch_tool = _make_dispatch_workspace_task_tool(ctx)
         with bind_tool_context(ctx):
             raw_out = await dispatch_tool.function(
                 _run_ctx(),

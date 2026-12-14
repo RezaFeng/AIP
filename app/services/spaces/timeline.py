@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
-from app.core.enums.run import InterruptKind, InterruptState, RunState, RunTriggerSource, describe_run_failure
+from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState, RunTriggerSource, describe_run_failure
 from app.core.enums.space import (
     SpaceAgentAccessTier,
     SpaceApprovalPolicy,
@@ -40,7 +40,6 @@ from app.schemas.space import (
     SpaceMessageCreateOut,
     SpaceMessageOut,
     SpaceMessagesPageOut,
-    SpaceQueuedRunUpdateIn,
     SpaceRunSummaryOut,
 )
 from app.schemas.task_list import TaskListSnapshotOut
@@ -60,9 +59,7 @@ from app.services.runs.hooks import RunAccessDecision
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     RunConflictError,
-    RunNotFoundError,
     create_run,
-    update_queued_run_input,
 )
 from app.services.runs.streaming.bus import notify_worker_wakeup
 from app.services.sessions.service import (
@@ -424,13 +421,49 @@ async def _serialize_space_runs(
     space: CollabSpace,
     member: CollabSpaceMember,
     runs: Sequence[AgentRun],
+    *,
+    include_children: bool = False,
 ) -> list[SpaceRunSummaryOut]:
     if not runs:
         return []
     space_id = space.id
-    run_ids = [r.id for r in runs]
-    agent_ids = sorted({r.agent_id for r in runs if r.agent_id is not None})
-    user_ids = sorted({uid for r in runs for uid in (r.triggered_by_user_id or r.owner_id, r.credential_actor_id) if uid is not None})
+    child_runs: list[AgentRun] = []
+    if include_children:
+        top_ids = [r.id for r in runs if r.parent_run_id is None]
+        if top_ids:
+            child_runs = list(
+                (
+                    await db.scalars(
+                        select(AgentRun)
+                        .where(
+                            AgentRun.space_id == space_id,
+                            AgentRun.parent_run_id.in_(top_ids),
+                            AgentRun.is_deleted == 0,
+                        )
+                        .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+                    )
+                ).all()
+            )
+    all_runs = [*runs, *child_runs]
+    all_run_ids = [r.id for r in all_runs]
+
+    handoff_source_ids = sorted({r.handoff_from_run_id for r in all_runs if r.handoff_from_run_id})
+    handoff_sources: dict[str, tuple[int | None, str | None]] = {}
+    if handoff_source_ids:
+        for src_id, src_aid, src_display in (
+            await db.execute(
+                select(AgentRun.id, AgentRun.agent_id, AgentRun.display_name).where(AgentRun.id.in_(handoff_source_ids))
+            )
+        ).all():
+            handoff_sources[str(src_id)] = (int(src_aid) if src_aid is not None else None, src_display)
+
+    agent_ids = sorted(
+        {
+            *(r.agent_id for r in all_runs if r.agent_id is not None),
+            *(src_aid for src_aid, _ in handoff_sources.values() if src_aid is not None),
+        }
+    )
+    user_ids = sorted({uid for r in all_runs for uid in (r.triggered_by_user_id or r.owner_id, r.credential_actor_id) if uid is not None})
     agent_names: dict[int, str] = {}
     if agent_ids:
         for aid, name in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(agent_ids)))).all():
@@ -447,7 +480,7 @@ async def _serialize_space_runs(
     for rid, iid, kind in (
         await db.execute(
             select(RunInterrupt.run_id, RunInterrupt.id, RunInterrupt.kind)
-            .where(RunInterrupt.run_id.in_(run_ids), RunInterrupt.state == InterruptState.PENDING)
+            .where(RunInterrupt.run_id.in_(all_run_ids), RunInterrupt.state == InterruptState.PENDING)
             .order_by(RunInterrupt.create_time.desc(), RunInterrupt.id.desc())
         )
     ).all():
@@ -459,7 +492,7 @@ async def _serialize_space_runs(
                 select(CollabFile.run_id, func.count(CollabFile.id))
                 .where(
                     CollabFile.space_id == space_id,
-                    CollabFile.run_id.in_(run_ids),
+                    CollabFile.run_id.in_(all_run_ids),
                     CollabFile.removed_at.is_(None),
                     CollabFile.is_deleted == 0,
                 )
@@ -469,51 +502,75 @@ async def _serialize_space_runs(
         if rid is not None
     }
 
-    items: list[SpaceRunSummaryOut] = []
-    for run in runs:
-        is_assistant = run.agent_id is None
+    def _build_item(run: AgentRun, children: list[SpaceRunSummaryOut]) -> SpaceRunSummaryOut:
+        is_subagent = run.parent_run_id is not None
+        is_assistant = run.agent_id is None and not is_subagent
         sa = space_agents.get(run.agent_id) if run.agent_id is not None else None
         trigger_uid = run.triggered_by_user_id or run.owner_id
         trigger_name = user_names.get(trigger_uid, f"用户#{trigger_uid}")
         if is_assistant:
+            agent_name = SPACE_ASSISTANT_NAME
             exec_identity = "内置群助手（无个人凭据）"
+        elif run.agent_id is None:
+            agent_name = run.display_name or "临时子代理"
+            exec_identity = "临时子代理（继承主控身份）"
         else:
+            agent_name = agent_names.get(run.agent_id, run.display_name or "智能体")
             cred_uid = run.credential_actor_id or (sa.delegated_by_user_id if sa is not None else trigger_uid)
             cred_name = user_names.get(cred_uid, f"用户#{cred_uid}")
             exec_identity = f"借用 {cred_name} 委托凭据执行"
         pend = pending_interrupts.get(run.id)
         access = compute_space_run_access(space, member, run, sa)
         can_approve = bool(pend is not None and pend[1] != InterruptKind.DELEGATION.value and access.can_approve)
-        items.append(
-            SpaceRunSummaryOut(
-                run_id=run.id,
-                session_id=run.session_id,
-                thread_id=run.thread_id,
-                agent_id=run.agent_id,
-                agent_name=(SPACE_ASSISTANT_NAME if is_assistant else agent_names.get(run.agent_id, run.display_name or "智能体")),
-                is_space_assistant=is_assistant,
-                triggered_by_user_id=trigger_uid,
-                triggered_by_name=trigger_name,
-                execution_identity=exec_identity,
-                trigger_message_seq=run.trigger_message_seq,
-                state=RunState(run.state),
-                version=int(run.version or 0),
-                failure_code=run.failure_code,
-                failure_message=(describe_run_failure(run.failure_code) if (run.failure_code or run.state in (RunState.FAILED, RunState.TIMED_OUT)) else None),
-                interrupt_kind=InterruptKind(pend[1]) if pend is not None else None,
-                pending_interrupt_id=pend[0] if pend is not None else None,
-                can_current_user_approve=can_approve,
-                artifact_count=file_counts.get(run.id, 0),
-                task_list=(TaskListSnapshotOut.model_validate(run.task_list) if isinstance(run.task_list, dict) else None),
-                created_at=run.create_time,
-                updated_at=run.update_time,
-            )
+        handoff_from_name: str | None = None
+        if run.handoff_from_run_id and (src := handoff_sources.get(run.handoff_from_run_id)) is not None:
+            src_aid, src_display = src
+            handoff_from_name = SPACE_ASSISTANT_NAME if src_aid is None else agent_names.get(src_aid, src_display or f"智能体#{src_aid}")
+        return SpaceRunSummaryOut(
+            run_id=run.id,
+            parent_run_id=run.parent_run_id,
+            run_kind="subagent" if is_subagent else "main",
+            execution_mode=RunExecutionMode(run.execution_mode or RunExecutionMode.SYNC.value),
+            handoff_from_run_id=run.handoff_from_run_id,
+            handoff_from_agent_name=handoff_from_name,
+            handoff_reason=run.handoff_reason,
+            session_id=run.session_id,
+            thread_id=run.thread_id,
+            agent_id=run.agent_id,
+            agent_name=agent_name,
+            is_space_assistant=is_assistant,
+            triggered_by_user_id=trigger_uid,
+            triggered_by_name=trigger_name,
+            execution_identity=exec_identity,
+            trigger_message_seq=run.trigger_message_seq,
+            state=RunState(run.state),
+            version=int(run.version or 0),
+            failure_code=run.failure_code,
+            failure_message=(describe_run_failure(run.failure_code) if (run.failure_code or run.state in (RunState.FAILED, RunState.TIMED_OUT)) else None),
+            interrupt_kind=InterruptKind(pend[1]) if pend is not None else None,
+            pending_interrupt_id=pend[0] if pend is not None else None,
+            can_current_user_approve=can_approve,
+            artifact_count=file_counts.get(run.id, 0),
+            task_list=(TaskListSnapshotOut.model_validate(run.task_list) if isinstance(run.task_list, dict) else None),
+            children=children,
+            created_at=run.create_time,
+            updated_at=run.update_time,
         )
-    return items
+
+    children_by_parent: dict[str, list[SpaceRunSummaryOut]] = {}
+    for child in child_runs:
+        if child.parent_run_id is not None:
+            children_by_parent.setdefault(child.parent_run_id, []).append(_build_item(child, []))
+
+    return [_build_item(run, children_by_parent.get(run.id, [])) for run in runs]
+
+
+def _needs_human_attention(item: SpaceRunSummaryOut) -> bool:
+    return item.state == RunState.INTERRUPTED and item.interrupt_kind != InterruptKind.DELEGATION
 
 
 def _run_priority_key(item: SpaceRunSummaryOut) -> tuple[int, float]:
-    if item.state == RunState.INTERRUPTED and item.interrupt_kind != InterruptKind.DELEGATION:
+    if _needs_human_attention(item) or any(_needs_human_attention(child) for child in item.children):
         rank = 0
     elif item.state in (RunState.RUNNING, RunState.QUEUED, RunState.INTERRUPTED):
         rank = 1
@@ -548,7 +605,7 @@ async def list_space_runs(
         else:
             conds.append(AgentRun.agent_id == agent_id)
     rows = list((await db.scalars(select(AgentRun).where(*conds).order_by(AgentRun.create_time.desc(), AgentRun.id.desc()).limit(limit))).all())
-    items = await _serialize_space_runs(db, space, member, rows)
+    items = await _serialize_space_runs(db, space, member, rows, include_children=True)
     items.sort(key=_run_priority_key)
     return items
 
@@ -612,6 +669,8 @@ async def launch_space_task_run(
     allow_thread_queue: bool = True,
     trigger_message_seq: int | None = None,
     trigger_source: str | None = None,
+    handoff_from_run_id: str | None = None,
+    handoff_reason: str | None = None,
     artifacts: Sequence[Any] = (),
     context_artifact_ids: set[str] | None = None,
     extra_skill_ids: Sequence[int] = (),
@@ -666,6 +725,8 @@ async def launch_space_task_run(
             model_id=model.id,
             thread_id=topic_session.thread_id,
             trigger_source=trigger_source,
+            handoff_from_run_id=handoff_from_run_id,
+            handoff_reason=handoff_reason,
             display_name=(display_name_override or target.display_name)[:128],
             agent_config_version=assistant_ag.version,
             agent_system_prompt=frozen_prompt,
@@ -737,6 +798,8 @@ async def launch_space_task_run(
             model_id=model.id,
             thread_id=topic_session.thread_id,
             trigger_source=trigger_source,
+            handoff_from_run_id=handoff_from_run_id,
+            handoff_reason=handoff_reason,
             display_name=(display_name_override or ag.name)[:128],
             agent_config_version=ag.version,
             agent_system_prompt=frozen_prompt,
@@ -1421,65 +1484,6 @@ async def _filter_and_check_context_files(
         except ArtifactError as exc:
             raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
     return agent_context_ids
-
-
-async def update_queued_space_run(
-    db: AsyncSession,
-    space_id: str,
-    run_id: str,
-    actor_id: int,
-    body: SpaceQueuedRunUpdateIn,
-    *,
-    expected_version: int | None = None,
-    redis_enabled: bool = False,
-) -> SpaceRunSummaryOut:
-    """修改协作空间内处于 queued 排队态的任务指令正文（已认领运行中则返回 409）。"""
-    space, member = await get_active_space_and_member(db, space_id, actor_id)
-    run = await db.scalar(
-        select(AgentRun).where(
-            AgentRun.id == run_id,
-            AgentRun.space_id == space_id,
-            AgentRun.parent_run_id.is_(None),
-            AgentRun.is_deleted == 0,
-        )
-    )
-    if run is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="空间任务不存在")
-    space_agent = (
-        await db.scalar(
-            select(CollabSpaceAgent).where(
-                CollabSpaceAgent.space_id == space_id,
-                CollabSpaceAgent.agent_id == run.agent_id,
-                CollabSpaceAgent.is_deleted == 0,
-            )
-        )
-        if run.agent_id is not None
-        else None
-    )
-    access = compute_space_run_access(space, member, run, space_agent)
-    if not access.can_cancel:
-        raise CustomException(status_code=403, custom_code=10003, detail="仅任务发起人或空间管理员可修改排队中的任务")
-    try:
-        updated = await update_queued_run_input(
-            db,
-            run_id,
-            input_text=body.input_text,
-            expected_version=expected_version,
-        )
-    except RunNotFoundError as exc:
-        raise CustomException(status_code=404, custom_code=10002, detail=str(exc)) from None
-    except RunConflictError as exc:
-        raise CustomException(status_code=409, error_code="RUN_NOT_QUEUED", detail=str(exc)) from None
-    queue_space_event(
-        db,
-        space_id,
-        "run.state",
-        payload={"run_id": updated.id, "state": updated.state, "agent_id": updated.agent_id, "updated_queued": True},
-        redis_enabled=redis_enabled,
-    )
-    await db.commit()
-    await drain_space_events(db, redis_enabled=redis_enabled)
-    return (await _serialize_space_runs(db, space, member, [updated]))[0]
 
 
 async def withdraw_space_message(

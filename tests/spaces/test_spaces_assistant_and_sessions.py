@@ -175,14 +175,14 @@ async def test_space_assistant_task_tool_source_and_update_queued_route(tmp_path
         assert r2["state"] == "queued"
 
         upd = await client.post(
-            f"/api/v2/spaces/{space_id}/runs/{r2['run_id']}/update-queued",
+            f"/api/v2/runs/{r2['run_id']}/update-queued",
             headers={**alice_h, "If-Match": f'"{r2["version"]}"'},
             json={"input_text": "修改后的排队指令：请补充华东分省数据"},
         )
         assert upd.status_code == 200, upd.text
         assert upd.json()["version"] == r2["version"] + 1
 
-        # 由内置群助手通过 SpaceTaskToolSource 执行 list -> update_queued -> dispatch -> cancel
+        # 由内置群助手通过 WorkspaceTaskToolSource 执行 list -> update_queued -> dispatch -> cancel
         m_assist = await client.post(
             f"/api/v2/spaces/{space_id}/messages",
             headers={**alice_h, "Idempotency-Key": str(uuid4())},
@@ -193,11 +193,11 @@ async def test_space_assistant_task_tool_source_and_update_queued_route(tmp_path
 
         model = ScriptedChatModel(
             responses=[
-                ai_tool_calls([{"name": "list_space_tasks", "args": {"active_only": True}, "id": "c1"}]),
+                ai_tool_calls([{"name": "list_workspace_tasks", "args": {"active_only": True}, "id": "c1"}]),
                 ai_tool_calls(
                     [
                         {
-                            "name": "update_queued_space_task",
+                            "name": "update_queued_workspace_task",
                             "args": {"run_id": r2["run_id"], "input_text": "群助手改单：优先输出华东和华中两区"},
                             "id": "c2",
                         }
@@ -206,13 +206,13 @@ async def test_space_assistant_task_tool_source_and_update_queued_route(tmp_path
                 ai_tool_calls(
                     [
                         {
-                            "name": "dispatch_space_task",
+                            "name": "dispatch_workspace_task",
                             "args": {"agent_id": spec_id, "prompt": "独立新话题：整理本周故障台账", "topic_title": "本周故障台账"},
                             "id": "c3",
                         }
                     ]
                 ),
-                ai_tool_calls([{"name": "cancel_space_task", "args": {"run_id": r2["run_id"]}, "id": "c4"}]),
+                ai_tool_calls([{"name": "cancel_workspace_task", "args": {"run_id": r2["run_id"]}, "id": "c4"}]),
                 ai_text("已完成任务巡检、改单、新话题派发并取消冗余排队任务。"),
             ]
         )

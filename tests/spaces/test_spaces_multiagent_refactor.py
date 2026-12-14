@@ -28,11 +28,11 @@ from app.services.spaces.hooks import _space_run_context_provider
 from app.services.spaces.router import AmbientTargetDecision
 from app.services.spaces.service import SPACE_ASSISTANT_BUILTIN_CAPABILITIES
 from app.services.spaces.timeline import dispatch_ambient_space_targets
-from app.services.spaces.tool_source import (
-    SpaceTaskToolSource,
-    _make_cancel_space_task_tool,
-    _make_dispatch_space_task_tool,
-    _make_update_queued_space_task_tool,
+from app.services.sessions.workspace_tasks import (
+    WorkspaceTaskToolSource,
+    _make_cancel_workspace_task_tool,
+    _make_dispatch_workspace_task_tool,
+    _make_update_queued_workspace_task_tool,
 )
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.registry import ToolContext, ToolSourceContext
@@ -46,13 +46,13 @@ _USERS = (
 
 
 @pytest.mark.anyio
-async def test_space_assistant_excludes_subagent_delegation_capability(tmp_path: Path):
-    """验证内置群助手不包含 subagent_delegation 能力，运行时不挂载 delegate_to_agent 工具。"""
-    assert BuiltinCapability.SUBAGENT_DELEGATION.value not in SPACE_ASSISTANT_BUILTIN_CAPABILITIES
+async def test_space_assistant_enables_subagent_delegation_and_workspace_tasks(tmp_path: Path):
+    """验证内置群助手默认启用 subagent_delegation 能力，运行时同时挂载 delegate_to_agent 与 dispatch_workspace_task。"""
+    assert BuiltinCapability.SUBAGENT_DELEGATION.value in SPACE_ASSISTANT_BUILTIN_CAPABILITIES
 
     async with v2_test_env(
         tmp_path,
-        db_name="spaces-no-delegation.db",
+        db_name="spaces-with-delegation.db",
         users=_USERS,
         seed_default_model=True,
         seed_default_agent=True,
@@ -72,7 +72,7 @@ async def test_space_assistant_excludes_subagent_delegation_capability(tmp_path:
                 "/api/v2/spaces",
                 headers=alice_h,
                 json={
-                    "title": "群助手去委派测试群",
+                    "title": "群助手双模编排测试群",
                     "default_model_id": 1,
                     "auto_respond_mode": "mention_only",
                     "member_user_ids": [2],
@@ -95,11 +95,11 @@ async def test_space_assistant_excludes_subagent_delegation_capability(tmp_path:
         async with env.sessions() as db:
             run = await claim_run(db, run_id)
             assert run is not None
-            assert BuiltinCapability.SUBAGENT_DELEGATION.value not in (run.agent_builtin_capabilities or [])
+            assert BuiltinCapability.SUBAGENT_DELEGATION.value in (run.agent_builtin_capabilities or [])
             toolset = await resolver(db, run)
             tool_names = {t.name for t in toolset.tools}
-            assert "delegate_to_agent" not in tool_names
-            assert "dispatch_space_task" in tool_names
+            assert "delegate_to_agent" in tool_names
+            assert "dispatch_workspace_task" in tool_names
 
 
 @pytest.mark.anyio
@@ -171,8 +171,8 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
                 responses=[
                     ai_tool_calls(
                         [
-                            {"name": "update_queued_space_task", "args": {"run_id": alice_queued_id, "input_text": "被越权篡改"}, "id": "b1"},
-                            {"name": "cancel_space_task", "args": {"run_id": alice_queued_id}, "id": "b2"},
+                            {"name": "update_queued_workspace_task", "args": {"run_id": alice_queued_id, "input_text": "被越权篡改"}, "id": "b1"},
+                            {"name": "cancel_workspace_task", "args": {"run_id": alice_queued_id}, "id": "b2"},
                         ]
                     ),
                     ai_text("无权操作他人任务"),
@@ -205,9 +205,9 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
             ScriptedChatModel(
                 responses=[
                     ai_tool_calls(
-                        [{"name": "update_queued_space_task", "args": {"run_id": alice_queued_id, "input_text": "Alice 更新后的正文"}, "id": "a1"}]
+                        [{"name": "update_queued_workspace_task", "args": {"run_id": alice_queued_id, "input_text": "Alice 更新后的正文"}, "id": "a1"}]
                     ),
-                    ai_tool_calls([{"name": "cancel_space_task", "args": {"run_id": alice_queued_id}, "id": "a2"}]),
+                    ai_tool_calls([{"name": "cancel_workspace_task", "args": {"run_id": alice_queued_id}, "id": "a2"}]),
                     ai_text("已处理"),
                 ]
             ),
@@ -240,9 +240,9 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
             ScriptedChatModel(
                 responses=[
                     ai_tool_calls(
-                        [{"name": "update_queued_space_task", "args": {"run_id": bob_own_queued_id, "input_text": "Bob 新正文"}, "id": "bo1"}]
+                        [{"name": "update_queued_workspace_task", "args": {"run_id": bob_own_queued_id, "input_text": "Bob 新正文"}, "id": "bo1"}]
                     ),
-                    ai_tool_calls([{"name": "cancel_space_task", "args": {"run_id": bob_own_queued_id}, "id": "bo2"}]),
+                    ai_tool_calls([{"name": "cancel_workspace_task", "args": {"run_id": bob_own_queued_id}, "id": "bo2"}]),
                     ai_text("已处理 Bob 任务"),
                 ]
             ),
@@ -267,8 +267,8 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
             assert ambient_run is not None and model is not None
 
             ctx_src = ToolSourceContext(sessions=env.sessions, model=model, settings=AppSettings())
-            space_specs = await SpaceTaskToolSource().specs(db, ambient_run, context=ctx_src)
-            assert [s.name for s in space_specs] == ["list_space_tasks", "dispatch_space_task"]
+            space_specs = await WorkspaceTaskToolSource().specs(db, ambient_run, context=ctx_src)
+            assert [s.name for s in space_specs] == ["list_workspace_tasks", "dispatch_workspace_task"]
 
             auto_specs = await AutomationToolSource().specs(db, ambient_run, context=ctx_src)
             assert [s.name for s in auto_specs] == ["list_automations"]
@@ -280,11 +280,11 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
                 sessions=env.sessions,
                 settings=AppSettings(),
             )
-            upd_tool = _make_update_queued_space_task_tool(tool_ctx)
+            upd_tool = _make_update_queued_workspace_task_tool(tool_ctx)
             with pytest.raises(ModelRetry, match="智能感知主动协助模式"):
                 await upd_tool.function(None, run_id=r1["run_id"], input_text="不应生效")
 
-            cancel_tool = _make_cancel_space_task_tool(tool_ctx)
+            cancel_tool = _make_cancel_workspace_task_tool(tool_ctx)
             with pytest.raises(ModelRetry, match="智能感知主动协助模式"):
                 await cancel_tool.function(None, run_id=r1["run_id"])
 
@@ -758,7 +758,7 @@ async def test_automation_session_isolation_and_disabled_delegator_validation(tm
             sessions=env.sessions,
             settings=AppSettings(),
         )
-        dispatch_tool = _make_dispatch_space_task_tool(tool_ctx)
+        dispatch_tool = _make_dispatch_workspace_task_tool(tool_ctx)
         with pytest.raises(ModelRetry, match="自动任务专属会话"):
             await dispatch_tool.function(
                 None,

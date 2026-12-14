@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from app.core.enums.model import ModelThinkingMode
-from app.core.enums.run import InterruptKind, RunState
+from app.core.enums.run import InterruptKind, RunExecutionMode, RunState
 from app.core.enums.space import (
     SpaceAgentAccessTier,
     SpaceApprovalPolicy,
@@ -392,6 +392,36 @@ class SpaceMessagesPageOut(BaseModel):
 
 class SpaceRunSummaryOut(BaseModel):
     run_id: str = Field(description="运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    parent_run_id: str | None = Field(
+        default=None,
+        description="父运行 ID；顶层主运行为空，子代理运行指向其父运行 ID",
+        examples=["550e8400-e29b-41d4-a716-446655440000", None],
+    )
+    run_kind: Literal["main", "subagent"] = Field(
+        default="main",
+        description="运行类型：main 顶层主任务，subagent 幕后子代理运行",
+        examples=["main", "subagent"],
+    )
+    execution_mode: RunExecutionMode = Field(
+        default=RunExecutionMode.SYNC,
+        description="运行执行模式：sync 同步等待，background 后台异步",
+        examples=["sync", "background"],
+    )
+    handoff_from_run_id: str | None = Field(
+        default=None,
+        description="受控转交来源运行 ID；非转交任务为空",
+        examples=["550e8400-e29b-41d4-a716-446655440000", None],
+    )
+    handoff_from_agent_name: str | None = Field(
+        default=None,
+        description="受控转交来源智能体名称；非转交任务为空",
+        examples=["电网调度助手", None],
+    )
+    handoff_reason: str | None = Field(
+        default=None,
+        description="受控转交原因说明；非转交任务为空",
+        examples=["该需求超出当前专职职责范围，转交对应专职继续处理", None],
+    )
     session_id: str | None = Field(default=None, description="关联空间话题会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     thread_id: str = Field(description="任务检查点线程 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     agent_id: int | None = Field(default=None, description="执行智能体 ID；空值表示内置群助手", examples=[1, None])
@@ -418,14 +448,16 @@ class SpaceRunSummaryOut(BaseModel):
         description="运行期动态任务清单最新快照",
         examples=[None],
     )
+    children: list["SpaceRunSummaryOut"] = Field(
+        default_factory=list,
+        description="该顶层任务关联的幕后子代理运行列表",
+        examples=[[]],
+    )
     created_at: UtcDatetime = Field(description="创建时间（UTC）", examples=["2026-12-13T00:00:00Z"])
     updated_at: UtcDatetime = Field(description="更新时间（UTC）", examples=["2026-12-13T00:00:00Z"])
 
 
-class SpaceQueuedRunUpdateIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    input_text: str = Field(min_length=1, max_length=32768, description="修改后的排队任务指令正文", examples=["补充按电压等级拆分华东负荷数据"])
+SpaceRunSummaryOut.model_rebuild()
 
 
 class SpaceMessageCreateOut(BaseModel):

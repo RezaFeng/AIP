@@ -992,9 +992,8 @@ def test_spaces_stays_pure_and_encapsulated() -> None:
         "automations.py",
         "streaming.py",
         "router.py",
-        "tool_source.py",
     }
-    assert files == expected, f"app/services/spaces/ 仅允许 8 个平铺领域模块: {files ^ expected}"
+    assert files == expected, f"app/services/spaces/ 仅允许 7 个平铺领域模块: {files ^ expected}"
     _assert_no_forbidden_imports(
         spaces_dir,
         (

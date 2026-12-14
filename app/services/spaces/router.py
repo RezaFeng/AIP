@@ -28,7 +28,7 @@ from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage
 from app.models.space import CollabFile, CollabMessage, CollabSpace
-from app.services.agents.service import normalize_delegation_card
+from app.services.agents.service import format_specialist_roster_line, normalize_delegation_card
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
 from app.services.providers.availability import (
     check_model_eligibility,
@@ -378,8 +378,8 @@ async def build_space_blackboard_snapshot(
     )
     assistant_parts: list[str] = [
         f"简介={assistant_desc}",
-        "内置编排=查询/修改/取消本群在途与排队任务（list_space_tasks/update_queued_space_task/cancel_space_task）、"
-        "多智能体任务拆解派发与群定时任务管理",
+        "内置编排=查询/派发/修改/取消本群在途与排队任务（list_workspace_tasks/dispatch_workspace_task/update_queued_workspace_task/cancel_workspace_task）、"
+        "幕后子代理委派汇总（delegate_to_agent）与群定时任务管理",
     ]
     if assistant_ag is not None:
         summary_actor = (
@@ -424,23 +424,16 @@ async def build_space_blackboard_snapshot(
     ]
     for _sa, ag in specialist_pairs:
         card = normalize_delegation_card(ag.delegation_card)
-        parts: list[str] = []
-        if (ag.description or "").strip():
-            parts.append(f"简介={(ag.description or '').strip()[:120]}")
-        if card["when_to_use"]:
-            parts.append(f"适用场景={card['when_to_use'][:140]}")
-        if card["non_goals"]:
-            parts.append(f"非职责={card['non_goals'][:100]}")
-        if card["output_contract"]:
-            parts.append(f"交付规范={card['output_contract'][:100]}")
-        ag_skills = spec_skills.get(ag.id, [])
-        ag_mcps = spec_mcps.get(ag.id, [])
-        if ag_skills:
-            parts.append(f"已装备技能={'; '.join(ag_skills)[:160]}")
-        if ag_mcps:
-            parts.append(f"已装备工具={'; '.join(ag_mcps)[:160]}")
-        detail = " | ".join(parts) if parts else "专职智能体"
-        roster_lines.append(f"- target_ref=agent:{ag.id} | name={ag.name} | {detail}")
+        roster_lines.append(
+            format_specialist_roster_line(
+                ag.name,
+                target_ref=f"target_ref=agent:{ag.id}",
+                description=ag.description,
+                delegation_card=card,
+                skills=spec_skills.get(ag.id, []),
+                mcp_tools=spec_mcps.get(ag.id, []),
+            )
+        )
 
     open_sessions = await list_space_topic_sessions(
         db,

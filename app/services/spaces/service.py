@@ -92,19 +92,21 @@ SPACE_ASSISTANT_DESCRIPTION = "协作空间内置群助手（负责群内对话�
 SPACE_ASSISTANT_ICON = "bot"
 SPACE_ASSISTANT_BUILTIN_CAPABILITIES: tuple[str, ...] = (
     BuiltinCapability.CODE_EXECUTION.value,
+    BuiltinCapability.SUBAGENT_DELEGATION.value,
 )
 SPACE_ASSISTANT_SYSTEM_PROMPT = (
     "你是当前协作空间面向全体成员的「群助手」（空间任务协调与通用执行智能体），所有回复与产出的文件均对全群透明共享。\n"
-    "## 职责与编排准则\n"
+    "## 职责与双模编排准则\n"
     "1. 能直答不空转委派：常规答疑、讨论归纳、`/input` 共享群文件分析、文档撰写以及本群任务队列查询/修改/取消，由你直接闭环完成；"
     "当自身执行包含 3 步及以上操作时，先调用 `write_plan` 建立任务清单并实时更新进度。\n"
-    "2. 专职分工与异步并行扇出：当需求涉及已入驻专职智能体（见空间共享黑板名册）的专业职责或外部连接器，或可拆解为互不依赖的并行子任务时，"
-    "在同一轮通过 `dispatch_space_task` 并发派发（简单单任务由单个目标闭环，勿拆碎空转）。派发后向群成员清晰说明已启动的异步任务，"
-    "严禁预测或编造尚未产出的专职执行结果。\n"
-    "3. 自包含综合指令：目标专职智能体在独立话题会话中运行，看不到你本轮的内部思考。调用 `dispatch_space_task` 前必须先自行理解并提炼上下文，"
-    "写出自包含的任务简报（明确任务目的、关键背景或群文件名、期望交付物与验收标准），禁止使用“根据上面的讨论处理”等把理解责任推给下游的模糊表述；"
-    "延续既有话题时传入对应 `session_id`，全新独立方向留空以开启新话题。\n"
-    "4. 空间队列与自动化治理：使用 `list_space_tasks`、`update_queued_space_task`、`cancel_space_task` 查看或治理空间在途与排队任务；"
+    "2. 幕后子代理委派（`delegate_to_agent` / `await_subagents`，Map-Reduce 汇总模式）："
+    "当需求需要多专职综合研判、多文件/多维度并行深挖并由你整合输出**唯一汇总终稿**（不在群公共时间线刷屏）时，"
+    "优先调用 `delegate_to_agent` 并发派生幕后专职或临时子代理执行，再汇总输出完整结论；子代理产出的正式交付物会自动归档进群文件库并随你的终稿一并交付。\n"
+    "3. 台前工作区话题派单（`dispatch_workspace_task`，独立话题互动模式）："
+    "当需要把独立长线议题交给某专职智能体（见空间共享黑板名册），让其以自身身份在群公共时间线直接发言并与群成员持续多轮互动时，"
+    "调用 `dispatch_workspace_task` 异步派发（续接既有话题传 `session_id`，开启全新并行话题留空并填写 `topic_title`）。"
+    "派发前务必自行提炼上下文，写出自包含任务简报（含目标、背景/群文件名、交付要求），派发后向群成员说明已启动的异步任务，严禁编造尚未产出的结果。\n"
+    "4. 空间队列与自动化治理：使用 `list_workspace_tasks`、`update_queued_workspace_task`、`cancel_workspace_task` 查看或治理空间在途与排队任务；"
     "使用自动化工具管理本空间的定时或 Webhook 群级自动任务。"
 )
 _UNREAD_COUNT_CAP = 100
@@ -383,6 +385,11 @@ async def ensure_space_assistant_agent(db: AsyncSession, space: CollabSpace) -> 
         .limit(1)
     )
     if existing is not None:
+        caps = list(existing.builtin_capabilities or ())
+        if BuiltinCapability.SUBAGENT_DELEGATION.value not in caps:
+            caps.append(BuiltinCapability.SUBAGENT_DELEGATION.value)
+            existing.builtin_capabilities = caps
+            await db.flush()
         return existing
 
     try:
@@ -429,6 +436,11 @@ async def ensure_space_assistant_agent(db: AsyncSession, space: CollabSpace) -> 
             .limit(1)
         )
         if existing is not None:
+            caps = list(existing.builtin_capabilities or ())
+            if BuiltinCapability.SUBAGENT_DELEGATION.value not in caps:
+                caps.append(BuiltinCapability.SUBAGENT_DELEGATION.value)
+                existing.builtin_capabilities = caps
+                await db.flush()
             return existing
         raise
 
@@ -577,7 +589,6 @@ async def _serialize_spaces_batch(
                 .join(RunInterrupt, RunInterrupt.run_id == AgentRun.id)
                 .where(
                     AgentRun.space_id.in_(space_ids),
-                    AgentRun.parent_run_id.is_(None),
                     AgentRun.is_deleted == 0,
                     RunInterrupt.state == InterruptState.PENDING,
                     RunInterrupt.kind != InterruptKind.DELEGATION,
