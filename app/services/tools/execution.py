@@ -490,11 +490,18 @@ async def tool_execution_slot(
     timeout_seconds: int,
     *,
     settings: RunRuntimeSettings | None = None,
+    wait_timeout_seconds: float | None = None,
 ):
     """基于共享 DistributedConcurrencyLimiter（Redis Lua ZSET + 本地 Semaphore）的三级工具并发准入。"""
     active = settings or RunRuntimeSettings()
     started = perf_counter()
     channel = "run" if run_id is not None else "api"
+    if wait_timeout_seconds is not None:
+        wait_budget = max(0.0, float(wait_timeout_seconds))
+    elif run_id is None:
+        wait_budget = 0.0
+    else:
+        wait_budget = min(float(max(1, timeout_seconds)), max(0.0, float(active.tool_call_wait_timeout_seconds)))
     buckets: list[tuple[str, int]] = [
         (f"yp:tool_slot:{kind}:global", active.tool_call_global_limit),
         (f"yp:tool_slot:{kind}:user:{owner_id}", active.tool_call_user_limit),
@@ -504,7 +511,7 @@ async def tool_execution_slot(
     try:
         async with _TOOL_CONCURRENCY_LIMITER.slots(
             buckets,
-            wait_timeout_seconds=0.0,
+            wait_timeout_seconds=wait_budget,
             lease_ttl_seconds=float(timeout_seconds) + 30.0,
             redis_enabled=active.redis_enabled,
         ) as lease:

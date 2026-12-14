@@ -384,14 +384,204 @@ async def test_distributed_concurrency_limiter_and_tool_execution_slot() -> None
     async with limiter.slot("fallback:k", 1, redis_enabled=True, redis_factory=_get_bad_redis) as fb:
         assert fb is not None and fb.backend == "local"
 
-    # tool_execution_slot 并发超限时抛 ToolCapacityError
+    # tool_execution_slot 并发超限时抛 ToolCapacityError（显式设置 wait=0.0 立即拒绝）
     reset_tool_concurrency_limiter()
-    tight = RunRuntimeSettings(tool_call_global_limit=1, tool_call_user_limit=1, tool_call_run_limit=1, redis_enabled=False)
+    tight = RunRuntimeSettings(
+        tool_call_global_limit=1,
+        tool_call_user_limit=1,
+        tool_call_run_limit=1,
+        tool_call_wait_timeout_seconds=0.0,
+        redis_enabled=False,
+    )
     try:
         async with tool_execution_slot(1, "run-cap", ToolLeaseKind.CALL, 10, settings=tight):
             with pytest.raises(ToolCapacityError):
                 async with tool_execution_slot(1, "run-cap", ToolLeaseKind.CALL, 10, settings=tight):
                     pass
+    finally:
+        reset_tool_concurrency_limiter()
+
+
+@pytest.mark.anyio
+async def test_tool_execution_slot_queues_background_run_and_fails_fast_for_api() -> None:
+    """后台 Run 在槽位满时排队等待并在首位释放后成功获取；同步 API (run_id=None) 仍保持 0.0s 快速拒绝。"""
+    reset_tool_concurrency_limiter()
+    queued_settings = RunRuntimeSettings(
+        tool_call_global_limit=4,
+        tool_call_user_limit=1,
+        tool_call_run_limit=1,
+        tool_call_wait_timeout_seconds=2.0,
+        redis_enabled=False,
+    )
+    try:
+        # 1) 后台 Run (run_id="run-queue") 排队等待并在首位约 50ms 后释放时成功获取
+        first_entered = asyncio.Event()
+        second_acquired = False
+
+        async def _holder() -> None:
+            async with tool_execution_slot(7, "run-queue", ToolLeaseKind.CALL, 10, settings=queued_settings):
+                first_entered.set()
+                await asyncio.sleep(0.05)
+
+        async def _waiter() -> None:
+            nonlocal second_acquired
+            await first_entered.wait()
+            async with tool_execution_slot(7, "run-queue", ToolLeaseKind.CALL, 10, settings=queued_settings):
+                second_acquired = True
+
+        await asyncio.gather(_holder(), _waiter())
+        assert second_acquired is True
+
+        # 2) 同步 API (run_id=None) 即使配置了 tool_call_wait_timeout_seconds=2.0 仍快速失败
+        loop = asyncio.get_running_loop()
+        async with tool_execution_slot(7, None, ToolLeaseKind.CALL, 10, settings=queued_settings):
+            t0 = loop.time()
+            with pytest.raises(ToolCapacityError):
+                async with tool_execution_slot(7, None, ToolLeaseKind.CALL, 10, settings=queued_settings):
+                    pass
+            elapsed = loop.time() - t0
+            assert elapsed < 0.5
+    finally:
+        reset_tool_concurrency_limiter()
+
+
+@pytest.mark.anyio
+async def test_redis_release_uses_pipeline_and_non_aborting_fallback() -> None:
+    """DistributedConcurrencyLimiter.release 优先使用 pipeline 批量 zrem；无 pipeline 时单 key 超时不影响其余 key 释放。"""
+    limiter = DistributedConcurrencyLimiter()
+
+    # 1) 有 pipeline 时通过单次 pipeline(transaction=False) 释放所有 key
+    class _PipelineStub:
+        def __init__(self, parent: "_PipelineRedis") -> None:
+            self._parent = parent
+            self._ops: list[tuple[str, str]] = []
+
+        def zrem(self, key: str, token: str) -> "_PipelineStub":
+            self._ops.append((key, token))
+            return self
+
+        async def execute(self) -> list[int]:
+            self._parent.executed_batches.append(list(self._ops))
+            for key, token in self._ops:
+                await self._parent.zrem(key, token)
+            return [1] * len(self._ops)
+
+    class _PipelineRedis(_FakeRedis):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pipeline_kwargs: list[dict[str, Any]] = []
+            self.executed_batches: list[list[tuple[str, str]]] = []
+
+        def pipeline(self, *, transaction: bool = True) -> _PipelineStub:
+            self.pipeline_kwargs.append({"transaction": transaction})
+            return _PipelineStub(self)
+
+    pipe_redis = _PipelineRedis()
+
+    async def _get_pipe_redis() -> _PipelineRedis:
+        return pipe_redis
+
+    async with limiter.slots(
+        [("p:global", 2), ("p:user", 2), ("p:run", 2)],
+        redis_enabled=True,
+        redis_factory=_get_pipe_redis,
+    ) as lease:
+        assert lease is not None and lease.backend == "redis"
+
+    assert pipe_redis.pipeline_kwargs == [{"transaction": False}]
+    assert len(pipe_redis.executed_batches) == 1
+    assert {k for k, _ in pipe_redis.executed_batches[0]} == {"p:global", "p:user", "p:run"}
+    assert all(not tokens for tokens in pipe_redis._active.values())
+
+    # 2) 无 pipeline 且第一个 key 超时时，其余 key 仍全部被尝试 zrem 并释放
+    class _PartialTimeoutRedis(_FakeRedis):
+        def __init__(self, timeout_key: str) -> None:
+            super().__init__()
+            self._timeout_key = timeout_key
+
+        async def zrem(self, key: str, token: str) -> int:
+            self.zrem_calls.append((key, token))
+            if key == self._timeout_key:
+                raise TimeoutError("simulated timeout")
+            return await super().zrem(key, token)
+
+    partial_redis = _PartialTimeoutRedis(timeout_key="t:global")
+
+    async def _get_partial_redis() -> _PartialTimeoutRedis:
+        return partial_redis
+
+    async with limiter.slots(
+        [("t:global", 2), ("t:user", 2), ("t:run", 2)],
+        redis_enabled=True,
+        redis_factory=_get_partial_redis,
+    ) as lease2:
+        assert lease2 is not None and lease2.backend == "redis"
+
+    attempted_keys = {k for k, _ in partial_redis.zrem_calls}
+    assert attempted_keys == {"t:global", "t:user", "t:run"}
+    assert partial_redis._active["t:user"] == set()
+    assert partial_redis._active["t:run"] == set()
+
+
+@pytest.mark.anyio
+async def test_run_governed_tool_call_converts_capacity_timeout_to_model_retry(tmp_path: Path) -> None:
+    """run_governed_tool_call 排队等待槽位超时后将 ToolCapacityError 转为结构化 ModelRetry(rate_limited, retryable=True)。"""
+    reset_tool_concurrency_limiter()
+    tight_run = RunRuntimeSettings(
+        tool_call_global_limit=1,
+        tool_call_user_limit=1,
+        tool_call_run_limit=1,
+        tool_call_wait_timeout_seconds=0.05,
+        redis_enabled=False,
+    )
+    app_settings = AppSettings(run=tight_run)
+    try:
+        async with v2_test_env(
+            tmp_path,
+            db_name="capacity-retry.db",
+            users=(TestUserSpec(id=1, username="u", role=UserRole.USER),),
+            login_users=False,
+        ) as env:
+            async with env.sessions.begin() as db:
+                run = await create_run(db, 1, input_text="并发排队超时测试", tool_timeout_seconds=5)
+            async with env.sessions.begin() as db:
+                claimed = await claim_run(db, run.id, lease_seconds=30)
+
+            called = False
+
+            async def _noop(_args: dict[str, Any]) -> str:
+                nonlocal called
+                called = True
+                return "ok"
+
+            async with tool_execution_slot(run.owner_id, run.id, ToolLeaseKind.CALL, 10, settings=tight_run):
+                with pytest.raises(ModelRetry) as retry_exc:
+                    await run_governed_tool_call(
+                        sessions=env.sessions,
+                        run_id=run.id,
+                        owner_id=run.owner_id,
+                        lease_token=claimed.lease_token or "",
+                        settings=app_settings,
+                        call=ToolCallPart(tool_name="demo_tool", args={}, tool_call_id="c-cap"),
+                        args={},
+                        handler=_noop,
+                        spec=None,
+                        active_skill_allowed=None,
+                        managed_tool_names=frozenset(),
+                        session_allowed_names=frozenset(),
+                        approved_call_ids=set(),
+                        tool_call_semaphore=asyncio.Semaphore(4),
+                        tool_timeout_seconds=5,
+                        batch_size=1,
+                        action_batch_size=1,
+                        control_plane=False,
+                    )
+
+            assert called is False
+            payload = json.loads(retry_exc.value.message)
+            assert payload["error"] == RunCallFailure.RATE_LIMITED.value
+            assert payload["retryable"] is True
+            assert "排队等待超时" in payload["message"]
     finally:
         reset_tool_concurrency_limiter()
 

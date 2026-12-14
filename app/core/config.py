@@ -206,9 +206,10 @@ class BaseConfig(BaseSettings):
     MCP_SESSION_MAX_PER_WORKER: int = Field(default=64, ge=1, le=1024, description="单 Worker MCP 会话资源上限")
     MCP_SESSION_ALLOW_ALL: bool = Field(default=True, description="允许用户在审批时授权本会话当前已选 MCP 工具集合", examples=[True])
 
-    TOOL_CALL_GLOBAL_LIMIT: int = Field(default=16, ge=1, le=1024, description="全部进程的工具调用并发上限", examples=[16])
-    TOOL_CALL_USER_LIMIT: int = Field(default=4, ge=1, le=1024, description="单用户工具调用并发上限", examples=[4])
-    TOOL_CALL_RUN_LIMIT: int = Field(default=2, ge=1, le=128, description="单 Run 工具调用并发上限", examples=[2])
+    TOOL_CALL_GLOBAL_LIMIT: int = Field(default=32, ge=1, le=1024, description="全部进程的工具调用并发上限", examples=[32])
+    TOOL_CALL_USER_LIMIT: int = Field(default=8, ge=1, le=1024, description="单用户工具调用并发上限", examples=[8])
+    TOOL_CALL_RUN_LIMIT: int = Field(default=4, ge=1, le=128, description="单 Run 工具调用并发上限", examples=[4])
+    TOOL_CALL_WAIT_TIMEOUT_SECONDS: float = Field(default=30.0, ge=0.0, le=300.0, description="后台运行工具并发槽位最长排队等待秒数", examples=[30.0])
     TOOL_RESOURCE_RECONCILE_SECONDS: int = Field(default=60, ge=1, description="工具资源核对间隔秒数", examples=[60])
     TOOL_RESOURCE_GRACE_SECONDS: int = Field(default=300, ge=30, description="过期资源清理宽限秒数", examples=[300])
 
@@ -417,6 +418,7 @@ class BaseConfig(BaseSettings):
             tool_call_global_limit=self.TOOL_CALL_GLOBAL_LIMIT,
             tool_call_user_limit=self.TOOL_CALL_USER_LIMIT,
             tool_call_run_limit=self.TOOL_CALL_RUN_LIMIT,
+            tool_call_wait_timeout_seconds=self.TOOL_CALL_WAIT_TIMEOUT_SECONDS,
             session_allow_all=self.MCP_SESSION_ALLOW_ALL,
             force_tool_approval=self.MCP_FORCE_APPROVAL,
             max_parallel_subagents=self.MAX_PARALLEL_SUBAGENTS,

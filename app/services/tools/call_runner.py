@@ -25,6 +25,7 @@ from app.services.tools.execution import (
     RemoteToolError,
     ScriptInputToolError,
     ToolArgumentsError,
+    ToolCapacityError,
     ToolExecutionRuntime,
     ToolLeaseKind,
     effective_tool_timeout,
@@ -157,14 +158,26 @@ async def run_governed_tool_call(
                 if run is None:
                     raise PermissionError("运行不存在")
                 resolved_owner = run.owner_id
-        async with tool_execution_slot(
-            resolved_owner,
-            run_id,
-            ToolLeaseKind.CALL,
-            tool_timeout_seconds,
-            settings=settings.run,
-        ):
-            return await run_inner()
+        try:
+            async with tool_execution_slot(
+                resolved_owner,
+                run_id,
+                ToolLeaseKind.CALL,
+                tool_timeout_seconds,
+                settings=settings.run,
+            ):
+                return await run_inner()
+        except ToolCapacityError as exc:
+            raise ModelRetry(
+                json.dumps(
+                    {
+                        "error": RunCallFailure.RATE_LIMITED.value,
+                        "message": "工具并发资源繁忙（排队等待超时），本次调用未发送；请减少单轮并行工具调用数量改为串行执行，或稍后重试。",
+                        "retryable": True,
+                    },
+                    ensure_ascii=False,
+                )
+            ) from exc
 
 
 async def _execute_governed_call(

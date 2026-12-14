@@ -18,6 +18,7 @@ from app.db.redis_client import get_redis_pool
 _POLL_MIN_SECONDS = 0.05
 _POLL_MAX_SECONDS = 0.4
 _REDIS_OP_TIMEOUT_SECONDS = 0.5
+_REDIS_RELEASE_TIMEOUT_SECONDS = 1.5
 
 # 单桶原子并发租约 Lua：先按 score <= now 回收崩溃 worker 遗留租约，再判定 ZCARD < limit。
 _LUA_ACQUIRE_SINGLE = """
@@ -292,8 +293,23 @@ class DistributedConcurrencyLimiter:
         factory = redis_factory or self._redis_factory
         try:
             redis = await factory()
-            for key in lease.keys:
-                await asyncio.wait_for(redis.zrem(key, lease.token), timeout=0.3)
+            pipeline_fn = getattr(redis, "pipeline", None)
+            if callable(pipeline_fn):
+                try:
+                    pipe = pipeline_fn(transaction=False)
+                except TypeError:
+                    pipe = pipeline_fn()
+                for key in lease.keys:
+                    pipe.zrem(key, lease.token)
+                await asyncio.wait_for(pipe.execute(), timeout=_REDIS_RELEASE_TIMEOUT_SECONDS)
+            else:
+                await asyncio.gather(
+                    *(
+                        asyncio.wait_for(redis.zrem(key, lease.token), timeout=_REDIS_RELEASE_TIMEOUT_SECONDS)
+                        for key in lease.keys
+                    ),
+                    return_exceptions=True,
+                )
         except (RedisError, RuntimeError, TimeoutError, OSError):
             return
 

@@ -142,7 +142,7 @@ RUN_FAILURE_MESSAGES: dict[str, str] = {
     RunTimeoutReason.TOOL.value: "工具调用超时，请稍后重试",
     RunRuntimeFailureReason.GRAPH_STEP_LIMIT.value: "执行步数已达上限，模型可能在重复调用工具",
     RunRuntimeFailureReason.DOOM_LOOP.value: "检测到连续重复调用循环，已自动中止",
-    RunRuntimeFailureReason.TOOL_CAPACITY.value: "单轮工具调用次数超过上限",
+    RunRuntimeFailureReason.TOOL_CAPACITY.value: "工具并发资源繁忙，排队等待超时",
     RunRuntimeFailureReason.TOOL.value: "工具执行失败，请查看任务过程明细",
     RunRuntimeFailureReason.MCP_SESSION_LOST.value: "与外部连接器的会话已中断，请重试",
     RunRuntimeFailureReason.DELEGATION_UNAVAILABLE.value: "子代理协作上下文不可用，请重试",
