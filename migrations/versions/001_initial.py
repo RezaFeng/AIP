@@ -212,6 +212,8 @@ def upgrade() -> None:
         sa.Column("triggered_by_user_id", sa.Integer(), nullable=True, comment="协作空间内发起本次唤醒的用户 ID"),
         sa.Column("credential_actor_id", sa.Integer(), nullable=True, comment="执行连接器与工具快照时使用的凭据主体用户 ID"),
         sa.Column("trigger_message_seq", sa.BigInteger(), nullable=True, comment="触发本次运行的空间消息单调序号"),
+        sa.Column("handoff_from_run_id", sa.String(length=36), nullable=True, comment="触发本轮受控转交的来源运行 ID；空值表示非转交运行"),
+        sa.Column("handoff_reason", sa.String(length=512), nullable=True, comment="专职智能体发起受控转交的原因说明"),
         sa.Column("create_time", ShanghaiDateTime(), nullable=False, comment="创建时间"),
         sa.Column("update_time", ShanghaiDateTime(), nullable=False, comment="更新时间"),
         sa.Column("is_deleted", sa.BigInteger(), nullable=True, comment="逻辑删除标识"),
@@ -223,6 +225,7 @@ def upgrade() -> None:
     )
     op.create_index(op.f("ix_yp_agent_run_automation_id"), "yp_agent_run", ["automation_id"], unique=False)
     op.create_index("ix_yp_agent_run_created_id", "yp_agent_run", ["create_time", "id"], unique=False)
+    op.create_index(op.f("ix_yp_agent_run_handoff_from_run_id"), "yp_agent_run", ["handoff_from_run_id"], unique=False)
     op.create_index(op.f("ix_yp_agent_run_owner_id"), "yp_agent_run", ["owner_id"], unique=False)
     op.create_index(op.f("ix_yp_agent_run_parent_run_id"), "yp_agent_run", ["parent_run_id"], unique=False)
     op.create_index("ix_yp_agent_run_parent_state", "yp_agent_run", ["parent_run_id", "state"], unique=False)
@@ -899,10 +902,26 @@ def upgrade() -> None:
     )
     op.create_table(
         "yp_project_file",
-        sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
+        sa.Column("id", sa.String(length=36), nullable=False, comment="项目文件记录 ID"),
         sa.Column("project_id", sa.String(length=36), nullable=False, comment="所属项目工作区 ID"),
         sa.Column("owner_id", sa.Integer(), nullable=False, comment="文件所属用户 ID"),
         sa.Column("artifact_id", sa.String(length=36), nullable=False, comment="关联正式产物或上传附件 ID"),
+        sa.Column("filename", sa.String(length=255), nullable=False, comment="项目文件展示名称"),
+        sa.Column("media_type", sa.String(length=128), nullable=False, comment="文件媒体类型"),
+        sa.Column("byte_size", sa.BigInteger(), nullable=False, comment="文件字节大小"),
+        sa.Column("version_no", sa.Integer(), server_default="1", nullable=False, comment="同名文件版本序号（1 起单调递增）"),
+        sa.Column("is_latest", sa.Boolean(), server_default=sa.true(), nullable=False, comment="是否为同名文件的当前最新版本"),
+        sa.Column(
+            "source_type",
+            sa.String(length=24),
+            server_default="user_upload",
+            nullable=False,
+            comment="文件来源：user_upload / agent_generated / automation_generated",
+        ),
+        sa.Column("producer_agent_id", sa.Integer(), nullable=True, comment="产出该文件的智能体 ID；空值表示用户上传或系统默认主控"),
+        sa.Column("run_id", sa.String(length=36), nullable=True, comment="产出该文件的运行 ID"),
+        sa.Column("change_summary", sa.String(length=255), nullable=True, comment="本版本变更摘要"),
+        sa.Column("removed_at", ShanghaiDateTime(), nullable=True, comment="从项目工作区移除时间；空值表示有效"),
         sa.Column("note", sa.String(length=255), nullable=True, comment="文件用途简注"),
         sa.Column("position", sa.Integer(), server_default="0", nullable=False, comment="工作区内展示与挂载排序序号"),
         sa.Column("create_time", ShanghaiDateTime(), nullable=False, comment="创建时间"),
@@ -911,12 +930,15 @@ def upgrade() -> None:
         sa.Column("status", sa.BigInteger(), nullable=True, comment="状态(通用字段)"),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("project_id", "artifact_id", name="uq_yp_project_file_project_artifact"),
-        comment="项目工作区共享参考文件关联表",
+        comment="项目工作区共享参考文件与版本演化记录表",
     )
     op.create_index(op.f("ix_yp_project_file_artifact_id"), "yp_project_file", ["artifact_id"], unique=False)
     op.create_index(op.f("ix_yp_project_file_owner_id"), "yp_project_file", ["owner_id"], unique=False)
+    op.create_index("ix_yp_project_file_proj_latest", "yp_project_file", ["project_id", "is_latest", "removed_at", "is_deleted"], unique=False)
+    op.create_index("ix_yp_project_file_proj_name_ver", "yp_project_file", ["project_id", "filename", "version_no"], unique=False)
     op.create_index("ix_yp_project_file_project_active", "yp_project_file", ["project_id", "is_deleted", "position", "id"], unique=False)
     op.create_index(op.f("ix_yp_project_file_project_id"), "yp_project_file", ["project_id"], unique=False)
+    op.create_index(op.f("ix_yp_project_file_run_id"), "yp_project_file", ["run_id"], unique=False)
     op.create_table(
         "yp_provider_connection",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
@@ -1167,8 +1189,11 @@ def downgrade() -> None:
     op.drop_index(op.f("ix_yp_run_interrupt_owner_id"), table_name="yp_run_interrupt")
     op.drop_table("yp_run_interrupt")
     op.drop_table("yp_provider_connection")
+    op.drop_index(op.f("ix_yp_project_file_run_id"), table_name="yp_project_file")
     op.drop_index(op.f("ix_yp_project_file_project_id"), table_name="yp_project_file")
     op.drop_index("ix_yp_project_file_project_active", table_name="yp_project_file")
+    op.drop_index("ix_yp_project_file_proj_name_ver", table_name="yp_project_file")
+    op.drop_index("ix_yp_project_file_proj_latest", table_name="yp_project_file")
     op.drop_index(op.f("ix_yp_project_file_owner_id"), table_name="yp_project_file")
     op.drop_index(op.f("ix_yp_project_file_artifact_id"), table_name="yp_project_file")
     op.drop_table("yp_project_file")
@@ -1288,6 +1313,7 @@ def downgrade() -> None:
     op.drop_index("ix_yp_agent_run_parent_state", table_name="yp_agent_run")
     op.drop_index(op.f("ix_yp_agent_run_parent_run_id"), table_name="yp_agent_run")
     op.drop_index(op.f("ix_yp_agent_run_owner_id"), table_name="yp_agent_run")
+    op.drop_index(op.f("ix_yp_agent_run_handoff_from_run_id"), table_name="yp_agent_run")
     op.drop_index("ix_yp_agent_run_created_id", table_name="yp_agent_run")
     op.drop_index(op.f("ix_yp_agent_run_automation_id"), table_name="yp_agent_run")
     op.drop_table("yp_agent_run")
