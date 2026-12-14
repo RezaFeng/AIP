@@ -37,13 +37,12 @@ import { useMinWidth } from '@/hooks/useMediaQuery';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { AutomationDetailPanel } from './AutomationDetailPanel';
-import { AutomationInboxView } from './AutomationInboxView';
 import { CreateAutomationSheet } from './CreateAutomationSheet';
-import { useAutomationInboxSummary, useAutomationsList } from './queries';
+import { useAutomationsList } from './queries';
 import { AUTOMATION_STATE_META, TRIGGER_TYPE_LABELS } from './schedule';
 import { WebhookSecretDialog, type WebhookSecretPayload } from './WebhookSecretDialog';
 
-type AutomationsView = 'personal' | 'space' | 'inbox';
+type AutomationsView = 'personal' | 'space';
 type StateFilter = 'all' | AutomationState;
 type TriggerFilter = 'all' | AutomationTriggerType;
 
@@ -147,9 +146,6 @@ export function AutomationsPage() {
     page_size: PAGE_SIZE,
   });
 
-  const inboxSummaryQuery = useAutomationInboxSummary();
-  const attentionCount = inboxSummaryQuery.data?.attention_count ?? 0;
-
   const confirmDiscardIfDirty = async () => {
     if (!detailDirty) return true;
     const ok = await confirmDialog({
@@ -181,7 +177,6 @@ export function AutomationsPage() {
   };
 
   const hasFilters = stateFilter !== 'all' || triggerFilter !== 'all' || Boolean(keyword.trim());
-  const isListView = view === 'personal' || view === 'space';
   const showPersonalDetail = view === 'personal' && Boolean(automationId);
   const showSpaceDetail = view === 'space' && Boolean(selectedSpaceItem);
   const hasActiveDetail = showPersonalDetail || showSpaceDetail;
@@ -228,280 +223,257 @@ export function AutomationsPage() {
             <TabsList variant="line">
               <TabsTrigger value="personal">个人任务</TabsTrigger>
               <TabsTrigger value="space">协作群任务</TabsTrigger>
-              <TabsTrigger value="inbox">
-                运行收件箱
-                {attentionCount > 0 && (
-                  <Badge
-                    variant="outline"
-                    className={cn(
-                      'ml-0.5 h-5 min-w-5 px-1.5 text-xs',
-                      (inboxSummaryQuery.data?.waiting_approval_count ?? 0) > 0
-                        ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]'
-                        : 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]',
-                    )}
-                  >
-                    {attentionCount}
-                  </Badge>
-                )}
-              </TabsTrigger>
             </TabsList>
           </Tabs>
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-4 px-4 py-4 md:px-8 md:py-5">
-            {isListView ? (
-              <>
-                <PageFilters>
-                  <SegmentedControl<StateFilter>
-                    aria-label="任务状态筛选"
-                    value={stateFilter}
-                    options={STATE_OPTIONS}
-                    onChange={(next) => {
-                      setStateFilter(next);
-                      setPage(1);
-                    }}
-                  />
+            <>
+              <PageFilters>
+                <SegmentedControl<StateFilter>
+                  aria-label="任务状态筛选"
+                  value={stateFilter}
+                  options={STATE_OPTIONS}
+                  onChange={(next) => {
+                    setStateFilter(next);
+                    setPage(1);
+                  }}
+                />
 
-                  <Select
-                    value={triggerFilter}
-                    items={TRIGGER_FILTER_OPTIONS}
-                    onValueChange={(val) => {
-                      if (!val) return;
-                      setTriggerFilter(val as TriggerFilter);
-                      setPage(1);
-                    }}
-                  >
-                    <SelectTrigger size="sm" aria-label="触发方式筛选" className="w-[132px]">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent align="start">
-                      {TRIGGER_FILTER_OPTIONS.map((opt) => (
-                        <SelectItem key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                <Select
+                  value={triggerFilter}
+                  items={TRIGGER_FILTER_OPTIONS}
+                  onValueChange={(val) => {
+                    if (!val) return;
+                    setTriggerFilter(val as TriggerFilter);
+                    setPage(1);
+                  }}
+                >
+                  <SelectTrigger size="sm" aria-label="触发方式筛选" className="w-[132px]">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent align="start">
+                    {TRIGGER_FILTER_OPTIONS.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
 
-                  <SearchInput
-                    value={keyword}
-                    onChange={setKeyword}
-                    placeholder={view === 'space' ? '搜索协作群自动任务' : '搜索自动任务'}
-                    className="min-w-[200px] flex-1"
-                  />
-                </PageFilters>
+                <SearchInput
+                  value={keyword}
+                  onChange={setKeyword}
+                  placeholder={view === 'space' ? '搜索协作群自动任务' : '搜索自动任务'}
+                  className="min-w-[200px] flex-1"
+                />
+              </PageFilters>
 
-                {listQuery.isLoading ? (
-                  <div className="flex flex-col gap-2">
-                    <Skeleton className="h-[72px] w-full rounded-lg" />
-                    <Skeleton className="h-[72px] w-full rounded-lg" />
-                    <Skeleton className="h-[72px] w-full rounded-lg" />
-                  </div>
-                ) : (listQuery.data?.items.length ?? 0) === 0 ? (
-                  <EmptyState
-                    icon={
-                      view === 'space' ? <Users className="size-6" /> : <Clock className="size-6" />
-                    }
-                    title={
-                      hasFilters
-                        ? view === 'space'
-                          ? '没有匹配的协作群自动任务'
-                          : '没有匹配的自动任务'
-                        : view === 'space'
-                          ? '还没有协作群自动任务'
-                          : '还没有自动任务'
-                    }
-                    description={
-                      hasFilters
-                        ? '可调整状态、触发方式或搜索关键词重试。'
-                        : view === 'space'
-                          ? '在协作群的「自动任务」面板中创建后，可在此统一查看与管理。'
-                          : '创建定时或 Webhook 触发任务，让 AI员工自动按计划完成工作。'
-                    }
-                    action={
-                      hasFilters ? (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          onClick={() => {
-                            setStateFilter('all');
-                            setTriggerFilter('all');
-                            setKeyword('');
-                            setPage(1);
-                          }}
+              {listQuery.isLoading ? (
+                <div className="flex flex-col gap-2">
+                  <Skeleton className="h-[72px] w-full rounded-lg" />
+                  <Skeleton className="h-[72px] w-full rounded-lg" />
+                  <Skeleton className="h-[72px] w-full rounded-lg" />
+                </div>
+              ) : (listQuery.data?.items.length ?? 0) === 0 ? (
+                <EmptyState
+                  icon={
+                    view === 'space' ? <Users className="size-6" /> : <Clock className="size-6" />
+                  }
+                  title={
+                    hasFilters
+                      ? view === 'space'
+                        ? '没有匹配的协作群自动任务'
+                        : '没有匹配的自动任务'
+                      : view === 'space'
+                        ? '还没有协作群自动任务'
+                        : '还没有自动任务'
+                  }
+                  description={
+                    hasFilters
+                      ? '可调整状态、触发方式或搜索关键词重试。'
+                      : view === 'space'
+                        ? '在协作群的「自动任务」面板中创建后，可在此统一查看与管理。'
+                        : '创建定时或 Webhook 触发任务，让 AI员工自动按计划完成工作。'
+                  }
+                  action={
+                    hasFilters ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => {
+                          setStateFilter('all');
+                          setTriggerFilter('all');
+                          setKeyword('');
+                          setPage(1);
+                        }}
+                      >
+                        重置筛选
+                      </Button>
+                    ) : view === 'space' ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => void navigate('/chat')}
+                      >
+                        前往对话协作
+                      </Button>
+                    ) : (
+                      <Button
+                        type="button"
+                        onClick={() => {
+                          setCreateKey((k) => k + 1);
+                          setCreateOpen(true);
+                        }}
+                      >
+                        <Plus className="size-4" />
+                        新建自动任务
+                      </Button>
+                    )
+                  }
+                />
+              ) : (
+                <>
+                  <div className="flex flex-col gap-1">
+                    {listQuery.data!.items.map((item) => {
+                      const isSpaceRow = view === 'space' || item.scope === 'space';
+                      const selected = isSpaceRow
+                        ? selectedSpaceItem?.id === item.id
+                        : item.id === automationId;
+                      const stateMeta = AUTOMATION_STATE_META[item.state];
+
+                      const handleSelectRow = () => {
+                        if (isSpaceRow && item.space_id) {
+                          setSelectedSpaceItem({
+                            id: item.id,
+                            spaceId: item.space_id,
+                            title: item.name,
+                            item,
+                          });
+                          return;
+                        }
+                        void selectAutomation(item.id);
+                      };
+
+                      return (
+                        <div
+                          key={item.id}
+                          className={cn(
+                            'flex w-full items-center gap-2 rounded-lg transition-colors',
+                            selected
+                              ? 'bg-[var(--nw-nav-active-bg)]'
+                              : 'hover:bg-[var(--nw-surface-muted)]',
+                          )}
                         >
-                          重置筛选
-                        </Button>
-                      ) : view === 'space' ? (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          onClick={() => void navigate('/chat')}
-                        >
-                          前往对话协作
-                        </Button>
-                      ) : (
-                        <Button
-                          type="button"
-                          onClick={() => {
-                            setCreateKey((k) => k + 1);
-                            setCreateOpen(true);
-                          }}
-                        >
-                          <Plus className="size-4" />
-                          新建自动任务
-                        </Button>
-                      )
-                    }
-                  />
-                ) : (
-                  <>
-                    <div className="flex flex-col gap-1">
-                      {listQuery.data!.items.map((item) => {
-                        const isSpaceRow = view === 'space' || item.scope === 'space';
-                        const selected = isSpaceRow
-                          ? selectedSpaceItem?.id === item.id
-                          : item.id === automationId;
-                        const stateMeta = AUTOMATION_STATE_META[item.state];
-
-                        const handleSelectRow = () => {
-                          if (isSpaceRow && item.space_id) {
-                            setSelectedSpaceItem({
-                              id: item.id,
-                              spaceId: item.space_id,
-                              title: item.name,
-                              item,
-                            });
-                            return;
-                          }
-                          void selectAutomation(item.id);
-                        };
-
-                        return (
-                          <div
-                            key={item.id}
-                            className={cn(
-                              'flex w-full items-center gap-2 rounded-lg transition-colors',
-                              selected
-                                ? 'bg-[var(--nw-nav-active-bg)]'
-                                : 'hover:bg-[var(--nw-surface-muted)]',
-                            )}
+                          <button
+                            type="button"
+                            onClick={handleSelectRow}
+                            aria-current={selected ? 'true' : undefined}
+                            className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-4 rounded-lg px-4 py-3.5 text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                           >
-                            <button
-                              type="button"
-                              onClick={handleSelectRow}
-                              aria-current={selected ? 'true' : undefined}
-                              className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-4 rounded-lg px-4 py-3.5 text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                            >
-                              <div className="flex min-w-0 flex-1 items-start gap-3">
-                                <div className="mt-0.5">
-                                  <AutomationRowIcon item={item} />
-                                </div>
-                                <div className="flex min-w-0 flex-1 flex-col gap-1">
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <span className="truncate text-sm font-medium text-foreground">
-                                      {item.name}
-                                    </span>
-                                    {isSpaceRow && item.space_title && (
-                                      <Badge
-                                        variant="outline"
-                                        className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
-                                      >
-                                        {item.space_title}
-                                      </Badge>
-                                    )}
-                                    {item.active_run_id && (
-                                      <Badge
-                                        variant="outline"
-                                        className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]"
-                                      >
-                                        运行中
-                                      </Badge>
-                                    )}
-                                    {item.waiting_approval_count > 0 && (
-                                      <Badge
-                                        variant="outline"
-                                        className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
-                                      >
-                                        待审批 {item.waiting_approval_count}
-                                      </Badge>
-                                    )}
-                                    {item.pause_reason === 'consecutive_failures' && (
-                                      <Badge
-                                        variant="outline"
-                                        className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] text-[var(--nw-error)]"
-                                      >
-                                        连续失败暂停
-                                      </Badge>
-                                    )}
-                                    {item.pause_reason === 'agent_deleted' && (
-                                      <Badge
-                                        variant="outline"
-                                        className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
-                                      >
-                                        AI员工已删除
-                                      </Badge>
-                                    )}
-                                    {item.unread_count > 0 && item.waiting_approval_count === 0 && (
-                                      <span
-                                        className="size-2 shrink-0 rounded-full bg-primary"
-                                        title={`${item.unread_count} 条未读运行记录`}
-                                      />
-                                    )}
-                                  </div>
-                                  <span className="truncate text-xs text-muted-foreground">
-                                    {formatItemSummary(item)}
-                                  </span>
-                                </div>
+                            <div className="flex min-w-0 flex-1 items-start gap-3">
+                              <div className="mt-0.5">
+                                <AutomationRowIcon item={item} />
                               </div>
+                              <div className="flex min-w-0 flex-1 flex-col gap-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="truncate text-sm font-medium text-foreground">
+                                    {item.name}
+                                  </span>
+                                  {isSpaceRow && item.space_title && (
+                                    <Badge
+                                      variant="outline"
+                                      className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+                                    >
+                                      {item.space_title}
+                                    </Badge>
+                                  )}
+                                  {item.active_run_id && (
+                                    <Badge
+                                      variant="outline"
+                                      className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]"
+                                    >
+                                      运行中
+                                    </Badge>
+                                  )}
+                                  {item.waiting_approval_count > 0 && (
+                                    <Badge
+                                      variant="outline"
+                                      className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
+                                    >
+                                      待审批 {item.waiting_approval_count}
+                                    </Badge>
+                                  )}
+                                  {item.pause_reason === 'consecutive_failures' && (
+                                    <Badge
+                                      variant="outline"
+                                      className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] text-[var(--nw-error)]"
+                                    >
+                                      连续失败暂停
+                                    </Badge>
+                                  )}
+                                  {item.pause_reason === 'agent_deleted' && (
+                                    <Badge
+                                      variant="outline"
+                                      className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
+                                    >
+                                      AI员工已删除
+                                    </Badge>
+                                  )}
+                                  {item.unread_count > 0 && item.waiting_approval_count === 0 && (
+                                    <span
+                                      className="size-2 shrink-0 rounded-full bg-primary"
+                                      title={`${item.unread_count} 条未读运行记录`}
+                                    />
+                                  )}
+                                </div>
+                                <span className="truncate text-xs text-muted-foreground">
+                                  {formatItemSummary(item)}
+                                </span>
+                              </div>
+                            </div>
 
-                              <span
-                                className={cn(
-                                  'shrink-0 text-xs font-medium',
-                                  item.pause_reason === 'consecutive_failures'
-                                    ? 'text-[var(--nw-error)]'
-                                    : stateMeta.textClass,
-                                )}
-                              >
-                                {stateMeta.label}
-                              </span>
-                            </button>
+                            <span
+                              className={cn(
+                                'shrink-0 text-xs font-medium',
+                                item.pause_reason === 'consecutive_failures'
+                                  ? 'text-[var(--nw-error)]'
+                                  : stateMeta.textClass,
+                              )}
+                            >
+                              {stateMeta.label}
+                            </span>
+                          </button>
 
-                            {isSpaceRow && item.space_id && (
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="xs"
-                                onClick={() => void navigate(`/chat/spaces/${item.space_id}`)}
-                                className="mr-3 shrink-0 gap-1 text-muted-foreground hover:text-[var(--nw-type-accent)]"
-                              >
-                                进入协作群
-                                <ExternalLink className="size-3" />
-                              </Button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
+                          {isSpaceRow && item.space_id && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              onClick={() => void navigate(`/chat/spaces/${item.space_id}`)}
+                              className="mr-3 shrink-0 gap-1 text-muted-foreground hover:text-[var(--nw-type-accent)]"
+                            >
+                              进入协作群
+                              <ExternalLink className="size-3" />
+                            </Button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
 
-                    <PaginationBar
-                      className="pt-2"
-                      hideOnSinglePage
-                      current={page}
-                      pageSize={PAGE_SIZE}
-                      total={listQuery.data!.total}
-                      onChange={(nextPage) => setPage(nextPage)}
-                    />
-                  </>
-                )}
-              </>
-            ) : (
-              <AutomationInboxView
-                active={view === 'inbox'}
-                onSelectAutomation={(id) => void selectAutomation(id)}
-              />
-            )}
+                  <PaginationBar
+                    className="pt-2"
+                    hideOnSinglePage
+                    current={page}
+                    pageSize={PAGE_SIZE}
+                    total={listQuery.data!.total}
+                    onChange={(nextPage) => setPage(nextPage)}
+                  />
+                </>
+              )}
+            </>
           </div>
         </div>
       </div>

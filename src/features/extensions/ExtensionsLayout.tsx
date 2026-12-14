@@ -206,7 +206,7 @@ export function ResourceCard({ icon, title, extra, description, meta, tag, onOpe
 
   if (!onOpen) {
     return (
-      <article className="flex min-w-0 flex-col gap-3 rounded-lg border border-border bg-card p-4">
+      <article className="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-4">
         {cardBody}
       </article>
     );
@@ -237,7 +237,7 @@ function ClickableCard({ onOpen, children }: { onOpen: () => void; children: Rea
       onClick={onOpen}
       onKeyDown={onKeyDown}
       whileTap={reduce ? undefined : { scale: 0.99 }}
-      className="flex min-w-0 cursor-pointer flex-col gap-3 rounded-lg border border-border bg-card p-4 transition-[transform,border-color,box-shadow] duration-150 outline-none hover:-translate-y-0.5 hover:border-[var(--nw-primary-border)] hover:shadow-sm focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
+      className="flex min-w-0 cursor-pointer flex-col gap-3 rounded-xl border border-border bg-card p-4 transition-[transform,border-color,box-shadow] duration-150 outline-none hover:-translate-y-0.5 hover:border-[var(--nw-primary-border)] hover:shadow-[var(--nw-card-hover-shadow)] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
     >
       {children}
     </motion.article>
@@ -271,7 +271,7 @@ export function CardGridSkeleton() {
   return (
     <div className="grid grid-cols-[repeat(auto-fill,minmax(min(300px,100%),1fr))] gap-4">
       {Array.from({ length: 6 }, (_, i) => (
-        <div key={i} className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4">
+        <div key={i} className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
           <div className="flex items-center gap-3">
             <Skeleton className="size-9 rounded-lg" />
             <Skeleton className="h-5 flex-1" />
