@@ -218,25 +218,3 @@ async def delete_project_file_route(
         artifact_settings=get_config().to_artifact_settings(),
     )
     return Response(status_code=204)
-
-
-@router.post(
-    "/{project_id}/files/{artifact_id}/remove",
-    status_code=204,
-    response_class=Response,
-    summary="从项目工作区解绑共享参考文件",
-)
-async def remove_project_file_route(
-    project_id: str,
-    artifact_id: str,
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> Response:
-    await remove_project_file(
-        db,
-        project_id,
-        artifact_id,
-        actor.id,
-        artifact_settings=get_config().to_artifact_settings(),
-    )
-    return Response(status_code=204)

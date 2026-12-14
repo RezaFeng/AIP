@@ -34,7 +34,6 @@ from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     drain_run_notifications,
     enqueue_run_steering,
-    get_event_seq,
     queue_run_notification,
     request_cancel,
     update_queued_run_by_actor,
@@ -115,8 +114,7 @@ async def cancel_run_route(
     redis_enabled = get_config().REDIS_ENABLED
     queue_run_notification(db, run.id, terminal=(run.state in TERMINAL_STATES))
     await drain_run_notifications(db, redis_enabled=redis_enabled)
-    event_seq = await get_event_seq(db, run.id)
-    out = RunOut.from_run(run, event_seq=event_seq)
+    out = await read_run_detail(db, run)
     set_etag(response, out.version)
     return out
 
@@ -294,7 +292,7 @@ async def list_run_interrupts_route(
     db: AsyncSession = Depends(get_db_session),
 ) -> list[InterruptOut]:
     await get_authorized_run(db, run_id, actor.id)
-    rows = await list_run_interrupts(db, run_id, actor.id, state=state)
+    rows = await list_run_interrupts(db, run_id, state=state)
     run_settings = get_config().to_run_runtime_settings()
     return [InterruptOut.model_validate(await interrupt_output(db, row, actor.id, run_settings=run_settings)) for row in rows]
 
@@ -307,7 +305,7 @@ async def get_run_interrupt_route(
     db: AsyncSession = Depends(get_db_session),
 ) -> InterruptOut:
     await get_authorized_run(db, run_id, actor.id)
-    row = await get_run_interrupt_by_id(db, run_id, interrupt_id, actor.id)
+    row = await get_run_interrupt_by_id(db, run_id, interrupt_id)
     if row is None:
         raise CustomException(status_code=404, detail="中断记录不存在")
     return InterruptOut.model_validate(await interrupt_output(db, row, actor.id, run_settings=get_config().to_run_runtime_settings()))

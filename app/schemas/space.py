@@ -462,7 +462,11 @@ SpaceRunSummaryOut.model_rebuild()
 
 class SpaceMessageCreateOut(BaseModel):
     message: SpaceMessageOut = Field(description="新持久化的群消息", examples=[{}])
-    runs: list[SpaceRunSummaryOut] = Field(default_factory=list, description="本次 @ 并发派生的 Agent 运行句柄列表", examples=[[]])
+    runs: list[SpaceRunSummaryOut] = Field(
+        default_factory=list,
+        description="本次确定性唤醒并同步派生的 Agent 运行句柄列表；需路由模型判定归属话题的唤醒运行将在后台并发路由后通过空间 run.state SSE 实时推送",
+        examples=[[]],
+    )
 
 
 class SpaceFileOut(BaseModel):

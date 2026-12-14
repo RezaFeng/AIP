@@ -11,7 +11,7 @@ from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSe
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.models.session import AgentSession
 from app.schemas.agent_session import SessionRunCreateIn
 from app.services.agents.service import (
@@ -20,6 +20,7 @@ from app.services.agents.service import (
     ensure_user_default_agent,
     normalize_delegation_card,
     render_agent_prompt,
+    resolve_direct_agent_workspace_mode,
 )
 from app.services.artifacts.codecs import (
     ArtifactConflictError,
@@ -28,6 +29,7 @@ from app.services.artifacts.codecs import (
     ArtifactTooLargeError,
 )
 from app.services.artifacts.context import (
+    IMAGE_CONTEXT_MEDIA_TYPES,
     check_context_files,
     save_run_attachments,
     uploaded_artifacts,
@@ -35,6 +37,7 @@ from app.services.artifacts.context import (
 from app.services.projects.service import ProjectSummary, get_owned_project_summary, touch_project_activity
 from app.services.providers.availability import check_model_eligibility, effective_capabilities
 from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, create_run, get_event_seq
+from app.services.runs.queries import load_run_user_message_and_attachments
 from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
 from app.services.sessions.delegation import detach_delegation_for_new_main_run
 from app.services.sessions.service import (
@@ -46,9 +49,6 @@ from app.services.sessions.service import (
 from app.services.skills.bindings import snapshot_run_skills
 from app.services.tools.registry import snapshot_run_tools
 
-_IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg"})
-
-
 def _auto_title(message: str) -> str:
     cleaned = " ".join(message.strip().split())
     return cleaned[:40] if cleaned else "新对话"
@@ -58,14 +58,7 @@ async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body:
     run = await db.scalar(select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.request_key == body.request_key))
     if run is None:
         return None
-    message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
-    saved_references = (
-        (
-            await db.scalars(select(AgentMessageAttachment).where(AgentMessageAttachment.message_id == message.id).order_by(AgentMessageAttachment.position))
-        ).all()
-        if message is not None
-        else []
-    )
+    message, saved_references = await load_run_user_message_and_attachments(db, run.id)
     saved_artifacts = [item.artifact_id for item in saved_references]
     saved_context = {item.artifact_id for item in saved_references if item.included_in_context}
     is_direct_single_match = (
@@ -138,13 +131,7 @@ async def _resolve_direct_mentioned_specialist(
             detail=f"智能体「{target_agent.name}」默认模型当前不可用：{detail}",
         )
 
-    card_ws = normalize_delegation_card(target_agent.delegation_card)["workspace_mode"]
-    if card_ws in (AgentWorkspaceMode.READONLY.value, AgentWorkspaceMode.ISOLATED.value):
-        ws_mode = card_ws
-    elif target_agent.owner_id != owner_id:
-        ws_mode = AgentWorkspaceMode.ISOLATED.value
-    else:
-        ws_mode = AgentWorkspaceMode.SHARED.value
+    ws_mode = resolve_direct_agent_workspace_mode(target_agent, owner_id=owner_id)
     return target_agent, target_model, ws_mode
 
 
@@ -286,7 +273,7 @@ async def create_session_run(
             if (
                 is_direct_single_mention
                 and not run_model_supports_vision
-                and any(item.id in context_ids and item.media_type in _IMAGE_MEDIA_TYPES for item in artifacts)
+                and any(item.id in context_ids and item.media_type in IMAGE_CONTEXT_MEDIA_TYPES for item in artifacts)
             ):
                 raise CustomException(
                     status_code=409,
@@ -416,7 +403,7 @@ async def create_session_run(
             ) is not None
             if has_deleg_intr:
                 try:
-                    detached = await detach_delegation_for_new_main_run(db, session, owner_id)
+                    detached = await detach_delegation_for_new_main_run(db, session)
                     if detached is not None:
                         detached_run_id = detached.id
                 except RunConflictError:

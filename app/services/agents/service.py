@@ -104,6 +104,16 @@ def normalize_delegation_card(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def resolve_direct_agent_workspace_mode(agent: AgentConfig, *, owner_id: int) -> str:
+    """解析用户直聊或受控转交目标专职智能体的工作区隔离模式。"""
+    mode = normalize_delegation_card(agent.delegation_card)["workspace_mode"]
+    if mode in (AgentWorkspaceMode.READONLY.value, AgentWorkspaceMode.ISOLATED.value):
+        return mode
+    if agent.owner_id != owner_id:
+        return AgentWorkspaceMode.ISOLATED.value
+    return AgentWorkspaceMode.SHARED.value
+
+
 def format_specialist_roster_line(
     name: str,
     *,

@@ -8,7 +8,7 @@ from uuid import uuid4
 from pydantic_ai import ModelRetry
 import pytest
 
-from app.core.enums.agent import AgentWorkspaceMode
+from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import UserRole
 from app.core.enums.model import ModelCapability
@@ -382,7 +382,7 @@ async def test_workspace_tasks_project_mode_and_blackboard(tmp_path: Path) -> No
                             blackboard_docs.append(doc)
             assert len(blackboard_docs) == 1
             assert bg_run_id in blackboard_docs[0].content
-            assert "进度 1/2" in blackboard_docs[0].content
+            assert "已完成 1/2" in blackboard_docs[0].content
             assert "竞品定价调研" in blackboard_docs[0].content
 
         # 4. 列出工作区任务 & 取消排队任务
@@ -542,8 +542,18 @@ async def test_space_assistant_delegation_ad_hoc_and_ambient_restrictions(tmp_pa
                     }
                 ]
 
-            async def notify_space_run_updated(self, db, *, space_id: str, run: AgentRun, payload: dict, redis_enabled: bool = False) -> None:
-                return None
+            async def plan_handoff_target(
+                self,
+                db,
+                *,
+                space_id: str,
+                actor_id: int,
+                target_agent_id: int | None,
+                target_name: str,
+                prompt: str,
+                redis_enabled: bool = False,
+            ) -> dict:
+                return {"existing_session_id": None, "topic_title": "空间转交", "allow_thread_queue": False}
 
         stub = _StubSpaceAdapter()
         register_space_workspace_adapter(stub)
@@ -623,5 +633,77 @@ async def test_space_assistant_delegation_ad_hoc_and_ambient_restrictions(tmp_pa
             assert res["run_id"] == "stub-space-run-1"
             assert len(stub.dispatched) == 1
             assert stub.dispatched[0]["space_id"] == space_id
+            assert stub.dispatched[0]["trigger_source"] == RunTriggerSource.AMBIENT.value
         finally:
             register_space_workspace_adapter(prev_adapter)
+
+
+@pytest.mark.anyio
+async def test_personal_handoff_rejects_disabled_delegation_mode(tmp_path: Path) -> None:
+    async with _env(tmp_path) as env:
+        client = env.client
+        headers = env.auth("orch-owner")
+
+        source_resp = await client.post(
+            "/api/v2/agents",
+            headers=headers,
+            json={
+                "name": "客服专员",
+                "system_prompt": "你是客服专员",
+                "default_model_id": 1,
+                "delegation_card": {"delegation_mode": AgentDelegationMode.AUTO_ROUTABLE.value},
+            },
+        )
+        assert source_resp.status_code == 201
+        source_id = source_resp.json()["id"]
+
+        disabled_resp = await client.post(
+            "/api/v2/agents",
+            headers=headers,
+            json={
+                "name": "私有专员",
+                "system_prompt": "仅允许用户直聊，不允许作为协作转交目标",
+                "default_model_id": 1,
+                "delegation_card": {"delegation_mode": AgentDelegationMode.DISABLED.value},
+            },
+        )
+        assert disabled_resp.status_code == 201
+        disabled_id = disabled_resp.json()["id"]
+
+        sess_resp = await client.post("/api/v2/sessions", headers=headers, json={"title": "转交权限测试"})
+        assert sess_resp.status_code == 201
+        session_id = sess_resp.json()["id"]
+
+        run_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "需要内部专员处理", "mentioned_agent_ids": [source_id]},
+        )
+        assert run_resp.status_code == 201
+        run_id = run_resp.json()["id"]
+
+        async with env.sessions.begin() as db:
+            claimed = await claim_run(db, run_id)
+            assert claimed.lease_token is not None
+            lease = claimed.lease_token
+            model1 = await db.get(ModelCatalog, 1)
+            assert model1 is not None
+            specs = await HandoffToolSource().specs(
+                db,
+                claimed,
+                context=ToolSourceContext(sessions=env.sessions, model=model1),
+            )
+            assert len(specs) == 1
+            handoff_ctx = ToolContext(sessions=env.sessions, run_id=run_id, owner_id=2, lease_token=lease)
+            handoff_tool = specs[0].factory(handoff_ctx)
+
+        with pytest.raises(ModelRetry, match="已禁止作为协作转交目标"):
+            await invoke_tool(
+                handoff_tool,
+                handoff_ctx,
+                {
+                    "target": f"agent:{disabled_id}",
+                    "reason": "尝试转交给禁止协作的智能体",
+                    "context_summary": "测试拦截",
+                },
+            )

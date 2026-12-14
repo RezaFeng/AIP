@@ -293,6 +293,71 @@ async def test_handoff_lineage_inheritance_idempotency_and_api_display(tmp_path:
         assert by_id[handoff.id]["handoff_from_run_id"] == source.id
         assert by_id[source.id]["handoff_from_agent_name"] is None
 
+        # POST /api/v2/runs/{id}/cancel 同样通过 read_run_detail 填充 handoff_from_agent_name
+        cancelled = await env.client.post(f"/api/v2/runs/{handoff.id}/cancel", headers=env.auth("user1"))
+        assert cancelled.status_code == 200, cancelled.text
+        cancel_body = cancelled.json()
+        assert cancel_body["state"] == RunState.CANCELLED
+        assert cancel_body["handoff_from_run_id"] == source.id
+        assert cancel_body["handoff_from_agent_name"] == "财务分析专员"
+
+
+@pytest.mark.anyio
+async def test_handoff_continuation_priority_over_normal_queued_run(tmp_path: Path):
+    """同线程下受控转交（handoff）续接任务优先于先入队的普通排队任务，且仍须等待当前在途运行结束。"""
+    async with v2_test_env(tmp_path, db_name="handoff-priority.db", users=_USERS, login_users=False) as env:
+        async with env.sessions.begin() as db:
+            r1 = await create_run(db, owner_id=1, display_name="初始专员", input_text="首轮任务")
+            thread_id = r1.thread_id
+            r_normal = await create_run(
+                db,
+                owner_id=1,
+                display_name="初始专员",
+                input_text="用户在途期间提前排队的普通追问",
+                thread_id=thread_id,
+                allow_thread_queue=True,
+            )
+            r_handoff = await create_run(
+                db,
+                owner_id=1,
+                display_name="接棒专员",
+                trigger_source=RunTriggerSource.HANDOFF.value,
+                handoff_from_run_id=r1.id,
+                handoff_reason="需交由专职智能体续接",
+                input_text="受控转交续接任务",
+                thread_id=thread_id,
+                allow_thread_queue=True,
+            )
+            base_time = shanghai_now(naive=True)
+            r1.create_time = base_time
+            r_normal.create_time = base_time + timedelta(seconds=1)
+            r_handoff.create_time = base_time + timedelta(seconds=2)
+
+        queue = DatabaseRunQueue(env.sessions)
+
+        # 首先仅认领 r1；r1 在途期间 r_handoff 与 r_normal 均不得抢跑
+        batch1 = await queue.claim_batch(10, include_approved=False)
+        assert [item.run.id for item in batch1] == [r1.id]
+        r1_lease = batch1[0].run.lease_token
+        assert r1_lease is not None
+        assert await queue.claim_batch(10, include_approved=False) == []
+
+        # r1 完成后，即使 r_normal 创建更早，也应优先认领 r_handoff
+        async with env.sessions.begin() as db:
+            await complete_run(db, r1.id, r1_lease, final_text="已发起受控转交")
+
+        batch2 = await queue.claim_batch(10, include_approved=False)
+        assert [item.run.id for item in batch2] == [r_handoff.id]
+        handoff_lease = batch2[0].run.lease_token
+        assert handoff_lease is not None
+
+        # r_handoff 完成后，再认领普通排队任务 r_normal
+        async with env.sessions.begin() as db:
+            await complete_run(db, r_handoff.id, handoff_lease, final_text="接棒完成")
+
+        batch3 = await queue.claim_batch(10, include_approved=False)
+        assert [item.run.id for item in batch3] == [r_normal.id]
+
 
 @pytest.mark.anyio
 async def test_cross_user_space_child_runs_and_presentation_access(tmp_path: Path):
@@ -338,9 +403,8 @@ async def test_cross_user_space_child_runs_and_presentation_access(tmp_path: Pat
             )
 
         async with env.sessions() as db:
-            # list_child_runs 无 owner_id 与兼容传 owner_id=1 均能查到 owner_id=2 的空间子运行
+            # list_child_runs 直接返回父运行的全部未删除子运行，访问过滤交由调用方统一做权限裁剪
             assert [c.id for c in await list_child_runs(db, parent.id)] == [child.id]
-            assert [c.id for c in await list_child_runs(db, parent.id, owner_id=1)] == [child.id]
 
             # list_run_children_with_interrupts 对空间可读成员 u1/u2 放行，对非成员 u3 过滤
             parent_row = await db.get(AgentRun, parent.id)

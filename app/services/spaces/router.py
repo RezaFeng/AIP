@@ -28,6 +28,7 @@ from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage
 from app.models.space import CollabFile, CollabMessage, CollabSpace
+from app.schemas.task_list import summarize_task_list_progress
 from app.services.agents.service import format_specialist_roster_line, normalize_delegation_card
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
 from app.services.providers.availability import (
@@ -39,8 +40,8 @@ from app.services.providers.gateway import build_chat_model
 from app.services.runs.lifecycle import TERMINAL_STATES
 from app.services.sessions.service import (
     SpaceTopicSessionSummary,
-    create_space_topic_session,
     get_space_topic_session,
+    get_space_topic_sessions_by_ids,
     list_space_topic_sessions,
 )
 from app.services.skills.bindings import list_authorized_agent_skill_summaries
@@ -48,6 +49,7 @@ from app.services.spaces.service import (
     SPACE_ASSISTANT_NAME,
     get_runnable_space_specialist,
     load_runnable_space_specialists,
+    load_space_specialist_capability_summaries,
 )
 
 AMBIENT_DEFAULT_DEBOUNCE_SECONDS = 1.5
@@ -237,39 +239,6 @@ def derive_space_topic_title(content: str, fallback_name: str = SPACE_ASSISTANT_
     return cleaned[:48]
 
 
-_derive_topic_title = derive_space_topic_title
-
-
-def _summarize_task_list_progress(task_list: Any) -> str:
-    """从 AgentRun.task_list 快照提取紧凑步骤进度（如“进度 2/5（当前：撰写核心PRD）”）。"""
-    if not isinstance(task_list, dict):
-        return ""
-    items = task_list.get("items")
-    if not isinstance(items, list) or not items:
-        return ""
-    total = 0
-    done = 0
-    active_title = ""
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        total += 1
-        st = str(item.get("status") or "")
-        if st in {"completed", "skipped"}:
-            done += 1
-        elif st == "in_progress" and not active_title:
-            active_title = str(item.get("title") or "").strip()[:36]
-    if total == 0:
-        return ""
-    if not active_title:
-        for item in items:
-            if isinstance(item, dict) and str(item.get("status") or "") == "pending":
-                active_title = str(item.get("title") or "").strip()[:36]
-                if active_title:
-                    break
-    return f"进度 {done}/{total}（当前：{active_title}）" if active_title else f"进度 {done}/{total}"
-
-
 @dataclass(frozen=True, slots=True)
 class SpaceBlackboardSnapshot:
     """单一真相源派生的协作空间实时共享黑板快照（零独立黑板表、零额外工具调用）。"""
@@ -402,22 +371,12 @@ async def build_space_blackboard_snapshot(
         if asst_mcps:
             assistant_parts.append(f"已装备工具={'; '.join(asst_mcps)[:180]}")
 
-    spec_by_delegator: dict[int, list[int]] = {}
-    for sa, ag in specialist_pairs:
-        spec_by_delegator.setdefault(int(sa.delegated_by_user_id), []).append(ag.id)
-    spec_skills: dict[int, list[str]] = {}
-    spec_mcps: dict[int, list[str]] = {}
-    for delegator_id, group_agent_ids in spec_by_delegator.items():
-        spec_skills.update(await list_authorized_agent_skill_summaries(db, group_agent_ids, delegator_id, limit_per_agent=6))
-        spec_mcps.update(
-            await list_authorized_agent_mcp_summaries(
-                db,
-                group_agent_ids,
-                delegator_id,
-                caller_actor_id=caller_actor_id,
-                limit_per_agent=6,
-            )
-        )
+    spec_skills, spec_mcps = await load_space_specialist_capability_summaries(
+        db,
+        specialist_pairs,
+        caller_actor_id=caller_actor_id,
+        limit_per_agent=6,
+    )
 
     roster_lines: list[str] = [
         f"- target_ref=space_assistant | name={SPACE_ASSISTANT_NAME} | {' | '.join(assistant_parts)}"
@@ -480,9 +439,9 @@ async def build_space_blackboard_snapshot(
 
     session_title_by_id = {s.id: s.title for s in open_sessions}
     missing_session_ids = sorted({r.session_id for r in active_runs if r.session_id and r.session_id not in session_title_by_id})
-    for msid in missing_session_ids:
-        msess = await get_space_topic_session(db, space_id, msid)
-        if msess is not None:
+    if missing_session_ids:
+        missing_sessions = await get_space_topic_sessions_by_ids(db, space_id, missing_session_ids)
+        for msid, msess in missing_sessions.items():
             session_title_by_id[msid] = msess.title
 
     topic_lines: list[str] = []
@@ -506,7 +465,7 @@ async def build_space_blackboard_snapshot(
             else:
                 state_label = f"{head.state}(+{extra_q}排队)" if extra_q > 0 else str(head.state)
             prompt_snip = input_by_run_id.get(head.id, "")
-            plan_prog = _summarize_task_list_progress(head.task_list)
+            plan_prog = summarize_task_list_progress(head.task_list, max_in_progress=1)
             active_detail = f' | 当前任务="{prompt_snip}"' if prompt_snip else ""
             if plan_prog:
                 active_detail += f" [{plan_prog}]"
@@ -521,7 +480,7 @@ async def build_space_blackboard_snapshot(
     for r in active_runs:
         actor_label = SPACE_ASSISTANT_NAME if r.agent_id is None else agent_names.get(r.agent_id, f"智能体#{r.agent_id}")
         prompt_snip = input_by_run_id.get(r.id, "")
-        plan_prog = _summarize_task_list_progress(r.task_list)
+        plan_prog = summarize_task_list_progress(r.task_list, max_in_progress=1)
         stitle = session_title_by_id.get(r.session_id or "", "")
         line = f"- run_id={r.id} | session_id={r.session_id} | 执行者={actor_label} | 状态={r.state}"
         if stitle:
@@ -603,9 +562,9 @@ async def build_peer_in_flight_blackboard_lines(
     open_sessions = await list_space_topic_sessions(db, space_id, include_archived=False, include_automations=False, limit=20)
     session_titles = {s.id: s.title for s in open_sessions}
     missing_sids = sorted({r.session_id for r in active_runs if r.session_id and r.session_id not in session_titles})
-    for msid in missing_sids:
-        msess = await get_space_topic_session(db, space_id, msid)
-        if msess is not None:
+    if missing_sids:
+        missing_sessions = await get_space_topic_sessions_by_ids(db, space_id, missing_sids)
+        for msid, msess in missing_sessions.items():
             session_titles[msid] = msess.title
 
     msg_rows = (
@@ -623,7 +582,7 @@ async def build_peer_in_flight_blackboard_lines(
     for r in active_runs:
         actor_label = SPACE_ASSISTANT_NAME if r.agent_id is None else agent_names.get(int(r.agent_id), f"智能体#{r.agent_id}")
         prompt_snip = input_by_run_id.get(r.id, "")
-        plan_prog = _summarize_task_list_progress(r.task_list)
+        plan_prog = summarize_task_list_progress(r.task_list, max_in_progress=1)
         stitle = session_titles.get(r.session_id or "", "")
         line = f"- run_id={r.id} | 执行者={actor_label} | 状态={r.state}"
         if stitle:
@@ -693,7 +652,7 @@ async def resolve_space_router_model(
     return await resolve_default_model(db, ModelDefaultSlot.CHAT)
 
 
-async def decide_space_target_session(
+async def _plan_deterministic_or_collect_candidates(
     db: AsyncSession,
     space: CollabSpace,
     *,
@@ -702,10 +661,8 @@ async def decide_space_target_session(
     message_content: str,
     explicit_session_id: str | None = None,
     replied_msg: CollabMessage | None = None,
-    before_seq: int | None = None,
-    redis_enabled: bool = False,
-) -> PlannedTopicRoute:
-    """只读无锁规划目标话题会话（零数据库写操作，可安全在事务外或并发前调用）。"""
+) -> tuple[PlannedTopicRoute | None, list[SpaceTopicSessionSummary], tuple[ModelCatalog, ProviderConnection] | None]:
+    """优先执行零外部 I/O 的确定性话题路由；仅当存在空闲话题且配置了路由模型时返回待推理候选集。"""
     if explicit_session_id:
         sess = await get_space_topic_session(db, space.id, explicit_session_id)
         if sess is None or sess.archived:
@@ -714,12 +671,12 @@ async def decide_space_target_session(
             raise CustomException(status_code=409, custom_code=10005, detail="自动任务专属会话不支持人工对话续接")
         if sess.agent_id != target_agent_id:
             raise CustomException(status_code=409, custom_code=10005, detail="指定的话题会话不属于当前唤醒的智能体")
-        return PlannedTopicRoute(existing_session=sess, allow_thread_queue=True, topic_title=sess.title)
+        return PlannedTopicRoute(existing_session=sess, allow_thread_queue=True, topic_title=sess.title), [], None
 
     if replied_msg is not None and replied_msg.session_id:
         sess = await get_space_topic_session(db, space.id, replied_msg.session_id)
         if sess is not None and not sess.archived and sess.automation_id is None and sess.agent_id == target_agent_id:
-            return PlannedTopicRoute(existing_session=sess, allow_thread_queue=True, topic_title=sess.title)
+            return PlannedTopicRoute(existing_session=sess, allow_thread_queue=True, topic_title=sess.title), [], None
 
     open_sessions = await list_space_topic_sessions(
         db,
@@ -749,14 +706,79 @@ async def decide_space_target_session(
         idle_sessions = []
 
     if not idle_sessions:
-        return PlannedTopicRoute(
-            existing_session=None,
-            allow_thread_queue=False,
-            topic_title=derive_space_topic_title(message_content, target_name),
+        return (
+            PlannedTopicRoute(
+                existing_session=None,
+                allow_thread_queue=False,
+                topic_title=derive_space_topic_title(message_content, target_name),
+            ),
+            [],
+            None,
         )
 
-    idle_by_id = {s.id: s for s in idle_sessions}
     resolved_pair = await resolve_space_router_model(db, space)
+    if resolved_pair is None:
+        return (
+            PlannedTopicRoute(
+                existing_session=None,
+                allow_thread_queue=False,
+                topic_title=derive_space_topic_title(message_content, target_name),
+            ),
+            [],
+            None,
+        )
+    return None, idle_sessions, resolved_pair
+
+
+async def try_plan_deterministic_space_target_session(
+    db: AsyncSession,
+    space: CollabSpace,
+    *,
+    target_agent_id: int | None,
+    target_name: str,
+    message_content: str,
+    explicit_session_id: str | None = None,
+    replied_msg: CollabMessage | None = None,
+) -> PlannedTopicRoute | None:
+    """只读无锁尝试零外部 I/O 确定性话题规划；需调用路由模型判定空闲话题归属时返回 None。"""
+    deterministic, _idle_sessions, _resolved_pair = await _plan_deterministic_or_collect_candidates(
+        db,
+        space,
+        target_agent_id=target_agent_id,
+        target_name=target_name,
+        message_content=message_content,
+        explicit_session_id=explicit_session_id,
+        replied_msg=replied_msg,
+    )
+    return deterministic
+
+
+async def decide_space_target_session(
+    db: AsyncSession,
+    space: CollabSpace,
+    *,
+    target_agent_id: int | None,
+    target_name: str,
+    message_content: str,
+    explicit_session_id: str | None = None,
+    replied_msg: CollabMessage | None = None,
+    before_seq: int | None = None,
+    redis_enabled: bool = False,
+) -> PlannedTopicRoute:
+    """只读无锁规划目标话题会话（零数据库写操作，可安全在事务外或并发前调用）。"""
+    deterministic, idle_sessions, resolved_pair = await _plan_deterministic_or_collect_candidates(
+        db,
+        space,
+        target_agent_id=target_agent_id,
+        target_name=target_name,
+        message_content=message_content,
+        explicit_session_id=explicit_session_id,
+        replied_msg=replied_msg,
+    )
+    if deterministic is not None:
+        return deterministic
+
+    idle_by_id = {s.id: s for s in idle_sessions}
     if resolved_pair is not None:
         router_model, router_provider = resolved_pair
         try:
@@ -878,45 +900,6 @@ async def decide_space_target_session(
         allow_thread_queue=False,
         topic_title=derive_space_topic_title(message_content, target_name),
     )
-
-
-async def route_space_target_session(
-    db: AsyncSession,
-    space: CollabSpace,
-    *,
-    target_agent_id: int | None,
-    target_name: str,
-    creator_id: int,
-    message_content: str,
-    explicit_session_id: str | None = None,
-    replied_msg: CollabMessage | None = None,
-    before_seq: int | None = None,
-    fallback_model_id: int | None = None,
-    redis_enabled: bool = False,
-) -> tuple[SpaceTopicSessionSummary, bool, str]:
-    """为单次目标唤醒规划并物化真实 AgentSession（薄包装：先只读路由，再按需创建会话）。"""
-    plan = await decide_space_target_session(
-        db,
-        space,
-        target_agent_id=target_agent_id,
-        target_name=target_name,
-        message_content=message_content,
-        explicit_session_id=explicit_session_id,
-        replied_msg=replied_msg,
-        before_seq=before_seq,
-        redis_enabled=redis_enabled,
-    )
-    if plan.existing_session is not None:
-        return plan.existing_session, plan.allow_thread_queue, plan.topic_title
-    created = await create_space_topic_session(
-        db,
-        space_id=space.id,
-        creator_id=creator_id,
-        agent_id=target_agent_id,
-        model_id=fallback_model_id,
-        title=plan.topic_title,
-    )
-    return created, False, created.title
 
 
 AmbientDispatchFn = Callable[
@@ -1289,8 +1272,43 @@ def schedule_ambient_space_routing(
     return task
 
 
+def schedule_explicit_space_routing(
+    space_id: str,
+    trigger_seq: int,
+    *,
+    runner_fn: Callable[[], Awaitable[None]],
+) -> asyncio.Task[None] | None:
+    """在后台 0 防抖异步调度显式 @ / 引用回复的话题路由与任务派发，避免外部路由模型阻塞消息落库与 HTTP 201。"""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+    async def _runner() -> None:
+        try:
+            await runner_fn()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("协作空间后台显式话题路由任务异常 space_id={} seq={}: {}", space_id, trigger_seq, exc)
+
+    task = loop.create_task(_runner())
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
+
+
+async def flush_pending_space_routing_tasks() -> None:
+    """等待当前全部在途后台空间路由任务自然完成（不取消任务，用于测试或优雅收尾）。"""
+    while True:
+        tasks = list(_BACKGROUND_TASKS)
+        if not tasks:
+            return
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def cancel_pending_ambient_routing_tasks() -> None:
-    """应用关闭时取消并回收全部尚未完成的后台智能感知路由任务。"""
+    """应用关闭时取消并回收全部尚未完成的后台空间路由任务。"""
     tasks = list(_BACKGROUND_TASKS)
     if not tasks:
         return

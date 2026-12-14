@@ -1,3 +1,6 @@
+from collections.abc import Sequence
+from typing import Any
+
 from fastapi import Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
@@ -17,7 +20,7 @@ from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSe
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
 from app.models.session import AgentSession
 from app.schemas.agent_session import (
     SessionApprovalPolicyOut,
@@ -36,14 +39,42 @@ from app.schemas.run import RunOut
 from app.services.agents.service import can_access_run_agent
 from app.services.artifacts.context import load_message_artifacts, load_message_attachments
 from app.services.artifacts.store import list_session_files_overview
+from app.services.runs.events import STANDARD_AG_UI_EVENT_TYPES
 from app.services.runs.lifecycle import TERMINAL_STATES, drain_run_notifications, get_event_seq, get_event_seqs
 from app.services.runs.queries import load_run_presentation
-from app.services.runs.streaming.ag_ui import load_ag_ui_frames
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.runs.streaming.sse import build_run_stream
 from app.services.sessions.delegation import compute_unseen_async_runs_for_main, create_user_subagent_run
 from app.services.sessions.execution import create_session_run
 from app.services.tools.approval import session_policy_output
+
+
+async def _load_ag_ui_frames_by_runs(
+    db: AsyncSession,
+    run_ids: Sequence[str],
+) -> dict[str, list[dict[str, Any]]]:
+    """批量加载多个运行的标准 AG-UI 1.0 事件帧并按运行独立赋予 1-based 协议序号。"""
+    unique_ids = list(dict.fromkeys(run_ids))
+    if not unique_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(AgentRunEvent.run_id, AgentRunEvent.details)
+            .where(
+                AgentRunEvent.run_id.in_(unique_ids),
+                AgentRunEvent.event_type.in_(STANDARD_AG_UI_EVENT_TYPES),
+            )
+            .order_by(AgentRunEvent.run_id, AgentRunEvent.sequence)
+        )
+    ).all()
+    frames_by_run: dict[str, list[dict[str, Any]]] = {rid: [] for rid in unique_ids}
+    cursors: dict[str, int] = {}
+    for rid, details in rows:
+        seq = cursors.get(rid, 0) + 1
+        cursors[rid] = seq
+        if isinstance(details, dict):
+            frames_by_run[rid].append({"sequence": seq, "event": details})
+    return frames_by_run
 
 
 async def inherited_messages(db: AsyncSession, session_id: str, owner_id: int) -> list[dict]:
@@ -221,7 +252,7 @@ async def list_session_subagent_threads(
     for run in visible_runs:
         threads.setdefault(run.thread_id, []).append(run)
 
-    unseen_runs = await compute_unseen_async_runs_for_main(db, session.id, owner_id)
+    unseen_runs = await compute_unseen_async_runs_for_main(db, session.id)
     unseen_by_thread: dict[str, list[AgentRun]] = {}
     for u_run in unseen_runs:
         unseen_by_thread.setdefault(u_run.thread_id, []).append(u_run)
@@ -386,9 +417,10 @@ async def load_subagent_thread_detail(
         )
     ) is not None
 
+    frames_by_run = await _load_ag_ui_frames_by_runs(db, run_ids)
     turns: list[SubagentThreadTurnOut] = []
     for run in runs:
-        frames = await load_ag_ui_frames(db, run.id)
+        frames = frames_by_run.get(run.id, [])
         u_msg = user_msg_by_run.get(run.id)
         a_msg = assistant_msg_by_run.get(run.id)
         pres = pres_by_run.get(run.id, {})
@@ -416,7 +448,7 @@ async def load_subagent_thread_detail(
             )
         )
 
-    unseen_runs = await compute_unseen_async_runs_for_main(db, session.id, owner_id)
+    unseen_runs = await compute_unseen_async_runs_for_main(db, session.id)
     pending_sync_count = sum(1 for item in unseen_runs if item.thread_id == thread_id)
     latest_pend = pending_interrupts.get(latest.id)
     workspace_mode_val = latest.workspace_mode or AgentWorkspaceMode.SHARED.value
@@ -453,25 +485,29 @@ async def load_session_message_details(
     *,
     before_message_id: int | None = None,
     limit: int | None = None,
+    preloaded_messages: Sequence[AgentRunMessage] | None = None,
 ) -> dict:
-    statement = (
-        select(AgentRunMessage)
-        .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
-        .where(
-            AgentRun.owner_id == owner_id,
-            AgentRun.session_id == session_id,
-            AgentRun.parent_run_id.is_(None),
-            AgentRun.is_deleted == 0,
-            AgentRunMessage.owner_id == owner_id,
-        )
-    )
-    if before_message_id is not None:
-        statement = statement.where(AgentRunMessage.id < before_message_id)
-    if limit is not None:
-        statement = statement.order_by(AgentRunMessage.id.desc()).limit(limit)
-        messages = list(reversed((await db.scalars(statement)).all()))
+    if preloaded_messages is not None:
+        messages = list(preloaded_messages)
     else:
-        messages = list((await db.scalars(statement.order_by(AgentRunMessage.id))).all())
+        statement = (
+            select(AgentRunMessage)
+            .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
+            .where(
+                AgentRun.owner_id == owner_id,
+                AgentRun.session_id == session_id,
+                AgentRun.parent_run_id.is_(None),
+                AgentRun.is_deleted == 0,
+                AgentRunMessage.owner_id == owner_id,
+            )
+        )
+        if before_message_id is not None:
+            statement = statement.where(AgentRunMessage.id < before_message_id)
+        if limit is not None:
+            statement = statement.order_by(AgentRunMessage.id.desc()).limit(limit)
+            messages = list(reversed((await db.scalars(statement)).all()))
+        else:
+            messages = list((await db.scalars(statement.order_by(AgentRunMessage.id))).all())
     if not messages:
         return {}
     run_ids = list({item.run_id for item in messages})
@@ -602,8 +638,7 @@ async def load_session_messages_page(
         db,
         session.id,
         owner_id,
-        before_message_id=before_id,
-        limit=limit,
+        preloaded_messages=page_rows,
     )
     items: list[SessionMessageOut] = []
     if not has_more_db and before_id is None and prefix:
@@ -670,6 +705,7 @@ async def submit_session_run(
         artifact_settings=artifact_settings,
         mcp_settings=mcp_settings,
         run_settings=run_settings,
+        redis_enabled=redis_enabled,
     )
     event_seq = await get_event_seq(db, run.id)
     await notify_run_event(run.id, event_seq, redis_enabled=redis_enabled)

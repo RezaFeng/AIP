@@ -96,8 +96,22 @@ ALLOWED_TRANSITIONS = {
 
 
 def thread_queue_dispatch_filter() -> ColumnElement[bool]:
-    """全局同线程 FIFO 串行门控：排队中且未占线程槽的运行须等待同 thread_id 的在途运行及更早排队运行完成后再认领。"""
+    """全局同线程串行门控：在途运行始终阻塞后续排队；同线程内受控转交（handoff）续接优先于普通排队，同优先级按 FIFO。"""
     sib = AgentRun.__table__.alias("thread_queue_sibling")
+    same_priority_earlier = and_(
+        or_(
+            and_(sib.c.handoff_from_run_id.is_not(None), AgentRun.handoff_from_run_id.is_not(None)),
+            and_(sib.c.handoff_from_run_id.is_(None), AgentRun.handoff_from_run_id.is_(None)),
+        ),
+        or_(
+            sib.c.create_time < AgentRun.create_time,
+            and_(sib.c.create_time == AgentRun.create_time, sib.c.id < AgentRun.id),
+        ),
+    )
+    handoff_beats_normal = and_(
+        sib.c.handoff_from_run_id.is_not(None),
+        AgentRun.handoff_from_run_id.is_(None),
+    )
     blocking = exists(
         select(sib.c.id).where(
             sib.c.thread_id == AgentRun.thread_id,
@@ -108,10 +122,7 @@ def thread_queue_dispatch_filter() -> ColumnElement[bool]:
                 sib.c.active_thread_id == AgentRun.thread_id,
                 and_(
                     sib.c.state == RunState.QUEUED,
-                    or_(
-                        sib.c.create_time < AgentRun.create_time,
-                        and_(sib.c.create_time == AgentRun.create_time, sib.c.id < AgentRun.id),
-                    ),
+                    or_(handoff_beats_normal, same_priority_earlier),
                 ),
             ),
         )
@@ -555,6 +566,18 @@ async def transition_run_state(
             )
             .limit(1)
         )
+        if has_queued_sibling is None and run.parent_run_id is not None and run.session_id is not None:
+            has_queued_sibling = await db.scalar(
+                select(AgentRun.id)
+                .where(
+                    AgentRun.session_id == run.session_id,
+                    AgentRun.parent_run_id.is_(None),
+                    AgentRun.id != run.id,
+                    AgentRun.state == RunState.QUEUED,
+                    AgentRun.is_deleted == 0,
+                )
+                .limit(1)
+            )
         if has_queued_sibling is not None:
             queue_worker_wakeup(db, "thread_next_ready")
     if notify_listeners:
@@ -580,18 +603,15 @@ async def claim_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -
     return await transition_run_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
 
 
-async def list_child_runs(db: AsyncSession, parent_run_id: str, owner_id: int | None = None) -> list[AgentRun]:
-    conditions = [
-        AgentRun.parent_run_id == parent_run_id,
-        AgentRun.is_deleted == 0,
-    ]
-    if owner_id is not None:
-        conditions.append(or_(AgentRun.owner_id == owner_id, AgentRun.space_id.is_not(None)))
+async def list_child_runs(db: AsyncSession, parent_run_id: str) -> list[AgentRun]:
     return list(
         (
             await db.scalars(
                 select(AgentRun)
-                .where(*conditions)
+                .where(
+                    AgentRun.parent_run_id == parent_run_id,
+                    AgentRun.is_deleted == 0,
+                )
                 .order_by(AgentRun.create_time, AgentRun.id)
             )
         ).all()

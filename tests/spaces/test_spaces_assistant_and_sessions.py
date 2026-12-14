@@ -514,13 +514,18 @@ async def test_space_assistant_entity_config_isolation_skills_mcp_ambient_and_gr
         assert degraded_asst["credential_healthy"] is False
         assert degraded_asst["credential_notice"] is not None
 
+        from app.services.spaces.router import flush_pending_space_routing_tasks
+
         m_degraded = await client.post(
             f"/api/v2/spaces/{space_a}/messages",
             headers={**carol_h, "Idempotency-Key": str(uuid4())},
             json={"content": "继续帮我用公开模板整理纪要", "mention_space_assistant": True},
         )
         assert m_degraded.status_code == 201, m_degraded.text
-        degraded_run_id = m_degraded.json()["runs"][0]["run_id"]
+        await flush_pending_space_routing_tasks()
+        degraded_seq = m_degraded.json()["message"]["seq"]
+        degraded_runs = (await client.get(f"/api/v2/spaces/{space_a}/runs", headers=carol_h)).json()
+        degraded_run_id = next(r["run_id"] for r in degraded_runs if r["trigger_message_seq"] == degraded_seq)
         async with env.sessions() as db:
             deg_run = await db.get(AgentRun, degraded_run_id)
             assert deg_run is not None

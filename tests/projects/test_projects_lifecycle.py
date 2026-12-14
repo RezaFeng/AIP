@@ -394,6 +394,7 @@ async def test_project_files_bind_upload_limit_and_retention(tmp_path: Path) -> 
         )
         assert bound.status_code == 200, bound.text
         assert {item["artifact_id"] for item in bound.json()} == {uploaded_id, deliverable_id}
+        p1_uploaded_file_id = next(item["id"] for item in bound.json() if item["artifact_id"] == uploaded_id)
 
         # 2) 直传接口 /files/upload
         direct = await env.client.post(
@@ -433,13 +434,14 @@ async def test_project_files_bind_upload_limit_and_retention(tmp_path: Path) -> 
             json={"artifact_ids": [uploaded_id], "note": None},
         )
         assert bind_p2.status_code == 200
+        p2_uploaded_file_id = next(item["id"] for item in bind_p2.json() if item["artifact_id"] == uploaded_id)
 
-        rem_p1 = await env.client.post(f"/api/v2/projects/{p1}/files/{uploaded_id}/remove", headers=h1)
+        rem_p1 = await env.client.post(f"/api/v2/projects/{p1}/files/{p1_uploaded_file_id}/delete", headers=h1)
         assert rem_p1.status_code == 204
         async with env.sessions() as db:
             assert (await db.get(Artifact, uploaded_id)).expires_at is None
 
-        rem_p2 = await env.client.post(f"/api/v2/projects/{p2}/files/{uploaded_id}/remove", headers=h1)
+        rem_p2 = await env.client.post(f"/api/v2/projects/{p2}/files/{p2_uploaded_file_id}/delete", headers=h1)
         assert rem_p2.status_code == 204
         async with env.sessions() as db:
             assert (await db.get(Artifact, uploaded_id)).expires_at is not None

@@ -8,7 +8,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import RunState
-from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt, RunStepSnapshot
+from app.models.run import AgentMessageAttachment, AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt, RunStepSnapshot
 from app.schemas.run import RunEvalSampleOut, RunOut, RunPageOut, RunStepListOut, RunStepOut
 from app.services.runs.hooks import evaluate_run_access
 from app.services.runs.lifecycle import TERMINAL_STATES, get_event_seq, get_event_seqs, list_child_runs
@@ -28,11 +28,15 @@ async def load_run_presentation(db: AsyncSession, actor_id: int, run_ids: list[s
         return {}
     candidates = (await db.scalars(select(AgentRun).where(AgentRun.id.in_(run_ids), AgentRun.is_deleted == 0))).all()
     runs: list[AgentRun] = []
+    space_read_cache: dict[str, bool | None] = {}
     for run in candidates:
         if run.space_id is not None:
-            decision = await evaluate_run_access(db, run, actor_id)
-            if decision is not None:
-                if not decision.can_read:
+            if run.space_id not in space_read_cache:
+                decision = await evaluate_run_access(db, run, actor_id)
+                space_read_cache[run.space_id] = decision.can_read if decision is not None else None
+            cached_read = space_read_cache[run.space_id]
+            if cached_read is not None:
+                if not cached_read:
                     continue
             elif run.owner_id != actor_id:
                 continue
@@ -168,11 +172,15 @@ async def list_run_children_with_interrupts(db: AsyncSession, run: AgentRun, own
     """查询主运行委派的子代理运行列表及各自挂起中断状态。"""
     raw_children = await list_child_runs(db, run.id)
     children: list[AgentRun] = []
+    space_read_cache: dict[str, bool | None] = {}
     for child in raw_children:
         if child.space_id is not None:
-            decision = await evaluate_run_access(db, child, owner_id)
-            if decision is not None:
-                if not decision.can_read:
+            if child.space_id not in space_read_cache:
+                decision = await evaluate_run_access(db, child, owner_id)
+                space_read_cache[child.space_id] = decision.can_read if decision is not None else None
+            cached_read = space_read_cache[child.space_id]
+            if cached_read is not None:
+                if not cached_read:
                     continue
             elif child.owner_id != owner_id:
                 continue
@@ -205,15 +213,36 @@ async def list_run_children_with_interrupts(db: AsyncSession, run: AgentRun, own
     ]
 
 
+async def load_run_user_message_and_attachments(
+    db: AsyncSession,
+    run_id: str,
+) -> tuple[AgentRunMessage | None, list[AgentMessageAttachment]]:
+    """查询指定运行的用户输入消息及其按顺序排列的附件列表。"""
+    msg = await db.scalar(
+        select(AgentRunMessage).where(
+            AgentRunMessage.run_id == run_id,
+            AgentRunMessage.role == MessageRole.USER,
+        )
+    )
+    if msg is None:
+        return None, []
+    rows = (
+        await db.scalars(
+            select(AgentMessageAttachment)
+            .where(AgentMessageAttachment.message_id == msg.id)
+            .order_by(AgentMessageAttachment.position)
+        )
+    ).all()
+    return msg, list(rows)
+
+
 async def list_run_interrupts(
     db: AsyncSession,
     run_id: str,
-    owner_id: int,
     *,
     state: str | None = None,
 ) -> list[RunInterrupt]:
     """按创建时间正序列出指定 Run 的全部或按状态筛选的中断记录（调用方已通过 get_authorized_run 鉴权）。"""
-    del owner_id
     statement = select(RunInterrupt).where(RunInterrupt.run_id == run_id)
     if state is not None:
         statement = statement.where(RunInterrupt.state == state)
@@ -224,9 +253,7 @@ async def get_run_interrupt_by_id(
     db: AsyncSession,
     run_id: str,
     interrupt_id: str,
-    owner_id: int,
 ) -> RunInterrupt | None:
-    del owner_id
     return await db.scalar(
         select(RunInterrupt).where(
             RunInterrupt.id == interrupt_id,

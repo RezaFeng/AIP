@@ -105,3 +105,32 @@ def reconcile_task_list_for_terminal_state(
     if not changed:
         return snapshot, False
     return {**snapshot, "revision": int(snapshot.get("revision") or 0) + 1, "items": reconciled_items}, True
+
+
+def summarize_task_list_progress(raw_task_list: Any, *, max_in_progress: int = 2) -> str:
+    """将运行期任务清单快照压缩为简短进度摘要文本。"""
+    if not isinstance(raw_task_list, dict):
+        return ""
+    items = raw_task_list.get("items")
+    if not isinstance(items, list) or not items:
+        return ""
+    valid_items = [item for item in items if isinstance(item, dict)]
+    if not valid_items:
+        return ""
+    total = len(valid_items)
+    done = sum(
+        1
+        for item in valid_items
+        if item.get("status") in (TaskItemStatus.COMPLETED.value, TaskItemStatus.SKIPPED.value)
+    )
+    in_prog: list[str] = []
+    limit = max(0, int(max_in_progress))
+    if limit > 0:
+        for item in valid_items:
+            if item.get("status") == TaskItemStatus.IN_PROGRESS.value:
+                title = str(item.get("title") or "").strip()[:40]
+                if title:
+                    in_prog.append(title)
+                if len(in_prog) >= limit:
+                    break
+    return f"已完成 {done}/{total}" + (f"（进行中：{'；'.join(in_prog)}）" if in_prog else "")

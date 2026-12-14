@@ -342,9 +342,8 @@ async def test_space_specialist_pairing_code_and_static_dual_actor_direct_and_am
             assert ambient_run.credential_actor_id == _BOB_ID
             ambient_tools = list((await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == ambient_run_id))).all())
             ambient_names = {t.remote_name for t in ambient_tools}
-            assert "browser_tab_open" in ambient_names
-            assert "browser_click" in ambient_names
-            assert "query_metrics" in ambient_names
+            # P0-1: AMBIENT 触发源对专职智能体同样强制 read_only_only=True，仅放行只读工具 query_metrics，屏蔽写工具
+            assert ambient_names == {"query_metrics"}
 
             _live, auth_amb, _missing = await _load_live_call_auth(db, 501, _BOB_ID, run=ambient_run)
             assert auth_amb.request_headers["x-y-point-user-id"] == str(_ALICE_ID)

@@ -83,7 +83,7 @@ def _ensure_session_event_hooks(db: AsyncSession) -> None:
         tx_id = id(transaction)
         if not committed:
             frames.pop(tx_id, None)
-            if not getattr(transaction, "nested", False):
+            if not getattr(transaction, "nested", False) and getattr(transaction, "parent", None) is None:
                 frames.clear()
             return
         events = frames.pop(tx_id, [])

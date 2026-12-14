@@ -63,6 +63,7 @@ from app.services.mcp.bindings import (
     agent_mcp_connection_output,
     batch_agent_mcp_connection_outputs,
     inspect_space_assistant_mcp_health,
+    list_authorized_agent_mcp_summaries,
     replace_agent_mcp_connections,
     validate_agent_mcp_connections,
 )
@@ -82,6 +83,7 @@ from app.services.skills.bindings import (
     agent_skill_ids,
     batch_agent_skill_bindings,
     inspect_space_assistant_skill_health,
+    list_authorized_agent_skill_summaries,
     replace_agent_skills,
     validate_agent_skills,
 )
@@ -165,6 +167,42 @@ async def get_runnable_space_specialist(
     """按 space_id 与 agent_id 查询单个可运行专职智能体，不存在或不可运行返回 None。"""
     rows = await load_runnable_space_specialists(db, space_id, agent_ids=(agent_id,))
     return rows[0] if rows else None
+
+
+async def load_space_specialist_capability_summaries(
+    db: AsyncSession,
+    specialists: Sequence[tuple[CollabSpaceAgent, AgentConfig]],
+    *,
+    caller_actor_id: int | None = None,
+    limit_per_agent: int = 16,
+) -> tuple[dict[int, list[str]], dict[int, list[str]]]:
+    """按各自凭据委托人分组，批量汇总空间入驻专职智能体的已授权 Skill 与 MCP 工具摘要。"""
+    if not specialists:
+        return {}, {}
+    by_delegator: dict[int, list[int]] = {}
+    for sa, ag in specialists:
+        by_delegator.setdefault(int(sa.delegated_by_user_id), []).append(ag.id)
+    skill_summaries: dict[int, list[str]] = {}
+    mcp_summaries: dict[int, list[str]] = {}
+    for delegator_id, group_agent_ids in by_delegator.items():
+        skill_summaries.update(
+            await list_authorized_agent_skill_summaries(
+                db,
+                group_agent_ids,
+                delegator_id,
+                limit_per_agent=limit_per_agent,
+            )
+        )
+        mcp_summaries.update(
+            await list_authorized_agent_mcp_summaries(
+                db,
+                group_agent_ids,
+                delegator_id,
+                caller_actor_id=caller_actor_id,
+                limit_per_agent=limit_per_agent,
+            )
+        )
+    return skill_summaries, mcp_summaries
 
 
 class SpaceSpecialistIssueCode(StrEnum):
@@ -598,27 +636,36 @@ async def _serialize_spaces_batch(
         ).all()
     }
 
-    # O(1) 有界索引未读计数（仅对存在未读消息的空间执行 LIMIT 100 索引范围扫描，零全表扫描）
+    # 单次批量 SQL 聚合未读计数（按成员 last_read_seq 联结 CollabMessage，每空间上限 _UNREAD_COUNT_CAP）
     unread_by_space: dict[str, int] = {}
+    unread_member_ids: list[int] = []
     for space, member in pairs:
         read_seq = int(member.last_read_seq or 0)
         latest_seq = int(space.last_message_seq or space.last_seq or 0)
         if latest_seq <= read_seq:
             unread_by_space[space.id] = 0
-            continue
-        bounded_subq = (
-            select(CollabMessage.seq)
-            .where(
-                CollabMessage.space_id == space.id,
-                CollabMessage.is_deleted == 0,
-                CollabMessage.seq > read_seq,
+        else:
+            unread_member_ids.append(member.id)
+    if unread_member_ids:
+        unread_rows = (
+            await db.execute(
+                select(CollabMessage.space_id, func.count(CollabMessage.id))
+                .join(
+                    CollabSpaceMember,
+                    and_(
+                        CollabSpaceMember.space_id == CollabMessage.space_id,
+                        CollabSpaceMember.id.in_(unread_member_ids),
+                    ),
+                )
+                .where(
+                    CollabMessage.is_deleted == 0,
+                    CollabMessage.seq > func.coalesce(CollabSpaceMember.last_read_seq, 0),
+                )
+                .group_by(CollabMessage.space_id)
             )
-            .order_by(CollabMessage.seq.asc())
-            .limit(_UNREAD_COUNT_CAP)
-            .subquery()
-        )
-        unread_cnt = await db.scalar(select(func.count()).select_from(bounded_subq))
-        unread_by_space[space.id] = int(unread_cnt or 0)
+        ).all()
+        for sid, cnt in unread_rows:
+            unread_by_space[str(sid)] = min(int(cnt or 0), _UNREAD_COUNT_CAP)
 
     failed_automation_counts = await count_failed_space_automations(db, space_ids)
     out: list[SpaceOut] = []

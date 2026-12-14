@@ -152,7 +152,7 @@ def upgrade() -> None:
             sa.String(length=16),
             server_default="user",
             nullable=False,
-            comment="运行发起源：user 主会话输入、delegation 主控委派、user_direct 用户直聊子代理",
+            comment="运行发起源：user 主会话输入、delegation 主控委派、user_direct 用户直聊子代理、ambient 智能感知、handoff 受控转交",
         ),
         sa.Column(
             "execution_mode",
@@ -929,7 +929,6 @@ def upgrade() -> None:
         sa.Column("is_deleted", sa.BigInteger(), nullable=True, comment="逻辑删除标识"),
         sa.Column("status", sa.BigInteger(), nullable=True, comment="状态(通用字段)"),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("project_id", "artifact_id", name="uq_yp_project_file_project_artifact"),
         comment="项目工作区共享参考文件与版本演化记录表",
     )
     op.create_index(op.f("ix_yp_project_file_artifact_id"), "yp_project_file", ["artifact_id"], unique=False)
@@ -939,6 +938,14 @@ def upgrade() -> None:
     op.create_index("ix_yp_project_file_project_active", "yp_project_file", ["project_id", "is_deleted", "position", "id"], unique=False)
     op.create_index(op.f("ix_yp_project_file_project_id"), "yp_project_file", ["project_id"], unique=False)
     op.create_index(op.f("ix_yp_project_file_run_id"), "yp_project_file", ["run_id"], unique=False)
+    op.create_index(
+        "uq_yp_project_file_project_artifact",
+        "yp_project_file",
+        ["project_id", "artifact_id"],
+        unique=True,
+        sqlite_where=sa.text("removed_at IS NULL AND is_deleted = 0"),
+        postgresql_where=sa.text("removed_at IS NULL AND is_deleted = 0"),
+    )
     op.create_table(
         "yp_provider_connection",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
@@ -1189,6 +1196,7 @@ def downgrade() -> None:
     op.drop_index(op.f("ix_yp_run_interrupt_owner_id"), table_name="yp_run_interrupt")
     op.drop_table("yp_run_interrupt")
     op.drop_table("yp_provider_connection")
+    op.drop_index("uq_yp_project_file_project_artifact", table_name="yp_project_file")
     op.drop_index(op.f("ix_yp_project_file_run_id"), table_name="yp_project_file")
     op.drop_index(op.f("ix_yp_project_file_project_id"), table_name="yp_project_file")
     op.drop_index("ix_yp_project_file_project_active", table_name="yp_project_file")

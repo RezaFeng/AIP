@@ -336,13 +336,17 @@ async def build_run_stream(
                         outgoing.extend(("protocol", frame) for frame in pg_frames)
                         outgoing.extend(("y-point.resource", {"artifactId": aid}) for aid in pg_artifacts)
 
+                        space_read_cache: dict[str, bool | None] = {}
                         for child in child_runs if multiplex_children else ():
                             cid = child.id
                             if cid in completed_child_ids:
                                 continue
                             if child.space_id is not None:
-                                child_decision = await evaluate_run_access(db, child, owner_id)
-                                child_readable = child_decision.can_read if child_decision is not None else (child.owner_id == owner_id)
+                                if child.space_id not in space_read_cache:
+                                    child_decision = await evaluate_run_access(db, child, owner_id)
+                                    space_read_cache[child.space_id] = child_decision.can_read if child_decision is not None else None
+                                cached_read = space_read_cache[child.space_id]
+                                child_readable = cached_read if cached_read is not None else (child.owner_id == owner_id)
                             else:
                                 child_readable = await can_access_run_agent(db, child.agent_id, owner_id)
                             if not child_readable:

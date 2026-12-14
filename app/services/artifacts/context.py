@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Sequence, Set as AbstractSet
 import json
 from typing import Any
 
@@ -85,6 +85,21 @@ async def save_run_attachments(db: AsyncSession, run_id: str, artifacts: list[Ar
             for position, item in enumerate(artifacts)
         ]
     )
+
+
+def filter_vision_context_ids(
+    supports_vision: bool,
+    artifacts: Sequence[Artifact],
+    context_ids: AbstractSet[str],
+) -> set[str]:
+    """按目标模型视觉支持能力过滤可内联进入模型上下文的附件 ID 集合。"""
+    if supports_vision:
+        return {item.id for item in artifacts if item.id in context_ids}
+    return {
+        item.id
+        for item in artifacts
+        if item.id in context_ids and item.media_type not in IMAGE_CONTEXT_MEDIA_TYPES
+    }
 
 
 async def check_context_files(

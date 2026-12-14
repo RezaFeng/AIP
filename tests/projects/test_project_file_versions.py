@@ -2,6 +2,7 @@
 """单人项目工作区文件版本链、回退恢复、运行交付物自动归档与沙箱挂载预算测试。"""
 
 from datetime import timedelta
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -10,8 +11,10 @@ import pytest
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility, WorkspaceFileSource
 from app.core.enums.common import UserRole
 from app.core.enums.run import RunExecutionMode
+from app.core.settings import AppSettings
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
+from app.models.project import ProjectFile
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.services.artifacts.blob import commit_temp_blob
@@ -22,8 +25,11 @@ from app.services.projects.files import (
     load_project_active_artifact_ids,
 )
 from app.services.projects.hooks import register_project_plugins
+from app.services.projects.tool_source import ProjectToolSource
 from app.services.runs.hooks import iter_run_context_providers
 from app.services.runs.lifecycle import claim_run, complete_run, create_run
+from app.services.tools.registry import ToolContext, ToolSourceContext
+from tests.support.models import invoke_tool
 from tests.support.v2 import TestUserSpec, v2_test_env
 
 register_artifact_plugins()
@@ -150,15 +156,23 @@ async def test_project_file_version_chain_rollback_rearchive_and_byte_budget(tmp
             assert art_v3 is not None and art_v3.expires_at is not None
             assert art_v2 is not None and art_v2.expires_at is None
 
-        # 通过旧路由 /files/{artifact_id}/remove 删除非最新版 v1 -> v2 仍为最新版，version_count 降为 1
-        rem_v1 = await env.client.post(f"/api/v2/projects/{pid}/files/{v1['artifact_id']}/remove", headers=h1)
+        # 旧路由 /files/{artifact_id}/remove 已下线，且 /delete 与 /versions 仅接受 ProjectFile.id
+        legacy_rem = await env.client.post(f"/api/v2/projects/{pid}/files/{v1['artifact_id']}/remove", headers=h1)
+        assert legacy_rem.status_code == 404
+        by_artifact_del = await env.client.post(f"/api/v2/projects/{pid}/files/{v1['artifact_id']}/delete", headers=h1)
+        assert by_artifact_del.status_code == 404
+        by_artifact_ver = await env.client.get(f"/api/v2/projects/{pid}/files/{v2['artifact_id']}/versions", headers=h1)
+        assert by_artifact_ver.status_code == 404
+
+        # 通过 /files/{file_id}/delete 删除非最新版 v1 -> v2 仍为最新版，version_count 降为 1
+        rem_v1 = await env.client.post(f"/api/v2/projects/{pid}/files/{v1['id']}/delete", headers=h1)
         assert rem_v1.status_code == 204
         after_rem_v1 = (await env.client.get(f"/api/v2/projects/{pid}/files", headers=h1)).json()
         assert len(after_rem_v1) == 1
         assert after_rem_v1[0]["id"] == v2["id"]
         assert after_rem_v1[0]["version_count"] == 1
 
-        # 重新归档曾被移除的 v3 artifact_id -> 恢复为最新版本并递增版本号至 v4，重新锁定保留期
+        # 重新归档曾被移除的 v3 artifact_id -> 保留历史已移除记录并新建 v4 版本行，重新锁定保留期
         rebind = await env.client.post(
             f"/api/v2/projects/{pid}/files",
             headers=h1,
@@ -166,10 +180,17 @@ async def test_project_file_version_chain_rollback_rearchive_and_byte_budget(tmp
         )
         assert rebind.status_code == 200, rebind.text
         restored = rebind.json()[0]
-        assert restored["id"] == v3["id"]
+        assert restored["id"] != v3["id"]
+        assert restored["artifact_id"] == v3["artifact_id"]
         assert restored["version_no"] == 4
         assert restored["version_count"] == 2
         async with env.sessions() as db:
+            old_v3_row = await db.get(ProjectFile, v3["id"])
+            new_v4_row = await db.get(ProjectFile, restored["id"])
+            assert old_v3_row is not None and old_v3_row.removed_at is not None
+            assert old_v3_row.is_latest is False and old_v3_row.version_no == 3
+            assert new_v4_row is not None and new_v4_row.removed_at is None
+            assert new_v4_row.is_latest is True and new_v4_row.version_no == 4
             art_v3_again = await db.get(Artifact, v3["artifact_id"])
             assert art_v3_again is not None and art_v3_again.expires_at is None
 
@@ -254,6 +275,9 @@ async def test_project_run_completion_auto_archives_deliverables_and_context(tmp
                 request_key=str(uuid4()),
             )
             child_run_id = child_run.id
+            claimed_child = await claim_run(db, child_run_id)
+            child_lease = claimed_child.lease_token
+            assert child_lease is not None
 
         # 子运行产出 READY 交付物（同名草稿 + 独立数据表）
         child_summary_id = await _seed_artifact(
@@ -278,6 +302,9 @@ async def test_project_run_completion_auto_archives_deliverables_and_context(tmp
             visibility=ArtifactVisibility.DELIVERABLE,
             run_id=child_run_id,
         )
+        # 先完成同步子运行（父运行尚未终态，子运行交付物将在父运行完成时一并归档）
+        async with env.sessions.begin() as db:
+            await complete_run(db, child_run_id, child_lease, final_text="子任务草稿完成。")
         # 主运行产出 PENDING 交付物（complete_run 先晋升为 READY 再由项目钩子归档为 v2）与 INTERNAL 文件（不归档）
         main_summary_id = await _seed_artifact(
             env.sessions,
@@ -319,12 +346,14 @@ async def test_project_run_completion_auto_archives_deliverables_and_context(tmp
         assert by_name["metrics.csv"]["artifact_id"] == child_csv_id
         assert by_name["metrics.csv"]["version_no"] == 1
         assert by_name["metrics.csv"]["source_type"] == WorkspaceFileSource.AGENT_GENERATED.value
+        assert by_name["metrics.csv"]["run_id"] == child_run_id
 
-        # 校验版本链包含子运行 v1 与主运行 v2
+        # 校验版本链包含子运行 v1 与主运行 v2，并保留各自真实的 source_run.id
         summary_versions = (
             await env.client.get(f"/api/v2/projects/{pid}/files/{by_name['summary.md']['id']}/versions", headers=h1)
         ).json()
         assert [item["artifact_id"] for item in summary_versions] == [child_summary_id, main_summary_id]
+        assert [item["run_id"] for item in summary_versions] == [child_run_id, main_run_id]
 
         # 校验自动归档锁定保留期，且内部文件未被锁定
         async with env.sessions() as db:
@@ -418,10 +447,178 @@ async def test_automation_run_auto_archives_without_capacity_failure_and_mount_b
         assert auto_file["source_type"] == WorkspaceFileSource.AUTOMATION_GENERATED.value
         assert auto_file["run_id"] == auto_run_id
 
-        # 校验 load_project_active_artifact_ids 按最新优先并按预算裁剪（预算 400 仅选最新的 300B 日报）
+        # 校验 load_project_active_artifact_ids 按最新优先返回全部活跃最新版本
         async with env.sessions() as db:
-            budgeted = await load_project_active_artifact_ids(db, pid, 1, max_input_bytes=400)
-            assert budgeted == [auto_deliverable_id]
             all_active = await load_project_active_artifact_ids(db, pid, 1)
             assert all_active[0] == auto_deliverable_id
             assert set(all_active) == {auto_deliverable_id, old_big_id}
+
+
+@pytest.mark.anyio
+async def test_rebind_and_pin_older_active_version_promotes_to_latest(tmp_path: Path) -> None:
+    async with v2_test_env(
+        tmp_path,
+        db_name="projects-rebind-older.db",
+        users=(TestUserSpec(id=1, username="p-owner", role=UserRole.USER),),
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        h1 = env.auth("p-owner")
+        pid = (await env.client.post("/api/v2/projects", headers=h1, json={"name": "旧版本晋升项目"})).json()["id"]
+
+        v1 = (
+            await env.client.post(
+                f"/api/v2/projects/{pid}/files/upload",
+                headers=h1,
+                files=[("files", ("spec.md", b"v1 content", "text/markdown"))],
+                data={"note": "初版"},
+            )
+        ).json()[0]
+        v2 = (
+            await env.client.post(
+                f"/api/v2/projects/{pid}/files/upload",
+                headers=h1,
+                files=[("files", ("spec.md", b"v2 content", "text/markdown"))],
+                data={"note": "二版"},
+            )
+        ).json()[0]
+        assert v2["version_no"] == 2
+
+        # 1) 通过绑定接口重新绑定旧活跃版本 v1 -> 晋升为最新并递增版本号至 v3，同时降级 v2
+        rebind_resp = await env.client.post(
+            f"/api/v2/projects/{pid}/files",
+            headers=h1,
+            json={"artifact_ids": [v1["artifact_id"]], "note": "回切初版"},
+        )
+        assert rebind_resp.status_code == 200, rebind_resp.text
+        promoted = rebind_resp.json()[0]
+        assert promoted["id"] == v1["id"]
+        assert promoted["artifact_id"] == v1["artifact_id"]
+        assert promoted["version_no"] == 3
+        assert promoted["version_count"] == 2
+        assert promoted["note"] == "回切初版"
+        async with env.sessions() as db:
+            v1_row = await db.get(ProjectFile, v1["id"])
+            v2_row = await db.get(ProjectFile, v2["id"])
+            assert v1_row is not None and v1_row.is_latest is True and v1_row.version_no == 3
+            assert v2_row is not None and v2_row.is_latest is False and v2_row.version_no == 2
+
+        # 2) 通过 pin_project_file 工具固定旧活跃版本 v2 -> 晋升为 v4 且返回非空 file_id / version_no
+        sid = (
+            await env.client.post("/api/v2/sessions", headers=h1, json={"title": "工具固定会话", "project_id": pid})
+        ).json()["id"]
+        run_resp = await env.client.post(
+            f"/api/v2/sessions/{sid}/runs",
+            headers={**h1, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "固定二版", "artifact_ids": [v2["artifact_id"]]},
+        )
+        assert run_resp.status_code == 201, run_resp.text
+        run_id = run_resp.json()["id"]
+
+        async with env.sessions() as db:
+            run_row = await db.get(AgentRun, run_id)
+            model = await db.get(ModelCatalog, 1)
+            assert run_row is not None and model is not None
+            specs = await ProjectToolSource().specs(
+                db,
+                run_row,
+                context=ToolSourceContext(sessions=env.sessions, model=model, settings=AppSettings()),
+            )
+        tool_ctx = ToolContext(
+            sessions=env.sessions,
+            run_id=run_id,
+            owner_id=1,
+            lease_token="test-lease",
+            settings=AppSettings(),
+        )
+        pin_tool = specs[1].factory(tool_ctx)
+        pin_res = json.loads(
+            await invoke_tool(
+                pin_tool,
+                tool_ctx,
+                {"artifact_id": v2["artifact_id"], "note": "工具重新固定二版"},
+            )
+        )
+        assert pin_res["file_id"] == v2["id"]
+        assert pin_res["version_no"] == 4
+        assert pin_res["artifact_id"] == v2["artifact_id"]
+        assert pin_res["note"] == "工具重新固定二版"
+
+
+@pytest.mark.anyio
+async def test_background_subagent_completion_after_parent_archives_deliverable(tmp_path: Path) -> None:
+    async with v2_test_env(
+        tmp_path,
+        db_name="projects-bg-subagent.db",
+        users=(TestUserSpec(id=1, username="p-owner", role=UserRole.USER),),
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        h1 = env.auth("p-owner")
+        specialist_id = (
+            await env.client.post(
+                "/api/v2/agents",
+                headers=h1,
+                json={"name": "后台研究员", "system_prompt": "后台深度调研", "default_model_id": 1},
+            )
+        ).json()["id"]
+        pid = (await env.client.post("/api/v2/projects", headers=h1, json={"name": "后台归档项目"})).json()["id"]
+        sid = (
+            await env.client.post("/api/v2/sessions", headers=h1, json={"title": "后台委派会话", "project_id": pid})
+        ).json()["id"]
+        main_run_id = (
+            await env.client.post(
+                f"/api/v2/sessions/{sid}/runs",
+                headers={**h1, "Idempotency-Key": str(uuid4())},
+                json={"input_text": "启动后台调研"},
+            )
+        ).json()["id"]
+
+        async with env.sessions.begin() as db:
+            claimed_main = await claim_run(db, main_run_id)
+            main_lease = claimed_main.lease_token
+            assert main_lease is not None
+            bg_child = await create_run(
+                db,
+                owner_id=1,
+                session_id=sid,
+                parent_run_id=main_run_id,
+                agent_id=specialist_id,
+                model_id=1,
+                execution_mode=RunExecutionMode.BACKGROUND.value,
+                input_text="后台生成研报",
+                request_key=str(uuid4()),
+            )
+            bg_child_id = bg_child.id
+            await complete_run(db, main_run_id, main_lease, final_text="已派发后台任务。")
+
+        # 后台子运行在父运行进入终态之后完成并产出 DELIVERABLE 产物
+        bg_deliverable_id = await _seed_artifact(
+            env.sessions,
+            tmp_path,
+            owner_id=1,
+            filename="deep_research.md",
+            content=b"# Deep Research Report",
+            media_type="text/markdown",
+            state=ArtifactState.PENDING,
+            visibility=ArtifactVisibility.DELIVERABLE,
+            run_id=bg_child_id,
+        )
+        async with env.sessions.begin() as db:
+            claimed_bg = await claim_run(db, bg_child_id)
+            bg_lease = claimed_bg.lease_token
+            assert bg_lease is not None
+            await complete_run(db, bg_child_id, bg_lease, final_text="后台研报已完成。")
+
+        files = (await env.client.get(f"/api/v2/projects/{pid}/files", headers=h1)).json()
+        assert len(files) == 1
+        archived = files[0]
+        assert archived["artifact_id"] == bg_deliverable_id
+        assert archived["filename"] == "deep_research.md"
+        assert archived["run_id"] == bg_child_id
+        assert archived["producer_agent_id"] == specialist_id
+        assert archived["producer_name"] == "后台研究员"
+        assert archived["source_type"] == WorkspaceFileSource.AGENT_GENERATED.value
+        async with env.sessions() as db:
+            art = await db.get(Artifact, bg_deliverable_id)
+            assert art is not None and art.expires_at is None

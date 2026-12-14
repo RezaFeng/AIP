@@ -44,7 +44,7 @@ class AgentRun(CustomBaseModel):
         nullable=False,
         default="user",
         server_default="user",
-        comment="运行发起源：user 主会话输入、delegation 主控委派、user_direct 用户直聊子代理",
+        comment="运行发起源：user 主会话输入、delegation 主控委派、user_direct 用户直聊子代理、ambient 智能感知、handoff 受控转交",
     )
     execution_mode: Mapped[str] = mapped_column(
         String(16),

@@ -36,6 +36,7 @@ from app.services.artifacts.access import (
     register_scoped_artifact_ids_provider,
     safe_input_filename,
 )
+from app.services.artifacts.context import filter_vision_context_ids
 from app.services.artifacts.store import list_ready_deliverables_by_runs
 from app.services.automations.dispatcher import (
     register_post_commit_drainer,
@@ -61,6 +62,7 @@ from app.services.runs.hooks import (
     register_run_state_listener,
 )
 from app.services.runs.lifecycle import (
+    TERMINAL_STATES,
     RunConflictError,
     list_child_runs,
     queue_run_notification,
@@ -89,6 +91,7 @@ from app.services.spaces.service import (
     diagnose_space_specialist_unavailability,
     get_runnable_space_specialist,
     load_runnable_space_specialists,
+    load_space_specialist_capability_summaries,
     update_space_last_message_metadata,
 )
 from app.services.spaces.streaming import drain_space_events, queue_space_event
@@ -388,9 +391,48 @@ async def _space_run_completion_hook(
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> None:
-    """空间交互式主运行完成时同事务写入群消息、归档交付物并更新空间最新消息冗余摘要。"""
+    """空间交互式主运行完成时同事务写入群消息、归档交付物并更新空间最新消息冗余摘要；晚于父运行终结的后台子代理完成时补齐交付物归档。"""
     del artifact_settings
-    if run.space_id is None or run.parent_run_id is not None or run.automation_id is not None:
+    if run.space_id is None or run.automation_id is not None:
+        return
+    if run.parent_run_id is not None:
+        parent = await db.get(AgentRun, run.parent_run_id)
+        if parent is None or parent.automation_id is not None or parent.state not in TERMINAL_STATES:
+            return
+        deliverables = (await list_ready_deliverables_by_runs(db, [run.id])).get(run.id, [])
+        if not deliverables:
+            return
+        seen_ids: set[str] = set()
+        archived_payloads: list[dict[str, Any]] = []
+        for item in deliverables:
+            art_id = str(item.get("artifact_id") or "").strip()
+            if not art_id or art_id in seen_ids:
+                continue
+            seen_ids.add(art_id)
+            record = await archive_artifact_to_space(
+                db,
+                space_id=run.space_id,
+                artifact_id=art_id,
+                filename=str(item["filename"]),
+                media_type=str(item.get("media_type") or "application/octet-stream"),
+                byte_size=int(item.get("byte_size") or 0),
+                source_type=SpaceFileSource.AGENT_GENERATED,
+                producer_user_id=(parent.triggered_by_user_id or parent.owner_id),
+                producer_agent_id=run.agent_id,
+                run_id=run.id,
+            )
+            archived_payloads.append(
+                {
+                    "file_id": record.id,
+                    "artifact_id": record.artifact_id,
+                    "filename": record.filename,
+                    "version_no": record.version_no,
+                    "run_id": run.id,
+                }
+            )
+        if archived_payloads:
+            await db.flush()
+            db.info.setdefault("_space_late_child_file_events", {}).setdefault(run.id, []).extend(archived_payloads)
         return
     existing = await db.scalar(
         select(CollabMessage.id).where(
@@ -562,6 +604,16 @@ async def _space_run_state_listener(db: AsyncSession, run: AgentRun, state: str,
             "message.created",
             redis_enabled=_space_redis_enabled,
         )
+    if state == RunState.COMPLETED and run.parent_run_id is not None and run.automation_id is None:
+        late_file_events = (db.info.get("_space_late_child_file_events") or {}).pop(run.id, ())
+        for file_payload in late_file_events:
+            queue_space_event(
+                db,
+                run.space_id,
+                "file.updated",
+                payload=file_payload,
+                redis_enabled=_space_redis_enabled,
+            )
 
 
 async def _space_queued_run_updated_listener(db: AsyncSession, run: AgentRun) -> None:
@@ -631,23 +683,12 @@ async def _space_delegation_roster_provider(db: AsyncSession, parent: AgentRun) 
     if not filtered:
         return []
 
-    by_delegator: dict[int, list[int]] = {}
-    for sa, ag in filtered:
-        by_delegator.setdefault(int(sa.delegated_by_user_id), []).append(ag.id)
-
     caller_actor_id = int(parent.triggered_by_user_id or parent.owner_id)
-    skill_summaries: dict[int, list[str]] = {}
-    mcp_summaries: dict[int, list[str]] = {}
-    for delegator_id, group_agent_ids in by_delegator.items():
-        skill_summaries.update(await list_authorized_agent_skill_summaries(db, group_agent_ids, delegator_id))
-        mcp_summaries.update(
-            await list_authorized_agent_mcp_summaries(
-                db,
-                group_agent_ids,
-                delegator_id,
-                caller_actor_id=caller_actor_id,
-            )
-        )
+    skill_summaries, mcp_summaries = await load_space_specialist_capability_summaries(
+        db,
+        filtered,
+        caller_actor_id=caller_actor_id,
+    )
 
     roster: list[dict] = []
     for sa, ag in filtered:
@@ -697,11 +738,37 @@ async def _space_delegation_target_resolver(db: AsyncSession, parent: AgentRun, 
     )
 
 
-_IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg"})
-
-
 class _SpaceWorkspaceAdapterImpl:
     """协作空间工作区适配器：供 sessions/workspace_tasks.py 统一编排与受控转交回调。"""
+
+    async def plan_handoff_target(
+        self,
+        db: AsyncSession,
+        *,
+        space_id: str,
+        actor_id: int,
+        target_agent_id: int | None,
+        target_name: str,
+        prompt: str,
+        redis_enabled: bool = False,
+    ) -> dict[str, Any]:
+        del actor_id
+        space = await db.scalar(select(CollabSpace).where(CollabSpace.id == space_id, CollabSpace.is_deleted == 0))
+        if space is None or space.archived:
+            raise CustomException(status_code=404, custom_code=10002, detail="协作空间不存在或已归档")
+        plan = await decide_space_target_session(
+            db,
+            space,
+            target_agent_id=target_agent_id,
+            target_name=target_name,
+            message_content=prompt,
+            redis_enabled=redis_enabled,
+        )
+        return {
+            "existing_session_id": plan.existing_session.id if plan.existing_session else None,
+            "topic_title": plan.topic_title,
+            "allow_thread_queue": plan.allow_thread_queue,
+        }
 
     async def dispatch_task(
         self,
@@ -716,8 +783,10 @@ class _SpaceWorkspaceAdapterImpl:
         topic_title: str | None,
         trigger_message_seq: int | None,
         dispatched_by_run_id: str | None,
+        trigger_source: str | None = None,
         handoff_from_run_id: str | None = None,
         handoff_reason: str | None = None,
+        handoff_plan: dict[str, Any] | None = None,
         attachments: Sequence[Any] = (),
         context_artifact_ids: set[str] | None = None,
         mcp_settings: McpSettings | None = None,
@@ -746,23 +815,40 @@ class _SpaceWorkspaceAdapterImpl:
             topic_session = cand
             allow_queue = True
         elif handoff_from_run_id is not None:
-            plan = await decide_space_target_session(
-                db,
-                space,
-                target_agent_id=agent_id,
-                target_name=exec_target.display_name,
-                message_content=prompt,
-                redis_enabled=redis_enabled,
-            )
-            topic_session = plan.existing_session or await create_space_topic_session(
-                db,
-                space_id=space.id,
-                creator_id=actor_id,
-                agent_id=agent_id,
-                model_id=exec_target.model.id,
-                title=plan.topic_title,
-            )
-            allow_queue = plan.allow_thread_queue
+            if handoff_plan is not None:
+                reused_session = None
+                existing_sid = handoff_plan.get("existing_session_id")
+                if existing_sid:
+                    cand = await get_space_topic_session(db, space.id, str(existing_sid))
+                    if cand is not None and not cand.archived:
+                        reused_session = cand
+                topic_session = reused_session or await create_space_topic_session(
+                    db,
+                    space_id=space.id,
+                    creator_id=actor_id,
+                    agent_id=agent_id,
+                    model_id=exec_target.model.id,
+                    title=str(handoff_plan.get("topic_title") or prompt[:48]),
+                )
+                allow_queue = bool(handoff_plan.get("allow_thread_queue", True))
+            else:
+                plan = await decide_space_target_session(
+                    db,
+                    space,
+                    target_agent_id=agent_id,
+                    target_name=exec_target.display_name,
+                    message_content=prompt,
+                    redis_enabled=redis_enabled,
+                )
+                topic_session = plan.existing_session or await create_space_topic_session(
+                    db,
+                    space_id=space.id,
+                    creator_id=actor_id,
+                    agent_id=agent_id,
+                    model_id=exec_target.model.id,
+                    title=plan.topic_title,
+                )
+                allow_queue = plan.allow_thread_queue
         else:
             title = (topic_title or "").strip()[:64] or prompt[:48] or f"{SPACE_ASSISTANT_NAME} 后台任务"
             topic_session = await create_space_topic_session(
@@ -775,25 +861,27 @@ class _SpaceWorkspaceAdapterImpl:
             )
             allow_queue = False
 
-        filtered_ctx_ids = set(context_artifact_ids or ())
-        if attachments and filtered_ctx_ids and ModelCapability.VISION not in effective_capabilities(exec_target.model):
-            filtered_ctx_ids = {
-                item.id
-                for item in attachments
-                if item.id in filtered_ctx_ids and item.media_type not in _IMAGE_MEDIA_TYPES
-            }
+        filtered_ctx_ids = (
+            filter_vision_context_ids(
+                ModelCapability.VISION in effective_capabilities(exec_target.model),
+                attachments,
+                context_artifact_ids,
+            )
+            if attachments and context_artifact_ids
+            else set()
+        )
 
         target_key = str(agent_id or "assistant")
         if handoff_from_run_id is not None:
             req_key = build_space_run_request_key(space.id, f"handoff:{handoff_from_run_id}", target_key)
-            trigger_source: str | None = RunTriggerSource.HANDOFF.value
+            eff_trigger_source: str | None = RunTriggerSource.HANDOFF.value
         else:
             req_key = build_space_run_request_key(
                 space.id,
                 f"tool:{dispatched_by_run_id or 'space'}:{uuid4().hex[:12]}",
                 target_key,
             )
-            trigger_source = None
+            eff_trigger_source = RunTriggerSource.AMBIENT.value if trigger_source == RunTriggerSource.AMBIENT.value else None
 
         spawned = await launch_space_task_run(
             db,
@@ -806,7 +894,7 @@ class _SpaceWorkspaceAdapterImpl:
             topic_session=topic_session,
             allow_thread_queue=allow_queue,
             trigger_message_seq=trigger_message_seq,
-            trigger_source=trigger_source,
+            trigger_source=eff_trigger_source,
             handoff_from_run_id=handoff_from_run_id,
             handoff_reason=handoff_reason,
             artifacts=attachments,
@@ -901,21 +989,11 @@ class _SpaceWorkspaceAdapterImpl:
         rows = await load_runnable_space_specialists(db, space_id)
         filtered = [(sa, ag) for sa, ag in rows if ag.id != exclude_agent_id]
         if filtered:
-            by_delegator: dict[int, list[int]] = {}
-            for sa, ag in filtered:
-                by_delegator.setdefault(int(sa.delegated_by_user_id), []).append(ag.id)
-            skill_summaries: dict[int, list[str]] = {}
-            mcp_summaries: dict[int, list[str]] = {}
-            for delegator_id, group_agent_ids in by_delegator.items():
-                skill_summaries.update(await list_authorized_agent_skill_summaries(db, group_agent_ids, delegator_id))
-                mcp_summaries.update(
-                    await list_authorized_agent_mcp_summaries(
-                        db,
-                        group_agent_ids,
-                        delegator_id,
-                        caller_actor_id=caller_actor_id,
-                    )
-                )
+            skill_summaries, mcp_summaries = await load_space_specialist_capability_summaries(
+                db,
+                filtered,
+                caller_actor_id=caller_actor_id,
+            )
             for sa, ag in filtered:
                 card = normalize_delegation_card(ag.delegation_card)
                 card["workspace_mode"] = sa.workspace_mode
@@ -932,30 +1010,6 @@ class _SpaceWorkspaceAdapterImpl:
                     }
                 )
         return targets
-
-    async def notify_space_run_updated(
-        self,
-        db: AsyncSession,
-        *,
-        space_id: str,
-        run: AgentRun,
-        payload: dict[str, Any],
-        redis_enabled: bool = False,
-    ) -> None:
-        queue_space_event(
-            db,
-            space_id,
-            "run.state",
-            payload={
-                "run_id": run.id,
-                "parent_run_id": run.parent_run_id,
-                "state": run.state,
-                "agent_id": run.agent_id,
-                "session_id": run.session_id,
-                **payload,
-            },
-            redis_enabled=redis_enabled,
-        )
 
 
 async def _on_agent_deleted(db: AsyncSession, agent_id: int) -> None:

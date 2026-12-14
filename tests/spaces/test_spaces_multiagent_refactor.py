@@ -25,7 +25,7 @@ from app.services.harness.engine import execute_text_run
 from app.services.sessions.service import create_space_topic_session
 from app.services.spaces.automations import _validate_space_automation_agent
 from app.services.spaces.hooks import _space_run_context_provider
-from app.services.spaces.router import AmbientTargetDecision
+from app.services.spaces.router import AmbientTargetDecision, flush_pending_space_routing_tasks
 from app.services.spaces.service import SPACE_ASSISTANT_BUILTIN_CAPABILITIES
 from app.services.spaces.timeline import dispatch_ambient_space_targets
 from app.services.sessions.workspace_tasks import (
@@ -198,7 +198,10 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
             json={"content": "修改并取消我自己的排队任务", "mention_space_assistant": True},
         )
         assert alice_ctl.status_code == 201, alice_ctl.text
-        alice_ctl_run_id = alice_ctl.json()["runs"][0]["run_id"]
+        await flush_pending_space_routing_tasks()
+        alice_ctl_seq = alice_ctl.json()["message"]["seq"]
+        alice_runs = (await client.get(f"/api/v2/spaces/{space_id}/runs", headers=alice_h)).json()
+        alice_ctl_run_id = next(r["run_id"] for r in alice_runs if r["trigger_message_seq"] == alice_ctl_seq)
         alice_done = await execute_text_run(
             env.sessions,
             alice_ctl_run_id,
@@ -234,9 +237,13 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
             json={"content": "修改并取消我自己的任务", "mention_space_assistant": True},
         )
         assert b_ctl.status_code == 201, b_ctl.text
+        await flush_pending_space_routing_tasks()
+        b_ctl_seq = b_ctl.json()["message"]["seq"]
+        bob_runs = (await client.get(f"/api/v2/spaces/{space_id}/runs", headers=bob_h)).json()
+        b_ctl_run_id = next(r["run_id"] for r in bob_runs if r["trigger_message_seq"] == b_ctl_seq)
         b_ctl_done = await execute_text_run(
             env.sessions,
-            b_ctl.json()["runs"][0]["run_id"],
+            b_ctl_run_id,
             ScriptedChatModel(
                 responses=[
                     ai_tool_calls(

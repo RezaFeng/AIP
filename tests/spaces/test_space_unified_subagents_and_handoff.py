@@ -11,18 +11,20 @@ from sqlalchemy import select, update
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import MessageRole, UserRole
-from app.core.enums.run import InterruptKind, InterruptState, RunState, RunTriggerSource
-from app.core.enums.space import SpaceAgentAccessTier
+from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState, RunTriggerSource
+from app.core.enums.space import SpaceAgentAccessTier, SpaceFileSource
 from app.core.enums.tool import BuiltinCapability
 from app.core.settings import AppSettings
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
-from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
-from app.models.space import CollabSpace
+from app.models.run import AgentRun, AgentRunEventSequence, AgentRunMessage, RunInterrupt
+from app.models.space import CollabFile, CollabMessage, CollabSpace
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import claim_run, complete_run
 from app.services.runs.streaming.bus import LiveStreamSubscription, current_stream_tail
+from app.services.sessions.service import create_space_topic_session
 from app.services.spaces.hooks import (
+    _SpaceWorkspaceAdapterImpl,
     _space_delegation_roster_provider,
     _space_delegation_target_resolver,
     _space_interrupt_persisted_listener,
@@ -30,6 +32,11 @@ from app.services.spaces.hooks import (
 )
 from app.services.spaces.service import ensure_space_assistant_agent
 from app.services.spaces.streaming import drain_space_events, space_stream_key
+from app.services.spaces.timeline import (
+    launch_space_task_run,
+    list_space_runs,
+    resolve_space_execution_target,
+)
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.worker.queue import DatabaseRunQueue
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
@@ -462,12 +469,18 @@ async def test_space_specialist_handoff_trail_and_unified_update_queued_sse(tmp_
         assert "超出法务职责" in msg_b["payload"]["handoff_reason"]
 
         # 2) 验证旧空间专属改单路由已移除（404），统一 POST /api/v2/runs/{id}/update-queued 修改空间排队任务自动广播空间 SSE
+        from app.services.spaces.router import flush_pending_space_routing_tasks
+
         q1 = await client.post(
             f"/api/v2/spaces/{space_id}/messages",
             headers={**alice_h, "Idempotency-Key": str(uuid4())},
             json={"content": "第一条占位任务", "mention_agent_ids": [agent_b_id]},
         )
-        r1 = q1.json()["runs"][0]
+        assert q1.status_code == 201, q1.text
+        await flush_pending_space_routing_tasks()
+        q1_seq = q1.json()["message"]["seq"]
+        q1_runs = (await client.get(f"/api/v2/spaces/{space_id}/runs", headers=alice_h)).json()
+        r1 = next(r for r in q1_runs if r["trigger_message_seq"] == q1_seq)
         claimed = await DatabaseRunQueue(env.sessions).claim_batch(4, include_approved=True)
         assert any(c.run.id == r1["run_id"] for c in claimed)
 
@@ -497,4 +510,316 @@ async def test_space_specialist_handoff_trail_and_unified_update_queued_sse(tmp_
             assert upd.status_code == 200, upd.text
             sse_entries = await sub.read(timeout=1.0)
             payloads = [entry.get("payload") or {} for _k, entry in sse_entries]
-            assert any(p.get("run_id") == r2["run_id"] and p.get("updated_queued") is True for p in payloads)
+            updated_events = [p for p in payloads if p.get("run_id") == r2["run_id"] and p.get("updated_queued") is True]
+            assert len(updated_events) == 1
+
+
+@pytest.mark.anyio
+async def test_ambient_specialist_readonly_and_dispatch_propagation_and_handoff_plan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归 P0-1/P0-2/P0-3：AMBIENT 专职强制只读工具快照、dispatch_task 透传 AMBIENT，且 handoff_plan 零 LLM 调用。"""
+    async with v2_test_env(
+        tmp_path,
+        db_name="spaces-ambient-p0-regressions.db",
+        users=_USERS,
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        client = env.client
+        alice_h = env.auth("alice")
+
+        spec_id = (
+            await client.post(
+                "/api/v2/agents",
+                headers=alice_h,
+                json={
+                    "name": "写入专员",
+                    "system_prompt": "你是写入专员",
+                    "default_model_id": 1,
+                    "visibility": "public",
+                },
+            )
+        ).json()["id"]
+        space_id = (
+            await client.post(
+                "/api/v2/spaces",
+                headers=alice_h,
+                json={
+                    "title": "P0 回归测试群",
+                    "default_model_id": 1,
+                    "auto_respond_mode": "mention_only",
+                    "agents": [
+                        {
+                            "agent_id": spec_id,
+                            "access_tier": SpaceAgentAccessTier.CONTROLLED_WRITE.value,
+                        }
+                    ],
+                },
+            )
+        ).json()["id"]
+
+        captured_read_only: list[bool] = []
+        import app.services.spaces.timeline as timeline_mod
+
+        orig_snapshot_tools = timeline_mod.snapshot_run_tools
+
+        async def _spy_snapshot_tools(*args, **kwargs):
+            captured_read_only.append(bool(kwargs.get("read_only_only", False)))
+            return await orig_snapshot_tools(*args, **kwargs)
+
+        monkeypatch.setattr(timeline_mod, "snapshot_run_tools", _spy_snapshot_tools)
+
+        # P0-1: AMBIENT 专职运行必须 read_only_only=True，显式触发则为 False
+        async with env.sessions.begin() as db:
+            space = await db.get(CollabSpace, space_id)
+            assert space is not None
+            target = await resolve_space_execution_target(db, space, spec_id)
+            sess_ambient = await create_space_topic_session(
+                db, space_id=space_id, creator_id=1, agent_id=spec_id, model_id=target.model.id, title="环境触发话题"
+            )
+            await launch_space_task_run(
+                db,
+                space,
+                target=target,
+                actor_id=1,
+                actor_display_name="Alice",
+                input_text="环境触发检查",
+                request_key=f"test:ambient:{uuid4().hex}",
+                topic_session=sess_ambient,
+                trigger_source=RunTriggerSource.AMBIENT.value,
+            )
+            sess_explicit = await create_space_topic_session(
+                db, space_id=space_id, creator_id=1, agent_id=spec_id, model_id=target.model.id, title="显式触发话题"
+            )
+            await launch_space_task_run(
+                db,
+                space,
+                target=target,
+                actor_id=1,
+                actor_display_name="Alice",
+                input_text="显式触发检查",
+                request_key=f"test:explicit:{uuid4().hex}",
+                topic_session=sess_explicit,
+                trigger_source=None,
+            )
+        assert captured_read_only == [True, False]
+
+        # P0-2: AMBIENT 助手通过 adapter.dispatch_task 派发专职时保留 trigger_source=AMBIENT
+        adapter = _SpaceWorkspaceAdapterImpl()
+        async with env.sessions.begin() as db:
+            dispatched = await adapter.dispatch_task(
+                db,
+                space_id=space_id,
+                actor_id=1,
+                actor_name="Alice",
+                prompt="由环境触发助手派发的后台任务",
+                agent_id=spec_id,
+                session_id=None,
+                topic_title="环境派发话题",
+                trigger_message_seq=None,
+                dispatched_by_run_id="parent-ambient-run",
+                trigger_source=RunTriggerSource.AMBIENT.value,
+            )
+            spawned_run = await db.get(AgentRun, dispatched["run_id"])
+            assert spawned_run is not None
+            assert spawned_run.trigger_source == RunTriggerSource.AMBIENT.value
+        assert captured_read_only[-1] is True
+
+        # P0-3: 提供 handoff_plan 时 dispatch_task 不再调用 decide_space_target_session
+        import app.services.spaces.hooks as hooks_mod
+
+        async def _forbid_decide(*_args, **_kwargs):
+            raise AssertionError("handoff_plan supplied: decide_space_target_session must not be called")
+
+        monkeypatch.setattr(hooks_mod, "decide_space_target_session", _forbid_decide)
+        async with env.sessions.begin() as db:
+            handoff_res = await adapter.dispatch_task(
+                db,
+                space_id=space_id,
+                actor_id=1,
+                actor_name="Alice",
+                prompt="带预规划结果的转交任务",
+                agent_id=spec_id,
+                session_id=None,
+                topic_title=None,
+                trigger_message_seq=None,
+                dispatched_by_run_id=None,
+                handoff_from_run_id="src-run-1",
+                handoff_reason="转交测试",
+                handoff_plan={
+                    "existing_session_id": None,
+                    "topic_title": "预规划转交话题",
+                    "allow_thread_queue": True,
+                },
+            )
+            ho_run = await db.get(AgentRun, handoff_res["run_id"])
+            assert ho_run is not None
+            assert ho_run.trigger_source == RunTriggerSource.HANDOFF.value
+            assert handoff_res["topic_title"] == "预规划转交话题"
+
+
+@pytest.mark.anyio
+async def test_active_only_retains_completed_parent_with_active_child_and_late_child_archives_file(
+    tmp_path: Path,
+) -> None:
+    """回归 P1-3 & P1-4：已完成父运行含待审批后台子代理时 active_only=True 保留显示；子代理晚于父运行完成时自动归档群文件且不发群消息。"""
+    async with v2_test_env(
+        tmp_path,
+        db_name="spaces-p1-3-p1-4.db",
+        users=_USERS,
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        client = env.client
+        alice_h = env.auth("alice")
+
+        spec_id = (
+            await client.post(
+                "/api/v2/agents",
+                headers=alice_h,
+                json={
+                    "name": "后台研报专员",
+                    "system_prompt": "你是后台研报专员",
+                    "default_model_id": 1,
+                    "visibility": "public",
+                },
+            )
+        ).json()["id"]
+        space_id = (
+            await client.post(
+                "/api/v2/spaces",
+                headers=alice_h,
+                json={
+                    "title": "后台子代理归档与活性测试群",
+                    "default_model_id": 1,
+                    "auto_respond_mode": "mention_only",
+                    "agents": [{"agent_id": spec_id}],
+                },
+            )
+        ).json()["id"]
+
+        m1 = await client.post(
+            f"/api/v2/spaces/{space_id}/messages",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+            json={"content": "启动后台调研", "mention_space_assistant": True},
+        )
+        assert m1.status_code == 201, m1.text
+        parent_run_id = m1.json()["runs"][0]["run_id"]
+
+        child_run_id = str(uuid4())
+        async with env.sessions.begin() as db:
+            parent = await db.get(AgentRun, parent_run_id)
+            assert parent is not None
+            parent.state = RunState.COMPLETED
+            parent.active_thread_id = None
+            child = AgentRun(
+                id=child_run_id,
+                owner_id=parent.owner_id,
+                agent_id=spec_id,
+                session_id=parent.session_id,
+                model_id=parent.model_id,
+                thread_id=f"sub:{child_run_id}",
+                parent_run_id=parent_run_id,
+                execution_mode=RunExecutionMode.BACKGROUND.value,
+                display_name="后台研报专员",
+                space_id=space_id,
+                triggered_by_user_id=1,
+                credential_actor_id=1,
+                state=RunState.INTERRUPTED,
+                is_deleted=0,
+                status=1,
+            )
+            db.add(child)
+            db.add(AgentRunEventSequence(run_id=child_run_id, latest_seq=0))
+            db.add(
+                RunInterrupt(
+                    id=str(uuid4()),
+                    run_id=child_run_id,
+                    owner_id=parent.owner_id,
+                    checkpoint_id=str(uuid4()),
+                    kind=InterruptKind.TOOL_APPROVAL,
+                    state=InterruptState.PENDING,
+                    payload={"tool_name": "write_report"},
+                    is_deleted=0,
+                    status=1,
+                )
+            )
+
+        # P1-3: list_space_runs(active_only=True) 必须保留已完成但含未终结/待审批子代理的父运行
+        async with env.sessions() as db:
+            active_items = await list_space_runs(db, space_id, 1, active_only=True)
+        assert len(active_items) == 1
+        assert active_items[0].run_id == parent_run_id
+        assert len(active_items[0].children) == 1
+        assert active_items[0].children[0].run_id == child_run_id
+        assert active_items[0].children[0].interrupt_kind == InterruptKind.TOOL_APPROVAL
+
+        # P1-4: 后台子代理在父运行完成后终结 -> 归档其 READY DELIVERABLE 到 CollabFile 并发 file.updated，且不发 CollabMessage
+        late_art_id = str(uuid4())
+        stream_key = space_stream_key(space_id)
+        tail = await current_stream_tail(stream_key, redis_enabled=False)
+        async with LiveStreamSubscription({stream_key: tail}, redis_enabled=False) as sub:
+            async with env.sessions() as db:
+                await db.execute(
+                    update(RunInterrupt)
+                    .where(RunInterrupt.run_id == child_run_id)
+                    .values(state=InterruptState.RESOLVED)
+                )
+                await db.execute(
+                    update(AgentRun)
+                    .where(AgentRun.id == child_run_id)
+                    .values(state=RunState.QUEUED, lease_token=None, active_thread_id=None)
+                )
+                db.add(
+                    Artifact(
+                        id=late_art_id,
+                        owner_id=1,
+                        run_id=child_run_id,
+                        filename="后台迟到研报.pdf",
+                        media_type="application/pdf",
+                        byte_size=2048,
+                        sha256="b" * 64,
+                        storage_key=f"artifacts/{late_art_id}.pdf",
+                        source=ArtifactOrigin.GENERATED.value,
+                        visibility=ArtifactVisibility.DELIVERABLE.value,
+                        state=ArtifactState.READY.value,
+                        is_deleted=0,
+                        status=1,
+                    )
+                )
+                await db.flush()
+                claimed_child = await claim_run(db, child_run_id)
+                assert claimed_child is not None
+                await complete_run(db, child_run_id, claimed_child.lease_token or "", checkpoint_id=str(uuid4()))
+                await db.commit()
+                await drain_space_events(db, redis_enabled=False)
+            sse_entries = await sub.read(timeout=1.0)
+
+        async with env.sessions() as db:
+            archived = await db.scalar(
+                select(CollabFile).where(
+                    CollabFile.space_id == space_id,
+                    CollabFile.artifact_id == late_art_id,
+                    CollabFile.is_deleted == 0,
+                )
+            )
+            assert archived is not None
+            assert archived.run_id == child_run_id
+            assert archived.source_type == SpaceFileSource.AGENT_GENERATED.value
+            assert archived.producer_agent_id == spec_id
+
+            child_msg = await db.scalar(
+                select(CollabMessage).where(
+                    CollabMessage.space_id == space_id,
+                    CollabMessage.run_id == child_run_id,
+                    CollabMessage.is_deleted == 0,
+                )
+            )
+            assert child_msg is None
+
+        assert any(
+            entry.get("event_type") == "file.updated" and (entry.get("payload") or {}).get("artifact_id") == late_art_id
+            for _k, entry in sse_entries
+        ), f"sse_entries={sse_entries}"

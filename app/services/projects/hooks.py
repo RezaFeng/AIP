@@ -8,7 +8,7 @@ from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.artifact import ArtifactVisibility, WorkspaceFileSource
-from app.core.enums.run import RunExecutionMode
+from app.core.enums.run import RunExecutionMode, RunState
 from app.core.settings import ArtifactStorageSettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
@@ -34,7 +34,7 @@ from app.services.runs.hooks import (
     register_run_completion_hook,
     register_run_context_provider,
 )
-from app.services.runs.lifecycle import list_child_runs
+from app.services.runs.lifecycle import TERMINAL_STATES, list_child_runs
 from app.services.tools.approval import register_approval_preview_provider
 from app.services.tools.registry import register_tool_source
 
@@ -90,33 +90,19 @@ async def _project_run_context_provider(
     ]
 
 
-async def _project_run_completion_hook(
+async def _archive_runs_deliverables(
     db: AsyncSession,
-    run: AgentRun,
-    completed_at: datetime,
     *,
-    artifact_settings: ArtifactStorageSettings | None = None,
+    project_id: str,
+    owner_id: int,
+    fallback_agent_id: int | None,
+    source_type: WorkspaceFileSource,
+    ordered_runs: list[AgentRun],
 ) -> None:
-    """项目工作区主运行完成时同事务自动归档主运行与同步子运行的 READY 交付物并刷新项目活跃时间。"""
-    del completed_at, artifact_settings
-    if run.project_id is None or run.parent_run_id is not None:
-        return
-    project = await find_owned_project(db, run.project_id, run.owner_id)
-    if project is None:
-        return
-
-    child_runs = await list_child_runs(db, run.id, run.owner_id)
-    sync_children = [child for child in child_runs if child.execution_mode == RunExecutionMode.SYNC.value]
-    ordered_runs: list[AgentRun] = [*sync_children, run]
     deliverables_map = await list_ready_deliverables_by_runs(db, [item.id for item in ordered_runs])
     if not deliverables_map:
         return
 
-    source_type = (
-        WorkspaceFileSource.AUTOMATION_GENERATED
-        if run.automation_id is not None
-        else WorkspaceFileSource.AGENT_GENERATED
-    )
     archived_any = False
     for source_run in ordered_runs:
         for item in deliverables_map.get(source_run.id, ()):
@@ -127,21 +113,79 @@ async def _project_run_completion_hook(
                 continue
             await archive_artifact_to_project(
                 db,
-                project_id=run.project_id,
-                owner_id=run.owner_id,
+                project_id=project_id,
+                owner_id=owner_id,
                 artifact_id=artifact_id,
                 filename=str(item["filename"]),
                 media_type=str(item.get("media_type") or "application/octet-stream"),
                 byte_size=int(item.get("byte_size") or 0),
                 source_type=source_type,
-                producer_agent_id=source_run.agent_id if source_run.agent_id is not None else run.agent_id,
-                run_id=run.id,
+                producer_agent_id=source_run.agent_id if source_run.agent_id is not None else fallback_agent_id,
+                run_id=source_run.id,
             )
             archived_any = True
 
     if archived_any:
-        await touch_project_activity(db, run.project_id, run.owner_id)
+        await touch_project_activity(db, project_id, owner_id)
         await db.flush()
+
+
+async def _project_run_completion_hook(
+    db: AsyncSession,
+    run: AgentRun,
+    completed_at: datetime,
+    *,
+    artifact_settings: ArtifactStorageSettings | None = None,
+) -> None:
+    """项目工作区主运行或晚于父运行完成的子运行结束时，同事务归档 READY 交付物并刷新项目活跃时间。"""
+    del completed_at, artifact_settings
+    if run.parent_run_id is not None:
+        parent = await db.get(AgentRun, run.parent_run_id)
+        if parent is None or parent.project_id is None or parent.state not in TERMINAL_STATES:
+            return
+        project = await find_owned_project(db, parent.project_id, parent.owner_id)
+        if project is None:
+            return
+        source_type = (
+            WorkspaceFileSource.AUTOMATION_GENERATED
+            if parent.automation_id is not None
+            else WorkspaceFileSource.AGENT_GENERATED
+        )
+        await _archive_runs_deliverables(
+            db,
+            project_id=parent.project_id,
+            owner_id=parent.owner_id,
+            fallback_agent_id=parent.agent_id,
+            source_type=source_type,
+            ordered_runs=[run],
+        )
+        return
+
+    if run.project_id is None:
+        return
+    project = await find_owned_project(db, run.project_id, run.owner_id)
+    if project is None:
+        return
+
+    child_runs = await list_child_runs(db, run.id)
+    sync_children = [
+        child
+        for child in child_runs
+        if child.execution_mode == RunExecutionMode.SYNC.value and child.state == RunState.COMPLETED
+    ]
+    source_type = (
+        WorkspaceFileSource.AUTOMATION_GENERATED
+        if run.automation_id is not None
+        else WorkspaceFileSource.AGENT_GENERATED
+    )
+    await _archive_runs_deliverables(
+        db,
+        project_id=run.project_id,
+        owner_id=run.owner_id,
+        fallback_agent_id=run.agent_id,
+        source_type=source_type,
+        ordered_runs=[*sync_children, run],
+    )
 
 
 def register_project_plugins() -> None:

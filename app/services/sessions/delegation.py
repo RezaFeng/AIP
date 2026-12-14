@@ -35,7 +35,7 @@ from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.models.session import AgentSession
 from app.schemas.agent_session import SubagentRunSubmitIn
 from app.services.agents.service import (
@@ -48,7 +48,7 @@ from app.services.agents.service import (
 )
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import ArtifactConflictError, ArtifactError, ArtifactNotFoundError, ArtifactTooLargeError
-from app.services.artifacts.context import check_context_files, save_run_attachments, uploaded_artifacts
+from app.services.artifacts.context import check_context_files, filter_vision_context_ids, save_run_attachments, uploaded_artifacts
 from app.services.artifacts.store import list_ready_deliverables_by_runs, save_deliverable_text
 from app.services.mcp.bindings import copy_run_mcp_tools, list_authorized_agent_mcp_summaries
 from app.services.providers.availability import check_model_eligibility, effective_capabilities
@@ -79,6 +79,7 @@ from app.services.runs.lifecycle import (
     request_cancel,
     request_cancel_by_system,
 )
+from app.services.runs.queries import load_run_user_message_and_attachments
 from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
 from app.services.skills.bindings import copy_run_skills, list_authorized_agent_skill_summaries, snapshot_run_skills
 from app.services.tools.registry import (
@@ -231,10 +232,8 @@ async def load_delegatable_roster(
     allowed_agent_ids: Sequence[int] | None = None,
     mentioned_agent_ids: Sequence[int] = (),
     include_explicit_only: bool = False,
-    user_role: str | None = None,
 ) -> list[dict]:
     """基于 accessible_agent_filter + check_model_eligibility 加载当前用户可委派的专职 Agent 名册。"""
-    del user_role
     conds = [accessible_agent_filter(owner_id), AgentConfig.is_system_default.is_(False)]
     if exclude_agent_id is not None:
         conds.append(AgentConfig.id != exclude_agent_id)
@@ -375,13 +374,6 @@ def _append_readonly_workspace_note(prompt: str) -> str:
     return f"{prompt}\n\n{note}" if prompt else note
 
 
-def _filter_vision_context_ids(model: ModelCatalog, artifacts: Sequence[Any], context_ids: set[str]) -> set[str]:
-    has_img = any(item.id in context_ids and item.media_type in {"image/png", "image/jpeg"} for item in artifacts)
-    if has_img and ModelCapability.VISION not in effective_capabilities(model):
-        return {item.id for item in artifacts if item.id in context_ids and item.media_type not in {"image/png", "image/jpeg"}}
-    return set(context_ids)
-
-
 def _same_run_container_clause(current: AgentRun):
     if current.session_id is not None:
         return AgentRun.session_id == current.session_id
@@ -429,14 +421,6 @@ async def _latest_thread_subagent(
 
 async def _active_thread_run_id(db: AsyncSession, thread_id: str) -> str | None:
     return await db.scalar(select(AgentRun.id).where(AgentRun.thread_id == thread_id, AgentRun.state.not_in(TERMINAL_STATES)).limit(1))
-
-
-async def _load_user_msg_and_attachments(db: AsyncSession, run_id: str) -> tuple[AgentRunMessage | None, list[AgentMessageAttachment]]:
-    msg = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER))
-    if msg is None:
-        return None, []
-    q = select(AgentMessageAttachment).where(AgentMessageAttachment.message_id == msg.id).order_by(AgentMessageAttachment.position)
-    return msg, list((await db.scalars(q)).all())
 
 
 async def _load_valid_specialist(
@@ -656,7 +640,12 @@ async def _spawn_child_run(
             read_only_only=force_read_only_mcp,
         )
     if artifacts:
-        await save_run_attachments(db, run.id, artifacts, _filter_vision_context_ids(model, artifacts, context_ids))
+        await save_run_attachments(
+            db,
+            run.id,
+            artifacts,
+            filter_vision_context_ids(ModelCapability.VISION in effective_capabilities(model), artifacts, context_ids),
+        )
     return run
 
 
@@ -818,7 +807,7 @@ def make_delegation_tool(context: ToolContext, *, allowed_agent_ids: frozenset[i
                     or background
                     or (sum(_is_task_writable(t, cards) for t in tasks) + int(existing_writable or 0) > 1)
                 )
-                parent_msg, atts = await _load_user_msg_and_attachments(db, parent.id)
+                parent_msg, atts = await load_run_user_message_and_attachments(db, parent.id)
                 user_msg = parent_msg.content if parent_msg is not None else ""
                 art_ids, ctx_ids = [a.artifact_id for a in atts], {a.artifact_id for a in atts if a.included_in_context}
                 try:
@@ -1250,9 +1239,8 @@ async def reconcile_pending_delegations(db: AsyncSession, *, limit: int = 100) -
     return resolved
 
 
-async def detach_delegation_for_new_main_run(db: AsyncSession, session: AgentSession, owner_id: int | None = None) -> AgentRun | None:
+async def detach_delegation_for_new_main_run(db: AsyncSession, session: AgentSession) -> AgentRun | None:
     """用户发新消息时若旧主运行正等待 DELEGATION 中断，在 delegation:{id} 锁下原子将子代理升级为后台并平滑收尾旧主运行。"""
-    del owner_id
     waiting = await db.scalar(
         select(AgentRun)
         .where(
@@ -1343,6 +1331,22 @@ async def on_delegation_interrupt_persisted(db: AsyncSession, interrupt: RunInte
 
 async def guard_subagent_claim_slot(db: AsyncSession, run: AgentRun) -> None:
     if run.parent_run_id is None:
+        if run.session_id is None:
+            return
+        await _acquire_pg_advisory_lock(db, f"subagent_slot:session:{run.session_id}")
+        active_shared_child = await db.scalar(
+            select(AgentRun.id)
+            .where(
+                AgentRun.session_id == run.session_id,
+                AgentRun.parent_run_id.is_not(None),
+                AgentRun.workspace_mode == AgentWorkspaceMode.SHARED.value,
+                AgentRun.is_deleted == 0,
+                AgentRun.state.not_in(TERMINAL_STATES),
+            )
+            .limit(1)
+        )
+        if active_shared_child is not None:
+            raise RunConflictError("当前会话存在运行中的共享工作区子代理")
         return
     scope = AgentRun.session_id == run.session_id if run.session_id is not None else AgentRun.parent_run_id == run.parent_run_id
     await _acquire_pg_advisory_lock(db, f"subagent_slot:session:{run.session_id}" if run.session_id is not None else f"subagent_slot:{run.parent_run_id}")
@@ -1370,7 +1374,27 @@ def subagent_dispatch_blocked_predicate():
         )
         .scalar_subquery()
     )
-    return and_(AgentRun.parent_run_id.is_not(None), active >= get_max_parallel_subagents())
+    shared_child = AgentRun.__table__.alias("active_shared_subagent_run")
+    has_active_shared_child = (
+        select(shared_child.c.id)
+        .where(
+            shared_child.c.session_id == AgentRun.session_id,
+            shared_child.c.parent_run_id.is_not(None),
+            shared_child.c.workspace_mode == AgentWorkspaceMode.SHARED.value,
+            shared_child.c.is_deleted == 0,
+            shared_child.c.state.not_in(TERMINAL_STATES),
+        )
+        .exists()
+    )
+    return or_(
+        and_(AgentRun.parent_run_id.is_not(None), active >= get_max_parallel_subagents()),
+        and_(
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.session_id.is_not(None),
+            AgentRun.state == RunState.QUEUED,
+            has_active_shared_child,
+        ),
+    )
 
 
 async def guard_mentioned_agents_delegated(db: AsyncSession, run: AgentRun) -> str | None:
@@ -1421,7 +1445,7 @@ async def create_user_subagent_run(
     """用户在子代理线程内直接发起新一轮对话（复用原 thread_id 检查点、绑定与工作区）。"""
     owner_id = actor.id
     if (existing := await db.scalar(select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.request_key == idempotency_key))) is not None:
-        saved_msg, refs = await _load_user_msg_and_attachments(db, existing.id)
+        saved_msg, refs = await load_run_user_message_and_attachments(db, existing.id)
         if (
             existing.session_id != session.id
             or existing.thread_id != thread_id
@@ -1524,12 +1548,10 @@ def _format_artifact_size(byte_size: int) -> str:
 async def compute_unseen_async_runs_for_main(
     db: AsyncSession,
     session_id: str,
-    owner_id: int | None = None,
     *,
     exclude_main_run_id: str | None = None,
 ) -> list[AgentRun]:
     """计算同会话中尚未被主控已读的异步终态子代理运行（user_direct 与 background）。"""
-    del owner_id
     ex_main = [AgentRun.id != exclude_main_run_id] if exclude_main_run_id is not None else []
     ex_parent = [AgentRun.parent_run_id != exclude_main_run_id] if exclude_main_run_id is not None else []
     prev_main = await db.scalar(

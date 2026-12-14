@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, Index, Integer, String, Text, UniqueConstraint, false, true
+from sqlalchemy import BigInteger, Boolean, Index, Integer, String, Text, false, text, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.artifact import WorkspaceFileSource
@@ -48,7 +48,14 @@ class Project(CustomBaseModel):
 class ProjectFile(CustomBaseModel):
     __table_name__ = "project_file"
     __table_args__ = (
-        UniqueConstraint("project_id", "artifact_id", name="uq_yp_project_file_project_artifact"),
+        Index(
+            "uq_yp_project_file_project_artifact",
+            "project_id",
+            "artifact_id",
+            unique=True,
+            sqlite_where=text("removed_at IS NULL AND is_deleted = 0"),
+            postgresql_where=text("removed_at IS NULL AND is_deleted = 0"),
+        ),
         Index("ix_yp_project_file_project_active", "project_id", "is_deleted", "position", "id"),
         Index("ix_yp_project_file_proj_name_ver", "project_id", "filename", "version_no"),
         Index("ix_yp_project_file_proj_latest", "project_id", "is_latest", "removed_at", "is_deleted"),

@@ -8,7 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import UploadFile
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
@@ -199,10 +199,12 @@ async def archive_artifact_to_project(
         select(ProjectFile).where(
             ProjectFile.project_id == project_id,
             ProjectFile.artifact_id == artifact_id,
+            ProjectFile.removed_at.is_(None),
+            ProjectFile.is_deleted == 0,
         )
     )
     if existing is not None:
-        if existing.is_deleted == 0 and existing.removed_at is None:
+        if existing.is_latest:
             if note is not None:
                 existing.note = note
             if change_summary is not None:
@@ -210,34 +212,25 @@ async def archive_artifact_to_project(
             await db.flush()
             return existing
 
-        # 同一产物曾被移除或软删除后再次归档：恢复为当前最新版本并递增版本号
+        # 重新固定/绑定已存在的历史活跃版本为最新：降级同名当前最新版并递增版本号
         await db.execute(
             update(ProjectFile)
             .where(
                 ProjectFile.project_id == project_id,
-                ProjectFile.filename == filename,
+                ProjectFile.filename == existing.filename,
                 ProjectFile.is_latest.is_(True),
+                ProjectFile.removed_at.is_(None),
                 ProjectFile.is_deleted == 0,
             )
             .values(is_latest=False)
             .execution_options(synchronize_session="fetch")
         )
-        next_ver = max(await _next_version_no(db, project_id, filename), int(existing.version_no or 0) + 1)
-        pos = position if position is not None else await _next_position(db, project_id)
-        existing.filename = filename
-        existing.media_type = media_type
-        existing.byte_size = int(byte_size)
-        existing.version_no = next_ver
         existing.is_latest = True
-        existing.source_type = source_type.value
-        existing.producer_agent_id = producer_agent_id
-        existing.run_id = run_id
-        existing.note = note
-        existing.position = pos
-        existing.change_summary = change_summary[:255] if change_summary else None
-        existing.removed_at = None
-        existing.is_deleted = 0
-        existing.status = 1
+        existing.version_no = await _next_version_no(db, project_id, existing.filename)
+        if note is not None:
+            existing.note = note
+        if change_summary is not None:
+            existing.change_summary = change_summary[:255] or None
         existing.update_time = shanghai_now(naive=True)
         await db.flush()
         return existing
@@ -248,6 +241,7 @@ async def archive_artifact_to_project(
             ProjectFile.project_id == project_id,
             ProjectFile.filename == filename,
             ProjectFile.is_latest.is_(True),
+            ProjectFile.removed_at.is_(None),
             ProjectFile.is_deleted == 0,
         )
         .values(is_latest=False)
@@ -354,7 +348,7 @@ async def list_project_file_versions(
         select(ProjectFile).where(
             ProjectFile.project_id == project_id,
             ProjectFile.owner_id == owner_id,
-            or_(ProjectFile.id == file_id, ProjectFile.artifact_id == file_id),
+            ProjectFile.id == file_id,
             ProjectFile.removed_at.is_(None),
             ProjectFile.is_deleted == 0,
         )
@@ -523,12 +517,12 @@ async def upload_project_files(
 async def remove_project_file(
     db: AsyncSession,
     project_id: str,
-    file_or_artifact_id: str,
+    file_id: str,
     owner_id: int,
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> None:
-    """从项目工作区移除共享文件（支持按 ProjectFile.id 或 artifact_id 定位），回退最新版本并安全释放保留期。"""
+    """从项目工作区移除共享文件，回退最新版本并安全释放保留期。"""
     project = await require_owned_project(
         db,
         project_id,
@@ -542,10 +536,7 @@ async def remove_project_file(
         select(ProjectFile).where(
             ProjectFile.project_id == project_id,
             ProjectFile.owner_id == owner_id,
-            or_(
-                ProjectFile.id == file_or_artifact_id,
-                ProjectFile.artifact_id == file_or_artifact_id,
-            ),
+            ProjectFile.id == file_id,
             ProjectFile.removed_at.is_(None),
             ProjectFile.is_deleted == 0,
         )
@@ -671,13 +662,11 @@ async def load_project_active_artifact_ids(
     db: AsyncSession,
     project_id: str,
     owner_id: int,
-    *,
-    max_input_bytes: int | None = None,
 ) -> list[str]:
-    """按最新优先返回未删除项目的活跃最新版本共享文件 artifact_id 列表（可选按沙箱挂载预算裁剪）。"""
+    """按最新优先返回未删除项目的活跃最新版本共享文件 artifact_id 列表。"""
     rows = (
-        await db.execute(
-            select(ProjectFile.artifact_id, ProjectFile.byte_size)
+        await db.scalars(
+            select(ProjectFile.artifact_id)
             .join(Project, Project.id == ProjectFile.project_id)
             .where(
                 Project.id == project_id,
@@ -691,13 +680,4 @@ async def load_project_active_artifact_ids(
             .order_by(ProjectFile.update_time.desc(), ProjectFile.create_time.desc(), ProjectFile.id.desc())
         )
     ).all()
-    if max_input_bytes is None:
-        return [str(aid) for aid, _ in rows]
-    selected: list[str] = []
-    used_bytes = 0
-    for aid, size in rows:
-        item_bytes = int(size or 0)
-        if used_bytes + item_bytes <= max_input_bytes:
-            selected.append(str(aid))
-            used_bytes += item_bytes
-    return selected
+    return [str(aid) for aid in rows]
