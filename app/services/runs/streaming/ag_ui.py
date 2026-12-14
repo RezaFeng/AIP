@@ -233,7 +233,8 @@ class AGUIEventBridge:
             self.last_text_message_id = payload["messageId"]
         if ev_type in _COALESCE_EVENT_TYPES:
             key_field = "toolCallId" if ev_type == EventType.TOOL_CALL_ARGS.value else "messageId"
-            delta = payload.get("delta") if isinstance(payload.get("delta"), str) else ""
+            raw_delta = payload.get("delta")
+            delta = raw_delta if isinstance(raw_delta, str) else ""
             if self._buffer and self._buffer[-1].get("type") == ev_type and self._buffer[-1].get(key_field) == payload.get(key_field):
                 self._buffer[-1]["delta"] = f"{self._buffer[-1].get('delta', '')}{delta}"
             else:
@@ -347,7 +348,8 @@ async def _latest_ag_ui_context(db: AsyncSession, run: AgentRun) -> tuple[str, b
     return proto_run_id, open_run, last_text_id, "".join(last_text_chunks)
 
 
-async def emit_terminal_ag_ui_events(db: AsyncSession, run: AgentRun, state: str, _now: datetime) -> None:
+async def emit_terminal_ag_ui_events(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
+    del now
     """在运行进入中断或终态的同一数据库事务内原子落盘标准 AG-UI 1.0 终结帧（RUN_FINISHED / RUN_ERROR）。"""
     if state not in TERMINAL_STATES and state != RunState.INTERRUPTED:
         return

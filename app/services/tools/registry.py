@@ -216,7 +216,7 @@ def make_native_tool(
             deps = getattr(run_ctx, "deps", None)
             if isinstance(deps, ToolContext):
                 effective_ctx = deps
-            elif isinstance(getattr(deps, "tool_context", None), ToolContext):
+            elif deps is not None and isinstance(getattr(deps, "tool_context", None), ToolContext):
                 effective_ctx = deps.tool_context
             elif base_context is not None:
                 effective_ctx = base_context
@@ -306,9 +306,10 @@ ToolResolver = Callable[[AsyncSession, AgentRun], Awaitable[ResolvedToolset]]
 
 
 class ToolSource(Protocol):
-    catalog_entries: Sequence[ToolCatalogEntry] = ()
+    @property
+    def catalog_entries(self) -> Sequence[ToolCatalogEntry]: ...
 
-    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]: ...
+    async def specs(self, db: AsyncSession, run: AgentRun, /, *, context: ToolSourceContext) -> Sequence[ToolSpec]: ...
 
 
 @runtime_checkable
@@ -338,6 +339,8 @@ class RunToolSnapshotter(Protocol):
         settings: McpSettings | None = None,
         *,
         read_only_only: bool = False,
+        graceful_degrade: bool = False,
+        public_shared_only: bool = False,
     ) -> Awaitable[Any]: ...
 
 _BUILTIN_TOOL_SOURCES: dict[str, ToolSource] = {}
@@ -363,9 +366,22 @@ async def snapshot_run_tools(
     *,
     settings: McpSettings | None = None,
     read_only_only: bool = False,
+    graceful_degrade: bool = False,
+    public_shared_only: bool = False,
 ) -> None:
     for snapshotter in tuple(_RUN_TOOL_SNAPSHOTTERS.values()):
-        if read_only_only:
+        if graceful_degrade or public_shared_only:
+            await snapshotter(
+                db,
+                run_id,
+                agent_id,
+                actor_id,
+                settings,
+                read_only_only=read_only_only,
+                graceful_degrade=graceful_degrade,
+                public_shared_only=public_shared_only,
+            )
+        elif read_only_only:
             await snapshotter(db, run_id, agent_id, actor_id, settings, read_only_only=True)
         else:
             await snapshotter(db, run_id, agent_id, actor_id, settings)
@@ -508,7 +524,7 @@ class ToolRegistry:
             sessions,
             run.id,
             run.owner_id,
-            run.lease_token,
+            run.lease_token or "",
             settings=settings if settings is not None else AppSettings(),
             sandbox_manager=sandbox_manager,
             supports_vision=supports_vision,

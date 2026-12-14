@@ -137,11 +137,9 @@ async def create_run(
     if thread_id is not None and (not thread_id or len(thread_id) > 36):
         raise ValueError("无效的检查点线程 ID")
     if session_id is not None and parent_run_id is None:
-        if thread_id is None or agent_system_prompt is None:
+        if thread_id is None or agent_system_prompt is None or agent_max_output_tokens is ...:
             raise ValueError("会话运行缺少配置快照")
-        if agent_id is not None and (
-            agent_config_version is None or agent_temperature is None or agent_max_output_tokens is ...
-        ):
+        if agent_id is not None and (agent_config_version is None or agent_temperature is None):
             raise ValueError("会话运行缺少智能体配置快照")
     if input_text is not None and (not input_text.strip() or len(input_text) > 32768):
         raise ValueError("用户输入为空或超过长度限制")
@@ -163,11 +161,7 @@ async def create_run(
     if not 1 <= tool_timeout_seconds <= active_run.agent_max_tool_timeout_seconds:
         raise ValueError(f"单次工具执行超时秒数必须在 1 到 {active_run.agent_max_tool_timeout_seconds} 之间")
     if agent_max_output_tokens is ...:
-        agent_max_output_tokens = (
-            None
-            if (session_id is not None and parent_run_id is None and agent_id is None)
-            else active_run.agent_default_max_output_tokens
-        )
+        agent_max_output_tokens = active_run.agent_default_max_output_tokens
     if max_queue_wait_seconds is not None and not 1 <= max_queue_wait_seconds <= 86400:
         raise ValueError("排队等待秒数必须在 1 到 86400 之间")
     if request_key is not None:
@@ -890,16 +884,17 @@ async def create_interrupt_request(
     latest_seq = await get_event_seq(db, run_id)
     state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == latest_seq))
     expires_iso = interrupt.expires_at.isoformat() if interrupt.expires_at is not None else None
-    state_event.details = (
-        event_details_builder(interrupt.id, payload, expires_iso)
-        if event_details_builder is not None
-        else {
-            "version": 1,
-            "kind": str(kind),
-            "interrupt_id": interrupt.id,
-            "expires_at": expires_iso,
-        }
-    )
+    if state_event is not None:
+        state_event.details = (
+            event_details_builder(interrupt.id, payload, expires_iso)
+            if event_details_builder is not None
+            else {
+                "version": 1,
+                "kind": str(kind),
+                "interrupt_id": interrupt.id,
+                "expires_at": expires_iso,
+            }
+        )
     await db.flush()
     for listener in iter_run_state_listeners():
         await listener(db, paused, RunState.INTERRUPTED, now)
@@ -955,9 +950,10 @@ async def resume_interrupted_run(db: AsyncSession, run_id: str, *, lease_seconds
     if interrupt.ag_ui_run_id:
         latest_seq = await get_event_seq(db, run_id)
         state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == latest_seq))
-        state_event.details = {
-            "protocol_run_id": interrupt.ag_ui_run_id,
-        }
+        if state_event is not None:
+            state_event.details = {
+                "protocol_run_id": interrupt.ag_ui_run_id,
+            }
         await db.flush()
     return resumed
 

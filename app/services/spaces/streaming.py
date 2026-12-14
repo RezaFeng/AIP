@@ -72,22 +72,41 @@ def _ensure_session_event_hooks(db: AsyncSession) -> None:
     sync_session = db.sync_session
 
     def _on_after_commit(session: Any) -> None:
-        pending: list[dict[str, Any]] = session.info.pop("_pending_space_events", [])
-        if not pending:
+        session.info["_space_last_tx_committed"] = True
+
+    def _on_after_rollback(session: Any) -> None:
+        session.info["_space_last_tx_committed"] = False
+
+    def _on_after_transaction_end(session: Any, transaction: Any) -> None:
+        frames: dict[int, list[dict[str, Any]]] = session.info.setdefault("_space_event_frames", {})
+        committed = bool(session.info.pop("_space_last_tx_committed", False))
+        tx_id = id(transaction)
+        if not committed:
+            frames.pop(tx_id, None)
+            if not getattr(transaction, "nested", False):
+                frames.clear()
+            return
+        events = frames.pop(tx_id, [])
+        if getattr(transaction, "nested", False):
+            parent = getattr(transaction, "parent", None)
+            if events and parent is not None:
+                frames.setdefault(id(parent), []).extend(events)
+            return
+        root_loose = frames.pop(0, [])
+        batch = [*root_loose, *events]
+        if not batch:
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        task = loop.create_task(_flush_space_event_batch(pending))
+        task = loop.create_task(_flush_space_event_batch(batch))
         tasks: list[asyncio.Task[None]] = session.info.setdefault("_space_events_flush_tasks", [])
         tasks.append(task)
 
-    def _on_after_rollback(session: Any) -> None:
-        session.info.pop("_pending_space_events", None)
-
     event.listen(sync_session, "after_commit", _on_after_commit)
     event.listen(sync_session, "after_rollback", _on_after_rollback)
+    event.listen(sync_session, "after_transaction_end", _on_after_transaction_end)
 
 
 def queue_space_event(
@@ -99,10 +118,13 @@ def queue_space_event(
     payload: dict[str, Any] | None = None,
     redis_enabled: bool = False,
 ) -> None:
-    """将空间 SSE 事件缓冲至当前事务，仅在事务提交后推送；回滚时自动丢弃。"""
+    """将空间 SSE 事件缓冲至当前事务/Savepoint 帧，仅在根事务真正提交后推送；Savepoint 回滚时仅丢弃该层事件。"""
     _ensure_session_event_hooks(db)
-    pending: list[dict[str, Any]] = db.info.setdefault("_pending_space_events", [])
-    pending.append(
+    sync_session = db.sync_session
+    tx = sync_session.get_nested_transaction() or sync_session.get_transaction()
+    frame_key = id(tx) if tx is not None else 0
+    frames: dict[int, list[dict[str, Any]]] = db.info.setdefault("_space_event_frames", {})
+    frames.setdefault(frame_key, []).append(
         {
             "space_id": space_id,
             "event_type": event_type,
@@ -114,11 +136,12 @@ def queue_space_event(
 
 
 async def drain_space_events(db: AsyncSession, *, redis_enabled: bool | None = None) -> None:
-    """等待当前事务提交触发的后置空间事件广播完成（并冲刷任何残余缓冲事件）。"""
+    """等待当前根事务提交触发的后置空间事件广播完成（并冲刷任何非事务上下文的残余缓冲事件）。"""
     tasks: list[asyncio.Task[None]] = db.info.pop("_space_events_flush_tasks", [])
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
-    pending: list[dict[str, Any]] = db.info.pop("_pending_space_events", [])
+    frames: dict[int, list[dict[str, Any]]] = db.info.get("_space_event_frames") or {}
+    pending = frames.pop(0, [])
     if pending:
         if redis_enabled is not None:
             for item in pending:

@@ -89,13 +89,13 @@ markers = [
   "slow: 耗时较长的重量级回归测试（多步 Harness、沙箱或大批量并发场景）",
 ]
 
-# ty 静态类型与函数签名门禁：默认强制拦截错参、缺参、未定义引用等高危签名漂移；
-# 存量 SQLAlchemy Result.rowcount 与第三方泛型噪音规则暂忽略，后续分域逐步收紧。
+# ty 静态类型与函数签名门禁：全局强制拦截错参、缺参、类型不匹配与未定义引用；
+# 仅保留 SQLAlchemy 2.0 Result.rowcount 的框架 stub 豁免，以及局部第三方泛型推断覆写。
 [tool.ty.rules]
-invalid-argument-type = "ignore"
 missing-attribute = "ignore"
+
+[[tool.ty.overrides]]
+include = ["app/services/spaces/router.py"]
+
+[tool.ty.overrides.rules]
 missing-union-attribute = "ignore"
-invalid-assignment = "ignore"
-no-matching-overload = "ignore"
-incompatible-attribute-override = "ignore"
-invalid-explicit-return = "ignore"

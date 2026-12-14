@@ -34,7 +34,11 @@ from app.services.artifacts.access import (
     safe_input_filename,
 )
 from app.services.artifacts.store import list_ready_deliverables_by_runs
-from app.services.automations.dispatcher import register_space_automation_launcher, register_space_automation_observer
+from app.services.automations.dispatcher import (
+    register_post_commit_drainer,
+    register_space_automation_launcher,
+    register_space_automation_observer,
+)
 from app.services.automations.service import register_space_automation_context_provider
 from app.services.automations.tool_source import register_space_automation_tool_bridge
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
@@ -75,7 +79,7 @@ from app.services.spaces.service import (
     load_runnable_space_specialists,
     update_space_last_message_metadata,
 )
-from app.services.spaces.streaming import queue_space_event
+from app.services.spaces.streaming import drain_space_events, queue_space_event
 from app.services.spaces.timeline import evaluate_space_run_access
 from app.services.spaces.tool_source import SpaceTaskToolSource
 from app.services.tools.registry import register_tool_source
@@ -558,8 +562,8 @@ async def _space_delegation_roster_provider(db: AsyncSession, parent: AgentRun) 
     for sa, ag in filtered:
         by_delegator.setdefault(int(sa.delegated_by_user_id), []).append(ag.id)
 
-    skill_summaries: dict[int, list[dict]] = {}
-    mcp_summaries: dict[int, list[dict]] = {}
+    skill_summaries: dict[int, list[str]] = {}
+    mcp_summaries: dict[int, list[str]] = {}
     for delegator_id, group_agent_ids in by_delegator.items():
         skill_summaries.update(await list_authorized_agent_skill_summaries(db, group_agent_ids, delegator_id))
         mcp_summaries.update(await list_authorized_agent_mcp_summaries(db, group_agent_ids, delegator_id))
@@ -697,6 +701,11 @@ def register_space_plugins(*, redis_enabled: bool = False) -> None:
     register_agent_deleted_listener(SPACE_PLUGIN_NAME, _on_agent_deleted)
     register_space_automation_launcher(launch_space_automation_run)
     register_space_automation_observer(SPACE_PLUGIN_NAME, make_space_automation_observer(redis_enabled=_space_redis_enabled))
+
+    async def _drain_space_after_dispatch(db: AsyncSession, redis_enabled: bool) -> None:
+        await drain_space_events(db, redis_enabled=redis_enabled)
+
+    register_post_commit_drainer(SPACE_PLUGIN_NAME, _drain_space_after_dispatch)
     register_space_automation_context_provider(
         context_lookup=_space_automation_context_lookup,
         member_ids_lookup=_space_member_ids_lookup,

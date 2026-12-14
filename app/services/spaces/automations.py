@@ -60,7 +60,7 @@ from app.services.spaces.service import (
     update_space_last_message_metadata,
 )
 from app.services.spaces.streaming import is_active_space_member, queue_space_event
-from app.services.spaces.timeline import launch_space_task_run, resolve_space_model
+from app.services.spaces.timeline import launch_space_task_run, resolve_space_execution_target
 
 
 def _require_automation_creator(space: CollabSpace, member: CollabSpaceMember) -> None:
@@ -369,7 +369,7 @@ class SpaceAutomationToolBridgeImpl:
         db: AsyncSession,
         space_id: str,
         actor_id: int,
-        search: str | None,
+        search: str | None = None,
     ) -> AutomationPageOut:
         return await list_space_automations(db, space_id, actor_id, search=search, page=1, page_size=50)
 
@@ -464,8 +464,13 @@ async def launch_space_automation_run(
     if space is None or space.is_deleted != 0 or space.archived:
         raise CustomException(status_code=409, error_code="SPACE_UNAVAILABLE", detail="协作空间不可用或已归档")
 
-    _sa, ag = await _validate_space_automation_agent(db, spec.space_id, spec.agent_id)
-    model = await resolve_space_model(db, space, agent=ag, model_id_override=spec.model_id)
+    target = await resolve_space_execution_target(
+        db,
+        space,
+        spec.agent_id,
+        model_id_override=spec.model_id,
+        not_found_status=409,
+    )
 
     topic_session = None
     if spec.dedicated_session_id:
@@ -478,7 +483,7 @@ async def launch_space_automation_run(
             space_id=spec.space_id,
             creator_id=spec.owner_id,
             agent_id=spec.agent_id,
-            model_id=model.id,
+            model_id=target.model.id,
             title=f"[自动任务] {spec.name}"[:128],
             automation_id=spec.automation_id,
         )
@@ -486,18 +491,16 @@ async def launch_space_automation_run(
     return await launch_space_task_run(
         db,
         space,
+        target=target,
         actor_id=spec.owner_id,
         actor_display_name=(owner.nickname or owner.username or f"用户#{spec.owner_id}"),
-        target_agent_id=spec.agent_id,
         input_text=prompt_text,
         request_key=request_key,
         topic_session=topic_session,
         allow_thread_queue=False,
-        resolved_model=model,
         display_name_override=f"[自动任务] {spec.name}"[:128],
         automation_id=spec.automation_id,
         automation_approval_policy=spec.approval_policy,
-        specialist_not_found_status=409,
         mcp_settings=settings.mcp,
         run_settings=settings.run,
     )

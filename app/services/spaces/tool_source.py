@@ -35,12 +35,13 @@ from app.services.sessions.service import (
     get_space_topic_session,
     list_space_topic_sessions,
 )
-from app.services.spaces.service import SPACE_ASSISTANT_NAME, get_runnable_space_specialist
+from app.services.spaces.service import SPACE_ASSISTANT_NAME
 from app.services.spaces.streaming import drain_space_events, queue_space_event
 from app.services.spaces.timeline import (
     build_space_run_request_key,
     evaluate_space_run_access,
     launch_space_task_run,
+    resolve_space_execution_target,
 )
 from app.services.tools.registry import (
     ToolCatalogEntry,
@@ -190,8 +191,15 @@ def _make_dispatch_space_task_tool(context: ToolContext) -> Tool[Any]:
             actor = await db.get(Admin, trigger_uid)
             actor_name = ((actor.nickname or actor.username) if actor is not None else None) or f"用户#{trigger_uid}"
 
-            if target_agent_id is not None and (await get_runnable_space_specialist(db, space.id, target_agent_id)) is None:
-                raise ModelRetry("目标专职智能体未入驻、已停用或其凭据委托人已失效")
+            try:
+                exec_target = await resolve_space_execution_target(
+                    db,
+                    space,
+                    target_agent_id,
+                    not_found_status=409,
+                )
+            except CustomException as exc:
+                raise ModelRetry(str(exc.detail)) from None
 
             topic_session = None
             allow_queue = False
@@ -212,7 +220,7 @@ def _make_dispatch_space_task_tool(context: ToolContext) -> Tool[Any]:
                     space_id=space.id,
                     creator_id=trigger_uid,
                     agent_id=target_agent_id,
-                    model_id=space.default_model_id,
+                    model_id=exec_target.model.id,
                     title=title,
                 )
 
@@ -221,9 +229,9 @@ def _make_dispatch_space_task_tool(context: ToolContext) -> Tool[Any]:
                 spawned = await launch_space_task_run(
                     db,
                     space,
+                    target=exec_target,
                     actor_id=trigger_uid,
                     actor_display_name=actor_name,
-                    target_agent_id=target_agent_id,
                     input_text=prompt,
                     request_key=req_key,
                     topic_session=topic_session,

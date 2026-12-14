@@ -8,7 +8,8 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import text, update
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.common import UserRole
@@ -31,6 +32,7 @@ from app.services.mcp.bindings import mcp_model_tool_name
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import claim_run, fail_run
 from app.services.spaces.automations import launch_space_automation_run
+from app.services.spaces.streaming import drain_space_events, queue_space_event
 from app.services.tools.assembly import make_worker_tool_resolver
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
 from tests.support.v2 import TestUserSpec, v2_test_env
@@ -543,13 +545,13 @@ async def test_space_automation_governance_cancel_run_owner_removal_and_chat_too
         assert (await client.get("/api/v2/automations", headers=alice_h)).json()["total"] == 0
 
 
+def _bind_chat_default(db) -> None:
+    db.add(ModelDefaultSlotBinding(slot=ModelDefaultSlot.CHAT.value, model_id=1))
+
+
 @pytest.mark.anyio
 async def test_space_automation_builtin_assistant_and_default_model_fallback(tmp_path: Path):
     """验证内置群助手（agent_id=None）+ 无空间默认模型回退平台 CHAT 默认模型下的手动触发与定时到期执行全链路。"""
-
-    def _bind_chat_default(db):
-        db.add(ModelDefaultSlotBinding(slot=ModelDefaultSlot.CHAT.value, model_id=1))
-
     async with v2_test_env(
         tmp_path,
         db_name="spaces-auto-builtin-fallback.db",
@@ -636,10 +638,6 @@ async def test_space_automation_builtin_assistant_and_default_model_fallback(tmp
 @pytest.mark.anyio
 async def test_space_automation_unexpected_dispatch_error_isolates_and_circuit_breaks(tmp_path: Path):
     """验证单条任务派发抛未预期内部异常时不会死循环阻塞同批次其他任务，而是记录失败、触发熔断并播报群告警。"""
-
-    def _bind_chat_default(db):
-        db.add(ModelDefaultSlotBinding(slot=ModelDefaultSlot.CHAT.value, model_id=1))
-
     async with v2_test_env(
         tmp_path,
         db_name="spaces-auto-error-isolation.db",
@@ -726,6 +724,119 @@ async def test_space_automation_unexpected_dispatch_error_isolates_and_circuit_b
             )
 
             # 再次扫描应无任何可派发任务，不出现无限死循环
+            assert await dispatch_due_automations(env.sessions, settings=AppSettings()) == 0
+        finally:
+            register_space_automation_launcher(launch_space_automation_run)
+
+
+@pytest.mark.anyio
+async def test_space_event_queue_savepoint_acid_semantics(monkeypatch: pytest.MonkeyPatch):
+    """验证空间后置 SSE 事件栈严格遵循事务 ACID：Savepoint 回滚不误杀外层、Savepoint 提交不提前推送、根回滚全丢弃。"""
+    published: list[tuple[str, str]] = []
+
+    async def _fake_publish(space_id: str, event_type: str, **_kwargs):
+        published.append((space_id, event_type))
+        return "0-1"
+
+    monkeypatch.setattr("app.services.spaces.streaming.publish_space_event", _fake_publish)
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        # 1) 外层队列事件 + 内层 Savepoint 回滚 -> 仅丢弃内层事件，外层事件在根提交后正常发出
+        async with sessions() as db:
+            async with db.begin():
+                await db.execute(text("SELECT 1"))
+                queue_space_event(db, "sp-1", "outer.kept")
+                try:
+                    async with db.begin_nested():
+                        await db.execute(text("SELECT 1"))
+                        queue_space_event(db, "sp-1", "inner.rolled_back")
+                        raise RuntimeError("savepoint boom")
+                except RuntimeError:
+                    pass
+                # 根事务未提交前绝不提前推送
+                assert published == []
+            await drain_space_events(db)
+        assert published == [("sp-1", "outer.kept")]
+
+        # 2) 内层 Savepoint 成功提交（RELEASE），但根事务最终回滚 -> 全部丢弃，零幽灵 SSE
+        published.clear()
+        async with sessions() as db:
+            try:
+                async with db.begin():
+                    await db.execute(text("SELECT 1"))
+                    async with db.begin_nested():
+                        await db.execute(text("SELECT 1"))
+                        queue_space_event(db, "sp-1", "inner.released_then_root_aborted")
+                    # Savepoint RELEASE 后、根 COMMIT 前绝不提前推送
+                    await drain_space_events(db)
+                    assert published == []
+                    raise RuntimeError("root rollback")
+            except RuntimeError:
+                pass
+            await drain_space_events(db)
+        assert published == []
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_space_automation_interval_reuse_internal_error_advances_without_polluting_session(tmp_path: Path):
+    """验证 interval + reuse 自动任务派发中途抛未预期异常时：推进下个周期、不残留幽灵 dedicated_session_id 且不死循环。"""
+    async with v2_test_env(
+        tmp_path,
+        db_name="spaces-auto-interval-reuse-err.db",
+        users=_AUTO_USERS[:1],
+        seed_default_model=True,
+        seed_default_agent=True,
+        seed=_bind_chat_default,
+    ) as env:
+        client = env.client
+        alice_h = env.auth("auto-alice")
+
+        space_id = (await client.post("/api/v2/spaces", headers=alice_h, json={"title": "周期防污染测试群"})).json()["id"]
+        auto_id = (
+            await client.post(
+                f"/api/v2/spaces/{space_id}/automations",
+                headers=alice_h,
+                json={
+                    "name": "每小时复用会话巡检",
+                    "prompt": "汇总巡检",
+                    "agent_id": None,
+                    "session_mode": "reuse",
+                    "trigger_type": "interval",
+                    "trigger_config": {"every_minutes": 60},
+                },
+            )
+        ).json()["id"]
+
+        past_ts = shanghai_now(naive=True) - timedelta(seconds=15)
+        async with env.sessions.begin() as db:
+            await db.execute(update(Automation).where(Automation.id == auto_id).values(next_run_at=past_ts))
+
+        async def _fail_after_creating_run(db, spec, owner, prompt_text, request_key, settings):
+            # 先真实落盘 topic_session 与 run，再抛出未预期异常，模拟半途失败
+            await launch_space_automation_run(db, spec, owner, prompt_text, request_key, settings)
+            raise RuntimeError("mid-flight boom after session creation")
+
+        register_space_automation_launcher(_fail_after_creating_run)
+        try:
+            assert await dispatch_due_automations(env.sessions, settings=AppSettings()) == 0
+
+            detail = (await client.get(f"/api/v2/spaces/{space_id}/automations/{auto_id}", headers=alice_h)).json()
+            assert detail["state"] == "active"
+            assert detail["dedicated_session_id"] is None
+            assert detail["next_run_at"] is not None
+
+            dispatches = (
+                await client.get(f"/api/v2/spaces/{space_id}/automations/{auto_id}/dispatches", headers=alice_h)
+            ).json()["items"]
+            assert len(dispatches) == 1
+            assert dispatches[0]["dispatch_state"] == "failed"
+            assert dispatches[0]["reason_code"] == "internal_dispatch_error"
+
+            # next_run_at 已推进到未来，立即再次扫表不会重复重试
             assert await dispatch_due_automations(env.sessions, settings=AppSettings()) == 0
         finally:
             register_space_automation_launcher(launch_space_automation_run)

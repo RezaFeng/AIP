@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -128,9 +129,12 @@ SpaceAutomationObserver = Callable[
     [AsyncSession, SpaceAutomationLifecycleEvent],
     Awaitable[int | None],
 ]
+PostCommitDrainer = Callable[[AsyncSession, bool], Awaitable[None]]
 
 _SPACE_AUTOMATION_LAUNCHER: SpaceAutomationRunLauncher | None = None
 _SPACE_AUTOMATION_OBSERVERS: dict[str, SpaceAutomationObserver] = {}
+_POST_COMMIT_DRAINERS: dict[str, PostCommitDrainer] = {}
+_DISPATCH_MAX_CONCURRENCY = 8
 
 
 def register_space_automation_launcher(launcher: SpaceAutomationRunLauncher | None) -> None:
@@ -144,6 +148,15 @@ def register_space_automation_observer(name: str, observer: SpaceAutomationObser
 
 def unregister_space_automation_observer(name: str) -> None:
     _SPACE_AUTOMATION_OBSERVERS.pop(name, None)
+
+
+def register_post_commit_drainer(name: str, drainer: PostCommitDrainer) -> None:
+    _POST_COMMIT_DRAINERS[name] = drainer
+
+
+async def _drain_post_commit(db: AsyncSession, *, redis_enabled: bool) -> None:
+    for drainer in tuple(_POST_COMMIT_DRAINERS.values()):
+        await drainer(db, redis_enabled)
 
 
 async def _notify_space_automation_observers(
@@ -207,51 +220,44 @@ async def _launch_dispatch_run(
             session_mode=automation.session_mode,
             dedicated_session_id=existing_dedicated,
         )
-        async with db.begin_nested():
-            run = await _SPACE_AUTOMATION_LAUNCHER(db, spec, owner, prompt_text, request_key, settings)
-        if reuse_mode and not existing_dedicated and run.session_id:
-            automation.dedicated_session_id = run.session_id
+        run = await _SPACE_AUTOMATION_LAUNCHER(db, spec, owner, prompt_text, request_key, settings)
         session_id = run.session_id
     else:
-        async with db.begin_nested():
-            if existing_dedicated:
-                await sync_automation_session_project(db, existing_dedicated, auto_owner_id, automation.project_id)
-                session_id = existing_dedicated
-            else:
-                session = await create_automation_session(
-                    db,
-                    owner_id=auto_owner_id,
-                    agent_id=auto_agent_id,
-                    model_id=auto_model_id,
-                    title=f"[自动化] {auto_name}",
-                    automation_id=auto_id,
-                    project_id=automation.project_id,
-                    run_settings=settings.run,
-                )
-                session_id = session.id
-
-            run_body = SessionRunCreateIn(
-                input_text=prompt_text,
-                model_id=auto_model_id,
-                request_key=request_key,
-            )
-            run = await create_session_run(
-                session_id,
-                run_body,
-                owner,
+        if existing_dedicated:
+            await sync_automation_session_project(db, existing_dedicated, auto_owner_id, automation.project_id)
+            session_id = existing_dedicated
+        else:
+            session = await create_automation_session(
                 db,
-                commit=False,
-                artifact_settings=settings.artifact,
-                mcp_settings=settings.mcp,
-                run_settings=settings.run,
-                redis_enabled=settings.run.redis_enabled,
+                owner_id=auto_owner_id,
+                agent_id=auto_agent_id,
+                model_id=auto_model_id,
+                title=f"[自动化] {auto_name}",
                 automation_id=auto_id,
-                automation_approval_policy=auto_policy,
-                require_explicit_agent=(auto_agent_id is not None),
+                project_id=automation.project_id,
+                run_settings=settings.run,
             )
+            session_id = session.id
 
-        if reuse_mode and not existing_dedicated:
-            automation.dedicated_session_id = session_id
+        run_body = SessionRunCreateIn(
+            input_text=prompt_text,
+            model_id=auto_model_id,
+            request_key=request_key,
+        )
+        run = await create_session_run(
+            session_id,
+            run_body,
+            owner,
+            db,
+            commit=False,
+            artifact_settings=settings.artifact,
+            mcp_settings=settings.mcp,
+            run_settings=settings.run,
+            redis_enabled=settings.run.redis_enabled,
+            automation_id=auto_id,
+            automation_approval_policy=auto_policy,
+            require_explicit_agent=(auto_agent_id is not None),
+        )
 
     dispatch = AutomationDispatch(
         id=str(uuid4()),
@@ -269,8 +275,6 @@ async def _launch_dispatch_run(
     )
     db.add(dispatch)
     await db.flush()
-    automation.last_triggered_at = now
-    automation.last_dispatch_status = AutomationDispatchState.DISPATCHED.value
     if auto_space_id is not None:
         seq = await _notify_space_automation_observers(
             db,
@@ -287,6 +291,11 @@ async def _launch_dispatch_run(
         )
         if seq is not None:
             dispatch.broadcast_message_seq = seq
+    # 全部落盘与播报成功后才更新 automation 内存状态，防止 Savepoint 回滚残留幽灵脏写
+    if reuse_mode and not existing_dedicated and session_id:
+        automation.dedicated_session_id = session_id
+    automation.last_triggered_at = now
+    automation.last_dispatch_status = AutomationDispatchState.DISPATCHED.value
     return dispatch
 
 
@@ -407,37 +416,19 @@ async def _record_schedule_dispatch_failure(
     )
 
 
-async def dispatch_due_automations(
+async def _dispatch_one_due_automation(
     sessions: async_sessionmaker[AsyncSession],
+    automation_id: str,
     *,
-    settings: AppSettings | None = None,
-    batch_limit: int = 50,
-) -> int:
-    """集群 Leader 周期扫描到期自动化，在短事务内 CAS 推进时间槽并投递标准 AgentRun。"""
-    active_settings = settings or AppSettings()
-    auto_cfg = active_settings.automation
-    now = shanghai_now(naive=True)
-
-    async with sessions() as db:
-        due_ids = list(
-            await db.scalars(
-                select(Automation.id)
-                .where(
-                    Automation.state == AutomationState.ACTIVE.value,
-                    Automation.is_deleted == 0,
-                    Automation.next_run_at.is_not(None),
-                    Automation.next_run_at <= now,
-                )
-                .order_by(Automation.next_run_at.asc(), Automation.id.asc())
-                .limit(batch_limit)
-            )
-        )
-
-    dispatched_runs = 0
-    for automation_id in due_ids:
-        wake_channel: str | None = None
-        try:
-            async with sessions.begin() as db:
+    active_settings: AppSettings,
+    auto_cfg: AutomationSettings,
+) -> tuple[int, str | None]:
+    """在独立短事务内 CAS 推进单条到期自动化并投递标准 AgentRun，返回 (派发数, 唤醒通道)。"""
+    wake_channel: str | None = None
+    dispatched = 0
+    try:
+        async with sessions() as db:
+            async with db.begin():
                 item_now = shanghai_now(naive=True)
                 automation = await db.get(Automation, automation_id, populate_existing=True)
                 if (
@@ -447,7 +438,7 @@ async def dispatch_due_automations(
                     or automation.next_run_at is None
                     or automation.next_run_at > item_now
                 ):
-                    continue
+                    return 0, None
 
                 scheduled_at = automation.next_run_at
                 slot_key = f"sched:{scheduled_at.isoformat(timespec='seconds')}"
@@ -477,8 +468,10 @@ async def dispatch_due_automations(
                     .execution_options(synchronize_session=False)
                 )
                 if claimed.rowcount != 1:
-                    continue
-                await db.refresh(automation)
+                    return 0, None
+                # 同步内存副本，省去无意义的 db.refresh SELECT 往返
+                automation.next_run_at = next_after
+                automation.version = expected_version + 1
 
                 # 校验所属用户状态
                 owner = await db.get(Admin, automation.owner_id)
@@ -486,7 +479,7 @@ async def dispatch_due_automations(
                     automation.state = AutomationState.PAUSED.value
                     automation.pause_reason = AutomationPauseReason.OWNER_INACTIVE.value
                     automation.next_run_at = None
-                    continue
+                    return 0, None
 
                 # 校验显式绑定 Agent 状态（删除则直接暂停，绝不静默降级）
                 if automation.agent_id is not None:
@@ -506,7 +499,7 @@ async def dispatch_due_automations(
                             error_message="绑定的智能体已被删除，自动化已自动暂停",
                             mark_unread=True,
                         )
-                        continue
+                        return 0, None
 
                 # 校验所属项目工作区状态（归档或删除则自动暂停并记录跳过）
                 if automation.project_id is not None:
@@ -522,12 +515,16 @@ async def dispatch_due_automations(
                                 slot_key=slot_key,
                                 scheduled_at=scheduled_at,
                             )
-                            continue
+                            return 0, None
                         raise
 
                 # 检查 Misfire 宽限窗口
                 delay_seconds = (item_now - scheduled_at).total_seconds()
-                grace = auto_cfg.once_misfire_grace_seconds if automation.trigger_type == AutomationTriggerType.ONCE.value else auto_cfg.misfire_grace_seconds
+                grace = (
+                    auto_cfg.once_misfire_grace_seconds
+                    if automation.trigger_type == AutomationTriggerType.ONCE.value
+                    else auto_cfg.misfire_grace_seconds
+                )
                 if delay_seconds > grace:
                     if automation.trigger_type == AutomationTriggerType.ONCE.value:
                         automation.state = AutomationState.COMPLETED.value
@@ -542,7 +539,7 @@ async def dispatch_due_automations(
                             error_message="一次性定时任务超过停机补跑宽限期，已标记未命中",
                             mark_unread=True,
                         )
-                    continue
+                    return 0, None
 
                 # 检查重叠运行：时间类触发默认 skip 防堆积
                 if await _count_active_runs_for_automation(db, automation.id) > 0:
@@ -557,7 +554,7 @@ async def dispatch_due_automations(
                         error_message="上一次自动化运行尚未结束，已按策略跳过本次时间槽",
                         mark_unread=False,
                     )
-                    continue
+                    return 0, None
 
                 try:
                     async with db.begin_nested():
@@ -572,7 +569,7 @@ async def dispatch_due_automations(
                             settings=active_settings,
                         )
                     wake_channel = "space_run_created" if automation.space_id is not None else "session_run_created"
-                    dispatched_runs += 1
+                    dispatched = 1
                 except RunConflictError:
                     await _record_non_run_dispatch(
                         db,
@@ -608,13 +605,74 @@ async def dispatch_due_automations(
                         reason_code="internal_dispatch_error",
                         error_message=f"自动任务派发发生内部异常（{type(exc).__name__}），请联系管理员排查",
                     )
-        except IntegrityError:
-            continue
-        except Exception as exc:
-            logger.opt(exception=True).error("自动化 {} 派发异常：{}", automation_id, type(exc).__name__)
-            continue
-        if wake_channel is not None:
-            await notify_worker_wakeup(wake_channel, redis_enabled=active_settings.run.redis_enabled)
+            await _drain_post_commit(db, redis_enabled=active_settings.run.redis_enabled)
+    except IntegrityError:
+        return 0, None
+    except Exception as exc:
+        logger.opt(exception=True).error("自动化 {} 派发异常：{}", automation_id, type(exc).__name__)
+        return 0, None
+    return dispatched, wake_channel
+
+
+async def dispatch_due_automations(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    settings: AppSettings | None = None,
+    batch_limit: int = 50,
+) -> int:
+    """集群 Leader 周期扫描到期自动化，有界并发 CAS 推进时间槽并去重聚合唤醒 Worker。"""
+    active_settings = settings or AppSettings()
+    auto_cfg = active_settings.automation
+    now = shanghai_now(naive=True)
+
+    async with sessions() as db:
+        due_ids = list(
+            await db.scalars(
+                select(Automation.id)
+                .where(
+                    Automation.state == AutomationState.ACTIVE.value,
+                    Automation.is_deleted == 0,
+                    Automation.next_run_at.is_not(None),
+                    Automation.next_run_at <= now,
+                )
+                .order_by(Automation.next_run_at.asc(), Automation.id.asc())
+                .limit(batch_limit)
+            )
+        )
+    if not due_ids:
+        return 0
+
+    bind = sessions.kw.get("bind")
+    is_sqlite = bind is not None and getattr(getattr(bind, "dialect", None), "name", "") == "sqlite"
+    results: list[tuple[int, str | None]] = []
+    if is_sqlite or len(due_ids) <= 1:
+        for automation_id in due_ids:
+            results.append(
+                await _dispatch_one_due_automation(
+                    sessions,
+                    automation_id,
+                    active_settings=active_settings,
+                    auto_cfg=auto_cfg,
+                )
+            )
+    else:
+        sem = asyncio.Semaphore(_DISPATCH_MAX_CONCURRENCY)
+
+        async def _bounded(aid: str) -> tuple[int, str | None]:
+            async with sem:
+                return await _dispatch_one_due_automation(
+                    sessions,
+                    aid,
+                    active_settings=active_settings,
+                    auto_cfg=auto_cfg,
+                )
+
+        results = list(await asyncio.gather(*(_bounded(aid) for aid in due_ids)))
+
+    dispatched_runs = sum(count for count, _ in results)
+    wake_channels = {channel for _, channel in results if channel is not None}
+    for channel in wake_channels:
+        await notify_worker_wakeup(channel, redis_enabled=active_settings.run.redis_enabled)
     return dispatched_runs
 
 
@@ -673,6 +731,7 @@ async def trigger_automation_manual(
         if isinstance(exc, RunConflictError):
             raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话当前正在运行，请稍后重试") from None
         raise
+    await _drain_post_commit(db, redis_enabled=active_settings.run.redis_enabled)
     await notify_worker_wakeup("session_run_created", redis_enabled=active_settings.run.redis_enabled)
     return serialize_dispatch(dispatch, automation_name=auto_name)
 
@@ -741,6 +800,7 @@ async def trigger_space_automation_manual(
         if isinstance(exc, RunConflictError):
             raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属线程当前正在运行，请稍后重试") from None
         raise
+    await _drain_post_commit(db, redis_enabled=active_settings.run.redis_enabled)
     await notify_worker_wakeup("space_run_created", redis_enabled=active_settings.run.redis_enabled)
     return serialize_dispatch(dispatch, automation_name=auto_name)
 
@@ -929,6 +989,7 @@ async def trigger_automation_webhook(
         if isinstance(exc, RunConflictError):
             raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话当前正在运行，请稍后重试") from None
         raise
+    await _drain_post_commit(db, redis_enabled=active_settings.run.redis_enabled)
     await notify_worker_wakeup(
         "space_run_created" if is_space else "session_run_created",
         redis_enabled=active_settings.run.redis_enabled,

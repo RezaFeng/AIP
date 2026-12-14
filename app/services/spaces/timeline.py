@@ -295,7 +295,7 @@ async def list_space_messages(
     )
 
 
-async def resolve_space_assistant_model(db: AsyncSession, space: CollabSpace) -> ModelCatalog:
+async def _resolve_space_assistant_model(db: AsyncSession, space: CollabSpace) -> ModelCatalog:
     """解析空间内置群助手模型：space.default_model_id -> CHAT 默认模型。"""
     if space.default_model_id is not None:
         model = await db.get(ModelCatalog, space.default_model_id)
@@ -308,7 +308,7 @@ async def resolve_space_assistant_model(db: AsyncSession, space: CollabSpace) ->
     raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail=f"「{SPACE_ASSISTANT_NAME}」暂无可用推理模型")
 
 
-async def resolve_space_specialist_model(db: AsyncSession, space: CollabSpace, agent: AgentConfig) -> ModelCatalog:
+async def _resolve_space_specialist_model(db: AsyncSession, space: CollabSpace, agent: AgentConfig) -> ModelCatalog:
     """解析空间入驻专职智能体模型：agent.default_model_id -> space.default_model_id -> CHAT 默认模型。"""
     for cand_id in (agent.default_model_id, space.default_model_id):
         if cand_id is not None:
@@ -345,8 +345,53 @@ async def resolve_space_model(
             thinking_mode=agent.thinking_mode if agent is not None else ModelThinkingMode.AUTO,
         )
     if agent is not None:
-        return await resolve_space_specialist_model(db, space, agent)
-    return await resolve_space_assistant_model(db, space)
+        return await _resolve_space_specialist_model(db, space, agent)
+    return await _resolve_space_assistant_model(db, space)
+
+
+@dataclass(frozen=True, slots=True)
+class SpaceExecutionTarget:
+    """协作空间已校验且已解析模型的可执行目标（解析一次、零重复查库）。"""
+
+    agent_id: int | None
+    agent: AgentConfig | None
+    space_agent: CollabSpaceAgent | None
+    display_name: str
+    model: ModelCatalog
+
+
+async def resolve_space_execution_target(
+    db: AsyncSession,
+    space: CollabSpace,
+    target_agent_id: int | None,
+    *,
+    model_id_override: int | None = None,
+    not_found_status: int = 404,
+) -> SpaceExecutionTarget:
+    """一次性完成空间目标智能体可用性校验与模型解析，供全部空间任务入口共享。"""
+    if target_agent_id is None:
+        model = await resolve_space_model(db, space, model_id_override=model_id_override)
+        return SpaceExecutionTarget(
+            agent_id=None,
+            agent=None,
+            space_agent=None,
+            display_name=SPACE_ASSISTANT_NAME,
+            model=model,
+        )
+    sa, ag = await require_runnable_space_specialist(
+        db,
+        space.id,
+        target_agent_id,
+        not_found_status=not_found_status,
+    )
+    model = await resolve_space_model(db, space, agent=ag, model_id_override=model_id_override)
+    return SpaceExecutionTarget(
+        agent_id=ag.id,
+        agent=ag,
+        space_agent=sa,
+        display_name=ag.name,
+        model=model,
+    )
 
 
 async def _serialize_space_runs(
@@ -512,21 +557,29 @@ async def stream_space_events(
 
 @dataclass(frozen=True, slots=True)
 class _ResolvedTarget:
-    agent_id: int | None
-    agent: AgentConfig | None
-    space_agent: CollabSpaceAgent | None
-    display_name: str
-    model: ModelCatalog
+    target: SpaceExecutionTarget
     context_artifact_ids: set[str]
+
+    @property
+    def agent_id(self) -> int | None:
+        return self.target.agent_id
+
+    @property
+    def display_name(self) -> str:
+        return self.target.display_name
+
+    @property
+    def model(self) -> ModelCatalog:
+        return self.target.model
 
 
 async def launch_space_task_run(
     db: AsyncSession,
     space: CollabSpace,
     *,
+    target: SpaceExecutionTarget,
     actor_id: int,
     actor_display_name: str,
-    target_agent_id: int | None,
     input_text: str,
     request_key: str,
     topic_session: SpaceTopicSessionSummary,
@@ -538,23 +591,16 @@ async def launch_space_task_run(
     extra_skill_ids: Sequence[int] = (),
     require_mcp_approval: bool = False,
     thinking_mode_override: ModelThinkingMode | str | None = None,
-    model_id_override: int | None = None,
-    resolved_model: ModelCatalog | None = None,
     display_name_override: str | None = None,
     automation_id: str | None = None,
     automation_approval_policy: str | None = None,
-    specialist_not_found_status: int = 404,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
-    """统一创建空间任务标准 AgentRun（内置群助手零个人凭据，专职智能体走委托人共享凭据）。"""
+    """统一创建空间任务标准 AgentRun（直接消费已解析的 SpaceExecutionTarget，零重复查库）。"""
     active_run_settings = run_settings or RunRuntimeSettings()
-    if target_agent_id is None:
-        model = resolved_model or await resolve_space_model(
-            db,
-            space,
-            model_id_override=model_id_override,
-        )
+    model = target.model
+    if target.agent is None or target.space_agent is None:
         run = await create_run(
             db,
             actor_id,
@@ -563,7 +609,7 @@ async def launch_space_task_run(
             model_id=model.id,
             thread_id=topic_session.thread_id,
             trigger_source=trigger_source,
-            display_name=(display_name_override or SPACE_ASSISTANT_NAME)[:128],
+            display_name=(display_name_override or target.display_name)[:128],
             agent_system_prompt=SPACE_ASSISTANT_SYSTEM_PROMPT,
             agent_max_output_tokens=None,
             agent_thinking_mode=(
@@ -586,18 +632,7 @@ async def launch_space_task_run(
             run_settings=active_run_settings,
         )
     else:
-        sa, ag = await require_runnable_space_specialist(
-            db,
-            space.id,
-            target_agent_id,
-            not_found_status=specialist_not_found_status,
-        )
-        model = resolved_model or await resolve_space_model(
-            db,
-            space,
-            agent=ag,
-            model_id_override=model_id_override,
-        )
+        sa, ag = target.space_agent, target.agent
         cred_actor_id = int(sa.delegated_by_user_id)
         frozen_prompt = (
             render_agent_prompt(
@@ -751,24 +786,11 @@ async def dispatch_ambient_space_targets(
         seen_targets.add(target_aid)
 
         try:
-            if target_aid is None:
-                target_model = await resolve_space_assistant_model(db, fresh_space)
-            else:
-                runnable = await get_runnable_space_specialist(db, fresh_space.id, target_aid)
-                if runnable is None:
-                    logger.warning(
-                        "协作空间智能感知派发跳过不可运行专职智能体 space_id={} seq={} agent_id={}",
-                        fresh_space.id,
-                        fresh_msg.seq,
-                        target_aid,
-                    )
-                    continue
-                target_model = await resolve_space_specialist_model(db, fresh_space, runnable[1])
-
+            exec_target = await resolve_space_execution_target(db, fresh_space, target_aid)
             target_ctx_ids = await _filter_and_check_context_files(
                 artifacts,
                 raw_ctx_ids,
-                ModelCapability.VISION in effective_capabilities(target_model),
+                ModelCapability.VISION in effective_capabilities(exec_target.model),
                 artifact_settings,
             )
 
@@ -803,7 +825,7 @@ async def dispatch_ambient_space_targets(
                     space_id=fresh_space.id,
                     creator_id=actor_id,
                     agent_id=target_aid,
-                    model_id=target_model.id,
+                    model_id=exec_target.model.id,
                     title=title,
                 )
                 allow_queue = False
@@ -813,9 +835,9 @@ async def dispatch_ambient_space_targets(
             run = await launch_space_task_run(
                 db,
                 fresh_space,
+                target=exec_target,
                 actor_id=actor_id,
                 actor_display_name=str(actor_name).strip(),
-                target_agent_id=target_aid,
                 input_text=fresh_msg.content,
                 request_key=req_key,
                 topic_session=topic_sess,
@@ -963,20 +985,11 @@ async def post_space_message(
 
     resolved_targets: list[_ResolvedTarget] = []
     if body.mention_space_assistant:
-        assistant_model = await resolve_space_assistant_model(db, space)
-        supports_vis = ModelCapability.VISION in effective_capabilities(assistant_model)
+        assistant_target = await resolve_space_execution_target(db, space, None)
+        supports_vis = ModelCapability.VISION in effective_capabilities(assistant_target.model)
         assistant_ctx_ids = await _filter_and_check_context_files(artifacts, context_ids, supports_vis, artifact_settings)
         mentions.append({"type": "space_assistant", "id": None, "name": SPACE_ASSISTANT_NAME})
-        resolved_targets.append(
-            _ResolvedTarget(
-                agent_id=None,
-                agent=None,
-                space_agent=None,
-                display_name=SPACE_ASSISTANT_NAME,
-                model=assistant_model,
-                context_artifact_ids=assistant_ctx_ids,
-            )
-        )
+        resolved_targets.append(_ResolvedTarget(target=assistant_target, context_artifact_ids=assistant_ctx_ids))
 
     if body.mention_agent_ids:
         runnable_pairs = await load_runnable_space_specialists(db, space_id, agent_ids=body.mention_agent_ids)
@@ -1024,17 +1037,19 @@ async def post_space_message(
                     raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{ag_err.name}」的凭据委托人已离开空间，请重新授权")
                 raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{ag_err.name}」的凭据委托人账号已停用，请重新授权")
             sa, ag = runnable_pair
-            model = await resolve_space_specialist_model(db, space, ag)
+            model = await resolve_space_model(db, space, agent=ag)
             supports_vis = ModelCapability.VISION in effective_capabilities(model)
             agent_ctx_ids = await _filter_and_check_context_files(artifacts, context_ids, supports_vis, artifact_settings)
             mentions.append({"type": "agent", "id": ag.id, "name": ag.name})
             resolved_targets.append(
                 _ResolvedTarget(
-                    agent_id=ag.id,
-                    agent=ag,
-                    space_agent=sa,
-                    display_name=ag.name,
-                    model=model,
+                    target=SpaceExecutionTarget(
+                        agent_id=ag.id,
+                        agent=ag,
+                        space_agent=sa,
+                        display_name=ag.name,
+                        model=model,
+                    ),
                     context_artifact_ids=agent_ctx_ids,
                 )
             )
@@ -1050,35 +1065,28 @@ async def post_space_message(
         and replied_msg.sender_type == SpaceSenderType.AGENT.value
     ):
         if replied_msg.sender_agent_id is None:
-            assistant_model = await resolve_space_assistant_model(db, space)
-            supports_vis = ModelCapability.VISION in effective_capabilities(assistant_model)
+            assistant_target = await resolve_space_execution_target(db, space, None)
+            supports_vis = ModelCapability.VISION in effective_capabilities(assistant_target.model)
             assistant_ctx_ids = await _filter_and_check_context_files(artifacts, context_ids, supports_vis, artifact_settings)
-            resolved_targets.append(
-                _ResolvedTarget(
-                    agent_id=None,
-                    agent=None,
-                    space_agent=None,
-                    display_name=SPACE_ASSISTANT_NAME,
-                    model=assistant_model,
-                    context_artifact_ids=assistant_ctx_ids,
-                )
-            )
+            resolved_targets.append(_ResolvedTarget(target=assistant_target, context_artifact_ids=assistant_ctx_ids))
         else:
             quoted_pair = await get_runnable_space_specialist(db, space_id, int(replied_msg.sender_agent_id))
             if quoted_pair is None:
                 suppress_ambient = True
             else:
                 sa, ag = quoted_pair
-                model = await resolve_space_specialist_model(db, space, ag)
+                model = await resolve_space_model(db, space, agent=ag)
                 supports_vis = ModelCapability.VISION in effective_capabilities(model)
                 agent_ctx_ids = await _filter_and_check_context_files(artifacts, context_ids, supports_vis, artifact_settings)
                 resolved_targets.append(
                     _ResolvedTarget(
-                        agent_id=ag.id,
-                        agent=ag,
-                        space_agent=sa,
-                        display_name=ag.name,
-                        model=model,
+                        target=SpaceExecutionTarget(
+                            agent_id=ag.id,
+                            agent=ag,
+                            space_agent=sa,
+                            display_name=ag.name,
+                            model=model,
+                        ),
                         context_artifact_ids=agent_ctx_ids,
                     )
                 )
@@ -1195,9 +1203,9 @@ async def post_space_message(
         run = await launch_space_task_run(
             db,
             space,
+            target=target.target,
             actor_id=actor.id,
             actor_display_name=actor_display,
-            target_agent_id=target.agent_id,
             input_text=body.content,
             request_key=req_key,
             topic_session=topic_session,
