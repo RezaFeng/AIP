@@ -1,5 +1,5 @@
-import { ChevronDown, RefreshCw, Trash2, Upload } from 'lucide-react';
-import { useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { ChevronDown, Eye, GitBranch, Hash, MoreHorizontal, Trash2 } from 'lucide-react';
+import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import type { FileRef } from '@/api/chat';
 import { spaceApi, type SpaceFile, type SpaceFileSourceType } from '@/api/spaces';
@@ -9,6 +9,14 @@ import { FileTypeIcon } from '@/components/fileType';
 import { SearchInput } from '@/components/SearchInput';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { formatBytes, formatTime } from '@/utils/format';
 import { matchesKeyword } from '@/utils/search';
@@ -21,8 +29,6 @@ interface Props {
   files: SpaceFile[];
   currentUserId?: number;
   canManage: boolean;
-  refreshing?: boolean;
-  onRefresh: () => void;
   onPreview: (file: FileRef) => void;
   onReference: (file: SpaceFile) => void;
   onOpenRun: (runId: string, title: string) => void;
@@ -40,24 +46,30 @@ export function spaceFileToRef(item: SpaceFile): FileRef {
   };
 }
 
-/** 协作群右侧「文件」根标签：来源筛选、版本演进历史展开、引用/溯源/预览。 */
+function sourceBadgeClass(sourceType: SpaceFileSourceType): string {
+  if (sourceType === 'automation_generated') {
+    return 'border-transparent bg-[var(--nw-success-bg)] text-[var(--nw-success)]';
+  }
+  if (sourceType === 'agent_generated') {
+    return 'border-transparent bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]';
+  }
+  return 'border-transparent bg-muted text-muted-foreground';
+}
+
+/** 协作群右侧「群文件」抽屉：搜索、下划线来源分类、细分割线文件行、点击即预览与版本时间轴。 */
 export function SpaceFilesPanel({
   spaceId,
   files,
   currentUserId,
   canManage,
-  refreshing,
-  onRefresh,
   onPreview,
   onReference,
   onOpenRun,
 }: Props) {
   const cache = useSpaceCache();
-  const pickerRef = useRef<HTMLInputElement>(null);
   const [keyword, setKeyword] = useState('');
   const [filter, setFilter] = useState<FileFilter>('all');
   const [expandedFileId, setExpandedFileId] = useState<string | null>(null);
-  const [uploading, setUploading] = useState(false);
 
   const counts = useMemo(
     () => ({
@@ -78,26 +90,6 @@ export function SpaceFilesPanel({
       ),
     [files, filter, keyword],
   );
-
-  const handleUpload = async (event: ChangeEvent<HTMLInputElement>) => {
-    const selected = Array.from(event.target.files ?? []);
-    event.target.value = '';
-    if (selected.length === 0) return;
-    setUploading(true);
-    try {
-      await spaceApi.uploadFiles(spaceId, selected);
-      await cache.refreshFiles(spaceId);
-      toast.success(
-        selected.length === 1
-          ? `已上传「${selected[0].name}」`
-          : `已上传 ${selected.length} 个文件`,
-      );
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '上传群文件失败');
-    } finally {
-      setUploading(false);
-    }
-  };
 
   const handleDelete = async (item: SpaceFile) => {
     const ok = await confirmDialog({
@@ -124,174 +116,195 @@ export function SpaceFilesPanel({
   ];
 
   return (
-    <div className="relative flex h-full min-h-0 flex-col overflow-hidden">
-      <input ref={pickerRef} type="file" multiple hidden onChange={(e) => void handleUpload(e)} />
-
-      <div className="flex shrink-0 flex-col gap-2.5 border-b border-border p-3">
-        <div className="flex items-center gap-2">
-          <div className="min-w-0 flex-1">
-            <SearchInput
-              value={keyword}
-              onChange={setKeyword}
-              placeholder="搜索群文件名或产出者…"
-            />
-          </div>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            loading={uploading}
-            onClick={() => pickerRef.current?.click()}
-            className="shrink-0 gap-1.5 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/60 text-[var(--nw-type-accent)] hover:bg-[var(--nw-primary-subtle)]"
-          >
-            <Upload className="size-3.5" />
-            上传
-          </Button>
-        </div>
-
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {filterItems.map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => setFilter(item.key)}
-                className={cn(
-                  'cursor-pointer rounded-md px-2 py-1 text-xs transition-colors',
-                  filter === item.key
-                    ? 'bg-[var(--nw-primary-subtle)] font-medium text-[var(--nw-type-accent)]'
-                    : 'bg-muted text-muted-foreground hover:text-foreground',
-                )}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            onClick={onRefresh}
-            aria-label="刷新群文件"
-            className="text-muted-foreground hover:text-foreground"
-          >
-            <RefreshCw
-              className={cn('size-3.5', refreshing && 'animate-spin motion-reduce:animate-none')}
-            />
-          </Button>
-        </div>
+    <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background">
+      <div className="shrink-0 px-3.5 pt-2.5 pb-1">
+        <SearchInput
+          value={keyword}
+          onChange={setKeyword}
+          placeholder="搜索文件名或上传者…"
+          className="[&_input]:border-transparent [&_input]:bg-muted [&_input]:focus-visible:border-primary [&_input]:focus-visible:bg-background"
+        />
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-3">
+      <div className="no-scrollbar flex h-9 shrink-0 items-center gap-4 overflow-x-auto border-b border-border px-3.5">
+        {filterItems.map((item) => {
+          const active = filter === item.key;
+          return (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => setFilter(item.key)}
+              className={cn(
+                'relative flex h-full shrink-0 cursor-pointer items-center text-xs transition-colors outline-none focus-visible:text-primary',
+                active
+                  ? 'font-semibold text-primary'
+                  : 'font-normal text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <span className="tabular-nums">{item.label}</span>
+              {active && (
+                <span
+                  aria-hidden="true"
+                  className="absolute inset-x-0 bottom-0 mx-auto h-0.5 w-6 rounded-full bg-primary"
+                />
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto">
         {visible.length === 0 ? (
-          <EmptyState
-            compact
-            title="暂无群文件"
-            description="成员上传的附件与 AI 交付物将归集于此"
-          />
+          <div className="p-4">
+            <EmptyState
+              compact
+              title="暂无群文件"
+              description="成员上传的附件与 AI 交付物将归集于此"
+            />
+          </div>
         ) : (
-          <div className="flex flex-col gap-2.5">
+          <div className="divide-y divide-border/70">
             {visible.map((item) => {
               const isExpanded = expandedFileId === item.id;
               const isMine = currentUserId !== undefined && item.producer_user_id === currentUserId;
+              const canDelete = canManage || isMine;
+              const hasVersions = (item.version_count ?? 1) > 1;
+              const sourceLabel =
+                item.source_type === 'automation_generated'
+                  ? '自动任务'
+                  : item.producer_name || '群成员';
 
               return (
                 <div
                   key={item.id}
-                  className={cn(
-                    'flex flex-col gap-2 rounded-xl border bg-card p-3 transition-colors',
-                    isExpanded ? 'border-[var(--nw-primary-border)]' : 'border-border',
-                  )}
+                  className="group flex flex-col gap-2 px-3.5 py-2.5 transition-colors hover:bg-muted/50"
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => onPreview(spaceFileToRef(item))}
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
                       <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted">
-                        <FileTypeIcon name={item.filename} size={16} />
+                        <FileTypeIcon name={item.filename} size={17} />
                       </span>
-                      <div className="flex min-w-0 flex-col gap-0.5">
-                        <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex min-w-0 flex-1 flex-col gap-1">
+                        <div className="flex min-w-0 items-center gap-1.5">
                           <span className="truncate text-sm font-medium text-foreground">
                             {item.filename}
                           </span>
-                          {(item.version_count ?? 1) > 1 ? (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExpandedFileId((prev) => (prev === item.id ? null : item.id))
-                              }
-                              className="inline-flex cursor-pointer items-center gap-0.5 rounded-full border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--nw-type-accent)]"
+                          {!hasVersions && (
+                            <Badge
+                              variant="outline"
+                              className="h-4.5 shrink-0 rounded-md bg-[var(--nw-surface-muted)] px-1.5 text-[11px] font-normal text-muted-foreground tabular-nums"
                             >
-                              <span>v{item.version_no}</span>
-                              <ChevronDown
-                                className={cn(
-                                  'size-3 transition-transform',
-                                  isExpanded && 'rotate-180',
-                                )}
-                              />
-                            </button>
-                          ) : (
-                            <Badge variant="outline" className="bg-muted text-muted-foreground">
                               v{item.version_no}
                             </Badge>
                           )}
-                          {item.source_type === 'automation_generated' && (
-                            <Badge
-                              variant="outline"
-                              className="border-[var(--nw-success-border)] bg-[var(--nw-success-bg)] text-[var(--nw-success)]"
-                            >
-                              自动任务
-                            </Badge>
-                          )}
                         </div>
-                        <span className="truncate text-xs text-muted-foreground">
-                          {item.producer_name} · {formatBytes(item.byte_size)} ·{' '}
-                          {formatTime(item.created_at)}
-                        </span>
+                        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
+                          <Badge
+                            variant="outline"
+                            className={cn(
+                              'h-4.5 max-w-32 shrink-0 rounded-md px-1.5 text-[11px] font-medium',
+                              sourceBadgeClass(item.source_type),
+                            )}
+                          >
+                            <span className="truncate">{sourceLabel}</span>
+                          </Badge>
+                          <span className="shrink-0 text-[var(--nw-text-tertiary)] tabular-nums">
+                            {formatBytes(item.byte_size)}
+                          </span>
+                          <span className="shrink-0 text-[var(--nw-text-tertiary)] tabular-nums">
+                            {formatTime(item.created_at)}
+                          </span>
+                        </div>
                       </div>
-                    </div>
+                    </button>
 
-                    <div className="flex shrink-0 items-center gap-1">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="xs"
-                        onClick={() => onReference(item)}
-                        className="text-muted-foreground hover:text-foreground"
-                      >
-                        引用
-                      </Button>
-                      {item.run_id && (
-                        <Button
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      {hasVersions && (
+                        <button
                           type="button"
-                          variant="ghost"
-                          size="xs"
-                          onClick={() => onOpenRun(item.run_id!, item.producer_name)}
-                          className="text-muted-foreground hover:text-foreground"
+                          onClick={() =>
+                            setExpandedFileId((prev) => (prev === item.id ? null : item.id))
+                          }
+                          aria-label={`展开 ${item.filename} 历史版本`}
+                          className="mr-0.5 inline-flex h-5 cursor-pointer items-center gap-0.5 rounded-full border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[11px] font-medium text-[var(--nw-type-accent)] tabular-nums transition-colors hover:opacity-90"
                         >
-                          溯源
-                        </Button>
+                          <span>v{item.version_no}</span>
+                          <ChevronDown
+                            className={cn(
+                              'size-3 transition-transform',
+                              isExpanded && 'rotate-180',
+                            )}
+                          />
+                        </button>
                       )}
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="xs"
-                        onClick={() => onPreview(spaceFileToRef(item))}
-                        className="text-[var(--nw-type-accent)] hover:text-[var(--nw-type-accent)]"
-                      >
-                        预览
-                      </Button>
-                      {(canManage || isMine) && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={`移除 ${item.filename}`}
-                          onClick={() => void handleDelete(item)}
-                          className="size-6 text-muted-foreground hover:text-[var(--nw-error)]"
+
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label={`引用 ${item.filename}`}
+                              onClick={() => onReference(item)}
+                              className="size-7 text-muted-foreground hover:text-foreground"
+                            />
+                          }
                         >
-                          <Trash2 className="size-3" />
-                        </Button>
-                      )}
+                          <Hash className="size-3.5" />
+                        </TooltipTrigger>
+                        <TooltipContent>引用到对话</TooltipContent>
+                      </Tooltip>
+
+                      <DropdownMenu>
+                        <DropdownMenuTrigger
+                          render={
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label={`更多操作 ${item.filename}`}
+                              className="size-7 text-muted-foreground hover:text-foreground"
+                            />
+                          }
+                        >
+                          <MoreHorizontal className="size-4" />
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="min-w-36">
+                          <DropdownMenuItem onClick={() => onPreview(spaceFileToRef(item))}>
+                            <Eye className="size-3.5" />
+                            <span>预览文件</span>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => onReference(item)}>
+                            <Hash className="size-3.5" />
+                            <span>引用到对话</span>
+                          </DropdownMenuItem>
+                          {item.run_id && (
+                            <DropdownMenuItem
+                              onClick={() => onOpenRun(item.run_id!, item.producer_name)}
+                            >
+                              <GitBranch className="size-3.5" />
+                              <span>溯源对应任务</span>
+                            </DropdownMenuItem>
+                          )}
+                          {canDelete && (
+                            <>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                onClick={() => void handleDelete(item)}
+                                className="text-[var(--nw-error)] focus:text-[var(--nw-error)]"
+                              >
+                                <Trash2 className="size-3.5" />
+                                <span>移除群文件</span>
+                              </DropdownMenuItem>
+                            </>
+                          )}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
                     </div>
                   </div>
 
@@ -324,38 +337,62 @@ function FileVersionList({
   const { data: versions = [], isPending } = useSpaceFileVersions(spaceId, file.id, true);
 
   return (
-    <div className="flex flex-col gap-1.5 border-t border-border pt-2">
-      {isPending ? (
-        <span className="text-xs text-muted-foreground">正在加载版本记录…</span>
-      ) : versions.length === 0 ? (
-        <span className="text-xs text-muted-foreground">暂无历史版本记录</span>
-      ) : (
-        versions.map((ver) => {
-          const isCurrent = ver.version_no === file.version_no;
-          return (
-            <div
-              key={ver.id}
-              className="flex items-center justify-between gap-2 text-xs text-muted-foreground"
-            >
-              <span className={cn('min-w-0 truncate', isCurrent && 'font-medium text-foreground')}>
-                v{ver.version_no} · {formatTime(ver.created_at)}
-                {ver.change_summary ? ` ${ver.change_summary}` : ` ${ver.producer_name}`}
-              </span>
-              {isCurrent ? (
-                <span className="shrink-0 font-medium text-[var(--nw-type-accent)]">当前版本</span>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => onPreviewVersion(ver)}
-                  className="shrink-0 cursor-pointer text-muted-foreground hover:text-foreground"
-                >
-                  查看旧版
-                </button>
-              )}
-            </div>
-          );
-        })
-      )}
+    <div className="pl-10">
+      <div className="flex flex-col gap-1.5 border-l-2 border-[var(--nw-primary-border)] py-0.5 pl-2.5">
+        {isPending ? (
+          <span className="text-xs text-muted-foreground">正在加载版本记录…</span>
+        ) : versions.length === 0 ? (
+          <span className="text-xs text-muted-foreground">暂无历史版本记录</span>
+        ) : (
+          versions.map((ver) => {
+            const isCurrent = ver.version_no === file.version_no;
+            return (
+              <div key={ver.id} className="flex items-center justify-between gap-2 text-xs">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <Badge
+                    variant="outline"
+                    className={cn(
+                      'h-4.5 shrink-0 rounded-md px-1.5 text-[10px] font-medium tabular-nums',
+                      isCurrent
+                        ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
+                        : 'border-transparent bg-muted text-muted-foreground',
+                    )}
+                  >
+                    v{ver.version_no}
+                  </Badge>
+                  <span
+                    className={cn(
+                      'min-w-0 truncate',
+                      isCurrent ? 'font-medium text-foreground' : 'text-muted-foreground',
+                    )}
+                  >
+                    {ver.change_summary || ver.producer_name}
+                  </span>
+                  <span className="shrink-0 text-[11px] text-[var(--nw-text-tertiary)] tabular-nums">
+                    {formatTime(ver.created_at)}
+                  </span>
+                </div>
+                {isCurrent ? (
+                  <Badge
+                    variant="outline"
+                    className="h-4.5 shrink-0 rounded-md border-transparent bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-medium text-[var(--nw-type-accent)]"
+                  >
+                    当前
+                  </Badge>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onPreviewVersion(ver)}
+                    className="shrink-0 cursor-pointer text-xs text-muted-foreground transition-colors hover:text-foreground"
+                  >
+                    查看
+                  </button>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
     </div>
   );
 }

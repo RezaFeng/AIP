@@ -1,4 +1,4 @@
-import { Bot, FolderOpen, LoaderCircle, PanelRightClose, Timer, Users, X } from 'lucide-react';
+import { Bot, FolderOpen, LoaderCircle, RefreshCw, Timer, Upload, X } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from 'react';
 import type { FileRef } from '@/api/chat';
 import { FileTypeIcon } from '@/components/fileType';
@@ -11,7 +11,7 @@ import { TONE_DOT_CLASS, type SubagentTone } from '../subagentStatus';
 const loadPreview = () => import('../FilePreview');
 const FilePreview = lazy(() => loadPreview().then((m) => ({ default: m.FilePreview })));
 
-export type SpaceRootTab = 'tasks' | 'files' | 'automations' | 'members';
+export type SpaceRootTab = 'tasks' | 'files' | 'automations' | 'members' | 'settings';
 
 const FILE_PREFIX = 'file:';
 const TASK_PREFIX = 'task:';
@@ -32,14 +32,22 @@ function sectionOfKey(key: string): SpaceRootTab {
   if (key.startsWith(TASK_PREFIX)) return 'tasks';
   if (key.startsWith(AUTO_PREFIX)) return 'automations';
   if (key.startsWith(FILE_PREFIX)) return 'files';
-  if (key === 'tasks' || key === 'files' || key === 'automations' || key === 'members') return key;
+  if (
+    key === 'tasks' ||
+    key === 'files' ||
+    key === 'automations' ||
+    key === 'members' ||
+    key === 'settings'
+  ) {
+    return key;
+  }
   return 'tasks';
 }
 
 /**
- * 协作群右侧独立侧边栏状态：
- * 任务 / 文件 / 自动任务 / 成员四个模块各自拥有独立的侧边栏与子标签记忆，
- * 由群顶部栏 4 个入口按钮统一切换与收起，避免所有模块的标签挤在同一顶栏。
+ * 协作群右侧独立抽屉状态：
+ * 任务 / 文件 / 自动任务 / 成员 / 设置五个模块各自独立，
+ * 由群顶栏 5 个纯图标入口统一切换与收起。
  */
 export function useSpaceWorkspaceTabs() {
   const [open, setOpen] = useState(true);
@@ -49,6 +57,7 @@ export function useSpaceWorkspaceTabs() {
     files: 'files',
     automations: 'automations',
     members: 'members',
+    settings: 'settings',
   });
   const [dynamicTabs, setDynamicTabs] = useState<SpaceDynamicTab[]>([]);
 
@@ -163,12 +172,18 @@ interface Props {
   fileCount: number;
   automationCount: number;
   automationTone: SubagentTone;
-  memberCount: number;
+  humanCount: number;
+  agentCount: number;
+  tasksRefreshing?: boolean;
+  onRefreshTasks?: () => void;
+  filesUploading?: boolean;
+  onUploadFiles?: () => void;
   resolveTaskTone?: (runId: string, fallback: SubagentTone) => SubagentTone;
   tasksPanel: ReactNode;
   filesPanel: ReactNode;
   automationsPanel: ReactNode;
   membersPanel: ReactNode;
+  settingsPanel: ReactNode;
   renderTaskTab: (runId: string, title: string) => ReactNode;
   renderAutomationTab: (automationId: string, title: string) => ReactNode;
   onDownloadFile: (file: FileRef) => void;
@@ -184,7 +199,7 @@ interface SidebarTabItem {
   content: ReactNode;
 }
 
-/** 协作群右侧独立侧边栏：仅展示当前模块的根列表与该模块自身打开的子标签页。 */
+/** 协作群右侧独立 IM 抽屉：无动态子标签时展示简洁抽屉标题栏，有子标签时仅展示当前模块标签页。 */
 export function SpaceWorkspace({
   tabs,
   taskCount,
@@ -192,12 +207,18 @@ export function SpaceWorkspace({
   fileCount,
   automationCount,
   automationTone,
-  memberCount,
+  humanCount,
+  agentCount,
+  tasksRefreshing,
+  onRefreshTasks,
+  filesUploading,
+  onUploadFiles,
   resolveTaskTone,
   tasksPanel,
   filesPanel,
   automationsPanel,
   membersPanel,
+  settingsPanel,
   renderTaskTab,
   renderAutomationTab,
   onDownloadFile,
@@ -207,7 +228,7 @@ export function SpaceWorkspace({
     return () => cancelIdleCallback(idle);
   }, []);
 
-  const collapseButton = (
+  const closeButton = (
     <Tooltip>
       <TooltipTrigger
         render={
@@ -216,18 +237,17 @@ export function SpaceWorkspace({
             variant="ghost"
             size="icon-xs"
             onClick={tabs.collapse}
-            aria-label="收起侧边栏"
+            aria-label="关闭侧边栏"
             className="shrink-0 text-muted-foreground hover:text-foreground"
           />
         }
       >
-        <PanelRightClose className="size-4" />
+        <X className="size-4" />
       </TooltipTrigger>
-      <TooltipContent>收起侧边栏</TooltipContent>
+      <TooltipContent>关闭侧边栏</TooltipContent>
     </Tooltip>
   );
 
-  // 成员与群设置侧边栏无动态子标签，直接展示简洁模块标题栏
   if (tabs.section === 'members') {
     return (
       <div
@@ -236,21 +256,44 @@ export function SpaceWorkspace({
       >
         <div
           data-space-sidebar-header
-          className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-4"
+          className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3.5"
         >
-          <div className="flex min-w-0 items-center gap-2">
-            <Users className="size-4 shrink-0 text-primary" />
-            <span className="truncate text-sm font-semibold text-foreground">成员与设置</span>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="truncate text-sm font-semibold text-foreground">群成员</span>
             <Badge
               variant="outline"
-              className="shrink-0 bg-[var(--nw-surface-muted)] font-normal text-muted-foreground tabular-nums"
+              className="shrink-0 rounded-md bg-[var(--nw-surface-muted)] px-1.5 py-0.5 text-xs font-medium text-muted-foreground tabular-nums"
             >
-              {memberCount}
+              {humanCount}人
+            </Badge>
+            <Badge
+              variant="outline"
+              className="shrink-0 rounded-md border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--nw-type-accent)] tabular-nums"
+            >
+              {agentCount} AI
             </Badge>
           </div>
-          {collapseButton}
+          {closeButton}
         </div>
         <div className="relative min-h-0 flex-1 overflow-hidden">{membersPanel}</div>
+      </div>
+    );
+  }
+
+  if (tabs.section === 'settings') {
+    return (
+      <div
+        data-space-sidebar-section="settings"
+        className="relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background"
+      >
+        <div
+          data-space-sidebar-header
+          className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3.5"
+        >
+          <span className="truncate text-sm font-semibold text-foreground">群设置</span>
+          {closeButton}
+        </div>
+        <div className="relative min-h-0 flex-1 overflow-hidden">{settingsPanel}</div>
       </div>
     );
   }
@@ -259,7 +302,7 @@ export function SpaceWorkspace({
     tabs.section === 'tasks'
       ? {
           key: 'tasks',
-          label: '任务',
+          label: '群任务清单',
           count: taskCount,
           icon: <Bot className="size-3.5 shrink-0" />,
           dotClass:
@@ -338,6 +381,7 @@ export function SpaceWorkspace({
 
   const visibleItems = [rootItem, ...sectionDynamicItems];
   const activeItem = visibleItems.find((item) => item.key === tabs.active) ?? rootItem;
+  const hasSubTabs = sectionDynamicItems.length > 0;
 
   return (
     <div
@@ -346,59 +390,112 @@ export function SpaceWorkspace({
     >
       <div
         data-space-sidebar-header
-        className="flex h-14 shrink-0 items-center gap-1.5 border-b border-border bg-background px-3"
+        className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3.5"
       >
-        <div
-          role="tablist"
-          aria-label={rootItem.label}
-          className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
-        >
-          {visibleItems.map((item) => {
-            const selected = item.key === activeItem.key;
-            return (
-              <div
-                key={item.key}
-                className={cn(
-                  'group flex h-8 max-w-48 shrink-0 items-center rounded-md border text-xs transition-colors',
-                  selected
-                    ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
-                    : 'border-transparent text-muted-foreground hover:bg-muted/70 hover:text-foreground',
-                )}
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  onClick={() => tabs.setActive(item.key)}
-                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 px-2.5 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        {hasSubTabs ? (
+          <div
+            role="tablist"
+            aria-label={rootItem.label}
+            className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+          >
+            {visibleItems.map((item) => {
+              const selected = item.key === activeItem.key;
+              return (
+                <div
+                  key={item.key}
+                  className={cn(
+                    'group flex h-8 max-w-44 shrink-0 items-center rounded-md border text-xs transition-colors',
+                    selected
+                      ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
+                      : 'border-transparent text-muted-foreground hover:bg-muted/70 hover:text-foreground',
+                  )}
                 >
-                  {item.dotClass && (
-                    <span className={cn('size-1.5 shrink-0 rounded-full', item.dotClass)} />
-                  )}
-                  {item.icon}
-                  <span className="truncate font-medium">{item.label}</span>
-                  {item.count !== undefined && item.count > 0 && (
-                    <span className="shrink-0 text-[11px] opacity-80 tabular-nums">
-                      {item.count}
-                    </span>
-                  )}
-                </button>
-                {item.closable && (
                   <button
                     type="button"
-                    aria-label={`关闭 ${item.label}`}
-                    onClick={() => tabs.closeTab(item.key)}
-                    className="mr-1 inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground"
+                    role="tab"
+                    aria-selected={selected}
+                    onClick={() => tabs.setActive(item.key)}
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 px-2.5 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
-                    <X className="size-3" />
+                    {item.dotClass && (
+                      <span className={cn('size-1.5 shrink-0 rounded-full', item.dotClass)} />
+                    )}
+                    {item.icon}
+                    <span className="truncate font-medium">{item.label}</span>
+                    {item.count !== undefined && item.count > 0 && (
+                      <span className="shrink-0 text-[11px] opacity-80 tabular-nums">
+                        {item.count}
+                      </span>
+                    )}
                   </button>
-                )}
-              </div>
-            );
-          })}
-        </div>
+                  {item.closable && (
+                    <button
+                      type="button"
+                      aria-label={`关闭 ${item.label}`}
+                      onClick={() => tabs.closeTab(item.key)}
+                      className="mr-1 inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="truncate text-sm font-semibold text-foreground">{rootItem.label}</span>
+            {rootItem.count !== undefined && (
+              <Badge
+                variant="outline"
+                className="shrink-0 rounded-md bg-[var(--nw-surface-muted)] px-1.5 py-0.5 text-xs font-medium text-muted-foreground tabular-nums"
+              >
+                {rootItem.count}
+              </Badge>
+            )}
+          </div>
+        )}
 
-        {collapseButton}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {!hasSubTabs && tabs.section === 'tasks' && onRefreshTasks && (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    onClick={onRefreshTasks}
+                    aria-label="刷新任务"
+                    className="text-muted-foreground hover:text-foreground"
+                  />
+                }
+              >
+                <RefreshCw
+                  className={cn(
+                    'size-3.5',
+                    tasksRefreshing && 'animate-spin motion-reduce:animate-none',
+                  )}
+                />
+              </TooltipTrigger>
+              <TooltipContent>刷新任务</TooltipContent>
+            </Tooltip>
+          )}
+          {!hasSubTabs && tabs.section === 'files' && onUploadFiles && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              loading={filesUploading}
+              onClick={onUploadFiles}
+              className="h-7 gap-1.5 rounded-lg border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/70 px-2.5 text-xs font-medium text-[var(--nw-type-accent)] shadow-none hover:bg-[var(--nw-primary-subtle)] hover:text-[var(--nw-type-accent)]"
+            >
+              <Upload className="size-3.5" />
+              上传
+            </Button>
+          )}
+          {closeButton}
+        </div>
       </div>
 
       <div className="relative min-h-0 flex-1 overflow-hidden">{activeItem.content}</div>

@@ -13,6 +13,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ChangeEvent,
 } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
@@ -85,6 +86,7 @@ import {
   type SpaceMessageActions,
 } from './SpaceMessages';
 import { aggregateSpaceAgentTasks, cleanTopicTitle, SpaceTasksPanel } from './SpaceTasksPanel';
+import { SpaceSettingsPanel } from './SpaceSettingsPanel';
 import { SpaceTaskTab } from './SpaceTaskTab';
 import {
   ensureSpaceRunObserved,
@@ -457,6 +459,8 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const resizeChatPanel = useUiStore((s) => s.resizeChatPanel);
   const workspaceWidthRef = useRef(workspaceWidth);
   const viewportRef = useRef<HTMLDivElement>(null);
+  const fileUploadInputRef = useRef<HTMLInputElement>(null);
+  const [uploadingSpaceFiles, setUploadingSpaceFiles] = useState(false);
   const lastMarkedSeqRef = useRef(0);
   const prevNotifiedSeqRef = useRef<number | null>(null);
   const [pageActive, setPageActive] = useState(
@@ -779,6 +783,12 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     if (tones.includes('running')) return 'running';
     return tones.includes('success') ? 'success' : 'muted';
   }, [spaceAutomations]);
+
+  const memberTone = useMemo<SubagentTone | undefined>(
+    () =>
+      spaceAgents.some((a) => a.credential_healthy === false || !a.enabled) ? 'warning' : undefined,
+    [spaceAgents],
+  );
 
   const convertMessage = useCallback(
     (entry: SpaceTimelineEntry): ThreadMessageLike => {
@@ -1154,18 +1164,30 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     [sessionModels.data],
   );
 
-  const { openFilePreview, openTaskTab, openAutomationTab, openRoot } = tabs;
+  const { openFilePreview, openTaskTab, openAutomationTab } = tabs;
 
-  const handleOpenSettings = useCallback(() => {
-    openRoot('members');
-    window.requestAnimationFrame(() => {
-      window.setTimeout(() => {
-        document
-          .getElementById('space-settings-section')
-          ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }, 60);
-    });
-  }, [openRoot]);
+  const handleUploadSpaceFiles = useCallback(
+    async (event: ChangeEvent<HTMLInputElement>) => {
+      const selected = Array.from(event.target.files ?? []);
+      event.target.value = '';
+      if (selected.length === 0) return;
+      setUploadingSpaceFiles(true);
+      try {
+        await spaceApi.uploadFiles(spaceId, selected);
+        await cache.refreshFiles(spaceId);
+        toast.success(
+          selected.length === 1
+            ? `已上传「${selected[0].name}」`
+            : `已上传 ${selected.length} 个文件`,
+        );
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : '上传群文件失败');
+      } finally {
+        setUploadingSpaceFiles(false);
+      }
+    },
+    [cache, spaceId],
+  );
 
   const handleToggleAgentExpand = useCallback((key: string, nextOpen: boolean) => {
     setExpandedAgentKeys((prev) => ({ ...prev, [key]: nextOpen }));
@@ -1337,8 +1359,8 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         automationTone={automationTone}
         fileCount={spaceFiles.length}
         memberCount={spaceMembers.length + spaceAgents.length}
+        memberTone={memberTone}
         onToggleSection={tabs.toggleSection}
-        onOpenSettings={handleOpenSettings}
       />
       <div className="relative min-h-0 flex-1 overflow-hidden">
         <Thread
@@ -1391,7 +1413,15 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       fileCount={spaceFiles.length}
       automationCount={spaceAutomations.length}
       automationTone={automationTone}
-      memberCount={spaceMembers.length + spaceAgents.length}
+      humanCount={spaceMembers.length}
+      agentCount={spaceAgents.length}
+      tasksRefreshing={runsQuery.isFetching || sessionsQuery.isFetching}
+      onRefreshTasks={() => {
+        void cache.refreshRuns(spaceId);
+        void cache.refreshSessions(spaceId);
+      }}
+      filesUploading={uploadingSpaceFiles}
+      onUploadFiles={() => fileUploadInputRef.current?.click()}
       resolveTaskTone={(runId, fallback) => {
         const summary = runsById.get(runId);
         return summary ? subagentStateTone(summary.state, summary.interrupt_kind) : fallback;
@@ -1408,11 +1438,6 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
           messagesBySeq={messagesBySeq}
           expandedKeys={expandedAgentKeys}
           onToggleExpand={handleToggleAgentExpand}
-          refreshing={runsQuery.isFetching || sessionsQuery.isFetching}
-          onRefresh={() => {
-            void cache.refreshRuns(spaceId);
-            void cache.refreshSessions(spaceId);
-          }}
           onOpenTask={tabs.openTaskTab}
           onContinueSession={handleContinueSession}
           onLocateMessage={locateMessage}
@@ -1424,8 +1449,6 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
           files={spaceFiles}
           currentUserId={currentUser?.id}
           canManage={isAdmin}
-          refreshing={filesQuery.isFetching}
-          onRefresh={() => void cache.refreshFiles(spaceId)}
           onPreview={tabs.openFilePreview}
           onReference={(file) => {
             setReferencedFiles((prev) =>
@@ -1446,6 +1469,9 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         />
       }
       membersPanel={<SpaceMembersPanel space={space} agents={spaceAgents} members={spaceMembers} />}
+      settingsPanel={
+        <SpaceSettingsPanel space={space} onDeleted={() => void navigate('/chat/spaces')} />
+      }
       renderTaskTab={(runId, title) => {
         const summary = runsById.get(runId);
         const triggerMsg =
@@ -1490,6 +1516,13 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
+      <input
+        ref={fileUploadInputRef}
+        type="file"
+        multiple
+        hidden
+        onChange={(e) => void handleUploadSpaceFiles(e)}
+      />
       <ChatActionsContext.Provider value={chatActions}>
         <SpaceMessageActionsContext.Provider value={messageActions}>
           <SpaceComposerContext.Provider value={composerCtx}>
