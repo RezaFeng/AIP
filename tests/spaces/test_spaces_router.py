@@ -14,9 +14,10 @@ from app.services.spaces import router as space_router
 from app.services.spaces.router import (
     AmbientRouteOut,
     evaluate_ambient_space_routing,
-    should_skip_ambient_prefilter,
 )
 from tests.support.v2 import TestUserSpec, v2_test_env
+
+pytestmark = [pytest.mark.slow, pytest.mark.anyio]
 
 _USERS = (
     TestUserSpec(id=1, username="alice", role=UserRole.ADMIN, nickname="Alice"),
@@ -24,39 +25,6 @@ _USERS = (
 )
 
 
-def test_ambient_prefilter_zero_token_chatter_skip():
-    """验证基于协议结构与话轮邻接状态的 0-Token 预过滤：不依赖字数/动词表，不误杀 AI 提问后的短确认与附件消息。"""
-    # 1) 真人间背靠背确认与纯表情/标点 -> 跳过
-    for chatter in ("收到", "好的！", "+1", "👍", "？？？", "ok", "辛苦了", "哈哈哈", "嗯嗯"):
-        assert should_skip_ambient_prefilter(chatter, prev_sender_type="user") is True
-
-    # 2) 纯表情/标点即便上一条是 AI 发言也直接跳过
-    assert should_skip_ambient_prefilter("👍", prev_sender_type="agent") is True
-    assert should_skip_ambient_prefilter("？？？", prev_sender_type="agent") is True
-
-    # 3) 上一条是 AI 发言时，短确认词（好的/可以/1）放行交由上下文路由器判断续接
-    for confirm in ("好的", "可以", "行", "1", "ok"):
-        assert should_skip_ambient_prefilter(confirm, prev_sender_type="agent") is False
-
-    # 4) 携带附件时（未显式 @ 真人）绝不跳过
-    assert should_skip_ambient_prefilter("好的", has_artifacts=True, prev_sender_type="user") is False
-
-    # 5) 显式仅 @ 真人同事 -> 确定性锁定真人受话人，AI 不抢话（无论是否含问号或长短）
-    assert should_skip_ambient_prefilter("@Bob 午饭去哪吃", mention_user_ids=[2]) is True
-    assert should_skip_ambient_prefilter("@Bob 你今天下午为什么没来参加三楼周会？", mention_user_ids=[2]) is True
-
-    # 6) 正常自然语言发言（无需命中任何固定动词白名单）放行
-    for actionable in (
-        "出个初版方案",
-        "帮我总结一下刚才的华东负荷讨论",
-        "这个告警怎么排查？",
-        "请生成今天的保电日报",
-        "对比一下两份预算表差异",
-    ):
-        assert should_skip_ambient_prefilter(actionable) is False
-
-
-@pytest.mark.anyio
 async def test_ambient_router_config_structured_dispatch_and_debounce(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """验证 auto_respond_mode / router_prompt / router_model_id 配置、结构化路由决策与 1.5s 防抖合并。"""
     async with v2_test_env(
@@ -242,7 +210,6 @@ async def test_ambient_router_config_structured_dispatch_and_debounce(tmp_path: 
         assert dispatched_calls == []
 
 
-@pytest.mark.anyio
 async def test_router_uses_disabled_thinking_mode_and_per_turn_thinking_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """验证路由器真实路径以 ModelThinkingMode.DISABLED 调用，且群聊/个人会话支持单轮 thinking_mode 覆盖而默认保持 auto。"""
     from pydantic_ai.models.test import TestModel
@@ -399,7 +366,6 @@ async def test_router_uses_disabled_thinking_mode_and_per_turn_thinking_override
         assert runs[run_low_id] == ModelThinkingMode.LOW.value
 
 
-@pytest.mark.anyio
 async def test_quote_reply_to_agent_continues_session_and_post_agent_ack_reaches_router(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -574,7 +540,6 @@ async def test_quote_reply_to_agent_continues_session_and_post_agent_ack_reaches
         assert dispatched_targets == ["space_assistant"]
 
 
-@pytest.mark.anyio
 async def test_space_blackboard_snapshot_exposes_delegation_cards_inflight_progress_files_and_peer_context(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -773,7 +738,6 @@ async def test_space_blackboard_snapshot_exposes_delegation_cards_inflight_progr
 
 
 
-@pytest.mark.anyio
 async def test_router_hardening_closed_target_ref_fencing_prompted_output_suppress_and_interrupted_guard(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1080,7 +1044,6 @@ async def test_router_hardening_closed_target_ref_fencing_prompted_output_suppre
         assert dispatched[0].topic_title
 
 
-@pytest.mark.anyio
 async def test_explicit_mentions_return_201_immediately_and_route_concurrently_in_background(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

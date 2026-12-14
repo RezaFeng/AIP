@@ -455,14 +455,6 @@ async def open_blob_stream(
             kwargs["Range"] = f"bytes={start}-{end}"
         try:
             response = client.get_object(**kwargs)
-        except TypeError:
-            # 兼容不接受 Range 参数的简单测试桩
-            response = client.get_object(Bucket=active.s3_bucket, Key=obj_key)
-            body = response["Body"]
-            raw = body.read()
-            body.close()
-            sliced = raw[start : end + 1] if is_partial else raw
-            return None, sliced, len(raw)
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code")
             if code in {"NoSuchKey", "NotFound", "404"}:
@@ -470,20 +462,15 @@ async def open_blob_stream(
             raise
         body = response["Body"]
         content_length = int(response.get("ContentLength", total_size))
-        return body, None, content_length
+        return body, content_length
 
-    body, fallback_bytes, reported_len = await asyncio.to_thread(_open_s3_body)
+    body, reported_len = await asyncio.to_thread(_open_s3_body)
     if total_size < 0 and reported_len >= 0:
         total_size = reported_len
         if not is_partial:
             end = max(0, total_size - 1)
 
     async def _s3_chunks() -> AsyncIterator[bytes]:
-        if fallback_bytes is not None:
-            for offset in range(0, len(fallback_bytes), chunk_size):
-                yield fallback_bytes[offset : offset + chunk_size]
-            return
-        assert body is not None
         try:
             while chunk := await asyncio.to_thread(body.read, chunk_size):
                 yield chunk

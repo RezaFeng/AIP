@@ -35,7 +35,8 @@ from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.registry import ToolContext
 from tests.support.ag_ui import validate_frames
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text, invoke_tool
-from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
+from tests.sessions._helpers import session_test_env
+from tests.support.v2 import TestUserSpec
 
 _USERS = (
     TestUserSpec(id=1, username="bg-admin", role=UserRole.ADMIN),
@@ -43,31 +44,9 @@ _USERS = (
 )
 
 
-def _seed_model(db) -> None:
-    seed_model(
-        db,
-        model_id=1,
-        provider_id=1,
-        provider_name="openai-local",
-        external_id="qwen3:8b",
-        display_name="Primary Chat",
-        creator_id=1,
-    )
-
-
-def _env(tmp_path: Path):
-    return v2_test_env(
-        tmp_path,
-        db_name="async-background-subagents.db",
-        users=_USERS,
-        seed=_seed_model,
-        seed_default_agent=True,
-    )
-
-
 @pytest.mark.anyio
 async def test_background_delegation_detached_and_main_can_continue(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS) as env:
         client = env.client
         owner_headers = env.auth("bg-owner")
 
@@ -191,7 +170,7 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
 
 @pytest.mark.anyio
 async def test_background_subagent_context_sync_and_cross_turn_control(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS) as env:
         client = env.client
         owner_headers = env.auth("bg-owner")
 
@@ -355,7 +334,7 @@ async def test_session_level_subagent_claim_slot_guard(tmp_path: Path) -> None:
     prev_limit = get_max_parallel_subagents()
     set_max_parallel_subagents(1)
     try:
-        async with _env(tmp_path) as env:
+        async with session_test_env(tmp_path, _USERS) as env:
             client = env.client
             owner_headers = env.auth("bg-owner")
 
@@ -438,7 +417,7 @@ def test_default_specialist_delegation_uses_isolated_workspace() -> None:
 
 @pytest.mark.anyio
 async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS) as env:
         client = env.client
         owner_headers = env.auth("bg-owner")
 
@@ -598,7 +577,7 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
 
 @pytest.mark.anyio
 async def test_human_interrupt_and_shared_child_not_detached_on_new_message(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS) as env:
         client = env.client
         owner_headers = env.auth("bg-owner")
 
@@ -647,7 +626,7 @@ async def test_human_interrupt_and_shared_child_not_detached_on_new_message(tmp_
 
 @pytest.mark.anyio
 async def test_active_shared_child_blocks_queued_main_run_until_terminal(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS) as env:
         client = env.client
         owner_headers = env.auth("bg-owner")
 

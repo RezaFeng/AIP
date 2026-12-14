@@ -30,7 +30,8 @@ from app.services.sessions.workspace_tasks import (
 from app.services.runs.hooks import iter_run_context_providers
 from app.services.tools.registry import ToolContext, ToolSourceContext
 from tests.support.models import invoke_tool
-from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
+from tests.sessions._helpers import session_test_env
+from tests.support.v2 import TestUserSpec, seed_model
 
 _USERS = (
     TestUserSpec(id=1, username="orch-admin", role=UserRole.ADMIN),
@@ -62,16 +63,6 @@ def _seed_models(db) -> None:
     )
 
 
-def _env(tmp_path: Path):
-    return v2_test_env(
-        tmp_path,
-        db_name="unified-orchestration.db",
-        users=_USERS,
-        seed=_seed_models,
-        seed_default_agent=True,
-    )
-
-
 def test_format_specialist_roster_line_single_source() -> None:
     line = format_specialist_roster_line(
         "法务审查专家",
@@ -100,7 +91,7 @@ def test_format_specialist_roster_line_single_source() -> None:
 
 @pytest.mark.anyio
 async def test_personal_session_auto_fifo_queue_no_409(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS, seed=_seed_models) as env:
         client = env.client
         headers = env.auth("orch-owner")
 
@@ -145,7 +136,7 @@ async def test_personal_session_auto_fifo_queue_no_409(tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 async def test_personal_direct_single_mention_and_vision_guard(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS, seed=_seed_models) as env:
         client = env.client
         headers = env.auth("orch-owner")
 
@@ -285,7 +276,7 @@ async def test_personal_direct_single_mention_and_vision_guard(tmp_path: Path) -
 
 @pytest.mark.anyio
 async def test_workspace_tasks_project_mode_and_blackboard(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS, seed=_seed_models) as env:
         client = env.client
         headers = env.auth("orch-owner")
 
@@ -399,7 +390,7 @@ async def test_workspace_tasks_project_mode_and_blackboard(tmp_path: Path) -> No
 
 @pytest.mark.anyio
 async def test_handoff_to_agent_one_hop_limit_and_message_lineage(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS, seed=_seed_models) as env:
         client = env.client
         headers = env.auth("orch-owner")
 
@@ -511,7 +502,7 @@ async def test_handoff_to_agent_one_hop_limit_and_message_lineage(tmp_path: Path
 
 @pytest.mark.anyio
 async def test_space_assistant_delegation_ad_hoc_and_ambient_restrictions(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS, seed=_seed_models) as env:
         prev_adapter = get_space_workspace_adapter()
 
         class _StubSpaceAdapter:
@@ -640,7 +631,7 @@ async def test_space_assistant_delegation_ad_hoc_and_ambient_restrictions(tmp_pa
 
 @pytest.mark.anyio
 async def test_personal_handoff_rejects_disabled_delegation_mode(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS, seed=_seed_models) as env:
         client = env.client
         headers = env.auth("orch-owner")
 

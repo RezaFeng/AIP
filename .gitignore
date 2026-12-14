@@ -62,6 +62,7 @@ local_settings.py
 db.sqlite3
 db.sqlite3-journal
 /y_point.db
+/y_point.db.bak*
 /y_point.db-journal
 /y_point.db-wal
 /y_point.db-shm

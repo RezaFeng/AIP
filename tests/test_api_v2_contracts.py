@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """API v2 全域核心契约测试：RFC 9457、ETag/If-Match、Idempotency-Key、纯 GET/POST、多槽位默认模型、异步评测与原生会话流。"""
 
+import re
 from pathlib import Path
 from uuid import uuid4
 
@@ -35,6 +36,21 @@ def _v2_env(tmp_path: Path):
         seed=_seed_v2_contract_model,
         seed_default_agent=True,
     )
+
+
+@pytest.mark.anyio
+async def test_swagger_ui_serves_assets_without_internet(tmp_path: Path):
+    async with _v2_env(tmp_path) as env:
+        page = await env.client.get("/docs")
+        assert page.status_code == 200
+        assert "/api/v2/openapi.json" in page.text
+        assets = re.findall(r'''(?:src|href)=["']([^"']+)["']''', page.text)
+        assert any(path.endswith(".js") for path in assets)
+        assert any(path.endswith(".css") for path in assets)
+        for path in assets:
+            assert path.startswith("/static/"), path
+            response = await env.client.get(path)
+            assert response.status_code == 200 and response.content, path
 
 
 @pytest.mark.anyio
