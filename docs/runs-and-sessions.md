@@ -22,7 +22,7 @@ Y-Point 统一通过 V2 原生接口对外提供对话提交与实时事件流�
 
 ## 2. Run 生命周期与单库 ACID 步骤快照
 
-- **单线程串行执行不变量与发起源**：同一会话线程同时只允许存在一个非终态 Run（由 `active_thread_id` 唯一约束保证，并发提交返回 `409`）；`AgentRun.trigger_source` 通过 `RunTriggerSource`（`user` / `delegation` / `user_direct` / `ambient`）区分主会话输入、主控委派、子代理直聊与协作空间无 `@` 智能感知主动协助，供工具门控与上下文提示词按发起源差异化收敛。Worker 经数据库租约认领并批量续租，异常退出后由集群运维任务基于快照补偿或安全回收。
+- **全局同线程 FIFO 排队、改单与发起源**：同 `thread_id` 的排队门控与终态唤醒收敛为 `runs` 核心能力，同一线程同时仅有一个活跃执行槽，个人会话与协作空间主线程忙时新请求自动按 FIFO 排队（而非返回 `409` 阻塞），待当前运行进入终态后自动唤醒下一排队运行；若当前主运行正等待 `DELEGATION` 中断，用户发新消息时自动将子代理转为后台执行并立即运行新消息。所有排队中运行的输入统一经 `POST /api/v2/runs/{run_id}/update-queued` 修改。`AgentRun.trigger_source` 通过 `RunTriggerSource`（`user` / `delegation` / `user_direct` / `ambient` / `handoff`）区分主会话输入、主控委派、子代理直聊、协作空间无 `@` 智能感知主动协助与直达专职受控转交，供工具门控与上下文提示词按发起源差异化收敛。Worker 经数据库租约认领并批量续租，异常退出后由集群运维任务基于快照补偿或安全回收。
 - **行动深度匹配**：[app/services/harness/prompts.py](../app/services/harness/prompts.py) 在系统提示中约束轻量问候、自我介绍与简单问答直接回复，不为纯对话请求无故拉起多步规划或重型沙箱构建。
 - **单库事务检查点**：执行内核通过 Pydantic AI 原生 `Agent.iter()` 逐步推进，将每步 `ModelMessage` 历史与控制状态持久化至同库表 `yp_run_step_snapshot`，并与 `AgentRun`、`RunInterrupt`、`AgentSession.committed_checkpoint_id` 同事务原子提交。
 - **原生上下文压缩与循环守卫**（见 [app/services/harness/loop.py](../app/services/harness/loop.py)）：
@@ -36,14 +36,18 @@ Y-Point 统一通过 V2 原生接口对外提供对话提交与实时事件流�
 - **纯 DB 审批校验**：决议通过 `POST /api/v2/runs/{run_id}/interrupts/{interrupt_id}/resolve` 直接匹配数据库 `RunInterrupt` 中的 `owner_id`、`run_id`、`checkpoint_id`、`call_id` 与 `tool_name`（无需签名令牌或额外锁表）；拒绝或停止任意同批调用时，挂起的同批其他待审调用统一返回 `ToolDenied`。支持经 `/api/v2/sessions/{session_id}/approval-grants*` 查看或撤销会话级免审批授权。
 - **运行中途引导（Steering）**：允许在运行期间通过 `POST /api/v2/runs/{run_id}/steer` 追加引导消息，内核在下一步模型调用前消费并确认。
 
-## 4. 一等公民多 Worker 子代理委派
+## 4. 同构双原语多 Agent 编排、直达专职与受控转交
 
-核心实现位于 [app/services/sessions/delegation.py](../app/services/sessions/delegation.py)：
+核心实现位于 [app/services/sessions/delegation.py](../app/services/sessions/delegation.py) 与 [app/services/sessions/workspace_tasks.py](../app/services/sessions/workspace_tasks.py)：
 
-- **4 个委派工具**：`delegate_to_agent`（支持 `background=True` 后台异步派发）、`await_subagents`、`send_message_to_subagent`、`cancel_subagent`。
-- **一等公民能力对等**：支持派发已建专职 Agent 或临时子代理；临时子代理默认完整继承父运行的技能、工具、MCP 连接与代码沙箱（`enable_code_execution=True`），`readonly` 工作区模式依然保留 `execute_python` 分析能力，且遵循模型原生最大输出与父级运行限制。
-- **无损长输出交付**：子代理回复不超过 16,000 字符时直接内联回传主运行；超过 16,000 字符时自动通过 `save_deliverable_text` 无损落盘为 `READY` 正式交付产物，并在回传摘要中携带 `full_output_artifact_id` 与 `full_output_filename`。
-- **子代理线程与直聊**：用户可通过 `GET /api/v2/runs/{run_id}/children`、`GET /api/v2/sessions/{session_id}/subagents` 查看子代理执行过程，或经 `POST /api/v2/sessions/{session_id}/subagents/{thread_id}/runs` 直接在子代理线程发起新一轮对话。父运行进入终态时自动级联取消未结束子运行。
+- **幕后子代理委派汇总（`DelegationToolSource`）**：个人主控（Leader Agent）与协作空间内置 `群助手` 共享 4 个一等公民委派工具：`delegate_to_agent`（支持 `background=True` 后台异步派发）、`await_subagents`、`send_message_to_subagent`、`cancel_subagent`。
+  - **一等公民能力对等与空间安全边界**：支持派发已建专职 Agent 或继承父级技能/工具/MCP/代码沙箱（`enable_code_execution=True`）的临时动态分身；`readonly` 工作区模式保留 `execute_python` 分析能力；协作空间内禁止 `shared` 工作区模式，且 `RunTriggerSource.AMBIENT` 触发下对所有外部 MCP 强制施加只读锁。
+  - **无损长输出交付**：子代理回复不超过 16,000 字符时直接内联回传主运行；超过 16,000 字符时自动通过 `save_deliverable_text` 无损落盘为 `READY` 正式交付产物，并在回传摘要中携带 `full_output_artifact_id` 与 `full_output_filename`。
+  - **子代理线程与直聊**：用户可通过 `GET /api/v2/runs/{run_id}/children`、`GET /api/v2/sessions/{session_id}/subagents` 查看子代理执行过程，或经 `POST /api/v2/sessions/{session_id}/subagents/{thread_id}/runs` 直接在子代理线程发起新一轮对话。父运行进入终态时自动级联取消未结束子运行。
+- **台前工作区话题任务看板（`WorkspaceTaskToolSource`）**：同时服务单人 Project 与多人 CollabSpace 的公开编排工具集（`list_workspace_tasks`、`dispatch_workspace_task`、`update_queued_workspace_task`、`cancel_workspace_task`），在协作空间内强制执行 `evaluate_space_run_access().can_cancel` RBAC 与 `AMBIENT` 破坏性写门控。
+- **直达专职与限深 1 跳受控转交（`HandoffToolSource`）**：
+  - 个人通用会话中 `@` 单一专职免 Leader 二传手同线程直答（含多模态附件无 `VISION` 能力时的前置 `409` 校验）；`@` 多个专职时仍由 Leader 并行委派并汇总交付。
+  - 所有直达专职主运行自动注入自身 `delegation_card` 边界与团队简表，并开放限深 1 跳的 `handoff_to_agent` 工具：转交运行记录 `AgentRun.handoff_from_run_id`、`AgentRun.handoff_reason` 与 `RunTriggerSource.HANDOFF`，严格保持目标专职自有权限与凭据隔离（不越权、不混用凭据），并向用户透明展示转交轨迹。
 
 ## 5. 会话内模型切换、步骤级分叉与评测样本
 
