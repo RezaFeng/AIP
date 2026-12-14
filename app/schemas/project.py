@@ -5,7 +5,7 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints
 
-from app.core.enums.artifact import ArtifactOrigin
+from app.core.enums.artifact import ArtifactOrigin, WorkspaceFileSource
 from app.core.http import UtcDatetime
 from app.schemas.agent_session import PositiveId
 from app.schemas.artifact import ArtifactId
@@ -165,10 +165,12 @@ class ProjectFileBindIn(BaseModel):
 
 
 class ProjectFileOut(BaseModel):
-    """项目工作区共享参考文件展示信息。"""
+    """项目工作区共享参考文件与版本演化展示信息。"""
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
+    id: str = Field(description="项目文件记录 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    project_id: str = Field(description="所属项目工作区 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     artifact_id: str = Field(description="关联正式产物或上传附件 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     filename: str = Field(description="原始文件名", examples=["负荷基准表.xlsx"])
     media_type: str = Field(
@@ -176,8 +178,31 @@ class ProjectFileOut(BaseModel):
         examples=["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
     )
     byte_size: int = Field(ge=0, description="文件字节数", examples=[4096])
-    source: ArtifactOrigin = Field(description="文件来源类型", examples=["upload"])
+    source: ArtifactOrigin = Field(description="底层产物来源类型", examples=["upload"])
+    version_no: int = Field(default=1, ge=1, description="同名文件当前版本号（1 起单调递增）", examples=[2])
+    version_count: int = Field(default=1, ge=1, description="同名文件累计有效版本数", examples=[2])
+    source_type: WorkspaceFileSource = Field(
+        default=WorkspaceFileSource.USER_UPLOAD,
+        description="工作区文件来源类型",
+        examples=["user_upload", "agent_generated", "automation_generated"],
+    )
+    producer_agent_id: int | None = Field(
+        default=None,
+        description="产出该文件的智能体 ID；空值表示用户上传或系统默认主控",
+        examples=[1, None],
+    )
+    producer_name: str = Field(default="用户", description="产出者展示名称", examples=["数据分析助手", "张工"])
+    run_id: str | None = Field(
+        default=None,
+        description="产出该文件的运行 ID",
+        examples=["550e8400-e29b-41d4-a716-446655440000", None],
+    )
+    change_summary: str | None = Field(
+        default=None,
+        description="本版本变更摘要",
+        examples=["更新 12 月华东区负荷明细", None],
+    )
     note: str | None = Field(default=None, description="文件用途简注", examples=["2025 年华东片区负荷基准表", None])
-    position: int = Field(ge=0, description="工作区内展示与挂载排序序号", examples=[0])
+    position: int = Field(default=0, ge=0, description="工作区内展示与挂载排序序号", examples=[0])
     sandbox_path: str = Field(description="沙箱运行期挂载只读路径", examples=["/input/负荷基准表.xlsx"])
-    created_at: UtcDatetime = Field(description="挂载时间（UTC）", examples=["2026-12-13T07:30:00Z"])
+    created_at: UtcDatetime = Field(description="挂载或归档时间（UTC）", examples=["2026-12-13T07:30:00Z"])

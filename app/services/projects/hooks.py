@@ -3,18 +3,25 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.enums.artifact import ArtifactVisibility, WorkspaceFileSource
+from app.core.enums.run import RunExecutionMode
+from app.core.settings import ArtifactStorageSettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.services.agents.service import register_agent_deleted_listener
 from app.services.artifacts.access import register_scoped_artifact_ids_provider
+from app.services.artifacts.store import list_ready_deliverables_by_runs
 from app.services.projects.files import (
+    archive_artifact_to_project,
     find_owned_project,
     load_active_project_file_items,
     load_project_active_artifact_ids,
 )
-from app.services.projects.service import clear_deleted_agent_from_projects
+from app.services.projects.service import clear_deleted_agent_from_projects, touch_project_activity
 from app.services.projects.tool_source import (
     PIN_PROJECT_FILE_ENTRY,
     UPDATE_PROJECT_INSTRUCTIONS_ENTRY,
@@ -24,8 +31,10 @@ from app.services.projects.tool_source import (
 from app.services.runs.hooks import (
     ContextDocumentItem,
     RunContextContribution,
+    register_run_completion_hook,
     register_run_context_provider,
 )
+from app.services.runs.lifecycle import list_child_runs
 from app.services.tools.approval import register_approval_preview_provider
 from app.services.tools.registry import register_tool_source
 
@@ -59,7 +68,8 @@ async def _project_run_context_provider(
     lines: list[str] = []
     for item in file_items:
         entry = (
-            f"- {item.sandbox_path} | 文件名={item.filename} | 类型={item.media_type}"
+            f"- {item.sandbox_path} | 文件名={item.filename} | 版本=v{item.version_no}"
+            f" | 来源={item.producer_name} | 类型={item.media_type}"
             f" | 大小={item.byte_size} B | artifact_id={item.artifact_id}"
         )
         if item.note:
@@ -80,11 +90,66 @@ async def _project_run_context_provider(
     ]
 
 
+async def _project_run_completion_hook(
+    db: AsyncSession,
+    run: AgentRun,
+    completed_at: datetime,
+    *,
+    artifact_settings: ArtifactStorageSettings | None = None,
+) -> None:
+    """项目工作区主运行完成时同事务自动归档主运行与同步子运行的 READY 交付物并刷新项目活跃时间。"""
+    del completed_at, artifact_settings
+    if run.project_id is None or run.parent_run_id is not None:
+        return
+    project = await find_owned_project(db, run.project_id, run.owner_id)
+    if project is None:
+        return
+
+    child_runs = await list_child_runs(db, run.id, run.owner_id)
+    sync_children = [child for child in child_runs if child.execution_mode == RunExecutionMode.SYNC.value]
+    ordered_runs: list[AgentRun] = [*sync_children, run]
+    deliverables_map = await list_ready_deliverables_by_runs(db, [item.id for item in ordered_runs])
+    if not deliverables_map:
+        return
+
+    source_type = (
+        WorkspaceFileSource.AUTOMATION_GENERATED
+        if run.automation_id is not None
+        else WorkspaceFileSource.AGENT_GENERATED
+    )
+    archived_any = False
+    for source_run in ordered_runs:
+        for item in deliverables_map.get(source_run.id, ()):
+            if item.get("visibility") != ArtifactVisibility.DELIVERABLE.value:
+                continue
+            artifact_id = str(item.get("artifact_id") or "")
+            if not artifact_id:
+                continue
+            await archive_artifact_to_project(
+                db,
+                project_id=run.project_id,
+                owner_id=run.owner_id,
+                artifact_id=artifact_id,
+                filename=str(item["filename"]),
+                media_type=str(item.get("media_type") or "application/octet-stream"),
+                byte_size=int(item.get("byte_size") or 0),
+                source_type=source_type,
+                producer_agent_id=source_run.agent_id if source_run.agent_id is not None else run.agent_id,
+                run_id=run.id,
+            )
+            archived_any = True
+
+    if archived_any:
+        await touch_project_activity(db, run.project_id, run.owner_id)
+        await db.flush()
+
+
 def register_project_plugins() -> None:
     """幂等注册项目工作区域全部解耦扩展钩子（API 与 Worker 对称调用）。"""
     register_agent_deleted_listener(PROJECT_PLUGIN_NAME, clear_deleted_agent_from_projects)
     register_scoped_artifact_ids_provider(PROJECT_PLUGIN_NAME, _load_project_scoped_artifact_ids)
     register_run_context_provider(PROJECT_PLUGIN_NAME, _project_run_context_provider)
+    register_run_completion_hook(PROJECT_PLUGIN_NAME, _project_run_completion_hook)
     register_tool_source(PROJECT_PLUGIN_NAME, ProjectToolSource())
     for entry in (UPDATE_PROJECT_INSTRUCTIONS_ENTRY, PIN_PROJECT_FILE_ENTRY):
         register_approval_preview_provider(entry.model_name, make_project_approval_preview_provider(entry.model_name))

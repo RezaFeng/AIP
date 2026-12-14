@@ -444,10 +444,10 @@ async def test_project_files_bind_upload_limit_and_retention(tmp_path: Path) -> 
         async with env.sessions() as db:
             assert (await db.get(Artifact, uploaded_id)).expires_at is not None
 
-        # 5) 25 个共享文件上限校验（p1 当前有 deliverable_id + direct_item 共 2 个）
+        # 5) 移除 25 个数量上限：允许超过 25 个小文件，改为按 is_latest 活跃文件总字节数校验上限
         extra_ids = [
             await _seed_ready_artifact(env.sessions, tmp_path, owner_id=1, filename=f"ref_{i}.txt", content=b"x")
-            for i in range(23)
+            for i in range(24)
         ]
         fill_resp = await env.client.post(
             f"/api/v2/projects/{p1}/files",
@@ -455,15 +455,7 @@ async def test_project_files_bind_upload_limit_and_retention(tmp_path: Path) -> 
             json={"artifact_ids": extra_ids},
         )
         assert fill_resp.status_code == 200, fill_resp.text
-        assert len(fill_resp.json()) == 25
-
-        overflow_id = await _seed_ready_artifact(env.sessions, tmp_path, owner_id=1, filename="overflow.txt", content=b"x")
-        overflow_resp = await env.client.post(
-            f"/api/v2/projects/{p1}/files",
-            headers=h1,
-            json={"artifact_ids": [overflow_id]},
-        )
-        assert overflow_resp.status_code == 409
+        assert len(fill_resp.json()) == 26
 
 
 @pytest.mark.anyio
