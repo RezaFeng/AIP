@@ -1,5 +1,13 @@
-import { ChevronDown, Eye, GitBranch, Hash, MoreHorizontal, Trash2 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import {
+  ChevronDown,
+  Eye,
+  GitBranch,
+  Hash,
+  LoaderCircle,
+  MoreHorizontal,
+  Trash2,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import type { FileRef } from '@/api/chat';
 import { spaceApi, type SpaceFile, type SpaceFileSourceType } from '@/api/spaces';
@@ -16,17 +24,19 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { formatBytes, formatTime } from '@/utils/format';
-import { matchesKeyword } from '@/utils/search';
-import { useSpaceCache, useSpaceFileVersions } from './queries';
+import { useSpaceCache, useSpaceFilesInfinite, useSpaceFileVersions } from './queries';
 
 type FileFilter = 'all' | SpaceFileSourceType;
 
+const FILE_PAGE_SIZE = 20;
+
 interface Props {
   spaceId: string;
-  files: SpaceFile[];
   currentUserId?: number;
   canManage: boolean;
   onPreview: (file: FileRef) => void;
@@ -56,10 +66,9 @@ function sourceBadgeClass(sourceType: SpaceFileSourceType): string {
   return 'border-transparent bg-muted text-muted-foreground';
 }
 
-/** 协作群右侧「群文件」抽屉：搜索、下划线来源分类、细分割线文件行、点击即预览与版本时间轴。 */
+/** 协作群右侧「群文件」抽屉：服务端分页滚动加载、标准线型 Tabs 分类与倒序版本时间轴。 */
 export function SpaceFilesPanel({
   spaceId,
-  files,
   currentUserId,
   canManage,
   onPreview,
@@ -68,28 +77,54 @@ export function SpaceFilesPanel({
 }: Props) {
   const cache = useSpaceCache();
   const [keyword, setKeyword] = useState('');
+  const [debouncedKeyword, setDebouncedKeyword] = useState('');
   const [filter, setFilter] = useState<FileFilter>('all');
   const [expandedFileId, setExpandedFileId] = useState<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const sentinelRef = useRef<HTMLDivElement>(null);
 
-  const counts = useMemo(
-    () => ({
-      all: files.length,
-      agent_generated: files.filter((f) => f.source_type === 'agent_generated').length,
-      user_upload: files.filter((f) => f.source_type === 'user_upload').length,
-      automation_generated: files.filter((f) => f.source_type === 'automation_generated').length,
-    }),
-    [files],
-  );
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedKeyword(keyword.trim()), 200);
+    return () => window.clearTimeout(timer);
+  }, [keyword]);
 
-  const visible = useMemo(
-    () =>
-      files.filter(
-        (f) =>
-          (filter === 'all' || f.source_type === filter) &&
-          matchesKeyword(keyword, `${f.filename} ${f.producer_name}`),
-      ),
-    [files, filter, keyword],
-  );
+  const filesQuery = useSpaceFilesInfinite(spaceId, {
+    sourceType: filter === 'all' ? undefined : filter,
+    q: debouncedKeyword || undefined,
+    pageSize: FILE_PAGE_SIZE,
+  });
+
+  const { hasNextPage, isFetchingNextPage, fetchNextPage } = filesQuery;
+
+  const visible = useMemo(() => {
+    const seen = new Set<string>();
+    const merged: SpaceFile[] = [];
+    for (const page of filesQuery.data?.pages ?? []) {
+      for (const item of page) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        merged.push(item);
+      }
+    }
+    return merged;
+  }, [filesQuery.data]);
+
+  useEffect(() => {
+    const root = scrollRef.current;
+    const target = sentinelRef.current;
+    if (!root || !target || !hasNextPage) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting) && !isFetchingNextPage) {
+          void fetchNextPage();
+        }
+      },
+      { root, rootMargin: '120px' },
+    );
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [fetchNextPage, hasNextPage, isFetchingNextPage, visible.length]);
 
   const handleDelete = async (item: SpaceFile) => {
     const ok = await confirmDialog({
@@ -109,52 +144,40 @@ export function SpaceFilesPanel({
   };
 
   const filterItems: Array<{ key: FileFilter; label: string }> = [
-    { key: 'all', label: `全部 ${counts.all}` },
-    { key: 'agent_generated', label: `AI交付物 ${counts.agent_generated}` },
-    { key: 'user_upload', label: `成员上传 ${counts.user_upload}` },
-    { key: 'automation_generated', label: `自动任务 ${counts.automation_generated}` },
+    { key: 'all', label: '全部' },
+    { key: 'agent_generated', label: 'AI交付物' },
+    { key: 'user_upload', label: '成员上传' },
+    { key: 'automation_generated', label: '自动任务' },
   ];
 
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background">
-      <div className="shrink-0 px-3.5 pt-2.5 pb-1">
-        <SearchInput
-          value={keyword}
-          onChange={setKeyword}
-          placeholder="搜索文件名或上传者…"
-          className="[&_input]:border-transparent [&_input]:bg-muted [&_input]:focus-visible:border-primary [&_input]:focus-visible:bg-background"
-        />
+      <div className="shrink-0 px-4 pt-3 pb-2">
+        <SearchInput value={keyword} onChange={setKeyword} placeholder="搜索群文件名…" />
       </div>
 
-      <div className="no-scrollbar flex h-9 shrink-0 items-center gap-4 overflow-x-auto border-b border-border px-3.5">
-        {filterItems.map((item) => {
-          const active = filter === item.key;
-          return (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => setFilter(item.key)}
-              className={cn(
-                'relative flex h-full shrink-0 cursor-pointer items-center text-xs transition-colors outline-none focus-visible:text-primary',
-                active
-                  ? 'font-semibold text-primary'
-                  : 'font-normal text-muted-foreground hover:text-foreground',
-              )}
-            >
-              <span className="tabular-nums">{item.label}</span>
-              {active && (
-                <span
-                  aria-hidden="true"
-                  className="absolute inset-x-0 bottom-0 mx-auto h-0.5 w-6 rounded-full bg-primary"
-                />
-              )}
-            </button>
-          );
-        })}
-      </div>
+      <Tabs
+        value={filter}
+        onValueChange={(value) => setFilter(value as FileFilter)}
+        className="shrink-0 gap-0 bg-background"
+      >
+        <TabsList variant="line" className="no-scrollbar gap-4 overflow-x-auto px-4">
+          {filterItems.map((item) => (
+            <TabsTrigger key={item.key} value={item.key} className="text-xs">
+              {item.label}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+      </Tabs>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        {visible.length === 0 ? (
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        {filesQuery.isPending ? (
+          <div className="flex flex-col gap-3 p-4">
+            {Array.from({ length: 5 }, (_, idx) => (
+              <Skeleton key={idx} className="h-12 w-full rounded-lg" />
+            ))}
+          </div>
+        ) : visible.length === 0 ? (
           <div className="p-4">
             <EmptyState
               compact
@@ -163,7 +186,7 @@ export function SpaceFilesPanel({
             />
           </div>
         ) : (
-          <div className="divide-y divide-border/70">
+          <div data-space-files-list className="divide-y divide-border/70">
             {visible.map((item) => {
               const isExpanded = expandedFileId === item.id;
               const isMine = currentUserId !== undefined && item.producer_user_id === currentUserId;
@@ -177,36 +200,37 @@ export function SpaceFilesPanel({
               return (
                 <div
                   key={item.id}
-                  className="group flex flex-col gap-2 px-3.5 py-2.5 transition-colors hover:bg-muted/50"
+                  data-space-file-row={item.id}
+                  className="group flex flex-col gap-2 px-4 py-3 transition-colors hover:bg-muted/50"
                 >
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex items-center gap-3">
                     <button
                       type="button"
                       onClick={() => onPreview(spaceFileToRef(item))}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted">
-                        <FileTypeIcon name={item.filename} size={17} />
+                        <FileTypeIcon name={item.filename} size={16} />
                       </span>
                       <div className="flex min-w-0 flex-1 flex-col gap-1">
-                        <div className="flex min-w-0 items-center gap-1.5">
+                        <div className="flex min-w-0 items-center gap-2">
                           <span className="truncate text-sm font-medium text-foreground">
                             {item.filename}
                           </span>
                           {!hasVersions && (
                             <Badge
                               variant="outline"
-                              className="h-4.5 shrink-0 rounded-md bg-[var(--nw-surface-muted)] px-1.5 text-[11px] font-normal text-muted-foreground tabular-nums"
+                              className="shrink-0 rounded-md bg-[var(--nw-surface-muted)] px-1.5 py-0 text-xs font-normal text-muted-foreground tabular-nums"
                             >
                               v{item.version_no}
                             </Badge>
                           )}
                         </div>
-                        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
+                        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
                           <Badge
                             variant="outline"
                             className={cn(
-                              'h-4.5 max-w-32 shrink-0 rounded-md px-1.5 text-[11px] font-medium',
+                              'max-w-32 shrink-0 rounded-md px-1.5 py-0 text-xs font-medium',
                               sourceBadgeClass(item.source_type),
                             )}
                           >
@@ -222,15 +246,17 @@ export function SpaceFilesPanel({
                       </div>
                     </button>
 
-                    <div className="flex shrink-0 items-center gap-0.5">
+                    <div className="flex shrink-0 items-center gap-1">
                       {hasVersions && (
-                        <button
+                        <Button
                           type="button"
+                          variant="outline"
+                          size="xs"
                           onClick={() =>
                             setExpandedFileId((prev) => (prev === item.id ? null : item.id))
                           }
                           aria-label={`展开 ${item.filename} 历史版本`}
-                          className="mr-0.5 inline-flex h-5 cursor-pointer items-center gap-0.5 rounded-full border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[11px] font-medium text-[var(--nw-type-accent)] tabular-nums transition-colors hover:opacity-90"
+                          className="h-6 gap-1 rounded-full border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-2 text-xs font-medium text-[var(--nw-type-accent)] tabular-nums shadow-none hover:bg-[var(--nw-primary-subtle)] hover:text-[var(--nw-type-accent)]"
                         >
                           <span>v{item.version_no}</span>
                           <ChevronDown
@@ -239,7 +265,7 @@ export function SpaceFilesPanel({
                               isExpanded && 'rotate-180',
                             )}
                           />
-                        </button>
+                        </Button>
                       )}
 
                       <Tooltip>
@@ -318,6 +344,25 @@ export function SpaceFilesPanel({
                 </div>
               );
             })}
+
+            <div ref={sentinelRef} className="flex items-center justify-center py-3">
+              {isFetchingNextPage ? (
+                <span className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+                  <LoaderCircle className="size-3.5 animate-spin text-primary motion-reduce:animate-none" />
+                  <span>正在加载更多群文件…</span>
+                </span>
+              ) : hasNextPage ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => void fetchNextPage()}
+                  className="text-xs text-muted-foreground hover:text-foreground"
+                >
+                  加载更多
+                </Button>
+              ) : null}
+            </div>
           </div>
         )}
       </div>
@@ -336,23 +381,39 @@ function FileVersionList({
 }) {
   const { data: versions = [], isPending } = useSpaceFileVersions(spaceId, file.id, true);
 
+  const sortedVersions = useMemo(
+    () =>
+      [...versions].sort(
+        (a, b) =>
+          b.version_no - a.version_no || Date.parse(b.created_at) - Date.parse(a.created_at),
+      ),
+    [versions],
+  );
+
   return (
-    <div className="pl-10">
-      <div className="flex flex-col gap-1.5 border-l-2 border-[var(--nw-primary-border)] py-0.5 pl-2.5">
+    <div className="pl-11">
+      <div
+        data-file-version-timeline={file.id}
+        className="flex flex-col gap-2 border-l-2 border-[var(--nw-primary-border)] py-1 pl-3"
+      >
         {isPending ? (
           <span className="text-xs text-muted-foreground">正在加载版本记录…</span>
-        ) : versions.length === 0 ? (
+        ) : sortedVersions.length === 0 ? (
           <span className="text-xs text-muted-foreground">暂无历史版本记录</span>
         ) : (
-          versions.map((ver) => {
+          sortedVersions.map((ver) => {
             const isCurrent = ver.version_no === file.version_no;
             return (
-              <div key={ver.id} className="flex items-center justify-between gap-2 text-xs">
-                <div className="flex min-w-0 items-center gap-1.5">
+              <div
+                key={ver.id}
+                data-file-version-no={ver.version_no}
+                className="flex items-center justify-between gap-2 text-xs"
+              >
+                <div className="flex min-w-0 items-center gap-2">
                   <Badge
                     variant="outline"
                     className={cn(
-                      'h-4.5 shrink-0 rounded-md px-1.5 text-[10px] font-medium tabular-nums',
+                      'shrink-0 rounded-md px-1.5 py-0 text-xs font-medium tabular-nums',
                       isCurrent
                         ? 'border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]'
                         : 'border-transparent bg-muted text-muted-foreground',
@@ -368,25 +429,27 @@ function FileVersionList({
                   >
                     {ver.change_summary || ver.producer_name}
                   </span>
-                  <span className="shrink-0 text-[11px] text-[var(--nw-text-tertiary)] tabular-nums">
+                  <span className="shrink-0 text-[var(--nw-text-tertiary)] tabular-nums">
                     {formatTime(ver.created_at)}
                   </span>
                 </div>
                 {isCurrent ? (
                   <Badge
                     variant="outline"
-                    className="h-4.5 shrink-0 rounded-md border-transparent bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-medium text-[var(--nw-type-accent)]"
+                    className="shrink-0 rounded-md border-transparent bg-[var(--nw-primary-subtle)] px-1.5 py-0 text-xs font-medium text-[var(--nw-type-accent)]"
                   >
                     当前
                   </Badge>
                 ) : (
-                  <button
+                  <Button
                     type="button"
+                    variant="ghost"
+                    size="xs"
                     onClick={() => onPreviewVersion(ver)}
-                    className="shrink-0 cursor-pointer text-xs text-muted-foreground transition-colors hover:text-foreground"
+                    className="h-6 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground"
                   >
                     查看
-                  </button>
+                  </Button>
                 )}
               </div>
             );

@@ -256,9 +256,9 @@ export function SpaceWorkspace({
       >
         <div
           data-space-sidebar-header
-          className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3.5"
+          className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-4"
         >
-          <div className="flex min-w-0 items-center gap-1.5">
+          <div className="flex min-w-0 items-center gap-2">
             <span className="truncate text-sm font-semibold text-foreground">群成员</span>
             <Badge
               variant="outline"
@@ -288,7 +288,7 @@ export function SpaceWorkspace({
       >
         <div
           data-space-sidebar-header
-          className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3.5"
+          className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-4"
         >
           <span className="truncate text-sm font-semibold text-foreground">群设置</span>
           {closeButton}
@@ -390,7 +390,7 @@ export function SpaceWorkspace({
     >
       <div
         data-space-sidebar-header
-        className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3.5"
+        className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-4"
       >
         {hasSubTabs ? (
           <div
@@ -423,9 +423,7 @@ export function SpaceWorkspace({
                     {item.icon}
                     <span className="truncate font-medium">{item.label}</span>
                     {item.count !== undefined && item.count > 0 && (
-                      <span className="shrink-0 text-[11px] opacity-80 tabular-nums">
-                        {item.count}
-                      </span>
+                      <span className="shrink-0 text-xs opacity-80 tabular-nums">{item.count}</span>
                     )}
                   </button>
                   {item.closable && (

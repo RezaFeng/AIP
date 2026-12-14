@@ -27,6 +27,10 @@ export type SpaceFileSourceType = components['schemas']['SpaceFileSource'];
 export type SpaceMember = components['schemas']['SpaceMemberOut'];
 export type SpaceMemberAddInput = components['schemas']['SpaceMemberAddIn'];
 export type SpaceAgent = components['schemas']['SpaceAgentOut'];
+export type SpaceAssistantConfigOut = components['schemas']['SpaceAssistantConfigOut'];
+export type SpaceAssistantConfig = SpaceAssistantConfigOut;
+export type SpaceAssistantUpdateIn = components['schemas']['SpaceAssistantUpdateIn'];
+export type SpaceAssistantUpdateInput = SpaceAssistantUpdateIn;
 export type SpaceAgentAttachInput = components['schemas']['SpaceAgentAttachIn'];
 export type SpaceAgentUpdateInput = components['schemas']['SpaceAgentUpdateIn'];
 export type SpaceAgentThreadReset = components['schemas']['SpaceAgentThreadResetOut'];
@@ -40,6 +44,7 @@ export type SpaceRunSummary = components['schemas']['SpaceRunSummaryOut'];
 export type SpaceQueuedRunUpdateInput = components['schemas']['SpaceQueuedRunUpdateIn'];
 export type SpaceFile = components['schemas']['SpaceFileOut'];
 export type UserDirectoryItem = components['schemas']['UserDirectoryItemOut'];
+export type SpaceThinkingMode = components['schemas']['ModelThinkingMode'];
 
 export type SpaceAutomation = Automation;
 export type SpaceAutomationCreateInput = AutomationCreateInput;
@@ -68,6 +73,13 @@ export interface SpaceRunsParams {
   activeOnly?: boolean;
   agentId?: number;
   limit?: number;
+}
+
+export interface SpaceFilesParams {
+  sourceType?: SpaceFileSourceType;
+  q?: string;
+  limit?: number;
+  offset?: number;
 }
 
 export interface SpaceStreamEvent {
@@ -251,8 +263,18 @@ export const spaceApi = {
       ),
     ),
 
-  files: (spaceId: string, signal?: AbortSignal) =>
-    readOrEmpty(() => request<SpaceFile[]>(`${spacePath(spaceId)}/files`, { signal }), []),
+  files: (spaceId: string, params?: SpaceFilesParams, signal?: AbortSignal) => {
+    const query = new URLSearchParams();
+    if (params?.sourceType) query.set('source_type', params.sourceType);
+    if (params?.q?.trim()) query.set('q', params.q.trim());
+    if (params?.limit !== undefined) query.set('limit', String(params.limit));
+    if (params?.offset !== undefined) query.set('offset', String(params.offset));
+    const qs = query.toString();
+    return readOrEmpty(
+      () => request<SpaceFile[]>(`${spacePath(spaceId)}/files${qs ? `?${qs}` : ''}`, { signal }),
+      [],
+    );
+  },
 
   fileVersions: (spaceId: string, fileId: string, signal?: AbortSignal) =>
     readOrEmpty(
@@ -424,6 +446,18 @@ export const spaceApi = {
   agents: (spaceId: string, signal?: AbortSignal) =>
     readOrEmpty(() => request<SpaceAgent[]>(`${spacePath(spaceId)}/agents`, { signal }), []),
 
+  getSpaceAssistantConfig: (spaceId: string, signal?: AbortSignal) =>
+    request<SpaceAssistantConfigOut>(`${spacePath(spaceId)}/assistant`, { signal }),
+
+  updateSpaceAssistantConfig: (spaceId: string, version: number, patch: SpaceAssistantUpdateIn) =>
+    writeOrNotify(() =>
+      request<SpaceAssistantConfigOut>(`${spacePath(spaceId)}/assistant/update`, {
+        method: 'POST',
+        headers: ifMatch(version),
+        json: patch,
+      }),
+    ),
+
   addAgent: (spaceId: string, body: SpaceAgentAttachInput) =>
     writeOrNotify(() =>
       request<SpaceAgent>(`${spacePath(spaceId)}/agents`, { method: 'POST', json: body }),
@@ -491,3 +525,12 @@ export const spaceApi = {
     }
   },
 };
+
+export const getSpaceAssistantConfig = (spaceId: string, signal?: AbortSignal) =>
+  spaceApi.getSpaceAssistantConfig(spaceId, signal);
+
+export const updateSpaceAssistantConfig = (
+  spaceId: string,
+  version: number,
+  patch: SpaceAssistantUpdateIn,
+) => spaceApi.updateSpaceAssistantConfig(spaceId, version, patch);

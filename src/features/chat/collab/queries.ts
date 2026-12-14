@@ -1,7 +1,7 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import { agentApi } from '@/api/agents';
-import { spaceApi } from '@/api/spaces';
+import { spaceApi, type SpaceAssistantConfigOut, type SpaceFileSourceType } from '@/api/spaces';
 
 export const spaceKeys = {
   all: ['spaces'] as const,
@@ -14,7 +14,10 @@ export const spaceKeys = {
   runs: (spaceId: string) => ['space-runs', spaceId] as const,
   agentRuns: (spaceId: string, agentKey: number | 'assistant') =>
     ['space-runs', spaceId, 'agent', agentKey] as const,
-  files: (spaceId: string) => ['space-files', spaceId] as const,
+  filesRoot: (spaceId: string) => ['space-files', spaceId] as const,
+  files: (spaceId: string) => ['space-files', spaceId, 'all'] as const,
+  filesInfinite: (spaceId: string, sourceType: string, q: string) =>
+    ['space-files', spaceId, 'infinite', sourceType, q] as const,
   fileVersions: (spaceId: string, fileId: string) =>
     ['space-file-versions', spaceId, fileId] as const,
   automations: (spaceId: string) => ['space-automations', spaceId] as const,
@@ -24,6 +27,7 @@ export const spaceKeys = {
     ['space-automation-dispatches', spaceId, automationId] as const,
   members: (spaceId: string) => ['space-members', spaceId] as const,
   agents: (spaceId: string) => ['space-agents', spaceId] as const,
+  assistantConfig: (spaceId: string) => ['space-assistant', spaceId] as const,
   usableAgents: ['space-usable-agents'] as const,
   userDirectory: (q: string) => ['user-directory', q] as const,
 };
@@ -85,8 +89,42 @@ export const useSpaceFiles = (spaceId: string | undefined) =>
   useQuery({
     queryKey: spaceKeys.files(spaceId ?? ''),
     enabled: Boolean(spaceId),
-    queryFn: ({ signal }) => spaceApi.files(spaceId!, signal),
+    queryFn: ({ signal }) => spaceApi.files(spaceId!, undefined, signal),
   });
+
+export const useSpaceFilesInfinite = (
+  spaceId: string | undefined,
+  options?: {
+    sourceType?: SpaceFileSourceType;
+    q?: string;
+    pageSize?: number;
+  },
+) => {
+  const sourceType = options?.sourceType;
+  const q = options?.q?.trim() ?? '';
+  const pageSize = options?.pageSize ?? 20;
+
+  return useInfiniteQuery({
+    queryKey: spaceKeys.filesInfinite(spaceId ?? '', sourceType ?? 'all', q),
+    enabled: Boolean(spaceId),
+    initialPageParam: 0,
+    queryFn: ({ pageParam, signal }) =>
+      spaceApi.files(
+        spaceId!,
+        {
+          sourceType,
+          q: q || undefined,
+          limit: pageSize,
+          offset: pageParam,
+        },
+        signal,
+      ),
+    getNextPageParam: (lastPage, allPages) => {
+      if (lastPage.length < pageSize) return undefined;
+      return allPages.reduce((sum, page) => sum + page.length, 0);
+    },
+  });
+};
 
 export const useSpaceFileVersions = (
   spaceId: string | undefined,
@@ -137,6 +175,14 @@ export const useSpaceAgents = (spaceId: string | undefined) =>
     queryFn: ({ signal }) => spaceApi.agents(spaceId!, signal),
   });
 
+export const useSpaceAssistantConfig = (spaceId: string | undefined, enabled = true) =>
+  useQuery({
+    queryKey: spaceKeys.assistantConfig(spaceId ?? ''),
+    enabled: Boolean(spaceId && enabled),
+    gcTime: 0,
+    queryFn: ({ signal }) => spaceApi.getSpaceAssistantConfig(spaceId!, signal),
+  });
+
 export const useUsableAgents = () =>
   useQuery({
     queryKey: spaceKeys.usableAgents,
@@ -164,10 +210,11 @@ export function useSpaceCache() {
           client.invalidateQueries({ queryKey: spaceKeys.messages(spaceId) }),
           client.invalidateQueries({ queryKey: spaceKeys.sessionsRoot(spaceId) }),
           client.invalidateQueries({ queryKey: spaceKeys.runs(spaceId) }),
-          client.invalidateQueries({ queryKey: spaceKeys.files(spaceId) }),
+          client.invalidateQueries({ queryKey: spaceKeys.filesRoot(spaceId) }),
           client.invalidateQueries({ queryKey: spaceKeys.automations(spaceId) }),
           client.invalidateQueries({ queryKey: spaceKeys.members(spaceId) }),
           client.invalidateQueries({ queryKey: spaceKeys.agents(spaceId) }),
+          client.invalidateQueries({ queryKey: spaceKeys.assistantConfig(spaceId) }),
         ]),
       refreshMessages: (spaceId: string) =>
         client.invalidateQueries({ queryKey: spaceKeys.messages(spaceId) }),
@@ -176,7 +223,7 @@ export function useSpaceCache() {
       refreshRuns: (spaceId: string) =>
         client.invalidateQueries({ queryKey: spaceKeys.runs(spaceId) }),
       refreshFiles: (spaceId: string) =>
-        client.invalidateQueries({ queryKey: spaceKeys.files(spaceId) }),
+        client.invalidateQueries({ queryKey: spaceKeys.filesRoot(spaceId) }),
       refreshAutomations: (spaceId: string) =>
         Promise.all([
           client.invalidateQueries({ queryKey: spaceKeys.automations(spaceId) }),
@@ -196,8 +243,15 @@ export function useSpaceCache() {
         Promise.all([
           client.invalidateQueries({ queryKey: spaceKeys.members(spaceId) }),
           client.invalidateQueries({ queryKey: spaceKeys.agents(spaceId) }),
+          client.invalidateQueries({ queryKey: spaceKeys.assistantConfig(spaceId) }),
           client.invalidateQueries({ queryKey: spaceKeys.detail(spaceId) }),
         ]),
+      refreshAssistantConfig: (spaceId: string) =>
+        client.invalidateQueries({ queryKey: spaceKeys.assistantConfig(spaceId) }),
+      clearAssistantConfig: (spaceId: string) =>
+        client.removeQueries({ queryKey: spaceKeys.assistantConfig(spaceId) }),
+      putAssistantConfig: (config: SpaceAssistantConfigOut) =>
+        client.setQueryData(spaceKeys.assistantConfig(config.space_id), config),
     }),
     [client],
   );

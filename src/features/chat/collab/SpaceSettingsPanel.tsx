@@ -272,16 +272,16 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
                 <span className="truncate text-sm font-semibold text-foreground">
                   {space.title}
                 </span>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-2">
                   <Badge
                     variant="outline"
-                    className="h-4.5 rounded-md bg-[var(--nw-surface-muted)] px-1.5 text-[10px] font-medium text-muted-foreground tabular-nums"
+                    className="rounded-md bg-[var(--nw-surface-muted)] px-1.5 py-0 text-xs font-medium text-muted-foreground tabular-nums"
                   >
                     {space.member_count}人
                   </Badge>
                   <Badge
                     variant="outline"
-                    className="h-4.5 rounded-md border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-medium text-[var(--nw-type-accent)] tabular-nums"
+                    className="rounded-md border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 py-0 text-xs font-medium text-[var(--nw-type-accent)] tabular-nums"
                   >
                     {space.agent_count} AI员工
                   </Badge>
@@ -415,7 +415,7 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
                   {routerThinkingCaps.supportsReasoning && (
                     <Badge
                       variant="outline"
-                      className="h-4.5 shrink-0 rounded-md bg-muted px-1.5 text-[10px] font-normal text-muted-foreground"
+                      className="shrink-0 rounded-md bg-muted px-1.5 py-0 text-xs font-normal text-muted-foreground"
                     >
                       {reasoningLabels[resolvedRouterThinkingMode]}
                     </Badge>
@@ -455,7 +455,7 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
                     className="bg-background text-xs"
                   />
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-[var(--nw-text-tertiary)] tabular-nums">
+                    <span className="text-xs text-[var(--nw-text-tertiary)] tabular-nums">
                       {routerPromptDraft.length}/4096
                     </span>
                     <div className="flex gap-1.5">

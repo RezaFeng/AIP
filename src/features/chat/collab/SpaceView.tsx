@@ -1446,7 +1446,6 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       filesPanel={
         <SpaceFilesPanel
           spaceId={spaceId}
-          files={spaceFiles}
           currentUserId={currentUser?.id}
           canManage={isAdmin}
           onPreview={tabs.openFilePreview}

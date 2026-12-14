@@ -32,6 +32,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
@@ -271,7 +272,7 @@ export function aggregateSpaceAgentTasks(
   });
 }
 
-/** 协作群右侧「群任务清单」抽屉：下划线筛选 + 扁平折叠分组 + 缩进话题线与标签化元信息。 */
+/** 协作群右侧「群任务清单」抽屉：标准线型 Tabs 筛选 + 干净白色卡片分组。 */
 export function SpaceTasksPanel({
   spaceId,
   spaceArchived = false,
@@ -362,51 +363,36 @@ export function SpaceTasksPanel({
   };
 
   return (
-    <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background">
-      <div className="no-scrollbar flex h-9 shrink-0 items-center gap-4 overflow-x-auto border-b border-border px-3.5">
-        {filterItems.map((item) => {
-          const active = filter === item.key;
-          return (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => handleSelectFilter(item.key)}
-              className={cn(
-                'relative flex h-full shrink-0 cursor-pointer items-center gap-1.5 text-xs transition-colors outline-none focus-visible:text-primary',
-                active
-                  ? 'font-semibold text-primary'
-                  : 'font-normal text-muted-foreground hover:text-foreground',
-              )}
-            >
+    <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-[var(--nw-surface-muted)]">
+      <Tabs
+        value={filter}
+        onValueChange={(value) => handleSelectFilter(value as TaskFilter)}
+        className="shrink-0 gap-0 bg-background"
+      >
+        <TabsList variant="line" className="no-scrollbar gap-4 overflow-x-auto px-4 pt-1">
+          {filterItems.map((item) => (
+            <TabsTrigger key={item.key} value={item.key} className="text-xs tabular-nums">
               {item.dot && (
                 <span
                   aria-hidden="true"
                   className="size-1.5 shrink-0 rounded-full bg-[var(--nw-warning)]"
                 />
               )}
-              <span className="tabular-nums">{item.label}</span>
-              {active && (
-                <span
-                  aria-hidden="true"
-                  className="absolute inset-x-0 bottom-0 mx-auto h-0.5 w-6 rounded-full bg-primary"
-                />
-              )}
-            </button>
-          );
-        })}
-      </div>
+              <span>{item.label}</span>
+            </TabsTrigger>
+          ))}
+        </TabsList>
+      </Tabs>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto p-3">
         {visibleGroups.length === 0 ? (
-          <div className="p-4">
-            <EmptyState
-              compact
-              title="暂无任务"
-              description="在群聊中 @群助手 或专职 AI员工后，将在此展示多话题并行对话与轮次记录"
-            />
-          </div>
+          <EmptyState
+            compact
+            title="暂无任务"
+            description="在群聊中 @群助手 或专职 AI员工后，将在此展示多话题并行对话与轮次记录"
+          />
         ) : (
-          <div className="divide-y divide-border/70">
+          <div className="flex flex-col gap-3">
             {visibleGroups.map((group) => {
               const isOpen =
                 filter !== 'all' ? !filterCollapsed[group.key] : Boolean(expandedKeys[group.key]);
@@ -421,7 +407,7 @@ export function SpaceTasksPanel({
                 group.isSpaceAssistant ? s.is_space_assistant : s.agent_id === group.agentId,
               );
               return (
-                <AgentTaskGroupSection
+                <AgentTaskGroupCard
                   key={group.key}
                   spaceId={spaceId}
                   spaceArchived={spaceArchived}
@@ -497,7 +483,7 @@ interface TopicBucket {
   runs: SpaceRunSummary[];
 }
 
-function AgentTaskGroupSection({
+function AgentTaskGroupCard({
   spaceId,
   spaceArchived,
   currentUserId,
@@ -536,7 +522,6 @@ function AgentTaskGroupSection({
   });
   const visibleLimit = pagination.filter === filter ? pagination.limit : RUNS_BATCH_SIZE;
 
-  // 展开时懒拉取该执行体的完整轮次（内置群助手传 'assistant' -> agent_id=0），收起态零额外请求
   const agentRunsQuery = useSpaceAgentRuns(
     spaceId,
     open ? (group.isSpaceAssistant ? 'assistant' : (group.agentId ?? undefined)) : undefined,
@@ -694,133 +679,148 @@ function AgentTaskGroupSection({
   };
 
   return (
-    <Collapsible open={open} onOpenChange={handleOpenChange} className="bg-background">
-      <div className="flex items-center gap-1.5 bg-[var(--nw-surface-muted)]/70 px-3.5 py-2.5 transition-colors hover:bg-[var(--nw-surface-muted)]">
-        <CollapsibleTrigger
-          render={
-            <button
-              type="button"
-              data-space-agent-card={
-                group.isSpaceAssistant ? 'space-assistant' : (group.agentId ?? group.key)
-              }
-              className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            />
-          }
-        >
-          <div className="flex min-w-0 items-center gap-2">
-            <ChevronDown
-              className={cn(
-                'size-3.5 shrink-0 text-muted-foreground transition-transform duration-200',
-                !open && '-rotate-90',
+    <Collapsible
+      open={open}
+      onOpenChange={handleOpenChange}
+      className={cn(
+        'overflow-hidden rounded-xl border bg-card transition-colors',
+        tone === 'warning'
+          ? 'border-[var(--nw-warning-border)]'
+          : tone === 'error'
+            ? 'border-[var(--nw-error-border)]'
+            : tone === 'running'
+              ? 'border-[var(--nw-primary-border)]'
+              : 'border-border',
+      )}
+    >
+      <div className="flex flex-col bg-card">
+        <div className="flex items-center gap-2 p-3">
+          <CollapsibleTrigger
+            render={
+              <button
+                type="button"
+                data-space-agent-card={
+                  group.isSpaceAssistant ? 'space-assistant' : (group.agentId ?? group.key)
+                }
+                className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              />
+            }
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <ChevronDown
+                className={cn(
+                  'size-4 shrink-0 text-muted-foreground transition-transform duration-200',
+                  !open && '-rotate-90',
+                )}
+              />
+              <span
+                className={cn(
+                  'inline-flex size-7 shrink-0 items-center justify-center rounded-lg border',
+                  TONE_BADGE_CLASS[tone],
+                )}
+              >
+                {group.isSpaceAssistant ? (
+                  <Sparkles className="size-3.5" />
+                ) : (
+                  <Bot className="size-3.5" />
+                )}
+              </span>
+              <span className="truncate text-sm font-semibold text-foreground">
+                {group.agentName}
+              </span>
+              {group.isSpaceAssistant && (
+                <Badge
+                  variant="outline"
+                  className="shrink-0 rounded-md border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 py-0 text-xs font-medium text-[var(--nw-type-accent)]"
+                >
+                  内置
+                </Badge>
               )}
-            />
-            <span
-              className={cn(
-                'inline-flex size-6 shrink-0 items-center justify-center rounded-md border',
-                TONE_BADGE_CLASS[tone],
-              )}
-            >
-              {group.isSpaceAssistant ? (
-                <Sparkles className="size-3.5" />
-              ) : (
-                <Bot className="size-3.5" />
-              )}
-            </span>
-            <span className="truncate text-sm font-semibold text-foreground">
-              {group.agentName}
-            </span>
-            {group.isSpaceAssistant && (
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1">
               <Badge
                 variant="outline"
-                className="h-5 shrink-0 rounded-md border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[11px] font-medium text-[var(--nw-type-accent)]"
+                className={cn('px-2 py-0 text-xs font-medium', TONE_BADGE_CLASS[tone])}
               >
-                内置
+                {group.statusLabel}
               </Badge>
+              {activeTopicCount > 0 && (
+                <Badge
+                  variant="outline"
+                  className="rounded-md border-transparent bg-muted px-1.5 py-0 text-xs font-normal text-muted-foreground tabular-nums"
+                >
+                  {activeTopicCount}话题
+                </Badge>
+              )}
+              {fullRuns.length > 0 && (
+                <Badge
+                  variant="outline"
+                  className="rounded-md border-transparent bg-muted px-1.5 py-0 text-xs font-normal text-muted-foreground tabular-nums"
+                >
+                  {fullRuns.length}轮
+                </Badge>
+              )}
+            </div>
+          </CollapsibleTrigger>
+
+          {open && canShowReset && (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    data-space-reset-topic={
+                      group.isSpaceAssistant ? 'space-assistant' : group.agentId
+                    }
+                    disabled={resetting}
+                    loading={resetting}
+                    aria-label={`为 ${group.agentName} 开启新话题`}
+                    onClick={() => void handleResetThread()}
+                    className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
+                  />
+                }
+              >
+                {!resetting && <RotateCcw className="size-3.5" />}
+              </TooltipTrigger>
+              <TooltipContent>开启新话题</TooltipContent>
+            </Tooltip>
+          )}
+        </div>
+
+        {!open && (summaryTitle || focusFailureText) && (
+          <div className="flex items-center justify-between gap-2 px-3 pb-3 pl-9">
+            <div className="flex min-w-0 items-center gap-2">
+              <Badge
+                variant="outline"
+                className="shrink-0 rounded-md bg-[var(--nw-surface-muted)] px-1.5 py-0 text-xs font-normal text-muted-foreground"
+              >
+                最新
+              </Badge>
+              <span
+                className={cn(
+                  'truncate text-xs',
+                  focusFailureText ? 'text-[var(--nw-error)]' : 'text-foreground',
+                )}
+              >
+                {focusFailureText || summaryTitle}
+              </span>
+            </div>
+            {focus && (
+              <span className="shrink-0 text-xs text-[var(--nw-text-tertiary)] tabular-nums">
+                {formatTime(focus.updated_at)}
+              </span>
             )}
           </div>
-
-          <div className="flex shrink-0 items-center gap-1.5">
-            <Badge
-              variant="outline"
-              className={cn('h-5 px-1.5 text-[11px] font-medium', TONE_BADGE_CLASS[tone])}
-            >
-              {group.statusLabel}
-            </Badge>
-            {activeTopicCount > 0 && (
-              <Badge
-                variant="outline"
-                className="h-5 rounded-md border-transparent bg-muted px-1.5 text-[11px] font-normal text-muted-foreground tabular-nums"
-              >
-                {activeTopicCount}话题
-              </Badge>
-            )}
-            {fullRuns.length > 0 && (
-              <Badge
-                variant="outline"
-                className="h-5 rounded-md border-transparent bg-muted px-1.5 text-[11px] font-normal text-muted-foreground tabular-nums"
-              >
-                {fullRuns.length}轮
-              </Badge>
-            )}
-          </div>
-        </CollapsibleTrigger>
-
-        {open && canShowReset && (
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  data-space-reset-topic={
-                    group.isSpaceAssistant ? 'space-assistant' : group.agentId
-                  }
-                  disabled={resetting}
-                  loading={resetting}
-                  aria-label={`为 ${group.agentName} 开启新话题`}
-                  onClick={() => void handleResetThread()}
-                  className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
-                />
-              }
-            >
-              {!resetting && <RotateCcw className="size-3.5" />}
-            </TooltipTrigger>
-            <TooltipContent>开启新话题</TooltipContent>
-          </Tooltip>
         )}
       </div>
 
-      {!open && (summaryTitle || focusFailureText) && (
-        <div className="flex items-center justify-between gap-2 border-t border-border/60 px-3.5 py-2 pl-10">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <Badge
-              variant="outline"
-              className="h-5 shrink-0 rounded-md bg-[var(--nw-surface-muted)] px-1.5 text-[11px] font-normal text-muted-foreground"
-            >
-              最新
-            </Badge>
-            <span
-              className={cn(
-                'truncate text-xs',
-                focusFailureText ? 'text-[var(--nw-error)]' : 'font-medium text-foreground',
-              )}
-            >
-              {focusFailureText || summaryTitle}
-            </span>
-          </div>
-          {focus && (
-            <span className="shrink-0 text-xs text-[var(--nw-text-tertiary)] tabular-nums">
-              {formatTime(focus.updated_at)}
-            </span>
-          )}
-        </div>
-      )}
-
       <CollapsibleContent>
-        <div className="border-t border-border/60 bg-background">
+        <div className="border-t border-border bg-card">
           {topicBuckets.length === 0 ? (
-            <div className="px-3.5 py-4 text-center text-xs text-muted-foreground">
+            <div className="px-3 py-4 text-center text-xs text-muted-foreground">
               在群聊中 @{group.agentName} 即可发起协作
             </div>
           ) : (
@@ -829,7 +829,7 @@ function AgentTaskGroupSection({
                 group.isSpaceAssistant ? 'space-assistant' : (group.agentId ?? group.key)
               }
               onScroll={handleRunsScroll}
-              className="max-h-96 divide-y divide-border/60 overflow-y-auto overscroll-contain"
+              className="max-h-96 divide-y divide-border/70 overflow-y-auto overscroll-contain"
             >
               {topicBuckets.map((bucket) => {
                 const isLatestSession = Boolean(
@@ -845,31 +845,31 @@ function AgentTaskGroupSection({
                   <div
                     key={bucket.key}
                     data-space-session={bucket.sessionId ?? 'unlinked'}
-                    className="flex flex-col gap-1.5 px-3.5 py-2.5 pl-6"
+                    className="flex flex-col gap-2 p-3"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-1.5">
+                      <div className="flex min-w-0 items-center gap-2">
                         <span className="truncate text-xs font-medium text-foreground">
                           # {bucket.title}
                         </span>
                         {bucket.archived ? (
                           <Badge
                             variant="outline"
-                            className="h-4 shrink-0 rounded-md bg-muted px-1.5 text-[10px] font-normal text-[var(--nw-text-tertiary)]"
+                            className="shrink-0 rounded-md bg-muted px-1.5 py-0 text-xs font-normal text-[var(--nw-text-tertiary)]"
                           >
                             已归档
                           </Badge>
                         ) : bucket.session && bucket.session.active_run_count > 0 ? (
                           <Badge
                             variant="outline"
-                            className="h-4 shrink-0 rounded-md border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-normal text-[var(--nw-type-accent)] tabular-nums"
+                            className="shrink-0 rounded-md border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 py-0 text-xs font-normal text-[var(--nw-type-accent)] tabular-nums"
                           >
                             进行中 {bucket.session.active_run_count}
                           </Badge>
                         ) : isLatestSession ? (
                           <Badge
                             variant="outline"
-                            className="h-4 shrink-0 rounded-md bg-[var(--nw-surface-muted)] px-1.5 text-[10px] font-normal text-muted-foreground"
+                            className="shrink-0 rounded-md bg-[var(--nw-surface-muted)] px-1.5 py-0 text-xs font-normal text-muted-foreground"
                           >
                             当前
                           </Badge>
@@ -883,7 +883,7 @@ function AgentTaskGroupSection({
                           size="xs"
                           data-continue-session={bucket.session.id}
                           onClick={() => onContinueSession(bucket.session!)}
-                          className="h-5 shrink-0 gap-0.5 px-1.5 text-xs font-medium text-[var(--nw-type-accent)] hover:bg-[var(--nw-primary-subtle)]"
+                          className="h-6 shrink-0 gap-1 px-2 text-xs font-medium text-[var(--nw-type-accent)] hover:bg-[var(--nw-primary-subtle)]"
                         >
                           <span>续接</span>
                           <ArrowUpRight className="size-3" />
@@ -892,11 +892,11 @@ function AgentTaskGroupSection({
                     </div>
 
                     {bucket.runs.length === 0 ? (
-                      <div className="border-l-2 border-border py-1 pl-2.5 text-xs text-muted-foreground">
+                      <div className="border-l-2 border-border py-1 pl-3 text-xs text-muted-foreground">
                         暂无执行轮次
                       </div>
                     ) : (
-                      <div className="flex flex-col gap-1 border-l-2 border-border pl-2.5">
+                      <div className="flex flex-col gap-1 border-l-2 border-border pl-3">
                         {bucket.runs.map((run) => {
                           const canEditQueued = Boolean(
                             run.state === 'queued' &&
@@ -931,7 +931,7 @@ function AgentTaskGroupSection({
                     variant="ghost"
                     size="xs"
                     onClick={loadMoreRuns}
-                    className="h-6 text-xs text-muted-foreground tabular-nums hover:text-foreground"
+                    className="h-7 text-xs text-muted-foreground tabular-nums hover:text-foreground"
                   >
                     加载更多（已显示 {visibleRuns.length} / {displayedRuns.length}）
                   </Button>
@@ -979,7 +979,7 @@ function SpaceRunRow({
     <div
       data-space-run-row={run.run_id}
       className={cn(
-        'flex flex-col gap-1.5 rounded-lg px-2 py-2 transition-colors',
+        'flex flex-col gap-2 rounded-lg p-2 transition-colors',
         needsApproval
           ? 'border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)]/50'
           : 'hover:bg-muted/50',
@@ -990,20 +990,20 @@ function SpaceRunRow({
         onClick={() => onOpenTask(run.run_id, title, runTone)}
         className="flex w-full cursor-pointer items-center justify-between gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex min-w-0 items-center gap-2">
           <span className={cn('size-1.5 shrink-0 rounded-full', TONE_DOT_CLASS[runTone])} />
           <span className="min-w-0 truncate text-xs font-medium text-foreground">{title}</span>
         </div>
         <Badge
           variant="outline"
-          className={cn('h-5 shrink-0 px-1.5 text-[11px] font-medium', TONE_BADGE_CLASS[runTone])}
+          className={cn('shrink-0 px-2 py-0 text-xs font-medium', TONE_BADGE_CLASS[runTone])}
         >
           {statusText}
         </Badge>
       </button>
 
       <div className="flex items-center justify-between gap-2 pl-3">
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
           <span className="truncate font-medium text-muted-foreground">{initiator}</span>
           <span className="shrink-0 text-[var(--nw-text-tertiary)] tabular-nums">
             {formatTime(run.updated_at)}
@@ -1011,7 +1011,7 @@ function SpaceRunRow({
           {artifactCount > 0 && (
             <Badge
               variant="outline"
-              className="h-4.5 shrink-0 rounded-md border-transparent bg-[var(--nw-primary-subtle)] px-1.5 text-[11px] font-medium text-[var(--nw-type-accent)] tabular-nums"
+              className="shrink-0 rounded-md border-transparent bg-[var(--nw-primary-subtle)] px-1.5 py-0 text-xs font-medium text-[var(--nw-type-accent)] tabular-nums"
             >
               {artifactCount}份交付物
             </Badge>
@@ -1026,9 +1026,9 @@ function SpaceRunRow({
               size="xs"
               data-edit-queued-run={run.run_id}
               onClick={() => onEditQueuedRun(run)}
-              className="h-5 gap-1 rounded-md px-1.5 text-[11px] shadow-none"
+              className="h-6 gap-1 rounded-md px-2 text-xs shadow-none"
             >
-              <Pencil className="size-2.5" />
+              <Pencil className="size-3" />
               编辑指令
             </Button>
           )}
@@ -1039,20 +1039,22 @@ function SpaceRunRow({
               size="xs"
               data-locate-seq={run.trigger_message_seq}
               onClick={() => onLocateMessage(run.trigger_message_seq!)}
-              className="h-5 gap-0.5 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+              className="h-6 gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground"
             >
-              <MapPin className="size-2.5" />
+              <MapPin className="size-3" />
               定位
             </Button>
           )}
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="icon-xs"
             aria-label={`查看 ${title} 详情`}
             onClick={() => onOpenTask(run.run_id, title, runTone)}
-            className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            className="size-6 text-muted-foreground hover:text-foreground"
           >
             <ChevronRight className="size-3.5" />
-          </button>
+          </Button>
         </div>
       </div>
 
@@ -1068,7 +1070,7 @@ function SpaceRunRow({
       )}
 
       {failureText && (
-        <div className="flex items-start gap-1.5 rounded-md bg-[var(--nw-error-bg)] px-2 py-1 text-xs leading-relaxed text-[var(--nw-error)]">
+        <div className="flex items-start gap-2 rounded-md bg-[var(--nw-error-bg)] px-2 py-1 text-xs leading-relaxed text-[var(--nw-error)]">
           <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
           <span className="line-clamp-2">{failureText}</span>
         </div>
