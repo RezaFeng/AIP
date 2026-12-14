@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums.run import RunState
-from app.core.http import require_idempotency_key, set_etag
+from app.core.http import parse_if_match, require_idempotency_key, set_etag
 from app.core.security import get_current_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
@@ -20,6 +20,7 @@ from app.schemas.run import (
     RunInterruptResolveIn,
     RunOut,
     RunPageOut,
+    RunQueuedUpdateIn,
     RunSteerIn,
     RunSteerOut,
     RunStepListOut,
@@ -36,6 +37,7 @@ from app.services.runs.lifecycle import (
     get_event_seq,
     queue_run_notification,
     request_cancel,
+    update_queued_run_by_actor,
 )
 from app.services.runs.queries import (
     extract_evaluation_sample,
@@ -50,6 +52,11 @@ from app.services.runs.streaming.sse import build_run_stream, get_authorized_run
 from app.services.sessions.service import fork_run_step_from_snapshot
 
 router = APIRouter(prefix="/runs", tags=["runs"])
+
+
+def _optional_run_if_match(if_match: str | None = Header(default=None, alias="If-Match")) -> int | None:
+    """运行排队改单可选 If-Match 头解析（允许初始版本 0）。"""
+    return parse_if_match(if_match, required=False, allow_zero=True)
 
 
 @router.get("", response_model=RunPageOut, summary="分页查询当前用户的运行列表")
@@ -110,6 +117,42 @@ async def cancel_run_route(
     await drain_run_notifications(db, redis_enabled=redis_enabled)
     event_seq = await get_event_seq(db, run.id)
     out = RunOut.from_run(run, event_seq=event_seq)
+    set_etag(response, out.version)
+    return out
+
+
+@router.post("/{run_id}/update-queued", response_model=RunOut, summary="修改排队中运行的用户输入正文")
+async def update_queued_run_route(
+    run_id: str,
+    body: RunQueuedUpdateIn,
+    response: Response,
+    expected_version: int | None = Depends(_optional_run_if_match),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> RunOut:
+    try:
+        run = await update_queued_run_by_actor(
+            db,
+            run_id,
+            actor.id,
+            input_text=body.input_text,
+            expected_version=expected_version,
+        )
+        await db.commit()
+    except RunNotFoundError as exc:
+        await db.rollback()
+        raise CustomException(status_code=404, detail=str(exc)) from None
+    except PermissionError as exc:
+        await db.rollback()
+        raise CustomException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        await db.rollback()
+        raise CustomException(status_code=400, detail=str(exc)) from None
+    except RunConflictError as exc:
+        await db.rollback()
+        raise CustomException(status_code=409, error_code="RUN_NOT_QUEUED", detail=str(exc)) from None
+    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    out = await read_run_detail(db, run)
     set_etag(response, out.version)
     return out
 

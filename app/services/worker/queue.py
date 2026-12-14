@@ -20,6 +20,7 @@ from app.services.runs.lifecycle import (
     flush_post_commit_signals,
     pop_post_commit_signals,
     resume_interrupted_run,
+    thread_queue_dispatch_filter,
 )
 
 
@@ -54,7 +55,10 @@ class DatabaseRunQueue:
         self._max_parallel_subagents = max(1, int(max_parallel_subagents))
 
     def _blocked_predicates(self) -> tuple[ColumnElement[bool], ...]:
-        return tuple(blocked_filter() for blocked_filter in iter_run_dispatch_filters())
+        return (
+            thread_queue_dispatch_filter(),
+            *(blocked_filter() for blocked_filter in iter_run_dispatch_filters()),
+        )
 
     @staticmethod
     def _supports_skip_locked(db: AsyncSession) -> bool:

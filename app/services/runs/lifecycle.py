@@ -5,8 +5,9 @@ from decimal import Decimal
 from types import EllipsisType
 from uuid import uuid4
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql import ColumnElement
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
@@ -30,6 +31,7 @@ from app.schemas.task_list import reconcile_task_list_for_terminal_state
 from app.services.runs.hooks import (
     RunAccessDecision,
     evaluate_run_access,
+    iter_queued_run_updated_listeners,
     iter_run_claim_guards,
     iter_run_completion_hooks,
     iter_run_state_listeners,
@@ -93,6 +95,34 @@ ALLOWED_TRANSITIONS = {
 }
 
 
+def thread_queue_dispatch_filter() -> ColumnElement[bool]:
+    """全局同线程 FIFO 串行门控：排队中且未占线程槽的运行须等待同 thread_id 的在途运行及更早排队运行完成后再认领。"""
+    sib = AgentRun.__table__.alias("thread_queue_sibling")
+    blocking = exists(
+        select(sib.c.id).where(
+            sib.c.thread_id == AgentRun.thread_id,
+            sib.c.id != AgentRun.id,
+            sib.c.is_deleted == 0,
+            sib.c.state.not_in(TERMINAL_STATES),
+            or_(
+                sib.c.active_thread_id == AgentRun.thread_id,
+                and_(
+                    sib.c.state == RunState.QUEUED,
+                    or_(
+                        sib.c.create_time < AgentRun.create_time,
+                        and_(sib.c.create_time == AgentRun.create_time, sib.c.id < AgentRun.id),
+                    ),
+                ),
+            ),
+        )
+    )
+    return and_(
+        AgentRun.state == RunState.QUEUED,
+        AgentRun.active_thread_id.is_(None),
+        blocking,
+    )
+
+
 async def create_run(
     db: AsyncSession,
     owner_id: int,
@@ -127,11 +157,16 @@ async def create_run(
     triggered_by_user_id: int | None = None,
     credential_actor_id: int | None = None,
     trigger_message_seq: int | None = None,
+    handoff_from_run_id: str | None = None,
+    handoff_reason: str | None = None,
+    trace_id: str | None = None,
     allow_thread_queue: bool = False,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
     if owner_id <= 0 or request_key is not None and (not request_key or len(request_key) > 128):
         raise ValueError("无效的运行所有者或提交键")
+    if handoff_from_run_id is not None and (not handoff_from_run_id or len(handoff_from_run_id) > 36):
+        raise ValueError("无效的转交来源运行 ID")
     if space_id is not None and project_id is not None:
         raise ValueError("运行不能同时归属协作空间与个人项目工作区")
     if thread_id is not None and (not thread_id or len(thread_id) > 36):
@@ -152,6 +187,24 @@ async def create_run(
     raw_capabilities = [BuiltinCapability.CODE_EXECUTION.value] if agent_builtin_capabilities is None else agent_builtin_capabilities
     normalized_capabilities = list(dict.fromkeys(BuiltinCapability(item).value for item in raw_capabilities))
     normalized_mentions = list(dict.fromkeys(int(item) for item in (mentioned_agent_ids or ()) if int(item) > 0))
+    normalized_handoff_reason = handoff_reason[:512] if handoff_reason else None
+    inherited_trace_id: str | None = trace_id
+    if handoff_from_run_id is not None:
+        source_row = (
+            await db.execute(
+                select(AgentRun.trace_id, AgentRun.project_id, AgentRun.project_instructions).where(AgentRun.id == handoff_from_run_id)
+            )
+        ).first()
+        if source_row is not None:
+            if not inherited_trace_id:
+                inherited_trace_id = source_row[0]
+            if space_id is None:
+                if project_id is None:
+                    project_id = source_row[1]
+                    if project_instructions is None:
+                        project_instructions = source_row[2]
+                elif project_instructions is None and project_id == source_row[1]:
+                    project_instructions = source_row[2]
     active_run = run_settings or RunRuntimeSettings()
     if model_timeout_seconds is ...:
         model_timeout_seconds = active_run.agent_default_model_timeout_seconds
@@ -187,6 +240,8 @@ async def create_run(
                 or existing.tool_timeout_seconds != tool_timeout_seconds
                 or existing.max_queue_wait_seconds != max_queue_wait_seconds
                 or existing.require_mcp_approval != require_mcp_approval
+                or existing.handoff_from_run_id != handoff_from_run_id
+                or existing.handoff_reason != normalized_handoff_reason
                 or thread_id is not None
                 and existing.thread_id != thread_id
             ):
@@ -228,19 +283,20 @@ async def create_run(
             if active_run is not None:
                 raise RunConflictError("同一检查点线程已有未结束的运行")
     now = shanghai_now(naive=True)
-    trace_id: str | None = None
+    resolved_trace_id: str | None = inherited_trace_id
     if parent_run_id is not None:
         parent_row = (
             await db.execute(select(AgentRun.trace_id, AgentRun.project_id, AgentRun.project_instructions).where(AgentRun.id == parent_run_id))
         ).first()
         if parent_row is not None:
-            trace_id = parent_row[0]
-            if project_id is None:
+            if not resolved_trace_id:
+                resolved_trace_id = parent_row[0]
+            if project_id is None and space_id is None:
                 project_id = parent_row[1]
                 if project_instructions is None:
                     project_instructions = parent_row[2]
-    if not trace_id:
-        trace_id = new_trace_id()
+    if not resolved_trace_id:
+        resolved_trace_id = new_trace_id()
     run = AgentRun(
         id=str(uuid4()),
         owner_id=owner_id,
@@ -249,7 +305,7 @@ async def create_run(
         thread_id=thread_id or str(uuid4()),
         session_id=session_id,
         parent_run_id=parent_run_id,
-        trace_id=trace_id,
+        trace_id=resolved_trace_id,
         trigger_source=normalized_trigger_source,
         execution_mode=normalized_execution_mode,
         display_name=display_name[:128] if display_name else None,
@@ -282,6 +338,8 @@ async def create_run(
         triggered_by_user_id=triggered_by_user_id,
         credential_actor_id=credential_actor_id,
         trigger_message_seq=trigger_message_seq,
+        handoff_from_run_id=handoff_from_run_id,
+        handoff_reason=normalized_handoff_reason,
     )
     run.active_thread_id = None if allow_thread_queue else run.thread_id
     db.add(run)
@@ -332,6 +390,30 @@ async def update_queued_run_input(
         db.add(AgentRunMessage(run_id=run.id, owner_id=run.owner_id, role=MessageRole.USER, content=input_text))
     await db.flush()
     return run
+
+
+async def update_queued_run_by_actor(
+    db: AsyncSession,
+    run_id: str,
+    actor_id: int,
+    *,
+    input_text: str,
+    expected_version: int | None = None,
+) -> AgentRun:
+    """统一排队改单入口：校验操作人权限，原子更新排队用户输入并通知监听器与事件流。"""
+    run, decision = await get_accessible_run(db, run_id, actor_id)
+    if not decision.can_cancel:
+        raise PermissionError(decision.denial_reason or "当前用户无权修改该排队运行")
+    updated = await update_queued_run_input(
+        db,
+        run.id,
+        input_text=input_text,
+        expected_version=expected_version,
+    )
+    for listener in iter_queued_run_updated_listeners():
+        await listener(db, updated)
+    queue_run_notification(db, updated.id)
+    return updated
 
 
 async def record_run_usage(
@@ -462,6 +544,19 @@ async def transition_run_state(
     )
     await db.flush()
     await db.refresh(run)
+    if state in TERMINAL_STATES:
+        has_queued_sibling = await db.scalar(
+            select(AgentRun.id)
+            .where(
+                AgentRun.thread_id == run.thread_id,
+                AgentRun.id != run.id,
+                AgentRun.state == RunState.QUEUED,
+                AgentRun.is_deleted == 0,
+            )
+            .limit(1)
+        )
+        if has_queued_sibling is not None:
+            queue_worker_wakeup(db, "thread_next_ready")
     if notify_listeners:
         for listener in iter_run_state_listeners():
             await listener(db, run, state, now)
@@ -485,16 +580,18 @@ async def claim_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -
     return await transition_run_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
 
 
-async def list_child_runs(db: AsyncSession, parent_run_id: str, owner_id: int) -> list[AgentRun]:
+async def list_child_runs(db: AsyncSession, parent_run_id: str, owner_id: int | None = None) -> list[AgentRun]:
+    conditions = [
+        AgentRun.parent_run_id == parent_run_id,
+        AgentRun.is_deleted == 0,
+    ]
+    if owner_id is not None:
+        conditions.append(or_(AgentRun.owner_id == owner_id, AgentRun.space_id.is_not(None)))
     return list(
         (
             await db.scalars(
                 select(AgentRun)
-                .where(
-                    AgentRun.parent_run_id == parent_run_id,
-                    AgentRun.owner_id == owner_id,
-                    AgentRun.is_deleted == 0,
-                )
+                .where(*conditions)
                 .order_by(AgentRun.create_time, AgentRun.id)
             )
         ).all()

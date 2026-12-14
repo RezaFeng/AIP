@@ -18,12 +18,13 @@ class RunState(StrEnum):
 
 
 class RunTriggerSource(StrEnum):
-    """运行发起源：主会话用户输入、主控委派、用户直聊子代理或协作空间主动观察。"""
+    """运行发起源：主会话用户输入、主控委派、用户直聊子代理、协作空间主动观察或专职智能体受控转交。"""
 
     USER = "user"
     DELEGATION = "delegation"
     USER_DIRECT = "user_direct"
     AMBIENT = "ambient"
+    HANDOFF = "handoff"
 
 
 class RunExecutionMode(StrEnum):

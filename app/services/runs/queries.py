@@ -1,3 +1,5 @@
+from collections.abc import Sequence
+
 from ag_ui.core import EventType
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,10 +15,30 @@ from app.services.runs.lifecycle import TERMINAL_STATES, get_event_seq, get_even
 from app.services.runs.streaming.sse import get_authorized_run
 
 
-async def load_run_presentation(db: AsyncSession, owner_id: int, run_ids: list[str]) -> dict:
+async def _load_handoff_source_names(db: AsyncSession, runs: Sequence[AgentRun]) -> dict[str, str | None]:
+    source_ids = list(dict.fromkeys(item.handoff_from_run_id for item in runs if item.handoff_from_run_id))
+    if not source_ids:
+        return {}
+    rows = (await db.execute(select(AgentRun.id, AgentRun.display_name).where(AgentRun.id.in_(source_ids)))).all()
+    return {str(rid): name for rid, name in rows}
+
+
+async def load_run_presentation(db: AsyncSession, actor_id: int, run_ids: list[str]) -> dict:
     if not run_ids:
         return {}
-    runs = (await db.scalars(select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.id.in_(run_ids)))).all()
+    candidates = (await db.scalars(select(AgentRun).where(AgentRun.id.in_(run_ids), AgentRun.is_deleted == 0))).all()
+    runs: list[AgentRun] = []
+    for run in candidates:
+        if run.space_id is not None:
+            decision = await evaluate_run_access(db, run, actor_id)
+            if decision is not None:
+                if not decision.can_read:
+                    continue
+            elif run.owner_id != actor_id:
+                continue
+        elif run.owner_id != actor_id:
+            continue
+        runs.append(run)
     if not runs:
         return {}
     parts = {run.id: [] for run in runs}
@@ -85,6 +107,7 @@ async def list_user_runs(
     )
     run_ids = [item.id for item in runs]
     seqs = await get_event_seqs(db, run_ids)
+    handoff_names = await _load_handoff_source_names(db, runs)
     pending: dict[str, tuple[str, str]] = {}
     if run_ids:
         rows = (
@@ -103,6 +126,7 @@ async def list_user_runs(
                 seqs.get(item.id, 0),
                 interrupt_kind=pending[item.id][1] if item.id in pending else None,
                 pending_interrupt_id=pending[item.id][0] if item.id in pending else None,
+                handoff_from_agent_name=handoff_names.get(item.handoff_from_run_id) if item.handoff_from_run_id else None,
             )
             for item in runs
         ],
@@ -128,17 +152,21 @@ async def read_run_detail(db: AsyncSession, run: AgentRun) -> RunOut:
         ).first()
         if row is not None:
             pending_interrupt_id, interrupt_kind = row[0], row[1]
+    handoff_from_agent_name: str | None = None
+    if run.handoff_from_run_id:
+        handoff_from_agent_name = await db.scalar(select(AgentRun.display_name).where(AgentRun.id == run.handoff_from_run_id))
     return RunOut.from_run(
         run,
         event_seq,
         interrupt_kind=interrupt_kind,
         pending_interrupt_id=pending_interrupt_id,
+        handoff_from_agent_name=handoff_from_agent_name,
     )
 
 
 async def list_run_children_with_interrupts(db: AsyncSession, run: AgentRun, owner_id: int) -> list[RunOut]:
     """查询主运行委派的子代理运行列表及各自挂起中断状态。"""
-    raw_children = await list_child_runs(db, run.id, run.owner_id)
+    raw_children = await list_child_runs(db, run.id)
     children: list[AgentRun] = []
     for child in raw_children:
         if child.space_id is not None:
@@ -148,9 +176,12 @@ async def list_run_children_with_interrupts(db: AsyncSession, run: AgentRun, own
                     continue
             elif child.owner_id != owner_id:
                 continue
+        elif child.owner_id != owner_id:
+            continue
         children.append(child)
     child_ids = [item.id for item in children]
     seqs = await get_event_seqs(db, child_ids)
+    handoff_names = await _load_handoff_source_names(db, children)
     pending: dict[str, tuple[str, str]] = {}
     if child_ids:
         rows = (
@@ -168,6 +199,7 @@ async def list_run_children_with_interrupts(db: AsyncSession, run: AgentRun, own
             seqs.get(item.id, 0),
             interrupt_kind=pending[item.id][1] if item.id in pending else None,
             pending_interrupt_id=pending[item.id][0] if item.id in pending else None,
+            handoff_from_agent_name=handoff_names.get(item.handoff_from_run_id) if item.handoff_from_run_id else None,
         )
         for item in children
     ]

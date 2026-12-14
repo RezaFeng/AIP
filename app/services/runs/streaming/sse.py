@@ -294,7 +294,7 @@ async def build_run_stream(
                         current_state = checked.state
 
                     if need_pg_sync:
-                        child_runs = await list_child_runs(db, run_id, current_run.owner_id) if multiplex_children else []
+                        child_runs = await list_child_runs(db, run_id) if multiplex_children else []
                         all_ids = [run_id, *(c.id for c in child_runs if c.id not in completed_child_ids)]
                         seqs = await get_event_seqs(db, all_ids)
                         ag_ui_counts = await count_ag_ui_events_batch(db, all_ids)

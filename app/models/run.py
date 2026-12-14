@@ -136,6 +136,8 @@ class AgentRun(CustomBaseModel):
     triggered_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="协作空间内发起本次唤醒的用户 ID")
     credential_actor_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="执行连接器与工具快照时使用的凭据主体用户 ID")
     trigger_message_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="触发本次运行的空间消息单调序号")
+    handoff_from_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="触发本轮受控转交的来源运行 ID；空值表示非转交运行")
+    handoff_reason: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="专职智能体发起受控转交的原因说明")
 
 
 class AgentRunEvent(CustomBaseModel):
