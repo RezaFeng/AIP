@@ -18,6 +18,7 @@ from app.core.enums.space import (
 )
 from app.core.http import UtcDatetime
 from app.schemas.agent import AgentMcpConnectionIn
+from app.schemas.task_list import TaskListSnapshotOut
 
 SpaceTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 
@@ -412,6 +413,11 @@ class SpaceRunSummaryOut(BaseModel):
     pending_interrupt_id: str | None = Field(default=None, description="当前挂起中断 ID", examples=[None])
     can_current_user_approve: bool = Field(default=False, description="当前用户是否有权审批挂起中断", examples=[False])
     artifact_count: int = Field(default=0, ge=0, description="该任务产出的群文件数量", examples=[0])
+    task_list: TaskListSnapshotOut | None = Field(
+        default=None,
+        description="运行期动态任务清单最新快照",
+        examples=[None],
+    )
     created_at: UtcDatetime = Field(description="创建时间（UTC）", examples=["2026-12-13T00:00:00Z"])
     updated_at: UtcDatetime = Field(description="更新时间（UTC）", examples=["2026-12-13T00:00:00Z"])
 

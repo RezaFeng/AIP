@@ -5,6 +5,7 @@ import json
 import re
 
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
+import pytest
 
 from app.services.harness.context import RuntimeRunConfig
 from app.services.harness.prompts import (
@@ -121,8 +122,43 @@ def test_build_system_prompt_keeps_static_prefix_invariant_and_includes_prompt_g
         "你是企业财务助手。",
         "规则A。",
         "规则B。",
+        "in_progress",
+        "update_task_status",
+        "update_task_statuses",
     ):
         assert expected in prompt_a
+    assert "不要调用 write_plan" not in prompt_a
+
+
+@pytest.mark.anyio
+async def test_native_planning_tool_source_uses_chinese_descriptions_without_english_guidance() -> None:
+    """原生 Planning 能力禁用英文重复引导，统一使用中文工具描述覆盖 6 项核心计划工具。"""
+    from pydantic_ai_harness import Planning
+
+    from app.core.settings import AppSettings
+    from app.models.provider import ModelCatalog
+    from app.models.run import AgentRun
+    from app.services.tools.assembly import PLANNING_TOOL_DESCRIPTIONS, _NativePlanningToolSource
+    from app.services.tools.registry import ToolSourceContext
+
+    source = _NativePlanningToolSource()
+    run = AgentRun(id="run-plan-zh", owner_id=1, thread_id="t-plan-zh", model_id=1)
+    model = ModelCatalog(id=1, provider_id=1, display_name="Model", external_id="m", verified_capabilities=["tools"])
+    ctx = ToolSourceContext(sessions=None, model=model, settings=AppSettings())  # type: ignore[arg-type]
+    caps = await source.capabilities(None, run, context=ctx)  # type: ignore[arg-type]
+    assert len(caps) == 1
+    cap = caps[0]
+    assert isinstance(cap, Planning)
+    assert cap.guidance == ""
+    assert cap.descriptions == PLANNING_TOOL_DESCRIPTIONS
+    assert set(PLANNING_TOOL_DESCRIPTIONS) == {
+        "write_plan",
+        "read_plan",
+        "add_task",
+        "update_task_status",
+        "update_task_statuses",
+        "remove_task",
+    }
 
 
 def test_append_deferred_tools_reminder_anchors_tail_and_caps_overflow() -> None:

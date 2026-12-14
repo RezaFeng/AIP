@@ -517,12 +517,54 @@ async def test_dispatch_ambient_preserves_artifacts_speaker_context_and_toctou_a
             assert att is not None
             assert att.artifact_id == artifact_id
 
-            # 验证 _space_run_context_provider 注入低打扰 AMBIENT 发言人提示
+            # 验证 _space_run_context_provider 注入低打扰 AMBIENT 发言人提示（区分群助手与专职智能体）
             contribs = await _space_run_context_provider(db, amb_run, catalog_model=None, resume=False)
             assert contribs
             speaker_doc = next(d for d in contribs[0].documents if d.source == "collab_trigger_speaker")
             assert "未显式 @" in speaker_doc.content
             assert "低打扰" in speaker_doc.content
+            assert "write_plan" in speaker_doc.content
+
+            # 验证专职智能体在 AMBIENT 模式下不被压制规划能力，明确要求多步任务调用 write_plan
+            spec_amb_run = AgentRun(
+                id=amb_run.id,
+                owner_id=amb_run.owner_id,
+                agent_id=999,
+                thread_id=amb_run.thread_id,
+                space_id=amb_run.space_id,
+                triggered_by_user_id=amb_run.triggered_by_user_id,
+                trigger_message_seq=amb_run.trigger_message_seq,
+                trigger_source=RunTriggerSource.AMBIENT.value,
+            )
+            spec_contribs = await _space_run_context_provider(db, spec_amb_run, catalog_model=None, resume=False)
+            assert spec_contribs
+            spec_doc = next(d for d in spec_contribs[0].documents if d.source == "collab_trigger_speaker")
+            assert "未显式 @" in spec_doc.content
+            assert "低打扰" in spec_doc.content
+            assert "write_plan" in spec_doc.content
+
+            # 验证 SpaceRunSummaryOut 透出 task_list 快照
+            await db.execute(
+                update(AgentRun)
+                .where(AgentRun.id == amb_run.id)
+                .values(
+                    task_list={
+                        "revision": 2,
+                        "items": [
+                            {"id": "step-1", "title": "整理会议纪要", "status": "completed"},
+                            {"id": "step-2", "title": "提炼待办清单", "status": "in_progress"},
+                        ],
+                    }
+                )
+            )
+            await db.commit()
+
+        runs_resp = await client.get(f"/api/v2/spaces/{space_id}/runs", headers=alice_h)
+        assert runs_resp.status_code == 200, runs_resp.text
+        matched_run = next(item for item in runs_resp.json() if item["run_id"] == amb_run.id)
+        assert matched_run["task_list"] is not None
+        assert matched_run["task_list"]["revision"] == 2
+        assert [i["status"] for i in matched_run["task_list"]["items"]] == ["completed", "in_progress"]
 
         # Post-LLM TOCTOU 检查：若在派发前已有更新的人类发言，dispatch_ambient_space_targets 必须中止返回 []
         async with env.sessions() as db:

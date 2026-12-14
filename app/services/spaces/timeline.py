@@ -43,6 +43,7 @@ from app.schemas.space import (
     SpaceQueuedRunUpdateIn,
     SpaceRunSummaryOut,
 )
+from app.schemas.task_list import TaskListSnapshotOut
 from app.services.agents.service import render_agent_prompt, require_available_text_model
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import (
@@ -503,6 +504,7 @@ async def _serialize_space_runs(
                 pending_interrupt_id=pend[0] if pend is not None else None,
                 can_current_user_approve=can_approve,
                 artifact_count=file_counts.get(run.id, 0),
+                task_list=(TaskListSnapshotOut.model_validate(run.task_list) if isinstance(run.task_list, dict) else None),
                 created_at=run.create_time,
                 updated_at=run.update_time,
             )

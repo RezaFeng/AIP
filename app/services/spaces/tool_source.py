@@ -54,8 +54,9 @@ from app.services.tools.registry import (
 
 SPACE_TASK_PROMPT_FRAGMENT = (
     "## 协作空间任务编排工具使用指南\n"
-    "- `list_space_tasks`：查看当前协作空间的活跃/排队/待审批/近期任务以及开放话题会话。\n"
-    "- `dispatch_space_task`：在当前空间异步派发一个并行后台任务给「群助手」（`agent_id=None`）或已入驻专职智能体（`agent_id>0`）。\n"
+    "- `list_space_tasks`：查看当前协作空间的活跃、排队、待审批及近期任务与开放话题会话。\n"
+    "- `dispatch_space_task`：在当前空间异步派发并行后台任务给「群助手」（`agent_id=None`）或已入驻专职智能体（`agent_id>0`）。"
+    "派发时务必提供自包含任务简报（含目标、背景/群文件与交付要求）；续接同一话题传 `session_id`，独立新方向留空新建话题。\n"
     "- `update_queued_space_task`：修改处于 `queued` 排队状态任务的指令内容（已开始运行的任务无法修改）。\n"
     "- `cancel_space_task`：取消当前空间内正在排队、运行或挂起等待审批的任务（不可取消当前自身运行）。"
 )
