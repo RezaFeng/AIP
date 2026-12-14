@@ -51,6 +51,7 @@ import { ACCEPT } from '../Composer';
 import { FileChips } from '../FileChip';
 import { failureDisplay } from '../labels';
 import { Markdown } from '../Markdown';
+import { PinnedTaskList } from '../PinnedTaskList';
 import {
   answerOf,
   applyRunState,
@@ -66,7 +67,6 @@ import {
   subagentStateTone,
   TONE_BADGE_CLASS,
   TONE_DOT_CLASS,
-  workspaceModeLabel,
 } from '../subagentStatus';
 import { resolveInterrupt, type ApprovalDecision } from '../submit';
 import { ThinkingIndicator } from '../ThinkingIndicator';
@@ -76,6 +76,7 @@ import {
   subscribeSpaceRunCallbacks,
   useSpaceLiveRuns,
 } from './spaceLiveRuns';
+import { mergeTaskList } from './taskList';
 
 interface Props {
   spaceId: string;
@@ -192,6 +193,7 @@ export function SpaceTaskTab({
         state: liveHasProgress ? base.state : (runSummary?.state ?? base.state),
         failureCode: base.failureCode ?? runSummary?.failure_code ?? null,
         interruptKind: base.interruptKind ?? runSummary?.interrupt_kind ?? null,
+        taskList: mergeTaskList(base.taskList, runSummary?.task_list),
         startedAt: base.startedAt ?? initialStartedAt,
       };
     }
@@ -199,13 +201,14 @@ export function SpaceTaskTab({
       return {
         ...base,
         failureCode: base.failureCode ?? run.failure_code ?? null,
-        taskList: base.taskList ?? run.task_list ?? undefined,
+        taskList: mergeTaskList(base.taskList, run.task_list, runSummary?.task_list),
         startedAt: base.startedAt ?? initialStartedAt,
       };
     }
     const merged = applyRunState(base, run);
     return {
       ...merged,
+      taskList: mergeTaskList(run.task_list, base.taskList, runSummary?.task_list),
       startedAt: merged.startedAt ?? initialStartedAt,
     };
   }, [
@@ -216,6 +219,7 @@ export function SpaceTaskTab({
     runSummary?.failure_code,
     runSummary?.interrupt_kind,
     runSummary?.state,
+    runSummary?.task_list,
   ]);
 
   const pendingInterrupt = useMemo(
@@ -293,7 +297,9 @@ export function SpaceTaskTab({
     : failureDisplay(failureCode, effectiveReply.failureMessage);
   const isFailed = state === 'failed' || state === 'timed_out';
   const isQueued = state === 'queued';
-  const hasProcess = processSteps(effectiveReply).length > 0 || effectiveReply.subagents.length > 0;
+  const hasTaskList = Boolean(effectiveReply.taskList?.items?.length);
+  const hasProcess =
+    processSteps(effectiveReply).length > 0 || effectiveReply.subagents.length > 0 || hasTaskList;
   const showQueued =
     isQueued && !answerText && !hasProcess && !isHumanInterrupt(state, interruptKind);
   const showThinking =
@@ -418,18 +424,18 @@ export function SpaceTaskTab({
             <ArrowLeft className="size-4" />
           </Button>
           <span className="truncate text-sm font-semibold text-foreground">{fallbackTitle}</span>
-          <span className="truncate text-xs text-muted-foreground">· {agentName}</span>
+          <Badge
+            variant="outline"
+            className="shrink-0 rounded-md bg-[var(--nw-surface-muted)] px-1.5 py-0 text-xs font-normal text-muted-foreground"
+          >
+            {agentName}
+          </Badge>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-2">
           {runSummary?.triggered_by_name && (
             <Badge variant="outline" className="bg-muted font-normal text-muted-foreground">
               {runSummary.triggered_by_name}发起
-            </Badge>
-          )}
-          {run?.workspace_mode && (
-            <Badge variant="outline" className="bg-muted font-normal text-muted-foreground">
-              {workspaceModeLabel(run.workspace_mode)}
             </Badge>
           )}
           <Badge variant="outline" className={cn('gap-1.5 font-medium', TONE_BADGE_CLASS[tone])}>
@@ -503,6 +509,14 @@ export function SpaceTaskTab({
                 </span>
               )}
             </div>
+
+            {hasTaskList && effectiveReply.taskList && (
+              <PinnedTaskList
+                taskList={effectiveReply.taskList}
+                defaultOpen
+                className="mx-0 mb-0"
+              />
+            )}
 
             <RunProcess reply={effectiveReply} />
 

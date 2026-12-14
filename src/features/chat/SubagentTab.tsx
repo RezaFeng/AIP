@@ -66,7 +66,6 @@ import {
   subagentStateTone,
   TONE_BADGE_CLASS,
   TONE_DOT_CLASS,
-  workspaceModeLabel,
   type SubagentThreadView,
 } from './subagentStatus';
 import { resolveInterrupt, type ApprovalDecision } from './submit';
@@ -616,13 +615,11 @@ export function SubagentTab({
           {title}
         </span>
         {roleName && (
-          <span className="hidden truncate text-xs text-muted-foreground sm:inline">
-            · {roleName}
-          </span>
-        )}
-        {detail?.workspace_mode && (
-          <Badge variant="secondary" className="shrink-0 font-normal">
-            {workspaceModeLabel(detail.workspace_mode)}
+          <Badge
+            variant="outline"
+            className="hidden shrink-0 rounded-md bg-[var(--nw-surface-muted)] px-1.5 py-0 text-xs font-normal text-muted-foreground sm:inline-flex"
+          >
+            {roleName}
           </Badge>
         )}
         {executionMode === 'background' && isRunning && (

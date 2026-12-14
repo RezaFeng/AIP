@@ -9,6 +9,7 @@ import {
   type FileRef,
   type Session,
   type SessionFile,
+  type ThinkingMode,
 } from '@/api/chat';
 import { breakpoints } from '@/app/breakpoints';
 import { Thread } from '@/components/assistant-ui/elements/thread.aui';
@@ -42,6 +43,7 @@ import {
   useTurns,
 } from './queries';
 import { emptyReply, type Turn } from './reply';
+import { modelThinkingCapabilities, normalizeThinkingMode, toRunThinkingMode } from './reasoning';
 import { SessionFiles } from './SessionFiles';
 import { SubagentList } from './SubagentList';
 import { useSubagentLiveRuns } from './subagentLiveRuns';
@@ -51,7 +53,7 @@ import { submitMessage, type ChatInput } from './submit';
 import { TurnNav } from './TurnNav';
 import { useBackgroundSubagents } from './useBackgroundSubagents';
 import { useLiveRun } from './useLiveRun';
-import { SUBAGENTS_TAB, useWorkspaceTabs, Workspace } from './Workspace';
+import { useWorkspaceTabs, Workspace } from './Workspace';
 import { useYPointRuntime } from './yPointRuntime';
 
 const TITLE_LENGTH = 30;
@@ -185,6 +187,7 @@ function ChatConversation({
   const [selectedSkillIds, setSelectedSkillIds] = useState<number[]>([]);
   const [pendingDraft, setPendingDraft] = useState<PendingDraft | null>(null);
   const [draftModelId, setDraftModelId] = useState<number>();
+  const [thinkingMode, setThinkingMode] = useState<ThinkingMode>('auto');
   const [draftProjectId, setDraftProjectId] = useState<string | null>(queryProjectId);
   const [lastQueryProjectId, setLastQueryProjectId] = useState<string | null>(queryProjectId);
   const [projectDrawerOpen, setProjectDrawerOpen] = useState(false);
@@ -229,12 +232,22 @@ function ChatConversation({
     usableModels?.some((m) => m.id === selectedDraftProject.default_model_id)
       ? selectedDraftProject.default_model_id
       : undefined;
-  const draftSelectedModel =
-    draftModelId ??
-    projectDefaultModelId ??
-    (usableModels?.some((m) => m.id === defaultAgent?.default_model_id)
-      ? (defaultAgent?.default_model_id ?? undefined)
-      : usableModels?.[0]?.id);
+  const chatDefaultModelId =
+    usableModels?.find((m) => m.default_slots.includes('chat_default'))?.id ??
+    usableModels?.[0]?.id;
+  const agentDefaultModelId =
+    defaultAgent?.default_model_id &&
+    usableModels?.some((m) => m.id === defaultAgent.default_model_id)
+      ? defaultAgent.default_model_id
+      : chatDefaultModelId;
+  const draftSelectedModel = draftModelId ?? projectDefaultModelId ?? agentDefaultModelId;
+  const activeModelId = effectiveSession
+    ? (effectiveSession.model_id ?? agentDefaultModelId)
+    : draftSelectedModel;
+  const activeModel = sessionModels.data?.find((m) => m.id === activeModelId);
+  const thinkingCaps = useMemo(() => modelThinkingCapabilities(activeModel), [activeModel]);
+  const effectiveThinkingMode = normalizeThinkingMode(thinkingMode, thinkingCaps);
+  const submittedThinkingMode = toRunThinkingMode(thinkingMode, thinkingCaps);
 
   const history = useMemo(
     () => (hasLoadedTurns ? turns.data! : activeDraft ? [activeDraft.turn] : NO_TURNS),
@@ -337,18 +350,21 @@ function ChatConversation({
 
   const changeModel = useCallback(
     async (modelId: number) => {
+      const nextCaps = modelThinkingCapabilities(sessionModels.data?.find((m) => m.id === modelId));
       if (!effectiveSession) {
         setDraftModelId(modelId);
+        setThinkingMode((prev) => normalizeThinkingMode(prev, nextCaps));
         return;
       }
       try {
         cache.putSession(await sessionApi.update(effectiveSession, { model_id: modelId }));
+        setThinkingMode((prev) => normalizeThinkingMode(prev, nextCaps));
       } catch (error) {
         void cache.refreshSession(effectiveSession.id);
         toast.error((error as Error).message);
       }
     },
-    [cache, effectiveSession],
+    [cache, effectiveSession, sessionModels.data],
   );
 
   const sendFirst = useCallback(
@@ -447,11 +463,11 @@ function ChatConversation({
         toast.info('请等待当前回答完成');
         return;
       }
-      send(resendInput(turn, effectiveSession.model_id, text)).catch((error: Error) =>
-        toast.error(error.message),
+      send(resendInput(turn, effectiveSession.model_id, text, submittedThinkingMode)).catch(
+        (error: Error) => toast.error(error.message),
       );
     },
-    [effectiveSession, send],
+    [effectiveSession, send, submittedThinkingMode],
   );
 
   const runtime = useYPointRuntime({
@@ -463,6 +479,7 @@ function ChatConversation({
     modelId: effectiveSession ? effectiveSession.model_id : (draftSelectedModel ?? null),
     mentionedAgentIds,
     skillIds: selectedSkillIds,
+    thinkingMode: submittedThinkingMode,
     onNew: handleNewMessage,
     onEdit: resend,
     onReload: (turn) => resend(turn),
@@ -555,6 +572,11 @@ function ChatConversation({
       models: modelOptions,
       modelId: effectiveSession ? (effectiveSession.model_id ?? undefined) : draftSelectedModel,
       onModelChange: changeModel,
+      thinkingCapabilities: thinkingCaps,
+      thinkingMode: effectiveThinkingMode,
+      onThinkingModeChange: setThinkingMode,
+      thinkingDisabled:
+        Boolean(effectiveSession?.archived) || (running && !canContinueWhileDelegating),
       running,
       isNewChat,
       projects,
@@ -579,6 +601,9 @@ function ChatConversation({
       effectiveSession,
       draftSelectedModel,
       changeModel,
+      thinkingCaps,
+      effectiveThinkingMode,
+      canContinueWhileDelegating,
       running,
       isNewChat,
       projects,
@@ -603,11 +628,9 @@ function ChatConversation({
         onOpenProject={effectiveSession?.project_id ? openCurrentProjectDrawer : undefined}
         menu={effectiveSession ? menuFor(effectiveSession) : undefined}
         subagentSummary={effectiveSession ? subagentAggregate : undefined}
-        onOpenSubagents={effectiveSession ? tabs.openSubagents : undefined}
-        subagentsActive={
-          tabs.open && (tabs.active === SUBAGENTS_TAB || Boolean(tabs.activeSubagentThreadId))
-        }
-        onOpenFiles={effectiveSession && !tabs.open ? tabs.openFiles : undefined}
+        activeSection={tabs.section}
+        workspaceOpen={tabs.open}
+        onToggleSection={effectiveSession ? tabs.toggleSection : undefined}
         fileCount={uploads.length + generated.length}
       />
       <div className="relative min-h-0 flex-1 overflow-hidden">
@@ -645,17 +668,22 @@ function ChatConversation({
       tabs={tabs}
       fileCount={uploads.length + generated.length}
       subagentCount={mergedSubagents.length}
+      filesRefreshing={sessionFilesQuery.isFetching}
+      onRefreshFiles={
+        effectiveSession ? () => void cache.refreshFiles(effectiveSession.id) : undefined
+      }
+      subagentsRefreshing={subagentsQuery.isFetching}
+      onRefreshSubagents={
+        effectiveSession ? () => void cache.refreshSubagents(effectiveSession.id) : undefined
+      }
       subagentsByThreadId={subagentsByThreadId}
       latestGeneratedByName={latestGeneratedByName}
       uploadIds={uploadIds}
       files={
         <SessionFiles
-          title={effectiveSession?.title ?? activeDraft?.title ?? ''}
           uploads={uploads}
           generated={generated}
           selectedId={activeResolvedFileId}
-          refreshing={sessionFilesQuery.isFetching}
-          onRefresh={() => effectiveSession && void cache.refreshFiles(effectiveSession.id)}
           onPreview={actions.previewFile}
           onDownload={actions.downloadFile}
           onOpenSubagent={tabs.openSubagent}
@@ -665,8 +693,6 @@ function ChatConversation({
         <SubagentList
           threads={mergedSubagents}
           selectedThreadId={tabs.activeSubagentThreadId}
-          refreshing={subagentsQuery.isFetching}
-          onRefresh={() => effectiveSession && void cache.refreshSubagents(effectiveSession.id)}
           onOpenSubagent={tabs.openSubagent}
         />
       }
@@ -810,6 +836,7 @@ function resendInput(
   { question }: Turn,
   modelId: number | null,
   text = question.content,
+  thinkingMode?: ThinkingMode | null,
 ): ChatInput {
   return {
     text,
@@ -818,5 +845,6 @@ function resendInput(
       .filter((f) => f.available)
       .map((f) => ({ id: f.artifact_id, inContext: Boolean(f.included_in_context) })),
     mentionedAgentIds: question.mentionedAgents.map((a) => a.id),
+    thinkingMode: thinkingMode ?? null,
   };
 }
