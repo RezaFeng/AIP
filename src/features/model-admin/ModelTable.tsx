@@ -68,7 +68,7 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
 
   const rows = models.filter(
     (m) =>
-      matchesKeyword(filters.keyword, m.display_name, m.external_id) &&
+      matchesKeyword(filters.keyword, m.display_name, m.external_id, m.standard_model ?? '') &&
       (filters.providerId === undefined || m.provider_id === filters.providerId) &&
       (filters.status === undefined || m.status === filters.status) &&
       (filters.capability === undefined || effectiveCapabilitiesOf(m).includes(filters.capability)),
@@ -146,7 +146,7 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
       title: '模型能力',
       render: (_, m) => <ModelCapabilityTags model={m} />,
     },
-    { key: 'context', title: '上下文', render: (_, m) => formatContextLength(m.context_window) },
+    { key: 'context', title: '上下文', render: (_, m) => <ModelContextCell model={m} /> },
     {
       key: 'status',
       title: '状态',
@@ -421,6 +421,54 @@ function ModelCapabilityTags({ model }: { model: Model }) {
           </Tooltip>
         );
       })}
+    </div>
+  );
+}
+
+function ModelContextCell({ model }: { model: Model }) {
+  const effective = model.effective_context_window ?? model.context_window;
+  const isManual = Boolean(model.context_window);
+  const isMapped = !isManual && Boolean(model.standard_model && effective);
+  const isAuto = !isManual && !model.standard_model && Boolean(effective);
+
+  if (!effective && !model.standard_model) {
+    return <span>—</span>;
+  }
+
+  const tooltip = isManual
+    ? model.standard_model
+      ? `手动配置：${model.context_window!.toLocaleString('en-US')} Token（已映射 ${model.standard_model}）`
+      : `手动配置：${model.context_window!.toLocaleString('en-US')} Token`
+    : isMapped
+      ? `来自标准模型映射 ${model.standard_model}：${effective!.toLocaleString('en-US')} Token`
+      : isAuto
+        ? `按模型 ID 自动识别：${effective!.toLocaleString('en-US')} Token`
+        : undefined;
+
+  return (
+    <div data-model-context={model.id} className="flex flex-col">
+      <div className="flex items-center gap-1.5">
+        {tooltip ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <span tabIndex={0} className="cursor-help tabular-nums">
+                  {formatContextLength(effective)}
+                </span>
+              }
+            />
+            <TooltipContent>{tooltip}</TooltipContent>
+          </Tooltip>
+        ) : (
+          <span className="tabular-nums">{formatContextLength(effective)}</span>
+        )}
+        {isAuto && <span className="text-xs text-muted-foreground">自动</span>}
+      </div>
+      {model.standard_model && (
+        <span className="max-w-[180px] truncate font-mono text-xs text-muted-foreground">
+          {model.standard_model}
+        </span>
+      )}
     </div>
   );
 }

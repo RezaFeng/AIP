@@ -77,6 +77,52 @@ function ComboboxChipsInput({
   );
 }
 
+function ComboboxInput({
+  className,
+  children,
+  disabled = false,
+  showTrigger = true,
+  showClear = false,
+  groupRef,
+  ...props
+}: React.ComponentProps<typeof ComboboxPrimitive.Input> & {
+  groupRef?: React.Ref<HTMLDivElement>;
+  showTrigger?: boolean;
+  showClear?: boolean;
+}) {
+  return (
+    <ComboboxPrimitive.InputGroup
+      ref={groupRef}
+      data-slot="combobox-input-group"
+      className={cn(
+        'flex h-9 w-full items-center gap-1 rounded-md border border-input bg-background bg-clip-padding px-3 text-sm shadow-xs transition-[border-color,box-shadow] focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50 has-aria-invalid:border-destructive has-aria-invalid:ring-[3px] has-aria-invalid:ring-destructive/20 has-disabled:cursor-not-allowed has-disabled:bg-muted/60 has-disabled:opacity-60',
+        className,
+      )}
+    >
+      <ComboboxPrimitive.Input
+        data-slot="combobox-input"
+        disabled={disabled}
+        className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
+        {...props}
+      />
+      {children}
+      <div className="ml-auto flex shrink-0 items-center gap-0.5">
+        {showClear && (
+          <ComboboxPrimitive.Clear
+            data-slot="combobox-clear"
+            disabled={disabled}
+            aria-label="清空"
+            className="inline-flex cursor-pointer items-center justify-center rounded p-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
+          >
+            <X className="size-3.5" />
+          </ComboboxPrimitive.Clear>
+        )}
+        {showTrigger && <ComboboxTrigger disabled={disabled} aria-label="展开选项" />}
+      </div>
+    </ComboboxPrimitive.InputGroup>
+  );
+}
+
 function ComboboxTrigger({
   className,
   children,
@@ -231,6 +277,7 @@ export {
   ComboboxEmpty,
   ComboboxGroup,
   ComboboxGroupLabel,
+  ComboboxInput,
   ComboboxItem,
   ComboboxList,
   ComboboxSeparator,

@@ -14,6 +14,8 @@ interface Props {
     model_kind?: ModelParams['model_kind'];
     capabilities: Capability[];
     context_window?: number | null;
+    effective_context_window?: number | null;
+    standard_model?: string | null;
   };
   /** 以下为选择阶段使用。 */
   added?: boolean;
@@ -36,10 +38,12 @@ export function ModelCard({
   onEdit,
   outcome,
 }: Props) {
+  const effectiveContext = params.effective_context_window ?? params.context_window;
   const summary = [
     ...(params.model_kind ? [modelKindLabels[params.model_kind]] : []),
     ...params.capabilities.map((c) => capabilityLabels[c]),
-    ...(params.context_window ? [`上下文 ${formatContextLength(params.context_window)}`] : []),
+    ...(effectiveContext ? [`上下文 ${formatContextLength(effectiveContext)}`] : []),
+    ...(params.standard_model ? [`映射 ${params.standard_model}`] : []),
   ].join(' · ');
 
   return (

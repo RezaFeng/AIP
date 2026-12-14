@@ -53,6 +53,7 @@ function ModelEditBody({ model, onClose }: { model: Model; onClose: () => void }
           model.verified_capabilities,
         ),
         context_window: params.context_window,
+        standard_model: params.standard_model,
         max_output_tokens: params.max_output_tokens,
       }),
     onSuccess: async () => {
@@ -70,6 +71,7 @@ function ModelEditBody({ model, onClose }: { model: Model; onClose: () => void }
     model_kind: model.model_kind,
     capabilities: effectiveCapabilitiesOf(model),
     context_window: model.context_window ?? null,
+    standard_model: model.standard_model ?? null,
     max_output_tokens: model.max_output_tokens ?? null,
   };
 
@@ -87,6 +89,7 @@ function ModelEditBody({ model, onClose }: { model: Model; onClose: () => void }
           id={FORM_ID}
           externalId={model.external_id}
           value={initialParams}
+          effectiveContextWindow={model.effective_context_window ?? null}
           onSubmit={(params) => save.mutate(params)}
         />
 

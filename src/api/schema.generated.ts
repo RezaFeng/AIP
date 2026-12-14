@@ -420,6 +420,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/providers/standard-models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 检索标准模型目录（用于手动映射上下文窗口等标准元信息） */
+        get: operations["get_standard_models_api_v2_providers_standard_models_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/providers": {
         parameters: {
             query?: never;
@@ -6196,6 +6213,13 @@ export interface components {
              */
             context_window?: number | null;
             /**
+             * Standard Model
+             * @description 手动映射的标准模型标识（如 openai:gpt-5），用于自动继承权威上下文窗口
+             * @example openai:gpt-5
+             * @example null
+             */
+            standard_model?: string | null;
+            /**
              * Max Output Tokens
              * @description 模型物理最大输出 Token 数
              * @example 16384
@@ -6391,6 +6415,13 @@ export interface components {
              */
             context_window?: number | null;
             /**
+             * Standard Model
+             * @description 手动映射的标准模型标识（如 openai:gpt-5）
+             * @example openai:gpt-5
+             * @example null
+             */
+            standard_model?: string | null;
+            /**
              * Max Output Tokens
              * @description 物理最大输出 Token 数
              * @example 16384
@@ -6531,6 +6562,20 @@ export interface components {
              * @example 131072
              */
             context_window?: number | null;
+            /**
+             * Standard Model
+             * @description 手动映射的标准模型标识（如 openai:gpt-5）
+             * @example openai:gpt-5
+             * @example null
+             */
+            standard_model?: string | null;
+            /**
+             * Effective Context Window
+             * @description 综合手动配置、标准模型映射与自动识别后的当前生效上下文窗口（Token 数）
+             * @example 400000
+             * @example null
+             */
+            effective_context_window?: number | null;
             /**
              * Max Output Tokens
              * @description 模型物理最大输出 Token 数
@@ -6795,6 +6840,13 @@ export interface components {
              * @example 131072
              */
             context_window?: number | null;
+            /**
+             * Standard Model
+             * @description 手动映射的标准模型标识（如 openai:gpt-5），用于自动继承权威上下文窗口
+             * @example openai:gpt-5
+             * @example null
+             */
+            standard_model?: string | null;
             /**
              * Max Output Tokens
              * @description 模型物理最大输出 Token 数
@@ -10773,6 +10825,39 @@ export interface components {
              */
             archived?: boolean | null;
         };
+        /** StandardModelOut */
+        StandardModelOut: {
+            /**
+             * Canonical Id
+             * @description 标准模型唯一标识（provider:model_id）
+             * @example openai:gpt-5
+             */
+            canonical_id: string;
+            /**
+             * Provider Id
+             * @description 标准厂商标识
+             * @example openai
+             */
+            provider_id: string;
+            /**
+             * Model Id
+             * @description 标准模型 ID
+             * @example gpt-5
+             */
+            model_id: string;
+            /**
+             * Display Name
+             * @description 标准模型显示名称
+             * @example GPT-5
+             */
+            display_name: string;
+            /**
+             * Context Window
+             * @description 权威上下文窗口大小（Token 数）
+             * @example 400000
+             */
+            context_window?: number | null;
+        };
         /**
          * StandingGrantRevokeIn
          * @description 撤销自动化常驻工具授权请求体。
@@ -12602,6 +12687,49 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    get_standard_models_api_v2_providers_standard_models_get: {
+        parameters: {
+            query?: {
+                /** @description 按标准模型标识、名称或厂商检索 */
+                q?: string | null;
+                /** @description 按标准厂商 ID 筛选（如 openai / anthropic / deepseek） */
+                provider_id?: string | null;
+                /** @description 最多返回条数 */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StandardModelOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
             };
         };
     };

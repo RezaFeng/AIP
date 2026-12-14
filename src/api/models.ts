@@ -10,6 +10,7 @@ export type ProviderUpdateInput = components['schemas']['ProviderUpdateIn'];
 export type ConnectionTest = components['schemas']['ConnectionTestOut'];
 export type DiscoveredModel = components['schemas']['DiscoveredModelOut'];
 export type ModelDiscovery = components['schemas']['ModelDiscoveryOut'];
+export type StandardModel = components['schemas']['StandardModelOut'];
 
 export type ModelKind = components['schemas']['ModelKind'];
 export type Capability = components['schemas']['ModelCapability'];
@@ -32,6 +33,7 @@ export interface ModelParams {
   model_kind: ModelKind;
   capabilities: Capability[];
   context_window: number | null;
+  standard_model: string | null;
   max_output_tokens: number | null;
 }
 
@@ -54,6 +56,17 @@ export const providerApi = {
   test: (id: number) => request<ConnectionTest>(`/providers/${id}/test`, { method: 'POST' }),
   discover: (id: number) =>
     request<ModelDiscovery>(`/providers/${id}/discover-models`, { method: 'POST' }),
+  standardModels: (
+    params: { q?: string; providerId?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams();
+    if (params.q?.trim()) query.set('q', params.q.trim());
+    if (params.providerId?.trim()) query.set('provider_id', params.providerId.trim());
+    if (params.limit !== undefined) query.set('limit', String(params.limit));
+    const qs = query.toString();
+    return request<StandardModel[]>(`/providers/standard-models${qs ? `?${qs}` : ''}`, { signal });
+  },
 };
 
 export const modelApi = {

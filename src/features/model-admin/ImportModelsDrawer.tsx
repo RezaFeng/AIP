@@ -148,6 +148,7 @@ function ImportModelsBody({
               model_kind: p.model_kind,
               capability_overrides: toCapabilityOverrides(p.capabilities),
               context_window: p.context_window,
+              standard_model: p.standard_model,
               max_output_tokens: p.max_output_tokens,
               status: 1,
             };
@@ -201,6 +202,8 @@ function ImportModelsBody({
                         model_kind: model.model_kind,
                         capabilities: effectiveCapabilitiesOf(model),
                         context_window: model.context_window,
+                        effective_context_window: model.effective_context_window,
+                        standard_model: model.standard_model,
                       }}
                       outcome={outcomes[model.id]}
                     />
@@ -411,6 +414,7 @@ function defaultParams({ external_id, display_name, inferred_kind }: DiscoveredM
     model_kind: kind,
     capabilities,
     context_window: null,
+    standard_model: null,
     max_output_tokens: null,
   };
 }

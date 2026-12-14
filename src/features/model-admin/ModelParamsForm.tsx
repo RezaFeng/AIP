@@ -1,8 +1,8 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { Controller, useForm } from 'react-hook-form';
 import { z } from 'zod';
-import type { Capability, ModelKind, ModelParams } from '@/api/models';
+import type { Capability, ModelKind, ModelParams, StandardModel } from '@/api/models';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -12,14 +12,17 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import { FieldHint } from '@/features/extensions/ExtensionsLayout';
 import { cn } from '@/lib/utils';
 import { capabilityLabels, capabilityOrder, modelKindLabels } from './labels';
+import { StandardModelCombobox } from './StandardModelCombobox';
 
 interface Props {
   /** 供外部按钮通过 form 属性提交。 */
   id: string;
   externalId: string;
   value: ModelParams;
+  effectiveContextWindow?: number | null;
   onSubmit: (value: ModelParams) => void;
 }
 
@@ -37,6 +40,7 @@ const modelParamsSchema = z.object({
   model_kind: z.enum(kindValues),
   capabilities: z.array(z.enum(capabilityValues)),
   context_window: nullablePositiveInt,
+  standard_model: z.string().trim().max(128).nullable(),
   max_output_tokens: nullablePositiveInt,
 });
 
@@ -44,7 +48,7 @@ export function ModelParamsForm(props: Props) {
   return <ModelParamsFormInner key={props.externalId} {...props} />;
 }
 
-function ModelParamsFormInner({ id, externalId, value, onSubmit }: Props) {
+function ModelParamsFormInner({ id, externalId, value, effectiveContextWindow, onSubmit }: Props) {
   const form = useForm<ModelParams>({
     resolver: zodResolver(modelParamsSchema),
     defaultValues: {
@@ -52,6 +56,7 @@ function ModelParamsFormInner({ id, externalId, value, onSubmit }: Props) {
       model_kind: value.model_kind,
       capabilities: value.capabilities,
       context_window: value.context_window,
+      standard_model: value.standard_model,
       max_output_tokens: value.max_output_tokens,
     },
   });
@@ -61,6 +66,21 @@ function ModelParamsFormInner({ id, externalId, value, onSubmit }: Props) {
   const [maxOutInput, setMaxOutInput] = useState(() =>
     value.max_output_tokens ? value.max_output_tokens.toLocaleString('en-US') : '',
   );
+  const [mappedContextWindow, setMappedContextWindow] = useState<number | null>(null);
+  const [currentStandardModel, setCurrentStandardModel] = useState<string | null>(
+    value.standard_model,
+  );
+
+  const handleResolvedSpec = useCallback((spec: StandardModel | null) => {
+    setMappedContextWindow(spec?.context_window ?? null);
+  }, []);
+
+  const contextPlaceholder =
+    currentStandardModel && mappedContextWindow
+      ? `留空继承 ${mappedContextWindow.toLocaleString('en-US')}（标准映射）`
+      : !value.standard_model && !currentStandardModel && effectiveContextWindow
+        ? `留空自动识别：${effectiveContextWindow.toLocaleString('en-US')}`
+        : '如：128,000';
 
   const {
     formState: { errors },
@@ -117,7 +137,39 @@ function ModelParamsFormInner({ id, externalId, value, onSubmit }: Props) {
       </div>
 
       <div className="flex flex-col gap-2">
-        <Label htmlFor={`${id}-context-window`}>上下文窗口（Token）</Label>
+        <FieldHint
+          htmlFor={`${id}-standard-model`}
+          label="标准模型映射"
+          hint="将自定义模型 ID 映射到标准模型目录，留空上下文窗口时自动继承其权威长度。"
+        />
+        <Controller
+          control={form.control}
+          name="standard_model"
+          render={({ field }) => (
+            <StandardModelCombobox
+              id={`${id}-standard-model`}
+              value={field.value}
+              invalid={Boolean(errors.standard_model)}
+              onResolvedSpec={handleResolvedSpec}
+              onChange={(canonicalId, selected) => {
+                field.onChange(canonicalId);
+                setCurrentStandardModel(canonicalId);
+                setMappedContextWindow(selected?.context_window ?? null);
+              }}
+            />
+          )}
+        />
+        {errors.standard_model && (
+          <p className="text-xs text-destructive">{errors.standard_model.message}</p>
+        )}
+      </div>
+
+      <div className="flex flex-col gap-2">
+        <FieldHint
+          htmlFor={`${id}-context-window`}
+          label="上下文窗口（Token）"
+          hint="优先使用手动填写值；留空时依次按标准模型映射或模型 ID 自动识别。"
+        />
         <Controller
           control={form.control}
           name="context_window"
@@ -126,7 +178,7 @@ function ModelParamsFormInner({ id, externalId, value, onSubmit }: Props) {
               id={`${id}-context-window`}
               inputMode="numeric"
               value={contextInput}
-              placeholder="如：128,000"
+              placeholder={contextPlaceholder}
               aria-invalid={Boolean(errors.context_window)}
               onChange={(e) => {
                 const raw = e.target.value;
