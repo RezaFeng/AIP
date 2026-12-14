@@ -6,11 +6,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.http import set_etag
-from app.core.security import REFRESH_DAYS, RequestActorContext, get_current_actor, get_current_user
+from app.core.security import REFRESH_DAYS, RequestActorContext, get_current_actor, get_current_user, require_platform_admin
 from app.core.tenant import tenant_scope
 from app.db.session import get_db_session
 from app.models.auth import Admin
-from app.schemas.auth import BrowserSessionOut, LoginIn, RefreshIn, SetupAdminIn, SetupStatusOut, TokenOut, UserOut
+from app.schemas.auth import (
+    BrowserSessionOut,
+    LoginIn,
+    RefreshIn,
+    SetupAdminIn,
+    SetupStatusOut,
+    SsoAuthorizeIn,
+    SsoAuthorizeOut,
+    SsoCallbackIn,
+    SsoCallbackOut,
+    SsoIdpConfigIn,
+    SsoIdpConfigOut,
+    TokenOut,
+    UserOut,
+)
 from app.schemas.tenant import SwitchTenantIn, SwitchTenantOut, UserTenantMembershipOut
 from app.services.agents.service import ensure_system_default_agent
 from app.services.auth.identity import (
@@ -24,6 +38,12 @@ from app.services.auth.identity import (
     revoke_current_session,
     rotate_refresh_token,
     switch_active_tenant,
+)
+from app.services.auth.sso import (
+    complete_sso_callback,
+    get_platform_idp_config,
+    start_sso_authorize,
+    update_platform_idp_config,
 )
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -186,5 +206,44 @@ async def switch_tenant(
         session_id=actor.session_id,
         target_tenant_id=body.tenant_id,
     )
+    response.headers["Cache-Control"] = "no-store"
+    return out
+
+
+@router.get("/sso/platform-idp", response_model=SsoIdpConfigOut, summary="平台管理员查看平台级统一 4A/OIDC IdP 配置")
+async def read_platform_idp_config(
+    _: RequestActorContext = Depends(require_platform_admin),
+    db: AsyncSession = Depends(get_db_session),
+) -> SsoIdpConfigOut:
+    return await get_platform_idp_config(db)
+
+
+@router.post("/sso/platform-idp", response_model=SsoIdpConfigOut, summary="平台管理员配置平台级统一 4A/OIDC IdP")
+async def configure_platform_idp(
+    body: SsoIdpConfigIn,
+    actor: RequestActorContext = Depends(require_platform_admin),
+    db: AsyncSession = Depends(get_db_session),
+) -> SsoIdpConfigOut:
+    return await update_platform_idp_config(db, actor_id=actor.user_id, body=body)
+
+
+@router.post("/sso/authorize", response_model=SsoAuthorizeOut, summary="发起 4A/OIDC 单点登录并生成 PKCE 授权跳转地址")
+async def sso_authorize(
+    body: SsoAuthorizeIn,
+    response: Response,
+    db: AsyncSession = Depends(get_db_session),
+) -> SsoAuthorizeOut:
+    out = await start_sso_authorize(db, body)
+    response.headers["Cache-Control"] = "no-store"
+    return out
+
+
+@router.post("/sso/callback", response_model=SsoCallbackOut, summary="完成 4A/OIDC 回调验签并签发平台登录令牌")
+async def sso_callback(
+    body: SsoCallbackIn,
+    response: Response,
+    db: AsyncSession = Depends(get_db_session),
+) -> SsoCallbackOut:
+    out = await complete_sso_callback(db, body)
     response.headers["Cache-Control"] = "no-store"
     return out

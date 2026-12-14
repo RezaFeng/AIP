@@ -12,17 +12,21 @@ from app.core.enums.governance import (
     BuiltinRoleCode,
     OrgSyncMode,
     OrgUnitKind,
+    PermissionCode,
     RoleSubjectType,
     TenantKind,
     TenantMemberStatus,
 )
-from app.core.security import utc_now
+from app.core.security import RequestActorContext, utc_now
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.models.auth import Admin, AuditEvent, AuthSession
 from app.models.base import shanghai_now
 from app.models.governance import Role, RoleBinding
 from app.models.tenant import MemberOrgAffiliation, OrgUnit, Tenant, TenantMember
 from app.schemas.tenant import (
+    ExternalOrgSyncIn,
+    ExternalOrgSyncOut,
+    ExternalOrgSyncUnitIn,
     MemberOrgAffiliationOut,
     MemberOrgAffiliationsSetIn,
     OrgUnitCreateIn,
@@ -1169,3 +1173,374 @@ async def get_tenant_max_model_concurrency(db: AsyncSession, tenant_id: int) -> 
         if isinstance(raw_conc, int) and not isinstance(raw_conc, bool) and raw_conc > 0:
             return raw_conc
     return None
+
+
+async def get_tenant_trusted_4a_passthrough_hosts(db: AsyncSession, tenant_id: int) -> list[str]:
+    """读取租户治理策略中的 4A 上游令牌透传可信主机白名单（默认空列表，表示全部拒绝）。"""
+    gov_policy = await db.scalar(select(Tenant.governance_policy).where(Tenant.id == tenant_id, Tenant.is_deleted == 0))
+    if isinstance(gov_policy, dict):
+        raw = gov_policy.get("trusted_4a_passthrough_hosts")
+        if isinstance(raw, list):
+            return [str(item).strip().lower() for item in raw if isinstance(item, str) and item.strip()]
+    return []
+
+
+def _topo_sort_external_orgs(
+    items: Sequence[ExternalOrgSyncUnitIn],
+    existing_by_ext: dict[str, OrgUnit],
+) -> list[ExternalOrgSyncUnitIn]:
+    """按 parent_external_id 拓扑排序外部组织列表，并检测重复标识、悬空父节点或环。"""
+    by_ext: dict[str, ExternalOrgSyncUnitIn] = {}
+    seen_codes: set[str] = set()
+    for item in items:
+        ext_id = item.external_id.strip()
+        code = item.code.strip()
+        if ext_id in by_ext:
+            raise CustomException(status_code=422, error_code="ORG_SYNC_DUPLICATE_EXTERNAL_ID", detail=f"同步数据包含重复的 external_id: {ext_id}")
+        if code in seen_codes:
+            raise CustomException(status_code=422, error_code="ORG_SYNC_DUPLICATE_CODE", detail=f"同步数据包含重复的组织编码: {code}")
+        by_ext[ext_id] = item
+        seen_codes.add(code)
+
+    ordered: list[ExternalOrgSyncUnitIn] = []
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def visit(ext_id: str) -> None:
+        if ext_id in visited:
+            return
+        if ext_id in visiting:
+            raise CustomException(status_code=422, error_code="ORG_CYCLE_DETECTED", detail=f"外部组织树存在循环引用: {ext_id}")
+        visiting.add(ext_id)
+        item = by_ext[ext_id]
+        parent_ext = item.parent_external_id.strip() if item.parent_external_id else None
+        if parent_ext is not None:
+            if parent_ext in by_ext:
+                visit(parent_ext)
+            elif parent_ext not in existing_by_ext:
+                raise CustomException(
+                    status_code=422,
+                    error_code="PARENT_ORG_NOT_FOUND",
+                    detail=f"组织 {ext_id} 引用的上级外部组织不存在: {parent_ext}",
+                )
+        visiting.remove(ext_id)
+        visited.add(ext_id)
+        ordered.append(item)
+
+    for ext_id in by_ext:
+        visit(ext_id)
+    return ordered
+
+
+async def sync_external_org_tree(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    actor: RequestActorContext,
+    body: ExternalOrgSyncIn,
+) -> ExternalOrgSyncOut:
+    """从外部 4A/HR 目录批量同步组织树与成员归属状态（支持 PG 事务级锁、物化路径重算与离职/调岗级联钩子）。"""
+    if not actor.is_platform_admin:
+        if actor.tenant_id != tenant_id or not actor.has_permission(PermissionCode.ORG_MANAGE):
+            raise CustomException(status_code=403, error_code="FORBIDDEN", detail="缺少目标租户的组织架构同步管理权限")
+
+    tenant = await db.scalar(select(Tenant).where(Tenant.id == tenant_id, Tenant.is_deleted == 0))
+    if tenant is None:
+        raise CustomException(status_code=404, error_code="TENANT_NOT_FOUND", detail="租户不存在")
+
+    orgs_created = 0
+    orgs_updated = 0
+    orgs_deleted = 0
+    members_synced = 0
+    members_deactivated = 0
+    members_org_changed = 0
+
+    with tenant_scope(tenant_id):
+        await _lock_org_tree(db, tenant_id)
+
+        existing_orgs = list(
+            (
+                await db.scalars(
+                    select(OrgUnit).where(OrgUnit.tenant_id == tenant_id, OrgUnit.is_deleted == 0).order_by(OrgUnit.depth.asc(), OrgUnit.id.asc())
+                )
+            ).all()
+        )
+        existing_by_ext: dict[str, OrgUnit] = {o.external_id: o for o in existing_orgs if o.external_id}
+        existing_root = next((o for o in existing_orgs if o.parent_id is None), None)
+
+        ordered_units = _topo_sort_external_orgs(body.org_units, existing_by_ext)
+        synced_ext_ids: set[str] = set()
+
+        for unit in ordered_units:
+            ext_id = unit.external_id.strip()
+            parent_ext = unit.parent_external_id.strip() if unit.parent_external_id else None
+            code = unit.code.strip()
+            name = unit.name.strip()
+            synced_ext_ids.add(ext_id)
+
+            parent_node: OrgUnit | None = None
+            if parent_ext is not None:
+                parent_node = existing_by_ext.get(parent_ext)
+                if parent_node is None:
+                    raise CustomException(status_code=422, error_code="PARENT_ORG_NOT_FOUND", detail=f"上级外部组织不存在: {parent_ext}")
+                new_depth = parent_node.depth + 1
+                if new_depth > MAX_ORG_DEPTH:
+                    raise CustomException(
+                        status_code=422,
+                        error_code="ORG_DEPTH_LIMIT_EXCEEDED",
+                        detail=f"组织架构层级不能超过 {MAX_ORG_DEPTH} 层",
+                    )
+            else:
+                new_depth = 1
+
+            node = existing_by_ext.get(ext_id)
+            if node is None and parent_node is None and existing_root is not None and existing_root.external_id is None:
+                # 接管建租户时自动生成的未绑定 external_id 根组织
+                node = existing_root
+                node.external_id = ext_id
+
+            if node is None:
+                node = OrgUnit(
+                    tenant_id=tenant_id,
+                    parent_id=parent_node.id if parent_node is not None else None,
+                    code=code,
+                    name=name,
+                    unit_kind=unit.unit_kind.value,
+                    path="/",
+                    depth=new_depth,
+                    sort_order=unit.sort_order,
+                    external_id=ext_id,
+                    version=1,
+                    status=1,
+                    is_deleted=0,
+                )
+                db.add(node)
+                await db.flush()
+                node.path = f"{parent_node.path}{node.id}/" if parent_node is not None else f"/{node.id}/"
+                existing_by_ext[ext_id] = node
+                if parent_node is None:
+                    existing_root = node
+                orgs_created += 1
+            else:
+                expected_parent_id = parent_node.id if parent_node is not None else None
+                expected_path = f"{parent_node.path}{node.id}/" if parent_node is not None else f"/{node.id}/"
+                changed = (
+                    node.parent_id != expected_parent_id
+                    or node.code != code
+                    or node.name != name
+                    or node.unit_kind != unit.unit_kind.value
+                    or node.sort_order != unit.sort_order
+                    or node.path != expected_path
+                    or node.depth != new_depth
+                )
+                node.parent_id = expected_parent_id
+                node.code = code
+                node.name = name
+                node.unit_kind = unit.unit_kind.value
+                node.sort_order = unit.sort_order
+                node.path = expected_path
+                node.depth = new_depth
+                if changed:
+                    node.version += 1
+                    orgs_updated += 1
+                existing_by_ext[ext_id] = node
+
+        # 成员与组织归属对账
+        for item in body.members:
+            target_user: Admin | None = None
+            if item.user_id is not None:
+                target_user = await db.get(Admin, item.user_id)
+            elif item.employee_no:
+                existing_member_uid = await db.scalar(
+                    select(TenantMember.user_id).where(
+                        TenantMember.tenant_id == tenant_id,
+                        TenantMember.employee_no == item.employee_no,
+                        TenantMember.is_deleted == 0,
+                    )
+                )
+                if existing_member_uid is not None:
+                    target_user = await db.get(Admin, existing_member_uid)
+            if target_user is None and item.username:
+                ident = item.username.strip().lower()
+                target_user = await db.scalar(
+                    select(Admin).where(
+                        or_(func.lower(Admin.username) == ident, func.lower(Admin.mail) == ident),
+                        Admin.is_deleted == 0,
+                    )
+                )
+            if target_user is None or target_user.is_deleted != 0:
+                raise CustomException(status_code=404, error_code="USER_NOT_FOUND", detail="待同步的外部成员在平台中不存在")
+
+            member = await db.scalar(
+                select(TenantMember).where(
+                    TenantMember.tenant_id == tenant_id,
+                    TenantMember.user_id == target_user.id,
+                    TenantMember.is_deleted == 0,
+                )
+            )
+            was_active = bool(member is not None and member.member_status == TenantMemberStatus.ACTIVE.value)
+            if member is None:
+                member = await enroll_tenant_member(
+                    db,
+                    tenant_id=tenant_id,
+                    user_id=target_user.id,
+                    employee_no=item.employee_no,
+                    role_codes=(BuiltinRoleCode.MEMBER.value,),
+                )
+            else:
+                if item.employee_no is not None and member.employee_no != item.employee_no:
+                    member.employee_no = item.employee_no
+                    member.version += 1
+
+            new_status = item.member_status.value
+            if member.member_status != new_status:
+                member.member_status = new_status
+                member.version += 1
+
+            if item.primary_org_external_id is not None:
+                primary_org = existing_by_ext.get(item.primary_org_external_id.strip())
+                if primary_org is None:
+                    raise CustomException(
+                        status_code=404,
+                        error_code="ORG_UNIT_NOT_FOUND",
+                        detail=f"成员主归属外部组织不存在: {item.primary_org_external_id}",
+                    )
+                desired_affs: list[tuple[int, bool, str | None]] = [(primary_org.id, True, item.position_title)]
+                seen_org_ids = {primary_org.id}
+                for sec_ext in item.secondary_org_external_ids:
+                    sec_org = existing_by_ext.get(sec_ext.strip())
+                    if sec_org is None:
+                        raise CustomException(
+                            status_code=404,
+                            error_code="ORG_UNIT_NOT_FOUND",
+                            detail=f"成员副归属外部组织不存在: {sec_ext}",
+                        )
+                    if sec_org.id not in seen_org_ids:
+                        desired_affs.append((sec_org.id, False, None))
+                        seen_org_ids.add(sec_org.id)
+
+                current_aff_rows = list(
+                    (
+                        await db.scalars(
+                            select(MemberOrgAffiliation).where(
+                                MemberOrgAffiliation.tenant_id == tenant_id,
+                                MemberOrgAffiliation.user_id == target_user.id,
+                                MemberOrgAffiliation.is_deleted == 0,
+                            )
+                        )
+                    ).all()
+                )
+                current_sig = {(row.org_unit_id, bool(row.is_primary)) for row in current_aff_rows}
+                desired_sig = {(oid, is_prim) for oid, is_prim, _ in desired_affs}
+                if current_sig != desired_sig:
+                    await db.execute(
+                        update(MemberOrgAffiliation)
+                        .where(
+                            MemberOrgAffiliation.tenant_id == tenant_id,
+                            MemberOrgAffiliation.user_id == target_user.id,
+                            MemberOrgAffiliation.is_deleted == 0,
+                        )
+                        .values(is_deleted=MemberOrgAffiliation.id)
+                    )
+                    await db.flush()
+                    for oid, is_prim, pos_title in desired_affs:
+                        db.add(
+                            MemberOrgAffiliation(
+                                tenant_id=tenant_id,
+                                user_id=target_user.id,
+                                org_unit_id=oid,
+                                is_primary=is_prim,
+                                position_title=pos_title,
+                                status=1,
+                                is_deleted=0,
+                            )
+                        )
+                    await db.flush()
+                    member.version += 1
+                    await notify_member_org_changed(db, tenant_id, target_user.id)
+                    members_org_changed += 1
+
+            if was_active and member.member_status == TenantMemberStatus.SUSPENDED.value:
+                await _handle_member_deactivated(db, tenant_id=tenant_id, user_id=target_user.id)
+                members_deactivated += 1
+
+            members_synced += 1
+
+        # 安全软删除已从外部快照移除的外部组织节点（自底向上，跳过仍有活跃子组织或活跃成员的节点）
+        if body.prune_missing_orgs and body.org_units:
+            removable = [
+                node
+                for ext_id, node in existing_by_ext.items()
+                if ext_id not in synced_ext_ids and node.parent_id is not None and node.is_deleted == 0
+            ]
+            removable.sort(key=lambda o: o.depth, reverse=True)
+            for node in removable:
+                has_child = await db.scalar(
+                    select(OrgUnit.id)
+                    .where(OrgUnit.tenant_id == tenant_id, OrgUnit.parent_id == node.id, OrgUnit.is_deleted == 0)
+                    .limit(1)
+                )
+                if has_child is not None:
+                    continue
+                has_member = await db.scalar(
+                    select(MemberOrgAffiliation.id)
+                    .join(
+                        TenantMember,
+                        (TenantMember.tenant_id == MemberOrgAffiliation.tenant_id)
+                        & (TenantMember.user_id == MemberOrgAffiliation.user_id),
+                    )
+                    .where(
+                        MemberOrgAffiliation.tenant_id == tenant_id,
+                        MemberOrgAffiliation.org_unit_id == node.id,
+                        MemberOrgAffiliation.is_deleted == 0,
+                        TenantMember.is_deleted == 0,
+                        TenantMember.member_status == TenantMemberStatus.ACTIVE.value,
+                    )
+                    .limit(1)
+                )
+                if has_member is not None:
+                    continue
+                node.is_deleted = node.id
+                node.version += 1
+                await db.execute(
+                    update(RoleBinding)
+                    .where(
+                        RoleBinding.tenant_id == tenant_id,
+                        RoleBinding.is_deleted == 0,
+                        or_(
+                            (RoleBinding.subject_type.in_((RoleSubjectType.ORG_UNIT.value, RoleSubjectType.ORG_SUBTREE.value)))
+                            & (RoleBinding.subject_id == node.id),
+                            RoleBinding.scope_org_unit_id == node.id,
+                        ),
+                    )
+                    .values(is_deleted=RoleBinding.id)
+                )
+                orgs_deleted += 1
+
+        _record_tenant_audit(
+            db,
+            tenant_id=tenant_id,
+            actor_id=actor.user_id,
+            action="org_unit.external_synced",
+            resource_type="tenant",
+            resource_id=str(tenant_id),
+            details={
+                "orgs_created": orgs_created,
+                "orgs_updated": orgs_updated,
+                "orgs_deleted": orgs_deleted,
+                "members_synced": members_synced,
+                "members_deactivated": members_deactivated,
+                "members_org_changed": members_org_changed,
+            },
+        )
+        await db.commit()
+
+    return ExternalOrgSyncOut(
+        tenant_id=tenant_id,
+        orgs_created=orgs_created,
+        orgs_updated=orgs_updated,
+        orgs_deleted=orgs_deleted,
+        members_synced=members_synced,
+        members_deactivated=members_deactivated,
+        members_org_changed=members_org_changed,
+    )

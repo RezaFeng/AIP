@@ -136,3 +136,185 @@ class AuditEventPageOut(BaseModel):
     items: list[AuditOut] = Field(description="当前页审计事件列表", examples=[[]])
     next_cursor: str | None = Field(default=None, description="下一页游标（最后一条事件 ID）", examples=["100", None])
     has_more: bool = Field(default=False, description="是否存在更多审计记录", examples=[False])
+
+
+class SsoIdpConfigIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=True, description="是否启用该 OIDC/4A 身份提供商", examples=[True])
+    provider_key: str = Field(
+        pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$",
+        description="身份提供商唯一标识键",
+        examples=["corp-4a"],
+    )
+    issuer: str = Field(min_length=1, max_length=512, description="OIDC Issuer 标识地址", examples=["https://4a.corp.internal"])
+    authorization_endpoint: str = Field(
+        min_length=1,
+        max_length=512,
+        description="OIDC 授权端点 URL",
+        examples=["https://4a.corp.internal/oauth2/authorize"],
+    )
+    token_endpoint: str = Field(
+        min_length=1,
+        max_length=512,
+        description="OIDC 令牌交换端点 URL",
+        examples=["https://4a.corp.internal/oauth2/token"],
+    )
+    userinfo_endpoint: str | None = Field(
+        default=None,
+        max_length=512,
+        description="可选的 OIDC UserInfo 端点 URL",
+        examples=["https://4a.corp.internal/oauth2/userinfo"],
+    )
+    jwks_uri: str | None = Field(
+        default=None,
+        max_length=512,
+        description="OIDC 公钥集（JWKS）获取地址",
+        examples=["https://4a.corp.internal/.well-known/jwks.json"],
+    )
+    jwks: dict[str, Any] | None = Field(
+        default=None,
+        description="可选的内联 JWKS 公钥集（适用于内网离线或固定密钥场景）",
+        examples=[None],
+    )
+    client_id: str = Field(min_length=1, max_length=255, description="OIDC 客户端 ID", examples=["ypoint-platform"])
+    client_secret: str | None = Field(
+        default=None,
+        max_length=1024,
+        description="OIDC 客户端密钥（仅写入，加密存储，响应不回显）",
+        examples=[None],
+    )
+    scopes: list[str] = Field(
+        default_factory=lambda: ["openid", "profile", "email"],
+        description="请求的 OIDC Scope 列表",
+        examples=[["openid", "profile", "email"]],
+    )
+    allowed_redirect_uris: list[str] = Field(
+        default_factory=list,
+        description="允许的回调地址白名单（为空时不限制回调地址）",
+        examples=[["https://ypoint.corp.internal/sso/callback"]],
+    )
+    id_token_algs: list[str] = Field(
+        default_factory=lambda: ["RS256", "ES256"],
+        description="允许校验 ID Token 的签名算法列表",
+        examples=[["RS256", "ES256"]],
+    )
+    claim_mapping: dict[str, str] = Field(
+        default_factory=dict,
+        description="自定义声明字段映射（如 employee_no、tenants、username、email、nickname）",
+        examples=[{"employee_no": "employee_no", "tenants": "tenants"}],
+    )
+
+
+class SsoIdpConfigOut(BaseModel):
+    enabled: bool = Field(default=False, description="是否已启用该 OIDC/4A 身份提供商", examples=[True])
+    provider_key: str | None = Field(default=None, description="身份提供商唯一标识键", examples=["corp-4a"])
+    issuer: str | None = Field(default=None, description="OIDC Issuer 标识地址", examples=["https://4a.corp.internal"])
+    authorization_endpoint: str | None = Field(
+        default=None,
+        description="OIDC 授权端点 URL",
+        examples=["https://4a.corp.internal/oauth2/authorize"],
+    )
+    token_endpoint: str | None = Field(
+        default=None,
+        description="OIDC 令牌交换端点 URL",
+        examples=["https://4a.corp.internal/oauth2/token"],
+    )
+    userinfo_endpoint: str | None = Field(
+        default=None,
+        description="OIDC UserInfo 端点 URL",
+        examples=["https://4a.corp.internal/oauth2/userinfo"],
+    )
+    jwks_uri: str | None = Field(
+        default=None,
+        description="OIDC JWKS 公钥集地址",
+        examples=["https://4a.corp.internal/.well-known/jwks.json"],
+    )
+    has_inline_jwks: bool = Field(default=False, description="是否配置了内联 JWKS 公钥集", examples=[False])
+    client_id: str | None = Field(default=None, description="OIDC 客户端 ID", examples=["ypoint-platform"])
+    has_client_secret: bool = Field(default=False, description="是否已配置加密客户端密钥", examples=[True])
+    scopes: list[str] = Field(default_factory=list, description="请求的 OIDC Scope 列表", examples=[["openid", "profile", "email"]])
+    allowed_redirect_uris: list[str] = Field(
+        default_factory=list,
+        description="允许的回调地址白名单",
+        examples=[["https://ypoint.corp.internal/sso/callback"]],
+    )
+    id_token_algs: list[str] = Field(default_factory=list, description="允许校验 ID Token 的签名算法列表", examples=[["RS256"]])
+    claim_mapping: dict[str, str] = Field(default_factory=dict, description="自定义声明字段映射", examples=[{}])
+
+
+class SsoAuthorizeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_slug: str | None = Field(
+        default=None,
+        max_length=64,
+        description="目标租户标识（为空时使用平台级统一 4A IdP，非空时使用该租户私有 IdP）",
+        examples=["acme-corp", None],
+    )
+    provider_key: str | None = Field(
+        default=None,
+        max_length=64,
+        description="可选的身份提供商标识键（用于显式核对）",
+        examples=["corp-4a", None],
+    )
+    redirect_uri: str = Field(
+        min_length=1,
+        max_length=512,
+        description="OIDC 认证完成后的回调地址",
+        examples=["https://ypoint.corp.internal/sso/callback"],
+    )
+    login_hint: str | None = Field(
+        default=None,
+        max_length=256,
+        description="可选的登录账号提示参数",
+        examples=["alice@corp.internal", None],
+    )
+
+
+class SsoAuthorizeOut(BaseModel):
+    authorization_url: str = Field(
+        description="包含 state、nonce 与 PKCE code_challenge 的完整 OIDC 授权跳转地址",
+        examples=["https://4a.corp.internal/oauth2/authorize?response_type=code&client_id=ypoint"],
+    )
+    state: str = Field(description="服务端签发并加密封装的一次性防 CSRF 状态令牌", examples=["gAAAAAB..."])
+    provider_key: str = Field(description="匹配到的身份提供商唯一标识键", examples=["corp-4a"])
+    tenant_id: int | None = Field(default=None, description="关联租户 ID（平台级统一 4A IdP 为空）", examples=[None, 2])
+
+
+class SsoCallbackIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1, max_length=2048, description="OIDC 授权码", examples=["auth-code-xyz"])
+    state: str = Field(min_length=1, max_length=4096, description="由 authorize 接口签发的状态令牌", examples=["gAAAAAB..."])
+    redirect_uri: str | None = Field(
+        default=None,
+        max_length=512,
+        description="可选的回调地址核对项（若提供必须与授权阶段一致）",
+        examples=["https://ypoint.corp.internal/sso/callback", None],
+    )
+
+
+class SsoCallbackOut(TokenOut):
+    session_id: str = Field(description="新建登录会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    locked_tenant_id: int | None = Field(
+        default=None,
+        description="锁定租户 ID（租户私有 IdP 登录时非空且禁止跨租户切换）",
+        examples=[None, 2],
+    )
+    provider_key: str = Field(description="完成认证的身份提供商标识键", examples=["corp-4a"])
+    user: UserOut = Field(
+        description="完成认证后的平台用户信息",
+        examples=[
+            {
+                "id": 1,
+                "username": "alice",
+                "mail": "alice@example.com",
+                "nickname": "Alice",
+                "role": "user",
+                "status": 1,
+                "version": 1,
+                "created_at": "2026-10-21T08:46:46Z",
+            }
+        ],
+    )

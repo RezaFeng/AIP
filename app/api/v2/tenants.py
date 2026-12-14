@@ -6,9 +6,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.governance import PermissionCode, RoleSubjectType, TenantMemberStatus
 from app.core.http import require_if_match, set_etag
-from app.core.security import RequestActorContext, require_permission, require_platform_admin
+from app.core.security import RequestActorContext, get_current_actor, require_permission, require_platform_admin
 from app.db.session import get_db_session
+from app.schemas.auth import SsoIdpConfigIn, SsoIdpConfigOut
 from app.schemas.tenant import (
+    ExternalOrgSyncIn,
+    ExternalOrgSyncOut,
     MemberOrgAffiliationsSetIn,
     OrgUnitCreateIn,
     OrgUnitMoveIn,
@@ -37,6 +40,7 @@ from app.services.auth.rbac import (
     list_roles,
     update_role,
 )
+from app.services.auth.sso import update_tenant_idp_config
 from app.services.auth.tenants import (
     add_tenant_member,
     create_org_unit,
@@ -49,6 +53,7 @@ from app.services.auth.tenants import (
     move_org_unit,
     remove_tenant_member,
     set_member_org_affiliations,
+    sync_external_org_tree,
     update_org_unit,
     update_tenant,
     update_tenant_member,
@@ -395,3 +400,23 @@ async def update_platform_tenant(
     )
     set_etag(response, out.version)
     return out
+
+
+@router.post("/{tenant_id}/org-sync", response_model=ExternalOrgSyncOut, summary="批量同步外部目录组织树与成员归属状态")
+async def sync_tenant_external_orgs(
+    tenant_id: int,
+    body: ExternalOrgSyncIn,
+    actor: RequestActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db_session),
+) -> ExternalOrgSyncOut:
+    return await sync_external_org_tree(db, tenant_id=tenant_id, actor=actor, body=body)
+
+
+@router.post("/{tenant_id}/idp", response_model=SsoIdpConfigOut, summary="平台管理员配置租户私有 OIDC IdP")
+async def configure_tenant_idp(
+    tenant_id: int,
+    body: SsoIdpConfigIn,
+    actor: RequestActorContext = Depends(require_platform_admin),
+    db: AsyncSession = Depends(get_db_session),
+) -> SsoIdpConfigOut:
+    return await update_tenant_idp_config(db, tenant_id=tenant_id, actor_id=actor.user_id, body=body)

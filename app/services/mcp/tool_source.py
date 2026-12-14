@@ -26,6 +26,7 @@ from app.models.auth import Admin
 from app.models.mcp import McpConnection, RunMcpTool
 from app.models.run import AgentRun
 from app.services.auth.grants import load_effective_grants, resolve_principal_context
+from app.services.auth.sso import get_valid_upstream_4a_token
 from app.services.auth.tenants import get_tenant_caller_identity
 from app.services.mcp.bindings import (
     ResolvedRunMcpTool,
@@ -113,7 +114,7 @@ async def _load_live_call_auth(
     db: AsyncSession,
     connection_id: int,
     actor_id: int,
-) -> tuple[McpConnection, McpAuthMaterial, bool]:
+) -> tuple[McpConnection, McpAuthMaterial, str | None]:
     live = await db.get(McpConnection, connection_id)
     if live is None or live.is_deleted != 0 or not live.enabled:
         raise PermissionError("MCP 连接已停用或不存在")
@@ -125,22 +126,30 @@ async def _load_live_call_auth(
         if connection_propagates_user_identity(live)
         else None
     )
-    if connection_user_binding_mode(live) == McpUserBindingMode.USER_SECRET.value:
+    binding_mode = connection_user_binding_mode(live)
+    user_enc: str | None = None
+    upstream_4a_token: str | None = None
+    missing_reason: str | None = None
+    if binding_mode == McpUserBindingMode.USER_SECRET.value:
         cred_row = await user_credential_record(db, connection_id, actor_id)
         user_enc = cred_row.encrypted_user_credentials if cred_row is not None else None
-        missing_user_secret = not bool(user_enc)
-    else:
-        user_enc = None
-        missing_user_secret = False
+        if not user_enc:
+            missing_reason = "user_secret"
+    elif binding_mode == McpUserBindingMode.UPSTREAM_4A_TOKEN.value:
+        upstream_4a_token = await get_valid_upstream_4a_token(db, tenant_id=live.tenant_id, user_id=actor_id)
+        if not upstream_4a_token:
+            missing_reason = "upstream_4a_token"
     auth = resolve_auth_material(
         live.config,
         live.encrypted_credentials,
         user_encrypted_credentials=user_enc,
+        upstream_4a_token=upstream_4a_token,
+        actor_id=actor_id,
         caller_identity=caller_identity,
         config_version=live.version,
-        require_key=not missing_user_secret,
+        require_key=(missing_reason is None),
     )
-    return live, auth, missing_user_secret
+    return live, auth, missing_reason
 
 
 @dataclass(frozen=True, slots=True)
@@ -480,7 +489,9 @@ class McpToolSource:
 
         async def resolve_headers(_run_ctx: RunContext[Any]) -> dict[str, str]:
             async with sessions() as db:
-                _live, fresh, _missing = await _load_live_call_auth(db, connection_id, actor_id)
+                _live, fresh, missing_reason = await _load_live_call_auth(db, connection_id, actor_id)
+                if missing_reason == "upstream_4a_token":
+                    raise PermissionError("当前用户的上游 4A 令牌缺失或已过期，请重新通过 4A 登录")
                 progress_state["secrets"] = fresh.redact_secrets
                 return fresh.request_headers
 
@@ -569,7 +580,7 @@ class McpToolSource:
                             connection_id,
                             current_actor_id,
                         )
-                if missing_user_secret:
+                if missing_user_secret == "user_secret":
                     raise RemoteToolError(
                         json.dumps(
                             {
@@ -577,6 +588,19 @@ class McpToolSource:
                                 "confirmed_failure": True,
                                 "retryable": True,
                                 "message": f"当前用户尚未配置 MCP 连接「{live_connection.name}」的个人凭据，请先在平台个人连接绑定中填写密钥后再试。",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        failure_code=RunCallFailure.PERMISSION_DENIED,
+                    )
+                if missing_user_secret == "upstream_4a_token":
+                    raise RemoteToolError(
+                        json.dumps(
+                            {
+                                "error": "upstream_4a_reauth_required",
+                                "confirmed_failure": True,
+                                "retryable": False,
+                                "message": f"当前用户的上游 4A 访问令牌缺失或已过期，无法调用 MCP 连接「{live_connection.name}」，请重新通过 4A 登录。",
                             },
                             ensure_ascii=False,
                         ),

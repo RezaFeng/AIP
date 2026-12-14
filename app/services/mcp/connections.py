@@ -34,6 +34,7 @@ from app.services.auth.grants import (
     upsert_resource_grant,
 )
 from app.services.auth.identity import audit
+from app.services.auth.tenants import get_tenant_trusted_4a_passthrough_hosts
 from app.services.mcp.client import (
     McpCallerIdentity,
     compute_mcp_schema_hash,
@@ -41,6 +42,7 @@ from app.services.mcp.client import (
     discover_mcp_tools,
     fetch_remote_user_binding_status,
     initiate_remote_user_binding,
+    is_host_in_allowlist,
     normalize_headers,
     normalize_mcp_endpoint_url,
     resolve_auth_material,
@@ -371,14 +373,39 @@ async def _ensure_public_name_unique(db: AsyncSession, name: str, *, exclude_id:
         raise CustomException(status_code=409, custom_code=10005, detail="同名公开 MCP 连接已存在")
 
 
-def _require_privileged_config(
+async def _require_privileged_config(
+    db: AsyncSession,
     *,
+    tenant_id: int,
     actor: RequestActorContext | None,
     actor_role: str,
     visibility: str,
     config: dict[str, Any],
 ) -> None:
-    needs_identity_perm = bool(config.get("propagate_user_identity", False)) or config.get("user_binding_mode") in (
+    binding_mode = config.get("user_binding_mode")
+    if binding_mode == McpUserBindingMode.UPSTREAM_4A_TOKEN.value:
+        allowed_4a = (
+            (actor.is_platform_admin or actor.has_permission(PermissionCode.MCP_CONFIGURE_4A_TOKEN_PASSTHROUGH))
+            if actor is not None
+            else str(actor_role) == UserRole.ADMIN.value
+        )
+        if not allowed_4a:
+            raise CustomException(
+                status_code=403,
+                custom_code=10003,
+                error_code="FORBIDDEN",
+                detail="缺少配置 MCP 上游 4A 令牌透传（upstream_4a_token）的权限",
+            )
+        allowlist = await get_tenant_trusted_4a_passthrough_hosts(db, tenant_id)
+        target_url = str(config.get("url") or "")
+        if not is_host_in_allowlist(target_url, allowlist):
+            raise CustomException(
+                status_code=403,
+                custom_code=10003,
+                error_code="UNTRUSTED_4A_PASSTHROUGH_HOST",
+                detail="目标 MCP 服务主机不在当前租户可信 4A 令牌透传白名单中",
+            )
+    needs_identity_perm = bool(config.get("propagate_user_identity", False)) or binding_mode in (
         McpUserBindingMode.PAIRING_CODE.value,
         McpUserBindingMode.OAUTH_REDIRECT.value,
     )
@@ -485,7 +512,15 @@ async def create_owned_connection(
     except ValueError as exc:
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
     effective_visibility = str(body.visibility)
-    _require_privileged_config(actor=actor, actor_role=actor_role, visibility=effective_visibility, config=config)
+    current_tid = actor.tenant_id if actor is not None else require_current_tenant_id()
+    await _require_privileged_config(
+        db,
+        tenant_id=current_tid,
+        actor=actor,
+        actor_role=actor_role,
+        visibility=effective_visibility,
+        config=config,
+    )
     is_per_user = bool(config.get("propagate_user_identity", False)) or (
         config.get("user_binding_mode", McpUserBindingMode.NONE.value) != McpUserBindingMode.NONE.value
     )
@@ -580,7 +615,15 @@ async def update_owned_connection(
     old_scopes = await compute_share_scopes(db, resource_type=ResourceType.MCP_CONNECTION, resource_ids=[item.id])
     old_visibility = old_scopes.get(item.id, (Visibility.PRIVATE.value, "private"))[0]
     effective_visibility = str(body.visibility) if "visibility" in fields_set and body.visibility is not None else old_visibility
-    _require_privileged_config(actor=actor, actor_role=actor_role, visibility=effective_visibility, config=config)
+    current_tid = actor.tenant_id if actor is not None else item.tenant_id
+    await _require_privileged_config(
+        db,
+        tenant_id=current_tid,
+        actor=actor,
+        actor_role=actor_role,
+        visibility=effective_visibility,
+        config=config,
+    )
     is_per_user = bool(config.get("propagate_user_identity", False)) or (
         config.get("user_binding_mode", McpUserBindingMode.NONE.value) != McpUserBindingMode.NONE.value
     )

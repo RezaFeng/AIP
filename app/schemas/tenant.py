@@ -285,3 +285,78 @@ class RoleBindingOut(BaseModel):
     subject_id: int = Field(description="绑定主体 ID", examples=[2])
     scope_org_unit_id: int = Field(description="权限生效组织范围 ID（0 表示全租户）", examples=[0])
     created_at: UtcDatetime = Field(description="创建时间（UTC）", examples=["2026-10-21T08:46:46Z"])
+
+
+class ExternalOrgSyncUnitIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    external_id: str = Field(min_length=1, max_length=128, description="外部目录组织唯一标识", examples=["ext-dept-01"])
+    parent_external_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="上级组织的外部目录唯一标识（根组织为空）",
+        examples=["ext-root", None],
+    )
+    code: str = Field(
+        pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$",
+        description="租户内唯一组织编码",
+        examples=["rd-platform"],
+    )
+    name: str = Field(min_length=1, max_length=128, description="组织单元名称", examples=["研发平台部"])
+    unit_kind: OrgUnitKind = Field(default=OrgUnitKind.DEPARTMENT, description="组织单元类型", examples=["department"])
+    sort_order: int = Field(default=0, description="同级排序序号", examples=[10])
+
+
+class ExternalOrgSyncMemberIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: int | None = Field(default=None, ge=1, description="平台用户 ID（与 username/employee_no 至少提供一个）", examples=[2])
+    username: str | None = Field(default=None, max_length=255, description="平台用户名或邮箱（用于匹配已有账号）", examples=["alice"])
+    employee_no: str | None = Field(default=None, max_length=64, description="租户内工号或人员编号", examples=["E10002"])
+    member_status: TenantMemberStatus = Field(
+        default=TenantMemberStatus.ACTIVE,
+        description="成员状态：active 正常，suspended 已停用",
+        examples=["active"],
+    )
+    primary_org_external_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="主归属组织的外部目录 ID",
+        examples=["ext-dept-01"],
+    )
+    secondary_org_external_ids: list[str] = Field(
+        default_factory=list,
+        description="兼职或副归属组织的外部目录 ID 列表",
+        examples=[["ext-dept-02"]],
+    )
+    position_title: str | None = Field(default=None, max_length=64, description="主组织岗位或职务名称", examples=["架构师"])
+
+
+class ExternalOrgSyncIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    org_units: list[ExternalOrgSyncUnitIn] = Field(
+        default_factory=list,
+        description="外部目录全量或增量组织单元列表（按外部 ID 拓扑同步）",
+        examples=[[{"external_id": "ext-root", "parent_external_id": None, "code": "root", "name": "总部", "unit_kind": "company", "sort_order": 0}]],
+    )
+    members: list[ExternalOrgSyncMemberIn] = Field(
+        default_factory=list,
+        description="外部目录成员状态与组织归属列表",
+        examples=[[{"user_id": 2, "employee_no": "E10002", "member_status": "active", "primary_org_external_id": "ext-root"}]],
+    )
+    prune_missing_orgs: bool = Field(
+        default=True,
+        description="是否安全软删除本次快照中已移除且无活跃子组织与成员的外部组织节点",
+        examples=[True],
+    )
+
+
+class ExternalOrgSyncOut(BaseModel):
+    tenant_id: int = Field(description="执行同步的目标租户 ID", examples=[2])
+    orgs_created: int = Field(default=0, ge=0, description="本次新建的组织单元数量", examples=[3])
+    orgs_updated: int = Field(default=0, ge=0, description="本次更新的组织单元数量", examples=[2])
+    orgs_deleted: int = Field(default=0, ge=0, description="本次安全软删除的外部组织单元数量", examples=[1])
+    members_synced: int = Field(default=0, ge=0, description="本次同步处理的租户成员数量", examples=[5])
+    members_deactivated: int = Field(default=0, ge=0, description="本次触发停用级联的成员数量", examples=[1])
+    members_org_changed: int = Field(default=0, ge=0, description="本次触发组织变更级联的成员数量", examples=[2])

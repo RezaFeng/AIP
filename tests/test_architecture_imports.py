@@ -103,8 +103,8 @@ def test_purified_backend_architecture_invariants() -> None:
     assert (APP_ROOT / "core" / "concurrency.py").is_file()
     assert (APP_ROOT / "core" / "telemetry.py").is_file()
 
-    # ORM 模型表集合精确收口为 46 张（含多租户与治理 8 表、yp_mcp_user_credential、yp_project、yp_project_file），已删除配额锁/血缘表不得回潮
-    assert len(Base.metadata.tables) == 46, f"ORM 表数量应为 46，实际 {len(Base.metadata.tables)}: {sorted(Base.metadata.tables)}"
+    # ORM 模型表集合精确收口为 47 张（含多租户/治理/4A SSO、yp_mcp_user_credential、yp_project 等），已删除表不得回潮
+    assert len(Base.metadata.tables) == 47, f"ORM 表数量应为 47，实际 {len(Base.metadata.tables)}: {sorted(Base.metadata.tables)}"
     for required_table in (
         "yp_project",
         "yp_project_file",
@@ -117,6 +117,7 @@ def test_purified_backend_architecture_invariants() -> None:
         "yp_resource_grant",
         "yp_approval_ticket",
         "yp_mcp_user_credential",
+        "yp_external_identity",
     ):
         assert required_table in Base.metadata.tables, f"缺少核心业务表: {required_table}"
     for removed_table in ("yp_artifact_owner_lock", "yp_artifact_source", "yp_run_artifact_read", "yp_mcp_connection_share"):

@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Index, Integer, JSON, String
+from sqlalchemy import Index, Integer, JSON, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.common import UserRole
@@ -113,3 +113,61 @@ class AuditEvent(CustomBaseModel):
     resource_type: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="操作资源类型")
     resource_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="操作资源 ID")
     details: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True, comment="脱敏后的结构化审计扩展信息")
+
+
+class ExternalIdentity(CustomBaseModel):
+    __table_name__ = "external_identity"
+    __tenant_scope__ = "dual"
+    __table_args__ = (
+        Index(
+            "uq_yp_external_identity_tenant_sub_active",
+            "tenant_id",
+            "provider_key",
+            "external_subject",
+            unique=True,
+            sqlite_where=text("tenant_id IS NOT NULL AND is_deleted = 0"),
+            postgresql_where=text("tenant_id IS NOT NULL AND is_deleted = 0"),
+        ),
+        Index(
+            "uq_yp_external_identity_platform_sub_active",
+            "provider_key",
+            "external_subject",
+            unique=True,
+            sqlite_where=text("tenant_id IS NULL AND is_deleted = 0"),
+            postgresql_where=text("tenant_id IS NULL AND is_deleted = 0"),
+        ),
+        {
+            "comment": "外部 4A/OIDC 身份映射表",
+        },
+    )
+
+    tenant_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        index=True,
+        comment="所属租户 ID（为空表示平台级统一 4A IdP，非空表示租户私有 IdP）",
+    )
+    provider_key: Mapped[str] = mapped_column(String(64), nullable=False, comment="外部身份提供商唯一标识")
+    external_subject: Mapped[str] = mapped_column(String(255), nullable=False, comment="外部身份提供商中的用户唯一主体标识（sub）")
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="映射到的平台用户 ID")
+    raw_claims_snapshot: Mapped[dict[str, Any]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=dict,
+        comment="最近一次外部身份认证声明快照（脱敏后的 Claims）",
+    )
+    encrypted_upstream_token: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="加密存储的上游 4A/OIDC 访问令牌",
+    )
+    encrypted_upstream_refresh_token: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="加密存储的上游 4A/OIDC 刷新令牌",
+    )
+    upstream_token_expires_at: Mapped[datetime | None] = mapped_column(
+        ShanghaiDateTime(),
+        nullable=True,
+        comment="上游 4A/OIDC 访问令牌过期时间",
+    )

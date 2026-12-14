@@ -2,7 +2,7 @@
 
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
-from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession
+from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession, ExternalIdentity
 from app.models.automation import Automation, AutomationDispatch
 from app.models.governance import ApprovalTicket, ResourceGrant, Role, RoleBinding
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, McpUserCredential, RunMcpTool
@@ -49,6 +49,7 @@ __all__ = [
     "CollabSpaceAgent",
     "CollabSpaceMember",
     "DistributedLease",
+    "ExternalIdentity",
     "McpConnection",
     "McpConnectionTool",
     "McpUserCredential",

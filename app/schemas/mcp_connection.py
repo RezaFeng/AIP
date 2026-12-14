@@ -65,7 +65,10 @@ class McpConnectionCreateIn(BaseModel):
     )
     user_binding_mode: McpUserBindingMode = Field(
         default=McpUserBindingMode.NONE,
-        description="调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，oauth_redirect 网页授权跳转，user_secret 个人密钥托管",
+        description=(
+            "调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，"
+            "oauth_redirect 网页授权跳转，user_secret 个人密钥托管，upstream_4a_token 上游 4A 令牌透传"
+        ),
         examples=["none"],
     )
 
@@ -129,7 +132,10 @@ class McpConnectionUpdateIn(BaseModel):
     )
     user_binding_mode: McpUserBindingMode | None = Field(
         default=None,
-        description="调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，oauth_redirect 网页授权跳转，user_secret 个人密钥托管",
+        description=(
+            "调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，"
+            "oauth_redirect 网页授权跳转，user_secret 个人密钥托管，upstream_4a_token 上游 4A 令牌透传"
+        ),
         examples=["none"],
     )
 

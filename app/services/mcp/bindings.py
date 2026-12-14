@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.governance import ResourceType
-from app.core.enums.mcp import McpSelectionMode
+from app.core.enums.mcp import McpSelectionMode, McpUserBindingMode
 from app.core.enums.tool import ToolApprovalMode, ToolEffect
 from app.core.settings import McpSettings
 from app.core.tenant import require_current_tenant_id
@@ -69,6 +69,26 @@ async def agent_mcp_connections(db: AsyncSession, agent_id: int) -> list[AgentMc
 async def has_active_agent_mcp_bindings(db: AsyncSession, agent_id: int) -> bool:
     return (
         await db.scalar(select(AgentMcpConnection.id).where(AgentMcpConnection.agent_id == agent_id, AgentMcpConnection.is_deleted == 0).limit(1)) is not None
+    )
+
+
+async def agent_has_upstream_4a_mcp_connections(db: AsyncSession, agent_id: int) -> bool:
+    """检查指定智能体是否绑定了任意已启用且使用 upstream_4a_token 透传模式的 MCP 连接。"""
+    rows = (
+        await db.scalars(
+            select(McpConnection)
+            .join(AgentMcpConnection, AgentMcpConnection.connection_id == McpConnection.id)
+            .where(
+                AgentMcpConnection.agent_id == agent_id,
+                AgentMcpConnection.is_deleted == 0,
+                McpConnection.is_deleted == 0,
+                McpConnection.enabled.is_(True),
+            )
+        )
+    ).all()
+    return any(
+        str((conn.config or {}).get("user_binding_mode") or "") == McpUserBindingMode.UPSTREAM_4A_TOKEN.value
+        for conn in rows
     )
 
 

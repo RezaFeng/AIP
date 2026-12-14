@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""初始化全部业务表结构（PostgreSQL / SQLite 统一基线迁移，46 张业务表 + PG RLS 策略）。
+"""初始化全部业务表结构（PostgreSQL / SQLite 统一基线迁移，47 张业务表 + PG RLS 策略）。
 
 Revision ID: 001
 Revises:
-Create Date: 2026-12-14 10:15:00
+Create Date: 2026-12-14 10:55:00
 """
 
 from collections.abc import Sequence
@@ -57,6 +57,7 @@ _PG_STRICT_RLS_TABLES: tuple[str, ...] = (
 
 _PG_DUAL_RLS_TABLES: tuple[str, ...] = (
     "yp_audit_event",
+    "yp_external_identity",
     "yp_model_catalog",
     "yp_provider_connection",
     "yp_resource_grant",
@@ -841,6 +842,42 @@ def upgrade() -> None:
         comment="多实例集群分布式租约表",
     )
     op.create_index(op.f("ix_yp_distributed_lease_expires_at"), "yp_distributed_lease", ["expires_at"], unique=False)
+    op.create_table(
+        "yp_external_identity",
+        sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
+        sa.Column("tenant_id", sa.Integer(), nullable=True, comment="所属租户 ID（为空表示平台级统一 4A IdP，非空表示租户私有 IdP）"),
+        sa.Column("provider_key", sa.String(length=64), nullable=False, comment="外部身份提供商唯一标识"),
+        sa.Column("external_subject", sa.String(length=255), nullable=False, comment="外部身份提供商中的用户唯一主体标识（sub）"),
+        sa.Column("user_id", sa.Integer(), nullable=False, comment="映射到的平台用户 ID"),
+        sa.Column("raw_claims_snapshot", sa.JSON(), nullable=False, comment="最近一次外部身份认证声明快照（脱敏后的 Claims）"),
+        sa.Column("encrypted_upstream_token", sa.Text(), nullable=True, comment="加密存储的上游 4A/OIDC 访问令牌"),
+        sa.Column("encrypted_upstream_refresh_token", sa.Text(), nullable=True, comment="加密存储的上游 4A/OIDC 刷新令牌"),
+        sa.Column("upstream_token_expires_at", ShanghaiDateTime(timezone=True), nullable=True, comment="上游 4A/OIDC 访问令牌过期时间"),
+        sa.Column("create_time", ShanghaiDateTime(timezone=True), nullable=False, comment="创建时间"),
+        sa.Column("update_time", ShanghaiDateTime(timezone=True), nullable=False, comment="更新时间"),
+        sa.Column("is_deleted", sa.BigInteger(), nullable=True, comment="逻辑删除标识"),
+        sa.Column("status", sa.BigInteger(), nullable=True, comment="状态(通用字段)"),
+        sa.PrimaryKeyConstraint("id"),
+        comment="外部 4A/OIDC 身份映射表",
+    )
+    op.create_index(op.f("ix_yp_external_identity_tenant_id"), "yp_external_identity", ["tenant_id"], unique=False)
+    op.create_index(op.f("ix_yp_external_identity_user_id"), "yp_external_identity", ["user_id"], unique=False)
+    op.create_index(
+        "uq_yp_external_identity_platform_sub_active",
+        "yp_external_identity",
+        ["provider_key", "external_subject"],
+        unique=True,
+        sqlite_where=sa.text("tenant_id IS NULL AND is_deleted = 0"),
+        postgresql_where=sa.text("tenant_id IS NULL AND is_deleted = 0"),
+    )
+    op.create_index(
+        "uq_yp_external_identity_tenant_sub_active",
+        "yp_external_identity",
+        ["tenant_id", "provider_key", "external_subject"],
+        unique=True,
+        sqlite_where=sa.text("tenant_id IS NOT NULL AND is_deleted = 0"),
+        postgresql_where=sa.text("tenant_id IS NOT NULL AND is_deleted = 0"),
+    )
     op.create_table(
         "yp_mcp_connection",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
@@ -1768,6 +1805,21 @@ def downgrade() -> None:
     op.drop_index(op.f("ix_yp_mcp_connection_tenant_id"), table_name="yp_mcp_connection")
     op.drop_index(op.f("ix_yp_mcp_connection_owner_id"), table_name="yp_mcp_connection")
     op.drop_table("yp_mcp_connection")
+    op.drop_index(
+        "uq_yp_external_identity_tenant_sub_active",
+        table_name="yp_external_identity",
+        sqlite_where=sa.text("tenant_id IS NOT NULL AND is_deleted = 0"),
+        postgresql_where=sa.text("tenant_id IS NOT NULL AND is_deleted = 0"),
+    )
+    op.drop_index(
+        "uq_yp_external_identity_platform_sub_active",
+        table_name="yp_external_identity",
+        sqlite_where=sa.text("tenant_id IS NULL AND is_deleted = 0"),
+        postgresql_where=sa.text("tenant_id IS NULL AND is_deleted = 0"),
+    )
+    op.drop_index(op.f("ix_yp_external_identity_user_id"), table_name="yp_external_identity")
+    op.drop_index(op.f("ix_yp_external_identity_tenant_id"), table_name="yp_external_identity")
+    op.drop_table("yp_external_identity")
     op.drop_index(op.f("ix_yp_distributed_lease_expires_at"), table_name="yp_distributed_lease")
     op.drop_table("yp_distributed_lease")
     op.drop_index(

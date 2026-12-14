@@ -52,6 +52,7 @@ from app.schemas.automation import (
 )
 from app.services.agents.service import can_invoke_agent
 from app.services.auth.identity import audit
+from app.services.mcp.bindings import agent_has_upstream_4a_mcp_connections
 from app.services.automations.spec import (
     AutomationSpecError,
     compute_next_run_at,
@@ -243,6 +244,12 @@ async def _validate_target_agent_and_model(
                 raise CustomException(status_code=409, error_code="AGENT_DISABLED", detail=f"智能体「{agent.name}」已停用，请先启用或更换智能体")
         elif agent is not None and agent.is_deleted != 0:
             agent = None
+        if agent is not None and await agent_has_upstream_4a_mcp_connections(db, agent.id):
+            raise CustomException(
+                status_code=409,
+                error_code="UPSTREAM_TOKEN_UNSUPPORTED_IN_AUTOMATION",
+                detail=f"智能体「{agent.name}」绑定了上游 4A 令牌透传（upstream_4a_token）MCP 连接，不支持无人值守自动化执行",
+            )
     if model_id is not None:
         model = await db.get(ModelCatalog, model_id)
         provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None

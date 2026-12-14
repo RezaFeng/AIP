@@ -70,6 +70,7 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_collab_space_agent",
             "yp_collab_space_member",
             "yp_distributed_lease",
+            "yp_external_identity",
             "yp_mcp_connection",
             "yp_mcp_connection_tool",
             "yp_mcp_user_credential",
@@ -95,7 +96,7 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_tenant_member",
         }
         business_tables = tables - {"alembic_version"}
-        assert len(business_tables) == 46, f"业务表应精确收口为 46 张，实际 {len(business_tables)}: {sorted(business_tables)}"
+        assert len(business_tables) == 47, f"业务表应精确收口为 47 张，实际 {len(business_tables)}: {sorted(business_tables)}"
         assert business_tables == expected_business_tables, f"业务表集合漂移: {business_tables ^ expected_business_tables}"
 
         # 已彻底删除的过渡/过度设计表不得存在

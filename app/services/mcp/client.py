@@ -128,6 +128,26 @@ def normalize_mcp_endpoint_url(
     return normalized
 
 
+def is_host_in_allowlist(url: str, allowlist: Sequence[str]) -> bool:
+    """校验目标 URL 主机名是否命中可信主机白名单（支持不区分大小写的精确匹配或 *.suffix 通配符；空白名单默认全部拒绝）。"""
+    if not allowlist:
+        return False
+    hostname = (urllib.parse.urlsplit(url).hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        return False
+    for raw_pattern in allowlist:
+        pattern = str(raw_pattern or "").strip().lower().rstrip(".")
+        if not pattern:
+            continue
+        if pattern.startswith("*."):
+            suffix = pattern[1:]  # e.g. ".corp.internal"
+            if len(suffix) > 1 and hostname.endswith(suffix) and len(hostname) > len(suffix):
+                return True
+        elif hostname == pattern:
+            return True
+    return False
+
+
 def derive_remote_binding_base_url(mcp_url: str) -> str:
     validated = validate_http_endpoint_url(mcp_url, label="MCP 地址")
     parts = urllib.parse.urlsplit(validated)
@@ -227,6 +247,8 @@ def resolve_auth_material(
     encrypted_credentials: str | None,
     *,
     user_encrypted_credentials: str | None = None,
+    upstream_4a_token: str | None = None,
+    actor_id: int | None = None,
     caller_identity: McpCallerIdentity | None = None,
     config_version: int | None = None,
     require_key: bool = True,
@@ -259,19 +281,31 @@ def resolve_auth_material(
     merged_headers: dict[str, str] = {**plain_headers, **secret_headers}
     if len(merged_headers) > 16:
         raise ValueError("MCP 自定义 Header 合计最多 16 项")
-    if require_key and mode != McpAuthType.NONE and not key:
-        raise ValueError("MCP 鉴权密钥尚未配置，请补充后重新发现和同步工具")
-    if mode == McpAuthType.BEARER:
-        if key:
-            merged_headers["authorization"] = f"Bearer {key}"
-    elif mode == McpAuthType.API_KEY:
-        api_key_header = validate_header_name(config.get("api_key_header") or "X-API-Key")
-        if api_key_header in merged_headers:
-            raise ValueError("MCP API Key Header 与自定义 Header 冲突")
-        if key:
-            merged_headers[api_key_header] = key
-    elif mode != McpAuthType.NONE:
-        raise ValueError("MCP 鉴权方式无效")
+    if binding_mode == McpUserBindingMode.UPSTREAM_4A_TOKEN.value:
+        if require_key and not upstream_4a_token:
+            raise ValueError("上游 4A 访问令牌缺失或已过期，请重新登录")
+        if upstream_4a_token:
+            if mode == McpAuthType.API_KEY:
+                api_key_header = validate_header_name(config.get("api_key_header") or "X-API-Key")
+                if api_key_header in merged_headers:
+                    raise ValueError("MCP API Key Header 与自定义 Header 冲突")
+                merged_headers[api_key_header] = upstream_4a_token
+            else:
+                merged_headers["authorization"] = f"Bearer {upstream_4a_token}"
+    else:
+        if require_key and mode != McpAuthType.NONE and not key:
+            raise ValueError("MCP 鉴权密钥尚未配置，请补充后重新发现和同步工具")
+        if mode == McpAuthType.BEARER:
+            if key:
+                merged_headers["authorization"] = f"Bearer {key}"
+        elif mode == McpAuthType.API_KEY:
+            api_key_header = validate_header_name(config.get("api_key_header") or "X-API-Key")
+            if api_key_header in merged_headers:
+                raise ValueError("MCP API Key Header 与自定义 Header 冲突")
+            if key:
+                merged_headers[api_key_header] = key
+        elif mode != McpAuthType.NONE:
+            raise ValueError("MCP 鉴权方式无效")
     if propagate:
         if require_key and not conn_key:
             raise ValueError("启用调用者身份透传时必须配置连接主密钥")
@@ -285,11 +319,17 @@ def resolve_auth_material(
     redact_candidates = (
         conn_key,
         user_key,
+        upstream_4a_token,
         *conn_secret_headers.values(),
         *user_secret_headers.values(),
     )
     redact_secrets = tuple(sorted({s for s in redact_candidates if isinstance(s, str) and s}, key=len, reverse=True))
-    digest_payload = json.dumps([url, stateful, sorted(merged_headers.items()), config_version], ensure_ascii=False, separators=(",", ":"))
+    effective_actor_id = actor_id if actor_id is not None else (caller_identity.user_id if caller_identity is not None else None)
+    upstream_token_hash = hashlib.sha256(upstream_4a_token.encode("utf-8")).hexdigest() if upstream_4a_token else None
+    digest_components: list[Any] = [url, stateful, sorted(merged_headers.items()), config_version]
+    if binding_mode == McpUserBindingMode.UPSTREAM_4A_TOKEN.value:
+        digest_components.extend(["upstream_4a_token", effective_actor_id, upstream_token_hash])
+    digest_payload = json.dumps(digest_components, ensure_ascii=False, separators=(",", ":"))
     fingerprint = hashlib.sha256(digest_payload.encode()).hexdigest()
     return McpAuthMaterial(
         url=url,
@@ -369,7 +409,7 @@ async def discover_mcp_tools(
     auth = resolve_auth_material(
         config,
         encrypted_credentials,
-        require_key=(binding_mode != McpUserBindingMode.USER_SECRET.value),
+        require_key=(binding_mode not in (McpUserBindingMode.USER_SECRET.value, McpUserBindingMode.UPSTREAM_4A_TOKEN.value)),
     )
     timeout = active.discovery_timeout_seconds
     try:

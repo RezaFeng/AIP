@@ -27,3 +27,4 @@ class McpUserBindingMode(StrEnum):
     PAIRING_CODE = "pairing_code"
     OAUTH_REDIRECT = "oauth_redirect"
     USER_SECRET = "user_secret"
+    UPSTREAM_4A_TOKEN = "upstream_4a_token"
