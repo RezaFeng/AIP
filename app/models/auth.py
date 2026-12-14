@@ -1,16 +1,19 @@
 # -*- coding: utf-8 -*-
 
 from datetime import datetime
+from typing import Any
 
-from sqlalchemy import Index, Integer, String
+from sqlalchemy import Index, Integer, JSON, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.common import UserRole
 from app.core.password import hash_password, verify_password
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 
+
 class Admin(CustomBaseModel):
     __table_name__ = "admin"
+    __tenant_scope__ = "global"
     __table_args__ = (
         Index("uq_yp_admin_username", "username", unique=True),
         Index("uq_yp_admin_mail", "mail", unique=True),
@@ -20,7 +23,7 @@ class Admin(CustomBaseModel):
     )
 
     username: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="用户名")
-    password: Mapped[str] = mapped_column(String(255), nullable=False, comment="密码")
+    password: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="密码")
     nickname: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="昵称")
     phone: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="手机号")
     mail: Mapped[str | None] = mapped_column(String(256), nullable=True, comment="邮箱")
@@ -29,17 +32,25 @@ class Admin(CustomBaseModel):
     version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False, comment="并发乐观锁版本号")
     last_login_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="最近登录时间")
 
+    @property
+    def is_platform_admin(self) -> bool:
+        """是否为平台级超级管理员。"""
+        return self.role == UserRole.ADMIN
+
     async def set_password(self, raw_password: str):
         """设置当前用户的密码哈希。"""
         self.password = hash_password(raw_password)
 
     async def verify_password(self, raw_password: str):
         """校验当前用户的原始密码。"""
+        if not self.password:
+            return False
         return verify_password(raw_password, self.password)
 
 
 class AuthSession(CustomBaseModel):
     __table_name__ = "auth_session"
+    __tenant_scope__ = "global"
     __table_args__ = (
         {
             "comment": "用户登录会话表",
@@ -51,12 +62,26 @@ class AuthSession(CustomBaseModel):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="会话 ID")
     admin_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="所属用户 ID")
     refresh_hash: Mapped[str] = mapped_column(String(64), nullable=False, comment="刷新令牌哈希")
+    active_tenant_id: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default="1",
+        index=True,
+        comment="当前活动租户 ID",
+    )
+    locked_tenant_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="锁定租户 ID（非空时禁止跨租户切换）",
+    )
     expires_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, comment="会话到期时间")
     revoked_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="会话撤销时间")
 
 
 class AuthAttempt(CustomBaseModel):
     __table_name__ = "auth_attempt"
+    __tenant_scope__ = "global"
     __table_args__ = (
         {
             "comment": "登录失败次数表",
@@ -73,13 +98,18 @@ class AuthAttempt(CustomBaseModel):
 
 class AuditEvent(CustomBaseModel):
     __table_name__ = "audit_event"
+    __tenant_scope__ = "dual"
     __table_args__ = (
         {
             "comment": "用户操作审计表",
         },
     )
 
+    tenant_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="关联租户 ID")
     actor_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="操作用户 ID")
     target_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="目标用户 ID")
     action: Mapped[str] = mapped_column(String(64), nullable=False, comment="操作类型")
     subject_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="登录标识哈希")
+    resource_type: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="操作资源类型")
+    resource_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="操作资源 ID")
+    details: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True, comment="脱敏后的结构化审计扩展信息")

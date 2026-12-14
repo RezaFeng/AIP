@@ -10,6 +10,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.run import RunState
+from app.core.security import is_active_tenant_member
+from app.core.tenant import system_cross_tenant_scope
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
@@ -34,6 +36,7 @@ class TrackedRun:
     agent_id: int | None
     task: asyncio.Task
     space_id: str | None = None
+    tenant_id: int = 1
 
 
 class BatchLeaseManager:
@@ -74,6 +77,7 @@ class BatchLeaseManager:
         agent_id: int | None,
         task: asyncio.Task,
         space_id: str | None = None,
+        tenant_id: int = 1,
     ) -> None:
         self._tracked[run_id] = TrackedRun(
             run_id=run_id,
@@ -83,6 +87,7 @@ class BatchLeaseManager:
             agent_id=agent_id,
             task=task,
             space_id=space_id,
+            tenant_id=tenant_id,
         )
 
     def unregister(self, run_id: str) -> None:
@@ -125,8 +130,9 @@ class BatchLeaseManager:
 
         leases = {entry.run_id: entry.lease_token for entry in snapshot}
         try:
-            async with self._sessions.begin() as db:
-                renewed = await heartbeat_runs_batch(db, leases, lease_seconds=self._lease_seconds)
+            with system_cross_tenant_scope("worker_batch_lease"):
+                async with self._sessions.begin() as db:
+                    renewed = await heartbeat_runs_batch(db, leases, lease_seconds=self._lease_seconds)
         except Exception as exc:
             logger.error("批量续租失败 error_type={} active_runs={}", type(exc).__name__, len(snapshot))
             return set(), set()
@@ -156,78 +162,91 @@ class BatchLeaseManager:
         model_ids = sorted({entry.model_id for entry in entries if entry.model_id is not None})
         revoked: list[TrackedRun] = []
         try:
-            async with self._sessions() as db:
-                valid_owners = set(
-                    (
-                        await db.scalars(
-                            select(Admin.id).where(
-                                Admin.id.in_(owner_ids),
-                                Admin.status == 1,
-                                Admin.is_deleted == 0,
-                            )
-                        )
-                    ).all()
-                )
-                valid_models: set[int] = set()
-                if model_ids:
-                    valid_models = set(
+            with system_cross_tenant_scope("worker_batch_lease"):
+                async with self._sessions() as db:
+                    valid_owners = set(
                         (
                             await db.scalars(
-                                select(ModelCatalog.id)
-                                .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
-                                .where(
-                                    ModelCatalog.id.in_(model_ids),
-                                    ModelCatalog.is_deleted == 0,
-                                    ModelCatalog.status == 1,
-                                    ProviderConnection.is_deleted == 0,
-                                    ProviderConnection.status == 1,
+                                select(Admin.id).where(
+                                    Admin.id.in_(owner_ids),
+                                    Admin.status == 1,
+                                    Admin.is_deleted == 0,
                                 )
                             )
                         ).all()
                     )
-                agent_cache: dict[tuple[int | None, int], bool] = {}
-                space_run_ids = [entry.run_id for entry in entries if entry.space_id is not None]
-                space_runs_by_id = (
-                    {item.id: item for item in (await db.scalars(select(AgentRun).where(AgentRun.id.in_(space_run_ids)))).all()} if space_run_ids else {}
-                )
+                    valid_models: set[int] = set()
+                    if model_ids:
+                        valid_models = set(
+                            (
+                                await db.scalars(
+                                    select(ModelCatalog.id)
+                                    .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
+                                    .where(
+                                        ModelCatalog.id.in_(model_ids),
+                                        ModelCatalog.is_deleted == 0,
+                                        ModelCatalog.status == 1,
+                                        ProviderConnection.is_deleted == 0,
+                                        ProviderConnection.status == 1,
+                                    )
+                                )
+                            ).all()
+                        )
+                    tenant_member_cache: dict[tuple[int, int], bool] = {}
+                    agent_cache: dict[tuple[int | None, int], bool] = {}
+                    space_run_ids = [entry.run_id for entry in entries if entry.space_id is not None]
+                    space_runs_by_id = (
+                        {item.id: item for item in (await db.scalars(select(AgentRun).where(AgentRun.id.in_(space_run_ids)))).all()}
+                        if space_run_ids
+                        else {}
+                    )
 
-                for entry in entries:
-                    if entry.owner_id not in valid_owners:
-                        revoked.append(entry)
-                        continue
-                    if entry.model_id is not None and entry.model_id not in valid_models:
-                        revoked.append(entry)
-                        continue
-                    if entry.space_id is not None:
-                        space_run = space_runs_by_id.get(entry.run_id)
-                        if space_run is None or not await can_execute_run_agent(db, space_run):
+                    for entry in entries:
+                        if entry.owner_id not in valid_owners:
                             revoked.append(entry)
-                        continue
-                    cache_key = (entry.agent_id, entry.owner_id)
-                    allowed_agent = agent_cache.get(cache_key)
-                    if allowed_agent is None:
-                        allowed_agent = await can_access_run_agent(db, entry.agent_id, entry.owner_id)
-                        agent_cache[cache_key] = allowed_agent
-                    if not allowed_agent:
-                        revoked.append(entry)
-                        continue
+                            continue
+                        tm_key = (entry.tenant_id, entry.owner_id)
+                        is_member = tenant_member_cache.get(tm_key)
+                        if is_member is None:
+                            is_member = await is_active_tenant_member(db, entry.tenant_id, entry.owner_id)
+                            tenant_member_cache[tm_key] = is_member
+                        if not is_member:
+                            revoked.append(entry)
+                            continue
+                        if entry.model_id is not None and entry.model_id not in valid_models:
+                            revoked.append(entry)
+                            continue
+                        if entry.space_id is not None:
+                            space_run = space_runs_by_id.get(entry.run_id)
+                            if space_run is None or not await can_execute_run_agent(db, space_run):
+                                revoked.append(entry)
+                            continue
+                        cache_key = (entry.agent_id, entry.owner_id)
+                        allowed_agent = agent_cache.get(cache_key)
+                        if allowed_agent is None:
+                            allowed_agent = await can_access_run_agent(db, entry.agent_id, entry.owner_id)
+                            agent_cache[cache_key] = allowed_agent
+                        if not allowed_agent:
+                            revoked.append(entry)
+                            continue
         except Exception as exc:
             logger.warning("批量权限与模型状态核对失败 error_type={}", type(exc).__name__)
         return revoked
 
     async def _cancel_revoked_runs(self, revoked: list[TrackedRun]) -> None:
         signals = PostCommitSignals()
-        async with self._sessions.begin() as db:
-            for entry in revoked:
-                with suppress(RunNotFoundError, RunConflictError):
-                    await request_cancel_by_system(db, entry.run_id)
-            signals = pop_post_commit_signals(db)
-        if signals:
-            await flush_post_commit_signals(
-                self._sessions,
-                signals,
-                redis_enabled=self._redis_enabled,
-            )
+        with system_cross_tenant_scope("worker_batch_lease"):
+            async with self._sessions.begin() as db:
+                for entry in revoked:
+                    with suppress(RunNotFoundError, RunConflictError):
+                        await request_cancel_by_system(db, entry.run_id)
+                signals = pop_post_commit_signals(db)
+            if signals:
+                await flush_post_commit_signals(
+                    self._sessions,
+                    signals,
+                    redis_enabled=self._redis_enabled,
+                )
 
 
 async def make_single_run_lease_watcher(
@@ -241,12 +260,13 @@ async def make_single_run_lease_watcher(
     stop_event: asyncio.Event | None = None,
 ) -> None:
     """基于 BatchLeaseManager 的单 Run 租约监护适配器（复用唯一续租与权限校验实现）。"""
-    async with sessions() as db:
-        run = await db.get(AgentRun, run_id)
-        if run is None or run.state != RunState.RUNNING or run.lease_token != lease_token:
-            task.cancel()
-            return
-        owner_id, model_id, agent_id, space_id = run.owner_id, run.model_id, run.agent_id, run.space_id
+    with system_cross_tenant_scope("worker_batch_lease"):
+        async with sessions() as db:
+            run = await db.get(AgentRun, run_id)
+            if run is None or run.state != RunState.RUNNING or run.lease_token != lease_token:
+                task.cancel()
+                return
+            owner_id, model_id, agent_id, space_id, tenant_id = run.owner_id, run.model_id, run.agent_id, run.space_id, run.tenant_id
     manager = BatchLeaseManager(
         sessions,
         lease_seconds=lease_seconds,
@@ -260,6 +280,7 @@ async def make_single_run_lease_watcher(
         model_id=model_id,
         agent_id=agent_id,
         space_id=space_id,
+        tenant_id=tenant_id,
         task=task,
     )
     while not task.done() and (stop_event is None or not stop_event.is_set()):

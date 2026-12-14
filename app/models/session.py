@@ -21,6 +21,7 @@ class AgentSession(CustomBaseModel):
     __enable_auto_id__ = False
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="会话 ID")
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="会话所属用户 ID")
     agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="会话所属智能体 ID；空值表示通用对话")
     model_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="会话当前模型 ID；旧记录为空时从历史回填")

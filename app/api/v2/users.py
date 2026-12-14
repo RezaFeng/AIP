@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.common import UserRole
 from app.core.http import require_if_match, set_etag
-from app.core.security import get_current_user, require_admin_user
+from app.core.security import RequestActorContext, get_current_actor, get_current_user, require_admin_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.auth import (
@@ -65,14 +65,14 @@ async def change_password(
     return Response(status_code=204)
 
 
-@router.get("/directory", response_model=list[UserDirectoryItemOut], summary="检索可共享目标用户目录")
+@router.get("/directory", response_model=list[UserDirectoryItemOut], summary="检索当前租户可共享目标用户目录")
 async def get_user_directory(
     q: str = Query(min_length=1, max_length=64, description="按用户名或昵称检索关键字"),
     limit: int = Query(default=20, ge=1, le=50, description="返回数量上限"),
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> list[UserDirectoryItemOut]:
-    return await search_user_directory(db, actor_id=actor.id, query=q, limit=limit)
+    return await search_user_directory(db, actor_id=actor.user_id, tenant_id=actor.tenant_id, query=q, limit=limit)
 
 
 @router.post("", response_model=UserOut, status_code=201, summary="管理员创建用户")

@@ -17,6 +17,7 @@ class AgentConfig(CustomBaseModel):
     __table_args__ = (
         Index(
             "uq_yp_agent_config_system_default",
+            "tenant_id",
             "owner_id",
             "is_system_default",
             unique=True,
@@ -28,6 +29,7 @@ class AgentConfig(CustomBaseModel):
         },
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="智能体所属用户 ID")
     name: Mapped[str] = mapped_column(String(128), nullable=False, comment="智能体名称")
     description: Mapped[str | None] = mapped_column(String(1024), nullable=True, comment="智能体描述")

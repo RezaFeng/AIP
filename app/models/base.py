@@ -74,6 +74,7 @@ class CustomBaseModel(Base):
     __table_name__: str | None = None
     __enable_auto_id__ = True
     __enable_audit_columns__ = True
+    __tenant_scope__: str = "strict"  # "strict" | "dual" | "global" | "explicit"
 
     @declared_attr.directive
     def __tablename__(cls) -> str:

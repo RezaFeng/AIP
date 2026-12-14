@@ -17,11 +17,13 @@ from app.core.exception_handlers import register_exception_handlers
 from app.core.lifespan import lifespan, register_shutdown_hook, register_startup_hook
 from app.core.middleware import ArtifactUploadLimitMiddleware, MyMiddleware
 from app.core.telemetry import configure_telemetry, shutdown_telemetry
+from app.core.tenant import system_cross_tenant_scope
 from app.db.session import AsyncSessionLocal
 from app.schemas.runtime_limits import HealthLiveOut
-from app.services.agents.service import ensure_system_default_agent
 from app.services.artifacts.codecs import MAX_FILES
 from app.services.artifacts.store import register_artifact_plugins
+from app.services.auth.rbac import ensure_builtin_roles
+from app.services.auth.tenants import ensure_default_tenant
 from app.services.automations.dispatcher import register_automation_plugins
 from app.services.mcp.tool_source import register_mcp_tool_source
 from app.services.projects.hooks import register_project_plugins
@@ -69,17 +71,19 @@ async def _configure_telemetry_runtime() -> None:
 register_startup_hook("configure_telemetry_runtime", _configure_telemetry_runtime)
 
 
-async def _bootstrap_system_default_agent() -> None:
-    """启动时幂等初始化平台默认主控智能体，确保 GET 读接口零写副作用。"""
+async def _bootstrap_tenant_foundation() -> None:
+    """启动时幂等初始化默认租户与系统内置角色定义。"""
     try:
-        async with AsyncSessionLocal() as db:
-            await ensure_system_default_agent(db)
-            await db.commit()
+        with system_cross_tenant_scope("startup_bootstrap"):
+            async with AsyncSessionLocal() as db:
+                await ensure_default_tenant(db)
+                await ensure_builtin_roles(db)
+                await db.commit()
     except (OperationalError, ProgrammingError) as exc:
-        logger.warning("跳过启动时默认智能体引导（数据库表尚未就绪）: {}", type(exc).__name__)
+        logger.warning("跳过启动时租户与内置角色引导（数据库表尚未就绪）: {}", type(exc).__name__)
 
 
-register_startup_hook("bootstrap_system_default_agent", _bootstrap_system_default_agent)
+register_startup_hook("bootstrap_tenant_foundation", _bootstrap_tenant_foundation)
 
 
 def _resolve_upload_limit(method: str, path: str) -> int | None:

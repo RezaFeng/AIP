@@ -15,6 +15,7 @@ from loguru import logger
 from app.core.config import BASE_DIR, BaseConfig, get_config, normalize_env, resolve_env_files
 from app.core.settings import AppSettings
 from app.core.telemetry import configure_telemetry, shutdown_telemetry
+from app.core.tenant import system_cross_tenant_scope
 from app.core.worker_logging import WorkerLogCapture
 
 
@@ -113,19 +114,20 @@ def _build_maintenance_tasks(
     redis_enabled = settings.run.redis_enabled
 
     async def _maintain_runs() -> None:
-        reconciled, recovered = await reconcile_and_recover_expired_runs(
-            AsyncSessionLocal,
-            artifact_settings=settings.artifact,
-            redis_enabled=redis_enabled,
-        )
-        signals = PostCommitSignals()
-        async with AsyncSessionLocal.begin() as db:
-            expired = await expire_interrupts(db)
-            queue_expired = await expire_queued_runs(db)
-            delegations_resolved = await reconcile_pending_delegations(db)
-            signals = pop_post_commit_signals(db)
-        if signals:
-            await flush_post_commit_signals(AsyncSessionLocal, signals, redis_enabled=redis_enabled)
+        with system_cross_tenant_scope("worker_maintain_runs"):
+            reconciled, recovered = await reconcile_and_recover_expired_runs(
+                AsyncSessionLocal,
+                artifact_settings=settings.artifact,
+                redis_enabled=redis_enabled,
+            )
+            signals = PostCommitSignals()
+            async with AsyncSessionLocal.begin() as db:
+                expired = await expire_interrupts(db)
+                queue_expired = await expire_queued_runs(db)
+                delegations_resolved = await reconcile_pending_delegations(db)
+                signals = pop_post_commit_signals(db)
+            if signals:
+                await flush_post_commit_signals(AsyncSessionLocal, signals, redis_enabled=redis_enabled)
         if reconciled:
             logger.info("已从步骤快照补偿 {} 个已完成运行", reconciled)
         if recovered:
@@ -148,23 +150,24 @@ def _build_maintenance_tasks(
             logger.info("空闲会话沙箱休眠回收完成：{}", hibernated)
 
     async def _maintain_cluster_gc() -> None:
-        async with AsyncSessionLocal.begin() as db:
-            pruned_hb = await prune_worker_heartbeats(db)
-        if pruned_hb:
-            logger.info("已清理 {} 条过期执行器心跳", pruned_hb)
-        expired_files, orphan_files = await prune_artifacts(
-            AsyncSessionLocal,
-            settings=settings.artifact,
-            redis_enabled=redis_enabled,
-        )
-        if expired_files or orphan_files:
-            logger.info("已清理 {} 个到期文件及 {} 个孤儿文件", expired_files, orphan_files)
-        pruned_dispatches = await prune_automation_dispatches(
-            AsyncSessionLocal,
-            retention_days=settings.automation.dispatch_retention_days,
-        )
-        if pruned_dispatches:
-            logger.info("已清理 {} 条超期自动化触发审计记录", pruned_dispatches)
+        with system_cross_tenant_scope("worker_cluster_gc"):
+            async with AsyncSessionLocal.begin() as db:
+                pruned_hb = await prune_worker_heartbeats(db)
+            if pruned_hb:
+                logger.info("已清理 {} 条过期执行器心跳", pruned_hb)
+            expired_files, orphan_files = await prune_artifacts(
+                AsyncSessionLocal,
+                settings=settings.artifact,
+                redis_enabled=redis_enabled,
+            )
+            if expired_files or orphan_files:
+                logger.info("已清理 {} 个到期文件及 {} 个孤儿文件", expired_files, orphan_files)
+            pruned_dispatches = await prune_automation_dispatches(
+                AsyncSessionLocal,
+                retention_days=settings.automation.dispatch_retention_days,
+            )
+            if pruned_dispatches:
+                logger.info("已清理 {} 条超期自动化触发审计记录", pruned_dispatches)
 
     async def _dispatch_automations() -> None:
         dispatched = await dispatch_due_automations(AsyncSessionLocal, settings=settings)

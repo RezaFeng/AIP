@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelKind, ModelThinkingMode
 from app.core.enums.run import RunModelFailureReason, SessionModelReason
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
+from app.core.tenant import TenantScopeMode, get_tenant_scope
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ProviderConnection
 
@@ -50,21 +51,69 @@ def model_availability_notice(model: ModelCatalog) -> str | None:
     return MODEL_AVAILABILITY_MESSAGES.get(model.availability_failure or "")
 
 
+def _current_tenant_id_or_zero() -> int:
+    scope = get_tenant_scope()
+    if scope.mode == TenantScopeMode.TENANT and scope.tenant_id is not None:
+        return scope.tenant_id
+    return 0
+
+
+async def resolve_default_slot_model_id(
+    db: AsyncSession,
+    slot: ModelDefaultSlot,
+    *,
+    tenant_id: int | None = None,
+) -> int | None:
+    """按租户优先、平台全局（tenant_id=0）兜底解析单个默认槽位绑定的模型 ID。"""
+    tid = int(tenant_id) if tenant_id is not None else _current_tenant_id_or_zero()
+    candidates = (tid, 0) if tid != 0 else (0,)
+    rows = (
+        await db.execute(
+            select(ModelDefaultSlotBinding.tenant_id, ModelDefaultSlotBinding.model_id).where(
+                ModelDefaultSlotBinding.slot == slot.value,
+                ModelDefaultSlotBinding.tenant_id.in_(candidates),
+            )
+        )
+    ).all()
+    by_tid = {int(row_tid): int(mid) for row_tid, mid in rows}
+    if tid in by_tid:
+        return by_tid[tid]
+    return by_tid.get(0)
+
+
 async def load_default_slots_by_model(
     db: AsyncSession,
     model_ids: Sequence[int] | None = None,
+    *,
+    tenant_id: int | None = None,
 ) -> dict[int, list[ModelDefaultSlot]]:
-    """批量查询每个逻辑模型绑定的平台默认槽位列表。"""
-    statement = select(ModelDefaultSlotBinding.slot, ModelDefaultSlotBinding.model_id)
-    if model_ids is not None:
-        ids = sorted({int(mid) for mid in model_ids if mid})
-        if not ids:
-            return {}
-        statement = statement.where(ModelDefaultSlotBinding.model_id.in_(ids))
+    """批量查询每个逻辑模型在当前租户下生效的默认槽位列表（租户级覆盖优先于平台全局 tenant_id=0）。"""
+    tid = int(tenant_id) if tenant_id is not None else _current_tenant_id_or_zero()
+    candidates = (tid, 0) if tid != 0 else (0,)
+    rows = (
+        await db.execute(
+            select(
+                ModelDefaultSlotBinding.tenant_id,
+                ModelDefaultSlotBinding.slot,
+                ModelDefaultSlotBinding.model_id,
+            ).where(ModelDefaultSlotBinding.tenant_id.in_(candidates))
+        )
+    ).all()
+    effective_by_slot: dict[str, tuple[int, int]] = {}
+    for row_tid, slot_val, mid in rows:
+        existing = effective_by_slot.get(slot_val)
+        if existing is None or (int(row_tid) == tid and existing[0] != tid):
+            effective_by_slot[slot_val] = (int(row_tid), int(mid))
+
+    allowed_ids = {int(mid) for mid in model_ids if mid} if model_ids is not None else None
+    if allowed_ids is not None and not allowed_ids:
+        return {}
     grouped: dict[int, list[ModelDefaultSlot]] = {}
-    for slot_val, model_id in (await db.execute(statement)).all():
+    for slot_val, (_row_tid, mid) in effective_by_slot.items():
+        if allowed_ids is not None and mid not in allowed_ids:
+            continue
         try:
-            grouped.setdefault(int(model_id), []).append(ModelDefaultSlot(slot_val))
+            grouped.setdefault(mid, []).append(ModelDefaultSlot(slot_val))
         except ValueError:
             continue
     return grouped
@@ -167,9 +216,7 @@ async def list_eligible_text_models(
     rows = list((await db.execute(statement)).all())
     if not rows:
         return []
-    chat_default_id = await db.scalar(
-        select(ModelDefaultSlotBinding.model_id).where(ModelDefaultSlotBinding.slot == ModelDefaultSlot.CHAT.value)
-    )
+    chat_default_id = await resolve_default_slot_model_id(db, ModelDefaultSlot.CHAT)
     eligible = [
         (model, provider)
         for model, provider in rows
@@ -182,11 +229,11 @@ async def list_eligible_text_models(
 async def resolve_default_model(
     db: AsyncSession,
     slot: ModelDefaultSlot,
+    *,
+    tenant_id: int | None = None,
 ) -> tuple[ModelCatalog, ProviderConnection] | None:
-    """按平台角色槽位解析可用的默认模型与推理通道（chat_default / summary_default / embedding_default / rerank_default）。"""
-    model_id = await db.scalar(
-        select(ModelDefaultSlotBinding.model_id).where(ModelDefaultSlotBinding.slot == slot.value)
-    )
+    """按租户优先、平台兜底（tenant_id IN (current_tid, 0)）解析可用的默认模型与推理通道。"""
+    model_id = await resolve_default_slot_model_id(db, slot, tenant_id=tenant_id)
     if model_id is None:
         return None
     row = (

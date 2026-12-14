@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunState
 from app.core.settings import ArtifactStorageSettings
+from app.core.tenant import system_cross_tenant_scope
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunMessage, DistributedLease, RunStepSnapshot
@@ -92,84 +93,85 @@ async def reconcile_and_recover_expired_runs(
     """有序执行“单库步骤快照终态补偿 -> 过期租约回收”流水线，消除多 Worker 竞态。"""
     if not 1 <= limit <= 1000:
         raise ValueError("无效的检查点补偿数量")
-    async with sessions() as db:
-        statement = (
-            select(AgentRun.id, AgentRun.owner_id, AgentRun.thread_id)
-            .where(AgentRun.state == RunState.RUNNING, AgentRun.lease_expires_at <= shanghai_now(naive=True))
-            .order_by(AgentRun.lease_expires_at, AgentRun.id)
-            .limit(limit)
-        )
-        candidates = (await db.execute(statement)).all()
+    with system_cross_tenant_scope("worker_reconcile_expired_runs"):
+        async with sessions() as db:
+            statement = (
+                select(AgentRun.id, AgentRun.owner_id, AgentRun.thread_id)
+                .where(AgentRun.state == RunState.RUNNING, AgentRun.lease_expires_at <= shanghai_now(naive=True))
+                .order_by(AgentRun.lease_expires_at, AgentRun.id)
+                .limit(limit)
+            )
+            candidates = (await db.execute(statement)).all()
 
-    completed = 0
-    for run_id, owner_id, thread_id in candidates:
-        try:
-            async with sessions() as db:
-                snapshot = await load_latest_thread_snapshot(db, thread_id)
-        except Exception as exc:
-            logger.warning("运行 {} 的步骤快照读取失败：{}", run_id, type(exc).__name__)
-            continue
-        if (
-            snapshot is None
-            or snapshot.run_id != run_id
-            or snapshot.pending_interrupt_json is not None
-            or snapshot.node_name not in ("completed", "model", "guard")
-        ):
-            continue
-        try:
-            messages = deserialize_messages(snapshot.messages_json)
-        except Exception as exc:
-            logger.warning("运行 {} 的步骤快照反序列化失败：{}", run_id, type(exc).__name__)
-            continue
-        if not messages or not isinstance(messages[-1], ModelResponse):
-            continue
-        last_response = messages[-1]
-        invalid_tool_calls = (last_response.provider_details or {}).get("invalid_tool_calls")
-        if last_response.tool_calls or invalid_tool_calls:
-            continue
-        final_text = last_response.text or ""
-        if not final_text.strip() or len(final_text) > 262144:
-            continue
-        signals = PostCommitSignals()
-        try:
-            async with sessions.begin() as db:
-                user = await db.get(Admin, owner_id)
-                if user is None or user.status != 1 or user.is_deleted != 0:
-                    continue
-                existing = await db.scalar(
-                    select(AgentRunMessage.id)
-                    .where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.ASSISTANT)
-                    .limit(1)
-                )
-                if existing is not None:
-                    continue
-                if snapshot.node_name != "completed":
-                    await db.execute(
-                        update(RunStepSnapshot)
-                        .where(RunStepSnapshot.id == snapshot.id, RunStepSnapshot.run_id == run_id)
-                        .values(node_name="completed")
-                        .execution_options(synchronize_session=False)
+        completed = 0
+        for run_id, owner_id, thread_id in candidates:
+            try:
+                async with sessions() as db:
+                    snapshot = await load_latest_thread_snapshot(db, thread_id)
+            except Exception as exc:
+                logger.warning("运行 {} 的步骤快照读取失败：{}", run_id, type(exc).__name__)
+                continue
+            if (
+                snapshot is None
+                or snapshot.run_id != run_id
+                or snapshot.pending_interrupt_json is not None
+                or snapshot.node_name not in ("completed", "model", "guard")
+            ):
+                continue
+            try:
+                messages = deserialize_messages(snapshot.messages_json)
+            except Exception as exc:
+                logger.warning("运行 {} 的步骤快照反序列化失败：{}", run_id, type(exc).__name__)
+                continue
+            if not messages or not isinstance(messages[-1], ModelResponse):
+                continue
+            last_response = messages[-1]
+            invalid_tool_calls = (last_response.provider_details or {}).get("invalid_tool_calls")
+            if last_response.tool_calls or invalid_tool_calls:
+                continue
+            final_text = last_response.text or ""
+            if not final_text.strip() or len(final_text) > 262144:
+                continue
+            signals = PostCommitSignals()
+            try:
+                async with sessions.begin() as db:
+                    user = await db.get(Admin, owner_id)
+                    if user is None or user.status != 1 or user.is_deleted != 0:
+                        continue
+                    existing = await db.scalar(
+                        select(AgentRunMessage.id)
+                        .where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.ASSISTANT)
+                        .limit(1)
                     )
-                await complete_expired_run(
-                    db,
-                    run_id,
-                    checkpoint_id=snapshot.id,
-                    final_text=final_text,
-                    artifact_settings=artifact_settings,
-                )
-                signals = pop_post_commit_signals(db)
-            completed += 1
-            if signals:
-                await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
-        except RunConflictError:
-            continue
+                    if existing is not None:
+                        continue
+                    if snapshot.node_name != "completed":
+                        await db.execute(
+                            update(RunStepSnapshot)
+                            .where(RunStepSnapshot.id == snapshot.id, RunStepSnapshot.run_id == run_id)
+                            .values(node_name="completed")
+                            .execution_options(synchronize_session=False)
+                        )
+                    await complete_expired_run(
+                        db,
+                        run_id,
+                        checkpoint_id=snapshot.id,
+                        final_text=final_text,
+                        artifact_settings=artifact_settings,
+                    )
+                    signals = pop_post_commit_signals(db)
+                completed += 1
+                if signals:
+                    await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
+            except RunConflictError:
+                continue
 
-    signals = PostCommitSignals()
-    async with sessions.begin() as db:
-        recovered = await recover_expired_runs(db, limit=limit)
-        signals = pop_post_commit_signals(db)
-    if signals:
-        await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
+        signals = PostCommitSignals()
+        async with sessions.begin() as db:
+            recovered = await recover_expired_runs(db, limit=limit)
+            signals = pop_post_commit_signals(db)
+        if signals:
+            await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
     return completed, recovered
 
 

@@ -4,6 +4,7 @@ from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession
 from app.models.automation import Automation, AutomationDispatch
+from app.models.governance import Role, RoleBinding
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
 from app.models.project import Project, ProjectFile
 from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ProviderConnection
@@ -22,6 +23,7 @@ from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.space import CollabFile, CollabMessage, CollabSpace, CollabSpaceAgent, CollabSpaceMember
+from app.models.tenant import MemberOrgAffiliation, OrgUnit, Tenant, TenantMember
 
 __all__ = [
     "Admin",
@@ -49,11 +51,15 @@ __all__ = [
     "McpConnection",
     "McpConnectionShare",
     "McpConnectionTool",
+    "MemberOrgAffiliation",
     "ModelCatalog",
     "ModelDefaultSlotBinding",
+    "OrgUnit",
     "Project",
     "ProjectFile",
     "ProviderConnection",
+    "Role",
+    "RoleBinding",
     "RunInterrupt",
     "RunMcpTool",
     "RunSkill",
@@ -62,4 +68,6 @@ __all__ = [
     "SandboxLease",
     "Skill",
     "SkillVersion",
+    "Tenant",
+    "TenantMember",
 ]

@@ -6,20 +6,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.http import set_etag
-from app.core.security import REFRESH_DAYS, get_current_user
+from app.core.security import REFRESH_DAYS, RequestActorContext, get_current_actor, get_current_user
+from app.core.tenant import tenant_scope
 from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.auth import BrowserSessionOut, LoginIn, RefreshIn, SetupAdminIn, SetupStatusOut, TokenOut, UserOut
+from app.schemas.tenant import SwitchTenantIn, SwitchTenantOut, UserTenantMembershipOut
 from app.services.agents.service import ensure_system_default_agent
 from app.services.auth.identity import (
     bootstrap_first_admin,
     get_setup_status,
+    list_user_tenants,
     login_browser_session,
     login_token_pair,
     logout_browser_session,
     refresh_browser_session,
     revoke_current_session,
     rotate_refresh_token,
+    switch_active_tenant,
 )
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -55,8 +59,9 @@ async def setup_first_admin(
     db: AsyncSession = Depends(get_db_session),
 ) -> UserOut:
     out = await bootstrap_first_admin(db, body)
-    await ensure_system_default_agent(db, fallback_owner_id=out.id)
-    await db.commit()
+    with tenant_scope(1):
+        await ensure_system_default_agent(db, fallback_owner_id=out.id, tenant_id=1)
+        await db.commit()
     response.headers["Cache-Control"] = "no-store"
     set_etag(response, out.version)
     return out
@@ -158,3 +163,28 @@ async def revoke_current_token(
 ) -> Response:
     await revoke_current_session(db, user_id=actor.id, session_id=request.state.auth_session_id)
     return Response(status_code=204)
+
+
+@router.get("/tenants", response_model=list[UserTenantMembershipOut], summary="获取当前用户所属的全部有效租户列表")
+async def get_my_tenants(
+    actor: RequestActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db_session),
+) -> list[UserTenantMembershipOut]:
+    return await list_user_tenants(db, user_id=actor.user_id, active_tenant_id=actor.tenant_id)
+
+
+@router.post("/switch-tenant", response_model=SwitchTenantOut, summary="切换当前会话的活动租户并签发新访问令牌")
+async def switch_tenant(
+    body: SwitchTenantIn,
+    response: Response,
+    actor: RequestActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db_session),
+) -> SwitchTenantOut:
+    out = await switch_active_tenant(
+        db,
+        user=actor.user,
+        session_id=actor.session_id,
+        target_tenant_id=body.tenant_id,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return out

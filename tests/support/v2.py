@@ -18,7 +18,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.enums.common import UserRole
+from app.core.enums.governance import BuiltinRoleCode
 from app.core.password import hash_password
+from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.db.session import get_db_session
 from app import models as _app_models  # noqa: F401
 from app.main import app as fastapi_app
@@ -26,6 +28,8 @@ from app.models.auth import Admin
 from app.models.base import Base
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.services.agents.service import ensure_system_default_agent
+from app.services.auth.rbac import ensure_builtin_roles
+from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
 
 
 def seed_model(
@@ -166,65 +170,86 @@ async def v2_test_env(
     engine = create_test_sqlite_engine(tmp_path / db_name)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
 
-    async with sessions.begin() as db:
-        for spec in users:
-            fields: dict[str, object] = {
-                "id": spec.id,
-                "username": spec.username,
-                "password": cached_password_hash(spec.password),
-                "role": spec.role,
-                "status": 1,
-                "is_deleted": 0,
-            }
-            if spec.nickname is not None:
-                fields["nickname"] = spec.nickname
-            if spec.mail is not None:
-                fields["mail"] = spec.mail
-            db.add(Admin(**fields))
-        if seed_default_model:
-            seed_model(
-                db,
-                model_id=1,
-                provider_id=1,
-                external_id="qwen3",
-                display_name="Qwen3",
-                creator_id=1,
-            )
-        if seed is not None:
-            result = seed(db)
-            if inspect.isawaitable(result):
-                await result
-
-    if seed_default_agent:
+    with system_cross_tenant_scope("v2_test_env_bootstrap"):
         async with sessions.begin() as db:
+            tenant, root_org = await ensure_default_tenant(db)
+            await ensure_builtin_roles(db)
             for spec in users:
-                await ensure_system_default_agent(db, owner_id=spec.id)
+                fields: dict[str, object] = {
+                    "id": spec.id,
+                    "username": spec.username,
+                    "password": cached_password_hash(spec.password),
+                    "role": spec.role,
+                    "status": 1,
+                    "is_deleted": 0,
+                }
+                if spec.nickname is not None:
+                    fields["nickname"] = spec.nickname
+                if spec.mail is not None:
+                    fields["mail"] = spec.mail
+                db.add(Admin(**fields))
+            await db.flush()
+            for spec in users:
+                role_codes = (
+                    (BuiltinRoleCode.TENANT_ADMIN.value,)
+                    if spec.role == UserRole.ADMIN
+                    else (BuiltinRoleCode.BUILDER.value, BuiltinRoleCode.MEMBER.value)
+                )
+                await enroll_tenant_member(
+                    db,
+                    tenant_id=tenant.id,
+                    user_id=spec.id,
+                    primary_org_unit_id=root_org.id,
+                    role_codes=role_codes,
+                )
 
-    async def override_db():
-        async with sessions() as db:
-            yield db
-
-    fastapi_app.dependency_overrides[get_db_session] = override_db
-    try:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=fastapi_app),
-            base_url="http://testserver",
-        ) as client:
-            headers: dict[str, dict[str, str]] = {}
-            if login_users:
-                for spec in users:
-                    resp = await client.post(
-                        "/api/v2/auth/tokens",
-                        json={
-                            "identifier": spec.username,
-                            "password": spec.password,
-                        },
+    with tenant_scope(1):
+        if seed_default_model or seed is not None:
+            async with sessions.begin() as db:
+                if seed_default_model:
+                    seed_model(
+                        db,
+                        model_id=1,
+                        provider_id=1,
+                        external_id="qwen3",
+                        display_name="Qwen3",
+                        creator_id=1,
                     )
-                    assert resp.status_code == 201, resp.text
-                    headers[spec.username] = {
-                        "Authorization": f"Bearer {resp.json()['access_token']}",
-                    }
-            yield V2TestEnv(sessions=sessions, client=client, headers=headers)
-    finally:
-        fastapi_app.dependency_overrides.pop(get_db_session, None)
-        await engine.dispose()
+                if seed is not None:
+                    result = seed(db)
+                    if inspect.isawaitable(result):
+                        await result
+
+        if seed_default_agent:
+            async with sessions.begin() as db:
+                for spec in users:
+                    await ensure_system_default_agent(db, owner_id=spec.id)
+
+        async def override_db():
+            async with sessions() as db:
+                yield db
+
+        fastapi_app.dependency_overrides[get_db_session] = override_db
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=fastapi_app),
+                base_url="http://testserver",
+            ) as client:
+                headers: dict[str, dict[str, str]] = {}
+                if login_users:
+                    for spec in users:
+                        resp = await client.post(
+                            "/api/v2/auth/tokens",
+                            json={
+                                "identifier": spec.username,
+                                "password": spec.password,
+                            },
+                        )
+                        assert resp.status_code == 201, resp.text
+                        headers[spec.username] = {
+                            "Authorization": f"Bearer {resp.json()['access_token']}",
+                        }
+                yield V2TestEnv(sessions=sessions, client=client, headers=headers)
+        finally:
+            fastapi_app.dependency_overrides.pop(get_db_session, None)
+            await engine.dispose()

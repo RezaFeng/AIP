@@ -26,6 +26,7 @@ class Artifact(CustomBaseModel):
     __enable_auto_id__ = False
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="文件 ID")
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="文件所属用户 ID")
     run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联运行 ID")
     publication_key: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="同一运行内的产物发布幂等键")

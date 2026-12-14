@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """身份认证、用户目录、账号管理与平台审计接口契约。"""
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
@@ -65,6 +65,7 @@ class UserOut(BaseModel):
 class BrowserSessionOut(BaseModel):
     access_token: str = Field(description="短期访问令牌", examples=["eyJhbGciOi...access"])
     session_id: str = Field(description="浏览器登录会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    tenant_id: int = Field(default=1, description="当前会话活动租户 ID", examples=[1])
     token_type: str = Field(default="bearer", description="令牌类型", examples=["bearer"])
     expires_in: int = Field(description="访问令牌有效期（秒）", examples=[900])
     user: UserOut | None = Field(default=None, description="登录响应附带的当前用户信息", examples=[None])
@@ -73,6 +74,7 @@ class BrowserSessionOut(BaseModel):
 class TokenOut(BaseModel):
     access_token: str = Field(description="访问令牌", examples=["eyJhbGciOi...access"])
     refresh_token: str = Field(description="刷新令牌", examples=["sid.secret"])
+    tenant_id: int = Field(default=1, description="当前会话活动租户 ID", examples=[1])
     token_type: str = Field(default="bearer", description="令牌类型", examples=["bearer"])
     expires_in: int = Field(description="访问令牌有效期（秒）", examples=[604800])
 
@@ -120,9 +122,13 @@ class AuditOut(BaseModel):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
     id: int = Field(description="审计事件 ID", examples=[1])
+    tenant_id: int | None = Field(default=None, description="关联租户 ID", examples=[1])
     actor_id: int | None = Field(description="操作人 ID", examples=[1])
     target_id: int | None = Field(description="操作对象 ID", examples=[2])
     action: str = Field(description="操作类型", examples=["auth.password_changed"])
+    resource_type: str | None = Field(default=None, description="操作资源类型", examples=["tenant"])
+    resource_id: str | None = Field(default=None, description="操作资源 ID", examples=["1"])
+    details: dict[str, Any] | None = Field(default=None, description="脱敏后的结构化审计扩展信息", examples=[{"field": "name"}])
     created_at: UtcDatetime = Field(validation_alias="create_time", description="事件发生时间（UTC）", examples=["2026-10-22T02:00:00Z"])
 
 

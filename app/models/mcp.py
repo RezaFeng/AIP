@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, Integer, JSON, String, Text, UniqueConstraint, true
+from sqlalchemy import Boolean, Index, Integer, JSON, String, Text, UniqueConstraint, text, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.common import Visibility
@@ -12,10 +12,19 @@ from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
 class McpConnection(CustomBaseModel):
     __table_name__ = "mcp_connection"
     __table_args__ = (
-        UniqueConstraint("owner_id", "name", name="uq_yp_mcp_connection_owner_name"),
+        Index(
+            "uq_yp_mcp_connection_tenant_owner_name",
+            "tenant_id",
+            "owner_id",
+            "name",
+            unique=True,
+            sqlite_where=text("is_deleted = 0"),
+            postgresql_where=text("is_deleted = 0"),
+        ),
         {"comment": "MCP 服务连接配置（单一真相源）"},
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="连接所有者用户 ID")
     name: Mapped[str] = mapped_column(String(64), nullable=False, comment="连接唯一名称")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="配置乐观锁版本号")
@@ -41,6 +50,7 @@ class McpConnectionTool(CustomBaseModel):
         {"comment": "MCP 连接同步的工具目录缓存"},
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     connection_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="所属 MCP 连接 ID")
     remote_name: Mapped[str] = mapped_column(String(128), nullable=False, comment="远端 MCP 工具名称")
     description: Mapped[str] = mapped_column(String(1024), nullable=False, default="", comment="工具功能描述")
@@ -72,6 +82,7 @@ class McpConnectionShare(CustomBaseModel):
         {"comment": "指定用户的 MCP 连接与工具白名单共享授权"},
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     connection_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="被共享的 MCP 连接 ID")
     user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="获授权用户 ID")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="共享授权乐观锁版本号")
@@ -99,6 +110,7 @@ class AgentMcpConnection(CustomBaseModel):
         {"comment": "Agent 绑定的 MCP 连接与工具白名单策略"},
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     agent_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="智能体 ID")
     connection_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="绑定的 MCP 连接 ID")
     selection_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=McpSelectionMode.ALL, comment="Agent 绑定工具选择模式")
@@ -113,6 +125,7 @@ class RunMcpTool(CustomBaseModel):
         {"comment": "单次运行获准使用的 MCP 工具快照"},
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属运行 ID")
     connection_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="来源 MCP 连接 ID")
     connection_tool_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="来源连接工具缓存记录 ID")

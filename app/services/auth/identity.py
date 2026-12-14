@@ -14,18 +14,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.common import UserRole
+from app.core.enums.governance import BuiltinRoleCode, TenantKind, TenantMemberStatus
 from app.core.password import hash_password, verify_password
 from app.core.security import (
     ACCESS_TOKEN_SECONDS,
     BROWSER_ACCESS_TOKEN_SECONDS,
     REFRESH_DAYS,
+    is_active_tenant_member,
     make_access_token,
     new_refresh_token,
     unauthorized,
     utc_now,
     validate_password,
 )
+from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
 from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession
+from app.models.tenant import Tenant, TenantMember
 from app.schemas.auth import (
     AuditEventPageOut,
     AuditOut,
@@ -40,16 +44,39 @@ from app.schemas.auth import (
     UserPage,
     UserUpdateIn,
 )
+from app.schemas.tenant import SwitchTenantOut, UserTenantMembershipOut
+from app.services.auth.rbac import ensure_builtin_roles
+from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
 
 
-def audit(db: AsyncSession, action: str, actor_id: int | None = None, target_id: int | None = None, subject: str | None = None) -> None:
+def audit(
+    db: AsyncSession,
+    action: str,
+    actor_id: int | None = None,
+    target_id: int | None = None,
+    subject: str | None = None,
+    *,
+    tenant_id: int | None = None,
+    resource_type: str | None = None,
+    resource_id: str | None = None,
+    details: dict | None = None,
+) -> None:
     """在当前事务中记录不包含明文凭据的审计事件。"""
+    resolved_tenant_id = tenant_id
+    if resolved_tenant_id is None:
+        scope = get_tenant_scope()
+        if scope.mode == TenantScopeMode.TENANT and scope.tenant_id is not None:
+            resolved_tenant_id = scope.tenant_id
     db.add(
         AuditEvent(
+            tenant_id=resolved_tenant_id,
             action=action,
             actor_id=actor_id,
             target_id=target_id,
             subject_hash=hashlib.sha256(subject.encode()).hexdigest() if subject else None,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            details=details,
         ),
     )
 
@@ -109,8 +136,9 @@ async def record_login_failure(db: AsyncSession, identifier: str, client_ip: str
         attempt.failures += 1
         if attempt.failures >= 5:
             attempt.locked_until = now + timedelta(minutes=15)
-    audit(db, "auth.login_failed", subject=identifier.lower())
-    await db.commit()
+    with system_cross_tenant_scope("auth_login_failure"):
+        audit(db, "auth.login_failed", subject=identifier.lower())
+        await db.commit()
 
 
 async def clear_login_limit(db: AsyncSession, identifier: str, client_ip: str) -> None:
@@ -119,10 +147,51 @@ async def clear_login_limit(db: AsyncSession, identifier: str, client_ip: str) -
     await db.execute(update(AuthAttempt).where(AuthAttempt.id.in_(ids)).values(failures=0, locked_until=None))
 
 
-async def create_session(db: AsyncSession, admin: Admin) -> tuple[AuthSession, str]:
+async def _resolve_login_tenant_id(db: AsyncSession, user_id: int) -> int:
+    """为用户登录解析默认活动租户 ID（优先默认租户 1，否则取最早加入的有效租户）。"""
+    with system_cross_tenant_scope("auth_resolve_login_tenant"):
+        rows = (
+            await db.scalars(
+                select(TenantMember.tenant_id)
+                .join(Tenant, Tenant.id == TenantMember.tenant_id)
+                .where(
+                    TenantMember.user_id == user_id,
+                    TenantMember.member_status == TenantMemberStatus.ACTIVE.value,
+                    TenantMember.is_deleted == 0,
+                    Tenant.is_deleted == 0,
+                    Tenant.status == 1,
+                )
+                .order_by(TenantMember.tenant_id.asc())
+            )
+        ).all()
+    if not rows:
+        raise CustomException(
+            status_code=403,
+            error_code="NO_ACTIVE_TENANT",
+            detail="当前账号在任何有效租户中均未激活",
+        )
+    if 1 in rows:
+        return 1
+    return int(rows[0])
+
+
+async def create_session(
+    db: AsyncSession,
+    admin: Admin,
+    *,
+    active_tenant_id: int = 1,
+    locked_tenant_id: int | None = None,
+) -> tuple[AuthSession, str]:
     """在当前事务中创建会话并返回一次性可见的刷新令牌。"""
     token, token_hash = new_refresh_token()
-    session = AuthSession(id=str(uuid4()), admin_id=admin.id, refresh_hash=token_hash, expires_at=utc_now() + timedelta(days=REFRESH_DAYS))
+    session = AuthSession(
+        id=str(uuid4()),
+        admin_id=admin.id,
+        refresh_hash=token_hash,
+        active_tenant_id=active_tenant_id,
+        locked_tenant_id=locked_tenant_id,
+        expires_at=utc_now() + timedelta(days=REFRESH_DAYS),
+    )
     db.add(session)
     return session, f"{session.id}.{token}"
 
@@ -140,8 +209,8 @@ def set_user_password(admin: Admin, password: str) -> None:
 
 
 def check_user_password(admin: Admin | None, password: str) -> bool:
-    """核对用户密码；无用户或无效哈希均返回失败。"""
-    if not admin or len(password.encode()) > 72:
+    """核对用户密码；无用户、无本地密码或无效哈希均返回失败。"""
+    if not admin or not admin.password or len(password.encode()) > 72:
         return False
     try:
         return verify_password(password, admin.password)
@@ -183,15 +252,18 @@ async def login_browser_session(
 ) -> tuple[BrowserSessionOut, str]:
     """创建浏览器会话，撤销旧 Cookie 会话并返回短期访问令牌与 refresh cookie 原文。"""
     user = await _authenticate_credentials(db, identifier, password, client_ip)
+    active_tenant_id = await _resolve_login_tenant_id(db, user.id)
     if prior_cookie and (prior := await verify_browser_cookie(db, prior_cookie)) is not None:
         prior.revoked_at = utc_now()
-    session, refresh_token = await create_session(db, user)
-    audit(db, "auth.login", actor_id=user.id, target_id=user.id)
-    await db.commit()
+    session, refresh_token = await create_session(db, user, active_tenant_id=active_tenant_id)
+    with tenant_scope(active_tenant_id):
+        audit(db, "auth.login", actor_id=user.id, target_id=user.id, tenant_id=active_tenant_id)
+        await db.commit()
     await db.refresh(user)
     payload = BrowserSessionOut(
-        access_token=make_access_token(user, session.id, expires_in=BROWSER_ACCESS_TOKEN_SECONDS),
+        access_token=make_access_token(user, session.id, tenant_id=active_tenant_id, expires_in=BROWSER_ACCESS_TOKEN_SECONDS),
         session_id=session.id,
+        tenant_id=active_tenant_id,
         expires_in=BROWSER_ACCESS_TOKEN_SECONDS,
         user=UserOut.model_validate(user),
     )
@@ -206,9 +278,17 @@ async def refresh_browser_session(db: AsyncSession, cookie_value: str) -> Browse
     user = await db.get(Admin, session.admin_id)
     if user is None or user.status != 1 or user.is_deleted != 0:
         raise unauthorized()
+    if not await is_active_tenant_member(db, session.active_tenant_id, user.id):
+        raise unauthorized()
     return BrowserSessionOut(
-        access_token=make_access_token(user, session.id, expires_in=BROWSER_ACCESS_TOKEN_SECONDS),
+        access_token=make_access_token(
+            user,
+            session.id,
+            tenant_id=session.active_tenant_id,
+            expires_in=BROWSER_ACCESS_TOKEN_SECONDS,
+        ),
         session_id=session.id,
+        tenant_id=session.active_tenant_id,
         expires_in=BROWSER_ACCESS_TOKEN_SECONDS,
     )
 
@@ -218,8 +298,9 @@ async def logout_browser_session(db: AsyncSession, cookie_value: str) -> None:
     session = await verify_browser_cookie(db, cookie_value)
     if session is not None:
         session.revoked_at = utc_now()
-        audit(db, "auth.logout", actor_id=session.admin_id, target_id=session.admin_id)
-        await db.commit()
+        with tenant_scope(session.active_tenant_id):
+            audit(db, "auth.logout", actor_id=session.admin_id, target_id=session.admin_id, tenant_id=session.active_tenant_id)
+            await db.commit()
 
 
 async def login_token_pair(
@@ -231,12 +312,15 @@ async def login_token_pair(
 ) -> TokenOut:
     """为 API / CLI 签发访问令牌与刷新令牌对。"""
     user = await _authenticate_credentials(db, identifier, password, client_ip)
-    session, refresh_token = await create_session(db, user)
-    audit(db, "auth.login", actor_id=user.id, target_id=user.id)
-    await db.commit()
+    active_tenant_id = await _resolve_login_tenant_id(db, user.id)
+    session, refresh_token = await create_session(db, user, active_tenant_id=active_tenant_id)
+    with tenant_scope(active_tenant_id):
+        audit(db, "auth.login", actor_id=user.id, target_id=user.id, tenant_id=active_tenant_id)
+        await db.commit()
     return TokenOut(
-        access_token=make_access_token(user, session.id, expires_in=ACCESS_TOKEN_SECONDS),
+        access_token=make_access_token(user, session.id, tenant_id=active_tenant_id, expires_in=ACCESS_TOKEN_SECONDS),
         refresh_token=refresh_token,
+        tenant_id=active_tenant_id,
         expires_in=ACCESS_TOKEN_SECONDS,
     )
 
@@ -251,6 +335,8 @@ async def rotate_refresh_token(db: AsyncSession, raw_refresh_token: str) -> Toke
         raise unauthorized()
     user = await db.get(Admin, session.admin_id)
     if not user or user.status != 1 or user.is_deleted != 0:
+        raise unauthorized()
+    if not await is_active_tenant_member(db, session.active_tenant_id, user.id):
         raise unauthorized()
     presented_hash = hashlib.sha256(secret.encode()).hexdigest()
     new_secret, new_hash = new_refresh_token()
@@ -267,12 +353,123 @@ async def rotate_refresh_token(db: AsyncSession, raw_refresh_token: str) -> Toke
     if result.rowcount != 1:
         await db.rollback()
         raise unauthorized()
-    audit(db, "auth.refresh", actor_id=user.id, target_id=user.id)
-    await db.commit()
+    with tenant_scope(session.active_tenant_id):
+        audit(db, "auth.refresh", actor_id=user.id, target_id=user.id, tenant_id=session.active_tenant_id)
+        await db.commit()
     return TokenOut(
-        access_token=make_access_token(user, session_id, expires_in=ACCESS_TOKEN_SECONDS),
+        access_token=make_access_token(
+            user,
+            session_id,
+            tenant_id=session.active_tenant_id,
+            expires_in=ACCESS_TOKEN_SECONDS,
+        ),
         refresh_token=f"{session_id}.{new_secret}",
+        tenant_id=session.active_tenant_id,
         expires_in=ACCESS_TOKEN_SECONDS,
+    )
+
+
+async def list_user_tenants(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    active_tenant_id: int,
+) -> list[UserTenantMembershipOut]:
+    """列出当前用户在平台内所有活跃的租户成员身份。"""
+    with system_cross_tenant_scope("auth_list_user_tenants"):
+        rows = (
+            await db.execute(
+                select(TenantMember, Tenant)
+                .join(Tenant, Tenant.id == TenantMember.tenant_id)
+                .where(
+                    TenantMember.user_id == user_id,
+                    TenantMember.member_status == TenantMemberStatus.ACTIVE.value,
+                    TenantMember.is_deleted == 0,
+                    Tenant.is_deleted == 0,
+                    Tenant.status == 1,
+                )
+                .order_by(Tenant.id.asc())
+            )
+        ).all()
+    return [
+        UserTenantMembershipOut(
+            tenant_id=tenant.id,
+            tenant_slug=tenant.slug,
+            tenant_name=tenant.name,
+            tenant_kind=TenantKind(tenant.kind),
+            employee_no=member.employee_no,
+            member_status=TenantMemberStatus(member.member_status),
+            is_active=(tenant.id == active_tenant_id),
+        )
+        for member, tenant in rows
+    ]
+
+
+async def switch_active_tenant(
+    db: AsyncSession,
+    *,
+    user: Admin,
+    session_id: str,
+    target_tenant_id: int,
+    expires_in: int = ACCESS_TOKEN_SECONDS,
+) -> SwitchTenantOut:
+    """将当前登录会话的活动租户切换到目标租户并签发新访问令牌。"""
+    session = await db.get(AuthSession, session_id)
+    if (
+        session is None
+        or session.admin_id != user.id
+        or session.revoked_at is not None
+        or session.expires_at <= utc_now()
+    ):
+        raise unauthorized()
+    if session.locked_tenant_id is not None and session.locked_tenant_id != target_tenant_id:
+        raise CustomException(
+            status_code=403,
+            error_code="TENANT_SWITCH_LOCKED",
+            detail="当前会话已锁定租户，禁止跨租户切换",
+        )
+
+    tenant = await db.scalar(
+        select(Tenant).where(Tenant.id == target_tenant_id, Tenant.is_deleted == 0, Tenant.status == 1)
+    )
+    if tenant is None:
+        raise CustomException(status_code=404, error_code="TENANT_NOT_FOUND", detail="目标租户不存在或已停用")
+
+    with tenant_scope(target_tenant_id):
+        member = await db.scalar(
+            select(TenantMember).where(
+                TenantMember.tenant_id == target_tenant_id,
+                TenantMember.user_id == user.id,
+                TenantMember.member_status == TenantMemberStatus.ACTIVE.value,
+                TenantMember.is_deleted == 0,
+            )
+        )
+        if member is None:
+            raise CustomException(
+                status_code=403,
+                error_code="TENANT_MEMBER_INACTIVE",
+                detail="当前账号不是目标租户的活跃成员",
+            )
+
+        previous_tenant_id = session.active_tenant_id
+        session.active_tenant_id = target_tenant_id
+        audit(
+            db,
+            "auth.tenant_switched",
+            actor_id=user.id,
+            target_id=user.id,
+            tenant_id=target_tenant_id,
+            resource_type="tenant",
+            resource_id=str(target_tenant_id),
+            details={"from_tenant_id": previous_tenant_id, "to_tenant_id": target_tenant_id},
+        )
+        await db.commit()
+    return SwitchTenantOut(
+        access_token=make_access_token(user, session.id, tenant_id=target_tenant_id, expires_in=expires_in),
+        session_id=session.id,
+        tenant_id=tenant.id,
+        tenant_slug=tenant.slug,
+        expires_in=expires_in,
     )
 
 
@@ -333,8 +530,15 @@ async def change_my_password(db: AsyncSession, user: Admin, *, current_password:
     await db.commit()
 
 
-async def search_user_directory(db: AsyncSession, *, actor_id: int, query: str, limit: int = 20) -> list[UserDirectoryItemOut]:
-    """协作与共享选人目录检索（排除当前用户与已停用账号）。"""
+async def search_user_directory(
+    db: AsyncSession,
+    *,
+    actor_id: int,
+    query: str,
+    tenant_id: int = 1,
+    limit: int = 20,
+) -> list[UserDirectoryItemOut]:
+    """协作与共享选人目录检索（严格限定当前租户活跃成员，排除当前用户与已停用账号）。"""
     term = query.strip().lower()
     if len(term) < 2:
         return []
@@ -342,7 +546,11 @@ async def search_user_directory(db: AsyncSession, *, actor_id: int, query: str, 
     rows = (
         await db.scalars(
             select(Admin)
+            .join(TenantMember, TenantMember.user_id == Admin.id)
             .where(
+                TenantMember.tenant_id == tenant_id,
+                TenantMember.member_status == TenantMemberStatus.ACTIVE.value,
+                TenantMember.is_deleted == 0,
                 Admin.id != actor_id,
                 Admin.is_deleted == 0,
                 Admin.status == 1,
@@ -405,8 +613,18 @@ async def bootstrap_first_admin(db: AsyncSession, body: SetupAdminIn) -> UserOut
     except IntegrityError:
         await db.rollback()
         raise CustomException(status_code=409, error_code="IDENTITY_CONFLICT", detail="用户名或邮箱已被使用") from None
-    audit(db, "user.bootstrap_admin", actor_id=admin.id, target_id=admin.id)
-    await _commit_user_or_conflict(db)
+    with system_cross_tenant_scope("auth_bootstrap_admin"):
+        tenant, root_org = await ensure_default_tenant(db)
+        await ensure_builtin_roles(db)
+        await enroll_tenant_member(
+            db,
+            tenant_id=tenant.id,
+            user_id=admin.id,
+            primary_org_unit_id=root_org.id,
+            role_codes=(BuiltinRoleCode.TENANT_ADMIN.value,),
+        )
+        audit(db, "user.bootstrap_admin", actor_id=admin.id, target_id=admin.id, tenant_id=tenant.id)
+        await _commit_user_or_conflict(db)
     await db.refresh(admin)
     return UserOut.model_validate(admin)
 
@@ -431,8 +649,23 @@ async def create_managed_user(db: AsyncSession, *, actor: Admin, body: UserCreat
     except IntegrityError:
         await db.rollback()
         raise CustomException(status_code=409, error_code="IDENTITY_CONFLICT", detail="用户名或邮箱已被使用") from None
-    audit(db, "user.created", actor_id=actor.id, target_id=user.id)
-    await _commit_user_or_conflict(db)
+    with system_cross_tenant_scope("auth_create_managed_user"):
+        tenant, root_org = await ensure_default_tenant(db)
+        await ensure_builtin_roles(db)
+        default_roles = (
+            (BuiltinRoleCode.TENANT_ADMIN.value,)
+            if body.role == UserRole.ADMIN
+            else (BuiltinRoleCode.BUILDER.value, BuiltinRoleCode.MEMBER.value)
+        )
+        await enroll_tenant_member(
+            db,
+            tenant_id=tenant.id,
+            user_id=user.id,
+            primary_org_unit_id=root_org.id,
+            role_codes=default_roles,
+        )
+        audit(db, "user.created", actor_id=actor.id, target_id=user.id, tenant_id=tenant.id)
+        await _commit_user_or_conflict(db)
     await db.refresh(user)
     return UserOut.model_validate(user)
 
@@ -562,6 +795,7 @@ async def list_audit_events(
     *,
     cursor: str | None = None,
     limit: int = 50,
+    tenant_id: int | None = None,
     action: str | None = None,
     actor_id: int | None = None,
     target_id: int | None = None,
@@ -569,6 +803,8 @@ async def list_audit_events(
     until: datetime | None = None,
 ) -> AuditEventPageOut:
     query = select(AuditEvent)
+    if tenant_id is not None:
+        query = query.where(AuditEvent.tenant_id == tenant_id)
     if cursor is not None:
         if not cursor.isdecimal():
             raise CustomException(status_code=400, error_code="INVALID_CURSOR", detail="游标格式无效")

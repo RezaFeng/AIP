@@ -10,7 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.run import InterruptKind, InterruptState, RunState
-from app.core.security import utc_now
+from app.core.security import is_active_tenant_member, utc_now
+from app.core.tenant import TenantScopeMode, get_tenant_scope
 from app.models.auth import Admin, AuthSession
 from app.models.run import AgentRun, RunInterrupt
 from app.schemas.run import RunOut
@@ -59,12 +60,13 @@ async def verify_auth_session(
     session_id: str,
     token_version: int,
     token_expires_at: float,
+    expected_tenant_id: int | None = None,
 ) -> bool:
     if time.time() >= token_expires_at:
         return False
     user = await db.get(Admin, owner_id)
     auth_session = await db.get(AuthSession, session_id)
-    return not (
+    if (
         user is None
         or user.status != 1
         or user.is_deleted != 0
@@ -73,7 +75,19 @@ async def verify_auth_session(
         or auth_session.admin_id != owner_id
         or auth_session.revoked_at is not None
         or auth_session.expires_at <= utc_now()
-    )
+    ):
+        return False
+    resolved_tid = expected_tenant_id
+    if resolved_tid is None:
+        scope = get_tenant_scope()
+        if scope.mode == TenantScopeMode.TENANT:
+            resolved_tid = scope.tenant_id
+    if resolved_tid is not None:
+        if getattr(auth_session, "active_tenant_id", None) != resolved_tid:
+            return False
+        if not await is_active_tenant_member(db, resolved_tid, owner_id):
+            return False
+    return True
 
 
 @dataclass(slots=True)
@@ -208,6 +222,9 @@ async def build_run_stream(
     session_id = request.state.auth_session_id
     token_version = request.state.auth_token_version
     token_expires_at = request.state.auth_token_expires_at
+    expected_tenant_id = getattr(request.state, "tenant_id", None)
+    if expected_tenant_id is None:
+        expected_tenant_id = run.tenant_id
     owner_id = actor.id
     multiplex_children = include_children and run.parent_run_id is None
 
@@ -227,6 +244,7 @@ async def build_run_stream(
             session_id=session_id,
             token_version=token_version,
             token_expires_at=token_expires_at,
+            expected_tenant_id=expected_tenant_id,
         ):
             return None
         try:

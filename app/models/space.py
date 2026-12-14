@@ -31,6 +31,7 @@ class CollabSpace(CustomBaseModel):
     __enable_auto_id__ = False
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="协作空间 ID")
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="协作空间创建者/群主用户 ID")
     title: Mapped[str] = mapped_column(String(128), nullable=False, comment="协作空间名称")
     context_prompt: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="群协作背景与目标，自动注入群内 Agent 上下文")
@@ -114,6 +115,7 @@ class CollabSpaceMember(CustomBaseModel):
         },
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     space_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属协作空间 ID")
     user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="成员用户 ID")
     role: Mapped[str] = mapped_column(
@@ -150,6 +152,7 @@ class CollabSpaceAgent(CustomBaseModel):
         },
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     space_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属协作空间 ID")
     agent_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="入驻智能体 ID")
     added_by_user_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="拉入该智能体的成员用户 ID")
@@ -201,6 +204,7 @@ class CollabMessage(CustomBaseModel):
     __enable_auto_id__ = False
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="空间消息 ID")
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     space_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属协作空间 ID")
     seq: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="空间内单调递增消息序号")
     sender_type: Mapped[str] = mapped_column(String(16), nullable=False, comment="发送方类型：user / agent / system / automation")
@@ -235,6 +239,7 @@ class CollabFile(CustomBaseModel):
     __enable_auto_id__ = False
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="群文件记录 ID")
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     space_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属协作空间 ID")
     artifact_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="关联底层对象存储产物 ID")
     filename: Mapped[str] = mapped_column(String(255), nullable=False, comment="群文件展示名称")

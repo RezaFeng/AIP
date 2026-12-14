@@ -4,14 +4,231 @@
 # @File    : session.py
 
 from collections.abc import AsyncGenerator
+from typing import Any
 
 from loguru import logger
-from sqlalchemy import inspect, text
+from sqlalchemy import event, inspect, or_, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import ORMExecuteState, Session, with_loader_criteria
+from sqlalchemy.sql import visitors
+from sqlalchemy.sql.schema import Table
+from sqlalchemy.sql.selectable import Alias, Join, Select
 
 import app.models  # noqa: F401 - 注册所有业务模型以核对运行时表结构。
 from app.core.config import get_config
+from app.core.tenant import TenantScopeMode, TenantScopeRequiredError, get_tenant_scope
 from app.models.base import Base
+
+_TABLE_SCOPE_CACHE: tuple[int, dict[str, tuple[type[Any], str]]] = (-1, {})
+
+
+def _get_table_scope_map() -> dict[str, tuple[type[Any], str]]:
+    """动态基于 Base.registry.mappers 解析表名 -> (ORM 类, __tenant_scope__)，避免硬编码表清单。"""
+    global _TABLE_SCOPE_CACHE
+    mappers = Base.registry.mappers
+    mapper_count = len(mappers)
+    if _TABLE_SCOPE_CACHE[0] == mapper_count:
+        return _TABLE_SCOPE_CACHE[1]
+    mapping: dict[str, tuple[type[Any], str]] = {}
+    for mapper in mappers:
+        local_table = mapper.local_table
+        if local_table is None:
+            continue
+        cls = mapper.class_
+        scope_kind = str(getattr(cls, "__tenant_scope__", "strict"))
+        mapping[local_table.name] = (cls, scope_kind)
+    _TABLE_SCOPE_CACHE = (mapper_count, mapping)
+    return mapping
+
+
+def _iter_from_leaves(from_obj: Any):
+    if isinstance(from_obj, Join):
+        yield from _iter_from_leaves(from_obj.left)
+        yield from _iter_from_leaves(from_obj.right)
+    else:
+        yield from_obj
+
+
+def _collect_scoped_targets(
+    execute_state: ORMExecuteState,
+    table_map: dict[str, tuple[type[Any], str]],
+) -> dict[str, tuple[type[Any], str]]:
+    scoped: dict[str, tuple[type[Any], str]] = {}
+    for mapper in execute_state.all_mappers:
+        local_table = mapper.local_table
+        if local_table is not None:
+            entry = table_map.get(local_table.name)
+            if entry is not None and entry[1] in ("strict", "dual"):
+                scoped[local_table.name] = entry
+    stmt = execute_state.statement
+    if stmt is not None:
+        for elem in visitors.iterate(stmt):
+            if isinstance(elem, Table):
+                entry = table_map.get(elem.name)
+                if entry is not None and entry[1] in ("strict", "dual"):
+                    scoped[elem.name] = entry
+    return scoped
+
+
+def _make_strict_criterion(tid: int):
+    return lambda c: c.tenant_id == tid
+
+
+def _make_dual_criterion(tid: int):
+    return lambda c: or_(c.tenant_id == tid, c.tenant_id.is_(None))
+
+
+def _desired_pg_rls_guc() -> tuple[str, str]:
+    scope = get_tenant_scope()
+    if scope.mode == TenantScopeMode.SYSTEM_CROSS_TENANT:
+        return "", "on"
+    if scope.mode == TenantScopeMode.TENANT and scope.tenant_id is not None:
+        return str(scope.tenant_id), "off"
+    return "", "off"
+
+
+def _sync_pg_rls_on_connection(connection: Any, *, force: bool = False) -> None:
+    """在 PostgreSQL 连接上按当前租户上下文同步事务级 RLS GUC（支持事务中途切换租户作用域）。"""
+    if connection.dialect.name != "postgresql":
+        return
+    desired = _desired_pg_rls_guc()
+    if not force and connection.info.get("_rls_synced_scope") == desired:
+        return
+    tid_str, bypass_str = desired
+    connection.execute(
+        text("SELECT set_config('app.current_tenant_id', :tid, true), set_config('app.bypass_rls', :bypass, true)"),
+        {"tid": tid_str, "bypass": bypass_str},
+    )
+    connection.info["_rls_synced_scope"] = desired
+
+
+@event.listens_for(Session, "do_orm_execute")
+def _enforce_tenant_scope_on_execute(execute_state: ORMExecuteState) -> None:
+    """全局 Fail-Closed 三态租户查询与写操作守卫（同时覆盖 AsyncSessionLocal 与测试 sessionmaker）。"""
+    if execute_state.session.in_transaction():
+        _sync_pg_rls_on_connection(execute_state.session.connection())
+    table_map = _get_table_scope_map()
+    scoped_targets = _collect_scoped_targets(execute_state, table_map)
+    if not scoped_targets:
+        return
+
+    scope = get_tenant_scope()
+    if scope.mode == TenantScopeMode.UNSET:
+        raise TenantScopeRequiredError("数据库查询缺少租户作用域上下文")
+    if scope.mode == TenantScopeMode.SYSTEM_CROSS_TENANT:
+        return
+
+    tid = scope.tenant_id
+    if tid is None:
+        raise TenantScopeRequiredError("租户作用域缺少有效 tenant_id")
+
+    if execute_state.is_select:
+        if execute_state.is_orm_statement:
+            criteria_opts = []
+            seen_classes: set[type[Any]] = set()
+            for cls, scope_kind in scoped_targets.values():
+                if cls in seen_classes:
+                    continue
+                seen_classes.add(cls)
+                if scope_kind == "strict":
+                    criteria_opts.append(
+                        with_loader_criteria(
+                            cls,
+                            _make_strict_criterion(tid),
+                            include_aliases=True,
+                            track_closure_variables=True,
+                        )
+                    )
+                elif scope_kind == "dual":
+                    criteria_opts.append(
+                        with_loader_criteria(
+                            cls,
+                            _make_dual_criterion(tid),
+                            include_aliases=True,
+                            track_closure_variables=True,
+                        )
+                    )
+            if criteria_opts:
+                execute_state.statement = execute_state.statement.options(*criteria_opts)
+        elif isinstance(execute_state.statement, Select):
+            stmt = execute_state.statement
+            for from_obj in stmt.get_final_froms():
+                for leaf in _iter_from_leaves(from_obj):
+                    base_table = leaf.element if isinstance(leaf, Alias) else leaf
+                    if not isinstance(base_table, Table):
+                        continue
+                    entry = table_map.get(base_table.name)
+                    if entry is None:
+                        continue
+                    _cls, scope_kind = entry
+                    if scope_kind == "strict":
+                        stmt = stmt.where(leaf.c.tenant_id == tid)
+                    elif scope_kind == "dual":
+                        stmt = stmt.where(or_(leaf.c.tenant_id == tid, leaf.c.tenant_id.is_(None)))
+            execute_state.statement = stmt
+    elif execute_state.is_update or execute_state.is_delete:
+        target_table = getattr(execute_state.statement, "table", None)
+        if isinstance(target_table, Table):
+            entry = table_map.get(target_table.name)
+            if entry is not None and entry[1] in ("strict", "dual"):
+                # 即使 dual 表，在租户作用域下也严禁修改或删除 tenant_id IS NULL 的平台级共享记录
+                execute_state.statement = execute_state.statement.where(target_table.c.tenant_id == tid)
+
+
+@event.listens_for(Session, "before_flush")
+def _enforce_tenant_scope_on_flush(session: Session, _flush_context: Any, _instances: Any) -> None:
+    """在 flush 前自动回填新建记录的 tenant_id 并拦截跨租户及双态表平台记录的写/删越权。"""
+    if session.in_transaction():
+        _sync_pg_rls_on_connection(session.connection())
+    scope = get_tenant_scope()
+    if scope.mode == TenantScopeMode.SYSTEM_CROSS_TENANT:
+        return
+
+    for obj in session.new:
+        scope_kind = str(getattr(type(obj), "__tenant_scope__", "strict"))
+        if scope_kind not in ("strict", "dual") or not hasattr(type(obj), "__table__"):
+            continue
+        if scope.mode == TenantScopeMode.UNSET or scope.tenant_id is None:
+            raise TenantScopeRequiredError("数据库写入缺少租户作用域上下文")
+        tid = scope.tenant_id
+        obj_tid = getattr(obj, "tenant_id", None)
+        if obj_tid is None:
+            setattr(obj, "tenant_id", tid)
+        elif obj_tid != tid:
+            raise TenantScopeRequiredError(f"禁止跨租户写入 {type(obj).__name__}")
+
+    for obj in session.dirty:
+        if not session.is_modified(obj, include_collections=False):
+            continue
+        scope_kind = str(getattr(type(obj), "__tenant_scope__", "strict"))
+        if scope_kind not in ("strict", "dual") or not hasattr(type(obj), "__table__"):
+            continue
+        if scope.mode == TenantScopeMode.UNSET or scope.tenant_id is None:
+            raise TenantScopeRequiredError("数据库更新缺少租户作用域上下文")
+        tid = scope.tenant_id
+        obj_tid = getattr(obj, "tenant_id", None)
+        state = inspect(obj)
+        tid_history = state.attrs.tenant_id.history if "tenant_id" in state.attrs else None
+        orig_tid = tid_history.deleted[0] if (tid_history is not None and tid_history.deleted) else obj_tid
+        if obj_tid != tid or orig_tid != tid:
+            raise TenantScopeRequiredError(f"禁止跨租户或越权修改 {type(obj).__name__}")
+
+    for obj in session.deleted:
+        scope_kind = str(getattr(type(obj), "__tenant_scope__", "strict"))
+        if scope_kind not in ("strict", "dual") or not hasattr(type(obj), "__table__"):
+            continue
+        if scope.mode == TenantScopeMode.UNSET or scope.tenant_id is None:
+            raise TenantScopeRequiredError("数据库删除缺少租户作用域上下文")
+        tid = scope.tenant_id
+        obj_tid = getattr(obj, "tenant_id", None)
+        if obj_tid != tid:
+            raise TenantScopeRequiredError(f"禁止跨租户或越权删除 {type(obj).__name__}")
+
+
+@event.listens_for(Session, "after_begin")
+def _sync_pg_rls_guc_on_begin(_session: Session, _transaction: Any, connection: Any) -> None:
+    """每次开启 PostgreSQL 新事务（含 SSE rollback 后重建与嵌套会话）同步写入事务级 RLS GUC。"""
+    _sync_pg_rls_on_connection(connection, force=True)
 
 project_config = get_config()
 

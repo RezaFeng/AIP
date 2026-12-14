@@ -14,6 +14,7 @@ from loguru import logger
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.http import problem_response
+from app.core.tenant import unset_tenant_scope
 
 
 SENSITIVE_FIELDS = {
@@ -248,82 +249,83 @@ class RequestLoggingMiddleware:
         return receive
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
-        """记录请求与响应信息，并按配置截断和脱敏日志内容。"""
+        """记录请求与响应信息，并按配置截断和脱敏日志内容；每个 HTTP 请求严格以 UNSET 租户态起步。"""
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
-        path = scope.get("path", "")
-        if self._is_excluded(path):
-            await self.app(scope, receive, send)
-            return
+        with unset_tenant_scope():
+            path = scope.get("path", "")
+            if self._is_excluded(path):
+                await self.app(scope, receive, send)
+                return
 
-        start = time.perf_counter()
-        headers = _decode_headers(scope.get("headers", []))
-        method = scope.get("method", "")
-        query_string = scope.get("query_string", b"").decode(errors="replace")
-        client = scope.get("client")
-        request_id = headers.get("x-request-id") or headers.get("x-log-uuid") or uuid4().hex[:12]
-        scope.setdefault("state", {})["request_id"] = request_id
+            start = time.perf_counter()
+            headers = _decode_headers(scope.get("headers", []))
+            method = scope.get("method", "")
+            query_string = scope.get("query_string", b"").decode(errors="replace")
+            client = scope.get("client")
+            request_id = headers.get("x-request-id") or headers.get("x-log-uuid") or uuid4().hex[:12]
+            scope.setdefault("state", {})["request_id"] = request_id
 
-        body = b""
-        route = path.rstrip("/")
-        private_body = route.startswith(
-            (
-                "/api/v2/protocols/ag-ui",
-                "/api/v2/sessions",
-                "/api/v2/spaces",
-                "/api/v2/runs",
-                "/api/v2/automations",
-                "/api/v2/projects",
+            body = b""
+            route = path.rstrip("/")
+            private_body = route.startswith(
+                (
+                    "/api/v2/protocols/ag-ui",
+                    "/api/v2/sessions",
+                    "/api/v2/spaces",
+                    "/api/v2/runs",
+                    "/api/v2/automations",
+                    "/api/v2/projects",
+                )
             )
-        )
-        if not private_body and self._should_read_body(method, headers):
-            body, disconnected = await self._receive_body(receive)
-            receive = self._build_receive(body, receive, disconnected)
+            if not private_body and self._should_read_body(method, headers):
+                body, disconnected = await self._receive_body(receive)
+                receive = self._build_receive(body, receive, disconnected)
 
-        status_code = None
-        response_headers = []
+            status_code = None
+            response_headers = []
 
-        async def send_wrapper(message):
-            """截获响应状态供日志使用，并继续发送原始响应消息。"""
-            nonlocal status_code, response_headers
-            if message["type"] == "http.response.start":
-                status_code = message.get("status")
-                response_headers = list(message.get("headers", []))
-                process_time = time.perf_counter() - start
-                response_headers.append((b"x-process-time", f"{process_time:.6f}".encode()))
-                if not any(k.lower() == b"x-request-id" for k, _ in response_headers):
-                    response_headers.append((b"x-request-id", request_id.encode()))
-                message["headers"] = response_headers
-            await send(message)
+            async def send_wrapper(message):
+                """截获响应状态供日志使用，并继续发送原始响应消息。"""
+                nonlocal status_code, response_headers
+                if message["type"] == "http.response.start":
+                    status_code = message.get("status")
+                    response_headers = list(message.get("headers", []))
+                    process_time = time.perf_counter() - start
+                    response_headers.append((b"x-process-time", f"{process_time:.6f}".encode()))
+                    if not any(k.lower() == b"x-request-id" for k, _ in response_headers):
+                        response_headers.append((b"x-request-id", request_id.encode()))
+                    message["headers"] = response_headers
+                await send(message)
 
-        try:
-            await self.app(scope, receive, send_wrapper)
-        except Exception:
-            logger.exception("请求处理异常")
-            raise
-        finally:
-            elapsed_ms = (time.perf_counter() - start) * 1000
-            query_params = parse_qsl(query_string, keep_blank_values=True)
-            masked_query = urlencode([(key, "***" if _is_sensitive_field(key, self.sensitive_headers) else value) for key, value in query_params])
-            full_path = f"{path}?{masked_query}" if query_string else path
-            ip = _get_client_ip(headers, client)
-            logger.info(f"{method} {full_path} {status_code} {elapsed_ms:.2f}ms ip={ip} rid={request_id}")
-            if self.log_headers and not private_body:
-                logger.info("headers: {}", _mask_headers(headers, self.sensitive_headers, self.mask_sensitive_headers))
-            if self.log_body and body:
-                content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                if content_type == "application/json" or content_type.endswith("+json"):
-                    try:
-                        body_data = _mask_fields(json.loads(body), self.sensitive_headers)
-                    except (ValueError, UnicodeDecodeError):
-                        body_data = "[invalid JSON omitted]"
-                elif content_type == "application/x-www-form-urlencoded":
-                    body_data = _mask_fields(parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True), self.sensitive_headers)
-                else:
-                    body_data = "[body omitted]"
-                logger.info("body: {}", body_data)
+            try:
+                await self.app(scope, receive, send_wrapper)
+            except Exception:
+                logger.exception("请求处理异常")
+                raise
+            finally:
+                elapsed_ms = (time.perf_counter() - start) * 1000
+                query_params = parse_qsl(query_string, keep_blank_values=True)
+                masked_query = urlencode([(key, "***" if _is_sensitive_field(key, self.sensitive_headers) else value) for key, value in query_params])
+                full_path = f"{path}?{masked_query}" if query_string else path
+                ip = _get_client_ip(headers, client)
+                logger.info(f"{method} {full_path} {status_code} {elapsed_ms:.2f}ms ip={ip} rid={request_id}")
+                if self.log_headers and not private_body:
+                    logger.info("headers: {}", _mask_headers(headers, self.sensitive_headers, self.mask_sensitive_headers))
+                if self.log_body and body:
+                    content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                    if content_type == "application/json" or content_type.endswith("+json"):
+                        try:
+                            body_data = _mask_fields(json.loads(body), self.sensitive_headers)
+                        except (ValueError, UnicodeDecodeError):
+                            body_data = "[invalid JSON omitted]"
+                    elif content_type == "application/x-www-form-urlencoded":
+                        body_data = _mask_fields(parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True), self.sensitive_headers)
+                    else:
+                        body_data = "[body omitted]"
+                    logger.info("body: {}", body_data)
 
 
 MyMiddleware = RequestLoggingMiddleware

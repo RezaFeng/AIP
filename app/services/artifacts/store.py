@@ -26,6 +26,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.run import RunEventType, RunState
 from app.core.settings import ArtifactStorageSettings
+from app.core.tenant import system_cross_tenant_scope
 import app.db.redis_client as redis_module
 from app.models.artifact import Artifact
 from app.models.auth import Admin
@@ -1504,71 +1505,75 @@ async def prune_artifacts(
     if lock_token is None:
         return 0, 0
     try:
-        now = shanghai_now(naive=True)
-        active_run_ids_subquery = select(AgentRun.id).where(AgentRun.state.not_in(TERMINAL_STATES))
-        async with sessions.begin() as db:
-            expired = list(
-                (
-                    await db.scalars(
-                        select(Artifact)
-                        .where(
-                            Artifact.expires_at.is_not(None),
-                            Artifact.expires_at <= now,
-                            or_(
-                                Artifact.state == ArtifactState.READY,
-                                ((Artifact.state == ArtifactState.PENDING) & or_(Artifact.run_id.is_(None), Artifact.run_id.not_in(active_run_ids_subquery))),
-                            ),
-                        )
-                        .order_by(Artifact.expires_at, Artifact.id)
-                        .limit(limit),
-                    )
-                ).all()
-            )
-            for item in expired:
-                item.state = ArtifactState.DELETED
-                item.is_deleted = 1
-        for item in expired:
-            await delete_blob(item.storage_key, settings=settings)
-
-        orphaned = 0
-        before = shanghai_now() - timedelta(seconds=ORPHAN_GRACE_SECONDS)
-
-        # 1. 主命名空间 artifacts S3 孤儿扫描（同时保护 READY 与 PENDING）
-        async for old_keys in old_blob_batches(before=before, batch_size=limit, namespace=DEFAULT_BLOB_NAMESPACE, settings=settings):
-            async with sessions() as db:
-                referenced = (
-                    set(
-                        (
-                            await db.scalars(
-                                select(Artifact.storage_key).where(
-                                    Artifact.storage_key.in_(old_keys),
-                                    Artifact.state.in_((ArtifactState.READY, ArtifactState.PENDING)),
-                                )
+        with system_cross_tenant_scope("artifact_gc"):
+            now = shanghai_now(naive=True)
+            active_run_ids_subquery = select(AgentRun.id).where(AgentRun.state.not_in(TERMINAL_STATES))
+            async with sessions.begin() as db:
+                expired = list(
+                    (
+                        await db.scalars(
+                            select(Artifact)
+                            .where(
+                                Artifact.expires_at.is_not(None),
+                                Artifact.expires_at <= now,
+                                or_(
+                                    Artifact.state == ArtifactState.READY,
+                                    (
+                                        (Artifact.state == ArtifactState.PENDING)
+                                        & or_(Artifact.run_id.is_(None), Artifact.run_id.not_in(active_run_ids_subquery))
+                                    ),
+                                ),
                             )
-                        ).all()
-                    )
-                    if old_keys
-                    else set()
+                            .order_by(Artifact.expires_at, Artifact.id)
+                            .limit(limit),
+                        )
+                    ).all()
                 )
-            for key in old_keys:
-                if key not in referenced:
-                    await delete_blob(key, namespace=DEFAULT_BLOB_NAMESPACE, settings=settings)
-                    orphaned += 1
-                    if orphaned >= limit:
-                        return len(expired), orphaned
+                for item in expired:
+                    item.state = ArtifactState.DELETED
+                    item.is_deleted = 1
+            for item in expired:
+                await delete_blob(item.storage_key, settings=settings)
 
-        # 2. 扩展命名空间（如 sandbox_snapshots）S3 孤儿扫描
-        for ns, provider in iter_blob_gc_providers():
-            async for old_keys in old_blob_batches(before=before, batch_size=limit, namespace=ns, settings=settings):
+            orphaned = 0
+            before = shanghai_now() - timedelta(seconds=ORPHAN_GRACE_SECONDS)
+
+            # 1. 主命名空间 artifacts S3 孤儿扫描（跨全租户核验引用，严禁误删其他租户对象）
+            async for old_keys in old_blob_batches(before=before, batch_size=limit, namespace=DEFAULT_BLOB_NAMESPACE, settings=settings):
                 async with sessions() as db:
-                    referenced = await provider(db, old_keys) if old_keys else set()
+                    referenced = (
+                        set(
+                            (
+                                await db.scalars(
+                                    select(Artifact.storage_key).where(
+                                        Artifact.storage_key.in_(old_keys),
+                                        Artifact.state.in_((ArtifactState.READY, ArtifactState.PENDING)),
+                                    )
+                                )
+                            ).all()
+                        )
+                        if old_keys
+                        else set()
+                    )
                 for key in old_keys:
                     if key not in referenced:
-                        await delete_blob(key, namespace=ns, settings=settings)
+                        await delete_blob(key, namespace=DEFAULT_BLOB_NAMESPACE, settings=settings)
                         orphaned += 1
                         if orphaned >= limit:
                             return len(expired), orphaned
 
-        return len(expired), orphaned
+            # 2. 扩展命名空间（如 sandbox_snapshots）S3 孤儿扫描
+            for ns, provider in iter_blob_gc_providers():
+                async for old_keys in old_blob_batches(before=before, batch_size=limit, namespace=ns, settings=settings):
+                    async with sessions() as db:
+                        referenced = await provider(db, old_keys) if old_keys else set()
+                    for key in old_keys:
+                        if key not in referenced:
+                            await delete_blob(key, namespace=ns, settings=settings)
+                            orphaned += 1
+                            if orphaned >= limit:
+                                return len(expired), orphaned
+
+            return len(expired), orphaned
     finally:
         await _release_prune_lock(lock_token)

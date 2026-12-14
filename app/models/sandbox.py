@@ -14,6 +14,7 @@ class SandboxLease(CustomBaseModel):
         {"comment": "会话级有状态沙箱租约与休眠快照"},
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     scope_key: Mapped[str] = mapped_column(String(128), nullable=False, unique=True, comment="会话级沙箱作用域唯一键")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="沙箱所有者用户 ID")
     session_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联会话 ID")

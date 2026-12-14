@@ -34,6 +34,8 @@ class AgentRun(CustomBaseModel):
     __enable_auto_id__ = False
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="运行 ID")
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
+    org_unit_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="运行发起时所属主组织节点 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="运行所属用户 ID")
     agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="关联智能体 ID")
     session_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联会话 ID")
@@ -149,6 +151,7 @@ class AgentRunEvent(CustomBaseModel):
         },
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属运行 ID")
     sequence: Mapped[int] = mapped_column(Integer, nullable=False, comment="运行内单调事件序号")
     protocol_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="事件协议版本")
@@ -178,6 +181,7 @@ class AgentRunEventSequence(CustomBaseModel):
     __enable_audit_columns__ = False
 
     run_id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="所属运行 ID")
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     latest_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="最新已分配事件序号")
 
 
@@ -190,6 +194,7 @@ class AgentRunMessage(CustomBaseModel):
         },
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属运行 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="消息所属用户 ID")
     role: Mapped[str] = mapped_column(String(16), nullable=False, comment="消息角色：user 或 assistant")
@@ -208,6 +213,7 @@ class AgentMessageAttachment(CustomBaseModel):
         },
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     message_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="所属消息 ID")
     artifact_id: Mapped[str] = mapped_column(String(36), nullable=False, comment="上传文件 ID")
     position: Mapped[int] = mapped_column(Integer, nullable=False, comment="消息内展示顺序")
@@ -231,6 +237,7 @@ class RunInterrupt(CustomBaseModel):
     __enable_auto_id__ = False
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="中断请求 ID")
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属运行 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="中断所属用户 ID")
     checkpoint_id: Mapped[str] = mapped_column(String(128), nullable=False, comment="中断对应的检查点 ID")
@@ -259,6 +266,7 @@ class RunWorkerHeartbeat(CustomBaseModel):
     """记录一次 worker 启动周期的最后存活时间与负载水位。"""
 
     __table_name__ = "run_worker_heartbeat"
+    __tenant_scope__ = "global"
     __table_args__ = (
         Index("ix_yp_worker_hb_stopped_last_seen", "stopped_at", "last_seen_at"),
         {
@@ -283,6 +291,7 @@ class DistributedLease(CustomBaseModel):
     """多实例集群选主与分片运维通用分布式租约表。"""
 
     __table_name__ = "distributed_lease"
+    __tenant_scope__ = "global"
     __table_args__ = (
         {
             "comment": "多实例集群分布式租约表",
@@ -313,6 +322,7 @@ class RunStepSnapshot(CustomBaseModel):
     __enable_auto_id__ = False
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="步骤快照 ID（即检查点 ID）")
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     thread_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True, comment="所属对话或运行线程 ID")
     run_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True, comment="所属运行 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="快照所属用户 ID")

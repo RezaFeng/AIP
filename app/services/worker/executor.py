@@ -6,6 +6,7 @@ from pydantic_ai.models import Model
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.settings import AppSettings
+from app.core.tenant import tenant_scope
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
@@ -161,24 +162,26 @@ async def execute_claimed_run(
             model_id=run.model_id,
             agent_id=run.agent_id,
             space_id=run.space_id,
+            tenant_id=run.tenant_id,
             task=current_task,
         )
         registered = True
     try:
-        return await execute_text_run(
-            sessions,
-            run.id,
-            None,
-            resolve_model=effective_model_resolver,
-            resolve_tools=resolve_tools,
-            resume=claimed.resumed,
-            claimed_run=run,
-            timeout_seconds=timeout_seconds,
-            lease_seconds=lease_seconds,
-            poll_seconds=poll_seconds,
-            lease_watcher=None if registered else make_single_run_lease_watcher,
-            settings=settings,
-        )
+        with tenant_scope(run.tenant_id):
+            return await execute_text_run(
+                sessions,
+                run.id,
+                None,
+                resolve_model=effective_model_resolver,
+                resolve_tools=resolve_tools,
+                resume=claimed.resumed,
+                claimed_run=run,
+                timeout_seconds=timeout_seconds,
+                lease_seconds=lease_seconds,
+                poll_seconds=poll_seconds,
+                lease_watcher=None if registered else make_single_run_lease_watcher,
+                settings=settings,
+            )
     except RunConflictError:
         return None
     finally:

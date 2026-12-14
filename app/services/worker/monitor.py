@@ -6,6 +6,7 @@ import socket
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.tenant import system_cross_tenant_scope
 from app.models.base import shanghai_now
 from app.models.run import RunWorkerHeartbeat
 
@@ -83,7 +84,8 @@ async def prune_worker_heartbeats(
         .order_by(RunWorkerHeartbeat.last_seen_at, RunWorkerHeartbeat.id)
         .limit(limit)
     )
-    result = await db.execute(delete(RunWorkerHeartbeat).where(RunWorkerHeartbeat.id.in_(expired_ids)))
+    with system_cross_tenant_scope("worker_prune_heartbeats"):
+        result = await db.execute(delete(RunWorkerHeartbeat).where(RunWorkerHeartbeat.id.in_(expired_ids)))
     return int(result.rowcount or 0)
 
 

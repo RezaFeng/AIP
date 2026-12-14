@@ -12,6 +12,7 @@ from app.core.enums.common import UserRole, Visibility
 from app.core.enums.mcp import McpAuthType, McpSelectionMode, McpTransport, McpUserBindingMode
 from app.core.enums.tool import ToolEffect, ToolLeaseKind
 from app.core.settings import McpSettings, RunRuntimeSettings
+from app.core.tenant import require_current_tenant_id
 from app.models.auth import Admin
 from app.models.base import shanghai_datetime, shanghai_now
 from app.models.mcp import McpConnection, McpConnectionShare, McpConnectionTool
@@ -290,7 +291,9 @@ async def _user_credential_conn_ids(db: AsyncSession, actor_id: int, connection_
 
 
 async def _ensure_public_name_unique(db: AsyncSession, name: str, *, exclude_id: int | None = None) -> None:
+    current_tid = require_current_tenant_id()
     query = select(McpConnection.id).where(
+        McpConnection.tenant_id == current_tid,
         McpConnection.visibility == Visibility.PUBLIC.value,
         McpConnection.name == name,
         McpConnection.is_deleted == 0,

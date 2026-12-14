@@ -19,6 +19,7 @@ from app.core.enums.model import (
     ProviderAuthType,
     ProviderKind,
 )
+from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ProviderConnection
@@ -48,6 +49,7 @@ from app.services.providers.availability import (
     load_default_slots_by_model,
     model_availability_notice,
     record_model_availability,
+    resolve_default_slot_model_id,
 )
 from app.services.providers.client_pool import get_provider_client_pool
 from app.services.providers.dialects import infer_model_kind, resolve_dialect, supports_reasoning_effort, validate_base_url, validate_headers
@@ -143,6 +145,7 @@ def _snapshot_provider(provider: ProviderConnection) -> ProviderConnection:
     """脱离会话缓存一份 ProviderConnection 快照，避免在 HTTP 网络探测期间占用数据库连接。"""
     return ProviderConnection(
         id=provider.id,
+        tenant_id=provider.tenant_id,
         name=provider.name,
         name_key=provider.name_key,
         kind=provider.kind,
@@ -394,7 +397,12 @@ async def update_provider(
     )
 
     if "status" in fields and body.status == 0 and affected_model_ids:
-        if await _find_referencing_agent(db, affected_model_ids) is not None:
+        if provider.tenant_id is None:
+            with system_cross_tenant_scope("provider_model_ref_check"):
+                ref_agent = await _find_referencing_agent(db, affected_model_ids)
+        else:
+            ref_agent = await _find_referencing_agent(db, affected_model_ids)
+        if ref_agent is not None:
             raise CustomException(
                 status_code=409,
                 error_code="PROVIDER_IN_USE",
@@ -716,9 +724,7 @@ async def list_models(
             )
         ).all()
     )
-    chat_default_id = await db.scalar(
-        select(ModelDefaultSlotBinding.model_id).where(ModelDefaultSlotBinding.slot == ModelDefaultSlot.CHAT.value)
-    )
+    chat_default_id = await resolve_default_slot_model_id(db, ModelDefaultSlot.CHAT)
     cap_tokens = required_max_output_tokens if required_max_output_tokens is not None else default_max_output_tokens
     filtered: list[ModelCatalog] = []
     elig_map: dict[int, tuple[bool, Any, str | None]] = {}
@@ -778,12 +784,18 @@ async def update_model(
     if "capability_overrides" in fields and body.capability_overrides is not None:
         if body.capability_overrides.get(ModelCapability.TEXT) is False:
             disabling_or_breaking = True
-    if disabling_or_breaking and await _find_referencing_agent(db, [model.id]) is not None:
-        raise CustomException(
-            status_code=409,
-            error_code="MODEL_IN_USE",
-            detail="模型仍被 Agent 引用（默认、摘要或备选模型），请先更换",
-        )
+    if disabling_or_breaking:
+        if model.tenant_id is None:
+            with system_cross_tenant_scope("provider_model_ref_check"):
+                ref_agent = await _find_referencing_agent(db, [model.id])
+        else:
+            ref_agent = await _find_referencing_agent(db, [model.id])
+        if ref_agent is not None:
+            raise CustomException(
+                status_code=409,
+                error_code="MODEL_IN_USE",
+                detail="模型仍被 Agent 引用（默认、摘要或备选模型），请先更换",
+            )
 
     if "provider_id" in fields:
         if body.provider_id is None:
@@ -818,7 +830,10 @@ async def update_model(
         model.availability_checked_at = None
 
     if model.status == 0:
-        await db.execute(delete(ModelDefaultSlotBinding).where(ModelDefaultSlotBinding.model_id == model.id))
+        slot_del = delete(ModelDefaultSlotBinding).where(ModelDefaultSlotBinding.model_id == model.id)
+        if model.tenant_id is not None:
+            slot_del = slot_del.where(ModelDefaultSlotBinding.tenant_id == model.tenant_id)
+        await db.execute(slot_del)
     model.version += 1
     audit(db, "model.updated", actor_id=actor_id, target_id=model.id)
     await commit_catalog(db)
@@ -830,7 +845,12 @@ async def delete_model(db: AsyncSession, model_id: int, actor_id: int, *, expect
     model = await get_model_or_404(db, model_id)
     if model.version != expected_version:
         raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="模型版本已变化，请刷新后重试")
-    if await _find_referencing_agent(db, [model.id]) is not None:
+    if model.tenant_id is None:
+        with system_cross_tenant_scope("provider_model_ref_check"):
+            ref_agent = await _find_referencing_agent(db, [model.id])
+    else:
+        ref_agent = await _find_referencing_agent(db, [model.id])
+    if ref_agent is not None:
         raise CustomException(
             status_code=409,
             error_code="MODEL_IN_USE",
@@ -840,14 +860,41 @@ async def delete_model(db: AsyncSession, model_id: int, actor_id: int, *, expect
     model.status = 0
     model.version += 1
     model.external_id = f"deleted_{model.id}_{model.external_id}"[:255]
-    await db.execute(delete(ModelDefaultSlotBinding).where(ModelDefaultSlotBinding.model_id == model.id))
+    slot_del = delete(ModelDefaultSlotBinding).where(ModelDefaultSlotBinding.model_id == model.id)
+    if model.tenant_id is not None:
+        slot_del = slot_del.where(ModelDefaultSlotBinding.tenant_id == model.tenant_id)
+    await db.execute(slot_del)
     audit(db, "model.deleted", actor_id=actor_id, target_id=model.id)
     await db.commit()
 
 
-async def get_model_defaults(db: AsyncSession) -> ModelDefaultsOut:
-    rows = (await db.execute(select(ModelDefaultSlotBinding.slot, ModelDefaultSlotBinding.model_id))).all()
-    mapping = {slot: model_id for slot, model_id in rows}
+def _resolve_slot_tenant_id(tenant_id: int | None) -> int:
+    if tenant_id is not None:
+        return int(tenant_id)
+    scope = get_tenant_scope()
+    if scope.mode == TenantScopeMode.TENANT and scope.tenant_id is not None:
+        return scope.tenant_id
+    return 0
+
+
+async def get_model_defaults(db: AsyncSession, *, tenant_id: int | None = None) -> ModelDefaultsOut:
+    tid = _resolve_slot_tenant_id(tenant_id)
+    candidates = (tid, 0) if tid != 0 else (0,)
+    rows = (
+        await db.execute(
+            select(
+                ModelDefaultSlotBinding.tenant_id,
+                ModelDefaultSlotBinding.slot,
+                ModelDefaultSlotBinding.model_id,
+            ).where(ModelDefaultSlotBinding.tenant_id.in_(candidates))
+        )
+    ).all()
+    mapping: dict[str, int] = {}
+    matched_tid: dict[str, int] = {}
+    for row_tid, slot, model_id in rows:
+        if slot not in mapping or (int(row_tid) == tid and matched_tid.get(slot) != tid):
+            mapping[slot] = int(model_id)
+            matched_tid[slot] = int(row_tid)
     return ModelDefaultsOut(
         chat_default=mapping.get(ModelDefaultSlot.CHAT.value),
         summary_default=mapping.get(ModelDefaultSlot.SUMMARY.value),
@@ -856,7 +903,21 @@ async def get_model_defaults(db: AsyncSession) -> ModelDefaultsOut:
     )
 
 
-async def update_model_defaults(db: AsyncSession, actor_id: int, body: ModelDefaultsUpdateIn) -> ModelDefaultsOut:
+async def update_model_defaults(
+    db: AsyncSession,
+    actor_id: int,
+    body: ModelDefaultsUpdateIn,
+    *,
+    tenant_id: int | None = None,
+    is_platform_admin: bool = False,
+) -> ModelDefaultsOut:
+    if tenant_id is not None:
+        target_tenant_id = int(tenant_id)
+        if target_tenant_id == 0 and not is_platform_admin:
+            raise CustomException(status_code=403, error_code="FORBIDDEN", detail="仅平台超级管理员可修改平台全局默认槽位")
+    else:
+        target_tenant_id = _resolve_slot_tenant_id(None)
+
     fields = body.model_fields_set
     now = shanghai_now(naive=True)
     for slot in ModelDefaultSlot:
@@ -864,7 +925,12 @@ async def update_model_defaults(db: AsyncSession, actor_id: int, body: ModelDefa
             continue
         target_model_id = getattr(body, slot.value)
         if target_model_id is None:
-            await db.execute(delete(ModelDefaultSlotBinding).where(ModelDefaultSlotBinding.slot == slot.value))
+            await db.execute(
+                delete(ModelDefaultSlotBinding).where(
+                    ModelDefaultSlotBinding.tenant_id == target_tenant_id,
+                    ModelDefaultSlotBinding.slot == slot.value,
+                )
+            )
             audit(db, "model.default_cleared", actor_id=actor_id, subject=slot.value)
             continue
         model = await get_model_or_404(db, target_model_id)
@@ -881,16 +947,24 @@ async def update_model_defaults(db: AsyncSession, actor_id: int, body: ModelDefa
         notice = model_availability_notice(model)
         if notice:
             raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail=notice)
-        existing = await db.get(ModelDefaultSlotBinding, slot.value)
+        existing = await db.get(ModelDefaultSlotBinding, (target_tenant_id, slot.value))
         if existing is None:
-            db.add(ModelDefaultSlotBinding(slot=slot.value, model_id=model.id, updated_by=actor_id, updated_at=now))
+            db.add(
+                ModelDefaultSlotBinding(
+                    tenant_id=target_tenant_id,
+                    slot=slot.value,
+                    model_id=model.id,
+                    updated_by=actor_id,
+                    updated_at=now,
+                )
+            )
         else:
             existing.model_id = model.id
             existing.updated_by = actor_id
             existing.updated_at = now
         audit(db, "model.default_changed", actor_id=actor_id, target_id=model.id, subject=slot.value)
     await commit_catalog(db)
-    return await get_model_defaults(db)
+    return await get_model_defaults(db, tenant_id=target_tenant_id)
 
 
 async def run_model_probe(

@@ -40,11 +40,17 @@ from tests.support.v2 import create_test_sqlite_engine
 
 @asynccontextmanager
 async def _cancelled_env(tmp_path: Path):
+    from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
+
     engine = create_test_sqlite_engine(tmp_path / "cancelled-context.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with sessions.begin() as db:
+            tenant, root_org = await ensure_default_tenant(db)
             db.add_all([Admin(id=owner, username=f"cancelled-{owner}", password="unused", role=UserRole.USER) for owner in (1, 2)])
+            await db.flush()
+            for owner in (1, 2):
+                await enroll_tenant_member(db, tenant_id=tenant.id, user_id=owner, primary_org_unit_id=root_org.id)
         yield sessions
     finally:
         await engine.dispose()

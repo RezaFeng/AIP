@@ -27,7 +27,9 @@ from app.core.enums.automation import (
 )
 from app.core.enums.common import MessageRole
 from app.core.enums.run import InterruptKind, RunState
+from app.core.security import is_active_tenant_member
 from app.core.settings import AppSettings, AutomationSettings
+from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.db.redis_client import get_redis_pool
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
@@ -38,6 +40,7 @@ from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.schemas.agent_session import SessionRunCreateIn
 from app.schemas.automation import AutomationDispatchOut, WebhookTriggerAcceptedOut
 from app.services.agents.service import register_agent_deleted_listener
+from app.services.auth.hooks import register_member_lifecycle_listener
 from app.services.automations.service import (
     AutomationApprovalPolicyStore,
     decrypt_automation_hmac_secret,
@@ -386,83 +389,194 @@ async def dispatch_due_automations(
     auto_cfg = active_settings.automation
     now = shanghai_now(naive=True)
 
-    async with sessions() as db:
-        due_ids = list(
-            await db.scalars(
-                select(Automation.id)
-                .where(
-                    Automation.state == AutomationState.ACTIVE.value,
-                    Automation.is_deleted == 0,
-                    Automation.next_run_at.is_not(None),
-                    Automation.next_run_at <= now,
-                )
-                .order_by(Automation.next_run_at.asc(), Automation.id.asc())
-                .limit(batch_limit)
+    with system_cross_tenant_scope("automation_due_scan"):
+        async with sessions() as db:
+            due_targets = list(
+                (
+                    await db.execute(
+                        select(Automation.id, Automation.tenant_id)
+                        .where(
+                            Automation.state == AutomationState.ACTIVE.value,
+                            Automation.is_deleted == 0,
+                            Automation.next_run_at.is_not(None),
+                            Automation.next_run_at <= now,
+                        )
+                        .order_by(Automation.next_run_at.asc(), Automation.id.asc())
+                        .limit(batch_limit)
+                    )
+                ).all()
             )
-        )
 
     dispatched_runs = 0
-    for automation_id in due_ids:
+    for automation_id, automation_tenant_id in due_targets:
         wake_channel: str | None = None
         try:
-            async with sessions.begin() as db:
-                item_now = shanghai_now(naive=True)
-                automation = await db.get(Automation, automation_id, populate_existing=True)
-                if (
-                    automation is None
-                    or automation.is_deleted != 0
-                    or automation.state != AutomationState.ACTIVE.value
-                    or automation.next_run_at is None
-                    or automation.next_run_at > item_now
-                ):
-                    continue
+            with tenant_scope(int(automation_tenant_id)):
+                async with sessions.begin() as db:
+                    item_now = shanghai_now(naive=True)
+                    automation = await db.get(Automation, automation_id, populate_existing=True)
+                    if (
+                        automation is None
+                        or automation.is_deleted != 0
+                        or automation.state != AutomationState.ACTIVE.value
+                        or automation.next_run_at is None
+                        or automation.next_run_at > item_now
+                    ):
+                        continue
 
-                scheduled_at = automation.next_run_at
-                slot_key = f"sched:{scheduled_at.isoformat(timespec='seconds')}"
-                expected_version = automation.version
+                    scheduled_at = automation.next_run_at
+                    slot_key = f"sched:{scheduled_at.isoformat(timespec='seconds')}"
+                    expected_version = automation.version
 
-                # 计算下个计划时间点（一次性任务推进后置空）
-                if automation.trigger_type == AutomationTriggerType.ONCE.value:
-                    next_after = None
-                else:
-                    next_after = compute_next_run_at(
-                        automation.trigger_type,
-                        automation.trigger_config or {},
-                        automation.timezone,
-                        after_dt=item_now,
+                    # 计算下个计划时间点（一次性任务推进后置空）
+                    if automation.trigger_type == AutomationTriggerType.ONCE.value:
+                        next_after = None
+                    else:
+                        next_after = compute_next_run_at(
+                            automation.trigger_type,
+                            automation.trigger_config or {},
+                            automation.timezone,
+                            after_dt=item_now,
+                        )
+
+                    # CAS 占用本次推进权，防止主备切换瞬间并发推进
+                    claimed = await db.execute(
+                        update(Automation)
+                        .where(
+                            Automation.id == automation_id,
+                            Automation.version == expected_version,
+                            Automation.state == AutomationState.ACTIVE.value,
+                            Automation.is_deleted == 0,
+                        )
+                        .values(next_run_at=next_after, version=expected_version + 1)
+                        .execution_options(synchronize_session=False)
                     )
+                    if claimed.rowcount != 1:
+                        continue
+                    await db.refresh(automation)
 
-                # CAS 占用本次推进权，防止主备切换瞬间并发推进
-                claimed = await db.execute(
-                    update(Automation)
-                    .where(
-                        Automation.id == automation_id,
-                        Automation.version == expected_version,
-                        Automation.state == AutomationState.ACTIVE.value,
-                        Automation.is_deleted == 0,
-                    )
-                    .values(next_run_at=next_after, version=expected_version + 1)
-                    .execution_options(synchronize_session=False)
-                )
-                if claimed.rowcount != 1:
-                    continue
-                await db.refresh(automation)
-
-                # 校验所属用户状态
-                owner = await db.get(Admin, automation.owner_id)
-                if owner is None or owner.status != 1 or owner.is_deleted != 0:
-                    automation.state = AutomationState.PAUSED.value
-                    automation.pause_reason = AutomationPauseReason.OWNER_INACTIVE.value
-                    automation.next_run_at = None
-                    continue
-
-                # 校验显式绑定 Agent 状态（删除则直接暂停，绝不静默降级）
-                if automation.agent_id is not None:
-                    agent = await db.get(AgentConfig, automation.agent_id)
-                    if agent is None or agent.is_deleted != 0:
+                    # 校验所属用户状态及租户成员身份
+                    owner = await db.get(Admin, automation.owner_id)
+                    if (
+                        owner is None
+                        or owner.status != 1
+                        or owner.is_deleted != 0
+                        or not await is_active_tenant_member(db, automation.tenant_id, automation.owner_id)
+                    ):
                         automation.state = AutomationState.PAUSED.value
-                        automation.pause_reason = AutomationPauseReason.AGENT_DELETED.value
+                        automation.pause_reason = AutomationPauseReason.OWNER_INACTIVE.value
                         automation.next_run_at = None
+                        continue
+
+                    # 校验显式绑定 Agent 状态（删除则直接暂停，绝不静默降级）
+                    if automation.agent_id is not None:
+                        agent = await db.get(AgentConfig, automation.agent_id)
+                        if agent is None or agent.is_deleted != 0:
+                            automation.state = AutomationState.PAUSED.value
+                            automation.pause_reason = AutomationPauseReason.AGENT_DELETED.value
+                            automation.next_run_at = None
+                            await _record_non_run_dispatch(
+                                db,
+                                automation,
+                                trigger_source=AutomationDispatchSource.SCHEDULE,
+                                slot_key=slot_key,
+                                scheduled_at=scheduled_at,
+                                state=AutomationDispatchState.FAILED,
+                                reason_code="agent_deleted",
+                                error_message="绑定的智能体已被删除，自动化已自动暂停",
+                                mark_unread=True,
+                            )
+                            continue
+
+                    # 校验所属项目工作区状态（归档或删除则自动暂停并记录跳过）
+                    if automation.project_id is not None:
+                        try:
+                            await get_owned_project_summary(db, automation.project_id, automation.owner_id, require_unarchived=True)
+                        except CustomException as exc:
+                            if exc.status_code in (404, 409):
+                                await _pause_for_unavailable_project(
+                                    db,
+                                    automation,
+                                    exc=exc,
+                                    trigger_source=AutomationDispatchSource.SCHEDULE,
+                                    slot_key=slot_key,
+                                    scheduled_at=scheduled_at,
+                                )
+                                continue
+                            raise
+
+                    # 检查 Misfire 宽限窗口
+                    delay_seconds = (item_now - scheduled_at).total_seconds()
+                    grace = (
+                        auto_cfg.once_misfire_grace_seconds
+                        if automation.trigger_type == AutomationTriggerType.ONCE.value
+                        else auto_cfg.misfire_grace_seconds
+                    )
+                    if delay_seconds > grace:
+                        if automation.trigger_type == AutomationTriggerType.ONCE.value:
+                            automation.state = AutomationState.COMPLETED.value
+                            await _record_non_run_dispatch(
+                                db,
+                                automation,
+                                trigger_source=AutomationDispatchSource.SCHEDULE,
+                                slot_key=slot_key,
+                                scheduled_at=scheduled_at,
+                                state=AutomationDispatchState.MISSED,
+                                reason_code="misfire_expired",
+                                error_message="一次性定时任务超过停机补跑宽限期，已标记未命中",
+                                mark_unread=True,
+                            )
+                        continue
+
+                    # 检查重叠运行：时间类触发默认 skip 防堆积
+                    if await _count_active_runs_for_automation(db, automation.id) > 0:
+                        await _record_non_run_dispatch(
+                            db,
+                            automation,
+                            trigger_source=AutomationDispatchSource.SCHEDULE,
+                            slot_key=slot_key,
+                            scheduled_at=scheduled_at,
+                            state=AutomationDispatchState.SKIPPED,
+                            reason_code="previous_run_active",
+                            error_message="上一次自动化运行尚未结束，已按策略跳过本次时间槽",
+                            mark_unread=False,
+                        )
+                        continue
+
+                    try:
+                        await _launch_dispatch_run(
+                            db,
+                            automation,
+                            owner,
+                            trigger_source=AutomationDispatchSource.SCHEDULE,
+                            slot_key=slot_key,
+                            scheduled_at=scheduled_at,
+                            prompt_text=automation.prompt,
+                            settings=active_settings,
+                        )
+                        wake_channel = "space_run_created" if automation.space_id is not None else "session_run_created"
+                        dispatched_runs += 1
+                    except RunConflictError:
+                        await _record_non_run_dispatch(
+                            db,
+                            automation,
+                            trigger_source=AutomationDispatchSource.SCHEDULE,
+                            slot_key=slot_key,
+                            scheduled_at=scheduled_at,
+                            state=AutomationDispatchState.SKIPPED,
+                            reason_code="session_conflict",
+                            error_message="关联会话正被其他操作占用，已跳过本次时间槽",
+                            mark_unread=False,
+                        )
+                    except CustomException as exc:
+                        automation.consecutive_failures = int(automation.consecutive_failures or 0) + 1
+                        if (
+                            automation.trigger_type == AutomationTriggerType.ONCE.value
+                            or automation.consecutive_failures >= auto_cfg.max_consecutive_failures
+                        ):
+                            automation.state = AutomationState.PAUSED.value
+                            automation.pause_reason = AutomationPauseReason.CONSECUTIVE_FAILURES.value
+                            automation.next_run_at = None
                         await _record_non_run_dispatch(
                             db,
                             automation,
@@ -470,105 +584,10 @@ async def dispatch_due_automations(
                             slot_key=slot_key,
                             scheduled_at=scheduled_at,
                             state=AutomationDispatchState.FAILED,
-                            reason_code="agent_deleted",
-                            error_message="绑定的智能体已被删除，自动化已自动暂停",
+                            reason_code=str(exc.error_code or "dispatch_failed").lower(),
+                            error_message=str(exc.detail or "派发失败"),
                             mark_unread=True,
                         )
-                        continue
-
-                # 校验所属项目工作区状态（归档或删除则自动暂停并记录跳过）
-                if automation.project_id is not None:
-                    try:
-                        await get_owned_project_summary(db, automation.project_id, automation.owner_id, require_unarchived=True)
-                    except CustomException as exc:
-                        if exc.status_code in (404, 409):
-                            await _pause_for_unavailable_project(
-                                db,
-                                automation,
-                                exc=exc,
-                                trigger_source=AutomationDispatchSource.SCHEDULE,
-                                slot_key=slot_key,
-                                scheduled_at=scheduled_at,
-                            )
-                            continue
-                        raise
-
-                # 检查 Misfire 宽限窗口
-                delay_seconds = (item_now - scheduled_at).total_seconds()
-                grace = auto_cfg.once_misfire_grace_seconds if automation.trigger_type == AutomationTriggerType.ONCE.value else auto_cfg.misfire_grace_seconds
-                if delay_seconds > grace:
-                    if automation.trigger_type == AutomationTriggerType.ONCE.value:
-                        automation.state = AutomationState.COMPLETED.value
-                        await _record_non_run_dispatch(
-                            db,
-                            automation,
-                            trigger_source=AutomationDispatchSource.SCHEDULE,
-                            slot_key=slot_key,
-                            scheduled_at=scheduled_at,
-                            state=AutomationDispatchState.MISSED,
-                            reason_code="misfire_expired",
-                            error_message="一次性定时任务超过停机补跑宽限期，已标记未命中",
-                            mark_unread=True,
-                        )
-                    continue
-
-                # 检查重叠运行：时间类触发默认 skip 防堆积
-                if await _count_active_runs_for_automation(db, automation.id) > 0:
-                    await _record_non_run_dispatch(
-                        db,
-                        automation,
-                        trigger_source=AutomationDispatchSource.SCHEDULE,
-                        slot_key=slot_key,
-                        scheduled_at=scheduled_at,
-                        state=AutomationDispatchState.SKIPPED,
-                        reason_code="previous_run_active",
-                        error_message="上一次自动化运行尚未结束，已按策略跳过本次时间槽",
-                        mark_unread=False,
-                    )
-                    continue
-
-                try:
-                    await _launch_dispatch_run(
-                        db,
-                        automation,
-                        owner,
-                        trigger_source=AutomationDispatchSource.SCHEDULE,
-                        slot_key=slot_key,
-                        scheduled_at=scheduled_at,
-                        prompt_text=automation.prompt,
-                        settings=active_settings,
-                    )
-                    wake_channel = "space_run_created" if automation.space_id is not None else "session_run_created"
-                    dispatched_runs += 1
-                except RunConflictError:
-                    await _record_non_run_dispatch(
-                        db,
-                        automation,
-                        trigger_source=AutomationDispatchSource.SCHEDULE,
-                        slot_key=slot_key,
-                        scheduled_at=scheduled_at,
-                        state=AutomationDispatchState.SKIPPED,
-                        reason_code="session_conflict",
-                        error_message="关联会话正被其他操作占用，已跳过本次时间槽",
-                        mark_unread=False,
-                    )
-                except CustomException as exc:
-                    automation.consecutive_failures = int(automation.consecutive_failures or 0) + 1
-                    if automation.trigger_type == AutomationTriggerType.ONCE.value or automation.consecutive_failures >= auto_cfg.max_consecutive_failures:
-                        automation.state = AutomationState.PAUSED.value
-                        automation.pause_reason = AutomationPauseReason.CONSECUTIVE_FAILURES.value
-                        automation.next_run_at = None
-                    await _record_non_run_dispatch(
-                        db,
-                        automation,
-                        trigger_source=AutomationDispatchSource.SCHEDULE,
-                        slot_key=slot_key,
-                        scheduled_at=scheduled_at,
-                        state=AutomationDispatchState.FAILED,
-                        reason_code=str(exc.error_code or "dispatch_failed").lower(),
-                        error_message=str(exc.detail or "派发失败"),
-                        mark_unread=True,
-                    )
         except IntegrityError:
             continue
         except Exception as exc:
@@ -755,127 +774,65 @@ async def trigger_automation_webhook(
     if len(raw_body) > auto_cfg.webhook_max_body_bytes:
         raise CustomException(status_code=413, error_code="WEBHOOK_PAYLOAD_TOO_LARGE", detail="Webhook 请求体超过允许大小上限")
 
-    automation = await db.scalar(
-        select(Automation).where(
-            Automation.webhook_key == webhook_key,
-            Automation.trigger_type == AutomationTriggerType.WEBHOOK.value,
-            Automation.is_deleted == 0,
-        )
-    )
-    if automation is None:
+    with system_cross_tenant_scope("automation_webhook_lookup"):
+        located = (
+            await db.execute(
+                select(Automation.id, Automation.tenant_id).where(
+                    Automation.webhook_key == webhook_key,
+                    Automation.trigger_type == AutomationTriggerType.WEBHOOK.value,
+                    Automation.is_deleted == 0,
+                )
+            )
+        ).first()
+    if located is None:
         raise CustomException(status_code=404, error_code="NOT_FOUND", detail="Webhook 地址不存在")
 
-    lower_headers = {k.lower(): v for k, v in headers.items()}
-    auth_mode, configured_header = webhook_auth_settings(automation)
-    if auth_mode == WebhookAuthMode.HMAC_SHA256:
-        secret = decrypt_automation_hmac_secret(automation)
-        provided_sig = lower_headers.get("x-webhook-signature") or lower_headers.get("x-hub-signature-256")
-        timestamp_header = lower_headers.get("x-webhook-timestamp")
-        if not verify_hmac_signature(
-            raw_body,
-            secret,
-            provided_sig,
-            timestamp_header=timestamp_header,
-            replay_window_seconds=auto_cfg.webhook_replay_window_seconds,
+    located_id, located_tenant_id = str(located[0]), int(located[1])
+    await db.rollback()
+    with tenant_scope(located_tenant_id):
+        automation = await db.get(Automation, located_id, populate_existing=True)
+        if automation is None or automation.is_deleted != 0:
+            raise CustomException(status_code=404, error_code="NOT_FOUND", detail="Webhook 地址不存在")
+
+        lower_headers = {k.lower(): v for k, v in headers.items()}
+        auth_mode, configured_header = webhook_auth_settings(automation)
+        if auth_mode == WebhookAuthMode.HMAC_SHA256:
+            secret = decrypt_automation_hmac_secret(automation)
+            provided_sig = lower_headers.get("x-webhook-signature") or lower_headers.get("x-hub-signature-256")
+            timestamp_header = lower_headers.get("x-webhook-timestamp")
+            if not verify_hmac_signature(
+                raw_body,
+                secret,
+                provided_sig,
+                timestamp_header=timestamp_header,
+                replay_window_seconds=auto_cfg.webhook_replay_window_seconds,
+            ):
+                raise CustomException(status_code=401, error_code="WEBHOOK_UNAUTHORIZED", detail="Webhook 签名校验失败")
+        else:
+            provided_token = lower_headers.get(configured_header.lower())
+            if not verify_bearer_token(provided_token, automation.webhook_secret_hash):
+                raise CustomException(status_code=401, error_code="WEBHOOK_UNAUTHORIZED", detail="Webhook 鉴权令牌无效")
+
+        if automation.state != AutomationState.ACTIVE.value:
+            raise CustomException(status_code=409, error_code="AUTOMATION_NOT_ACTIVE", detail="该自动化当前处于暂停或已结束状态")
+
+        owner = await db.get(Admin, automation.owner_id)
+        if (
+            owner is None
+            or owner.status != 1
+            or owner.is_deleted != 0
+            or not await is_active_tenant_member(db, automation.tenant_id, automation.owner_id)
         ):
-            raise CustomException(status_code=401, error_code="WEBHOOK_UNAUTHORIZED", detail="Webhook 签名校验失败")
-    else:
-        provided_token = lower_headers.get(configured_header.lower())
-        if not verify_bearer_token(provided_token, automation.webhook_secret_hash):
-            raise CustomException(status_code=401, error_code="WEBHOOK_UNAUTHORIZED", detail="Webhook 鉴权令牌无效")
+            raise CustomException(status_code=403, error_code="OWNER_INACTIVE", detail="自动化所属用户不可用")
 
-    if automation.state != AutomationState.ACTIVE.value:
-        raise CustomException(status_code=409, error_code="AUTOMATION_NOT_ACTIVE", detail="该自动化当前处于暂停或已结束状态")
+        delivery_id = (
+            lower_headers.get("idempotency-key") or lower_headers.get("x-delivery-id") or lower_headers.get("x-github-delivery") or str(uuid4())
+        ).strip()[:100]
+        slot_key = f"webhook:{delivery_id}"
 
-    owner = await db.get(Admin, automation.owner_id)
-    if owner is None or owner.status != 1 or owner.is_deleted != 0:
-        raise CustomException(status_code=403, error_code="OWNER_INACTIVE", detail="自动化所属用户不可用")
-
-    delivery_id = (
-        lower_headers.get("idempotency-key") or lower_headers.get("x-delivery-id") or lower_headers.get("x-github-delivery") or str(uuid4())
-    ).strip()[:100]
-    slot_key = f"webhook:{delivery_id}"
-
-    existing = await db.scalar(
-        select(AutomationDispatch).where(
-            AutomationDispatch.automation_id == automation.id,
-            AutomationDispatch.slot_key == slot_key,
-        )
-    )
-    if existing is not None:
-        return WebhookTriggerAcceptedOut(
-            dispatch_id=existing.id,
-            automation_id=existing.automation_id,
-            run_id=existing.run_id,
-            dispatch_state=AutomationDispatchState(existing.dispatch_state),
-            deduplicated=True,
-        )
-
-    if automation.project_id is not None:
-        try:
-            await get_owned_project_summary(db, automation.project_id, automation.owner_id, require_unarchived=True)
-        except CustomException as exc:
-            if exc.status_code in (404, 409):
-                skipped_dispatch = await _pause_for_unavailable_project(
-                    db,
-                    automation,
-                    exc=exc,
-                    trigger_source=AutomationDispatchSource.WEBHOOK,
-                    slot_key=slot_key,
-                    scheduled_at=None,
-                )
-                await db.commit()
-                return WebhookTriggerAcceptedOut(
-                    dispatch_id=skipped_dispatch.id,
-                    automation_id=skipped_dispatch.automation_id,
-                    run_id=None,
-                    dispatch_state=AutomationDispatchState.SKIPPED,
-                    deduplicated=False,
-                )
-            raise
-
-    await _check_webhook_rate_limit(
-        db,
-        automation.id,
-        max_per_minute=auto_cfg.webhook_max_per_minute,
-        redis_enabled=active_settings.run.redis_enabled,
-    )
-
-    active_runs = await _count_active_runs_for_automation(db, automation.id)
-    if automation.session_mode == AutomationSessionMode.REUSE.value and active_runs > 0:
-        raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话当前正在运行，请稍后重试")
-    if active_runs >= auto_cfg.max_concurrent_runs:
-        raise CustomException(status_code=429, error_code="AUTOMATION_CONCURRENCY_LIMIT", detail="该自动化当前并发运行数已达上限，请稍后重试")
-
-    parsed_payload: Any = {}
-    if raw_body.strip():
-        try:
-            parsed_payload = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            parsed_payload = raw_body.decode("utf-8", errors="replace")
-
-    excerpt = format_webhook_payload_excerpt(parsed_payload) if raw_body.strip() else None
-    auto_id = automation.id
-    is_space = automation.space_id is not None
-
-    try:
-        dispatch = await _launch_dispatch_run(
-            db,
-            automation,
-            owner,
-            trigger_source=AutomationDispatchSource.WEBHOOK,
-            slot_key=slot_key,
-            scheduled_at=None,
-            prompt_text=automation.prompt,
-            webhook_payload_excerpt=excerpt,
-            settings=active_settings,
-        )
-        await db.commit()
-    except (IntegrityError, RunConflictError) as exc:
-        await db.rollback()
         existing = await db.scalar(
             select(AutomationDispatch).where(
-                AutomationDispatch.automation_id == auto_id,
+                AutomationDispatch.automation_id == automation.id,
                 AutomationDispatch.slot_key == slot_key,
             )
         )
@@ -887,9 +844,86 @@ async def trigger_automation_webhook(
                 dispatch_state=AutomationDispatchState(existing.dispatch_state),
                 deduplicated=True,
             )
-        if isinstance(exc, RunConflictError):
-            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话当前正在运行，请稍后重试") from None
-        raise
+
+        if automation.project_id is not None:
+            try:
+                await get_owned_project_summary(db, automation.project_id, automation.owner_id, require_unarchived=True)
+            except CustomException as exc:
+                if exc.status_code in (404, 409):
+                    skipped_dispatch = await _pause_for_unavailable_project(
+                        db,
+                        automation,
+                        exc=exc,
+                        trigger_source=AutomationDispatchSource.WEBHOOK,
+                        slot_key=slot_key,
+                        scheduled_at=None,
+                    )
+                    await db.commit()
+                    return WebhookTriggerAcceptedOut(
+                        dispatch_id=skipped_dispatch.id,
+                        automation_id=skipped_dispatch.automation_id,
+                        run_id=None,
+                        dispatch_state=AutomationDispatchState.SKIPPED,
+                        deduplicated=False,
+                    )
+                raise
+
+        await _check_webhook_rate_limit(
+            db,
+            automation.id,
+            max_per_minute=auto_cfg.webhook_max_per_minute,
+            redis_enabled=active_settings.run.redis_enabled,
+        )
+
+        active_runs = await _count_active_runs_for_automation(db, automation.id)
+        if automation.session_mode == AutomationSessionMode.REUSE.value and active_runs > 0:
+            raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话当前正在运行，请稍后重试")
+        if active_runs >= auto_cfg.max_concurrent_runs:
+            raise CustomException(status_code=429, error_code="AUTOMATION_CONCURRENCY_LIMIT", detail="该自动化当前并发运行数已达上限，请稍后重试")
+
+        parsed_payload: Any = {}
+        if raw_body.strip():
+            try:
+                parsed_payload = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                parsed_payload = raw_body.decode("utf-8", errors="replace")
+
+        excerpt = format_webhook_payload_excerpt(parsed_payload) if raw_body.strip() else None
+        auto_id = automation.id
+        is_space = automation.space_id is not None
+
+        try:
+            dispatch = await _launch_dispatch_run(
+                db,
+                automation,
+                owner,
+                trigger_source=AutomationDispatchSource.WEBHOOK,
+                slot_key=slot_key,
+                scheduled_at=None,
+                prompt_text=automation.prompt,
+                webhook_payload_excerpt=excerpt,
+                settings=active_settings,
+            )
+            await db.commit()
+        except (IntegrityError, RunConflictError) as exc:
+            await db.rollback()
+            existing = await db.scalar(
+                select(AutomationDispatch).where(
+                    AutomationDispatch.automation_id == auto_id,
+                    AutomationDispatch.slot_key == slot_key,
+                )
+            )
+            if existing is not None:
+                return WebhookTriggerAcceptedOut(
+                    dispatch_id=existing.id,
+                    automation_id=existing.automation_id,
+                    run_id=existing.run_id,
+                    dispatch_state=AutomationDispatchState(existing.dispatch_state),
+                    deduplicated=True,
+                )
+            if isinstance(exc, RunConflictError):
+                raise CustomException(status_code=409, error_code="AUTOMATION_BUSY", detail="专属会话当前正在运行，请稍后重试") from None
+            raise
     await notify_worker_wakeup(
         "space_run_created" if is_space else "session_run_created",
         redis_enabled=active_settings.run.redis_enabled,
@@ -1173,14 +1207,15 @@ async def prune_automation_dispatches(
         AutomationDispatchState.MISSED.value,
         AutomationDispatchState.CANCELLED.value,
     )
-    async with sessions.begin() as db:
-        result = await db.execute(
-            delete(AutomationDispatch).where(
-                AutomationDispatch.dispatch_state.in_(terminal_dispatch_states),
-                AutomationDispatch.triggered_at < cutoff,
+    with system_cross_tenant_scope("automation_dispatch_gc"):
+        async with sessions.begin() as db:
+            result = await db.execute(
+                delete(AutomationDispatch).where(
+                    AutomationDispatch.dispatch_state.in_(terminal_dispatch_states),
+                    AutomationDispatch.triggered_at < cutoff,
+                )
             )
-        )
-        return int(result.rowcount or 0)
+            return int(result.rowcount or 0)
 
 
 async def _count_project_automations(
@@ -1254,11 +1289,33 @@ async def _on_project_deleted(
     return []
 
 
+async def _on_tenant_member_deactivated(db: AsyncSession, tenant_id: int, user_id: int) -> None:
+    """租户成员停用/移除时，自动暂停其在该租户下的所有活跃个人自动化规则。"""
+    await db.execute(
+        update(Automation)
+        .where(
+            Automation.tenant_id == tenant_id,
+            Automation.owner_id == user_id,
+            Automation.space_id.is_(None),
+            Automation.is_deleted == 0,
+            Automation.state == AutomationState.ACTIVE.value,
+        )
+        .values(
+            state=AutomationState.PAUSED.value,
+            pause_reason=AutomationPauseReason.OWNER_INACTIVE.value,
+            next_run_at=None,
+            version=Automation.version + 1,
+        )
+        .execution_options(synchronize_session=False)
+    )
+
+
 def register_automation_plugins(*, settings: AutomationSettings | None = None) -> None:
-    """将自动化领域的所有插件单向注册到工具、审批、运行、项目工作区与智能体生命周期钩子。"""
+    """将自动化领域的所有插件单向注册到工具、审批、运行、项目工作区、成员生命周期与智能体钩子。"""
     max_failures = max(1, int((settings or AutomationSettings()).max_consecutive_failures))
     register_approval_policy_store(AUTOMATION_PLUGIN_NAME, AutomationApprovalPolicyStore())
     register_agent_deleted_listener(AUTOMATION_PLUGIN_NAME, _on_agent_deleted)
+    register_member_lifecycle_listener(AUTOMATION_PLUGIN_NAME, _on_tenant_member_deactivated)
     register_project_counts_provider(AUTOMATION_PLUGIN_NAME, _count_project_automations)
     register_project_archive_listener(AUTOMATION_PLUGIN_NAME, _on_project_archived)
     register_project_delete_listener(AUTOMATION_PLUGIN_NAME, _on_project_deleted)

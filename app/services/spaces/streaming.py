@@ -167,6 +167,7 @@ async def build_space_event_stream(
     session_id = request.state.auth_session_id
     token_version = request.state.auth_token_version
     token_expires_at = request.state.auth_token_expires_at
+    expected_tenant_id = getattr(request.state, "tenant_id", None)
     actor_id = actor.id
 
     async def _still_authorized() -> bool:
@@ -177,6 +178,7 @@ async def build_space_event_stream(
             session_id=session_id,
             token_version=token_version,
             token_expires_at=token_expires_at,
+            expected_tenant_id=expected_tenant_id,
         ):
             return False
         return await is_active_space_member(db, space_id, actor_id)

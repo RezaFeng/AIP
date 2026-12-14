@@ -20,6 +20,7 @@ class Project(CustomBaseModel):
     __enable_auto_id__ = False
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="项目工作区 ID")
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="工作区所属用户 ID")
     name: Mapped[str] = mapped_column(String(128), nullable=False, comment="工作区名称")
     description: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="工作区简要描述")
@@ -54,6 +55,7 @@ class ProjectFile(CustomBaseModel):
         },
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     project_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属项目工作区 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="文件所属用户 ID")
     artifact_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="关联正式产物或上传附件 ID")

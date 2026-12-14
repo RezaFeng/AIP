@@ -16,6 +16,7 @@ from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.common import Visibility
 from app.core.enums.model import ModelCapability, ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
+from app.core.tenant import require_current_tenant_id
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
@@ -58,7 +59,7 @@ SYSTEM_DEFAULT_AGENT_PERSONA_PROMPT = (
     "仅在用户显式 @ 指定、任务强命中专职智能体职责或确有必要隔离上下文时再协作调度子代理。"
 )
 
-_SYSTEM_DEFAULT_ID_CACHE: dict[tuple[int, int], int] = {}
+_SYSTEM_DEFAULT_ID_CACHE: dict[tuple[int, int, int], int] = {}
 AgentDeletedListener = Callable[[AsyncSession, int], Awaitable[None]]
 _AGENT_DELETED_LISTENERS: dict[str, AgentDeletedListener] = {}
 
@@ -293,8 +294,10 @@ async def ensure_system_default_agent(
     *,
     owner_id: int | None = None,
     fallback_owner_id: int = 0,
+    tenant_id: int | None = None,
 ) -> AgentConfig | None:
-    """幂等读取或初始化指定用户专属的个人默认主控智能体（热路径走进程内 (bind, owner_id) 缓存 + PK 查询）。"""
+    """幂等读取或初始化指定用户在当前租户下专属的个人默认主控智能体（热路径走 (bind, tenant_id, owner_id) 缓存 + PK 查询）。"""
+    resolved_tenant_id = int(tenant_id) if tenant_id is not None else require_current_tenant_id()
     target_owner = int(owner_id) if owner_id is not None else int(fallback_owner_id)
     if target_owner <= 0:
         active_user_ids = list((await db.scalars(select(Admin.id).where(Admin.is_deleted == 0, Admin.status == 1).order_by(Admin.id.asc()))).all())
@@ -302,23 +305,30 @@ async def ensure_system_default_agent(
             return None
         first_agent: AgentConfig | None = None
         for uid in active_user_ids:
-            ensured = await ensure_system_default_agent(db, owner_id=int(uid))
+            ensured = await ensure_system_default_agent(db, owner_id=int(uid), tenant_id=resolved_tenant_id)
             if first_agent is None and ensured is not None:
                 first_agent = ensured
         return first_agent
 
     bind_key = id(db.bind) if db.bind is not None else id(db)
-    cache_key = (bind_key, target_owner)
+    cache_key = (bind_key, resolved_tenant_id, target_owner)
     cached_id = _SYSTEM_DEFAULT_ID_CACHE.get(cache_key)
     if cached_id is not None:
         cached = await db.get(AgentConfig, cached_id)
-        if cached is not None and cached.owner_id == target_owner and cached.is_system_default and cached.is_deleted == 0:
+        if (
+            cached is not None
+            and cached.tenant_id == resolved_tenant_id
+            and cached.owner_id == target_owner
+            and cached.is_system_default
+            and cached.is_deleted == 0
+        ):
             return cached
         _SYSTEM_DEFAULT_ID_CACHE.pop(cache_key, None)
 
     existing = await db.scalar(
         select(AgentConfig)
         .where(
+            AgentConfig.tenant_id == resolved_tenant_id,
             AgentConfig.owner_id == target_owner,
             AgentConfig.is_system_default.is_(True),
             AgentConfig.is_deleted == 0,
@@ -333,6 +343,7 @@ async def ensure_system_default_agent(
     try:
         async with db.begin_nested():
             agent = AgentConfig(
+                tenant_id=resolved_tenant_id,
                 owner_id=target_owner,
                 name=SYSTEM_DEFAULT_AGENT_NAME,
                 description=SYSTEM_DEFAULT_AGENT_DESCRIPTION,
@@ -370,6 +381,7 @@ async def ensure_system_default_agent(
         existing = await db.scalar(
             select(AgentConfig)
             .where(
+                AgentConfig.tenant_id == resolved_tenant_id,
                 AgentConfig.owner_id == target_owner,
                 AgentConfig.is_system_default.is_(True),
                 AgentConfig.is_deleted == 0,
@@ -383,11 +395,16 @@ async def ensure_system_default_agent(
         raise
 
 
-async def ensure_user_default_agent(db: AsyncSession, user_id: int) -> AgentConfig:
-    """读取或懒初始化指定用户专属的私有 Leader Agent。"""
+async def ensure_user_default_agent(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    tenant_id: int | None = None,
+) -> AgentConfig:
+    """读取或懒初始化指定用户在当前租户下专属的私有 Leader Agent。"""
     if user_id <= 0:
         raise ValueError("user_id 必须为正整数")
-    agent = await ensure_system_default_agent(db, owner_id=user_id)
+    agent = await ensure_system_default_agent(db, owner_id=user_id, tenant_id=tenant_id)
     assert agent is not None
     return agent
 

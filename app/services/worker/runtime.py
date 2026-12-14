@@ -13,6 +13,7 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.settings import AppSettings
+from app.core.tenant import unset_tenant_scope
 from app.models.run import AgentRun
 from app.services.runs.streaming.bus import WakeupChannel, WorkerWakeupSubscription
 from app.services.tools.registry import ToolResolver
@@ -214,74 +215,75 @@ class WorkerRuntime:
         channel: WakeupChannel,
         lease_manager: BatchLeaseManager,
     ) -> None:
-        concurrency = self._settings.worker.run_concurrency
-        lease_seconds = self._settings.worker.lease_seconds
-        redis_enabled = self._settings.run.redis_enabled
-        drain_wait_task = asyncio.create_task(self._drain_event.wait(), name="worker-drain-watch")
-        try:
-            while not self._drain_event.is_set():
-                slots = concurrency - len(self._running_runs)
-                if slots > 0:
-                    try:
-                        claimed_batch: list[ClaimedRun] = await self._run_queue.claim_batch(
-                            slots,
-                            include_approved=True,
-                            exclude_ids=self._running_runs.values(),
-                            lease_seconds=lease_seconds,
-                            redis_enabled=redis_enabled,
-                        )
-                        for claimed in claimed_batch:
-                            run_id = claimed.run.id
-                            task = asyncio.create_task(
-                                execute_claimed_run(
-                                    self._sessions,
-                                    claimed,
-                                    lease_manager=lease_manager,
-                                    resolve_tools=self._resolve_tools,
-                                    lease_seconds=lease_seconds,
-                                    settings=self._settings,
-                                ),
-                                name=f"worker-run-{run_id[:8]}",
+        with unset_tenant_scope():
+            concurrency = self._settings.worker.run_concurrency
+            lease_seconds = self._settings.worker.lease_seconds
+            redis_enabled = self._settings.run.redis_enabled
+            drain_wait_task = asyncio.create_task(self._drain_event.wait(), name="worker-drain-watch")
+            try:
+                while not self._drain_event.is_set():
+                    slots = concurrency - len(self._running_runs)
+                    if slots > 0:
+                        try:
+                            claimed_batch: list[ClaimedRun] = await self._run_queue.claim_batch(
+                                slots,
+                                include_approved=True,
+                                exclude_ids=self._running_runs.values(),
+                                lease_seconds=lease_seconds,
+                                redis_enabled=redis_enabled,
                             )
-                            self._running_runs[task] = run_id
-                    except Exception as exc:
-                        logger.error("运行队列扫描失败：{}", type(exc).__name__)
+                            for claimed in claimed_batch:
+                                run_id = claimed.run.id
+                                task = asyncio.create_task(
+                                    execute_claimed_run(
+                                        self._sessions,
+                                        claimed,
+                                        lease_manager=lease_manager,
+                                        resolve_tools=self._resolve_tools,
+                                        lease_seconds=lease_seconds,
+                                        settings=self._settings,
+                                    ),
+                                    name=f"worker-run-{run_id[:8]}",
+                                )
+                                self._running_runs[task] = run_id
+                        except Exception as exc:
+                            logger.error("运行队列扫描失败：{}", type(exc).__name__)
 
-                if self._drain_event.is_set():
-                    break
+                    if self._drain_event.is_set():
+                        break
 
-                wait_set: set[asyncio.Task] = set(self._running_runs) | {drain_wait_task}
-                wake_task: asyncio.Task | None = None
-                if len(self._running_runs) < concurrency:
-                    wake_task = asyncio.create_task(channel.wait(timeout=self._idle_seconds))
-                    wait_set.add(wake_task)
-                try:
-                    done, _ = await asyncio.wait(wait_set, timeout=self._idle_seconds, return_when=asyncio.FIRST_COMPLETED)
-                finally:
-                    if wake_task is not None and not wake_task.done():
-                        wake_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await wake_task
-                    elif wake_task is not None and not wake_task.cancelled():
-                        with suppress(Exception):
-                            wake_task.exception()
-
-                for task in done:
-                    if task is wake_task or task is drain_wait_task:
-                        continue
-                    run_id = self._running_runs.pop(task, "")
+                    wait_set: set[asyncio.Task] = set(self._running_runs) | {drain_wait_task}
+                    wake_task: asyncio.Task | None = None
+                    if len(self._running_runs) < concurrency:
+                        wake_task = asyncio.create_task(channel.wait(timeout=self._idle_seconds))
+                        wait_set.add(wake_task)
                     try:
-                        run = task.result()
-                    except (Exception, asyncio.CancelledError) as exc:
-                        logger.error("运行 {} 调度失败：{}", run_id, type(exc).__name__)
-                        run = None
-                    if run is not None:
-                        logger.info("运行 {} 结束，状态 {}", run.id, run.state)
-        finally:
-            if not drain_wait_task.done():
-                drain_wait_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await drain_wait_task
+                        done, _ = await asyncio.wait(wait_set, timeout=self._idle_seconds, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        if wake_task is not None and not wake_task.done():
+                            wake_task.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await wake_task
+                        elif wake_task is not None and not wake_task.cancelled():
+                            with suppress(Exception):
+                                wake_task.exception()
+
+                    for task in done:
+                        if task is wake_task or task is drain_wait_task:
+                            continue
+                        run_id = self._running_runs.pop(task, "")
+                        try:
+                            run = task.result()
+                        except (Exception, asyncio.CancelledError) as exc:
+                            logger.error("运行 {} 调度失败：{}", run_id, type(exc).__name__)
+                            run = None
+                        if run is not None:
+                            logger.info("运行 {} 结束，状态 {}", run.id, run.state)
+            finally:
+                if not drain_wait_task.done():
+                    drain_wait_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await drain_wait_task
 
     async def _drain_active_workloads(self, job_pools: list[BackgroundJobPool]) -> None:
         """两阶段优雅停机：Phase 1 并发宽限等待存量 Run 与后台作业自然完成，Phase 2 超时强制清理。"""
@@ -415,35 +417,36 @@ async def run_worker_once(
     worker_id: str = "worker-once",
 ) -> AgentRun | None:
     """单轮同步执行模式（--once）：执行标记为 run_in_once 的维护任务、一条待运行 Run 及已注册异步作业后立即退出。"""
-    lease_manager = BatchLeaseManager(
-        sessions,
-        lease_seconds=settings.worker.lease_seconds,
-        renew_seconds=settings.worker.lease_renew_seconds,
-        redis_enabled=settings.run.redis_enabled,
-    )
-    try:
-        for task in maintenance_tasks:
-            if task.run_in_once:
-                await task.handler()
-        lease_manager.start()
+    with unset_tenant_scope():
+        lease_manager = BatchLeaseManager(
+            sessions,
+            lease_seconds=settings.worker.lease_seconds,
+            renew_seconds=settings.worker.lease_renew_seconds,
+            redis_enabled=settings.run.redis_enabled,
+        )
         try:
-            run = await dispatch_next_run(
-                sessions,
-                lease_manager=lease_manager,
-                resolve_tools=resolve_tools,
-                lease_seconds=settings.worker.lease_seconds,
-                settings=settings,
-            )
+            for task in maintenance_tasks:
+                if task.run_in_once:
+                    await task.handler()
+            lease_manager.start()
+            try:
+                run = await dispatch_next_run(
+                    sessions,
+                    lease_manager=lease_manager,
+                    resolve_tools=resolve_tools,
+                    lease_seconds=settings.worker.lease_seconds,
+                    settings=settings,
+                )
+            finally:
+                await lease_manager.stop()
+            for spec in job_specs:
+                job = await spec.claim(worker_id)
+                if job is not None:
+                    await spec.execute(job, worker_id)
+            if run is not None:
+                logger.info("运行 {} 结束，状态 {}", run.id, run.state)
+            return run
         finally:
-            await lease_manager.stop()
-        for spec in job_specs:
-            job = await spec.claim(worker_id)
-            if job is not None:
-                await spec.execute(job, worker_id)
-        if run is not None:
-            logger.info("运行 {} 结束，状态 {}", run.id, run.state)
-        return run
-    finally:
-        for hook in on_shutdown:
-            with suppress(Exception):
-                await hook()
+            for hook in on_shutdown:
+                with suppress(Exception):
+                    await hook()

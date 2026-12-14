@@ -334,6 +334,7 @@ async def test_batch_lease_manager_renews_without_version_bump_and_cancels_realt
     from app.models.run import AgentRun
     from app.services.runs.lifecycle import claim_run, create_run, drain_run_notifications, request_cancel
     from app.services.runs.streaming.bus import WorkerWakeupSubscription
+    from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
     from app.services.worker.lease import BatchLeaseManager
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'batch-lease.db'}")
@@ -342,7 +343,10 @@ async def test_batch_lease_manager_renews_without_version_bump_and_cancels_realt
         await conn.run_sync(CustomBaseModel.metadata.create_all)
     try:
         async with sessions.begin() as db:
+            tenant, root_org = await ensure_default_tenant(db)
             db.add(Admin(id=1, username="u1", password="x", role=UserRole.USER, status=1, is_deleted=0))
+            await db.flush()
+            await enroll_tenant_member(db, tenant_id=tenant.id, user_id=1, primary_org_unit_id=root_org.id)
             r1 = await create_run(db, 1, input_text="run-1")
             r2 = await create_run(db, 1, input_text="run-2")
             c1 = await claim_run(db, r1.id, lease_seconds=30)

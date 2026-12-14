@@ -24,6 +24,8 @@ from app.core.enums.space import (
     SpaceMemberRole,
     SpaceSenderType,
 )
+from app.core.security import is_active_tenant_member
+from app.core.tenant import require_current_tenant_id
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
@@ -440,10 +442,14 @@ async def create_space(
 
     member_ids = [uid for uid in body.member_user_ids if uid != actor.id]
     if member_ids:
+        current_tid = require_current_tenant_id()
         existing_users = set((await db.scalars(select(Admin.id).where(Admin.id.in_(member_ids), Admin.is_deleted == 0, Admin.status == 1))).all())
         missing = [uid for uid in member_ids if uid not in existing_users]
         if missing:
             raise CustomException(status_code=404, custom_code=10002, detail=f"邀请的用户不存在或已停用：{missing}")
+        non_members = [uid for uid in member_ids if not await is_active_tenant_member(db, current_tid, uid)]
+        if non_members:
+            raise CustomException(status_code=404, custom_code=10002, detail=f"邀请的用户不属于当前租户或已停用：{non_members}")
 
     for spec in body.agents:
         await _validate_agent_for_space(db, actor.id, agent_id=spec.agent_id)
@@ -698,11 +704,15 @@ async def add_space_members(
     require_space_admin(actor_member)
     if space.archived:
         raise CustomException(status_code=409, custom_code=10005, detail="协作空间已归档，无法邀请新成员")
+    current_tid = require_current_tenant_id()
     users = list((await db.scalars(select(Admin).where(Admin.id.in_(body.user_ids), Admin.is_deleted == 0, Admin.status == 1))).all())
     found_ids = {u.id for u in users}
     missing = [uid for uid in body.user_ids if uid not in found_ids]
     if missing:
         raise CustomException(status_code=404, custom_code=10002, detail=f"用户不存在或已停用：{missing}")
+    non_members = [uid for uid in body.user_ids if not await is_active_tenant_member(db, current_tid, uid)]
+    if non_members:
+        raise CustomException(status_code=404, custom_code=10002, detail=f"用户不属于当前租户或已停用：{non_members}")
     existing = {
         m.user_id: m
         for m in (await db.scalars(select(CollabSpaceMember).where(CollabSpaceMember.space_id == space_id, CollabSpaceMember.user_id.in_(body.user_ids)))).all()

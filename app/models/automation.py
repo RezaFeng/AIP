@@ -29,6 +29,7 @@ class Automation(CustomBaseModel):
     __enable_auto_id__ = False
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="自动化规则 ID")
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="自动化所属用户 ID")
     space_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联的协作空间 ID；空值表示个人自动化规则")
     project_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联的单人项目工作区 ID；空值表示未绑定项目工作区")
@@ -101,6 +102,7 @@ class AutomationDispatch(CustomBaseModel):
     __enable_auto_id__ = False
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="触发记录 ID")
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     automation_id: Mapped[str] = mapped_column(String(36), nullable=False, comment="所属自动化规则 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="触发记录所属用户 ID")
     trigger_source: Mapped[str] = mapped_column(String(24), nullable=False, comment="触发来源：schedule / manual / webhook")

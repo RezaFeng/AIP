@@ -23,8 +23,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.config import get_config
 from app.core.enums.artifact import ArtifactState
 from app.core.enums.common import UserRole
+from app.core.enums.governance import BuiltinRoleCode
 from app.core.password import hash_password
 from app.core.settings import ArtifactStorageSettings
+from app.core.tenant import system_cross_tenant_scope
 from app.db.session import get_db_session
 from app.main import app
 from app.models.artifact import Artifact
@@ -33,6 +35,8 @@ from app.models.base import Base, shanghai_now
 from app.models.sandbox import SandboxLease
 import app.services.artifacts.blob as blob_module
 import app.services.artifacts.derived as derived_module
+from app.services.auth.rbac import ensure_builtin_roles
+from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
 from app.services.artifacts.blob import (
     SANDBOX_BLOB_NAMESPACE,
     clear_s3_client_cache,
@@ -122,8 +126,19 @@ def test_s3_client_pooling_and_streaming_range_etag_and_tamper_detection(tmp_pat
         try:
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                db.add(Admin(id=1, username="alice", password=hash_password("Pass123!"), role=UserRole.ADMIN, status=1, is_deleted=0))
+            with system_cross_tenant_scope("test_s3_pool_seed"):
+                async with sessions.begin() as db:
+                    tenant, root_org = await ensure_default_tenant(db)
+                    await ensure_builtin_roles(db)
+                    db.add(Admin(id=1, username="alice", password=hash_password("Pass123!"), role=UserRole.ADMIN, status=1, is_deleted=0))
+                    await db.flush()
+                    await enroll_tenant_member(
+                        db,
+                        tenant_id=tenant.id,
+                        user_id=1,
+                        primary_org_unit_id=root_org.id,
+                        role_codes=(BuiltinRoleCode.TENANT_ADMIN.value,),
+                    )
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 login = await client.post("/api/v2/auth/tokens", json={"identifier": "alice", "password": "Pass123!"})
                 assert login.status_code == 201, login.text

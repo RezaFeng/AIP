@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-from sqlalchemy import Boolean, Integer, JSON, String, UniqueConstraint
+from sqlalchemy import Boolean, Index, Integer, JSON, String, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import CustomBaseModel
@@ -9,12 +9,21 @@ from app.models.base import CustomBaseModel
 class Skill(CustomBaseModel):
     __table_name__ = "skill"
     __table_args__ = (
-        UniqueConstraint("owner_id", "name", name="uq_yp_skill_owner_name"),
+        Index(
+            "uq_yp_skill_tenant_owner_name",
+            "tenant_id",
+            "owner_id",
+            "name",
+            unique=True,
+            sqlite_where=text("is_deleted = 0"),
+            postgresql_where=text("is_deleted = 0"),
+        ),
         {
             "comment": "用户 Skill 表",
         },
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="创建用户 ID")
     name: Mapped[str] = mapped_column(String(64), nullable=False, comment="Skill 唯一名称")
     description: Mapped[str] = mapped_column(String(1024), nullable=False, comment="Skill 简介")
@@ -34,6 +43,7 @@ class SkillVersion(CustomBaseModel):
         },
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     skill_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="Skill ID")
     version: Mapped[int] = mapped_column(Integer, nullable=False, comment="不可变版本号")
     description: Mapped[str] = mapped_column(String(1024), nullable=False, default="", comment="该版本 SKILL.md 简介")
@@ -56,6 +66,7 @@ class AgentSkill(CustomBaseModel):
         },
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     agent_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="智能体 ID")
     skill_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="Skill ID")
     skill_version: Mapped[int] = mapped_column(Integer, nullable=False, comment="固定 Skill 版本号")
@@ -70,6 +81,7 @@ class RunSkill(CustomBaseModel):
         },
     )
 
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
     run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="运行 ID")
     skill_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="Skill ID")
     skill_version: Mapped[int] = mapped_column(Integer, nullable=False, comment="运行固定版本号")

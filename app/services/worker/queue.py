@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement
 
 from app.core.enums.run import InterruptState, RunState
+from app.core.tenant import system_cross_tenant_scope
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.services.runs.hooks import iter_run_dispatch_filters
@@ -86,6 +87,7 @@ class DatabaseRunQueue:
     ):
         statement = select(
             AgentRun.id,
+            AgentRun.tenant_id,
             AgentRun.state,
             AgentRun.create_time,
             AgentRun.parent_run_id,
@@ -113,7 +115,7 @@ class DatabaseRunQueue:
             bucket_ranks: dict[str, int] = {}
             ranked: list[tuple[int, object, str, object]] = []
             for row in group:
-                key = f"parent:{row.parent_run_id}" if row.parent_run_id is not None else f"owner:{row.owner_id}"
+                key = f"parent:{row.parent_run_id}" if row.parent_run_id is not None else f"t:{row.tenant_id}:owner:{row.owner_id}"
                 rank = bucket_ranks.get(key, 0)
                 if cap_per_parent is not None and row.state == RunState.QUEUED and rank >= cap_per_parent:
                     continue
@@ -146,36 +148,13 @@ class DatabaseRunQueue:
         )
         claimed: list[ClaimedRun] = []
         signals = PostCommitSignals()
-        async with self._sessions.begin() as db:
-            queued_rows = (
-                await db.execute(
-                    self._build_state_query(
-                        db,
-                        queued_predicate,
-                        limit=scan_limit,
-                        exclude_ids=exclude_ids,
-                        blocked_predicates=blocked_predicates,
-                        for_update=True,
-                    ),
-                )
-            ).all()
-            approved_rows = []
-            if include_approved:
-                approved = (
-                    select(RunInterrupt.id)
-                    .where(
-                        RunInterrupt.run_id == AgentRun.id,
-                        RunInterrupt.checkpoint_id == AgentRun.checkpoint_id,
-                        RunInterrupt.state == InterruptState.RESOLVED,
-                    )
-                    .exists()
-                )
-                approved_predicate = and_(AgentRun.state == RunState.INTERRUPTED, approved)
-                approved_rows = (
+        with system_cross_tenant_scope("worker_claim_batch"):
+            async with self._sessions.begin() as db:
+                queued_rows = (
                     await db.execute(
                         self._build_state_query(
                             db,
-                            approved_predicate,
+                            queued_predicate,
                             limit=scan_limit,
                             exclude_ids=exclude_ids,
                             blocked_predicates=blocked_predicates,
@@ -183,29 +162,53 @@ class DatabaseRunQueue:
                         ),
                     )
                 ).all()
-            candidates = self._fair_select_candidates([*queued_rows, *approved_rows], limit)
-            parent_ids = [row.parent_run_id for row in candidates if row.parent_run_id is not None]
-            if parent_ids:
-                await self._acquire_pg_subagent_locks(db, parent_ids)
-            for row in candidates:
-                is_resume = row.state == RunState.INTERRUPTED
-                try:
-                    async with db.begin_nested():
-                        run = await (resume_interrupted_run if is_resume else claim_run)(
-                            db,
-                            row.id,
-                            lease_seconds=lease_seconds,
+                approved_rows = []
+                if include_approved:
+                    approved = (
+                        select(RunInterrupt.id)
+                        .where(
+                            RunInterrupt.run_id == AgentRun.id,
+                            RunInterrupt.checkpoint_id == AgentRun.checkpoint_id,
+                            RunInterrupt.state == InterruptState.RESOLVED,
                         )
-                    claimed.append(ClaimedRun(run=run, resumed=is_resume))
-                except (RunConflictError, IntegrityError):
-                    continue
-            signals = pop_post_commit_signals(db)
-        if signals:
-            await flush_post_commit_signals(
-                self._sessions,
-                signals,
-                redis_enabled=redis_enabled,
-            )
+                        .exists()
+                    )
+                    approved_predicate = and_(AgentRun.state == RunState.INTERRUPTED, approved)
+                    approved_rows = (
+                        await db.execute(
+                            self._build_state_query(
+                                db,
+                                approved_predicate,
+                                limit=scan_limit,
+                                exclude_ids=exclude_ids,
+                                blocked_predicates=blocked_predicates,
+                                for_update=True,
+                            ),
+                        )
+                    ).all()
+                candidates = self._fair_select_candidates([*queued_rows, *approved_rows], limit)
+                parent_ids = [row.parent_run_id for row in candidates if row.parent_run_id is not None]
+                if parent_ids:
+                    await self._acquire_pg_subagent_locks(db, parent_ids)
+                for row in candidates:
+                    is_resume = row.state == RunState.INTERRUPTED
+                    try:
+                        async with db.begin_nested():
+                            run = await (resume_interrupted_run if is_resume else claim_run)(
+                                db,
+                                row.id,
+                                lease_seconds=lease_seconds,
+                            )
+                        claimed.append(ClaimedRun(run=run, resumed=is_resume))
+                    except (RunConflictError, IntegrityError):
+                        continue
+                signals = pop_post_commit_signals(db)
+            if signals:
+                await flush_post_commit_signals(
+                    self._sessions,
+                    signals,
+                    redis_enabled=redis_enabled,
+                )
         return claimed
 
 

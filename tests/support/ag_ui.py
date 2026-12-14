@@ -15,12 +15,16 @@ from jsonschema import Draft202012Validator
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.common import UserRole
+from app.core.enums.governance import BuiltinRoleCode
+from app.core.tenant import system_cross_tenant_scope
 from app.db.session import get_db_session
 from app.main import app
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.session import AgentSession
+from app.services.auth.rbac import ensure_builtin_roles
+from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
 from app.services.runs.lifecycle import get_owned_run
 from app.services.runs.streaming.ag_ui import EVENT_ADAPTER, load_ag_ui_frames
 from tests.support.paths import FIXTURES_DIR
@@ -49,37 +53,49 @@ async def environment(tmp_path: Path):
     """使用独立数据库与真实登录，避免触碰本地业务数据或真实供应商。"""
     engine = create_test_sqlite_engine(tmp_path / "ag-ui.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with sessions.begin() as db:
-        db.add(Admin(id=1, username="ag-ui-user", password=cached_password_hash("StrongPassword123"), role="user", status=1, is_deleted=0))
-        db.add(Admin(id=2, username="ag-ui-other", password=cached_password_hash("StrongPassword123"), role="user", status=1, is_deleted=0))
-        db.add(
-            ProviderConnection(
-                id=1,
-                name="ag-ui",
-                name_key="ag-ui",
-                kind="openai_chat",
-                base_url="http://localhost:8000/v1",
-                creator_id=1,
-                status=1,
-                is_deleted=0,
-            ),
-        )
-        db.add(
-            ModelCatalog(
-                id=1,
-                provider_id=1,
-                external_id="test",
-                display_name="测试模型",
-                verified_capabilities=["text", "tools"],
-                probe_status="verified",
-                context_window=32768,
-                creator_id=1,
-                status=1,
-                is_deleted=0,
+    with system_cross_tenant_scope("ag_ui_env_seed"):
+        async with sessions.begin() as db:
+            tenant, root_org = await ensure_default_tenant(db)
+            await ensure_builtin_roles(db)
+            db.add(Admin(id=1, username="ag-ui-user", password=cached_password_hash("StrongPassword123"), role="user", status=1, is_deleted=0))
+            db.add(Admin(id=2, username="ag-ui-other", password=cached_password_hash("StrongPassword123"), role="user", status=1, is_deleted=0))
+            await db.flush()
+            for uid in (1, 2):
+                await enroll_tenant_member(
+                    db,
+                    tenant_id=tenant.id,
+                    user_id=uid,
+                    primary_org_unit_id=root_org.id,
+                    role_codes=(BuiltinRoleCode.BUILDER.value, BuiltinRoleCode.MEMBER.value),
+                )
+            db.add(
+                ProviderConnection(
+                    id=1,
+                    name="ag-ui",
+                    name_key="ag-ui",
+                    kind="openai_chat",
+                    base_url="http://localhost:8000/v1",
+                    creator_id=1,
+                    status=1,
+                    is_deleted=0,
+                ),
             )
-        )
-        db.add(AgentConfig(id=1, owner_id=1, name="协议助手", default_model_id=1, system_prompt=""))
-        db.add(AgentSession(id="session", owner_id=1, agent_id=1, thread_id="checkpoint-thread", title="协议会话"))
+            db.add(
+                ModelCatalog(
+                    id=1,
+                    provider_id=1,
+                    external_id="test",
+                    display_name="测试模型",
+                    verified_capabilities=["text", "tools"],
+                    probe_status="verified",
+                    context_window=32768,
+                    creator_id=1,
+                    status=1,
+                    is_deleted=0,
+                )
+            )
+            db.add(AgentConfig(id=1, owner_id=1, name="协议助手", default_model_id=1, system_prompt=""))
+            db.add(AgentSession(id="session", owner_id=1, agent_id=1, thread_id="checkpoint-thread", title="协议会话"))
 
     async def database():
         """将应用的数据库依赖替换为本测试独立会话。"""

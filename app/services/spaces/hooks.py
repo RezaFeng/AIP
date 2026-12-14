@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from datetime import datetime
 from typing import Any
 from uuid import uuid4
@@ -34,8 +35,9 @@ from app.services.artifacts.access import (
     safe_input_filename,
 )
 from app.services.artifacts.store import list_ready_deliverables_by_runs
+from app.services.auth.hooks import register_member_lifecycle_listener
 from app.services.automations.dispatcher import register_space_automation_launcher, register_space_automation_observer
-from app.services.automations.service import register_space_automation_context_provider
+from app.services.automations.service import pause_space_automations_by_agents, register_space_automation_context_provider
 from app.services.automations.tool_source import register_space_automation_tool_bridge
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
 from app.services.runs.hooks import (
@@ -52,7 +54,14 @@ from app.services.runs.hooks import (
     register_run_execution_policy,
     register_run_state_listener,
 )
-from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, queue_worker_wakeup
+from app.services.runs.lifecycle import (
+    TERMINAL_STATES,
+    RunConflictError,
+    RunNotFoundError,
+    queue_run_notification,
+    queue_worker_wakeup,
+    request_cancel_by_system,
+)
 from app.services.sessions.delegation import SpaceDelegationTarget, register_space_delegation_provider
 from app.services.skills.bindings import list_authorized_agent_skill_summaries
 from app.services.spaces.automations import (
@@ -699,10 +708,125 @@ async def _space_member_ids_lookup(db: AsyncSession, actor_id: int) -> list[str]
     ]
 
 
+async def _on_tenant_member_deactivated(db: AsyncSession, tenant_id: int, user_id: int) -> None:
+    """租户成员停用/移除时：取消其在途运行、移出所有租户内协作空间、停用其委派智能体并自动交接群主或归档空空间。"""
+    active_run_ids = list(
+        (
+            await db.scalars(
+                select(AgentRun.id).where(
+                    AgentRun.tenant_id == tenant_id,
+                    AgentRun.state.not_in(TERMINAL_STATES),
+                    or_(
+                        AgentRun.owner_id == user_id,
+                        AgentRun.triggered_by_user_id == user_id,
+                        AgentRun.credential_actor_id == user_id,
+                    ),
+                )
+            )
+        ).all()
+    )
+    for run_id in active_run_ids:
+        with suppress(RunNotFoundError, RunConflictError):
+            cancelled = await request_cancel_by_system(db, run_id)
+            queue_run_notification(db, cancelled.id, terminal=(cancelled.state in TERMINAL_STATES))
+
+    memberships = list(
+        (
+            await db.scalars(
+                select(CollabSpaceMember).where(
+                    CollabSpaceMember.tenant_id == tenant_id,
+                    CollabSpaceMember.user_id == user_id,
+                    CollabSpaceMember.removed_at.is_(None),
+                    CollabSpaceMember.is_deleted == 0,
+                )
+            )
+        ).all()
+    )
+    if not memberships:
+        return
+
+    now = shanghai_now(naive=True)
+    for membership in memberships:
+        space_id = membership.space_id
+        was_owner = membership.role == SpaceMemberRole.OWNER.value
+        membership.removed_at = now
+
+        delegated_agents = list(
+            (
+                await db.scalars(
+                    select(CollabSpaceAgent).where(
+                        CollabSpaceAgent.tenant_id == tenant_id,
+                        CollabSpaceAgent.space_id == space_id,
+                        CollabSpaceAgent.delegated_by_user_id == user_id,
+                        CollabSpaceAgent.removed_at.is_(None),
+                        CollabSpaceAgent.is_deleted == 0,
+                    )
+                )
+            ).all()
+        )
+        affected_agent_ids = [item.agent_id for item in delegated_agents]
+        for item in delegated_agents:
+            item.enabled = False
+        if affected_agent_ids:
+            await pause_space_automations_by_agents(db, space_id, affected_agent_ids)
+
+        if was_owner:
+            # 先落盘 removed_at 以满足单活群主部分唯一索引，再顺位交接给最早的活跃管理员或成员，无人则归档空间
+            await db.flush()
+            space = await db.scalar(
+                select(CollabSpace).where(
+                    CollabSpace.tenant_id == tenant_id,
+                    CollabSpace.id == space_id,
+                    CollabSpace.is_deleted == 0,
+                )
+            )
+            replacement = await db.scalar(
+                select(CollabSpaceMember)
+                .where(
+                    CollabSpaceMember.tenant_id == tenant_id,
+                    CollabSpaceMember.space_id == space_id,
+                    CollabSpaceMember.user_id != user_id,
+                    CollabSpaceMember.role == SpaceMemberRole.ADMIN.value,
+                    CollabSpaceMember.removed_at.is_(None),
+                    CollabSpaceMember.is_deleted == 0,
+                )
+                .order_by(CollabSpaceMember.joined_at.asc(), CollabSpaceMember.id.asc())
+                .limit(1)
+            )
+            if replacement is None:
+                replacement = await db.scalar(
+                    select(CollabSpaceMember)
+                    .where(
+                        CollabSpaceMember.tenant_id == tenant_id,
+                        CollabSpaceMember.space_id == space_id,
+                        CollabSpaceMember.user_id != user_id,
+                        CollabSpaceMember.removed_at.is_(None),
+                        CollabSpaceMember.is_deleted == 0,
+                    )
+                    .order_by(CollabSpaceMember.joined_at.asc(), CollabSpaceMember.id.asc())
+                    .limit(1)
+                )
+            if replacement is not None:
+                replacement.role = SpaceMemberRole.OWNER.value
+                if space is not None:
+                    space.owner_id = replacement.user_id
+            elif space is not None:
+                space.archived = True
+
+        queue_space_event(
+            db,
+            space_id,
+            "member.updated",
+            payload={"action": "member_deactivated", "user_id": user_id, "affected_agent_ids": affected_agent_ids},
+            redis_enabled=_space_redis_enabled,
+        )
+
+
 def register_space_plugins(*, redis_enabled: bool = False) -> None:
     """幂等注册协作空间域全部解耦扩展钩子（API 与 Worker 对称调用）。"""
     global _space_redis_enabled
     _space_redis_enabled = bool(redis_enabled)
+    register_member_lifecycle_listener(SPACE_PLUGIN_NAME, _on_tenant_member_deactivated)
     register_run_access_policy(SPACE_PLUGIN_NAME, _space_run_access_policy)
     register_run_execution_policy(SPACE_PLUGIN_NAME, _space_run_execution_policy)
     register_run_claim_guard(SPACE_PLUGIN_NAME, _space_run_claim_guard)

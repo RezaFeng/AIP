@@ -13,6 +13,7 @@ logger.add(sys.stderr, level="WARNING")
 
 from app.core.config import get_config  # noqa: E402
 from app.core.settings import ArtifactStorageSettings  # noqa: E402
+from app.core.tenant import tenant_scope  # noqa: E402
 import app.services.artifacts.blob as _blob_module  # noqa: E402
 import app.services.artifacts.derived as _derived_module  # noqa: E402
 from app.services.artifacts.store import register_artifact_plugins  # noqa: E402
@@ -25,6 +26,13 @@ from app.services.skills.tool_source import register_skill_tool_sources  # noqa:
 from app.services.tools.approval import register_tool_approval_interrupt_handler  # noqa: E402
 from app.services.tools.assembly import register_builtin_tool_sources  # noqa: E402
 from tests.support.s3 import InMemoryS3Client  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _default_test_tenant_scope() -> Iterator[None]:
+    """默认在租户 1 作用域下运行单元测试；HTTP 请求由 MyMiddleware 强制重置为 UNSET。"""
+    with tenant_scope(1):
+        yield
 
 
 @pytest.fixture(autouse=True)

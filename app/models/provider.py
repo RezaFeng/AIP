@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, Integer, JSON, String, Text, UniqueConstraint, text
+from sqlalchemy import Boolean, Index, Integer, JSON, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.model import ModelKind, ModelProbeStatus, ProviderAuthType
@@ -11,13 +11,29 @@ from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
 
 class ProviderConnection(CustomBaseModel):
     __table_name__ = "provider_connection"
+    __tenant_scope__ = "dual"
     __table_args__ = (
-        UniqueConstraint("name_key", name="uq_yp_provider_connection_name_key"),
+        Index(
+            "uq_yp_provider_connection_tenant_name_key",
+            "tenant_id",
+            "name_key",
+            unique=True,
+            sqlite_where=text("tenant_id IS NOT NULL AND is_deleted = 0"),
+            postgresql_where=text("tenant_id IS NOT NULL AND is_deleted = 0"),
+        ),
+        Index(
+            "uq_yp_provider_connection_platform_name_key",
+            "name_key",
+            unique=True,
+            sqlite_where=text("tenant_id IS NULL AND is_deleted = 0"),
+            postgresql_where=text("tenant_id IS NULL AND is_deleted = 0"),
+        ),
         {
             "comment": "模型推理通道与供应商连接表",
         },
     )
 
+    tenant_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="所属租户 ID；空值表示平台级统发共享通道")
     name: Mapped[str] = mapped_column(String(128), nullable=False, comment="连接名称")
     name_key: Mapped[str] = mapped_column(String(128), nullable=False, comment="小写连接名称唯一键")
     kind: Mapped[str] = mapped_column(String(32), nullable=False, comment="协议类型：openai_chat、openai_responses")
@@ -68,6 +84,7 @@ class ProviderConnection(CustomBaseModel):
 
 class ModelCatalog(CustomBaseModel):
     __table_name__ = "model_catalog"
+    __tenant_scope__ = "dual"
     __table_args__ = (
         UniqueConstraint("provider_id", "external_id", name="uq_yp_model_catalog_provider_external"),
         {
@@ -75,6 +92,7 @@ class ModelCatalog(CustomBaseModel):
         },
     )
 
+    tenant_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="所属租户 ID；空值表示平台级统发共享模型")
     provider_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="所属供应商连接 ID")
     external_id: Mapped[str] = mapped_column(String(255), nullable=False, comment="上游模型 ID")
     display_name: Mapped[str] = mapped_column(String(128), nullable=False, comment="模型显示名称")
@@ -119,6 +137,7 @@ class ModelCatalog(CustomBaseModel):
 
 class ModelDefaultSlotBinding(CustomBaseModel):
     __table_name__ = "model_default_slot"
+    __tenant_scope__ = "explicit"
     __table_args__ = (
         {
             "comment": "平台按业务角色划分的默认模型槽位映射表",
@@ -128,6 +147,7 @@ class ModelDefaultSlotBinding(CustomBaseModel):
     __enable_auto_id__ = False
     __enable_audit_columns__ = False
 
+    tenant_id: Mapped[int] = mapped_column(Integer, primary_key=True, default=0, server_default="0", comment="所属租户 ID；0 表示平台全局默认槽位")
     slot: Mapped[str] = mapped_column(String(32), primary_key=True, comment="平台默认角色槽位键")
     model_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="绑定的逻辑模型 ID")
     updated_by: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="最后修改的管理员 ID")
