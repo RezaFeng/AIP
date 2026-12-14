@@ -1,11 +1,12 @@
 import { Highlight, HighlightItem } from '@animate-ui/react/primitives/effects/highlight';
-import { Archive, ArrowLeft, Users } from 'lucide-react';
+import { Archive, ArrowLeft, Plus } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
 import { spaceApi, type Space } from '@/api/spaces';
 import { confirmDialog, promptDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
+import { GroupAvatar } from '@/components/EntityAvatar';
 import { SearchInput } from '@/components/SearchInput';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { Badge } from '@/components/ui/badge';
@@ -18,6 +19,7 @@ import {
   ContextMenuTrigger,
 } from '@/components/ui/context-menu';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { matchesKeyword } from '@/utils/search';
@@ -83,17 +85,31 @@ export function SpaceList() {
 
   return (
     <aside className="flex h-full flex-col gap-3 border-r border-border bg-[var(--nw-surface-muted)] p-3">
-      <Button
-        type="button"
-        variant="outline"
-        onClick={() => setCreateOpen(true)}
-        className="w-full justify-center gap-2 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/50 text-[var(--nw-type-accent)] hover:bg-[var(--nw-primary-subtle)] hover:text-[var(--nw-type-accent)]"
-      >
-        <Users className="size-4" />
-        新建协作群
-      </Button>
-
-      <SearchInput value={keyword} onChange={setKeyword} placeholder="搜索协作群" />
+      <div className="flex items-center gap-2">
+        <SearchInput
+          value={keyword}
+          onChange={setKeyword}
+          placeholder="搜索协作群"
+          className="flex-1"
+        />
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                onClick={() => setCreateOpen(true)}
+                aria-label="新建协作群"
+                className="shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)] hover:bg-[var(--nw-primary-subtle)]/80 hover:text-[var(--nw-type-accent)]"
+              />
+            }
+          >
+            <Plus className="size-4" />
+          </TooltipTrigger>
+          <TooltipContent side="bottom">新建协作群</TooltipContent>
+        </Tooltip>
+      </div>
 
       {archived ? (
         <Button
@@ -169,60 +185,68 @@ export function SpaceList() {
                         <button
                           type="button"
                           onClick={() => void navigate(`/chat/spaces/${space.id}`)}
-                          className="flex min-w-0 flex-1 cursor-pointer flex-col gap-1 rounded-lg px-2.5 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         >
-                          <div className="flex w-full items-center justify-between gap-2">
-                            <span
-                              className={cn(
-                                'min-w-0 flex-1 truncate text-sm leading-5',
-                                active
-                                  ? 'font-semibold text-[var(--nw-type-accent)]'
-                                  : 'font-medium text-foreground',
-                              )}
-                            >
-                              {space.title}
-                            </span>
-                            {space.last_message_at && (
-                              <span
-                                data-space-time={space.id}
-                                className="shrink-0 text-[11px] leading-5 text-[var(--nw-text-tertiary)] tabular-nums"
-                              >
-                                {formatTime(space.last_message_at)}
-                              </span>
-                            )}
-                          </div>
-
-                          {showSecondRow && (
+                          <GroupAvatar
+                            title={space.title}
+                            memberCount={space.member_count}
+                            agentCount={space.agent_count}
+                            size="md"
+                          />
+                          <div className="flex min-w-0 flex-1 flex-col gap-1">
                             <div className="flex w-full items-center justify-between gap-2">
-                              <div className="flex min-w-0 flex-1 items-center gap-1">
-                                {showMention && (
-                                  <Badge
-                                    variant="outline"
-                                    data-space-mention={space.id}
-                                    className="h-4 shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-medium text-[var(--nw-type-accent)]"
-                                  >
-                                    @我
-                                  </Badge>
+                              <span
+                                className={cn(
+                                  'min-w-0 flex-1 truncate text-sm leading-5',
+                                  active
+                                    ? 'font-semibold text-[var(--nw-type-accent)]'
+                                    : 'font-medium text-foreground',
                                 )}
+                              >
+                                {space.title}
+                              </span>
+                              {space.last_message_at && (
                                 <span
-                                  data-space-preview={space.id}
-                                  className="min-w-0 flex-1 truncate text-xs leading-4.5 text-muted-foreground"
+                                  data-space-time={space.id}
+                                  className="shrink-0 text-[11px] leading-5 text-[var(--nw-text-tertiary)] tabular-nums"
                                 >
-                                  {space.last_message_preview || '\u00A0'}
-                                </span>
-                              </div>
-                              {showUnread && (
-                                <span
-                                  data-space-unread={space.id}
-                                  className="inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-[var(--nw-error)] px-1.5 text-[11px] leading-none font-semibold text-primary-foreground tabular-nums"
-                                >
-                                  {space.unread_count >= 100 ? '99+' : space.unread_count}
+                                  {formatTime(space.last_message_at)}
                                 </span>
                               )}
                             </div>
-                          )}
 
-                          <SpaceStatusTags space={space} />
+                            {showSecondRow && (
+                              <div className="flex w-full items-center justify-between gap-2">
+                                <div className="flex min-w-0 flex-1 items-center gap-1">
+                                  {showMention && (
+                                    <Badge
+                                      variant="outline"
+                                      data-space-mention={space.id}
+                                      className="h-4 shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-medium text-[var(--nw-type-accent)]"
+                                    >
+                                      @我
+                                    </Badge>
+                                  )}
+                                  <span
+                                    data-space-preview={space.id}
+                                    className="min-w-0 flex-1 truncate text-xs leading-4.5 text-muted-foreground"
+                                  >
+                                    {space.last_message_preview || '\u00A0'}
+                                  </span>
+                                </div>
+                                {showUnread && (
+                                  <span
+                                    data-space-unread={space.id}
+                                    className="inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-[var(--nw-error)] px-1.5 text-[11px] leading-none font-semibold text-primary-foreground tabular-nums"
+                                  >
+                                    {space.unread_count >= 100 ? '99+' : space.unread_count}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+
+                            <SpaceStatusTags space={space} />
+                          </div>
                         </button>
                       </ContextMenuTrigger>
                     </HighlightItem>

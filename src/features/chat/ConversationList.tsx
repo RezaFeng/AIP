@@ -37,6 +37,7 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { matchesKeyword } from '@/utils/search';
@@ -180,17 +181,31 @@ function PersonalConversationList() {
 
   return (
     <aside className="flex h-full flex-col gap-3 border-r border-border bg-[var(--nw-surface-muted)] p-3">
-      <Button
-        type="button"
-        variant="outline"
-        onClick={() => navigate('/chat')}
-        className="w-full justify-center gap-2 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/50 text-[var(--nw-type-accent)] hover:bg-[var(--nw-primary-subtle)] hover:text-[var(--nw-type-accent)]"
-      >
-        <SquarePen className="size-4" />
-        新建对话
-      </Button>
-
-      <SearchInput value={keyword} onChange={setKeyword} placeholder="搜索对话" />
+      <div className="flex items-center gap-2">
+        <SearchInput
+          value={keyword}
+          onChange={setKeyword}
+          placeholder="搜索对话"
+          className="flex-1"
+        />
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                onClick={() => navigate('/chat')}
+                aria-label="新建对话"
+                className="shrink-0 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)] hover:bg-[var(--nw-primary-subtle)]/80 hover:text-[var(--nw-type-accent)]"
+              />
+            }
+          >
+            <SquarePen className="size-4" />
+          </TooltipTrigger>
+          <TooltipContent side="bottom">新建对话</TooltipContent>
+        </Tooltip>
+      </div>
 
       {archived ? (
         <Button
@@ -245,7 +260,7 @@ function PersonalConversationList() {
               click={false}
               controlledItems
               exitDelay={0}
-              className="rounded-md bg-accent"
+              className="rounded-lg bg-accent"
             >
               <div className="flex flex-col gap-3">
                 {groups.map((group) => (

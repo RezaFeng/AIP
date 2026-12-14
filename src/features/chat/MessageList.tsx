@@ -46,7 +46,7 @@ import type {
   QueuedPartData,
 } from './yPointRuntime';
 
-/** 南枢用户提问气泡：携带轮次定位标记、附件芯片与复制/编辑重发操作栏。 */
+/** 元贝用户提问气泡：携带轮次定位标记、附件芯片与复制/编辑重发操作栏。 */
 export const YPointUserMessage = memo(function YPointUserMessage() {
   const turn = useAuiState((s) => s.message.metadata.custom?.turn as Turn | undefined);
   const index = useAuiState((s) => s.message.index);
@@ -151,7 +151,7 @@ export const YPointUserMessage = memo(function YPointUserMessage() {
   );
 });
 
-/** 南枢助手回答消息：呈现 AI员工身份、运行过程折叠卡、流式 Markdown、产物及操作栏。 */
+/** 元贝助手回答消息：呈现 AI员工身份、运行过程折叠卡、流式 Markdown、产物及操作栏。 */
 export const YPointAssistantMessage = memo(function YPointAssistantMessage() {
   const reply = useAuiState((s) => s.message.metadata.custom?.reply as Reply | undefined);
   const turn = useAuiState((s) => s.message.metadata.custom?.turn as Turn | undefined);

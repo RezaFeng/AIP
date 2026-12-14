@@ -658,7 +658,7 @@ export function ComposerMentionInput({
         <ComposerPrimitive.Input
           ref={textareaRef}
           placeholder={placeholder ?? '输入消息...'}
-          className="aui-composer-input relative z-10 max-h-[220px] min-h-[60px] w-full resize-none bg-transparent text-sm leading-6 text-transparent caret-primary outline-none selection:bg-primary/20 placeholder:text-muted-foreground @sm/composer:min-h-[72px]"
+          className="aui-composer-input relative z-10 max-h-[220px] min-h-[68px] w-full resize-none bg-transparent text-sm leading-6 text-transparent caret-primary outline-none selection:bg-primary/20 placeholder:text-muted-foreground @sm/composer:min-h-[84px]"
           rows={3}
           maxRows={9}
           autoFocus={autoFocus}
