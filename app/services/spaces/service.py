@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from uuid import uuid4
@@ -138,6 +139,111 @@ async def get_runnable_space_specialist(
     """按 space_id 与 agent_id 查询单个可运行专职智能体，不存在或不可运行返回 None。"""
     rows = await load_runnable_space_specialists(db, space_id, agent_ids=(agent_id,))
     return rows[0] if rows else None
+
+
+@dataclass(frozen=True, slots=True)
+class SpaceSpecialistUnavailable:
+    """协作空间专职智能体不可运行的结构化诊断结果（唯一真相源）。"""
+
+    status_code: int
+    error_code: str
+    detail: str
+    custom_code: int = 10005
+
+
+async def diagnose_space_specialist_unavailability(
+    db: AsyncSession,
+    space_id: str,
+    agent_id: int,
+    *,
+    not_found_status: int = 409,
+) -> SpaceSpecialistUnavailable:
+    """按统一顺序诊断协作空间专职智能体不可运行的具体原因。"""
+    not_found_custom = 10002 if not_found_status == 404 else 10005
+    ag = await db.get(AgentConfig, agent_id)
+    if ag is None or ag.is_deleted != 0 or not ag.enabled:
+        return SpaceSpecialistUnavailable(
+            status_code=not_found_status,
+            error_code="AGENT_DISABLED",
+            detail="目标智能体已被停用或删除",
+            custom_code=not_found_custom,
+        )
+    if ag.is_system_default:
+        return SpaceSpecialistUnavailable(
+            status_code=409,
+            error_code="SPACE_AUTOMATION_LEADER_FORBIDDEN",
+            detail="协作空间不支持绑定个人默认 Leader Agent，请使用内置「群助手」或指定已入驻专职智能体",
+            custom_code=10005,
+        )
+    sa = await db.scalar(
+        select(CollabSpaceAgent).where(
+            CollabSpaceAgent.space_id == space_id,
+            CollabSpaceAgent.agent_id == agent_id,
+            CollabSpaceAgent.removed_at.is_(None),
+            CollabSpaceAgent.is_deleted == 0,
+        )
+    )
+    if sa is None or not sa.enabled:
+        return SpaceSpecialistUnavailable(
+            status_code=not_found_status,
+            error_code="SPACE_AGENT_UNAVAILABLE",
+            detail=f"智能体 #{agent_id} 未入驻或已在当前空间停用",
+            custom_code=not_found_custom,
+        )
+    delegator_member = await db.scalar(
+        select(CollabSpaceMember.id).where(
+            CollabSpaceMember.space_id == space_id,
+            CollabSpaceMember.user_id == sa.delegated_by_user_id,
+            CollabSpaceMember.removed_at.is_(None),
+            CollabSpaceMember.is_deleted == 0,
+        )
+    )
+    if delegator_member is None:
+        return SpaceSpecialistUnavailable(
+            status_code=409,
+            error_code="SPACE_CREDENTIAL_DELEGATOR_MISSING",
+            detail=f"智能体「{ag.name}」的凭据委托人已离开空间，请重新授权",
+            custom_code=10005,
+        )
+    delegator = await db.get(Admin, sa.delegated_by_user_id)
+    if delegator is None or delegator.is_deleted != 0 or delegator.status != 1:
+        return SpaceSpecialistUnavailable(
+            status_code=409,
+            error_code="SPACE_CREDENTIAL_DELEGATOR_DISABLED",
+            detail=f"智能体「{ag.name}」的凭据委托人账号已停用，请重新授权",
+            custom_code=10005,
+        )
+    return SpaceSpecialistUnavailable(
+        status_code=409,
+        error_code="SPACE_AGENT_UNAVAILABLE",
+        detail="目标智能体当前不可在协作空间执行",
+        custom_code=10005,
+    )
+
+
+async def require_runnable_space_specialist(
+    db: AsyncSession,
+    space_id: str,
+    agent_id: int,
+    *,
+    not_found_status: int = 409,
+) -> tuple[CollabSpaceAgent, AgentConfig]:
+    """校验并返回协作空间可运行的入驻专职智能体，不可运行时抛出带统一错误码的 CustomException。"""
+    runnable = await get_runnable_space_specialist(db, space_id, agent_id)
+    if runnable is not None:
+        return runnable
+    issue = await diagnose_space_specialist_unavailability(
+        db,
+        space_id,
+        agent_id,
+        not_found_status=not_found_status,
+    )
+    raise CustomException(
+        status_code=issue.status_code,
+        custom_code=issue.custom_code,
+        error_code=issue.error_code,
+        detail=issue.detail,
+    )
 
 
 async def get_active_space_and_member(

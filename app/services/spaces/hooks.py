@@ -70,6 +70,7 @@ from app.services.spaces.router import build_peer_in_flight_blackboard_lines
 from app.services.spaces.service import (
     SPACE_ASSISTANT_NAME,
     allocate_space_seq,
+    diagnose_space_specialist_unavailability,
     get_runnable_space_specialist,
     load_runnable_space_specialists,
     update_space_last_message_metadata,
@@ -111,33 +112,7 @@ async def _validate_space_run_active(db: AsyncSession, run: AgentRun) -> str | N
             return "发起该任务的成员已离开协作空间"
     if run.agent_id is not None:
         if await get_runnable_space_specialist(db, run.space_id, run.agent_id) is None:
-            agent = await db.get(AgentConfig, run.agent_id)
-            if agent is None or agent.is_deleted != 0 or not agent.enabled or agent.is_system_default:
-                return "目标智能体已停用、删除或不可在协作空间执行"
-            sa = await db.scalar(
-                select(CollabSpaceAgent).where(
-                    CollabSpaceAgent.space_id == run.space_id,
-                    CollabSpaceAgent.agent_id == run.agent_id,
-                    CollabSpaceAgent.removed_at.is_(None),
-                    CollabSpaceAgent.is_deleted == 0,
-                )
-            )
-            if sa is None or not sa.enabled:
-                return "目标智能体已在协作空间中停用或移出"
-            delegator_member = await db.scalar(
-                select(CollabSpaceMember.id).where(
-                    CollabSpaceMember.space_id == run.space_id,
-                    CollabSpaceMember.user_id == sa.delegated_by_user_id,
-                    CollabSpaceMember.removed_at.is_(None),
-                    CollabSpaceMember.is_deleted == 0,
-                )
-            )
-            if delegator_member is None:
-                return "该智能体的凭据授权委托人已离开协作空间"
-            delegator = await db.get(Admin, sa.delegated_by_user_id)
-            if delegator is None or delegator.is_deleted != 0 or delegator.status != 1:
-                return "该智能体的凭据授权委托人账号已停用"
-            return "目标智能体当前不可在协作空间执行"
+            return (await diagnose_space_specialist_unavailability(db, run.space_id, run.agent_id)).detail
     return None
 
 

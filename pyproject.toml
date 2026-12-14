@@ -65,6 +65,7 @@ dev = [
   "pytest>=8.3.2",
   "reportlab>=5.1.0",
   "ruff>=0.11",
+  "ty>=1.4.0",
 ]
 
 [tool.uv]
@@ -87,3 +88,14 @@ markers = [
   "e2e: 跨模块/全链路端到端测试（日常开发可跳过，跨边界改动或发布前运行）",
   "slow: 耗时较长的重量级回归测试（多步 Harness、沙箱或大批量并发场景）",
 ]
+
+# ty 静态类型与函数签名门禁：默认强制拦截错参、缺参、未定义引用等高危签名漂移；
+# 存量 SQLAlchemy Result.rowcount 与第三方泛型噪音规则暂忽略，后续分域逐步收紧。
+[tool.ty.rules]
+invalid-argument-type = "ignore"
+missing-attribute = "ignore"
+missing-union-attribute = "ignore"
+invalid-assignment = "ignore"
+no-matching-overload = "ignore"
+incompatible-attribute-override = "ignore"
+invalid-explicit-return = "ignore"

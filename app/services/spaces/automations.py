@@ -10,9 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.automation import AutomationState, AutomationTriggerType
-from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
 from app.core.enums.space import (
-    SpaceAgentAccessTier,
     SpaceAutomationManagePolicy,
     SpaceFileSource,
     SpaceMemberRole,
@@ -34,7 +32,6 @@ from app.schemas.automation import (
     AutomationUpdateIn,
     WebhookSecretRotateOut,
 )
-from app.services.agents.service import render_agent_prompt, require_available_text_model
 from app.services.artifacts.store import list_ready_deliverables_by_runs
 from app.services.automations.dispatcher import (
     SpaceAutomationLaunchSpec,
@@ -54,20 +51,16 @@ from app.services.automations.service import (
     set_space_automation_state,
     update_space_automation_record,
 )
-from app.services.providers.availability import resolve_default_model
-from app.services.runs.lifecycle import create_run
 from app.services.sessions.service import create_space_topic_session, get_space_topic_session
-from app.services.skills.bindings import snapshot_run_skills
 from app.services.spaces.files import archive_artifact_to_space
 from app.services.spaces.service import (
-    SPACE_ASSISTANT_BUILTIN_CAPABILITIES,
-    SPACE_ASSISTANT_SYSTEM_PROMPT,
     allocate_space_seq,
     get_active_space_and_member,
+    require_runnable_space_specialist,
     update_space_last_message_metadata,
 )
 from app.services.spaces.streaming import is_active_space_member, queue_space_event
-from app.services.tools.registry import snapshot_run_tools
+from app.services.spaces.timeline import launch_space_task_run, resolve_space_model
 
 
 def _require_automation_creator(space: CollabSpace, member: CollabSpaceMember) -> None:
@@ -102,39 +95,7 @@ async def _validate_space_automation_agent(
     """校验空间自动任务绑定的智能体：允许 agent_id=None（内置群助手）或本群已启用的入驻专职智能体，禁止绑定个人 Leader Agent。"""
     if agent_id is None:
         return None, None
-    ag = await db.get(AgentConfig, agent_id)
-    if ag is None or ag.is_deleted != 0 or not ag.enabled:
-        raise CustomException(status_code=409, error_code="AGENT_DISABLED", detail="目标智能体已被停用或删除")
-    if ag.is_system_default:
-        raise CustomException(
-            status_code=409,
-            error_code="SPACE_AUTOMATION_LEADER_FORBIDDEN",
-            detail="群自动任务不支持绑定个人默认 Leader Agent，请留空使用内置「群助手」或指定已入驻专职智能体",
-        )
-    sa = await db.scalar(
-        select(CollabSpaceAgent).where(
-            CollabSpaceAgent.space_id == space_id,
-            CollabSpaceAgent.agent_id == agent_id,
-            CollabSpaceAgent.removed_at.is_(None),
-            CollabSpaceAgent.is_deleted == 0,
-        )
-    )
-    if sa is None or not sa.enabled:
-        raise CustomException(status_code=409, error_code="SPACE_AGENT_UNAVAILABLE", detail="指定的智能体未入驻或已在当前空间停用")
-    if not await is_active_space_member(db, space_id, sa.delegated_by_user_id):
-        raise CustomException(
-            status_code=409,
-            error_code="SPACE_CREDENTIAL_DELEGATOR_MISSING",
-            detail="该智能体的共享凭据托管人已离开空间，请重新授权后再启用自动任务",
-        )
-    delegator = await db.get(Admin, sa.delegated_by_user_id)
-    if delegator is None or delegator.is_deleted != 0 or delegator.status != 1:
-        raise CustomException(
-            status_code=409,
-            error_code="SPACE_CREDENTIAL_DELEGATOR_DISABLED",
-            detail="该智能体的共享凭据托管人账号已停用或删除，请重新授权后再启用自动任务",
-        )
-    return sa, ag
+    return await require_runnable_space_specialist(db, space_id, agent_id, not_found_status=409)
 
 
 async def create_space_automation(
@@ -498,25 +459,13 @@ async def launch_space_automation_run(
     request_key: str,
     settings: AppSettings,
 ) -> AgentRun:
-    """在协作空间上下文内创建无头自动任务标准 AgentRun（绑定真实空间 AgentSession）。"""
+    """在协作空间上下文内创建无头自动任务标准 AgentRun（薄适配，统一委托 launch_space_task_run）。"""
     space = await db.get(CollabSpace, spec.space_id)
     if space is None or space.is_deleted != 0 or space.archived:
         raise CustomException(status_code=409, error_code="SPACE_UNAVAILABLE", detail="协作空间不可用或已归档")
 
-    sa, ag = await _validate_space_automation_agent(db, spec.space_id, spec.agent_id)
-    model_id = spec.model_id or (ag.default_model_id if ag is not None else None) or space.default_model_id
-    if model_id is not None:
-        model = await require_available_text_model(
-            db,
-            model_id,
-            ag.max_output_tokens if ag is not None else None,
-            thinking_mode=ag.thinking_mode if ag is not None else ModelThinkingMode.AUTO,
-        )
-    else:
-        resolved = await resolve_default_model(db, ModelDefaultSlot.CHAT, required_capability=ModelCapability.TEXT)
-        if resolved is None:
-            raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail="未配置可用默认模型")
-        model = resolved[0]
+    _sa, ag = await _validate_space_automation_agent(db, spec.space_id, spec.agent_id)
+    model = await resolve_space_model(db, space, agent=ag, model_id_override=spec.model_id)
 
     topic_session = None
     if spec.dedicated_session_id:
@@ -534,76 +483,24 @@ async def launch_space_automation_run(
             automation_id=spec.automation_id,
         )
 
-    if ag is None or sa is None:
-        run = await create_run(
-            db,
-            spec.owner_id,
-            agent_id=None,
-            session_id=topic_session.id,
-            model_id=model.id,
-            thread_id=topic_session.thread_id,
-            display_name=f"[自动任务] {spec.name}"[:128],
-            agent_system_prompt=SPACE_ASSISTANT_SYSTEM_PROMPT,
-            agent_thinking_mode=ModelThinkingMode.AUTO,
-            agent_builtin_capabilities=list(SPACE_ASSISTANT_BUILTIN_CAPABILITIES),
-            workspace_mode="isolated",
-            request_key=request_key,
-            input_text=prompt_text,
-            automation_id=spec.automation_id,
-            automation_approval_policy=spec.approval_policy,
-            space_id=spec.space_id,
-            triggered_by_user_id=spec.owner_id,
-            credential_actor_id=None,
-            run_settings=settings.run,
-        )
-    else:
-        cred_actor_id = int(sa.delegated_by_user_id)
-        frozen_prompt = (
-            render_agent_prompt(
-                ag.system_prompt or "",
-                agent_name=ag.name,
-                user_name=(owner.nickname or owner.username),
-                enabled_variables=ag.prompt_variables,
-            )
-            if ag.prompt_variables
-            else (ag.system_prompt or "")
-        )
-        run = await create_run(
-            db,
-            spec.owner_id,
-            agent_id=ag.id,
-            session_id=topic_session.id,
-            model_id=model.id,
-            thread_id=topic_session.thread_id,
-            display_name=f"[自动任务] {spec.name}"[:128],
-            agent_config_version=ag.version,
-            agent_system_prompt=frozen_prompt,
-            agent_temperature=ag.temperature,
-            agent_max_output_tokens=ag.max_output_tokens,
-            agent_thinking_mode=ag.thinking_mode,
-            agent_builtin_capabilities=list(ag.builtin_capabilities or ()),
-            workspace_mode=("readonly" if sa.workspace_mode == "readonly" else "isolated"),
-            request_key=request_key,
-            input_text=prompt_text,
-            model_timeout_seconds=ag.model_timeout_seconds,
-            tool_timeout_seconds=ag.tool_timeout_seconds,
-            automation_id=spec.automation_id,
-            automation_approval_policy=spec.approval_policy,
-            space_id=spec.space_id,
-            triggered_by_user_id=spec.owner_id,
-            credential_actor_id=cred_actor_id,
-            run_settings=settings.run,
-        )
-        await snapshot_run_skills(db, run.id, ag.id, cred_actor_id, agent_owner_id=ag.owner_id)
-        await snapshot_run_tools(
-            db,
-            run.id,
-            ag.id,
-            cred_actor_id,
-            settings=settings.mcp,
-            read_only_only=(sa.access_tier == SpaceAgentAccessTier.READ_ONLY.value),
-        )
-    return run
+    return await launch_space_task_run(
+        db,
+        space,
+        actor_id=spec.owner_id,
+        actor_display_name=(owner.nickname or owner.username or f"用户#{spec.owner_id}"),
+        target_agent_id=spec.agent_id,
+        input_text=prompt_text,
+        request_key=request_key,
+        topic_session=topic_session,
+        allow_thread_queue=False,
+        resolved_model=model,
+        display_name_override=f"[自动任务] {spec.name}"[:128],
+        automation_id=spec.automation_id,
+        automation_approval_policy=spec.approval_policy,
+        specialist_not_found_status=409,
+        mcp_settings=settings.mcp,
+        run_settings=settings.run,
+    )
 
 
 def make_space_automation_observer(*, redis_enabled: bool = False):

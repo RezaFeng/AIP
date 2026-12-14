@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from loguru import logger
 from sqlalchemy import case, delete, func, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
@@ -375,6 +375,38 @@ async def _pause_for_unavailable_project(
     )
 
 
+async def _record_schedule_dispatch_failure(
+    db: AsyncSession,
+    automation: Automation,
+    *,
+    auto_cfg: AutomationSettings,
+    slot_key: str,
+    scheduled_at: datetime | None,
+    reason_code: str,
+    error_message: str,
+) -> AutomationDispatch:
+    """统一记录定时派发失败、递增连续失败计数并按策略触发熔断暂停（含空间告警播报）。"""
+    automation.consecutive_failures = int(automation.consecutive_failures or 0) + 1
+    if (
+        automation.trigger_type == AutomationTriggerType.ONCE.value
+        or automation.consecutive_failures >= auto_cfg.max_consecutive_failures
+    ):
+        automation.state = AutomationState.PAUSED.value
+        automation.pause_reason = AutomationPauseReason.CONSECUTIVE_FAILURES.value
+        automation.next_run_at = None
+    return await _record_non_run_dispatch(
+        db,
+        automation,
+        trigger_source=AutomationDispatchSource.SCHEDULE,
+        slot_key=slot_key,
+        scheduled_at=scheduled_at,
+        state=AutomationDispatchState.FAILED,
+        reason_code=reason_code,
+        error_message=error_message,
+        mark_unread=True,
+    )
+
+
 async def dispatch_due_automations(
     sessions: async_sessionmaker[AsyncSession],
     *,
@@ -528,16 +560,17 @@ async def dispatch_due_automations(
                     continue
 
                 try:
-                    await _launch_dispatch_run(
-                        db,
-                        automation,
-                        owner,
-                        trigger_source=AutomationDispatchSource.SCHEDULE,
-                        slot_key=slot_key,
-                        scheduled_at=scheduled_at,
-                        prompt_text=automation.prompt,
-                        settings=active_settings,
-                    )
+                    async with db.begin_nested():
+                        await _launch_dispatch_run(
+                            db,
+                            automation,
+                            owner,
+                            trigger_source=AutomationDispatchSource.SCHEDULE,
+                            slot_key=slot_key,
+                            scheduled_at=scheduled_at,
+                            prompt_text=automation.prompt,
+                            settings=active_settings,
+                        )
                     wake_channel = "space_run_created" if automation.space_id is not None else "session_run_created"
                     dispatched_runs += 1
                 except RunConflictError:
@@ -553,26 +586,32 @@ async def dispatch_due_automations(
                         mark_unread=False,
                     )
                 except CustomException as exc:
-                    automation.consecutive_failures = int(automation.consecutive_failures or 0) + 1
-                    if automation.trigger_type == AutomationTriggerType.ONCE.value or automation.consecutive_failures >= auto_cfg.max_consecutive_failures:
-                        automation.state = AutomationState.PAUSED.value
-                        automation.pause_reason = AutomationPauseReason.CONSECUTIVE_FAILURES.value
-                        automation.next_run_at = None
-                    await _record_non_run_dispatch(
+                    await _record_schedule_dispatch_failure(
                         db,
                         automation,
-                        trigger_source=AutomationDispatchSource.SCHEDULE,
+                        auto_cfg=auto_cfg,
                         slot_key=slot_key,
                         scheduled_at=scheduled_at,
-                        state=AutomationDispatchState.FAILED,
                         reason_code=str(exc.error_code or "dispatch_failed").lower(),
                         error_message=str(exc.detail or "派发失败"),
-                        mark_unread=True,
+                    )
+                except SQLAlchemyError:
+                    raise
+                except Exception as exc:
+                    logger.opt(exception=True).error("自动化 {} 派发内部异常：{}", automation_id, type(exc).__name__)
+                    await _record_schedule_dispatch_failure(
+                        db,
+                        automation,
+                        auto_cfg=auto_cfg,
+                        slot_key=slot_key,
+                        scheduled_at=scheduled_at,
+                        reason_code="internal_dispatch_error",
+                        error_message=f"自动任务派发发生内部异常（{type(exc).__name__}），请联系管理员排查",
                     )
         except IntegrityError:
             continue
         except Exception as exc:
-            logger.error("自动化 {} 派发异常：{}", automation_id, type(exc).__name__)
+            logger.opt(exception=True).error("自动化 {} 派发异常：{}", automation_id, type(exc).__name__)
             continue
         if wake_channel is not None:
             await notify_worker_wakeup(wake_channel, redis_enabled=active_settings.run.redis_enabled)

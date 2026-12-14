@@ -43,7 +43,7 @@ from app.schemas.space import (
     SpaceQueuedRunUpdateIn,
     SpaceRunSummaryOut,
 )
-from app.services.agents.service import render_agent_prompt
+from app.services.agents.service import render_agent_prompt, require_available_text_model
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import (
     CONTEXT_MEDIA_TYPES,
@@ -87,6 +87,7 @@ from app.services.spaces.service import (
     get_active_space_and_member,
     get_runnable_space_specialist,
     load_runnable_space_specialists,
+    require_runnable_space_specialist,
     update_member_last_mention_seq,
     update_space_last_message_metadata,
 )
@@ -328,6 +329,26 @@ async def resolve_space_specialist_model(db: AsyncSession, space: CollabSpace, a
     raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail=f"智能体「{agent.name}」暂无可用推理模型")
 
 
+async def resolve_space_model(
+    db: AsyncSession,
+    space: CollabSpace,
+    *,
+    agent: AgentConfig | None = None,
+    model_id_override: int | None = None,
+) -> ModelCatalog:
+    """协作空间统一模型解析（SSOT）：显式覆写严格校验，未覆写时按专职智能体或内置群助手规则优雅回退。"""
+    if model_id_override is not None:
+        return await require_available_text_model(
+            db,
+            model_id_override,
+            agent.max_output_tokens if agent is not None else None,
+            thinking_mode=agent.thinking_mode if agent is not None else ModelThinkingMode.AUTO,
+        )
+    if agent is not None:
+        return await resolve_space_specialist_model(db, space, agent)
+    return await resolve_space_assistant_model(db, space)
+
+
 async def _serialize_space_runs(
     db: AsyncSession,
     space: CollabSpace,
@@ -517,13 +538,23 @@ async def launch_space_task_run(
     extra_skill_ids: Sequence[int] = (),
     require_mcp_approval: bool = False,
     thinking_mode_override: ModelThinkingMode | str | None = None,
+    model_id_override: int | None = None,
+    resolved_model: ModelCatalog | None = None,
+    display_name_override: str | None = None,
+    automation_id: str | None = None,
+    automation_approval_policy: str | None = None,
+    specialist_not_found_status: int = 404,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
     """统一创建空间任务标准 AgentRun（内置群助手零个人凭据，专职智能体走委托人共享凭据）。"""
     active_run_settings = run_settings or RunRuntimeSettings()
     if target_agent_id is None:
-        model = await resolve_space_assistant_model(db, space)
+        model = resolved_model or await resolve_space_model(
+            db,
+            space,
+            model_id_override=model_id_override,
+        )
         run = await create_run(
             db,
             actor_id,
@@ -532,7 +563,7 @@ async def launch_space_task_run(
             model_id=model.id,
             thread_id=topic_session.thread_id,
             trigger_source=trigger_source,
-            display_name=SPACE_ASSISTANT_NAME,
+            display_name=(display_name_override or SPACE_ASSISTANT_NAME)[:128],
             agent_system_prompt=SPACE_ASSISTANT_SYSTEM_PROMPT,
             agent_max_output_tokens=None,
             agent_thinking_mode=(
@@ -545,6 +576,8 @@ async def launch_space_task_run(
             request_key=request_key,
             input_text=input_text,
             require_mcp_approval=require_mcp_approval,
+            automation_id=automation_id,
+            automation_approval_policy=automation_approval_policy,
             space_id=space.id,
             triggered_by_user_id=actor_id,
             credential_actor_id=None,
@@ -553,41 +586,18 @@ async def launch_space_task_run(
             run_settings=active_run_settings,
         )
     else:
-        runnable = await get_runnable_space_specialist(db, space.id, target_agent_id)
-        if runnable is None:
-            pair = (
-                await db.execute(
-                    select(CollabSpaceAgent, AgentConfig)
-                    .join(AgentConfig, AgentConfig.id == CollabSpaceAgent.agent_id)
-                    .where(
-                        CollabSpaceAgent.space_id == space.id,
-                        CollabSpaceAgent.agent_id == target_agent_id,
-                        CollabSpaceAgent.removed_at.is_(None),
-                        CollabSpaceAgent.enabled.is_(True),
-                        CollabSpaceAgent.is_deleted == 0,
-                        AgentConfig.is_deleted == 0,
-                        AgentConfig.enabled.is_(True),
-                        AgentConfig.is_system_default.is_(False),
-                    )
-                )
-            ).first()
-            if pair is None:
-                raise CustomException(status_code=404, custom_code=10002, detail=f"智能体 #{target_agent_id} 未加入或已在当前空间停用")
-            sa_err, ag_err = pair[0], pair[1]
-            delegator_member = await db.scalar(
-                select(CollabSpaceMember.id).where(
-                    CollabSpaceMember.space_id == space.id,
-                    CollabSpaceMember.user_id == sa_err.delegated_by_user_id,
-                    CollabSpaceMember.removed_at.is_(None),
-                    CollabSpaceMember.is_deleted == 0,
-                )
-            )
-            if delegator_member is None:
-                raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{ag_err.name}」的凭据委托人已离开空间，请重新授权")
-            raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{ag_err.name}」的凭据委托人账号已停用，请重新授权")
-        sa, ag = runnable
-
-        model = await resolve_space_specialist_model(db, space, ag)
+        sa, ag = await require_runnable_space_specialist(
+            db,
+            space.id,
+            target_agent_id,
+            not_found_status=specialist_not_found_status,
+        )
+        model = resolved_model or await resolve_space_model(
+            db,
+            space,
+            agent=ag,
+            model_id_override=model_id_override,
+        )
         cred_actor_id = int(sa.delegated_by_user_id)
         frozen_prompt = (
             render_agent_prompt(
@@ -607,7 +617,7 @@ async def launch_space_task_run(
             model_id=model.id,
             thread_id=topic_session.thread_id,
             trigger_source=trigger_source,
-            display_name=ag.name[:128],
+            display_name=(display_name_override or ag.name)[:128],
             agent_config_version=ag.version,
             agent_system_prompt=frozen_prompt,
             agent_temperature=ag.temperature,
@@ -624,6 +634,8 @@ async def launch_space_task_run(
             model_timeout_seconds=ag.model_timeout_seconds,
             tool_timeout_seconds=ag.tool_timeout_seconds,
             require_mcp_approval=require_mcp_approval,
+            automation_id=automation_id,
+            automation_approval_policy=automation_approval_policy,
             space_id=space.id,
             triggered_by_user_id=actor_id,
             credential_actor_id=cred_actor_id,

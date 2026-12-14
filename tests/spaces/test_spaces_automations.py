@@ -12,18 +12,25 @@ from sqlalchemy import update
 
 from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.common import UserRole
+from app.core.enums.model import ModelDefaultSlot
 from app.core.enums.run import InterruptKind, RunState
 from app.core.settings import AppSettings, AutomationSettings
 from app.models.automation import Automation
 from app.models.base import shanghai_now
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
+from app.models.provider import ModelDefaultSlotBinding
 from app.models.run import AgentRun
 from app.services.artifacts.store import stage_generated_artifact
-from app.services.automations.dispatcher import dispatch_due_automations, register_automation_plugins
+from app.services.automations.dispatcher import (
+    dispatch_due_automations,
+    register_automation_plugins,
+    register_space_automation_launcher,
+)
 from app.services.harness.engine import execute_text_run
 from app.services.mcp.bindings import mcp_model_tool_name
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import claim_run, fail_run
+from app.services.spaces.automations import launch_space_automation_run
 from app.services.tools.assembly import make_worker_tool_resolver
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls
 from tests.support.v2 import TestUserSpec, v2_test_env
@@ -534,3 +541,191 @@ async def test_space_automation_governance_cancel_run_owner_removal_and_chat_too
         assert any(a["name"] == "群聊创建的巡检任务" for a in space_autos["items"])
         # 确认没有泄漏进个人自动任务列表
         assert (await client.get("/api/v2/automations", headers=alice_h)).json()["total"] == 0
+
+
+@pytest.mark.anyio
+async def test_space_automation_builtin_assistant_and_default_model_fallback(tmp_path: Path):
+    """验证内置群助手（agent_id=None）+ 无空间默认模型回退平台 CHAT 默认模型下的手动触发与定时到期执行全链路。"""
+
+    def _bind_chat_default(db):
+        db.add(ModelDefaultSlotBinding(slot=ModelDefaultSlot.CHAT.value, model_id=1))
+
+    async with v2_test_env(
+        tmp_path,
+        db_name="spaces-auto-builtin-fallback.db",
+        users=_AUTO_USERS[:1],
+        seed_default_model=True,
+        seed_default_agent=True,
+        seed=_bind_chat_default,
+    ) as env:
+        client = env.client
+        alice_h = env.auth("auto-alice")
+
+        # 刻意不设 default_model_id，强制走平台 CHAT 默认模型回退
+        space_resp = await client.post("/api/v2/spaces", headers=alice_h, json={"title": "内置群助手回退测试群"})
+        assert space_resp.status_code == 201, space_resp.text
+        space_id = space_resp.json()["id"]
+        assert space_resp.json()["default_model_id"] is None
+
+        run_at = (shanghai_now() + timedelta(minutes=2)).isoformat(timespec="seconds")
+        create_resp = await client.post(
+            f"/api/v2/spaces/{space_id}/automations",
+            headers=alice_h,
+            json={
+                "name": "内置群助手一次性任务",
+                "prompt": "汇总今日 IT 新闻要点",
+                "agent_id": None,
+                "trigger_type": "once",
+                "trigger_config": {"run_at": run_at},
+            },
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        auto_id = create_resp.json()["id"]
+
+        # 1) 手动试跑应正常创建 Run 并写入群时间线启动卡片
+        manual_resp = await client.post(
+            f"/api/v2/spaces/{space_id}/automations/{auto_id}/trigger",
+            headers={**alice_h, "Idempotency-Key": str(uuid4())},
+        )
+        assert manual_resp.status_code == 202, manual_resp.text
+        manual_run_id = manual_resp.json()["run_id"]
+        assert manual_run_id is not None
+        assert manual_resp.json()["broadcast_message_seq"] is not None
+
+        manual_done = await execute_text_run(
+            env.sessions,
+            manual_run_id,
+            ScriptedChatModel(responses=[ai_text("试跑完成：今日 IT 要闻已整理。")]),
+        )
+        assert manual_done.state == RunState.COMPLETED, manual_done.failure_code
+
+        # 2) 到期定时派发应成功创建 Run，执行完成后一次性任务收敛为 completed
+        async with env.sessions.begin() as db:
+            await db.execute(
+                update(Automation)
+                .where(Automation.id == auto_id)
+                .values(next_run_at=shanghai_now(naive=True) - timedelta(seconds=10))
+            )
+
+        dispatched = await dispatch_due_automations(env.sessions, settings=AppSettings())
+        assert dispatched == 1
+
+        dispatches = (await client.get(f"/api/v2/spaces/{space_id}/automations/{auto_id}/dispatches", headers=alice_h)).json()["items"]
+        sched_dispatch = next(item for item in dispatches if item["trigger_source"] == "schedule")
+        sched_run_id = sched_dispatch["run_id"]
+        assert sched_run_id is not None
+
+        sched_done = await execute_text_run(
+            env.sessions,
+            sched_run_id,
+            ScriptedChatModel(responses=[ai_text("定时完成：今日 IT 新闻摘要已发布。")]),
+        )
+        assert sched_done.state == RunState.COMPLETED, sched_done.failure_code
+
+        auto_after = (await client.get(f"/api/v2/spaces/{space_id}/automations/{auto_id}", headers=alice_h)).json()
+        assert auto_after["state"] == "completed"
+        assert auto_after["next_run_at"] is None
+
+        msgs = (await client.get(f"/api/v2/spaces/{space_id}/messages", headers=alice_h)).json()["items"]
+        assert any(
+            (m.get("payload") or {}).get("state") == "completed" and "今日 IT 新闻摘要已发布" in m["content"]
+            for m in msgs
+        )
+
+
+@pytest.mark.anyio
+async def test_space_automation_unexpected_dispatch_error_isolates_and_circuit_breaks(tmp_path: Path):
+    """验证单条任务派发抛未预期内部异常时不会死循环阻塞同批次其他任务，而是记录失败、触发熔断并播报群告警。"""
+
+    def _bind_chat_default(db):
+        db.add(ModelDefaultSlotBinding(slot=ModelDefaultSlot.CHAT.value, model_id=1))
+
+    async with v2_test_env(
+        tmp_path,
+        db_name="spaces-auto-error-isolation.db",
+        users=_AUTO_USERS[:1],
+        seed_default_model=True,
+        seed_default_agent=True,
+        seed=_bind_chat_default,
+    ) as env:
+        client = env.client
+        alice_h = env.auth("auto-alice")
+
+        space_id = (await client.post("/api/v2/spaces", headers=alice_h, json={"title": "故障隔离测试群"})).json()["id"]
+        run_at = (shanghai_now() + timedelta(minutes=2)).isoformat(timespec="seconds")
+
+        bad_auto_id = (
+            await client.post(
+                f"/api/v2/spaces/{space_id}/automations",
+                headers=alice_h,
+                json={
+                    "name": "故障隔离任务",
+                    "prompt": "触发内部异常",
+                    "agent_id": None,
+                    "trigger_type": "once",
+                    "trigger_config": {"run_at": run_at},
+                },
+            )
+        ).json()["id"]
+        good_auto_id = (
+            await client.post(
+                f"/api/v2/spaces/{space_id}/automations",
+                headers=alice_h,
+                json={
+                    "name": "正常并发任务",
+                    "prompt": "正常执行",
+                    "agent_id": None,
+                    "trigger_type": "once",
+                    "trigger_config": {"run_at": run_at},
+                },
+            )
+        ).json()["id"]
+
+        now_naive = shanghai_now(naive=True)
+        async with env.sessions.begin() as db:
+            await db.execute(update(Automation).where(Automation.id == bad_auto_id).values(next_run_at=now_naive - timedelta(seconds=20)))
+            await db.execute(update(Automation).where(Automation.id == good_auto_id).values(next_run_at=now_naive - timedelta(seconds=10)))
+
+        async def _faulty_launcher(db, spec, owner, prompt_text, request_key, settings):
+            if spec.automation_id == bad_auto_id:
+                raise ValueError("simulated internal dispatch bug")
+            return await launch_space_automation_run(db, spec, owner, prompt_text, request_key, settings)
+
+        register_space_automation_launcher(_faulty_launcher)
+        try:
+            dispatched = await dispatch_due_automations(env.sessions, settings=AppSettings())
+            assert dispatched == 1
+
+            # 故障任务被熔断暂停并记账，绝不再反复触发
+            bad_auto = (await client.get(f"/api/v2/spaces/{space_id}/automations/{bad_auto_id}", headers=alice_h)).json()
+            assert bad_auto["state"] == "paused"
+            assert bad_auto["pause_reason"] == "consecutive_failures"
+            assert bad_auto["next_run_at"] is None
+
+            bad_dispatches = (
+                await client.get(f"/api/v2/spaces/{space_id}/automations/{bad_auto_id}/dispatches", headers=alice_h)
+            ).json()["items"]
+            assert len(bad_dispatches) == 1
+            assert bad_dispatches[0]["dispatch_state"] == "failed"
+            assert bad_dispatches[0]["reason_code"] == "internal_dispatch_error"
+
+            # 同批次正常任务不受影响，已正常派发
+            good_dispatches = (
+                await client.get(f"/api/v2/spaces/{space_id}/automations/{good_auto_id}/dispatches", headers=alice_h)
+            ).json()["items"]
+            assert len(good_dispatches) == 1
+            assert good_dispatches[0]["run_id"] is not None
+
+            # 群时间线收到故障任务的熔断告警卡片
+            msgs = (await client.get(f"/api/v2/spaces/{space_id}/messages", headers=alice_h)).json()["items"]
+            assert any(
+                (m.get("payload") or {}).get("automation_id") == bad_auto_id
+                and (m.get("payload") or {}).get("state") == "paused"
+                and (m.get("payload") or {}).get("paused_auto") is True
+                for m in msgs
+            )
+
+            # 再次扫描应无任何可派发任务，不出现无限死循环
+            assert await dispatch_due_automations(env.sessions, settings=AppSettings()) == 0
+        finally:
+            register_space_automation_launcher(launch_space_automation_run)

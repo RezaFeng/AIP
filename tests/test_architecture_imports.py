@@ -1022,6 +1022,27 @@ def test_spaces_stays_pure_and_encapsulated() -> None:
                 model_violations.append(f"{rel}:{lineno} -> {module_name}")
     assert not model_violations, "app.models.space 仅允许在 app/services/spaces/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
 
+    # 单一真相源约束：协作空间域内仅允许 timeline.py（launch_space_task_run）直接调用 create_run
+    create_run_violations: list[str] = []
+    for path in sorted(spaces_dir.glob("*.py")):
+        if path.name == "timeline.py":
+            continue
+        rel = path.relative_to(APP_ROOT.parent)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and any(alias.name == "create_run" for alias in node.names):
+                create_run_violations.append(f"{rel}:{node.lineno} imports create_run")
+            elif isinstance(node, ast.Call):
+                func = node.func
+                if (isinstance(func, ast.Name) and func.id == "create_run") or (
+                    isinstance(func, ast.Attribute) and func.attr == "create_run"
+                ):
+                    create_run_violations.append(f"{rel}:{node.lineno} calls create_run")
+    assert not create_run_violations, (
+        "app/services/spaces/ 内仅允许 timeline.py 的 launch_space_task_run 调用 create_run，"
+        "禁止复制平行空间任务建 Run 实现:\n" + "\n".join(create_run_violations)
+    )
+
 
 def test_projects_stays_pure_and_encapsulated() -> None:
     projects_dir = APP_ROOT / "services" / "projects"

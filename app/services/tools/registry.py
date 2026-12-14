@@ -1,4 +1,4 @@
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -42,7 +42,7 @@ def active_tool_context() -> "ToolContext | None":
 
 
 @contextmanager
-def bind_tool_context(ctx: "ToolContext") -> Iterator[None]:
+def bind_tool_context(ctx: "ToolContext") -> Generator[None, None, None]:
     token = _ACTIVE_TOOL_CONTEXT.set(ctx)
     try:
         yield
@@ -328,7 +328,17 @@ class ExtraToolsetSource(Protocol):
     ) -> Sequence[AbstractToolset[Any]]: ...
 
 
-RunToolSnapshotter = Callable[[AsyncSession, str, int, int, McpSettings | None], Awaitable[Any]]
+class RunToolSnapshotter(Protocol):
+    def __call__(
+        self,
+        db: AsyncSession,
+        run_id: str,
+        agent_id: int,
+        actor_id: int,
+        settings: McpSettings | None = None,
+        *,
+        read_only_only: bool = False,
+    ) -> Awaitable[Any]: ...
 
 _BUILTIN_TOOL_SOURCES: dict[str, ToolSource] = {}
 _STATIC_CATALOG_ENTRIES: dict[str, ToolCatalogEntry] = {}
