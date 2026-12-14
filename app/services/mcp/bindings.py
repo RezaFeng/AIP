@@ -297,6 +297,8 @@ async def snapshot_run_mcp_tools(
     settings: McpSettings | None = None,
     *,
     read_only_only: bool = False,
+    graceful_degrade: bool = False,
+    public_shared_only: bool = False,
 ) -> list[RunMcpTool]:
     bindings = await agent_mcp_connections(db, agent_id)
     if not bindings:
@@ -324,27 +326,44 @@ async def snapshot_run_mcp_tools(
         connection = connections_by_id.get(binding.connection_id)
         invalidity = inspect_connection_validity(connection)
         if invalidity is not None:
+            if graceful_degrade:
+                continue
             raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{binding.connection_id}：{invalidity.message}")
         assert connection is not None
         is_owner = connection.owner_id == actor_id
         is_public = is_public_connection(connection)
         share = None if is_owner else shares_by_conn.get(connection.id)
-        if not is_owner and not is_public and share is None:
-            raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{connection.id} 未授权，请所有者共享后重试")
-        if not can_borrow_connection_credentials(connection, share, actor_id):
-            raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{connection.id} 未授权借用凭据")
-        selected = filter_authorized_connection_tools(
-            catalog_by_conn.get(connection.id, []),
-            is_owner=is_owner,
-            share=share,
-            binding=binding,
-            is_public=is_public,
-        )
-        if binding.selection_mode == McpSelectionMode.SELECTED:
-            selected_names = {item.remote_name for item in selected}
-            missing = [name for name in (binding.allowed_tool_names or ()) if name not in selected_names]
-            if missing:
-                raise CustomException(status_code=409, custom_code=10005, detail=f"连接 {connection.name} 的工具已失效或未同步：{', '.join(missing)}")
+        if public_shared_only:
+            if not (is_public and not is_personal_mcp_connection(connection) and can_borrow_connection_credentials(connection, None, actor_id)):
+                continue
+            selected = filter_authorized_connection_tools(
+                catalog_by_conn.get(connection.id, []),
+                is_owner=False,
+                share=None,
+                binding=binding,
+                is_public=True,
+            )
+        else:
+            if not is_owner and not is_public and share is None:
+                if graceful_degrade:
+                    continue
+                raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{connection.id} 未授权，请所有者共享后重试")
+            if not can_borrow_connection_credentials(connection, share, actor_id):
+                if graceful_degrade:
+                    continue
+                raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{connection.id} 未授权借用凭据")
+            selected = filter_authorized_connection_tools(
+                catalog_by_conn.get(connection.id, []),
+                is_owner=is_owner,
+                share=share,
+                binding=binding,
+                is_public=is_public,
+            )
+            if not graceful_degrade and binding.selection_mode == McpSelectionMode.SELECTED:
+                selected_names = {item.remote_name for item in selected}
+                missing = [name for name in (binding.allowed_tool_names or ()) if name not in selected_names]
+                if missing:
+                    raise CustomException(status_code=409, custom_code=10005, detail=f"连接 {connection.name} 的工具已失效或未同步：{', '.join(missing)}")
         for tool in selected:
             if read_only_only and tool.effect != ToolEffect.READ:
                 continue
@@ -375,6 +394,45 @@ async def snapshot_run_mcp_tools(
             db.add(snapshot)
             created.append(snapshot)
     return created
+
+
+async def inspect_space_assistant_mcp_health(
+    db: AsyncSession,
+    agent_id: int,
+    delegator_id: int | None,
+    *,
+    delegator_active: bool,
+) -> str | None:
+    """检查空间内置群助手已挂载 MCP 连接的可用性与凭据授权健康度，异常时返回中文提示。"""
+    bindings = await agent_mcp_connections(db, agent_id)
+    if not bindings:
+        return None
+    if delegator_active and delegator_id is not None:
+        raw_selections = [
+            {
+                "connection_id": row.connection_id,
+                "selection_mode": row.selection_mode,
+                "allowed_tool_names": list(row.allowed_tool_names or ()),
+                "approval_mode": row.approval_mode,
+            }
+            for row in bindings
+        ]
+        try:
+            await validate_agent_mcp_connections(db, raw_selections, delegator_id)
+        except CustomException as exc:
+            return str(exc.detail)
+        return None
+
+    conn_ids = [row.connection_id for row in bindings]
+    conns = {c.id: c for c in (await db.scalars(select(McpConnection).where(McpConnection.id.in_(conn_ids)))).all()}
+    for row in bindings:
+        conn = conns.get(row.connection_id)
+        if inspect_connection_validity(conn) is not None:
+            return "群助手绑定的部分 MCP 连接已停用或失效，请管理员在群助手设置中更新"
+        assert conn is not None
+        if not (is_public_connection(conn) and not is_personal_mcp_connection(conn) and (conn.share_credentials or not conn.encrypted_credentials)):
+            return "原凭据授权管理员已离开空间或已停用，受限 MCP 连接器已自动暂停，请现任群主或管理员重新保存授权"
+    return None
 
 
 async def copy_run_mcp_tools(db: AsyncSession, source_run_id: str, target_run_id: str) -> int:

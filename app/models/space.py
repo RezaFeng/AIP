@@ -75,6 +75,23 @@ class CollabSpace(CustomBaseModel):
         server_default=ModelThinkingMode.DISABLED.value,
         comment="协作空间路由与智能感知模型的思考模式与强度档位（默认 disabled）",
     )
+    assistant_delegated_by_user_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="内置群助手外部工具与私有技能的凭据授权管理员用户 ID",
+    )
+    assistant_access_tier: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=SpaceAgentAccessTier.CONTROLLED_WRITE.value,
+        server_default=SpaceAgentAccessTier.CONTROLLED_WRITE.value,
+        comment="内置群助手外部工具读写档位：read_only / controlled_write",
+    )
+    assistant_approval_policy: Mapped[str | None] = mapped_column(
+        String(24),
+        nullable=True,
+        comment="内置群助手写操作审批策略覆写；空值继承空间 default_approval_policy",
+    )
     last_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0", comment="空间内消息单调递增序号")
     last_message_seq: Mapped[int] = mapped_column(
         BigInteger,

@@ -9,7 +9,7 @@
 `app/services/spaces/` 为严格单层平铺的 8 模块领域，受 [tests/test_architecture_imports.py](../tests/test_architecture_imports.py) 显式白名单与单向依赖守卫约束（禁止导入 `harness`、`sandbox`、`worker`、`projects` 及 `models.session`/`automation`/`project`/`artifact`）：
 
 - `app/models/space.py`：持久化 5 张业务表（`yp_collab_space`、`yp_collab_space_member`、`yp_collab_space_agent`、`yp_collab_message`、`yp_collab_file`）。
-- `app/services/spaces/service.py`：空间 CRUD、O(1) 列表聚合（未读/`@我`/待审批/运行中/最新摘要）、群主行锁转让、SSOT 可运行专职智能体资格判定（`load_runnable_space_specialists` / `get_runnable_space_specialist`）、话题会话管理与退群级联撤权。
+- `app/services/spaces/service.py`：空间 CRUD、O(1) 列表聚合（未读/`@我`/待审批/运行中/最新摘要）、群主行锁转让、空间专属内置群助手实体配置（`ensure_space_assistant_agent`、`GET/POST /api/v2/spaces/{space_id}/assistant*`）、SSOT 可运行专职智能体资格判定（`load_runnable_space_specialists` / `get_runnable_space_specialist`）、话题会话管理与退群级联撤权。
 - `app/services/spaces/timeline.py`：两阶段无锁 `post_space_message`、结构化 `@` 唤醒、`mention_only`/`smart_assist` 引用续接边界、`around_seq` 双向锚点分页与排队任务改单（`POST /api/v2/spaces/{space_id}/runs/{run_id}/update-queued`）。
 - `app/services/spaces/router.py`：零独立表派生共享黑板（`SpaceBlackboardSnapshot`）、只读话题会话决策（`decide_space_target_session`）、话轮协议态 0-Token 预筛、先归因后决策的单响应者环境感知路由（`AmbientRouteOut`）、随机令牌不可信数据隔离与 `PromptedOutput` 能力降级。
 - `app/services/spaces/tool_source.py`：内置 `群助手` 唯一公开多智能体任务编排引擎 `SpaceTaskToolSource`（`list_space_tasks`、`dispatch_space_task`、`update_queued_space_task`、`cancel_space_task`），强制执行 `evaluate_space_run_access().can_cancel` RBAC 校验与 `RunTriggerSource.AMBIENT` 破坏性写门控。
@@ -29,6 +29,6 @@
 
 ## 3. 权限、审批与群自动任务治理
 
-- **统一公开编排与凭据委托**：内置 `群助手`（`is_space_assistant=True`, `agent_id=None`）零个人凭据，仅保留 `code_execution` 内置能力（不挂载私有隐藏 `subagent_delegation`），所有跨角色派发均通过 `SpaceTaskToolSource` 落库至公开任务看板；入驻专职 Agent 统一以委托人共享凭据（`delegated_by_user_id`）运行，并由 SSOT 统一校验空间启停、Agent 启停、委托人为活跃群成员且账号有效。
-- **审批门控与 `AMBIENT` 低打扰保护**：专职 Agent 写操作按 `approval_policy`（`trigger_user` / `space_admin` / `agent_owner`）走纯 DB `RunInterrupt` 审批并强制屏蔽 `SessionApprovalScope.ALL`；由 `smart_assist` 无 `@` 主动触发的运行标记 `trigger_source=ambient`，在 `SpaceTaskToolSource` 中隐藏破坏性改单/取消工具、在 `AutomationToolSource` 中仅开放只读 `list_automations`，并注入低打扰协助提示。
+- **空间专属实体群助手与优雅降级**：每个协作空间自动维护一条空间专属的隐藏 `AgentConfig(space_id=...)` 作为内置 `群助手`（`is_space_assistant=True`）的配置载体（严格过滤出个人 `/api/v2/agents` 与跨群专职列表）。建群默认精简（仅代码沙箱 `code_execution`、公开任务编排 `SpaceTaskToolSource` 与群自动任务工具，不挂载私有隐藏 `subagent_delegation`），群主或管理员可通过 `GET /api/v2/spaces/{space_id}/assistant` 与 `POST /api/v2/spaces/{space_id}/assistant/update` 为本群群助手按需挂载 Skills、MCP 连接、读写档位、审批策略、系统提示词、默认模型与思考模式，同时支持成员在发言框通过 `/` 临时选用技能（`skill_ids`）。若曾为群助手授权私有技能或受限 MCP 的管理员退群或停用，群助手本身**永不停用**，仅标黄提示 `credential_healthy=False` 并自动跳过受限凭据，同时保留公开 Skills、公共共享 MCP、代码沙箱与群任务编排正常运行，待现任群主或管理员重新保存授权即可恢复。
+- **审批门控与 `AMBIENT` 只读安全锁**：专职 Agent 与群助手的外部 MCP 写操作按 `access_tier`（`read_only` / `controlled_write`）与 `approval_policy`（`trigger_user` / `space_admin` / `agent_owner`）走纯 DB `RunInterrupt` 审批并强制屏蔽 `SessionApprovalScope.ALL`；由 `smart_assist` 无 `@` 主动触发的运行标记 `trigger_source=ambient`，不仅在 `SpaceTaskToolSource` 中隐藏破坏性改单/取消工具、在 `AutomationToolSource` 中仅开放只读 `list_automations`，还对所有外部 MCP 强制施加 `read_only_only=True` 只读锁，避免未显式 `@` 时误触发外部写操作或审批打扰。
 - **群自动任务治理与会话隔离**：群自动任务创建权限受 `automation_manage_policy`（`all_members` / `admins_only`）控制，单条修改、启停、试跑、停止与删除仅允许任务发起人、空间群主或空间管理员操作；自动任务禁止绑定个人默认 `Leader Agent`，其专属会话（`automation_id IS NOT NULL`）与群内人工交互对话严格隔离。

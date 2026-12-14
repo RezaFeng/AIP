@@ -134,9 +134,15 @@ def render_agent_prompt(
 
 
 async def can_invoke_agent(db: AsyncSession, agent_id: int, user_id: int) -> bool:
-    """检查用户是否可发起调用：必须未删除且启用，且为所有者或全员公开专职智能体（各人 Leader Agent 严格私有）。"""
+    """检查用户是否可发起调用：必须未删除且启用，非空间专属内置群助手，且为所有者或全员公开专职智能体（各人 Leader Agent 严格私有）。"""
     agent = await db.get(AgentConfig, agent_id)
-    return agent is not None and agent.is_deleted == 0 and bool(agent.enabled) and (agent.owner_id == user_id or agent.visibility == Visibility.PUBLIC.value)
+    return (
+        agent is not None
+        and agent.is_deleted == 0
+        and agent.space_id is None
+        and bool(agent.enabled)
+        and (agent.owner_id == user_id or agent.visibility == Visibility.PUBLIC.value)
+    )
 
 
 async def load_invokable_agent(
@@ -149,7 +155,7 @@ async def load_invokable_agent(
 ) -> AgentConfig:
     """单次主键查询加载当前用户可调用的智能体：不存在/已删除/不可见返 404，已停用返 409。"""
     agent = await db.get(AgentConfig, agent_id)
-    if agent is None or agent.is_deleted != 0 or (agent.owner_id != user_id and agent.visibility != Visibility.PUBLIC.value):
+    if agent is None or agent.is_deleted != 0 or agent.space_id is not None or (agent.owner_id != user_id and agent.visibility != Visibility.PUBLIC.value):
         raise CustomException(status_code=404, custom_code=10002, detail=not_found_detail)
     if not agent.enabled:
         raise CustomException(status_code=409, custom_code=10005, detail=unavailable_detail)
@@ -171,6 +177,7 @@ def accessible_agent_filter(user_id: int):
     """返回可拼入 SQLAlchemy WHERE 子句的布尔表达式，筛选当前用户有权调用的启用智能体。"""
     return and_(
         AgentConfig.is_deleted == 0,
+        AgentConfig.space_id.is_(None),
         AgentConfig.enabled.is_(True),
         or_(
             AgentConfig.owner_id == user_id,
@@ -321,6 +328,7 @@ async def ensure_system_default_agent(
         .where(
             AgentConfig.owner_id == target_owner,
             AgentConfig.is_system_default.is_(True),
+            AgentConfig.space_id.is_(None),
             AgentConfig.is_deleted == 0,
         )
         .order_by(AgentConfig.id.asc())
@@ -455,8 +463,14 @@ async def update_default_agent_config(
 
 
 async def get_owned_agent(db: AsyncSession, agent_id: int, owner_id: int) -> AgentConfig:
-    """读取当前用户拥有完全所有权的 Agent（含其个人专属 Leader Agent）。"""
-    agent = await db.scalar(select(AgentConfig).where(AgentConfig.id == agent_id, AgentConfig.is_deleted == 0))
+    """读取当前用户拥有完全所有权的 Agent（含其个人专属 Leader Agent，排除空间专属内置群助手）。"""
+    agent = await db.scalar(
+        select(AgentConfig).where(
+            AgentConfig.id == agent_id,
+            AgentConfig.space_id.is_(None),
+            AgentConfig.is_deleted == 0,
+        )
+    )
     if agent is None or agent.owner_id != owner_id:
         raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
     return agent
@@ -529,6 +543,7 @@ async def list_owned_agents(
         scope_cond = AgentConfig.owner_id == actor_id
     conditions = [
         scope_cond,
+        AgentConfig.space_id.is_(None),
         AgentConfig.is_deleted == 0,
     ]
     if scope != "usable":

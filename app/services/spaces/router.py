@@ -29,6 +29,7 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage
 from app.models.space import CollabFile, CollabMessage, CollabSpace
 from app.services.agents.service import normalize_delegation_card
+from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
 from app.services.providers.availability import (
     check_model_eligibility,
     effective_capabilities,
@@ -42,6 +43,7 @@ from app.services.sessions.service import (
     get_space_topic_session,
     list_space_topic_sessions,
 )
+from app.services.skills.bindings import list_authorized_agent_skill_summaries
 from app.services.spaces.service import (
     SPACE_ASSISTANT_NAME,
     get_runnable_space_specialist,
@@ -357,10 +359,38 @@ async def build_space_blackboard_snapshot(db: AsyncSession, space_id: str) -> Sp
     runnable_agent_ids = frozenset(int(ag.id) for _sa, ag in specialist_pairs)
     agent_names: dict[int, str] = {int(ag.id): ag.name for _sa, ag in specialist_pairs}
 
+    space_row = await db.get(CollabSpace, space_id)
+    assistant_ag = await db.scalar(
+        select(AgentConfig)
+        .where(AgentConfig.space_id == space_id, AgentConfig.is_deleted == 0)
+        .order_by(AgentConfig.id.asc())
+        .limit(1)
+    )
+    assistant_desc = (
+        (assistant_ag.description or "").strip()[:140]
+        if assistant_ag is not None and (assistant_ag.description or "").strip()
+        else "通用群聊解答、共享文档分析整理"
+    )
+    assistant_parts: list[str] = [
+        f"简介={assistant_desc}",
+        "内置编排=查询/修改/取消本群在途与排队任务（list_space_tasks/update_queued_space_task/cancel_space_task）、"
+        "多智能体任务拆解派发与群定时任务管理",
+    ]
+    if assistant_ag is not None:
+        summary_actor = (
+            int(space_row.assistant_delegated_by_user_id)
+            if (space_row is not None and space_row.assistant_delegated_by_user_id is not None)
+            else int(assistant_ag.owner_id)
+        )
+        asst_skills = (await list_authorized_agent_skill_summaries(db, [assistant_ag.id], summary_actor, limit_per_agent=8)).get(assistant_ag.id, [])
+        asst_mcps = (await list_authorized_agent_mcp_summaries(db, [assistant_ag.id], summary_actor, limit_per_agent=8)).get(assistant_ag.id, [])
+        if asst_skills:
+            assistant_parts.append(f"已装备技能={'; '.join(asst_skills)[:180]}")
+        if asst_mcps:
+            assistant_parts.append(f"已装备工具={'; '.join(asst_mcps)[:180]}")
+
     roster_lines: list[str] = [
-        f"- target_ref=space_assistant | name={SPACE_ASSISTANT_NAME} | "
-        "简介=通用群聊解答、共享文档分析整理、查询/修改/取消本群在途与排队任务"
-        "（list_space_tasks/update_queued_space_task/cancel_space_task）、多智能体任务拆解派发与群定时任务管理"
+        f"- target_ref=space_assistant | name={SPACE_ASSISTANT_NAME} | {' | '.join(assistant_parts)}"
     ]
     for _sa, ag in specialist_pairs:
         card = normalize_delegation_card(ag.delegation_card)

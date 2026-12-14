@@ -24,15 +24,17 @@
 
 ## 2. 核心架构决策
 
-### 2.1 内置空间原生 `群助手`（`is_space_assistant=True`, `agent_id=None`）与公开编排引擎统一
+### 2.1 内置空间专属实体 `群助手`（`is_space_assistant=True`, `AgentConfig.space_id=space.id`）与公开编排引擎统一
 
-- 每个协作空间原生内置唯一 `群助手`，**不绑定任何成员的个人 `Leader Agent`**（`AgentRun.agent_id = None`），零个人 MCP 连接器与私有 Skill，彻底根绝个人凭据与隐私串味；禁止将个人系统默认 `Leader Agent` 拉入空间（返回 `409`）。
+- 每个协作空间自动维护一条归属本空间的隐藏 `AgentConfig(space_id=space.id)` 作为内置 `群助手` 的配置载体（在个人 `/api/v2/agents` 与跨群拉取列表中严格过滤隔离，运行态会话与消息继续保持 `is_space_assistant=True` / `agent_id=None` 统一身份），**不绑定任何成员的个人 `Leader Agent`**，禁止将个人默认 `Leader Agent` 拉入空间（返回 `409`）。
+- 建群默认保持精简底座（代码沙箱 `code_execution` + `SpaceTaskToolSource` + 群自动化工具），群主或管理员可通过 `GET /api/v2/spaces/{space_id}/assistant` 与 `POST /api/v2/spaces/{space_id}/assistant/update` 按群定制 Skills、MCP 连接、读写档位（`assistant_access_tier`）、审批策略（`assistant_approval_policy`）、系统提示词、默认模型与思考模式，且固定「群助手」身份与沙箱/任务编排底座不可误关；成员在发言框通过 `/` 临时传入的 `skill_ids` 同步透传生效。
+- **授权人退群优雅降级**：若曾为群助手配置私有 Skill 或受限 MCP 的管理员退群或停用，群助手本身**永不停用**，仅在 `SpaceAgentOut` / `SpaceAssistantConfigOut` 标黄提示 `credential_healthy=False` 并自动降级跳过离群管理员的私有 Skill 与受限 MCP，同时保留基础对话、代码沙箱、公开 Skills、公共共享 MCP 与群任务编排正常运行。
 - **单一公开编排引擎**：`SPACE_ASSISTANT_BUILTIN_CAPABILITIES` 仅保留 `code_execution`，显式移除私有隐藏的 `subagent_delegation`（`delegate_to_agent`），使 `SpaceTaskToolSource`（`app/services/spaces/tool_source.py`）成为协作空间内唯一透明、可观测、可取消的多智能体任务编排引擎：
   - `list_space_tasks`：查看当前空间各话题会话与排队/运行/待审批任务；
   - `dispatch_space_task`：按话题向内置 `群助手` 或经 SSOT 校验可运行的专职 Agent 派发并行后台任务（禁止续接自动任务专属会话）；
   - `update_queued_space_task`：修改处于 `queued` 状态的任务输入（强制校验 `evaluate_space_run_access().can_cancel` RBAC）；
   - `cancel_space_task`：取消排队、运行或挂起待审批的空间任务（强制校验 `evaluate_space_run_access().can_cancel` RBAC）。
-- **`RunTriggerSource.AMBIENT` 低打扰与防误操作门控**：由 `smart_assist` 无 `@` 主动触发的运行标记 `trigger_source="ambient"`。在 `AMBIENT` 运行中，`SpaceTaskToolSource` 隐藏 `update_queued_space_task` 与 `cancel_space_task`（后端工具处理函数亦保留防御性 `ModelRetry` 拦截），`AutomationToolSource` 仅暴露只读 `list_automations`，并在上下文钩子中注入低打扰协助约束，防止未显式 `@` 时擅自改动他人任务或弹出非预期审批卡。
+- **`RunTriggerSource.AMBIENT` 低打扰与外部 MCP 只读锁**：由 `smart_assist` 无 `@` 主动触发的运行标记 `trigger_source="ambient"`。在 `AMBIENT` 运行中，`SpaceTaskToolSource` 隐藏 `update_queued_space_task` 与 `cancel_space_task`（后端工具处理函数亦保留防御性 `ModelRetry` 拦截），`AutomationToolSource` 仅暴露只读 `list_automations`，外部 MCP 工具对群助手与专职 Agent 统一强制 `read_only_only=True`，并在上下文钩子中注入低打扰协助约束。
 
 ### 2.2 两阶段无锁发消息、SSOT 资格判定与 `mention_only` 引用边界
 
@@ -70,7 +72,7 @@
 
 | 表名 | 核心字段与约束 |
 | --- | --- |
-| `yp_collab_space` | `id` (UUID PK)、`title`、`context_prompt`、`default_model_id`、`default_approval_policy`、`automation_manage_policy`、`auto_respond_mode` (`smart_assist \| mention_only`)、`router_prompt`、`router_model_id`、`router_thinking_mode` (默认 `disabled`)、`last_seq`、`last_message_seq` / `last_message_preview` / `last_message_at`、`archived`、`version` |
+| `yp_collab_space` | `id` (UUID PK)、`title`、`context_prompt`、`default_model_id`、`default_approval_policy`、`automation_manage_policy`、`auto_respond_mode` (`smart_assist \| mention_only`)、`router_prompt`、`router_model_id`、`router_thinking_mode` (默认 `disabled`)、`assistant_delegated_by_user_id`、`assistant_access_tier` (`read_only \| controlled_write`)、`assistant_approval_policy`、`last_seq`、`last_message_seq` / `last_message_preview` / `last_message_at`、`archived`、`version` |
 | `yp_collab_space_member` | `space_id`、`user_id`（唯一 `(space_id, user_id)`）、`role` (`owner \| admin \| member`，单活跃 `owner` 部分唯一索引)、`last_read_seq`、`last_mention_seq`、`joined_at`、`removed_at` |
 | `yp_collab_space_agent` | `space_id`、`agent_id`（唯一 `(space_id, agent_id)`）、`added_by_user_id`、`delegated_by_user_id`、`access_tier` (`read_only \| controlled_write`)、`approval_policy`、`workspace_mode`、`enabled`、`removed_at` |
 | `yp_collab_message` | `id` (UUID PK)、`space_id`、`seq`（唯一 `(space_id, seq)`）、`sender_type`、`sender_user_id`、`sender_agent_id`、`session_id`、`idempotency_key`（空间内部分唯一索引）、`content`、`mentions`、`artifact_ids`、`reply_to_seq`、`run_id`、`automation_id`、`automation_dispatch_id`、`payload`、`withdrawn_at` |
@@ -78,7 +80,7 @@
 
 ### 3.2 既有表轻量可选列扩展
 
-- `AgentConfig`（`app/models/agent.py`）：`visibility`（`private | public`）。
+- `AgentConfig`（`app/models/agent.py`）：`visibility`（`private | public`）、`space_id`（非空且带单活跃部分唯一索引表示该空间专属内置群助手配置实体，不在个人列表暴露）。
 - `AgentSession`（`app/models/session.py`）：`space_id` (UUID \| null)，区分个人 1v1 会话与空间话题会话。
 - `AgentRun`（`app/models/run.py`）：`space_id`、`triggered_by_user_id`、`credential_actor_id`、`trigger_message_seq`、`trigger_source`（含 `ambient`）；移除废弃的 `space_visibility` 与 `thread_approval_*` 列。
 - `Automation` & `AutomationDispatch`（`app/models/automation.py`）：`Automation.space_id`、`AutomationDispatch.broadcast_message_seq`。
@@ -103,7 +105,7 @@
 | 分组 | 方法与路径 | 说明 |
 | --- | --- | --- |
 | 空间管理 | `POST /api/v2/spaces`、`GET /api/v2/spaces`、`GET /api/v2/spaces/{space_id}`、`POST .../update`、`POST .../delete`、`POST .../read` | 创建、O(1) 分页聚合（未读/`@我`/待审批/运行中/最新摘要）、`If-Match` 局部更新（含 `router_model_id` / `router_thinking_mode` / `router_prompt`）、软删与单调已读上报 |
-| 成员与 Agent | `GET/POST /api/v2/spaces/{space_id}/members`、`POST .../members/{user_id}/{update,remove}`、`GET/POST .../agents`、`POST .../agents/{agent_id}/{update,remove}`、`POST .../agents/{agent_id}/reset-thread` | 成员与角色治理、专职 Agent 委托入群（拒绝个人 Leader Agent）与话题重置 |
+| 成员与 Agent | `GET/POST /api/v2/spaces/{space_id}/members`、`POST .../members/{user_id}/{update,remove}`、`GET .../assistant`、`POST .../assistant/update`、`GET/POST .../agents`、`POST .../agents/{agent_id}/{update,remove}`、`POST .../agents/{agent_id}/reset-thread` | 成员与角色治理、空间专属内置群助手配置（Skills/MCP/提示词/模型/读写与审批策略）、专职 Agent 委托入群（拒绝个人 Leader Agent）与话题重置 |
 | 话题与消息流 | `GET /api/v2/spaces/{space_id}/sessions`、`GET/POST .../messages`、`POST .../messages/{message_id}/withdraw`、`GET .../events?after_seq=...` | 空间话题列表、`before_seq`/`after_seq`/`around_seq` 分页、结构化 `@` 与单响应者环境感知路由、空间统一 SSE |
 | 任务与控制 | `GET /api/v2/spaces/{space_id}/runs`、`POST .../runs/{run_id}/update-queued`；复用 `/api/v2/runs/{run_id}/{stream,steer,cancel,interrupts/*/resolve}` | 空间任务总览（含 `can_current_user_approve`）、排队改单与标准 Run 流/引导/取消/审批接口 |
 | 群文件与版本 | `GET/POST /api/v2/spaces/{space_id}/files`、`GET .../files/{file_id}/versions`、`POST .../files/upload`、`POST .../files/{file_id}/delete` | `is_latest` 群文件总览、历史版本链、直传与移除；下载复用 `GET /api/v2/artifacts/{id}/content` |

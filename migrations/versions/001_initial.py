@@ -68,6 +68,7 @@ def upgrade() -> None:
             "visibility", sa.String(length=16), server_default="private", nullable=False, comment="智能体可见范围：private 仅创建者私有，public 平台内公开可用"
         ),
         sa.Column("is_system_default", sa.Boolean(), server_default=sa.false(), nullable=False, comment="是否为平台默认主控智能体（全局唯一、不可删除停用）"),
+        sa.Column("space_id", sa.String(length=36), nullable=True, comment="归属协作空间 ID；非空表示该空间专属内置群助手配置实体，不在个人智能体列表暴露"),
         sa.Column("builtin_capabilities", sa.JSON(), nullable=False, comment="Agent 启用的平台内置能力列表"),
         sa.Column("delegation_card", sa.JSON(), server_default=sa.text("'{}'"), nullable=False, comment="多智能体协作委派契约（A2A DelegationCard）"),
         sa.Column("prompt_variables", sa.JSON(), server_default=sa.text("'[]'"), nullable=False, comment="允许在系统指令中渲染的安全运行时模板变量名"),
@@ -82,6 +83,15 @@ def upgrade() -> None:
     op.create_index(op.f("ix_yp_agent_config_category"), "yp_agent_config", ["category"], unique=False)
     op.create_index(op.f("ix_yp_agent_config_is_system_default"), "yp_agent_config", ["is_system_default"], unique=False)
     op.create_index(op.f("ix_yp_agent_config_owner_id"), "yp_agent_config", ["owner_id"], unique=False)
+    op.create_index(op.f("ix_yp_agent_config_space_id"), "yp_agent_config", ["space_id"], unique=False)
+    op.create_index(
+        "uq_yp_agent_config_space_assistant",
+        "yp_agent_config",
+        ["space_id"],
+        unique=True,
+        sqlite_where=sa.text("space_id IS NOT NULL AND is_deleted = 0"),
+        postgresql_where=sa.text("space_id IS NOT NULL AND is_deleted = 0"),
+    )
     op.create_index(
         "uq_yp_agent_config_system_default",
         "yp_agent_config",
@@ -644,6 +654,20 @@ def upgrade() -> None:
             server_default="disabled",
             nullable=False,
             comment="协作空间路由与智能感知模型的思考模式与强度档位（默认 disabled）",
+        ),
+        sa.Column("assistant_delegated_by_user_id", sa.Integer(), nullable=True, comment="内置群助手外部工具与私有技能的凭据授权管理员用户 ID"),
+        sa.Column(
+            "assistant_access_tier",
+            sa.String(length=24),
+            server_default="controlled_write",
+            nullable=False,
+            comment="内置群助手外部工具读写档位：read_only / controlled_write",
+        ),
+        sa.Column(
+            "assistant_approval_policy",
+            sa.String(length=24),
+            nullable=True,
+            comment="内置群助手写操作审批策略覆写；空值继承空间 default_approval_policy",
         ),
         sa.Column("last_seq", sa.BigInteger(), server_default="0", nullable=False, comment="空间内消息单调递增序号"),
         sa.Column("last_message_seq", sa.BigInteger(), server_default="0", nullable=False, comment="空间最新有效消息序号（反范式冗余用于 O(1) 列表渲染）"),
@@ -1279,6 +1303,13 @@ def downgrade() -> None:
         sqlite_where=sa.text("is_system_default = 1 AND is_deleted = 0"),
         postgresql_where=sa.text("is_system_default IS TRUE AND is_deleted = 0"),
     )
+    op.drop_index(
+        "uq_yp_agent_config_space_assistant",
+        table_name="yp_agent_config",
+        sqlite_where=sa.text("space_id IS NOT NULL AND is_deleted = 0"),
+        postgresql_where=sa.text("space_id IS NOT NULL AND is_deleted = 0"),
+    )
+    op.drop_index(op.f("ix_yp_agent_config_space_id"), table_name="yp_agent_config")
     op.drop_index(op.f("ix_yp_agent_config_owner_id"), table_name="yp_agent_config")
     op.drop_index(op.f("ix_yp_agent_config_is_system_default"), table_name="yp_agent_config")
     op.drop_index(op.f("ix_yp_agent_config_category"), table_name="yp_agent_config")

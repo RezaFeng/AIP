@@ -17,6 +17,7 @@ from app.core.enums.space import (
     SpaceSenderType,
 )
 from app.core.http import UtcDatetime
+from app.schemas.agent import AgentMcpConnectionIn
 
 SpaceTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 
@@ -237,11 +238,56 @@ class SpaceAgentOut(BaseModel):
     enabled: bool = Field(description="是否在群内启用", examples=[True])
     credential_healthy: bool = Field(default=True, description="当前凭据委托与连接器配置是否健康可用", examples=[True])
     credential_notice: str | None = Field(default=None, description="凭据不可用时的原因提示", examples=[None])
+    skill_count: int = Field(default=0, ge=0, description="当前已挂载的技能数量", examples=[0, 2])
+    mcp_connection_count: int = Field(default=0, ge=0, description="当前已挂载的 MCP 连接数量", examples=[0, 1])
     latest_session_id: str | None = Field(
         default=None,
         description="该智能体在当前空间最近活跃的话题会话 ID",
         examples=["550e8400-e29b-41d4-a716-446655440000", None],
     )
+
+
+class SpaceAssistantConfigOut(BaseModel):
+    space_id: str = Field(description="所属协作空间 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    agent_id: int = Field(gt=0, description="空间专属群助手内部配置实体 ID", examples=[10])
+    name: str = Field(description="群助手固定展示名称", examples=["群助手"])
+    description: str = Field(description="群助手职责简介", examples=["协作空间内置群助手，负责群内对话、检索分析与多话题并行编排"])
+    icon: str = Field(description="群助手固定图标标识", examples=["bot"])
+    system_prompt: str = Field(description="群助手系统指令", examples=["你是当前协作空间内置的「群助手」..."])
+    default_model_id: int | None = Field(default=None, description="群助手专用模型 ID；null 表示跟随空间默认模型", examples=[1, None])
+    thinking_mode: ModelThinkingMode = Field(description="群助手模型思考模式", examples=["auto"])
+    access_tier: SpaceAgentAccessTier = Field(description="群助手外部 MCP 工具读写档位", examples=["controlled_write"])
+    approval_policy: SpaceApprovalPolicy = Field(description="群助手生效的写操作审批策略", examples=["trigger_user"])
+    explicit_approval_policy: SpaceApprovalPolicy | None = Field(
+        default=None,
+        description="群助手显式覆写的审批策略；null 表示继承空间默认审批策略",
+        examples=["space_admin", None],
+    )
+    delegated_by_user_id: int | None = Field(default=None, description="群助手外部工具与私有技能的凭据授权管理员 ID", examples=[1, None])
+    delegated_by_name: str | None = Field(default=None, description="凭据授权管理员展示名称", examples=["管理员", None])
+    credential_healthy: bool = Field(default=True, description="群助手当前已挂载技能与 MCP 的凭据授权是否健康", examples=[True])
+    credential_notice: str | None = Field(default=None, description="凭据授权降级或失效时的中文提示", examples=[None])
+    skill_ids: list[int] = Field(default_factory=list, description="群助手已挂载的 Skill ID 列表", examples=[[1, 2]])
+    mcp_connections: list[AgentMcpConnectionIn] = Field(default_factory=list, description="群助手已挂载的 MCP 连接配置列表", examples=[[]])
+    can_edit: bool = Field(default=False, description="当前登录成员是否有权编辑群助手配置（仅群主与管理员为 true）", examples=[True, False])
+    version: int = Field(ge=1, description="群助手配置并发乐观锁版本号", examples=[1])
+
+
+class SpaceAssistantUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    description: str | None = Field(default=None, max_length=1024, description="更新群助手职责简介", examples=["负责华东项目群的文档整理与检索"])
+    system_prompt: str | None = Field(default=None, max_length=32768, description="更新群助手系统指令", examples=["你是华东项目群的专属群助手..."])
+    default_model_id: int | None = Field(default=None, gt=0, description="更新群助手专用模型 ID；传 null 跟随空间默认模型", examples=[1, None])
+    thinking_mode: ModelThinkingMode | None = Field(default=None, description="更新群助手模型思考模式", examples=["auto", "disabled"])
+    access_tier: SpaceAgentAccessTier | None = Field(default=None, description="更新群助手外部 MCP 工具读写档位", examples=["controlled_write", "read_only"])
+    approval_policy: SpaceApprovalPolicy | None = Field(
+        default=None,
+        description="覆写群助手写操作审批策略；传 null 继承空间默认审批策略",
+        examples=["space_admin", None],
+    )
+    skill_ids: list[int] | None = Field(default=None, description="替换群助手挂载的 Skill ID 列表", examples=[[1, 2]])
+    mcp_connections: list[AgentMcpConnectionIn] | None = Field(default=None, description="替换群助手挂载的 MCP 连接列表", examples=[[]])
 
 
 class SpaceAgentThreadResetOut(BaseModel):

@@ -23,6 +23,13 @@ class AgentConfig(CustomBaseModel):
             sqlite_where=text("is_system_default = 1 AND is_deleted = 0"),
             postgresql_where=text("is_system_default IS TRUE AND is_deleted = 0"),
         ),
+        Index(
+            "uq_yp_agent_config_space_assistant",
+            "space_id",
+            unique=True,
+            sqlite_where=text("space_id IS NOT NULL AND is_deleted = 0"),
+            postgresql_where=text("space_id IS NOT NULL AND is_deleted = 0"),
+        ),
         {
             "comment": "用户智能体配置与草稿主表",
         },
@@ -100,6 +107,12 @@ class AgentConfig(CustomBaseModel):
         server_default=false(),
         index=True,
         comment="是否为平台默认主控智能体（全局唯一、不可删除停用）",
+    )
+    space_id: Mapped[str | None] = mapped_column(
+        String(36),
+        nullable=True,
+        index=True,
+        comment="归属协作空间 ID；非空表示该空间专属内置群助手配置实体，不在个人智能体列表暴露",
     )
     builtin_capabilities: Mapped[list[str]] = mapped_column(
         JSON,

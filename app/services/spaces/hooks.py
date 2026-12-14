@@ -117,6 +117,22 @@ async def _validate_space_run_active(db: AsyncSession, run: AgentRun) -> str | N
     if run.agent_id is not None:
         if await get_runnable_space_specialist(db, run.space_id, run.agent_id) is None:
             return (await diagnose_space_specialist_unavailability(db, run.space_id, run.agent_id)).detail
+    elif run.credential_actor_id is not None:
+        delegator_member_id = await db.scalar(
+            select(CollabSpaceMember.id)
+            .join(Admin, Admin.id == CollabSpaceMember.user_id)
+            .where(
+                CollabSpaceMember.space_id == run.space_id,
+                CollabSpaceMember.user_id == run.credential_actor_id,
+                CollabSpaceMember.removed_at.is_(None),
+                CollabSpaceMember.is_deleted == 0,
+                Admin.is_deleted == 0,
+                Admin.status == 1,
+            )
+            .limit(1)
+        )
+        if delegator_member_id is None:
+            return "群助手当前运行借用的凭据授权人已离开空间或已停用"
     return None
 
 

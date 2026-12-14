@@ -84,6 +84,7 @@ from app.services.spaces.service import (
     SPACE_ASSISTANT_NAME,
     SPACE_ASSISTANT_SYSTEM_PROMPT,
     allocate_space_seq,
+    ensure_space_assistant_agent,
     get_active_space_and_member,
     get_runnable_space_specialist,
     load_runnable_space_specialists,
@@ -106,15 +107,21 @@ def compute_space_run_access(
     member: CollabSpaceMember,
     run: AgentRun,
     space_agent: CollabSpaceAgent | None,
+    *,
+    assistant_delegator_active: bool = True,
 ) -> RunAccessDecision:
     """纯内存计算协作空间运行权限（零额外 SQL），供列表批量序列化与单条鉴权复用。"""
     actor_id = member.user_id
     trigger_uid = run.triggered_by_user_id or run.owner_id
     is_admin = member.role in (SpaceMemberRole.OWNER.value, SpaceMemberRole.ADMIN.value)
-    delegator_id = space_agent.delegated_by_user_id if space_agent is not None else None
+    if space_agent is not None:
+        delegator_id = space_agent.delegated_by_user_id
+        policy = space_agent.approval_policy
+    else:
+        delegator_id = space.assistant_delegated_by_user_id if assistant_delegator_active else None
+        policy = space.assistant_approval_policy or space.default_approval_policy
     can_cancel = actor_id == trigger_uid or is_admin or (delegator_id is not None and actor_id == delegator_id)
 
-    policy = space_agent.approval_policy if space_agent is not None else space.default_approval_policy
     if policy == SpaceApprovalPolicy.SPACE_ADMIN.value:
         can_approve = is_admin
         denial = None if can_approve else "该任务需要空间群主或管理员审批"
@@ -168,7 +175,23 @@ async def evaluate_space_run_access(db: AsyncSession, run: AgentRun, actor_id: i
         if run.agent_id is not None
         else None
     )
-    return compute_space_run_access(space, member, run, space_agent)
+    assistant_delegator_active = True
+    if space_agent is None and space.assistant_delegated_by_user_id is not None:
+        active_id = await db.scalar(
+            select(CollabSpaceMember.id)
+            .join(Admin, Admin.id == CollabSpaceMember.user_id)
+            .where(
+                CollabSpaceMember.space_id == space.id,
+                CollabSpaceMember.user_id == space.assistant_delegated_by_user_id,
+                CollabSpaceMember.removed_at.is_(None),
+                CollabSpaceMember.is_deleted == 0,
+                Admin.is_deleted == 0,
+                Admin.status == 1,
+            )
+            .limit(1)
+        )
+        assistant_delegator_active = active_id is not None
+    return compute_space_run_access(space, member, run, space_agent, assistant_delegator_active=assistant_delegator_active)
 
 
 async def serialize_space_messages(db: AsyncSession, rows: Sequence[CollabMessage]) -> list[SpaceMessageOut]:
@@ -370,10 +393,11 @@ async def resolve_space_execution_target(
 ) -> SpaceExecutionTarget:
     """一次性完成空间目标智能体可用性校验与模型解析，供全部空间任务入口共享。"""
     if target_agent_id is None:
-        model = await resolve_space_model(db, space, model_id_override=model_id_override)
+        assistant_ag = await ensure_space_assistant_agent(db, space)
+        model = await resolve_space_model(db, space, agent=assistant_ag, model_id_override=model_id_override)
         return SpaceExecutionTarget(
             agent_id=None,
-            agent=None,
+            agent=assistant_ag,
             space_agent=None,
             display_name=SPACE_ASSISTANT_NAME,
             model=model,
@@ -600,7 +624,38 @@ async def launch_space_task_run(
     """统一创建空间任务标准 AgentRun（直接消费已解析的 SpaceExecutionTarget，零重复查库）。"""
     active_run_settings = run_settings or RunRuntimeSettings()
     model = target.model
-    if target.agent is None or target.space_agent is None:
+    is_ambient = trigger_source == RunTriggerSource.AMBIENT.value
+    if target.agent_id is None or target.space_agent is None:
+        assistant_ag = target.agent or await ensure_space_assistant_agent(db, space)
+        eff_cred_actor_id: int | None = None
+        if space.assistant_delegated_by_user_id is not None:
+            delegator_ok = await db.scalar(
+                select(CollabSpaceMember.id)
+                .join(Admin, Admin.id == CollabSpaceMember.user_id)
+                .where(
+                    CollabSpaceMember.space_id == space.id,
+                    CollabSpaceMember.user_id == space.assistant_delegated_by_user_id,
+                    CollabSpaceMember.removed_at.is_(None),
+                    CollabSpaceMember.is_deleted == 0,
+                    Admin.is_deleted == 0,
+                    Admin.status == 1,
+                )
+                .limit(1)
+            )
+            if delegator_ok is not None:
+                eff_cred_actor_id = int(space.assistant_delegated_by_user_id)
+
+        raw_prompt = (assistant_ag.system_prompt or "").strip() or SPACE_ASSISTANT_SYSTEM_PROMPT
+        frozen_prompt = (
+            render_agent_prompt(
+                raw_prompt,
+                agent_name=SPACE_ASSISTANT_NAME,
+                user_name=actor_display_name,
+                enabled_variables=assistant_ag.prompt_variables,
+            )
+            if assistant_ag.prompt_variables
+            else raw_prompt
+        )
         run = await create_run(
             db,
             actor_id,
@@ -610,28 +665,56 @@ async def launch_space_task_run(
             thread_id=topic_session.thread_id,
             trigger_source=trigger_source,
             display_name=(display_name_override or target.display_name)[:128],
-            agent_system_prompt=SPACE_ASSISTANT_SYSTEM_PROMPT,
-            agent_max_output_tokens=None,
+            agent_config_version=assistant_ag.version,
+            agent_system_prompt=frozen_prompt,
+            agent_temperature=assistant_ag.temperature,
+            agent_max_output_tokens=assistant_ag.max_output_tokens,
             agent_thinking_mode=(
                 ModelThinkingMode(thinking_mode_override).value
                 if thinking_mode_override is not None
-                else ModelThinkingMode.AUTO
+                else (assistant_ag.thinking_mode or ModelThinkingMode.AUTO)
             ),
             agent_builtin_capabilities=list(SPACE_ASSISTANT_BUILTIN_CAPABILITIES),
             workspace_mode="isolated",
             request_key=request_key,
             input_text=input_text,
+            model_timeout_seconds=assistant_ag.model_timeout_seconds,
+            tool_timeout_seconds=assistant_ag.tool_timeout_seconds,
             require_mcp_approval=require_mcp_approval,
             automation_id=automation_id,
             automation_approval_policy=automation_approval_policy,
             space_id=space.id,
             triggered_by_user_id=actor_id,
-            credential_actor_id=None,
+            credential_actor_id=eff_cred_actor_id,
             trigger_message_seq=trigger_message_seq,
             allow_thread_queue=allow_thread_queue,
             run_settings=active_run_settings,
         )
+        skill_owner_actor = eff_cred_actor_id if eff_cred_actor_id is not None else actor_id
+        await snapshot_run_skills(
+            db,
+            run.id,
+            assistant_ag.id,
+            skill_owner_actor,
+            extra_skill_ids=list(extra_skill_ids),
+            extra_actor_id=actor_id,
+            agent_owner_id=eff_cred_actor_id,
+            graceful_agent_degrade=True,
+            agent_public_only=(eff_cred_actor_id is None),
+        )
+        assistant_read_only = is_ambient or (space.assistant_access_tier == SpaceAgentAccessTier.READ_ONLY.value)
+        await snapshot_run_tools(
+            db,
+            run.id,
+            assistant_ag.id,
+            skill_owner_actor,
+            settings=mcp_settings,
+            read_only_only=assistant_read_only,
+            graceful_degrade=True,
+            public_shared_only=(eff_cred_actor_id is None),
+        )
     else:
+        assert target.agent is not None
         sa, ag = target.space_agent, target.agent
         cred_actor_id = int(sa.delegated_by_user_id)
         frozen_prompt = (
@@ -678,14 +761,22 @@ async def launch_space_task_run(
             allow_thread_queue=allow_thread_queue,
             run_settings=active_run_settings,
         )
-        await snapshot_run_skills(db, run.id, ag.id, cred_actor_id, extra_skill_ids=list(extra_skill_ids), agent_owner_id=ag.owner_id)
+        await snapshot_run_skills(
+            db,
+            run.id,
+            ag.id,
+            cred_actor_id,
+            extra_skill_ids=list(extra_skill_ids),
+            extra_actor_id=actor_id,
+            agent_owner_id=ag.owner_id,
+        )
         await snapshot_run_tools(
             db,
             run.id,
             ag.id,
             cred_actor_id,
             settings=mcp_settings,
-            read_only_only=(sa.access_tier == SpaceAgentAccessTier.READ_ONLY.value),
+            read_only_only=(is_ambient or sa.access_tier == SpaceAgentAccessTier.READ_ONLY.value),
         )
 
     if artifacts:
