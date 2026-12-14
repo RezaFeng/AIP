@@ -115,6 +115,18 @@ export interface Reply {
   totalTokens?: number;
   /** 回答完成时间（助手消息的创建时间）。 */
   finishedAt?: string;
+  /** 服务端运行版本号（用于排队指令更新的乐观锁）。 */
+  version?: number;
+  /** 实际执行该轮次的 AI员工 ID。 */
+  agentId?: number | null;
+  /** 实际执行该轮次的 AI员工展示名称。 */
+  agentName?: string | null;
+  /** 触发本轮受控转交的来源运行 ID。 */
+  handoffFromRunId?: string | null;
+  /** 发起本轮受控转交的来源 AI员工名称。 */
+  handoffFromAgentName?: string | null;
+  /** 专职 AI员工发起受控转交的原因说明。 */
+  handoffReason?: string | null;
   /** 已处理的协议线游标，用于去重与续传。 */
   cursor: number;
 }
@@ -127,6 +139,12 @@ export interface Question {
   createTime: string;
   /** 子智能体线程内由主控委派发起的首轮指令。 */
   delegation?: boolean;
+  /** 触发本轮受控转交的来源运行 ID。 */
+  handoffFromRunId?: string | null;
+  /** 发起本轮受控转交的来源 AI员工名称。 */
+  handoffFromAgentName?: string | null;
+  /** 专职 AI员工发起受控转交的原因说明。 */
+  handoffReason?: string | null;
 }
 
 export interface Turn {
@@ -242,6 +260,11 @@ function populateReplyFromMessage(
         : reply.subagents,
     taskList: msg.task_list ?? reply.taskList,
     finishedAt: isAssistantMsg ? (msg.created_at ?? reply.finishedAt) : reply.finishedAt,
+    agentId: msg.agent_id ?? reply.agentId,
+    agentName: msg.agent_name ?? reply.agentName,
+    handoffFromRunId: msg.handoff_from_run_id ?? reply.handoffFromRunId,
+    handoffFromAgentName: msg.handoff_from_agent_name ?? reply.handoffFromAgentName,
+    handoffReason: msg.handoff_reason ?? reply.handoffReason,
   };
 }
 
@@ -268,6 +291,9 @@ export function buildTurnsFromMessages(items: SessionMessage[]): Turn[] {
           attachments: (msg.attachments ?? []).map(fileRefOf),
           mentionedAgents: msg.mentioned_agents ?? [],
           createTime: msg.created_at ?? '',
+          handoffFromRunId: msg.handoff_from_run_id ?? null,
+          handoffFromAgentName: msg.handoff_from_agent_name ?? null,
+          handoffReason: msg.handoff_reason ?? null,
         },
         reply: baseReply,
       });
@@ -331,7 +357,18 @@ export function inferCallKind(name: string): CallKind {
     return 'mcp';
   }
   if (lower.includes('skill')) return 'skill';
-  if (lower.includes('todo') || lower.includes('task_list')) return 'plan';
+  if (
+    lower.includes('todo') ||
+    lower.includes('task_list') ||
+    lower === 'write_plan' ||
+    lower === 'read_plan' ||
+    lower === 'add_task' ||
+    lower === 'update_task_status' ||
+    lower === 'update_task_statuses' ||
+    lower === 'remove_task'
+  ) {
+    return 'plan';
+  }
   return 'tool';
 }
 
@@ -526,6 +563,11 @@ export function applyRunState(reply: Reply, run: RunSummary): Reply {
   return {
     ...reply,
     state: run.state,
+    version: run.version,
+    agentId: run.agent_id ?? reply.agentId,
+    handoffFromRunId: run.handoff_from_run_id ?? reply.handoffFromRunId,
+    handoffFromAgentName: run.handoff_from_agent_name ?? reply.handoffFromAgentName,
+    handoffReason: run.handoff_reason ?? reply.handoffReason,
     interruptKind: run.interrupt_kind ?? null,
     failureCode: run.failure_code ?? reply.failureCode,
     taskList: run.task_list ?? reply.taskList,

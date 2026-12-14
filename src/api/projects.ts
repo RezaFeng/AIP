@@ -8,6 +8,7 @@ export type ProjectDeleteInput = components['schemas']['ProjectDeleteIn'];
 export type ProjectPage = components['schemas']['ProjectPageOut'];
 export type ProjectFile = components['schemas']['ProjectFileOut'];
 export type ProjectFileBindInput = components['schemas']['ProjectFileBindIn'];
+export type WorkspaceFileSourceType = components['schemas']['WorkspaceFileSource'];
 
 export interface ProjectListParams {
   archived?: boolean;
@@ -62,6 +63,12 @@ export const projectApi = {
 
   files: (projectId: string) => request<ProjectFile[]>(`${projectPath(projectId)}/files`),
 
+  fileVersions: (projectId: string, fileId: string, signal?: AbortSignal) =>
+    request<ProjectFile[]>(
+      `${projectPath(projectId)}/files/${encodeURIComponent(fileId)}/versions`,
+      { signal },
+    ),
+
   bindFiles: (projectId: string, body: ProjectFileBindInput) =>
     request<ProjectFile[]>(`${projectPath(projectId)}/files`, { method: 'POST', json: body }),
 
@@ -75,8 +82,8 @@ export const projectApi = {
     });
   },
 
-  removeFile: (projectId: string, artifactId: string) =>
-    request<void>(`${projectPath(projectId)}/files/${encodeURIComponent(artifactId)}/remove`, {
+  deleteFile: (projectId: string, fileId: string) =>
+    request<void>(`${projectPath(projectId)}/files/${encodeURIComponent(fileId)}/delete`, {
       method: 'POST',
     }),
 };

@@ -15,6 +15,7 @@ export type ModelKind = components['schemas']['ModelKind'];
 export type Capability = components['schemas']['ModelCapability'];
 export type ModelDefaultSlot = components['schemas']['ModelDefaultSlot'];
 export type ModelProbeStatus = components['schemas']['ModelProbeStatus'];
+export type ThinkingMode = components['schemas']['ModelThinkingMode'];
 export type Model = components['schemas']['ModelOut'];
 export type ModelCreateInput = components['schemas']['ModelCreateIn'];
 export type ModelUpdateInput = components['schemas']['ModelUpdateIn'];

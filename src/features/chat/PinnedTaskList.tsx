@@ -49,28 +49,34 @@ interface Props {
   activeSubagentThreadId?: string;
   onOpenSubagent?: (target: SubagentTabTarget) => void;
   onOpenSubagentList?: () => void;
+  defaultOpen?: boolean;
+  className?: string;
 }
 
-/** 固定在输入框上方的主控任务清单：默认折叠，展开后支持直接点击关联的协作 AI员工进入对话标签页。 */
+/** 主控/协作任务清单：默认折叠，展开后展示步骤进度与状态，支持关联跳转协作 AI员工。 */
 export function PinnedTaskList({
   taskList,
   subagents = [],
   activeSubagentThreadId,
   onOpenSubagent,
   onOpenSubagentList,
+  defaultOpen = false,
+  className,
 }: Props) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const items = (taskList.items ?? []) as LinkedTaskItem[];
   if (items.length === 0) return null;
 
   let completed = 0;
   let inProgress = 0;
   let failed = 0;
+  let skipped = 0;
   let pending = 0;
   for (const item of items) {
     if (item.status === 'completed') completed += 1;
     else if (item.status === 'in_progress') inProgress += 1;
     else if (item.status === 'failed') failed += 1;
+    else if (item.status === 'skipped') skipped += 1;
     else pending += 1;
   }
 
@@ -78,6 +84,7 @@ export function PinnedTaskList({
     completed > 0 ? `${completed} 已完成` : null,
     inProgress > 0 ? `${inProgress} 进行中` : null,
     failed > 0 ? `${failed} 失败` : null,
+    skipped > 0 ? `${skipped} 已跳过` : null,
     pending > 0 ? `${pending} 待处理` : null,
   ]
     .filter(Boolean)
@@ -87,7 +94,10 @@ export function PinnedTaskList({
     <Collapsible
       open={open}
       onOpenChange={setOpen}
-      className="mx-2 mb-2 overflow-hidden rounded-xl border border-border bg-card shadow-xs"
+      className={cn(
+        'mx-2 mb-2 overflow-hidden rounded-xl border border-border bg-card shadow-xs',
+        className,
+      )}
     >
       <div className="flex items-center gap-1 pr-2">
         <CollapsibleTrigger
@@ -175,7 +185,9 @@ export function PinnedTaskList({
                         ? 'font-medium text-foreground'
                         : item.status === 'failed'
                           ? 'text-[var(--nw-error)]'
-                          : 'text-muted-foreground',
+                          : item.status === 'skipped'
+                            ? 'text-[var(--nw-text-tertiary)] line-through'
+                            : 'text-muted-foreground',
                   )}
                 >
                   {item.title}

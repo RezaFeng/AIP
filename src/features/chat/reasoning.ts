@@ -1,49 +1,86 @@
-import { useQueryClient } from '@tanstack/react-query';
-import { agentApi, type ThinkingMode } from '@/api/agents';
-import { useUiStore, type ReasoningStrength } from '@/layouts/uiStore';
-import { chatKeys, useDefaultAgent } from './queries';
+import type { ThinkingMode } from '@/api/agents';
+import type { SessionModelOption } from '@/api/chat';
 
-export type ReasoningLevel = 'auto' | 'off' | ReasoningStrength;
+export const THINKING_MODES: readonly ThinkingMode[] = [
+  'auto',
+  'enabled',
+  'disabled',
+  'low',
+  'medium',
+  'high',
+];
 
-export const reasoningLabels: Record<ReasoningLevel, string> = {
+/** 表单与完整列表展示文案（涵盖全部 6 档枚举）。 */
+export const thinkingModeLabels: Record<ThinkingMode, string> = {
+  auto: '跟随默认（自动）',
+  disabled: '关闭思考',
+  enabled: '开启思考',
+  low: '轻度思考',
+  medium: '标准思考',
+  high: '深度思考',
+};
+
+/** 对话底部选择器按钮标签与「推理等级」子菜单紧凑文案。 */
+export const reasoningLabels: Record<ThinkingMode, string> = {
   auto: '自动',
-  off: '关闭',
+  disabled: '关闭',
+  enabled: '开启',
   low: '低',
   medium: '中',
   high: '高',
 };
 
-const modeOf = (level: ReasoningLevel): ThinkingMode =>
-  level === 'auto' ? 'auto' : level === 'off' ? 'disabled' : 'enabled';
+export interface ModelThinkingCapabilities {
+  supportsReasoning: boolean;
+  supportsReasoningEffort: boolean;
+}
 
-/**
- * 推理等级：读取系统默认主控助手的 thinking_mode；管理员可持久化更新，普通用户只读展示。
- */
-export function useReasoning() {
-  const client = useQueryClient();
-  const { data: defaultAgent } = useDefaultAgent();
-  const agentId = defaultAgent?.id ?? 0;
-  const strength = useUiStore((s) => s.reasoningStrength[agentId] ?? 'high');
-  const setStrength = useUiStore((s) => s.setReasoningStrength);
-  const config = defaultAgent?.config;
+export const FULL_THINKING_CAPABILITIES: ModelThinkingCapabilities = {
+  supportsReasoning: true,
+  supportsReasoningEffort: true,
+};
 
-  const level: ReasoningLevel | undefined = config
-    ? { auto: 'auto' as const, disabled: 'off' as const, enabled: strength }[config.thinking_mode]
-    : undefined;
-
-  const change = async (next: ReasoningLevel) => {
-    if (!defaultAgent?.can_edit || !config) return;
-    if (next !== 'auto' && next !== 'off') setStrength(agentId, next);
-    if (modeOf(next) === config.thinking_mode) return;
-    const updated = await agentApi.updateDefaultAgent(defaultAgent.version ?? 1, {
-      thinking_mode: modeOf(next),
-    });
-    client.setQueryData(chatKeys.defaultAgent, {
-      ...defaultAgent,
-      version: updated.version,
-      config: updated,
-    });
+/** 提取模型的推理开关与强度调节支持状态。 */
+export function modelThinkingCapabilities(
+  model:
+    Pick<SessionModelOption, 'effective_capabilities' | 'supports_reasoning_effort'> | undefined,
+): ModelThinkingCapabilities {
+  const supportsReasoning = Boolean(model?.effective_capabilities.includes('reasoning'));
+  return {
+    supportsReasoning,
+    supportsReasoningEffort: Boolean(supportsReasoning && model?.supports_reasoning_effort),
   };
+}
 
-  return { level, editable: Boolean(defaultAgent?.can_edit && config), change };
+/** 解析协作空间路由模型（支持 null 自动跟随）的推理能力；自动跟随提供完整档位可选。 */
+export function routerThinkingCapabilities(
+  models: readonly Pick<
+    SessionModelOption,
+    'id' | 'effective_capabilities' | 'supports_reasoning_effort'
+  >[],
+  routerModelId: number | null | undefined,
+): ModelThinkingCapabilities {
+  if (routerModelId == null) return FULL_THINKING_CAPABILITIES;
+  return modelThinkingCapabilities(models.find((m) => m.id === routerModelId));
+}
+
+/** 根据当前模型能力归一化已选思考模式，避免切模型后残留不支持的强度档位。 */
+export function normalizeThinkingMode(
+  mode: ThinkingMode,
+  caps: ModelThinkingCapabilities,
+): ThinkingMode {
+  if (!caps.supportsReasoning) return 'auto';
+  if (!caps.supportsReasoningEffort && (mode === 'low' || mode === 'medium' || mode === 'high')) {
+    return 'enabled';
+  }
+  return mode;
+}
+
+/** 转为接口提交参数：跟随默认（auto）不覆盖（null），其余显式传入。 */
+export function toRunThinkingMode(
+  mode: ThinkingMode,
+  caps: ModelThinkingCapabilities,
+): ThinkingMode | null {
+  const normalized = normalizeThinkingMode(mode, caps);
+  return normalized === 'auto' ? null : normalized;
 }

@@ -1,5 +1,15 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { Archive, ArchiveRestore, Download, FileText, Pin, Trash2, Upload } from 'lucide-react';
+import {
+  Archive,
+  ArchiveRestore,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  FileText,
+  Pin,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { Controller, useForm } from 'react-hook-form';
 import { toast } from 'sonner';
@@ -34,15 +44,14 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useAction } from '@/hooks/useAction';
-import { formatBytes } from '@/utils/format';
+import { formatBytes, formatTime } from '@/utils/format';
 import { ACCEPT } from '../Composer';
 import { saveBlob } from '../download';
 import { useChatAgents, useDefaultAgent, useSessionModels } from '../queries';
-import { useProject, useProjectCache, useProjectFiles } from './queries';
+import { useProject, useProjectCache, useProjectFiles, useProjectFileVersions } from './queries';
 
 const FORM_ID = 'project-workspace-form';
 const DEFAULT_OPTION = '__default__';
-const MAX_PROJECT_FILES = 25;
 const MAX_UPLOAD_BATCH = 5;
 
 const projectFormSchema = z.object({
@@ -215,7 +224,7 @@ function ProjectDrawerBody({
               <TabsTrigger value="files">
                 共享文件
                 <Badge variant="secondary" className="ml-1 h-5 px-1.5 text-xs font-normal">
-                  {files.length}/{MAX_PROJECT_FILES}
+                  {files.length}
                 </Badge>
               </TabsTrigger>
             </TabsList>
@@ -526,6 +535,95 @@ function ProjectConfigForm({
   );
 }
 
+function projectFileSourceLabel(file: ProjectFile): string {
+  if (file.source_type === 'agent_generated') {
+    return file.producer_name ? `AI交付物 · ${file.producer_name}` : 'AI交付物';
+  }
+  if (file.source_type === 'automation_generated') {
+    return '自动任务';
+  }
+  return file.producer_name || '上传参考';
+}
+
+function ProjectFileVersionList({
+  projectId,
+  file,
+  onDownload,
+}: {
+  projectId: string;
+  file: ProjectFile;
+  onDownload: (ver: ProjectFile) => Promise<void>;
+}) {
+  const versionsQuery = useProjectFileVersions(projectId, file.id, true);
+  const versions = useMemo(
+    () => [...(versionsQuery.data ?? [])].sort((a, b) => b.version_no - a.version_no),
+    [versionsQuery.data],
+  );
+
+  if (versionsQuery.isPending) {
+    return (
+      <div className="mt-2.5 flex flex-col gap-1.5 border-t border-border pt-2.5">
+        <Skeleton className="h-7 w-full rounded-md" />
+        <Skeleton className="h-7 w-full rounded-md" />
+      </div>
+    );
+  }
+
+  if (versionsQuery.isError) {
+    return (
+      <p className="mt-2.5 border-t border-border pt-2.5 text-xs text-destructive">
+        历史版本加载失败，请稍后重试
+      </p>
+    );
+  }
+
+  if (versions.length === 0) return null;
+
+  return (
+    <ul className="mt-2.5 flex flex-col gap-1.5 border-t border-border pt-2.5">
+      {versions.map((ver) => {
+        const isCurrent = ver.id === file.id || ver.version_no === file.version_no;
+        return (
+          <li
+            key={ver.id}
+            className="flex items-center justify-between gap-2 rounded-md bg-muted/50 px-2.5 py-1.5 text-xs"
+          >
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+              <Badge variant="outline" className="h-5 px-1.5 font-mono text-xs font-normal">
+                v{ver.version_no}
+              </Badge>
+              <span className="min-w-0 truncate text-foreground">
+                {ver.change_summary || ver.producer_name}
+              </span>
+              <time className="shrink-0 text-muted-foreground">{formatTime(ver.created_at)}</time>
+            </div>
+            {isCurrent ? (
+              <span className="shrink-0 text-muted-foreground">当前</span>
+            ) : (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label={`下载 ${ver.filename} v${ver.version_no}`}
+                      onClick={() => void onDownload(ver)}
+                    />
+                  }
+                >
+                  <Download className="size-3.5" aria-hidden="true" />
+                </TooltipTrigger>
+                <TooltipContent>下载 v{ver.version_no}</TooltipContent>
+              </Tooltip>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 function ProjectFilesPane({
   project,
   files,
@@ -537,23 +635,26 @@ function ProjectFilesPane({
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
+  const [expandedFileIds, setExpandedFileIds] = useState<ReadonlySet<string>>(() => new Set());
   const cache = useProjectCache();
   const { run, pending } = useAction(() => cache.refreshProjectFiles(project.id));
 
-  const remaining = Math.max(0, MAX_PROJECT_FILES - files.length);
+  const toggleVersions = (fileId: string) => {
+    setExpandedFileIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(fileId)) next.delete(fileId);
+      else next.add(fileId);
+      return next;
+    });
+  };
 
   const handleUploadChange = async (event: ChangeEvent<HTMLInputElement>) => {
     const selected = Array.from(event.target.files ?? []);
     event.target.value = '';
     if (!selected.length) return;
-    const allowed = Math.min(remaining, MAX_UPLOAD_BATCH);
-    if (allowed <= 0) {
-      toast.warning(`每个项目最多挂载 ${MAX_PROJECT_FILES} 个共享文件`);
-      return;
-    }
-    const batch = selected.slice(0, allowed);
+    const batch = selected.slice(0, MAX_UPLOAD_BATCH);
     if (selected.length > batch.length) {
-      toast.warning(`单次最多上传 ${allowed} 个文件，已截取前 ${batch.length} 个`);
+      toast.warning(`单次最多上传 ${MAX_UPLOAD_BATCH} 个文件，已截取前 ${batch.length} 个`);
     }
     setUploading(true);
     try {
@@ -578,11 +679,10 @@ function ProjectFilesPane({
   const handleRemove = (file: ProjectFile) => {
     void confirmDialog({
       title: `移除共享文件「${file.filename}」？`,
-      description: '移除后，该项目后续对话将不再自动挂载此参考文件。',
+      description: '移除后，该项目后续对话将不再自动挂载此共享文件。',
       confirmText: '移除',
       destructive: true,
-      onConfirm: () =>
-        run(() => projectApi.removeFile(project.id, file.artifact_id), '已移除共享文件'),
+      onConfirm: () => run(() => projectApi.deleteFile(project.id, file.id), '已移除共享文件'),
     });
   };
 
@@ -599,17 +699,17 @@ function ProjectFilesPane({
 
       <div className="flex items-center justify-between gap-3">
         <span className="text-xs text-muted-foreground">
-          已挂载 {files.length} / {MAX_PROJECT_FILES} 个参考文件
+          共 {files.length} 个共享文件（新对话按字节预算自动择新挂载）
         </span>
         <Button
           type="button"
           size="sm"
           variant="outline"
-          disabled={project.archived || remaining === 0 || pending}
+          disabled={project.archived || pending}
           loading={uploading}
           onClick={() => inputRef.current?.click()}
         >
-          <Upload className="size-3.5" />
+          <Upload className="size-3.5" aria-hidden="true" />
           上传参考文件
         </Button>
       </div>
@@ -634,7 +734,7 @@ function ProjectFilesPane({
                 disabled={uploading}
                 onClick={() => inputRef.current?.click()}
               >
-                <Upload className="size-3.5" />
+                <Upload className="size-3.5" aria-hidden="true" />
                 上传参考文件
               </Button>
             ) : undefined
@@ -642,70 +742,112 @@ function ProjectFilesPane({
         />
       ) : (
         <ul className="divide-y divide-border rounded-lg border border-border bg-card">
-          {files.map((file) => (
-            <li
-              key={file.artifact_id}
-              className="flex items-center justify-between gap-3 px-4 py-3"
-            >
-              <div className="flex min-w-0 flex-1 items-start gap-3">
-                <div className="mt-0.5 shrink-0">
-                  <FileTypeIcon name={file.filename} size={18} />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-sm font-medium text-foreground">
-                    {file.filename}
+          {files.map((file) => {
+            const hasHistory = (file.version_count ?? 1) > 1;
+            const isExpanded = expandedFileIds.has(file.id);
+            return (
+              <li key={file.id} className="px-4 py-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex min-w-0 flex-1 items-start gap-3">
+                    <div className="mt-0.5 shrink-0">
+                      <FileTypeIcon name={file.filename} size={18} />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-sm font-medium text-foreground">
+                          {file.filename}
+                        </span>
+                        <Badge
+                          variant={file.source_type === 'agent_generated' ? 'secondary' : 'outline'}
+                          className="h-5 px-1.5 text-xs font-normal"
+                        >
+                          {projectFileSourceLabel(file)}
+                        </Badge>
+                        {hasHistory ? (
+                          <button
+                            type="button"
+                            aria-expanded={isExpanded}
+                            aria-label={`展开 ${file.filename} 历史版本`}
+                            onClick={() => toggleVersions(file.id)}
+                            className="inline-flex h-5 cursor-pointer items-center gap-0.5 rounded-md border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 font-mono text-xs text-primary transition-colors hover:bg-accent"
+                          >
+                            {isExpanded ? (
+                              <ChevronDown className="size-3" aria-hidden="true" />
+                            ) : (
+                              <ChevronRight className="size-3" aria-hidden="true" />
+                            )}
+                            v{file.version_no}
+                          </button>
+                        ) : (
+                          <Badge
+                            variant="outline"
+                            className="h-5 px-1.5 font-mono text-xs font-normal text-muted-foreground"
+                          >
+                            v{file.version_no}
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                        <span>{formatBytes(file.byte_size)}</span>
+                        <code className="rounded-sm bg-muted px-1.5 py-0.5 font-mono text-xs text-foreground">
+                          {file.sandbox_path}
+                        </code>
+                        {file.note && <span className="truncate">{file.note}</span>}
+                      </div>
+                    </div>
                   </div>
-                  <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                    <span>{formatBytes(file.byte_size)}</span>
-                    <code className="rounded-sm bg-muted px-1.5 py-0.5 font-mono text-xs text-foreground">
-                      {file.sandbox_path}
-                    </code>
-                    {file.note && <span className="truncate">{file.note}</span>}
+
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={`下载 ${file.filename}`}
+                            onClick={() => void handleDownload(file)}
+                          />
+                        }
+                      >
+                        <Download className="size-4" aria-hidden="true" />
+                      </TooltipTrigger>
+                      <TooltipContent>下载</TooltipContent>
+                    </Tooltip>
+
+                    {!project.archived && (
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              disabled={pending}
+                              aria-label={`移除 ${file.filename}`}
+                              className="text-muted-foreground hover:text-destructive"
+                              onClick={() => handleRemove(file)}
+                            />
+                          }
+                        >
+                          <Trash2 className="size-4" aria-hidden="true" />
+                        </TooltipTrigger>
+                        <TooltipContent>移除</TooltipContent>
+                      </Tooltip>
+                    )}
                   </div>
                 </div>
-              </div>
 
-              <div className="flex shrink-0 items-center gap-1">
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-sm"
-                        aria-label={`下载 ${file.filename}`}
-                        onClick={() => void handleDownload(file)}
-                      />
-                    }
-                  >
-                    <Download className="size-4" />
-                  </TooltipTrigger>
-                  <TooltipContent>下载</TooltipContent>
-                </Tooltip>
-
-                {!project.archived && (
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-sm"
-                          disabled={pending}
-                          aria-label={`移除 ${file.filename}`}
-                          className="text-muted-foreground hover:text-destructive"
-                          onClick={() => handleRemove(file)}
-                        />
-                      }
-                    >
-                      <Trash2 className="size-4" />
-                    </TooltipTrigger>
-                    <TooltipContent>移除</TooltipContent>
-                  </Tooltip>
+                {hasHistory && isExpanded && (
+                  <ProjectFileVersionList
+                    projectId={project.id}
+                    file={file}
+                    onDownload={handleDownload}
+                  />
                 )}
-              </div>
-            </li>
-          ))}
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>

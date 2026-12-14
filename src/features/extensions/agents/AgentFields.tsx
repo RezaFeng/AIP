@@ -1,6 +1,11 @@
+import { Fragment } from 'react';
 import { Controller, useFormContext } from 'react-hook-form';
-import type { AvailableModel } from '@/api/agents';
-import { MultiSelect, type MultiSelectGroup } from '@/components/MultiSelect';
+import type { AvailableModel, ThinkingMode } from '@/api/agents';
+import {
+  MultiSelect,
+  type MultiSelectGroup,
+  type MultiSelectOption,
+} from '@/components/MultiSelect';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -9,11 +14,13 @@ import {
   Select,
   SelectContent,
   SelectItem,
+  SelectSeparator,
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
+import { THINKING_MODES, thinkingModeLabels } from '@/features/chat/reasoning';
 import { FieldHint, visibilityOptions } from '../ExtensionsLayout';
 import type { AgentValues, ConnectorOption } from './agent';
 import type { Selectable } from './queries';
@@ -163,6 +170,50 @@ export function BasicFields({
         )}
       </div>
 
+      <div className="flex flex-col gap-2">
+        <FieldHint
+          htmlFor="agent-thinking-mode"
+          label="思考模式"
+          hint="调用推理模型时的默认思考开关与推理强度；若所选模型不支持推理或强度调节，将自动兼容处理。"
+        />
+        <Controller
+          control={control}
+          name="thinking_mode"
+          render={({ field }) => (
+            <Select
+              disabled={disabled}
+              value={field.value}
+              items={THINKING_MODES.map((mode) => ({
+                value: mode,
+                label: thinkingModeLabels[mode],
+              }))}
+              onValueChange={(value) => {
+                if (value) field.onChange(value as ThinkingMode);
+              }}
+            >
+              <SelectTrigger
+                id="agent-thinking-mode"
+                className="w-full"
+                aria-invalid={Boolean(errors.thinking_mode)}
+              >
+                <SelectValue placeholder="选择思考模式" />
+              </SelectTrigger>
+              <SelectContent>
+                {THINKING_MODES.map((mode, index) => (
+                  <Fragment key={mode}>
+                    {index === 3 && <SelectSeparator />}
+                    <SelectItem value={mode}>{thinkingModeLabels[mode]}</SelectItem>
+                  </Fragment>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+        />
+        {errors.thinking_mode && (
+          <p className="text-xs text-destructive">{errors.thinking_mode.message}</p>
+        )}
+      </div>
+
       {editing && (
         <div className="flex flex-col gap-2">
           <FieldHint
@@ -217,26 +268,92 @@ export function BasicFields({
   );
 }
 
-/** 能力：技能，以及以连接器为单位关联的工具；知识库暂未开放。 */
-export function CapabilityFields({
-  selectable,
-  disabled = false,
-}: {
-  selectable: Selectable;
+interface SkillSelectFieldProps {
+  selectable: Pick<Selectable, 'mySkills' | 'sharedSkills'>;
+  value: number[];
+  onChange: (next: number[]) => void;
   disabled?: boolean;
-}) {
-  const {
-    control,
-    formState: { errors },
-  } = useFormContext<AgentValues>();
-  const { mySkills, sharedSkills, connectors } = selectable;
-  const toolCount = (id: number) => connectors.find((c) => c.id === id)?.tools.length ?? 0;
+  invalid?: boolean;
+  error?: string;
+  label?: string;
+  hint?: string;
+  extraOptions?: MultiSelectOption<number>[];
+  emptyPlaceholder?: string;
+  searchPlaceholder?: string;
+}
 
+/** 技能多选字段（按我的技能 / 共享资源分组，供 AI员工与群助手配置复用）。 */
+export function SkillSelectField({
+  selectable,
+  value,
+  onChange,
+  disabled = false,
+  invalid = false,
+  error,
+  label = '技能',
+  hint = '保存时使用所选技能的最新版本。',
+  extraOptions,
+  emptyPlaceholder = '还没有可用的技能',
+  searchPlaceholder = '搜索技能名称或描述…',
+}: SkillSelectFieldProps) {
+  const { mySkills, sharedSkills } = selectable;
   const skillGroups = byOwner(
     '我的技能',
     mySkills.map((s) => ({ value: s.id, label: s.name, description: s.description })),
     sharedSkills.map((s) => ({ value: s.id, label: s.name, description: s.description })),
   );
+  if (extraOptions && extraOptions.length > 0) {
+    skillGroups.push({ label: '其他已挂载技能', options: extraOptions });
+  }
+  const hasOptions = mySkills.length + sharedSkills.length + (extraOptions?.length ?? 0) > 0;
+
+  return (
+    <div className="flex flex-col gap-2">
+      <FieldHint label={label} hint={hint} />
+      <MultiSelect<number>
+        value={value}
+        onChange={onChange}
+        groups={skillGroups}
+        disabled={disabled}
+        invalid={invalid}
+        placeholder={hasOptions ? '选择技能' : emptyPlaceholder}
+        searchPlaceholder={searchPlaceholder}
+        emptyText="没有匹配的技能"
+      />
+      {error && <p className="text-xs text-destructive">{error}</p>}
+    </div>
+  );
+}
+
+interface ConnectorSelectFieldProps {
+  connectors: ConnectorOption[];
+  value: number[];
+  onChange: (next: number[]) => void;
+  disabled?: boolean;
+  invalid?: boolean;
+  error?: string;
+  label?: string;
+  hint?: string;
+  extraOptions?: MultiSelectOption<number>[];
+  emptyPlaceholder?: string;
+  searchPlaceholder?: string;
+}
+
+/** 连接器多选字段（按我的连接器 / 公开连接器 / 共享资源分组，供 AI员工与群助手配置复用）。 */
+export function ConnectorSelectField({
+  connectors,
+  value,
+  onChange,
+  disabled = false,
+  invalid = false,
+  error,
+  label = '连接器',
+  hint = 'AI员工可以调用所选连接器中的全部已同步工具。',
+  extraOptions,
+  emptyPlaceholder = '还没有可用的连接器',
+  searchPlaceholder = '搜索连接器名称…',
+}: ConnectorSelectFieldProps) {
+  const toolCount = (id: number) => connectors.find((c) => c.id === id)?.tools.length ?? 0;
 
   const connectorGroups: MultiSelectGroup<number>[] = [
     {
@@ -255,49 +372,72 @@ export function CapabilityFields({
         .filter((c) => c.shared && c.visibility !== 'public')
         .map((c) => connectorOption(c, toolCount(c.id))),
     },
+    ...(extraOptions && extraOptions.length > 0
+      ? [{ label: '其他已挂载连接器', options: extraOptions }]
+      : []),
   ].filter((g) => g.options.length > 0);
+  const hasOptions = connectors.length + (extraOptions?.length ?? 0) > 0;
+
+  return (
+    <div className="flex flex-col gap-2">
+      <FieldHint label={label} hint={hint} />
+      <MultiSelect<number>
+        value={value}
+        onChange={onChange}
+        groups={connectorGroups}
+        disabled={disabled}
+        invalid={invalid}
+        placeholder={hasOptions ? '选择连接器' : emptyPlaceholder}
+        searchPlaceholder={searchPlaceholder}
+        emptyText="没有匹配的连接器"
+      />
+      {error && <p className="text-xs text-destructive">{error}</p>}
+    </div>
+  );
+}
+
+/** 能力：技能，以及以连接器为单位关联的工具；知识库暂未开放。 */
+export function CapabilityFields({
+  selectable,
+  disabled = false,
+}: {
+  selectable: Selectable;
+  disabled?: boolean;
+}) {
+  const {
+    control,
+    formState: { errors },
+  } = useFormContext<AgentValues>();
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-col gap-2">
-        <FieldHint label="技能" hint="保存时使用所选技能的最新版本。" />
-        <Controller
-          control={control}
-          name="skill_ids"
-          render={({ field }) => (
-            <MultiSelect<number>
-              value={field.value ?? []}
-              onChange={field.onChange}
-              groups={skillGroups}
-              disabled={disabled}
-              invalid={Boolean(errors.skill_ids)}
-              placeholder={mySkills.length + sharedSkills.length ? '选择技能' : '还没有可用的技能'}
-              searchPlaceholder="搜索技能名称或描述…"
-              emptyText="没有匹配的技能"
-            />
-          )}
-        />
-        {errors.skill_ids && <p className="text-xs text-destructive">{errors.skill_ids.message}</p>}
-      </div>
+      <Controller
+        control={control}
+        name="skill_ids"
+        render={({ field }) => (
+          <SkillSelectField
+            selectable={selectable}
+            value={field.value ?? []}
+            onChange={field.onChange}
+            disabled={disabled}
+            invalid={Boolean(errors.skill_ids)}
+            error={errors.skill_ids?.message}
+          />
+        )}
+      />
 
-      <div className="flex flex-col gap-2">
-        <FieldHint label="连接器" hint="AI员工可以调用所选连接器中的全部已同步工具。" />
-        <Controller
-          control={control}
-          name="connector_ids"
-          render={({ field }) => (
-            <MultiSelect<number>
-              value={field.value ?? []}
-              onChange={field.onChange}
-              groups={connectorGroups}
-              disabled={disabled}
-              placeholder={connectors.length ? '选择连接器' : '还没有可用的连接器'}
-              searchPlaceholder="搜索连接器名称…"
-              emptyText="没有匹配的连接器"
-            />
-          )}
-        />
-      </div>
+      <Controller
+        control={control}
+        name="connector_ids"
+        render={({ field }) => (
+          <ConnectorSelectField
+            connectors={selectable.connectors}
+            value={field.value ?? []}
+            onChange={field.onChange}
+            disabled={disabled}
+          />
+        )}
+      />
 
       <div className="flex flex-col gap-2">
         <FieldHint pending label="知识库" />

@@ -41,7 +41,6 @@ export type SpaceMessageCreateInput = components['schemas']['SpaceMessageCreateI
 export type SpaceMessageCreateResult = components['schemas']['SpaceMessageCreateOut'];
 export type SpaceMessagesPage = components['schemas']['SpaceMessagesPageOut'];
 export type SpaceRunSummary = components['schemas']['SpaceRunSummaryOut'];
-export type SpaceQueuedRunUpdateInput = components['schemas']['SpaceQueuedRunUpdateIn'];
 export type SpaceFile = components['schemas']['SpaceFileOut'];
 export type UserDirectoryItem = components['schemas']['UserDirectoryItemOut'];
 export type SpaceThinkingMode = components['schemas']['ModelThinkingMode'];
@@ -201,12 +200,12 @@ export const spaceApi = {
     );
   },
 
-  sendMessage: (spaceId: string, body: SpaceMessageCreateInput) =>
+  sendMessage: (spaceId: string, body: SpaceMessageCreateInput, idemKey?: string) =>
     writeOrNotify(() =>
       request<SpaceMessageCreateResult>(`${spacePath(spaceId)}/messages`, {
         method: 'POST',
         json: body,
-        headers: idempotencyKey(),
+        headers: idempotencyKey(idemKey),
       }),
     ),
 
@@ -246,22 +245,6 @@ export const spaceApi = {
       [],
     );
   },
-
-  updateQueuedRun: (
-    spaceId: string,
-    run: Pick<SpaceRunSummary, 'run_id' | 'version'>,
-    inputText: string,
-  ) =>
-    writeOrNotify(() =>
-      request<SpaceRunSummary>(
-        `${spacePath(spaceId)}/runs/${encodeURIComponent(run.run_id)}/update-queued`,
-        {
-          method: 'POST',
-          headers: { 'If-Match': `"${run.version}"` },
-          json: { input_text: inputText } satisfies SpaceQueuedRunUpdateInput,
-        },
-      ),
-    ),
 
   files: (spaceId: string, params?: SpaceFilesParams, signal?: AbortSignal) => {
     const query = new URLSearchParams();

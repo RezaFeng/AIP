@@ -8,7 +8,7 @@ import {
   unwrap,
   type Page,
 } from './client';
-import type { Model } from './models';
+import type { Capability, Model, ModelDefaultSlot, ThinkingMode } from './models';
 import type { components } from './schema.generated';
 import { readRunStream } from './sse';
 
@@ -35,7 +35,9 @@ export type RunState = components['schemas']['RunState'];
 export type InterruptKind = components['schemas']['InterruptKind'];
 export type CallKind = 'skill' | 'tool' | 'mcp' | 'plan';
 export type CallStatus = 'running' | 'succeeded' | 'failed' | 'interrupted';
+export type { ThinkingMode };
 export type RunSummary = components['schemas']['RunOut'];
+export type RunQueuedUpdateInput = components['schemas']['RunQueuedUpdateIn'];
 export type RunInterrupt = components['schemas']['InterruptOut'];
 export type RunSteerResult = components['schemas']['RunSteerOut'];
 export type ToolApprovalResolveInput = components['schemas']['ToolApprovalResolveIn'];
@@ -74,6 +76,9 @@ export interface SessionModelOption {
   provider_name: string;
   selectable: boolean;
   notice: string | null;
+  effective_capabilities: Capability[];
+  supports_reasoning_effort: boolean;
+  default_slots: ModelDefaultSlot[];
 }
 
 /** 带协议线游标的事件：游标在一次业务运行内连续递增，用于去重与断线续传。 */
@@ -180,6 +185,21 @@ export const sessionApi = {
     body: SessionRunSubmitInput,
     options: { key?: string; expectedVersion?: number; signal?: AbortSignal } = {},
   ) => openStreamRun(`${sessionPath(sessionId)}/runs`, body, options),
+  /** 提交新一轮对话运行到队列（不带 Accept: text/event-stream，直接返回 RunSummary JSON）。 */
+  enqueueRun: (
+    sessionId: string,
+    body: SessionRunSubmitInput,
+    options: { key?: string; expectedVersion?: number; signal?: AbortSignal } = {},
+  ) =>
+    request<RunSummary>(`${sessionPath(sessionId)}/runs`, {
+      method: 'POST',
+      json: body,
+      headers: {
+        ...idempotencyKey(options.key),
+        ...(options.expectedVersion !== undefined ? ifMatch(options.expectedVersion) : {}),
+      },
+      signal: options.signal,
+    }),
   /** 查询当前对话全部上传附件与各轮最新正式交付物（服务端按文件名去重并聚合版本）。 */
   files: (sessionId: string, signal?: AbortSignal) =>
     request<SessionFile[]>(`${sessionPath(sessionId)}/files`, { signal }),
@@ -220,6 +240,9 @@ export const sessionApi = {
           provider_name: m.provider_name ?? '',
           selectable: m.selectable !== false,
           notice: m.notice ?? null,
+          effective_capabilities: m.effective_capabilities ?? m.verified_capabilities ?? [],
+          supports_reasoning_effort: Boolean(m.supports_reasoning_effort),
+          default_slots: m.default_slots ?? [],
         })),
     ),
 };
@@ -229,6 +252,12 @@ export const runApi = {
     request<RunSummary>(`/runs/${encodeURIComponent(runId)}`, { signal }),
   cancel: (runId: string) =>
     request<RunSummary>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' }),
+  updateQueued: (runId: string, inputText: string, expectedVersion?: number) =>
+    request<RunSummary>(`/runs/${encodeURIComponent(runId)}/update-queued`, {
+      method: 'POST',
+      headers: expectedVersion !== undefined ? ifMatch(expectedVersion) : undefined,
+      json: { input_text: inputText } satisfies RunQueuedUpdateInput,
+    }),
   steer: (runId: string, content: string) =>
     request<RunSteerResult>(`/runs/${encodeURIComponent(runId)}/steer`, {
       method: 'POST',

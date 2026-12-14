@@ -15,6 +15,7 @@ import {
   type Artifact,
   type FileRef,
   type RunState,
+  type ThinkingMode,
 } from '@/api/chat';
 import { randomUuid } from '@/utils/id';
 import { ACCEPT, MAX_FILES } from './Composer';
@@ -36,6 +37,13 @@ export interface NoticePartData {
 
 export interface ArtifactsPartData {
   files: FileRef[];
+}
+
+export interface QueuedPartData {
+  runId: string;
+  version?: number;
+  initialText: string;
+  isHandoff: boolean;
 }
 
 interface YPointAttachmentAdapter extends AttachmentAdapter {
@@ -137,7 +145,15 @@ export function buildChatEntries(
         {
           kind: 'assistant',
           turn,
-          reply: { ...liveReply, artifacts: turn.reply.artifacts },
+          reply: {
+            ...liveReply,
+            agentId: liveReply.agentId ?? turn.reply.agentId,
+            agentName: liveReply.agentName ?? turn.reply.agentName,
+            handoffFromRunId: liveReply.handoffFromRunId ?? turn.reply.handoffFromRunId,
+            handoffFromAgentName: liveReply.handoffFromAgentName ?? turn.reply.handoffFromAgentName,
+            handoffReason: liveReply.handoffReason ?? turn.reply.handoffReason,
+            artifacts: turn.reply.artifacts,
+          },
         },
       );
       continue;
@@ -187,6 +203,18 @@ export function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
     });
   }
   const answer = answerOf(reply);
+  if (reply.state === 'queued' && processSteps(reply).length === 0 && !answer.trim()) {
+    parts.push({
+      type: 'data-y-point-queued',
+      id: `queued-${reply.runId}`,
+      data: {
+        runId: reply.runId,
+        version: reply.version,
+        initialText: turn.question.content,
+        isHandoff: Boolean(turn.question.handoffFromRunId || reply.handoffFromRunId),
+      } satisfies QueuedPartData,
+    });
+  }
   if (answer.trim()) {
     parts.push({ type: 'text', text: answer });
   }
@@ -228,6 +256,7 @@ export function extractAppendPayload(
   modelId: number | undefined,
   mentionedAgentIds: number[],
   skillIds: number[],
+  thinkingMode?: ThinkingMode | null,
 ): { input: ChatInput; attachments: FileRef[] } {
   const text = msg.content
     .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
@@ -265,6 +294,7 @@ export function extractAppendPayload(
       files,
       ...(mentionedAgentIds.length > 0 ? { mentionedAgentIds } : {}),
       ...(skillIds.length > 0 ? { skillIds } : {}),
+      ...(thinkingMode !== undefined ? { thinkingMode } : {}),
     },
     attachments,
   };
@@ -279,6 +309,7 @@ interface Options {
   modelId: number | null;
   mentionedAgentIds: number[];
   skillIds: number[];
+  thinkingMode?: ThinkingMode | null;
   onNew: (input: ChatInput, attachments: FileRef[]) => Promise<void>;
   onEdit: (turn: Turn, text: string) => void;
   onReload: (turn: Turn) => void;
@@ -295,6 +326,7 @@ export function useYPointRuntime({
   modelId,
   mentionedAgentIds,
   skillIds,
+  thinkingMode = null,
   onNew,
   onEdit,
   onReload,
@@ -307,13 +339,15 @@ export function useYPointRuntime({
   const modelIdRef = useRef(modelId);
   const mentionedRef = useRef(mentionedAgentIds);
   const skillIdsRef = useRef(skillIds);
+  const thinkingModeRef = useRef(thinkingMode);
   const onNewRef = useRef(onNew);
   useEffect(() => {
     modelIdRef.current = modelId;
     mentionedRef.current = mentionedAgentIds;
     skillIdsRef.current = skillIds;
+    thinkingModeRef.current = thinkingMode;
     onNewRef.current = onNew;
-  }, [modelId, mentionedAgentIds, skillIds, onNew]);
+  }, [modelId, mentionedAgentIds, skillIds, thinkingMode, onNew]);
 
   const messages = useMemo(
     () => buildChatEntries(turns, liveReply, entryCache),
@@ -333,6 +367,7 @@ export function useYPointRuntime({
         modelIdRef.current ?? undefined,
         mentionedRef.current,
         skillIdsRef.current,
+        thinkingModeRef.current,
       );
       attachments.reset();
       try {

@@ -1,19 +1,17 @@
 # AGENTS.md
 
-南枢：南方电网内部智能体平台的前端，后端为 [RezaFeng/AIP](https://github.com/RezaFeng/AIP)（基于 y-point，本地在 `../y-point`）。本文件写给参与开发的编码代理：先读必读文档，再遵守下列规则。
+南枢是南方电网内部智能体平台的前端，后端为 [RezaFeng/AIP](https://github.com/RezaFeng/AIP)（基于 y-point，本地在 `../y-point`）。
 
-## 必读
+## 按任务查阅
 
-| 文档                                                | 用途                                                                                                     |
-| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| [docs/handoff.md](./docs/handoff.md)                | **从第〇节开始**：当前进度、下一步、运行环境、用户偏好                                                   |
-| [GLOSSARY.md](./GLOSSARY.md)                        | 业务术语与面向用户时的禁用词（如不说 Agent、Tool、MCP、会话）                                            |
-| [docs/adr/](./docs/adr)                             | 架构决策：0001 普通对话挂在私有“南枢助手”，0003 连接器 = y-point MCP 连接（取代 0002 按 `mcp_url` 聚合） |
-| [docs/backlog.md](./docs/backlog.md)                | 已知待办与等待后端支持的事项                                                                             |
-| [docs/ui-standards.md](./docs/ui-standards.md)      | **前端规范**：组件选型地图、字体、冷蓝白语义色、4px 间距、Animate UI v2 动效、HTTP 兼容与 Lint 校验      |
-| [docs/backend-proposals/](./docs/backend-proposals) | 已向 y-point 提交的后端缺口方案（issue 的本地副本）                                                      |
-| y-point 接口                                        | 运行中实例 `http://127.0.0.1:7769/api/v1/openapi.json`；响应 schema 多为空，返回字段以 y-point 源码为准  |
-| 原型                                                | Pencil 文件《电网智能体.pen》（经 Pencil MCP 读取，不要直接读 .pen 文件）                                |
+只查阅与当前任务相关的章节。优先用 `rg` 在对应模块定位符号和调用方，再读必要代码。默认跳过依赖目录、构建产物和锁文件，生成类型仅按名称检索。复用本轮已读且未变化的内容。
+
+- 接续开发时从 [交接记录](./docs/handoff.md) 第〇节确认进度和下一步。排查环境问题时直接查对应小节。
+- 修改用户可见文案时核对 [术语表](./GLOSSARY.md) 中的用词和禁用词。修改界面、交互或动效时查 [前端规范](./docs/ui-standards.md) 对应章节。
+- 涉及架构决策时查相关 [ADR](./docs/adr/)。普通对话参考 0001，连接器参考已取代 0002 的 0003。
+- 联调 API 或 SSE 时先查 `src/api/` 封装和调用方。需要核实契约时查 `http://127.0.0.1:7769/api/v2/openapi.json` 中的对应端点，未覆盖的行为只读核对后端源码。
+- 确认后端能力缺口时检索 [待办](./docs/backlog.md) 和 [已有提案](./docs/backend-proposals/)，避免重复提交。
+- 对照原型时通过 Pencil MCP 读取《电网智能体.pen》相关页面，不直接读取 `.pen` 文件。
 
 ## 重要规则
 
@@ -39,7 +37,7 @@
 ## 运行与验证
 
 - 前端：`pnpm dev` → http://127.0.0.1:5180（`/api` 代理到 127.0.0.1:7769）。账号 `admin` / `Admin123456!`。
-- 后端：在 `../y-point` 以 `DEBUG=False` 启动 API（`uv run python local_run.py`）与 worker（`uv run python -m app.worker`）。结束进程时不要用 `pkill -f`，它会匹配到当前 shell，先用 `ps` 找到 pid。
+- 需要启动后端时，在 `../y-point` 按 `docs/local-development.md` 的指引以 `DEBUG=False` 启动 API 和 worker。结束进程时不要用 `pkill -f`，它会匹配到当前 shell，先用 `ps` 找到 pid。
 - 浏览器实测：用 `/tmp/pw` 下的 Playwright 脚本（`/tmp` 重启后会丢失，需重建）；对话输入框用 `textarea[aria-label="输入消息"]`（或 `getByLabel("输入消息")`）定位。
 - MCP 联调用公开免鉴权的 `https://mcp.deepwiki.com/mcp`。y-point 只允许公网 HTTPS，本机代理的 fake-ip（198.18.x.x）会被拒绝，需在 WSL `/etc/hosts` 写入真实 IP。
 - GitHub：WSL 的 `gh` 通过包装脚本复用 Windows Git Credential Manager 的凭据，见 handoff 的“环境要点”。

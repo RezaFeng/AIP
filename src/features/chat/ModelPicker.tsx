@@ -1,6 +1,6 @@
-import { ChevronUp } from 'lucide-react';
+import { ChevronDown, ChevronUp } from 'lucide-react';
 import { Fragment, useState } from 'react';
-import { toast } from 'sonner';
+import type { ThinkingMode } from '@/api/agents';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -16,7 +16,11 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
-import { reasoningLabels, useReasoning, type ReasoningLevel } from './reasoning';
+import {
+  normalizeThinkingMode,
+  reasoningLabels,
+  type ModelThinkingCapabilities,
+} from './reasoning';
 
 export interface ModelOption {
   id: number;
@@ -26,25 +30,79 @@ export interface ModelOption {
   disabled?: boolean;
 }
 
-interface Props {
-  models: ModelOption[];
-  modelId?: number;
-  onModelChange: (id: number) => void;
-  disabled?: boolean;
+export interface ModelPickerAutoOption {
+  label: string;
+  onSelect: () => void;
 }
 
-const levels: ReasoningLevel[] = ['auto', 'off', 'low', 'medium', 'high'];
+interface Props {
+  models: ModelOption[];
+  modelId?: number | null;
+  onModelChange: (id: number) => void;
+  autoOption?: ModelPickerAutoOption;
+  /** 当 modelId 非空但未在 models 中找到时的兜底显示名。 */
+  fallbackLabel?: string;
+  thinkingMode?: ThinkingMode;
+  onThinkingModeChange?: (mode: ThinkingMode) => void;
+  thinkingCapabilities?: ModelThinkingCapabilities;
+  modelDisabled?: boolean;
+  thinkingDisabled?: boolean;
+  disabled?: boolean;
+  /** 'composer'：底部工具栏无边框向上展开；'field'：表单/设置页边框向下展开。 */
+  variant?: 'composer' | 'field';
+  side?: 'top' | 'bottom';
+  align?: 'start' | 'end';
+  id?: string;
+  ariaLabel?: string;
+  triggerClassName?: string;
+}
 
-/** 输入框右下角：模型与推理等级两级菜单，按钮显示“模型 · 推理等级”。 */
-export function ModelPicker({ models, modelId, onModelChange, disabled }: Props) {
-  const reasoning = useReasoning();
-  const current = models.find((m) => m.id === modelId);
+const AUTO_MODEL_VALUE = '__auto__';
+
+const DEFAULT_THINKING_CAPABILITIES: ModelThinkingCapabilities = {
+  supportsReasoning: false,
+  supportsReasoningEffort: false,
+};
+
+const EFFORT_MODES: readonly ThinkingMode[] = ['auto', 'disabled', 'low', 'medium', 'high'];
+const BINARY_MODES: readonly ThinkingMode[] = ['auto', 'disabled', 'enabled'];
+
+/** 模型与推理等级两级菜单，按钮显示“模型名 + 推理等级”。 */
+export function ModelPicker({
+  models,
+  modelId,
+  onModelChange,
+  autoOption,
+  fallbackLabel,
+  thinkingMode = 'auto',
+  onThinkingModeChange,
+  thinkingCapabilities = DEFAULT_THINKING_CAPABILITIES,
+  modelDisabled,
+  thinkingDisabled,
+  disabled,
+  variant = 'composer',
+  side,
+  align,
+  id,
+  ariaLabel,
+  triggerClassName,
+}: Props) {
+  const current = modelId != null ? models.find((m) => m.id === modelId) : undefined;
+  const displayLabel =
+    modelId == null
+      ? (autoOption?.label ?? '选择模型')
+      : (current?.label ?? fallbackLabel ?? '选择模型');
   const [open, setOpen] = useState(false);
 
   const providers = [...new Set(models.map((m) => m.provider ?? ''))];
-
-  const changeLevel = (level: ReasoningLevel) =>
-    reasoning.change(level).catch((error: Error) => toast.error(error.message));
+  const { supportsReasoning, supportsReasoningEffort } = thinkingCapabilities;
+  const resolvedThinkingMode = normalizeThinkingMode(thinkingMode, thinkingCapabilities);
+  const thinkingOptions = supportsReasoningEffort ? EFFORT_MODES : BINARY_MODES;
+  const canEditThinking = supportsReasoning && Boolean(onThinkingModeChange) && !thinkingDisabled;
+  const isField = variant === 'field';
+  const menuSide = side ?? (isField ? 'bottom' : 'top');
+  const menuAlign = align ?? 'end';
+  const ChevronIcon = isField ? ChevronDown : ChevronUp;
 
   return (
     <DropdownMenu open={open} onOpenChange={setOpen}>
@@ -52,42 +110,80 @@ export function ModelPicker({ models, modelId, onModelChange, disabled }: Props)
         disabled={disabled}
         render={
           <Button
+            id={id}
             type="button"
-            variant="ghost"
+            variant={isField ? 'outline' : 'ghost'}
             size="sm"
-            title={current?.label}
-            className="h-8 max-w-full min-w-0 shrink gap-1.5 px-2 text-xs font-normal text-muted-foreground hover:text-foreground @sm/composer:max-w-[240px] @sm/composer:px-2.5"
+            title={displayLabel}
+            aria-label={ariaLabel}
+            className={cn(
+              isField
+                ? 'h-9 max-w-full min-w-0 justify-between gap-2 border-input bg-transparent px-3 text-sm font-normal text-foreground shadow-xs hover:bg-accent hover:text-accent-foreground'
+                : 'h-8 max-w-full min-w-0 shrink gap-1.5 px-2 text-xs font-normal text-muted-foreground hover:text-foreground @sm/composer:max-w-[240px] @sm/composer:px-2.5',
+              triggerClassName,
+            )}
           />
         }
       >
-        <span className="min-w-0 truncate font-medium text-foreground">
-          {current?.label ?? '选择模型'}
-        </span>
-        {reasoning.level && (
-          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
-            {reasoningLabels[reasoning.level]}
+        {isField ? (
+          <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
+            <span className="min-w-0 truncate">{displayLabel}</span>
+            {supportsReasoning && (
+              <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] leading-none text-muted-foreground">
+                {reasoningLabels[resolvedThinkingMode]}
+              </span>
+            )}
           </span>
+        ) : (
+          <>
+            <span className="min-w-0 truncate font-medium text-foreground">{displayLabel}</span>
+            {supportsReasoning && (
+              <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                {reasoningLabels[resolvedThinkingMode]}
+              </span>
+            )}
+          </>
         )}
-        <ChevronUp
+        <ChevronIcon
           className={cn(
             'size-3.5 shrink-0 transition-transform duration-200',
+            isField && 'text-muted-foreground',
             open && 'rotate-180',
           )}
         />
       </DropdownMenuTrigger>
-      <DropdownMenuContent side="top" align="end" className="w-56 max-w-[calc(100vw-1rem)]">
+      <DropdownMenuContent
+        side={menuSide}
+        align={menuAlign}
+        className="w-56 max-w-[calc(100vw-1rem)]"
+      >
         <DropdownMenuSub>
-          <DropdownMenuSubTrigger className="justify-between gap-3">
+          <DropdownMenuSubTrigger disabled={modelDisabled} className="justify-between gap-3">
             <span>模型</span>
-            <span className="max-w-28 truncate text-xs text-muted-foreground">
-              {current?.label ?? '选择模型'}
-            </span>
+            <span className="max-w-28 truncate text-xs text-muted-foreground">{displayLabel}</span>
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-72 w-56 max-w-[calc(100vw-1rem)]">
+          <DropdownMenuSubContent
+            className={cn('max-h-72 max-w-[calc(100vw-1rem)]', autoOption ? 'w-60' : 'w-56')}
+          >
             <DropdownMenuRadioGroup
-              value={modelId !== undefined ? String(modelId) : ''}
-              onValueChange={(value) => onModelChange(Number(value))}
+              value={modelId != null ? String(modelId) : autoOption ? AUTO_MODEL_VALUE : ''}
+              onValueChange={(value) => {
+                if (value === AUTO_MODEL_VALUE) {
+                  if (modelId != null) autoOption?.onSelect();
+                  return;
+                }
+                const nextId = Number(value);
+                if (Number.isFinite(nextId) && nextId !== modelId) onModelChange(nextId);
+              }}
             >
+              {autoOption && (
+                <>
+                  <DropdownMenuRadioItem value={AUTO_MODEL_VALUE} closeOnClick>
+                    <span className="truncate">{autoOption.label}</span>
+                  </DropdownMenuRadioItem>
+                  {models.length > 0 && <DropdownMenuSeparator />}
+                </>
+              )}
               {providers.map((provider, groupIndex) => {
                 const groupModels = models.filter((m) => (m.provider ?? '') === provider);
                 if (!groupModels.length) return null;
@@ -100,7 +196,12 @@ export function ModelPicker({ models, modelId, onModelChange, disabled }: Props)
                       </DropdownMenuLabel>
                     )}
                     {groupModels.map((m) => (
-                      <DropdownMenuRadioItem key={m.id} value={String(m.id)} disabled={m.disabled}>
+                      <DropdownMenuRadioItem
+                        key={m.id}
+                        value={String(m.id)}
+                        disabled={m.disabled}
+                        closeOnClick
+                      >
                         <span className="truncate">{m.label}</span>
                       </DropdownMenuRadioItem>
                     ))}
@@ -112,22 +213,25 @@ export function ModelPicker({ models, modelId, onModelChange, disabled }: Props)
         </DropdownMenuSub>
 
         <DropdownMenuSub>
-          <DropdownMenuSubTrigger disabled={!reasoning.editable} className="justify-between gap-3">
+          <DropdownMenuSubTrigger disabled={!canEditThinking} className="justify-between gap-3">
             <span>推理等级</span>
             <span className="text-xs text-muted-foreground">
-              {reasoning.level ? reasoningLabels[reasoning.level] : '默认'}
+              {supportsReasoning ? reasoningLabels[resolvedThinkingMode] : '不支持'}
             </span>
           </DropdownMenuSubTrigger>
           <DropdownMenuSubContent className="w-40 max-w-[calc(100vw-1rem)]">
             <DropdownMenuRadioGroup
-              value={reasoning.level ?? ''}
-              onValueChange={(value) => void changeLevel(value as ReasoningLevel)}
+              value={resolvedThinkingMode}
+              onValueChange={(value) => {
+                const nextMode = value as ThinkingMode;
+                if (nextMode !== resolvedThinkingMode) onThinkingModeChange?.(nextMode);
+              }}
             >
-              {levels.map((level, index) => (
-                <Fragment key={level}>
-                  {index === 2 && <DropdownMenuSeparator />}
-                  <DropdownMenuRadioItem value={level}>
-                    {reasoningLabels[level]}
+              {thinkingOptions.map((mode, index) => (
+                <Fragment key={mode}>
+                  {supportsReasoningEffort && index === 2 && <DropdownMenuSeparator />}
+                  <DropdownMenuRadioItem value={mode} closeOnClick>
+                    {reasoningLabels[mode]}
                   </DropdownMenuRadioItem>
                 </Fragment>
               ))}

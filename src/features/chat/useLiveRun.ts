@@ -1,11 +1,17 @@
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { toast } from 'sonner';
 import { runApi, terminalStates, type RunState } from '@/api/chat';
 import { ApiError } from '@/api/client';
 import { dropRun, isTrackingRun, liveRunOf, observeRun, submitting, trackRun } from './liveRuns';
 import { useChatCache } from './queries';
 import { emptyReply } from './reply';
-import { resolveInterrupt, submitMessage, type ApprovalDecision, type ChatInput } from './submit';
+import {
+  resolveInterrupt,
+  submitMessage,
+  submitMessageQueued,
+  type ApprovalDecision,
+  type ChatInput,
+} from './submit';
 
 const TERMINAL_TOASTS: Partial<Record<RunState, string>> = {
   timed_out: '审批已超时，本轮已结束',
@@ -15,15 +21,27 @@ const TERMINAL_TOASTS: Partial<Record<RunState, string>> = {
 };
 
 /**
- * 当前对话的运行操作：V2 原生提交、中断审批与停止。
+ * 当前对话的运行操作：V2 原生提交、排队追加、中断审批与停止。
  */
-export function useLiveRun(sessionId: string | undefined, activeRunId?: string) {
+export function useLiveRun(
+  sessionId: string | undefined,
+  activeRunId?: string,
+  onAfterFinish?: () => Promise<unknown>,
+) {
   const cache = useChatCache();
+  const onAfterFinishRef = useRef(onAfterFinish);
+  useEffect(() => {
+    onAfterFinishRef.current = onAfterFinish;
+  }, [onAfterFinish]);
 
   const finish = useCallback(
     () =>
       sessionId
-        ? Promise.all([cache.refreshSession(sessionId), cache.refreshConversations()])
+        ? Promise.all([
+            cache.refreshSession(sessionId),
+            cache.refreshConversations(),
+            onAfterFinishRef.current?.(),
+          ])
         : Promise.resolve(),
     [cache, sessionId],
   );
@@ -41,6 +59,27 @@ export function useLiveRun(sessionId: string | undefined, activeRunId?: string) 
     (input: ChatInput) => {
       if (!sessionId) return Promise.resolve();
       return submitting(sessionId, async () => {
+        const active = liveRunOf(sessionId);
+        const shouldQueue = Boolean(
+          active && !terminalStates.has(active.state) && active.interruptKind !== 'delegation',
+        );
+
+        if (shouldQueue) {
+          try {
+            await submitMessageQueued(sessionId, input, {
+              expectedVersion: cache.sessionVersion(sessionId),
+            });
+          } catch (error) {
+            if (error instanceof ApiError && (error.status === 409 || error.status === 412)) {
+              void cache.refreshSession(sessionId);
+            }
+            throw error;
+          }
+          await Promise.all([cache.refreshSession(sessionId), cache.refreshConversations()]);
+          toast.success('已加入排队，当前回答完成后自动开始');
+          return;
+        }
+
         let stream;
         try {
           stream = await submitMessage(sessionId, input, {

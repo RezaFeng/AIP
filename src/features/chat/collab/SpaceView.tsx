@@ -23,7 +23,9 @@ import type { SkillSummary } from '@/api/extensions';
 import {
   spaceApi,
   type SpaceFile,
+  type SpaceMention,
   type SpaceMessage,
+  type SpaceMessageCreateInput,
   type SpaceRunSummary,
   type SpaceSession,
   type SpaceStreamEvent,
@@ -36,10 +38,11 @@ import { Button } from '@/components/ui/button';
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
-import { useCurrentUser } from '@/features/auth/useCurrentUser';
+import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { notifyGlobalMessage } from '@/utils/desktopNotify';
+import { randomUuid } from '@/utils/id';
 import { ChatActionsContext, type ChatActions } from '../chatContext';
 import { ComposerStartControls } from '../Composer';
 import { downloadFile } from '../download';
@@ -84,6 +87,7 @@ import {
   SpaceTimelineItem,
   SpaceUserMessage,
   type SpaceMessageActions,
+  type SpaceOptimisticMeta,
 } from './SpaceMessages';
 import { aggregateSpaceAgentTasks, cleanTopicTitle, SpaceTasksPanel } from './SpaceTasksPanel';
 import { SpaceSettingsPanel } from './SpaceSettingsPanel';
@@ -98,8 +102,19 @@ import { SpaceWorkspace, useSpaceWorkspaceTabs } from './SpaceWorkspace';
 import { useSpaceEvents } from './useSpaceEvents';
 import { useSpaceMessageWindow } from './useSpaceMessageWindow';
 
+interface OptimisticSpaceEntry {
+  localId: string;
+  status: 'sending' | 'failed';
+  errorMessage?: string;
+  msg: SpaceMessage;
+  requestBody: SpaceMessageCreateInput;
+  hasAttachments: boolean;
+}
+
 export type SpaceTimelineEntry =
-  { kind: 'message'; msg: SpaceMessage } | { kind: 'live_run'; run: SpaceRunSummary };
+  | { kind: 'message'; msg: SpaceMessage }
+  | { kind: 'optimistic'; entry: OptimisticSpaceEntry }
+  | { kind: 'live_run'; run: SpaceRunSummary };
 
 export interface ContinuedSpaceSession {
   sessionId: string;
@@ -532,11 +547,25 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const [continuedSession, setContinuedSession] = useState<ContinuedSpaceSession | null>(null);
   const [replyToSeq, setReplyToSeq] = useState<number | null>(null);
   const [pendingQuoteText, setPendingQuoteText] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
+  const [optimisticMessages, setOptimisticMessages] = useState<OptimisticSpaceEntry[]>([]);
+  const [uploadedFileRefs, setUploadedFileRefs] = useState<Record<string, FileRef>>({});
   const [thinkingMode, setThinkingMode] = useState<ThinkingMode>('auto');
   const [createOpen, setCreateOpen] = useState(false);
   const [expandedAgentKeys, setExpandedAgentKeys] = useState<Record<string, boolean>>({});
   const [attachmentAdapter] = useState(() => createYPointAttachmentAdapter());
+  const mountedRef = useRef(true);
+  const optimisticMessagesRef = useRef(optimisticMessages);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    optimisticMessagesRef.current = optimisticMessages;
+  }, [optimisticMessages]);
 
   const spaceAgents = useMemo(() => agentsQuery.data ?? [], [agentsQuery.data]);
   const spaceMembers = useMemo(() => membersQuery.data ?? [], [membersQuery.data]);
@@ -550,6 +579,10 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const filesByArtifactId = useMemo(
     () => new Map(spaceFiles.map((f) => [f.artifact_id, f])),
     [spaceFiles],
+  );
+  const fallbackFilesByArtifactId = useMemo(
+    () => new Map(Object.entries(uploadedFileRefs)),
+    [uploadedFileRefs],
   );
   const membersByUserId = useMemo(
     () => new Map(spaceMembers.map((m) => [m.user_id, m])),
@@ -568,7 +601,16 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     }
     return map;
   }, [spaceMessages]);
-  const runsById = useMemo(() => new Map(spaceRuns.map((r) => [r.run_id, r])), [spaceRuns]);
+  const runsById = useMemo(() => {
+    const map = new Map<string, SpaceRunSummary>();
+    for (const r of spaceRuns) {
+      map.set(r.run_id, r);
+      for (const child of r.children ?? []) {
+        map.set(child.run_id, child);
+      }
+    }
+    return map;
+  }, [spaceRuns]);
   const automationsById = useMemo(
     () => new Map(spaceAutomations.map((a) => [a.id, a])),
     [spaceAutomations],
@@ -594,6 +636,9 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       if (msg.run_id) persistedRunIds.add(msg.run_id);
       items.push({ kind: 'message', msg });
     }
+    for (const entry of optimisticMessages) {
+      items.push({ kind: 'optimistic', entry });
+    }
     const liveRuns = spaceRuns
       .filter(
         (run) =>
@@ -611,7 +656,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       items.push({ kind: 'live_run', run });
     }
     return items;
-  }, [settlingRunIds, spaceMessages, spaceRuns]);
+  }, [optimisticMessages, settlingRunIds, spaceMessages, spaceRuns]);
 
   const activeObservedRuns = useMemo(
     () =>
@@ -792,6 +837,22 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
 
   const convertMessage = useCallback(
     (entry: SpaceTimelineEntry): ThreadMessageLike => {
+      if (entry.kind === 'optimistic') {
+        const { entry: opt } = entry;
+        const createdAt = opt.msg.created_at ? new Date(opt.msg.created_at) : undefined;
+        const optimisticMeta: SpaceOptimisticMeta = {
+          localId: opt.localId,
+          status: opt.status,
+          errorMessage: opt.errorMessage,
+        };
+        return {
+          id: `optimistic:${opt.localId}`,
+          role: 'user',
+          content: opt.msg.content ? [{ type: 'text', text: opt.msg.content }] : [],
+          createdAt: createdAt && !Number.isNaN(createdAt.getTime()) ? createdAt : undefined,
+          metadata: { custom: { spaceMsg: opt.msg, spaceOptimistic: optimisticMeta } },
+        };
+      }
       if (entry.kind === 'live_run') {
         const createdAt = entry.run.created_at ? new Date(entry.run.created_at) : undefined;
         return {
@@ -872,110 +933,215 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     submittedThinkingMode,
   ]);
 
+  const dispatchOptimisticSend = useCallback(
+    async (entry: OptimisticSpaceEntry) => {
+      try {
+        const created = await spaceApi.sendMessage(spaceId, entry.requestBody, entry.localId);
+        const { hasGap } = cache.appendMessage(spaceId, created.message);
+        if (created.runs && created.runs.length > 0) {
+          cache.upsertRuns(spaceId, created.runs);
+          for (const spawned of created.runs) {
+            ensureSpaceRunObserved(spaceId, spawned.run_id, {
+              initialStartedAt: Date.parse(spawned.created_at) || undefined,
+            });
+          }
+        }
+        if (mountedRef.current) {
+          setOptimisticMessages((prev) => prev.filter((item) => item.localId !== entry.localId));
+        }
+        if (hasGap) void cache.refreshMessages(spaceId);
+        if (created.runs && created.runs.length > 0) void cache.refreshSessions(spaceId);
+        if (entry.hasAttachments) void cache.refreshFiles(spaceId);
+        void cache.refreshList();
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : '发送消息失败';
+        if (mountedRef.current) {
+          setOptimisticMessages((prev) =>
+            prev.map((item) =>
+              item.localId === entry.localId ? { ...item, status: 'failed', errorMessage } : item,
+            ),
+          );
+        }
+        toast.error(errorMessage);
+      }
+    },
+    [cache, spaceId],
+  );
+
+  const handleRetryOptimistic = useCallback(
+    (localId: string) => {
+      const target = optimisticMessagesRef.current.find((item) => item.localId === localId);
+      if (!target) return;
+      const retrying: OptimisticSpaceEntry = {
+        ...target,
+        status: 'sending',
+        errorMessage: undefined,
+      };
+      setOptimisticMessages((prev) =>
+        prev.map((item) => (item.localId === localId ? retrying : item)),
+      );
+      void dispatchOptimisticSend(retrying);
+    },
+    [dispatchOptimisticSend],
+  );
+
+  const handleDiscardOptimistic = useCallback((localId: string) => {
+    setOptimisticMessages((prev) => prev.filter((item) => item.localId !== localId));
+  }, []);
+
   const runtime = useExternalStoreRuntime<SpaceTimelineEntry>({
-    isLoading: messageWindow.isPending && spaceMessages.length === 0,
+    isLoading:
+      messageWindow.isPending && spaceMessages.length === 0 && optimisticMessages.length === 0,
     isRunning: false,
-    isSendDisabled: Boolean(space?.archived) || sending,
+    isSendDisabled: Boolean(space?.archived),
     messages: timelineEntries,
     convertMessage,
     adapters: { attachments: attachmentAdapter },
     onNew: async (msg) => {
       const snap = sendStateRef.current;
-      const { input } = extractAppendPayload(
+      const { input, attachments } = extractAppendPayload(
         msg,
         undefined,
         snap.mentionedAgentIds,
         snap.selectedSkillIds,
       );
-      attachmentAdapter.reset();
-      setSending(true);
-      try {
-        // 提交时 Composer 文本可能先于附件异步上传被清空，因此同步直接从 input.text 二次解析 @/#// 引用，彻底杜绝附件与 @ 丢失
-        const parsed = parseMentionReferences(input.text, {
-          employees: mentionEmployees,
-          skills,
-          members: mentionMembers,
-          spaceAssistantName: spaceAssistantMeta?.name,
-        });
-        const finalMentionAssistant = parsed.mentionSpaceAssistant || snap.mentionSpaceAssistant;
-        const finalMentionAgentIds = Array.from(
-          new Set([...parsed.mentionedIds, ...snap.mentionedAgentIds]),
-        ).filter((id) => Number.isInteger(id) && id > 0);
-        const finalMentionUserIds = Array.from(
-          new Set([...parsed.mentionedUserIds, ...snap.mentionedUserIds]),
-        );
-        const finalSkillIds = Array.from(new Set([...parsed.skillIds, ...snap.selectedSkillIds]));
+      // 提交时 Composer 文本可能先于附件异步上传被清空，因此同步直接从 input.text 二次解析 @/#// 引用，彻底杜绝附件与 @ 丢失
+      const parsed = parseMentionReferences(input.text, {
+        employees: mentionEmployees,
+        skills,
+        members: mentionMembers,
+        spaceAssistantName: spaceAssistantMeta?.name,
+      });
+      const finalMentionAssistant = parsed.mentionSpaceAssistant || snap.mentionSpaceAssistant;
+      const finalMentionAgentIds = Array.from(
+        new Set([...parsed.mentionedIds, ...snap.mentionedAgentIds]),
+      ).filter((id) => Number.isInteger(id) && id > 0);
+      const finalMentionUserIds = Array.from(
+        new Set([...parsed.mentionedUserIds, ...snap.mentionedUserIds]),
+      );
+      const finalSkillIds = Array.from(new Set([...parsed.skillIds, ...snap.selectedSkillIds]));
 
-        let effectiveSessionId: string | undefined;
-        if (snap.continuedSession) {
-          const aiTargetCount = (finalMentionAssistant ? 1 : 0) + finalMentionAgentIds.length;
-          const matchesAssistant =
-            snap.continuedSession.isSpaceAssistant &&
-            finalMentionAssistant &&
-            finalMentionAgentIds.length === 0;
-          const matchesSpecialist =
-            !snap.continuedSession.isSpaceAssistant &&
-            !finalMentionAssistant &&
-            finalMentionAgentIds.length === 1 &&
-            finalMentionAgentIds[0] === snap.continuedSession.agentId;
-          if (aiTargetCount === 1 && (matchesAssistant || matchesSpecialist)) {
-            effectiveSessionId = snap.continuedSession.sessionId;
-          }
+      let effectiveSessionId: string | undefined;
+      if (snap.continuedSession) {
+        const aiTargetCount = (finalMentionAssistant ? 1 : 0) + finalMentionAgentIds.length;
+        const matchesAssistant =
+          snap.continuedSession.isSpaceAssistant &&
+          finalMentionAssistant &&
+          finalMentionAgentIds.length === 0;
+        const matchesSpecialist =
+          !snap.continuedSession.isSpaceAssistant &&
+          !finalMentionAssistant &&
+          finalMentionAgentIds.length === 1 &&
+          finalMentionAgentIds[0] === snap.continuedSession.agentId;
+        if (aiTargetCount === 1 && (matchesAssistant || matchesSpecialist)) {
+          effectiveSessionId = snap.continuedSession.sessionId;
         }
-
-        const artifactIds = [
-          ...new Set([
-            ...input.files.map((f) => f.id),
-            ...snap.referencedFiles.map((f) => f.artifact_id),
-          ]),
-        ];
-        const contextArtifactIds = [
-          ...new Set([
-            ...input.files.filter((f) => f.inContext).map((f) => f.id),
-            ...snap.referencedFiles.map((f) => f.artifact_id),
-          ]),
-        ];
-        const created = await spaceApi.sendMessage(spaceId, {
-          content: input.text,
-          mention_space_assistant: finalMentionAssistant,
-          mention_agent_ids: finalMentionAgentIds,
-          mention_user_ids: finalMentionUserIds,
-          session_id: effectiveSessionId,
-          reply_to_seq: snap.replyToSeq ?? undefined,
-          artifact_ids: artifactIds,
-          context_artifact_ids: contextArtifactIds,
-          skill_ids: finalSkillIds,
-          require_mcp_approval: false,
-          thinking_mode: snap.thinkingMode ?? null,
-        });
-        setMentionSpaceAssistant(false);
-        setMentionedAgentIds([]);
-        setMentionedUserIds([]);
-        setSelectedSkillIds([]);
-        setReferencedFiles([]);
-        setContinuedSession(null);
-        setReplyToSeq(null);
-        for (const spawned of created.runs ?? []) {
-          ensureSpaceRunObserved(spaceId, spawned.run_id, {
-            initialStartedAt: Date.parse(spawned.created_at) || undefined,
-          });
-        }
-        if (messageWindow.hasNewer) {
-          messageWindow.jumpToLatest();
-        }
-        await Promise.all([
-          cache.refreshMessages(spaceId),
-          cache.refreshSessions(spaceId),
-          cache.refreshRuns(spaceId),
-          cache.refreshFiles(spaceId),
-          cache.refreshList(),
-        ]);
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : '发送消息失败');
-        throw error;
-      } finally {
-        setSending(false);
       }
+
+      const artifactIds = [
+        ...new Set([
+          ...input.files.map((f) => f.id),
+          ...snap.referencedFiles.map((f) => f.artifact_id),
+        ]),
+      ];
+      const contextArtifactIds = [
+        ...new Set([
+          ...input.files.filter((f) => f.inContext).map((f) => f.id),
+          ...snap.referencedFiles.map((f) => f.artifact_id),
+        ]),
+      ];
+
+      if (attachments.length > 0) {
+        setUploadedFileRefs((prev) => {
+          const next = { ...prev };
+          for (const file of attachments) {
+            next[file.artifact_id] = file;
+          }
+          return next;
+        });
+      }
+
+      const optimisticMentions: SpaceMention[] = [];
+      if (finalMentionAssistant) {
+        optimisticMentions.push({
+          type: 'space_assistant',
+          id: null,
+          name: spaceAssistantMeta?.name ?? '群助手',
+        });
+      }
+      for (const agentId of finalMentionAgentIds) {
+        const employee = mentionEmployees.find((e) => e.id === agentId);
+        if (employee) {
+          optimisticMentions.push({ type: 'agent', id: employee.id, name: employee.name });
+        }
+      }
+      for (const userId of finalMentionUserIds) {
+        const member = mentionMembers.find((m) => m.id === userId);
+        if (member) {
+          optimisticMentions.push({ type: 'user', id: member.id, name: member.name });
+        }
+      }
+
+      const localId = randomUuid();
+      const requestBody: SpaceMessageCreateInput = {
+        content: input.text,
+        mention_space_assistant: finalMentionAssistant,
+        mention_agent_ids: finalMentionAgentIds,
+        mention_user_ids: finalMentionUserIds,
+        session_id: effectiveSessionId,
+        reply_to_seq: snap.replyToSeq ?? undefined,
+        artifact_ids: artifactIds,
+        context_artifact_ids: contextArtifactIds,
+        skill_ids: finalSkillIds,
+        require_mcp_approval: false,
+        thinking_mode: snap.thinkingMode ?? null,
+      };
+      const optimisticEntry: OptimisticSpaceEntry = {
+        localId,
+        status: 'sending',
+        hasAttachments: artifactIds.length > 0,
+        requestBody,
+        msg: {
+          id: `optimistic:${localId}`,
+          space_id: spaceId,
+          seq: 0,
+          sender_type: 'user',
+          sender_user_id: currentUser?.id ?? null,
+          sender_agent_id: null,
+          sender_name: currentUser ? displayName(currentUser) : '我',
+          content: input.text,
+          mentions: optimisticMentions,
+          artifact_ids: artifactIds,
+          reply_to_seq: snap.replyToSeq ?? null,
+          session_id: effectiveSessionId ?? null,
+          thread_id: null,
+          run_id: null,
+          automation_id: null,
+          automation_dispatch_id: null,
+          payload:
+            contextArtifactIds.length > 0 ? { context_artifact_ids: contextArtifactIds } : null,
+          withdrawn: false,
+          created_at: new Date().toISOString(),
+        },
+      };
+
+      attachmentAdapter.reset();
+      setMentionSpaceAssistant(false);
+      setMentionedAgentIds([]);
+      setMentionedUserIds([]);
+      setSelectedSkillIds([]);
+      setReferencedFiles([]);
+      setContinuedSession(null);
+      setReplyToSeq(null);
+      if (messageWindow.hasNewer) {
+        messageWindow.jumpToLatest();
+      }
+      setOptimisticMessages((prev) => [...prev, optimisticEntry]);
+      requestAnimationFrame(() => {
+        const vp = viewportRef.current;
+        if (vp) vp.scrollTop = vp.scrollHeight;
+      });
+      void dispatchOptimisticSend(optimisticEntry);
     },
   });
 
@@ -1218,6 +1384,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       currentUserId: currentUser?.id,
       highlightedSeq: messageWindow.highlightedSeq,
       filesByArtifactId,
+      fallbackFilesByArtifactId,
       membersByUserId,
       messagesBySeq,
       sessionsById,
@@ -1231,15 +1398,20 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       onWithdrawMessage: handleWithdrawMessage,
       onApproveAutomation: handleApproveAutomation,
       onRetryAutomation: handleRetryAutomation,
+      onRetryOptimistic: handleRetryOptimistic,
+      onDiscardOptimistic: handleDiscardOptimistic,
     }),
     [
       automationsById,
       currentUser?.id,
+      fallbackFilesByArtifactId,
       filesByArtifactId,
       handleApproveAutomation,
       handleContinueTopic,
+      handleDiscardOptimistic,
       handleQuoteFollowUp,
       handleRetryAutomation,
+      handleRetryOptimistic,
       handleWithdrawMessage,
       locateMessage,
       membersByUserId,
@@ -1288,7 +1460,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       onConsumeQuoteText: () => setPendingQuoteText(null),
       hasNewerWindow: messageWindow.hasNewer,
       onJumpToLatest: messageWindow.jumpToLatest,
-      disabled: Boolean(space?.archived) || sending,
+      disabled: Boolean(space?.archived),
     }),
     [
       continuedSession,
@@ -1307,7 +1479,6 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       referencedFiles,
       replyTarget,
       selectedSkillIds,
-      sending,
       skills,
       space?.archived,
       space?.default_model_id,

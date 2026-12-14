@@ -2,7 +2,7 @@ import { spring, useShouldReduceMotion, useTempoTransition } from '@animate-ui/r
 import { Sparkles } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { createContext, useContext } from 'react';
-import type { Agent, DefaultAgentSummary } from '@/api/agents';
+import type { Agent, DefaultAgentSummary, ThinkingMode } from '@/api/agents';
 import type { TaskListSnapshot } from '@/api/chat';
 import type { SkillSummary } from '@/api/extensions';
 import type { Project } from '@/api/projects';
@@ -13,6 +13,7 @@ import { ComposerMentionInput } from './MentionInput';
 import { YPointAssistantMessage, YPointUserMessage } from './MessageList';
 import { ModelPicker, type ModelOption } from './ModelPicker';
 import { PinnedTaskList } from './PinnedTaskList';
+import type { ModelThinkingCapabilities } from './reasoning';
 import type { Approval } from './reply';
 import { ScrollToBottom } from './ScrollToBottom';
 import type { SubagentThreadView } from './subagentStatus';
@@ -30,6 +31,10 @@ export interface ChatComposerState {
   models: ModelOption[];
   modelId?: number;
   onModelChange: (id: number) => void;
+  thinkingCapabilities: ModelThinkingCapabilities;
+  thinkingMode: ThinkingMode;
+  onThinkingModeChange: (mode: ThinkingMode) => void;
+  thinkingDisabled?: boolean;
   running: boolean;
   isNewChat: boolean;
   projects?: Project[];
@@ -53,6 +58,9 @@ export const ChatComposerContext = createContext<ChatComposerState>({
   onSkillIdsChange: () => undefined,
   models: [],
   onModelChange: () => undefined,
+  thinkingCapabilities: { supportsReasoning: false, supportsReasoningEffort: false },
+  thinkingMode: 'auto',
+  onThinkingModeChange: () => undefined,
   running: false,
   isNewChat: false,
 });
@@ -180,13 +188,27 @@ function SessionComposerStart() {
 }
 
 function SessionComposerEnd() {
-  const { models, modelId, onModelChange, running } = useContext(ChatComposerContext);
+  const {
+    models,
+    modelId,
+    onModelChange,
+    thinkingCapabilities,
+    thinkingMode,
+    onThinkingModeChange,
+    thinkingDisabled,
+    running,
+  } = useContext(ChatComposerContext);
   return (
     <ModelPicker
       models={models}
       modelId={modelId}
       onModelChange={onModelChange}
-      disabled={running}
+      thinkingMode={thinkingMode}
+      onThinkingModeChange={onThinkingModeChange}
+      thinkingCapabilities={thinkingCapabilities}
+      modelDisabled={running}
+      thinkingDisabled={thinkingDisabled}
+      disabled={thinkingDisabled ?? running}
     />
   );
 }

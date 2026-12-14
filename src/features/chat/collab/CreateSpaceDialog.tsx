@@ -7,6 +7,7 @@ import {
   type SpaceAccessTier,
   type SpaceApprovalPolicy,
   type SpaceAutoRespondMode,
+  type SpaceThinkingMode,
   type UserDirectoryItem,
 } from '@/api/spaces';
 import { Badge } from '@/components/ui/badge';
@@ -36,7 +37,9 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { useSessionModels } from '../queries';
+import { normalizeThinkingMode, routerThinkingCapabilities } from '../reasoning';
 import { useSpaceCache, useUsableAgents, useUserDirectory } from './queries';
+import { RouterModelPicker } from './RouterModelPicker';
 
 interface SelectedAgentConfig {
   agentId: number;
@@ -81,7 +84,8 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
   const [modelId, setModelId] = useState<string>('default');
   const [approvalPolicy, setApprovalPolicy] = useState<SpaceApprovalPolicy>('trigger_user');
   const [autoRespondMode, setAutoRespondMode] = useState<SpaceAutoRespondMode>('smart_assist');
-  const [routerModelId, setRouterModelId] = useState<string>('auto');
+  const [routerModelId, setRouterModelId] = useState<number | null>(null);
+  const [routerThinkingMode, setRouterThinkingMode] = useState<SpaceThinkingMode>('disabled');
   const [routerPrompt, setRouterPrompt] = useState('');
   const [adminsOnlyAutomation, setAdminsOnlyAutomation] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -114,6 +118,14 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
     setMemberQuery('');
   };
 
+  const handleRouterModelChange = (nextModelId: number | null) => {
+    setRouterModelId(nextModelId);
+    const nextCaps = routerThinkingCapabilities(models, nextModelId);
+    if (nextCaps.supportsReasoning) {
+      setRouterThinkingMode((prev) => normalizeThinkingMode(prev, nextCaps));
+    }
+  };
+
   const reset = () => {
     setTitle('');
     setContextPrompt('');
@@ -123,7 +135,8 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
     setModelId('default');
     setApprovalPolicy('trigger_user');
     setAutoRespondMode('smart_assist');
-    setRouterModelId('auto');
+    setRouterModelId(null);
+    setRouterThinkingMode('disabled');
     setRouterPrompt('');
     setAdminsOnlyAutomation(false);
   };
@@ -144,7 +157,8 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
         automation_manage_policy: adminsOnlyAutomation ? 'admins_only' : 'all_members',
         auto_respond_mode: autoRespondMode,
         router_prompt: routerPrompt.trim(),
-        router_model_id: routerModelId === 'auto' ? null : Number(routerModelId),
+        router_model_id: routerModelId,
+        router_thinking_mode: routerThinkingMode,
         member_user_ids: invitedMembers.map((m) => m.id),
         agents: selectedAgents.map((item) => ({
           agent_id: item.agentId,
@@ -415,25 +429,18 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <Label>路由专用轻量模型</Label>
-              <Select value={routerModelId} onValueChange={(v) => v && setRouterModelId(v)}>
-                <SelectTrigger className="w-full" aria-label="路由专用轻量模型">
-                  <SelectValue>
-                    {routerModelId === 'auto'
-                      ? '自动跟随轻量/群默认模型'
-                      : (selectableModels.find((m) => String(m.id) === routerModelId)
-                          ?.display_name ?? '自动跟随轻量/群默认模型')}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="auto">自动跟随轻量/群默认模型</SelectItem>
-                  {selectableModels.map((m) => (
-                    <SelectItem key={m.id} value={String(m.id)}>
-                      {m.display_name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <Label htmlFor="space-router-model">路由专用轻量模型</Label>
+              <RouterModelPicker
+                id="space-router-model"
+                ariaLabel="路由专用轻量模型"
+                models={models}
+                modelId={routerModelId}
+                thinkingMode={routerThinkingMode}
+                onModelChange={handleRouterModelChange}
+                onThinkingModeChange={setRouterThinkingMode}
+                align="end"
+                triggerClassName="w-full"
+              />
             </div>
           </div>
 

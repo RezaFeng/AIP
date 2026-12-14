@@ -254,9 +254,19 @@ function ChatConversation({
     [activeDraft, hasLoadedTurns, turns.data],
   );
   const last = history.at(-1)?.reply;
+  const currentProjectId = effectiveSession?.project_id;
+  const activeTurn = useMemo(
+    () => history.find((t) => !terminalStates.has(t.reply.state)),
+    [history],
+  );
+  const refreshProjectFiles = useMemo(
+    () => (currentProjectId ? () => projectCache.refreshProjectFiles(currentProjectId) : undefined),
+    [currentProjectId, projectCache],
+  );
   const { send, decide, cancel } = useLiveRun(
     effectiveSessionId,
-    last && !terminalStates.has(last.state) ? last.runId : undefined,
+    activeTurn?.runId,
+    refreshProjectFiles,
   );
 
   const liveRunning = useRunning(effectiveSessionId);
@@ -375,6 +385,8 @@ function ChatConversation({
       const mentioned = employees
         .filter((e) => (input.mentionedAgentIds ?? []).includes(e.id))
         .map((e) => ({ id: e.id, name: e.name }));
+      const directAgent =
+        mentioned.length === 1 ? { agentId: mentioned[0].id, agentName: mentioned[0].name } : {};
       const optimisticTurn: Turn = {
         runId: draftRunId,
         question: {
@@ -384,7 +396,7 @@ function ChatConversation({
           mentionedAgents: mentioned,
           createTime: new Date().toISOString(),
         },
-        reply: emptyReply(draftRunId),
+        reply: { ...emptyReply(draftRunId), ...directAgent },
       };
 
       setPendingDraft({ session: null, title, turn: optimisticTurn });
@@ -396,7 +408,7 @@ function ChatConversation({
         });
         void trackRun(
           created.id,
-          emptyReply(stream.runId),
+          { ...emptyReply(stream.runId), ...directAgent },
           stream,
           () =>
             Promise.all([
@@ -474,7 +486,7 @@ function ChatConversation({
     sessionId: effectiveSessionId,
     turns: history,
     isLoading: Boolean(effectiveSession) && turns.isPending && !activeDraft,
-    running: running && !canContinueWhileDelegating,
+    running: effectiveSession ? false : running,
     sendDisabled: Boolean(effectiveSession?.archived) || liveSubmitting,
     modelId: effectiveSession ? effectiveSession.model_id : (draftSelectedModel ?? null),
     mentionedAgentIds,
@@ -551,7 +563,6 @@ function ChatConversation({
     setProjectDrawerOpen(true);
   }, []);
 
-  const currentProjectId = effectiveSession?.project_id;
   const openCurrentProjectDrawer = useCallback(() => {
     if (!currentProjectId) return;
     setProjectDrawerId(currentProjectId);
@@ -637,6 +648,7 @@ function ChatConversation({
         <Thread
           turnAnchor="bottom"
           autoFocus={isNewChat}
+          cancelAction={effectiveSession && running ? { onCancel: () => void cancel() } : undefined}
           placeholder={
             effectiveSession?.archived
               ? '当前对话已归档，请取消归档后再发送消息'
@@ -644,7 +656,9 @@ function ChatConversation({
                 ? '描述你想完成的任务，可通过 @AI员工 指定协作专家或 + 添加附件'
                 : canContinueWhileDelegating
                   ? '协作成员正在执行，可直接发送消息继续对话…'
-                  : '继续提问，可通过 @AI员工 指定协作专家或 + 添加附件'
+                  : running
+                    ? '当前回答生成中，输入新问题可自动排队等待执行…'
+                    : '继续提问，可通过 @AI员工 指定协作专家或 + 添加附件'
           }
           components={THREAD_COMPONENTS}
           viewportRef={viewportRef}

@@ -1,7 +1,16 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import { agentApi } from '@/api/agents';
-import { spaceApi, type SpaceAssistantConfigOut, type SpaceFileSourceType } from '@/api/spaces';
+import {
+  spaceApi,
+  type SpaceAssistantConfigOut,
+  type SpaceFileSourceType,
+  type SpaceMessage,
+  type SpaceMessagesPage,
+  type SpaceRunSummary,
+} from '@/api/spaces';
+
+const MAX_CACHED_TAIL_MESSAGES = 120;
 
 export const spaceKeys = {
   all: ['spaces'] as const,
@@ -252,6 +261,53 @@ export function useSpaceCache() {
         client.removeQueries({ queryKey: spaceKeys.assistantConfig(spaceId) }),
       putAssistantConfig: (config: SpaceAssistantConfigOut) =>
         client.setQueryData(spaceKeys.assistantConfig(config.space_id), config),
+      appendMessage: (spaceId: string, message: SpaceMessage): { hasGap: boolean } => {
+        let hasGap = false;
+        client.setQueryData<SpaceMessagesPage>(spaceKeys.messages(spaceId), (prev) => {
+          if (!prev) {
+            hasGap = message.seq > 1;
+            return { items: [message], has_more: false, next_cursor: null };
+          }
+          const prevMaxSeq = prev.items.reduce((acc, item) => Math.max(acc, item.seq), 0);
+          hasGap = prevMaxSeq > 0 && message.seq > prevMaxSeq + 1;
+          const bySeq = new Map<number, SpaceMessage>();
+          for (const item of prev.items) {
+            bySeq.set(item.seq, item);
+          }
+          bySeq.set(message.seq, message);
+          const merged = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+          const overflow = merged.length > MAX_CACHED_TAIL_MESSAGES;
+          return {
+            ...prev,
+            items: overflow ? merged.slice(-MAX_CACHED_TAIL_MESSAGES) : merged,
+            has_more: prev.has_more || overflow,
+          };
+        });
+        return { hasGap };
+      },
+      upsertRuns: (spaceId: string, runs: SpaceRunSummary[]) => {
+        if (runs.length === 0) return;
+        client.setQueryData<SpaceRunSummary[]>(spaceKeys.runs(spaceId), (prev) => {
+          const byId = new Map<string, SpaceRunSummary>();
+          for (const item of prev ?? []) {
+            byId.set(item.run_id, item);
+          }
+          for (const item of runs) {
+            byId.set(item.run_id, item);
+          }
+          return Array.from(byId.values());
+        });
+      },
+      hasContiguousMessageSeq: (spaceId: string, seq: number | undefined): boolean => {
+        if (seq === undefined) return false;
+        const page = client.getQueryData<SpaceMessagesPage>(spaceKeys.messages(spaceId));
+        const items = page?.items;
+        if (!items || items.length === 0) return false;
+        const idx = items.findIndex((item) => item.seq === seq);
+        if (idx === -1) return false;
+        if (idx === 0) return seq === 1;
+        return items[idx - 1].seq === seq - 1;
+      },
     }),
     [client],
   );

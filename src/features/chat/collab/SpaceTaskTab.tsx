@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   ArrowLeft,
+  ArrowRightLeft,
   ArrowUp,
   Bot,
   FolderOpen,
@@ -44,6 +45,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Textarea } from '@/components/ui/textarea';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { ApprovalCard } from '../ApprovalCard';
@@ -271,6 +273,12 @@ export function SpaceTaskTab({
   );
   const agentName =
     runSummary?.agent_name ?? run?.display_name ?? (isSpaceAssistant ? '群助手' : 'AI员工');
+  const handoffFromName =
+    run?.handoff_from_agent_name?.trim() ||
+    runSummary?.handoff_from_agent_name?.trim() ||
+    (run?.handoff_from_run_id || runSummary?.handoff_from_run_id ? '前置 AI员工' : '');
+  const handoffReason =
+    run?.handoff_reason?.trim() || runSummary?.handoff_reason?.trim() || undefined;
   const runVersion = run?.version ?? runSummary?.version ?? 0;
   const canEditQueued = Boolean(
     state === 'queued' &&
@@ -310,7 +318,7 @@ export function SpaceTaskTab({
     if (!trimmed || savingQueued) return;
     setSavingQueued(true);
     try {
-      await spaceApi.updateQueuedRun(spaceId, { run_id: runId, version: runVersion }, trimmed);
+      await runApi.updateQueued(runId, trimmed, runVersion);
       setQueuedEditedText(trimmed);
       setQueuedEditOpen(false);
       await Promise.all([
@@ -494,15 +502,40 @@ export function SpaceTaskTab({
           )}
 
           <div className="flex flex-col gap-2.5">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex size-6 items-center justify-center rounded-md bg-[var(--nw-primary-subtle)] text-primary">
                 {isSpaceAssistant ? (
-                  <Sparkles className="size-3.5" />
+                  <Sparkles aria-hidden="true" className="size-3.5" />
                 ) : (
-                  <Bot className="size-3.5" />
+                  <Bot aria-hidden="true" className="size-3.5" />
                 )}
               </span>
               <span className="text-sm font-semibold text-foreground">{agentName}</span>
+              {handoffFromName &&
+                (handoffReason ? (
+                  <Tooltip>
+                    <TooltipTrigger render={<span className="inline-flex shrink-0" />}>
+                      <Badge
+                        variant="outline"
+                        data-handoff-badge="true"
+                        className="h-5 gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-xs font-medium text-[var(--nw-type-accent)]"
+                      >
+                        <ArrowRightLeft aria-hidden="true" className="size-3 shrink-0" />
+                        <span>由 {handoffFromName} 转交</span>
+                      </Badge>
+                    </TooltipTrigger>
+                    <TooltipContent>{handoffReason}</TooltipContent>
+                  </Tooltip>
+                ) : (
+                  <Badge
+                    variant="outline"
+                    data-handoff-badge="true"
+                    className="h-5 gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-xs font-medium text-[var(--nw-type-accent)]"
+                  >
+                    <ArrowRightLeft aria-hidden="true" className="size-3 shrink-0" />
+                    <span>由 {handoffFromName} 转交</span>
+                  </Badge>
+                ))}
               {runSummary?.execution_identity && (
                 <span className="text-xs text-[var(--nw-text-tertiary)]">
                   · {runSummary.execution_identity}

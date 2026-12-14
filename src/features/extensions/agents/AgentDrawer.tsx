@@ -47,6 +47,7 @@ const buildAgentSchema = (isSystemDefault: boolean) =>
     default_model_id: isSystemDefault
       ? z.number().min(1).nullable()
       : z.number({ error: '请选择默认模型' }).min(1, '请选择默认模型'),
+    thinking_mode: z.enum(['auto', 'disabled', 'enabled', 'low', 'medium', 'high']),
     enabled: z.boolean(),
     skill_ids: z.array(z.number()).max(MAX_AGENT_SKILLS, `最多关联 ${MAX_AGENT_SKILLS} 个技能`),
     connector_ids: z.array(z.number()),
@@ -150,6 +151,7 @@ function AgentForm({ current, models, selectable, health, pending, onSubmit }: F
       system_prompt: values.system_prompt ?? '',
       welcome_message: values.welcome_message ?? '',
       default_model_id: values.default_model_id ?? (isSystemDefault ? null : 0),
+      thinking_mode: values.thinking_mode ?? 'auto',
       enabled: values.enabled ?? true,
       skill_ids: skillIds,
       connector_ids: values.connector_ids ?? [],

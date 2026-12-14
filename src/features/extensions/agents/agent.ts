@@ -4,6 +4,7 @@ import {
   type AgentConnection,
   type AgentCreateInput,
   type AgentUpdateInput,
+  type ThinkingMode,
 } from '@/api/agents';
 import type { McpConnectionTool, McpUserBindingMode, Visibility } from '@/api/extensions';
 
@@ -14,6 +15,7 @@ export interface AgentValues {
   system_prompt: string;
   welcome_message?: string;
   default_model_id: number | null;
+  thinking_mode: ThinkingMode;
   enabled: boolean;
   skill_ids: number[];
   connector_ids: number[];
@@ -44,6 +46,7 @@ export function agentValuesOf(
   if (!agent) {
     const values: InitialValues = {
       default_model_id: modelId ?? null,
+      thinking_mode: 'auto',
       enabled: true,
       skill_ids: [],
       connector_ids: [],
@@ -61,6 +64,7 @@ export function agentValuesOf(
     default_model_id: agent.is_system_default
       ? (agent.default_model_id ?? null)
       : (agent.default_model_id ?? modelId ?? null),
+    thinking_mode: agent.thinking_mode ?? 'auto',
     enabled: agent.enabled,
     skill_ids: agent.skill_ids ?? [],
     connector_ids: kept,
@@ -86,6 +90,7 @@ export function saveAgent(values: AgentValues, current?: Agent) {
     system_prompt: values.system_prompt.trim(),
     welcome_message: text(values.welcome_message),
     default_model_id: values.default_model_id,
+    thinking_mode: values.thinking_mode,
     enabled: current?.is_system_default ? true : values.enabled,
     skill_ids: values.skill_ids,
     mcp_connections: connectionsOf(values.connector_ids),
@@ -102,7 +107,6 @@ export function saveAgent(values: AgentValues, current?: Agent) {
     ...common,
     default_model_id: values.default_model_id!,
     temperature: '1.00',
-    thinking_mode: 'auto',
     tool_timeout_seconds: 30,
     visibility: 'private',
   };

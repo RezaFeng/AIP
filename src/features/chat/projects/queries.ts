@@ -11,6 +11,8 @@ export const projectKeys = {
   details: () => [...projectKeys.all, 'detail'] as const,
   detail: (id: string) => [...projectKeys.details(), id] as const,
   files: (id: string) => [...projectKeys.all, 'files', id] as const,
+  fileVersions: (projectId: string, fileId: string) =>
+    [...projectKeys.all, 'file-versions', projectId, fileId] as const,
   sessionsAll: () => [...projectKeys.all, 'sessions'] as const,
   sessions: (projectId: string, archived: boolean) =>
     [...projectKeys.sessionsAll(), projectId, archived] as const,
@@ -38,6 +40,18 @@ export function useProjectFiles(projectId: string | undefined, enabled = true) {
     queryKey: projectKeys.files(projectId ?? ''),
     enabled: Boolean(projectId) && enabled,
     queryFn: () => projectApi.files(projectId!),
+  });
+}
+
+export function useProjectFileVersions(
+  projectId: string | undefined,
+  fileId: string | undefined,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: projectKeys.fileVersions(projectId ?? '', fileId ?? ''),
+    enabled: Boolean(projectId && fileId) && enabled,
+    queryFn: ({ signal }) => projectApi.fileVersions(projectId!, fileId!, signal),
   });
 }
 
@@ -69,6 +83,7 @@ export function useProjectCache() {
       refreshProjectFiles: (id: string) =>
         Promise.all([
           client.invalidateQueries({ queryKey: projectKeys.files(id) }),
+          client.invalidateQueries({ queryKey: [...projectKeys.all, 'file-versions', id] }),
           client.invalidateQueries({ queryKey: projectKeys.detail(id) }),
           client.invalidateQueries({ queryKey: projectKeys.lists() }),
         ]),

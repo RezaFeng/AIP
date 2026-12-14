@@ -1,3 +1,4 @@
+import type { ThinkingMode } from '@/api/agents';
 import { runApi, sessionApi, type ApprovalScope, type InterruptResolveInput } from '@/api/chat';
 import { useUiStore } from '@/layouts/uiStore';
 
@@ -8,27 +9,45 @@ export interface ChatInput {
   files: { id: string; inContext: boolean }[];
   mentionedAgentIds?: number[];
   skillIds?: number[];
+  thinkingMode?: ThinkingMode | null;
+}
+
+function buildRunPayload({
+  text,
+  modelId,
+  files,
+  mentionedAgentIds = [],
+  skillIds = [],
+  thinkingMode,
+}: ChatInput) {
+  return {
+    input_text: text,
+    model_id: modelId ?? null,
+    require_mcp_approval: useUiStore.getState().confirmTools,
+    artifact_ids: files.map((f) => f.id),
+    context_artifact_ids: files.filter((f) => f.inContext).map((f) => f.id),
+    thinking_mode: thinkingMode ?? null,
+    skill_ids: skillIds,
+    mentioned_agent_ids: mentionedAgentIds,
+  };
 }
 
 /** V2 原生接口提交新轮次：仅传本轮文本、附件、技能与 @AI员工，无需传完整历史。 */
 export function submitMessage(
   sessionId: string,
-  { text, modelId, files, mentionedAgentIds = [], skillIds = [] }: ChatInput,
+  input: ChatInput,
   options: { expectedVersion?: number; signal?: AbortSignal } = {},
 ) {
-  return sessionApi.submitRun(
-    sessionId,
-    {
-      input_text: text,
-      model_id: modelId ?? null,
-      require_mcp_approval: useUiStore.getState().confirmTools,
-      artifact_ids: files.map((f) => f.id),
-      context_artifact_ids: files.filter((f) => f.inContext).map((f) => f.id),
-      skill_ids: skillIds,
-      mentioned_agent_ids: mentionedAgentIds,
-    },
-    options,
-  );
+  return sessionApi.submitRun(sessionId, buildRunPayload(input), options);
+}
+
+/** V2 原生接口排队提交新轮次：当前对话存在运行中轮次时加入 FIFO 队列等待执行。 */
+export function submitMessageQueued(
+  sessionId: string,
+  input: ChatInput,
+  options: { expectedVersion?: number; signal?: AbortSignal } = {},
+) {
+  return sessionApi.enqueueRun(sessionId, buildRunPayload(input), options);
 }
 
 /** 中断处置决定：工具审批（含放行范围）或回答提问。 */

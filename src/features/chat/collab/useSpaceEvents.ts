@@ -74,7 +74,9 @@ export function useSpaceEvents(
             switch (event.type) {
               case 'message.created':
                 onMessageEventRef.current?.(event);
-                void cache.refreshMessages(spaceId!);
+                if (!cache.hasContiguousMessageSeq(spaceId!, event.seq)) {
+                  void cache.refreshMessages(spaceId!);
+                }
                 void cache.refreshSessions(spaceId!);
                 void cache.refreshList();
                 break;

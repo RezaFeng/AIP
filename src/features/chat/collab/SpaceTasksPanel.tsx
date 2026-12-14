@@ -1,4 +1,5 @@
 import {
+  ArrowRightLeft,
   ArrowUpRight,
   Bot,
   ChevronDown,
@@ -11,7 +12,7 @@ import {
 } from 'lucide-react';
 import { useMemo, useState, type FormEvent, type UIEvent } from 'react';
 import { toast } from 'sonner';
-import { terminalStates } from '@/api/chat';
+import { runApi, terminalStates } from '@/api/chat';
 import {
   spaceApi,
   type SpaceAgent,
@@ -126,11 +127,20 @@ export function sortSpaceRunsByTimeDesc(runs: SpaceRunSummary[]): SpaceRunSummar
   });
 }
 
+function pendingApprovalTarget(run: SpaceRunSummary): SpaceRunSummary | undefined {
+  if (isHumanInterrupt(run.state, run.interrupt_kind)) return run;
+  return (run.children ?? []).find((c) => isHumanInterrupt(c.state, c.interrupt_kind));
+}
+
+function hasPendingApproval(run: SpaceRunSummary): boolean {
+  return Boolean(pendingApprovalTarget(run));
+}
+
 function matchesRunFilter(run: SpaceRunSummary, filter: TaskFilter): boolean {
   if (filter === 'all') return true;
-  if (filter === 'approval') return isHumanInterrupt(run.state, run.interrupt_kind);
+  if (filter === 'approval') return hasPendingApproval(run);
   if (filter === 'running') {
-    return !terminalStates.has(run.state) && !isHumanInterrupt(run.state, run.interrupt_kind);
+    return !terminalStates.has(run.state) && !hasPendingApproval(run);
   }
   if (filter === 'failed') return run.state === 'failed' || run.state === 'timed_out';
   return run.state === 'completed';
@@ -145,12 +155,13 @@ function buildAgentGroup(
   isSpaceAssistant = false,
 ): SpaceAgentTaskGroup {
   const sorted = sortSpaceRunsByTimeDesc(rawRuns);
-  const approvalRuns = sorted.filter((r) => isHumanInterrupt(r.state, r.interrupt_kind));
+  const approvalRuns = sorted.filter((r) => hasPendingApproval(r));
   const runningRuns = sorted.filter(
     (r) =>
-      r.state === 'running' ||
-      r.state === 'cancel_requested' ||
-      (r.state === 'interrupted' && r.interrupt_kind === 'delegation'),
+      !hasPendingApproval(r) &&
+      (r.state === 'running' ||
+        r.state === 'cancel_requested' ||
+        (r.state === 'interrupted' && r.interrupt_kind === 'delegation')),
   );
   const queuedRuns = sorted.filter((r) => r.state === 'queued');
   const latestRun = sorted[0];
@@ -161,7 +172,9 @@ function buildAgentGroup(
   let statusLabel = '空闲';
   if (approvalRuns.length > 0) {
     tone = 'warning';
-    statusLabel = approvalRuns[0].can_current_user_approve ? '待你审批' : '待审批';
+    statusLabel = pendingApprovalTarget(approvalRuns[0])?.can_current_user_approve
+      ? '待你审批'
+      : '待审批';
   } else if (runningRuns.length > 0) {
     tone = 'running';
     statusLabel = '运行中';
@@ -304,7 +317,7 @@ export function SpaceTasksPanel({
     let failed = 0;
     let completed = 0;
     for (const run of runs) {
-      if (isHumanInterrupt(run.state, run.interrupt_kind)) approval += 1;
+      if (hasPendingApproval(run)) approval += 1;
       else if (!terminalStates.has(run.state)) running += 1;
       else if (run.state === 'failed' || run.state === 'timed_out') failed += 1;
       else if (run.state === 'completed') completed += 1;
@@ -349,7 +362,7 @@ export function SpaceTasksPanel({
     }
     setSavingQueued(true);
     try {
-      await spaceApi.updateQueuedRun(spaceId, editingRun, trimmed);
+      await runApi.updateQueued(editingRun.run_id, trimmed, editingRun.version);
       setEditedInputs((prev) => ({ ...prev, [editingRun.run_id]: trimmed }));
       await Promise.all([cache.refreshRuns(spaceId), cache.refreshSessions(spaceId)]);
       toast.success('已更新排队任务指令');
@@ -974,6 +987,21 @@ function SpaceRunRow({
     : subagentStateLabel(run.state, run.interrupt_kind);
   const initiator = run.triggered_by_name || '自动任务';
   const artifactCount = run.artifact_count ?? 0;
+  const handoffFromName =
+    run.handoff_from_agent_name?.trim() || (run.handoff_from_run_id ? '前置 AI员工' : '');
+  const handoffReason = run.handoff_reason?.trim() || undefined;
+  const children = run.children ?? [];
+
+  const handoffBadge = handoffFromName ? (
+    <Badge
+      variant="outline"
+      data-handoff-badge="true"
+      className="shrink-0 gap-1 rounded-md border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 py-0 text-xs font-medium text-[var(--nw-type-accent)]"
+    >
+      <ArrowRightLeft aria-hidden="true" className="size-3 shrink-0" />
+      <span>由 {handoffFromName} 转交</span>
+    </Badge>
+  ) : null;
 
   return (
     <div
@@ -991,7 +1019,10 @@ function SpaceRunRow({
         className="flex w-full cursor-pointer items-center justify-between gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         <div className="flex min-w-0 items-center gap-2">
-          <span className={cn('size-1.5 shrink-0 rounded-full', TONE_DOT_CLASS[runTone])} />
+          <span
+            aria-hidden="true"
+            className={cn('size-1.5 shrink-0 rounded-full', TONE_DOT_CLASS[runTone])}
+          />
           <span className="min-w-0 truncate text-xs font-medium text-foreground">{title}</span>
         </div>
         <Badge
@@ -1008,6 +1039,17 @@ function SpaceRunRow({
           <span className="shrink-0 text-[var(--nw-text-tertiary)] tabular-nums">
             {formatTime(run.updated_at)}
           </span>
+          {handoffBadge &&
+            (handoffReason ? (
+              <Tooltip>
+                <TooltipTrigger render={<span className="inline-flex shrink-0" />}>
+                  {handoffBadge}
+                </TooltipTrigger>
+                <TooltipContent>{handoffReason}</TooltipContent>
+              </Tooltip>
+            ) : (
+              handoffBadge
+            ))}
           {artifactCount > 0 && (
             <Badge
               variant="outline"
@@ -1028,7 +1070,7 @@ function SpaceRunRow({
               onClick={() => onEditQueuedRun(run)}
               className="h-6 gap-1 rounded-md px-2 text-xs shadow-none"
             >
-              <Pencil className="size-3" />
+              <Pencil aria-hidden="true" className="size-3" />
               编辑指令
             </Button>
           )}
@@ -1041,7 +1083,7 @@ function SpaceRunRow({
               onClick={() => onLocateMessage(run.trigger_message_seq!)}
               className="h-6 gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground"
             >
-              <MapPin className="size-3" />
+              <MapPin aria-hidden="true" className="size-3" />
               定位
             </Button>
           )}
@@ -1053,7 +1095,7 @@ function SpaceRunRow({
             onClick={() => onOpenTask(run.run_id, title, runTone)}
             className="size-6 text-muted-foreground hover:text-foreground"
           >
-            <ChevronRight className="size-3.5" />
+            <ChevronRight aria-hidden="true" className="size-3.5" />
           </Button>
         </div>
       </div>
@@ -1069,9 +1111,74 @@ function SpaceRunRow({
         </button>
       )}
 
+      {children.length > 0 && (
+        <div className="flex flex-col gap-1.5 border-l-2 border-[var(--nw-primary-border)]/50 pl-2.5">
+          {children.map((child) => {
+            const childNeedsApproval = isHumanInterrupt(child.state, child.interrupt_kind);
+            const childTone = subagentStateTone(child.state, child.interrupt_kind);
+            const childStatusLabel = subagentStateLabel(child.state, child.interrupt_kind);
+            const childTasks = child.task_list?.items ?? [];
+            const childCompletedCount = childTasks.filter(
+              (item) => item.status === 'completed',
+            ).length;
+            return (
+              <button
+                key={child.run_id}
+                type="button"
+                data-space-child-run={child.run_id}
+                aria-label={
+                  childNeedsApproval
+                    ? `去审批 ${child.agent_name}`
+                    : `查看 ${child.agent_name} 执行详情`
+                }
+                onClick={() => onOpenTask(child.run_id, child.agent_name, childTone)}
+                className={cn(
+                  'flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-left text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  childNeedsApproval
+                    ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)]/60 hover:bg-[var(--nw-warning-bg)]'
+                    : 'border-border/70 bg-background/80 hover:bg-muted/60',
+                )}
+              >
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <span
+                    aria-hidden="true"
+                    className={cn('size-1.5 shrink-0 rounded-full', TONE_DOT_CLASS[childTone])}
+                  />
+                  <span className="truncate font-medium text-foreground">{child.agent_name}</span>
+                  <Badge
+                    variant="outline"
+                    className={cn(
+                      'shrink-0 px-1.5 py-0 text-xs font-medium',
+                      TONE_BADGE_CLASS[childTone],
+                    )}
+                  >
+                    {childStatusLabel}
+                  </Badge>
+                  {childTasks.length > 0 && (
+                    <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                      已完成 {childCompletedCount}/{childTasks.length}
+                    </span>
+                  )}
+                </div>
+                {childNeedsApproval ? (
+                  <span className="shrink-0 font-semibold text-[var(--nw-warning-strong)]">
+                    去审批 →
+                  </span>
+                ) : (
+                  <ChevronRight
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 text-muted-foreground"
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {failureText && (
         <div className="flex items-start gap-2 rounded-md bg-[var(--nw-error-bg)] px-2 py-1 text-xs leading-relaxed text-[var(--nw-error)]">
-          <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+          <CircleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
           <span className="line-clamp-2">{failureText}</span>
         </div>
       )}
