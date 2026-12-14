@@ -88,10 +88,38 @@ async def test_project_crud_etag_ordering_and_archived_filter(tmp_path: Path) ->
         r2 = await env.client.post(
             "/api/v2/projects",
             headers=h1,
-            json={"name": "置顶专项", "pinned": True},
+            json={
+                "name": "置顶专项",
+                "description": None,
+                "icon": "   ",
+                "instructions": "",
+                "default_agent_id": None,
+                "default_model_id": None,
+                "pinned": True,
+            },
         )
         assert r2.status_code == 201, r2.text
+        assert r2.json()["description"] is None
+        assert r2.json()["icon"] is None
         p2_id = r2.json()["id"]
+
+        # description 超长仍返回 422
+        too_long = await env.client.post(
+            "/api/v2/projects",
+            headers=h1,
+            json={"name": "超长描述", "description": "x" * 513},
+        )
+        assert too_long.status_code == 422
+
+        # 显式传 null 清除 description
+        cleared = await env.client.post(
+            f"/api/v2/projects/{p2_id}/update",
+            headers={**h1, "If-Match": r2.headers["etag"]},
+            json={"description": None, "icon": None},
+        )
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json()["description"] is None
+        assert cleared.json()["icon"] is None
 
         # 跨用户隔离
         assert (await env.client.get(f"/api/v2/projects/{p1_id}", headers=h2)).status_code == 404
@@ -402,7 +430,7 @@ async def test_project_files_bind_upload_limit_and_retention(tmp_path: Path) -> 
         bind_p2 = await env.client.post(
             f"/api/v2/projects/{p2}/files",
             headers=h1,
-            json={"artifact_ids": [uploaded_id]},
+            json={"artifact_ids": [uploaded_id], "note": None},
         )
         assert bind_p2.status_code == 200
 

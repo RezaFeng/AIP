@@ -19,9 +19,18 @@ def _normalize_optional_text(value: Any) -> Any:
 
 
 ProjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
-OptionalProjectDescription = Annotated[str | None, BeforeValidator(_normalize_optional_text), Field(max_length=512)]
-OptionalProjectIcon = Annotated[str | None, BeforeValidator(_normalize_optional_text), Field(max_length=64)]
-OptionalProjectNote = Annotated[str | None, BeforeValidator(_normalize_optional_text), Field(max_length=255)]
+OptionalProjectDescription = Annotated[
+    Annotated[str, StringConstraints(max_length=512)] | None,
+    BeforeValidator(_normalize_optional_text),
+]
+OptionalProjectIcon = Annotated[
+    Annotated[str, StringConstraints(max_length=64)] | None,
+    BeforeValidator(_normalize_optional_text),
+]
+OptionalProjectNote = Annotated[
+    Annotated[str, StringConstraints(max_length=255)] | None,
+    BeforeValidator(_normalize_optional_text),
+]
 ProjectInstructions = Annotated[str, Field(max_length=16384)]
 
 
