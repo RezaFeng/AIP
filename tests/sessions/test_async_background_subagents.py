@@ -158,7 +158,7 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
         assert main2_resp.status_code == 201
         main2_id = main2_resp.json()["id"]
 
-        # 5. 完成 main2 后，若存在活动中的 shared 工作区子代理，主对话仍被正确拦截（409 BUSY）
+        # 5. 完成 main2 后，若存在活动中的 shared 工作区子代理，主对话不再返回 409 BUSY，而是自动 FIFO 排队（queued）
         async with env.sessions.begin() as db:
             main2 = await claim_run(db, main2_id)
             assert main2.lease_token is not None
@@ -175,12 +175,17 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
                 request_key=f"shared-active-{uuid4().hex[:8]}",
             )
 
-        blocked_resp = await client.post(
+        queued_resp = await client.post(
             f"/api/v2/sessions/{session_id}/runs",
             headers={**owner_headers, "Idempotency-Key": str(uuid4())},
             json={"input_text": "试图在 shared 子代理活动时发起主对话"},
         )
-        assert blocked_resp.status_code == 409
+        assert queued_resp.status_code == 201
+        assert queued_resp.json()["state"] == RunState.QUEUED.value
+        async with env.sessions() as db:
+            queued_run = await db.get(AgentRun, queued_resp.json()["id"])
+            assert queued_run is not None
+            assert queued_run.active_thread_id is None
 
 
 @pytest.mark.anyio
@@ -623,9 +628,17 @@ async def test_human_interrupt_and_shared_child_not_detached_on_new_message(tmp_
                 },
             )
 
-        blocked = await client.post(
+        queued = await client.post(
             f"/api/v2/sessions/{session_id}/runs",
             headers={**owner_headers, "Idempotency-Key": str(uuid4())},
             json={"input_text": "试图跳过人工提问"},
         )
-        assert blocked.status_code == 409
+        assert queued.status_code == 201
+        assert queued.json()["state"] == RunState.QUEUED.value
+        async with env.sessions() as db:
+            m1_after = await db.get(AgentRun, main1_id)
+            assert m1_after is not None
+            assert m1_after.state == RunState.INTERRUPTED
+            queued_run = await db.get(AgentRun, queued.json()["id"])
+            assert queued_run is not None
+            assert queued_run.active_thread_id is None

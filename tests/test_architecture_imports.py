@@ -841,8 +841,8 @@ def test_sessions_stays_pure_and_encapsulated() -> None:
     subdirs = [p.name for p in sessions_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
     assert not subdirs, f"app/services/sessions/ 禁止子目录: {subdirs}"
     files = {p.name for p in sessions_dir.glob("*.py")}
-    expected = {"__init__.py", "service.py", "execution.py", "protocol.py", "delegation.py"}
-    assert files == expected, f"app/services/sessions/ 仅允许 4 个领域模块: {files ^ expected}"
+    expected = {"__init__.py", "service.py", "execution.py", "protocol.py", "delegation.py", "workspace_tasks.py"}
+    assert files == expected, f"app/services/sessions/ 仅允许 5 个领域模块: {files ^ expected}"
     _assert_no_forbidden_imports(
         sessions_dir,
         ("app.services.orchestration", "app.models.orchestration", "app.models.workflow", "app.services.worker", "app.services.spaces", "app.models.space"),

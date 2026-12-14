@@ -3,18 +3,19 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums.agent import AgentDelegationMode
+from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
-from app.core.enums.run import SessionModelReason, SessionSubmissionReason
+from app.core.enums.run import InterruptKind, InterruptState, RunState, SessionModelReason, SessionSubmissionReason
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
+from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunInterrupt
 from app.models.session import AgentSession
 from app.schemas.agent_session import SessionRunCreateIn
 from app.services.agents.service import (
+    agent_requires_tools,
     can_invoke_agent,
     ensure_user_default_agent,
     normalize_delegation_card,
@@ -33,18 +34,19 @@ from app.services.artifacts.context import (
 )
 from app.services.projects.service import ProjectSummary, get_owned_project_summary, touch_project_activity
 from app.services.providers.availability import check_model_eligibility, effective_capabilities
-from app.services.runs.lifecycle import RunConflictError, create_run, get_event_seq
+from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, create_run, get_event_seq
 from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
 from app.services.sessions.delegation import detach_delegation_for_new_main_run
 from app.services.sessions.service import (
     effective_session_model,
-    ensure_main_thread_idle,
     get_visible_session,
     session_model_conflict,
     validate_session_model,
 )
 from app.services.skills.bindings import snapshot_run_skills
 from app.services.tools.registry import snapshot_run_tools
+
+_IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg"})
 
 
 def _auto_title(message: str) -> str:
@@ -66,14 +68,21 @@ async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body:
     )
     saved_artifacts = [item.artifact_id for item in saved_references]
     saved_context = {item.artifact_id for item in saved_references if item.included_in_context}
+    is_direct_single_match = (
+        len(body.mentioned_agent_ids) == 1
+        and run.agent_id == body.mentioned_agent_ids[0]
+        and not (run.mentioned_agent_ids or ())
+    )
+    mentions_match = is_direct_single_match or ([int(item) for item in (run.mentioned_agent_ids or ())] == body.mentioned_agent_ids)
+    model_match = is_direct_single_match or body.model_id is None or run.model_id == body.model_id
     if (
         run.session_id != session_id
-        or (body.model_id is not None and run.model_id != body.model_id)
+        or not model_match
         or message is None
         or message.content != body.input_text
         or run.require_mcp_approval != body.require_mcp_approval
         or (body.thinking_mode is not None and run.agent_thinking_mode != body.thinking_mode.value)
-        or [int(item) for item in (run.mentioned_agent_ids or ())] != body.mentioned_agent_ids
+        or not mentions_match
         or saved_artifacts != body.artifact_ids
         or saved_context != set(body.context_artifact_ids)
     ):
@@ -84,6 +93,59 @@ async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body:
             data={"reason": SessionSubmissionReason.REQUEST_CONFLICT},
         )
     return run
+
+
+async def _resolve_direct_mentioned_specialist(
+    db: AsyncSession,
+    target_id: int,
+    *,
+    owner_id: int,
+    lead_agent_id: int,
+    fallback_model: ModelCatalog,
+    thinking_mode_override: str | None = None,
+) -> tuple[AgentConfig, ModelCatalog, str]:
+    """校验个人通用会话中 @单一专职直答的目标智能体、有效模型与工作区隔离模式。"""
+    target_agent = await db.get(AgentConfig, target_id)
+    if target_agent is None or target_agent.is_deleted != 0 or not await can_invoke_agent(db, target_id, owner_id):
+        if target_agent is not None and target_agent.is_deleted == 0 and not target_agent.enabled and target_agent.owner_id == owner_id:
+            raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{target_agent.name}」已停用，无法直达调用")
+        raise CustomException(status_code=404, custom_code=10002, detail="指定的智能体不存在或无权访问")
+    if target_agent.is_system_default or target_agent.id == lead_agent_id:
+        raise CustomException(status_code=400, custom_code=10006, detail="不能 @ 平台默认主控智能体本身")
+    if not target_agent.enabled:
+        raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{target_agent.name}」已停用，无法直达调用")
+
+    effective_thinking = thinking_mode_override or target_agent.thinking_mode
+    needs_tools = await agent_requires_tools(db, target_agent.id)
+    if target_agent.default_model_id is not None:
+        target_model = await db.get(ModelCatalog, target_agent.default_model_id)
+        target_provider = await db.get(ProviderConnection, target_model.provider_id) if target_model is not None else None
+    else:
+        target_model = fallback_model
+        target_provider = await db.get(ProviderConnection, target_model.provider_id)
+    issue = check_model_eligibility(
+        target_model,
+        target_provider,
+        max_output_tokens=target_agent.max_output_tokens,
+        thinking_mode=effective_thinking,
+        requires_tools=needs_tools,
+    )
+    if issue is not None or target_model is None:
+        detail = issue[1] if issue is not None else "模型不存在"
+        raise CustomException(
+            status_code=409,
+            custom_code=10005,
+            detail=f"智能体「{target_agent.name}」默认模型当前不可用：{detail}",
+        )
+
+    card_ws = normalize_delegation_card(target_agent.delegation_card)["workspace_mode"]
+    if card_ws in (AgentWorkspaceMode.READONLY.value, AgentWorkspaceMode.ISOLATED.value):
+        ws_mode = card_ws
+    elif target_agent.owner_id != owner_id:
+        ws_mode = AgentWorkspaceMode.ISOLATED.value
+    else:
+        ws_mode = AgentWorkspaceMode.SHARED.value
+    return target_agent, target_model, ws_mode
 
 
 async def _validate_mentioned_agents(
@@ -182,7 +244,6 @@ async def create_session_run(
     project: ProjectSummary | None = None
     if session.project_id is not None:
         project = await get_owned_project_summary(db, session.project_id, owner_id, require_unarchived=True)
-    await ensure_main_thread_idle(db, session, allow_detachable_delegation=True)
     if body.expected_session_version is not None and session.version != body.expected_session_version:
         raise session_model_conflict(SessionModelReason.VERSION, "会话版本已变化，请刷新后重试", version=session.version)
 
@@ -192,22 +253,50 @@ async def create_session_run(
         raise session_model_conflict(SessionModelReason.SELECTION, "会话模型已变化，请刷新后重试", version=session.version)
     model = await validate_session_model(db, agent, model_id, run_settings=active_run)
 
-    await _validate_mentioned_agents(
-        db,
-        body.mentioned_agent_ids,
-        owner_id=owner_id,
-        lead_agent_id=agent.id,
-        session_model=model,
-    )
+    is_direct_single_mention = bool(agent.is_system_default) and len(body.mentioned_agent_ids) == 1
+    run_agent = agent
+    run_model = model
+    run_workspace_mode = AgentWorkspaceMode.SHARED.value
+    run_mentioned_ids = list(body.mentioned_agent_ids)
+
+    if is_direct_single_mention:
+        run_agent, run_model, run_workspace_mode = await _resolve_direct_mentioned_specialist(
+            db,
+            body.mentioned_agent_ids[0],
+            owner_id=owner_id,
+            lead_agent_id=agent.id,
+            fallback_model=model,
+            thinking_mode_override=(body.thinking_mode.value if body.thinking_mode is not None else None),
+        )
+        run_mentioned_ids = []
+    else:
+        await _validate_mentioned_agents(
+            db,
+            body.mentioned_agent_ids,
+            owner_id=owner_id,
+            lead_agent_id=agent.id,
+            session_model=model,
+        )
 
     # 先在无写锁阶段完成附件读取与提取预检，严禁在持有数据库行锁期间做外部 I/O
+    run_model_supports_vision = ModelCapability.VISION in effective_capabilities(run_model)
     try:
         artifacts = await uploaded_artifacts(db, owner_id, body.artifact_ids)
         if artifacts:
+            if (
+                is_direct_single_mention
+                and not run_model_supports_vision
+                and any(item.id in context_ids and item.media_type in _IMAGE_MEDIA_TYPES for item in artifacts)
+            ):
+                raise CustomException(
+                    status_code=409,
+                    custom_code=10005,
+                    detail=f"专职智能体「{run_agent.name}」有效模型不支持识图，无法直接处理图片附件",
+                )
             await check_context_files(
                 artifacts,
                 context_ids,
-                supports_vision=ModelCapability.VISION in effective_capabilities(model),
+                supports_vision=run_model_supports_vision,
                 settings=artifact_settings,
             )
     except ArtifactNotFoundError as exc:
@@ -222,31 +311,32 @@ async def create_session_run(
     thread_id = session.thread_id
     frozen_prompt = (
         render_agent_prompt(
-            agent.system_prompt or "",
-            agent_name=agent.name,
+            run_agent.system_prompt or "",
+            agent_name=run_agent.name,
             user_name=actor.username,
-            enabled_variables=agent.prompt_variables,
+            enabled_variables=run_agent.prompt_variables,
         )
-        if agent.prompt_variables
-        else agent.system_prompt
+        if run_agent.prompt_variables
+        else run_agent.system_prompt
     )
     options = dict(
-        agent_id=agent.id,
+        agent_id=run_agent.id,
         session_id=session_id,
         thread_id=thread_id,
-        model_id=model.id,
+        model_id=run_model.id,
         input_text=body.input_text,
         request_key=body.request_key,
         require_mcp_approval=body.require_mcp_approval,
-        agent_config_version=agent.version,
+        agent_config_version=run_agent.version,
         agent_system_prompt=frozen_prompt,
-        agent_temperature=agent.temperature,
-        agent_max_output_tokens=agent.max_output_tokens,
-        agent_thinking_mode=(body.thinking_mode.value if body.thinking_mode is not None else agent.thinking_mode),
-        agent_builtin_capabilities=list(agent.builtin_capabilities or []),
-        mentioned_agent_ids=list(body.mentioned_agent_ids),
-        model_timeout_seconds=agent.model_timeout_seconds,
-        tool_timeout_seconds=agent.tool_timeout_seconds,
+        agent_temperature=run_agent.temperature,
+        agent_max_output_tokens=run_agent.max_output_tokens,
+        agent_thinking_mode=(body.thinking_mode.value if body.thinking_mode is not None else run_agent.thinking_mode),
+        agent_builtin_capabilities=list(run_agent.builtin_capabilities or []),
+        workspace_mode=run_workspace_mode,
+        mentioned_agent_ids=run_mentioned_ids,
+        model_timeout_seconds=run_agent.model_timeout_seconds,
+        tool_timeout_seconds=run_agent.tool_timeout_seconds,
         automation_id=automation_id,
         automation_approval_policy=automation_approval_policy,
         project_id=project.id if project is not None else None,
@@ -282,17 +372,68 @@ async def create_session_run(
         )
         if claim.rowcount != 1:
             raise RunConflictError("会话已变化")
-        detached = await detach_delegation_for_new_main_run(db, session, owner_id)
-        if detached is not None:
-            detached_run_id = detached.id
-        run = await create_run(db, owner_id, **options, run_settings=active_run)
+
+        has_active_shared_child = (
+            await db.scalar(
+                select(AgentRun.id)
+                .where(
+                    AgentRun.session_id == session_id,
+                    AgentRun.is_deleted == 0,
+                    AgentRun.parent_run_id.is_not(None),
+                    AgentRun.state.not_in(TERMINAL_STATES),
+                    AgentRun.workspace_mode == AgentWorkspaceMode.SHARED.value,
+                )
+                .limit(1)
+            )
+        ) is not None
+        active_mains = list(
+            (
+                await db.scalars(
+                    select(AgentRun)
+                    .where(
+                        AgentRun.session_id == session_id,
+                        AgentRun.is_deleted == 0,
+                        AgentRun.parent_run_id.is_(None),
+                        AgentRun.state.not_in(TERMINAL_STATES),
+                    )
+                    .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
+                )
+            ).all()
+        )
+        allow_thread_queue = False
+        if not has_active_shared_child and len(active_mains) == 1 and active_mains[0].state == RunState.INTERRUPTED:
+            has_deleg_intr = (
+                await db.scalar(
+                    select(RunInterrupt.id)
+                    .where(
+                        RunInterrupt.run_id == active_mains[0].id,
+                        RunInterrupt.kind == InterruptKind.DELEGATION,
+                        RunInterrupt.state == InterruptState.PENDING,
+                        RunInterrupt.is_deleted == 0,
+                    )
+                    .limit(1)
+                )
+            ) is not None
+            if has_deleg_intr:
+                try:
+                    detached = await detach_delegation_for_new_main_run(db, session, owner_id)
+                    if detached is not None:
+                        detached_run_id = detached.id
+                except RunConflictError:
+                    allow_thread_queue = True
+            else:
+                allow_thread_queue = True
+        elif has_active_shared_child or active_mains:
+            allow_thread_queue = True
+
+        run = await create_run(db, owner_id, **options, allow_thread_queue=allow_thread_queue, run_settings=active_run)
         run.ag_ui_run_id = protocol_run_id
         if protocol_user_message_id is not None:
             user_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
             if user_message is not None:
                 user_message.ag_ui_message_id = protocol_user_message_id
-        await snapshot_run_skills(db, run.id, agent.id, owner_id, extra_skill_ids=body.skill_ids)
-        await snapshot_run_tools(db, run.id, agent.id, owner_id, settings=mcp_settings)
+        await snapshot_run_skills(db, run.id, run_agent.id, owner_id, extra_skill_ids=body.skill_ids, agent_owner_id=run_agent.owner_id)
+        await snapshot_run_tools(db, run.id, run_agent.id, owner_id, settings=mcp_settings)
         if artifacts:
             await save_run_attachments(db, run.id, artifacts, context_ids)
         if project is not None:

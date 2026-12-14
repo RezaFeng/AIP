@@ -264,7 +264,6 @@ class _SessionCheckpointPointerStore:
             session.id == session_id
             and space_id is None
             and session.owner_id == owner_id
-            and session.agent_id == agent_id
             and session.is_deleted == 0
             and not session.archived
         )
@@ -280,9 +279,9 @@ class _SessionApprovalPolicyStore:
         if session.space_id is not None:
             if run.space_id != session.space_id:
                 return None
+            if run.parent_run_id is None and session.agent_id != run.agent_id:
+                return None
         elif session.owner_id != run.owner_id or run.space_id is not None:
-            return None
-        if run.parent_run_id is None and session.agent_id != run.agent_id:
             return None
         return session.id, session.approval_policy, session.approval_policy_version
 

@@ -104,6 +104,40 @@ def normalize_delegation_card(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def format_specialist_roster_line(
+    name: str,
+    *,
+    target_ref: str,
+    description: str | None = None,
+    delegation_card: Mapping[str, Any] | None = None,
+    skills: Sequence[str] = (),
+    mcp_tools: Sequence[str] = (),
+    tools: Sequence[str] = (),
+) -> str:
+    """单一真相源：统一格式化专职智能体名册条目（简介、适用场景、非职责、输入提示、交付规范与已装备技能/工具）。"""
+    parts = [f"- {target_ref} | 名称={name}"]
+    if desc := _optional_text(description, limit=240):
+        parts.append(f"职责={desc}")
+    card = normalize_delegation_card(delegation_card) if delegation_card is not None else {}
+    for key, label in (
+        ("when_to_use", "适用场景"),
+        ("non_goals", "非职责"),
+        ("input_hint", "输入提示"),
+        ("output_contract", "交付规范"),
+    ):
+        if val := card.get(key):
+            parts.append(f"{label}={val}")
+    for seq, label in (
+        (skills, "Skills"),
+        (tools, "Tools"),
+        (mcp_tools, "MCP"),
+    ):
+        cleaned = [str(item).strip() for item in seq if str(item).strip()][:8]
+        if cleaned:
+            parts.append(f"{label}={','.join(cleaned)}")
+    return " | ".join(parts)
+
+
 def render_agent_prompt(
     template: str,
     *,

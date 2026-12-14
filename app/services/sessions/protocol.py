@@ -69,7 +69,6 @@ async def _load_subagents_by_parent(
             select(AgentRun)
             .where(
                 AgentRun.parent_run_id.in_(parent_run_ids),
-                AgentRun.owner_id == owner_id,
                 AgentRun.is_deleted == 0,
             )
             .order_by(AgentRun.create_time, AgentRun.id)
@@ -89,7 +88,6 @@ async def _load_subagents_by_parent(
         await db.scalars(
             select(AgentRunMessage).where(
                 AgentRunMessage.run_id.in_(child_ids),
-                AgentRunMessage.owner_id == owner_id,
                 AgentRunMessage.role == MessageRole.ASSISTANT,
                 AgentRunMessage.is_deleted == 0,
             )
@@ -194,7 +192,6 @@ async def list_session_subagent_threads(
                 select(AgentRun)
                 .where(
                     AgentRun.session_id == session.id,
-                    AgentRun.owner_id == owner_id,
                     AgentRun.parent_run_id.is_not(None),
                     AgentRun.is_deleted == 0,
                 )
@@ -237,7 +234,6 @@ async def list_session_subagent_threads(
             await db.scalars(
                 select(AgentRunMessage).where(
                     AgentRunMessage.run_id.in_(target_run_ids),
-                    AgentRunMessage.owner_id == owner_id,
                     AgentRunMessage.role == MessageRole.ASSISTANT,
                     AgentRunMessage.is_deleted == 0,
                 )
@@ -487,6 +483,9 @@ async def load_session_message_details(
         await db.execute(
             select(
                 AgentRun.id,
+                AgentRun.agent_id,
+                AgentRun.handoff_from_run_id,
+                AgentRun.handoff_reason,
                 AgentRun.model_id,
                 AgentRun.task_list,
                 AgentRun.mentioned_agent_ids,
@@ -499,19 +498,30 @@ async def load_session_message_details(
         )
     ).all()
     model_labels = {row.id: row for row in model_rows}
-    all_mentioned_ids = sorted(
+    handoff_source_run_ids = sorted({str(row.handoff_from_run_id) for row in model_labels.values() if row.handoff_from_run_id})
+    handoff_source_agent_by_run: dict[str, int | None] = {}
+    if handoff_source_run_ids:
+        handoff_source_agent_by_run = {
+            row.id: row.agent_id
+            for row in (await db.execute(select(AgentRun.id, AgentRun.agent_id).where(AgentRun.id.in_(handoff_source_run_ids)))).all()
+        }
+    all_agent_ids = sorted(
         {
-            int(mid)
-            for row in model_labels.values()
-            for mid in (row.mentioned_agent_ids or ())
-            if isinstance(mid, int) and mid > 0
+            *[int(row.agent_id) for row in model_labels.values() if row.agent_id is not None],
+            *[int(aid) for aid in handoff_source_agent_by_run.values() if aid is not None],
+            *[
+                int(mid)
+                for row in model_labels.values()
+                for mid in (row.mentioned_agent_ids or ())
+                if isinstance(mid, int) and mid > 0
+            ],
         }
     )
-    mentioned_names: dict[int, str] = {}
-    if all_mentioned_ids:
-        mentioned_names = {
+    agent_names: dict[int, str] = {}
+    if all_agent_ids:
+        agent_names = {
             row.id: row.name
-            for row in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(all_mentioned_ids)))).all()
+            for row in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(all_agent_ids)))).all()
         }
     result = {}
     for item in messages:
@@ -523,6 +533,15 @@ async def load_session_message_details(
             created_at=item.create_time,
         ).model_dump(mode="json")
         label = model_labels.get(item.run_id)
+        data["agent_id"] = label.agent_id if label else None
+        data["agent_name"] = agent_names.get(label.agent_id) if (label and label.agent_id is not None) else None
+        data["handoff_from_run_id"] = label.handoff_from_run_id if label else None
+        if label and label.handoff_from_run_id:
+            src_aid = handoff_source_agent_by_run.get(label.handoff_from_run_id)
+            data["handoff_from_agent_name"] = agent_names.get(src_aid) if src_aid is not None else None
+        else:
+            data["handoff_from_agent_name"] = None
+        data["handoff_reason"] = label.handoff_reason if label else None
         data["model_id"] = label.model_id if label else None
         data["model_name"] = label.display_name if label else None
         data["provider_name"] = label.provider_name if label else None
@@ -532,7 +551,7 @@ async def load_session_message_details(
         data["subagents"] = subagents_by_run.get(item.run_id, [])
         if item.role == MessageRole.USER and label and label.mentioned_agent_ids:
             data["mentioned_agents"] = [
-                {"id": int(mid), "name": mentioned_names.get(int(mid), f"Agent #{mid}")}
+                {"id": int(mid), "name": agent_names.get(int(mid), f"Agent #{mid}")}
                 for mid in label.mentioned_agent_ids
                 if isinstance(mid, int) and mid > 0
             ]
