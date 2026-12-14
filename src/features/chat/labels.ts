@@ -26,6 +26,7 @@ const failureLabels: Record<string, string> = {
   tool_execution_timeout: '工具调用超时，请稍后重试',
   graph_step_limit_exceeded: '执行步数已达上限，模型可能在重复调用工具',
   doom_loop_detected: '检测到连续重复调用循环，已自动中止',
+  worker_restarted: '服务升级或重启导致本次运行中断，已保存中断前进度，请发送「继续」或重新提交',
   tool_capacity_exceeded: '单轮工具调用次数超过上限',
   model_output_limit_exceeded: '模型已达到本次输出额度，回答可能未完成',
   empty_response: '模型未返回可展示的正文，请重新发送或切换模型',
