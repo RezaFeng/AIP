@@ -7,6 +7,7 @@ from app.api.v2.agents import router as agents_router
 from app.api.v2.artifacts import router as artifacts_router
 from app.api.v2.auth import router as auth_router
 from app.api.v2.automations import router as automations_router
+from app.api.v2.governance import router as governance_router
 from app.api.v2.mcp_connections import router as mcp_connections_router
 from app.api.v2.models import router as models_router
 from app.api.v2.platform import router as platform_router, tools_catalog_router
@@ -25,6 +26,7 @@ api_router.include_router(platform_router)
 api_router.include_router(auth_router)
 api_router.include_router(users_router)
 api_router.include_router(tenants_router)
+api_router.include_router(governance_router)
 api_router.include_router(providers_router)
 api_router.include_router(models_router)
 api_router.include_router(agents_router)

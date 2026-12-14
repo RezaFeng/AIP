@@ -12,6 +12,7 @@ from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.common import MessageRole
+from app.core.enums.governance import GranteeType, ResourceType
 from app.core.enums.run import InterruptKind, RunState, RunTriggerSource, describe_run_failure
 from app.core.enums.tool import BuiltinCapability
 from app.core.enums.space import (
@@ -35,7 +36,12 @@ from app.services.artifacts.access import (
     safe_input_filename,
 )
 from app.services.artifacts.store import list_ready_deliverables_by_runs
-from app.services.auth.hooks import register_member_lifecycle_listener
+from app.services.auth.grants import has_resource_grant, resolve_principal_context
+from app.services.auth.hooks import (
+    register_grant_revoked_listener,
+    register_grantee_validator,
+    register_member_lifecycle_listener,
+)
 from app.services.automations.dispatcher import register_space_automation_launcher, register_space_automation_observer
 from app.services.automations.service import pause_space_automations_by_agents, register_space_automation_context_provider
 from app.services.automations.tool_source import register_space_automation_tool_bridge
@@ -119,7 +125,8 @@ async def _validate_space_run_active(db: AsyncSession, run: AgentRun) -> str | N
         if member_id is None:
             return "发起该任务的成员已离开协作空间"
     if run.agent_id is not None:
-        if await get_runnable_space_specialist(db, run.space_id, run.agent_id) is None:
+        specialist = await get_runnable_space_specialist(db, run.space_id, run.agent_id)
+        if specialist is None:
             agent = await db.get(AgentConfig, run.agent_id)
             if agent is None or agent.is_deleted != 0 or not agent.enabled or agent.is_system_default:
                 return "目标智能体已停用、删除或不可在协作空间执行"
@@ -147,6 +154,16 @@ async def _validate_space_run_active(db: AsyncSession, run: AgentRun) -> str | N
             if delegator is None or delegator.is_deleted != 0 or delegator.status != 1:
                 return "该智能体的凭据授权委托人账号已停用"
             return "目标智能体当前不可在协作空间执行"
+        sa, agent = specialist
+        if agent.owner_id != sa.delegated_by_user_id:
+            ctx = await resolve_principal_context(
+                db,
+                tenant_id=run.tenant_id,
+                user_id=sa.delegated_by_user_id,
+                space_id=run.space_id,
+            )
+            if not await has_resource_grant(db, ctx, ResourceType.AGENT, agent.id):
+                return "该智能体的空间或委托人访问授权已撤销"
     return None
 
 
@@ -595,8 +612,8 @@ async def _space_delegation_roster_provider(db: AsyncSession, parent: AgentRun) 
     skill_summaries: dict[int, list[dict]] = {}
     mcp_summaries: dict[int, list[dict]] = {}
     for delegator_id, group_agent_ids in by_delegator.items():
-        skill_summaries.update(await list_authorized_agent_skill_summaries(db, group_agent_ids, delegator_id))
-        mcp_summaries.update(await list_authorized_agent_mcp_summaries(db, group_agent_ids, delegator_id))
+        skill_summaries.update(await list_authorized_agent_skill_summaries(db, group_agent_ids, delegator_id, space_id=parent.space_id))
+        mcp_summaries.update(await list_authorized_agent_mcp_summaries(db, group_agent_ids, delegator_id, space_id=parent.space_id))
 
     roster: list[dict] = []
     for sa, ag in filtered:
@@ -822,11 +839,88 @@ async def _on_tenant_member_deactivated(db: AsyncSession, tenant_id: int, user_i
         )
 
 
+async def _validate_collab_space_grantee(db: AsyncSession, tenant_id: int, grantee_id: str) -> bool:
+    """校验授权接收方协作空间在当前租户下存在且未归档。"""
+    space_id = await db.scalar(
+        select(CollabSpace.id).where(
+            CollabSpace.tenant_id == tenant_id,
+            CollabSpace.id == grantee_id,
+            CollabSpace.is_deleted == 0,
+            CollabSpace.archived.is_(False),
+        )
+    )
+    return space_id is not None
+
+
+async def _on_space_grant_revoked(
+    db: AsyncSession,
+    tenant_id: int,
+    resource_type: str,
+    resource_id: str,
+    grantee_type: str,
+    grantee_id: str,
+) -> None:
+    """智能体授权撤销时，复核并停用失去有效授权的空间入驻委派，同时取消受影响在途任务并推送 space_stream。"""
+    if resource_type != ResourceType.AGENT.value or not str(resource_id).isdecimal():
+        return
+    agent_id = int(resource_id)
+    agent = await db.scalar(select(AgentConfig).where(AgentConfig.id == agent_id, AgentConfig.tenant_id == tenant_id))
+    if agent is None:
+        return
+    conds = [
+        CollabSpaceAgent.tenant_id == tenant_id,
+        CollabSpaceAgent.agent_id == agent_id,
+        CollabSpaceAgent.removed_at.is_(None),
+        CollabSpaceAgent.is_deleted == 0,
+        CollabSpaceAgent.enabled.is_(True),
+    ]
+    if grantee_type == GranteeType.COLLAB_SPACE.value:
+        conds.append(CollabSpaceAgent.space_id == grantee_id)
+    space_agents = list((await db.scalars(select(CollabSpaceAgent).where(*conds))).all())
+    for sa in space_agents:
+        if agent.owner_id == sa.delegated_by_user_id:
+            continue
+        ctx = await resolve_principal_context(
+            db,
+            tenant_id=tenant_id,
+            user_id=sa.delegated_by_user_id,
+            space_id=sa.space_id,
+        )
+        if await has_resource_grant(db, ctx, ResourceType.AGENT, agent_id):
+            continue
+        sa.enabled = False
+        await pause_space_automations_by_agents(db, sa.space_id, [agent_id])
+        active_run_ids = list(
+            (
+                await db.scalars(
+                    select(AgentRun.id).where(
+                        AgentRun.space_id == sa.space_id,
+                        AgentRun.agent_id == agent_id,
+                        AgentRun.state.not_in(TERMINAL_STATES),
+                    )
+                )
+            ).all()
+        )
+        for run_id in active_run_ids:
+            with suppress(RunNotFoundError, RunConflictError):
+                cancelled = await request_cancel_by_system(db, run_id)
+                queue_run_notification(db, cancelled.id, terminal=(cancelled.state in TERMINAL_STATES))
+        queue_space_event(
+            db,
+            sa.space_id,
+            "member.updated",
+            payload={"action": "agent_grant_revoked", "agent_id": agent_id},
+            redis_enabled=_space_redis_enabled,
+        )
+
+
 def register_space_plugins(*, redis_enabled: bool = False) -> None:
     """幂等注册协作空间域全部解耦扩展钩子（API 与 Worker 对称调用）。"""
     global _space_redis_enabled
     _space_redis_enabled = bool(redis_enabled)
     register_member_lifecycle_listener(SPACE_PLUGIN_NAME, _on_tenant_member_deactivated)
+    register_grantee_validator(GranteeType.COLLAB_SPACE.value, _validate_collab_space_grantee)
+    register_grant_revoked_listener(SPACE_PLUGIN_NAME, _on_space_grant_revoked)
     register_run_access_policy(SPACE_PLUGIN_NAME, _space_run_access_policy)
     register_run_execution_policy(SPACE_PLUGIN_NAME, _space_run_execution_policy)
     register_run_claim_guard(SPACE_PLUGIN_NAME, _space_run_claim_guard)

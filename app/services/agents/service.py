@@ -14,8 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.common import Visibility
+from app.core.enums.governance import GranteeType, ResourceType
 from app.core.enums.model import ModelCapability, ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
+from app.core.security import RequestActorContext
 from app.core.tenant import require_current_tenant_id
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
@@ -31,6 +33,19 @@ from app.schemas.agent import (
     AgentUpdateIn,
     DefaultAgentSummaryOut,
 )
+from app.services.auth.grants import (
+    GrantPrincipalContext,
+    authorized_resource_ids_subquery,
+    compute_share_scopes,
+    has_resource_grant,
+    principal_context_from_actor,
+    resolve_principal_context,
+    revoke_all_grants_for_resource,
+    revoke_resource_grant,
+    sync_tenant_visibility_grant,
+    upsert_resource_grant,
+)
+from app.services.auth.hooks import register_grant_target_validator
 from app.services.auth.identity import audit
 from app.services.mcp.bindings import (
     agent_mcp_connections,
@@ -134,10 +149,51 @@ def render_agent_prompt(
     return _VAR_PATTERN.sub(_replace, template)
 
 
-async def can_invoke_agent(db: AsyncSession, agent_id: int, user_id: int) -> bool:
-    """检查用户是否可发起调用：必须未删除且启用，且为所有者或全员公开专职智能体（各人 Leader Agent 严格私有）。"""
+async def _resolve_agent_ctx(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    tenant_id: int | None = None,
+    actor: RequestActorContext | None = None,
+    principal_ctx: GrantPrincipalContext | None = None,
+    space_id: str | None = None,
+) -> GrantPrincipalContext:
+    if principal_ctx is not None:
+        return principal_ctx
+    if actor is not None:
+        return principal_context_from_actor(actor, space_id=space_id)
+    return await resolve_principal_context(
+        db,
+        tenant_id=tenant_id if tenant_id is not None else require_current_tenant_id(),
+        user_id=user_id,
+        space_id=space_id,
+    )
+
+
+async def can_invoke_agent(
+    db: AsyncSession,
+    agent_id: int,
+    user_id: int,
+    *,
+    actor: RequestActorContext | None = None,
+    principal_ctx: GrantPrincipalContext | None = None,
+    space_id: str | None = None,
+) -> bool:
+    """检查用户是否可发起调用：必须未删除且启用，且为所有者或持有有效 ResourceGrant 授权。"""
     agent = await db.get(AgentConfig, agent_id)
-    return agent is not None and agent.is_deleted == 0 and bool(agent.enabled) and (agent.owner_id == user_id or agent.visibility == Visibility.PUBLIC.value)
+    if agent is None or agent.is_deleted != 0 or not bool(agent.enabled):
+        return False
+    if agent.owner_id == user_id:
+        return True
+    ctx = await _resolve_agent_ctx(
+        db,
+        user_id,
+        tenant_id=agent.tenant_id,
+        actor=actor,
+        principal_ctx=principal_ctx,
+        space_id=space_id,
+    )
+    return await has_resource_grant(db, ctx, ResourceType.AGENT, agent.id)
 
 
 async def load_invokable_agent(
@@ -147,11 +203,25 @@ async def load_invokable_agent(
     *,
     not_found_detail: str = "智能体不存在",
     unavailable_detail: str = "智能体不可用",
+    actor: RequestActorContext | None = None,
+    principal_ctx: GrantPrincipalContext | None = None,
+    space_id: str | None = None,
 ) -> AgentConfig:
-    """单次主键查询加载当前用户可调用的智能体：不存在/已删除/不可见返 404，已停用返 409。"""
+    """单次主键查询加载当前用户可调用的智能体：不存在/已删除/未授权返 404，已停用返 409。"""
     agent = await db.get(AgentConfig, agent_id)
-    if agent is None or agent.is_deleted != 0 or (agent.owner_id != user_id and agent.visibility != Visibility.PUBLIC.value):
+    if agent is None or agent.is_deleted != 0:
         raise CustomException(status_code=404, custom_code=10002, detail=not_found_detail)
+    if agent.owner_id != user_id:
+        ctx = await _resolve_agent_ctx(
+            db,
+            user_id,
+            tenant_id=agent.tenant_id,
+            actor=actor,
+            principal_ctx=principal_ctx,
+            space_id=space_id,
+        )
+        if not await has_resource_grant(db, ctx, ResourceType.AGENT, agent.id):
+            raise CustomException(status_code=404, custom_code=10002, detail=not_found_detail)
     if not agent.enabled:
         raise CustomException(status_code=409, custom_code=10005, detail=unavailable_detail)
     return agent
@@ -162,27 +232,64 @@ async def agent_requires_tools(db: AsyncSession, agent_id: int) -> bool:
     return await has_active_agent_skills(db, agent_id) or await has_active_agent_mcp_bindings(db, agent_id)
 
 
-async def can_read_agent_history(db: AsyncSession, agent_id: int, user_id: int) -> bool:
+async def can_read_agent_history(
+    db: AsyncSession,
+    agent_id: int,
+    user_id: int,
+    *,
+    actor: RequestActorContext | None = None,
+    principal_ctx: GrantPrincipalContext | None = None,
+    space_id: str | None = None,
+) -> bool:
     """检查用户是否可查看历史会话/运行：所有者即使在智能体软删或停用后仍可审计历史。"""
     agent = await db.get(AgentConfig, agent_id)
-    return agent is not None and (agent.owner_id == user_id or (agent.is_deleted == 0 and agent.visibility == Visibility.PUBLIC.value))
+    if agent is None:
+        return False
+    if agent.owner_id == user_id:
+        return True
+    if agent.is_deleted != 0:
+        return False
+    ctx = await _resolve_agent_ctx(
+        db,
+        user_id,
+        tenant_id=agent.tenant_id,
+        actor=actor,
+        principal_ctx=principal_ctx,
+        space_id=space_id,
+    )
+    return await has_resource_grant(db, ctx, ResourceType.AGENT, agent.id)
 
 
-def accessible_agent_filter(user_id: int):
+def accessible_agent_filter(
+    user_id: int,
+    *,
+    principal_ctx: GrantPrincipalContext | None = None,
+):
     """返回可拼入 SQLAlchemy WHERE 子句的布尔表达式，筛选当前用户有权调用的启用智能体。"""
+    ctx = principal_ctx or GrantPrincipalContext(
+        tenant_id=require_current_tenant_id(),
+        user_id=user_id,
+    )
+    granted_subq = authorized_resource_ids_subquery(ctx, ResourceType.AGENT)
     return and_(
         AgentConfig.is_deleted == 0,
         AgentConfig.enabled.is_(True),
         or_(
             AgentConfig.owner_id == user_id,
-            AgentConfig.visibility == Visibility.PUBLIC.value,
+            AgentConfig.id.in_(granted_subq),
         ),
     )
 
 
-async def can_access_run_agent(db: AsyncSession, agent_id: int | None, user_id: int) -> bool:
+async def can_access_run_agent(
+    db: AsyncSession,
+    agent_id: int | None,
+    user_id: int,
+    *,
+    space_id: str | None = None,
+) -> bool:
     """按运行所引用的智能体复核当前用户查看权限（允许所有者查看已删除智能体的历史运行）。"""
-    return agent_id is None or await can_read_agent_history(db, agent_id, user_id)
+    return agent_id is None or await can_read_agent_history(db, agent_id, user_id, space_id=space_id)
 
 
 async def can_execute_run_agent(db: AsyncSession, run: AgentRun) -> bool:
@@ -190,7 +297,7 @@ async def can_execute_run_agent(db: AsyncSession, run: AgentRun) -> bool:
     policy_allowed = await evaluate_run_execution_allowed(db, run)
     if policy_allowed is not None:
         return policy_allowed
-    return await can_access_run_agent(db, run.agent_id, run.owner_id)
+    return await can_access_run_agent(db, run.agent_id, run.owner_id, space_id=run.space_id)
 
 
 def register_agent_deleted_listener(name: str, listener: AgentDeletedListener) -> None:
@@ -198,15 +305,17 @@ def register_agent_deleted_listener(name: str, listener: AgentDeletedListener) -
 
 
 async def serialize_agents_batch(db: AsyncSession, agents: Sequence[AgentConfig]) -> list[dict[str, Any]]:
-    """批量序列化 Agent 列表：固定 2 次批量绑定查询 + 单次 Pydantic 校验，彻底消除 N+1。"""
+    """批量序列化 Agent 列表：固定 3 次批量查询（Skill/MCP/ResourceGrant）+ 单次 Pydantic 校验，彻底消除 N+1。"""
     agent_list = list(agents)
     if not agent_list:
         return []
     agent_ids = [agent.id for agent in agent_list]
     skills_by_agent = await batch_agent_skill_bindings(db, agent_ids)
     mcps_by_agent = await batch_agent_mcp_connection_outputs(db, agent_ids)
+    scopes = await compute_share_scopes(db, resource_type=ResourceType.AGENT, resource_ids=agent_ids)
     serialized: list[dict[str, Any]] = []
     for agent in agent_list:
+        vis, share_scope = scopes.get(agent.id, (Visibility.PRIVATE.value, "private"))
         item = AgentOut.model_validate(
             {
                 "id": agent.id,
@@ -227,7 +336,8 @@ async def serialize_agents_batch(db: AsyncSession, agents: Sequence[AgentConfig]
                 "model_timeout_seconds": agent.model_timeout_seconds,
                 "tool_timeout_seconds": agent.tool_timeout_seconds,
                 "enabled": agent.enabled,
-                "visibility": agent.visibility or Visibility.PRIVATE.value,
+                "visibility": vis,
+                "share_scope": share_scope,
                 "is_system_default": agent.is_system_default,
                 "builtin_capabilities": list(agent.builtin_capabilities or ()),
                 "delegation_card": normalize_delegation_card(agent.delegation_card),
@@ -252,8 +362,12 @@ async def require_available_text_model(
     model_id: int,
     max_output_tokens: int | None,
     thinking_mode: str = ModelThinkingMode.AUTO,
+    *,
+    actor_id: int | None = None,
+    actor: RequestActorContext | None = None,
+    principal_ctx: GrantPrincipalContext | None = None,
 ) -> ModelCatalog:
-    """确认默认模型及所属通道可用，且模型已经通过文本能力验证（无排他锁）。"""
+    """确认默认模型及所属通道可用、模型已通过文本能力验证，且平台共享模型具备有效 ResourceGrant 授权。"""
     model = await db.get(ModelCatalog, model_id)
     provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
     issue = check_model_eligibility(
@@ -268,6 +382,17 @@ async def require_available_text_model(
         data = {"reason": model.availability_failure} if (model is not None and model.availability_failure) else None
         raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail=detail, data=data)
     assert model is not None
+    if model.tenant_id is None:
+        if principal_ctx is not None:
+            ctx = principal_ctx
+        elif actor is not None:
+            ctx = principal_context_from_actor(actor)
+        elif actor_id is not None:
+            ctx = await resolve_principal_context(db, tenant_id=require_current_tenant_id(), user_id=actor_id)
+        else:
+            ctx = GrantPrincipalContext(tenant_id=require_current_tenant_id(), user_id=0)
+        if not ctx.is_platform_admin and not await has_resource_grant(db, ctx, ResourceType.MODEL, model.id):
+            raise CustomException(status_code=403, error_code="MODEL_ACCESS_DENIED", detail="当前租户或用户未获授权使用该平台共享模型")
     return model
 
 
@@ -279,14 +404,16 @@ async def _validate_auxiliary_models(
     fallback_model_ids: Sequence[int] | None,
     max_output_tokens: int | None,
     thinking_mode: str,
+    actor_id: int | None = None,
+    actor: RequestActorContext | None = None,
 ) -> None:
     if summary_model_id is not None:
-        await require_available_text_model(db, summary_model_id, None, ModelThinkingMode.AUTO)
+        await require_available_text_model(db, summary_model_id, None, ModelThinkingMode.AUTO, actor_id=actor_id, actor=actor)
     if fallback_model_ids:
         for fallback_id in fallback_model_ids:
             if default_model_id is not None and fallback_id == default_model_id:
                 raise CustomException(status_code=400, custom_code=10005, detail="备选模型不能与默认模型相同")
-            await require_available_text_model(db, fallback_id, max_output_tokens, thinking_mode)
+            await require_available_text_model(db, fallback_id, max_output_tokens, thinking_mode, actor_id=actor_id, actor=actor)
 
 
 async def ensure_system_default_agent(
@@ -361,7 +488,6 @@ async def ensure_system_default_agent(
                 model_timeout_seconds=None,
                 tool_timeout_seconds=60,
                 enabled=True,
-                visibility=Visibility.PRIVATE.value,
                 is_system_default=True,
                 builtin_capabilities=[
                     BuiltinCapability.CODE_EXECUTION.value,
@@ -479,9 +605,15 @@ async def get_owned_agent(db: AsyncSession, agent_id: int, owner_id: int) -> Age
     return agent
 
 
-async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreateIn) -> dict[str, Any]:
-    """验证模型与关联资源后创建私有智能体。"""
-    model = await require_available_text_model(db, body.default_model_id, body.max_output_tokens, body.thinking_mode)
+async def create_agent_config(
+    db: AsyncSession,
+    actor_id: int,
+    body: AgentCreateIn,
+    *,
+    actor: RequestActorContext | None = None,
+) -> dict[str, Any]:
+    """验证模型与关联资源后创建智能体，并通过 ResourceGrant 同步可见性授权。"""
+    model = await require_available_text_model(db, body.default_model_id, body.max_output_tokens, body.thinking_mode, actor_id=actor_id, actor=actor)
     await _validate_auxiliary_models(
         db,
         default_model_id=body.default_model_id,
@@ -489,14 +621,16 @@ async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreate
         fallback_model_ids=body.fallback_model_ids,
         max_output_tokens=body.max_output_tokens,
         thinking_mode=body.thinking_mode,
+        actor_id=actor_id,
+        actor=actor,
     )
-    skill_bindings = await validate_agent_skills(db, body.skill_ids, actor_id, lock=False)
-    mcp_bindings = await validate_agent_mcp_connections(db, [group.model_dump() for group in body.mcp_connections], actor_id)
+    ctx = await _resolve_agent_ctx(db, actor_id, actor=actor)
+    skill_bindings = await validate_agent_skills(db, body.skill_ids, actor_id, lock=False, principal_ctx=ctx)
+    mcp_bindings = await validate_agent_mcp_connections(db, [group.model_dump() for group in body.mcp_connections], actor_id, principal_ctx=ctx)
     if mcp_bindings and ModelCapability.TOOLS not in effective_capabilities(model):
         raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过工具调用能力验证")
 
-    payload = body.model_dump(exclude={"skill_ids", "mcp_connections"})
-    payload["visibility"] = body.visibility.value
+    payload = body.model_dump(exclude={"skill_ids", "mcp_connections", "visibility"})
     payload["builtin_capabilities"] = [item.value for item in body.builtin_capabilities]
     payload["delegation_card"] = normalize_delegation_card(body.delegation_card.model_dump())
     agent = AgentConfig(
@@ -508,6 +642,29 @@ async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreate
     )
     db.add(agent)
     await db.flush()
+
+    if body.visibility == Visibility.PUBLIC:
+        tenant_id = actor.tenant_id if actor is not None else agent.tenant_id
+        if actor is not None:
+            await sync_tenant_visibility_grant(
+                db,
+                tenant_id=tenant_id,
+                resource_type=ResourceType.AGENT,
+                resource_id=agent.id,
+                visibility=Visibility.PUBLIC.value,
+                actor=actor,
+            )
+        else:
+            await upsert_resource_grant(
+                db,
+                tenant_id=tenant_id,
+                resource_type=ResourceType.AGENT,
+                resource_id=agent.id,
+                grantee_type=GranteeType.TENANT,
+                grantee_id=str(tenant_id),
+                granted_by_user_id=actor_id,
+                skip_validators=True,
+            )
 
     await replace_agent_skills(db, agent.id, skill_bindings)
     await replace_agent_mcp_connections(db, agent.id, mcp_bindings)
@@ -528,16 +685,19 @@ async def list_owned_agents(
     enabled: bool | None = None,
     delegatable: bool | None = None,
     scope: str = "mine",
+    actor: RequestActorContext | None = None,
 ) -> AgentPageOut:
-    """分页返回专职 Agent 配置（默认 mine 仅本人创建；public 公开可用；usable 本人或公开可用）。"""
+    """分页返回专职 Agent 配置（默认 mine 仅本人创建；public 已授权共享可用；usable 本人或已授权可用）。"""
+    ctx = await _resolve_agent_ctx(db, actor_id, actor=actor)
+    granted_subq = authorized_resource_ids_subquery(ctx, ResourceType.AGENT)
     if scope == "public":
-        scope_cond = and_(AgentConfig.visibility == Visibility.PUBLIC.value, AgentConfig.enabled.is_(True))
+        scope_cond = and_(AgentConfig.id.in_(granted_subq), AgentConfig.enabled.is_(True))
     elif scope == "usable":
         await ensure_user_default_agent(db, actor_id)
         scope_cond = or_(
             AgentConfig.owner_id == actor_id,
             and_(
-                AgentConfig.visibility == Visibility.PUBLIC.value,
+                AgentConfig.id.in_(granted_subq),
                 AgentConfig.enabled.is_(True),
                 AgentConfig.is_system_default.is_(False),
             ),
@@ -619,21 +779,32 @@ async def update_agent_config(
     body: AgentUpdateIn,
     *,
     expected_version: int,
+    actor: RequestActorContext | None = None,
 ) -> dict[str, Any]:
     """使用 If-Match 乐观锁原子更新智能体配置。"""
     agent = await get_owned_agent(db, agent_id, actor_id)
     changes = body.model_dump(exclude_unset=True)
+    ctx = await _resolve_agent_ctx(db, actor_id, actor=actor)
+
+    requested_visibility = changes.pop("visibility", None)
+    has_visibility_change = "visibility" in body.model_fields_set
+    if has_visibility_change and requested_visibility is None:
+        raise CustomException(status_code=400, custom_code=10005, detail="必填配置不能为空")
 
     requested_skill_ids = changes.pop("skill_ids", None)
     if requested_skill_ids is None and "skill_ids" in body.model_fields_set:
         raise CustomException(status_code=400, custom_code=10005, detail="Skill 列表不能为空")
-    selected_skill_bindings = await validate_agent_skills(db, requested_skill_ids, actor_id, lock=False) if requested_skill_ids is not None else None
+    selected_skill_bindings = (
+        await validate_agent_skills(db, requested_skill_ids, actor_id, lock=False, principal_ctx=ctx)
+        if requested_skill_ids is not None
+        else None
+    )
 
     requested_groups = changes.pop("mcp_connections", None)
     if requested_groups is None and "mcp_connections" in body.model_fields_set:
         raise CustomException(status_code=400, custom_code=10005, detail="连接选择不能为 null，请用空列表清除")
     existing_groups = await agent_mcp_connections(db, agent_id)
-    grouped = await validate_agent_mcp_connections(db, requested_groups, actor_id) if requested_groups is not None else None
+    grouped = await validate_agent_mcp_connections(db, requested_groups, actor_id, principal_ctx=ctx) if requested_groups is not None else None
 
     required = {
         "name",
@@ -642,7 +813,6 @@ async def update_agent_config(
         "thinking_mode",
         "tool_timeout_seconds",
         "enabled",
-        "visibility",
         "builtin_capabilities",
         "delegation_card",
         "tags",
@@ -662,7 +832,7 @@ async def update_agent_config(
     if agent.is_system_default:
         if changes.get("enabled") is False:
             raise CustomException(status_code=400, custom_code=10006, detail="个人默认主控智能体不可停用")
-        if changes.get("visibility") == Visibility.PUBLIC.value:
+        if has_visibility_change and str(requested_visibility) == Visibility.PUBLIC.value:
             raise CustomException(status_code=400, custom_code=10006, detail="个人默认主控智能体不支持设为全员公开")
         if "builtin_capabilities" in changes and BuiltinCapability.SUBAGENT_DELEGATION.value not in changes["builtin_capabilities"]:
             raise CustomException(status_code=400, custom_code=10006, detail="个人默认主控智能体必须保留子代理委派能力")
@@ -671,7 +841,7 @@ async def update_agent_config(
     resolved_max_tokens = changes.get("max_output_tokens", agent.max_output_tokens)
     resolved_thinking = changes.get("thinking_mode", agent.thinking_mode)
     if resolved_model_id is not None and ({"default_model_id", "max_output_tokens", "thinking_mode"} & changes.keys() or changes.get("enabled") is True):
-        await require_available_text_model(db, resolved_model_id, resolved_max_tokens, resolved_thinking)
+        await require_available_text_model(db, resolved_model_id, resolved_max_tokens, resolved_thinking, actor_id=actor_id, actor=actor)
 
     if {"default_model_id", "summary_model_id", "fallback_model_ids", "max_output_tokens", "thinking_mode"} & changes.keys():
         await _validate_auxiliary_models(
@@ -681,6 +851,8 @@ async def update_agent_config(
             fallback_model_ids=changes.get("fallback_model_ids", agent.fallback_model_ids),
             max_output_tokens=resolved_max_tokens,
             thinking_mode=resolved_thinking,
+            actor_id=actor_id,
+            actor=actor,
         )
 
     selected_groups = grouped if grouped is not None else existing_groups
@@ -689,7 +861,7 @@ async def update_agent_config(
         if current_model is None or ModelCapability.TOOLS not in effective_capabilities(current_model):
             raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过工具调用能力验证")
 
-    has_mutation = bool(changes) or selected_skill_bindings is not None or grouped is not None
+    has_mutation = bool(changes) or has_visibility_change or selected_skill_bindings is not None or grouped is not None
     if has_mutation:
         where_clauses = [
             AgentConfig.id == agent_id,
@@ -704,6 +876,39 @@ async def update_agent_config(
         if result.rowcount != 1:
             await db.rollback()
             raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
+
+        if has_visibility_change:
+            tenant_id = actor.tenant_id if actor is not None else agent.tenant_id
+            vis_str = str(requested_visibility)
+            if actor is not None:
+                await sync_tenant_visibility_grant(
+                    db,
+                    tenant_id=tenant_id,
+                    resource_type=ResourceType.AGENT,
+                    resource_id=agent.id,
+                    visibility=vis_str,
+                    actor=actor,
+                )
+            elif vis_str == Visibility.PUBLIC.value:
+                await upsert_resource_grant(
+                    db,
+                    tenant_id=tenant_id,
+                    resource_type=ResourceType.AGENT,
+                    resource_id=agent.id,
+                    grantee_type=GranteeType.TENANT,
+                    grantee_id=str(tenant_id),
+                    granted_by_user_id=actor_id,
+                    skip_validators=True,
+                )
+            else:
+                await revoke_resource_grant(
+                    db,
+                    resource_type=ResourceType.AGENT,
+                    resource_id=agent.id,
+                    grantee_type=GranteeType.TENANT,
+                    grantee_id=str(tenant_id),
+                    actor_id=actor_id,
+                )
 
         if selected_skill_bindings is not None:
             await replace_agent_skills(db, agent.id, selected_skill_bindings)
@@ -725,7 +930,7 @@ async def delete_agent_config(
     *,
     expected_version: int,
 ) -> None:
-    """逻辑删除当前用户的 Agent，并取消该智能体尚未结束的活动运行。"""
+    """逻辑删除当前用户的 Agent，回收全部 ResourceGrant 授权，并取消该智能体尚未结束的活动运行。"""
     agent = await get_owned_agent(db, agent_id, actor_id)
     if agent.is_system_default:
         raise CustomException(status_code=400, error_code="SYSTEM_DEFAULT_PROTECTED", detail="个人默认主控智能体不可删除")
@@ -743,6 +948,7 @@ async def delete_agent_config(
     if result.rowcount != 1:
         await db.rollback()
         raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
+    await revoke_all_grants_for_resource(db, resource_type=ResourceType.AGENT, resource_id=agent_id)
     active_runs = (
         await db.execute(
             select(AgentRun.id, AgentRun.owner_id).where(
@@ -763,10 +969,12 @@ async def inspect_agent_bindings_health(
     db: AsyncSession,
     agent_id: int,
     actor_id: int,
+    *,
+    actor: RequestActorContext | None = None,
 ) -> dict[str, Any]:
-    """检查 Agent 绑定的 Skill 是否存在可升级的新版本。"""
+    """检查 Agent 绑定的 Skill 是否存在可升级的新版本（按调用者核准版本上限封顶）。"""
     await get_owned_agent(db, agent_id, actor_id)
-    outdated_skills = await inspect_agent_skill_upgrades(db, agent_id)
+    outdated_skills = await inspect_agent_skill_upgrades(db, agent_id, actor_id=actor_id, actor=actor)
     items = [AgentOutdatedBindingOut(**item) for item in outdated_skills]
     return AgentBindingsHealthOut(outdated_count=len(items), items=items).model_dump(mode="json")
 
@@ -778,13 +986,14 @@ async def upgrade_agent_bindings(
     body: AgentBindingsUpgradeIn,
     *,
     expected_version: int,
+    actor: RequestActorContext | None = None,
 ) -> dict[str, Any]:
-    """将 Agent 已绑定的过期 Skill 一键升级至最新已发布版本。"""
+    """将 Agent 已绑定的过期 Skill 一键升级至当前主体获准的最高有效版本。"""
     agent = await get_owned_agent(db, agent_id, actor_id)
     if agent.version != expected_version:
         raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
 
-    upgraded_skills = await upgrade_agent_skill_bindings(db, agent_id) if body.upgrade_skills else 0
+    upgraded_skills = await upgrade_agent_skill_bindings(db, agent_id, actor_id=actor_id, actor=actor) if body.upgrade_skills else 0
     if upgraded_skills == 0:
         return {
             "upgraded_skills": 0,
@@ -812,3 +1021,31 @@ async def upgrade_agent_bindings(
         "upgraded_skills": upgraded_skills,
         "agent": await serialize_agent(db, agent),
     }
+
+
+async def _validate_agent_grant_target(
+    db: AsyncSession,
+    tenant_id: int | None,
+    resource_id: str,
+) -> bool:
+    """校验智能体授权目标必须存在、未删除、已启用且非个人默认主控智能体。"""
+    if not str(resource_id).isdecimal():
+        return False
+    agent = await db.scalar(
+        select(AgentConfig).where(
+            AgentConfig.id == int(resource_id),
+            AgentConfig.is_deleted == 0,
+            AgentConfig.enabled.is_(True),
+            AgentConfig.is_system_default.is_(False),
+        )
+    )
+    if agent is None:
+        return False
+    if tenant_id is not None and agent.tenant_id != tenant_id:
+        return False
+    return True
+
+
+def register_agent_governance_plugins() -> None:
+    """注册智能体域的资源授权目标校验钩子（API 与 Worker 对称调用）。"""
+    register_grant_target_validator(ResourceType.AGENT.value, _validate_agent_grant_target)

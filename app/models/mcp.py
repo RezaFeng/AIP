@@ -1,9 +1,8 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, Index, Integer, JSON, String, Text, UniqueConstraint, text, true
+from sqlalchemy import Boolean, Index, Integer, JSON, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.enums.common import Visibility
 from app.core.enums.mcp import McpSelectionMode
 from app.core.enums.tool import ToolApprovalMode, ToolEffect
 from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
@@ -33,14 +32,6 @@ class McpConnection(CustomBaseModel):
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用该连接")
     share_credentials: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="是否允许共享使用者复用连接凭据")
     approval_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=ToolApprovalMode.WRITES, comment="连接默认工具审批策略")
-    visibility: Mapped[str] = mapped_column(
-        String(16),
-        nullable=False,
-        default=Visibility.PRIVATE.value,
-        server_default=Visibility.PRIVATE.value,
-        index=True,
-        comment="连接可见范围：private 仅创建者与获共享用户可用，public 平台内全员可用",
-    )
 
 
 class McpConnectionTool(CustomBaseModel):
@@ -75,32 +66,31 @@ class McpConnectionTool(CustomBaseModel):
     )
 
 
-class McpConnectionShare(CustomBaseModel):
-    __table_name__ = "mcp_connection_share"
+class McpUserCredential(CustomBaseModel):
+    __table_name__ = "mcp_user_credential"
+    __tenant_scope__ = "strict"
     __table_args__ = (
-        UniqueConstraint("connection_id", "user_id", name="uq_yp_mcp_connection_share_user"),
-        {"comment": "指定用户的 MCP 连接与工具白名单共享授权"},
+        Index(
+            "uq_yp_mcp_user_credential_tenant_conn_user",
+            "tenant_id",
+            "connection_id",
+            "user_id",
+            unique=True,
+            sqlite_where=text("is_deleted = 0"),
+            postgresql_where=text("is_deleted = 0"),
+        ),
+        {"comment": "MCP 连接用户级个人凭据表"},
     )
 
     tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
-    connection_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="被共享的 MCP 连接 ID")
-    user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="获授权用户 ID")
-    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="共享授权乐观锁版本号")
-    selection_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=McpSelectionMode.ALL, comment="共享工具选择模式")
-    allowed_tool_names: Mapped[list] = mapped_column(JSON, nullable=False, default=list, comment="白名单模式下允许调用的工具名列表")
-    allow_credentials: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="是否授权该用户使用连接凭据")
-    is_shared: Mapped[bool] = mapped_column(
-        Boolean,
-        nullable=False,
-        default=True,
-        server_default=true(),
-        comment="是否为连接所有者显式授予的私有共享记录",
-    )
+    connection_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="所属 MCP 连接 ID")
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="凭据所属用户 ID")
     encrypted_user_credentials: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
         comment="用户级个人凭据密文（user_secret 绑定模式下由调用用户本人写入）",
     )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="个人凭据并发乐观锁版本号")
 
 
 class AgentMcpConnection(CustomBaseModel):

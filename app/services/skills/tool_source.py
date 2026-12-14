@@ -25,6 +25,7 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.models.run import AgentRun
 from app.services.sandbox.sessions import register_sandbox_skill_package_loader
 from app.services.sandbox.workspace import register_skill_authority_loader
+from app.services.skills.registry import register_skill_governance_plugins
 from app.services.skills.bindings import (
     list_run_mounted_skill_ids,
     load_run_mounted_skill_authorities,
@@ -224,3 +225,4 @@ def register_skill_tool_sources() -> None:
     register_tool_source("skills", SkillToolSource())
     register_sandbox_skill_package_loader(load_sandbox_skill_manifest)
     register_skill_authority_loader(load_run_mounted_skill_authorities)
+    register_skill_governance_plugins()

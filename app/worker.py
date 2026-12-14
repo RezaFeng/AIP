@@ -42,6 +42,7 @@ if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
 
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import AsyncSessionLocal, close_db
+from app.services.agents.service import register_agent_governance_plugins
 from app.services.artifacts.store import prune_artifacts, register_artifact_plugins
 from app.services.automations.dispatcher import (
     dispatch_due_automations,
@@ -50,6 +51,7 @@ from app.services.automations.dispatcher import (
 )
 from app.services.mcp.tool_source import create_worker_mcp_tool_source, register_mcp_tool_source
 from app.services.projects.hooks import register_project_plugins
+from app.services.providers.catalog import register_provider_governance_plugins
 from app.services.providers.gateway import shutdown_provider_gateway
 from app.services.runs.lifecycle import (
     PostCommitSignals,
@@ -100,6 +102,8 @@ def _register_worker_plugins(app_settings: AppSettings | None = None) -> None:
     register_automation_plugins(settings=app_settings.automation if app_settings is not None else None)
     register_space_plugins(redis_enabled=app_settings.run.redis_enabled if app_settings is not None else False)
     register_project_plugins()
+    register_agent_governance_plugins()
+    register_provider_governance_plugins()
 
 
 _register_worker_plugins()

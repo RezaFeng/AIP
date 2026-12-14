@@ -11,9 +11,8 @@ from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
 from app.core.http import require_if_match, set_etag
-from app.core.security import get_current_user
+from app.core.security import RequestActorContext, get_current_actor
 from app.db.session import get_db_session
-from app.models.auth import Admin
 from app.schemas.skill import (
     SkillBatchImportOut,
     SkillOut,
@@ -60,24 +59,25 @@ async def list_skills_route(
     enabled: bool | None = Query(default=None, description="按启用状态筛选"),
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> SkillPageOut:
     raw = await list_visible_skills_page(
         db,
-        actor.id,
+        actor.user_id,
         query=q,
         category=category,
         visibility=visibility,
         enabled=enabled,
         page=page,
         page_size=page_size,
+        actor=actor,
     )
     return SkillPageOut.model_validate(raw)
 
 
 @router.get("/template", response_class=Response, summary="下载标准 Skill 入门模板 ZIP")
-async def download_template_route(_: Admin = Depends(get_current_user)) -> Response:
+async def download_template_route(_: RequestActorContext = Depends(get_current_actor)) -> Response:
     return Response(
         build_starter_template_zip(),
         media_type="application/zip",
@@ -92,7 +92,7 @@ async def import_skill_route(
     category: str | None = Form(default=None, max_length=64, description="可选分组名称"),
     visibility: Visibility = Form(default=Visibility.PRIVATE, description="初始可见性（private 或 public）"),
     enabled: str | None = Form(default=None, description="发布后是否立即启用（true/false，默认 true）"),
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> SkillBatchImportOut:
     try:
@@ -103,12 +103,13 @@ async def import_skill_route(
         raise
     raw_result = await import_skill_zip_batch(
         db,
-        actor.id,
+        actor.user_id,
         files,
         category=category,
         visibility=visibility,
         enabled=enabled_flag,
         artifact_settings=get_config().to_artifact_settings(),
+        actor=actor,
     )
     out = SkillBatchImportOut.model_validate(raw_result)
     response.status_code = 201 if out.items else 200
@@ -119,10 +120,10 @@ async def import_skill_route(
 async def get_skill_route(
     skill_id: int,
     response: Response,
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> SkillOut:
-    out = SkillOut.model_validate(await get_skill_summary(db, skill_id, actor.id))
+    out = SkillOut.model_validate(await get_skill_summary(db, skill_id, actor.user_id, actor=actor))
     set_etag(response, out.version)
     return out
 
@@ -133,10 +134,10 @@ async def update_skill_route(
     body: SkillUpdateIn,
     response: Response,
     expected_version: int = Depends(require_if_match),
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> SkillOut:
-    raw = await update_skill_metadata(db, skill_id, actor.id, body, expected_version=expected_version)
+    raw = await update_skill_metadata(db, skill_id, actor.user_id, body, expected_version=expected_version, actor=actor)
     out = SkillOut.model_validate(raw)
     set_etag(response, out.version)
     return out
@@ -146,13 +147,13 @@ async def update_skill_route(
 async def delete_skill_route(
     skill_id: int,
     expected_version: int = Depends(require_if_match),
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
     await delete_owned_skill(
         db,
         skill_id,
-        actor.id,
+        actor.user_id,
         expected_version=expected_version,
         artifact_settings=get_config().to_artifact_settings(),
     )
@@ -164,10 +165,10 @@ async def list_skill_versions_route(
     skill_id: int,
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> SkillVersionPageOut:
-    raw = await list_skill_versions_page(db, skill_id, actor.id, page=page, page_size=page_size)
+    raw = await list_skill_versions_page(db, skill_id, actor.user_id, page=page, page_size=page_size, actor=actor)
     return SkillVersionPageOut.model_validate(raw)
 
 
@@ -176,13 +177,13 @@ async def publish_skill_version_route(
     skill_id: int,
     response: Response,
     file: UploadFile = File(description="最多 32 MiB 的新版 Skill ZIP（须与当前 Skill 同名）"),
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> SkillOut:
     raw = await publish_skill_version(
         db,
         skill_id,
-        actor.id,
+        actor.user_id,
         file,
         artifact_settings=get_config().to_artifact_settings(),
     )
@@ -195,10 +196,10 @@ async def publish_skill_version_route(
 async def get_skill_version_route(
     skill_id: int,
     version: str,
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> SkillVersionDetailOut:
-    raw = await get_skill_version_detail(db, skill_id, version, actor.id)
+    raw = await get_skill_version_detail(db, skill_id, version, actor.user_id, actor=actor)
     return SkillVersionDetailOut.model_validate(raw)
 
 
@@ -206,7 +207,7 @@ async def get_skill_version_route(
 async def export_skill_version_archive_route(
     skill_id: int,
     version: str,
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
     version_number = parse_skill_version_ref(version)
@@ -214,8 +215,9 @@ async def export_skill_version_archive_route(
         db,
         skill_id,
         version_number,
-        actor.id,
+        actor.user_id,
         artifact_settings=get_config().to_artifact_settings(),
+        actor=actor,
     )
     return Response(
         payload,
@@ -230,7 +232,7 @@ async def get_skill_version_file_route(
     version: str,
     path: str = Query(max_length=255, description="包内相对逻辑路径"),
     download: bool = Query(default=False, description="是否以附件下载方式返回"),
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
     version_number = parse_skill_version_ref(version)
@@ -240,9 +242,10 @@ async def get_skill_version_file_route(
         skill_id,
         path,
         version_number,
-        actor.id,
+        actor.user_id,
         artifact_settings=app_settings.artifact,
         sandbox_storage_dir=app_settings.code_sandbox.storage_dir,
+        actor=actor,
     )
     disposition = "attachment" if download or not entry.get("is_text") else "inline"
     headers = {

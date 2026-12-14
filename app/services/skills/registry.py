@@ -20,7 +20,10 @@ from sqlalchemy.orm import defer
 
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
+from app.core.enums.governance import GranteeType, ResourceType
+from app.core.security import RequestActorContext
 from app.core.settings import ArtifactStorageSettings
+from app.core.tenant import require_current_tenant_id
 from app.models.skill import Skill, SkillVersion
 from app.schemas.skill import SkillUpdateIn
 from app.services.artifacts.codecs import ArtifactValidationError
@@ -32,6 +35,20 @@ from app.services.artifacts.store import (
     revoke_immutable_package_artifacts,
     stage_immutable_package_artifact,
 )
+from app.services.auth.grants import (
+    GrantPrincipalContext,
+    authorized_resource_ids_subquery,
+    compute_share_scopes,
+    load_effective_grants,
+    principal_context_from_actor,
+    resolve_principal_context,
+    resolve_skill_max_approved_version,
+    revoke_all_grants_for_resource,
+    revoke_resource_grant,
+    sync_tenant_visibility_grant,
+    upsert_resource_grant,
+)
+from app.services.auth.hooks import register_grant_target_validator
 from app.services.auth.identity import audit
 from app.services.skills.package import (
     MAX_PACKAGE_BYTES,
@@ -82,6 +99,8 @@ def serialize_skill_output(
     *,
     readonly: bool = False,
     warnings: Sequence[str] = (),
+    visibility: str = Visibility.PRIVATE.value,
+    share_scope: str = "private",
 ) -> dict[str, Any]:
     """输出公开元信息；附带 version 时返回当前版本摘要（不含内部存储键）。"""
     return {
@@ -90,9 +109,10 @@ def serialize_skill_output(
         "name": skill.name,
         "description": skill.description,
         "category": skill.category,
-        "visibility": skill.visibility,
+        "visibility": visibility,
+        "share_scope": share_scope,
         "enabled": skill.enabled,
-        "current_version": skill.current_version,
+        "current_version": version.version if version is not None else skill.current_version,
         "version": skill.version,
         "readonly": readonly,
         "current_version_summary": serialize_version_summary_output(version) if version is not None else None,
@@ -109,6 +129,61 @@ def serialize_version_output(version: SkillVersion) -> dict[str, Any]:
     }
 
 
+async def _resolve_skill_ctx(
+    db: AsyncSession,
+    actor_id: int,
+    *,
+    actor: RequestActorContext | None = None,
+    principal_ctx: GrantPrincipalContext | None = None,
+    space_id: str | None = None,
+) -> GrantPrincipalContext:
+    if principal_ctx is not None:
+        return principal_ctx
+    if actor is not None:
+        return principal_context_from_actor(actor, space_id=space_id)
+    return await resolve_principal_context(
+        db,
+        tenant_id=require_current_tenant_id(),
+        user_id=actor_id,
+        space_id=space_id,
+    )
+
+
+async def resolve_effective_skill_version(
+    db: AsyncSession,
+    skill: Skill,
+    *,
+    actor_id: int,
+    grants: Sequence[Any] | None = None,
+    actor: RequestActorContext | None = None,
+    principal_ctx: GrantPrincipalContext | None = None,
+    space_id: str | None = None,
+    has_scripts: bool | None = None,
+) -> int | None:
+    """计算调用者对指定 Skill 可见的最高有效版本号（所有者为 current_version，非所有者受 ResourceGrant 核准版本封顶）。"""
+    if skill.current_version < 1:
+        return None
+    if skill.owner_id == actor_id:
+        return int(skill.current_version)
+    if not skill.enabled:
+        return None
+    resolved_grants = grants
+    if resolved_grants is None:
+        ctx = await _resolve_skill_ctx(db, actor_id, actor=actor, principal_ctx=principal_ctx, space_id=space_id)
+        resolved_grants = await load_effective_grants(db, ctx, ResourceType.SKILL, [skill.id])
+    if not resolved_grants:
+        return None
+    resolved_has_scripts = has_scripts
+    if resolved_has_scripts is None:
+        current_ver = await get_skill_version(db, skill.id, skill.current_version)
+        resolved_has_scripts = bool(current_ver.has_scripts) if current_ver is not None else False
+    return resolve_skill_max_approved_version(
+        resolved_grants,
+        current_version=int(skill.current_version),
+        has_scripts=bool(resolved_has_scripts),
+    )
+
+
 async def get_owned_skill(db: AsyncSession, skill_id: int, owner_id: int, *, lock: bool = False) -> Skill:
     statement = select(Skill).where(Skill.id == skill_id, Skill.owner_id == owner_id, Skill.is_deleted == 0)
     item = await db.scalar(statement.with_for_update() if lock else statement)
@@ -117,15 +192,29 @@ async def get_owned_skill(db: AsyncSession, skill_id: int, owner_id: int, *, loc
     return item
 
 
-async def get_visible_skill(db: AsyncSession, skill_id: int, actor_id: int) -> Skill:
+async def get_visible_skill(
+    db: AsyncSession,
+    skill_id: int,
+    actor_id: int,
+    *,
+    actor: RequestActorContext | None = None,
+    principal_ctx: GrantPrincipalContext | None = None,
+    space_id: str | None = None,
+) -> Skill:
     item = await db.get(Skill, skill_id)
-    if (
-        item is None
-        or item.is_deleted != 0
-        or item.current_version < 1
-        or (item.owner_id != actor_id and (item.visibility != Visibility.PUBLIC or not item.enabled))
-    ):
+    if item is None or item.is_deleted != 0 or item.current_version < 1:
         raise CustomException(status_code=404, custom_code=10002, detail="Skill 不存在")
+    if item.owner_id != actor_id:
+        effective_version = await resolve_effective_skill_version(
+            db,
+            item,
+            actor_id=actor_id,
+            actor=actor,
+            principal_ctx=principal_ctx,
+            space_id=space_id,
+        )
+        if effective_version is None:
+            raise CustomException(status_code=404, custom_code=10002, detail="Skill 不存在")
     return item
 
 
@@ -138,11 +227,30 @@ async def _resolve_visible_version(
     skill_id: int,
     version_number: int | None,
     actor_id: int,
+    *,
+    actor: RequestActorContext | None = None,
+    principal_ctx: GrantPrincipalContext | None = None,
+    space_id: str | None = None,
 ) -> tuple[Skill, SkillVersion]:
-    item = await get_visible_skill(db, skill_id, actor_id)
-    target_version = item.current_version if version_number is None else version_number
-    if item.owner_id != actor_id and target_version != item.current_version:
-        raise CustomException(status_code=404, custom_code=10002, detail="版本不存在")
+    item = await db.get(Skill, skill_id)
+    if item is None or item.is_deleted != 0 or item.current_version < 1:
+        raise CustomException(status_code=404, custom_code=10002, detail="Skill 不存在")
+    if item.owner_id == actor_id:
+        target_version = item.current_version if version_number is None else version_number
+    else:
+        effective_version = await resolve_effective_skill_version(
+            db,
+            item,
+            actor_id=actor_id,
+            actor=actor,
+            principal_ctx=principal_ctx,
+            space_id=space_id,
+        )
+        if effective_version is None:
+            raise CustomException(status_code=404, custom_code=10002, detail="Skill 不存在")
+        target_version = effective_version if version_number is None else version_number
+        if target_version < 1 or target_version > effective_version:
+            raise CustomException(status_code=404, custom_code=10002, detail="版本不存在")
     fixed = await get_skill_version(db, skill_id, target_version)
     if fixed is None:
         raise CustomException(status_code=404, custom_code=10002, detail="版本不存在")
@@ -195,6 +303,7 @@ async def import_skill_zip(
     visibility: Visibility = Visibility.PRIVATE,
     enabled: bool = True,
     artifact_settings: ArtifactStorageSettings | None = None,
+    actor: RequestActorContext | None = None,
 ) -> tuple[Skill, SkillVersion, tuple[str, ...]]:
     """直接导入标准 Skill ZIP 并原子发布 v1，无草稿中间态。"""
     parsed = await _parse_and_validate_zip(raw_zip)
@@ -220,7 +329,6 @@ async def import_skill_zip(
             name=parsed.frontmatter.name,
             description=parsed.frontmatter.description,
             category=clean_category,
-            visibility=visibility,
             enabled=enabled,
             current_version=1,
             status=1,
@@ -231,6 +339,33 @@ async def import_skill_zip(
         await db.flush()
         version = _build_skill_version(skill.id, 1, staged.artifact.id, parsed)
         db.add(version)
+        await db.flush()
+        if str(visibility) == Visibility.PUBLIC.value:
+            tenant_id = actor.tenant_id if actor is not None else require_current_tenant_id()
+            policy_payload = {"max_approved_version": 1} if parsed.has_scripts else None
+            if actor is not None:
+                await sync_tenant_visibility_grant(
+                    db,
+                    tenant_id=tenant_id,
+                    resource_type=ResourceType.SKILL,
+                    resource_id=skill.id,
+                    visibility=Visibility.PUBLIC.value,
+                    actor=actor,
+                    policy_payload=policy_payload,
+                    has_scripts=bool(parsed.has_scripts),
+                )
+            else:
+                await upsert_resource_grant(
+                    db,
+                    tenant_id=tenant_id,
+                    resource_type=ResourceType.SKILL,
+                    resource_id=skill.id,
+                    grantee_type=GranteeType.TENANT,
+                    grantee_id=str(tenant_id),
+                    policy_payload=policy_payload,
+                    granted_by_user_id=owner_id,
+                    skip_validators=True,
+                )
         audit(db, "skill.published", actor_id=owner_id, target_id=skill.id)
         await db.commit()
     except BaseException as exc:
@@ -255,6 +390,7 @@ async def import_skill_zip_batch(
     visibility: Visibility = Visibility.PRIVATE,
     enabled: bool = True,
     artifact_settings: ArtifactStorageSettings | None = None,
+    actor: RequestActorContext | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """逐包独立原子导入多个 Skill ZIP（允许部分成功，失败项独立回滚并记录原因）。"""
     closed_count = 0
@@ -283,8 +419,20 @@ async def import_skill_zip_batch(
                     visibility=visibility,
                     enabled=enabled,
                     artifact_settings=artifact_settings,
+                    actor=actor,
                 )
-                items.append(serialize_skill_output(skill, version, readonly=False, warnings=warnings))
+                scopes = await compute_share_scopes(db, resource_type=ResourceType.SKILL, resource_ids=[skill.id])
+                vis, share_scope = scopes.get(skill.id, (Visibility.PRIVATE.value, "private"))
+                items.append(
+                    serialize_skill_output(
+                        skill,
+                        version,
+                        readonly=False,
+                        warnings=warnings,
+                        visibility=vis,
+                        share_scope=share_scope,
+                    )
+                )
             except CustomException as exc:
                 await db.rollback()
                 logger.warning(
@@ -363,7 +511,9 @@ async def publish_skill_version(
         raise
     await db.refresh(skill)
     await db.refresh(version)
-    return serialize_skill_output(skill, version, readonly=False, warnings=parsed.warnings)
+    scopes = await compute_share_scopes(db, resource_type=ResourceType.SKILL, resource_ids=[skill.id])
+    vis, share_scope = scopes.get(skill.id, (Visibility.PRIVATE.value, "private"))
+    return serialize_skill_output(skill, version, readonly=False, warnings=parsed.warnings, visibility=vis, share_scope=share_scope)
 
 
 async def update_skill_metadata(
@@ -373,6 +523,7 @@ async def update_skill_metadata(
     body: SkillUpdateIn,
     *,
     expected_version: int | None = None,
+    actor: RequestActorContext | None = None,
 ) -> dict[str, Any]:
     """更新 Skill 分组、可见性、启停状态或 O(1) 零 IO 回滚 current_version。"""
     skill = await get_owned_skill(db, skill_id, owner_id, lock=True)
@@ -381,10 +532,6 @@ async def update_skill_metadata(
     fields_set = body.model_fields_set
     if "category" in fields_set:
         skill.category = body.category
-    if "visibility" in fields_set:
-        if body.visibility is None:
-            raise CustomException(status_code=400, custom_code=10006, detail="可见性不能为空")
-        skill.visibility = body.visibility
     if "enabled" in fields_set:
         if body.enabled is None:
             raise CustomException(status_code=400, custom_code=10006, detail="启用状态不能为空")
@@ -400,11 +547,51 @@ async def update_skill_metadata(
         if version.description:
             skill.description = version.description
 
+    if "visibility" in fields_set:
+        if body.visibility is None:
+            raise CustomException(status_code=400, custom_code=10006, detail="可见性不能为空")
+        tenant_id = actor.tenant_id if actor is not None else skill.tenant_id
+        policy_payload = {"max_approved_version": int(skill.current_version)} if version.has_scripts else None
+        if actor is not None:
+            await sync_tenant_visibility_grant(
+                db,
+                tenant_id=tenant_id,
+                resource_type=ResourceType.SKILL,
+                resource_id=skill.id,
+                visibility=str(body.visibility),
+                actor=actor,
+                policy_payload=policy_payload,
+                has_scripts=bool(version.has_scripts),
+            )
+        elif str(body.visibility) == Visibility.PUBLIC.value:
+            await upsert_resource_grant(
+                db,
+                tenant_id=tenant_id,
+                resource_type=ResourceType.SKILL,
+                resource_id=skill.id,
+                grantee_type=GranteeType.TENANT,
+                grantee_id=str(tenant_id),
+                policy_payload=policy_payload,
+                granted_by_user_id=owner_id,
+                skip_validators=True,
+            )
+        else:
+            await revoke_resource_grant(
+                db,
+                resource_type=ResourceType.SKILL,
+                resource_id=skill.id,
+                grantee_type=GranteeType.TENANT,
+                grantee_id=str(tenant_id),
+                actor_id=owner_id,
+            )
+
     skill.version += 1
     audit(db, "skill.updated", actor_id=owner_id, target_id=skill.id)
     await db.commit()
     await db.refresh(skill)
-    return serialize_skill_output(skill, version, readonly=False)
+    scopes = await compute_share_scopes(db, resource_type=ResourceType.SKILL, resource_ids=[skill.id])
+    vis, share_scope = scopes.get(skill.id, (Visibility.PRIVATE.value, "private"))
+    return serialize_skill_output(skill, version, readonly=False, visibility=vis, share_scope=share_scope)
 
 
 async def delete_owned_skill(
@@ -423,6 +610,7 @@ async def delete_owned_skill(
         (await db.scalars(select(SkillVersion.package_artifact_id).where(SkillVersion.skill_id == item.id))).all()
     )
     storage_keys = await revoke_immutable_package_artifacts(db, artifact_ids, actor_id)
+    await revoke_all_grants_for_resource(db, resource_type=ResourceType.SKILL, resource_id=item.id)
     item.is_deleted = 1
     item.enabled = False
     item.version += 1
@@ -471,9 +659,10 @@ async def build_skill_export_zip(
     actor_id: int,
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
+    actor: RequestActorContext | None = None,
 ) -> tuple[str, bytes]:
     """O(1) 零解压、零重压缩直出不可变规范单根 ZIP。"""
-    item, fixed = await _resolve_visible_version(db, skill_id, version_number, actor_id)
+    item, fixed = await _resolve_visible_version(db, skill_id, version_number, actor_id, actor=actor)
     try:
         payload = await read_immutable_package_bytes(
             db,
@@ -497,13 +686,14 @@ async def read_skill_file_payload(
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
     sandbox_storage_dir: str = ".run-private/tool-sandbox",
+    actor: RequestActorContext | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """授权逻辑路径后从内容寻址缓存读取指定版本单文件字节与元数据。"""
     try:
         clean_path = normalize_package_path(path)
     except ValueError as exc:
         raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
-    item, fixed = await _resolve_visible_version(db, skill_id, version_number, actor_id)
+    item, fixed = await _resolve_visible_version(db, skill_id, version_number, actor_id, actor=actor)
     entry = next((row for row in fixed.manifest if row.get("path") == clean_path), None)
     if entry is None:
         raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
@@ -533,16 +723,17 @@ async def list_visible_skills_page(
     enabled: bool | None = None,
     page: int = 1,
     page_size: int = 20,
+    actor: RequestActorContext | None = None,
 ) -> dict[str, Any]:
+    ctx = await _resolve_skill_ctx(db, actor_id, actor=actor)
+    granted_subq = authorized_resource_ids_subquery(ctx, ResourceType.SKILL)
     conditions = [
         Skill.is_deleted == 0,
         Skill.current_version >= 1,
-        or_(Skill.owner_id == actor_id, (Skill.visibility == Visibility.PUBLIC) & Skill.enabled.is_(True)),
+        or_(Skill.owner_id == actor_id, Skill.id.in_(granted_subq) & Skill.enabled.is_(True)),
     ]
     if category is not None and category.strip():
         conditions.append(Skill.category == category.strip())
-    if visibility is not None:
-        conditions.append(Skill.visibility == visibility)
     if enabled is not None:
         conditions.append(Skill.enabled.is_(enabled))
     tokens = _tokenize_query(query)
@@ -556,37 +747,71 @@ async def list_visible_skills_page(
             for token in tokens
         ]
         conditions.append(or_(*token_clauses))
-    total = int(await db.scalar(select(func.count(Skill.id)).where(*conditions)) or 0)
-    rows = list(
-        (
-            await db.scalars(
-                select(Skill)
-                .where(*conditions)
-                .order_by(Skill.id.desc())
-                .offset((page - 1) * page_size)
-                .limit(page_size)
+
+    all_rows = list((await db.scalars(select(Skill).where(*conditions).order_by(Skill.id.desc()))).all())
+    if not all_rows:
+        return {"items": [], "total": 0, "page": page, "page_size": page_size}
+    all_ids = [item.id for item in all_rows]
+    scopes = await compute_share_scopes(db, resource_type=ResourceType.SKILL, resource_ids=all_ids)
+    non_owned_ids = [item.id for item in all_rows if item.owner_id != actor_id]
+    grants_by_skill: dict[int, list[Any]] = {}
+    if non_owned_ids:
+        effective_grants = await load_effective_grants(db, ctx, ResourceType.SKILL, non_owned_ids)
+        for grant in effective_grants:
+            grants_by_skill.setdefault(int(grant.resource_id), []).append(grant)
+
+    current_pairs = [(item.id, item.current_version) for item in all_rows]
+    current_versions = (
+        await db.scalars(
+            select(SkillVersion)
+            .options(defer(SkillVersion.manifest))
+            .where(tuple_(SkillVersion.skill_id, SkillVersion.version).in_(current_pairs))
+        )
+    ).all()
+    current_ver_map = {(v.skill_id, v.version): v for v in current_versions}
+
+    filtered: list[tuple[Skill, int, str, str]] = []
+    for item in all_rows:
+        vis, share_scope = scopes.get(item.id, (Visibility.PRIVATE.value, "private"))
+        if visibility is not None and vis != str(visibility):
+            continue
+        if item.owner_id == actor_id:
+            eff_ver: int | None = int(item.current_version)
+        else:
+            cur_obj = current_ver_map.get((item.id, item.current_version))
+            eff_ver = resolve_skill_max_approved_version(
+                grants_by_skill.get(item.id, ()),
+                current_version=int(item.current_version),
+                has_scripts=bool(cur_obj.has_scripts) if cur_obj is not None else False,
             )
-        ).all()
-    )
-    version_map: dict[tuple[int, int], SkillVersion] = {}
-    if rows:
-        version_pairs = [(item.id, item.current_version) for item in rows]
-        versions = (
+            if eff_ver is None:
+                continue
+        filtered.append((item, eff_ver, vis, share_scope))
+
+    total = len(filtered)
+    page_rows = filtered[(page - 1) * page_size : page * page_size]
+    needed_pairs = [(item.id, eff_ver) for item, eff_ver, _vis, _sc in page_rows if (item.id, eff_ver) not in current_ver_map]
+    if needed_pairs:
+        extra_versions = (
             await db.scalars(
                 select(SkillVersion)
                 .options(defer(SkillVersion.manifest))
-                .where(tuple_(SkillVersion.skill_id, SkillVersion.version).in_(version_pairs))
+                .where(tuple_(SkillVersion.skill_id, SkillVersion.version).in_(needed_pairs))
             )
         ).all()
-        version_map = {(v.skill_id, v.version): v for v in versions}
+        for v in extra_versions:
+            current_ver_map[(v.skill_id, v.version)] = v
+
     return {
         "items": [
             serialize_skill_output(
                 item,
-                version_map.get((item.id, item.current_version)),
+                current_ver_map.get((item.id, eff_ver)),
                 readonly=item.owner_id != actor_id,
+                visibility=vis,
+                share_scope=share_scope,
             )
-            for item in rows
+            for item, eff_ver, vis, share_scope in page_rows
         ],
         "total": total,
         "page": page,
@@ -594,10 +819,23 @@ async def list_visible_skills_page(
     }
 
 
-async def get_skill_summary(db: AsyncSession, skill_id: int, actor_id: int) -> dict[str, Any]:
-    item = await get_visible_skill(db, skill_id, actor_id)
-    current = await get_skill_version(db, item.id, item.current_version)
-    return serialize_skill_output(item, current, readonly=item.owner_id != actor_id)
+async def get_skill_summary(
+    db: AsyncSession,
+    skill_id: int,
+    actor_id: int,
+    *,
+    actor: RequestActorContext | None = None,
+) -> dict[str, Any]:
+    item, fixed = await _resolve_visible_version(db, skill_id, None, actor_id, actor=actor)
+    scopes = await compute_share_scopes(db, resource_type=ResourceType.SKILL, resource_ids=[item.id])
+    vis, share_scope = scopes.get(item.id, (Visibility.PRIVATE.value, "private"))
+    return serialize_skill_output(
+        item,
+        fixed,
+        readonly=item.owner_id != actor_id,
+        visibility=vis,
+        share_scope=share_scope,
+    )
 
 
 async def list_skill_versions_page(
@@ -607,11 +845,17 @@ async def list_skill_versions_page(
     *,
     page: int = 1,
     page_size: int = 20,
+    actor: RequestActorContext | None = None,
 ) -> dict[str, Any]:
-    item = await get_visible_skill(db, skill_id, actor_id)
+    item = await db.get(Skill, skill_id)
+    if item is None or item.is_deleted != 0 or item.current_version < 1:
+        raise CustomException(status_code=404, custom_code=10002, detail="Skill 不存在")
     conditions = [SkillVersion.skill_id == skill_id]
     if item.owner_id != actor_id:
-        conditions.append(SkillVersion.version == item.current_version)
+        effective_version = await resolve_effective_skill_version(db, item, actor_id=actor_id, actor=actor)
+        if effective_version is None:
+            raise CustomException(status_code=404, custom_code=10002, detail="Skill 不存在")
+        conditions.append(SkillVersion.version <= effective_version)
     total = int(await db.scalar(select(func.count(SkillVersion.id)).where(*conditions)) or 0)
     rows = list(
         (
@@ -647,7 +891,34 @@ async def get_skill_version_detail(
     skill_id: int,
     version_ref: str,
     actor_id: int,
+    *,
+    actor: RequestActorContext | None = None,
 ) -> dict[str, Any]:
     version_number = parse_skill_version_ref(version_ref)
-    _item, fixed = await _resolve_visible_version(db, skill_id, version_number, actor_id)
+    _item, fixed = await _resolve_visible_version(db, skill_id, version_number, actor_id, actor=actor)
     return serialize_version_output(fixed)
+
+
+async def _validate_skill_grant_target(
+    db: AsyncSession,
+    tenant_id: int,
+    resource_id: str,
+    policy_payload: dict[str, Any] | None = None,
+) -> bool:
+    del policy_payload
+    if not str(resource_id).isdecimal():
+        return False
+    skill = await db.scalar(
+        select(Skill).where(
+            Skill.id == int(resource_id),
+            Skill.tenant_id == tenant_id,
+            Skill.is_deleted == 0,
+            Skill.current_version >= 1,
+        )
+    )
+    return skill is not None
+
+
+def register_skill_governance_plugins() -> None:
+    """注册 Skill 领域的统一资产授权目标校验器。"""
+    register_grant_target_validator(ResourceType.SKILL.value, _validate_skill_grant_target)

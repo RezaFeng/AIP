@@ -6,12 +6,20 @@ from collections.abc import Mapping, Sequence
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.enums.governance import ResourceType
 from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelKind, ModelThinkingMode
 from app.core.enums.run import RunModelFailureReason, SessionModelReason
+from app.core.security import RequestActorContext
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.core.tenant import TenantScopeMode, get_tenant_scope
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ProviderConnection
+from app.services.auth.grants import (
+    GrantPrincipalContext,
+    has_resource_grant,
+    principal_context_from_actor,
+    resolve_principal_context,
+)
 
 MODEL_AVAILABILITY_MESSAGES: dict[str, str] = {
     RunModelFailureReason.NOT_FOUND: (
@@ -231,8 +239,11 @@ async def resolve_default_model(
     slot: ModelDefaultSlot,
     *,
     tenant_id: int | None = None,
+    actor_id: int | None = None,
+    actor: RequestActorContext | None = None,
+    principal_ctx: GrantPrincipalContext | None = None,
 ) -> tuple[ModelCatalog, ProviderConnection] | None:
-    """按租户优先、平台兜底（tenant_id IN (current_tid, 0)）解析可用的默认模型与推理通道。"""
+    """按租户优先、平台兜底（tenant_id IN (current_tid, 0)）解析可用的默认模型与推理通道；平台共享模型需校验 ResourceGrant。"""
     model_id = await resolve_default_slot_model_id(db, slot, tenant_id=tenant_id)
     if model_id is None:
         return None
@@ -253,4 +264,21 @@ async def resolve_default_model(
     ).first()
     if row is None:
         return None
-    return row[0], row[1]
+    model, provider = row[0], row[1]
+    if model.tenant_id is None:
+        scope = get_tenant_scope()
+        resolved_tid = tenant_id if tenant_id is not None else (scope.tenant_id if scope.mode == TenantScopeMode.TENANT else None)
+        if principal_ctx is not None:
+            ctx = principal_ctx
+        elif actor is not None:
+            ctx = principal_context_from_actor(actor)
+        elif resolved_tid is not None and actor_id is not None:
+            ctx = await resolve_principal_context(db, tenant_id=resolved_tid, user_id=actor_id)
+        elif resolved_tid is not None:
+            ctx = GrantPrincipalContext(tenant_id=resolved_tid, user_id=0)
+        else:
+            ctx = None
+        if ctx is not None and not ctx.is_platform_admin:
+            if not await has_resource_grant(db, ctx, ResourceType.MODEL, model.id):
+                return None
+    return model, provider

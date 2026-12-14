@@ -2,9 +2,11 @@
 
 import asyncio
 
+
 from pydantic_ai.models import Model
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.enums.governance import ResourceType
 from app.core.settings import AppSettings
 from app.core.tenant import tenant_scope
 from app.models.agent import AgentConfig
@@ -12,6 +14,8 @@ from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.services.agents.service import can_execute_run_agent
+from app.services.auth.grants import GrantPrincipalContext, has_resource_grant, resolve_principal_context
+from app.services.auth.tenants import get_tenant_caller_identity, get_tenant_max_model_concurrency
 from app.services.harness.engine import ModelResolver, execute_text_run
 from app.services.providers.availability import check_model_eligibility
 from app.services.providers.gateway import RequestContext, build_chat_model, resolve_model_targets
@@ -21,10 +25,28 @@ from app.services.worker.lease import BatchLeaseManager, make_single_run_lease_w
 from app.services.worker.queue import ClaimedRun, claim_next_run
 
 
+async def _is_model_authorized_for_ctx(
+    db: AsyncSession,
+    model: ModelCatalog,
+    ctx: GrantPrincipalContext,
+) -> bool:
+    if model.tenant_id is not None or ctx.is_platform_admin:
+        return True
+    return await has_resource_grant(db, ctx, ResourceType.MODEL, model.id)
+
+
 async def _pick_run_model_and_provider(
     db: AsyncSession,
     run: AgentRun,
+    *,
+    principal_ctx: GrantPrincipalContext | None = None,
 ) -> tuple[ModelCatalog, ProviderConnection, list[int]]:
+    ctx = principal_ctx or await resolve_principal_context(
+        db,
+        tenant_id=run.tenant_id,
+        user_id=run.owner_id,
+        space_id=run.space_id,
+    )
     primary_model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
     primary_provider = (
         await db.get(ProviderConnection, primary_model.provider_id)
@@ -37,8 +59,10 @@ async def _pick_run_model_and_provider(
         if agent is not None
         else []
     )
+    primary_authorized = primary_model is not None and await _is_model_authorized_for_ctx(db, primary_model, ctx)
     primary_available = (
-        primary_model is not None
+        primary_authorized
+        and primary_model is not None
         and primary_model.status == 1
         and primary_model.is_deleted == 0
         and primary_provider is not None
@@ -65,14 +89,11 @@ async def _pick_run_model_and_provider(
         if candidate_id == run.model_id:
             continue
         cand_model = await db.get(ModelCatalog, candidate_id)
-        cand_provider = (
-            await db.get(ProviderConnection, cand_model.provider_id)
-            if cand_model is not None
-            else None
-        )
+        if cand_model is None or not await _is_model_authorized_for_ctx(db, cand_model, ctx):
+            continue
+        cand_provider = await db.get(ProviderConnection, cand_model.provider_id)
         if (
-            cand_model is not None
-            and cand_provider is not None
+            cand_provider is not None
             and check_model_eligibility(
                 cand_model,
                 cand_provider,
@@ -88,6 +109,8 @@ async def _pick_run_model_and_provider(
     if primary_available:
         assert primary_model is not None and primary_provider is not None
         return primary_model, primary_provider, fallback_ids
+    if primary_model is not None and not primary_authorized:
+        raise RunConflictError("当前租户或用户未获授权使用该平台共享模型")
     if primary_model is None or primary_model.status != 1 or primary_model.is_deleted != 0:
         raise RunConflictError("模型不可用")
     raise RunConflictError("供应商连接不可用")
@@ -105,17 +128,33 @@ async def resolve_stored_model(
         raise RunConflictError("用户或模型不可用")
     if not await can_execute_run_agent(db, run):
         raise RunConflictError("智能体授权已撤销")
-    model, provider, fallback_ids = await _pick_run_model_and_provider(db, run)
+    ctx = await resolve_principal_context(
+        db,
+        tenant_id=run.tenant_id,
+        user_id=run.owner_id,
+        space_id=run.space_id,
+    )
+    model, provider, fallback_ids = await _pick_run_model_and_provider(db, run, principal_ctx=ctx)
     max_output_tokens = run.agent_max_output_tokens
     if output_cap is not None:
         max_output_tokens = min(max_output_tokens or output_cap, output_cap)
-    targets = await resolve_model_targets(db, model.id, fallback_ids)
+    targets = await resolve_model_targets(db, model.id, fallback_ids, principal_ctx=ctx)
+    tenant_slug, employee_no, org_code = await get_tenant_caller_identity(
+        db,
+        tenant_id=run.tenant_id,
+        user_id=user.id,
+    )
+    tenant_max_concurrency = await get_tenant_max_model_concurrency(db, run.tenant_id)
     request_context = RequestContext(
         user_id=user.id,
         username=user.username,
         session_id=run.session_id,
         thread_id=run.thread_id,
         run_id=run.id,
+        tenant_id=run.tenant_id,
+        tenant_slug=tenant_slug or None,
+        employee_no=employee_no or None,
+        org_code=org_code or None,
     )
     return build_chat_model(
         model,
@@ -127,6 +166,7 @@ async def resolve_stored_model(
         session_id=run.session_id,
         request_context=request_context,
         redis_enabled=redis_enabled,
+        tenant_max_concurrency=tenant_max_concurrency,
     )
 
 

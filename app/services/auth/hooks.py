@@ -25,7 +25,7 @@ class GrantTargetValidator(Protocol):
     async def __call__(
         self,
         db: AsyncSession,
-        tenant_id: int,
+        tenant_id: int | None,
         resource_id: str,
     ) -> bool: ...
 
@@ -36,7 +36,7 @@ class GranteeValidator(Protocol):
     async def __call__(
         self,
         db: AsyncSession,
-        tenant_id: int,
+        tenant_id: int | None,
         grantee_id: str,
     ) -> bool: ...
 
@@ -47,11 +47,21 @@ class GrantRevokedListener(Protocol):
     async def __call__(
         self,
         db: AsyncSession,
-        tenant_id: int,
+        tenant_id: int | None,
         resource_type: str,
         resource_id: str,
         grantee_type: str,
         grantee_id: str,
+    ) -> None: ...
+
+
+class ApprovalWebhookListener(Protocol):
+    """审批工单终审事件外发 OA Webhook 监听器。"""
+
+    async def __call__(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
     ) -> None: ...
 
 
@@ -63,6 +73,7 @@ _member_org_changed_callbacks: dict[str, MemberEventCallback] = {}
 _grant_target_validators: dict[str, GrantTargetValidator] = {}
 _grantee_validators: dict[str, GranteeValidator] = {}
 _grant_revoked_listeners: dict[str, GrantRevokedListener] = {}
+_approval_webhook_listeners: dict[str, ApprovalWebhookListener] = {}
 
 
 def _accepts_event_arg(fn: Callable[..., Any]) -> bool:
@@ -138,22 +149,37 @@ def register_grant_revoked_listener(name: str, fn: GrantRevokedListener) -> None
     _grant_revoked_listeners[name] = fn
 
 
+def unregister_grant_revoked_listener(name: str) -> None:
+    """移除指定名称的资产授权撤销监听器。"""
+    _grant_revoked_listeners.pop(name, None)
+
+
+def register_approval_webhook_listener(name: str, fn: ApprovalWebhookListener) -> None:
+    """注册审批工单外发 OA Webhook 监听器。"""
+    _approval_webhook_listeners[name] = fn
+
+
+def unregister_approval_webhook_listener(name: str) -> None:
+    """移除指定名称的审批工单外发 OA Webhook 监听器。"""
+    _approval_webhook_listeners.pop(name, None)
+
+
 async def validate_grant_target(
     db: AsyncSession,
-    tenant_id: int,
+    tenant_id: int | None,
     resource_type: str,
-    resource_id: str,
+    resource_id: str | int,
 ) -> bool:
     """校验待授权资源在指定租户中有效；未注册对应校验器时默认放行。"""
     validator = _grant_target_validators.get(str(resource_type))
     if validator is None:
         return True
-    return bool(await validator(db, tenant_id, resource_id))
+    return bool(await validator(db, tenant_id, str(resource_id)))
 
 
 async def validate_grantee(
     db: AsyncSession,
-    tenant_id: int,
+    tenant_id: int | None,
     grantee_type: str,
     grantee_id: str,
 ) -> bool:
@@ -161,20 +187,29 @@ async def validate_grantee(
     validator = _grantee_validators.get(str(grantee_type))
     if validator is None:
         return True
-    return bool(await validator(db, tenant_id, grantee_id))
+    return bool(await validator(db, tenant_id, str(grantee_id)))
 
 
 async def notify_grant_revoked(
     db: AsyncSession,
-    tenant_id: int,
+    tenant_id: int | None,
     resource_type: str,
-    resource_id: str,
+    resource_id: str | int,
     grantee_type: str,
     grantee_id: str,
 ) -> None:
     """通知所有监听器某条资产授权已被撤销。"""
     for listener in list(_grant_revoked_listeners.values()):
-        await listener(db, tenant_id, resource_type, resource_id, grantee_type, grantee_id)
+        await listener(db, tenant_id, str(resource_type), str(resource_id), str(grantee_type), str(grantee_id))
+
+
+async def notify_approval_webhook(
+    event_type: str,
+    payload: dict[str, Any],
+) -> None:
+    """触发已注册的审批工单外发 OA Webhook 监听器。"""
+    for listener in list(_approval_webhook_listeners.values()):
+        await listener(event_type, dict(payload))
 
 
 def clear_auth_hooks() -> None:
@@ -185,3 +220,4 @@ def clear_auth_hooks() -> None:
     _grant_target_validators.clear()
     _grantee_validators.clear()
     _grant_revoked_listeners.clear()
+    _approval_webhook_listeners.clear()

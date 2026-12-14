@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.credentials import decrypt_provider_credentials, encrypt_provider_credentials
 from app.core.custom_exception import CustomException
+from app.core.enums.governance import ResourceType
 from app.core.enums.model import (
     ModelCapability,
     ModelDefaultSlot,
@@ -19,6 +20,7 @@ from app.core.enums.model import (
     ProviderAuthType,
     ProviderKind,
 )
+from app.core.security import RequestActorContext
 from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
@@ -42,6 +44,14 @@ from app.schemas.provider import (
     ProviderPageOut,
     ProviderUpdateIn,
 )
+from app.services.auth.grants import (
+    GrantPrincipalContext,
+    authorized_resource_ids_subquery,
+    has_resource_grant,
+    principal_context_from_actor,
+    resolve_principal_context,
+)
+from app.services.auth.hooks import register_grant_target_validator
 from app.services.auth.identity import audit
 from app.services.providers.availability import (
     check_model_eligibility,
@@ -243,7 +253,18 @@ def _validate_auth_config(auth_config: dict[str, Any]) -> dict[str, Any]:
         validate_headers(static_headers)
     passthrough = cleaned.get("passthrough_headers")
     if passthrough is not None:
-        allowed_sources = {"user_id", "username", "session_id", "thread_id", "run_id", "trace_id"}
+        allowed_sources = {
+            "user_id",
+            "username",
+            "session_id",
+            "thread_id",
+            "run_id",
+            "trace_id",
+            "tenant_id",
+            "tenant_slug",
+            "employee_no",
+            "org_code",
+        }
         if not isinstance(passthrough, dict) or any(
             not isinstance(k, str) or v not in allowed_sources for k, v in passthrough.items()
         ):
@@ -666,10 +687,38 @@ async def list_models(
     default_max_output_tokens: int | None = None,
     required_max_output_tokens: int | None = None,
     requires_tools: bool = False,
+    actor: RequestActorContext | None = None,
+    actor_id: int | None = None,
+    principal_ctx: GrantPrincipalContext | None = None,
 ) -> ModelPageOut:
-    """统一模型目录查询：管理员可查全量目录，普通用户或 usable=true 返回可用视图及可选性评估。"""
+    """统一模型目录查询：管理员可查全量目录，租户内查询对平台共享模型强制校验 ResourceGrant(resource_type='model')。"""
     effective_usable = usable or not is_admin
     conditions = [ModelCatalog.is_deleted == 0]
+    scope = get_tenant_scope()
+    resolved_tid = (
+        principal_ctx.tenant_id
+        if principal_ctx is not None
+        else actor.tenant_id
+        if actor is not None
+        else (scope.tenant_id if scope.mode == TenantScopeMode.TENANT else None)
+    )
+    ctx: GrantPrincipalContext | None = None
+    if principal_ctx is not None:
+        ctx = principal_ctx
+    elif actor is not None:
+        ctx = principal_context_from_actor(actor)
+    elif resolved_tid is not None and actor_id is not None:
+        ctx = await resolve_principal_context(db, tenant_id=resolved_tid, user_id=actor_id)
+    elif resolved_tid is not None and not is_admin:
+        ctx = GrantPrincipalContext(tenant_id=resolved_tid, user_id=0)
+    if ctx is not None and not ctx.is_platform_admin:
+        granted_models_subq = authorized_resource_ids_subquery(ctx, ResourceType.MODEL)
+        conditions.append(
+            or_(
+                ModelCatalog.tenant_id.is_not(None),
+                ModelCatalog.id.in_(granted_models_subq),
+            )
+        )
     if model_kind is not None:
         conditions.append(ModelCatalog.model_kind == model_kind)
     elif effective_usable:
@@ -1034,3 +1083,36 @@ async def run_model_probe(
     audit(db, "model.probed", actor_id=actor_id, target_id=persisted.id)
     await db.commit()
     return result
+
+
+async def _validate_model_grant_target(
+    db: AsyncSession,
+    tenant_id: int | None,
+    resource_id: str,
+) -> bool:
+    """校验模型授权目标：租户自建模型仅限本租户授权，平台统发共享模型（tenant_id IS NULL）在租户内二次分发前必须已获平台级授权。"""
+    if not str(resource_id).isdecimal():
+        return False
+    model = await db.scalar(
+        select(ModelCatalog).where(
+            ModelCatalog.id == int(resource_id),
+            ModelCatalog.is_deleted == 0,
+            ModelCatalog.status == 1,
+        )
+    )
+    if model is None:
+        return False
+    if model.tenant_id is not None:
+        return tenant_id is not None and model.tenant_id == tenant_id
+    # 平台统发共享模型（model.tenant_id IS NULL）：
+    # 1) 平台管理员签发 tenant_id=None 的平台级授权直接放行；
+    # 2) 租户内二次分发（tenant_id is not None）必须该租户本身已获得平台签发的 MODEL 授权，防止租户管理员自授未授权平台模型。
+    if tenant_id is None:
+        return True
+    tenant_ctx = GrantPrincipalContext(tenant_id=tenant_id, user_id=0, is_platform_admin=False)
+    return await has_resource_grant(db, tenant_ctx, ResourceType.MODEL, model.id)
+
+
+def register_provider_governance_plugins() -> None:
+    """注册模型与供应商域的资源授权目标校验钩子（API 与 Worker 对称调用）。"""
+    register_grant_target_validator(ResourceType.MODEL.value, _validate_model_grant_target)

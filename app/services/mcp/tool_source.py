@@ -16,6 +16,7 @@ from pydantic_ai.toolsets import AbstractToolset
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.enums.governance import ResourceType
 from app.core.enums.mcp import McpUserBindingMode
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType
@@ -24,6 +25,8 @@ from app.core.settings import AppSettings, McpSettings, RunRuntimeSettings
 from app.models.auth import Admin
 from app.models.mcp import McpConnection, RunMcpTool
 from app.models.run import AgentRun
+from app.services.auth.grants import load_effective_grants, resolve_principal_context
+from app.services.auth.tenants import get_tenant_caller_identity
 from app.services.mcp.bindings import (
     ResolvedRunMcpTool,
     load_run_mcp_tool,
@@ -40,11 +43,11 @@ from app.services.mcp.client import (
 )
 from app.services.mcp.policy import (
     connection_propagates_user_identity,
-    connection_share,
     connection_user_binding_mode,
+    evaluate_connection_tool_grants,
     is_per_user_identity_connection,
-    is_public_connection,
     mcp_approval_policy,
+    register_mcp_governance_plugins,
     user_credential_record,
 )
 from app.services.providers.availability import effective_capabilities
@@ -83,6 +86,29 @@ def effective_mcp_actor_id(run: AgentRun) -> int:
     return int(run.credential_actor_id or run.owner_id)
 
 
+async def _build_caller_identity(
+    db: AsyncSession,
+    *,
+    caller: Admin,
+    connection_id: int,
+    tenant_id: int,
+) -> McpCallerIdentity:
+    tenant_slug, employee_no, org_code = await get_tenant_caller_identity(
+        db,
+        tenant_id=tenant_id,
+        user_id=caller.id,
+    )
+    return McpCallerIdentity(
+        user_id=caller.id,
+        username=caller.username or "",
+        connection_id=connection_id,
+        tenant_id=tenant_id,
+        tenant_slug=tenant_slug,
+        employee_no=employee_no,
+        org_code=org_code,
+    )
+
+
 async def _load_live_call_auth(
     db: AsyncSession,
     connection_id: int,
@@ -95,7 +121,7 @@ async def _load_live_call_auth(
     if caller is None or caller.is_deleted != 0 or caller.status != 1:
         raise PermissionError("MCP 调用用户不可用")
     caller_identity = (
-        McpCallerIdentity(user_id=caller.id, username=caller.username or "", connection_id=connection_id)
+        await _build_caller_identity(db, caller=caller, connection_id=connection_id, tenant_id=live.tenant_id)
         if connection_propagates_user_identity(live)
         else None
     )
@@ -678,14 +704,31 @@ async def _mcp_session_grant_candidates(
             .where(RunMcpTool.run_id == run.id)
         )
     ).all()
+    if not rows:
+        return {}
+    non_owned_conn_ids = list({conn.id for _row, conn in rows if conn.owner_id != actor_id})
+    grants_by_conn: dict[int, list[Any]] = {}
+    if non_owned_conn_ids:
+        ctx = await resolve_principal_context(
+            db,
+            tenant_id=run.tenant_id,
+            user_id=actor_id,
+            space_id=run.space_id,
+        )
+        effective_grants = await load_effective_grants(db, ctx, ResourceType.MCP_CONNECTION, non_owned_conn_ids)
+        for grant in effective_grants:
+            grants_by_conn.setdefault(int(grant.resource_id), []).append(grant)
     result: dict[str, dict] = {}
     for row, connection in rows:
-        if (
-            connection.owner_id != actor_id
-            and not is_public_connection(connection)
-            and await connection_share(db, connection.id, actor_id) is None
-        ):
-            continue
+        if connection.owner_id != actor_id:
+            decision = evaluate_connection_tool_grants(
+                connection,
+                tool_name=row.remote_name,
+                actor_id=actor_id,
+                grants=grants_by_conn.get(connection.id, ()),
+            )
+            if not decision.get("allowed"):
+                continue
         token = mcp_session_grant_token(run, row, connection, run_settings)
         if token is not None:
             result[mcp_model_tool_name(row.connection_id, row.remote_name)] = token
@@ -696,3 +739,4 @@ def register_mcp_tool_source() -> None:
     register_tool_source("mcp", McpToolSource())
     register_run_tool_snapshotter("mcp", snapshot_run_mcp_tools)
     register_session_grant_provider("mcp", _mcp_session_grant_candidates)
+    register_mcp_governance_plugins()

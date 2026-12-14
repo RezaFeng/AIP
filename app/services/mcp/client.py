@@ -158,6 +158,10 @@ class McpCallerIdentity:
     user_id: int
     username: str = ""
     connection_id: int | None = None
+    tenant_id: int | None = None
+    tenant_slug: str = ""
+    employee_no: str = ""
+    org_code: str = ""
 
 
 def build_caller_identity_headers(
@@ -171,16 +175,41 @@ def build_caller_identity_headers(
     ts = int(time.time()) if timestamp is None else int(timestamp)
     encoded_username = urllib.parse.quote(identity.username or "", safe="-_.~")
     conn_part = str(identity.connection_id) if identity.connection_id is not None else ""
-    canonical = f"v1:{ts}:{conn_part}:{identity.user_id}:{encoded_username}"
-    sig = "v1=" + hmac.new(signing_key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+    has_enterprise_context = (
+        identity.tenant_id is not None
+        or bool(identity.tenant_slug)
+        or bool(identity.employee_no)
+        or bool(identity.org_code)
+    )
     headers: dict[str, str] = {
         "x-y-point-user-id": str(identity.user_id),
         "x-y-point-username": encoded_username,
         "x-y-point-timestamp": str(ts),
-        "x-y-point-signature": sig,
     }
     if conn_part:
         headers["x-y-point-connection-id"] = conn_part
+    if has_enterprise_context:
+        tenant_id_part = str(identity.tenant_id) if identity.tenant_id is not None else ""
+        encoded_tenant_slug = urllib.parse.quote(identity.tenant_slug or "", safe="-_.~")
+        encoded_employee_no = urllib.parse.quote(identity.employee_no or "", safe="-_.~")
+        encoded_org_code = urllib.parse.quote(identity.org_code or "", safe="-_.~")
+        canonical = (
+            f"v2:{ts}:{conn_part}:{identity.user_id}:{encoded_username}:"
+            f"{tenant_id_part}:{encoded_tenant_slug}:{encoded_employee_no}:{encoded_org_code}"
+        )
+        sig = "v2=" + hmac.new(signing_key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+        if tenant_id_part:
+            headers["x-y-point-tenant-id"] = tenant_id_part
+        if encoded_tenant_slug:
+            headers["x-y-point-tenant-slug"] = encoded_tenant_slug
+        if encoded_employee_no:
+            headers["x-y-point-employee-no"] = encoded_employee_no
+        if encoded_org_code:
+            headers["x-y-point-org-code"] = encoded_org_code
+    else:
+        canonical = f"v1:{ts}:{conn_part}:{identity.user_id}:{encoded_username}"
+        sig = "v1=" + hmac.new(signing_key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+    headers["x-y-point-signature"] = sig
     return headers
 
 

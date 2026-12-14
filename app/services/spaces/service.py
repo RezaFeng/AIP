@@ -12,8 +12,8 @@ from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.core.enums.governance import ResourceType
 from app.core.enums.tool import BuiltinCapability
-from app.core.enums.common import Visibility
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import InterruptKind, InterruptState, RunState
 from app.core.enums.space import (
@@ -47,6 +47,7 @@ from app.schemas.space import (
     SpaceUpdateIn,
 )
 from app.services.agents.service import require_available_text_model
+from app.services.auth.grants import has_resource_grant, resolve_principal_context
 from app.services.auth.identity import audit
 from app.services.automations.service import (
     count_failed_space_automations,
@@ -254,6 +255,7 @@ async def _validate_agent_for_space(
     actor_id: int,
     *,
     agent_id: int,
+    space_id: str | None = None,
 ) -> AgentConfig:
     agent = await db.get(AgentConfig, agent_id)
     if agent is None or agent.is_deleted != 0 or not agent.enabled:
@@ -264,12 +266,18 @@ async def _validate_agent_for_space(
             custom_code=10005,
             detail="个人默认 Leader Agent 不可拉入协作空间，协作空间已内置专属「群助手」",
         )
-    can_pick = agent.owner_id == actor_id or agent.visibility == Visibility.PUBLIC.value
+    ctx = await resolve_principal_context(
+        db,
+        tenant_id=agent.tenant_id,
+        user_id=actor_id,
+        space_id=space_id,
+    )
+    can_pick = agent.owner_id == actor_id or await has_resource_grant(db, ctx, ResourceType.AGENT, agent.id)
     if not can_pick:
-        raise CustomException(status_code=404, custom_code=10002, detail=f"智能体 #{agent_id} 未公开且不属于当前用户")
+        raise CustomException(status_code=404, custom_code=10002, detail=f"智能体 #{agent_id} 未授权且不属于当前用户")
     bindings = await agent_mcp_connection_output(db, agent.id)
     if bindings:
-        await validate_agent_mcp_connections(db, bindings, actor_id)
+        await validate_agent_mcp_connections(db, bindings, actor_id, principal_ctx=ctx, space_id=space_id)
     return agent
 
 
@@ -292,7 +300,7 @@ async def _inspect_space_agent_credential_health(
     if not bindings:
         return True, None
     try:
-        await validate_agent_mcp_connections(db, bindings, delegator_id)
+        await validate_agent_mcp_connections(db, bindings, delegator_id, space_id=item.space_id)
     except CustomException as exc:
         return False, str(exc.detail)
     return True, None
@@ -1022,7 +1030,7 @@ async def add_space_agent(
     require_space_admin(actor_member)
     if space.archived:
         raise CustomException(status_code=409, custom_code=10005, detail="协作空间已归档，无法拉入智能体")
-    await _validate_agent_for_space(db, actor_id, agent_id=body.agent_id)
+    await _validate_agent_for_space(db, actor_id, agent_id=body.agent_id, space_id=space_id)
 
     existing = await db.scalar(select(CollabSpaceAgent).where(CollabSpaceAgent.space_id == space_id, CollabSpaceAgent.agent_id == body.agent_id))
     policy_val = (body.approval_policy or SpaceApprovalPolicy(space.default_approval_policy)).value
@@ -1089,7 +1097,7 @@ async def update_space_agent(
         raise CustomException(status_code=404, custom_code=10002, detail="该智能体不在协作空间中")
 
     if body.enabled is True and not row.enabled:
-        await _validate_agent_for_space(db, actor_id, agent_id=agent_id)
+        await _validate_agent_for_space(db, actor_id, agent_id=agent_id, space_id=space_id)
         row.delegated_by_user_id = actor_id
 
     if body.access_tier is not None:

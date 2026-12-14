@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums.common import UserRole
 from app.core.enums.model import ModelCapability, ModelKind
 from app.core.http import require_if_match, set_etag
-from app.core.security import get_current_user, require_admin_user
+from app.core.security import RequestActorContext, get_current_actor, get_current_user, require_admin_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.provider import (
@@ -84,12 +84,12 @@ async def list_models_route(
     q: str | None = Query(default=None, max_length=64, description="按名称或上游模型标识检索"),
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> ModelPageOut:
     return await list_models(
         db,
-        is_admin=actor.role == UserRole.ADMIN,
+        is_admin=actor.user.role == UserRole.ADMIN,
         usable=available_only,
         provider_id=provider_id,
         model_kind=model_kind,
@@ -98,6 +98,7 @@ async def list_models_route(
         q=q,
         page=page,
         page_size=page_size,
+        actor=actor,
     )
 
 

@@ -196,6 +196,54 @@ class ModelResilienceRegistry:
         if lease is not None:
             await self._limiter.release(lease, redis_factory=lambda: get_redis_pool())
 
+    async def acquire_tenant_concurrency_slot(
+        self,
+        tenant_id: int | None,
+        *,
+        max_concurrency: int | None = None,
+        wait_timeout_seconds: float = DEFAULT_CONCURRENCY_WAIT_SECONDS,
+        redis_enabled: bool = False,
+        lease_ttl_seconds: float = DEFAULT_CONCURRENCY_LEASE_SECONDS,
+    ) -> str | None:
+        """进入租户级模型并发槽位（ypoint:tenant:{tid}:conc），先于共享供应商槽位执行配额门控。"""
+        if tenant_id is None or max_concurrency is None or max_concurrency <= 0:
+            return None
+        wait_budget = max(0.05, float(wait_timeout_seconds))
+        ttl = max(30.0, float(lease_ttl_seconds))
+        key = f"ypoint:tenant:{int(tenant_id)}:conc"
+        try:
+            lease = await self._limiter.acquire(
+                key,
+                int(max_concurrency),
+                wait_timeout_seconds=wait_budget,
+                lease_ttl_seconds=ttl,
+                redis_enabled=redis_enabled,
+                redis_factory=lambda: get_redis_pool(),
+            )
+        except ConcurrencyLimitExceeded as exc:
+            raise ModelCircuitOpenError(429, 1.0) from exc
+        if lease is None:
+            return None
+        self._held_leases[lease.token] = lease
+        return lease.token
+
+    async def release_tenant_concurrency_slot(
+        self,
+        tenant_id: int | None,
+        slot_token: str | None = None,
+        *,
+        redis_enabled: bool = False,
+    ) -> None:
+        """释放已占用的租户级模型并发槽位。"""
+        del redis_enabled
+        if tenant_id is None or not slot_token:
+            return
+        lease = self._held_leases.pop(slot_token, None)
+        if lease is None and slot_token.startswith("redis:"):
+            lease = ConcurrencyLease(token=slot_token, keys=(f"ypoint:tenant:{int(tenant_id)}:conc",), backend="redis")
+        if lease is not None:
+            await self._limiter.release(lease, redis_factory=lambda: get_redis_pool())
+
     def _apply_redis_cooldown(self, model_id: int, raw: Any, *, now_epoch: float, now_mono: float) -> None:
         if not raw:
             return
@@ -467,6 +515,7 @@ def reset_resilience_state() -> None:
 class TargetSlotGuard:
     is_probe: bool
     slot_token: str | None
+    tenant_slot_token: str | None = None
     succeeded: bool = False
 
 
@@ -480,11 +529,21 @@ async def guarded_target_slot(
     lease_ttl_seconds: float,
     redis_enabled: bool,
     sync_redis: bool = True,
+    tenant_id: int | None = None,
+    tenant_max_concurrency: int | None = None,
 ) -> AsyncIterator[TargetSlotGuard]:
-    """统一执行模型半开熔断校验与供应商有界并发槽位准入，并在退出时归还资源。"""
+    """统一执行模型半开熔断校验、租户并发配额准入与供应商有界并发槽位准入，并在退出时逆序归还资源。"""
     registry = get_resilience_registry()
     is_probe = await registry.check_circuit(model_id, redis_enabled=redis_enabled, sync_redis=sync_redis)
+    tenant_slot_token: str | None = None
     try:
+        tenant_slot_token = await registry.acquire_tenant_concurrency_slot(
+            tenant_id,
+            max_concurrency=tenant_max_concurrency,
+            wait_timeout_seconds=wait_timeout_seconds,
+            redis_enabled=redis_enabled,
+            lease_ttl_seconds=lease_ttl_seconds,
+        )
         slot_token = await registry.acquire_concurrency_slot(
             provider_id,
             max_concurrency=max_concurrency,
@@ -493,17 +552,20 @@ async def guarded_target_slot(
             lease_ttl_seconds=lease_ttl_seconds,
         )
     except BaseException:
+        if tenant_slot_token is not None:
+            await registry.release_tenant_concurrency_slot(tenant_id, tenant_slot_token, redis_enabled=redis_enabled)
         if is_probe:
             await registry.release_probe(model_id, redis_enabled=redis_enabled)
         raise
 
-    guard = TargetSlotGuard(is_probe=is_probe, slot_token=slot_token)
+    guard = TargetSlotGuard(is_probe=is_probe, slot_token=slot_token, tenant_slot_token=tenant_slot_token)
     try:
         yield guard
     finally:
         if not guard.succeeded and guard.is_probe:
             await registry.release_probe(model_id, redis_enabled=redis_enabled)
         await registry.release_concurrency_slot(provider_id, guard.slot_token, redis_enabled=redis_enabled)
+        await registry.release_tenant_concurrency_slot(tenant_id, guard.tenant_slot_token, redis_enabled=redis_enabled)
 
 
 async def handle_target_failure(

@@ -60,6 +60,11 @@ class SkillOut(BaseModel):
     description: str = Field(description="Skill 简介", examples=["企业合同条款风险核查技能"])
     category: str | None = Field(default=None, description="分组名称", examples=["法务"])
     visibility: Visibility = Field(description="可见性范围", examples=["private"])
+    share_scope: str = Field(
+        default="private",
+        description="共享授权范围（private 仅私有、scoped 指定主体共享、tenant 全租户共享、platform 平台共享）",
+        examples=["private", "scoped", "tenant"],
+    )
     enabled: bool = Field(description="是否启用", examples=[True])
     current_version: int = Field(ge=1, description="当前生效不可变版本号", examples=[1])
     version: int = Field(default=1, ge=1, description="元数据并发乐观锁版本号", examples=[1])

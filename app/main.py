@@ -20,6 +20,7 @@ from app.core.telemetry import configure_telemetry, shutdown_telemetry
 from app.core.tenant import system_cross_tenant_scope
 from app.db.session import AsyncSessionLocal
 from app.schemas.runtime_limits import HealthLiveOut
+from app.services.agents.service import register_agent_governance_plugins
 from app.services.artifacts.codecs import MAX_FILES
 from app.services.artifacts.store import register_artifact_plugins
 from app.services.auth.rbac import ensure_builtin_roles
@@ -27,6 +28,7 @@ from app.services.auth.tenants import ensure_default_tenant
 from app.services.automations.dispatcher import register_automation_plugins
 from app.services.mcp.tool_source import register_mcp_tool_source
 from app.services.projects.hooks import register_project_plugins
+from app.services.providers.catalog import register_provider_governance_plugins
 from app.services.providers.gateway import register_provider_lifecycle
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.sandbox.sessions import register_sandbox_plugins
@@ -59,6 +61,8 @@ register_tool_approval_interrupt_handler()
 register_automation_plugins(settings=project_config.to_automation_settings())
 register_space_plugins(redis_enabled=project_config.REDIS_ENABLED)
 register_project_plugins()
+register_agent_governance_plugins()
+register_provider_governance_plugins()
 register_provider_lifecycle()
 register_shutdown_hook("shutdown_telemetry", shutdown_telemetry)
 

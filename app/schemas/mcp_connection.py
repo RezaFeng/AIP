@@ -215,6 +215,11 @@ class McpConnectionOut(BaseModel):
     stateful: bool = Field(default=False, description="是否有状态会话", examples=[False])
     approval_mode: str = Field(default="writes", description="默认审批策略", examples=["writes"])
     visibility: str = Field(default="private", description="连接可见范围（private 或 public）", examples=["private"])
+    share_scope: str = Field(
+        default="private",
+        description="共享授权范围（private 仅私有、scoped 指定主体共享、tenant 全租户共享、platform 平台共享）",
+        examples=["private", "scoped", "tenant"],
+    )
     propagate_user_identity: bool = Field(default=False, description="是否启用调用者身份签名透传", examples=[False])
     user_binding_mode: str = Field(default="none", description="调用者个人绑定模式", examples=["none"])
     has_user_credentials: bool = Field(default=False, description="当前用户是否已配置个人凭据（user_secret 模式）", examples=[False])

@@ -1126,3 +1126,46 @@ async def set_member_org_affiliations(
     await db.commit()
     await db.refresh(member)
     return await _load_member_out(db, member)
+
+
+async def get_tenant_caller_identity(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    user_id: int,
+) -> tuple[str, str, str]:
+    """查询用户在指定租户下的透传身份三元组：(tenant_slug, employee_no, primary_org_code)。"""
+    tenant = await db.scalar(select(Tenant).where(Tenant.id == tenant_id, Tenant.is_deleted == 0))
+    tenant_slug = (tenant.slug or "") if tenant is not None else ""
+    member = await db.scalar(
+        select(TenantMember).where(
+            TenantMember.tenant_id == tenant_id,
+            TenantMember.user_id == user_id,
+            TenantMember.is_deleted == 0,
+        )
+    )
+    employee_no = (member.employee_no or "") if member is not None else ""
+    primary_org_code = await db.scalar(
+        select(OrgUnit.code)
+        .join(MemberOrgAffiliation, MemberOrgAffiliation.org_unit_id == OrgUnit.id)
+        .where(
+            MemberOrgAffiliation.tenant_id == tenant_id,
+            MemberOrgAffiliation.user_id == user_id,
+            MemberOrgAffiliation.is_primary.is_(True),
+            MemberOrgAffiliation.is_deleted == 0,
+            OrgUnit.is_deleted == 0,
+        )
+        .limit(1)
+    )
+    org_code = str(primary_org_code) if primary_org_code else ""
+    return tenant_slug, employee_no, org_code
+
+
+async def get_tenant_max_model_concurrency(db: AsyncSession, tenant_id: int) -> int | None:
+    """读取租户配额策略中的单租户最大模型并发数（未配置或非法值返回 None）。"""
+    quota_policy = await db.scalar(select(Tenant.quota_policy).where(Tenant.id == tenant_id, Tenant.is_deleted == 0))
+    if isinstance(quota_policy, dict):
+        raw_conc = quota_policy.get("max_model_concurrency")
+        if isinstance(raw_conc, int) and not isinstance(raw_conc, bool) and raw_conc > 0:
+            return raw_conc
+    return None

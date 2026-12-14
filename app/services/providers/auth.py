@@ -30,6 +30,10 @@ class RequestContext:
     thread_id: str | None = None
     run_id: str | None = None
     trace_id: str | None = None
+    tenant_id: int | None = None
+    tenant_slug: str | None = None
+    employee_no: str | None = None
+    org_code: str | None = None
 
 
 class AuthSigner(Protocol):
@@ -83,6 +87,10 @@ def apply_passthrough_headers(
         "thread_id": context.thread_id,
         "run_id": context.run_id,
         "trace_id": context.trace_id,
+        "tenant_id": context.tenant_id,
+        "tenant_slug": context.tenant_slug,
+        "employee_no": context.employee_no,
+        "org_code": context.org_code,
     }
     for header_name, field_name in mapping.items():
         if not isinstance(header_name, str) or not isinstance(field_name, str):

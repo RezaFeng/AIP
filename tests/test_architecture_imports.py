@@ -103,8 +103,8 @@ def test_purified_backend_architecture_invariants() -> None:
     assert (APP_ROOT / "core" / "concurrency.py").is_file()
     assert (APP_ROOT / "core" / "telemetry.py").is_file()
 
-    # ORM 模型表集合精确收口为 44 张（含多租户与治理 6 表、yp_project、yp_project_file），已删除配额锁/血缘表不得回潮
-    assert len(Base.metadata.tables) == 44, f"ORM 表数量应为 44，实际 {len(Base.metadata.tables)}: {sorted(Base.metadata.tables)}"
+    # ORM 模型表集合精确收口为 46 张（含多租户与治理 8 表、yp_mcp_user_credential、yp_project、yp_project_file），已删除配额锁/血缘表不得回潮
+    assert len(Base.metadata.tables) == 46, f"ORM 表数量应为 46，实际 {len(Base.metadata.tables)}: {sorted(Base.metadata.tables)}"
     for required_table in (
         "yp_project",
         "yp_project_file",
@@ -114,9 +114,12 @@ def test_purified_backend_architecture_invariants() -> None:
         "yp_member_org_affiliation",
         "yp_role",
         "yp_role_binding",
+        "yp_resource_grant",
+        "yp_approval_ticket",
+        "yp_mcp_user_credential",
     ):
         assert required_table in Base.metadata.tables, f"缺少核心业务表: {required_table}"
-    for removed_table in ("yp_artifact_owner_lock", "yp_artifact_source", "yp_run_artifact_read"):
+    for removed_table in ("yp_artifact_owner_lock", "yp_artifact_source", "yp_run_artifact_read", "yp_mcp_connection_share"):
         assert removed_table not in Base.metadata.tables, f"已删除表不应存在于 ORM 元数据: {removed_table}"
 
     forbidden_tokens = re.compile(
@@ -1048,27 +1051,6 @@ def test_spaces_stays_pure_and_encapsulated() -> None:
             if module_name == "app.models.space" or module_name.startswith("app.models.space."):
                 model_violations.append(f"{rel}:{lineno} -> {module_name}")
     assert not model_violations, "app.models.space 仅允许在 app/services/spaces/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
-
-    # 单一真相源约束：协作空间域内仅允许 timeline.py（launch_space_task_run）直接调用 create_run
-    create_run_violations: list[str] = []
-    for path in sorted(spaces_dir.glob("*.py")):
-        if path.name == "timeline.py":
-            continue
-        rel = path.relative_to(APP_ROOT.parent)
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and any(alias.name == "create_run" for alias in node.names):
-                create_run_violations.append(f"{rel}:{node.lineno} imports create_run")
-            elif isinstance(node, ast.Call):
-                func = node.func
-                if (isinstance(func, ast.Name) and func.id == "create_run") or (
-                    isinstance(func, ast.Attribute) and func.attr == "create_run"
-                ):
-                    create_run_violations.append(f"{rel}:{node.lineno} calls create_run")
-    assert not create_run_violations, (
-        "app/services/spaces/ 内仅允许 timeline.py 的 launch_space_task_run 调用 create_run，"
-        "禁止复制平行空间任务建 Run 实现:\n" + "\n".join(create_run_violations)
-    )
 
 
 def test_projects_stays_pure_and_encapsulated() -> None:

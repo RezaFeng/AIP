@@ -36,9 +36,19 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.core.enums.governance import ResourceType
 from app.core.enums.model import ModelCapability, ModelKind, ModelThinkingMode, ProviderKind
 from app.core.lifespan import register_shutdown_hook
+from app.core.security import RequestActorContext
+from app.core.tenant import TenantScopeMode, get_tenant_scope
 from app.models.provider import ModelCatalog, ProviderConnection
+from app.services.auth.grants import (
+    GrantPrincipalContext,
+    load_effective_grants,
+    principal_context_from_actor,
+    resolve_principal_context,
+)
+from app.services.auth.tenants import get_tenant_max_model_concurrency
 from app.services.providers.auth import ProviderHttpxAuth, RequestContext as RequestContext
 from app.services.providers.availability import effective_capabilities
 from app.services.providers.client_pool import TransportProfile, close_all_provider_clients, get_provider_client_pool
@@ -83,6 +93,7 @@ class ModelTarget:
     dialect: DialectProfile = field(default_factory=DialectProfile)
     has_reasoning: bool | None = None
     capabilities: frozenset[str] | None = None
+    tenant_max_concurrency: int | None = None
 
     def transport_profile(self) -> TransportProfile:
         return TransportProfile(
@@ -145,8 +156,16 @@ def build_model_target(model: ModelCatalog, provider: ProviderConnection) -> Mod
     )
 
 
-async def resolve_model_targets(db: AsyncSession, primary_model_id: int, fallback_model_ids: Sequence[int] | None = None) -> list[ModelTarget]:
-    """按 [primary, *fallback_model_ids] 顺序批量加载可用模型与通道目标，消除运行时 N+1 查询。"""
+async def resolve_model_targets(
+    db: AsyncSession,
+    primary_model_id: int,
+    fallback_model_ids: Sequence[int] | None = None,
+    *,
+    actor_id: int | None = None,
+    actor: RequestActorContext | None = None,
+    principal_ctx: GrantPrincipalContext | None = None,
+) -> list[ModelTarget]:
+    """按 [primary, *fallback_model_ids] 顺序批量加载可用且已授权的模型与通道目标（含平台共享模型 ResourceGrant 校验与租户并发配额）。"""
     ordered_ids = list(dict.fromkeys(mid for mid in (primary_model_id, *(fallback_model_ids or ())) if isinstance(mid, int) and mid > 0))
     if not ordered_ids:
         return []
@@ -164,7 +183,41 @@ async def resolve_model_targets(db: AsyncSession, primary_model_id: int, fallbac
             )
         )
     ).all()
-    by_id = {int(model.id): build_model_target(model, provider) for model, provider in rows}
+    if not rows:
+        return []
+    scope = get_tenant_scope()
+    resolved_tid = (
+        principal_ctx.tenant_id
+        if principal_ctx is not None
+        else actor.tenant_id
+        if actor is not None
+        else (scope.tenant_id if scope.mode == TenantScopeMode.TENANT else None)
+    )
+    platform_shared_ids = [int(model.id) for model, _prov in rows if model.tenant_id is None]
+    authorized_shared_ids: set[int] | None = None
+    if platform_shared_ids and resolved_tid is not None:
+        if principal_ctx is not None:
+            ctx = principal_ctx
+        elif actor is not None:
+            ctx = principal_context_from_actor(actor)
+        elif actor_id is not None:
+            ctx = await resolve_principal_context(db, tenant_id=resolved_tid, user_id=actor_id)
+        else:
+            ctx = GrantPrincipalContext(tenant_id=resolved_tid, user_id=0)
+        if not ctx.is_platform_admin:
+            grants = await load_effective_grants(db, ctx, ResourceType.MODEL, platform_shared_ids)
+            authorized_shared_ids = {int(g.resource_id) for g in grants}
+    tenant_max_conc: int | None = None
+    if resolved_tid is not None:
+        tenant_max_conc = await get_tenant_max_model_concurrency(db, resolved_tid)
+    by_id: dict[int, ModelTarget] = {}
+    for model, provider in rows:
+        if model.tenant_id is None and authorized_shared_ids is not None and int(model.id) not in authorized_shared_ids:
+            continue
+        target = build_model_target(model, provider)
+        if tenant_max_conc is not None:
+            target = replace(target, tenant_max_concurrency=tenant_max_conc)
+        by_id[int(model.id)] = target
     return [by_id[mid] for mid in ordered_ids if mid in by_id]
 
 
@@ -437,8 +490,17 @@ def _parse_error_response(response: httpx.Response) -> ProviderStatusError:
     return err
 
 
-def _target_slot(target: ModelTarget, *, redis_enabled: bool, sync_redis: bool = True, lease_ttl_seconds: float | None = None):
+def _target_slot(
+    target: ModelTarget,
+    *,
+    redis_enabled: bool,
+    sync_redis: bool = True,
+    lease_ttl_seconds: float | None = None,
+    tenant_id: int | None = None,
+    tenant_max_concurrency: int | None = None,
+):
     ttl = lease_ttl_seconds if lease_ttl_seconds is not None else float(target.first_token_timeout_seconds + target.stream_idle_timeout_seconds + 60)
+    resolved_tenant_conc = tenant_max_concurrency if tenant_max_concurrency is not None else target.tenant_max_concurrency
     return guarded_target_slot(
         target.model_id,
         target.provider_id,
@@ -447,6 +509,8 @@ def _target_slot(target: ModelTarget, *, redis_enabled: bool, sync_redis: bool =
         lease_ttl_seconds=ttl,
         redis_enabled=redis_enabled,
         sync_redis=sync_redis,
+        tenant_id=tenant_id,
+        tenant_max_concurrency=resolved_tenant_conc,
     )
 
 
@@ -601,7 +665,13 @@ class GatewayStreamedResponse(StreamedResponse):
                 return
             remaining, emitted = self._candidates[idx + 1 :], False
             try:
-                async with _target_slot(target, redis_enabled=self._gateway.redis_enabled, sync_redis=False) as slot:
+                async with _target_slot(
+                    target,
+                    redis_enabled=self._gateway.redis_enabled,
+                    sync_redis=False,
+                    tenant_id=self._gateway.tenant_id,
+                    tenant_max_concurrency=self._gateway.tenant_max_concurrency,
+                ) as slot:
                     try:
                         async for event in self._stream_target_once(target):
                             emitted = True
@@ -659,12 +729,15 @@ class GatewayModel(Model):
         request_context: RequestContext | None = None,
         redis_enabled: bool = False,
         extra_body: Mapping[str, Any] | None = None,
+        tenant_max_concurrency: int | None = None,
     ) -> None:
         self._model_name, self.targets = model_name, tuple(targets)
         self._temperature, self._max_tokens = temperature, max_tokens
         self._thinking_mode = thinking_mode or ModelThinkingMode.AUTO
         self._session_id, self._request_context = session_id, request_context
         self.redis_enabled, self._extra_body = redis_enabled, dict(extra_body or {})
+        self.tenant_id: int | None = request_context.tenant_id if request_context is not None else None
+        self.tenant_max_concurrency: int | None = tenant_max_concurrency
         self.last_served_model_id: int | None = None
         self.last_served_provider_id: int | None = None
         default_settings: ModelSettings = {}
@@ -806,7 +879,13 @@ class GatewayModel(Model):
         for idx, target in enumerate(candidates):
             remaining = candidates[idx + 1 :]
             try:
-                async with _target_slot(target, redis_enabled=self.redis_enabled, sync_redis=False) as slot:
+                async with _target_slot(
+                    target,
+                    redis_enabled=self.redis_enabled,
+                    sync_redis=False,
+                    tenant_id=self.tenant_id,
+                    tenant_max_concurrency=self.tenant_max_concurrency,
+                ) as slot:
                     try:
                         response, ttft_ms = await self._invoke_target_once(target, messages, settings_map, model_request_parameters)
                     except FAILOVER_EXCEPTIONS as exc:
@@ -863,6 +942,7 @@ def build_chat_model(
     session_id: str | None = None,
     request_context: RequestContext | None = None,
     redis_enabled: bool = False,
+    tenant_max_concurrency: int | None = None,
 ) -> Model:
     """构造委托原生 OpenAIChatModel / OpenAIResponsesModel 的 B2B GatewayModel。"""
     if targets:
@@ -880,6 +960,7 @@ def build_chat_model(
         max_tokens=None if max_output_tokens is ... else max_output_tokens,
         thinking_mode=thinking_mode or ModelThinkingMode.AUTO, session_id=session_id,
         request_context=request_context, redis_enabled=redis_enabled,
+        tenant_max_concurrency=tenant_max_concurrency,
     )
 
 
@@ -901,7 +982,12 @@ async def embed_texts(
     embed_settings: OpenAIEmbeddingSettings | None = (
         OpenAIEmbeddingSettings(dimensions=int(resolved_dim)) if resolved_dim is not None else None
     )
-    async with _target_slot(target, redis_enabled=redis_enabled, lease_ttl_seconds=float(target.first_token_timeout_seconds + 60)) as slot:
+    async with _target_slot(
+        target,
+        redis_enabled=redis_enabled,
+        lease_ttl_seconds=float(target.first_token_timeout_seconds + 60),
+        tenant_id=request_context.tenant_id if request_context is not None else None,
+    ) as slot:
         try:
             pool = get_provider_client_pool()
             signer = pool.get_signer(target.provider_id, target.auth_type, target.auth_config, target.encrypted_credentials)
@@ -949,7 +1035,12 @@ async def rerank_documents(
     if not documents:
         return RerankResult([], 0, target.model_id, target.provider_id, 0)
     registry, started = get_resilience_registry(), time.perf_counter()
-    async with _target_slot(target, redis_enabled=redis_enabled, lease_ttl_seconds=float(target.first_token_timeout_seconds + 60)) as slot:
+    async with _target_slot(
+        target,
+        redis_enabled=redis_enabled,
+        lease_ttl_seconds=float(target.first_token_timeout_seconds + 60),
+        tenant_id=request_context.tenant_id if request_context is not None else None,
+    ) as slot:
         try:
             pool = get_provider_client_pool()
             client = pool.get_client(target.transport_profile())

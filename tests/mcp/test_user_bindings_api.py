@@ -541,7 +541,8 @@ async def test_remote_binding_flows_pairing_code_and_oauth_redirect(tmp_path: Pa
         for hdrs in captured_headers:
             assert hdrs["x-y-point-user-id"] == "2"
             assert hdrs["x-y-point-username"] == "alice"
-            assert hdrs["x-y-point-signature"].startswith("v1=")
+            assert hdrs["x-y-point-tenant-id"] == "1"
+            assert hdrs["x-y-point-signature"].startswith("v2=")
             assert "x-y-point-timestamp" in hdrs
             assert "x-y-point-connection-id" in hdrs
 

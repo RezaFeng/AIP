@@ -247,6 +247,11 @@ class AgentOut(BaseModel):
         description="智能体可见范围：private 仅创建者私有，public 平台内公开可用",
         examples=["private"],
     )
+    share_scope: str = Field(
+        default="private",
+        description="共享授权范围（private 仅私有、scoped 指定主体共享、tenant 全租户共享、platform 平台共享）",
+        examples=["private", "scoped", "tenant"],
+    )
     is_system_default: bool = Field(default=False, description="是否为用户个人专属默认主控智能体", examples=[False])
     builtin_capabilities: list[BuiltinCapability] = Field(default_factory=list, description="启用的平台内置能力列表", examples=[["code_execution"]])
     delegation_card: DelegationCardOut = Field(
@@ -283,6 +288,11 @@ class DefaultAgentSummaryOut(BaseModel):
         default=Visibility.PRIVATE,
         description="智能体可见范围：private 仅创建者私有，public 平台内公开可用",
         examples=["private", "public"],
+    )
+    share_scope: str = Field(
+        default="private",
+        description="共享授权范围（private 仅私有、scoped 指定主体共享、tenant 全租户共享、platform 平台共享）",
+        examples=["private", "scoped", "tenant"],
     )
     can_edit: bool = Field(default=False, description="当前用户是否具有编辑权限（个人默认主控仅本人可编辑）", examples=[True])
     version: int = Field(default=1, description="配置乐观锁版本号", examples=[1])

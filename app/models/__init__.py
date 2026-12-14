@@ -4,8 +4,8 @@ from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession
 from app.models.automation import Automation, AutomationDispatch
-from app.models.governance import Role, RoleBinding
-from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
+from app.models.governance import ApprovalTicket, ResourceGrant, Role, RoleBinding
+from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, McpUserCredential, RunMcpTool
 from app.models.project import Project, ProjectFile
 from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ProviderConnection
 from app.models.run import (
@@ -36,6 +36,7 @@ __all__ = [
     "AgentRunMessage",
     "AgentSession",
     "AgentSkill",
+    "ApprovalTicket",
     "Artifact",
     "AuditEvent",
     "AuthAttempt",
@@ -49,8 +50,8 @@ __all__ = [
     "CollabSpaceMember",
     "DistributedLease",
     "McpConnection",
-    "McpConnectionShare",
     "McpConnectionTool",
+    "McpUserCredential",
     "MemberOrgAffiliation",
     "ModelCatalog",
     "ModelDefaultSlotBinding",
@@ -58,6 +59,7 @@ __all__ = [
     "Project",
     "ProjectFile",
     "ProviderConnection",
+    "ResourceGrant",
     "Role",
     "RoleBinding",
     "RunInterrupt",

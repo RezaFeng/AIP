@@ -8,9 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
 from app.core.http import require_if_match, set_etag
-from app.core.security import get_current_user
+from app.core.security import RequestActorContext, get_current_actor
 from app.db.session import get_db_session
-from app.models.auth import Admin
 from app.schemas.agent import (
     AgentBindingsHealthOut,
     AgentBindingsUpgradeIn,
@@ -39,10 +38,10 @@ router = APIRouter(prefix="/agents", tags=["agents"])
 async def create_agent_route(
     body: AgentCreateIn,
     response: Response,
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> AgentOut:
-    raw = await create_agent_config(db, actor.id, body)
+    raw = await create_agent_config(db, actor.user_id, body, actor=actor)
     out = AgentOut.model_validate(raw)
     set_etag(response, out.version)
     return out
@@ -57,12 +56,12 @@ async def list_agents_route(
     scope: Literal["mine", "public", "usable"] = Query(default="mine", description="可见范围筛选：mine 本人创建，public 平台公开，usable 本人或公开可用"),
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> AgentPageOut:
     return await list_owned_agents(
         db,
-        actor.id,
+        actor.user_id,
         page,
         page_size,
         q=q,
@@ -70,6 +69,7 @@ async def list_agents_route(
         enabled=enabled,
         delegatable=delegatable,
         scope=scope,
+        actor=actor,
     )
 
 
@@ -77,10 +77,10 @@ async def list_agents_route(
 async def get_agent_route(
     agent_id: int,
     response: Response,
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> AgentOut:
-    agent = await get_owned_agent(db, agent_id, actor.id)
+    agent = await get_owned_agent(db, agent_id, actor.user_id)
     out = AgentOut.model_validate(await serialize_agent(db, agent))
     set_etag(response, out.version)
     return out
@@ -92,15 +92,16 @@ async def update_agent_route(
     body: AgentUpdateIn,
     response: Response,
     expected_version: int = Depends(require_if_match),
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> AgentOut:
     raw = await update_agent_config(
         db,
         agent_id,
-        actor.id,
+        actor.user_id,
         body,
         expected_version=expected_version,
+        actor=actor,
     )
     out = AgentOut.model_validate(raw)
     set_etag(response, out.version)
@@ -111,13 +112,13 @@ async def update_agent_route(
 async def delete_agent_route(
     agent_id: int,
     expected_version: int = Depends(require_if_match),
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
     await delete_agent_config(
         db,
         agent_id,
-        actor.id,
+        actor.user_id,
         expected_version=expected_version,
     )
     await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
@@ -127,13 +128,14 @@ async def delete_agent_route(
 @router.get("/{agent_id}/bindings/health", response_model=AgentBindingsHealthOut, summary="检查智能体绑定的技能版本健康度")
 async def get_bindings_health_route(
     agent_id: int,
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> AgentBindingsHealthOut:
     raw = await inspect_agent_bindings_health(
         db,
         agent_id,
-        actor.id,
+        actor.user_id,
+        actor=actor,
     )
     return AgentBindingsHealthOut.model_validate(raw)
 
@@ -144,15 +146,16 @@ async def upgrade_bindings_route(
     body: AgentBindingsUpgradeIn,
     response: Response,
     expected_version: int = Depends(require_if_match),
-    actor: Admin = Depends(get_current_user),
+    actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> AgentBindingsUpgradeOut:
     raw = await upgrade_agent_bindings(
         db,
         agent_id,
-        actor.id,
+        actor.user_id,
         body,
         expected_version=expected_version,
+        actor=actor,
     )
     out = AgentBindingsUpgradeOut.model_validate(raw)
     set_etag(response, out.agent.version)

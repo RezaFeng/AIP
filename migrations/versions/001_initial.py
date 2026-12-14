@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""初始化全部业务表结构（PostgreSQL / SQLite 统一基线迁移，44 张业务表 + PG RLS 策略）。
+"""初始化全部业务表结构（PostgreSQL / SQLite 统一基线迁移，46 张业务表 + PG RLS 策略）。
 
 Revision ID: 001
 Revises:
-Create Date: 2026-12-14 09:25:00
+Create Date: 2026-12-14 10:15:00
 """
 
 from collections.abc import Sequence
@@ -28,6 +28,7 @@ _PG_STRICT_RLS_TABLES: tuple[str, ...] = (
     "yp_agent_run_message",
     "yp_agent_session",
     "yp_agent_skill",
+    "yp_approval_ticket",
     "yp_artifact",
     "yp_automation",
     "yp_automation_dispatch",
@@ -37,8 +38,8 @@ _PG_STRICT_RLS_TABLES: tuple[str, ...] = (
     "yp_collab_space_agent",
     "yp_collab_space_member",
     "yp_mcp_connection",
-    "yp_mcp_connection_share",
     "yp_mcp_connection_tool",
+    "yp_mcp_user_credential",
     "yp_member_org_affiliation",
     "yp_org_unit",
     "yp_project",
@@ -58,6 +59,7 @@ _PG_DUAL_RLS_TABLES: tuple[str, ...] = (
     "yp_audit_event",
     "yp_model_catalog",
     "yp_provider_connection",
+    "yp_resource_grant",
     "yp_role",
 )
 
@@ -108,9 +110,6 @@ def upgrade() -> None:
         sa.Column("model_timeout_seconds", sa.Integer(), nullable=True, comment="单次模型生成超时秒数，空值不设置平台倒计时"),
         sa.Column("tool_timeout_seconds", sa.Integer(), nullable=False, comment="单次工具执行超时秒数"),
         sa.Column("enabled", sa.Boolean(), nullable=False, comment="是否启用"),
-        sa.Column(
-            "visibility", sa.String(length=16), server_default="private", nullable=False, comment="智能体可见范围：private 仅创建者私有，public 平台内公开可用"
-        ),
         sa.Column("is_system_default", sa.Boolean(), server_default=sa.text("0"), nullable=False, comment="是否为平台默认主控智能体（全局唯一、不可删除停用）"),
         sa.Column("builtin_capabilities", sa.JSON(), nullable=False, comment="Agent 启用的平台内置能力列表"),
         sa.Column("delegation_card", sa.JSON(), server_default=sa.text("'{}'"), nullable=False, comment="多智能体协作委派契约（A2A DelegationCard）"),
@@ -403,6 +402,44 @@ def upgrade() -> None:
     )
     op.create_index(op.f("ix_yp_agent_skill_agent_id"), "yp_agent_skill", ["agent_id"], unique=False)
     op.create_index(op.f("ix_yp_agent_skill_tenant_id"), "yp_agent_skill", ["tenant_id"], unique=False)
+    op.create_table(
+        "yp_approval_ticket",
+        sa.Column("id", sa.String(length=36), nullable=False, comment="审批工单主键 UUID"),
+        sa.Column("tenant_id", sa.Integer(), server_default="1", nullable=False, comment="所属租户 ID"),
+        sa.Column(
+            "ticket_kind", sa.String(length=32), nullable=False, comment="审批工单类型：skill_publish / mcp_publish / mcp_access_request / agent_publish"
+        ),
+        sa.Column("requester_user_id", sa.Integer(), nullable=False, comment="申请人用户 ID"),
+        sa.Column("requester_org_id", sa.Integer(), nullable=False, comment="申请人发起审批时的主归属组织 ID"),
+        sa.Column("target_org_id", sa.Integer(), nullable=True, comment="目标接收方组织 ID"),
+        sa.Column("resource_type", sa.String(length=20), nullable=False, comment="目标资产类型：mcp_connection / skill / agent / model"),
+        sa.Column("resource_id", sa.Integer(), nullable=False, comment="目标资产主键 ID"),
+        sa.Column("resource_version", sa.Integer(), nullable=True, comment="目标资产锁定版本号（如 Skill 审批版本锚定）"),
+        sa.Column("requested_grant_payload", sa.JSON(), nullable=False, comment="申请落地的授权目标与策略载荷"),
+        sa.Column("reason", sa.String(length=1024), server_default="", nullable=False, comment="申请说明或业务理由"),
+        sa.Column(
+            "state",
+            sa.String(length=20),
+            server_default="pending",
+            nullable=False,
+            comment="工单状态：pending 待审，approved 已通过，rejected 已驳回，cancelled 已撤回",
+        ),
+        sa.Column("approval_chain", sa.JSON(), nullable=False, comment="组织冒泡多级审批链及节点决策记录"),
+        sa.Column("current_step_index", sa.Integer(), server_default="0", nullable=False, comment="当前待审节点在审批链中的索引位置"),
+        sa.Column("current_approver_org_id", sa.Integer(), nullable=True, comment="当前待审节点对应的审批组织 ID"),
+        sa.Column("external_oa_ref", sa.String(length=128), nullable=True, comment="外部 OA 系统关联单号"),
+        sa.Column("decided_at", ShanghaiDateTime(timezone=True), nullable=True, comment="终审完结时间"),
+        sa.Column("version", sa.Integer(), server_default="1", nullable=False, comment="并发乐观锁版本号"),
+        sa.Column("create_time", ShanghaiDateTime(timezone=True), nullable=False, comment="创建时间"),
+        sa.Column("update_time", ShanghaiDateTime(timezone=True), nullable=False, comment="更新时间"),
+        sa.Column("is_deleted", sa.BigInteger(), nullable=True, comment="逻辑删除标识"),
+        sa.Column("status", sa.BigInteger(), nullable=True, comment="状态(通用字段)"),
+        sa.PrimaryKeyConstraint("id"),
+        comment="企业治理资产审批工单表",
+    )
+    op.create_index("ix_yp_approval_ticket_pending_org", "yp_approval_ticket", ["tenant_id", "state", "current_approver_org_id", "is_deleted"], unique=False)
+    op.create_index(op.f("ix_yp_approval_ticket_requester_user_id"), "yp_approval_ticket", ["requester_user_id"], unique=False)
+    op.create_index(op.f("ix_yp_approval_ticket_tenant_id"), "yp_approval_ticket", ["tenant_id"], unique=False)
     op.create_table(
         "yp_artifact",
         sa.Column("id", sa.String(length=36), nullable=False, comment="文件 ID"),
@@ -816,13 +853,6 @@ def upgrade() -> None:
         sa.Column("enabled", sa.Boolean(), nullable=False, comment="是否启用该连接"),
         sa.Column("share_credentials", sa.Boolean(), nullable=False, comment="是否允许共享使用者复用连接凭据"),
         sa.Column("approval_mode", sa.String(length=16), nullable=False, comment="连接默认工具审批策略"),
-        sa.Column(
-            "visibility",
-            sa.String(length=16),
-            server_default="private",
-            nullable=False,
-            comment="连接可见范围：private 仅创建者与获共享用户可用，public 平台内全员可用",
-        ),
         sa.Column("create_time", ShanghaiDateTime(timezone=True), nullable=False, comment="创建时间"),
         sa.Column("update_time", ShanghaiDateTime(timezone=True), nullable=False, comment="更新时间"),
         sa.Column("is_deleted", sa.BigInteger(), nullable=True, comment="逻辑删除标识"),
@@ -832,7 +862,6 @@ def upgrade() -> None:
     )
     op.create_index(op.f("ix_yp_mcp_connection_owner_id"), "yp_mcp_connection", ["owner_id"], unique=False)
     op.create_index(op.f("ix_yp_mcp_connection_tenant_id"), "yp_mcp_connection", ["tenant_id"], unique=False)
-    op.create_index(op.f("ix_yp_mcp_connection_visibility"), "yp_mcp_connection", ["visibility"], unique=False)
     op.create_index(
         "uq_yp_mcp_connection_tenant_owner_name",
         "yp_mcp_connection",
@@ -841,29 +870,6 @@ def upgrade() -> None:
         sqlite_where=sa.text("is_deleted = 0"),
         postgresql_where=sa.text("is_deleted = 0"),
     )
-    op.create_table(
-        "yp_mcp_connection_share",
-        sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
-        sa.Column("tenant_id", sa.Integer(), server_default="1", nullable=False, comment="所属租户 ID"),
-        sa.Column("connection_id", sa.Integer(), nullable=False, comment="被共享的 MCP 连接 ID"),
-        sa.Column("user_id", sa.Integer(), nullable=False, comment="获授权用户 ID"),
-        sa.Column("version", sa.Integer(), nullable=False, comment="共享授权乐观锁版本号"),
-        sa.Column("selection_mode", sa.String(length=16), nullable=False, comment="共享工具选择模式"),
-        sa.Column("allowed_tool_names", sa.JSON(), nullable=False, comment="白名单模式下允许调用的工具名列表"),
-        sa.Column("allow_credentials", sa.Boolean(), nullable=False, comment="是否授权该用户使用连接凭据"),
-        sa.Column("is_shared", sa.Boolean(), server_default=sa.text("1"), nullable=False, comment="是否为连接所有者显式授予的私有共享记录"),
-        sa.Column("encrypted_user_credentials", sa.Text(), nullable=True, comment="用户级个人凭据密文（user_secret 绑定模式下由调用用户本人写入）"),
-        sa.Column("create_time", ShanghaiDateTime(timezone=True), nullable=False, comment="创建时间"),
-        sa.Column("update_time", ShanghaiDateTime(timezone=True), nullable=False, comment="更新时间"),
-        sa.Column("is_deleted", sa.BigInteger(), nullable=True, comment="逻辑删除标识"),
-        sa.Column("status", sa.BigInteger(), nullable=True, comment="状态(通用字段)"),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("connection_id", "user_id", name="uq_yp_mcp_connection_share_user"),
-        comment="指定用户的 MCP 连接与工具白名单共享授权",
-    )
-    op.create_index(op.f("ix_yp_mcp_connection_share_connection_id"), "yp_mcp_connection_share", ["connection_id"], unique=False)
-    op.create_index(op.f("ix_yp_mcp_connection_share_tenant_id"), "yp_mcp_connection_share", ["tenant_id"], unique=False)
-    op.create_index(op.f("ix_yp_mcp_connection_share_user_id"), "yp_mcp_connection_share", ["user_id"], unique=False)
     op.create_table(
         "yp_mcp_connection_tool",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
@@ -889,6 +895,32 @@ def upgrade() -> None:
     op.create_index(op.f("ix_yp_mcp_connection_tool_connection_id"), "yp_mcp_connection_tool", ["connection_id"], unique=False)
     op.create_index(op.f("ix_yp_mcp_connection_tool_input_schema_hash"), "yp_mcp_connection_tool", ["input_schema_hash"], unique=False)
     op.create_index(op.f("ix_yp_mcp_connection_tool_tenant_id"), "yp_mcp_connection_tool", ["tenant_id"], unique=False)
+    op.create_table(
+        "yp_mcp_user_credential",
+        sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
+        sa.Column("tenant_id", sa.Integer(), server_default="1", nullable=False, comment="所属租户 ID"),
+        sa.Column("connection_id", sa.Integer(), nullable=False, comment="所属 MCP 连接 ID"),
+        sa.Column("user_id", sa.Integer(), nullable=False, comment="凭据所属用户 ID"),
+        sa.Column("encrypted_user_credentials", sa.Text(), nullable=True, comment="用户级个人凭据密文（user_secret 绑定模式下由调用用户本人写入）"),
+        sa.Column("version", sa.Integer(), server_default="1", nullable=False, comment="个人凭据并发乐观锁版本号"),
+        sa.Column("create_time", ShanghaiDateTime(timezone=True), nullable=False, comment="创建时间"),
+        sa.Column("update_time", ShanghaiDateTime(timezone=True), nullable=False, comment="更新时间"),
+        sa.Column("is_deleted", sa.BigInteger(), nullable=True, comment="逻辑删除标识"),
+        sa.Column("status", sa.BigInteger(), nullable=True, comment="状态(通用字段)"),
+        sa.PrimaryKeyConstraint("id"),
+        comment="MCP 连接用户级个人凭据表",
+    )
+    op.create_index(op.f("ix_yp_mcp_user_credential_connection_id"), "yp_mcp_user_credential", ["connection_id"], unique=False)
+    op.create_index(op.f("ix_yp_mcp_user_credential_tenant_id"), "yp_mcp_user_credential", ["tenant_id"], unique=False)
+    op.create_index(op.f("ix_yp_mcp_user_credential_user_id"), "yp_mcp_user_credential", ["user_id"], unique=False)
+    op.create_index(
+        "uq_yp_mcp_user_credential_tenant_conn_user",
+        "yp_mcp_user_credential",
+        ["tenant_id", "connection_id", "user_id"],
+        unique=True,
+        sqlite_where=sa.text("is_deleted = 0"),
+        postgresql_where=sa.text("is_deleted = 0"),
+    )
     op.create_table(
         "yp_member_org_affiliation",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
@@ -1113,6 +1145,57 @@ def upgrade() -> None:
         postgresql_where=sa.text("tenant_id IS NOT NULL AND is_deleted = 0"),
     )
     op.create_table(
+        "yp_resource_grant",
+        sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
+        sa.Column("tenant_id", sa.Integer(), nullable=True, comment="资源所属租户 ID；空值表示平台统发公共资产"),
+        sa.Column("resource_type", sa.String(length=20), nullable=False, comment="被授权资产类型：mcp_connection / skill / agent / model"),
+        sa.Column("resource_id", sa.Integer(), nullable=False, comment="被授权资产主键 ID"),
+        sa.Column(
+            "grantee_type",
+            sa.String(length=20),
+            nullable=False,
+            comment="授权接收方主体类型：platform_all / tenant / org_subtree / org_unit / role / collab_space / user",
+        ),
+        sa.Column("grantee_id", sa.String(length=36), nullable=False, comment="授权接收方主体标识"),
+        sa.Column("access_level", sa.String(length=16), server_default="use", nullable=False, comment="授权访问级别：use 使用，manage 管理"),
+        sa.Column("policy_payload", sa.JSON(), nullable=False, comment="资产细粒度授权策略载荷（JSON）"),
+        sa.Column("granted_by_user_id", sa.Integer(), nullable=False, comment="授权操作人用户 ID"),
+        sa.Column("source_ticket_id", sa.String(length=36), nullable=True, comment="来源审批工单 UUID（直授时为空）"),
+        sa.Column("expires_at", ShanghaiDateTime(timezone=True), nullable=True, comment="授权过期时间（为空表示永不过期）"),
+        sa.Column("version", sa.Integer(), server_default="1", nullable=False, comment="并发乐观锁版本号"),
+        sa.Column("create_time", ShanghaiDateTime(timezone=True), nullable=False, comment="创建时间"),
+        sa.Column("update_time", ShanghaiDateTime(timezone=True), nullable=False, comment="更新时间"),
+        sa.Column("is_deleted", sa.BigInteger(), nullable=True, comment="逻辑删除标识"),
+        sa.Column("status", sa.BigInteger(), nullable=True, comment="状态(通用字段)"),
+        sa.PrimaryKeyConstraint("id"),
+        comment="统一资产授权记录表",
+    )
+    op.create_index(
+        "ix_yp_resource_grant_principal_lookup",
+        "yp_resource_grant",
+        ["resource_type", "grantee_type", "grantee_id", "is_deleted", "expires_at", "resource_id"],
+        unique=False,
+    )
+    op.create_index("ix_yp_resource_grant_resource", "yp_resource_grant", ["resource_type", "resource_id", "is_deleted"], unique=False)
+    op.create_index(op.f("ix_yp_resource_grant_source_ticket_id"), "yp_resource_grant", ["source_ticket_id"], unique=False)
+    op.create_index(op.f("ix_yp_resource_grant_tenant_id"), "yp_resource_grant", ["tenant_id"], unique=False)
+    op.create_index(
+        "uq_yp_resource_grant_platform_active",
+        "yp_resource_grant",
+        ["resource_type", "resource_id", "grantee_type", "grantee_id"],
+        unique=True,
+        sqlite_where=sa.text("tenant_id IS NULL AND is_deleted = 0"),
+        postgresql_where=sa.text("tenant_id IS NULL AND is_deleted = 0"),
+    )
+    op.create_index(
+        "uq_yp_resource_grant_tenant_active",
+        "yp_resource_grant",
+        ["tenant_id", "resource_type", "resource_id", "grantee_type", "grantee_id"],
+        unique=True,
+        sqlite_where=sa.text("tenant_id IS NOT NULL AND is_deleted = 0"),
+        postgresql_where=sa.text("tenant_id IS NOT NULL AND is_deleted = 0"),
+    )
+    op.create_table(
         "yp_role",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
         sa.Column("tenant_id", sa.Integer(), nullable=True, comment="所属租户 ID；为空表示平台内置全局角色"),
@@ -1326,7 +1409,6 @@ def upgrade() -> None:
         sa.Column("name", sa.String(length=64), nullable=False, comment="Skill 唯一名称"),
         sa.Column("description", sa.String(length=1024), nullable=False, comment="Skill 简介"),
         sa.Column("category", sa.String(length=64), nullable=True, comment="分组名称"),
-        sa.Column("visibility", sa.String(length=16), nullable=False, comment="私有或公开"),
         sa.Column("enabled", sa.Boolean(), nullable=False, comment="是否启用"),
         sa.Column("current_version", sa.Integer(), nullable=False, comment="当前生效版本号"),
         sa.Column("version", sa.Integer(), server_default="1", nullable=False, comment="并发乐观锁版本号"),
@@ -1587,6 +1669,23 @@ def downgrade() -> None:
     op.drop_index(op.f("ix_yp_role_tenant_id"), table_name="yp_role")
     op.drop_table("yp_role")
     op.drop_index(
+        "uq_yp_resource_grant_tenant_active",
+        table_name="yp_resource_grant",
+        sqlite_where=sa.text("tenant_id IS NOT NULL AND is_deleted = 0"),
+        postgresql_where=sa.text("tenant_id IS NOT NULL AND is_deleted = 0"),
+    )
+    op.drop_index(
+        "uq_yp_resource_grant_platform_active",
+        table_name="yp_resource_grant",
+        sqlite_where=sa.text("tenant_id IS NULL AND is_deleted = 0"),
+        postgresql_where=sa.text("tenant_id IS NULL AND is_deleted = 0"),
+    )
+    op.drop_index(op.f("ix_yp_resource_grant_tenant_id"), table_name="yp_resource_grant")
+    op.drop_index(op.f("ix_yp_resource_grant_source_ticket_id"), table_name="yp_resource_grant")
+    op.drop_index("ix_yp_resource_grant_resource", table_name="yp_resource_grant")
+    op.drop_index("ix_yp_resource_grant_principal_lookup", table_name="yp_resource_grant")
+    op.drop_table("yp_resource_grant")
+    op.drop_index(
         "uq_yp_provider_connection_tenant_name_key",
         table_name="yp_provider_connection",
         sqlite_where=sa.text("tenant_id IS NOT NULL AND is_deleted = 0"),
@@ -1646,21 +1745,26 @@ def downgrade() -> None:
     op.drop_index(op.f("ix_yp_member_org_affiliation_tenant_id"), table_name="yp_member_org_affiliation")
     op.drop_index(op.f("ix_yp_member_org_affiliation_org_unit_id"), table_name="yp_member_org_affiliation")
     op.drop_table("yp_member_org_affiliation")
+    op.drop_index(
+        "uq_yp_mcp_user_credential_tenant_conn_user",
+        table_name="yp_mcp_user_credential",
+        sqlite_where=sa.text("is_deleted = 0"),
+        postgresql_where=sa.text("is_deleted = 0"),
+    )
+    op.drop_index(op.f("ix_yp_mcp_user_credential_user_id"), table_name="yp_mcp_user_credential")
+    op.drop_index(op.f("ix_yp_mcp_user_credential_tenant_id"), table_name="yp_mcp_user_credential")
+    op.drop_index(op.f("ix_yp_mcp_user_credential_connection_id"), table_name="yp_mcp_user_credential")
+    op.drop_table("yp_mcp_user_credential")
     op.drop_index(op.f("ix_yp_mcp_connection_tool_tenant_id"), table_name="yp_mcp_connection_tool")
     op.drop_index(op.f("ix_yp_mcp_connection_tool_input_schema_hash"), table_name="yp_mcp_connection_tool")
     op.drop_index(op.f("ix_yp_mcp_connection_tool_connection_id"), table_name="yp_mcp_connection_tool")
     op.drop_table("yp_mcp_connection_tool")
-    op.drop_index(op.f("ix_yp_mcp_connection_share_user_id"), table_name="yp_mcp_connection_share")
-    op.drop_index(op.f("ix_yp_mcp_connection_share_tenant_id"), table_name="yp_mcp_connection_share")
-    op.drop_index(op.f("ix_yp_mcp_connection_share_connection_id"), table_name="yp_mcp_connection_share")
-    op.drop_table("yp_mcp_connection_share")
     op.drop_index(
         "uq_yp_mcp_connection_tenant_owner_name",
         table_name="yp_mcp_connection",
         sqlite_where=sa.text("is_deleted = 0"),
         postgresql_where=sa.text("is_deleted = 0"),
     )
-    op.drop_index(op.f("ix_yp_mcp_connection_visibility"), table_name="yp_mcp_connection")
     op.drop_index(op.f("ix_yp_mcp_connection_tenant_id"), table_name="yp_mcp_connection")
     op.drop_index(op.f("ix_yp_mcp_connection_owner_id"), table_name="yp_mcp_connection")
     op.drop_table("yp_mcp_connection")
@@ -1736,6 +1840,10 @@ def downgrade() -> None:
     op.drop_index(op.f("ix_yp_artifact_owner_id"), table_name="yp_artifact")
     op.drop_index("ix_yp_artifact_owner_filename", table_name="yp_artifact")
     op.drop_table("yp_artifact")
+    op.drop_index(op.f("ix_yp_approval_ticket_tenant_id"), table_name="yp_approval_ticket")
+    op.drop_index(op.f("ix_yp_approval_ticket_requester_user_id"), table_name="yp_approval_ticket")
+    op.drop_index("ix_yp_approval_ticket_pending_org", table_name="yp_approval_ticket")
+    op.drop_table("yp_approval_ticket")
     op.drop_index(op.f("ix_yp_agent_skill_tenant_id"), table_name="yp_agent_skill")
     op.drop_index(op.f("ix_yp_agent_skill_agent_id"), table_name="yp_agent_skill")
     op.drop_table("yp_agent_skill")

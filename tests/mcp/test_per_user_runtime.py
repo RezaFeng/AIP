@@ -19,13 +19,14 @@ import uvicorn
 
 from app.core.credentials import encrypt_credentials
 from app.core.custom_exception import CustomException
-from app.core.enums.common import Visibility
+from app.core.enums.governance import GranteeType, ResourceType
 from app.core.enums.mcp import McpAuthType, McpSelectionMode, McpTransport, McpUserBindingMode
 from app.core.enums.run import RunCallFailure
 from app.core.enums.tool import ToolApprovalMode, ToolEffect
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
-from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool
+from app.models.governance import ResourceGrant
+from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, McpUserCredential
 from app.services.mcp.bindings import (
     has_non_public_shared_run_mcp_connection,
     mcp_model_tool_name,
@@ -106,7 +107,6 @@ async def test_public_pairing_code_identity_propagation_runtime(tmp_path: Path) 
                     owner_id=1,
                     name="CorpDesk",
                     version=1,
-                    visibility=Visibility.PUBLIC.value,
                     config={
                         "transport": McpTransport.STREAMABLE_HTTP.value,
                         "url": url,
@@ -136,6 +136,16 @@ async def test_public_pairing_code_identity_propagation_runtime(tmp_path: Path) 
                 )
                 agent = AgentConfig(id=301, owner_id=2, name="工单助手", is_deleted=0, status=1)
                 db.add_all([conn, tool, agent])
+                db.add(
+                    ResourceGrant(
+                        tenant_id=1,
+                        resource_type=ResourceType.MCP_CONNECTION.value,
+                        resource_id=101,
+                        grantee_type=GranteeType.TENANT.value,
+                        grantee_id="1",
+                        granted_by_user_id=1,
+                    )
+                )
                 await db.flush()
 
                 # Employee 2 无需 McpConnectionShare 即可校验绑定
@@ -190,9 +200,15 @@ async def test_public_pairing_code_identity_propagation_runtime(tmp_path: Path) 
             assert hdrs["x-y-point-user-id"] == "2"
             assert hdrs["x-y-point-username"] == urllib.parse.quote("sessions-2", safe="-_.~")
             assert hdrs["x-y-point-connection-id"] == "101"
+            assert hdrs["x-y-point-tenant-id"] == "1"
             ts = hdrs["x-y-point-timestamp"]
-            canonical = f"v1:{ts}:101:2:{hdrs['x-y-point-username']}"
-            expected_sig = "v1=" + hmac.new(conn_secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+            canonical = (
+                f"v2:{ts}:101:2:{hdrs['x-y-point-username']}:1:"
+                f"{hdrs.get('x-y-point-tenant-slug', '')}:"
+                f"{hdrs.get('x-y-point-employee-no', '')}:"
+                f"{hdrs.get('x-y-point-org-code', '')}"
+            )
+            expected_sig = "v2=" + hmac.new(conn_secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
             assert hdrs["x-y-point-signature"] == expected_sig
 
 
@@ -215,7 +231,6 @@ async def test_public_user_secret_runtime_binding_injection_and_redaction(tmp_pa
                     owner_id=1,
                     name="GitLab",
                     version=1,
-                    visibility=Visibility.PUBLIC.value,
                     config={
                         "transport": McpTransport.STREAMABLE_HTTP.value,
                         "url": url,
@@ -236,7 +251,6 @@ async def test_public_user_secret_runtime_binding_injection_and_redaction(tmp_pa
                     owner_id=1,
                     name="PrivateOnly",
                     version=1,
-                    visibility=Visibility.PRIVATE.value,
                     config={
                         "transport": McpTransport.STREAMABLE_HTTP.value,
                         "url": url,
@@ -264,17 +278,23 @@ async def test_public_user_secret_runtime_binding_injection_and_redaction(tmp_pa
                 )
                 agent = AgentConfig(id=302, owner_id=2, name="GitLab助手", is_deleted=0, status=1)
                 db.add_all([conn, private_conn, tool, agent])
+                db.add(
+                    ResourceGrant(
+                        tenant_id=1,
+                        resource_type=ResourceType.MCP_CONNECTION.value,
+                        resource_id=102,
+                        grantee_type=GranteeType.TENANT.value,
+                        grantee_id="1",
+                        granted_by_user_id=1,
+                    )
+                )
                 await db.flush()
 
-                # 私有连接上仅存在 is_shared=False 的个人凭据记录时，不能当作共享授权
+                # 私有连接上仅存在个人凭据记录（无 ResourceGrant）时，不能当作共享授权
                 db.add(
-                    McpConnectionShare(
+                    McpUserCredential(
                         connection_id=103,
                         user_id=2,
-                        is_shared=False,
-                        selection_mode=McpSelectionMode.ALL.value,
-                        allowed_tool_names=[],
-                        allow_credentials=False,
                         encrypted_user_credentials=encrypt_credentials("dummy", {}),
                         is_deleted=0,
                         status=1,
@@ -331,16 +351,12 @@ async def test_public_user_secret_runtime_binding_injection_and_redaction(tmp_pa
                 assert payload["retryable"] is True
                 assert not any(method == "tools/call" for method, _ in captured)
 
-            # 2) 为 Employee 2 写入个人凭据（is_shared=False）后，调用成功并携带个人 Bearer Token
+            # 2) 为 Employee 2 写入个人凭据（McpUserCredential）后，调用成功并携带个人 Bearer Token
             async with sessions.begin() as db:
                 db.add(
-                    McpConnectionShare(
+                    McpUserCredential(
                         connection_id=102,
                         user_id=2,
-                        is_shared=False,
-                        selection_mode=McpSelectionMode.ALL.value,
-                        allowed_tool_names=[],
-                        allow_credentials=False,
                         encrypted_user_credentials=encrypt_credentials(user2_token, {}),
                         is_deleted=0,
                         status=1,
@@ -376,7 +392,6 @@ async def test_session_grants_and_space_privacy_for_public_per_user_connections(
                 owner_id=1,
                 name="PerUserWrites",
                 version=2,
-                visibility=Visibility.PUBLIC.value,
                 config={
                     "transport": McpTransport.STREAMABLE_HTTP.value,
                     "url": "https://mcp.example.invalid/mcp",
@@ -397,7 +412,6 @@ async def test_session_grants_and_space_privacy_for_public_per_user_connections(
                 owner_id=1,
                 name="PublicStaticDocs",
                 version=1,
-                visibility=Visibility.PUBLIC.value,
                 config={
                     "transport": McpTransport.STREAMABLE_HTTP.value,
                     "url": "https://mcp.example.invalid/static",
@@ -422,6 +436,26 @@ async def test_session_grants_and_space_privacy_for_public_per_user_connections(
                 enabled=True,
                 is_deleted=0,
                 status=1,
+            )
+            db.add_all(
+                [
+                    ResourceGrant(
+                        tenant_id=1,
+                        resource_type=ResourceType.MCP_CONNECTION.value,
+                        resource_id=104,
+                        grantee_type=GranteeType.TENANT.value,
+                        grantee_id="1",
+                        granted_by_user_id=1,
+                    ),
+                    ResourceGrant(
+                        tenant_id=1,
+                        resource_type=ResourceType.MCP_CONNECTION.value,
+                        resource_id=105,
+                        grantee_type=GranteeType.TENANT.value,
+                        grantee_id="1",
+                        granted_by_user_id=1,
+                    ),
+                ]
             )
             read_tool = McpConnectionTool(
                 id=205,

@@ -91,7 +91,7 @@ async def test_cross_tenant_read_update_delete_blocked_across_all_domains(tmp_pa
                 agent_t1_id = agent_t1.id
 
                 db.add(AgentSession(id=sess_id, owner_id=2, agent_id=agent_t1_id, thread_id=str(uuid4()), title="T1 机密会话"))
-                skill_t1 = Skill(owner_id=2, name="t1-secret-skill", description="t1 skill", visibility="private")
+                skill_t1 = Skill(owner_id=2, name="t1-secret-skill", description="t1 skill")
                 db.add(skill_t1)
                 mcp_t1 = McpConnection(owner_id=2, name="t1-mcp", config={"url": "http://127.0.0.1:9999/mcp", "transport": "streamable_http"})
                 db.add(mcp_t1)
