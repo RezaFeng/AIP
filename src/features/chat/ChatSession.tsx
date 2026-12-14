@@ -536,7 +536,7 @@ function ChatConversation({
   const actions = useMemo<ChatActions>(
     () => ({
       sessionId: effectiveSessionId ?? '',
-      agentName: defaultAgent?.name || '南枢助手',
+      agentName: defaultAgent?.name || '元贝助手',
       decide,
       previewFile: tabs.openPreview,
       downloadFile: (file: FileRef) =>

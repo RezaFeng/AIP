@@ -59,7 +59,7 @@ function MobileHeader() {
     <header className="flex h-14 shrink-0 items-center gap-2 border-b border-sidebar-border bg-sidebar px-3 md:hidden">
       <SidebarTrigger aria-label="打开菜单" />
       <BrandMark size={24} />
-      <span className="text-base font-bold text-foreground">南枢</span>
+      <span className="text-base font-bold text-foreground">元贝</span>
     </header>
   );
 }

@@ -36,7 +36,7 @@ export function SegmentedControl<T extends string>({
         if (next[0]) onChange(next[0] as T);
       }}
       spacing={1}
-      className={cn('rounded-md bg-muted p-0.5', block && 'w-full', className)}
+      className={cn('rounded-lg bg-muted p-0.5', block && 'w-full', className)}
     >
       {options.map((option) => (
         <ToggleGroupItem
@@ -44,7 +44,7 @@ export function SegmentedControl<T extends string>({
           value={option.value}
           disabled={option.disabled}
           className={cn(
-            'cursor-pointer rounded-sm border-0 bg-transparent font-normal text-muted-foreground shadow-none hover:bg-transparent hover:text-foreground data-pressed:bg-background data-pressed:font-medium data-pressed:text-foreground data-pressed:shadow-xs',
+            'cursor-pointer rounded-md border-0 bg-transparent font-normal text-muted-foreground shadow-none hover:bg-transparent hover:text-foreground data-pressed:bg-card data-pressed:font-medium data-pressed:text-foreground data-pressed:shadow-xs',
             block && 'flex-1',
             size === 'sm' ? 'h-7 px-2.5 text-xs' : 'h-8 px-3 text-sm',
           )}

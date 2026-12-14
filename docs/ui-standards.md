@@ -1,6 +1,6 @@
 # 前端 UI 与代码规范
 
-本规范沉淀了南枢平台的前端组件选型、字体排版、冷蓝白语义色、4px 间距阶梯、Animate UI v2 动效、局域网 HTTP 兼容及 assistant-ui 对话实践。所有页面与组件均须优先复用现有设计资产，避免重复造轮子与临时补丁样式。
+本规范沉淀了元贝平台的前端组件选型、字体排版、冷蓝白语义色、4px 间距阶梯、圆角阶梯、共享头像与权限规范、Animate UI v2 动效、局域网 HTTP 兼容及 assistant-ui 对话实践。所有页面与组件均须优先复用现有设计资产，严禁单页私建样式体系。
 
 ---
 
@@ -35,20 +35,21 @@
 
 ### 2.2 平台通用业务组件（`src/components/*`）
 
-| 场景                   | 组件 / 文件 (`@/components/...`)                                           | 职责与说明                                                          |
-| ---------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| 页面外框、页头、筛选行 | `PageShell`、`PageHeader`、`PageFilters` (`PageShell.tsx`)                 | 管理页统一外壳：页头标题+操作区 → 标签 → 筛选行 → 内容              |
-| 键值对信息展示块       | `InfoPanel` (`InfoPanel.tsx`)                                              | 详情页与抽屉中的结构化只读信息展示                                  |
-| 确认弹窗 / 输入弹窗    | `ConfirmDialogHost`、`confirmDialog`、`promptDialog` (`ConfirmDialog.tsx`) | 危险操作确认与单字段输入弹窗（已在 `App.tsx` 挂载全局 Host）        |
-| 响应式数据表           | `ResponsiveTable` (`ResponsiveTable.tsx`)                                  | 基于 `@tanstack/react-table`，自动兼顾桌面表格与窄屏卡片布局        |
-| 搜索框                 | `SearchInput` (`SearchInput.tsx`)                                          | 带搜索图标与一键清空的防抖/受控搜索框                               |
-| 分段控制器             | `SegmentedControl` (`SegmentedControl.tsx`)                                | 状态/视图快速切换，替代自绘 pill tab                                |
-| 分页条                 | `PaginationBar` (`PaginationBar.tsx`)                                      | 配合 `usePagination` 使用，单页且无摘要时自动隐藏                   |
-| 空状态                 | `EmptyState` (`EmptyState.tsx`)                                            | 列表空数据、无搜索结果或未选中状态的统一样式                        |
-| 分组多选器             | `MultiSelect` (`MultiSelect.tsx`)                                          | 支持分组、标签展示与清空的多选下拉                                  |
-| 复制按钮               | `CopyActionButton` (`CopyActionButton.tsx`)                                | 内置 `useCopyState` 3s 成功勾选态与 HTTP 安全复制                   |
-| 平台标志 / 加载动画    | `BrandMark`、`LoadingDots`                                                 | 品牌标识与尊重 `useShouldReduceMotion()` 的加载三点动效             |
-| 文件类型图标与色彩映射 | `FileTypeIcon`、`fileType` (`fileType.tsx`)                                | 唯一允许维护扩展名→颜色映射表的位置，禁止在其他业务文件散落文件配色 |
+| 场景                   | 组件 / 文件 (`@/components/...`)                                           | 职责与说明                                                                               |
+| ---------------------- | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| 页面外框、页头、筛选行 | `PageShell`、`PageHeader`、`PageFilters` (`PageShell.tsx`)                 | 管理页统一外壳：页头标题+操作区 → 标签 → 筛选行 → 内容                                   |
+| 键值对信息展示块       | `InfoPanel` (`InfoPanel.tsx`)                                              | 详情页与抽屉中的结构化只读信息展示                                                       |
+| 确认弹窗 / 输入弹窗    | `ConfirmDialogHost`、`confirmDialog`、`promptDialog` (`ConfirmDialog.tsx`) | 危险操作确认与单字段输入弹窗（已在 `App.tsx` 挂载全局 Host）                             |
+| 响应式数据表           | `ResponsiveTable` (`ResponsiveTable.tsx`)                                  | 基于 `@tanstack/react-table`，自动兼顾桌面表格与窄屏卡片布局                             |
+| 搜索框                 | `SearchInput` (`SearchInput.tsx`)                                          | 带搜索图标与一键清空的防抖/受控搜索框                                                    |
+| 分段控制器             | `SegmentedControl` (`SegmentedControl.tsx`)                                | 状态/视图快速切换，替代自绘 pill tab                                                     |
+| 分页条                 | `PaginationBar` (`PaginationBar.tsx`)                                      | 配合 `usePagination` 使用，单页且无摘要时自动隐藏                                        |
+| 空状态                 | `EmptyState` (`EmptyState.tsx`)                                            | 列表空数据、无搜索结果或未选中状态的统一样式                                             |
+| 分组多选器             | `MultiSelect` (`MultiSelect.tsx`)                                          | 支持分组、标签展示与清空的多选下拉                                                       |
+| 复制按钮               | `CopyActionButton` (`CopyActionButton.tsx`)                                | 内置 `useCopyState` 3s 成功勾选态与 HTTP 安全复制                                        |
+| 平台标志 / 加载动画    | `BrandMark`、`LoadingDots`                                                 | 品牌标识与尊重 `useShouldReduceMotion()` 的加载三点动效                                  |
+| 成员与协作群头像       | `MemberAvatar`、`GroupAvatar` (`EntityAvatar.tsx`)                         | 全站唯一头像原语（语义色板 + 2×2 合成群头像）；AI 右上角角标仅在 AI 群聊人机混排场景开启 |
+| 文件类型图标与色彩映射 | `FileTypeIcon`、`fileType` (`fileType.tsx`)                                | 唯一允许维护扩展名→颜色映射表的位置，禁止在其他业务文件散落文件配色                      |
 
 ### 2.3 对话与 assistant-ui 规范（`src/components/assistant-ui/elements/*` 与 `src/features/chat/*`）
 
@@ -125,8 +126,9 @@
    - `16px`（`gap-4` / `p-4`）：区块之间、卡片内边距、栅格间距。
    - `24px`（`gap-6` / `p-6`）：大分区之间、弹窗/抽屉内边距。
    - `32px`（`p-8`）：整页外边距。
-2. **圆角阶梯**：基础 `--radius: 0.375rem`（`6px`），统一使用 Tailwind 标准圆角类 `rounded-sm`（4px）、`rounded-md`（6px）、`rounded-lg`（8px）、`rounded-xl`（12px）、`rounded-2xl`（16px）、`rounded-full` 或 `--composer-radius`，**禁止编写 `rounded-[14px]` 等像素任意圆角**。
-3. **管理页标准结构**：复用 `PageShell` → `PageHeader` → `Tabs`（按需）→ `PageFilters`（`SearchInput` + `Select` + `SegmentedControl`）→ 内容（`ResponsiveTable` / 卡片网格 / `EmptyState`）→ `PaginationBar`。
+2. **圆角阶梯**：基础 `--radius: 0.375rem`（`6px`），统一使用 Tailwind 标准圆角类：微徽标/思考标签 `rounded-sm`（4px）、菜单项/分段激活项 `rounded-md`（6px）、按钮/输入框/搜索框/分段器外框/文件卡片 `rounded-lg`（8px）、内容卡片/表格外框/大头像 `rounded-xl`（12px）、对话主输入框 `rounded-2xl`（`16px` / `--composer-radius`）、状态胶囊 `rounded-full`；**禁止编写 `rounded-[14px]` 等像素任意圆角**。
+3. **权限与术语统一**：协作群执行权限三档统一为 `只读`（`read_only`）、`手动授权`（`controlled_write`）、`自动授权`（后端未开放，界面置灰并标注“暂未开放”）；“凭据委托”统一改称“权限来源”。
+4. **管理页标准结构**：复用 `PageShell` → `PageHeader` → `Tabs`（按需）→ `PageFilters`（`SearchInput` + `Select` + `SegmentedControl`）→ 内容（`ResponsiveTable` / 卡片网格 / `EmptyState`）→ `PaginationBar`。
 
 ---
 

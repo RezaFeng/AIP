@@ -1,4 +1,4 @@
-import { BookOpen, Boxes, PanelsTopLeft, Users, Workflow } from 'lucide-react';
+import { BookOpen, Boxes, Clock3, PanelsTopLeft, Users } from 'lucide-react';
 import type { ComponentType } from 'react';
 import { Blocks } from '@/components/animate-ui/icons/blocks';
 import { MessageSquare } from '@/components/animate-ui/icons/message-square';
@@ -14,7 +14,7 @@ export interface NavItem {
 export const appNav: NavItem[] = [
   { path: '/workbench', label: '工作台', icon: PanelsTopLeft },
   { path: '/chat', label: '对话', icon: MessageSquare, hasConversations: true },
-  { path: '/automation', label: '自动任务', icon: Workflow },
+  { path: '/automation', label: '自动任务', icon: Clock3 },
   { path: '/extensions', label: '拓展·技能', icon: Blocks },
   { path: '/knowledge', label: '知识空间', icon: BookOpen },
 ];

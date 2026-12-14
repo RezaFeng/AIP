@@ -21,13 +21,13 @@ interface SpaceSnapshot {
 }
 
 const POLL_INTERVAL_MS = 8_000;
-const BASE_TITLE = '南枢';
+const BASE_TITLE = '元贝';
 const PROMPTED_SESSION_KEY = 'nashu.desktopNotifyPrompted';
 
 /**
  * 全局协作群消息监听（挂在 AppLayout，覆盖全站任意页面与后台标签页）：
  * - 复用 spaceKeys.list(false) 低频后台轮询，发现任意群新增未读消息或待审批时触发全局提醒与系统桌面弹窗；
- * - 同步更新浏览器标签页标题未读计数 `(N) 南枢`。
+ * - 同步更新浏览器标签页标题未读计数 `(N) 元贝`。
  */
 export function useGlobalSpaceNotifications() {
   const { data: currentUser } = useCurrentUser();
@@ -74,7 +74,7 @@ export function useGlobalSpaceNotifications() {
             if (nextStatus === 'granted') {
               useUiStore.getState().setDesktopNotificationsEnabled(true);
               showDesktopNotification({
-                title: '南枢桌面消息提醒已开启',
+                title: '元贝桌面消息提醒已开启',
                 body: '离开页面或切换其他软件时也会收到系统弹窗提醒',
                 tag: 'desktop-notify-welcome',
               });

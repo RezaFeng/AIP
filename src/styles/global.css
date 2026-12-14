@@ -7,7 +7,7 @@
 @source "../../node_modules/@streamdown/math/dist/*.js";
 
 /*
- * 南枢冷蓝白设计变量（服务 Tailwind CSS v4、shadcn/ui、Animate UI 与 assistant-ui）。
+ * 元贝冷蓝白设计变量（服务 Tailwind CSS v4、shadcn/ui、Animate UI 与 assistant-ui）。
  * 除 shadcn/ui 标准语义变量外，平台扩展视觉变量以 nw-* 命名；
  * nav-active-bg、type-accent 与侧栏选中色一致。
  */
@@ -55,12 +55,31 @@
   --nw-scrollbar-hover: #b8c4d4;
   --nw-primary-subtle: #eaf1ff;
   --nw-primary-border: #b9cdf7;
+  --nw-border-subtle: #eef2f7;
+  --nw-border-strong: #dce4ef;
+  --nw-login-bg: #f5f8ff;
+  --composer-radius: 16px;
   --nw-bubble-peer-bg: #eef2f7;
   --nw-bubble-peer-border: #dce4f0;
   --nw-text-tertiary: #65758c;
   --nw-composer-shadow: 0 4px 18px rgb(25 42 66 / 0.05);
   --nw-composer-focus-shadow: 0 0 0 3px rgb(34 100 229 / 0.08), 0 6px 22px rgb(25 42 66 / 0.07);
   --nw-floating-shadow: 0 6px 24px rgb(25 42 66 / 0.12), 0 0 0 1px rgb(25 42 66 / 0.06);
+  --nw-drawer-shadow: -8px 0 32px rgb(15 23 42 / 0.1);
+  --nw-card-hover-shadow: 0 4px 16px rgb(25 42 66 / 0.06);
+
+  --nw-avatar-blue-bg: #dbeafe;
+  --nw-avatar-blue-fg: #1d4ed8;
+  --nw-avatar-teal-bg: #ccfbf1;
+  --nw-avatar-teal-fg: #0f766e;
+  --nw-avatar-indigo-bg: #e0e7ff;
+  --nw-avatar-indigo-fg: #4338ca;
+  --nw-avatar-violet-bg: #ede9fe;
+  --nw-avatar-violet-fg: #6d28d9;
+  --nw-avatar-emerald-bg: #dcfce7;
+  --nw-avatar-emerald-fg: #15803d;
+  --nw-avatar-amber-bg: #fef3c7;
+  --nw-avatar-amber-fg: #b45309;
 
   --nw-success: #0f8a5f;
   --nw-success-bg: #eefaf4;

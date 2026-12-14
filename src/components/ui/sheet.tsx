@@ -84,7 +84,7 @@ function SheetContent({
         // 默认聚焦抽屉容器本身，避免跳过禁用输入框后把焦点落到首个 FieldHint「?」图标上误弹 Tooltip
         initialFocus={initialFocus ?? popupRef}
         className={cn(
-          'fixed z-40 flex flex-col gap-4 bg-popover bg-clip-padding text-sm text-popover-foreground shadow-lg outline-none',
+          'fixed z-40 flex flex-col gap-4 bg-popover bg-clip-padding text-sm text-popover-foreground shadow-[var(--nw-drawer-shadow)] outline-none',
           side === 'right' && 'inset-y-0 right-0 h-full w-3/4 border-l sm:max-w-sm',
           side === 'left' && 'inset-y-0 left-0 h-full w-3/4 border-r sm:max-w-sm',
           side === 'top' && 'inset-x-0 top-0 h-auto border-b',
@@ -112,7 +112,7 @@ function SheetHeader({ className, ...props }: React.ComponentProps<'div'>) {
   return (
     <div
       data-slot="sheet-header"
-      className={cn('flex flex-col gap-0.5 p-4', className)}
+      className={cn('flex flex-col gap-1 border-b border-border px-6 py-4', className)}
       {...props}
     />
   );
@@ -122,7 +122,7 @@ function SheetFooter({ className, ...props }: React.ComponentProps<'div'>) {
   return (
     <div
       data-slot="sheet-footer"
-      className={cn('mt-auto flex flex-col gap-2 p-4', className)}
+      className={cn('mt-auto flex flex-col gap-2 border-t border-border px-6 py-4', className)}
       {...props}
     />
   );

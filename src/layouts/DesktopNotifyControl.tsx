@@ -62,7 +62,7 @@ export function useDesktopNotifyControl() {
     if (grantedStatus === 'granted') {
       setEnabled(true);
       showDesktopNotification({
-        title: '南枢桌面消息提醒已开启',
+        title: '元贝桌面消息提醒已开启',
         body: '收到协作群新消息或待审批时将弹出系统提醒',
         tag: 'desktop-notify-welcome',
       });

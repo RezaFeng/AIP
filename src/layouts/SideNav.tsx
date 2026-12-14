@@ -56,7 +56,7 @@ export function SideNav({ items, collapsed, onToggle, switchTo }: Props) {
           <div className="flex size-8 shrink-0 items-center justify-center">
             <BrandMark size={26} />
           </div>
-          <span className="truncate text-base font-bold text-foreground">南枢</span>
+          <span className="truncate text-base font-bold text-foreground">元贝</span>
         </div>
       </SidebarHeader>
 
