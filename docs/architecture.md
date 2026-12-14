@@ -10,8 +10,8 @@ Y-Point 是纯后端 API + 独立 Worker 仓库，外部前端工作台（如独
 
 | 业务环节 | 当前能力 |
 | --- | --- |
-| 身份与模型网关 | 浏览器同源 HttpOnly Cookie 会话与程序化 Bearer 令牌分离；`GatewayModel` 直接委托原生 `OpenAIChatModel` / `OpenAIResponsesModel` / `OpenAIEmbeddingModel`（并支持 Rerank），由 `DistributedConcurrencyLimiter`、半开熔断与备选模型链保障高可用；`probe.py` 提供轻量连通性探活，`ModelCatalog` 直接配置 `capabilities`。 |
-| Agent 与多轮会话 | 严格创建者隔离的 Agent CRUD、平台默认主控助手、技能绑定健康检查与升级（`/bindings/health`、`/bindings/upgrade`）；单库 ACID `RunStepSnapshot`（`yp_run_step_snapshot`）支撑多轮续聊、会话内模型切换与步骤级分叉（`GET /api/v2/runs/{run_id}/steps` + `POST /api/v2/runs/{run_id}/steps/{step_id}/fork`）。 |
+| 身份与模型网关 | 浏览器同源 HttpOnly Cookie 会话与程序化 Bearer 令牌分离；`GatewayModel` 直接委托原生 `OpenAIChatModel` / `OpenAIResponsesModel` / `OpenAIEmbeddingModel`（并支持 Rerank），由 `DistributedConcurrencyLimiter`、半开熔断与备选模型链保障高可用；`gateway.py` 经 `effective_capabilities()` 诚实降级结构化输出模式（`native`/`tool`/`prompted`），`dialects.py` 提供分模型族安全思考控制（`ModelThinkingMode`：`auto`/`enabled`/`disabled`/`low`/`medium`/`high`，含 `o1`/`o3`/`o4` 禁用钳制为 `low` 与保守 `chat_template_kwargs` 推断）；`probe.py` 提供轻量连通性探活，`ModelCatalog` 直接配置 `capabilities`。 |
+| Agent 与多轮会话 | 严格创建者隔离的 Agent CRUD、每用户独立个人默认主控助手（Leader Agent）、单轮可选 `thinking_mode` 覆盖（默认 `auto`）、技能绑定健康检查与升级（`/bindings/health`、`/bindings/upgrade`）；单库 ACID `RunStepSnapshot`（`yp_run_step_snapshot`）支撑多轮续聊、会话内模型切换与步骤级分叉（`GET /api/v2/runs/{run_id}/steps` + `POST /api/v2/runs/{run_id}/steps/{step_id}/fork`）。 |
 | 原生 Harness 内核 | 基于 `Agent.iter()` 驱动执行循环；集成原生 `TieredCompaction`（`DeduplicateFileReads` + `SummarizingCompaction`）、`ClampOversizedMessages`、`DetectLoops`（防死循环）、`Planning`（任务清单）、`AskUser`（人工提问）、`ToolOutputLimits`（16k 溢出落盘/截断）与 `ToolSearch`（`search_tools` CJK 检索）。 |
 | 多 Worker 子代理委派 | 一等公民子代理协作（`delegate_to_agent`、`await_subagents`、`send_message_to_subagent`、`cancel_subagent`），支持专职 Agent 与继承父级技能/工具/MCP/代码沙箱的临时子代理、`background=True` 后台执行、多轮追问与父终态级联取消；超过 16,000 字符的交付自动无损存为 `READY` 正式产物。 |
 | 沙箱工作区与 Skill | 原生 `pydantic_ai.workspaces`（`SandboxWorkspaceBackend`、`AuthorityWorkspace`、`ReadOnlyWorkspace`）适配本地 `bwrap` 与独立 OpenSandbox 双模驱动；挂载 `FileSystem`、`Shell`、`execute_python` 与原生 `pydantic_ai_harness.Skills`（`/skills/<slug>/` 只读渐进披露）；运行结束前自动将 `/workspace/output/` 下的成果发布为正式交付物。 |
@@ -19,7 +19,7 @@ Y-Point 是纯后端 API + 独立 Worker 仓库，外部前端工作台（如独
 | 文件与多模态产物 | 纯 S3 私有对象存储（Compose 默认配套 Apache 2.0 协议 RustFS，亦可直连企业 Ceph RGW / OBS / OSS），零本地持久化磁盘依赖；支持 `Range`/`ETag` 流式下载与文本分段切片读取；图片经原生 `BinaryContent` 注入模型上下文，TXT/PDF/DOCX/XLSX/PPTX 提取文本供模型阅读。 |
 | 自动化调度 | 集群 Leader 定时扫表与 Webhook 回调触发（`once`/`cron`/`interval`/`webhook`），具备无头审批策略、连续失败熔断与站内运行收件箱。 |
 | 单人项目工作区 | 个人长期上下文容器（[单人项目工作区](projects.md)）：冻结注入 `<project_instructions>`、最多 25 个共享参考文件跨会话只读 `/input` 挂载与保留期锁定、默认首选 Agent/Model 继承、审批受控自演进工具（`update_project_instructions` / `pin_project_file`）及会话/自动化归档删除级联。 |
-| 多人多 Agent 协作空间 | 100% 共享协作空间（[ADR-0004](adr/0004-collab-space-multi-agent-architecture.md)）：内置零凭据 `群助手`（`agent_id=None` + `SpaceTaskToolSource`）、多话题 `AgentSession(space_id=...)` 并发路由、Qianwen 风格环境感知路由（`auto_respond_mode`）、共享 `_RedisStreamHub` 统一 SSE、委托凭据专职 Agent、O(1) 空间摘要与 `around_seq` 分页、`is_latest` 群文件版本链及全状态播报与群聊自管理空间自动任务。 |
+| 多人多 Agent 协作空间 | 100% 共享协作空间（[多人多 Agent 协作空间](spaces.md) · [ADR-0004](adr/0004-collab-space-multi-agent-architecture.md)）：内置零凭据 `群助手`（`agent_id=None`，统一经 `SpaceTaskToolSource` 公开看板编排并强制 RBAC 与 `AMBIENT` 门控）、两阶段无锁发消息、多话题 `AgentSession(space_id=...)` 并发路由、派生共享黑板（`SpaceBlackboardSnapshot`）驱动的单响应者智能感知路由（`smart_assist`/`mention_only`、`router_thinking_mode`）、共享 `_RedisStreamHub` 统一 SSE、SSOT 委托凭据专职 Agent、O(1) 空间摘要与 `around_seq` 分页、`is_latest` 群文件版本链及全状态播报与群聊自管理空间自动任务。 |
 | 原生 OTLP 遥测 | 通过 `app/core/telemetry.py` 启用 Pydantic AI 原生 OpenTelemetry 上报（`OTEL_EXPORTER_OTLP_ENDPOINT`），跨 Worker 共享 W3C TraceContext，可选搭配离线 Arize Phoenix（`--profile observability`）在本地 `:6006` 追踪分析。 |
 
 ### 核心业务闭环（V2 原生 SSE + AG-UI 1.0）
@@ -50,7 +50,7 @@ Y-Point 是纯后端 API + 独立 Worker 仓库，外部前端工作台（如独
 | `app/services/artifacts/`（`blob.py`、`codecs.py`、`derived.py`、`access.py`、`store.py`、`context.py`） | 6 文件私有产物与多模态上下文域：`blob.py` 实现纯 S3（`boto3`）池化对象存储、`/tmp` 上传暂存、命名空间隔离与 `ensure_s3_bucket` 幂等建桶；`codecs.py` 与 `derived.py` 负责媒体校验、文档文本提取与 L1/L2（S3 CAS）派生缓存；`access.py`、`store.py`、`context.py` 负责配额、下载/切片、交付物发布与原生 `BinaryContent` 上下文注入。 |
 | `app/services/automations/`（`spec.py`、`service.py`、`dispatcher.py`、`tool_source.py`） | 4 文件自动化域：`spec.py` 为零 DB 触发规范与 Webhook 验签叶子；`service.py` 管理规则、Standing Grants 与站内收件箱；`dispatcher.py` 承担集群 Leader 定时派发与 Webhook 受理；`tool_source.py` 仅向交互式主运行暴露受审批保护的自动化管理工具。 |
 | `app/services/projects/`（`service.py`、`files.py`、`tool_source.py`、`hooks.py`） | 4 文件单人项目工作区域：`service.py` 管理项目 CRUD、乐观锁、置顶活跃排序、零 N+1 聚合与归档/删除注册表；`files.py` 管理共享参考文件绑定、直传、25 文件上限与保留期联动；`tool_source.py` 仅向项目内交互式主运行开放受审批保护的自演进工具；`hooks.py` 单向注册跨域运行时扩展钩子。 |
-| `app/services/spaces/`（`service.py`、`timeline.py`、`router.py`、`tool_source.py`、`streaming.py`、`files.py`、`automations.py`、`hooks.py`） | 8 文件多人多智能体协作空间域：`service.py` 管理空间、O(1) 聚合、成员治理、委托入驻 Agent 与话题会话；`timeline.py` 负责群消息流、结构化 `@` 派发、`around_seq` 分页与排队改单；`router.py` 负责多话题路由与环境感知自动介入；`tool_source.py` 为内置 `群助手` 提供群任务治理工具；`streaming.py` 复用 `_RedisStreamHub` 提供事务后空间 SSE；`files.py` 管理 `is_latest` 群文件版本链；`automations.py` 承载空间自动任务与对话管理桥接；`hooks.py` 单向注册跨域运行时扩展钩子。 |
+| `app/services/spaces/`（`service.py`、`timeline.py`、`router.py`、`tool_source.py`、`streaming.py`、`files.py`、`automations.py`、`hooks.py`） | 8 文件多人多智能体协作空间域：`service.py` 管理空间、O(1) 聚合、成员治理、SSOT 可运行专职 Agent 校验与话题会话；`timeline.py` 负责两阶段无锁群消息流、结构化 `@` 派发、`mention_only` 引用边界、post-LLM TOCTOU 感知派发、`around_seq` 分页与排队改单；`router.py` 负责派生共享黑板、只读话题决策与先归因后决策单响应者环境感知路由；`tool_source.py` 为内置 `群助手` 提供带 RBAC 与 `AMBIENT` 门控的公开群任务编排工具；`streaming.py` 复用 `_RedisStreamHub` 提供事务后空间 SSE；`files.py` 管理 `is_latest` 群文件版本链；`automations.py` 承载空间自动任务与对话管理桥接；`hooks.py` 单向注册跨域运行时扩展钩子（含 `COMPLETED` 检查点水位线与 `AMBIENT` 低打扰上下文）。 |
 | `app/worker.py`、`app/ops.py`、`app/services/worker/`（`queue.py`、`lease.py`、`executor.py`、`maintenance.py`、`monitor.py`、`runtime.py`） | 独立 Worker 执行进程、容器运维入口（仅保留 `create-admin`）与 6 文件后台内核：`FOR UPDATE SKIP LOCKED` 公平认领、批量租约续期、集群选主运维循环、心跳监控与两阶段优雅排空。 |
 | `app/models/`、`app/db/`、`migrations/versions/001_initial.py` | 12 个单层扁平领域 ORM 模型（共 38 张业务表）、PostgreSQL/SQLite 异步连接与单一 squashed 基线迁移。 |
 
@@ -58,7 +58,7 @@ Y-Point 是纯后端 API + 独立 Worker 仓库，外部前端工作台（如独
 
 | 对象 | 关系与用途 |
 | --- | --- |
-| Agent 与会话 | Agent 归创建者所有（支持配置系统默认助手），新会话继承 Agent 默认模型并可独立在非活跃期切换模型；同一会话复用单一 `thread_id` 检查点磁带，切换供应商前经 `sanitize_messages_for_model` 清洗私有块。 |
+| Agent 与会话 | Agent 归创建者所有（每位用户独立拥有个人默认主控助手 Leader Agent），新会话继承 Agent 默认模型并可独立在非活跃期切换模型；同一会话复用单一 `thread_id` 检查点磁带，切换供应商前经 `sanitize_messages_for_model` 清洗私有块。 |
 | Run 与步骤快照 | 同一线程同时最多一个非终态 Run（`active_thread_id` 唯一约束）；每步推进将 Pydantic AI `ModelMessage` 历史与状态写入 `yp_run_step_snapshot`，与 `AgentRun`、`RunInterrupt`、`AgentSession.committed_checkpoint_id` 同事务提交；终态可按任意已闭合步骤快照分叉出独立新会话。 |
 | 主运行与子运行 | 主运行通过 `delegate_to_agent` 派生带 `parent_run_id` 的子 Run，共享只读 `/input`、按 `workspace_mode`（`shared`/`readonly`/`isolated`）管控工作区，独立维护子代理 `thread_id` 支持多轮追问；父终态自动级联取消未结束子运行。 |
 | 附件与交付产物 | 上传文件写入 `yp_artifact` 与私有存储，经 `yp_agent_message_attachment` 挂接用户消息并按 `included_in_context` 进入上下文；运行期间写入 `/workspace/output/` 的文件及超过 16k 的子代理长交付自动发布为 `READY` 正式产物，挂接助手消息并通过授权下载接口获取。 |

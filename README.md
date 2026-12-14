@@ -15,7 +15,8 @@ Y-Point 聚焦企业内网与私有云场景下的 Agent 编排、多轮对话�
 | 能力 | 说明 |
 | --- | --- |
 | 原生多模型网关 | 基于 `GatewayModel` 委托 Pydantic AI 原生 `OpenAIChatModel` / `OpenAIResponsesModel` 与 `OpenAIEmbeddingModel`（并支持 Rerank），内置 `DistributedConcurrencyLimiter` 跨实例限流、半开熔断与备选模型故障转移；提供轻量连通性探活与模型目录直接能力配置。 |
-| Agent 与多轮会话 | 严格创建者隔离的 Agent 配置与系统默认助手；基于 `Agent.iter()` 与单库 ACID `RunStepSnapshot`（`yp_run_step_snapshot`）实现多轮持久化、会话内模型切换、步骤级分叉（`/steps/{step_id}/fork`）与原生上下文分级压缩（`TieredCompaction` + `ClampOversizedMessages` + `DetectLoops`）。 |
+| Agent 与多轮会话 | 严格创建者隔离的 Agent 配置与每用户独立默认主控助手（Leader Agent）；基于 `Agent.iter()` 与单库 ACID `RunStepSnapshot`（`yp_run_step_snapshot`）实现多轮持久化、会话内模型切换、步骤级分叉（`/steps/{step_id}/fork`）与原生上下文分级压缩（`TieredCompaction` + `ClampOversizedMessages` + `DetectLoops`）。 |
+| 项目工作区与多人协作空间 | 个人长期上下文项目工作区（[单人项目工作区](docs/projects.md)）与 100% 共享多人多 Agent 协作空间（[多人多 Agent 协作空间](docs/spaces.md)）：支持内置零凭据 `群助手`、多话题并发会话、派生共享黑板、单响应者智能感知路由、版本化群文件与群自动任务。 |
 | 多 Worker 子代理委派 | 一等公民子代理协作（专职 Agent 与继承父能力的临时子代理），支持同步/后台异步派发（`background=True`）、多轮追问复用线程与级联取消；超过 16,000 字符的子代理交付自动无损持久化为正式产物。 |
 | 沙箱工作区与技能包 | 基于原生 `pydantic_ai.workspaces`（`AuthorityWorkspace` / `ReadOnlyWorkspace`）与 `pydantic_ai_harness`（`FileSystem`、`Shell`、`Skills`、`AskUser`、`Planning`、`ToolOutputLimits`），支持本地 `bwrap` 与独立 OpenSandbox 双模驱动；`/workspace/output/` 下的最终成果自动发布为可下载交付物。 |
 | MCP 与审批治理 | 基于原生 `pydantic_ai.mcp.MCPToolset` 接入远端 Streamable HTTP MCP 服务；写操作审批与人工提问统一落库 `RunInterrupt`，支持会话级/自动化常驻放行与撤销。 |
@@ -106,7 +107,7 @@ flowchart LR
 | 安装、开发与部署 | [部署手册](docs/deployment-guide.md) · [本地开发](docs/local-development.md) · [配置与运行限额](docs/configuration.md) |
 | 架构与核心业务 | [架构与核心业务](docs/architecture.md) |
 | 认证、模型与对话 | [认证、授权与模型配置](docs/authentication-and-models.md) · [Run、会话与实时恢复](docs/runs-and-sessions.md) |
-| 沙箱、技能、产物与自动化 | [独立沙箱与工具架构规范](docs/sandbox-architecture-spec-261209.md) · [Skill 不可变包与原生加载](docs/skills.md) · [文件存储与附件](docs/artifacts.md) · [Agent 自动化](docs/automations.md) |
+| 沙箱、技能、产物、工作区与自动化 | [独立沙箱与工具架构规范](docs/sandbox-architecture-spec-261209.md) · [Skill 不可变包与原生加载](docs/skills.md) · [文件存储与附件](docs/artifacts.md) · [单人项目工作区](docs/projects.md) · [多人多 Agent 协作空间](docs/spaces.md) · [Agent 自动化](docs/automations.md) |
 | 测试与贡献 | [数据库迁移与测试](docs/testing.md) · [贡献指南](CONTRIBUTING.md) |
 
 ## 使用边界

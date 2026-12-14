@@ -6,7 +6,7 @@
 
 ## 1. 数据库迁移（PostgreSQL / SQLite）
 
-SQLAlchemy ORM 模型在 `app/models/` 下按 12 个单层模块（共 36 张业务表）组织，Alembic 保持单一基线迁移 `migrations/versions/001_initial.py`（仅兼容 PostgreSQL 与 SQLite）。步骤快照表 `yp_run_step_snapshot` 位于同一业务库中，无需额外检查点迁移。
+SQLAlchemy ORM 模型在 `app/models/` 下按 12 个单层模块（共 38 张业务表）组织，Alembic 保持单一基线迁移 `migrations/versions/001_initial.py`（仅兼容 PostgreSQL 与 SQLite）。步骤快照表 `yp_run_step_snapshot` 位于同一业务库中，无需额外检查点迁移。
 
 部署或变更模型后的常用迁移校验命令：
 
@@ -57,7 +57,7 @@ uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrati
 
 ## 3. 专题回归入口
 
-`tests/` 与 `app/services/` 14 个业务域基本一一对应，另包含数据库、合约与端到端目录，可直接按目录或单文件执行定向回归（如 `uv run pytest -q -m "not e2e and not slow" tests/skills/`）：
+`tests/` 与 `app/services/` 15 个业务域基本一一对应，另包含数据库、合约与端到端目录，可直接按目录或单文件执行定向回归（如 `uv run pytest -q -m "not e2e and not slow" tests/skills/`）：
 
 | 变更范围 | 主要测试目录 / 文件 |
 | --- | --- |
@@ -73,7 +73,8 @@ uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrati
 | 双模沙箱、WorkspaceBackend 权限分级与 `/workspace/output/` 交付 | `tests/sandbox/` |
 | 会话生命周期、多 Worker 子代理委派与后台异步执行 | `tests/sessions/` |
 | Skill 不可变包与原生 `pydantic_ai_harness.Skills` 加载 | `tests/skills/` |
-| 多人多 Agent 协作空间、双闸门审批、隐私隔离与空间自动任务 | `tests/spaces/` |
+| 单人项目工作区、指令注入、共享参考文件与级联治理 | `tests/projects/` |
+| 多人多 Agent 协作空间、派生黑板单响应者路由、两阶段无锁消息流、RBAC/`AMBIENT` 门控与空间自动任务 | `tests/spaces/` |
 | 工具装配、纯 DB `RunInterrupt` 审批、并发租约与输出溢出限制 | `tests/tools/` |
 | Worker 队列认领、心跳监控与优雅排空 | `tests/worker/` |
 | Agent 自动化触发规范与无头治理 | `tests/test_automations_spec.py`、`tests/test_automations_api.py` |

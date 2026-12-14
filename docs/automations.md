@@ -12,7 +12,7 @@
 - `app/services/automations/spec.py`：零数据库纯规则叶子，提供 `once` / `cron` / `interval` / `webhook` 规范校验、`croniter` 未来时间计算、中文调度描述与 Webhook 验签（含强制时间戳防重放）。
 - `app/services/automations/service.py`：基于统一 `_AutomationScope` 核心的个人与协作空间自动化 CRUD、配额校验、Webhook 密钥轮换与清理、常驻工具授权（**Standing Grant**）与站内运行收件箱查询。
 - `app/services/automations/dispatcher.py`：集群 Leader 扫表派发、手动与 Inbound Webhook 触发、Misfire / Overlap / 连续失败熔断控制，以及 `RunStateListener` / `RunContextProvider` / Agent 删除监听器（含协作空间 `space_run_created` 唤醒与全状态播报）。
-- `app/services/automations/tool_source.py`：`AutomationToolSource` 插件，向个人会话与协作空间（经 `SpaceAutomationToolBridge`）的人类交互式主运行暴露 5 个管理工具（子代理与自动化运行自身禁用防递归），写操作默认走 `RunInterrupt` 审批确认且永不向模型暴露 Webhook 明文密钥。
+- `app/services/automations/tool_source.py`：`AutomationToolSource` 插件，向个人会话与协作空间（经 `SpaceAutomationToolBridge`）的人类交互式主运行暴露 5 个管理工具（子代理与自动化运行自身禁用防递归；协作空间无 `@` 的 `RunTriggerSource.AMBIENT` 主动感知运行仅暴露只读 `list_automations`），写操作默认走 `RunInterrupt` 审批确认且永不向模型暴露 Webhook 明文密钥。
 - `app/api/v2/automations.py` 与 `app/schemas/automation.py`：薄路由（仅 `GET` / `POST`）与强类型契约。
 
 ## 2. 触发器与可靠派发
@@ -29,3 +29,4 @@
   - `deny_unapproved`（不挂起直接拒绝未放行写操作）；
   - `auto_approve`（显式全自动，仍服从部署级 `MCP_FORCE_APPROVAL` 硬红线）。
 - 会话模式支持 `fresh`（默认，每次新建隔离会话）与 `reuse`（复用自动化专属会话）；自动化产出会话默认不出现在普通会话列表（需 `include_automated=true` 或经收件箱 `/api/v2/automations/inbox` 访问），用户人工追问后自动升格为日常会话。
+- **个人与协作空间双作用域治理**：协作空间自动化（`/api/v2/spaces/{space_id}/automations*`）归属空间共享作用域，创建权限由空间 `automation_manage_policy`（`all_members` / `admins_only`）控制，单条修改、启停、试跑、停止在途运行（`/cancel-run`）与删除仅允许**任务发起人、空间群主或空间管理员**操作；禁止绑定个人默认 `Leader Agent`（留空使用内置 `群助手`，或绑定已启用且委托人账号有效的入驻专职 Agent）；全状态生命周期以 `AUTOMATION` 卡片播报至群时间线，且自动化专属会话（`automation_id IS NOT NULL`）禁止被群内人工对话直接续接。

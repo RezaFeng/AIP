@@ -9,7 +9,7 @@
 Y-Point 统一通过 V2 原生接口对外提供对话提交与实时事件流（消费方如外部前端仓库 `nashu-aip`）：
 
 - **提交运行并可选直连流**：`POST /api/v2/sessions/{session_id}/runs`
-  - 默认返回 `201 Created` 与 `RunOut` JSON；
+  - 默认返回 `201 Created` 与 `RunOut` JSON；支持可选单轮 `thinking_mode` 覆盖（缺省继承 Agent 配置，默认 `auto`）；
   - 当请求头携带 `Accept: text/event-stream` 时直接进入 SSE 订阅，并通过响应头 `X-Y-Point-Run-ID` 与 `X-Y-Point-After` 返回运行标识与初始游标。
 - **独立订阅与断线补发**：`GET /api/v2/runs/{run_id}/stream`
   - 使用标准 Bearer 鉴权，支持查询参数 `after` 或标准请求头 `Last-Event-ID`（格式 `{run_id}:{sequence}`）增量重放事件，以及 `include_children=true` 多路聚合子代理事件。
@@ -22,7 +22,8 @@ Y-Point 统一通过 V2 原生接口对外提供对话提交与实时事件流�
 
 ## 2. Run 生命周期与单库 ACID 步骤快照
 
-- **单线程串行执行不变量**：同一会话线程同时只允许存在一个非终态 Run（由 `active_thread_id` 唯一约束保证，并发提交返回 `409`）。Worker 经数据库租约认领并批量续租，异常退出后由集群运维任务基于快照补偿或安全回收。
+- **单线程串行执行不变量与发起源**：同一会话线程同时只允许存在一个非终态 Run（由 `active_thread_id` 唯一约束保证，并发提交返回 `409`）；`AgentRun.trigger_source` 通过 `RunTriggerSource`（`user` / `delegation` / `user_direct` / `ambient`）区分主会话输入、主控委派、子代理直聊与协作空间无 `@` 智能感知主动协助，供工具门控与上下文提示词按发起源差异化收敛。Worker 经数据库租约认领并批量续租，异常退出后由集群运维任务基于快照补偿或安全回收。
+- **行动深度匹配**：[app/services/harness/prompts.py](../app/services/harness/prompts.py) 在系统提示中约束轻量问候、自我介绍与简单问答直接回复，不为纯对话请求无故拉起多步规划或重型沙箱构建。
 - **单库事务检查点**：执行内核通过 Pydantic AI 原生 `Agent.iter()` 逐步推进，将每步 `ModelMessage` 历史与控制状态持久化至同库表 `yp_run_step_snapshot`，并与 `AgentRun`、`RunInterrupt`、`AgentSession.committed_checkpoint_id` 同事务原子提交。
 - **原生上下文压缩与循环守卫**（见 [app/services/harness/loop.py](../app/services/harness/loop.py)）：
   - 集成原生 `ClampOversizedMessages` 与 `TieredCompaction`（`DeduplicateFileReads` + `SummarizingCompaction`），在接近模型窗口时平滑压缩长历史；

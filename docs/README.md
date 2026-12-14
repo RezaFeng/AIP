@@ -23,6 +23,7 @@ Y-Point 是基于 Pydantic AI 2.81.0 与 `pydantic-ai-harness` 0.81.0 的纯后�
 | [Skill 不可变包与原生加载](skills.md) | 单规范 ZIP 不可变版本发布、O(1) 回滚、只读 `/skills/<skill_name>/` 水合与原生 `pydantic_ai_harness.Skills` 渐进披露。 |
 | [文件存储与附件](artifacts.md) | 纯 S3 对象存储（默认 RustFS / 兼容 Ceph RGW、OBS、OSS）、流式下载与切片读取、`BinaryContent` 多模态上下文、办公文档提取与交付物自动发布。 |
 | [单人项目工作区](projects.md) | 个人长期上下文容器、项目规范指令注入、共享参考文件保留期与沙箱挂载、审批受控自演进工具及会话/自动化级联联动。 |
+| [多人多 Agent 协作空间](spaces.md) | 100% 共享群聊空间、内置零凭据群助手与 `SpaceTaskToolSource` 公开编排、两阶段无锁消息流、派生共享黑板、单响应者智能感知路由与群自动任务治理。 |
 | [Agent 自动化](automations.md) | 定时 / 间隔 / 一次性 / Webhook 触发、集群 Leader 派发、无头治理、Standing Grant 与站内收件箱。 |
 
 ## 开发、测试与决策记录
@@ -34,7 +35,7 @@ Y-Point 是基于 Pydantic AI 2.81.0 与 `pydantic-ai-harness` 0.81.0 的纯后�
 | [ADR-0001：自动化数据库调度器](adr/0001-automation-scheduler-architecture.md) | 基于主库与 `WorkerRuntime` 集群选主的自动化调度选型。 |
 | [ADR-0002：自动化无人值守治理](adr/0002-automation-unattended-governance.md) | 无头审批策略、Standing Grant 与防递归边界。 |
 | [ADR-0003：原生 OTLP 遥测与轻量回放演进](adr/0003-observability-and-replay.md) | 历史可观测性自研表方案的演进记录及原生 Pydantic AI OTLP + `runs/queries.py` 替代说明。 |
-| [ADR-0004：多人多 Agent 协作空间架构](adr/0004-collab-space-multi-agent-architecture.md) | 100% 共享协作空间、内置零凭据群助手、多话题 `AgentSession` 并发路由、环境感知路由、O(1) 摘要与群自动任务方案。 |
+| [ADR-0004：多人多 Agent 协作空间架构](adr/0004-collab-space-multi-agent-architecture.md) | 100% 共享协作空间、内置零凭据群助手公开编排、两阶段无锁发消息、派生黑板单响应者路由、`COMPLETED` 水位线与群自动任务决策记录。 |
 
 ## 唯一真相源约定
 
