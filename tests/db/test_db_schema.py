@@ -35,7 +35,13 @@ def _run_alembic(db_path: Path, *args: str) -> None:
 def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> None:
     """验证单一 001_initial.py 在隔离 SQLite 上满足 upgrade head -> check -> downgrade base -> upgrade head -> check 零漂移。"""
     version_files = sorted(p.name for p in (REPO_ROOT / "migrations" / "versions").glob("*.py"))
-    assert version_files == ["001_initial.py"], f"迁移已合并为单一 001_initial.py: {version_files}"
+    assert version_files == [
+        "001_initial.py",
+        "002_add_model_standard_model.py",
+        "003_unify_mcp_and_space_access_tiers.py",
+        "004_space_agent_approval_policy_inherit.py",
+        "005_multi_tenant_org_rbac_and_governance.py",
+    ], f"迁移文件列表不匹配: {version_files}"
 
     db_path = tmp_path / "schema-001-roundtrip.db"
 

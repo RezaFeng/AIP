@@ -297,10 +297,6 @@ class SandboxSessionManager:
                 else:
                     self._scope_locks[scope_key] = (cur_lock, cur_refs - 1)
 
-    def run_skill_revision(self, run_id: str) -> int:
-        """返回当前 Run 的技能激活修订号。"""
-        return self._run_skill_revision.get(run_id, 0)
-
     def notify_run_skill_activated(self, run_id: str) -> None:
         """通知沙箱管理器当前 Run 激活了新的 Skill，下次沙箱操作将按哈希差量水合 /skills。"""
         self._run_skill_revision[run_id] = self._run_skill_revision.get(run_id, 0) + 1
