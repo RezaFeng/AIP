@@ -39,7 +39,7 @@ class CodeSandboxSettings:
     max_input_bytes: int = 50 * 1024 * 1024
     idle_ttl_seconds: int = 1200
     warm_pool_max_idle: int = 1
-    enable_network_deny_policy: bool = True
+    enable_network_deny_policy: bool = False
     storage_dir: str = ".run-private/tool-sandbox"
     resource_grace_seconds: int = 300
     resource_reconcile_seconds: int = 60

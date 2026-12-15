@@ -29,7 +29,7 @@ Y-Point 聚焦企业内网与私有云场景下的 Agent 编排、多轮对话�
 
 ```bash
 cp .env.example .env
-docker compose -f docker/docker-compose.yml up -d
+docker compose --env-file .env -f docker/docker-compose.yml up -d
 ```
 
 > 容器启动预检（`docker/preflight.py`）要求 `.env` 中设置 `ENV=production`（或 `staging`）、`DEBUG=False`，以及至少 32 字符的 `SECRET_KEY`、有效的 Fernet `CREDENTIAL_ENCRYPTION_KEY` 与非默认的 S3 对象存储凭据（禁止在生产保留示例值 `rustfsadmin`），并在首次启动时自动创建配置的 S3 存储桶。密钥生成与生产参数核对见 [部署手册](docs/deployment-guide.md)。
@@ -37,7 +37,7 @@ docker compose -f docker/docker-compose.yml up -d
 服务健康后初始化首位管理员账号（仅首次部署执行）：
 
 ```bash
-docker compose -f docker/docker-compose.yml exec api python -m app.ops create-admin admin
+docker compose --env-file .env -f docker/docker-compose.yml exec api python -m app.ops create-admin admin
 ```
 
 默认 API 监听 `http://127.0.0.1:18080`（健康探针 `/health/live`、`/health/ready`，开启 `DOCS_ENABLE=True` 时可访问 `/docs`）；默认配套启动的 RustFS 对象存储监听 `127.0.0.1:9000`（S3 API）与 `127.0.0.1:9001`（Web 控制台），也可在 `.env` 直接切换为企业外部 Ceph RGW / OBS / OSS 等 S3 兼容存储。
@@ -47,14 +47,14 @@ docker compose -f docker/docker-compose.yml exec api python -m app.ops create-ad
 ```bash
 # 1. 启用独立 OpenSandbox 容器沙箱（先构建唯一代码沙箱镜像）
 docker build -f docker/Dockerfile.code-sandbox -t y-point-code-sandbox:1 .
-docker compose -f docker/docker-compose.yml --profile sandbox up -d
+docker compose --env-file .env -f docker/docker-compose.yml --profile sandbox up -d
 
 # 2. 启用离线 Arize Phoenix OTLP 遥测看板（http://127.0.0.1:6006）
 #    需在 .env 中设置 OTEL_EXPORTER_OTLP_ENDPOINT=http://phoenix:6006/v1/traces
-docker compose -f docker/docker-compose.yml --profile observability up -d
+docker compose --env-file .env -f docker/docker-compose.yml --profile observability up -d
 
 # 3. 本地源码热挂载容器开发（跳过完整业务镜像重复构建）
-docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
+docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
 ```
 
 ### 本地后端开发（配套 RustFS 对象存储）
@@ -62,7 +62,7 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml u
 需要 Python 3.12+ 与 `uv`。所有产物与沙箱休眠快照统一写入 S3 对象存储（无本地磁盘模式）；先通过 Compose 拉起基础依赖（含 RustFS，本地测试仅需 `rustfs` 时也可按需精简），再准备 `.env`、完成迁移并在两个终端分别启动 API 与独立 Worker：
 
 ```bash
-docker compose -f docker/docker-compose.yml up -d db redis rustfs
+docker compose --env-file .env -f docker/docker-compose.yml up -d db redis rustfs
 uv sync --locked --group dev
 uv run alembic upgrade head
 uv run python -m app.ops create-admin admin

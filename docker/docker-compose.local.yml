@@ -1,5 +1,5 @@
 # 本地开发覆盖文件：仅构建 runtime-base 依赖层，并实时只读挂载仓库源码。
-# 用法：docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
+# 用法：docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
 
 x-local-server: &local-server
   build:
