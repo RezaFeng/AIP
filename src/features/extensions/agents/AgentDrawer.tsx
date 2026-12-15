@@ -50,7 +50,14 @@ const buildAgentSchema = (isSystemDefault: boolean) =>
     thinking_mode: z.enum(['auto', 'disabled', 'enabled', 'low', 'medium', 'high']),
     enabled: z.boolean(),
     skill_ids: z.array(z.number()).max(MAX_AGENT_SKILLS, `最多关联 ${MAX_AGENT_SKILLS} 个技能`),
-    connector_ids: z.array(z.number()),
+    mcp_connections: z.array(
+      z.object({
+        connection_id: z.number(),
+        selection_mode: z.enum(['all', 'selected']),
+        allowed_tool_names: z.array(z.string()).optional(),
+        approval_mode: z.enum(['inherit', 'read_only', 'controlled_write', 'auto_approve']),
+      }),
+    ),
   });
 
 const FORM_ID = 'agent-form';
@@ -154,13 +161,13 @@ function AgentForm({ current, models, selectable, health, pending, onSubmit }: F
       thinking_mode: values.thinking_mode ?? 'auto',
       enabled: values.enabled ?? true,
       skill_ids: skillIds,
-      connector_ids: values.connector_ids ?? [],
+      mcp_connections: values.mcp_connections ?? [],
     },
   });
 
   const showError = (errors: FieldErrors<AgentValues>) => {
     const firstKey = Object.keys(errors)[0];
-    setTab(firstKey === 'skill_ids' || firstKey === 'connector_ids' ? 'capability' : 'basic');
+    setTab(firstKey === 'skill_ids' || firstKey === 'mcp_connections' ? 'capability' : 'basic');
     toast.error('请检查填写的内容');
   };
 

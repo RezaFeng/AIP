@@ -131,7 +131,11 @@
   --radius-xl: calc(var(--radius) + 6px);
 
   --font-sans:
-    'Noto Sans SC Variable', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    'Inter Variable', 'Inter', -apple-system, BlinkMacSystemFont, 'Noto Sans SC Variable',
+    'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+
+  --text-ui: 0.8125rem;
+  --text-ui--line-height: 1.45;
 }
 
 @layer base {
@@ -158,6 +162,7 @@
   body {
     font-family: var(--font-sans);
     font-size: 14px;
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
     color: var(--foreground);
     background: var(--background);
     -webkit-font-smoothing: antialiased;
@@ -197,9 +202,9 @@
 }
 
 .nw-markdown {
-  font-size: 14px;
-  line-height: 1.75;
-  letter-spacing: 0.01em;
+  font-size: 13.5px;
+  line-height: 1.7;
+  letter-spacing: 0.005em;
   color: var(--foreground);
 }
 

@@ -1841,7 +1841,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
                     <ResizablePanel
                       id="space-workspace"
                       defaultSize={workspaceWidth}
-                      minSize={380}
+                      minSize={340}
                       style={{ overflow: 'hidden' }}
                       onResize={(size) => {
                         workspaceWidthRef.current = size.inPixels;

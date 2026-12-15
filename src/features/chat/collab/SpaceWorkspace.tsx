@@ -50,7 +50,7 @@ function sectionOfKey(key: string): SpaceRootTab {
  * 由群顶栏 5 个纯图标入口统一切换与收起。
  */
 export function useSpaceWorkspaceTabs() {
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(false);
   const [section, setSection] = useState<SpaceRootTab>('tasks');
   const [activeBySection, setActiveBySection] = useState<Record<SpaceRootTab, string>>({
     tasks: 'tasks',

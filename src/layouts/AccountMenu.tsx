@@ -1,6 +1,6 @@
 import { Bell, BellOff, LogOut, Repeat } from 'lucide-react';
 import { useNavigate } from 'react-router';
-import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import { MemberAvatar } from '@/components/EntityAvatar';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -30,19 +30,16 @@ export function AccountMenu({ switchTo }: Props) {
   if (!user) return null;
 
   const name = displayName(user);
+  const avatarName = (name || user.username || '我').trim();
 
   return (
     <SidebarMenu>
       <SidebarMenuItem>
         <DropdownMenu>
           <DropdownMenuTrigger render={<SidebarMenuButton type="button" size="lg" />}>
-            <Avatar className="size-8 shrink-0 rounded-lg">
-              <AvatarFallback className="rounded-lg bg-[var(--nw-avatar-bg)] text-xs font-semibold text-[var(--nw-type-accent)]">
-                {name.slice(0, 1).toUpperCase()}
-              </AvatarFallback>
-            </Avatar>
+            <MemberAvatar name={avatarName} kind="human" size="sm" className="size-8 rounded-lg" />
             <span className="grid flex-1 text-left text-sm leading-tight">
-              <span className="truncate font-medium text-foreground">{name}</span>
+              <span className="truncate font-medium text-foreground">{avatarName}</span>
               <span className="truncate text-xs text-muted-foreground">{roleLabel[user.role]}</span>
             </span>
           </DropdownMenuTrigger>

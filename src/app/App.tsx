@@ -17,7 +17,7 @@ export function App() {
         <QueryClientProvider client={queryClient}>
           <RouterProvider router={router} />
           <ConfirmDialogHost />
-          <Toaster position="top-center" richColors />
+          <Toaster position="bottom-right" richColors />
         </QueryClientProvider>
       </TooltipProvider>
     </AnimateUIProvider>

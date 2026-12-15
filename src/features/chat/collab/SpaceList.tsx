@@ -21,7 +21,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
-import { formatTime } from '@/utils/format';
+import { formatListTime } from '@/utils/format';
 import { matchesKeyword } from '@/utils/search';
 import { CreateSpaceDialog } from './CreateSpaceDialog';
 import { useSpaceCache, useSpaces } from './queries';
@@ -197,7 +197,7 @@ export function SpaceList() {
                             <div className="flex w-full items-center justify-between gap-2">
                               <span
                                 className={cn(
-                                  'min-w-0 flex-1 truncate text-sm leading-5',
+                                  'min-w-0 flex-1 truncate text-ui leading-5',
                                   active
                                     ? 'font-semibold text-[var(--nw-type-accent)]'
                                     : 'font-medium text-foreground',
@@ -210,7 +210,7 @@ export function SpaceList() {
                                   data-space-time={space.id}
                                   className="shrink-0 text-[11px] leading-5 text-[var(--nw-text-tertiary)] tabular-nums"
                                 >
-                                  {formatTime(space.last_message_at)}
+                                  {formatListTime(space.last_message_at)}
                                 </span>
                               )}
                             </div>

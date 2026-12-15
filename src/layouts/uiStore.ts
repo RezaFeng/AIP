@@ -24,12 +24,12 @@ interface UiState {
 export const useUiStore = create<UiState>()(
   persist(
     (set) => ({
-      navCollapsed: false,
+      navCollapsed: true,
       setNavCollapsed: (collapsed) => set({ navCollapsed: collapsed }),
       toggleNav: () => set((s) => ({ navCollapsed: !s.navCollapsed })),
       conversationsHidden: false,
       toggleConversations: () => set((s) => ({ conversationsHidden: !s.conversationsHidden })),
-      chatPanels: { conversations: 264, workspace: 560 },
+      chatPanels: { conversations: 264, workspace: 360 },
       resizeChatPanel: (panel, width) =>
         set((s) => ({ chatPanels: { ...s.chatPanels, [panel]: Math.round(width) } })),
       confirmTools: false,

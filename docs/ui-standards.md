@@ -78,7 +78,7 @@
   - `useMinWidth(px)`（`useMediaQuery.ts`）：响应式断点判断。
   - `usePagination`：分页状态与页码计算；`useShake`：校验失败轻微抖动；`useAttachmentSrc`：附件预览 URL 生成。
 - **Utils（`src/utils/*`）**：
-  - `format.ts`：`formatTime`、`formatCompact`、`formatBytes`（时间、数量缩写、文件大小唯一入口）。
+  - `format.ts`：`formatTime`、`formatListTime`、`formatCompact`、`formatBytes`（时间、列表分层时间、数量缩写、文件大小唯一入口）。
   - `clipboard.ts`：`copyText`、`copyTableContent`（含弹窗焦点陷阱感知的选区降级复制）。
   - `id.ts`：`randomUuid`（局域网 HTTP 兼容的 UUID v4 生成）。
   - `search.ts`（`matchesKeyword`）、`set.ts`（`toggled`）。
@@ -87,13 +87,14 @@
 
 ## 3. 字体与排版
 
-1. **字体族**：全局已加载 `@fontsource-variable/noto-sans-sc`，`src/styles/global.css` 定义 `--font-sans: 'Noto Sans SC Variable', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif`，`body` 默认 `14px` 与 `-webkit-font-smoothing: antialiased`。代码、ID、路径等技术标识统一使用 `font-mono`。
-2. **标准字号与行高阶梯**（使用 Tailwind 标准类，避免随意编写 `text-[13px]`、`leading-[1.7]` 等任意值）：
+1. **字体族**：全局已自托管加载 `@fontsource-variable/inter` 与 `@fontsource-variable/noto-sans-sc`，`src/styles/global.css` 定义 `--font-sans: 'Inter Variable', 'Inter', -apple-system, BlinkMacSystemFont, 'Noto Sans SC Variable', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif`（拉丁字符与数字由 Inter 渲染，中文无缝回退 Noto Sans SC Variable），`body` 默认 `14px`、开启 `font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11'` 与 `-webkit-font-smoothing: antialiased`。代码、ID、路径等技术标识统一使用 `font-mono`。
+2. **标准字号与行高阶梯**（使用 Tailwind 标准类及全局语义类 `text-ui`，避免随意编写 `text-[13px]`、`leading-[1.7]` 等任意值）：
    - `text-xs`（12px）：辅助信息、时间戳、表格表头、角标、芯片文字（仅极少数悬浮数字红点等高密度徽标可用 `text-[10px]`/`text-[11px]`，新增组件优先用 `text-xs`）。
-   - `text-sm`（14px）：正文、表单输入、按钮、列表项（输入框默认 `text-sm leading-6`）。
-   - `text-base`（16px）：卡片标题、分组标题。
-   - `text-lg` / `text-xl` / `text-2xl`（18px / 20px / 24px）：抽屉标题、页面主标题、对话欢迎标题。
-3. **Markdown 正文**：对话回复与文档展示容器统一挂 `.nw-markdown` 类（14px、`line-height: 1.75`、`letter-spacing: 0.01em`，以及内置引用块、行内代码、表格、链接样式）。
+   - `text-ui`（13px / 1.45）：高密度列表标题、对话气泡、卡片摘要与抽屉内嵌项。
+   - `text-sm`（14px）：卡片标题、表单输入、按钮、标准正文（输入框默认 `text-sm leading-6`）。
+   - `text-base`（16px）：分组标题、区块小标题。
+   - `text-lg` / `text-xl` / `text-2xl`（18px / 20px / 24px）：抽屉标题、页面主标题（`PageHeader` 使用 `text-xl`）、对话欢迎标题。
+3. **Markdown 正文**：对话回复与文档展示容器统一挂 `.nw-markdown` 类（13.5px、`line-height: 1.7`、`letter-spacing: 0.005em`，以及内置引用块、行内代码、表格、链接样式）。
 
 ---
 
@@ -127,7 +128,7 @@
    - `24px`（`gap-6` / `p-6`）：大分区之间、弹窗/抽屉内边距。
    - `32px`（`p-8`）：整页外边距。
 2. **圆角阶梯**：基础 `--radius: 0.375rem`（`6px`），统一使用 Tailwind 标准圆角类：微徽标/思考标签 `rounded-sm`（4px）、菜单项/分段激活项 `rounded-md`（6px）、按钮/输入框/搜索框/分段器外框/文件卡片 `rounded-lg`（8px）、内容卡片/表格外框/大头像 `rounded-xl`（12px）、对话主输入框 `rounded-2xl`（`16px` / `--composer-radius`）、状态胶囊 `rounded-full`；**禁止编写 `rounded-[14px]` 等像素任意圆角**。
-3. **权限与术语统一**：协作群执行权限三档统一为 `只读`（`read_only`）、`手动授权`（`controlled_write`）、`自动授权`（后端未开放，界面置灰并标注“暂未开放”）；“凭据委托”统一改称“权限来源”。
+3. **权限与术语统一**：全站工具执行权限三档统一为 `只读`（`read_only`）、`人工审批`（`controlled_write`）、`自动审批`（`auto_approve`），子层支持继承（`inherit`）；“凭据委托”统一改称“权限来源”。
 4. **管理页标准结构**：复用 `PageShell` → `PageHeader` → `Tabs`（按需）→ `PageFilters`（`SearchInput` + `Select` + `SegmentedControl`）→ 内容（`ResponsiveTable` / 卡片网格 / `EmptyState`）→ `PaginationBar`。
 
 ---
