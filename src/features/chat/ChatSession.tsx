@@ -631,7 +631,7 @@ function ChatConversation({
   );
 
   const main = (
-    <section className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background">
+    <section className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
       <ChatHeader
         bordered={!isNewChat}
         title={isNewChat ? undefined : (effectiveSession?.title ?? activeDraft?.title)}

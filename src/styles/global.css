@@ -94,6 +94,13 @@
   --nw-private: #7050d8;
   --nw-private-bg: #f5f3ff;
   --nw-private-border: #ddd6fe;
+
+  /* 全局动态晨曦暖白 × 晴空浅蓝氛围光场（方案 A2） */
+  --nw-ambient-warm: rgb(254 240 199 / 0.18);
+  --nw-ambient-peach: rgb(255 237 213 / 0.1);
+  --nw-ambient-sky: rgb(147 197 253 / 0.19);
+  --nw-ambient-azure: rgb(219 234 254 / 0.14);
+  --nw-ambient-mist: rgb(239 246 255 / 0.34);
 }
 
 @theme inline {
@@ -271,4 +278,101 @@
   color: var(--primary);
   text-decoration: underline;
   text-underline-offset: 3px;
+}
+
+@keyframes nw-ambient-drift-warm {
+  0% {
+    opacity: 0.88;
+    transform: translate3d(-6%, -3%, 0) scale(0.95);
+  }
+  50% {
+    opacity: 1;
+    transform: translate3d(7%, 5%, 0) scale(1.07);
+  }
+  100% {
+    opacity: 0.9;
+    transform: translate3d(2%, -4%, 0) scale(1.01);
+  }
+}
+
+@keyframes nw-ambient-drift-sky {
+  0% {
+    opacity: 0.9;
+    transform: translate3d(6%, 3%, 0) scale(1.05);
+  }
+  50% {
+    opacity: 1;
+    transform: translate3d(-7%, -4%, 0) scale(0.95);
+  }
+  100% {
+    opacity: 0.86;
+    transform: translate3d(-3%, 5%, 0) scale(1.06);
+  }
+}
+
+@keyframes nw-ambient-drift-mist {
+  0% {
+    opacity: 0.84;
+    transform: translate3d(-6%, 3%, 0) scale(0.96);
+  }
+  50% {
+    opacity: 1;
+    transform: translate3d(6%, -5%, 0) scale(1.08);
+  }
+  100% {
+    opacity: 0.88;
+    transform: translate3d(2%, 4%, 0) scale(1);
+  }
+}
+
+.nw-ambient-blob {
+  position: absolute;
+  border-radius: 9999px;
+  will-change: transform, opacity;
+}
+
+.nw-ambient-blob-warm {
+  top: -22%;
+  left: -8%;
+  width: 76%;
+  min-width: 680px;
+  height: 82%;
+  min-height: 540px;
+  background: radial-gradient(
+    closest-side,
+    var(--nw-ambient-warm) 0%,
+    var(--nw-ambient-peach) 42%,
+    transparent 74%
+  );
+  filter: blur(115px);
+  animation: nw-ambient-drift-warm 18s ease-in-out infinite alternate;
+}
+
+.nw-ambient-blob-sky {
+  top: -6%;
+  right: -10%;
+  width: 78%;
+  min-width: 700px;
+  height: 86%;
+  min-height: 560px;
+  background: radial-gradient(
+    closest-side,
+    var(--nw-ambient-sky) 0%,
+    var(--nw-ambient-azure) 45%,
+    transparent 75%
+  );
+  filter: blur(125px);
+  animation: nw-ambient-drift-sky 22s ease-in-out infinite alternate;
+}
+
+.nw-ambient-blob-mist {
+  bottom: -24%;
+  left: 14%;
+  width: 74%;
+  min-width: 620px;
+  height: 68%;
+  min-height: 440px;
+  background: radial-gradient(closest-side, var(--nw-ambient-mist) 0%, transparent 72%);
+  filter: blur(105px);
+  animation: nw-ambient-drift-mist 26s ease-in-out infinite alternate;
 }

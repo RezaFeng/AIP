@@ -63,8 +63,10 @@ export function ChatHeader({
   return (
     <header
       className={cn(
-        'flex h-14 shrink-0 items-center justify-between gap-2 border-b bg-background px-4 transition-colors',
-        bordered ? 'border-border' : 'border-transparent',
+        'flex h-14 shrink-0 items-center justify-between gap-2 border-b px-4 transition-colors',
+        bordered
+          ? 'border-border bg-background/72 backdrop-blur-md'
+          : 'border-transparent bg-transparent',
       )}
     >
       <div className="flex min-w-0 flex-1 items-center gap-2">

@@ -45,7 +45,7 @@ export function SpaceHeader({
     workspaceOpen && (activeSection === 'members' || activeSection === 'settings');
 
   return (
-    <header className="@container flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-5">
+    <header className="@container flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background/72 px-5 backdrop-blur-md">
       <div className="flex min-w-0 flex-1 items-center gap-2.5">
         {openConversations && (
           <Button
