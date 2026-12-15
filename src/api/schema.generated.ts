@@ -232,6 +232,92 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/auth/tenants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 获取当前用户所属的全部有效租户列表 */
+        get: operations["get_my_tenants_api_v2_auth_tenants_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/auth/switch-tenant": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 切换当前会话的活动租户并签发新访问令牌 */
+        post: operations["switch_tenant_api_v2_auth_switch_tenant_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/auth/sso/platform-idp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 平台管理员查看平台级统一 4A/OIDC IdP 配置 */
+        get: operations["read_platform_idp_config_api_v2_auth_sso_platform_idp_get"];
+        put?: never;
+        /** 平台管理员配置平台级统一 4A/OIDC IdP */
+        post: operations["configure_platform_idp_api_v2_auth_sso_platform_idp_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/auth/sso/authorize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 发起 4A/OIDC 单点登录并生成 PKCE 授权跳转地址 */
+        post: operations["sso_authorize_api_v2_auth_sso_authorize_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/auth/sso/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 完成 4A/OIDC 回调验签并签发平台登录令牌 */
+        post: operations["sso_callback_api_v2_auth_sso_callback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/users/me": {
         parameters: {
             query?: never;
@@ -290,7 +376,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 检索可共享目标用户目录 */
+        /** 检索当前租户可共享目标用户目录 */
         get: operations["get_user_directory_api_v2_users_directory_get"];
         put?: never;
         post?: never;
@@ -397,6 +483,471 @@ export interface paths {
         put?: never;
         /** 管理员强制踢出用户全部会话 */
         post: operations["revoke_user_sessions_api_v2_users__user_id__sessions_revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/current": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 获取当前活动租户信息 */
+        get: operations["read_current_tenant_api_v2_tenants_current_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/current/orgs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 获取当前租户组织架构树列表 */
+        get: operations["get_current_tenant_orgs_api_v2_tenants_current_orgs_get"];
+        put?: never;
+        /** 在当前租户创建组织单元 */
+        post: operations["create_current_tenant_org_api_v2_tenants_current_orgs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/current/orgs/{org_unit_id}/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 更新当前租户组织单元 */
+        post: operations["update_current_tenant_org_api_v2_tenants_current_orgs__org_unit_id__update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/current/orgs/{org_unit_id}/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 移动组织单元及其子树 */
+        post: operations["move_current_tenant_org_api_v2_tenants_current_orgs__org_unit_id__move_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/current/orgs/{org_unit_id}/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 软删除当前租户组织单元 */
+        post: operations["delete_current_tenant_org_api_v2_tenants_current_orgs__org_unit_id__delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/current/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 分页查询当前租户成员列表 */
+        get: operations["get_current_tenant_members_api_v2_tenants_current_members_get"];
+        put?: never;
+        /** 添加成员到当前租户 */
+        post: operations["create_current_tenant_member_api_v2_tenants_current_members_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/current/members/{user_id}/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 更新当前租户成员工号或启停状态 */
+        post: operations["update_current_tenant_member_api_v2_tenants_current_members__user_id__update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/current/members/{user_id}/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 将成员移出当前租户 */
+        post: operations["delete_current_tenant_member_api_v2_tenants_current_members__user_id__remove_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/current/members/{user_id}/orgs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 设置成员在当前租户的组织归属关系 */
+        post: operations["update_current_tenant_member_orgs_api_v2_tenants_current_members__user_id__orgs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/current/roles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 获取当前租户可用角色列表 */
+        get: operations["get_current_tenant_roles_api_v2_tenants_current_roles_get"];
+        put?: never;
+        /** 在当前租户创建自定义角色 */
+        post: operations["create_current_tenant_role_api_v2_tenants_current_roles_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/current/roles/{role_id}/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 更新当前租户自定义角色 */
+        post: operations["update_current_tenant_role_api_v2_tenants_current_roles__role_id__update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/current/roles/{role_id}/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 软删除当前租户自定义角色 */
+        post: operations["delete_current_tenant_role_api_v2_tenants_current_roles__role_id__delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/current/role-bindings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查询当前租户角色绑定列表 */
+        get: operations["get_current_tenant_role_bindings_api_v2_tenants_current_role_bindings_get"];
+        put?: never;
+        /** 在当前租户创建角色绑定 */
+        post: operations["create_current_tenant_role_binding_api_v2_tenants_current_role_bindings_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/current/role-bindings/{binding_id}/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 软删除当前租户角色绑定 */
+        post: operations["delete_current_tenant_role_binding_api_v2_tenants_current_role_bindings__binding_id__delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 平台管理员分页查询租户列表 */
+        get: operations["get_tenants_api_v2_tenants_get"];
+        put?: never;
+        /** 平台管理员创建租户 */
+        post: operations["create_platform_tenant_api_v2_tenants_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/{tenant_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 平台管理员查看租户详情 */
+        get: operations["read_platform_tenant_api_v2_tenants__tenant_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/{tenant_id}/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 平台管理员更新租户配置 */
+        post: operations["update_platform_tenant_api_v2_tenants__tenant_id__update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/{tenant_id}/org-sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 批量同步外部目录组织树与成员归属状态 */
+        post: operations["sync_tenant_external_orgs_api_v2_tenants__tenant_id__org_sync_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/tenants/{tenant_id}/idp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 平台管理员配置租户私有 OIDC IdP */
+        post: operations["configure_tenant_idp_api_v2_tenants__tenant_id__idp_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/governance/grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查询指定资产的活跃授权列表 */
+        get: operations["get_governance_grants_api_v2_governance_grants_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/governance/grants/upsert": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 新增或更新资产授权记录 */
+        post: operations["upsert_governance_grant_api_v2_governance_grants_upsert_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/governance/grants/{grant_id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 撤销指定资产授权记录 */
+        post: operations["revoke_governance_grant_api_v2_governance_grants__grant_id__revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/governance/approval-tickets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 分页查询审批工单列表 */
+        get: operations["list_governance_approval_tickets_api_v2_governance_approval_tickets_get"];
+        put?: never;
+        /** 发起资产发布或访问审批工单 */
+        post: operations["create_governance_approval_ticket_api_v2_governance_approval_tickets_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/governance/approval-tickets/{ticket_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看审批工单详情 */
+        get: operations["read_governance_approval_ticket_api_v2_governance_approval_tickets__ticket_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/governance/approval-tickets/{ticket_id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 审批通过当前节点 */
+        post: operations["approve_governance_ticket_api_v2_governance_approval_tickets__ticket_id__approve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/governance/approval-tickets/{ticket_id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 驳回审批工单 */
+        post: operations["reject_governance_ticket_api_v2_governance_approval_tickets__ticket_id__reject_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/governance/approval-tickets/{ticket_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 撤回待审批工单 */
+        post: operations["cancel_governance_ticket_api_v2_governance_approval_tickets__ticket_id__cancel_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3072,6 +3623,15 @@ export interface components {
              */
             visibility: components["schemas"]["Visibility"];
             /**
+             * Share Scope
+             * @description 共享授权范围（private 仅私有、scoped 指定主体共享、tenant 全租户共享、platform 平台共享）
+             * @default private
+             * @example private
+             * @example scoped
+             * @example tenant
+             */
+            share_scope: string;
+            /**
              * Is System Default
              * @description 是否为用户个人专属默认主控智能体
              * @default false
@@ -3362,6 +3922,301 @@ export interface components {
          * @enum {string}
          */
         AgentWorkspaceMode: "shared" | "readonly" | "isolated";
+        /** ApprovalChainStepOut */
+        ApprovalChainStepOut: {
+            /**
+             * Org Unit Id
+             * @description 审批节点对应的组织单元 ID
+             * @example 14
+             */
+            org_unit_id: number;
+            /**
+             * Org Code
+             * @description 审批节点组织编码
+             * @example rd-platform
+             */
+            org_code: string;
+            /**
+             * Org Name
+             * @description 审批节点组织名称
+             * @example 研发平台部
+             */
+            org_name: string;
+            /**
+             * Status
+             * @description 节点状态：pending 待审 / approved 已通过 / rejected 已驳回 / skipped_self 反自审跳过
+             * @example pending
+             */
+            status: string;
+            /**
+             * Approver User Ids
+             * @description 该节点具备审批资格的候选用户 ID 列表
+             * @example [
+             *       2,
+             *       3
+             *     ]
+             */
+            approver_user_ids?: number[];
+            /**
+             * Escalated From Org Id
+             * @description 因空心组织或反自审上浮前的原组织单元 ID
+             * @example null
+             */
+            escalated_from_org_id?: number | null;
+            /**
+             * Skipped User Id
+             * @description 因职责分离被跳过的申请人用户 ID
+             * @example null
+             */
+            skipped_user_id?: number | null;
+            /**
+             * Decided By User Id
+             * @description 实际作出审批决定的用户 ID
+             * @example 2
+             */
+            decided_by_user_id?: number | null;
+            /**
+             * Decided At
+             * @description 该节点审批时间（ISO 字符串）
+             * @example 2026-12-14T08:10:00
+             */
+            decided_at?: string | null;
+            /**
+             * Comment
+             * @description 审批意见或系统备注
+             * @default
+             * @example 同意发布
+             */
+            comment: string;
+        };
+        /** ApprovalTicketCreateIn */
+        ApprovalTicketCreateIn: {
+            /**
+             * @description 审批工单类型
+             * @example skill_publish
+             */
+            ticket_kind: components["schemas"]["ApprovalTicketKind"];
+            /**
+             * @description 目标资产类型
+             * @example skill
+             */
+            resource_type: components["schemas"]["ResourceType"];
+            /**
+             * Resource Id
+             * @description 目标资产主键 ID
+             * @example 101
+             */
+            resource_id: number;
+            /**
+             * Resource Version
+             * @description 目标资产锁定版本号（如 Skill 审批版本锚定）
+             * @example 2
+             */
+            resource_version?: number | null;
+            /**
+             * Target Org Id
+             * @description 目标接收方或资产归属组织 ID（入站访问申请时可选指定）
+             * @example 14
+             */
+            target_org_id?: number | null;
+            /**
+             * Requested Grant Payload
+             * @description 申请终审通过后自动落盘的授权载荷（含 grantee_type/grantee_id/access_level/policy_payload）
+             * @example {
+             *       "access_level": "use",
+             *       "grantee_id": "1",
+             *       "grantee_type": "tenant",
+             *       "policy_payload": {}
+             *     }
+             */
+            requested_grant_payload: {
+                [key: string]: unknown;
+            };
+            /**
+             * Reason
+             * @description 申请说明或业务理由
+             * @default
+             * @example 申请将技能发布至全租户使用
+             */
+            reason: string;
+            /**
+             * External Oa Ref
+             * @description 关联外部 OA 审批单号
+             * @example OA-2026-0001
+             */
+            external_oa_ref?: string | null;
+        };
+        /** ApprovalTicketDecisionIn */
+        ApprovalTicketDecisionIn: {
+            /**
+             * Comment
+             * @description 审批意见
+             * @default
+             * @example 审核通过，符合安全规范
+             */
+            comment: string;
+        };
+        /**
+         * ApprovalTicketKind
+         * @description 审批工单类型。
+         * @enum {string}
+         */
+        ApprovalTicketKind: "skill_publish" | "mcp_publish" | "mcp_access_request" | "agent_publish";
+        /** ApprovalTicketOut */
+        ApprovalTicketOut: {
+            /**
+             * Id
+             * @description 审批工单主键 UUID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            id: string;
+            /**
+             * Tenant Id
+             * @description 所属租户 ID
+             * @example 1
+             */
+            tenant_id: number;
+            /**
+             * @description 审批工单类型
+             * @example skill_publish
+             */
+            ticket_kind: components["schemas"]["ApprovalTicketKind"];
+            /**
+             * Requester User Id
+             * @description 申请人用户 ID
+             * @example 5
+             */
+            requester_user_id: number;
+            /**
+             * Requester Org Id
+             * @description 申请人主归属组织 ID
+             * @example 89
+             */
+            requester_org_id: number;
+            /**
+             * Target Org Id
+             * @description 目标组织 ID
+             * @example 1
+             */
+            target_org_id?: number | null;
+            /**
+             * @description 目标资产类型
+             * @example skill
+             */
+            resource_type: components["schemas"]["ResourceType"];
+            /**
+             * Resource Id
+             * @description 目标资产主键 ID
+             * @example 101
+             */
+            resource_id: number;
+            /**
+             * Resource Version
+             * @description 目标资产锁定版本号
+             * @example 2
+             */
+            resource_version?: number | null;
+            /**
+             * Requested Grant Payload
+             * @description 申请落地的授权载荷
+             * @example {
+             *       "access_level": "use",
+             *       "grantee_id": "1",
+             *       "grantee_type": "tenant"
+             *     }
+             */
+            requested_grant_payload?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Reason
+             * @description 申请说明或业务理由
+             * @default
+             * @example 申请发布至全租户
+             */
+            reason: string;
+            /**
+             * @description 工单状态
+             * @example pending
+             */
+            state: components["schemas"]["ApprovalTicketState"];
+            /**
+             * Approval Chain
+             * @description 组织冒泡多级审批链与节点决策记录
+             * @example []
+             */
+            approval_chain?: components["schemas"]["ApprovalChainStepOut"][];
+            /**
+             * Current Step Index
+             * @description 当前待审节点在审批链中的索引
+             * @example 0
+             */
+            current_step_index: number;
+            /**
+             * Current Approver Org Id
+             * @description 当前待审节点对应的组织 ID
+             * @example 14
+             */
+            current_approver_org_id?: number | null;
+            /**
+             * External Oa Ref
+             * @description 外部 OA 系统关联单号
+             * @example OA-2026-0001
+             */
+            external_oa_ref?: string | null;
+            /**
+             * Decided At
+             * @description 终审完结时间（UTC）
+             * @example 2026-12-14T08:20:00Z
+             */
+            decided_at?: string | null;
+            /**
+             * Version
+             * @description 并发乐观锁版本号
+             * @default 1
+             * @example 1
+             */
+            version: number;
+            /**
+             * Created At
+             * @description 工单创建时间（UTC）
+             * @example 2026-12-14T08:00:00Z
+             */
+            created_at: string;
+        };
+        /** ApprovalTicketPageOut */
+        ApprovalTicketPageOut: {
+            /**
+             * Items
+             * @description 当前页审批工单列表
+             * @example []
+             */
+            items: components["schemas"]["ApprovalTicketOut"][];
+            /**
+             * Total
+             * @description 符合条件的工单总数
+             * @example 3
+             */
+            total: number;
+            /**
+             * Page
+             * @description 当前页码
+             * @example 1
+             */
+            page: number;
+            /**
+             * Page Size
+             * @description 每页数量
+             * @example 20
+             */
+            page_size: number;
+        };
+        /**
+         * ApprovalTicketState
+         * @description 审批工单状态。
+         * @enum {string}
+         */
+        ApprovalTicketState: "pending" | "approved" | "rejected" | "cancelled";
         /**
          * ArtifactOrigin
          * @description 文件进入平台的来源。
@@ -3637,6 +4492,12 @@ export interface components {
              */
             id: number;
             /**
+             * Tenant Id
+             * @description 关联租户 ID
+             * @example 1
+             */
+            tenant_id?: number | null;
+            /**
              * Actor Id
              * @description 操作人 ID
              * @example 1
@@ -3654,6 +4515,28 @@ export interface components {
              * @example auth.password_changed
              */
             action: string;
+            /**
+             * Resource Type
+             * @description 操作资源类型
+             * @example tenant
+             */
+            resource_type?: string | null;
+            /**
+             * Resource Id
+             * @description 操作资源 ID
+             * @example 1
+             */
+            resource_id?: string | null;
+            /**
+             * Details
+             * @description 脱敏后的结构化审计扩展信息
+             * @example {
+             *       "field": "name"
+             *     }
+             */
+            details?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Created At
              * @description 事件发生时间（UTC）
@@ -4861,6 +5744,13 @@ export interface components {
              */
             session_id: string;
             /**
+             * Tenant Id
+             * @description 当前会话活动租户 ID
+             * @default 1
+             * @example 1
+             */
+            tenant_id: number;
+            /**
              * Token Type
              * @description 令牌类型
              * @default bearer
@@ -5025,6 +5915,15 @@ export interface components {
              */
             visibility: components["schemas"]["Visibility"];
             /**
+             * Share Scope
+             * @description 共享授权范围（private 仅私有、scoped 指定主体共享、tenant 全租户共享、platform 平台共享）
+             * @default private
+             * @example private
+             * @example scoped
+             * @example tenant
+             */
+            share_scope: string;
+            /**
              * Can Edit
              * @description 当前用户是否具有编辑权限（个人默认主控仅本人可编辑）
              * @default false
@@ -5153,6 +6052,182 @@ export interface components {
              */
             already_added: boolean;
         };
+        /** ExternalOrgSyncIn */
+        ExternalOrgSyncIn: {
+            /**
+             * Org Units
+             * @description 外部目录全量或增量组织单元列表（按外部 ID 拓扑同步）
+             * @example [
+             *       {
+             *         "code": "root",
+             *         "external_id": "ext-root",
+             *         "name": "总部",
+             *         "sort_order": 0,
+             *         "unit_kind": "company"
+             *       }
+             *     ]
+             */
+            org_units?: components["schemas"]["ExternalOrgSyncUnitIn"][];
+            /**
+             * Members
+             * @description 外部目录成员状态与组织归属列表
+             * @example [
+             *       {
+             *         "employee_no": "E10002",
+             *         "member_status": "active",
+             *         "primary_org_external_id": "ext-root",
+             *         "user_id": 2
+             *       }
+             *     ]
+             */
+            members?: components["schemas"]["ExternalOrgSyncMemberIn"][];
+            /**
+             * Prune Missing Orgs
+             * @description 是否安全软删除本次快照中已移除且无活跃子组织与成员的外部组织节点
+             * @default true
+             * @example true
+             */
+            prune_missing_orgs: boolean;
+        };
+        /** ExternalOrgSyncMemberIn */
+        ExternalOrgSyncMemberIn: {
+            /**
+             * User Id
+             * @description 平台用户 ID（与 username/employee_no 至少提供一个）
+             * @example 2
+             */
+            user_id?: number | null;
+            /**
+             * Username
+             * @description 平台用户名或邮箱（用于匹配已有账号）
+             * @example alice
+             */
+            username?: string | null;
+            /**
+             * Employee No
+             * @description 租户内工号或人员编号
+             * @example E10002
+             */
+            employee_no?: string | null;
+            /**
+             * @description 成员状态：active 正常，suspended 已停用
+             * @default active
+             * @example active
+             */
+            member_status: components["schemas"]["TenantMemberStatus"];
+            /**
+             * Primary Org External Id
+             * @description 主归属组织的外部目录 ID
+             * @example ext-dept-01
+             */
+            primary_org_external_id?: string | null;
+            /**
+             * Secondary Org External Ids
+             * @description 兼职或副归属组织的外部目录 ID 列表
+             * @example [
+             *       "ext-dept-02"
+             *     ]
+             */
+            secondary_org_external_ids?: string[];
+            /**
+             * Position Title
+             * @description 主组织岗位或职务名称
+             * @example 架构师
+             */
+            position_title?: string | null;
+        };
+        /** ExternalOrgSyncOut */
+        ExternalOrgSyncOut: {
+            /**
+             * Tenant Id
+             * @description 执行同步的目标租户 ID
+             * @example 2
+             */
+            tenant_id: number;
+            /**
+             * Orgs Created
+             * @description 本次新建的组织单元数量
+             * @default 0
+             * @example 3
+             */
+            orgs_created: number;
+            /**
+             * Orgs Updated
+             * @description 本次更新的组织单元数量
+             * @default 0
+             * @example 2
+             */
+            orgs_updated: number;
+            /**
+             * Orgs Deleted
+             * @description 本次安全软删除的外部组织单元数量
+             * @default 0
+             * @example 1
+             */
+            orgs_deleted: number;
+            /**
+             * Members Synced
+             * @description 本次同步处理的租户成员数量
+             * @default 0
+             * @example 5
+             */
+            members_synced: number;
+            /**
+             * Members Deactivated
+             * @description 本次触发停用级联的成员数量
+             * @default 0
+             * @example 1
+             */
+            members_deactivated: number;
+            /**
+             * Members Org Changed
+             * @description 本次触发组织变更级联的成员数量
+             * @default 0
+             * @example 2
+             */
+            members_org_changed: number;
+        };
+        /** ExternalOrgSyncUnitIn */
+        ExternalOrgSyncUnitIn: {
+            /**
+             * External Id
+             * @description 外部目录组织唯一标识
+             * @example ext-dept-01
+             */
+            external_id: string;
+            /**
+             * Parent External Id
+             * @description 上级组织的外部目录唯一标识（根组织为空）
+             * @example ext-root
+             * @example null
+             */
+            parent_external_id?: string | null;
+            /**
+             * Code
+             * @description 租户内唯一组织编码
+             * @example rd-platform
+             */
+            code: string;
+            /**
+             * Name
+             * @description 组织单元名称
+             * @example 研发平台部
+             */
+            name: string;
+            /**
+             * @description 组织单元类型
+             * @default department
+             * @example department
+             */
+            unit_kind: components["schemas"]["OrgUnitKind"];
+            /**
+             * Sort Order
+             * @description 同级排序序号
+             * @default 0
+             * @example 10
+             */
+            sort_order: number;
+        };
         /** GeneratedArtifactReferenceOut */
         GeneratedArtifactReferenceOut: {
             /**
@@ -5224,6 +6299,18 @@ export interface components {
              */
             context_artifact_ids?: string[];
         };
+        /**
+         * GrantAccessLevel
+         * @description 资产授权访问级别。
+         * @enum {string}
+         */
+        GrantAccessLevel: "use" | "manage";
+        /**
+         * GranteeType
+         * @description 资产授权目标主体类型。
+         * @enum {string}
+         */
+        GranteeType: "platform_all" | "tenant" | "org_subtree" | "org_unit" | "role" | "collab_space" | "user";
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -5465,7 +6552,7 @@ export interface components {
              */
             propagate_user_identity: boolean;
             /**
-             * @description 调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，oauth_redirect 网页授权跳转，user_secret 个人密钥托管
+             * @description 调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，oauth_redirect 网页授权跳转，user_secret 个人密钥托管，upstream_4a_token 上游 4A 令牌透传
              * @default none
              * @example none
              */
@@ -5590,6 +6677,15 @@ export interface components {
              * @example private
              */
             visibility: string;
+            /**
+             * Share Scope
+             * @description 共享授权范围（private 仅私有、scoped 指定主体共享、tenant 全租户共享、platform 平台共享）
+             * @default private
+             * @example private
+             * @example scoped
+             * @example tenant
+             */
+            share_scope: string;
             /**
              * Propagate User Identity
              * @description 是否启用调用者身份签名透传
@@ -5904,7 +7000,7 @@ export interface components {
              */
             propagate_user_identity?: boolean | null;
             /**
-             * @description 调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，oauth_redirect 网页授权跳转，user_secret 个人密钥托管
+             * @description 调用者个人绑定模式：none 免绑定，pairing_code 一次性配对码，oauth_redirect 网页授权跳转，user_secret 个人密钥托管，upstream_4a_token 上游 4A 令牌透传
              * @example none
              */
             user_binding_mode?: components["schemas"]["McpUserBindingMode"] | null;
@@ -5972,7 +7068,7 @@ export interface components {
          * McpUserBindingMode
          * @enum {string}
          */
-        McpUserBindingMode: "none" | "pairing_code" | "oauth_redirect" | "user_secret";
+        McpUserBindingMode: "none" | "pairing_code" | "oauth_redirect" | "user_secret" | "upstream_4a_token";
         /** McpUserBindingStartIn */
         McpUserBindingStartIn: {
             /**
@@ -6133,6 +7229,88 @@ export interface components {
              * @example false
              */
             clear_credentials: boolean;
+        };
+        /** MemberOrgAffiliationItemIn */
+        MemberOrgAffiliationItemIn: {
+            /**
+             * Org Unit Id
+             * @description 归属组织单元 ID
+             * @example 1
+             */
+            org_unit_id: number;
+            /**
+             * Is Primary
+             * @description 是否为主归属组织
+             * @default false
+             * @example true
+             */
+            is_primary: boolean;
+            /**
+             * Position Title
+             * @description 岗位或职务名称
+             * @example 高级工程师
+             */
+            position_title?: string | null;
+        };
+        /** MemberOrgAffiliationOut */
+        MemberOrgAffiliationOut: {
+            /**
+             * Id
+             * @description 归属关系 ID
+             * @example 1
+             */
+            id: number;
+            /**
+             * Org Unit Id
+             * @description 归属组织单元 ID
+             * @example 1
+             */
+            org_unit_id: number;
+            /**
+             * Org Code
+             * @description 归属组织编码
+             * @example root
+             */
+            org_code: string;
+            /**
+             * Org Name
+             * @description 归属组织名称
+             * @example 总部
+             */
+            org_name: string;
+            /**
+             * Org Path
+             * @description 归属组织物化路径
+             * @example /1/
+             */
+            org_path: string;
+            /**
+             * Is Primary
+             * @description 是否为主归属组织
+             * @example true
+             */
+            is_primary: boolean;
+            /**
+             * Position Title
+             * @description 岗位或职务名称
+             * @example 工程师
+             */
+            position_title?: string | null;
+        };
+        /** MemberOrgAffiliationsSetIn */
+        MemberOrgAffiliationsSetIn: {
+            /**
+             * Affiliations
+             * @description 成员在当前租户内的完整组织归属列表（有且仅有一个主归属组织）
+             * @example [
+             *       {
+             *         "is_primary": true,
+             *         "org_unit_id": 1,
+             *         "position_title": "工程师"
+             *       }
+             *     ]
+             */
+            affiliations: components["schemas"]["MemberOrgAffiliationItemIn"][];
         };
         /** MentionedAgentOut */
         MentionedAgentOut: {
@@ -6874,6 +8052,186 @@ export interface components {
              */
             status?: (0 | 1) | null;
         };
+        /**
+         * OrgSyncMode
+         * @description 组织架构同步模式。
+         * @enum {string}
+         */
+        OrgSyncMode: "local" | "external_readonly";
+        /** OrgUnitCreateIn */
+        OrgUnitCreateIn: {
+            /**
+             * Parent Id
+             * @description 上级组织单元 ID（为空时挂在根组织或创建根组织）
+             * @example 1
+             */
+            parent_id?: number | null;
+            /**
+             * Code
+             * @description 租户内唯一组织编码
+             * @example rd-platform
+             */
+            code: string;
+            /**
+             * Name
+             * @description 组织单元名称
+             * @example 研发平台部
+             */
+            name: string;
+            /**
+             * @description 组织单元类型
+             * @default department
+             * @example department
+             */
+            unit_kind: components["schemas"]["OrgUnitKind"];
+            /**
+             * Sort Order
+             * @description 同级排序序号
+             * @default 0
+             * @example 10
+             */
+            sort_order: number;
+            /**
+             * Leader User Id
+             * @description 组织负责人用户 ID
+             * @example 1
+             */
+            leader_user_id?: number | null;
+            /**
+             * External Id
+             * @description 外部目录系统映射 ID
+             * @example ext-dept-01
+             */
+            external_id?: string | null;
+        };
+        /**
+         * OrgUnitKind
+         * @description 组织单元类型。
+         * @enum {string}
+         */
+        OrgUnitKind: "company" | "bureau" | "department" | "team" | "virtual";
+        /** OrgUnitMoveIn */
+        OrgUnitMoveIn: {
+            /**
+             * New Parent Id
+             * @description 目标新上级组织单元 ID
+             * @example 2
+             */
+            new_parent_id: number;
+        };
+        /** OrgUnitOut */
+        OrgUnitOut: {
+            /**
+             * Id
+             * @description 组织单元 ID
+             * @example 1
+             */
+            id: number;
+            /**
+             * Tenant Id
+             * @description 所属租户 ID
+             * @example 1
+             */
+            tenant_id: number;
+            /**
+             * Parent Id
+             * @description 上级组织单元 ID
+             * @example null
+             */
+            parent_id: number | null;
+            /**
+             * Code
+             * @description 组织编码
+             * @example root
+             */
+            code: string;
+            /**
+             * Name
+             * @description 组织名称
+             * @example 总部
+             */
+            name: string;
+            /**
+             * @description 组织单元类型
+             * @example company
+             */
+            unit_kind: components["schemas"]["OrgUnitKind"];
+            /**
+             * Path
+             * @description 物化路径
+             * @example /1/
+             */
+            path: string;
+            /**
+             * Depth
+             * @description 层级深度（根为 1）
+             * @example 1
+             */
+            depth: number;
+            /**
+             * Sort Order
+             * @description 同级排序序号
+             * @example 0
+             */
+            sort_order: number;
+            /**
+             * Leader User Id
+             * @description 组织负责人用户 ID
+             * @example 1
+             */
+            leader_user_id?: number | null;
+            /**
+             * External Id
+             * @description 外部目录系统映射 ID
+             * @example null
+             */
+            external_id?: string | null;
+            /**
+             * Version
+             * @description 并发乐观锁版本号
+             * @default 1
+             * @example 1
+             */
+            version: number;
+            /**
+             * Created At
+             * @description 创建时间（UTC）
+             * @example 2026-10-21T08:46:46Z
+             */
+            created_at: string;
+        };
+        /** OrgUnitUpdateIn */
+        OrgUnitUpdateIn: {
+            /**
+             * Name
+             * @description 组织单元名称
+             * @example 基础研发部
+             */
+            name?: string | null;
+            /**
+             * @description 组织单元类型
+             * @example department
+             */
+            unit_kind?: components["schemas"]["OrgUnitKind"] | null;
+            /**
+             * Sort Order
+             * @description 同级排序序号
+             * @example 20
+             */
+            sort_order?: number | null;
+            /**
+             * Leader User Id
+             * @description 组织负责人用户 ID
+             * @example 2
+             */
+            leader_user_id?: number | null;
+            /**
+             * External Id
+             * @description 外部目录系统映射 ID
+             * @example ext-dept-02
+             */
+            external_id?: string | null;
+        };
         /** PasswordChangeIn */
         PasswordChangeIn: {
             /**
@@ -6898,6 +8256,12 @@ export interface components {
              */
             new_password: string;
         };
+        /**
+         * PermissionCode
+         * @description 细粒度治理权限编码。
+         * @enum {string}
+         */
+        PermissionCode: "tenant:read" | "tenant:manage" | "org:read" | "org:manage" | "member:read" | "member:manage" | "role:read" | "role:manage" | "audit:read" | "agent:create" | "agent:grant" | "skill:create" | "skill:grant" | "mcp:create" | "mcp:grant" | "mcp:configure_identity_passthrough" | "mcp:configure_4a_token_passthrough" | "provider:manage" | "model:grant" | "approval:review" | "space:create" | "automation:create";
         /** ProfileUpdateIn */
         ProfileUpdateIn: {
             /**
@@ -7762,6 +9126,346 @@ export interface components {
              * @example sid.secret
              */
             refresh_token: string;
+        };
+        /** ResourceGrantOut */
+        ResourceGrantOut: {
+            /**
+             * Id
+             * @description 授权记录主键 ID
+             * @example 1
+             */
+            id: number;
+            /**
+             * Tenant Id
+             * @description 资源所属租户 ID（平台统发公共资产为空）
+             * @example 1
+             */
+            tenant_id: number | null;
+            /**
+             * @description 被授权资产类型
+             * @example skill
+             */
+            resource_type: components["schemas"]["ResourceType"];
+            /**
+             * Resource Id
+             * @description 被授权资产主键 ID
+             * @example 101
+             */
+            resource_id: number;
+            /**
+             * @description 授权接收方主体类型
+             * @example org_subtree
+             */
+            grantee_type: components["schemas"]["GranteeType"];
+            /**
+             * Grantee Id
+             * @description 授权接收方主体标识
+             * @example 14
+             */
+            grantee_id: string;
+            /**
+             * @description 授权访问级别
+             * @example use
+             */
+            access_level: components["schemas"]["GrantAccessLevel"];
+            /**
+             * Policy Payload
+             * @description 资产细粒度授权策略载荷
+             * @example {
+             *       "max_approved_version": 2
+             *     }
+             */
+            policy_payload?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Granted By User Id
+             * @description 授权操作人用户 ID
+             * @example 1
+             */
+            granted_by_user_id: number;
+            /**
+             * Source Ticket Id
+             * @description 来源审批工单 UUID（直授时为空）
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            source_ticket_id?: string | null;
+            /**
+             * Expires At
+             * @description 授权过期时间（UTC，为空表示永不过期）
+             * @example 2027-01-01T00:00:00Z
+             */
+            expires_at?: string | null;
+            /**
+             * Version
+             * @description 并发乐观锁版本号
+             * @default 1
+             * @example 1
+             */
+            version: number;
+            /**
+             * Created At
+             * @description 授权创建时间（UTC）
+             * @example 2026-12-14T08:00:00Z
+             */
+            created_at: string;
+        };
+        /** ResourceGrantUpsertIn */
+        ResourceGrantUpsertIn: {
+            /**
+             * @description 被授权资产类型
+             * @example skill
+             */
+            resource_type: components["schemas"]["ResourceType"];
+            /**
+             * Resource Id
+             * @description 被授权资产主键 ID
+             * @example 101
+             */
+            resource_id: number;
+            /**
+             * @description 授权接收方主体类型
+             * @example org_subtree
+             */
+            grantee_type: components["schemas"]["GranteeType"];
+            /**
+             * Grantee Id
+             * @description 授权接收方主体标识
+             * @example 14
+             */
+            grantee_id: string;
+            /**
+             * @description 授权访问级别（use 使用 / manage 管理）
+             * @default use
+             * @example use
+             */
+            access_level: components["schemas"]["GrantAccessLevel"];
+            /**
+             * Policy Payload
+             * @description 资产细粒度授权策略载荷（如 MCP 工具白名单、Skill 版本锚定等）
+             * @example {
+             *       "max_approved_version": 2
+             *     }
+             */
+            policy_payload?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Expires At
+             * @description 授权过期时间（为空表示永不过期）
+             * @example 2027-01-01T00:00:00Z
+             */
+            expires_at?: string | null;
+        };
+        /**
+         * ResourceType
+         * @description 可授权治理资产类型。
+         * @enum {string}
+         */
+        ResourceType: "mcp_connection" | "skill" | "agent" | "model";
+        /** RoleBindingCreateIn */
+        RoleBindingCreateIn: {
+            /**
+             * Role Id
+             * @description 角色 ID
+             * @example 1
+             */
+            role_id: number;
+            /**
+             * @description 绑定主体类型
+             * @example user
+             */
+            subject_type: components["schemas"]["RoleSubjectType"];
+            /**
+             * Subject Id
+             * @description 绑定主体 ID（用户 ID 或组织单元 ID）
+             * @example 2
+             */
+            subject_id: number;
+            /**
+             * Scope Org Unit Id
+             * @description 权限生效组织范围 ID（0 表示全租户生效）
+             * @default 0
+             * @example 0
+             */
+            scope_org_unit_id: number;
+        };
+        /** RoleBindingOut */
+        RoleBindingOut: {
+            /**
+             * Id
+             * @description 角色绑定 ID
+             * @example 1
+             */
+            id: number;
+            /**
+             * Tenant Id
+             * @description 所属租户 ID
+             * @example 1
+             */
+            tenant_id: number;
+            /**
+             * Role Id
+             * @description 角色 ID
+             * @example 1
+             */
+            role_id: number;
+            /**
+             * Role Code
+             * @description 角色编码
+             * @example tenant_admin
+             */
+            role_code: string;
+            /**
+             * Role Name
+             * @description 角色名称
+             * @example 租户管理员
+             */
+            role_name: string;
+            /**
+             * @description 绑定主体类型
+             * @example user
+             */
+            subject_type: components["schemas"]["RoleSubjectType"];
+            /**
+             * Subject Id
+             * @description 绑定主体 ID
+             * @example 2
+             */
+            subject_id: number;
+            /**
+             * Scope Org Unit Id
+             * @description 权限生效组织范围 ID（0 表示全租户）
+             * @example 0
+             */
+            scope_org_unit_id: number;
+            /**
+             * Created At
+             * @description 创建时间（UTC）
+             * @example 2026-10-21T08:46:46Z
+             */
+            created_at: string;
+        };
+        /** RoleCreateIn */
+        RoleCreateIn: {
+            /**
+             * Code
+             * @description 租户内唯一角色编码
+             * @example dept_manager
+             */
+            code: string;
+            /**
+             * Name
+             * @description 角色名称
+             * @example 部门管理员
+             */
+            name: string;
+            /**
+             * Description
+             * @description 角色描述
+             * @example 负责部门组织与成员维护
+             */
+            description?: string | null;
+            /**
+             * Permissions
+             * @description 角色拥有的权限编码列表
+             * @example [
+             *       "org:read",
+             *       "member:read"
+             *     ]
+             */
+            permissions?: components["schemas"]["PermissionCode"][];
+        };
+        /** RoleOut */
+        RoleOut: {
+            /**
+             * Id
+             * @description 角色 ID
+             * @example 1
+             */
+            id: number;
+            /**
+             * Tenant Id
+             * @description 所属租户 ID（内置角色为空）
+             * @example null
+             */
+            tenant_id: number | null;
+            /**
+             * Code
+             * @description 角色编码
+             * @example tenant_admin
+             */
+            code: string;
+            /**
+             * Name
+             * @description 角色名称
+             * @example 租户管理员
+             */
+            name: string;
+            /**
+             * Description
+             * @description 角色描述
+             * @example 拥有租户全部治理权限
+             */
+            description?: string | null;
+            /**
+             * Permissions
+             * @description 权限编码列表
+             * @example [
+             *       "tenant:read",
+             *       "org:manage"
+             *     ]
+             */
+            permissions?: string[];
+            /**
+             * Is Builtin
+             * @description 是否为平台内置角色
+             * @example true
+             */
+            is_builtin: boolean;
+            /**
+             * Version
+             * @description 并发乐观锁版本号
+             * @default 1
+             * @example 1
+             */
+            version: number;
+            /**
+             * Created At
+             * @description 创建时间（UTC）
+             * @example 2026-10-21T08:46:46Z
+             */
+            created_at: string;
+        };
+        /**
+         * RoleSubjectType
+         * @description 角色绑定主体类型。
+         * @enum {string}
+         */
+        RoleSubjectType: "user" | "org_unit" | "org_subtree";
+        /** RoleUpdateIn */
+        RoleUpdateIn: {
+            /**
+             * Name
+             * @description 角色名称
+             * @example 高级部门管理员
+             */
+            name?: string | null;
+            /**
+             * Description
+             * @description 角色描述
+             * @example 可审批并管理部门资产
+             */
+            description?: string | null;
+            /**
+             * Permissions
+             * @description 角色权限编码列表
+             * @example [
+             *       "org:read",
+             *       "approval:review"
+             *     ]
+             */
+            permissions?: components["schemas"]["PermissionCode"][] | null;
         };
         /**
          * RunEvalSampleOut
@@ -9082,6 +10786,15 @@ export interface components {
              * @example private
              */
             visibility: components["schemas"]["Visibility"];
+            /**
+             * Share Scope
+             * @description 共享授权范围（private 仅私有、scoped 指定主体共享、tenant 全租户共享、platform 平台共享）
+             * @default private
+             * @example private
+             * @example scoped
+             * @example tenant
+             */
+            share_scope: string;
             /**
              * Enabled
              * @description 是否启用
@@ -10887,6 +12600,358 @@ export interface components {
              */
             archived?: boolean | null;
         };
+        /** SsoAuthorizeIn */
+        SsoAuthorizeIn: {
+            /**
+             * Tenant Slug
+             * @description 目标租户标识（为空时使用平台级统一 4A IdP，非空时使用该租户私有 IdP）
+             * @example acme-corp
+             * @example null
+             */
+            tenant_slug?: string | null;
+            /**
+             * Provider Key
+             * @description 可选的身份提供商标识键（用于显式核对）
+             * @example corp-4a
+             * @example null
+             */
+            provider_key?: string | null;
+            /**
+             * Redirect Uri
+             * @description OIDC 认证完成后的回调地址
+             * @example https://ypoint.corp.internal/sso/callback
+             */
+            redirect_uri: string;
+            /**
+             * Login Hint
+             * @description 可选的登录账号提示参数
+             * @example alice@corp.internal
+             * @example null
+             */
+            login_hint?: string | null;
+        };
+        /** SsoAuthorizeOut */
+        SsoAuthorizeOut: {
+            /**
+             * Authorization Url
+             * @description 包含 state、nonce 与 PKCE code_challenge 的完整 OIDC 授权跳转地址
+             * @example https://4a.corp.internal/oauth2/authorize?response_type=code&client_id=ypoint
+             */
+            authorization_url: string;
+            /**
+             * State
+             * @description 服务端签发并加密封装的一次性防 CSRF 状态令牌
+             * @example gAAAAAB...
+             */
+            state: string;
+            /**
+             * Provider Key
+             * @description 匹配到的身份提供商唯一标识键
+             * @example corp-4a
+             */
+            provider_key: string;
+            /**
+             * Tenant Id
+             * @description 关联租户 ID（平台级统一 4A IdP 为空）
+             * @example null
+             * @example 2
+             */
+            tenant_id?: number | null;
+        };
+        /** SsoCallbackIn */
+        SsoCallbackIn: {
+            /**
+             * Code
+             * @description OIDC 授权码
+             * @example auth-code-xyz
+             */
+            code: string;
+            /**
+             * State
+             * @description 由 authorize 接口签发的状态令牌
+             * @example gAAAAAB...
+             */
+            state: string;
+            /**
+             * Redirect Uri
+             * @description 可选的回调地址核对项（若提供必须与授权阶段一致）
+             * @example https://ypoint.corp.internal/sso/callback
+             * @example null
+             */
+            redirect_uri?: string | null;
+        };
+        /** SsoCallbackOut */
+        SsoCallbackOut: {
+            /**
+             * Access Token
+             * @description 访问令牌
+             * @example eyJhbGciOi...access
+             */
+            access_token: string;
+            /**
+             * Refresh Token
+             * @description 刷新令牌
+             * @example sid.secret
+             */
+            refresh_token: string;
+            /**
+             * Tenant Id
+             * @description 当前会话活动租户 ID
+             * @default 1
+             * @example 1
+             */
+            tenant_id: number;
+            /**
+             * Token Type
+             * @description 令牌类型
+             * @default bearer
+             * @example bearer
+             */
+            token_type: string;
+            /**
+             * Expires In
+             * @description 访问令牌有效期（秒）
+             * @example 604800
+             */
+            expires_in: number;
+            /**
+             * Session Id
+             * @description 新建登录会话 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            session_id: string;
+            /**
+             * Locked Tenant Id
+             * @description 锁定租户 ID（租户私有 IdP 登录时非空且禁止跨租户切换）
+             * @example null
+             * @example 2
+             */
+            locked_tenant_id?: number | null;
+            /**
+             * Provider Key
+             * @description 完成认证的身份提供商标识键
+             * @example corp-4a
+             */
+            provider_key: string;
+            /**
+             * @description 完成认证后的平台用户信息
+             * @example {
+             *       "created_at": "2026-10-21T08:46:46Z",
+             *       "id": 1,
+             *       "mail": "alice@example.com",
+             *       "nickname": "Alice",
+             *       "role": "user",
+             *       "status": 1,
+             *       "username": "alice",
+             *       "version": 1
+             *     }
+             */
+            user: components["schemas"]["UserOut"];
+        };
+        /** SsoIdpConfigIn */
+        SsoIdpConfigIn: {
+            /**
+             * Enabled
+             * @description 是否启用该 OIDC/4A 身份提供商
+             * @default true
+             * @example true
+             */
+            enabled: boolean;
+            /**
+             * Provider Key
+             * @description 身份提供商唯一标识键
+             * @example corp-4a
+             */
+            provider_key: string;
+            /**
+             * Issuer
+             * @description OIDC Issuer 标识地址
+             * @example https://4a.corp.internal
+             */
+            issuer: string;
+            /**
+             * Authorization Endpoint
+             * @description OIDC 授权端点 URL
+             * @example https://4a.corp.internal/oauth2/authorize
+             */
+            authorization_endpoint: string;
+            /**
+             * Token Endpoint
+             * @description OIDC 令牌交换端点 URL
+             * @example https://4a.corp.internal/oauth2/token
+             */
+            token_endpoint: string;
+            /**
+             * Userinfo Endpoint
+             * @description 可选的 OIDC UserInfo 端点 URL
+             * @example https://4a.corp.internal/oauth2/userinfo
+             */
+            userinfo_endpoint?: string | null;
+            /**
+             * Jwks Uri
+             * @description OIDC 公钥集（JWKS）获取地址
+             * @example https://4a.corp.internal/.well-known/jwks.json
+             */
+            jwks_uri?: string | null;
+            /**
+             * Jwks
+             * @description 可选的内联 JWKS 公钥集（适用于内网离线或固定密钥场景）
+             * @example null
+             */
+            jwks?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Client Id
+             * @description OIDC 客户端 ID
+             * @example ypoint-platform
+             */
+            client_id: string;
+            /**
+             * Client Secret
+             * @description OIDC 客户端密钥（仅写入，加密存储，响应不回显）
+             * @example null
+             */
+            client_secret?: string | null;
+            /**
+             * Scopes
+             * @description 请求的 OIDC Scope 列表
+             * @example [
+             *       "openid",
+             *       "profile",
+             *       "email"
+             *     ]
+             */
+            scopes?: string[];
+            /**
+             * Allowed Redirect Uris
+             * @description 允许的回调地址白名单（为空时不限制回调地址）
+             * @example [
+             *       "https://ypoint.corp.internal/sso/callback"
+             *     ]
+             */
+            allowed_redirect_uris?: string[];
+            /**
+             * Id Token Algs
+             * @description 允许校验 ID Token 的签名算法列表
+             * @example [
+             *       "RS256",
+             *       "ES256"
+             *     ]
+             */
+            id_token_algs?: string[];
+            /**
+             * Claim Mapping
+             * @description 自定义声明字段映射（如 employee_no、tenants、username、email、nickname）
+             * @example {
+             *       "employee_no": "employee_no",
+             *       "tenants": "tenants"
+             *     }
+             */
+            claim_mapping?: {
+                [key: string]: string;
+            };
+        };
+        /** SsoIdpConfigOut */
+        SsoIdpConfigOut: {
+            /**
+             * Enabled
+             * @description 是否已启用该 OIDC/4A 身份提供商
+             * @default false
+             * @example true
+             */
+            enabled: boolean;
+            /**
+             * Provider Key
+             * @description 身份提供商唯一标识键
+             * @example corp-4a
+             */
+            provider_key?: string | null;
+            /**
+             * Issuer
+             * @description OIDC Issuer 标识地址
+             * @example https://4a.corp.internal
+             */
+            issuer?: string | null;
+            /**
+             * Authorization Endpoint
+             * @description OIDC 授权端点 URL
+             * @example https://4a.corp.internal/oauth2/authorize
+             */
+            authorization_endpoint?: string | null;
+            /**
+             * Token Endpoint
+             * @description OIDC 令牌交换端点 URL
+             * @example https://4a.corp.internal/oauth2/token
+             */
+            token_endpoint?: string | null;
+            /**
+             * Userinfo Endpoint
+             * @description OIDC UserInfo 端点 URL
+             * @example https://4a.corp.internal/oauth2/userinfo
+             */
+            userinfo_endpoint?: string | null;
+            /**
+             * Jwks Uri
+             * @description OIDC JWKS 公钥集地址
+             * @example https://4a.corp.internal/.well-known/jwks.json
+             */
+            jwks_uri?: string | null;
+            /**
+             * Has Inline Jwks
+             * @description 是否配置了内联 JWKS 公钥集
+             * @default false
+             * @example false
+             */
+            has_inline_jwks: boolean;
+            /**
+             * Client Id
+             * @description OIDC 客户端 ID
+             * @example ypoint-platform
+             */
+            client_id?: string | null;
+            /**
+             * Has Client Secret
+             * @description 是否已配置加密客户端密钥
+             * @default false
+             * @example true
+             */
+            has_client_secret: boolean;
+            /**
+             * Scopes
+             * @description 请求的 OIDC Scope 列表
+             * @example [
+             *       "openid",
+             *       "profile",
+             *       "email"
+             *     ]
+             */
+            scopes?: string[];
+            /**
+             * Allowed Redirect Uris
+             * @description 允许的回调地址白名单
+             * @example [
+             *       "https://ypoint.corp.internal/sso/callback"
+             *     ]
+             */
+            allowed_redirect_uris?: string[];
+            /**
+             * Id Token Algs
+             * @description 允许校验 ID Token 的签名算法列表
+             * @example [
+             *       "RS256"
+             *     ]
+             */
+            id_token_algs?: string[];
+            /**
+             * Claim Mapping
+             * @description 自定义声明字段映射
+             * @example {}
+             */
+            claim_mapping?: {
+                [key: string]: string;
+            };
+        };
         /** StandardModelOut */
         StandardModelOut: {
             /**
@@ -11430,6 +13495,55 @@ export interface components {
              */
             finished_at?: string | null;
         };
+        /** SwitchTenantIn */
+        SwitchTenantIn: {
+            /**
+             * Tenant Id
+             * @description 目标切换的租户 ID
+             * @example 2
+             */
+            tenant_id: number;
+        };
+        /** SwitchTenantOut */
+        SwitchTenantOut: {
+            /**
+             * Access Token
+             * @description 切换租户后重新签发的访问令牌
+             * @example eyJhbGciOi...access
+             */
+            access_token: string;
+            /**
+             * Session Id
+             * @description 当前会话 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            session_id: string;
+            /**
+             * Tenant Id
+             * @description 切换后的活动租户 ID
+             * @example 2
+             */
+            tenant_id: number;
+            /**
+             * Tenant Slug
+             * @description 切换后的活动租户唯一标识
+             * @example acme-corp
+             */
+            tenant_slug: string;
+            /**
+             * Token Type
+             * @description 令牌类型
+             * @default bearer
+             * @example bearer
+             */
+            token_type: string;
+            /**
+             * Expires In
+             * @description 访问令牌有效期（秒）
+             * @example 604800
+             */
+            expires_in: number;
+        };
         /**
          * TaskItemStatus
          * @description 运行期动态任务清单项状态。
@@ -11484,6 +13598,374 @@ export interface components {
              */
             items?: components["schemas"]["TaskListItemOut"][];
         };
+        /** TenantCreateIn */
+        TenantCreateIn: {
+            /**
+             * Slug
+             * @description 租户唯一标识（小写字母、数字、连字符或下划线）
+             * @example acme-corp
+             */
+            slug: string;
+            /**
+             * Name
+             * @description 租户显示名称
+             * @example 星辰科技
+             */
+            name: string;
+            /**
+             * @description 租户类型
+             * @default enterprise
+             * @example enterprise
+             */
+            kind: components["schemas"]["TenantKind"];
+            /**
+             * @description 组织架构同步模式
+             * @default local
+             * @example local
+             */
+            org_sync_mode: components["schemas"]["OrgSyncMode"];
+            /**
+             * Idp Config
+             * @description 身份提供商公开配置
+             * @example {}
+             */
+            idp_config?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Quota Policy
+             * @description 租户配额策略
+             * @example {}
+             */
+            quota_policy?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Governance Policy
+             * @description 租户治理策略
+             * @example {}
+             */
+            governance_policy?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Root Org Code
+             * @description 默认根组织编码
+             * @default root
+             * @example root
+             */
+            root_org_code: string;
+            /**
+             * Root Org Name
+             * @description 默认根组织名称
+             * @default 总部
+             * @example 总部
+             */
+            root_org_name: string;
+        };
+        /**
+         * TenantKind
+         * @description 租户类型。
+         * @enum {string}
+         */
+        TenantKind: "enterprise" | "personal";
+        /** TenantMemberAddIn */
+        TenantMemberAddIn: {
+            /**
+             * User Id
+             * @description 待加入租户的用户 ID
+             * @example 2
+             */
+            user_id: number;
+            /**
+             * Employee No
+             * @description 租户内工号
+             * @example E10002
+             */
+            employee_no?: string | null;
+            /**
+             * Primary Org Unit Id
+             * @description 主归属组织单元 ID（为空默认根组织）
+             * @example 1
+             */
+            primary_org_unit_id?: number | null;
+            /**
+             * Position Title
+             * @description 主组织岗位名称
+             * @example 研发工程师
+             */
+            position_title?: string | null;
+            /**
+             * Role Ids
+             * @description 初始绑定的角色 ID 列表
+             * @example [
+             *       5,
+             *       6
+             *     ]
+             */
+            role_ids?: number[];
+        };
+        /** TenantMemberOut */
+        TenantMemberOut: {
+            /**
+             * Id
+             * @description 租户成员记录 ID
+             * @example 1
+             */
+            id: number;
+            /**
+             * Tenant Id
+             * @description 所属租户 ID
+             * @example 1
+             */
+            tenant_id: number;
+            /**
+             * User Id
+             * @description 用户 ID
+             * @example 2
+             */
+            user_id: number;
+            /**
+             * Username
+             * @description 用户名
+             * @example alice
+             */
+            username: string | null;
+            /**
+             * Nickname
+             * @description 昵称
+             * @example 爱丽丝
+             */
+            nickname: string | null;
+            /**
+             * Mail
+             * @description 邮箱地址
+             * @example alice@example.com
+             */
+            mail: string | null;
+            /**
+             * Employee No
+             * @description 租户内工号
+             * @example E10002
+             */
+            employee_no?: string | null;
+            /**
+             * @description 成员状态
+             * @example active
+             */
+            member_status: components["schemas"]["TenantMemberStatus"];
+            /**
+             * Joined At
+             * @description 加入租户时间（UTC）
+             * @example 2026-10-21T08:46:46Z
+             */
+            joined_at: string;
+            /**
+             * Version
+             * @description 并发乐观锁版本号
+             * @default 1
+             * @example 1
+             */
+            version: number;
+            /**
+             * Affiliations
+             * @description 成员组织归属列表
+             * @example []
+             */
+            affiliations?: components["schemas"]["MemberOrgAffiliationOut"][];
+        };
+        /** TenantMemberPageOut */
+        TenantMemberPageOut: {
+            /**
+             * Items
+             * @description 当前页租户成员列表
+             * @example []
+             */
+            items: components["schemas"]["TenantMemberOut"][];
+            /**
+             * Total
+             * @description 成员总数
+             * @example 10
+             */
+            total: number;
+            /**
+             * Page
+             * @description 当前页码
+             * @example 1
+             */
+            page: number;
+            /**
+             * Page Size
+             * @description 每页数量
+             * @example 20
+             */
+            page_size: number;
+        };
+        /**
+         * TenantMemberStatus
+         * @description 租户成员状态。
+         * @enum {string}
+         */
+        TenantMemberStatus: "active" | "suspended";
+        /** TenantMemberUpdateIn */
+        TenantMemberUpdateIn: {
+            /**
+             * Employee No
+             * @description 租户内工号
+             * @example E10002
+             */
+            employee_no?: string | null;
+            /**
+             * @description 成员状态
+             * @example active
+             */
+            member_status?: components["schemas"]["TenantMemberStatus"] | null;
+        };
+        /** TenantOut */
+        TenantOut: {
+            /**
+             * Id
+             * @description 租户 ID
+             * @example 1
+             */
+            id: number;
+            /**
+             * Slug
+             * @description 租户唯一标识
+             * @example default
+             */
+            slug: string;
+            /**
+             * Name
+             * @description 租户显示名称
+             * @example 默认租户
+             */
+            name: string;
+            /**
+             * @description 租户类型
+             * @example enterprise
+             */
+            kind: components["schemas"]["TenantKind"];
+            /**
+             * @description 组织架构同步模式
+             * @example local
+             */
+            org_sync_mode: components["schemas"]["OrgSyncMode"];
+            /**
+             * Idp Config
+             * @description 身份提供商公开配置
+             * @example {}
+             */
+            idp_config?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Quota Policy
+             * @description 租户配额策略
+             * @example {}
+             */
+            quota_policy?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Governance Policy
+             * @description 租户治理策略
+             * @example {}
+             */
+            governance_policy?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Status
+             * @description 租户状态：1 启用，0 停用
+             * @example 1
+             */
+            status: number | null;
+            /**
+             * Version
+             * @description 并发乐观锁版本号
+             * @default 1
+             * @example 1
+             */
+            version: number;
+            /**
+             * Created At
+             * @description 创建时间（UTC）
+             * @example 2026-10-21T08:46:46Z
+             */
+            created_at: string;
+        };
+        /** TenantPageOut */
+        TenantPageOut: {
+            /**
+             * Items
+             * @description 当前页租户列表
+             * @example []
+             */
+            items: components["schemas"]["TenantOut"][];
+            /**
+             * Total
+             * @description 租户总数
+             * @example 2
+             */
+            total: number;
+            /**
+             * Page
+             * @description 当前页码
+             * @example 1
+             */
+            page: number;
+            /**
+             * Page Size
+             * @description 每页数量
+             * @example 20
+             */
+            page_size: number;
+        };
+        /** TenantUpdateIn */
+        TenantUpdateIn: {
+            /**
+             * Name
+             * @description 租户显示名称
+             * @example 星辰集团
+             */
+            name?: string | null;
+            /**
+             * @description 组织架构同步模式
+             * @example local
+             */
+            org_sync_mode?: components["schemas"]["OrgSyncMode"] | null;
+            /**
+             * Idp Config
+             * @description 身份提供商公开配置
+             * @example {}
+             */
+            idp_config?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Quota Policy
+             * @description 租户配额策略
+             * @example {}
+             */
+            quota_policy?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Governance Policy
+             * @description 租户治理策略
+             * @example {}
+             */
+            governance_policy?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Status
+             * @description 租户状态：1 启用，0 停用
+             * @example 1
+             */
+            status?: (0 | 1) | null;
+        };
         /** TokenOut */
         TokenOut: {
             /**
@@ -11498,6 +13980,13 @@ export interface components {
              * @example sid.secret
              */
             refresh_token: string;
+            /**
+             * Tenant Id
+             * @description 当前会话活动租户 ID
+             * @default 1
+             * @example 1
+             */
+            tenant_id: number;
             /**
              * Token Type
              * @description 令牌类型
@@ -11714,6 +14203,50 @@ export interface components {
          * @enum {string}
          */
         UserRole: "admin" | "user";
+        /** UserTenantMembershipOut */
+        UserTenantMembershipOut: {
+            /**
+             * Tenant Id
+             * @description 租户 ID
+             * @example 1
+             */
+            tenant_id: number;
+            /**
+             * Tenant Slug
+             * @description 租户唯一标识
+             * @example default
+             */
+            tenant_slug: string;
+            /**
+             * Tenant Name
+             * @description 租户名称
+             * @example 默认租户
+             */
+            tenant_name: string;
+            /**
+             * @description 租户类型
+             * @example enterprise
+             */
+            tenant_kind: components["schemas"]["TenantKind"];
+            /**
+             * Employee No
+             * @description 租户内工号
+             * @example E10001
+             */
+            employee_no?: string | null;
+            /**
+             * @description 成员状态
+             * @example active
+             */
+            member_status: components["schemas"]["TenantMemberStatus"];
+            /**
+             * Is Active
+             * @description 是否为当前会话的活动租户
+             * @default false
+             * @example true
+             */
+            is_active: boolean;
+        };
         /** UserUpdateIn */
         UserUpdateIn: {
             /**
@@ -12294,6 +14827,220 @@ export interface operations {
             };
         };
     };
+    get_my_tenants_api_v2_auth_tenants_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserTenantMembershipOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    switch_tenant_api_v2_auth_switch_tenant_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SwitchTenantIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SwitchTenantOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_platform_idp_config_api_v2_auth_sso_platform_idp_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SsoIdpConfigOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    configure_platform_idp_api_v2_auth_sso_platform_idp_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SsoIdpConfigIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SsoIdpConfigOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sso_authorize_api_v2_auth_sso_authorize_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SsoAuthorizeIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SsoAuthorizeOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sso_callback_api_v2_auth_sso_callback_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SsoCallbackIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SsoCallbackOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_me_api_v2_users_me_get: {
         parameters: {
             query?: never;
@@ -12706,6 +15453,1332 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_current_tenant_api_v2_tenants_current_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TenantOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_current_tenant_orgs_api_v2_tenants_current_orgs_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgUnitOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    create_current_tenant_org_api_v2_tenants_current_orgs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrgUnitCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgUnitOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_current_tenant_org_api_v2_tenants_current_orgs__org_unit_id__update_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                org_unit_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrgUnitUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgUnitOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    move_current_tenant_org_api_v2_tenants_current_orgs__org_unit_id__move_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                org_unit_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrgUnitMoveIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgUnitOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_current_tenant_org_api_v2_tenants_current_orgs__org_unit_id__delete_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                org_unit_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_current_tenant_members_api_v2_tenants_current_members_get: {
+        parameters: {
+            query?: {
+                /** @description 按用户名、昵称、邮箱或工号检索 */
+                q?: string | null;
+                /** @description 按组织单元（含下级子树）筛选 */
+                org_unit_id?: number | null;
+                /** @description 按成员状态筛选 */
+                member_status?: components["schemas"]["TenantMemberStatus"] | null;
+                /** @description 页码 */
+                page?: number;
+                /** @description 每页数量 */
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TenantMemberPageOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_current_tenant_member_api_v2_tenants_current_members_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TenantMemberAddIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TenantMemberOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_current_tenant_member_api_v2_tenants_current_members__user_id__update_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                user_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TenantMemberUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TenantMemberOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_current_tenant_member_api_v2_tenants_current_members__user_id__remove_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                user_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_current_tenant_member_orgs_api_v2_tenants_current_members__user_id__orgs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemberOrgAffiliationsSetIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TenantMemberOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_current_tenant_roles_api_v2_tenants_current_roles_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    create_current_tenant_role_api_v2_tenants_current_roles_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoleCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_current_tenant_role_api_v2_tenants_current_roles__role_id__update_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                role_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoleUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_current_tenant_role_api_v2_tenants_current_roles__role_id__delete_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                role_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_current_tenant_role_bindings_api_v2_tenants_current_role_bindings_get: {
+        parameters: {
+            query?: {
+                /** @description 按角色 ID 筛选 */
+                role_id?: number | null;
+                /** @description 按绑定主体类型筛选 */
+                subject_type?: components["schemas"]["RoleSubjectType"] | null;
+                /** @description 按绑定主体 ID 筛选 */
+                subject_id?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleBindingOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_current_tenant_role_binding_api_v2_tenants_current_role_bindings_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoleBindingCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleBindingOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_current_tenant_role_binding_api_v2_tenants_current_role_bindings__binding_id__delete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                binding_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_tenants_api_v2_tenants_get: {
+        parameters: {
+            query?: {
+                /** @description 按租户标识或名称检索 */
+                q?: string | null;
+                /** @description 按状态筛选（1 启用 / 0 停用） */
+                status?: number | null;
+                /** @description 页码 */
+                page?: number;
+                /** @description 每页数量 */
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TenantPageOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_platform_tenant_api_v2_tenants_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TenantCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TenantOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_platform_tenant_api_v2_tenants__tenant_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TenantOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_platform_tenant_api_v2_tenants__tenant_id__update_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                tenant_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TenantUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TenantOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sync_tenant_external_orgs_api_v2_tenants__tenant_id__org_sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExternalOrgSyncIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalOrgSyncOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    configure_tenant_idp_api_v2_tenants__tenant_id__idp_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SsoIdpConfigIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SsoIdpConfigOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_governance_grants_api_v2_governance_grants_get: {
+        parameters: {
+            query: {
+                /** @description 被授权资产类型 */
+                resource_type: components["schemas"]["ResourceType"];
+                /** @description 被授权资产主键 ID */
+                resource_id: number;
+                /** @description 按接收方主体类型筛选 */
+                grantee_type?: components["schemas"]["GranteeType"] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResourceGrantOut"][];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upsert_governance_grant_api_v2_governance_grants_upsert_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResourceGrantUpsertIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResourceGrantOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_governance_grant_api_v2_governance_grants__grant_id__revoke_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                grant_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_governance_approval_tickets_api_v2_governance_approval_tickets_get: {
+        parameters: {
+            query?: {
+                /** @description 查询视角：mine / pending_my_review / all */
+                scope?: "mine" | "pending_my_review" | "all";
+                /** @description 按工单状态筛选 */
+                state?: components["schemas"]["ApprovalTicketState"] | null;
+                /** @description 按工单类型筛选 */
+                ticket_kind?: components["schemas"]["ApprovalTicketKind"] | null;
+                /** @description 页码 */
+                page?: number;
+                /** @description 每页数量 */
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalTicketPageOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_governance_approval_ticket_api_v2_governance_approval_tickets_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalTicketCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalTicketOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_governance_approval_ticket_api_v2_governance_approval_tickets__ticket_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ticket_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalTicketOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    approve_governance_ticket_api_v2_governance_approval_tickets__ticket_id__approve_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                ticket_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalTicketDecisionIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalTicketOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reject_governance_ticket_api_v2_governance_approval_tickets__ticket_id__reject_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                ticket_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalTicketDecisionIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalTicketOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_governance_ticket_api_v2_governance_approval_tickets__ticket_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                ticket_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalTicketOut"];
+                };
             };
             /** @description Not found */
             404: {

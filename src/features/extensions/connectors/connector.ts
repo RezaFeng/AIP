@@ -25,6 +25,7 @@ export const USER_BINDING_MODE_LABELS: Record<McpUserBindingMode, string> = {
   pairing_code: '配对码',
   oauth_redirect: 'OAuth 授权',
   user_secret: '个人密钥',
+  upstream_4a_token: '4A 令牌透传',
 };
 
 export const APPROVAL_MODE_LABELS: Record<ConnectionApprovalMode, string> = {
@@ -117,7 +118,12 @@ export function bindingModeOf(
   connection: Pick<McpConnection, 'user_binding_mode'>,
 ): McpUserBindingMode {
   const mode = connection.user_binding_mode;
-  if (mode === 'pairing_code' || mode === 'oauth_redirect' || mode === 'user_secret') {
+  if (
+    mode === 'pairing_code' ||
+    mode === 'oauth_redirect' ||
+    mode === 'user_secret' ||
+    mode === 'upstream_4a_token'
+  ) {
     return mode;
   }
   return 'none';
@@ -128,8 +134,10 @@ export const isRemoteBindingMode = (mode: McpUserBindingMode) =>
   mode === 'pairing_code' || mode === 'oauth_redirect';
 
 /** 是否启用了个人绑定（为 false 时前端不展示个人绑定入口）。 */
-export const hasPersonalBinding = (connection: Pick<McpConnection, 'user_binding_mode'>) =>
-  bindingModeOf(connection) !== 'none';
+export function hasPersonalBinding(connection: Pick<McpConnection, 'user_binding_mode'>) {
+  const mode = bindingModeOf(connection);
+  return mode !== 'none' && mode !== 'upstream_4a_token';
+}
 
 /** 是否按调用者身份运行（开启身份透传或启用个人绑定，均自动禁用共享连接凭据）。 */
 export const isPerUserMode = (

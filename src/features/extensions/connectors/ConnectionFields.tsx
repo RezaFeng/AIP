@@ -54,6 +54,7 @@ const adminBindingOptions: { value: McpUserBindingMode; label: string }[] = [
   { value: 'pairing_code', label: USER_BINDING_MODE_LABELS.pairing_code },
   { value: 'oauth_redirect', label: USER_BINDING_MODE_LABELS.oauth_redirect },
   { value: 'user_secret', label: USER_BINDING_MODE_LABELS.user_secret },
+  { value: 'upstream_4a_token', label: USER_BINDING_MODE_LABELS.upstream_4a_token },
 ];
 
 const userBindingOptions: { value: McpUserBindingMode; label: string }[] = [
@@ -82,7 +83,13 @@ export function buildConnectionSchema(connection?: McpConnection, isAdmin = fals
       stateful: z.boolean(),
       visibility: z.enum(['private', 'public']),
       propagateUserIdentity: z.boolean(),
-      userBindingMode: z.enum(['none', 'pairing_code', 'oauth_redirect', 'user_secret']),
+      userBindingMode: z.enum([
+        'none',
+        'pairing_code',
+        'oauth_redirect',
+        'user_secret',
+        'upstream_4a_token',
+      ]),
       shareCredentials: z.boolean(),
       enabled: z.boolean().optional(),
     })

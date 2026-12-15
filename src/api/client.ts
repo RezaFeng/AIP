@@ -72,11 +72,31 @@ export function idempotencyKey(key?: string): Record<string, string> {
   return { 'Idempotency-Key': key ?? randomUuid() };
 }
 
+type SessionMessage = 'logout' | 'session-updated' | 'tenant-switched';
+
 const sessionChannel =
   typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel('nashu:auth');
 
 let sessionGeneration = 0;
 let refreshing: Promise<boolean> | null = null;
+
+const tenantListeners = new Set<() => void>();
+
+/** 订阅活动单位变化（本标签页切换、其他标签页切换或令牌被动换发）。 */
+export function onTenantContextChanged(listener: () => void): () => void {
+  tenantListeners.add(listener);
+  return () => {
+    tenantListeners.delete(listener);
+  };
+}
+
+function notifyTenantListeners() {
+  for (const listener of tenantListeners) listener();
+}
+
+function postSessionMessage(message: SessionMessage) {
+  sessionChannel?.postMessage(message);
+}
 
 function clearLocalSession() {
   sessionGeneration += 1;
@@ -88,17 +108,34 @@ export function setLocalSession(accessToken: string, sessionId: string) {
   sessionGeneration += 1;
   refreshing = null;
   useAuthStore.getState().setSession(accessToken, sessionId);
-  sessionChannel?.postMessage('changed');
+  postSessionMessage('session-updated');
+}
+
+/** 切换活动单位后换用新令牌，并通知本标签页与其他标签页刷新单位相关数据。 */
+export function setActiveTenantSession(accessToken: string, sessionId: string) {
+  sessionGeneration += 1;
+  refreshing = null;
+  useAuthStore.getState().setSession(accessToken, sessionId);
+  postSessionMessage('tenant-switched');
+  notifyTenantListeners();
 }
 
 export function clearAndBroadcastSession() {
   clearLocalSession();
-  sessionChannel?.postMessage('changed');
+  postSessionMessage('logout');
 }
 
 if (sessionChannel) {
-  sessionChannel.onmessage = () => {
-    clearLocalSession();
+  sessionChannel.onmessage = (event: MessageEvent<SessionMessage | 'changed'>) => {
+    if (event.data === 'logout' || event.data === 'changed') {
+      clearLocalSession();
+    } else if (event.data === 'tenant-switched') {
+      void refreshSession().then((ok) => {
+        if (ok) notifyTenantListeners();
+      });
+    } else if (useAuthStore.getState().status !== 'authenticated') {
+      void refreshSession();
+    }
   };
 }
 
@@ -158,6 +195,17 @@ export async function authorizedFetch(
     return authorizedFetch(path, options, false);
   }
   if (
+    response.status === 409 &&
+    retry &&
+    generation === sessionGeneration &&
+    !path.startsWith('/auth/') &&
+    (await isActiveTenantChanged(response)) &&
+    (await refreshSession())
+  ) {
+    notifyTenantListeners();
+    return authorizedFetch(path, options, false);
+  }
+  if (
     response.status === 401 &&
     generation === sessionGeneration &&
     sentToken &&
@@ -167,6 +215,15 @@ export async function authorizedFetch(
     clearLocalSession();
   }
   return response;
+}
+
+/** 会话活动单位已在别处切换：用克隆响应判断，保证普通业务 409 原样交给调用方。 */
+async function isActiveTenantChanged(response: Response): Promise<boolean> {
+  const problem = (await response
+    .clone()
+    .json()
+    .catch(() => null)) as ProblemDetail | null;
+  return problem?.code === 'ACTIVE_TENANT_CHANGED';
 }
 
 export async function request<T>(

@@ -1,8 +1,9 @@
-import { Ellipsis, KeyRound, LogOut, Power, Trash2, Users } from 'lucide-react';
+import { Building2, Ellipsis, KeyRound, LogOut, Power, Trash2, Users } from 'lucide-react';
 import { userApi, type ManagedUser } from '@/api/users';
 import { breakpoints } from '@/app/breakpoints';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
+import { MemberAvatar } from '@/components/EntityAvatar';
 import { InfoPanel } from '@/components/InfoPanel';
 import { PaginationBar } from '@/components/PaginationBar';
 import { Badge } from '@/components/ui/badge';
@@ -25,9 +26,8 @@ import {
 } from '@/components/ui/table';
 import { useAction } from '@/hooks/useAction';
 import { useMinWidth } from '@/hooks/useMediaQuery';
-import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
-import { useRefreshUsers } from './queries';
+import { useRefreshUserAdmin } from './queries';
 import {
   ROLE_BADGE_CLASSES,
   ROLE_LABELS,
@@ -47,6 +47,7 @@ interface Props {
   onResetFilters: () => void;
   onEdit: (user: ManagedUser) => void;
   onResetPassword: (user: ManagedUser) => void;
+  onJoinTenant: (user: ManagedUser) => void;
 }
 
 export function UserTable({
@@ -61,9 +62,10 @@ export function UserTable({
   onResetFilters,
   onEdit,
   onResetPassword,
+  onJoinTenant,
 }: Props) {
   const isTabletUp = useMinWidth(breakpoints.tablet);
-  const refresh = useRefreshUsers();
+  const refresh = useRefreshUserAdmin();
   const { run, pending } = useAction(() => refresh(false));
 
   const confirmToggleStatus = (user: ManagedUser) => {
@@ -80,7 +82,7 @@ export function UserTable({
           <InfoPanel
             items={[
               { label: '用户名', value: user.username ?? '—' },
-              { label: '角色', value: ROLE_LABELS[user.role] },
+              { label: '平台角色', value: ROLE_LABELS[user.role] },
             ]}
           />
         </div>
@@ -111,7 +113,7 @@ export function UserTable({
             items={[
               { label: '用户名', value: user.username ?? '—' },
               { label: '邮箱', value: user.mail || '—' },
-              { label: '角色', value: ROLE_LABELS[user.role] },
+              { label: '平台角色', value: ROLE_LABELS[user.role] },
             ]}
           />
         </div>
@@ -153,6 +155,10 @@ export function UserTable({
             <Ellipsis className="size-4" />
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
+            <DropdownMenuItem onClick={() => onJoinTenant(user)}>
+              <Building2 className="size-4" />
+              加入当前单位
+            </DropdownMenuItem>
             <DropdownMenuItem onClick={() => onResetPassword(user)}>
               <KeyRound className="size-4" />
               重置密码
@@ -227,7 +233,7 @@ export function UserTable({
                 items={[
                   { label: '邮箱', value: user.mail || '—' },
                   {
-                    label: '角色',
+                    label: '平台角色',
                     value: (
                       <Badge variant="outline" className={ROLE_BADGE_CLASSES[user.role]}>
                         {ROLE_LABELS[user.role]}
@@ -288,7 +294,7 @@ export function UserTable({
                 邮箱
               </TableHead>
               <TableHead className="h-11 px-4 text-xs font-normal text-muted-foreground">
-                角色
+                平台角色
               </TableHead>
               <TableHead className="h-11 px-4 text-xs font-normal text-muted-foreground">
                 状态
@@ -388,18 +394,10 @@ export function UserTable({
 
 function UserIdentityCell({ user, isSelf }: { user: ManagedUser; isSelf: boolean }) {
   const label = userDisplayLabel(user);
-  const initial = label.slice(0, 1).toUpperCase();
 
   return (
     <div className="flex items-center gap-3">
-      <div
-        className={cn(
-          'flex size-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold',
-          'bg-[var(--nw-avatar-bg)] text-[var(--nw-type-accent)]',
-        )}
-      >
-        {initial}
-      </div>
+      <MemberAvatar name={label} kind="human" size="sm" />
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="truncate text-sm font-medium text-foreground">{label}</span>

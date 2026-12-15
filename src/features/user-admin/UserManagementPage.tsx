@@ -1,169 +1,269 @@
 import { Plus } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import type { ManagedUser, UserRole } from '@/api/users';
-import { PageFilters, PageHeader, PageShell } from '@/components/PageShell';
-import { SearchInput } from '@/components/SearchInput';
-import { SegmentedControl } from '@/components/SegmentedControl';
+import { useEffect, useState, type ReactNode } from 'react';
+import { Navigate, useSearchParams } from 'react-router';
+import { toast } from 'sonner';
+import { ApiError } from '@/api/client';
+import type { Tenant, TenantMember, TenantRole } from '@/api/tenants';
+import { userApi, type ManagedUser } from '@/api/users';
+import { PageHeader, PageShell } from '@/components/PageShell';
 import { Button } from '@/components/ui/button';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
+import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
-import { useManagedUsers } from './queries';
+import { AccountsPanel } from './AccountsPanel';
+import { MemberAddDrawer } from './MemberAddDrawer';
+import { MemberEditDrawer } from './MemberEditDrawer';
+import { MembersPanel, type OrgOverlayAction } from './MembersPanel';
+import { OrgUnitDialog, type OrgDialogState } from './OrgUnitDialog';
+import {
+  useActiveTenantId,
+  useActorPermissions,
+  useCurrentTenant,
+  useOrgTree,
+  useTenantRoles,
+} from './queries';
 import { ResetPasswordDialog } from './ResetPasswordDialog';
+import { RoleBindingDialog } from './RoleBindingDialog';
+import { RoleFormDrawer } from './RoleFormDrawer';
+import { RoleManagementPanel } from './RoleManagementPanel';
+import { TenantFormDrawer } from './TenantFormDrawer';
+import { TenantManagementPanel } from './TenantManagementPanel';
+import { TenantSwitcher } from './TenantSwitcher';
 import { UserFormDrawer } from './UserFormDrawer';
-import { UserTable } from './UserTable';
-import { ROLE_LABELS } from './validation';
 
-type RoleFilter = 'all' | UserRole;
-type StatusFilter = 'all' | 'active' | 'disabled';
+type Tab = 'members' | 'roles' | 'tenants' | 'accounts';
 
-const ROLE_FILTER_OPTIONS: { value: RoleFilter; label: string }[] = [
-  { value: 'all', label: '全部角色' },
-  { value: 'admin', label: ROLE_LABELS.admin },
-  { value: 'user', label: ROLE_LABELS.user },
-];
+const PLATFORM_TABS: Tab[] = ['tenants', 'accounts'];
 
-const STATUS_FILTER_OPTIONS: { value: StatusFilter; label: string }[] = [
-  { value: 'all', label: '全部' },
-  { value: 'active', label: '已启用' },
-  { value: 'disabled', label: '已停用' },
-];
+const TAB_LABELS: Record<Tab, string> = {
+  members: '成员与组织',
+  roles: '角色与权限',
+  tenants: '单位管理',
+  accounts: '平台账号',
+};
+
+const DESCRIPTIONS: Record<Tab, string> = {
+  members: '按组织架构管理本单位成员、归属组织与角色授权。',
+  roles: '维护本单位角色的权限范围，并将角色授予成员或组织。',
+  tenants: '维护平台内的全部单位及其组织维护方式与配额策略。',
+  accounts: '管理平台全局账号，同一账号可加入一个或多个单位。',
+};
+
+type Overlay =
+  | { type: 'member-add'; user?: ManagedUser }
+  | { type: 'member-edit'; member: TenantMember }
+  | { type: 'org'; state: OrgDialogState }
+  | { type: 'role-form'; role?: TenantRole }
+  | { type: 'role-binding'; roleId?: number }
+  | { type: 'tenant-form'; tenant?: Tenant }
+  | { type: 'account-form'; user?: ManagedUser }
+  | { type: 'account-reset'; user: ManagedUser };
 
 export function UserManagementPage() {
+  const [params, setParams] = useSearchParams();
   const currentUser = useCurrentUser().data;
-  const [keyword, setKeyword] = useState('');
-  const [debouncedKeyword, setDebouncedKeyword] = useState('');
-  const [roleFilter, setRoleFilter] = useState<RoleFilter>('all');
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(20);
+  const permissions = useActorPermissions();
+  const tenantQuery = useCurrentTenant();
+  const tenantId = useActiveTenantId();
+  const { orgs, tree } = useOrgTree();
+  const roles = useTenantRoles(permissions.isPlatformAdmin || permissions.canManageRole);
 
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [editingUser, setEditingUser] = useState<ManagedUser | undefined>();
-  const [drawerKey, setDrawerKey] = useState(0);
-  const [resetUser, setResetUser] = useState<ManagedUser | null>(null);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDebouncedKeyword(keyword);
-      setPage(1);
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [keyword]);
-
-  const usersQuery = useManagedUsers({
-    q: debouncedKeyword || undefined,
-    role: roleFilter === 'all' ? undefined : roleFilter,
-    status: statusFilter === 'all' ? undefined : statusFilter === 'active' ? 1 : 0,
-    page,
-    page_size: pageSize,
+  const [selection, setSelection] = useState<{ tenantId?: number; orgId: number | null }>({
+    orgId: null,
   });
+  const [overlay, setOverlay] = useState<Overlay>();
+  const [overlayOpen, setOverlayOpen] = useState(false);
+  const [sessionKey, setSessionKey] = useState(0);
 
-  const openCreate = () => {
-    setEditingUser(undefined);
-    setDrawerKey((k) => k + 1);
-    setDrawerOpen(true);
+  const forbidden = tenantQuery.error instanceof ApiError && tenantQuery.error.status === 403;
+  useEffect(() => {
+    if (forbidden && !permissions.isPlatformAdmin) toast.error('当前账号没有管理本单位用户的权限');
+  }, [forbidden, permissions.isPlatformAdmin]);
+  if (forbidden && !permissions.isPlatformAdmin) return <Navigate to="/" replace />;
+
+  const requested = params.get('tab') as Tab | null;
+  const tab: Tab =
+    requested &&
+    requested in TAB_LABELS &&
+    (permissions.isPlatformAdmin || !PLATFORM_TABS.includes(requested))
+      ? requested
+      : 'members';
+  const selectedOrgId = selection.tenantId === tenantId ? selection.orgId : null;
+
+  const openOverlay = (next: Overlay) => {
+    setOverlay(next);
+    setSessionKey((key) => key + 1);
+    setOverlayOpen(true);
+  };
+  const setTab = (next: Tab) =>
+    setParams(next === 'members' ? {} : { tab: next }, { replace: true });
+  const selectOrg = (orgId: number | null) => setSelection({ tenantId, orgId });
+
+  const openResetPassword = async (member: TenantMember) => {
+    try {
+      openOverlay({ type: 'account-reset', user: await userApi.get(member.user_id) });
+    } catch (error) {
+      toast.error((error as Error).message);
+    }
   };
 
-  const openEdit = (user: ManagedUser) => {
-    setEditingUser(user);
-    setDrawerKey((k) => k + 1);
-    setDrawerOpen(true);
+  const actions: Record<Tab, ReactNode> = {
+    members: permissions.canManageMember && (
+      <Button type="button" onClick={() => openOverlay({ type: 'member-add' })}>
+        <Plus className="size-4" />
+        添加成员
+      </Button>
+    ),
+    roles: permissions.canManageRole && (
+      <Button type="button" onClick={() => openOverlay({ type: 'role-form' })}>
+        <Plus className="size-4" />
+        新建角色
+      </Button>
+    ),
+    tenants: (
+      <Button type="button" onClick={() => openOverlay({ type: 'tenant-form' })}>
+        <Plus className="size-4" />
+        新建单位
+      </Button>
+    ),
+    accounts: (
+      <Button type="button" onClick={() => openOverlay({ type: 'account-form' })}>
+        <Plus className="size-4" />
+        添加用户
+      </Button>
+    ),
   };
 
-  const resetFilters = () => {
-    setKeyword('');
-    setDebouncedKeyword('');
-    setRoleFilter('all');
-    setStatusFilter('all');
-    setPage(1);
-  };
-
-  const hasFilters = Boolean(keyword.trim()) || roleFilter !== 'all' || statusFilter !== 'all';
+  const visibleTabs = (Object.keys(TAB_LABELS) as Tab[]).filter(
+    (key) => permissions.isPlatformAdmin || !PLATFORM_TABS.includes(key),
+  );
+  const isOpen = (type: Overlay['type']) => overlayOpen && overlay?.type === type;
 
   return (
     <PageShell>
       <PageHeader
-        title="用户管理"
-        actions={
-          <Button type="button" onClick={openCreate}>
-            <Plus className="size-4" />
-            添加用户
-          </Button>
+        title={
+          <span className="flex flex-wrap items-center gap-3">
+            用户管理
+            <TenantSwitcher tenant={tenantQuery.data} />
+          </span>
         }
+        description={DESCRIPTIONS[tab]}
+        actions={actions[tab]}
       />
 
-      <PageFilters>
-        <SearchInput
-          value={keyword}
-          onChange={setKeyword}
-          placeholder="搜索用户名、昵称或邮箱"
-          className="min-w-[220px] flex-1 sm:max-w-[320px]"
-        />
+      <Tabs value={tab} onValueChange={(key) => setTab(key as Tab)} className="gap-4">
+        <TabsList variant="line" className="overflow-x-auto">
+          {visibleTabs.map((key) => (
+            <TabsTrigger key={key} value={key}>
+              {TAB_LABELS[key]}
+            </TabsTrigger>
+          ))}
+        </TabsList>
 
-        <Select
-          value={roleFilter}
-          items={ROLE_FILTER_OPTIONS}
-          onValueChange={(val) => {
-            if (!val) return;
-            setRoleFilter(val as RoleFilter);
-            setPage(1);
-          }}
-        >
-          <SelectTrigger size="sm" aria-label="角色筛选" className="w-[136px]">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent align="start">
-            {ROLE_FILTER_OPTIONS.map((opt) => (
-              <SelectItem key={opt.value} value={opt.value}>
-                {opt.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <TabsContent value="members">
+          <MembersPanel
+            tenant={tenantQuery.data}
+            permissions={permissions}
+            selectedOrgId={selectedOrgId}
+            onSelectOrg={selectOrg}
+            onOrgAction={(action: OrgOverlayAction) =>
+              openOverlay({ type: 'org', state: toOrgState(action) })
+            }
+            onEditMember={(member) => openOverlay({ type: 'member-edit', member })}
+            onResetPassword={(member) => void openResetPassword(member)}
+          />
+        </TabsContent>
+        <TabsContent value="roles">
+          <RoleManagementPanel
+            canManage={permissions.canManageRole}
+            onEditRole={(role) => openOverlay({ type: 'role-form', role })}
+            onAddBinding={(role) => openOverlay({ type: 'role-binding', roleId: role.id })}
+          />
+        </TabsContent>
+        {permissions.isPlatformAdmin && (
+          <>
+            <TabsContent value="tenants">
+              <TenantManagementPanel
+                onEdit={(tenant) => openOverlay({ type: 'tenant-form', tenant })}
+                onSwitched={() => {
+                  setTab('members');
+                  setSelection({ orgId: null });
+                }}
+              />
+            </TabsContent>
+            <TabsContent value="accounts">
+              <AccountsPanel
+                onEdit={(user) => openOverlay({ type: 'account-form', user })}
+                onResetPassword={(user) => openOverlay({ type: 'account-reset', user })}
+                onJoinTenant={(user) => openOverlay({ type: 'member-add', user })}
+              />
+            </TabsContent>
+          </>
+        )}
+      </Tabs>
 
-        <SegmentedControl<StatusFilter>
-          aria-label="账号状态筛选"
-          value={statusFilter}
-          options={STATUS_FILTER_OPTIONS}
-          onChange={(next) => {
-            setStatusFilter(next);
-            setPage(1);
-          }}
-        />
-      </PageFilters>
-
-      <UserTable
-        users={usersQuery.data?.items ?? []}
-        total={usersQuery.data?.total ?? 0}
-        page={page}
-        pageSize={pageSize}
-        loading={usersQuery.isPending}
-        hasFilters={hasFilters}
+      <MemberAddDrawer
+        open={isOpen('member-add')}
+        sessionKey={sessionKey}
+        presetUser={overlay?.type === 'member-add' ? overlay.user : undefined}
+        defaultOrgId={selectedOrgId}
+        onOpenChange={setOverlayOpen}
+      />
+      <MemberEditDrawer
+        open={isOpen('member-edit')}
+        sessionKey={sessionKey}
+        member={overlay?.type === 'member-edit' ? overlay.member : undefined}
         currentUserId={currentUser?.id}
-        onPageChange={(nextPage, nextSize) => {
-          setPage(nextPage);
-          setPageSize(nextSize);
-        }}
-        onResetFilters={resetFilters}
-        onEdit={openEdit}
-        onResetPassword={setResetUser}
+        canManageRole={permissions.canManageRole}
+        onOpenChange={setOverlayOpen}
       />
-
+      <OrgUnitDialog
+        state={isOpen('org') && overlay?.type === 'org' ? overlay.state : null}
+        tree={tree}
+        orgs={orgs}
+        onClose={() => setOverlayOpen(false)}
+      />
+      <RoleFormDrawer
+        open={isOpen('role-form')}
+        sessionKey={sessionKey}
+        role={overlay?.type === 'role-form' ? overlay.role : undefined}
+        onOpenChange={setOverlayOpen}
+      />
+      <RoleBindingDialog
+        open={isOpen('role-binding')}
+        sessionKey={sessionKey}
+        roles={roles.data ?? []}
+        roleId={overlay?.type === 'role-binding' ? overlay.roleId : undefined}
+        onOpenChange={setOverlayOpen}
+      />
+      <TenantFormDrawer
+        open={isOpen('tenant-form')}
+        sessionKey={sessionKey}
+        tenant={overlay?.type === 'tenant-form' ? overlay.tenant : undefined}
+        onOpenChange={setOverlayOpen}
+      />
       <UserFormDrawer
-        open={drawerOpen}
-        user={editingUser}
+        open={isOpen('account-form')}
+        user={overlay?.type === 'account-form' ? overlay.user : undefined}
         currentUserId={currentUser?.id}
-        sessionKey={drawerKey}
-        onOpenChange={setDrawerOpen}
+        sessionKey={sessionKey}
+        onOpenChange={setOverlayOpen}
       />
-
-      <ResetPasswordDialog user={resetUser} onClose={() => setResetUser(null)} />
+      <ResetPasswordDialog
+        user={isOpen('account-reset') && overlay?.type === 'account-reset' ? overlay.user : null}
+        onClose={() => setOverlayOpen(false)}
+      />
     </PageShell>
   );
+}
+
+function toOrgState(action: OrgOverlayAction): OrgDialogState {
+  switch (action.type) {
+    case 'create':
+      return { mode: 'create', parent: action.parent };
+    case 'edit':
+      return { mode: 'edit', org: action.org };
+    case 'move':
+      return { mode: 'move', org: action.org };
+  }
 }

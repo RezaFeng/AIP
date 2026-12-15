@@ -1,6 +1,6 @@
-import { createBrowserRouter, Navigate } from 'react-router';
+import { createBrowserRouter, Navigate, Outlet } from 'react-router';
 import { RequireAuth } from '@/features/auth/RequireAuth';
-import { AdminLayout } from '@/layouts/AdminLayout';
+import { AdminIndexRedirect, AdminLayout } from '@/layouts/AdminLayout';
 import { AppLayout } from '@/layouts/AppLayout';
 import { PendingPage } from '@/pages/PendingPage';
 import { RouteError } from '@/pages/RouteError';
@@ -60,19 +60,29 @@ export const router = createBrowserRouter([
     path: '/admin',
     HydrateFallback: EmptyFallback,
     element: (
-      <RequireAuth adminOnly>
+      <RequireAuth>
         <AdminLayout />
       </RequireAuth>
     ),
     errorElement: <RouteError />,
     children: [
-      { index: true, element: <Navigate to="/admin/models" replace /> },
+      { index: true, element: <AdminIndexRedirect /> },
       {
         path: 'models',
-        lazy: async () => ({
-          Component: (await import('@/features/model-admin/ModelManagementPage'))
-            .ModelManagementPage,
-        }),
+        element: (
+          <RequireAuth adminOnly>
+            <Outlet />
+          </RequireAuth>
+        ),
+        children: [
+          {
+            index: true,
+            lazy: async () => ({
+              Component: (await import('@/features/model-admin/ModelManagementPage'))
+                .ModelManagementPage,
+            }),
+          },
+        ],
       },
       {
         path: 'users',

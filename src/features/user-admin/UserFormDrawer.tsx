@@ -1,12 +1,8 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { Eye, EyeOff, Wand2 } from 'lucide-react';
-import { useState } from 'react';
 import { Controller, useForm, useWatch } from 'react-hook-form';
 import { userApi, type ManagedUser } from '@/api/users';
-import { CopyActionButton } from '@/components/CopyActionButton';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 import {
   Select,
   SelectContent,
@@ -24,11 +20,12 @@ import {
 } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
 import { useAction } from '@/hooks/useAction';
-import { useRefreshUsers } from './queries';
+import { FormField, IDENTIFIER_INPUT_PROPS } from './FormField';
+import { PasswordFields } from './PasswordFields';
+import { useRefreshUserAdmin } from './queries';
 import {
   createUserSchema,
   editUserSchema,
-  generateStrongPassword,
   ROLE_OPTIONS,
   userDisplayLabel,
   type CreateUserFormValues,
@@ -66,10 +63,41 @@ export function UserFormDrawer({ open, user, currentUserId, sessionKey, onOpenCh
   );
 }
 
+function RoleSelect({
+  id,
+  value,
+  disabled,
+  onChange,
+}: {
+  id: string;
+  value: CreateUserFormValues['role'];
+  disabled: boolean;
+  onChange: (role: CreateUserFormValues['role']) => void;
+}) {
+  return (
+    <Select
+      disabled={disabled}
+      value={value}
+      items={ROLE_OPTIONS}
+      onValueChange={(val) => val && onChange(val as CreateUserFormValues['role'])}
+    >
+      <SelectTrigger id={id} className="w-full">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {ROLE_OPTIONS.map((opt) => (
+          <SelectItem key={opt.value} value={opt.value}>
+            {opt.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
 function CreateUserBody({ onClose }: { onClose: () => void }) {
-  const refresh = useRefreshUsers();
+  const refresh = useRefreshUserAdmin();
   const { run, pending } = useAction(() => refresh(false));
-  const [showPassword, setShowPassword] = useState(false);
 
   const form = useForm<CreateUserFormValues>({
     resolver: zodResolver(createUserSchema),
@@ -92,13 +120,6 @@ function CreateUserBody({ onClose }: { onClose: () => void }) {
   } = form;
 
   const passwordValue = useWatch({ control, name: 'password' });
-
-  const handleGenerate = () => {
-    const generated = generateStrongPassword();
-    setValue('password', generated, { shouldValidate: true, shouldDirty: true });
-    setValue('confirmPassword', generated, { shouldValidate: true, shouldDirty: true });
-    setShowPassword(true);
-  };
 
   return (
     <>
@@ -129,24 +150,19 @@ function CreateUserBody({ onClose }: { onClose: () => void }) {
             if (ok) onClose();
           })}
         >
-          <div className="flex flex-col gap-2">
-            <Label htmlFor="user-create-username">用户名</Label>
+          <FormField id="user-create-username" label="用户名" error={errors.username?.message}>
             <Input
               id="user-create-username"
               maxLength={64}
-              autoComplete="off"
               disabled={pending}
               placeholder="字母开头，3–64 位字母、数字或下划线"
               aria-invalid={Boolean(errors.username)}
+              {...IDENTIFIER_INPUT_PROPS}
               {...register('username')}
             />
-            {errors.username && (
-              <p className="text-xs text-destructive">{errors.username.message}</p>
-            )}
-          </div>
+          </FormField>
 
-          <div className="flex flex-col gap-2">
-            <Label htmlFor="user-create-nickname">昵称</Label>
+          <FormField id="user-create-nickname" label="昵称" error={errors.nickname?.message}>
             <Input
               id="user-create-nickname"
               maxLength={128}
@@ -155,111 +171,51 @@ function CreateUserBody({ onClose }: { onClose: () => void }) {
               aria-invalid={Boolean(errors.nickname)}
               {...register('nickname')}
             />
-            {errors.nickname && (
-              <p className="text-xs text-destructive">{errors.nickname.message}</p>
-            )}
-          </div>
+          </FormField>
 
-          <div className="flex flex-col gap-2">
-            <Label htmlFor="user-create-mail">邮箱</Label>
+          <FormField id="user-create-mail" label="邮箱" error={errors.mail?.message}>
             <Input
               id="user-create-mail"
               type="email"
-              autoComplete="off"
               disabled={pending}
               placeholder="选填，可用于登录"
               aria-invalid={Boolean(errors.mail)}
+              {...IDENTIFIER_INPUT_PROPS}
               {...register('mail')}
             />
-            {errors.mail && <p className="text-xs text-destructive">{errors.mail.message}</p>}
-          </div>
+          </FormField>
 
-          <div className="flex flex-col gap-2">
-            <Label htmlFor="user-create-role">角色</Label>
+          <FormField id="user-create-role" label="平台角色">
             <Controller
               control={control}
               name="role"
               render={({ field }) => (
-                <Select
-                  disabled={pending}
+                <RoleSelect
+                  id="user-create-role"
                   value={field.value}
-                  items={ROLE_OPTIONS}
-                  onValueChange={(val) => val && field.onChange(val)}
-                >
-                  <SelectTrigger id="user-create-role" className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {ROLE_OPTIONS.map((opt) => (
-                      <SelectItem key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                  disabled={pending}
+                  onChange={field.onChange}
+                />
               )}
             />
-          </div>
+          </FormField>
 
-          <div className="flex flex-col gap-2">
-            <div className="flex items-center justify-between gap-2">
-              <Label htmlFor="user-create-password">初始密码</Label>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="h-7 px-2 text-xs text-primary"
-                disabled={pending}
-                onClick={handleGenerate}
-              >
-                <Wand2 className="size-3.5" />
-                随机生成
-              </Button>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <div className="relative flex-1">
-                <Input
-                  id="user-create-password"
-                  type={showPassword ? 'text' : 'password'}
-                  autoComplete="new-password"
-                  disabled={pending}
-                  placeholder="12–72 位，含大小写字母和数字"
-                  className="pr-9 font-mono"
-                  aria-invalid={Boolean(errors.password)}
-                  {...register('password')}
-                />
-                <button
-                  type="button"
-                  aria-label={showPassword ? '隐藏密码' : '显示密码'}
-                  onClick={() => setShowPassword((v) => !v)}
-                  className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer rounded p-1 text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                >
-                  {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-                </button>
-              </div>
-              {passwordValue && <CopyActionButton text={passwordValue} label="复制初始密码" />}
-            </div>
-            {errors.password && (
-              <p className="text-xs text-destructive">{errors.password.message}</p>
-            )}
-          </div>
-
-          <div className="flex flex-col gap-2">
-            <Label htmlFor="user-create-confirm">确认密码</Label>
-            <Input
-              id="user-create-confirm"
-              type={showPassword ? 'text' : 'password'}
-              autoComplete="new-password"
-              disabled={pending}
-              placeholder="再次输入初始密码"
-              className="font-mono"
-              aria-invalid={Boolean(errors.confirmPassword)}
-              {...register('confirmPassword')}
-            />
-            {errors.confirmPassword && (
-              <p className="text-xs text-destructive">{errors.confirmPassword.message}</p>
-            )}
-          </div>
+          <PasswordFields
+            idPrefix="user-create"
+            passwordLabel="初始密码"
+            passwordField={register('password')}
+            confirmField={register('confirmPassword')}
+            value={passwordValue}
+            errors={{
+              password: errors.password?.message,
+              confirm: errors.confirmPassword?.message,
+            }}
+            disabled={pending}
+            onGenerate={(generated) => {
+              setValue('password', generated, { shouldValidate: true, shouldDirty: true });
+              setValue('confirmPassword', generated, { shouldValidate: true, shouldDirty: true });
+            }}
+          />
         </form>
       </div>
 
@@ -284,7 +240,7 @@ function EditUserBody({
   isSelf: boolean;
   onClose: () => void;
 }) {
-  const refresh = useRefreshUsers();
+  const refresh = useRefreshUserAdmin();
   const { run, pending } = useAction(() => refresh(isSelf));
 
   const form = useForm<EditUserFormValues>({
@@ -330,18 +286,16 @@ function EditUserBody({
             if (ok) onClose();
           })}
         >
-          <div className="flex flex-col gap-2">
-            <Label htmlFor="user-edit-username">用户名</Label>
+          <FormField id="user-edit-username" label="用户名">
             <Input
               id="user-edit-username"
               value={user.username ?? ''}
               disabled
               className="font-mono"
             />
-          </div>
+          </FormField>
 
-          <div className="flex flex-col gap-2">
-            <Label htmlFor="user-edit-nickname">昵称</Label>
+          <FormField id="user-edit-nickname" label="昵称" error={errors.nickname?.message}>
             <Input
               id="user-edit-nickname"
               maxLength={128}
@@ -350,56 +304,39 @@ function EditUserBody({
               aria-invalid={Boolean(errors.nickname)}
               {...register('nickname')}
             />
-            {errors.nickname && (
-              <p className="text-xs text-destructive">{errors.nickname.message}</p>
-            )}
-          </div>
+          </FormField>
 
-          <div className="flex flex-col gap-2">
-            <Label htmlFor="user-edit-mail">邮箱</Label>
+          <FormField id="user-edit-mail" label="邮箱" error={errors.mail?.message}>
             <Input
               id="user-edit-mail"
               type="email"
-              autoComplete="off"
               disabled={pending}
               placeholder="选填，可用于登录"
               aria-invalid={Boolean(errors.mail)}
+              {...IDENTIFIER_INPUT_PROPS}
               {...register('mail')}
             />
-            {errors.mail && <p className="text-xs text-destructive">{errors.mail.message}</p>}
-          </div>
+          </FormField>
 
-          <div className="flex flex-col gap-2">
-            <Label htmlFor="user-edit-role">角色</Label>
+          <FormField id="user-edit-role" label="平台角色">
             <Controller
               control={control}
               name="role"
               render={({ field }) => (
-                <Select
-                  disabled={pending}
+                <RoleSelect
+                  id="user-edit-role"
                   value={field.value}
-                  items={ROLE_OPTIONS}
-                  onValueChange={(val) => val && field.onChange(val)}
-                >
-                  <SelectTrigger id="user-edit-role" className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {ROLE_OPTIONS.map((opt) => (
-                      <SelectItem key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                  disabled={pending}
+                  onChange={field.onChange}
+                />
               )}
             />
-          </div>
+          </FormField>
 
           <div className="flex items-center justify-between gap-4 rounded-lg border border-border bg-card px-4 py-3">
-            <Label htmlFor="user-edit-enabled" className="cursor-pointer">
+            <label htmlFor="user-edit-enabled" className="cursor-pointer text-sm font-medium">
               账号启用
-            </Label>
+            </label>
             <Controller
               control={control}
               name="enabled"

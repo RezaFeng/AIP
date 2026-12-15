@@ -1,9 +1,6 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { Eye, EyeOff, Wand2 } from 'lucide-react';
-import { useState } from 'react';
 import { useForm, useWatch } from 'react-hook-form';
 import { userApi, type ManagedUser } from '@/api/users';
-import { CopyActionButton } from '@/components/CopyActionButton';
 import { InfoPanel } from '@/components/InfoPanel';
 import { Button } from '@/components/ui/button';
 import {
@@ -14,12 +11,10 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 import { useAction } from '@/hooks/useAction';
-import { useRefreshUsers } from './queries';
+import { PasswordFields } from './PasswordFields';
+import { useRefreshUserAdmin } from './queries';
 import {
-  generateStrongPassword,
   resetPasswordSchema,
   ROLE_LABELS,
   userDisplayLabel,
@@ -42,9 +37,8 @@ export function ResetPasswordDialog({ user, onClose }: Props) {
 }
 
 function ResetPasswordBody({ user, onClose }: { user: ManagedUser; onClose: () => void }) {
-  const refresh = useRefreshUsers();
+  const refresh = useRefreshUserAdmin();
   const { run, pending } = useAction(() => refresh(false));
-  const [showPassword, setShowPassword] = useState(false);
 
   const form = useForm<ResetPasswordFormValues>({
     resolver: zodResolver(resetPasswordSchema),
@@ -60,13 +54,6 @@ function ResetPasswordBody({ user, onClose }: { user: ManagedUser; onClose: () =
   } = form;
 
   const newPasswordValue = useWatch({ control, name: 'newPassword' });
-
-  const handleGenerate = () => {
-    const generated = generateStrongPassword();
-    setValue('newPassword', generated, { shouldValidate: true, shouldDirty: true });
-    setValue('confirmPassword', generated, { shouldValidate: true, shouldDirty: true });
-    setShowPassword(true);
-  };
 
   return (
     <>
@@ -95,69 +82,26 @@ function ResetPasswordBody({ user, onClose }: { user: ManagedUser; onClose: () =
               label: '用户名',
               value: <span className="font-mono text-xs">{user.username ?? '—'}</span>,
             },
-            { label: '角色', value: ROLE_LABELS[user.role] },
+            { label: '平台角色', value: ROLE_LABELS[user.role] },
           ]}
         />
 
-        <div className="flex flex-col gap-2">
-          <div className="flex items-center justify-between gap-2">
-            <Label htmlFor="reset-new-password">新密码</Label>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-7 px-2 text-xs text-primary"
-              disabled={pending}
-              onClick={handleGenerate}
-            >
-              <Wand2 className="size-3.5" />
-              随机生成
-            </Button>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <div className="relative flex-1">
-              <Input
-                id="reset-new-password"
-                type={showPassword ? 'text' : 'password'}
-                autoComplete="new-password"
-                disabled={pending}
-                placeholder="12–72 位，含大小写字母和数字"
-                className="pr-9 font-mono"
-                aria-invalid={Boolean(errors.newPassword)}
-                {...register('newPassword')}
-              />
-              <button
-                type="button"
-                aria-label={showPassword ? '隐藏密码' : '显示密码'}
-                onClick={() => setShowPassword((v) => !v)}
-                className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer rounded p-1 text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-              >
-                {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-              </button>
-            </div>
-            {newPasswordValue && <CopyActionButton text={newPasswordValue} label="复制新密码" />}
-          </div>
-          {errors.newPassword && (
-            <p className="text-xs text-destructive">{errors.newPassword.message}</p>
-          )}
-        </div>
-
-        <div className="flex flex-col gap-2">
-          <Label htmlFor="reset-confirm-password">确认新密码</Label>
-          <Input
-            id="reset-confirm-password"
-            type={showPassword ? 'text' : 'password'}
-            autoComplete="new-password"
-            disabled={pending}
-            placeholder="再次输入新密码"
-            className="font-mono"
-            aria-invalid={Boolean(errors.confirmPassword)}
-            {...register('confirmPassword')}
-          />
-          {errors.confirmPassword && (
-            <p className="text-xs text-destructive">{errors.confirmPassword.message}</p>
-          )}
-        </div>
+        <PasswordFields
+          idPrefix="reset"
+          passwordLabel="新密码"
+          passwordField={register('newPassword')}
+          confirmField={register('confirmPassword')}
+          value={newPasswordValue}
+          errors={{
+            password: errors.newPassword?.message,
+            confirm: errors.confirmPassword?.message,
+          }}
+          disabled={pending}
+          onGenerate={(generated) => {
+            setValue('newPassword', generated, { shouldValidate: true, shouldDirty: true });
+            setValue('confirmPassword', generated, { shouldValidate: true, shouldDirty: true });
+          }}
+        />
 
         <DialogFooter>
           <Button type="button" variant="outline" disabled={pending} onClick={onClose}>

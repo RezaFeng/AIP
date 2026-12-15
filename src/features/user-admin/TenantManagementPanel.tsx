@@ -1,0 +1,213 @@
+import { Building2, Ellipsis, Power } from 'lucide-react';
+import { useState } from 'react';
+import { tenantApi, type Tenant } from '@/api/tenants';
+import { confirmDialog } from '@/components/ConfirmDialog';
+import { PageFilters } from '@/components/PageShell';
+import { ResponsiveTable, type ResponsiveColumn } from '@/components/ResponsiveTable';
+import { SearchInput } from '@/components/SearchInput';
+import { SegmentedControl } from '@/components/SegmentedControl';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { useMyTenants, useSwitchTenant } from '@/features/auth/useCurrentUser';
+import { useAction } from '@/hooks/useAction';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
+import { formatTime } from '@/utils/format';
+import {
+  DEFAULT_TENANT_ID,
+  ORG_SYNC_MODE_LABELS,
+  TENANT_KIND_LABELS,
+  tenantMaxConcurrency,
+} from './constants';
+import { usePlatformTenants, useRefreshUserAdmin } from './queries';
+import { STATUS_BADGE_CLASSES } from './validation';
+
+type StatusFilter = 'all' | 'active' | 'disabled';
+
+const STATUS_OPTIONS: { value: StatusFilter; label: string }[] = [
+  { value: 'all', label: '全部' },
+  { value: 'active', label: '已启用' },
+  { value: 'disabled', label: '已停用' },
+];
+
+interface Props {
+  onEdit: (tenant: Tenant) => void;
+  /** 切换到某单位后，进入该单位的成员管理。 */
+  onSwitched: () => void;
+}
+
+/** 单位管理：平台管理员维护全部单位。 */
+export function TenantManagementPanel({ onEdit, onSwitched }: Props) {
+  const [keyword, setKeyword] = useState('');
+  const [status, setStatus] = useState<StatusFilter>('all');
+  const q = useDebouncedValue(keyword.trim()) || undefined;
+  const tenants = usePlatformTenants({
+    q,
+    status: status === 'all' ? undefined : status === 'active' ? 1 : 0,
+    page_size: 100,
+  });
+  const myTenants = useMyTenants();
+  const switchTenant = useSwitchTenant();
+  const refresh = useRefreshUserAdmin();
+  const { run, pending } = useAction(() => refresh());
+
+  const memberOf = new Map((myTenants.data ?? []).map((item) => [item.tenant_id, item]));
+
+  const toggleStatus = (tenant: Tenant) => {
+    if (tenant.status !== 1) {
+      void run(() => tenantApi.updateTenant(tenant, { status: 1 }), '单位已启用');
+      return;
+    }
+    void confirmDialog({
+      title: `停用「${tenant.name}」？`,
+      description: '停用后，该单位的成员将无法继续使用本单位的资源，数据会被保留。',
+      confirmText: '停用',
+      destructive: true,
+      onConfirm: () => run(() => tenantApi.updateTenant(tenant, { status: 0 }), '单位已停用'),
+    });
+  };
+
+  const columns: ResponsiveColumn<Tenant>[] = [
+    {
+      key: 'name',
+      title: '单位',
+      render: (_, tenant) => {
+        const active = memberOf.get(tenant.id)?.is_active;
+        return (
+          <div className="flex items-center gap-3">
+            <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-[var(--nw-primary-subtle)] text-[var(--nw-type-accent)]">
+              <Building2 className="size-4" />
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="truncate text-sm font-medium text-foreground">{tenant.name}</span>
+                {active && <Badge variant="secondary">当前单位</Badge>}
+                {tenant.id === DEFAULT_TENANT_ID && (
+                  <Badge variant="outline" className="font-normal text-muted-foreground">
+                    默认
+                  </Badge>
+                )}
+              </div>
+              <div className="truncate font-mono text-xs text-muted-foreground">{tenant.slug}</div>
+            </div>
+          </div>
+        );
+      },
+    },
+    { key: 'kind', title: '类型', render: (_, tenant) => TENANT_KIND_LABELS[tenant.kind] },
+    {
+      key: 'sync',
+      title: '组织维护',
+      render: (_, tenant) => ORG_SYNC_MODE_LABELS[tenant.org_sync_mode],
+    },
+    {
+      key: 'concurrency',
+      title: '模型并发上限',
+      render: (_, tenant) => tenantMaxConcurrency(tenant) ?? '不限制',
+    },
+    {
+      key: 'status',
+      title: '状态',
+      render: (_, tenant) => (
+        <Badge
+          variant="outline"
+          className={
+            tenant.status === 1 ? STATUS_BADGE_CLASSES.active : STATUS_BADGE_CLASSES.disabled
+          }
+        >
+          {tenant.status === 1 ? '已启用' : '已停用'}
+        </Badge>
+      ),
+    },
+    { key: 'created', title: '创建时间', render: (_, tenant) => formatTime(tenant.created_at) },
+    {
+      key: 'actions',
+      title: '操作',
+      className: 'w-[220px] text-right',
+      render: (_, tenant) => {
+        const membership = memberOf.get(tenant.id);
+        const canSwitch = Boolean(membership) && !membership?.is_active && tenant.status === 1;
+        return (
+          <div className="flex items-center justify-end gap-1">
+            {canSwitch && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={switchTenant.isPending}
+                onClick={() =>
+                  switchTenant.mutate(
+                    { tenantId: tenant.id, tenantName: tenant.name },
+                    { onSuccess: onSwitched },
+                  )
+                }
+              >
+                切换并管理
+              </Button>
+            )}
+            <Button type="button" variant="ghost" size="sm" onClick={() => onEdit(tenant)}>
+              编辑
+            </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    disabled={pending}
+                    aria-label={`更多操作：${tenant.name}`}
+                  />
+                }
+              >
+                <Ellipsis className="size-4" />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem
+                  disabled={tenant.id === DEFAULT_TENANT_ID && tenant.status === 1}
+                  onClick={() => toggleStatus(tenant)}
+                >
+                  <Power className="size-4" />
+                  {tenant.status === 1 ? '停用单位' : '启用单位'}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        );
+      },
+    },
+  ];
+
+  return (
+    <div className="flex flex-col gap-4">
+      <PageFilters>
+        <SearchInput
+          value={keyword}
+          onChange={setKeyword}
+          placeholder="搜索单位名称或标识"
+          className="min-w-[220px] flex-1 sm:max-w-[320px]"
+        />
+        <SegmentedControl<StatusFilter>
+          aria-label="单位状态筛选"
+          value={status}
+          options={STATUS_OPTIONS}
+          onChange={setStatus}
+        />
+      </PageFilters>
+
+      <ResponsiveTable
+        columns={columns}
+        dataSource={tenants.data?.items ?? []}
+        rowKey="id"
+        loading={tenants.isPending}
+        emptyText="暂无单位"
+        summary={`共 ${tenants.data?.total ?? 0} 个单位`}
+      />
+    </div>
+  );
+}

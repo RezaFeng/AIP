@@ -1,4 +1,10 @@
-import { clearAndBroadcastSession, refreshSession, request, setLocalSession } from './client';
+import {
+  clearAndBroadcastSession,
+  refreshSession,
+  request,
+  setActiveTenantSession,
+  setLocalSession,
+} from './client';
 import type { components } from './schema.generated';
 
 export type UserRole = components['schemas']['UserRole'];
@@ -6,6 +12,8 @@ export type CurrentUser = components['schemas']['UserOut'];
 export type BrowserSession = components['schemas']['BrowserSessionOut'];
 export type SetupStatus = components['schemas']['SetupStatusOut'];
 export type SetupAdminInput = components['schemas']['SetupAdminIn'];
+export type UserTenantMembership = components['schemas']['UserTenantMembershipOut'];
+export type SwitchTenantResult = components['schemas']['SwitchTenantOut'];
 
 export const fetchSetupStatus = () => request<SetupStatus>('/auth/setup', {}, false);
 
@@ -33,3 +41,14 @@ export async function logout(): Promise<void> {
 export const bootstrapSession = () => refreshSession();
 
 export const fetchCurrentUser = () => request<CurrentUser>('/users/me');
+
+export const fetchMyTenants = () => request<UserTenantMembership[]>('/auth/tenants');
+
+export async function switchActiveTenant(tenantId: number): Promise<SwitchTenantResult> {
+  const result = await request<SwitchTenantResult>('/auth/switch-tenant', {
+    method: 'POST',
+    json: { tenant_id: tenantId },
+  });
+  setActiveTenantSession(result.access_token, result.session_id);
+  return result;
+}
