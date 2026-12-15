@@ -228,6 +228,13 @@ class CollabMessage(CustomBaseModel):
             sqlite_where=text("idempotency_key IS NOT NULL AND is_deleted = 0"),
             postgresql_where=text("idempotency_key IS NOT NULL AND is_deleted = 0"),
         ),
+        Index(
+            "ix_yp_collab_message_routing_due",
+            "routing_due_at",
+            "seq",
+            sqlite_where=text("routing_state IN ('pending', 'claimed') AND is_deleted = 0"),
+            postgresql_where=text("routing_state IN ('pending', 'claimed') AND is_deleted = 0"),
+        ),
         {
             "comment": "协作空间统一消息与事件时间线表",
         },
@@ -255,6 +262,45 @@ class CollabMessage(CustomBaseModel):
     payload: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="结构化扩展载荷（自动任务播报卡片或系统回执元信息）")
     withdrawn_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="撤回时间；空值表示未撤回")
     withdrawn_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="执行撤回操作的用户 ID")
+    routing_state: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="none",
+        server_default="none",
+        comment="异步路由状态：none 无需路由 / pending 待认领 / claimed 已认领 / done 已完成 / skipped 已跳过",
+    )
+    routing_mode: Mapped[str | None] = mapped_column(
+        String(16),
+        nullable=True,
+        comment="异步路由模式：explicit 显式点名话题路由 / ambient 智能感知环境路由",
+    )
+    routing_payload: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
+        comment="异步路由持久化上下文载荷（显式待路由目标规格、技能、思考模式等）",
+    )
+    routing_due_at: Mapped[datetime | None] = mapped_column(
+        ShanghaiDateTime(),
+        nullable=True,
+        comment="异步路由最早可认领执行时间（含智能感知防抖延迟或瞬时重试退避）",
+    )
+    routing_lease_token: Mapped[str | None] = mapped_column(
+        String(36),
+        nullable=True,
+        comment="当前认领该路由任务的 Worker 租约令牌",
+    )
+    routing_lease_expires_at: Mapped[datetime | None] = mapped_column(
+        ShanghaiDateTime(),
+        nullable=True,
+        comment="当前路由认领租约过期时间",
+    )
+    routing_attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="异步路由累计认领尝试次数（超限自动跳过）",
+    )
 
 
 class CollabFile(CustomBaseModel):

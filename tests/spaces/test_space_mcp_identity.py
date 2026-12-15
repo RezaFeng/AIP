@@ -37,7 +37,6 @@ from app.services.mcp.tool_source import (
     _mcp_session_grant_candidates,
     mcp_session_grant_token,
 )
-from app.services.spaces import router as space_router
 from app.services.spaces.router import AmbientTargetDecision, build_space_blackboard_snapshot
 from app.services.spaces.timeline import dispatch_ambient_space_targets
 from app.services.sessions.workspace_tasks import _make_dispatch_workspace_task_tool
@@ -135,10 +134,8 @@ def _make_tool(
 @pytest.mark.anyio
 async def test_space_specialist_pairing_code_and_static_dual_actor_direct_and_ambient(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """场景 1：Public/Shared pairing_code Browser MCP + 静态共享服务 MCP 在直 @ 与智能感知下均按双主体生效。"""
-    monkeypatch.setattr(space_router, "schedule_ambient_space_routing", lambda *a, **kw: None)
 
     async with v2_test_env(
         tmp_path,
@@ -388,10 +385,8 @@ async def test_space_specialist_pairing_code_and_static_dual_actor_direct_and_am
 @pytest.mark.anyio
 async def test_space_specialist_carol_gracefully_skips_private_unshared_per_user_mcp(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """场景 2：Carol 未获 Bob 私有 per-user MCP 共享时优雅跳过（不报 409），公共 Browser MCP 与静态 MCP 照常工作。"""
-    monkeypatch.setattr(space_router, "schedule_ambient_space_routing", lambda *a, **kw: None)
 
     async with v2_test_env(
         tmp_path,
@@ -544,10 +539,8 @@ async def test_space_specialist_carol_gracefully_skips_private_unshared_per_user
 @pytest.mark.anyio
 async def test_space_specialist_user_secret_strict_isolation(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """场景 3：协作空间内 user_secret 模式严格隔离——Alice 拿到自己的 secret-alice，Carol 未绑定报 missing_user_secret=True。"""
-    monkeypatch.setattr(space_router, "schedule_ambient_space_routing", lambda *a, **kw: None)
 
     async with v2_test_env(
         tmp_path,
@@ -668,10 +661,8 @@ async def test_space_specialist_user_secret_strict_isolation(
 @pytest.mark.anyio
 async def test_dispatch_space_task_via_assistant_preserves_caller_identity(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """场景 4：Alice -> 群助手 -> dispatch_space_task 派发产品经理，触发人保持为 Alice 且 Browser MCP 透传 Alice。"""
-    monkeypatch.setattr(space_router, "schedule_ambient_space_routing", lambda *a, **kw: None)
 
     async with v2_test_env(
         tmp_path,

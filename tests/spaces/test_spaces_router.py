@@ -25,7 +25,7 @@ _USERS = (
 )
 
 
-async def test_ambient_router_config_structured_dispatch_and_debounce(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+async def test_ambient_router_config_structured_dispatch_and_debounce(tmp_path: Path):
     """验证 auto_respond_mode / router_prompt / router_model_id 配置、结构化路由决策与 1.5s 防抖合并。"""
     async with v2_test_env(
         tmp_path,
@@ -64,9 +64,6 @@ async def test_ambient_router_config_structured_dispatch_and_debounce(tmp_path: 
         assert space_data["auto_respond_mode"] == "smart_assist"
         assert space_data["router_prompt"] == "涉及负荷预测时优先路由给负荷分析专家"
         assert space_data["router_model_id"] == 1
-
-        # 禁用后台自动任务调度以避免测试内产生悬空后台任务，改为显式调用 evaluate_ambient_space_routing
-        monkeypatch.setattr(space_router, "schedule_ambient_space_routing", lambda *a, **kw: None)
 
         msg_resp = await client.post(
             f"/api/v2/spaces/{space_id}/messages",
@@ -252,8 +249,6 @@ async def test_router_uses_disabled_thinking_mode_and_per_turn_thinking_override
         space_id = created.json()["id"]
         assert created.json()["router_thinking_mode"] == "disabled"
 
-        monkeypatch.setattr(space_router, "schedule_ambient_space_routing", lambda *a, **kw: None)
-
         # 1) 验证 evaluate_ambient_space_routing 不传 decision_override 时，真实经过 build_chat_model 且使用 ModelThinkingMode.DISABLED + temperature=0.0
         captured_thinking_modes: list[object] = []
         captured_temperatures: list[object] = []
@@ -411,20 +406,6 @@ async def test_quote_reply_to_agent_continues_session_and_post_agent_ack_reaches
         assert created.status_code == 201, created.text
         space_id = created.json()["id"]
 
-        from app.services.spaces import timeline as space_timeline
-
-        scheduled_seqs: list[int] = []
-        monkeypatch.setattr(
-            space_router,
-            "schedule_ambient_space_routing",
-            lambda _sid, seq, **kw: scheduled_seqs.append(seq),
-        )
-        monkeypatch.setattr(
-            space_timeline,
-            "schedule_ambient_space_routing",
-            lambda _sid, seq, **kw: scheduled_seqs.append(seq),
-        )
-
         # 构造一条产品经理在已有话题会话中的历史回复消息
         async with env.sessions() as db:
             pm_session = await create_space_topic_session(
@@ -466,7 +447,10 @@ async def test_quote_reply_to_agent_continues_session_and_post_agent_ack_reaches
         assert len(reply_data["runs"]) == 1
         assert reply_data["runs"][0]["agent_id"] == spec_id
         assert reply_data["runs"][0]["session_id"] == pm_session.id
-        assert scheduled_seqs == []
+        async with env.sessions() as db:
+            reply_row = await db.get(CollabMessage, reply_data["message"]["id"])
+            assert reply_row is not None
+            assert reply_row.routing_state == "none"
 
         # 2) 引用 AI 消息但显式 @ 真人同事 -> 不唤醒 AI，也不走智能感知抢话
         reply_to_human = await client.post(
@@ -476,7 +460,10 @@ async def test_quote_reply_to_agent_continues_session_and_post_agent_ack_reaches
         )
         assert reply_to_human.status_code == 201, reply_to_human.text
         assert reply_to_human.json()["runs"] == []
-        assert scheduled_seqs == []
+        async with env.sessions() as db:
+            human_row = await db.get(CollabMessage, reply_to_human.json()["message"]["id"])
+            assert human_row is not None
+            assert human_row.routing_state == "none"
 
         # 3) 再补一条 AI 提问后，用户不带 @ 也不引用直接回“好的” -> 不被预筛误杀，触发智能感知并把带发言人身份的上下文送给路由器
         async with env.sessions() as db:
@@ -505,7 +492,11 @@ async def test_quote_reply_to_agent_continues_session_and_post_agent_ack_reaches
         )
         assert ack_after_ai.status_code == 201, ack_after_ai.text
         ack_seq = ack_after_ai.json()["message"]["seq"]
-        assert scheduled_seqs == [ack_seq]
+        async with env.sessions() as db:
+            ack_row = await db.get(CollabMessage, ack_after_ai.json()["message"]["id"])
+            assert ack_row is not None
+            assert ack_row.routing_state == "pending"
+            assert ack_row.routing_mode == "ambient"
 
         # 验证 evaluate_ambient_space_routing 不拦截该条“好的”并成功派发
         ack_payload = {
@@ -602,11 +593,6 @@ async def test_space_blackboard_snapshot_exposes_delegation_cards_inflight_progr
         )
         assert created.status_code == 201, created.text
         space_id = created.json()["id"]
-
-        from app.services.spaces import timeline as space_timeline
-
-        monkeypatch.setattr(space_router, "schedule_ambient_space_routing", lambda *a, **kw: None)
-        monkeypatch.setattr(space_timeline, "schedule_ambient_space_routing", lambda *a, **kw: None)
 
         # 1) 写入共享成果文件，并启动一个正在运行的「产品经理」任务（带 task_list 进度）
         async with env.sessions() as db:
@@ -849,11 +835,6 @@ async def test_router_hardening_closed_target_ref_fencing_prompted_output_suppre
         assert created.status_code == 201, created.text
         space_id = created.json()["id"]
 
-        from app.services.spaces import timeline as space_timeline
-
-        monkeypatch.setattr(space_router, "schedule_ambient_space_routing", lambda *a, **kw: None)
-        monkeypatch.setattr(space_timeline, "schedule_ambient_space_routing", lambda *a, **kw: None)
-
         # 3) 构造历史消息与当前待评估消息，验证 <historical_context> vs <target_utterance> 物理分离与不可信围栏
         async with env.sessions() as db:
             old_seq = await allocate_space_seq(db, space_id, 1)
@@ -1056,10 +1037,16 @@ async def test_explicit_mentions_return_201_immediately_and_route_concurrently_i
     from sqlalchemy import select
 
     from app.models.run import AgentRun
-    from app.services.runs.streaming.bus import LiveStreamSubscription, current_stream_tail
+    from app.models.space import CollabMessage
+    from app.services.runs.streaming.bus import LiveStreamSubscription, WorkerWakeupSubscription, current_stream_tail
     from app.services.sessions.service import create_space_topic_session
-    from app.services.spaces.router import flush_pending_space_routing_tasks
+    from app.services.spaces.router import (
+        SPACE_ROUTING_WAKEUP_REASON,
+        claim_due_space_routing_job,
+    )
     from app.services.spaces.streaming import space_stream_key
+    from app.services.spaces.timeline import execute_space_routing_job
+    from app.services.worker.runtime import BackgroundJobPool, JobSpec
 
     async with v2_test_env(
         tmp_path,
@@ -1141,113 +1128,149 @@ async def test_explicit_mentions_return_201_immediately_and_route_concurrently_i
 
         monkeypatch.setattr(space_router, "build_chat_model", lambda *a, **kw: FunctionModel(_gated_router))
 
-        stream_key = space_stream_key(space_id)
-        tail = await current_stream_tail(stream_key, redis_enabled=False)
-        async with LiveStreamSubscription({stream_key: tail}, redis_enabled=False) as sub:
-            # 1) 发送同时 @群助手 与 @财务专家 的消息：在路由器 gate 仍阻塞时，HTTP 201 必须立即返回且仅推送 message.created
-            resp = await client.post(
-                f"/api/v2/spaces/{space_id}/messages",
-                headers={**alice_h, "Idempotency-Key": str(uuid4())},
-                json={
-                    "content": "@群助手 顺便补充 Q4 预算差异，@财务专家 另开一个年度税务筹划",
-                    "mention_space_assistant": True,
-                    "mention_agent_ids": [spec_id],
-                },
-            )
-            assert resp.status_code == 201, resp.text
-            assert not gate.is_set()
-            body = resp.json()
-            assert body["runs"] == []
-            trigger_seq = body["message"]["seq"]
-
-            # 两个目标的路由模型调用必须真正并发进入（而非串行卡在第一个上）
-            await asyncio.wait_for(both_entered.wait(), timeout=3.0)
-
-            # 2) 在后台路由尚未结束时，Bob 发一条新人类消息（newer_human_seq）-> 绝不可取消 Alice 的显式 @ 任务
-            bob_msg = await client.post(
-                f"/api/v2/spaces/{space_id}/messages",
-                headers={**bob_h, "Idempotency-Key": str(uuid4())},
-                json={"content": "收到，我也在看"},
-            )
-            assert bob_msg.status_code == 201, bob_msg.text
-
-            # 放行路由器并等待后台派发完成
-            gate.set()
-            await flush_pending_space_routing_tasks()
-
-            # 校验数据库中的 2 个 AgentRun：群助手续接 asst_idle，财务专家新开“年度税务筹划”
-            async with env.sessions() as db:
-                runs = list(
-                    (
-                        await db.scalars(
-                            select(AgentRun)
-                            .where(
-                                AgentRun.space_id == space_id,
-                                AgentRun.trigger_message_seq == trigger_seq,
-                                AgentRun.is_deleted == 0,
-                            )
-                            .order_by(AgentRun.create_time.asc())
-                        )
-                    ).all()
-                )
-            assert len(runs) == 2
-            by_aid = {r.agent_id: r for r in runs}
-            assert by_aid[None].session_id == asst_idle.id
-            assert by_aid[spec_id].session_id != spec_idle.id
-
-            # 校验 SSE 推送了 message.created 以及 2 条 run.state 事件
-            seen_types: list[str] = []
-            seen_run_ids: set[str] = set()
-            for _ in range(10):
-                frames = await sub.read(timeout=0.5)
-                if not frames:
-                    break
-                for _k, entry in frames:
-                    seen_types.append(entry.get("event_type"))
-                    if entry.get("event_type") == "run.state" and (entry.get("payload") or {}).get("trigger_message_seq") == trigger_seq:
-                        seen_run_ids.add(entry["payload"]["run_id"])
-                if len(seen_run_ids) >= 2:
-                    break
-            assert "message.created" in seen_types
-            assert seen_run_ids == {r.id for r in runs}
-
-        # 3) 撤回竞态保护：消息落库后、路由模型返回前用户撤回消息 -> 后台安静中止，零 Run 落库
-        # 为群助手补建一个空闲话题（前一条已把 asst_idle 置为排队占用），确保本轮再次进入后台路由模型分支
-        async with env.sessions() as db:
-            await create_space_topic_session(
-                db, space_id=space_id, creator_id=1, agent_id=None, model_id=1, title="空闲待命话题"
-            )
-            await db.commit()
-
-        gate2 = asyncio.Event()
-        entered2 = asyncio.Event()
-
-        async def _gated_router_2(messages, info: AgentInfo) -> ModelResponse:
-            entered2.set()
-            await gate2.wait()
-            payload = {"match_reason": "test", "action": "new", "session_id": None, "topic_title": "不应创建"}
-            if info.output_tools:
-                return ModelResponse(parts=[ToolCallPart(tool_name=info.output_tools[0].name, args=payload)])
-            return ModelResponse(parts=[TextPart(content=json.dumps(payload, ensure_ascii=False))])
-
-        monkeypatch.setattr(space_router, "build_chat_model", lambda *a, **kw: FunctionModel(_gated_router_2))
-        resp_withdraw = await client.post(
-            f"/api/v2/spaces/{space_id}/messages",
-            headers={**alice_h, "Idempotency-Key": str(uuid4())},
-            json={"content": "@群助手 发错了马上撤回", "mention_space_assistant": True},
+        spec = JobSpec(
+            name="space_routing",
+            claim=lambda wid: claim_due_space_routing_job(wid, sessions=env.sessions),
+            execute=lambda claim, wid: execute_space_routing_job(
+                claim,
+                wid,
+                sessions=env.sessions,
+                redis_enabled=False,
+            ),
+            concurrency=4,
+            wakeup_reasons=frozenset({SPACE_ROUTING_WAKEUP_REASON}),
+            poll_seconds=0.05,
         )
-        assert resp_withdraw.status_code == 201, resp_withdraw.text
-        withdraw_msg_id = resp_withdraw.json()["message"]["id"]
-        withdraw_seq = resp_withdraw.json()["message"]["seq"]
-        await asyncio.wait_for(entered2.wait(), timeout=3.0)
 
-        wd = await client.post(f"/api/v2/spaces/{space_id}/messages/{withdraw_msg_id}/withdraw", headers=alice_h)
-        assert wd.status_code == 200, wd.text
+        async with WorkerWakeupSubscription(redis_enabled=False) as wakeup:
+            pool = BackgroundJobPool(
+                spec,
+                worker_id="test-routing-worker",
+                channel=wakeup.channel(reasons=spec.wakeup_reasons),
+            )
+            pool.start()
+            try:
+                stream_key = space_stream_key(space_id)
+                tail = await current_stream_tail(stream_key, redis_enabled=False)
+                async with LiveStreamSubscription({stream_key: tail}, redis_enabled=False) as sub:
+                    # 1) 发送同时 @群助手 与 @财务专家 的消息：在路由器 gate 仍阻塞时，HTTP 201 必须立即返回且仅推送 message.created
+                    resp = await client.post(
+                        f"/api/v2/spaces/{space_id}/messages",
+                        headers={**alice_h, "Idempotency-Key": str(uuid4())},
+                        json={
+                            "content": "@群助手 顺便补充 Q4 预算差异，@财务专家 另开一个年度税务筹划",
+                            "mention_space_assistant": True,
+                            "mention_agent_ids": [spec_id],
+                        },
+                    )
+                    assert resp.status_code == 201, resp.text
+                    assert not gate.is_set()
+                    body = resp.json()
+                    assert body["runs"] == []
+                    trigger_msg_id = body["message"]["id"]
+                    trigger_seq = body["message"]["seq"]
 
-        gate2.set()
-        await flush_pending_space_routing_tasks()
+                    # 两个目标的路由模型调用必须由真实 BackgroundJobPool 真正并发进入（而非串行卡在第一个上）
+                    await asyncio.wait_for(both_entered.wait(), timeout=3.0)
+
+                    # 2) 在后台路由尚未结束时，Bob 发一条新人类消息（newer_human_seq）-> 绝不可取消 Alice 的显式 @ 任务
+                    bob_msg = await client.post(
+                        f"/api/v2/spaces/{space_id}/messages",
+                        headers={**bob_h, "Idempotency-Key": str(uuid4())},
+                        json={"content": "收到，我也在看"},
+                    )
+                    assert bob_msg.status_code == 201, bob_msg.text
+
+                    # 放行路由器并等待后台路由行落为 done
+                    gate.set()
+                    for _ in range(100):
+                        async with env.sessions() as db:
+                            row = await db.get(CollabMessage, trigger_msg_id)
+                            if row is not None and row.routing_state == "done":
+                                break
+                        await asyncio.sleep(0.02)
+                    else:
+                        pytest.fail("BackgroundJobPool 未在超时内完成显式路由任务")
+
+                    # 校验数据库中的 2 个 AgentRun：群助手续接 asst_idle，财务专家新开“年度税务筹划”
+                    async with env.sessions() as db:
+                        runs = list(
+                            (
+                                await db.scalars(
+                                    select(AgentRun)
+                                    .where(
+                                        AgentRun.space_id == space_id,
+                                        AgentRun.trigger_message_seq == trigger_seq,
+                                        AgentRun.is_deleted == 0,
+                                    )
+                                    .order_by(AgentRun.create_time.asc())
+                                )
+                            ).all()
+                        )
+                    assert len(runs) == 2
+                    by_aid = {r.agent_id: r for r in runs}
+                    assert by_aid[None].session_id == asst_idle.id
+                    assert by_aid[spec_id].session_id != spec_idle.id
+
+                    # 校验 SSE 推送了 message.created 以及 2 条 run.state 事件
+                    seen_types: list[str] = []
+                    seen_run_ids: set[str] = set()
+                    for _ in range(10):
+                        frames = await sub.read(timeout=0.5)
+                        if not frames:
+                            break
+                        for _k, entry in frames:
+                            seen_types.append(entry.get("event_type"))
+                            if entry.get("event_type") == "run.state" and (entry.get("payload") or {}).get("trigger_message_seq") == trigger_seq:
+                                seen_run_ids.add(entry["payload"]["run_id"])
+                        if len(seen_run_ids) >= 2:
+                            break
+                    assert "message.created" in seen_types
+                    assert seen_run_ids == {r.id for r in runs}
+
+                # 3) 撤回竞态保护：消息落库后、路由模型返回前用户撤回消息 -> 后台安静中止，零 Run 落库且状态为 skipped
+                # 为群助手补建一个空闲话题（前一条已把 asst_idle 置为排队占用），确保本轮再次进入后台路由模型分支
+                async with env.sessions() as db:
+                    await create_space_topic_session(
+                        db, space_id=space_id, creator_id=1, agent_id=None, model_id=1, title="空闲待命话题"
+                    )
+                    await db.commit()
+
+                gate2 = asyncio.Event()
+                entered2 = asyncio.Event()
+
+                async def _gated_router_2(messages, info: AgentInfo) -> ModelResponse:
+                    entered2.set()
+                    await gate2.wait()
+                    payload = {"match_reason": "test", "action": "new", "session_id": None, "topic_title": "不应创建"}
+                    if info.output_tools:
+                        return ModelResponse(parts=[ToolCallPart(tool_name=info.output_tools[0].name, args=payload)])
+                    return ModelResponse(parts=[TextPart(content=json.dumps(payload, ensure_ascii=False))])
+
+                monkeypatch.setattr(space_router, "build_chat_model", lambda *a, **kw: FunctionModel(_gated_router_2))
+                resp_withdraw = await client.post(
+                    f"/api/v2/spaces/{space_id}/messages",
+                    headers={**alice_h, "Idempotency-Key": str(uuid4())},
+                    json={"content": "@群助手 发错了马上撤回", "mention_space_assistant": True},
+                )
+                assert resp_withdraw.status_code == 201, resp_withdraw.text
+                withdraw_msg_id = resp_withdraw.json()["message"]["id"]
+                withdraw_seq = resp_withdraw.json()["message"]["seq"]
+                await asyncio.wait_for(entered2.wait(), timeout=3.0)
+
+                wd = await client.post(f"/api/v2/spaces/{space_id}/messages/{withdraw_msg_id}/withdraw", headers=alice_h)
+                assert wd.status_code == 200, wd.text
+
+                gate2.set()
+                await pool.wait_drained(timeout=3.0)
+            finally:
+                await pool.force_stop()
 
         async with env.sessions() as db:
+            wd_msg = await db.get(CollabMessage, withdraw_msg_id)
+            assert wd_msg is not None
+            assert wd_msg.routing_state == "skipped"
+            assert wd_msg.routing_lease_token is None
             wd_runs = list(
                 (
                     await db.scalars(

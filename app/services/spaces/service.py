@@ -318,22 +318,25 @@ async def get_active_space_and_member(
     db: AsyncSession,
     space_id: str,
     user_id: int,
+    *,
+    for_update: bool = False,
 ) -> tuple[CollabSpace, CollabSpaceMember]:
-    """校验空间存在且当前用户为有效成员，否则统一返回 404。"""
-    row = (
-        await db.execute(
-            select(CollabSpace, CollabSpaceMember)
-            .join(CollabSpaceMember, CollabSpaceMember.space_id == CollabSpace.id)
-            .where(
-                CollabSpace.id == space_id,
-                CollabSpace.is_deleted == 0,
-                CollabSpaceMember.user_id == user_id,
-                CollabSpaceMember.removed_at.is_(None),
-                CollabSpaceMember.is_deleted == 0,
-            )
-            .limit(1)
+    """校验空间存在且当前用户为有效成员，否则统一返回 404；for_update=True 时对成员行加行级排他锁。"""
+    stmt = (
+        select(CollabSpace, CollabSpaceMember)
+        .join(CollabSpaceMember, CollabSpaceMember.space_id == CollabSpace.id)
+        .where(
+            CollabSpace.id == space_id,
+            CollabSpace.is_deleted == 0,
+            CollabSpaceMember.user_id == user_id,
+            CollabSpaceMember.removed_at.is_(None),
+            CollabSpaceMember.is_deleted == 0,
         )
-    ).first()
+        .limit(1)
+    )
+    if for_update:
+        stmt = stmt.with_for_update(of=CollabSpaceMember)
+    row = (await db.execute(stmt)).first()
     if row is None:
         raise CustomException(status_code=404, custom_code=10002, detail="协作空间不存在")
     return row[0], row[1]
@@ -1227,12 +1230,14 @@ async def update_space_member_role(
         raise CustomException(status_code=404, custom_code=10002, detail="协作空间不存在")
     require_space_owner(actor_member)
     target = await db.scalar(
-        select(CollabSpaceMember).where(
+        select(CollabSpaceMember)
+        .where(
             CollabSpaceMember.space_id == space_id,
             CollabSpaceMember.user_id == target_user_id,
             CollabSpaceMember.removed_at.is_(None),
             CollabSpaceMember.is_deleted == 0,
         )
+        .with_for_update()
     )
     if target is None:
         raise CustomException(status_code=404, custom_code=10002, detail="目标成员不在协作空间内")
@@ -1278,12 +1283,14 @@ async def remove_space_member(
     """移出成员：即时撤销访问权，并级联停用其作为 delegated_by_user_id 授权的共用智能体、暂停自动任务及取消在途 Run。"""
     _space, actor_member = await get_active_space_and_member(db, space_id, actor_id)
     target = await db.scalar(
-        select(CollabSpaceMember).where(
+        select(CollabSpaceMember)
+        .where(
             CollabSpaceMember.space_id == space_id,
             CollabSpaceMember.user_id == target_user_id,
             CollabSpaceMember.removed_at.is_(None),
             CollabSpaceMember.is_deleted == 0,
         )
+        .with_for_update()
     )
     if target is None:
         raise CustomException(status_code=404, custom_code=10002, detail="目标成员不在协作空间内")
