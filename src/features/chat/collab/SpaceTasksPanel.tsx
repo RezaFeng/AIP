@@ -1,14 +1,12 @@
 import {
   ArrowRightLeft,
-  ArrowUpRight,
-  Bot,
   ChevronDown,
   ChevronRight,
   CircleAlert,
   MapPin,
+  MessageSquare,
   Pencil,
   RotateCcw,
-  Sparkles,
 } from 'lucide-react';
 import { useMemo, useState, type FormEvent, type UIEvent } from 'react';
 import { toast } from 'sonner';
@@ -22,6 +20,7 @@ import {
 } from '@/api/spaces';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
+import { MemberAvatar } from '@/components/EntityAvatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
@@ -37,7 +36,7 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
-import { formatTime } from '@/utils/format';
+import { formatListTime } from '@/utils/format';
 import { failureLabel } from '../labels';
 import {
   isHumanInterrupt,
@@ -330,12 +329,24 @@ export function SpaceTasksPanel({
     return groups.filter((group) => group.runs.some((run) => matchesRunFilter(run, filter)));
   }, [filter, groups]);
 
-  const filterItems: Array<{ key: TaskFilter; label: string; dot?: boolean }> = [
+  const filterItems: Array<{ key: TaskFilter; label: string; dotClass?: string }> = [
     { key: 'all', label: `全部 ${counts.all}` },
-    { key: 'approval', label: `待审批 ${counts.approval}`, dot: counts.approval > 0 },
+    {
+      key: 'approval',
+      label: `待审批 ${counts.approval}`,
+      dotClass: counts.approval > 0 ? 'bg-[var(--nw-warning)]' : undefined,
+    },
     { key: 'running', label: `运行中 ${counts.running}` },
-    { key: 'failed', label: `异常 ${counts.failed}` },
     { key: 'completed', label: `已完成 ${counts.completed}` },
+    ...(counts.failed > 0 || filter === 'failed'
+      ? [
+          {
+            key: 'failed' as const,
+            label: `异常 ${counts.failed}`,
+            dotClass: counts.failed > 0 ? 'bg-[var(--nw-error)]' : undefined,
+          },
+        ]
+      : []),
   ];
 
   const handleSelectFilter = (next: TaskFilter) => {
@@ -380,15 +391,15 @@ export function SpaceTasksPanel({
       <Tabs
         value={filter}
         onValueChange={(value) => handleSelectFilter(value as TaskFilter)}
-        className="shrink-0 gap-0 bg-background"
+        className="shrink-0 gap-0 border-b border-border bg-background"
       >
-        <TabsList variant="line" className="no-scrollbar gap-4 overflow-x-auto px-4 pt-1">
+        <TabsList variant="line" className="no-scrollbar h-9 gap-4 overflow-x-auto px-4">
           {filterItems.map((item) => (
             <TabsTrigger key={item.key} value={item.key} className="text-xs tabular-nums">
-              {item.dot && (
+              {item.dotClass && (
                 <span
                   aria-hidden="true"
-                  className="size-1.5 shrink-0 rounded-full bg-[var(--nw-warning)]"
+                  className={cn('size-1.5 shrink-0 rounded-full', item.dotClass)}
                 />
               )}
               <span>{item.label}</span>
@@ -405,7 +416,7 @@ export function SpaceTasksPanel({
             description="在群聊中 @群助手 或专职 AI员工后，将在此展示多话题并行对话与轮次记录"
           />
         ) : (
-          <div className="flex flex-col gap-3">
+          <div className="flex flex-col gap-2.5">
             {visibleGroups.map((group) => {
               const isOpen =
                 filter !== 'all' ? !filterCollapsed[group.key] : Boolean(expandedKeys[group.key]);
@@ -656,7 +667,6 @@ function AgentTaskGroupCard({
     : undefined;
   const summaryTitle = focus ? deriveRunTitle(focus, messagesBySeq) : undefined;
   const latestSessionId = group.agent?.latest_session_id ?? null;
-  const activeTopicCount = sortedSessions.filter((s) => !s.archived).length;
   const canShowReset = Boolean(
     !spaceArchived && (group.isSpaceAssistant || (group.agent && group.agentId !== null)),
   );
@@ -691,23 +701,19 @@ function AgentTaskGroupCard({
     }
   };
 
+  const showStatusDot = tone !== 'muted';
+
   return (
     <Collapsible
       open={open}
       onOpenChange={handleOpenChange}
       className={cn(
         'overflow-hidden rounded-xl border bg-card transition-colors',
-        tone === 'warning'
-          ? 'border-[var(--nw-warning-border)]'
-          : tone === 'error'
-            ? 'border-[var(--nw-error-border)]'
-            : tone === 'running'
-              ? 'border-[var(--nw-primary-border)]'
-              : 'border-border',
+        open ? 'border-[var(--nw-border-strong)]' : 'border-border',
       )}
     >
       <div className="flex flex-col bg-card">
-        <div className="flex items-center gap-2 p-3">
+        <div className="flex items-center gap-1.5 px-3 py-2.5">
           <CollapsibleTrigger
             render={
               <button
@@ -720,60 +726,47 @@ function AgentTaskGroupCard({
             }
           >
             <div className="flex min-w-0 items-center gap-2">
-              <ChevronDown
-                className={cn(
-                  'size-4 shrink-0 text-muted-foreground transition-transform duration-200',
-                  !open && '-rotate-90',
-                )}
+              <MemberAvatar
+                name={group.agentName}
+                kind={group.isSpaceAssistant ? 'assistant' : 'agent'}
+                size="sm"
+                showAgentCornerBadge
+                warningDot={group.approvalCount > 0}
               />
-              <span
-                className={cn(
-                  'inline-flex size-7 shrink-0 items-center justify-center rounded-lg border',
-                  TONE_BADGE_CLASS[tone],
-                )}
-              >
-                {group.isSpaceAssistant ? (
-                  <Sparkles className="size-3.5" />
-                ) : (
-                  <Bot className="size-3.5" />
-                )}
-              </span>
-              <span className="truncate text-sm font-semibold text-foreground">
+              <span className="truncate text-ui font-semibold text-foreground">
                 {group.agentName}
               </span>
               {group.isSpaceAssistant && (
-                <Badge
-                  variant="outline"
-                  className="shrink-0 rounded-md border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 py-0 text-xs font-medium text-[var(--nw-type-accent)]"
-                >
+                <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] leading-none font-medium text-muted-foreground">
                   内置
-                </Badge>
+                </span>
               )}
+              <span
+                className={cn(
+                  'inline-flex h-5 shrink-0 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold',
+                  TONE_BADGE_CLASS[tone],
+                )}
+              >
+                {showStatusDot && (
+                  <span
+                    aria-hidden="true"
+                    className={cn('size-1.5 shrink-0 rounded-full', TONE_DOT_CLASS[tone])}
+                  />
+                )}
+                {group.statusLabel}
+              </span>
             </div>
 
-            <div className="flex shrink-0 items-center gap-1">
-              <Badge
-                variant="outline"
-                className={cn('px-2 py-0 text-xs font-medium', TONE_BADGE_CLASS[tone])}
-              >
-                {group.statusLabel}
-              </Badge>
-              {activeTopicCount > 0 && (
-                <Badge
-                  variant="outline"
-                  className="rounded-md border-transparent bg-muted px-1.5 py-0 text-xs font-normal text-muted-foreground tabular-nums"
-                >
-                  {activeTopicCount}话题
-                </Badge>
-              )}
-              {fullRuns.length > 0 && (
-                <Badge
-                  variant="outline"
-                  className="rounded-md border-transparent bg-muted px-1.5 py-0 text-xs font-normal text-muted-foreground tabular-nums"
-                >
-                  {fullRuns.length}轮
-                </Badge>
-              )}
+            <div className="flex shrink-0 items-center gap-1.5">
+              <span className="text-[11px] text-[var(--nw-text-tertiary)] tabular-nums">
+                {fullRuns.length} 轮
+              </span>
+              <ChevronDown
+                className={cn(
+                  'size-3.5 shrink-0 text-[var(--nw-text-tertiary)] transition-transform duration-200',
+                  !open && '-rotate-90',
+                )}
+              />
             </div>
           </CollapsibleTrigger>
 
@@ -804,36 +797,21 @@ function AgentTaskGroupCard({
         </div>
 
         {!open && (summaryTitle || focusFailureText) && (
-          <div className="flex items-center justify-between gap-2 px-3 pb-3 pl-9">
-            <div className="flex min-w-0 items-center gap-2">
-              <Badge
-                variant="outline"
-                className="shrink-0 rounded-md bg-[var(--nw-surface-muted)] px-1.5 py-0 text-xs font-normal text-muted-foreground"
-              >
-                最新
-              </Badge>
-              <span
-                className={cn(
-                  'truncate text-xs',
-                  focusFailureText ? 'text-[var(--nw-error)]' : 'text-foreground',
-                )}
-              >
-                {focusFailureText || summaryTitle}
-              </span>
-            </div>
-            {focus && (
-              <span className="shrink-0 text-xs text-[var(--nw-text-tertiary)] tabular-nums">
-                {formatTime(focus.updated_at)}
-              </span>
+          <p
+            className={cn(
+              'truncate px-3 pb-2.5 text-[11px] leading-4',
+              focusFailureText ? 'text-[var(--nw-error)]' : 'text-muted-foreground',
             )}
-          </div>
+          >
+            {focusFailureText || summaryTitle}
+          </p>
         )}
       </div>
 
       <CollapsibleContent>
-        <div className="border-t border-border bg-card">
+        <div className="bg-card px-3 pb-3">
           {topicBuckets.length === 0 ? (
-            <div className="px-3 py-4 text-center text-xs text-muted-foreground">
+            <div className="border-t border-[var(--nw-border-subtle)] py-4 text-center text-xs text-muted-foreground">
               在群聊中 @{group.agentName} 即可发起协作
             </div>
           ) : (
@@ -842,12 +820,16 @@ function AgentTaskGroupCard({
                 group.isSpaceAssistant ? 'space-assistant' : (group.agentId ?? group.key)
               }
               onScroll={handleRunsScroll}
-              className="max-h-96 divide-y divide-border/70 overflow-y-auto overscroll-contain"
+              className="flex max-h-[420px] flex-col gap-2.5 overflow-y-auto overscroll-contain"
             >
-              {topicBuckets.map((bucket) => {
+              {topicBuckets.map((bucket, bucketIndex) => {
                 const isLatestSession = Boolean(
                   bucket.session && !bucket.archived && latestSessionId === bucket.session.id,
                 );
+                const isActiveTopic =
+                  bucketIndex === 0 ||
+                  isLatestSession ||
+                  Boolean(bucket.session && bucket.session.active_run_count > 0);
                 const canContinue = Boolean(
                   bucket.session &&
                   !bucket.archived &&
@@ -858,59 +840,54 @@ function AgentTaskGroupCard({
                   <div
                     key={bucket.key}
                     data-space-session={bucket.sessionId ?? 'unlinked'}
-                    className="flex flex-col gap-2 p-3"
+                    className={cn(
+                      'flex flex-col gap-1.5',
+                      bucketIndex > 0 && 'border-t border-[var(--nw-border-subtle)] pt-2.5',
+                    )}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span className="truncate text-xs font-medium text-foreground">
-                          # {bucket.title}
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <MessageSquare
+                          aria-hidden="true"
+                          className={cn(
+                            'size-3 shrink-0',
+                            isActiveTopic ? 'text-primary' : 'text-[var(--nw-text-tertiary)]',
+                          )}
+                        />
+                        <span
+                          className={cn(
+                            'truncate text-xs font-medium',
+                            isActiveTopic ? 'text-foreground' : 'text-muted-foreground',
+                          )}
+                        >
+                          {bucket.title}
                         </span>
-                        {bucket.archived ? (
-                          <Badge
-                            variant="outline"
-                            className="shrink-0 rounded-md bg-muted px-1.5 py-0 text-xs font-normal text-[var(--nw-text-tertiary)]"
-                          >
+                        {bucket.archived && (
+                          <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] leading-none text-[var(--nw-text-tertiary)]">
                             已归档
-                          </Badge>
-                        ) : bucket.session && bucket.session.active_run_count > 0 ? (
-                          <Badge
-                            variant="outline"
-                            className="shrink-0 rounded-md border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 py-0 text-xs font-normal text-[var(--nw-type-accent)] tabular-nums"
-                          >
-                            进行中 {bucket.session.active_run_count}
-                          </Badge>
-                        ) : isLatestSession ? (
-                          <Badge
-                            variant="outline"
-                            className="shrink-0 rounded-md bg-[var(--nw-surface-muted)] px-1.5 py-0 text-xs font-normal text-muted-foreground"
-                          >
-                            当前
-                          </Badge>
-                        ) : null}
+                          </span>
+                        )}
                       </div>
 
                       {canContinue && bucket.session && (
-                        <Button
+                        <button
                           type="button"
-                          variant="ghost"
-                          size="xs"
                           data-continue-session={bucket.session.id}
                           onClick={() => onContinueSession(bucket.session!)}
-                          className="h-6 shrink-0 gap-1 px-2 text-xs font-medium text-[var(--nw-type-accent)] hover:bg-[var(--nw-primary-subtle)]"
+                          className="shrink-0 cursor-pointer text-[11px] font-medium text-primary hover:underline"
                         >
-                          <span>续接</span>
-                          <ArrowUpRight className="size-3" />
-                        </Button>
+                          续接话题
+                        </button>
                       )}
                     </div>
 
                     {bucket.runs.length === 0 ? (
-                      <div className="border-l-2 border-border py-1 pl-3 text-xs text-muted-foreground">
+                      <div className="rounded-lg border border-[var(--nw-border-subtle)] bg-[var(--nw-surface-muted)] px-2.5 py-2 text-[11px] text-muted-foreground">
                         暂无执行轮次
                       </div>
                     ) : (
-                      <div className="flex flex-col gap-1 border-l-2 border-border pl-3">
-                        {bucket.runs.map((run) => {
+                      <div className="flex flex-col gap-1.5">
+                        {bucket.runs.map((run, runIndex) => {
                           const canEditQueued = Boolean(
                             run.state === 'queued' &&
                             !spaceArchived &&
@@ -923,6 +900,7 @@ function AgentTaskGroupCard({
                             <SpaceRunRow
                               key={run.run_id}
                               run={run}
+                              roundNumber={bucket.runs.length - runIndex}
                               messagesBySeq={messagesBySeq}
                               canEditQueued={canEditQueued}
                               onOpenTask={onOpenTask}
@@ -938,7 +916,7 @@ function AgentTaskGroupCard({
               })}
 
               {hasMoreRuns && (
-                <div className="flex items-center justify-center py-2">
+                <div className="flex items-center justify-center pt-1">
                   <Button
                     type="button"
                     variant="ghost"
@@ -958,8 +936,17 @@ function AgentTaskGroupCard({
   );
 }
 
+const RUN_STATUS_TEXT_CLASS: Record<SubagentTone, string> = {
+  warning: 'text-[var(--nw-warning-strong)]',
+  running: 'text-[var(--nw-type-accent)]',
+  success: 'text-[var(--nw-success)]',
+  error: 'text-[var(--nw-error)]',
+  muted: 'text-muted-foreground',
+};
+
 function SpaceRunRow({
   run,
+  roundNumber,
   messagesBySeq,
   canEditQueued,
   onOpenTask,
@@ -967,6 +954,7 @@ function SpaceRunRow({
   onEditQueuedRun,
 }: {
   run: SpaceRunSummary;
+  roundNumber: number;
   messagesBySeq: Map<number, SpaceMessage>;
   canEditQueued: boolean;
   onOpenTask: (runId: string, title: string, tone: SubagentTone) => void;
@@ -982,10 +970,9 @@ function SpaceRunRow({
   const title = deriveRunTitle(run, messagesBySeq);
   const statusText = needsApproval
     ? run.can_current_user_approve
-      ? '待你审批'
+      ? '待审批'
       : '待审批'
     : subagentStateLabel(run.state, run.interrupt_kind);
-  const initiator = run.triggered_by_name || '自动任务';
   const artifactCount = run.artifact_count ?? 0;
   const handoffFromName =
     run.handoff_from_agent_name?.trim() || (run.handoff_from_run_id ? '前置 AI员工' : '');
@@ -996,9 +983,9 @@ function SpaceRunRow({
     <Badge
       variant="outline"
       data-handoff-badge="true"
-      className="shrink-0 gap-1 rounded-md border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 py-0 text-xs font-medium text-[var(--nw-type-accent)]"
+      className="h-4 shrink-0 gap-1 rounded-md border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[10px] font-medium text-[var(--nw-type-accent)]"
     >
-      <ArrowRightLeft aria-hidden="true" className="size-3 shrink-0" />
+      <ArrowRightLeft aria-hidden="true" className="size-2.5 shrink-0" />
       <span>由 {handoffFromName} 转交</span>
     </Badge>
   ) : null;
@@ -1007,112 +994,117 @@ function SpaceRunRow({
     <div
       data-space-run-row={run.run_id}
       className={cn(
-        'flex flex-col gap-2 rounded-lg p-2 transition-colors',
+        'flex flex-col gap-1.5 rounded-lg border px-2.5 py-2 transition-colors',
         needsApproval
-          ? 'border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)]/50'
-          : 'hover:bg-muted/50',
+          ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] hover:bg-[var(--nw-warning-bg)]/85'
+          : isFailed
+            ? 'border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]/50'
+            : 'border-[var(--nw-border-subtle)] bg-[var(--nw-surface-muted)] hover:border-[var(--nw-primary-border)] hover:bg-[var(--nw-primary-subtle)]/35',
       )}
     >
-      <button
-        type="button"
+      <div
+        role="button"
+        tabIndex={0}
         onClick={() => onOpenTask(run.run_id, title, runTone)}
-        className="flex w-full cursor-pointer items-center justify-between gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onOpenTask(run.run_id, title, runTone);
+          }
+        }}
+        className="flex w-full cursor-pointer flex-col gap-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
-        <div className="flex min-w-0 items-center gap-2">
-          <span
-            aria-hidden="true"
-            className={cn('size-1.5 shrink-0 rounded-full', TONE_DOT_CLASS[runTone])}
-          />
-          <span className="min-w-0 truncate text-xs font-medium text-foreground">{title}</span>
-        </div>
-        <Badge
-          variant="outline"
-          className={cn('shrink-0 px-2 py-0 text-xs font-medium', TONE_BADGE_CLASS[runTone])}
-        >
-          {statusText}
-        </Badge>
-      </button>
-
-      <div className="flex items-center justify-between gap-2 pl-3">
-        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
-          <span className="truncate font-medium text-muted-foreground">{initiator}</span>
-          <span className="shrink-0 text-[var(--nw-text-tertiary)] tabular-nums">
-            {formatTime(run.updated_at)}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className="shrink-0 text-[11px] font-semibold text-foreground tabular-nums">
+              第 {roundNumber} 轮
+            </span>
+            <span
+              aria-hidden="true"
+              className={cn('size-1.5 shrink-0 rounded-full', TONE_DOT_CLASS[runTone])}
+            />
+            <span
+              className={cn('shrink-0 text-[11px] font-medium', RUN_STATUS_TEXT_CLASS[runTone])}
+            >
+              {statusText}
+            </span>
+            {handoffBadge &&
+              (handoffReason ? (
+                <Tooltip>
+                  <TooltipTrigger render={<span className="inline-flex shrink-0" />}>
+                    {handoffBadge}
+                  </TooltipTrigger>
+                  <TooltipContent>{handoffReason}</TooltipContent>
+                </Tooltip>
+              ) : (
+                handoffBadge
+              ))}
+          </div>
+          <span className="shrink-0 text-[10px] text-[var(--nw-text-tertiary)] tabular-nums">
+            {formatListTime(run.updated_at)}
           </span>
-          {handoffBadge &&
-            (handoffReason ? (
-              <Tooltip>
-                <TooltipTrigger render={<span className="inline-flex shrink-0" />}>
-                  {handoffBadge}
-                </TooltipTrigger>
-                <TooltipContent>{handoffReason}</TooltipContent>
-              </Tooltip>
-            ) : (
-              handoffBadge
-            ))}
-          {artifactCount > 0 && (
-            <Badge
-              variant="outline"
-              className="shrink-0 rounded-md border-transparent bg-[var(--nw-primary-subtle)] px-1.5 py-0 text-xs font-medium text-[var(--nw-type-accent)] tabular-nums"
-            >
-              {artifactCount}份交付物
-            </Badge>
-          )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
-          {canEditQueued && (
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              data-edit-queued-run={run.run_id}
-              onClick={() => onEditQueuedRun(run)}
-              className="h-6 gap-1 rounded-md px-2 text-xs shadow-none"
-            >
-              <Pencil aria-hidden="true" className="size-3" />
-              编辑指令
-            </Button>
-          )}
-          {run.trigger_message_seq !== null && run.trigger_message_seq !== undefined && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              data-locate-seq={run.trigger_message_seq}
-              onClick={() => onLocateMessage(run.trigger_message_seq!)}
-              className="h-6 gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground"
-            >
-              <MapPin aria-hidden="true" className="size-3" />
-              定位
-            </Button>
-          )}
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            aria-label={`查看 ${title} 详情`}
-            onClick={() => onOpenTask(run.run_id, title, runTone)}
-            className="size-6 text-muted-foreground hover:text-foreground"
+        <div className="flex items-center justify-between gap-2">
+          <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground" title={title}>
+            {title}
+            {artifactCount > 0 ? ` · ${artifactCount} 交付物` : ''}
+          </span>
+
+          <div
+            className="flex shrink-0 items-center gap-1.5"
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
           >
-            <ChevronRight aria-hidden="true" className="size-3.5" />
-          </Button>
+            {canEditQueued && (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-edit-queued-run={run.run_id}
+                onClick={() => onEditQueuedRun(run)}
+                className="h-5 gap-1 rounded-md px-1.5 text-[10px] shadow-none"
+              >
+                <Pencil aria-hidden="true" className="size-2.5" />
+                编辑
+              </Button>
+            )}
+            {run.trigger_message_seq !== null && run.trigger_message_seq !== undefined && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <button
+                      type="button"
+                      data-locate-seq={run.trigger_message_seq}
+                      aria-label="定位到群聊消息"
+                      onClick={() => onLocateMessage(run.trigger_message_seq!)}
+                      className="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-[var(--nw-text-tertiary)] transition-colors hover:bg-background/80 hover:text-foreground"
+                    />
+                  }
+                >
+                  <MapPin aria-hidden="true" className="size-3" />
+                </TooltipTrigger>
+                <TooltipContent>定位到群聊消息</TooltipContent>
+              </Tooltip>
+            )}
+            <button
+              type="button"
+              onClick={() => onOpenTask(run.run_id, title, runTone)}
+              className={cn(
+                'inline-flex shrink-0 cursor-pointer items-center gap-0.5 text-[11px] font-semibold hover:underline',
+                needsApproval ? 'text-[var(--nw-warning-strong)]' : 'text-primary',
+              )}
+            >
+              <span>{needsApproval ? '进入审批' : '查看'}</span>
+              <ChevronRight aria-hidden="true" className="size-3" />
+            </button>
+          </div>
         </div>
       </div>
 
-      {needsApproval && (
-        <button
-          type="button"
-          onClick={() => onOpenTask(run.run_id, title, runTone)}
-          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md bg-[var(--nw-warning-bg)] px-2 py-1 text-left text-xs text-[var(--nw-warning-strong)] transition-colors hover:opacity-90"
-        >
-          <span className="truncate">需确认工具调用</span>
-          <span className="shrink-0 font-semibold">去审批 →</span>
-        </button>
-      )}
-
       {children.length > 0 && (
-        <div className="flex flex-col gap-1.5 border-l-2 border-[var(--nw-primary-border)]/50 pl-2.5">
+        <div className="flex flex-col gap-1 border-t border-[var(--nw-border-subtle)] pt-1.5">
           {children.map((child) => {
             const childNeedsApproval = isHumanInterrupt(child.state, child.interrupt_kind);
             const childTone = subagentStateTone(child.state, child.interrupt_kind);
@@ -1133,7 +1125,7 @@ function SpaceRunRow({
                 }
                 onClick={() => onOpenTask(child.run_id, child.agent_name, childTone)}
                 className={cn(
-                  'flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-left text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  'flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border px-2 py-1 text-left text-[11px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
                   childNeedsApproval
                     ? 'border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)]/60 hover:bg-[var(--nw-warning-bg)]'
                     : 'border-border/70 bg-background/80 hover:bg-muted/60',
@@ -1145,31 +1137,24 @@ function SpaceRunRow({
                     className={cn('size-1.5 shrink-0 rounded-full', TONE_DOT_CLASS[childTone])}
                   />
                   <span className="truncate font-medium text-foreground">{child.agent_name}</span>
-                  <Badge
-                    variant="outline"
-                    className={cn(
-                      'shrink-0 px-1.5 py-0 text-xs font-medium',
-                      TONE_BADGE_CLASS[childTone],
-                    )}
-                  >
+                  <span className={cn('shrink-0 font-medium', RUN_STATUS_TEXT_CLASS[childTone])}>
                     {childStatusLabel}
-                  </Badge>
+                  </span>
                   {childTasks.length > 0 && (
-                    <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                      已完成 {childCompletedCount}/{childTasks.length}
+                    <span className="shrink-0 text-muted-foreground tabular-nums">
+                      {childCompletedCount}/{childTasks.length}
                     </span>
                   )}
                 </div>
-                {childNeedsApproval ? (
-                  <span className="shrink-0 font-semibold text-[var(--nw-warning-strong)]">
-                    去审批 →
-                  </span>
-                ) : (
-                  <ChevronRight
-                    aria-hidden="true"
-                    className="size-3.5 shrink-0 text-muted-foreground"
-                  />
-                )}
+                <span
+                  className={cn(
+                    'inline-flex shrink-0 items-center gap-0.5 font-semibold',
+                    childNeedsApproval ? 'text-[var(--nw-warning-strong)]' : 'text-primary',
+                  )}
+                >
+                  {childNeedsApproval ? '进入审批' : '查看'}
+                  <ChevronRight aria-hidden="true" className="size-3" />
+                </span>
               </button>
             );
           })}
@@ -1177,8 +1162,8 @@ function SpaceRunRow({
       )}
 
       {failureText && (
-        <div className="flex items-start gap-2 rounded-md bg-[var(--nw-error-bg)] px-2 py-1 text-xs leading-relaxed text-[var(--nw-error)]">
-          <CircleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
+        <div className="flex items-start gap-1.5 rounded-md bg-[var(--nw-error-bg)] px-2 py-1 text-[11px] leading-relaxed text-[var(--nw-error)]">
+          <CircleAlert aria-hidden="true" className="mt-0.5 size-3 shrink-0" />
           <span className="line-clamp-2">{failureText}</span>
         </div>
       )}
