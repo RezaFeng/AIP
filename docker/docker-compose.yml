@@ -53,7 +53,7 @@ x-server: &server
 
 services:
   db:
-    image: ${YPOINT_POSTGRES_IMAGE:-postgres:16}
+    image: ${YPOINT_POSTGRES_IMAGE:-pgvector/pgvector:pg16}
     env_file:
       - path: ../.env
         required: false
