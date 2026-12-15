@@ -2,7 +2,7 @@
 """进程级 HTTP/2 长连接池、认证签名器缓存与官方 AsyncOpenAI 客户端工厂（providers 域私有模块）。"""
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
@@ -14,6 +14,7 @@ import httpx
 import openai
 
 from app.services.providers.auth import AuthSigner, ProviderHttpxAuth, RequestContext, build_auth_signer
+from app.services.providers.resilience import get_resilience_registry
 
 _HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
 
@@ -53,6 +54,19 @@ class TransportProfile:
         )
 
 
+def build_rate_limit_response_hook(provider_id: int) -> Callable[[httpx.Response], Awaitable[None]]:
+    """构造 httpx response 事件钩子：统一观测成功与失败响应中的限流头并上报至 resilience 注册表。"""
+
+    async def _on_response(response: httpx.Response) -> None:
+        get_resilience_registry().observe_response_headers(
+            provider_id,
+            response.status_code,
+            response.headers,
+        )
+
+    return _on_response
+
+
 def _build_http_client(profile: TransportProfile) -> httpx.AsyncClient:
     limits = httpx.Limits(
         max_connections=100,
@@ -66,6 +80,7 @@ def _build_http_client(profile: TransportProfile) -> httpx.AsyncClient:
         verify=True,
         follow_redirects=False,
         trust_env=True,
+        event_hooks={"response": [build_rate_limit_response_hook(profile.provider_id)]},
     )
 
 

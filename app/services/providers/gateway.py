@@ -2,14 +2,14 @@
 """基于 Pydantic AI 原生 OpenAIChatModel / OpenAIResponsesModel 的薄 B2B 弹性装饰层：并发准入、半开熔断、Fallback 链与 Embedding/Rerank。"""
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 import time
 from types import EllipsisType
-from typing import Any, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 
 import httpx
 import openai
@@ -35,6 +35,7 @@ from pydantic_ai.usage import RequestUsage
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.concurrency import QoSLane as QoSLane
 from app.core.custom_exception import CustomException
 from app.core.enums.governance import ResourceType
 from app.core.enums.model import ModelCapability, ModelKind, ModelThinkingMode, ProviderKind
@@ -246,23 +247,105 @@ def reported_model_usage(response: ModelResponse) -> tuple[int | None, int | Non
     return (max(reported_total, combined) if isinstance(reported_total, int) and reported_total >= 0 else combined), usage.input_tokens, usage.output_tokens
 
 
-def reported_detailed_usage(response: ModelResponse) -> dict[str, Any]:
-    """提取细粒度计量：total / input / output / cached_input / reasoning / ttft_ms / served_model_id / served_provider_id。"""
+@dataclass(frozen=True, slots=True)
+class DetailedModelUsage(Mapping[str, Any]):
+    """稳定的分项 Token 用量与实际服务模型/通道快照（支持强类型属性访问与只读 Mapping 索引）。"""
+
+    total_tokens: int | None = None
+    input_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    output_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    ttft_ms: int | None = None
+    served_model_id: int | None = None
+    served_provider_id: int | None = None
+    model_name: str | None = None
+
+    _KEYS: ClassVar[tuple[str, ...]] = (
+        "total_tokens",
+        "input_tokens",
+        "cached_input_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "ttft_ms",
+        "served_model_id",
+        "served_provider_id",
+        "model_name",
+    )
+
+    def __getitem__(self, key: str) -> Any:
+        if key in self._KEYS:
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._KEYS)
+
+    def __len__(self) -> int:
+        return len(self._KEYS)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {key: getattr(self, key) for key in self._KEYS}
+
+
+def _extract_optional_usage_detail(
+    usage: RequestUsage,
+    primary_value: int,
+    *,
+    detail_keys: tuple[str, ...],
+    reported_flag: bool,
+) -> int | None:
+    if primary_value > 0:
+        return int(primary_value)
+    details = usage.details if isinstance(usage.details, Mapping) else {}
+    for key in detail_keys:
+        raw = details.get(key)
+        if type(raw) is int and raw >= 0:
+            return raw
+    return int(primary_value) if reported_flag else None
+
+
+def reported_detailed_usage(response: ModelResponse) -> DetailedModelUsage:
+    """提取细粒度计量：total / input / cached_input / output / reasoning / ttft_ms / served_model_id / served_provider_id。"""
     total, input_tokens, output_tokens = reported_model_usage(response)
     usage, meta = getattr(response, "usage", None), getattr(response, "provider_details", None) or {}
     has_u = isinstance(usage, RequestUsage)
+    usage_present = total is not None or input_tokens is not None or output_tokens is not None
     raw_name = meta.get("model_name")
-    return {
-        "total_tokens": total,
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "cached_input_tokens": usage.cache_read_tokens if has_u and (usage.cache_read_tokens > 0 or meta.get("cached_input_tokens_reported")) else None,
-        "reasoning_tokens": usage.output_reasoning_tokens if has_u and (usage.output_reasoning_tokens > 0 or meta.get("reasoning_tokens_reported")) else None,
-        "ttft_ms": meta.get("ttft_ms") if type(meta.get("ttft_ms")) is int else None,
-        "served_model_id": meta.get("served_model_id") if type(meta.get("served_model_id")) is int else None,
-        "served_provider_id": meta.get("served_provider_id") if type(meta.get("served_provider_id")) is int else None,
-        "model_name": raw_name if isinstance(raw_name, str) else (response.model_name if isinstance(response.model_name, str) else None),
-    }
+    cached_tokens = (
+        _extract_optional_usage_detail(
+            usage,
+            usage.cache_read_tokens,
+            detail_keys=("cached_tokens", "cache_read_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens"),
+            reported_flag=bool(meta.get("cached_input_tokens_reported")),
+        )
+        if has_u and usage_present
+        else None
+    )
+    reasoning_tokens = (
+        _extract_optional_usage_detail(
+            usage,
+            usage.output_reasoning_tokens,
+            detail_keys=("reasoning_tokens", "output_reasoning_tokens"),
+            reported_flag=bool(meta.get("reasoning_tokens_reported")),
+        )
+        if has_u and usage_present
+        else None
+    )
+    served_provider_raw = meta.get("served_provider_id")
+    if type(served_provider_raw) is not int:
+        served_provider_raw = meta.get("provider_id")
+    return DetailedModelUsage(
+        total_tokens=total,
+        input_tokens=input_tokens,
+        cached_input_tokens=cached_tokens,
+        output_tokens=output_tokens,
+        reasoning_tokens=reasoning_tokens,
+        ttft_ms=meta.get("ttft_ms") if type(meta.get("ttft_ms")) is int else None,
+        served_model_id=meta.get("served_model_id") if type(meta.get("served_model_id")) is int else None,
+        served_provider_id=served_provider_raw if type(served_provider_raw) is int else None,
+        model_name=raw_name if isinstance(raw_name, str) else (response.model_name if isinstance(response.model_name, str) else None),
+    )
 
 
 def _safe_header_text(value: str | None) -> str | None:
@@ -315,8 +398,20 @@ def _stamp_details(
             "served_provider_id": target.provider_id,
             "provider_id": target.provider_id,
             "usage_reported": usage_reported,
-            "cached_input_tokens_reported": bool(usage_reported and (usage.cache_read_tokens > 0 or "cached_tokens" in u_det)),
-            "reasoning_tokens_reported": bool(usage_reported and (usage.output_reasoning_tokens > 0 or "reasoning_tokens" in u_det)),
+            "cached_input_tokens_reported": bool(
+                usage_reported
+                and (
+                    usage.cache_read_tokens > 0
+                    or any(k in u_det for k in ("cached_tokens", "cache_read_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens"))
+                )
+            ),
+            "reasoning_tokens_reported": bool(
+                usage_reported
+                and (
+                    usage.output_reasoning_tokens > 0
+                    or any(k in u_det for k in ("reasoning_tokens", "output_reasoning_tokens"))
+                )
+            ),
         }
     )
     if ttft_ms is not None:
@@ -501,19 +596,22 @@ def _target_slot(
     lease_ttl_seconds: float | None = None,
     tenant_id: int | None = None,
     tenant_max_concurrency: int | None = None,
+    qos_lane: QoSLane = QoSLane.P0_INTERACTIVE,
 ):
     ttl = lease_ttl_seconds if lease_ttl_seconds is not None else float(target.first_token_timeout_seconds + target.stream_idle_timeout_seconds + 60)
     resolved_tenant_conc = tenant_max_concurrency if tenant_max_concurrency is not None else target.tenant_max_concurrency
+    wait_cap = 5.0 if qos_lane == QoSLane.P2_BACKGROUND else 30.0
     return guarded_target_slot(
         target.model_id,
         target.provider_id,
         max_concurrency=target.max_concurrency,
-        wait_timeout_seconds=min(float(target.first_token_timeout_seconds), 30.0),
+        wait_timeout_seconds=min(float(target.first_token_timeout_seconds), wait_cap),
         lease_ttl_seconds=ttl,
         redis_enabled=redis_enabled,
         sync_redis=sync_redis,
         tenant_id=tenant_id,
         tenant_max_concurrency=resolved_tenant_conc,
+        qos_lane=qos_lane,
     )
 
 
@@ -524,6 +622,7 @@ async def _failover_or_cooldown(
         exc, model_id=target.model_id, current_context_window=target.context_window,
         remaining_context_windows=[c.context_window for c in remaining],
         is_probe=slot.is_probe, redis_enabled=redis_enabled, emitted_to_caller=emitted,
+        provider_id=target.provider_id,
     )
 
 
@@ -674,6 +773,7 @@ class GatewayStreamedResponse(StreamedResponse):
                     sync_redis=False,
                     tenant_id=self._gateway.tenant_id,
                     tenant_max_concurrency=self._gateway.tenant_max_concurrency,
+                    qos_lane=self._gateway.qos_lane,
                 ) as slot:
                     try:
                         async for event in self._stream_target_once(target):
@@ -698,6 +798,7 @@ class GatewayStreamedResponse(StreamedResponse):
                         is_probe=slot.is_probe,
                         ttft_ms=float(ttft_val) if isinstance(ttft_val, (int, float)) else None,
                         redis_enabled=self._gateway.redis_enabled,
+                        provider_id=target.provider_id,
                     )
                     self._gateway.record_served_target(target)
                     return
@@ -733,13 +834,24 @@ class GatewayModel(Model):
         redis_enabled: bool = False,
         extra_body: Mapping[str, Any] | None = None,
         tenant_max_concurrency: int | None = None,
+        qos_lane: QoSLane | None = None,
     ) -> None:
         self._model_name, self.targets = model_name, tuple(targets)
         self._temperature, self._max_tokens = temperature, max_tokens
         self._thinking_mode = thinking_mode or ModelThinkingMode.AUTO
-        self._session_id, self._request_context = session_id, request_context
+        self.qos_lane: QoSLane = (
+            qos_lane
+            if qos_lane is not None
+            else (request_context.qos_lane if request_context is not None else QoSLane.P0_INTERACTIVE)
+        )
+        effective_context = (
+            replace(request_context, qos_lane=self.qos_lane)
+            if request_context is not None and request_context.qos_lane != self.qos_lane
+            else request_context
+        )
+        self._session_id, self._request_context = session_id, effective_context
         self.redis_enabled, self._extra_body = redis_enabled, dict(extra_body or {})
-        self.tenant_id: int | None = request_context.tenant_id if request_context is not None else None
+        self.tenant_id: int | None = effective_context.tenant_id if effective_context is not None else None
         self.tenant_max_concurrency: int | None = tenant_max_concurrency
         self.last_served_model_id: int | None = None
         self.last_served_provider_id: int | None = None
@@ -888,6 +1000,7 @@ class GatewayModel(Model):
                     sync_redis=False,
                     tenant_id=self.tenant_id,
                     tenant_max_concurrency=self.tenant_max_concurrency,
+                    qos_lane=self.qos_lane,
                 ) as slot:
                     try:
                         response, ttft_ms = await self._invoke_target_once(target, messages, settings_map, model_request_parameters)
@@ -899,7 +1012,13 @@ class GatewayModel(Model):
                             _mark_flag(exc, "_gateway_failed_over")
                         raise
                     slot.succeeded = True
-                    await registry.record_success(target.model_id, is_probe=slot.is_probe, ttft_ms=float(ttft_ms), redis_enabled=self.redis_enabled)
+                    await registry.record_success(
+                        target.model_id,
+                        is_probe=slot.is_probe,
+                        ttft_ms=float(ttft_ms),
+                        redis_enabled=self.redis_enabled,
+                        provider_id=target.provider_id,
+                    )
                     self.record_served_target(target)
                     return response
             except ModelCircuitOpenError as exc:
@@ -946,6 +1065,7 @@ def build_chat_model(
     request_context: RequestContext | None = None,
     redis_enabled: bool = False,
     tenant_max_concurrency: int | None = None,
+    qos_lane: QoSLane | None = None,
 ) -> Model:
     """构造委托原生 OpenAIChatModel / OpenAIResponsesModel 的 B2B GatewayModel。"""
     if targets:
@@ -964,6 +1084,7 @@ def build_chat_model(
         thinking_mode=thinking_mode or ModelThinkingMode.AUTO, session_id=session_id,
         request_context=request_context, redis_enabled=redis_enabled,
         tenant_max_concurrency=tenant_max_concurrency,
+        qos_lane=qos_lane,
     )
 
 
@@ -976,10 +1097,21 @@ async def embed_texts(
     input_type: Literal["query", "document"] = "document",
     request_context: RequestContext | None = None,
     redis_enabled: bool = False,
+    qos_lane: QoSLane | None = None,
 ) -> EmbeddingResult:
-    """基于 Pydantic AI 原生 OpenAIEmbeddingModel 调用 /embeddings，自动分批并接入供应商并发排队与模型熔断。"""
+    """基于 Pydantic AI 原生 OpenAIEmbeddingModel 调用 /embeddings，自动分批并接入供应商三车道并发排队与模型熔断。"""
     if not texts:
         return EmbeddingResult([], dimensions, 0, target.model_id, target.provider_id, 0)
+    resolved_lane = (
+        qos_lane
+        if qos_lane is not None
+        else (request_context.qos_lane if request_context is not None else QoSLane.P0_INTERACTIVE)
+    )
+    effective_context = (
+        replace(request_context, qos_lane=resolved_lane)
+        if request_context is not None and request_context.qos_lane != resolved_lane
+        else request_context
+    )
     registry, started, resolved_dim = get_resilience_registry(), time.perf_counter(), dimensions or target.embedding_dimensions
     batches = [list(texts[i : i + batch_size]) for i in range(0, len(texts), max(1, batch_size))]
     embed_settings: OpenAIEmbeddingSettings | None = (
@@ -989,12 +1121,13 @@ async def embed_texts(
         target,
         redis_enabled=redis_enabled,
         lease_ttl_seconds=float(target.first_token_timeout_seconds + 60),
-        tenant_id=request_context.tenant_id if request_context is not None else None,
+        tenant_id=effective_context.tenant_id if effective_context is not None else None,
+        qos_lane=resolved_lane,
     ) as slot:
         try:
             pool = get_provider_client_pool()
             signer = pool.get_signer(target.provider_id, target.auth_type, target.auth_config, target.encrypted_credentials)
-            client = pool.get_openai_client(target.transport_profile(), signer, request_context=request_context)
+            client = pool.get_openai_client(target.transport_profile(), signer, request_context=effective_context)
             embed_model = OpenAIEmbeddingModel(target.external_id, provider=OpenAIProvider(openai_client=client))
             all_vectors: list[list[float]] = []
             total_input, saw_usage = 0, False
@@ -1016,7 +1149,12 @@ async def embed_texts(
                     total_input += res.usage.input_tokens
                     saw_usage = True
             slot.succeeded = True
-            await registry.record_success(target.model_id, is_probe=slot.is_probe, redis_enabled=redis_enabled)
+            await registry.record_success(
+                target.model_id,
+                is_probe=slot.is_probe,
+                redis_enabled=redis_enabled,
+                provider_id=target.provider_id,
+            )
             dim = len(all_vectors[0]) if all_vectors else resolved_dim
             latency_ms = round((time.perf_counter() - started) * 1000)
             return EmbeddingResult(all_vectors, dim, total_input if saw_usage else None, target.model_id, target.provider_id, latency_ms)
@@ -1033,16 +1171,28 @@ async def rerank_documents(
     top_n: int | None = None,
     request_context: RequestContext | None = None,
     redis_enabled: bool = False,
+    qos_lane: QoSLane | None = None,
 ) -> RerankResult:
     """通过共享长连接池与 ProviderHttpxAuth 调用 /rerank 接口（兼容 vLLM / SGLang / TEI / Cohere）。"""
     if not documents:
         return RerankResult([], 0, target.model_id, target.provider_id, 0)
+    resolved_lane = (
+        qos_lane
+        if qos_lane is not None
+        else (request_context.qos_lane if request_context is not None else QoSLane.P0_INTERACTIVE)
+    )
+    effective_context = (
+        replace(request_context, qos_lane=resolved_lane)
+        if request_context is not None and request_context.qos_lane != resolved_lane
+        else request_context
+    )
     registry, started = get_resilience_registry(), time.perf_counter()
     async with _target_slot(
         target,
         redis_enabled=redis_enabled,
         lease_ttl_seconds=float(target.first_token_timeout_seconds + 60),
-        tenant_id=request_context.tenant_id if request_context is not None else None,
+        tenant_id=effective_context.tenant_id if effective_context is not None else None,
+        qos_lane=resolved_lane,
     ) as slot:
         try:
             pool = get_provider_client_pool()
@@ -1056,7 +1206,7 @@ async def rerank_documents(
                     target.endpoint_url(target.dialect.rerank_path),
                     json=payload,
                     headers={"Accept": "application/json"},
-                    auth=ProviderHttpxAuth(signer, http_client=client, context=request_context),
+                    auth=ProviderHttpxAuth(signer, http_client=client, context=effective_context),
                 )
             except httpx.TimeoutException as exc:
                 raise ProviderTimeoutError("Rerank 请求超时", phase="first_token") from exc
@@ -1086,7 +1236,12 @@ async def rerank_documents(
             usage = data.get("usage") if isinstance(data, dict) else None
             in_tokens = usage.get("total_tokens") if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int) else None
             slot.succeeded = True
-            await registry.record_success(target.model_id, is_probe=slot.is_probe, redis_enabled=redis_enabled)
+            await registry.record_success(
+                target.model_id,
+                is_probe=slot.is_probe,
+                redis_enabled=redis_enabled,
+                provider_id=target.provider_id,
+            )
             latency_ms = round((time.perf_counter() - started) * 1000)
             return RerankResult(parsed_items[:top_n] if top_n is not None else parsed_items, in_tokens, target.model_id, target.provider_id, latency_ms)
         except (ProviderStatusError, ProviderConnectionError, ProviderTimeoutError) as exc:

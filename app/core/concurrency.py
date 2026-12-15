@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
-"""分布式并发限流原语：Redis Lua ZSET（带崩溃自愈 TTL）+ 按事件循环隔离的本地 Semaphore 优雅降级。"""
+"""分布式并发限流、三车道 QoS 分类与自适应速率治理原语（Redis Lua + 本地优雅降级）。"""
 
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from enum import StrEnum
+import math
 from random import uniform
 import time
 from typing import Any, Literal
@@ -13,12 +15,70 @@ import weakref
 
 from redis.exceptions import RedisError
 
+from app.core.enums.run import RunExecutionMode, RunTriggerSource
 from app.db.redis_client import get_redis_pool
 
 _POLL_MIN_SECONDS = 0.05
 _POLL_MAX_SECONDS = 0.4
 _REDIS_OP_TIMEOUT_SECONDS = 0.5
 _REDIS_RELEASE_TIMEOUT_SECONDS = 1.5
+_UNSET: Any = object()
+_BACKGROUND_TRIGGER_SOURCES = frozenset(
+    {
+        RunTriggerSource.AMBIENT.value,
+        "background",
+        "memory",
+        "memory_distill",
+        "memory_extract",
+    }
+)
+
+
+class QoSLane(StrEnum):
+    """推理网关与 Worker 队列共享的三车道 QoS 优先级。"""
+
+    P0_INTERACTIVE = "p0_interactive"
+    P1_SYNC_SUBAGENT = "p1_sync_subagent"
+    P2_BACKGROUND = "p2_background"
+
+
+def qos_lane_priority(lane: QoSLane) -> int:
+    """将 QoS 车道映射为可比较的数值优先级（越小越优先）。"""
+    if lane == QoSLane.P0_INTERACTIVE:
+        return 0
+    if lane == QoSLane.P1_SYNC_SUBAGENT:
+        return 1
+    return 2
+
+
+def qos_lane_for_run(
+    run: Any = None,
+    *,
+    parent_run_id: Any = _UNSET,
+    execution_mode: Any = _UNSET,
+    trigger_source: Any = _UNSET,
+    automation_id: Any = _UNSET,
+) -> QoSLane:
+    """SSOT 映射：依据运行编排模式、发起源、自动化标识与父运行关系归类三车道 QoS。"""
+    resolved_parent = getattr(run, "parent_run_id", None) if parent_run_id is _UNSET else parent_run_id
+    resolved_mode = getattr(run, "execution_mode", None) if execution_mode is _UNSET else execution_mode
+    resolved_trigger = getattr(run, "trigger_source", None) if trigger_source is _UNSET else trigger_source
+    resolved_automation = getattr(run, "automation_id", None) if automation_id is _UNSET else automation_id
+
+    if resolved_automation:
+        return QoSLane.P2_BACKGROUND
+    trigger_text = str(resolved_trigger or "").strip().lower()
+    if trigger_text in _BACKGROUND_TRIGGER_SOURCES:
+        return QoSLane.P2_BACKGROUND
+    mode_text = str(resolved_mode or "").strip().lower()
+    if mode_text == RunExecutionMode.BACKGROUND.value:
+        return QoSLane.P2_BACKGROUND
+    if trigger_text == RunTriggerSource.USER_DIRECT.value:
+        return QoSLane.P0_INTERACTIVE
+    if resolved_parent is not None or trigger_text == RunTriggerSource.DELEGATION.value:
+        return QoSLane.P1_SYNC_SUBAGENT
+    return QoSLane.P0_INTERACTIVE
+
 
 # 单桶原子并发租约 Lua：先按 score <= now 回收崩溃 worker 遗留租约，再判定 ZCARD < limit。
 _LUA_ACQUIRE_SINGLE = """
@@ -60,6 +120,83 @@ end
 return 1
 """
 
+# 多桶原子令牌桶 Lua（支持 RPM + TPM 联合准入、AIMD 动态容量与 P0 保底预留水位）。
+# ARGV[1] = now_ms；每个 key 占用 4 个参数：capacity, refill_per_ms, cost, min_remaining_after, window_ms -> 5 个参数。
+_LUA_RATE_CONSUME_MULTI = """
+local now_ms = tonumber(ARGV[1])
+local count = #KEYS
+local updated_tokens = {}
+local max_wait_ms = 0
+local min_remaining = -1
+
+for i = 1, count do
+    local key = KEYS[i]
+    local offset = 1 + (i - 1) * 5
+    local capacity = tonumber(ARGV[offset + 1])
+    local refill_per_ms = tonumber(ARGV[offset + 2])
+    local cost = tonumber(ARGV[offset + 3])
+    local min_after = tonumber(ARGV[offset + 4])
+
+    local data = redis.call('HMGET', key, 'tokens', 'ts')
+    local tokens = tonumber(data[1])
+    local ts = tonumber(data[2])
+    if tokens == nil or ts == nil then
+        tokens = capacity
+        ts = now_ms
+    else
+        if tokens > capacity then
+            tokens = capacity
+        end
+        local elapsed = math.max(0, now_ms - ts)
+        tokens = math.min(capacity, tokens + elapsed * refill_per_ms)
+    end
+    updated_tokens[i] = tokens
+
+    local effective_cost = cost
+    if min_after <= 0 and cost > capacity and tokens >= capacity - 0.0001 then
+        effective_cost = tokens
+    end
+
+    if tokens - effective_cost < min_after - 0.0001 then
+        local deficit = (effective_cost + min_after) - tokens
+        local wait_ms = 1000
+        if refill_per_ms > 0 then
+            wait_ms = math.ceil(deficit / refill_per_ms)
+        end
+        if wait_ms > max_wait_ms then
+            max_wait_ms = wait_ms
+        end
+    end
+end
+
+if max_wait_ms > 0 then
+    local rem = updated_tokens[1] or 0
+    return {0, tostring(rem), max_wait_ms}
+end
+
+for i = 1, count do
+    local key = KEYS[i]
+    local offset = 1 + (i - 1) * 5
+    local capacity = tonumber(ARGV[offset + 1])
+    local cost = tonumber(ARGV[offset + 3])
+    local min_after = tonumber(ARGV[offset + 4])
+    local window_ms = tonumber(ARGV[offset + 5])
+    local tokens = updated_tokens[i]
+    local effective_cost = cost
+    if min_after <= 0 and cost > capacity and tokens >= capacity - 0.0001 then
+        effective_cost = tokens
+    end
+    local remaining = math.max(0, tokens - effective_cost)
+    redis.call('HSET', key, 'tokens', tostring(remaining), 'ts', tostring(now_ms))
+    redis.call('PEXPIRE', key, math.max(2000, math.ceil(window_ms * 2)))
+    if min_remaining < 0 or remaining < min_remaining then
+        min_remaining = remaining
+    end
+end
+
+return {1, tostring(min_remaining), 0}
+"""
+
 
 class ConcurrencyLimitExceeded(Exception):
     """并发槽位已满或等待超时。"""
@@ -67,42 +204,80 @@ class ConcurrencyLimitExceeded(Exception):
 
 @dataclass(frozen=True, slots=True)
 class ConcurrencyLease:
-    """已持有的并发租约句柄，用于精确归还 Redis ZSET 或本地 Semaphore 槽位。"""
+    """已持有的并发租约句柄，用于精确归还 Redis ZSET 或本地并发槽位。"""
 
     token: str
     keys: tuple[str, ...]
     backend: Literal["redis", "local"]
 
 
+@dataclass(slots=True)
+class _LocalWaiter:
+    priority: int
+    seq: int
+    buckets: tuple[tuple[str, int], ...]
+    event: asyncio.Event
+
+
+@dataclass(slots=True)
+class _LocalLoopState:
+    counts: dict[str, int]
+    waiters: list[_LocalWaiter]
+    seq: int = 0
+
+
 class DistributedConcurrencyLimiter:
-    """统一并发准入限流器：优先 Redis Lua ZSET 跨实例限流，Redis 不可用或未启用时降级为本地 Semaphore。"""
+    """统一并发准入限流器：优先 Redis Lua ZSET 跨实例限流，Redis 不可用或未启用时降级为按车道优先级唤醒的本地槽位池。"""
 
     def __init__(self, *, redis_factory: Callable[[], Awaitable[Any]] = get_redis_pool) -> None:
         self._redis_factory = redis_factory
-        self._local_semaphores: weakref.WeakKeyDictionary[
-            asyncio.AbstractEventLoop, dict[str, tuple[int, asyncio.Semaphore]]
-        ] = weakref.WeakKeyDictionary()
-        self._held_local_semaphores: dict[str, tuple[asyncio.Semaphore, ...]] = {}
+        self._local_states: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _LocalLoopState] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._held_local_leases: dict[str, tuple[asyncio.AbstractEventLoop, tuple[str, ...]]] = {}
         self._cached_scripts: weakref.WeakKeyDictionary[Any, dict[str, Any]] = weakref.WeakKeyDictionary()
 
     def reset(self) -> None:
-        """清空本地信号量与脚本缓存（主要用于测试隔离）。"""
-        self._local_semaphores.clear()
-        self._held_local_semaphores.clear()
+        """清空本地槽位计数与脚本缓存（主要用于测试隔离）。"""
+        self._local_states.clear()
+        self._held_local_leases.clear()
         self._cached_scripts.clear()
 
-    def _semaphore_for(self, key: str, limit: int) -> asyncio.Semaphore:
-        loop = asyncio.get_running_loop()
-        bucket = self._local_semaphores.get(loop)
-        if bucket is None:
-            bucket = {}
-            self._local_semaphores[loop] = bucket
-        existing = bucket.get(key)
-        if existing is not None and existing[0] == limit:
-            return existing[1]
-        semaphore = asyncio.Semaphore(limit)
-        bucket[key] = (limit, semaphore)
-        return semaphore
+    def _loop_state(self, loop: asyncio.AbstractEventLoop | None = None) -> _LocalLoopState:
+        active_loop = loop or asyncio.get_running_loop()
+        state = self._local_states.get(active_loop)
+        if state is None:
+            state = _LocalLoopState(counts={}, waiters=[])
+            self._local_states[active_loop] = state
+        return state
+
+    def local_in_flight(self, key: str) -> int:
+        """查询当前事件循环内指定桶的在途并发占用数（0ms 只读）。"""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return 0
+        state = self._local_states.get(loop)
+        return state.counts.get(key, 0) if state is not None else 0
+
+    @staticmethod
+    def _can_acquire_local(state: _LocalLoopState, buckets: Sequence[tuple[str, int]]) -> bool:
+        return all(state.counts.get(key, 0) < limit for key, limit in buckets)
+
+    @staticmethod
+    def _claim_local(state: _LocalLoopState, buckets: Sequence[tuple[str, int]]) -> None:
+        for key, _limit in buckets:
+            state.counts[key] = state.counts.get(key, 0) + 1
+
+    @staticmethod
+    def _wake_eligible_waiters(state: _LocalLoopState) -> None:
+        if not state.waiters:
+            return
+        state.waiters.sort(key=lambda w: (w.priority, w.seq))
+        for waiter in state.waiters:
+            if not waiter.event.is_set() and DistributedConcurrencyLimiter._can_acquire_local(state, waiter.buckets):
+                waiter.event.set()
+                break
 
     async def _eval_script(
         self,
@@ -186,37 +361,43 @@ class DistributedConcurrencyLimiter:
         buckets: Sequence[tuple[str, int]],
         *,
         wait_timeout_seconds: float,
+        priority: int = 0,
     ) -> ConcurrencyLease:
-        """进程内事件循环 Semaphore 准入；多桶按 key 排序避免死锁并在中途失败时完整回滚。"""
-        ordered = sorted(buckets, key=lambda item: item[0])
-        semaphores = tuple(self._semaphore_for(key, limit) for key, limit in ordered)
+        """进程内事件循环原子多桶准入：同一桶支持按 QoS 车道传入不同动态上限并按优先级唤醒等待者。"""
+        loop = asyncio.get_running_loop()
+        state = self._loop_state(loop)
+        ordered = tuple(sorted(buckets, key=lambda item: item[0]))
         keys = tuple(key for key, _ in ordered)
 
-        if wait_timeout_seconds <= 0:
-            if any(sem.locked() for sem in semaphores):
-                raise ConcurrencyLimitExceeded("并发槽位已满")
-            for sem in semaphores:
-                await sem.acquire()
+        if self._can_acquire_local(state, ordered):
+            self._claim_local(state, ordered)
+        elif wait_timeout_seconds <= 0:
+            raise ConcurrencyLimitExceeded("并发槽位已满")
         else:
             deadline = time.monotonic() + wait_timeout_seconds
-            acquired: list[asyncio.Semaphore] = []
+            state.seq += 1
+            waiter = _LocalWaiter(priority=priority, seq=state.seq, buckets=ordered, event=asyncio.Event())
+            state.waiters.append(waiter)
             try:
-                for sem in semaphores:
+                while True:
+                    if self._can_acquire_local(state, ordered):
+                        self._claim_local(state, ordered)
+                        break
+                    waiter.event.clear()
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise ConcurrencyLimitExceeded("并发排队等待超时")
                     try:
-                        await asyncio.wait_for(sem.acquire(), timeout=remaining)
+                        await asyncio.wait_for(waiter.event.wait(), timeout=remaining)
                     except TimeoutError as exc:
                         raise ConcurrencyLimitExceeded("并发排队等待超时") from exc
-                    acquired.append(sem)
-            except BaseException:
-                for sem in reversed(acquired):
-                    sem.release()
-                raise
+            finally:
+                with suppress(ValueError):
+                    state.waiters.remove(waiter)
+                self._wake_eligible_waiters(state)
 
         token = f"local:{uuid4().hex}"
-        self._held_local_semaphores[token] = semaphores
+        self._held_local_leases[token] = (loop, keys)
         return ConcurrencyLease(token=token, keys=keys, backend="local")
 
     async def acquire_many(
@@ -227,6 +408,7 @@ class DistributedConcurrencyLimiter:
         lease_ttl_seconds: float = 300.0,
         redis_enabled: bool = False,
         redis_factory: Callable[[], Awaitable[Any]] | None = None,
+        priority: int = 0,
     ) -> ConcurrencyLease | None:
         """原子获取一个或多个并发桶租约；`wait_timeout_seconds=0` 时满额即抛 ConcurrencyLimitExceeded。"""
         deduped: dict[str, int] = {}
@@ -252,7 +434,7 @@ class DistributedConcurrencyLimiter:
             if lease is not None:
                 return lease
 
-        return await self._acquire_local(normalized, wait_timeout_seconds=wait_budget)
+        return await self._acquire_local(normalized, wait_timeout_seconds=wait_budget, priority=priority)
 
     async def acquire(
         self,
@@ -263,6 +445,7 @@ class DistributedConcurrencyLimiter:
         lease_ttl_seconds: float = 300.0,
         redis_enabled: bool = False,
         redis_factory: Callable[[], Awaitable[Any]] | None = None,
+        priority: int = 0,
     ) -> ConcurrencyLease | None:
         """获取单桶并发租约；`limit` 为空或非正数时直接放行并返回 None。"""
         if limit is None or limit <= 0:
@@ -273,6 +456,7 @@ class DistributedConcurrencyLimiter:
             lease_ttl_seconds=lease_ttl_seconds,
             redis_enabled=redis_enabled,
             redis_factory=redis_factory,
+            priority=priority,
         )
 
     async def release(
@@ -285,10 +469,18 @@ class DistributedConcurrencyLimiter:
         if lease is None:
             return
         if lease.backend == "local":
-            semaphores = self._held_local_semaphores.pop(lease.token, None)
-            if semaphores is not None:
-                for sem in reversed(semaphores):
-                    sem.release()
+            held = self._held_local_leases.pop(lease.token, None)
+            if held is not None:
+                loop, keys = held
+                state = self._local_states.get(loop)
+                if state is not None:
+                    for key in keys:
+                        remaining = state.counts.get(key, 0) - 1
+                        if remaining > 0:
+                            state.counts[key] = remaining
+                        else:
+                            state.counts.pop(key, None)
+                    self._wake_eligible_waiters(state)
             return
         factory = redis_factory or self._redis_factory
         try:
@@ -322,6 +514,7 @@ class DistributedConcurrencyLimiter:
         lease_ttl_seconds: float = 300.0,
         redis_enabled: bool = False,
         redis_factory: Callable[[], Awaitable[Any]] | None = None,
+        priority: int = 0,
     ) -> AsyncGenerator[ConcurrencyLease | None, None]:
         """受保护的多桶并发槽位上下文管理器，取消时仍确保归还租约。"""
         lease = await self.acquire_many(
@@ -330,6 +523,7 @@ class DistributedConcurrencyLimiter:
             lease_ttl_seconds=lease_ttl_seconds,
             redis_enabled=redis_enabled,
             redis_factory=redis_factory,
+            priority=priority,
         )
         try:
             yield lease
@@ -355,6 +549,7 @@ class DistributedConcurrencyLimiter:
         lease_ttl_seconds: float = 300.0,
         redis_enabled: bool = False,
         redis_factory: Callable[[], Awaitable[Any]] | None = None,
+        priority: int = 0,
     ) -> AsyncGenerator[ConcurrencyLease | None, None]:
         """受保护的单桶并发槽位上下文管理器。"""
         async with self.slots(
@@ -363,5 +558,326 @@ class DistributedConcurrencyLimiter:
             lease_ttl_seconds=lease_ttl_seconds,
             redis_enabled=redis_enabled,
             redis_factory=redis_factory,
+            priority=priority,
         ) as lease:
             yield lease
+
+
+@dataclass(frozen=True, slots=True)
+class RateBucketSpec:
+    """单个速率令牌桶配置（支持 RPM 请求桶或 TPM Token 桶）。"""
+
+    key: str
+    limit: int
+    window_seconds: float = 60.0
+    cost: float = 1.0
+    reserve_ratio: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class RateLimitDecision:
+    """分布式速率治理准入结果。"""
+
+    allowed: bool
+    retry_after_seconds: float = 0.0
+    remaining: float | None = None
+    aimd_scale: float = 1.0
+    backend: Literal["redis", "local"] = "local"
+
+
+@dataclass(slots=True)
+class _AimdScopeState:
+    scale: float = 1.0
+    congested_until: float = 0.0
+
+
+@dataclass(slots=True)
+class _LocalTokenBucket:
+    tokens: float
+    last_refill_mono: float
+
+
+class DistributedRateGovernor:
+    """基于 Redis Lua 令牌桶（带本地单调时钟优雅降级）的 RPM/TPM 速率与 AIMD 动态容量缩放治理器。"""
+
+    def __init__(
+        self,
+        *,
+        redis_factory: Callable[[], Awaitable[Any]] = get_redis_pool,
+        min_scale: float = 0.25,
+        max_scale: float = 1.0,
+        additive_increase: float = 0.05,
+        multiplicative_decrease: float = 0.5,
+    ) -> None:
+        self._redis_factory = redis_factory
+        self._min_scale = max(0.05, min(1.0, float(min_scale)))
+        self._max_scale = max(self._min_scale, float(max_scale))
+        self._additive_increase = max(0.01, float(additive_increase))
+        self._multiplicative_decrease = max(0.1, min(0.95, float(multiplicative_decrease)))
+        self._aimd_states: dict[str, _AimdScopeState] = {}
+        self._local_buckets: dict[str, _LocalTokenBucket] = {}
+        self._cached_scripts: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+
+    def reset(self) -> None:
+        """清空 AIMD 缩放状态、本地令牌桶与脚本缓存。"""
+        self._aimd_states.clear()
+        self._local_buckets.clear()
+        self._cached_scripts.clear()
+
+    def _scope(self, scope_key: str) -> _AimdScopeState:
+        state = self._aimd_states.get(scope_key)
+        if state is None:
+            state = _AimdScopeState(scale=self._max_scale)
+            self._aimd_states[scope_key] = state
+        return state
+
+    def aimd_scale(self, scope_key: str) -> float:
+        """返回指定作用域当前的 AIMD 动态容量缩放因子。"""
+        state = self._aimd_states.get(scope_key)
+        return state.scale if state is not None else self._max_scale
+
+    def effective_limit(self, scope_key: str, base_limit: int) -> int:
+        """将基础容量配额按当前 AIMD 缩放因子折算为有效配额（至少保留 1）。"""
+        if base_limit <= 0:
+            return 0
+        return max(1, int(math.floor(base_limit * self.aimd_scale(scope_key))))
+
+    def congestion_remaining(self, scope_key: str) -> float:
+        """返回指定作用域当前拥塞/低水位恢复期的剩余秒数。"""
+        state = self._aimd_states.get(scope_key)
+        if state is None:
+            return 0.0
+        remaining = state.congested_until - time.monotonic()
+        return remaining if remaining > 0 else 0.0
+
+    def is_congested(self, scope_key: str) -> bool:
+        return self.congestion_remaining(scope_key) > 0.0
+
+    def clear_congestion(self, scope_key: str) -> None:
+        """在上游限流头确认配额已充裕恢复时清除拥塞窗口。"""
+        state = self._aimd_states.get(scope_key)
+        if state is not None:
+            state.congested_until = 0.0
+
+    def record_success(self, scope_key: str) -> float:
+        """AIMD 加性恢复：成功响应逐步抬升容量缩放因子，直至 max_scale。"""
+        state = self._scope(scope_key)
+        state.scale = min(self._max_scale, round(state.scale + self._additive_increase, 6))
+        return state.scale
+
+    def record_congestion(
+        self,
+        scope_key: str,
+        *,
+        factor: float | None = None,
+        retry_after_seconds: float = 0.0,
+    ) -> float:
+        """AIMD 乘性收缩：发生 429/拥塞时快速压降缩放因子并登记恢复期窗口。"""
+        state = self._scope(scope_key)
+        mult = self._multiplicative_decrease if factor is None else max(0.1, min(0.95, float(factor)))
+        state.scale = max(self._min_scale, round(state.scale * mult, 6))
+        if retry_after_seconds > 0:
+            target = time.monotonic() + float(retry_after_seconds)
+            if target > state.congested_until:
+                state.congested_until = target
+        return state.scale
+
+    def observe_rate_limit(
+        self,
+        scope_key: str,
+        *,
+        remaining: int | None = None,
+        limit: int | None = None,
+        reset_seconds: float | None = None,
+        low_watermark_ratio: float = 0.25,
+    ) -> float:
+        """根据上游限流头水位动态调整 AIMD 容量因子与恢复期。"""
+        state = self._scope(scope_key)
+        if remaining is None or limit is None or limit <= 0:
+            return state.scale
+        ratio = max(0.0, min(1.0, float(remaining) / float(limit)))
+        if ratio <= low_watermark_ratio:
+            target_scale = max(self._min_scale, min(state.scale, max(self._min_scale, ratio * 2.0)))
+            state.scale = round(target_scale, 6)
+            window = float(reset_seconds) if (reset_seconds is not None and reset_seconds > 0) else 5.0
+            until = time.monotonic() + min(120.0, max(1.0, window))
+            if until > state.congested_until:
+                state.congested_until = until
+        elif ratio >= 0.5:
+            state.scale = min(self._max_scale, round(state.scale + self._additive_increase, 6))
+        return state.scale
+
+    async def _eval_rate_script(
+        self,
+        redis: Any,
+        *,
+        keys: Sequence[str],
+        args: Sequence[str],
+    ) -> Any:
+        register_fn = getattr(redis, "register_script", None)
+        if callable(register_fn):
+            script = None
+            with suppress(TypeError):
+                script = self._cached_scripts.get(redis)
+            if script is None:
+                script = register_fn(_LUA_RATE_CONSUME_MULTI)
+                with suppress(TypeError):
+                    self._cached_scripts[redis] = script
+            return await script(keys=list(keys), args=list(args))
+        return await redis.eval(_LUA_RATE_CONSUME_MULTI, len(keys), *keys, *args)
+
+    def _consume_local(
+        self,
+        normalized: Sequence[tuple[str, float, float, float, float, float]],
+        *,
+        scale: float,
+    ) -> RateLimitDecision:
+        now = time.monotonic()
+        updated: list[tuple[str, float, float, float]] = []
+        max_wait = 0.0
+
+        for key, capacity, refill_per_sec, cost, min_after, _window_sec in normalized:
+            bucket = self._local_buckets.get(key)
+            if bucket is None:
+                tokens = capacity
+            else:
+                elapsed = max(0.0, now - bucket.last_refill_mono)
+                tokens = min(capacity, min(bucket.tokens, capacity) + elapsed * refill_per_sec)
+
+            effective_cost = tokens if (min_after <= 0.0 and cost > capacity and tokens >= capacity - 1e-4) else cost
+            if tokens - effective_cost < min_after - 1e-4:
+                deficit = (effective_cost + min_after) - tokens
+                wait = (deficit / refill_per_sec) if refill_per_sec > 0 else 1.0
+                if wait > max_wait:
+                    max_wait = wait
+            updated.append((key, tokens, effective_cost, capacity))
+
+        if max_wait > 0.0:
+            rem = updated[0][1] if updated else 0.0
+            return RateLimitDecision(
+                allowed=False,
+                retry_after_seconds=max_wait,
+                remaining=max(0.0, rem),
+                aimd_scale=scale,
+                backend="local",
+            )
+
+        min_rem: float | None = None
+        for key, tokens, effective_cost, _capacity in updated:
+            remaining = max(0.0, tokens - effective_cost)
+            self._local_buckets[key] = _LocalTokenBucket(tokens=remaining, last_refill_mono=now)
+            min_rem = remaining if min_rem is None else min(min_rem, remaining)
+
+        return RateLimitDecision(
+            allowed=True,
+            retry_after_seconds=0.0,
+            remaining=min_rem,
+            aimd_scale=scale,
+            backend="local",
+        )
+
+    async def consume_many(
+        self,
+        buckets: Sequence[RateBucketSpec],
+        *,
+        scope_key: str | None = None,
+        lane: QoSLane = QoSLane.P0_INTERACTIVE,
+        redis_enabled: bool = False,
+        redis_factory: Callable[[], Awaitable[Any]] | None = None,
+    ) -> RateLimitDecision:
+        """原子校验并扣减一个或多个速率桶（如 RPM + TPM），按 AIMD 缩放容量并为 P0 预留低优先级保护水位。"""
+        scale = self.aimd_scale(scope_key) if scope_key else self._max_scale
+        normalized: list[tuple[str, float, float, float, float, float]] = []
+        for spec in buckets:
+            if spec.limit <= 0 or spec.cost <= 0:
+                continue
+            window_sec = max(0.1, float(spec.window_seconds))
+            scaled_cap = max(1.0, float(math.floor(spec.limit * scale)))
+            refill_per_sec = scaled_cap / window_sec
+            reserve = max(0.0, min(0.9, float(spec.reserve_ratio))) if lane != QoSLane.P0_INTERACTIVE else 0.0
+            min_after = scaled_cap * reserve
+            normalized.append((spec.key, scaled_cap, refill_per_sec, float(spec.cost), min_after, window_sec))
+
+        if not normalized:
+            return RateLimitDecision(allowed=True, retry_after_seconds=0.0, remaining=None, aimd_scale=scale, backend="local")
+
+        if redis_enabled:
+            factory = redis_factory or self._redis_factory
+            now_ms = f"{time.time() * 1000.0:.3f}"
+            keys = [item[0] for item in normalized]
+            args: list[str] = [now_ms]
+            for _key, cap, refill_per_sec, cost, min_after, window_sec in normalized:
+                args.extend(
+                    (
+                        f"{cap:.6f}",
+                        f"{refill_per_sec / 1000.0:.9f}",
+                        f"{cost:.6f}",
+                        f"{min_after:.6f}",
+                        f"{window_sec * 1000.0:.3f}",
+                    )
+                )
+            try:
+                redis = await factory()
+                raw = await asyncio.wait_for(
+                    self._eval_rate_script(redis, keys=keys, args=args),
+                    timeout=_REDIS_OP_TIMEOUT_SECONDS,
+                )
+                if isinstance(raw, (list, tuple)) and len(raw) >= 3:
+                    allowed = int(raw[0] or 0) == 1
+                    remaining = float(raw[1])
+                    wait_ms = max(0.0, float(raw[2] or 0.0))
+                    return RateLimitDecision(
+                        allowed=allowed,
+                        retry_after_seconds=wait_ms / 1000.0,
+                        remaining=max(0.0, remaining),
+                        aimd_scale=scale,
+                        backend="redis",
+                    )
+            except (RedisError, RuntimeError, TimeoutError, OSError, ValueError, TypeError):
+                pass
+
+        return self._consume_local(normalized, scale=scale)
+
+    async def check_rpm_tpm(
+        self,
+        scope_key: str,
+        *,
+        rpm_limit: int | None = None,
+        tpm_limit: int | None = None,
+        estimated_tokens: int = 0,
+        window_seconds: float = 60.0,
+        lane: QoSLane = QoSLane.P0_INTERACTIVE,
+        p0_reserve_ratio: float = 0.25,
+        redis_enabled: bool = False,
+        redis_factory: Callable[[], Awaitable[Any]] | None = None,
+    ) -> RateLimitDecision:
+        """联合执行 RPM 与 TPM 令牌桶准入：P2_BACKGROUND 默认留出 >=25% P0 缓冲余量。"""
+        reserve = float(p0_reserve_ratio) if lane == QoSLane.P2_BACKGROUND else 0.0
+        specs: list[RateBucketSpec] = []
+        if rpm_limit is not None and rpm_limit > 0:
+            specs.append(
+                RateBucketSpec(
+                    key=f"ypoint:rate:rpm:{scope_key}",
+                    limit=int(rpm_limit),
+                    window_seconds=window_seconds,
+                    cost=1.0,
+                    reserve_ratio=reserve,
+                )
+            )
+        if tpm_limit is not None and tpm_limit > 0 and estimated_tokens > 0:
+            specs.append(
+                RateBucketSpec(
+                    key=f"ypoint:rate:tpm:{scope_key}",
+                    limit=int(tpm_limit),
+                    window_seconds=window_seconds,
+                    cost=float(estimated_tokens),
+                    reserve_ratio=reserve,
+                )
+            )
+        return await self.consume_many(
+            specs,
+            scope_key=scope_key,
+            lane=lane,
+            redis_enabled=redis_enabled,
+            redis_factory=redis_factory,
+        )

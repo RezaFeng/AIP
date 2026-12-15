@@ -6,6 +6,7 @@ import asyncio
 from pydantic_ai.models import Model
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.concurrency import qos_lane_for_run
 from app.core.enums.governance import ResourceType
 from app.core.settings import AppSettings
 from app.core.tenant import tenant_scope
@@ -151,10 +152,12 @@ async def resolve_stored_model(
         session_id=run.session_id,
         thread_id=run.thread_id,
         run_id=run.id,
+        trace_id=run.trace_id,
         tenant_id=run.tenant_id,
         tenant_slug=tenant_slug or None,
         employee_no=employee_no or None,
         org_code=org_code or None,
+        qos_lane=qos_lane_for_run(run),
     )
     return build_chat_model(
         model,

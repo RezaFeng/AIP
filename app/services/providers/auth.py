@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import httpx
 
+from app.core.concurrency import QoSLane
 from app.core.credentials import decrypt_provider_credentials
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ProviderAuthType
@@ -34,6 +35,7 @@ class RequestContext:
     tenant_slug: str | None = None
     employee_no: str | None = None
     org_code: str | None = None
+    qos_lane: QoSLane = QoSLane.P0_INTERACTIVE
 
 
 class AuthSigner(Protocol):
@@ -91,6 +93,7 @@ def apply_passthrough_headers(
         "tenant_slug": context.tenant_slug,
         "employee_no": context.employee_no,
         "org_code": context.org_code,
+        "qos_lane": context.qos_lane.value,
     }
     for header_name, field_name in mapping.items():
         if not isinstance(header_name, str) or not isinstance(field_name, str):

@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 import math
 from random import uniform
+import re
 import time
 from typing import Any, TypeVar
 from uuid import uuid4
@@ -35,7 +36,14 @@ from pydantic_ai.exceptions import (
 from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.concurrency import ConcurrencyLease, ConcurrencyLimitExceeded, DistributedConcurrencyLimiter
+from app.core.concurrency import (
+    ConcurrencyLease,
+    ConcurrencyLimitExceeded,
+    DistributedConcurrencyLimiter,
+    DistributedRateGovernor,
+    QoSLane,
+    qos_lane_priority,
+)
 from app.core.enums.model import UpstreamRetryOperation
 from app.db.redis_client import get_redis_pool
 from app.services.providers.dialects import (
@@ -71,7 +79,12 @@ RECOVERY_PROBE_SECONDS = 20.0
 PROBE_RACE_BACKOFF_SECONDS = 2.0
 DEFAULT_CONCURRENCY_LEASE_SECONDS = 300.0
 DEFAULT_CONCURRENCY_WAIT_SECONDS = 30.0
+P0_RESERVED_RATIO = 0.25
+P2_UTILIZATION_THRESHOLD = 0.75
+LOW_WATERMARK_RATIO = 0.25
+DEFAULT_LOW_WATERMARK_RECOVERY_SECONDS = 5.0
 _EWMA_ALPHA = 0.25
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|s|m|h)", re.IGNORECASE)
 
 # 原子比对令牌后删除半开探活锁，防止已过期探活误删新 Worker 持有的锁。
 _LUA_RELEASE_PROBE = """
@@ -112,11 +125,148 @@ def backoff_delay_seconds(attempt: int, base: float) -> float:
     return uniform(ceiling / 2, ceiling)
 
 
+def p0_reserved_slots(max_concurrency: int) -> int:
+    """始终为 P0_INTERACTIVE 保底预留至少 25% 且不少于 1 个并发槽位。"""
+    if max_concurrency <= 0:
+        return 0
+    return max(1, math.ceil(max_concurrency * P0_RESERVED_RATIO))
+
+
+def effective_lane_concurrency_limit(
+    max_concurrency: int,
+    qos_lane: QoSLane,
+    *,
+    aimd_scale: float = 1.0,
+) -> int:
+    """计算指定 QoS 车道在共享通道上的有效并发上限，确保 P0 预留与 75% 背压让路语义。"""
+    if max_concurrency <= 0:
+        return 0
+    if qos_lane == QoSLane.P0_INTERACTIVE:
+        return max_concurrency
+    reserved = p0_reserved_slots(max_concurrency)
+    non_p0_budget = max(0, max_concurrency - reserved)
+    bounded_scale = max(0.0, min(1.0, float(aimd_scale)))
+    if qos_lane == QoSLane.P1_SYNC_SUBAGENT:
+        if max_concurrency == 1:
+            return 1
+        return max(1, min(non_p0_budget, math.floor(non_p0_budget * max(0.25, bounded_scale))))
+    if non_p0_budget <= 0:
+        return 0
+    return max(1, min(non_p0_budget, math.floor(non_p0_budget * bounded_scale)))
+
+
+def _parse_non_negative_int(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        val = int(float(text))
+    except ValueError:
+        return None
+    return val if val >= 0 else None
+
+
+def parse_reset_seconds(raw: str | None) -> float | None:
+    """解析上游 x-ratelimit-reset-* 头（支持 1m30s / 250ms / 秒数 / Unix 时间戳 / HTTP 日期）。"""
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        numeric = float(text)
+    except ValueError:
+        matches = list(_DURATION_PART_RE.finditer(text))
+        if matches and "".join(m.group(0) for m in matches).replace(" ", "") == text.replace(" ", ""):
+            total = 0.0
+            for match in matches:
+                amount = float(match.group(1))
+                unit = match.group(2).lower()
+                if unit == "ms":
+                    total += amount * 0.001
+                elif unit == "s":
+                    total += amount
+                elif unit == "m":
+                    total += amount * 60.0
+                elif unit == "h":
+                    total += amount * 3600.0
+            return total if math.isfinite(total) and total >= 0 else None
+        try:
+            dt = parsedate_to_datetime(text)
+            delta = (dt.replace(tzinfo=dt.tzinfo or UTC) - datetime.now(UTC)).total_seconds()
+            return max(0.0, delta) if math.isfinite(delta) else None
+        except (ValueError, OverflowError, TypeError):
+            return None
+    if not math.isfinite(numeric):
+        return None
+    if numeric > 1_000_000_000:
+        return max(0.0, numeric - time.time())
+    return max(0.0, numeric)
+
+
+@dataclass(frozen=True, slots=True)
+class RateLimitSnapshot:
+    """从单次上游 HTTP 响应头提取的限流配额快照。"""
+
+    requests_limit: int | None = None
+    requests_remaining: int | None = None
+    requests_reset_seconds: float | None = None
+    tokens_limit: int | None = None
+    tokens_remaining: int | None = None
+    tokens_reset_seconds: float | None = None
+    retry_after_seconds: float = 0.0
+
+
+def parse_rate_limit_headers(headers: Mapping[str, str]) -> RateLimitSnapshot:
+    """提取常见 OpenAI / Anthropic / 网关标准的 x-ratelimit-* 与 retry-after 响应头。"""
+    lowered = {str(k).lower(): str(v) for k, v in headers.items()}
+
+    def _first(names: tuple[str, ...]) -> str | None:
+        for name in names:
+            if name in lowered and lowered[name].strip():
+                return lowered[name]
+        return None
+
+    return RateLimitSnapshot(
+        requests_limit=_parse_non_negative_int(
+            _first(("x-ratelimit-limit-requests", "x-ratelimit-limit", "ratelimit-limit"))
+        ),
+        requests_remaining=_parse_non_negative_int(
+            _first(("x-ratelimit-remaining-requests", "x-ratelimit-remaining", "ratelimit-remaining"))
+        ),
+        requests_reset_seconds=parse_reset_seconds(
+            _first(("x-ratelimit-reset-requests", "x-ratelimit-reset", "ratelimit-reset"))
+        ),
+        tokens_limit=_parse_non_negative_int(_first(("x-ratelimit-limit-tokens",))),
+        tokens_remaining=_parse_non_negative_int(_first(("x-ratelimit-remaining-tokens",))),
+        tokens_reset_seconds=parse_reset_seconds(_first(("x-ratelimit-reset-tokens",))),
+        retry_after_seconds=retry_after_seconds(lowered),
+    )
+
+
+@dataclass(slots=True)
+class ProviderRateLimitState:
+    """单供应商通道观测到的上游限流水位与低水位背压恢复窗口状态。"""
+
+    requests_limit: int | None = None
+    requests_remaining: int | None = None
+    requests_reset_at: float = 0.0
+    tokens_limit: int | None = None
+    tokens_remaining: int | None = None
+    tokens_reset_at: float = 0.0
+    recovery_until: float = 0.0
+    last_status_code: int | None = None
+    last_observed_at: float = 0.0
+
+
 @dataclass(slots=True)
 class ModelHealthState:
     ewma_ttft_ms: float = 0.0
     blocked_until: float = 0.0
     pre_probe_blocked_until: float = 0.0
+    recovery_until: float = 0.0
     last_status: int | None = None
     consecutive_failures: int = 0
     probe_in_flight: bool = False
@@ -124,13 +274,19 @@ class ModelHealthState:
 
 
 class ModelResilienceRegistry:
-    """按 provider_id 管理有界并发排队准入，按 model_id 管理 AIMD/Retry-After 冷却与半开熔断。"""
+    """按 provider_id 管理三车道 QoS 并发排队与限流观测，按 model_id 管理 AIMD/Retry-After 冷却与半开熔断。"""
 
     def __init__(self) -> None:
         self._states: dict[int, ModelHealthState] = {}
+        self._provider_states: dict[int, ProviderRateLimitState] = {}
         self._limiter = DistributedConcurrencyLimiter(redis_factory=lambda: get_redis_pool())
+        self._rate_governor = DistributedRateGovernor(redis_factory=lambda: get_redis_pool())
         self._held_leases: dict[str, ConcurrencyLease] = {}
         self._release_probe_scripts: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+
+    @property
+    def rate_governor(self) -> DistributedRateGovernor:
+        return self._rate_governor
 
     def _state(self, model_id: int) -> ModelHealthState:
         state = self._states.get(model_id)
@@ -139,14 +295,157 @@ class ModelResilienceRegistry:
             self._states[model_id] = state
         return state
 
+    def _provider_state(self, provider_id: int) -> ProviderRateLimitState:
+        state = self._provider_states.get(provider_id)
+        if state is None:
+            state = ProviderRateLimitState()
+            self._provider_states[provider_id] = state
+        return state
+
     def reset(self) -> None:
         self._states.clear()
+        self._provider_states.clear()
         self._held_leases.clear()
         self._limiter.reset()
+        self._rate_governor.reset()
         self._release_probe_scripts.clear()
 
     def get_state(self, model_id: int) -> ModelHealthState:
         return self._state(model_id)
+
+    def get_provider_state(self, provider_id: int) -> ProviderRateLimitState:
+        return self._provider_state(provider_id)
+
+    @staticmethod
+    def _provider_scope(provider_id: int) -> str:
+        return f"provider:{int(provider_id)}"
+
+    def provider_utilization(self, provider_id: int, max_concurrency: int | None) -> float:
+        """查询当前进程内指定供应商通道的并发利用率（0.0 ~ 1.0+）。"""
+        if max_concurrency is None or max_concurrency <= 0:
+            return 0.0
+        in_flight = self._limiter.local_in_flight(f"ypoint:provider:conc:{provider_id}")
+        return float(in_flight) / float(max_concurrency)
+
+    def observe_response_headers(
+        self,
+        provider_id: int,
+        status_code: int,
+        headers: Mapping[str, str],
+        *,
+        model_id: int | None = None,
+    ) -> ProviderRateLimitState:
+        """观测上游成功与失败 HTTP 响应中的限流头，更新低水位恢复窗口与 AIMD 动态缩放因子。"""
+        pstate = self._provider_state(provider_id)
+        snap = parse_rate_limit_headers(headers)
+        now = time.monotonic()
+        scope = self._provider_scope(provider_id)
+        pstate.last_status_code = int(status_code)
+        pstate.last_observed_at = now
+
+        if snap.requests_limit is not None:
+            pstate.requests_limit = snap.requests_limit
+        if snap.requests_remaining is not None:
+            pstate.requests_remaining = snap.requests_remaining
+        if snap.requests_reset_seconds is not None:
+            pstate.requests_reset_at = now + snap.requests_reset_seconds
+        if snap.tokens_limit is not None:
+            pstate.tokens_limit = snap.tokens_limit
+        if snap.tokens_remaining is not None:
+            pstate.tokens_remaining = snap.tokens_remaining
+        if snap.tokens_reset_seconds is not None:
+            pstate.tokens_reset_at = now + snap.tokens_reset_seconds
+
+        if int(status_code) == 429:
+            delay = max(
+                snap.retry_after_seconds,
+                snap.requests_reset_seconds or 0.0,
+                snap.tokens_reset_seconds or 0.0,
+                4.0,
+            )
+            bounded = max(1.0, min(COOLDOWN_LIMIT_SECONDS, delay))
+            target_until = now + bounded
+            if target_until > pstate.recovery_until:
+                pstate.recovery_until = target_until
+            if model_id is not None:
+                mstate = self._state(model_id)
+                if target_until > mstate.recovery_until:
+                    mstate.recovery_until = target_until
+            self._rate_governor.record_congestion(scope, retry_after_seconds=bounded)
+            return pstate
+
+        ratios: list[tuple[float, int, int, float | None]] = []
+        if snap.requests_remaining is not None:
+            req_lim = snap.requests_limit or pstate.requests_limit
+            if req_lim and req_lim > 0:
+                ratios.append((snap.requests_remaining / req_lim, snap.requests_remaining, req_lim, snap.requests_reset_seconds))
+            elif snap.requests_remaining <= 0:
+                ratios.append((0.0, 0, 1, snap.requests_reset_seconds))
+        if snap.tokens_remaining is not None:
+            tok_lim = snap.tokens_limit or pstate.tokens_limit
+            if tok_lim and tok_lim > 0:
+                ratios.append((snap.tokens_remaining / tok_lim, snap.tokens_remaining, tok_lim, snap.tokens_reset_seconds))
+            elif snap.tokens_remaining <= 0:
+                ratios.append((0.0, 0, 1, snap.tokens_reset_seconds))
+
+        if ratios:
+            worst_ratio, worst_rem, worst_lim, worst_reset = min(ratios, key=lambda item: item[0])
+            if worst_ratio <= LOW_WATERMARK_RATIO:
+                window = max(
+                    1.0,
+                    min(
+                        COOLDOWN_LIMIT_SECONDS,
+                        worst_reset if (worst_reset is not None and worst_reset > 0) else DEFAULT_LOW_WATERMARK_RECOVERY_SECONDS,
+                    ),
+                )
+                target_until = now + window
+                if target_until > pstate.recovery_until:
+                    pstate.recovery_until = target_until
+                if model_id is not None:
+                    mstate = self._state(model_id)
+                    if target_until > mstate.recovery_until:
+                        mstate.recovery_until = target_until
+                self._rate_governor.observe_rate_limit(
+                    scope,
+                    remaining=worst_rem,
+                    limit=worst_lim,
+                    reset_seconds=window,
+                    low_watermark_ratio=LOW_WATERMARK_RATIO,
+                )
+                return pstate
+            if int(status_code) < 400:
+                self._rate_governor.observe_rate_limit(
+                    scope,
+                    remaining=worst_rem,
+                    limit=worst_lim,
+                    reset_seconds=worst_reset,
+                    low_watermark_ratio=LOW_WATERMARK_RATIO,
+                )
+                if worst_ratio >= 0.5:
+                    pstate.recovery_until = 0.0
+                    self._rate_governor.clear_congestion(scope)
+                return pstate
+
+        if int(status_code) < 400:
+            self._rate_governor.record_success(scope)
+        return pstate
+
+    def recovery_remaining(self, provider_id: int, *, model_id: int | None = None) -> float:
+        """返回目标通道/模型当前 429 Retry-After 或限流低水位恢复期的剩余秒数。"""
+        now = time.monotonic()
+        remaining = self._rate_governor.congestion_remaining(self._provider_scope(provider_id))
+        pstate = self._provider_states.get(provider_id)
+        if pstate is not None and pstate.recovery_until > now:
+            remaining = max(remaining, pstate.recovery_until - now)
+        if model_id is not None:
+            mstate = self._states.get(model_id)
+            if mstate is not None and mstate.recovery_until > now:
+                remaining = max(remaining, mstate.recovery_until - now)
+        return remaining
+
+    def is_in_recovery(self, provider_id: int, *, model_id: int | None = None) -> bool:
+        """0ms 只读判定目标通道或模型是否正处于 429 / 限流低水位恢复期。"""
+        return self.recovery_remaining(provider_id, model_id=model_id) > 0.0
 
     async def acquire_concurrency_slot(
         self,
@@ -156,21 +455,34 @@ class ModelResilienceRegistry:
         wait_timeout_seconds: float = DEFAULT_CONCURRENCY_WAIT_SECONDS,
         redis_enabled: bool = False,
         lease_ttl_seconds: float = DEFAULT_CONCURRENCY_LEASE_SECONDS,
+        qos_lane: QoSLane = QoSLane.P0_INTERACTIVE,
+        model_id: int | None = None,
     ) -> str | None:
-        """进入供应商并发槽位；超出上限时优先有界排队等待而非直接报错，超时后抛出 ModelCircuitOpenError(429)。"""
+        """进入供应商三车道 QoS 并发槽位：低水位恢复期或高利用率时 P2 自动退避让路，始终为 P0 预留 >=25% 且 >=1 个槽位。"""
+        if qos_lane == QoSLane.P2_BACKGROUND:
+            recovery_rem = self.recovery_remaining(provider_id, model_id=model_id)
+            if recovery_rem > 0.0:
+                raise ModelCircuitOpenError(429, max(1.0, recovery_rem))
+
         if max_concurrency is None or max_concurrency <= 0:
             return None
+
+        scale = self._rate_governor.aimd_scale(self._provider_scope(provider_id))
+        effective_limit = effective_lane_concurrency_limit(max_concurrency, qos_lane, aimd_scale=scale)
+        if effective_limit <= 0:
+            raise ModelCircuitOpenError(429, max(1.0, self.recovery_remaining(provider_id, model_id=model_id)))
 
         wait_budget = max(0.05, float(wait_timeout_seconds))
         ttl = max(30.0, float(lease_ttl_seconds))
         try:
             lease = await self._limiter.acquire(
                 f"ypoint:provider:conc:{provider_id}",
-                max_concurrency,
+                effective_limit,
                 wait_timeout_seconds=wait_budget,
                 lease_ttl_seconds=ttl,
                 redis_enabled=redis_enabled,
                 redis_factory=lambda: get_redis_pool(),
+                priority=qos_lane_priority(qos_lane),
             )
         except ConcurrencyLimitExceeded as exc:
             raise ModelCircuitOpenError(429, 1.0) from exc
@@ -204,21 +516,26 @@ class ModelResilienceRegistry:
         wait_timeout_seconds: float = DEFAULT_CONCURRENCY_WAIT_SECONDS,
         redis_enabled: bool = False,
         lease_ttl_seconds: float = DEFAULT_CONCURRENCY_LEASE_SECONDS,
+        qos_lane: QoSLane = QoSLane.P0_INTERACTIVE,
     ) -> str | None:
-        """进入租户级模型并发槽位（ypoint:tenant:{tid}:conc），先于共享供应商槽位执行配额门控。"""
+        """进入租户级模型并发槽位（ypoint:tenant:{tid}:conc），先于共享供应商槽位执行配额与三车道 QoS 门控。"""
         if tenant_id is None or max_concurrency is None or max_concurrency <= 0:
             return None
+        effective_limit = effective_lane_concurrency_limit(int(max_concurrency), qos_lane)
+        if effective_limit <= 0:
+            raise ModelCircuitOpenError(429, 1.0)
         wait_budget = max(0.05, float(wait_timeout_seconds))
         ttl = max(30.0, float(lease_ttl_seconds))
         key = f"ypoint:tenant:{int(tenant_id)}:conc"
         try:
             lease = await self._limiter.acquire(
                 key,
-                int(max_concurrency),
+                effective_limit,
                 wait_timeout_seconds=wait_budget,
                 lease_ttl_seconds=ttl,
                 redis_enabled=redis_enabled,
                 redis_factory=lambda: get_redis_pool(),
+                priority=qos_lane_priority(qos_lane),
             )
         except ConcurrencyLimitExceeded as exc:
             raise ModelCircuitOpenError(429, 1.0) from exc
@@ -428,6 +745,7 @@ class ModelResilienceRegistry:
         is_probe: bool = False,
         ttft_ms: float | None = None,
         redis_enabled: bool = False,
+        provider_id: int | None = None,
     ) -> None:
         del is_probe
         state = self._state(model_id)
@@ -441,6 +759,8 @@ class ModelResilienceRegistry:
             state.ewma_ttft_ms = ttft_ms if state.ewma_ttft_ms <= 0 else (
                 _EWMA_ALPHA * ttft_ms + (1.0 - _EWMA_ALPHA) * state.ewma_ttft_ms
             )
+        if provider_id is not None:
+            self._rate_governor.record_success(self._provider_scope(provider_id))
         await self._clear_probe_in_redis(model_id, state, redis_enabled=redis_enabled)
         if had_cooldown:
             await self._clear_cooldown_in_redis(model_id, redis_enabled=redis_enabled)
@@ -454,6 +774,7 @@ class ModelResilienceRegistry:
         is_connection_or_timeout: bool = False,
         is_probe: bool = False,
         redis_enabled: bool = False,
+        provider_id: int | None = None,
     ) -> None:
         state = self._state(model_id)
         state.probe_in_flight = False
@@ -466,6 +787,18 @@ class ModelResilienceRegistry:
             delay = min(COOLDOWN_LIMIT_SECONDS, max(aimd, retry_after))
             if is_probe:
                 delay = max(CONNECTION_TIMEOUT_COOLDOWN_SECONDS, delay)
+            if int(status_code) == 429:
+                recovery_until = time.monotonic() + delay
+                if recovery_until > state.recovery_until:
+                    state.recovery_until = recovery_until
+                if provider_id is not None:
+                    pstate = self._provider_state(provider_id)
+                    if recovery_until > pstate.recovery_until:
+                        pstate.recovery_until = recovery_until
+                    self._rate_governor.record_congestion(
+                        self._provider_scope(provider_id),
+                        retry_after_seconds=delay,
+                    )
             await self.open_cooldown(model_id, status_code, delay, redis_enabled=redis_enabled)
             return
 
@@ -531,8 +864,9 @@ async def guarded_target_slot(
     sync_redis: bool = True,
     tenant_id: int | None = None,
     tenant_max_concurrency: int | None = None,
+    qos_lane: QoSLane = QoSLane.P0_INTERACTIVE,
 ) -> AsyncGenerator[TargetSlotGuard, None]:
-    """统一执行模型半开熔断校验、租户并发配额准入与供应商有界并发槽位准入，并在退出时逆序归还资源。"""
+    """统一执行模型半开熔断校验、租户并发配额准入与供应商三车道 QoS 并发槽位准入，并在退出时逆序归还资源。"""
     registry = get_resilience_registry()
     is_probe = await registry.check_circuit(model_id, redis_enabled=redis_enabled, sync_redis=sync_redis)
     tenant_slot_token: str | None = None
@@ -543,6 +877,7 @@ async def guarded_target_slot(
             wait_timeout_seconds=wait_timeout_seconds,
             redis_enabled=redis_enabled,
             lease_ttl_seconds=lease_ttl_seconds,
+            qos_lane=qos_lane,
         )
         slot_token = await registry.acquire_concurrency_slot(
             provider_id,
@@ -550,6 +885,8 @@ async def guarded_target_slot(
             wait_timeout_seconds=wait_timeout_seconds,
             redis_enabled=redis_enabled,
             lease_ttl_seconds=lease_ttl_seconds,
+            qos_lane=qos_lane,
+            model_id=model_id,
         )
     except BaseException:
         if tenant_slot_token is not None:
@@ -577,6 +914,7 @@ async def handle_target_failure(
     is_probe: bool,
     redis_enabled: bool,
     emitted_to_caller: bool = False,
+    provider_id: int | None = None,
 ) -> bool:
     """记录上游失败冷却并判定是否允许切换备选模型；半流故障仍记录熔断冷却，仅禁止切换。"""
     registry = get_resilience_registry()
@@ -626,11 +964,18 @@ async def handle_target_failure(
     if isinstance(exc, (ProviderStatusError, ModelHTTPError)):
         status = int(exc.status_code)
         headers = getattr(exc, "headers", None) or {}
+        if provider_id is not None:
+            registry.observe_response_headers(provider_id, status, headers, model_id=model_id)
         explicit_ra = getattr(exc, "retry_after", None)
         ra = float(explicit_ra) if isinstance(explicit_ra, (int, float)) else retry_after_seconds(headers)
         if status in RETRYABLE_HTTP_STATUSES:
             await registry.record_failure(
-                model_id, status_code=status, retry_after=ra, is_probe=is_probe, redis_enabled=redis_enabled
+                model_id,
+                status_code=status,
+                retry_after=ra,
+                is_probe=is_probe,
+                redis_enabled=redis_enabled,
+                provider_id=provider_id,
             )
             return can_failover
         if status in {401, 403, 404}:
@@ -652,7 +997,12 @@ async def handle_target_failure(
         explicit_ra = getattr(exc, "retry_after", None)
         ra = float(explicit_ra) if isinstance(explicit_ra, (int, float)) else 0.0
         await registry.record_failure(
-            model_id, status_code=inferred, retry_after=ra, is_probe=is_probe, redis_enabled=redis_enabled
+            model_id,
+            status_code=inferred,
+            retry_after=ra,
+            is_probe=is_probe,
+            redis_enabled=redis_enabled,
+            provider_id=provider_id,
         )
         return can_failover
     if isinstance(exc, ModelAPIError):
