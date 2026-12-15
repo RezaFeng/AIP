@@ -1,14 +1,14 @@
-import { Archive, Check, Pencil, Trash2, X } from 'lucide-react';
+import { Archive, Check, CircleHelp, Info, Pencil, Trash2, X } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
   spaceApi,
   type Space,
   type SpaceAmbientAccessTier,
-  type SpaceApprovalPolicy,
   type SpaceAutoRespondMode,
   type SpaceAutomationManagePolicy,
   type SpaceDefaultAccessTier,
+  type SpaceDefaultApprovalPolicy,
   type SpaceThinkingMode,
 } from '@/api/spaces';
 import { confirmDialog, promptDialog } from '@/components/ConfirmDialog';
@@ -23,10 +23,13 @@ import {
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { ModelPicker, type ModelOption } from '../ModelPicker';
 import { useSessionModels } from '../queries';
 import { normalizeThinkingMode, reasoningLabels, routerThinkingCapabilities } from '../reasoning';
 import {
+  SPACE_ACCESS_TIER_BOUNDARY_HINT,
+  SPACE_ACCESS_TIER_SHORT_NOTE,
   SPACE_AMBIENT_TIER_LABELS,
   SPACE_AMBIENT_TIER_OPTIONS,
   SPACE_DEFAULT_TIER_LABELS,
@@ -34,14 +37,13 @@ import {
   ambientAccessTierOf,
   concreteSpaceTierOf,
 } from './accessTier';
+import {
+  SPACE_DEFAULT_APPROVAL_LABELS,
+  SPACE_DEFAULT_APPROVAL_OPTIONS,
+  concreteSpaceApprovalPolicyOf,
+} from './approvalPolicy';
 import { useSpaceCache } from './queries';
 import { ROUTER_AUTO_MODEL_LABEL, RouterModelPicker } from './RouterModelPicker';
-
-const APPROVAL_LABELS: Record<SpaceApprovalPolicy, string> = {
-  trigger_user: '发起人或管理员',
-  space_admin: '仅群主与管理员',
-  agent_owner: '仅 AI员工所有者',
-};
 
 const AUTO_RESPOND_LABELS: Record<SpaceAutoRespondMode, string> = {
   smart_assist: '智能感知自动响应',
@@ -94,6 +96,7 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
   const resolvedRouterThinkingMode = normalizeThinkingMode(routerThinkingMode, routerThinkingCaps);
   const defaultAccessTier = concreteSpaceTierOf(space.default_access_tier);
   const ambientAccessTier = ambientAccessTierOf(space.ambient_access_tier);
+  const defaultApprovalPolicy = concreteSpaceApprovalPolicyOf(space.default_approval_policy);
 
   const handleRename = async () => {
     const next = await promptDialog({
@@ -202,13 +205,13 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
     }
   };
 
-  const handleApprovalPolicyChange = async (nextPolicy: SpaceApprovalPolicy) => {
-    if (space.default_approval_policy === nextPolicy) return;
+  const handleApprovalPolicyChange = async (nextPolicy: SpaceDefaultApprovalPolicy) => {
+    if (defaultApprovalPolicy === nextPolicy) return;
     setUpdatingPolicy(true);
     try {
       await spaceApi.update(space, { default_approval_policy: nextPolicy });
       await cache.refreshMembers(space.id);
-      toast.success(`已将工具审批归属设为「${APPROVAL_LABELS[nextPolicy]}」`);
+      toast.success(`已将工具审批归属设为「${SPACE_DEFAULT_APPROVAL_LABELS[nextPolicy]}」`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '更新审批策略失败');
     } finally {
@@ -410,7 +413,25 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
           </div>
 
           <div className="flex min-h-11 items-center justify-between gap-3 py-2">
-            <span className="shrink-0 text-ui text-foreground">智能感知权限</span>
+            <div className="flex items-center gap-1">
+              <span className="shrink-0 text-ui text-foreground">智能感知权限</span>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <button
+                      type="button"
+                      aria-label="智能感知权限说明"
+                      className="inline-flex cursor-help items-center text-[var(--nw-text-tertiary)] transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                    />
+                  }
+                >
+                  <CircleHelp className="size-3.5" />
+                </TooltipTrigger>
+                <TooltipContent className="max-w-xs">
+                  智能感知主动介入时的外部连接器与群持久化写操作权限上限（仅收紧、不提权），不影响隔离沙箱运行分析脚本与生成交付物。
+                </TooltipContent>
+              </Tooltip>
+            </div>
             {canManage ? (
               <Select
                 value={ambientAccessTier}
@@ -566,7 +587,25 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
           </div>
 
           <div className="flex min-h-11 items-center justify-between gap-3 py-2">
-            <span className="shrink-0 text-ui text-foreground">群默认权限</span>
+            <div className="flex items-center gap-1">
+              <span className="shrink-0 text-ui text-foreground">群默认权限</span>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <button
+                      type="button"
+                      aria-label="群默认权限说明"
+                      className="inline-flex cursor-help items-center text-[var(--nw-text-tertiary)] transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                    />
+                  }
+                >
+                  <CircleHelp className="size-3.5" />
+                </TooltipTrigger>
+                <TooltipContent className="max-w-xs">
+                  {SPACE_ACCESS_TIER_BOUNDARY_HINT}
+                </TooltipContent>
+              </Tooltip>
+            </div>
             {canManage ? (
               <Select
                 value={defaultAccessTier}
@@ -601,10 +640,10 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
             <span className="shrink-0 text-ui text-foreground">工具审批归属</span>
             {canManage ? (
               <Select
-                value={space.default_approval_policy}
+                value={defaultApprovalPolicy}
                 disabled={updatingPolicy}
                 onValueChange={(val) =>
-                  val && void handleApprovalPolicyChange(val as SpaceApprovalPolicy)
+                  val && void handleApprovalPolicyChange(val as SpaceDefaultApprovalPolicy)
                 }
               >
                 <SelectTrigger
@@ -612,17 +651,19 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
                   aria-label="工具审批归属"
                   className="h-7 min-w-36 border-transparent bg-transparent px-1.5 text-xs font-medium shadow-none hover:bg-muted"
                 >
-                  <SelectValue>{APPROVAL_LABELS[space.default_approval_policy]}</SelectValue>
+                  <SelectValue>{SPACE_DEFAULT_APPROVAL_LABELS[defaultApprovalPolicy]}</SelectValue>
                 </SelectTrigger>
                 <SelectContent align="end">
-                  <SelectItem value="trigger_user">发起人或管理员</SelectItem>
-                  <SelectItem value="space_admin">仅群主与管理员</SelectItem>
-                  <SelectItem value="agent_owner">仅 AI员工所有者</SelectItem>
+                  {SPACE_DEFAULT_APPROVAL_OPTIONS.map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             ) : (
               <span className="text-xs font-medium text-muted-foreground">
-                {APPROVAL_LABELS[space.default_approval_policy]}
+                {SPACE_DEFAULT_APPROVAL_LABELS[defaultApprovalPolicy]}
               </span>
             )}
           </div>
@@ -652,6 +693,11 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
             <span className="text-ui text-foreground">自动任务结果播报</span>
             <span className="text-xs text-muted-foreground">全状态播报至群聊</span>
           </div>
+
+          <p className="flex items-start gap-1.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
+            <Info className="mt-0.5 size-3.5 shrink-0" />
+            <span>{SPACE_ACCESS_TIER_SHORT_NOTE}</span>
+          </p>
         </div>
       </div>
 

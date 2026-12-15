@@ -3,12 +3,7 @@ import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 import { FormProvider, useForm } from 'react-hook-form';
 import { toast } from 'sonner';
-import {
-  connectionApi,
-  type ConnectionApprovalMode,
-  type McpConnection,
-  type McpConnectionTool,
-} from '@/api/extensions';
+import { connectionApi, type McpConnection, type McpConnectionTool } from '@/api/extensions';
 import { EmptyState } from '@/components/EmptyState';
 import { InfoPanel, type InfoItem } from '@/components/InfoPanel';
 import { PaginationBar } from '@/components/PaginationBar';
@@ -35,6 +30,7 @@ import { ConnectorBindingSection } from './ConnectorBindingSection';
 import {
   APPROVAL_MODE_LABELS,
   callabilityOf,
+  connectionApprovalModeOf,
   connectionChanged,
   connectionValuesOf,
   hasPersonalBinding,
@@ -134,9 +130,7 @@ function ConnectorDrawerBody({
   const syncRemote = () =>
     void run(() => connectionApi.sync(connection.id, false), '已同步远端工具目录');
 
-  const approvalLabel =
-    APPROVAL_MODE_LABELS[connection.approval_mode as ConnectionApprovalMode] ??
-    connection.approval_mode;
+  const approvalLabel = APPROVAL_MODE_LABELS[connectionApprovalModeOf(connection.approval_mode)];
 
   const summaryItems: InfoItem[] = [
     {
@@ -154,7 +148,7 @@ function ConnectorDrawerBody({
           </Badge>
         ),
     },
-    { key: 'approval', label: '调用审批', value: approvalLabel },
+    { key: 'approval', label: '权限上限', value: `${approvalLabel}（最高可用上限）` },
     { key: 'status', label: '状态', value: stopped ? '已停用' : '已启用' },
   ];
 

@@ -13,6 +13,7 @@ import { useState } from 'react';
 import { toast } from 'sonner';
 import {
   spaceApi,
+  type Space,
   type SpaceAgent,
   type SpaceAutomation,
   type SpaceAutomationDispatchState,
@@ -37,6 +38,7 @@ import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { TONE_BADGE_CLASS, TONE_DOT_CLASS, type SubagentTone } from '../subagentStatus';
 import {
+  useSpace,
   useSpaceAgents,
   useSpaceAutomation,
   useSpaceAutomationDispatches,
@@ -63,6 +65,7 @@ const APPROVAL_POLICY_TEXT: Record<SpaceAutomation['approval_policy'], string> =
 
 interface Props {
   spaceId: string;
+  space?: Space;
   automationId?: string;
   automation?: SpaceAutomation;
   agents?: SpaceAgent[];
@@ -78,6 +81,7 @@ interface Props {
 /** 协作群自动任务详情页：可复用于协作群工作区标签页与全局自动任务页，完整覆盖生命周期与 Webhook 管理。 */
 export function SpaceAutomationDetailTab({
   spaceId,
+  space: passedSpace,
   automationId,
   automation: initialAutomation,
   agents: passedAgents,
@@ -92,6 +96,8 @@ export function SpaceAutomationDetailTab({
   const cache = useSpaceCache();
   const targetId = automationId ?? initialAutomation?.id;
   const detailQuery = useSpaceAutomation(spaceId, targetId);
+  const { data: fetchedSpace } = useSpace(passedSpace ? undefined : spaceId);
+  const space = passedSpace ?? fetchedSpace;
   const { data: fetchedAgents = [] } = useSpaceAgents(passedAgents ? undefined : spaceId);
   const agents = passedAgents ?? fetchedAgents;
   const { data: dispatches = [] } = useSpaceAutomationDispatches(spaceId, targetId);
@@ -560,6 +566,7 @@ export function SpaceAutomationDetailTab({
       {editOpen && (
         <SpaceAutomationFormDialog
           spaceId={spaceId}
+          space={space}
           agents={agents}
           current={automation}
           open={editOpen}

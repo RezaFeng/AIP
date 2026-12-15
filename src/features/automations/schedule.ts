@@ -132,7 +132,10 @@ export const APPROVAL_POLICY_OPTIONS: {
 ];
 
 export const APPROVAL_POLICY_HINT =
-  '无人值守运行时遇到写操作工具的处理策略：“等待审批”会挂起并通知处理，“自动拒绝”直接跳过该调用，“自动放行”按策略自动执行（受平台强制审批红线约束）。';
+  '无人值守运行时遇到写操作工具的处理策略：“等待审批”会挂起并通知处理，“自动拒绝”直接跳过该调用，“自动放行”按策略自动执行（协作群内仅限群主/管理员且目标生效权限为“自动审批”时可用，且受平台强制审批红线约束）。';
+
+export const SPACE_APPROVAL_POLICY_HINT =
+  '无人值守运行时写操作的处理策略：协作群内开启“自动放行”仅限群主或管理员，且目标 AI员工在群内生效权限须为“自动审批”（仍受平台强制审批红线约束）。';
 
 export const WEBHOOK_AUTH_OPTIONS: { value: WebhookAuthMode; label: string }[] = [
   { value: 'bearer_token', label: 'Bearer Token' },

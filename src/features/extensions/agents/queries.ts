@@ -4,7 +4,7 @@ import { agentApi } from '@/api/agents';
 import type { SkillSummary } from '@/api/extensions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { chatKeys } from '@/features/chat/queries';
-import { bindingModeOf, visibilityOf } from '../connectors/connector';
+import { bindingModeOf, connectionApprovalModeOf, visibilityOf } from '../connectors/connector';
 import { useConnectors } from '../connectors/queries';
 import { useSkills } from '../skills/queries';
 import type { ConnectorOption } from './agent';
@@ -49,6 +49,7 @@ export function useSelectableConnectors(): ConnectorOption[] | undefined {
         shared: c.can_edit === false,
         visibility: visibilityOf(c),
         userBindingMode: bindingModeOf(c),
+        approvalMode: connectionApprovalModeOf(c.approval_mode),
         tools: c.tools ?? [],
       }));
   }, [connectors.data]);

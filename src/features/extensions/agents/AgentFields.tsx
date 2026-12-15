@@ -1,6 +1,7 @@
 import { Fragment } from 'react';
 import { Controller, useFormContext } from 'react-hook-form';
-import type { AvailableModel, ThinkingMode } from '@/api/agents';
+import type { AgentConnection, AvailableModel, ThinkingMode } from '@/api/agents';
+import type { ApprovalMode } from '@/api/extensions';
 import {
   MultiSelect,
   type MultiSelectGroup,
@@ -22,6 +23,12 @@ import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { THINKING_MODES, thinkingModeLabels } from '@/features/chat/reasoning';
 import { FieldHint, visibilityOptions } from '../ExtensionsLayout';
+import {
+  AGENT_APPROVAL_MODE_LABELS,
+  APPROVAL_MODE_LABELS,
+  approvalModeOf,
+  resolveBindingApprovalMode,
+} from '../connectors/connector';
 import type { AgentValues, ConnectorOption } from './agent';
 import type { Selectable } from './queries';
 
@@ -396,6 +403,146 @@ export function ConnectorSelectField({
   );
 }
 
+const AGENT_APPROVAL_OPTIONS: readonly ApprovalMode[] = [
+  'inherit',
+  'read_only',
+  'controlled_write',
+  'auto_approve',
+];
+
+interface ConnectorBindingsFieldProps {
+  connectors: ConnectorOption[];
+  value: AgentConnection[];
+  onChange: (next: AgentConnection[]) => void;
+  disabled?: boolean;
+  label?: string;
+  hint?: string;
+  extraOptions?: MultiSelectOption<number>[];
+  emptyPlaceholder?: string;
+  searchPlaceholder?: string;
+}
+
+/** 连接器多选与单连接权限档位配置（继承连接器 / 只读 / 人工审批 / 自动审批）。 */
+export function ConnectorBindingsField({
+  connectors,
+  value,
+  onChange,
+  disabled = false,
+  label = '连接器',
+  hint = 'AI员工可以调用所选连接器中的全部已同步工具，可按连接器进一步收紧权限档位。',
+  extraOptions,
+  emptyPlaceholder,
+  searchPlaceholder,
+}: ConnectorBindingsFieldProps) {
+  const byId = new Map(value.map((c) => [c.connection_id, c]));
+  const selectedIds = value.map((c) => c.connection_id);
+
+  const handleIdsChange = (nextIds: number[]) => {
+    onChange(
+      nextIds.map(
+        (id) =>
+          byId.get(id) ?? {
+            connection_id: id,
+            selection_mode: 'all',
+            allowed_tool_names: [],
+            approval_mode: 'inherit',
+          },
+      ),
+    );
+  };
+
+  const handleModeChange = (connectionId: number, mode: ApprovalMode) => {
+    onChange(
+      value.map((item) =>
+        item.connection_id === connectionId ? { ...item, approval_mode: mode } : item,
+      ),
+    );
+  };
+
+  return (
+    <div className="flex flex-col gap-3">
+      <ConnectorSelectField
+        connectors={connectors}
+        value={selectedIds}
+        onChange={handleIdsChange}
+        disabled={disabled}
+        label={label}
+        hint={hint}
+        extraOptions={extraOptions}
+        emptyPlaceholder={emptyPlaceholder}
+        searchPlaceholder={searchPlaceholder}
+      />
+
+      {value.length > 0 && (
+        <ul className="flex flex-col gap-2 rounded-lg border border-border bg-[var(--nw-surface-muted)] p-2.5">
+          {value.map((binding) => {
+            const connector = connectors.find((c) => c.id === binding.connection_id);
+            const fallbackLabel = extraOptions?.find(
+              (o) => o.value === binding.connection_id,
+            )?.label;
+            const name = connector?.name ?? fallbackLabel ?? `连接器 #${binding.connection_id}`;
+            const mode = approvalModeOf(binding.approval_mode);
+            const ceiling = connector?.approvalMode;
+            const effective = resolveBindingApprovalMode(mode, ceiling);
+            const clamped = mode !== 'inherit' && effective !== undefined && effective !== mode;
+            const triggerLabel =
+              mode === 'inherit' && ceiling
+                ? `继承连接器（${APPROVAL_MODE_LABELS[ceiling]}）`
+                : AGENT_APPROVAL_MODE_LABELS[mode];
+
+            return (
+              <li
+                key={binding.connection_id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card px-3 py-2"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-xs font-medium text-foreground">{name}</div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                    {ceiling && <span>连接器上限：{APPROVAL_MODE_LABELS[ceiling]}</span>}
+                    {binding.selection_mode === 'selected' && (
+                      <span>· 白名单 {(binding.allowed_tool_names ?? []).length} 项</span>
+                    )}
+                    {clamped && effective && (
+                      <span className="text-[var(--nw-warning-strong)]">
+                        · 实际：{APPROVAL_MODE_LABELS[effective]}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <Select
+                  disabled={disabled}
+                  value={mode}
+                  onValueChange={(next) =>
+                    next && handleModeChange(binding.connection_id, next as ApprovalMode)
+                  }
+                >
+                  <SelectTrigger
+                    size="sm"
+                    aria-label={`${name} 权限档位`}
+                    className="h-8 min-w-48 bg-background text-xs"
+                  >
+                    <SelectValue>{triggerLabel}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent align="end" className="w-auto min-w-(--anchor-width)">
+                    {AGENT_APPROVAL_OPTIONS.map((opt) => (
+                      <SelectItem key={opt} value={opt}>
+                        {opt === 'inherit' && ceiling
+                          ? `继承连接器（${APPROVAL_MODE_LABELS[ceiling]}）`
+                          : AGENT_APPROVAL_MODE_LABELS[opt]}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 /** 能力：技能，以及以连接器为单位关联的工具；知识库暂未开放。 */
 export function CapabilityFields({
   selectable,
@@ -428,9 +575,9 @@ export function CapabilityFields({
 
       <Controller
         control={control}
-        name="connector_ids"
+        name="mcp_connections"
         render={({ field }) => (
-          <ConnectorSelectField
+          <ConnectorBindingsField
             connectors={selectable.connectors}
             value={field.value ?? []}
             onChange={field.onChange}

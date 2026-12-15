@@ -6,9 +6,15 @@ import {
   type AgentUpdateInput,
   type ThinkingMode,
 } from '@/api/agents';
-import type { McpConnectionTool, McpUserBindingMode, Visibility } from '@/api/extensions';
+import type {
+  ConnectionApprovalMode,
+  McpConnectionTool,
+  McpUserBindingMode,
+  Visibility,
+} from '@/api/extensions';
+import { approvalModeOf } from '../connectors/connector';
 
-/** 编辑抽屉的表单值。工具以连接器为单位选择，v2 直接按连接声明 selection_mode: 'all'。 */
+/** 编辑抽屉的表单值。工具以连接器为单位选择，支持为每个连接器设置权限档位。 */
 export interface AgentValues {
   name: string;
   description?: string;
@@ -18,7 +24,7 @@ export interface AgentValues {
   thinking_mode: ThinkingMode;
   enabled: boolean;
   skill_ids: number[];
-  connector_ids: number[];
+  mcp_connections: AgentConnection[];
 }
 
 /** 可关联的连接器：启用的且已同步工具的连接。 */
@@ -28,10 +34,11 @@ export interface ConnectorOption {
   shared: boolean;
   visibility: Visibility;
   userBindingMode: McpUserBindingMode;
+  approvalMode: ConnectionApprovalMode;
   tools: McpConnectionTool[];
 }
 
-type InitialValues = Partial<AgentValues> & Pick<AgentValues, 'skill_ids'>;
+type InitialValues = Partial<AgentValues> & Pick<AgentValues, 'skill_ids' | 'mcp_connections'>;
 
 /** 智能体已关联的连接器 ID 集合。 */
 export const linkedConnectionIds = (agent: Pick<Agent, 'mcp_connections'>) =>
@@ -49,13 +56,20 @@ export function agentValuesOf(
       thinking_mode: 'auto',
       enabled: true,
       skill_ids: [],
-      connector_ids: [],
+      mcp_connections: [],
     };
     return { values, lostConnectors: 0 };
   }
   const linked = linkedConnectionIds(agent);
   const availableIds = new Set(connectors.map((c) => c.id));
-  const kept = [...linked].filter((id) => availableIds.has(id));
+  const keptConnections: AgentConnection[] = (agent.mcp_connections ?? [])
+    .filter((c) => availableIds.has(c.connection_id))
+    .map((c) => ({
+      connection_id: c.connection_id,
+      selection_mode: c.selection_mode ?? 'all',
+      allowed_tool_names: c.selection_mode === 'selected' ? (c.allowed_tool_names ?? []) : [],
+      approval_mode: approvalModeOf(c.approval_mode),
+    }));
   const values: InitialValues = {
     name: agent.name,
     description: agent.description ?? undefined,
@@ -67,17 +81,17 @@ export function agentValuesOf(
     thinking_mode: agent.thinking_mode ?? 'auto',
     enabled: agent.enabled,
     skill_ids: agent.skill_ids ?? [],
-    connector_ids: kept,
+    mcp_connections: keptConnections,
   };
-  return { values, lostConnectors: linked.size - kept.length };
+  return { values, lostConnectors: linked.size - keptConnections.length };
 }
 
-const connectionsOf = (connectorIds: number[]): AgentConnection[] =>
-  connectorIds.map((connection_id) => ({
-    connection_id,
-    selection_mode: 'all',
-    allowed_tool_names: [],
-    approval_mode: 'inherit',
+const normalizeConnections = (connections: AgentConnection[]): AgentConnection[] =>
+  connections.map((c) => ({
+    connection_id: c.connection_id,
+    selection_mode: c.selection_mode ?? 'all',
+    allowed_tool_names: c.selection_mode === 'selected' ? (c.allowed_tool_names ?? []) : [],
+    approval_mode: approvalModeOf(c.approval_mode),
   }));
 
 const text = (value?: string) => value?.trim() || null;
@@ -93,7 +107,7 @@ export function saveAgent(values: AgentValues, current?: Agent) {
     thinking_mode: values.thinking_mode,
     enabled: current?.is_system_default ? true : values.enabled,
     skill_ids: values.skill_ids,
-    mcp_connections: connectionsOf(values.connector_ids),
+    mcp_connections: normalizeConnections(values.mcp_connections),
   };
   if (current?.is_system_default) {
     const patch: AgentUpdateInput = common;

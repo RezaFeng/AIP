@@ -6,7 +6,9 @@ import {
   type Space,
   type SpaceAccessTier,
   type SpaceAgent,
+  type SpaceApprovalPolicy,
   type SpaceDefaultAccessTier,
+  type SpaceDefaultApprovalPolicy,
   type SpaceMember,
   type SpaceRole,
   type UserDirectoryItem,
@@ -48,6 +50,12 @@ import {
   concreteSpaceTierOf,
   formatEffectiveTierSummary,
 } from './accessTier';
+import {
+  SPACE_APPROVAL_POLICY_OPTIONS,
+  SPACE_DEFAULT_APPROVAL_LABELS,
+  concreteSpaceApprovalPolicyOf,
+  formatEffectiveApprovalSummary,
+} from './approvalPolicy';
 import { useSpaceCache, useUsableAgents, useUserDirectory } from './queries';
 import { SpaceAgentDetailView } from './SpaceAgentDetailView';
 import { SpaceAssistantDrawer } from './SpaceAssistantDrawer';
@@ -391,6 +399,7 @@ export function SpaceGroupInfoPanel({ space, agents, members, currentUserId, onD
       <AddMemberOrAgentDialog
         spaceId={space.id}
         defaultAccessTier={concreteSpaceTierOf(space.default_access_tier)}
+        defaultApprovalPolicy={concreteSpaceApprovalPolicyOf(space.default_approval_policy)}
         existingUserIds={members.map((m) => m.user_id)}
         availableAgents={availableAgents}
         open={addDialogOpen}
@@ -409,6 +418,7 @@ export function SpaceGroupInfoPanel({ space, agents, members, currentUserId, onD
 function AddMemberOrAgentDialog({
   spaceId,
   defaultAccessTier,
+  defaultApprovalPolicy,
   existingUserIds,
   availableAgents,
   open,
@@ -416,6 +426,7 @@ function AddMemberOrAgentDialog({
 }: {
   spaceId: string;
   defaultAccessTier: SpaceDefaultAccessTier;
+  defaultApprovalPolicy: SpaceDefaultApprovalPolicy;
   existingUserIds: number[];
   availableAgents: { id: number; name: string; description?: string | null }[];
   open: boolean;
@@ -426,11 +437,13 @@ function AddMemberOrAgentDialog({
   const [query, setQuery] = useState('');
   const [selectedUsers, setSelectedUsers] = useState<UserDirectoryItem[]>([]);
   const [agentAccessTier, setAgentAccessTier] = useState<SpaceAccessTier>('inherit');
+  const [agentApprovalPolicy, setAgentApprovalPolicy] = useState<SpaceApprovalPolicy>('inherit');
   const [submitting, setSubmitting] = useState(false);
 
   const handleDialogOpenChange = (next: boolean) => {
     if (!next) {
       setAgentAccessTier('inherit');
+      setAgentApprovalPolicy('inherit');
     }
     onOpenChange(next);
   };
@@ -467,10 +480,12 @@ function AddMemberOrAgentDialog({
       await spaceApi.addAgent(spaceId, {
         agent_id: agentId,
         access_tier: agentAccessTier,
+        approval_policy: agentApprovalPolicy,
         workspace_mode: 'isolated',
       });
       await cache.refreshMembers(spaceId);
       setAgentAccessTier('inherit');
+      setAgentApprovalPolicy('inherit');
       toast.success('已添加 AI员工');
       onOpenChange(false);
     } catch (error) {
@@ -579,32 +594,68 @@ function AddMemberOrAgentDialog({
               />
             ) : (
               <>
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-[var(--nw-surface-muted)] px-3 py-2">
-                  <span className="text-xs font-medium text-foreground">拉入执行权限</span>
-                  <Select
-                    value={agentAccessTier}
-                    disabled={submitting}
-                    onValueChange={(val) => val && setAgentAccessTier(val as SpaceAccessTier)}
-                  >
-                    <SelectTrigger
-                      size="sm"
-                      aria-label="拉入执行权限"
-                      className="h-7 min-w-44 bg-background text-xs"
+                <div className="flex flex-col gap-2 rounded-lg border border-border bg-[var(--nw-surface-muted)] px-3 py-2.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-xs font-medium text-foreground">拉入执行权限</span>
+                    <Select
+                      value={agentAccessTier}
+                      disabled={submitting}
+                      onValueChange={(val) => val && setAgentAccessTier(val as SpaceAccessTier)}
                     >
-                      <SelectValue>
-                        {formatEffectiveTierSummary(agentAccessTier, null, defaultAccessTier)}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent align="end">
-                      {ACCESS_TIER_OPTIONS.map((opt) => (
-                        <SelectItem key={opt.value} value={opt.value}>
-                          {opt.value === 'inherit'
-                            ? `跟随群默认（${SPACE_DEFAULT_TIER_LABELS[defaultAccessTier]}）`
-                            : opt.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                      <SelectTrigger
+                        size="sm"
+                        aria-label="拉入执行权限"
+                        className="h-7 min-w-44 bg-background text-xs"
+                      >
+                        <SelectValue>
+                          {formatEffectiveTierSummary(agentAccessTier, null, defaultAccessTier)}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent align="end">
+                        {ACCESS_TIER_OPTIONS.map((opt) => (
+                          <SelectItem key={opt.value} value={opt.value}>
+                            {opt.value === 'inherit'
+                              ? `跟随群默认（${SPACE_DEFAULT_TIER_LABELS[defaultAccessTier]}）`
+                              : opt.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-xs font-medium text-foreground">拉入审批策略</span>
+                    <Select
+                      value={agentApprovalPolicy}
+                      disabled={submitting}
+                      onValueChange={(val) =>
+                        val && setAgentApprovalPolicy(val as SpaceApprovalPolicy)
+                      }
+                    >
+                      <SelectTrigger
+                        size="sm"
+                        aria-label="拉入审批策略"
+                        className="h-7 min-w-44 bg-background text-xs"
+                      >
+                        <SelectValue>
+                          {formatEffectiveApprovalSummary(
+                            agentApprovalPolicy,
+                            null,
+                            defaultApprovalPolicy,
+                          )}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent align="end">
+                        {SPACE_APPROVAL_POLICY_OPTIONS.map((opt) => (
+                          <SelectItem key={opt.value} value={opt.value}>
+                            {opt.value === 'inherit'
+                              ? `跟随群默认（${SPACE_DEFAULT_APPROVAL_LABELS[defaultApprovalPolicy]}）`
+                              : opt.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
                 </div>
 
                 <div className="flex max-h-64 flex-col gap-2 overflow-y-auto">

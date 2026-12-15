@@ -18,11 +18,9 @@ const labels = {
   },
 } as const;
 
-/** 强制审批的原因：这些情况下审批方式选“无需审批”也不生效。 */
+/** 强制审批的原因：这些情况下即使连接设为“自动审批”，调用前仍需人工审批。 */
 const constraintHints: Record<string, string> = {
-  non_idempotent_write:
-    '写操作每次调用前都需审批，审批方式不生效；未声明只读的工具按写操作处理，只读工具可在“…”中确认为只读',
-  untrusted_read_declaration: '只读由他人确认，调用前需审批',
+  untrusted_shared_tool: '跨用户借用静态凭据时受安全底线约束，写操作调用前需人工审批',
   caller_requires_approval: '本轮要求每次调用前确认',
   deployment_requires_approval: '平台要求所有工具调用前审批',
 };

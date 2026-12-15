@@ -11,9 +11,9 @@ import {
   spaceApi,
   type Space,
   type SpaceAccessTier,
-  type SpaceApprovalPolicy,
   type SpaceAssistantConfigOut,
   type SpaceAssistantUpdateIn,
+  type SpaceDefaultApprovalPolicy,
 } from '@/api/spaces';
 import type { MultiSelectOption } from '@/components/MultiSelect';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -38,28 +38,28 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { Textarea } from '@/components/ui/textarea';
 import { FieldHint } from '@/features/extensions/ExtensionsLayout';
-import { ConnectorSelectField, SkillSelectField } from '@/features/extensions/agents/AgentFields';
+import { ConnectorBindingsField, SkillSelectField } from '@/features/extensions/agents/AgentFields';
 import { useSelectable, type Selectable } from '@/features/extensions/agents/queries';
+import { approvalModeOf } from '@/features/extensions/connectors/connector';
 import { ModelPicker, type ModelOption } from '../ModelPicker';
 import { useSessionModels } from '../queries';
 import { normalizeThinkingMode, routerThinkingCapabilities } from '../reasoning';
+import {
+  ACCESS_TIER_OPTIONS,
+  SPACE_ACCESS_TIER_BOUNDARY_HINT,
+  SPACE_DEFAULT_TIER_LABELS,
+  ambientAccessTierOf,
+  concreteSpaceTierOf,
+  resolveEffectiveSpaceTier,
+  spaceAccessTierOf,
+} from './accessTier';
+import { SPACE_DEFAULT_APPROVAL_LABELS, concreteSpaceApprovalPolicyOf } from './approvalPolicy';
 import { useSpaceAssistantConfig, useSpaceCache } from './queries';
 
 const FORM_ID = 'space-assistant-form';
 const SPACE_DEFAULT_POLICY_VALUE = '__space_default__';
 
-const ACCESS_TIER_OPTIONS: Array<{ value: SpaceAccessTier; label: string }> = [
-  { value: 'controlled_write', label: '手动授权' },
-  { value: 'read_only', label: '只读' },
-];
-
-const APPROVAL_SHORT_LABELS: Record<SpaceApprovalPolicy, string> = {
-  trigger_user: '发起人或管理员',
-  space_admin: '群主与管理员',
-  agent_owner: 'AI员工所有者',
-};
-
-const APPROVAL_POLICY_LABELS: Record<SpaceApprovalPolicy, string> = {
+const APPROVAL_POLICY_LABELS: Record<SpaceDefaultApprovalPolicy, string> = {
   trigger_user: '仅任务发起人或具权限管理员可确认',
   space_admin: '仅群主与管理员可确认',
   agent_owner: '仅 AI员工所有者可确认',
@@ -74,10 +74,17 @@ const assistantSchema = z.object({
     .max(32768, '系统提示词最多 32768 个字'),
   default_model_id: z.number().int().positive().nullable(),
   thinking_mode: z.enum(['auto', 'enabled', 'disabled', 'low', 'medium', 'high']),
-  access_tier: z.enum(['read_only', 'controlled_write']),
+  access_tier: z.enum(['inherit', 'read_only', 'controlled_write', 'auto_approve']),
   explicit_approval_policy: z.enum(['trigger_user', 'space_admin', 'agent_owner']).nullable(),
   skill_ids: z.array(z.number()),
-  connector_ids: z.array(z.number()),
+  mcp_connections: z.array(
+    z.object({
+      connection_id: z.number(),
+      selection_mode: z.enum(['all', 'selected']),
+      allowed_tool_names: z.array(z.string()).optional(),
+      approval_mode: z.enum(['inherit', 'read_only', 'controlled_write', 'auto_approve']),
+    }),
+  ),
 });
 
 type AssistantFormValues = z.infer<typeof assistantSchema>;
@@ -151,18 +158,13 @@ function SpaceAssistantDrawerBody({
     if (!config || !editable) return;
     setPending(true);
     try {
-      const existingMcpById = new Map(
-        (config.mcp_connections ?? []).map((item) => [item.connection_id, item]),
-      );
-      const mcpConnections: AgentConnection[] = values.connector_ids.map(
-        (connectionId) =>
-          existingMcpById.get(connectionId) ?? {
-            connection_id: connectionId,
-            selection_mode: 'all',
-            allowed_tool_names: [],
-            approval_mode: 'inherit',
-          },
-      );
+      const mcpConnections: AgentConnection[] = values.mcp_connections.map((conn) => ({
+        connection_id: conn.connection_id,
+        selection_mode: conn.selection_mode,
+        allowed_tool_names:
+          conn.selection_mode === 'selected' ? (conn.allowed_tool_names ?? []) : [],
+        approval_mode: approvalModeOf(conn.approval_mode),
+      }));
       const payload: SpaceAssistantUpdateIn = {
         description: values.description.trim(),
         system_prompt: values.system_prompt.trim(),
@@ -324,15 +326,20 @@ function SpaceAssistantForm({
     () => (editable ? rawSkillIds.filter((id) => selectable.skillIds.has(id)) : rawSkillIds),
     [editable, rawSkillIds, selectable.skillIds],
   );
-  const initialConnectorIds = useMemo(() => {
-    const ids = rawConnections.map((c) => c.connection_id);
-    return editable ? ids.filter((id) => availableConnectorIds.has(id)) : ids;
+  const initialConnections = useMemo<AgentConnection[]>(() => {
+    const mapped = rawConnections.map((c) => ({
+      connection_id: c.connection_id,
+      selection_mode: c.selection_mode ?? ('all' as const),
+      allowed_tool_names: c.selection_mode === 'selected' ? (c.allowed_tool_names ?? []) : [],
+      approval_mode: approvalModeOf(c.approval_mode),
+    }));
+    return editable ? mapped.filter((c) => availableConnectorIds.has(c.connection_id)) : mapped;
   }, [availableConnectorIds, editable, rawConnections]);
 
   const lostCount = editable
     ? rawSkillIds.length -
       initialSkillIds.length +
-      (rawConnections.length - initialConnectorIds.length)
+      (rawConnections.length - initialConnections.length)
     : 0;
 
   const extraSkillOptions = useMemo<MultiSelectOption<number>[]>(() => {
@@ -356,10 +363,13 @@ function SpaceAssistantForm({
       system_prompt: config.system_prompt ?? '',
       default_model_id: config.default_model_id ?? null,
       thinking_mode: config.thinking_mode ?? 'auto',
-      access_tier: config.access_tier ?? 'controlled_write',
-      explicit_approval_policy: config.explicit_approval_policy ?? null,
+      access_tier: spaceAccessTierOf(config.access_tier),
+      explicit_approval_policy:
+        config.explicit_approval_policy && config.explicit_approval_policy !== 'inherit'
+          ? concreteSpaceApprovalPolicyOf(config.explicit_approval_policy)
+          : null,
       skill_ids: initialSkillIds,
-      connector_ids: initialConnectorIds,
+      mcp_connections: initialConnections,
     },
   });
 
@@ -373,7 +383,14 @@ function SpaceAssistantForm({
 
   const selectedModelId = useWatch({ control, name: 'default_model_id' });
   const thinkingMode = useWatch({ control, name: 'thinking_mode' });
-  const selectedConnectorIds = useWatch({ control, name: 'connector_ids' });
+  const watchedAccessTier = useWatch({ control, name: 'access_tier' });
+  const spaceDefaultTier = concreteSpaceTierOf(space.default_access_tier);
+  const spaceDefaultPolicy = concreteSpaceApprovalPolicyOf(space.default_approval_policy);
+  const ambientTier = ambientAccessTierOf(space.ambient_access_tier);
+  const effectiveAccessTier =
+    watchedAccessTier === spaceAccessTierOf(config.access_tier) && config.effective_access_tier
+      ? concreteSpaceTierOf(config.effective_access_tier)
+      : resolveEffectiveSpaceTier(watchedAccessTier, spaceDefaultTier);
 
   const modelOptions = useMemo<ModelOption[]>(
     () =>
@@ -393,29 +410,6 @@ function SpaceAssistantForm({
 
   const spaceDefaultModelName =
     models.find((m) => m.id === space.default_model_id)?.display_name ?? '沿用平台默认';
-
-  const preservedWhitelistNotes = useMemo(() => {
-    const selectedSet = new Set(selectedConnectorIds);
-    return rawConnections
-      .filter(
-        (c) =>
-          selectedSet.has(c.connection_id) &&
-          (c.selection_mode === 'selected' || (c.approval_mode && c.approval_mode !== 'inherit')),
-      )
-      .map((c) => {
-        const connName =
-          selectable.connectors.find((opt) => opt.id === c.connection_id)?.name ??
-          `连接 #${c.connection_id}`;
-        const parts: string[] = [];
-        if (c.selection_mode === 'selected') {
-          parts.push(`白名单 ${(c.allowed_tool_names ?? []).length} 工具`);
-        }
-        if (c.approval_mode && c.approval_mode !== 'inherit') {
-          parts.push(`审批覆盖 ${c.approval_mode}`);
-        }
-        return `${connName}（${parts.join(' · ')}）`;
-      });
-  }, [rawConnections, selectable.connectors, selectedConnectorIds]);
 
   const handleModelChange = (nextModelId: number | null) => {
     setValue('default_model_id', nextModelId, { shouldDirty: true });
@@ -634,35 +628,40 @@ function SpaceAssistantForm({
         )}
       />
 
-      <div className="flex flex-col gap-2">
-        <Controller
-          control={control}
-          name="connector_ids"
-          render={({ field }) => (
-            <ConnectorSelectField
-              connectors={selectable.connectors}
-              value={field.value}
-              onChange={field.onChange}
-              disabled={disabled}
-              label="挂载 MCP 连接"
-              extraOptions={extraConnectorOptions}
-              emptyPlaceholder={editable ? '还没有可用的 MCP 连接' : '未挂载 MCP 连接'}
-              searchPlaceholder={editable ? '搜索 MCP 连接名称…' : ''}
-              hint="群助手可在群聊中调用所选 MCP 连接下已授权的工具。"
-            />
-          )}
-        />
-        {preservedWhitelistNotes.length > 0 && (
-          <p className="text-xs text-muted-foreground">
-            已保留连接细粒度规则：{preservedWhitelistNotes.join('；')}
-          </p>
+      <Controller
+        control={control}
+        name="mcp_connections"
+        render={({ field }) => (
+          <ConnectorBindingsField
+            connectors={selectable.connectors}
+            value={field.value}
+            onChange={field.onChange}
+            disabled={disabled}
+            label="挂载 MCP 连接"
+            extraOptions={extraConnectorOptions}
+            emptyPlaceholder={editable ? '还没有可用的 MCP 连接' : '未挂载 MCP 连接'}
+            searchPlaceholder={editable ? '搜索 MCP 连接名称…' : ''}
+            hint="群助手可在群聊中调用所选 MCP 连接下已授权的工具，并可按连接收紧权限档位。"
+          />
         )}
-      </div>
+      />
 
       <div className="flex flex-col gap-3 rounded-lg border border-border bg-[var(--nw-surface-muted)] p-3.5">
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="flex flex-col gap-2">
-            <Label htmlFor="space-assistant-access-tier">外部 MCP 工具读写档位</Label>
+            <div className="flex min-h-6 flex-wrap items-center justify-between gap-1.5">
+              <FieldHint
+                htmlFor="space-assistant-access-tier"
+                label="外部连接器与群写权限"
+                hint={SPACE_ACCESS_TIER_BOUNDARY_HINT}
+              />
+              <Badge
+                variant="outline"
+                className="h-5 border-[var(--nw-primary-border)] bg-background px-1.5 text-[11px] font-normal text-[var(--nw-type-accent)]"
+              >
+                实际生效：{SPACE_DEFAULT_TIER_LABELS[effectiveAccessTier]}
+              </Badge>
+            </div>
             <Controller
               control={control}
               name="access_tier"
@@ -674,13 +673,17 @@ function SpaceAssistantForm({
                 >
                   <SelectTrigger id="space-assistant-access-tier" className="w-full bg-background">
                     <SelectValue>
-                      {ACCESS_TIER_OPTIONS.find((opt) => opt.value === field.value)?.label}
+                      {field.value === 'inherit'
+                        ? `跟随群默认（${SPACE_DEFAULT_TIER_LABELS[spaceDefaultTier]}）`
+                        : ACCESS_TIER_OPTIONS.find((opt) => opt.value === field.value)?.label}
                     </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
                     {ACCESS_TIER_OPTIONS.map((opt) => (
                       <SelectItem key={opt.value} value={opt.value}>
-                        {opt.label}
+                        {opt.value === 'inherit'
+                          ? `跟随群默认（${SPACE_DEFAULT_TIER_LABELS[spaceDefaultTier]}）`
+                          : opt.label}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -690,7 +693,9 @@ function SpaceAssistantForm({
           </div>
 
           <div className="flex flex-col gap-2">
-            <Label htmlFor="space-assistant-approval-policy">写操作审批策略</Label>
+            <div className="flex min-h-6 items-center">
+              <Label htmlFor="space-assistant-approval-policy">写操作审批策略</Label>
+            </div>
             <Controller
               control={control}
               name="explicit_approval_policy"
@@ -698,7 +703,7 @@ function SpaceAssistantForm({
                 const selectVal = field.value ?? SPACE_DEFAULT_POLICY_VALUE;
                 const displayLabel =
                   field.value == null
-                    ? `跟随空间默认（${APPROVAL_SHORT_LABELS[space.default_approval_policy]}）`
+                    ? `跟随群默认（${SPACE_DEFAULT_APPROVAL_LABELS[spaceDefaultPolicy]}）`
                     : APPROVAL_POLICY_LABELS[field.value];
                 return (
                   <Select
@@ -707,7 +712,9 @@ function SpaceAssistantForm({
                     onValueChange={(val) => {
                       if (!val) return;
                       field.onChange(
-                        val === SPACE_DEFAULT_POLICY_VALUE ? null : (val as SpaceApprovalPolicy),
+                        val === SPACE_DEFAULT_POLICY_VALUE
+                          ? null
+                          : (val as SpaceDefaultApprovalPolicy),
                       );
                     }}
                   >
@@ -719,7 +726,7 @@ function SpaceAssistantForm({
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value={SPACE_DEFAULT_POLICY_VALUE}>
-                        跟随空间默认（{APPROVAL_SHORT_LABELS[space.default_approval_policy]}）
+                        跟随群默认（{SPACE_DEFAULT_APPROVAL_LABELS[spaceDefaultPolicy]}）
                       </SelectItem>
                       <SelectItem value="trigger_user">
                         {APPROVAL_POLICY_LABELS.trigger_user}
@@ -740,7 +747,13 @@ function SpaceAssistantForm({
 
         <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
           <Info className="size-3.5 shrink-0" />
-          <span>智能感知主动回复时外部 MCP 自动限定为只读</span>
+          <span>
+            {ambientTier === 'read_only'
+              ? '当前群智能感知权限上限为「只读」，主动响应时仅可执行读工具'
+              : ambientTier === 'controlled_write'
+                ? '当前群智能感知权限上限为「人工审批」，主动响应时写操作需人工审批'
+                : '当前群智能感知权限为「跟随群/成员权限」，主动响应时沿用群助手实际生效档位'}
+          </span>
         </p>
       </div>
     </form>

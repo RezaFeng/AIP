@@ -5446,9 +5446,9 @@ export interface components {
              */
             stateful: boolean;
             /**
-             * @description 连接默认审批策略
-             * @default writes
-             * @example writes
+             * @description 连接允许的最高工具权限档位：read_only / controlled_write / auto_approve
+             * @default controlled_write
+             * @example controlled_write
              */
             approval_mode: components["schemas"]["ToolApprovalMode"];
             /**
@@ -5578,9 +5578,9 @@ export interface components {
             stateful: boolean;
             /**
              * Approval Mode
-             * @description 默认审批策略
-             * @default writes
-             * @example writes
+             * @description 连接允许的最高工具权限档位：read_only / controlled_write / auto_approve
+             * @default controlled_write
+             * @example controlled_write
              */
             approval_mode: string;
             /**
@@ -5888,8 +5888,8 @@ export interface components {
              */
             stateful?: boolean | null;
             /**
-             * @description 连接默认审批策略
-             * @example writes
+             * @description 连接允许的最高工具权限档位：read_only / controlled_write / auto_approve
+             * @example controlled_write
              */
             approval_mode?: components["schemas"]["ToolApprovalMode"] | null;
             /**
@@ -9340,12 +9340,6 @@ export interface components {
              */
             created_at?: string | null;
         };
-        /**
-         * SpaceAgentAccessTier
-         * @description 空间入驻智能体的工具读写权限档位。
-         * @enum {string}
-         */
-        SpaceAgentAccessTier: "read_only" | "controlled_write";
         /** SpaceAgentAttachIn */
         SpaceAgentAttachIn: {
             /**
@@ -9355,19 +9349,23 @@ export interface components {
              */
             agent_id: number;
             /**
-             * @description 单员工具读写档位：read_only 仅只读工具，controlled_write 受控写操作需审批
-             * @default read_only
+             * @description 单员工具权限档位：inherit（默认跟随群默认权限）/ read_only / controlled_write / auto_approve
+             * @default inherit
+             * @example inherit
              * @example read_only
              * @example controlled_write
+             * @example auto_approve
              */
-            access_tier: components["schemas"]["SpaceAgentAccessTier"];
+            access_tier: components["schemas"]["ToolApprovalMode"];
             /**
-             * @description 单员审批策略覆写；留空继承空间默认审批策略
+             * @description 单员审批策略覆写：inherit（默认跟随群默认）/ trigger_user / space_admin / agent_owner；传 null 等价于 inherit
+             * @default inherit
+             * @example inherit
              * @example trigger_user
              * @example space_admin
              * @example null
              */
-            approval_policy?: components["schemas"]["SpaceApprovalPolicy"] | null;
+            approval_policy: components["schemas"]["SpaceApprovalPolicy"] | null;
             /**
              * Workspace Mode
              * @description 群内任务沙箱工作区模式：isolated 隔离读写，readonly 只读隔离
@@ -9434,15 +9432,27 @@ export interface components {
              */
             delegated_by_name?: string | null;
             /**
-             * @description 单员工具读写档位
-             * @example read_only
+             * @description 单员配置的工具权限档位（可能为 inherit）
+             * @example inherit
+             * @example controlled_write
              */
-            access_tier: components["schemas"]["SpaceAgentAccessTier"];
+            access_tier: components["schemas"]["ToolApprovalMode"];
             /**
-             * @description 单员写操作审批策略
+             * @description 按空间默认权限解析后的实际生效权限档位
+             * @example controlled_write
+             */
+            effective_access_tier: components["schemas"]["ToolApprovalMode"];
+            /**
+             * @description 单员配置的写操作审批策略（可能为 inherit）
+             * @example inherit
              * @example trigger_user
              */
             approval_policy: components["schemas"]["SpaceApprovalPolicy"];
+            /**
+             * @description 按空间默认审批策略解析后的实际生效审批策略
+             * @example trigger_user
+             */
+            effective_approval_policy: components["schemas"]["SpaceApprovalPolicy"];
             /**
              * Workspace Mode
              * @description 群内任务沙箱工作区模式
@@ -9531,12 +9541,13 @@ export interface components {
         /** SpaceAgentUpdateIn */
         SpaceAgentUpdateIn: {
             /**
-             * @description 调整工具读写档位
+             * @description 调整工具权限档位：inherit / read_only / controlled_write / auto_approve
              * @example controlled_write
              */
-            access_tier?: components["schemas"]["SpaceAgentAccessTier"] | null;
+            access_tier?: components["schemas"]["ToolApprovalMode"] | null;
             /**
-             * @description 调整写操作审批策略
+             * @description 调整写操作审批策略：inherit / trigger_user / space_admin / agent_owner
+             * @example inherit
              * @example space_admin
              */
             approval_policy?: components["schemas"]["SpaceApprovalPolicy"] | null;
@@ -9554,11 +9565,17 @@ export interface components {
             enabled?: boolean | null;
         };
         /**
-         * SpaceApprovalPolicy
-         * @description 空间内写操作审批人门禁策略。
+         * SpaceAmbientAccessTier
+         * @description 协作空间智能感知（AMBIENT）触发时的工具权限档位上限。
          * @enum {string}
          */
-        SpaceApprovalPolicy: "trigger_user" | "space_admin" | "agent_owner";
+        SpaceAmbientAccessTier: "inherit" | "controlled_write" | "read_only";
+        /**
+         * SpaceApprovalPolicy
+         * @description 空间内写操作审批人门禁策略（单员/群助手支持 inherit 跟随群默认）。
+         * @enum {string}
+         */
+        SpaceApprovalPolicy: "inherit" | "trigger_user" | "space_admin" | "agent_owner";
         /** SpaceAssistantConfigOut */
         SpaceAssistantConfigOut: {
             /**
@@ -9610,10 +9627,16 @@ export interface components {
              */
             thinking_mode: components["schemas"]["ModelThinkingMode"];
             /**
-             * @description 群助手外部 MCP 工具读写档位
+             * @description 群助手配置的工具权限档位（可能为 inherit）
+             * @example inherit
              * @example controlled_write
              */
-            access_tier: components["schemas"]["SpaceAgentAccessTier"];
+            access_tier: components["schemas"]["ToolApprovalMode"];
+            /**
+             * @description 按空间默认权限解析后的群助手实际生效权限档位
+             * @example controlled_write
+             */
+            effective_access_tier: components["schemas"]["ToolApprovalMode"];
             /**
              * @description 群助手生效的写操作审批策略
              * @example trigger_user
@@ -9710,11 +9733,12 @@ export interface components {
              */
             thinking_mode?: components["schemas"]["ModelThinkingMode"] | null;
             /**
-             * @description 更新群助手外部 MCP 工具读写档位
+             * @description 更新群助手外部 MCP 工具权限档位：inherit / read_only / controlled_write / auto_approve
+             * @example inherit
              * @example controlled_write
              * @example read_only
              */
-            access_tier?: components["schemas"]["SpaceAgentAccessTier"] | null;
+            access_tier?: components["schemas"]["ToolApprovalMode"] | null;
             /**
              * @description 覆写群助手写操作审批策略；传 null 继承空间默认审批策略
              * @example space_admin
@@ -9777,6 +9801,20 @@ export interface components {
              * @example trigger_user
              */
             default_approval_policy: components["schemas"]["SpaceApprovalPolicy"];
+            /**
+             * @description 空间默认工具权限档位：read_only 只读 / controlled_write 人工审批 / auto_approve 自动审批（不可为 inherit）
+             * @default controlled_write
+             * @example controlled_write
+             */
+            default_access_tier: components["schemas"]["ToolApprovalMode"];
+            /**
+             * @description 智能感知（AMBIENT）触发时的工具权限档位上限：inherit 跟随群或智能体权限 / controlled_write 人工审批 / read_only 只读
+             * @default inherit
+             * @example inherit
+             * @example controlled_write
+             * @example read_only
+             */
+            ambient_access_tier: components["schemas"]["SpaceAmbientAccessTier"];
             /**
              * @description 群自动任务创建权限策略：all_members 全员可发起，admins_only 仅群主/管理员可发起
              * @default all_members
@@ -10311,6 +10349,18 @@ export interface components {
              */
             default_approval_policy: components["schemas"]["SpaceApprovalPolicy"];
             /**
+             * @description 空间默认工具权限档位
+             * @default controlled_write
+             * @example controlled_write
+             */
+            default_access_tier: components["schemas"]["ToolApprovalMode"];
+            /**
+             * @description 智能感知触发时的工具权限档位上限
+             * @default inherit
+             * @example inherit
+             */
+            ambient_access_tier: components["schemas"]["SpaceAmbientAccessTier"];
+            /**
              * @description 空间自动任务管理策略
              * @example all_members
              */
@@ -10789,6 +10839,18 @@ export interface components {
              * @example space_admin
              */
             default_approval_policy?: components["schemas"]["SpaceApprovalPolicy"] | null;
+            /**
+             * @description 更新空间默认工具权限档位：read_only / controlled_write / auto_approve（不可为 inherit）
+             * @example controlled_write
+             */
+            default_access_tier?: components["schemas"]["ToolApprovalMode"] | null;
+            /**
+             * @description 更新智能感知（AMBIENT）触发时的工具权限档位上限：inherit / controlled_write / read_only
+             * @example inherit
+             * @example controlled_write
+             * @example read_only
+             */
+            ambient_access_tier?: components["schemas"]["SpaceAmbientAccessTier"] | null;
             /**
              * @description 更新自动任务管理策略
              * @example all_members
@@ -11454,7 +11516,7 @@ export interface components {
          * ToolApprovalMode
          * @enum {string}
          */
-        ToolApprovalMode: "inherit" | "writes" | "always" | "never";
+        ToolApprovalMode: "inherit" | "read_only" | "controlled_write" | "auto_approve";
         /** ToolApprovalResolveIn */
         ToolApprovalResolveIn: {
             /**

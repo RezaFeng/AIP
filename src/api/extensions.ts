@@ -41,9 +41,15 @@ export type McpConnectionScope = 'owned' | 'shared' | 'public' | 'bindable' | 'a
 /** 工具对当前用户的可调用状态：可直接调用 / 调用前需审批 / 不可调用。 */
 export interface Callability {
   status: 'direct' | 'approval_required' | 'blocked';
+  reason?: string | null;
   message: string;
   action: string | null;
-  policy?: { constraints: string[] };
+  policy?: {
+    constraints: string[];
+    write_blocked?: boolean;
+    access_tier?: string;
+    source?: string;
+  };
 }
 
 export type McpConnection = components['schemas']['McpConnectionOut'];

@@ -37,6 +37,7 @@ import { useSchedulePreview } from './queries';
 import {
   APPROVAL_POLICY_HINT,
   APPROVAL_POLICY_OPTIONS,
+  SPACE_APPROVAL_POLICY_HINT,
   automationToFormValues,
   buildCronExpression,
   buildWebhookUrl,
@@ -154,6 +155,10 @@ interface Props {
   models: AvailableModel[];
   projects?: Project[];
   disabled?: boolean;
+  spaceAutoApprovePolicy?: {
+    allowed: boolean;
+    reason?: string;
+  };
   onSubmit: (values: AutomationFormValues) => Promise<void> | void;
   onDirtyChange?: (dirty: boolean) => void;
   onRotateWebhookSecret?: () => Promise<void>;
@@ -168,6 +173,7 @@ export function AutomationRuleForm({
   models,
   projects = [],
   disabled = false,
+  spaceAutoApprovePolicy,
   onSubmit,
   onDirtyChange,
   onRotateWebhookSecret,
@@ -187,14 +193,27 @@ export function AutomationRuleForm({
     register,
     handleSubmit,
     setValue,
+    setError,
+    clearErrors,
     formState: { errors, isDirty },
   } = form;
+
+  const isSpaceScope = Boolean(
+    current?.scope === 'space' || current?.space_id || spaceAutoApprovePolicy,
+  );
+  const autoApproveAllowed = !isSpaceScope || Boolean(spaceAutoApprovePolicy?.allowed);
+  const autoApproveBlockedReason =
+    spaceAutoApprovePolicy?.reason ||
+    '协作群内仅群主或管理员且目标 AI员工生效权限为「自动审批」时才可开启「自动放行」';
 
   useEffect(() => {
     onDirtyChange?.(isDirty);
   }, [isDirty, onDirtyChange]);
 
   const watched = useWatch({ control });
+  const approvalPolicy = watched.approval_policy ?? defaultValues.approval_policy;
+  const autoApproveViolated =
+    isSpaceScope && !autoApproveAllowed && approvalPolicy === 'auto_approve';
   const triggerType = watched.trigger_type ?? defaultValues.trigger_type;
   const cronPreset = watched.cron_preset ?? defaultValues.cron_preset;
   const cronTime = watched.cron_time ?? defaultValues.cron_time;
@@ -322,7 +341,13 @@ export function AutomationRuleForm({
     <form
       id={formId}
       className="flex flex-col gap-6"
-      onSubmit={handleSubmit((values) => onSubmit(values))}
+      onSubmit={handleSubmit((values) => {
+        if (isSpaceScope && !autoApproveAllowed && values.approval_policy === 'auto_approve') {
+          setError('approval_policy', { type: 'manual', message: autoApproveBlockedReason });
+          return;
+        }
+        return onSubmit(values);
+      })}
       noValidate
     >
       <div className="flex flex-col gap-4">
@@ -465,39 +490,75 @@ export function AutomationRuleForm({
           />
         </div>
 
-        <div className="flex items-center justify-between gap-4 px-4 py-2.5">
-          <FieldLabel
-            htmlFor={`${formId}-approval`}
-            label="写操作审批"
-            hint={APPROVAL_POLICY_HINT}
-          />
-          <Controller
-            control={control}
-            name="approval_policy"
-            render={({ field }) => (
-              <Select
-                disabled={disabled}
-                value={field.value}
-                items={APPROVAL_POLICY_OPTIONS}
-                onValueChange={(val) => val && field.onChange(val)}
-              >
-                <SelectTrigger
-                  id={`${formId}-approval`}
-                  size="sm"
-                  className="w-[180px] sm:w-[220px]"
+        <div className="flex flex-col gap-1.5 px-4 py-2.5">
+          <div className="flex items-center justify-between gap-4">
+            <FieldLabel
+              htmlFor={`${formId}-approval`}
+              label="写操作审批"
+              hint={isSpaceScope ? SPACE_APPROVAL_POLICY_HINT : APPROVAL_POLICY_HINT}
+            />
+            <Controller
+              control={control}
+              name="approval_policy"
+              render={({ field }) => (
+                <Select
+                  disabled={disabled}
+                  value={field.value}
+                  items={APPROVAL_POLICY_OPTIONS}
+                  onValueChange={(val) => {
+                    if (!val) return;
+                    field.onChange(val);
+                    if (val !== 'auto_approve' || autoApproveAllowed) {
+                      clearErrors('approval_policy');
+                    }
+                  }}
                 >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent align="end">
-                  {APPROVAL_POLICY_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            )}
-          />
+                  <SelectTrigger
+                    id={`${formId}-approval`}
+                    size="sm"
+                    aria-invalid={Boolean(errors.approval_policy || autoApproveViolated)}
+                    aria-describedby={
+                      errors.approval_policy || autoApproveViolated
+                        ? `${formId}-approval-error`
+                        : undefined
+                    }
+                    className="w-[180px] sm:w-[220px]"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent align="end">
+                    {APPROVAL_POLICY_OPTIONS.map((opt) => {
+                      const itemDisabled =
+                        opt.value === 'auto_approve' && isSpaceScope && !autoApproveAllowed;
+                      return (
+                        <SelectItem key={opt.value} value={opt.value} disabled={itemDisabled}>
+                          {itemDisabled ? (
+                            <span className="flex flex-col">
+                              <span>{opt.label}</span>
+                              <span className="text-[11px] text-muted-foreground">
+                                仅群主/管理员且目标为自动审批时可用
+                              </span>
+                            </span>
+                          ) : (
+                            opt.label
+                          )}
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectContent>
+                </Select>
+              )}
+            />
+          </div>
+          {(errors.approval_policy || autoApproveViolated) && (
+            <p
+              id={`${formId}-approval-error`}
+              role="alert"
+              className="text-end text-xs text-destructive"
+            >
+              {errors.approval_policy?.message || autoApproveBlockedReason}
+            </p>
+          )}
         </div>
 
         <div className="flex items-center justify-between gap-4 px-4 py-2.5">
@@ -535,10 +596,15 @@ export function AutomationRuleForm({
           />
         </div>
 
-        <div className="flex items-center justify-between gap-4 px-4 py-2.5 opacity-60">
+        <div
+          className={cn(
+            'flex items-center justify-between gap-4 px-4 py-2.5',
+            !current?.space_title && 'opacity-60',
+          )}
+        >
           <span className="text-sm font-medium text-foreground">关联协作空间</span>
           <Badge variant="secondary" className="font-normal">
-            暂未开放
+            {current?.space_title || '暂未开放'}
           </Badge>
         </div>
       </div>

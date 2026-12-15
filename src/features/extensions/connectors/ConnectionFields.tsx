@@ -23,6 +23,7 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { FieldHint, visibilityOptions } from '../ExtensionsLayout';
 import {
+  APPROVAL_MODE_LABELS,
   hasStaticCredentials,
   headerNameError,
   isPerUserMode,
@@ -43,9 +44,9 @@ const authOptions: { value: McpAuthType; label: string }[] = [
 ];
 
 const approvalOptions: { value: ConnectionApprovalMode; label: string }[] = [
-  { value: 'writes', label: '写操作需审批' },
-  { value: 'always', label: '全部需审批' },
-  { value: 'never', label: '无需审批' },
+  { value: 'read_only', label: APPROVAL_MODE_LABELS.read_only },
+  { value: 'controlled_write', label: APPROVAL_MODE_LABELS.controlled_write },
+  { value: 'auto_approve', label: APPROVAL_MODE_LABELS.auto_approve },
 ];
 
 const adminBindingOptions: { value: McpUserBindingMode; label: string }[] = [
@@ -77,7 +78,7 @@ export function buildConnectionSchema(connection?: McpConnection, isAdmin = fals
           saved: z.enum(['secret', 'plain']).optional(),
         }),
       ),
-      approvalMode: z.enum(['writes', 'always', 'never']),
+      approvalMode: z.enum(['read_only', 'controlled_write', 'auto_approve']),
       stateful: z.boolean(),
       visibility: z.enum(['private', 'public']),
       propagateUserIdentity: z.boolean(),
@@ -502,8 +503,8 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
       <div className="flex flex-col gap-2">
         <FieldHint
           htmlFor="conn-approval"
-          label="调用审批"
-          hint="选“无需审批”时，写操作仍受平台幂等策略保护。"
+          label="权限上限"
+          hint="作为该连接可被使用的最高权限上限（只读 < 人工审批 < 自动审批）。只读：仅可执行读工具，写工具仍可见但调用将被拦截；人工审批：写操作需人工审批；自动审批：写操作自动放行（非本人共享静态凭据仍受安全底线约束）。"
         />
         <Controller
           control={control}
@@ -516,7 +517,7 @@ export function ConnectionFields({ connection, disabled = false, isAdmin = false
               onValueChange={(v) => v && field.onChange(v as ConnectionApprovalMode)}
             >
               <SelectTrigger id="conn-approval" className="w-full">
-                <SelectValue />
+                <SelectValue>{APPROVAL_MODE_LABELS[field.value]}</SelectValue>
               </SelectTrigger>
               <SelectContent>
                 {approvalOptions.map((option) => (

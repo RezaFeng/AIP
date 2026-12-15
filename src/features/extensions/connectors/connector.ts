@@ -1,4 +1,5 @@
 import type {
+  ApprovalMode,
   Callability,
   ConnectionApprovalMode,
   McpAuthType,
@@ -27,10 +28,56 @@ export const USER_BINDING_MODE_LABELS: Record<McpUserBindingMode, string> = {
 };
 
 export const APPROVAL_MODE_LABELS: Record<ConnectionApprovalMode, string> = {
-  writes: '写操作需审批',
-  always: '全部需审批',
-  never: '无需审批',
+  read_only: '只读',
+  controlled_write: '人工审批',
+  auto_approve: '自动审批',
 };
+
+export const AGENT_APPROVAL_MODE_LABELS: Record<ApprovalMode, string> = {
+  inherit: '继承连接器',
+  ...APPROVAL_MODE_LABELS,
+};
+
+const APPROVAL_TIER_RANK: Record<ConnectionApprovalMode, number> = {
+  read_only: 0,
+  controlled_write: 1,
+  auto_approve: 2,
+};
+
+/** 安全解析连接器权限上限（禁止 inherit，回退至受控人工审批）。 */
+export function connectionApprovalModeOf(raw?: string | null): ConnectionApprovalMode {
+  if (raw === 'read_only' || raw === 'controlled_write' || raw === 'auto_approve') {
+    return raw;
+  }
+  return 'controlled_write';
+}
+
+/** 安全解析 Agent-MCP 绑定权限档位。 */
+export function approvalModeOf(raw?: string | null): ApprovalMode {
+  if (
+    raw === 'inherit' ||
+    raw === 'read_only' ||
+    raw === 'controlled_write' ||
+    raw === 'auto_approve'
+  ) {
+    return raw;
+  }
+  return 'inherit';
+}
+
+/** 按连接器上限单调收紧 Agent-MCP 绑定权限档位。 */
+export function resolveBindingApprovalMode(
+  bindingMode: ApprovalMode,
+  connectionCeiling?: ConnectionApprovalMode,
+): ConnectionApprovalMode | undefined {
+  if (!connectionCeiling) {
+    return bindingMode === 'inherit' ? undefined : bindingMode;
+  }
+  if (bindingMode === 'inherit') return connectionCeiling;
+  return APPROVAL_TIER_RANK[bindingMode] < APPROVAL_TIER_RANK[connectionCeiling]
+    ? bindingMode
+    : connectionCeiling;
+}
 
 /**
  * 额外 Header：值只写不回显。新增的一律作为敏感 Header 保存；saved 为已保存项的类型，
@@ -120,7 +167,7 @@ export const connectionValuesOf = (connection?: McpConnection): ConnectionValues
             saved: 'secret' as const,
           })),
         ],
-        approvalMode: (connection.approval_mode as ConnectionApprovalMode | undefined) ?? 'writes',
+        approvalMode: connectionApprovalModeOf(connection.approval_mode),
         stateful: Boolean(connection.stateful),
         visibility: visibilityOf(connection),
         propagateUserIdentity: Boolean(connection.propagate_user_identity),
@@ -135,7 +182,7 @@ export const connectionValuesOf = (connection?: McpConnection): ConnectionValues
         secret: '',
         apiKeyHeader: DEFAULT_API_KEY_HEADER,
         headers: [],
-        approvalMode: 'writes',
+        approvalMode: 'controlled_write',
         stateful: false,
         visibility: 'private',
         propagateUserIdentity: false,

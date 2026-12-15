@@ -4,6 +4,7 @@ import { toast } from 'sonner';
 import type { WebhookAuthMode } from '@/api/automations';
 import {
   spaceApi,
+  type Space,
   type SpaceAgent,
   type SpaceAutomation,
   type SpaceAutomationApprovalPolicy,
@@ -31,6 +32,7 @@ import {
 import { Textarea } from '@/components/ui/textarea';
 import {
   APPROVAL_POLICY_OPTIONS,
+  SPACE_APPROVAL_POLICY_HINT,
   automationToFormValues,
   buildCronExpression,
   CRON_PRESET_OPTIONS,
@@ -49,9 +51,11 @@ import {
   WebhookSecretDialog,
   type WebhookSecretPayload,
 } from '@/features/automations/WebhookSecretDialog';
+import { FieldHint } from '@/features/extensions/ExtensionsLayout';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { TONE_BADGE_CLASS, TONE_DOT_CLASS, type SubagentTone } from '../subagentStatus';
+import { SPACE_DEFAULT_TIER_LABELS, concreteSpaceTierOf } from './accessTier';
 import { useSpaceCache } from './queries';
 
 export function automationStatusView(item: SpaceAutomation): {
@@ -83,6 +87,7 @@ export function automationStatusView(item: SpaceAutomation): {
 
 interface Props {
   spaceId: string;
+  space?: Space;
   automations: SpaceAutomation[];
   agents: SpaceAgent[];
   canManage: boolean;
@@ -92,6 +97,7 @@ interface Props {
 /** 协作群右侧「自动任务」根标签：全覆盖运行中 / 待审批 / 已开启 / 异常暂停 4 类状态与快捷新建。 */
 export function SpaceAutomationsPanel({
   spaceId,
+  space,
   automations,
   agents,
   canManage,
@@ -249,6 +255,7 @@ export function SpaceAutomationsPanel({
       {createOpen && (
         <SpaceAutomationFormDialog
           spaceId={spaceId}
+          space={space}
           agents={agents}
           open={createOpen}
           onOpenChange={setCreateOpen}
@@ -263,6 +270,7 @@ export function SpaceAutomationsPanel({
 
 export interface SpaceAutomationFormDialogProps {
   spaceId: string;
+  space?: Space;
   agents: SpaceAgent[];
   current?: SpaceAutomation;
   open: boolean;
@@ -276,6 +284,7 @@ const SPACE_ASSISTANT_VALUE = 'space_assistant';
 /** 协作群自动任务创建 / 编辑弹窗：支持内置「群助手」（agent_id: null）与本群已启用专职 AI员工，支持定时/间隔/单次/Webhook。 */
 export function SpaceAutomationFormDialog({
   spaceId,
+  space,
   agents,
   current,
   open,
@@ -334,6 +343,50 @@ export function SpaceAutomationFormDialog({
       ? (assistantAgent?.name ?? '群助手')
       : (selectedSpecialist?.name ?? assistantAgent?.name ?? '群助手');
 
+  const isSpaceAdmin = space?.current_user_role === 'owner' || space?.current_user_role === 'admin';
+
+  const resolveTargetEffectiveTier = (agentKey: string) => {
+    const target =
+      agentKey === SPACE_ASSISTANT_VALUE
+        ? assistantAgent
+        : specialistAgents.find((a) => String(a.agent_id) === agentKey);
+    if (target?.effective_access_tier) {
+      return concreteSpaceTierOf(target.effective_access_tier);
+    }
+    if (space?.default_access_tier) {
+      return concreteSpaceTierOf(space.default_access_tier);
+    }
+    return undefined;
+  };
+
+  const targetEffectiveTier = resolveTargetEffectiveTier(effectiveAgentValue);
+  const targetAllowsAutoApprove = targetEffectiveTier === 'auto_approve';
+  const canUseAutoApprove = Boolean(space && isSpaceAdmin && targetAllowsAutoApprove);
+  const autoApproveDisabledSubtext = !space
+    ? '群权限加载中'
+    : !isSpaceAdmin
+      ? '仅群主或管理员可用'
+      : '需目标生效权限为自动审批';
+  const autoApproveBlockedReason = !space
+    ? '正在核验群权限配置，暂不可开启「自动放行」'
+    : !isSpaceAdmin
+      ? '仅群主或管理员可为群自动任务开启「自动放行」'
+      : `目标「${selectedAgentLabel}」在群内生效权限为「${
+          targetEffectiveTier ? SPACE_DEFAULT_TIER_LABELS[targetEffectiveTier] : '非自动审批'
+        }」，仅当生效权限为「自动审批」时才可开启「自动放行」`;
+  const autoApproveViolated = approvalPolicy === 'auto_approve' && !canUseAutoApprove;
+
+  const handleAgentChange = (nextAgentValue: string) => {
+    setAgentValue(nextAgentValue);
+    if (approvalPolicy === 'auto_approve') {
+      const nextTier = resolveTargetEffectiveTier(nextAgentValue);
+      if (!isSpaceAdmin || nextTier !== 'auto_approve') {
+        setApprovalPolicy('wait_approval');
+        toast.info('所选 AI员工生效权限非「自动审批」，已将写操作审批切换为「写操作等待审批」');
+      }
+    }
+  };
+
   const toggleWeekday = (day: number) => {
     setCronWeekdays((prev) =>
       prev.includes(day)
@@ -373,6 +426,10 @@ export function SpaceAutomationFormDialog({
   const handleSubmit = async () => {
     if (!name.trim() || !prompt.trim()) {
       toast.warning('请填写自动任务名称与执行指令');
+      return;
+    }
+    if (approvalPolicy === 'auto_approve' && !canUseAutoApprove) {
+      toast.warning(autoApproveBlockedReason);
       return;
     }
     const targetAgentId =
@@ -451,7 +508,7 @@ export function SpaceAutomationFormDialog({
           <div className="grid grid-cols-2 gap-3">
             <div className="flex flex-col gap-1.5">
               <Label>执行 AI员工</Label>
-              <Select value={effectiveAgentValue} onValueChange={(v) => v && setAgentValue(v)}>
+              <Select value={effectiveAgentValue} onValueChange={(v) => v && handleAgentChange(v)}>
                 <SelectTrigger className="w-full" aria-label="选择执行 AI员工">
                   <SelectValue>{selectedAgentLabel}</SelectValue>
                 </SelectTrigger>
@@ -677,24 +734,50 @@ export function SpaceAutomationFormDialog({
           )}
 
           <div className="flex flex-col gap-1.5">
-            <Label>写操作审批策略</Label>
+            <FieldHint
+              htmlFor="space-auto-approval"
+              label="写操作审批策略"
+              hint={SPACE_APPROVAL_POLICY_HINT}
+            />
             <Select
               value={approvalPolicy}
               onValueChange={(v) => v && setApprovalPolicy(v as SpaceAutomationApprovalPolicy)}
             >
-              <SelectTrigger className="w-full">
+              <SelectTrigger
+                id="space-auto-approval"
+                aria-invalid={autoApproveViolated}
+                aria-describedby={autoApproveViolated ? 'space-auto-approval-error' : undefined}
+                className="w-full"
+              >
                 <SelectValue>
                   {APPROVAL_POLICY_OPTIONS.find((o) => o.value === approvalPolicy)?.label}
                 </SelectValue>
               </SelectTrigger>
               <SelectContent>
-                {APPROVAL_POLICY_OPTIONS.map((opt) => (
-                  <SelectItem key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </SelectItem>
-                ))}
+                {APPROVAL_POLICY_OPTIONS.map((opt) => {
+                  const itemDisabled = opt.value === 'auto_approve' && !canUseAutoApprove;
+                  return (
+                    <SelectItem key={opt.value} value={opt.value} disabled={itemDisabled}>
+                      {itemDisabled ? (
+                        <span className="flex flex-col">
+                          <span>{opt.label}</span>
+                          <span className="text-[11px] text-muted-foreground">
+                            {autoApproveDisabledSubtext}
+                          </span>
+                        </span>
+                      ) : (
+                        opt.label
+                      )}
+                    </SelectItem>
+                  );
+                })}
               </SelectContent>
             </Select>
+            {autoApproveViolated && (
+              <p id="space-auto-approval-error" role="alert" className="text-xs text-destructive">
+                {autoApproveBlockedReason}
+              </p>
+            )}
           </div>
 
           <div className="flex flex-col gap-1.5">

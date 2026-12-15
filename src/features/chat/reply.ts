@@ -413,6 +413,15 @@ function parseToolResult(content: unknown): {
               : undefined;
         return { status: explicitStatus, failureReason: reason, outputPreview };
       }
+      if (parsed.blocked === true) {
+        const reason =
+          typeof parsed.message === 'string' && parsed.message.trim()
+            ? parsed.message.trim()
+            : typeof parsed.reason === 'string' && parsed.reason.trim()
+              ? parsed.reason.trim()
+              : undefined;
+        return { status: 'failed', failureReason: reason, outputPreview };
+      }
       if (parsed.is_error === true || (typeof parsed.error === 'string' && parsed.error.trim())) {
         const reason =
           typeof parsed.error === 'string' && parsed.error.trim()
