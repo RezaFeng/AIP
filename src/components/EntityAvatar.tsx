@@ -104,7 +104,8 @@ export function MemberAvatar({
   const initial = (name.trim() || '元').slice(0, 1);
 
   return (
-    <span className={cn('relative inline-flex shrink-0 select-none', className)}>
+    // 声明 data-slot="avatar" 供 Animate UI Sidebar 收起动画识别为前置图标，避免被当作文本标签淡出隐藏
+    <span data-slot="avatar" className={cn('relative inline-flex shrink-0 select-none', className)}>
       <span
         aria-hidden="true"
         className={cn(
@@ -239,6 +240,7 @@ export function GroupAvatar({
 
   return (
     <span
+      data-slot="avatar"
       aria-hidden="true"
       className={cn(
         'grid shrink-0 grid-cols-2 grid-rows-2 border border-[var(--nw-border-strong)] bg-[var(--nw-surface-muted)] select-none',
