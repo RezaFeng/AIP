@@ -12,13 +12,14 @@ from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from app.api import api
 from app.api.health import router as health_router
+from app.core.concurrency import QoSLane
 from app.core.config import get_config
 from app.core.exception_handlers import register_exception_handlers
 from app.core.lifespan import lifespan, register_shutdown_hook, register_startup_hook
 from app.core.middleware import ArtifactUploadLimitMiddleware, MyMiddleware
 from app.core.telemetry import configure_telemetry, shutdown_telemetry
 from app.core.tenant import system_cross_tenant_scope
-from app.db.session import AsyncSessionLocal
+from app.db.session import AsyncSessionLocal, engine
 from app.schemas.runtime_limits import HealthLiveOut
 from app.services.agents.service import register_agent_governance_plugins
 from app.services.artifacts.codecs import MAX_FILES
@@ -27,9 +28,12 @@ from app.services.auth.rbac import ensure_builtin_roles
 from app.services.auth.tenants import ensure_default_tenant
 from app.services.automations.dispatcher import register_automation_plugins
 from app.services.mcp.tool_source import register_mcp_tool_source
+from app.services.memory.extractor import build_default_memory_model_resolver
+from app.services.memory.hooks import build_memory_deps, register_memory_plugins
+from app.services.memory.service import MemoryRuntimeSettings
 from app.services.projects.hooks import register_project_plugins
 from app.services.providers.catalog import register_provider_governance_plugins
-from app.services.providers.gateway import register_provider_lifecycle
+from app.services.providers.gateway import RequestContext, register_provider_lifecycle
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.sandbox.sessions import register_sandbox_plugins
 from app.services.sessions.delegation import (
@@ -66,6 +70,32 @@ register_project_plugins()
 register_agent_governance_plugins()
 register_provider_governance_plugins()
 register_provider_lifecycle()
+_memory_settings = project_config.to_memory_settings()
+_memory_deps = build_memory_deps(
+    AsyncSessionLocal,
+    dialect_name=engine.dialect.name,
+    settings=MemoryRuntimeSettings(
+        enabled=_memory_settings.enabled,
+        recall_budget_ratio=_memory_settings.recall_budget_ratio,
+        default_context_window=_memory_settings.default_context_window,
+        search_depth=_memory_settings.search_depth,
+        index_generation=_memory_settings.index_generation,
+        query_timeout_seconds=_memory_settings.query_timeout_seconds,
+        rerank_timeout_seconds=_memory_settings.rerank_timeout_seconds,
+        automation_recall_enabled=_memory_settings.automation_recall_enabled,
+        job_lease_seconds=_memory_settings.job_lease_seconds,
+        job_max_attempts=_memory_settings.job_max_attempts,
+        redis_enabled=project_config.REDIS_ENABLED,
+    ),
+    model_resolver=build_default_memory_model_resolver(
+        AsyncSessionLocal,
+        redis_enabled=project_config.REDIS_ENABLED,
+        rerank_enabled=_memory_settings.rerank_enabled,
+        interactive_context=lambda tid: RequestContext(tenant_id=tid, qos_lane=QoSLane.P0_INTERACTIVE),
+        background_context=lambda tid: RequestContext(tenant_id=tid, qos_lane=QoSLane.P2_BACKGROUND),
+    ),
+)
+register_memory_plugins(_memory_deps)
 async def _shutdown_telemetry_runtime() -> None:
     shutdown_telemetry()
 

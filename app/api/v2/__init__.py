@@ -9,6 +9,7 @@ from app.api.v2.auth import router as auth_router
 from app.api.v2.automations import router as automations_router
 from app.api.v2.governance import router as governance_router
 from app.api.v2.mcp_connections import router as mcp_connections_router
+from app.api.v2.memories import router as memories_router
 from app.api.v2.models import router as models_router
 from app.api.v2.platform import router as platform_router, tools_catalog_router
 from app.api.v2.projects import router as projects_router
@@ -39,3 +40,4 @@ api_router.include_router(artifacts_router)
 api_router.include_router(skills_router)
 api_router.include_router(tools_catalog_router)
 api_router.include_router(mcp_connections_router)
+api_router.include_router(memories_router)

@@ -130,6 +130,24 @@ class TelemetrySettings:
 
 
 @dataclass(frozen=True, slots=True)
+class MemorySettings:
+
+    enabled: bool = True
+    recall_budget_ratio: float = 0.05
+    default_context_window: int = 8192
+    search_depth: int = 8
+    index_generation: str = "g1"
+    query_timeout_seconds: float = 0.3
+    rerank_enabled: bool = False
+    rerank_timeout_seconds: float = 0.3
+    automation_recall_enabled: bool = False
+    job_lease_seconds: int = 120
+    job_max_attempts: int = 5
+    extract_concurrency: int = 2
+    index_concurrency: int = 2
+
+
+@dataclass(frozen=True, slots=True)
 class AppSettings:
 
     run: RunRuntimeSettings = field(default_factory=RunRuntimeSettings)
@@ -139,6 +157,7 @@ class AppSettings:
     worker: WorkerSettings = field(default_factory=WorkerSettings)
     automation: AutomationSettings = field(default_factory=AutomationSettings)
     telemetry: TelemetrySettings = field(default_factory=TelemetrySettings)
+    memory: MemorySettings = field(default_factory=MemorySettings)
 
 
 SKILL_PACKAGE_CACHE_SUBDIR = "packages"

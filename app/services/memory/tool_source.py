@@ -195,7 +195,11 @@ class MemoryToolSource:
         ]
         if plan.can_write and run.parent_run_id is None and run.automation_id is None:
             tier = context.access_tier if context.access_tier is not None else await resolve_run_access_tier(db, run)
-            write_blocked, requires_approval, policy_verified = resolve_builtin_write_policy(tier, default_requires_approval=False)
+            write_blocked, requires_approval, policy_verified = resolve_builtin_write_policy(
+                tier,
+                default_requires_approval=False,
+                default_policy_verified=True,
+            )
             specs.append(
                 ToolSpec(
                     name=SAVE_MEMORY_ENTRY.model_name,

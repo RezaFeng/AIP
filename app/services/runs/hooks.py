@@ -1,8 +1,10 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 from uuid import uuid4
 
+from pydantic_ai.messages import ModelMessage
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
@@ -84,6 +86,18 @@ class RunContextProvider(Protocol):
     ) -> list[RunContextContribution]: ...
 
 
+class WireRequestEnricher(Protocol):
+    """出站模型请求增强协议：仅在压缩完成后的出站消息副本上叠加只读参考内容，不污染状态消息。"""
+
+    async def __call__(
+        self,
+        run: AgentRun,
+        messages: Sequence[ModelMessage],
+        *,
+        context_window: int | None,
+    ) -> list[ModelMessage]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class RunAccessDecision:
     can_read: bool = False
@@ -132,6 +146,7 @@ _INTERRUPT_RESOLVED_LISTENERS: dict[str, InterruptResolvedListener] = {}
 _RUN_COMPLETION_GUARDS: dict[str, RunCompletionGuard] = {}
 _RUN_COMPLETION_HOOKS: dict[str, RunCompletionHook] = {}
 _RUN_CONTEXT_PROVIDERS: dict[str, RunContextProvider] = {}
+_WIRE_REQUEST_ENRICHERS: dict[str, WireRequestEnricher] = {}
 _CHECKPOINT_POINTER_STORES: dict[str, CheckpointPointerStore] = {}
 _RUN_ACCESS_POLICIES: dict[str, RunAccessPolicy] = {}
 _RUN_EXECUTION_POLICIES: dict[str, RunExecutionPolicy] = {}
@@ -275,6 +290,18 @@ def register_run_context_provider(name: str, provider: RunContextProvider) -> No
 
 def iter_run_context_providers() -> tuple[RunContextProvider, ...]:
     return tuple(_RUN_CONTEXT_PROVIDERS.values())
+
+
+def register_wire_request_enricher(name: str, enricher: WireRequestEnricher) -> None:
+    _WIRE_REQUEST_ENRICHERS[name] = enricher
+
+
+def unregister_wire_request_enricher(name: str) -> None:
+    _WIRE_REQUEST_ENRICHERS.pop(name, None)
+
+
+def iter_wire_request_enrichers() -> tuple[WireRequestEnricher, ...]:
+    return tuple(_WIRE_REQUEST_ENRICHERS.values())
 
 
 def register_checkpoint_pointer_store(name: str, store: CheckpointPointerStore) -> None:

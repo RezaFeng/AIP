@@ -16,6 +16,7 @@ from app.core.settings import (
     AutomationSettings,
     CodeSandboxSettings,
     McpSettings,
+    MemorySettings,
     RunRuntimeSettings,
     TelemetrySettings,
     WorkerSettings,
@@ -257,6 +258,20 @@ class BaseConfig(BaseSettings):
     OTEL_SERVICE_NAME: str = Field(default="y-point", min_length=1, description="OTLP 上报服务名称", examples=["y-point"])
     OTEL_EXPORTER_OTLP_TIMEOUT_SECONDS: int = Field(default=10, ge=1, le=120, description="OTLP/HTTP 导出超时秒数", examples=[10])
 
+    MEMORY_ENABLED: bool = Field(default=True, description="是否启用多租户五维长期记忆子系统", examples=[True])
+    MEMORY_RECALL_BUDGET_RATIO: float = Field(default=0.05, gt=0.0, le=1.0, description="单轮召回记忆占模型上下文窗口的动态预算比例", examples=[0.05])
+    MEMORY_DEFAULT_CONTEXT_WINDOW: int = Field(default=8192, gt=0, description="模型上下文窗口未知时用于计算记忆召回预算的保守默认窗口", examples=[8192])
+    MEMORY_SEARCH_DEPTH: int = Field(default=8, ge=1, le=100, description="记忆双路 RRF 检索候选深度", examples=[8])
+    MEMORY_INDEX_GENERATION: str = Field(default="g1", min_length=1, max_length=64, description="记忆检索派生投影当前索引代号", examples=["g1"])
+    MEMORY_QUERY_TIMEOUT_SECONDS: float = Field(default=0.3, gt=0.0, le=30.0, description="在线召回检索超时秒数", examples=[0.3])
+    MEMORY_RERANK_ENABLED: bool = Field(default=False, description="是否启用模型网关 Rerank 重排（带硬超时自动回退）", examples=[False])
+    MEMORY_RERANK_TIMEOUT_SECONDS: float = Field(default=0.3, gt=0.0, le=30.0, description="在线 Rerank 重排硬超时秒数", examples=[0.3])
+    MEMORY_AUTOMATION_RECALL_ENABLED: bool = Field(default=False, description="是否允许自动化运行按授权只读召回记忆", examples=[False])
+    MEMORY_JOB_LEASE_SECONDS: int = Field(default=120, ge=10, le=3600, description="记忆后台提炼与索引任务单次认领租约秒数", examples=[120])
+    MEMORY_JOB_MAX_ATTEMPTS: int = Field(default=5, ge=1, le=50, description="记忆后台任务最大重试次数", examples=[5])
+    MEMORY_EXTRACT_CONCURRENCY: int = Field(default=2, ge=1, le=32, description="Worker 记忆后台提炼作业池并发数", examples=[2])
+    MEMORY_INDEX_CONCURRENCY: int = Field(default=2, ge=1, le=32, description="Worker 记忆后台索引作业池并发数", examples=[2])
+
     @field_validator("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", "AGENT_DEFAULT_MAX_OUTPUT_TOKENS", mode="before")
     @classmethod
     def normalize_optional_runtime_int(cls, value):
@@ -459,6 +474,23 @@ class BaseConfig(BaseSettings):
             timeout_seconds=self.OTEL_EXPORTER_OTLP_TIMEOUT_SECONDS,
         )
 
+    def to_memory_settings(self) -> MemorySettings:
+        return MemorySettings(
+            enabled=self.MEMORY_ENABLED,
+            recall_budget_ratio=self.MEMORY_RECALL_BUDGET_RATIO,
+            default_context_window=self.MEMORY_DEFAULT_CONTEXT_WINDOW,
+            search_depth=self.MEMORY_SEARCH_DEPTH,
+            index_generation=self.MEMORY_INDEX_GENERATION,
+            query_timeout_seconds=self.MEMORY_QUERY_TIMEOUT_SECONDS,
+            rerank_enabled=self.MEMORY_RERANK_ENABLED,
+            rerank_timeout_seconds=self.MEMORY_RERANK_TIMEOUT_SECONDS,
+            automation_recall_enabled=self.MEMORY_AUTOMATION_RECALL_ENABLED,
+            job_lease_seconds=self.MEMORY_JOB_LEASE_SECONDS,
+            job_max_attempts=self.MEMORY_JOB_MAX_ATTEMPTS,
+            extract_concurrency=self.MEMORY_EXTRACT_CONCURRENCY,
+            index_concurrency=self.MEMORY_INDEX_CONCURRENCY,
+        )
+
     def to_app_settings(self) -> AppSettings:
         return AppSettings(
             run=self.to_run_runtime_settings(),
@@ -468,6 +500,7 @@ class BaseConfig(BaseSettings):
             worker=self.to_worker_settings(),
             automation=self.to_automation_settings(),
             telemetry=self.to_telemetry_settings(),
+            memory=self.to_memory_settings(),
         )
 
 

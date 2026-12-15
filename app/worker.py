@@ -5,6 +5,7 @@
 
 import argparse
 import asyncio
+from functools import partial
 import os
 from pathlib import Path
 import signal
@@ -12,6 +13,7 @@ import sys
 
 from loguru import logger
 
+from app.core.concurrency import QoSLane
 from app.core.config import BASE_DIR, BaseConfig, get_config, normalize_env, resolve_env_files
 from app.core.settings import AppSettings
 from app.core.telemetry import configure_telemetry, shutdown_telemetry
@@ -41,7 +43,7 @@ if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
     configure_worker_logging()
 
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
-from app.db.session import AsyncSessionLocal, close_db
+from app.db.session import AsyncSessionLocal, close_db, engine
 from app.services.agents.service import register_agent_governance_plugins
 from app.services.artifacts.store import prune_artifacts, register_artifact_plugins
 from app.services.automations.dispatcher import (
@@ -50,9 +52,21 @@ from app.services.automations.dispatcher import (
     register_automation_plugins,
 )
 from app.services.mcp.tool_source import register_mcp_tool_source
+from app.services.memory.extractor import build_default_memory_model_resolver
+from app.services.memory.hooks import build_memory_deps, register_memory_plugins
+from app.services.memory.service import (
+    MEMORY_EXTRACT_WAKEUP,
+    MEMORY_INDEX_WAKEUP,
+    MemoryDeps,
+    MemoryRuntimeSettings,
+    claim_memory_extract_job,
+    claim_memory_index_job,
+    execute_memory_extract_job,
+    execute_memory_index_job,
+)
 from app.services.projects.hooks import register_project_plugins
 from app.services.providers.catalog import register_provider_governance_plugins
-from app.services.providers.gateway import shutdown_provider_gateway
+from app.services.providers.gateway import RequestContext, shutdown_provider_gateway
 from app.services.runs.lifecycle import (
     PostCommitSignals,
     expire_interrupts,
@@ -79,15 +93,47 @@ from app.services.sessions.service import register_session_plugins
 from app.services.sessions.workspace_tasks import register_workspace_task_plugins
 from app.services.skills.tool_source import register_skill_tool_sources
 from app.services.spaces.hooks import register_space_plugins
+from app.services.spaces.router import SPACE_ROUTING_WAKEUP_REASON, claim_due_space_routing_job
+from app.services.spaces.timeline import execute_space_routing_job
 from app.services.tools.approval import register_tool_approval_interrupt_handler
 from app.services.tools.assembly import make_worker_tool_resolver, register_builtin_tool_sources
 from app.services.worker.maintenance import MaintenanceTask, reconcile_and_recover_expired_runs
 from app.services.worker.monitor import prune_worker_heartbeats
-from app.services.worker.runtime import WorkerRuntime, run_worker_once
+from app.services.worker.runtime import JobSpec, WorkerRuntime, run_worker_once
 
 
-def _register_worker_plugins(app_settings: AppSettings | None = None) -> None:
+def _build_worker_memory_deps(app_settings: AppSettings) -> MemoryDeps:
+    mem = app_settings.memory
+    redis_enabled = app_settings.run.redis_enabled
+    return build_memory_deps(
+        AsyncSessionLocal,
+        dialect_name=engine.dialect.name,
+        settings=MemoryRuntimeSettings(
+            enabled=mem.enabled,
+            recall_budget_ratio=mem.recall_budget_ratio,
+            default_context_window=mem.default_context_window,
+            search_depth=mem.search_depth,
+            index_generation=mem.index_generation,
+            query_timeout_seconds=mem.query_timeout_seconds,
+            rerank_timeout_seconds=mem.rerank_timeout_seconds,
+            automation_recall_enabled=mem.automation_recall_enabled,
+            job_lease_seconds=mem.job_lease_seconds,
+            job_max_attempts=mem.job_max_attempts,
+            redis_enabled=redis_enabled,
+        ),
+        model_resolver=build_default_memory_model_resolver(
+            AsyncSessionLocal,
+            redis_enabled=redis_enabled,
+            rerank_enabled=mem.rerank_enabled,
+            interactive_context=lambda tid: RequestContext(tenant_id=tid, qos_lane=QoSLane.P0_INTERACTIVE),
+            background_context=lambda tid: RequestContext(tenant_id=tid, qos_lane=QoSLane.P2_BACKGROUND),
+        ),
+    )
+
+
+def _register_worker_plugins(app_settings: AppSettings | None = None) -> MemoryDeps:
     """幂等装配独立 Worker 所需的全部业务域插件（与 app.main 保持对称）。"""
+    effective = app_settings if app_settings is not None else AppSettings()
     if app_settings is not None:
         set_max_parallel_subagents(app_settings.run.max_parallel_subagents)
         set_delegation_artifact_settings(app_settings.artifact)
@@ -106,6 +152,9 @@ def _register_worker_plugins(app_settings: AppSettings | None = None) -> None:
     register_project_plugins()
     register_agent_governance_plugins()
     register_provider_governance_plugins()
+    memory_deps = _build_worker_memory_deps(effective)
+    register_memory_plugins(memory_deps)
+    return memory_deps
 
 
 _register_worker_plugins()
@@ -235,7 +284,7 @@ async def _serve(
 ) -> None:
     config = get_config()
     app_settings = config.to_app_settings()
-    _register_worker_plugins(app_settings)
+    memory_deps = _register_worker_plugins(app_settings)
     configure_telemetry(app_settings.telemetry)
     loop = asyncio.get_running_loop()
     terminating_signal: int | None = None
@@ -251,7 +300,46 @@ async def _serve(
         sandbox_manager=sandbox_manager,
         settings=app_settings,
     )
-    job_specs = ()
+    job_spec_list: list[JobSpec] = [
+        JobSpec(
+            name="space_routing",
+            claim=lambda wid: claim_due_space_routing_job(wid, sessions=AsyncSessionLocal),
+            execute=lambda claim, wid: execute_space_routing_job(
+                claim,
+                wid,
+                sessions=AsyncSessionLocal,
+                artifact_settings=app_settings.artifact,
+                mcp_settings=app_settings.mcp,
+                run_settings=app_settings.run,
+                redis_enabled=app_settings.run.redis_enabled,
+            ),
+            concurrency=4,
+            wakeup_reasons=frozenset({SPACE_ROUTING_WAKEUP_REASON}),
+            poll_seconds=1.0,
+        ),
+    ]
+    if app_settings.memory.enabled:
+        job_spec_list.extend(
+            (
+                JobSpec(
+                    name="memory_extract",
+                    claim=partial(claim_memory_extract_job, memory_deps),
+                    execute=partial(execute_memory_extract_job, memory_deps),
+                    concurrency=app_settings.memory.extract_concurrency,
+                    wakeup_reasons=frozenset({MEMORY_EXTRACT_WAKEUP}),
+                    poll_seconds=5.0,
+                ),
+                JobSpec(
+                    name="memory_index",
+                    claim=partial(claim_memory_index_job, memory_deps),
+                    execute=partial(execute_memory_index_job, memory_deps),
+                    concurrency=app_settings.memory.index_concurrency,
+                    wakeup_reasons=frozenset({MEMORY_INDEX_WAKEUP}),
+                    poll_seconds=5.0,
+                ),
+            )
+        )
+    job_specs = tuple(job_spec_list)
 
     async def _shutdown_telemetry_hook() -> None:
         shutdown_telemetry()

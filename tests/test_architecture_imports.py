@@ -103,8 +103,8 @@ def test_purified_backend_architecture_invariants() -> None:
     assert (APP_ROOT / "core" / "concurrency.py").is_file()
     assert (APP_ROOT / "core" / "telemetry.py").is_file()
 
-    # ORM 模型表集合精确收口为 47 张（含多租户/治理/4A SSO、yp_mcp_user_credential、yp_project 等），已删除表不得回潮
-    assert len(Base.metadata.tables) == 47, f"ORM 表数量应为 47，实际 {len(Base.metadata.tables)}: {sorted(Base.metadata.tables)}"
+    # ORM 模型表集合精确收口为 52 张（含多租户/治理/4A SSO、yp_mcp_user_credential、yp_project、5 张 yp_memory_* 等），已删除表不得回潮
+    assert len(Base.metadata.tables) == 52, f"ORM 表数量应为 52，实际 {len(Base.metadata.tables)}: {sorted(Base.metadata.tables)}"
     for required_table in (
         "yp_project",
         "yp_project_file",
@@ -118,6 +118,11 @@ def test_purified_backend_architecture_invariants() -> None:
         "yp_approval_ticket",
         "yp_mcp_user_credential",
         "yp_external_identity",
+        "yp_memory_scope",
+        "yp_memory_item",
+        "yp_memory_evidence",
+        "yp_memory_job",
+        "yp_memory_projection",
     ):
         assert required_table in Base.metadata.tables, f"缺少核心业务表: {required_table}"
     for removed_table in ("yp_artifact_owner_lock", "yp_artifact_source", "yp_run_artifact_read", "yp_mcp_connection_share"):
@@ -503,6 +508,7 @@ def test_services_organized_into_domain_subpackages() -> None:
         "automations",
         "harness",
         "mcp",
+        "memory",
         "projects",
         "providers",
         "runs",
@@ -1111,6 +1117,63 @@ def test_projects_stays_pure_and_encapsulated() -> None:
     assert not model_violations, "app.models.project 仅允许在 app/services/projects/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
 
 
+def test_memory_stays_pure_and_encapsulated() -> None:
+    memory_dir = APP_ROOT / "services" / "memory"
+    subdirs = [p.name for p in memory_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/memory/ 禁止子目录: {subdirs}"
+    _assert_empty_init(memory_dir / "__init__.py")
+    files = {p.name for p in memory_dir.glob("*.py")}
+    expected = {
+        "__init__.py",
+        "protocols.py",
+        "service.py",
+        "index_pg.py",
+        "extractor.py",
+        "hooks.py",
+        "tool_source.py",
+    }
+    assert files == expected, f"app/services/memory/ 仅允许 6 个平铺领域模块: {files ^ expected}"
+    _assert_no_forbidden_imports(
+        memory_dir,
+        (
+            "app.services.worker",
+            "app.services.sessions",
+            "app.services.automations",
+            "app.services.sandbox",
+            "app.services.mcp",
+            "app.services.skills",
+            "app.services.artifacts",
+            "app.models.session",
+            "app.models.space",
+            "app.models.project",
+            "app.models.automation",
+            "app.models.artifact",
+        ),
+    )
+
+    protocols_path = memory_dir / "protocols.py"
+    protocols_forbidden = ("sqlalchemy", "app.models", "app.services")
+    protocols_hits = [
+        f"app/services/memory/protocols.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(protocols_path)
+        if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in protocols_forbidden)
+    ]
+    assert not protocols_hits, "app/services/memory/protocols.py 必须保持零数据库与零跨服务依赖:\n" + "\n".join(protocols_hits)
+
+    model_violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        parts = rel.parts
+        if len(parts) >= 3 and parts[1] == "models":
+            continue
+        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "memory":
+            continue
+        for lineno, module_name in _imported_modules(path):
+            if module_name == "app.models.memory" or module_name.startswith("app.models.memory."):
+                model_violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not model_violations, "app.models.memory 仅允许在 app/services/memory/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
+
+
 def test_base_config_and_app_settings_defaults_match() -> None:
     from_cfg = BaseConfig(_env_file=()).to_app_settings()
     from_dc = AppSettings()
@@ -1177,7 +1240,7 @@ def test_markdown_pointers_and_domain_lists_stay_valid() -> None:
 
     for doc_rel in ("CONTRIBUTING.md", "docs/architecture.md"):
         doc_text = (REPO_ROOT / doc_rel).read_text(encoding="utf-8")
-        for retired in ("knowledge", "memory", "memories", "runtime"):
+        for retired in ("knowledge", "runtime"):
             if f"`{retired}`" in doc_text:
                 violations.append(f"{doc_rel}: 引用了已退役业务域 `{retired}`")
     assert not violations, "文档指针或业务域真相源校验失败:\n" + "\n".join(violations)
