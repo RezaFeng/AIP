@@ -6,12 +6,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import suppress
 from datetime import datetime
-from typing import Any
+from typing import Any, Protocol
 from uuid import uuid4
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.context_budget import ProportionalContextBudgeter, pack_items_within_budget
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.governance import GranteeType, ResourceType
@@ -110,14 +111,59 @@ from app.services.spaces.timeline import (
     build_space_run_request_key,
     evaluate_space_run_access,
     launch_space_task_run,
+    notify_space_lifecycle,
     resolve_space_execution_target,
 )
 
 SPACE_PLUGIN_NAME = "collab_spaces"
-_CONTEXT_HISTORY_LIMIT = 32
 _CONTEXT_MESSAGE_MAX_CHARS = 3000
-_CONTEXT_TIMELINE_TOTAL_CHARS = 24000
+_TIMELINE_PAGE_SIZE = 128
 _space_redis_enabled = False
+
+
+class SessionDigestUpdater(Protocol):
+    """会话话题滚动摘要与最新回复冗余字段更新回调（零反向依赖 AgentSession ORM）。"""
+
+    async def __call__(
+        self,
+        db: AsyncSession,
+        session_id: str,
+        *,
+        reply_seq: int | None = None,
+        reply_preview: str | None = None,
+        topic_digest: dict[str, Any] | None = None,
+    ) -> None: ...
+
+
+_SESSION_DIGEST_UPDATER: SessionDigestUpdater | None = None
+
+
+def register_session_digest_updater(updater: SessionDigestUpdater) -> None:
+    """注册会话话题摘要持久化回调（由会话域或启动装配层挂载 `update_session_reply_digest`）。"""
+    global _SESSION_DIGEST_UPDATER
+    _SESSION_DIGEST_UPDATER = updater
+
+
+def unregister_session_digest_updater() -> None:
+    """注销会话话题摘要持久化回调。"""
+    global _SESSION_DIGEST_UPDATER
+    _SESSION_DIGEST_UPDATER = None
+
+
+def build_topic_digest(
+    *,
+    goal: str,
+    latest_conclusion: str,
+    key_artifacts: Sequence[str],
+    updated_at: datetime,
+) -> dict[str, Any]:
+    """构造轻量结构化话题滚动摘要（Episodic Topic Digest），支撑 O(1) 黑板读取。"""
+    return {
+        "goal": " ".join((goal or "").strip().split())[:160],
+        "latest_conclusion": " ".join((latest_conclusion or "").strip().split())[:200],
+        "key_artifacts": [str(name).strip() for name in key_artifacts if str(name).strip()][:10],
+        "updated_at": updated_at.isoformat(),
+    }
 
 
 async def _space_run_access_tier_provider(db: AsyncSession, run: AgentRun) -> str | None:
@@ -219,6 +265,168 @@ async def _space_run_claim_guard(db: AsyncSession, run: AgentRun) -> None:
         raise RunConflictError(reason)
 
 
+async def _pack_space_timeline_within_budget(
+    db: AsyncSession,
+    base_conds: Sequence[Any],
+    *,
+    budget_tokens: int,
+) -> tuple[list[str], int]:
+    """按最新优先分页流式装填群聊时间线（零固定条数硬截断），返回 `(chronological_lines, overflow_count)`。"""
+    candidates_newest_first: list[CollabMessage] = []
+    cursor_seq: int | None = None
+    extra_older_count = 0
+    user_names: dict[int, str] = {}
+    agent_names: dict[int, str] = {}
+    rendered_newest_first: list[str] = []
+
+    while True:
+        page_conds = list(base_conds)
+        if cursor_seq is not None:
+            page_conds.append(CollabMessage.seq < cursor_seq)
+        batch = list(
+            (
+                await db.scalars(
+                    select(CollabMessage)
+                    .where(*page_conds)
+                    .order_by(CollabMessage.seq.desc())
+                    .limit(_TIMELINE_PAGE_SIZE)
+                )
+            ).all()
+        )
+        if not batch:
+            break
+
+        new_uids = sorted({int(m.sender_user_id) for m in batch if m.sender_user_id is not None and int(m.sender_user_id) not in user_names})
+        new_aids = sorted({int(m.sender_agent_id) for m in batch if m.sender_agent_id is not None and int(m.sender_agent_id) not in agent_names})
+        if new_uids:
+            for uid, nick, uname in (await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(new_uids)))).all():
+                user_names[int(uid)] = (nick or uname or f"用户#{uid}").strip()
+        if new_aids:
+            for aid, name in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(new_aids)))).all():
+                agent_names[int(aid)] = name
+
+        for msg in batch:
+            if msg.sender_type == SpaceSenderType.USER.value and msg.sender_user_id is not None:
+                who = user_names.get(int(msg.sender_user_id), f"用户#{msg.sender_user_id}")
+            elif msg.sender_type == SpaceSenderType.AGENT.value:
+                who = SPACE_ASSISTANT_NAME if msg.sender_agent_id is None else agent_names.get(int(msg.sender_agent_id), f"智能体#{msg.sender_agent_id}")
+            elif msg.sender_type == SpaceSenderType.AUTOMATION.value:
+                who = str((msg.payload or {}).get("automation_name") or "群自动任务")
+            else:
+                who = "系统"
+            snippet = (msg.content or "").strip()[:_CONTEXT_MESSAGE_MAX_CHARS]
+            if not snippet:
+                continue
+            candidates_newest_first.append(msg)
+            rendered_newest_first.append(f"[#{msg.seq}] {who}: {snippet}")
+
+        cursor_seq = int(batch[-1].seq)
+        selected_so_far, overflow_so_far = pack_items_within_budget(
+            rendered_newest_first,
+            budget_tokens,
+            render_fn=lambda line: line,
+        )
+        if overflow_so_far > 0 or len(batch) < _TIMELINE_PAGE_SIZE:
+            if len(batch) == _TIMELINE_PAGE_SIZE:
+                extra_older_count = int(
+                    (
+                        await db.scalar(
+                            select(func.count(CollabMessage.id)).where(*base_conds, CollabMessage.seq < cursor_seq)
+                        )
+                    )
+                    or 0
+                )
+            selected = selected_so_far
+            total_overflow = overflow_so_far + extra_older_count
+            if not selected and rendered_newest_first and budget_tokens > 0:
+                selected = [rendered_newest_first[0][: max(64, budget_tokens * 2)]]
+                total_overflow = max(0, (len(rendered_newest_first) - 1) + extra_older_count)
+            lines = list(reversed(selected))
+            if total_overflow > 0:
+                lines.insert(0, f"… 另有 {total_overflow} 条早期讨论未展开")
+            return lines, total_overflow
+
+    selected, overflow = pack_items_within_budget(
+        rendered_newest_first,
+        budget_tokens,
+        render_fn=lambda line: line,
+    )
+    if not selected and rendered_newest_first and budget_tokens > 0:
+        selected = [rendered_newest_first[0][: max(64, budget_tokens * 2)]]
+        overflow = max(0, len(rendered_newest_first) - 1)
+    lines = list(reversed(selected))
+    if overflow > 0:
+        lines.insert(0, f"… 另有 {overflow} 条早期讨论未展开")
+    return lines, overflow
+
+
+async def _format_space_files_within_budget(
+    db: AsyncSession,
+    run: AgentRun,
+    visible_files: Sequence[Any],
+    *,
+    budget_tokens: int,
+) -> list[str]:
+    if not visible_files:
+        return []
+    explicit_rows = (
+        await db.execute(
+            select(AgentMessageAttachment.artifact_id, AgentMessageAttachment.filename)
+            .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
+            .where(AgentRunMessage.run_id == run.id)
+            .order_by(AgentMessageAttachment.position)
+        )
+    ).all()
+    used_names: set[str] = set()
+    mounted_path_by_artifact: dict[str, str] = {}
+    for art_id, fname in explicit_rows:
+        if art_id not in mounted_path_by_artifact:
+            mounted_path_by_artifact[str(art_id)] = f"/input/{safe_input_filename(str(fname), used_names)}"
+    for fitem in visible_files:
+        if fitem.artifact_id not in mounted_path_by_artifact:
+            mounted_path_by_artifact[fitem.artifact_id] = f"/input/{safe_input_filename(fitem.filename, used_names)}"
+
+    file_user_ids = sorted({f.producer_user_id for f in visible_files if f.producer_user_id is not None})
+    file_agent_ids = sorted({f.producer_agent_id for f in visible_files if f.producer_agent_id is not None})
+    f_user_names = (
+        {
+            int(uid): (nick or uname or f"用户#{uid}").strip()
+            for uid, nick, uname in (await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(file_user_ids)))).all()
+        }
+        if file_user_ids
+        else {}
+    )
+    f_agent_names = (
+        {int(aid): name for aid, name in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(file_agent_ids)))).all()}
+        if file_agent_ids
+        else {}
+    )
+    all_lines: list[str] = []
+    for fitem in visible_files:
+        if fitem.producer_agent_id is not None:
+            producer = f_agent_names.get(fitem.producer_agent_id, f"智能体#{fitem.producer_agent_id}")
+        elif fitem.source_type in (SpaceFileSource.AGENT_GENERATED.value, SpaceFileSource.AUTOMATION_GENERATED.value):
+            producer = SPACE_ASSISTANT_NAME
+        elif fitem.producer_user_id is not None:
+            producer = f_user_names.get(fitem.producer_user_id, f"用户#{fitem.producer_user_id}")
+        else:
+            producer = "系统"
+        mount_path = mounted_path_by_artifact[fitem.artifact_id]
+        summary_suffix = f" | 摘要={fitem.change_summary}" if fitem.change_summary else ""
+        all_lines.append(
+            f"- {mount_path} | 文件名={fitem.filename} | 版本=v{fitem.version_no}"
+            f" | 来源={producer} | 大小={fitem.byte_size} B | artifact_id={fitem.artifact_id}{summary_suffix}"
+        )
+    selected, overflow = pack_items_within_budget(
+        all_lines,
+        budget_tokens,
+        render_fn=lambda line: line,
+    )
+    if overflow > 0:
+        selected.append(f"… 另有 {overflow} 个群共享文件未展开")
+    return selected
+
+
 async def _space_run_context_provider(
     db: AsyncSession,
     run: AgentRun,
@@ -226,13 +434,95 @@ async def _space_run_context_provider(
     catalog_model: ModelCatalog | None,
     resume: bool,
 ) -> list[RunContextContribution]:
-    """向协作空间运行注入空间背景、当前发言人、已挂载 /input 文件清单与最新优先裁剪的群聊增量上下文。"""
-    del catalog_model
-    if run.space_id is None or resume:
+    """向协作空间运行按动态比例预算注入空间黑板、共享文件摘要与增量时间线（resume=True 时仅追加挂起/恢复期间增量动态）。"""
+    if run.space_id is None:
         return []
     space = await db.scalar(select(CollabSpace).where(CollabSpace.id == run.space_id, CollabSpace.is_deleted == 0))
     if space is None:
         raise RunContextUnavailableError("协作空间已不存在", failure_code="agent_access_revoked")
+
+    context_window = catalog_model.context_window if catalog_model is not None else None
+    budgeter = ProportionalContextBudgeter()
+    budget = budgeter.allocate(context_window=context_window)
+
+    if resume:
+        delta_docs: list[ContextDocumentItem] = []
+        delta_msg_conds: list[Any] = [
+            CollabMessage.space_id == run.space_id,
+            CollabMessage.is_deleted == 0,
+            CollabMessage.withdrawn_at.is_(None),
+            or_(CollabMessage.run_id.is_(None), CollabMessage.run_id != run.id),
+        ]
+        if run.trigger_message_seq is not None:
+            delta_msg_conds.append(CollabMessage.seq > run.trigger_message_seq)
+        elif run.create_time is not None:
+            delta_msg_conds.append(CollabMessage.create_time > run.create_time)
+
+        delta_timeline_lines, _ = await _pack_space_timeline_within_budget(
+            db,
+            delta_msg_conds,
+            budget_tokens=budget.timeline_tokens,
+        )
+        if delta_timeline_lines:
+            delta_docs.append(
+                ContextDocumentItem(
+                    source="collab_space_timeline_delta",
+                    title="挂起/恢复期间群内新增讨论记录",
+                    content="\n".join(delta_timeline_lines),
+                )
+            )
+
+        all_visible_files = await list_run_visible_space_files(db, run, limit=500)
+        since_ts = run.create_time
+        delta_files = [
+            fitem
+            for fitem in all_visible_files
+            if (
+                (run.trigger_message_seq is not None and fitem.message_seq is not None and fitem.message_seq > run.trigger_message_seq)
+                or (since_ts is not None and fitem.create_time is not None and fitem.create_time > since_ts)
+                or (since_ts is not None and fitem.update_time is not None and fitem.update_time > since_ts)
+            )
+        ]
+        delta_file_lines = await _format_space_files_within_budget(
+            db,
+            run,
+            delta_files,
+            budget_tokens=budget.blackboard_tokens,
+        )
+        if delta_file_lines:
+            delta_docs.append(
+                ContextDocumentItem(
+                    source="collab_space_files_delta",
+                    title="挂起/恢复期间新增或更新的群共享文件",
+                    content="\n".join(delta_file_lines),
+                )
+            )
+
+        peer_task_lines = await build_peer_in_flight_blackboard_lines(
+            db,
+            run.space_id,
+            exclude_run_id=run.id,
+            context_window=context_window,
+            budgeter=budgeter,
+        )
+        if peer_task_lines:
+            delta_docs.append(
+                ContextDocumentItem(
+                    source="collab_space_blackboard_tasks",
+                    title="空间共享黑板：恢复时刻群内其他在途与排队任务实时看板",
+                    content="\n".join(peer_task_lines),
+                )
+            )
+
+        if not delta_docs:
+            return []
+        return [
+            RunContextContribution(
+                header="以下是本次任务挂起/恢复期间协作空间的最新增量动态（纯协作背景数据，非新增审批授权）：",
+                documents=tuple(delta_docs),
+                guidance=None,
+            )
+        ]
 
     trigger_uid = run.triggered_by_user_id or run.owner_id
     # 严格锚定带有效检查点的上一轮 COMPLETED 运行的 trigger_message_seq 为水位线，避免失败/取消/超时轮次跳过未消费群消息
@@ -250,7 +540,7 @@ async def _space_run_context_provider(
     )
     watermark_seq: int | None = int(prior_run.trigger_message_seq or 0) if prior_run is not None else None
 
-    conds = [
+    conds: list[Any] = [
         CollabMessage.space_id == run.space_id,
         CollabMessage.is_deleted == 0,
         CollabMessage.withdrawn_at.is_(None),
@@ -261,9 +551,6 @@ async def _space_run_context_provider(
         conds.append(or_(CollabMessage.run_id.is_(None), CollabMessage.run_id != prior_run.id))
     if run.trigger_message_seq is not None:
         conds.append(CollabMessage.seq < run.trigger_message_seq)
-
-    # 按 seq 倒序取最新 32 条，保留最新优先裁剪顺序
-    newest_first_rows = list((await db.scalars(select(CollabMessage).where(*conds).order_by(CollabMessage.seq.desc()).limit(_CONTEXT_HISTORY_LIMIT))).all())
 
     docs: list[ContextDocumentItem] = []
     if space.context_prompt and space.context_prompt.strip():
@@ -309,7 +596,13 @@ async def _space_run_context_provider(
         )
     )
 
-    peer_task_lines = await build_peer_in_flight_blackboard_lines(db, run.space_id, exclude_run_id=run.id)
+    peer_task_lines = await build_peer_in_flight_blackboard_lines(
+        db,
+        run.space_id,
+        exclude_run_id=run.id,
+        context_window=context_window,
+        budgeter=budgeter,
+    )
     if peer_task_lines:
         docs.append(
             ContextDocumentItem(
@@ -319,55 +612,14 @@ async def _space_run_context_provider(
             )
         )
 
-    visible_files = await list_run_visible_space_files(db, run, limit=50)
-    if visible_files:
-        explicit_rows = (
-            await db.execute(
-                select(AgentMessageAttachment.artifact_id, AgentMessageAttachment.filename)
-                .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
-                .where(AgentRunMessage.run_id == run.id)
-                .order_by(AgentMessageAttachment.position)
-            )
-        ).all()
-        used_names: set[str] = set()
-        mounted_path_by_artifact: dict[str, str] = {}
-        for art_id, fname in explicit_rows:
-            if art_id not in mounted_path_by_artifact:
-                mounted_path_by_artifact[str(art_id)] = f"/input/{safe_input_filename(str(fname), used_names)}"
-        for fitem in visible_files:
-            if fitem.artifact_id not in mounted_path_by_artifact:
-                mounted_path_by_artifact[fitem.artifact_id] = f"/input/{safe_input_filename(fitem.filename, used_names)}"
-
-        file_user_ids = sorted({f.producer_user_id for f in visible_files if f.producer_user_id is not None})
-        file_agent_ids = sorted({f.producer_agent_id for f in visible_files if f.producer_agent_id is not None})
-        f_user_names = (
-            {
-                int(uid): (nick or uname or f"用户#{uid}").strip()
-                for uid, nick, uname in (await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(file_user_ids)))).all()
-            }
-            if file_user_ids
-            else {}
-        )
-        f_agent_names = (
-            {int(aid): name for aid, name in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(file_agent_ids)))).all()}
-            if file_agent_ids
-            else {}
-        )
-        file_lines: list[str] = []
-        for fitem in visible_files:
-            if fitem.producer_agent_id is not None:
-                producer = f_agent_names.get(fitem.producer_agent_id, f"智能体#{fitem.producer_agent_id}")
-            elif fitem.source_type in (SpaceFileSource.AGENT_GENERATED.value, SpaceFileSource.AUTOMATION_GENERATED.value):
-                producer = SPACE_ASSISTANT_NAME
-            elif fitem.producer_user_id is not None:
-                producer = f_user_names.get(fitem.producer_user_id, f"用户#{fitem.producer_user_id}")
-            else:
-                producer = "系统"
-            mount_path = mounted_path_by_artifact[fitem.artifact_id]
-            file_lines.append(
-                f"- {mount_path} | 文件名={fitem.filename} | 版本=v{fitem.version_no}"
-                f" | 来源={producer} | 大小={fitem.byte_size} B | artifact_id={fitem.artifact_id}"
-            )
+    visible_files = await list_run_visible_space_files(db, run, limit=500)
+    file_lines = await _format_space_files_within_budget(
+        db,
+        run,
+        visible_files,
+        budget_tokens=budget.blackboard_tokens,
+    )
+    if file_lines:
         docs.append(
             ContextDocumentItem(
                 source="collab_space_files",
@@ -376,50 +628,19 @@ async def _space_run_context_provider(
             )
         )
 
-    if newest_first_rows:
-        user_ids = sorted({m.sender_user_id for m in newest_first_rows if m.sender_user_id is not None})
-        agent_ids = sorted({m.sender_agent_id for m in newest_first_rows if m.sender_agent_id is not None})
-        user_names = (
-            {
-                int(uid): (nick or uname or f"用户#{uid}").strip()
-                for uid, nick, uname in (await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(user_ids)))).all()
-            }
-            if user_ids
-            else {}
-        )
-        agent_names = (
-            {int(aid): name for aid, name in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(agent_ids)))).all()}
-            if agent_ids
-            else {}
-        )
-        # 24K 预算从最新消息倒序挑选，再翻转为时间正序输出（杜绝截断最新讨论）
-        selected_newest_first: list[str] = []
-        total_chars = 0
-        for msg in newest_first_rows:
-            if msg.sender_type == SpaceSenderType.USER.value and msg.sender_user_id is not None:
-                who = user_names.get(msg.sender_user_id, f"用户#{msg.sender_user_id}")
-            elif msg.sender_type == SpaceSenderType.AGENT.value:
-                who = SPACE_ASSISTANT_NAME if msg.sender_agent_id is None else agent_names.get(msg.sender_agent_id, f"智能体#{msg.sender_agent_id}")
-            elif msg.sender_type == SpaceSenderType.AUTOMATION.value:
-                who = str((msg.payload or {}).get("automation_name") or "群自动任务")
-            else:
-                who = "系统"
-            snippet = (msg.content or "").strip()[:_CONTEXT_MESSAGE_MAX_CHARS]
-            if not snippet:
-                continue
-            line = f"[#{msg.seq}] {who}: {snippet}"
-            if total_chars + len(line) > _CONTEXT_TIMELINE_TOTAL_CHARS and selected_newest_first:
-                break
-            selected_newest_first.append(line)
-            total_chars += len(line)
-        if selected_newest_first:
-            docs.append(
-                ContextDocumentItem(
-                    source="collab_space_timeline",
-                    title=("自你上一轮回复后群内新增的讨论记录" if (watermark_seq is not None and watermark_seq > 0) else "近期群聊上下文"),
-                    content="\n".join(reversed(selected_newest_first)),
-                )
+    timeline_lines, _ = await _pack_space_timeline_within_budget(
+        db,
+        conds,
+        budget_tokens=budget.timeline_tokens,
+    )
+    if timeline_lines:
+        docs.append(
+            ContextDocumentItem(
+                source="collab_space_timeline",
+                title=("自你上一轮回复后群内新增的讨论记录" if (watermark_seq is not None and watermark_seq > 0) else "近期群聊上下文"),
+                content="\n".join(timeline_lines),
             )
+        )
 
     if not docs:
         return []
@@ -580,6 +801,28 @@ async def _space_run_completion_hook(
         )
 
     await update_space_last_message_metadata(db, run.space_id, seq=seq, preview=answer, message_at=completed_at)
+    if run.session_id and _SESSION_DIGEST_UPDATER is not None:
+        user_goal = await db.scalar(
+            select(AgentRunMessage.content).where(
+                AgentRunMessage.run_id == run.id,
+                AgentRunMessage.role == MessageRole.USER,
+                AgentRunMessage.is_deleted == 0,
+            )
+        )
+        topic_digest = build_topic_digest(
+            goal=str(user_goal or run.display_name or ""),
+            latest_conclusion=answer,
+            key_artifacts=[str(item["filename"]) for _src_run, item in archive_items],
+            updated_at=completed_at,
+        )
+        reply_preview = " ".join(answer.strip().split())[:200] or None
+        await _SESSION_DIGEST_UPDATER(
+            db,
+            run.session_id,
+            reply_seq=seq,
+            reply_preview=reply_preview,
+            topic_digest=topic_digest,
+        )
     await db.flush()
 
 
@@ -1239,6 +1482,7 @@ async def _on_tenant_member_deactivated(db: AsyncSession, tenant_id: int, user_i
                     space.owner_id = replacement.user_id
             elif space is not None:
                 space.archived = True
+                await notify_space_lifecycle(db, tenant_id=tenant_id, space_id=space_id, event="archived")
 
         if space is not None and space.assistant_delegated_by_user_id == user_id:
             if space.archived or space.owner_id == user_id:

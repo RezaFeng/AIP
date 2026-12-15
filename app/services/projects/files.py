@@ -13,11 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.artifact import ArtifactOrigin, WorkspaceFileSource
+from app.core.enums.common import MessageRole
 from app.core.settings import ArtifactStorageSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.project import Project, ProjectFile
+from app.models.run import AgentRunMessage
 from app.schemas.project import ProjectFileOut
 from app.services.artifacts.access import load_owned_ready_artifacts_map, safe_input_filename
 from app.services.artifacts.codecs import ArtifactNotFoundError
@@ -95,6 +97,52 @@ async def _next_position(db: AsyncSession, project_id: str) -> int:
         )
     )
     return int(current) + 1 if current is not None else 0
+
+
+def _extract_first_sentence(text_val: str, *, max_chars: int = 200) -> str:
+    """提取关联运行答复的首句简洁语义摘要（剥离 Markdown 标题符号并收敛至 max_chars 内）。"""
+    for raw_line in (text_val or "").splitlines():
+        cleaned = raw_line.strip().lstrip("#>-*• \t").strip()
+        if not cleaned:
+            continue
+        compact = " ".join(cleaned.split())
+        for sep in ("。", "！", "？", "!", "?"):
+            idx = compact.find(sep)
+            if 0 < idx <= max_chars - 1:
+                return compact[: idx + 1].strip()
+        return compact[:max_chars].strip()
+    return ""
+
+
+async def _resolve_project_change_summary(
+    db: AsyncSession,
+    *,
+    explicit_summary: str | None,
+    filename: str,
+    version_no: int,
+    source_type: WorkspaceFileSource,
+    run_id: str | None,
+) -> str:
+    """若调用方未显式提供 change_summary，则按关联运行答复首句或文件名/版本自动生成简洁摘要（<=200 字）。"""
+    if explicit_summary and explicit_summary.strip():
+        return " ".join(explicit_summary.strip().split())[:200]
+    if run_id:
+        reply_text = await db.scalar(
+            select(AgentRunMessage.content).where(
+                AgentRunMessage.run_id == run_id,
+                AgentRunMessage.role == MessageRole.ASSISTANT.value,
+                AgentRunMessage.is_deleted == 0,
+            )
+        )
+        if isinstance(reply_text, str) and reply_text.strip():
+            first = _extract_first_sentence(reply_text, max_chars=200)
+            if first:
+                return first
+    if source_type == WorkspaceFileSource.USER_UPLOAD:
+        return f"用户上传项目文件 {filename}（v{version_no}）"[:200]
+    if source_type == WorkspaceFileSource.AUTOMATION_GENERATED:
+        return f"自动化任务产出 {filename}（v{version_no}）"[:200]
+    return f"智能体产出交付物 {filename}（v{version_no}）"[:200]
 
 
 async def _resolve_producer_names(
@@ -208,7 +256,16 @@ async def archive_artifact_to_project(
             if note is not None:
                 existing.note = note
             if change_summary is not None:
-                existing.change_summary = change_summary[:255] or None
+                existing.change_summary = " ".join(change_summary.strip().split())[:200] or None
+            elif not existing.change_summary:
+                existing.change_summary = await _resolve_project_change_summary(
+                    db,
+                    explicit_summary=None,
+                    filename=existing.filename,
+                    version_no=int(existing.version_no),
+                    source_type=source_type,
+                    run_id=run_id or existing.run_id,
+                )
             await db.flush()
             return existing
 
@@ -225,12 +282,22 @@ async def archive_artifact_to_project(
             .values(is_latest=False)
             .execution_options(synchronize_session="fetch")
         )
+        next_ver = await _next_version_no(db, project_id, existing.filename)
         existing.is_latest = True
-        existing.version_no = await _next_version_no(db, project_id, existing.filename)
+        existing.version_no = next_ver
         if note is not None:
             existing.note = note
         if change_summary is not None:
-            existing.change_summary = change_summary[:255] or None
+            existing.change_summary = " ".join(change_summary.strip().split())[:200] or None
+        elif not existing.change_summary:
+            existing.change_summary = await _resolve_project_change_summary(
+                db,
+                explicit_summary=None,
+                filename=existing.filename,
+                version_no=next_ver,
+                source_type=source_type,
+                run_id=run_id or existing.run_id,
+            )
         existing.update_time = shanghai_now(naive=True)
         await db.flush()
         return existing
@@ -249,6 +316,14 @@ async def archive_artifact_to_project(
     )
     version_no = await _next_version_no(db, project_id, filename)
     pos = position if position is not None else await _next_position(db, project_id)
+    resolved_summary = await _resolve_project_change_summary(
+        db,
+        explicit_summary=change_summary,
+        filename=filename,
+        version_no=version_no,
+        source_type=source_type,
+        run_id=run_id,
+    )
     record = ProjectFile(
         id=str(uuid4()),
         project_id=project_id,
@@ -264,7 +339,7 @@ async def archive_artifact_to_project(
         run_id=run_id,
         note=note,
         position=pos,
-        change_summary=change_summary[:255] if change_summary else None,
+        change_summary=resolved_summary,
         removed_at=None,
         is_deleted=0,
         status=1,

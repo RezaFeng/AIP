@@ -6,9 +6,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 import hashlib
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 from fastapi import Request
@@ -65,6 +65,7 @@ from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     RunConflictError,
     create_run,
+    pop_post_commit_signals,
 )
 from app.services.runs.streaming.bus import notify_worker_wakeup
 from app.services.sessions.service import (
@@ -116,6 +117,186 @@ from app.services.spaces.service import (
 )
 from app.services.spaces.streaming import build_space_event_stream, drain_space_events, queue_space_event
 from app.services.tools.registry import snapshot_run_tools
+
+
+_HUMAN_WAIT_INTERRUPT_KINDS: tuple[str, ...] = (
+    InterruptKind.TOOL_APPROVAL.value,
+    InterruptKind.USER_QUESTION.value,
+    InterruptKind.STAGNATION_ALERT.value,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SpaceMessageSourceRecord:
+    """协作空间人类消息窄投影：供外部域按 ID 核验并读取有效人类来源（严禁跨边界暴露 ORM）。"""
+
+    id: str
+    space_id: str
+    seq: int
+    sender_type: str
+    sender_user_id: int | None
+    content: str
+    created_at: datetime | None
+
+
+class SpaceMessageCreatedListener(Protocol):
+    async def __call__(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: int,
+        space_id: str,
+        message_id: str,
+        seq: int,
+        agent_id: int | None = None,
+    ) -> None: ...
+
+
+class SpaceMessageWithdrawnListener(Protocol):
+    async def __call__(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: int,
+        space_id: str,
+        message_id: str,
+    ) -> None: ...
+
+
+class SpaceLifecycleListener(Protocol):
+    async def __call__(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: int,
+        space_id: str,
+        event: Literal["archived", "deleted"],
+    ) -> None: ...
+
+
+_SPACE_MESSAGE_CREATED_LISTENERS: dict[str, SpaceMessageCreatedListener] = {}
+_SPACE_MESSAGE_WITHDRAWN_LISTENERS: dict[str, SpaceMessageWithdrawnListener] = {}
+_SPACE_LIFECYCLE_LISTENERS: dict[str, SpaceLifecycleListener] = {}
+
+
+def register_space_message_created_listener(name: str, listener: SpaceMessageCreatedListener) -> None:
+    """注册协作空间人类消息入库同事务监听器（依赖倒置，零反向导入）。"""
+    _SPACE_MESSAGE_CREATED_LISTENERS[name] = listener
+
+
+def unregister_space_message_created_listener(name: str) -> None:
+    """注销协作空间消息创建监听器。"""
+    _SPACE_MESSAGE_CREATED_LISTENERS.pop(name, None)
+
+
+async def notify_space_message_created(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    space_id: str,
+    message_id: str,
+    seq: int,
+    agent_id: int | None = None,
+) -> None:
+    for listener in tuple(_SPACE_MESSAGE_CREATED_LISTENERS.values()):
+        await listener(
+            db,
+            tenant_id=tenant_id,
+            space_id=space_id,
+            message_id=message_id,
+            seq=seq,
+            agent_id=agent_id,
+        )
+
+
+def register_space_message_withdrawn_listener(name: str, listener: SpaceMessageWithdrawnListener) -> None:
+    """注册协作空间消息撤回同事务监听器（供记忆域级联失效证据与索引）。"""
+    _SPACE_MESSAGE_WITHDRAWN_LISTENERS[name] = listener
+
+
+def unregister_space_message_withdrawn_listener(name: str) -> None:
+    """注销协作空间消息撤回监听器。"""
+    _SPACE_MESSAGE_WITHDRAWN_LISTENERS.pop(name, None)
+
+
+async def notify_space_message_withdrawn(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    space_id: str,
+    message_id: str,
+) -> None:
+    for listener in tuple(_SPACE_MESSAGE_WITHDRAWN_LISTENERS.values()):
+        await listener(
+            db,
+            tenant_id=tenant_id,
+            space_id=space_id,
+            message_id=message_id,
+        )
+
+
+def register_space_lifecycle_listener(name: str, listener: SpaceLifecycleListener) -> None:
+    """注册协作空间归档/删除生命周期监听器（供记忆域即时取消空间范围可见性）。"""
+    _SPACE_LIFECYCLE_LISTENERS[name] = listener
+
+
+def unregister_space_lifecycle_listener(name: str) -> None:
+    """注销协作空间生命周期监听器。"""
+    _SPACE_LIFECYCLE_LISTENERS.pop(name, None)
+
+
+async def notify_space_lifecycle(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    space_id: str,
+    event: Literal["archived", "deleted"],
+) -> None:
+    for listener in tuple(_SPACE_LIFECYCLE_LISTENERS.values()):
+        await listener(
+            db,
+            tenant_id=tenant_id,
+            space_id=space_id,
+            event=event,
+        )
+
+
+async def load_space_messages_by_ids(
+    db: AsyncSession,
+    message_ids: Sequence[str],
+) -> list[SpaceMessageSourceRecord]:
+    """窄查询：按消息 ID 批量加载仍有效的空间人类发言（已撤回、已删除、非人类或所属空间已归档/删除均不返回）。"""
+    unique_ids = list(dict.fromkeys(str(mid).strip() for mid in message_ids if str(mid).strip()))
+    if not unique_ids:
+        return []
+    rows = (
+        await db.scalars(
+            select(CollabMessage)
+            .join(CollabSpace, CollabSpace.id == CollabMessage.space_id)
+            .where(
+                CollabMessage.id.in_(unique_ids),
+                CollabMessage.sender_type == SpaceSenderType.USER.value,
+                CollabMessage.withdrawn_at.is_(None),
+                CollabMessage.is_deleted == 0,
+                CollabSpace.is_deleted == 0,
+                CollabSpace.archived.is_(False),
+            )
+            .order_by(CollabMessage.seq.asc())
+        )
+    ).all()
+    return [
+        SpaceMessageSourceRecord(
+            id=row.id,
+            space_id=row.space_id,
+            seq=int(row.seq),
+            sender_type=row.sender_type,
+            sender_user_id=row.sender_user_id,
+            content=row.content,
+            created_at=row.create_time,
+        )
+        for row in rows
+        if row.content and row.content.strip()
+    ]
 
 
 def build_space_run_request_key(space_id: str, idempotency_key: str, target_key: str) -> str:
@@ -1046,6 +1227,10 @@ async def dispatch_ambient_space_targets(
                             AgentRun.session_id == cand.id,
                             AgentRun.parent_run_id.is_(None),
                             AgentRun.state == RunState.INTERRUPTED,
+                            or_(
+                                AgentRun.active_interrupt_kind.is_(None),
+                                AgentRun.active_interrupt_kind.in_(_HUMAN_WAIT_INTERRUPT_KINDS),
+                            ),
                             AgentRun.is_deleted == 0,
                         )
                         .limit(1)
@@ -1410,6 +1595,10 @@ async def _execute_explicit_space_routing_job(
                                     AgentRun.session_id == cand.id,
                                     AgentRun.parent_run_id.is_(None),
                                     AgentRun.state == RunState.INTERRUPTED,
+                                    or_(
+                                        AgentRun.active_interrupt_kind.is_(None),
+                                        AgentRun.active_interrupt_kind.in_(_HUMAN_WAIT_INTERRUPT_KINDS),
+                                    ),
                                     AgentRun.is_deleted == 0,
                                 )
                                 .limit(1)
@@ -1710,6 +1899,10 @@ async def _execute_ambient_space_routing_job(
                                 AgentRun.session_id == cand.id,
                                 AgentRun.parent_run_id.is_(None),
                                 AgentRun.state == RunState.INTERRUPTED,
+                                or_(
+                                    AgentRun.active_interrupt_kind.is_(None),
+                                    AgentRun.active_interrupt_kind.in_(_HUMAN_WAIT_INTERRUPT_KINDS),
+                                ),
                                 AgentRun.is_deleted == 0,
                             )
                             .limit(1)
@@ -2252,6 +2445,15 @@ async def post_space_message(
             user_msg.routing_payload = {"actor_id": int(actor.id)}
             routing_enqueued = True
 
+    await notify_space_message_created(
+        db,
+        tenant_id=int(space.tenant_id),
+        space_id=space_id,
+        message_id=user_msg.id,
+        seq=msg_seq,
+        agent_id=None,
+    )
+    post_commit_signals = pop_post_commit_signals(db)
     queue_space_event(db, space_id, "message.created", seq=msg_seq, redis_enabled=redis_enabled)
     await db.commit()
     if spawned_runs:
@@ -2259,6 +2461,8 @@ async def post_space_message(
     if routing_enqueued:
         remember_space_routing_bind(db)
         await notify_worker_wakeup(SPACE_ROUTING_WAKEUP_REASON, redis_enabled=redis_enabled)
+    for reason in post_commit_signals.wakeups:
+        await notify_worker_wakeup(reason, redis_enabled=redis_enabled)
     await drain_space_events(db, redis_enabled=redis_enabled)
 
     return SpaceMessageCreateOut(
@@ -2330,6 +2534,13 @@ async def withdraw_space_message(
             msg.routing_state = SPACE_ROUTING_STATE_SKIPPED
             msg.routing_lease_token = None
             msg.routing_lease_expires_at = None
+        await notify_space_message_withdrawn(
+            db,
+            tenant_id=int(msg.tenant_id),
+            space_id=space_id,
+            message_id=msg.id,
+        )
+        post_commit_signals = pop_post_commit_signals(db)
         queue_space_event(
             db,
             space_id,
@@ -2339,6 +2550,8 @@ async def withdraw_space_message(
             redis_enabled=redis_enabled,
         )
         await db.commit()
+        for reason in post_commit_signals.wakeups:
+            await notify_worker_wakeup(reason, redis_enabled=redis_enabled)
         await drain_space_events(db, redis_enabled=redis_enabled)
     return (await serialize_space_messages(db, [msg]))[0]
 

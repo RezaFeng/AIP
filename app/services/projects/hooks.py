@@ -3,15 +3,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
+from typing import Any, Protocol
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.context_budget import ProportionalContextBudgeter, pack_items_within_budget
 from app.core.enums.artifact import ArtifactVisibility, WorkspaceFileSource
-from app.core.enums.run import RunExecutionMode, RunState
+from app.core.enums.common import MessageRole
+from app.core.enums.run import InterruptKind, RunExecutionMode, RunState
 from app.core.settings import ArtifactStorageSettings
+from app.models.project import ProjectFile
 from app.models.provider import ModelCatalog
-from app.models.run import AgentRun
+from app.models.run import AgentRun, AgentRunMessage
 from app.services.agents.service import register_agent_deleted_listener
 from app.services.artifacts.access import register_scoped_artifact_ids_provider
 from app.services.artifacts.store import list_ready_deliverables_by_runs
@@ -39,6 +45,127 @@ from app.services.tools.approval import register_approval_preview_provider
 from app.services.tools.registry import register_tool_source
 
 PROJECT_PLUGIN_NAME = "projects"
+_HUMAN_WAIT_INTERRUPT_KINDS: frozenset[str] = frozenset(
+    {
+        InterruptKind.TOOL_APPROVAL.value,
+        InterruptKind.USER_QUESTION.value,
+        InterruptKind.STAGNATION_ALERT.value,
+    }
+)
+_SLEEP_INTERRUPT_KINDS: frozenset[str] = frozenset(
+    {
+        InterruptKind.TIMER.value,
+        InterruptKind.EXTERNAL_EVENT.value,
+    }
+)
+
+
+class ProjectSessionDigestUpdater(Protocol):
+    """项目会话滚动摘要持久化回调协议（零反向依赖 sessions 域）。"""
+
+    async def __call__(
+        self,
+        db: AsyncSession,
+        session_id: str,
+        *,
+        reply_seq: int | None = None,
+        reply_preview: str | None = None,
+        topic_digest: dict[str, Any] | None = None,
+    ) -> None: ...
+
+
+_PROJECT_SESSION_DIGEST_UPDATER: ProjectSessionDigestUpdater | None = None
+
+
+def register_project_session_digest_updater(updater: ProjectSessionDigestUpdater) -> None:
+    """注册项目会话滚动摘要持久化回调（由会话域或启动装配层挂载 `update_session_reply_digest`）。"""
+    global _PROJECT_SESSION_DIGEST_UPDATER
+    _PROJECT_SESSION_DIGEST_UPDATER = updater
+
+
+def unregister_project_session_digest_updater() -> None:
+    """注销项目会话滚动摘要持久化回调。"""
+    global _PROJECT_SESSION_DIGEST_UPDATER
+    _PROJECT_SESSION_DIGEST_UPDATER = None
+
+
+def build_project_topic_digest(
+    *,
+    goal: str,
+    latest_conclusion: str,
+    key_artifacts: Sequence[str],
+    updated_at: datetime,
+) -> dict[str, Any]:
+    """构造项目工作区轻量结构化话题摘要（Episodic Topic Digest）。"""
+    return {
+        "goal": " ".join((goal or "").strip().split())[:160],
+        "latest_conclusion": " ".join((latest_conclusion or "").strip().split())[:200],
+        "key_artifacts": [str(name).strip() for name in key_artifacts if str(name).strip()][:10],
+        "updated_at": updated_at.isoformat(),
+    }
+
+
+def _format_project_run_state(run: AgentRun) -> str:
+    if run.state != RunState.INTERRUPTED:
+        return str(run.state)
+    kind = run.active_interrupt_kind
+    if kind in _HUMAN_WAIT_INTERRUPT_KINDS:
+        return "waiting_human(等待人工确认，不可直接续接)"
+    if kind == InterruptKind.DELEGATION.value:
+        return "coordinating_subagents(正在协同汇总子代理，可排队续接)"
+    if kind in _SLEEP_INTERRUPT_KINDS:
+        return "sleeping(休眠等待触发)"
+    return "waiting_approval(等待人工审批，不可直接续接)"
+
+
+async def _load_project_peer_active_lines(
+    db: AsyncSession,
+    *,
+    project_id: str,
+    owner_id: int,
+    exclude_run_id: str,
+    budget_tokens: int,
+) -> list[str]:
+    active_runs = list(
+        (
+            await db.scalars(
+                select(AgentRun)
+                .where(
+                    AgentRun.project_id == project_id,
+                    AgentRun.owner_id == owner_id,
+                    AgentRun.parent_run_id.is_(None),
+                    AgentRun.id != exclude_run_id,
+                    AgentRun.state.not_in(TERMINAL_STATES),
+                    AgentRun.is_deleted == 0,
+                )
+                .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
+            )
+        ).all()
+    )
+    if not active_runs:
+        return []
+    all_lines = [
+        f"- run_id={r.id} | session_id={r.session_id} | 状态={_format_project_run_state(r)}"
+        + (f" | 名称={r.display_name}" if r.display_name else "")
+        for r in active_runs
+    ]
+    selected, overflow = pack_items_within_budget(all_lines, budget_tokens, render_fn=lambda line: line)
+    if overflow > 0:
+        selected.append(f"… 另有 {overflow} 个项目在途任务未展开")
+    return selected
+
+
+def _format_project_file_entry(item: Any) -> str:
+    entry = (
+        f"- {item.sandbox_path} | 文件名={item.filename} | 版本=v{item.version_no}"
+        f" | 来源={item.producer_name} | 类型={item.media_type}"
+        f" | 大小={item.byte_size} B | artifact_id={item.artifact_id}"
+    )
+    if item.change_summary:
+        entry = f"{entry} | 摘要={item.change_summary}"
+    if item.note:
+        entry = f"{entry} | 备注={item.note}"
+    return entry
 
 
 async def _load_project_scoped_artifact_ids(db: AsyncSession, run: AgentRun) -> list[str] | None:
@@ -55,26 +182,90 @@ async def _project_run_context_provider(
     catalog_model: ModelCatalog | None,
     resume: bool,
 ) -> list[RunContextContribution]:
-    """按渐进式披露向项目工作区运行注入共享文件索引（仅在项目存在有效共享文件时输出）。"""
-    del catalog_model, resume
+    """按动态比例预算向项目工作区运行注入共享文件摘要索引（resume=True 时仅增量追加挂起期间新增文件与活跃任务变化）。"""
     if run.project_id is None:
         return []
     project = await find_owned_project(db, run.project_id, run.owner_id)
     if project is None:
         return []
+    context_window = catalog_model.context_window if catalog_model is not None else None
+    budget = ProportionalContextBudgeter().allocate(context_window=context_window)
+
+    if resume:
+        delta_docs: list[ContextDocumentItem] = []
+        since_ts = run.create_time
+        updated_file_ids: set[str] = set()
+        if since_ts is not None:
+            rows = (
+                await db.execute(
+                    select(ProjectFile.id, ProjectFile.create_time, ProjectFile.update_time).where(
+                        ProjectFile.project_id == run.project_id,
+                        ProjectFile.owner_id == run.owner_id,
+                        ProjectFile.is_latest.is_(True),
+                        ProjectFile.removed_at.is_(None),
+                        ProjectFile.is_deleted == 0,
+                    )
+                )
+            ).all()
+            updated_file_ids = {
+                str(fid)
+                for fid, ctime, utime in rows
+                if (ctime is not None and ctime > since_ts) or (utime is not None and utime > since_ts)
+            }
+        file_items = await load_active_project_file_items(db, run.project_id, run.owner_id)
+        delta_items = [item for item in file_items if item.id in updated_file_ids]
+        if delta_items:
+            all_delta_lines = [_format_project_file_entry(item) for item in delta_items]
+            selected_files, file_overflow = pack_items_within_budget(
+                all_delta_lines,
+                budget.blackboard_tokens,
+                render_fn=lambda line: line,
+            )
+            if file_overflow > 0:
+                selected_files.append(f"… 另有 {file_overflow} 个新增项目共享文件未展开")
+            delta_docs.append(
+                ContextDocumentItem(
+                    source="project_files_delta",
+                    title="挂起/恢复期间项目工作区新增或更新的共享参考文件",
+                    content="\n".join(selected_files),
+                )
+            )
+        peer_lines = await _load_project_peer_active_lines(
+            db,
+            project_id=run.project_id,
+            owner_id=run.owner_id,
+            exclude_run_id=run.id,
+            budget_tokens=budget.blackboard_tokens,
+        )
+        if peer_lines:
+            delta_docs.append(
+                ContextDocumentItem(
+                    source="project_active_tasks_delta",
+                    title="项目工作区恢复时刻其他在途与排队任务动态",
+                    content="\n".join(peer_lines),
+                )
+            )
+        if not delta_docs:
+            return []
+        return [
+            RunContextContribution(
+                header=f"项目工作区恢复增量动态（{project.name}）",
+                documents=tuple(delta_docs),
+                guidance="以上为挂起/恢复期间项目工作区的新增共享文件与在途任务变化，请结合最新状态继续执行。",
+            )
+        ]
+
     file_items = await load_active_project_file_items(db, run.project_id, run.owner_id)
     if not file_items:
         return []
-    lines: list[str] = []
-    for item in file_items:
-        entry = (
-            f"- {item.sandbox_path} | 文件名={item.filename} | 版本=v{item.version_no}"
-            f" | 来源={item.producer_name} | 类型={item.media_type}"
-            f" | 大小={item.byte_size} B | artifact_id={item.artifact_id}"
-        )
-        if item.note:
-            entry = f"{entry} | 备注={item.note}"
-        lines.append(entry)
+    all_lines = [_format_project_file_entry(item) for item in file_items]
+    lines, overflow = pack_items_within_budget(
+        all_lines,
+        budget.blackboard_tokens,
+        render_fn=lambda line: line,
+    )
+    if overflow > 0:
+        lines.append(f"… 另有 {overflow} 个项目共享文件未展开")
     return [
         RunContextContribution(
             header=f"项目工作区共享文件（{project.name}）",
@@ -98,12 +289,12 @@ async def _archive_runs_deliverables(
     fallback_agent_id: int | None,
     source_type: WorkspaceFileSource,
     ordered_runs: list[AgentRun],
-) -> None:
+) -> list[str]:
     deliverables_map = await list_ready_deliverables_by_runs(db, [item.id for item in ordered_runs])
     if not deliverables_map:
-        return
+        return []
 
-    archived_any = False
+    archived_filenames: list[str] = []
     for source_run in ordered_runs:
         for item in deliverables_map.get(source_run.id, ()):
             if item.get("visibility") != ArtifactVisibility.DELIVERABLE.value:
@@ -111,23 +302,25 @@ async def _archive_runs_deliverables(
             artifact_id = str(item.get("artifact_id") or "")
             if not artifact_id:
                 continue
+            filename = str(item["filename"])
             await archive_artifact_to_project(
                 db,
                 project_id=project_id,
                 owner_id=owner_id,
                 artifact_id=artifact_id,
-                filename=str(item["filename"]),
+                filename=filename,
                 media_type=str(item.get("media_type") or "application/octet-stream"),
                 byte_size=int(item.get("byte_size") or 0),
                 source_type=source_type,
                 producer_agent_id=source_run.agent_id if source_run.agent_id is not None else fallback_agent_id,
                 run_id=source_run.id,
             )
-            archived_any = True
+            archived_filenames.append(filename)
 
-    if archived_any:
+    if archived_filenames:
         await touch_project_activity(db, project_id, owner_id)
         await db.flush()
+    return archived_filenames
 
 
 async def _project_run_completion_hook(
@@ -137,8 +330,8 @@ async def _project_run_completion_hook(
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> None:
-    """项目工作区主运行或晚于父运行完成的子运行结束时，同事务归档 READY 交付物并刷新项目活跃时间。"""
-    del completed_at, artifact_settings
+    """项目工作区主运行或晚于父运行完成的子运行结束时，同事务归档 READY 交付物、更新会话滚动摘要并刷新项目活跃时间。"""
+    del artifact_settings
     if run.parent_run_id is not None:
         parent = await db.get(AgentRun, run.parent_run_id)
         if parent is None or parent.project_id is None or parent.state not in TERMINAL_STATES:
@@ -178,7 +371,7 @@ async def _project_run_completion_hook(
         if run.automation_id is not None
         else WorkspaceFileSource.AGENT_GENERATED
     )
-    await _archive_runs_deliverables(
+    archived_filenames = await _archive_runs_deliverables(
         db,
         project_id=run.project_id,
         owner_id=run.owner_id,
@@ -186,6 +379,38 @@ async def _project_run_completion_hook(
         source_type=source_type,
         ordered_runs=[*sync_children, run],
     )
+    if run.session_id and _PROJECT_SESSION_DIGEST_UPDATER is not None:
+        msg_rows = (
+            await db.execute(
+                select(AgentRunMessage.role, AgentRunMessage.content).where(
+                    AgentRunMessage.run_id == run.id,
+                    AgentRunMessage.is_deleted == 0,
+                )
+            )
+        ).all()
+        user_goal = ""
+        assistant_answer = ""
+        for role, content in msg_rows:
+            if role == MessageRole.USER.value and not user_goal:
+                user_goal = str(content or "")
+            elif role == MessageRole.ASSISTANT.value and not assistant_answer:
+                assistant_answer = str(content or "")
+        if assistant_answer.strip() or archived_filenames:
+            topic_digest = build_project_topic_digest(
+                goal=user_goal or run.display_name or project.name,
+                latest_conclusion=assistant_answer,
+                key_artifacts=archived_filenames,
+                updated_at=completed_at,
+            )
+            reply_preview = " ".join(assistant_answer.strip().split())[:200] or None
+            await _PROJECT_SESSION_DIGEST_UPDATER(
+                db,
+                run.session_id,
+                reply_seq=None,
+                reply_preview=reply_preview,
+                topic_digest=topic_digest,
+            )
+            await db.flush()
 
 
 def register_project_plugins() -> None:

@@ -11,12 +11,13 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.core.enums.common import MessageRole
 from app.core.enums.space import SpaceFileSource, SpaceMemberRole
 from app.core.settings import ArtifactStorageSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
-from app.models.run import AgentRun
+from app.models.run import AgentRun, AgentRunMessage
 from app.models.space import CollabFile, CollabSpace, CollabSpaceMember
 from app.schemas.space import SpaceFileOut
 from app.services.artifacts.store import upload_user_artifacts
@@ -45,6 +46,52 @@ async def _next_version_no(db: AsyncSession, space_id: str, filename: str) -> in
     return int(current or 0) + 1
 
 
+def _extract_first_sentence(text_val: str, *, max_chars: int = 200) -> str:
+    """提取关联运行答复的首句简洁语义摘要（剥离 Markdown 标题符号并收敛至 max_chars 内）。"""
+    for raw_line in (text_val or "").splitlines():
+        cleaned = raw_line.strip().lstrip("#>-*• \t").strip()
+        if not cleaned:
+            continue
+        compact = " ".join(cleaned.split())
+        for sep in ("。", "！", "？", "!", "?"):
+            idx = compact.find(sep)
+            if 0 < idx <= max_chars - 1:
+                return compact[: idx + 1].strip()
+        return compact[:max_chars].strip()
+    return ""
+
+
+async def _resolve_space_change_summary(
+    db: AsyncSession,
+    *,
+    explicit_summary: str | None,
+    filename: str,
+    version_no: int,
+    source_type: SpaceFileSource,
+    run_id: str | None,
+) -> str:
+    """若调用方未显式提供 change_summary，则按关联运行答复首句或文件名/版本自动生成简洁摘要（<=200 字）。"""
+    if explicit_summary and explicit_summary.strip():
+        return " ".join(explicit_summary.strip().split())[:200]
+    if run_id:
+        reply_text = await db.scalar(
+            select(AgentRunMessage.content).where(
+                AgentRunMessage.run_id == run_id,
+                AgentRunMessage.role == MessageRole.ASSISTANT.value,
+                AgentRunMessage.is_deleted == 0,
+            )
+        )
+        if isinstance(reply_text, str) and reply_text.strip():
+            first = _extract_first_sentence(reply_text, max_chars=200)
+            if first:
+                return first
+    if source_type == SpaceFileSource.USER_UPLOAD:
+        return f"成员上传共享文件 {filename}（v{version_no}）"[:200]
+    if source_type == SpaceFileSource.AUTOMATION_GENERATED:
+        return f"群自动任务产出 {filename}（v{version_no}）"[:200]
+    return f"智能体产出交付物 {filename}（v{version_no}）"[:200]
+
+
 async def archive_artifact_to_space(
     db: AsyncSession,
     *,
@@ -71,6 +118,16 @@ async def archive_artifact_to_space(
     )
     if existing is not None:
         if existing.removed_at is None:
+            if not existing.change_summary:
+                existing.change_summary = await _resolve_space_change_summary(
+                    db,
+                    explicit_summary=change_summary,
+                    filename=existing.filename,
+                    version_no=int(existing.version_no),
+                    source_type=source_type,
+                    run_id=run_id or existing.run_id,
+                )
+                await db.flush()
             return existing
         # 同一产物此前被移除后再次归档：恢复为最新版本
         await db.execute(
@@ -84,13 +141,22 @@ async def archive_artifact_to_space(
             .values(is_latest=False)
             .execution_options(synchronize_session=False)
         )
+        next_ver = await _next_version_no(db, space_id, filename)
+        resolved_summary = await _resolve_space_change_summary(
+            db,
+            explicit_summary=change_summary,
+            filename=filename,
+            version_no=next_ver,
+            source_type=source_type,
+            run_id=run_id,
+        )
         existing.filename = filename
-        existing.version_no = await _next_version_no(db, space_id, filename)
+        existing.version_no = next_ver
         existing.is_latest = True
         existing.removed_at = None
         existing.removed_by_user_id = None
         existing.message_seq = message_seq
-        existing.change_summary = change_summary[:255] if change_summary else None
+        existing.change_summary = resolved_summary
         await db.flush()
         return existing
 
@@ -106,6 +172,14 @@ async def archive_artifact_to_space(
         .execution_options(synchronize_session=False)
     )
     version_no = await _next_version_no(db, space_id, filename)
+    resolved_summary = await _resolve_space_change_summary(
+        db,
+        explicit_summary=change_summary,
+        filename=filename,
+        version_no=version_no,
+        source_type=source_type,
+        run_id=run_id,
+    )
     record = CollabFile(
         id=str(uuid4()),
         space_id=space_id,
@@ -120,7 +194,7 @@ async def archive_artifact_to_space(
         producer_agent_id=producer_agent_id,
         run_id=run_id,
         message_seq=message_seq,
-        change_summary=change_summary[:255] if change_summary else None,
+        change_summary=resolved_summary,
         is_deleted=0,
         status=1,
     )
