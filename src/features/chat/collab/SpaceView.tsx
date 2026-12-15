@@ -1660,6 +1660,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         <Thread
           turnAnchor="bottom"
           autoFocus={false}
+          messageGroupClassName="gap-4 pb-8"
           placeholder={
             space.archived
               ? '当前协作群已归档，请取消归档后再发送消息'

@@ -70,6 +70,7 @@ export type ThreadProps = {
   onViewportScroll?: UIEventHandler<HTMLDivElement> | undefined;
   beforeMessages?: ReactNode | undefined;
   overlay?: ReactNode | undefined;
+  messageGroupClassName?: string | undefined;
 };
 
 const EMPTY_COMPONENTS: ThreadComponents = {};
@@ -111,6 +112,7 @@ export const Thread: FC<ThreadProps> = ({
   onViewportScroll,
   beforeMessages,
   overlay,
+  messageGroupClassName,
 }) => {
   const isEmpty = useAuiState(isNewChatView);
 
@@ -126,6 +128,7 @@ export const Thread: FC<ThreadProps> = ({
         onViewportScroll={onViewportScroll}
         beforeMessages={beforeMessages}
         overlay={overlay}
+        messageGroupClassName={messageGroupClassName}
       />
     </ThreadComponentsContext.Provider>
   );
@@ -141,6 +144,7 @@ const ThreadRoot: FC<{
   onViewportScroll?: UIEventHandler<HTMLDivElement> | undefined;
   beforeMessages?: ReactNode | undefined;
   overlay?: ReactNode | undefined;
+  messageGroupClassName?: string | undefined;
 }> = ({
   isEmpty,
   autoFocus,
@@ -151,6 +155,7 @@ const ThreadRoot: FC<{
   onViewportScroll,
   beforeMessages,
   overlay,
+  messageGroupClassName,
 }) => {
   const { Welcome, ScrollToBottom, ComposerTop } = useContext(ThreadComponentsContext);
   const footerRef = useRef<HTMLDivElement>(null);
@@ -265,7 +270,7 @@ const ThreadRoot: FC<{
           <div
             ref={messagesRef}
             data-slot="aui_message-group"
-            className="flex flex-col gap-6 pb-6 empty:hidden"
+            className={cn('flex flex-col gap-6 pb-8 empty:hidden', messageGroupClassName)}
           >
             <ThreadPrimitive.Messages>{() => <ThreadMessage />}</ThreadPrimitive.Messages>
           </div>
@@ -276,7 +281,7 @@ const ThreadRoot: FC<{
               'aui-thread-viewport-footer relative flex flex-col overflow-visible bg-background',
               isEmpty
                 ? 'gap-4 pb-4 md:pb-6'
-                : 'sticky bottom-0 z-10 mt-auto pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))] before:pointer-events-none before:absolute before:inset-x-0 before:-top-7 before:h-7 before:bg-gradient-to-b before:from-transparent before:to-background md:pb-4',
+                : 'sticky bottom-0 z-10 mt-auto pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))] before:pointer-events-none before:absolute before:inset-x-0 before:-top-5 before:h-5 before:bg-gradient-to-b before:from-transparent before:to-background md:pb-4',
             )}
           >
             {ScrollToBottom && <ScrollToBottom />}

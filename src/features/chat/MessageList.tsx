@@ -2,7 +2,6 @@ import { ActionBarPrimitive, MessagePrimitive, useAuiState } from '@assistant-ui
 import {
   AlertCircle,
   ArrowRightLeft,
-  Bot,
   Clock,
   Database,
   PencilLine,
@@ -15,6 +14,7 @@ import { memo, useState } from 'react';
 import { toast } from 'sonner';
 import { runApi, terminalStates } from '@/api/chat';
 import { CopyActionButton } from '@/components/CopyActionButton';
+import { MemberAvatar } from '@/components/EntityAvatar';
 import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -131,7 +131,7 @@ export const YPointUserMessage = memo(function YPointUserMessage() {
           <FileChips files={turn.question.attachments} />
         </div>
       )}
-      <div className="max-w-[88%] rounded-2xl rounded-br-xs bg-[var(--nw-primary-subtle)] px-4 py-2 text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground md:max-w-[80%]">
+      <div className="max-w-[88%] rounded-2xl rounded-br-xs bg-[var(--nw-primary-subtle)] px-4 py-2 text-ui leading-relaxed break-words whitespace-pre-wrap text-foreground md:max-w-[80%]">
         <div className={cn(isLongDelegation && !expanded && 'line-clamp-3')}>
           <MessagePrimitive.Parts />
         </div>
@@ -353,10 +353,14 @@ const AnswerHeader = memo(function AnswerHeader({ reply, turn }: { reply?: Reply
 
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <span className="inline-flex size-7 items-center justify-center rounded-lg bg-[var(--nw-primary-subtle)] text-primary">
-        <Bot className="size-4" aria-hidden="true" />
-      </span>
-      <span className="text-sm font-semibold text-foreground">{responderName}</span>
+      <MemberAvatar
+        name={responderName}
+        kind="agent"
+        size="sm"
+        showAgentCornerBadge={false}
+        className="size-7 rounded-lg"
+      />
+      <span className="text-ui font-semibold text-foreground">{responderName}</span>
       {isHandoff &&
         (reply?.handoffReason ? (
           <Tooltip>

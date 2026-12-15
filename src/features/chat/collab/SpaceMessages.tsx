@@ -3,10 +3,10 @@ import {
   AlertCircle,
   ArrowRightLeft,
   ArrowUpRight,
-  Bot,
   CheckCircle2,
   ChevronRight,
   CircleAlert,
+  Copy,
   LoaderCircle,
   MessageSquare,
   Reply,
@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { createContext, memo, useContext, useMemo } from 'react';
+import { toast } from 'sonner';
 import { terminalStates, type FileRef } from '@/api/chat';
 import type {
   SpaceAutomation,
@@ -28,13 +29,20 @@ import type {
   SpaceRunSummary,
   SpaceSession,
 } from '@/api/spaces';
-import { CopyActionButton } from '@/components/CopyActionButton';
+import { MemberAvatar } from '@/components/EntityAvatar';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
-import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from '@/components/ui/context-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
+import { copyText } from '@/utils/clipboard';
 import { formatTime } from '@/utils/format';
 import { FileChips } from '../FileChip';
 import { failureDisplay } from '../labels';
@@ -279,7 +287,16 @@ function resolveFileRefs(
   return refs;
 }
 
-/** 当前用户发出的群聊气泡（右对齐主蓝底白字，自适应内容宽度；支持本地乐观发送与失败重试）。 */
+async function copyMessageText(text: string) {
+  const ok = await copyText(text);
+  if (ok) {
+    toast.success('已复制');
+  } else {
+    toast.error('复制失败');
+  }
+}
+
+/** 当前用户发出的群聊气泡（右对齐主蓝底白字，自适应内容宽度；右键弹出微信式操作菜单，失败态保留内联重试/移除）。 */
 export const SpaceUserMessage = memo(function SpaceUserMessage() {
   const msg = useAuiState((s) => s.message.metadata.custom?.spaceMsg as SpaceMessage | undefined);
   const optimistic = useAuiState(
@@ -313,13 +330,15 @@ export const SpaceUserMessage = memo(function SpaceUserMessage() {
     (m) => m.name.trim() && !msg.content.includes(`@${m.name}`),
   );
 
+  const hasOwnContextMenu = Boolean(msg.content) || !isOptimistic;
+
   return (
     <MessagePrimitive.Root
       data-space-seq={isOptimistic ? undefined : msg.seq}
       data-space-optimistic={optimistic?.status}
       data-highlighted={isHighlighted ? 'true' : undefined}
       className={cn(
-        'group flex scroll-mt-6 flex-col items-end gap-1.5 transition-colors',
+        'group flex scroll-mt-6 flex-col items-end gap-1 transition-colors',
         isHighlighted &&
           '-m-2 rounded-xl bg-[var(--nw-primary-subtle)]/55 p-2 ring-2 ring-primary/50',
       )}
@@ -355,49 +374,87 @@ export const SpaceUserMessage = memo(function SpaceUserMessage() {
         ) : isFailed ? (
           <span className="text-xs text-destructive">我 · 发送失败</span>
         ) : (
-          <span className="text-xs text-[var(--nw-text-tertiary)]">
+          <span className="text-xs text-[var(--nw-text-tertiary)] tabular-nums">
             我 · {formatTime(msg.created_at)}
           </span>
         )}
       </div>
 
-      {attachments.length > 0 && (
-        <div className="flex max-w-[85%] justify-end">
-          <FileChips files={attachments} />
-        </div>
-      )}
-
-      {msg.content && (
-        <div className="flex max-w-[85%] items-center justify-end gap-2">
-          {isFailed && (
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <span
-                    aria-label={optimistic.errorMessage || '消息发送失败'}
-                    className="inline-flex shrink-0 items-center text-destructive"
-                  />
-                }
-              >
-                <AlertCircle className="size-4" />
-              </TooltipTrigger>
-              <TooltipContent>{optimistic.errorMessage || '消息发送失败'}</TooltipContent>
-            </Tooltip>
+      <ContextMenu disabled={!hasOwnContextMenu}>
+        <ContextMenuTrigger
+          render={<div className="flex max-w-[85%] flex-col items-end gap-1.5" />}
+        >
+          {attachments.length > 0 && (
+            <div className="flex max-w-full justify-end">
+              <FileChips files={attachments} />
+            </div>
           )}
-          <div
-            data-space-bubble="self"
-            className={cn(
-              'w-fit max-w-full rounded-2xl rounded-br-xs bg-primary px-4 py-2.5 text-sm leading-relaxed break-words whitespace-pre-wrap text-primary-foreground shadow-xs',
-              isSending && 'opacity-85',
-            )}
-          >
-            {msg.content}
-          </div>
-        </div>
-      )}
 
-      {isFailed && optimistic ? (
-        <div className="flex min-h-6 items-center gap-1">
+          {msg.content && (
+            <div className="flex max-w-full items-center justify-end gap-2">
+              {isFailed && (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <span
+                        aria-label={optimistic.errorMessage || '消息发送失败'}
+                        className="inline-flex shrink-0 items-center text-destructive"
+                      />
+                    }
+                  >
+                    <AlertCircle className="size-4" />
+                  </TooltipTrigger>
+                  <TooltipContent>{optimistic.errorMessage || '消息发送失败'}</TooltipContent>
+                </Tooltip>
+              )}
+              <div
+                data-space-bubble="self"
+                className={cn(
+                  'w-fit max-w-full rounded-2xl rounded-br-xs bg-primary px-4 py-2.5 text-ui leading-relaxed break-words whitespace-pre-wrap text-primary-foreground shadow-xs',
+                  isSending && 'opacity-85',
+                )}
+              >
+                {msg.content}
+              </div>
+            </div>
+          )}
+        </ContextMenuTrigger>
+
+        {hasOwnContextMenu && (
+          <ContextMenuContent>
+            {msg.content && (
+              <ContextMenuItem onClick={() => void copyMessageText(msg.content)}>
+                <Copy className="size-3.5" />
+                复制
+              </ContextMenuItem>
+            )}
+            {!isOptimistic && canContinue && sessionId && (
+              <ContextMenuItem
+                data-continue-topic={sessionId}
+                onClick={() => actions.onContinueTopic(sessionId, msg)}
+              >
+                <MessageSquare className="size-3.5" />
+                续接话题
+              </ContextMenuItem>
+            )}
+            {!isOptimistic && (
+              <>
+                {(msg.content || (canContinue && sessionId)) && <ContextMenuSeparator />}
+                <ContextMenuItem
+                  variant="destructive"
+                  onClick={() => void actions.onWithdrawMessage(msg.id)}
+                >
+                  <Undo2 className="size-3.5" />
+                  撤回消息
+                </ContextMenuItem>
+              </>
+            )}
+          </ContextMenuContent>
+        )}
+      </ContextMenu>
+
+      {isFailed && optimistic && (
+        <div className="flex items-center gap-1 pt-0.5">
           <Button
             type="button"
             variant="ghost"
@@ -417,35 +474,6 @@ export const SpaceUserMessage = memo(function SpaceUserMessage() {
           >
             <X className="size-3" />
             移除
-          </Button>
-        </div>
-      ) : isSending ? (
-        <div className="flex min-h-6 items-center gap-1.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
-          <CopyActionButton text={msg.content} />
-        </div>
-      ) : (
-        <div className="flex min-h-6 items-center gap-1.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
-          {canContinue && sessionId && (
-            <button
-              type="button"
-              data-continue-topic={sessionId}
-              onClick={() => actions.onContinueTopic(sessionId, msg)}
-              className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-[var(--nw-type-accent)] hover:underline"
-            >
-              <MessageSquare className="size-3" />
-              续接话题
-            </button>
-          )}
-          <CopyActionButton text={msg.content} />
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            aria-label="撤回消息"
-            onClick={() => void actions.onWithdrawMessage(msg.id)}
-            className="text-muted-foreground hover:text-foreground"
-          >
-            <Undo2 className="size-3.5" />
           </Button>
         </div>
       )}
@@ -554,74 +582,78 @@ export const SpaceTimelineItem = memo(function SpaceTimelineItem() {
     const { replied, sessionId, canContinue } = resolveTopicMeta(msg, actions);
     const hasReplySeq = msg.reply_to_seq !== null && msg.reply_to_seq !== undefined;
     const isHighlighted = actions.highlightedSeq === msg.seq;
+    const hasPeerContextMenu = Boolean(msg.content) || Boolean(canContinue && sessionId);
     return (
       <MessagePrimitive.Root
         data-space-seq={msg.seq}
         data-highlighted={isHighlighted ? 'true' : undefined}
         className={cn(
-          'group flex scroll-mt-6 flex-col items-start gap-1.5 transition-colors',
+          'group flex scroll-mt-6 items-start gap-2.5 transition-colors',
           isHighlighted &&
             '-m-2 rounded-xl bg-[var(--nw-primary-subtle)]/55 p-2 ring-2 ring-primary/50',
         )}
       >
-        <div className="flex flex-wrap items-center gap-2">
-          <Avatar size="sm">
-            <AvatarFallback className="bg-[var(--nw-avatar-bg)] text-[11px] font-semibold text-[var(--nw-type-accent)]">
-              {msg.sender_name.slice(0, 1)}
-            </AvatarFallback>
-          </Avatar>
-          <span className="text-sm font-semibold text-foreground">{msg.sender_name}</span>
-          {member?.role && (
-            <Badge variant="outline" className="bg-muted font-normal text-muted-foreground">
-              {ROLE_LABELS[member.role]}
-            </Badge>
-          )}
-          {hasReplySeq && (
-            <button
-              type="button"
-              onClick={() => actions.onLocateMessage(msg.reply_to_seq!)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
-            >
-              <Reply className="size-3" />
-              {replied ? `回复 ${replied.sender_name}` : `引用消息 #${msg.reply_to_seq}`}
-            </button>
-          )}
-          <time className="text-xs text-[var(--nw-text-tertiary)]">
-            {formatTime(msg.created_at)}
-          </time>
-        </div>
-
-        {files.length > 0 && (
-          <div className="max-w-[85%]">
-            <FileChips files={files} />
-          </div>
-        )}
-
-        {msg.content && (
-          <div
-            data-space-bubble="peer"
-            className="w-fit max-w-[85%] rounded-2xl rounded-tl-xs border border-[var(--nw-bubble-peer-border)] bg-[var(--nw-bubble-peer-bg)] px-3.5 py-2.5 text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground"
-          >
-            {msg.content}
-          </div>
-        )}
-
-        {(msg.content || (canContinue && sessionId)) && (
-          <div className="flex min-h-6 items-center gap-2 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
-            {msg.content && <CopyActionButton text={msg.content} />}
-            {canContinue && sessionId && (
+        <MemberAvatar name={msg.sender_name} kind="human" size="sm" className="mt-0.5" />
+        <div className="flex min-w-0 flex-1 flex-col items-start gap-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-ui font-semibold text-foreground">{msg.sender_name}</span>
+            {member?.role && (
+              <Badge variant="outline" className="bg-muted font-normal text-muted-foreground">
+                {ROLE_LABELS[member.role]}
+              </Badge>
+            )}
+            {hasReplySeq && (
               <button
                 type="button"
-                data-continue-topic={sessionId}
-                onClick={() => actions.onContinueTopic(sessionId, msg)}
-                className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-[var(--nw-type-accent)] hover:underline"
+                onClick={() => actions.onLocateMessage(msg.reply_to_seq!)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
               >
-                <MessageSquare className="size-3" />
-                续接话题
+                <Reply className="size-3" />
+                {replied ? `回复 ${replied.sender_name}` : `引用消息 #${msg.reply_to_seq}`}
               </button>
             )}
+            <time className="text-xs text-[var(--nw-text-tertiary)] tabular-nums">
+              {formatTime(msg.created_at)}
+            </time>
           </div>
-        )}
+
+          <ContextMenu disabled={!hasPeerContextMenu}>
+            <ContextMenuTrigger
+              render={<div className="flex max-w-[85%] flex-col items-start gap-1.5" />}
+            >
+              {files.length > 0 && <FileChips files={files} />}
+
+              {msg.content && (
+                <div
+                  data-space-bubble="peer"
+                  className="w-fit max-w-full rounded-2xl rounded-tl-xs border border-[var(--nw-bubble-peer-border)] bg-[var(--nw-bubble-peer-bg)] px-3.5 py-2.5 text-ui leading-relaxed break-words whitespace-pre-wrap text-foreground"
+                >
+                  {msg.content}
+                </div>
+              )}
+            </ContextMenuTrigger>
+
+            {hasPeerContextMenu && (
+              <ContextMenuContent>
+                {msg.content && (
+                  <ContextMenuItem onClick={() => void copyMessageText(msg.content)}>
+                    <Copy className="size-3.5" />
+                    复制
+                  </ContextMenuItem>
+                )}
+                {canContinue && sessionId && (
+                  <ContextMenuItem
+                    data-continue-topic={sessionId}
+                    onClick={() => actions.onContinueTopic(sessionId, msg)}
+                  >
+                    <MessageSquare className="size-3.5" />
+                    续接话题
+                  </ContextMenuItem>
+                )}
+              </ContextMenuContent>
+            )}
+          </ContextMenu>
+        </div>
       </MessagePrimitive.Root>
     );
   }
@@ -756,166 +788,166 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
   return (
     <MessagePrimitive.Root
       data-space-live-run={run.run_id}
-      className="group flex scroll-mt-6 flex-col gap-2.5"
+      className="group flex scroll-mt-6 items-start gap-2.5"
     >
-      <div className="flex flex-wrap items-center gap-2">
-        <span
-          className={cn(
-            'inline-flex size-6 items-center justify-center rounded-md',
-            needsApproval
-              ? 'bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]'
-              : isQueued
-                ? 'bg-muted text-muted-foreground'
-                : 'bg-[var(--nw-primary-subtle)] text-primary',
+      <MemberAvatar
+        name={run.agent_name}
+        kind={run.is_space_assistant ? 'assistant' : 'agent'}
+        size="sm"
+        showAgentCornerBadge
+        warningDot={needsApproval}
+        className="mt-0.5"
+      />
+      <div className="flex min-w-0 flex-1 flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-ui font-semibold text-foreground">{run.agent_name}</span>
+          {handoff && <HandoffBadge fromName={handoff.fromName} reason={handoff.reason} />}
+          {isAutoSensed && (
+            <Badge
+              variant="outline"
+              data-auto-sensed="true"
+              className="h-5 gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[11px] font-medium text-[var(--nw-type-accent)]"
+            >
+              <Sparkles className="size-3" />
+              智能感知
+            </Badge>
           )}
-        >
-          {run.is_space_assistant ? (
-            <Sparkles className="size-3.5" />
-          ) : (
-            <Bot className="size-3.5" />
+          {isQueued && (
+            <Badge
+              variant="outline"
+              data-run-queued="true"
+              className="gap-1 border-border bg-muted font-normal text-muted-foreground"
+            >
+              <Timer className="size-3" />
+              排队中
+            </Badge>
           )}
-        </span>
-        <span className="text-sm font-semibold text-foreground">{run.agent_name}</span>
-        {handoff && <HandoffBadge fromName={handoff.fromName} reason={handoff.reason} />}
-        {isAutoSensed && (
-          <Badge
-            variant="outline"
-            data-auto-sensed="true"
-            className="h-5 gap-1 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[11px] font-medium text-[var(--nw-type-accent)]"
-          >
-            <Sparkles className="size-3" />
-            智能感知
-          </Badge>
-        )}
-        {isQueued && (
-          <Badge
-            variant="outline"
-            data-run-queued="true"
-            className="gap-1 border-border bg-muted font-normal text-muted-foreground"
-          >
-            <Timer className="size-3" />
-            排队中
-          </Badge>
-        )}
-        {needsApproval && (
-          <Badge
-            variant="outline"
-            className="gap-1.5 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
-          >
-            <span className="size-1.5 rounded-full bg-[var(--nw-warning)]" />
-            {run.can_current_user_approve ? '待你审批' : '待审批'}
-          </Badge>
-        )}
-        <button
-          type="button"
-          onClick={() => actions.onOpenTask(run.run_id, taskTitle, runTone)}
-          className="ml-auto inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
-        >
-          {needsApproval ? '进入审批' : '查看对话'}
-          <ArrowUpRight className="size-3.5" />
-        </button>
-      </div>
-
-      {triggerSeq !== null && triggerSeq !== undefined && (
-        <SpaceReplyQuote
-          seq={triggerSeq}
-          message={triggerMsg}
-          fallbackSender={run.triggered_by_name}
-          onLocate={actions.onLocateMessage}
-        />
-      )}
-
-      {hasTaskList && effectiveReply.taskList && (
-        <PinnedTaskList taskList={effectiveReply.taskList} defaultOpen className="mx-0 mb-0" />
-      )}
-
-      <RunProcess key={run.run_id} reply={effectiveReply} />
-
-      {showQueued && (
-        <div
-          data-space-queued-banner={run.run_id}
-          role="status"
-          className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-[var(--nw-surface-muted)] px-3 py-2 text-xs text-muted-foreground"
-        >
-          <span className="flex min-w-0 items-center gap-2">
-            <Timer className="size-3.5 shrink-0 text-[var(--nw-text-tertiary)]" />
-            <span className="truncate">{queuedHint}</span>
-          </span>
+          {needsApproval && (
+            <Badge
+              variant="outline"
+              className="gap-1.5 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
+            >
+              <span className="size-1.5 rounded-full bg-[var(--nw-warning)]" />
+              {run.can_current_user_approve ? '待你审批' : '待审批'}
+            </Badge>
+          )}
           <button
             type="button"
             onClick={() => actions.onOpenTask(run.run_id, taskTitle, runTone)}
-            className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 font-medium text-primary hover:underline"
+            className="ml-auto inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
           >
-            编辑或查看
-            <ChevronRight className="size-3.5" />
+            {needsApproval ? '进入审批' : '查看对话'}
+            <ArrowUpRight className="size-3.5" />
           </button>
         </div>
-      )}
 
-      {showThinking && <ThinkingIndicator />}
+        {triggerSeq !== null && triggerSeq !== undefined && (
+          <SpaceReplyQuote
+            seq={triggerSeq}
+            message={triggerMsg}
+            fallbackSender={run.triggered_by_name}
+            onLocate={actions.onLocateMessage}
+          />
+        )}
 
-      {answerText && (
-        <div className="min-w-0">
-          <Markdown content={answerText} streaming={isRunning && !isQueued} />
-        </div>
-      )}
+        {hasTaskList && effectiveReply.taskList && (
+          <PinnedTaskList taskList={effectiveReply.taskList} defaultOpen className="mx-0 mb-0" />
+        )}
 
-      {needsApproval && (
-        <button
-          type="button"
-          onClick={() => actions.onOpenTask(run.run_id, taskTitle, 'warning')}
-          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--nw-warning-bg)]/80"
-        >
-          <span className="flex min-w-0 items-center gap-2 text-foreground">
-            <ShieldAlert aria-hidden="true" className="size-4 shrink-0 text-[var(--nw-warning)]" />
-            <span className="truncate">
-              {interruptKind === 'user_question'
-                ? '该任务需要你补充信息后继续执行'
-                : '该任务触发了需要手动授权的操作，需要人工确认后继续执行'}
+        <RunProcess key={run.run_id} reply={effectiveReply} />
+
+        {showQueued && (
+          <div
+            data-space-queued-banner={run.run_id}
+            role="status"
+            className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-[var(--nw-surface-muted)] px-3 py-2 text-xs text-muted-foreground"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Timer className="size-3.5 shrink-0 text-[var(--nw-text-tertiary)]" />
+              <span className="truncate">{queuedHint}</span>
             </span>
-          </span>
-          <span className="inline-flex shrink-0 items-center gap-0.5 font-semibold text-[var(--nw-warning-strong)]">
-            {interruptKind === 'user_question' ? '前往回复' : '打开审批'}
-            <ChevronRight aria-hidden="true" className="size-3.5" />
-          </span>
-        </button>
-      )}
+            <button
+              type="button"
+              onClick={() => actions.onOpenTask(run.run_id, taskTitle, runTone)}
+              className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 font-medium text-primary hover:underline"
+            >
+              编辑或查看
+              <ChevronRight className="size-3.5" />
+            </button>
+          </div>
+        )}
 
-      {pendingChild && (
-        <button
-          type="button"
-          data-space-child-approval={pendingChild.run_id}
-          aria-label={`去审批 ${pendingChild.agent_name}`}
-          onClick={() =>
-            actions.onOpenTask(pendingChild.run_id, pendingChild.agent_name, 'warning')
-          }
-          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--nw-warning-bg)]/80"
-        >
-          <span className="flex min-w-0 items-center gap-2 text-foreground">
-            <ShieldAlert aria-hidden="true" className="size-4 shrink-0 text-[var(--nw-warning)]" />
-            <span className="truncate">
-              协作成员「{pendingChild.agent_name}」需要人工确认后继续执行
+        {showThinking && <ThinkingIndicator />}
+
+        {answerText && (
+          <div className="min-w-0 rounded-xl border border-border bg-[var(--nw-surface-muted)]/75 px-4 py-3">
+            <Markdown content={answerText} streaming={isRunning && !isQueued} />
+          </div>
+        )}
+
+        {needsApproval && (
+          <button
+            type="button"
+            onClick={() => actions.onOpenTask(run.run_id, taskTitle, 'warning')}
+            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--nw-warning-bg)]/80"
+          >
+            <span className="flex min-w-0 items-center gap-2 text-foreground">
+              <ShieldAlert
+                aria-hidden="true"
+                className="size-4 shrink-0 text-[var(--nw-warning)]"
+              />
+              <span className="truncate">
+                {interruptKind === 'user_question'
+                  ? '该任务需要你补充信息后继续执行'
+                  : '该任务触发了需要人工审批的操作，需要人工确认后继续执行'}
+              </span>
             </span>
-          </span>
-          <span className="inline-flex shrink-0 items-center gap-0.5 font-semibold text-[var(--nw-warning-strong)]">
-            去审批
-            <ChevronRight aria-hidden="true" className="size-3.5" />
-          </span>
-        </button>
-      )}
+            <span className="inline-flex shrink-0 items-center gap-0.5 font-semibold text-[var(--nw-warning-strong)]">
+              {interruptKind === 'user_question' ? '前往回复' : '打开审批'}
+              <ChevronRight aria-hidden="true" className="size-3.5" />
+            </span>
+          </button>
+        )}
 
-      {isFailed && (
-        <Alert
-          variant="destructive"
-          className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]"
-        >
-          <AlertCircle />
-          <AlertTitle>{failure.title}</AlertTitle>
-          {failure.detail && <AlertDescription>{failure.detail}</AlertDescription>}
-        </Alert>
-      )}
+        {pendingChild && (
+          <button
+            type="button"
+            data-space-child-approval={pendingChild.run_id}
+            aria-label={`去审批 ${pendingChild.agent_name}`}
+            onClick={() =>
+              actions.onOpenTask(pendingChild.run_id, pendingChild.agent_name, 'warning')
+            }
+            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--nw-warning-bg)]/80"
+          >
+            <span className="flex min-w-0 items-center gap-2 text-foreground">
+              <ShieldAlert
+                aria-hidden="true"
+                className="size-4 shrink-0 text-[var(--nw-warning)]"
+              />
+              <span className="truncate">
+                协作成员「{pendingChild.agent_name}」需要人工确认后继续执行
+              </span>
+            </span>
+            <span className="inline-flex shrink-0 items-center gap-0.5 font-semibold text-[var(--nw-warning-strong)]">
+              去审批
+              <ChevronRight aria-hidden="true" className="size-3.5" />
+            </span>
+          </button>
+        )}
 
-      {state === 'cancelled' && <p className="text-xs text-muted-foreground">已停止生成</p>}
+        {isFailed && (
+          <Alert
+            variant="destructive"
+            className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]"
+          >
+            <AlertCircle />
+            <AlertTitle>{failure.title}</AlertTitle>
+            {failure.detail && <AlertDescription>{failure.detail}</AlertDescription>}
+          </Alert>
+        )}
+
+        {state === 'cancelled' && <p className="text-xs text-muted-foreground">已停止生成</p>}
+      </div>
     </MessagePrimitive.Root>
   );
 });
@@ -960,123 +992,150 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({
       data-space-seq={msg.seq}
       data-highlighted={isHighlighted ? 'true' : undefined}
       className={cn(
-        'group flex scroll-mt-6 flex-col gap-2 transition-colors',
+        'group flex scroll-mt-6 items-start gap-2.5 transition-colors',
         isHighlighted &&
           '-m-2 rounded-xl bg-[var(--nw-primary-subtle)]/55 p-2 ring-2 ring-primary/50',
       )}
     >
-      <div className="flex flex-wrap items-center gap-2">
-        <span
-          className={cn(
-            'inline-flex size-6 items-center justify-center rounded-md',
-            needsApproval
-              ? 'bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]'
-              : 'bg-[var(--nw-primary-subtle)] text-primary',
+      <MemberAvatar
+        name={msg.sender_name}
+        kind={isAssistant ? 'assistant' : 'agent'}
+        size="sm"
+        showAgentCornerBadge
+        warningDot={needsApproval}
+        className="mt-0.5"
+      />
+      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-ui font-semibold text-foreground">{msg.sender_name}</span>
+          {handoff && <HandoffBadge fromName={handoff.fromName} reason={handoff.reason} />}
+          <AutoSensedBadge msg={msg} actions={actions} />
+          {needsApproval && run && (
+            <Badge
+              variant="outline"
+              className="gap-1.5 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
+            >
+              <span className="size-1.5 rounded-full bg-[var(--nw-warning)]" />
+              {run.can_current_user_approve ? '待你审批' : '待审批'}
+            </Badge>
           )}
-        >
-          {isAssistant ? <Sparkles className="size-3.5" /> : <Bot className="size-3.5" />}
-        </span>
-        <span className="text-sm font-semibold text-foreground">{msg.sender_name}</span>
-        {handoff && <HandoffBadge fromName={handoff.fromName} reason={handoff.reason} />}
-        <AutoSensedBadge msg={msg} actions={actions} />
-        {needsApproval && run && (
-          <Badge
-            variant="outline"
-            className="gap-1.5 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
-          >
-            <span className="size-1.5 rounded-full bg-[var(--nw-warning)]" />
-            {run.can_current_user_approve ? '待你审批' : '待审批'}
-          </Badge>
-        )}
-        <time className="text-xs text-[var(--nw-text-tertiary)]">{formatTime(msg.created_at)}</time>
-        {msg.run_id && (
-          <button
-            type="button"
-            onClick={() => actions.onOpenTask(msg.run_id!, taskTitle, runTone)}
-            className="ml-auto inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
-          >
-            查看对话
-            <ArrowUpRight className="size-3.5" />
-          </button>
-        )}
-      </div>
+          <time className="text-xs text-[var(--nw-text-tertiary)] tabular-nums">
+            {formatTime(msg.created_at)}
+          </time>
+          {msg.run_id && (
+            <button
+              type="button"
+              onClick={() => actions.onOpenTask(msg.run_id!, taskTitle, runTone)}
+              className="ml-auto inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
+            >
+              查看对话
+              <ArrowUpRight className="size-3.5" />
+            </button>
+          )}
+        </div>
 
-      {replySeq !== null && (
-        <SpaceReplyQuote
-          seq={replySeq}
-          message={replied}
-          fallbackSender={run?.triggered_by_name}
-          onLocate={actions.onLocateMessage}
-        />
-      )}
+        {replySeq !== null && (
+          <SpaceReplyQuote
+            seq={replySeq}
+            message={replied}
+            fallbackSender={run?.triggered_by_name}
+            onLocate={actions.onLocateMessage}
+          />
+        )}
 
-      {cachedReply ? (
-        <RunProcess key={msg.run_id ?? msg.id} reply={cachedReply} />
-      ) : (
-        msg.run_id && (
-          <button
-            type="button"
-            onClick={() => actions.onOpenTask(msg.run_id!, taskTitle, runTone)}
-            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-border bg-[var(--nw-surface-muted)] px-3 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:text-foreground"
-          >
-            <span className="flex min-w-0 items-center gap-1.5 truncate">
-              {runTone === 'running' ? (
-                <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-none" />
-              ) : runTone === 'error' ? (
-                <CircleAlert className="size-3.5 shrink-0 text-[var(--nw-error)]" />
-              ) : (
-                <CheckCircle2 className="size-3.5 shrink-0 text-[var(--nw-success)]" />
+        {cachedReply ? (
+          <RunProcess key={msg.run_id ?? msg.id} reply={cachedReply} />
+        ) : (
+          msg.run_id && (
+            <button
+              type="button"
+              onClick={() => actions.onOpenTask(msg.run_id!, taskTitle, runTone)}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-border bg-[var(--nw-surface-muted)] px-3 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:text-foreground"
+            >
+              <span className="flex min-w-0 items-center gap-1.5 truncate">
+                {runTone === 'running' ? (
+                  <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-none" />
+                ) : runTone === 'error' ? (
+                  <CircleAlert className="size-3.5 shrink-0 text-[var(--nw-error)]" />
+                ) : (
+                  <CheckCircle2 className="size-3.5 shrink-0 text-[var(--nw-success)]" />
+                )}
+                <span className="truncate">
+                  {run ? subagentStateLabel(run.state, run.interrupt_kind) : '已完成'}
+                  {run?.execution_identity ? ` · ${run.execution_identity}` : ''}
+                </span>
+              </span>
+              <span className="inline-flex shrink-0 items-center gap-0.5 text-[var(--nw-text-tertiary)]">
+                查看过程
+                <ChevronRight className="size-3.5" />
+              </span>
+            </button>
+          )
+        )}
+
+        {(msg.content || files.length > 0) && (
+          <ContextMenu>
+            <ContextMenuTrigger
+              render={
+                <div
+                  data-space-bubble="agent"
+                  className="flex min-w-0 flex-col gap-2.5 rounded-xl border border-border bg-[var(--nw-surface-muted)]/75 px-4 py-3"
+                />
+              }
+            >
+              {msg.content && (
+                <div className="min-w-0">
+                  <MessagePrimitive.Parts>
+                    {({ part }) => (part.type === 'text' ? <ChatMarkdownText /> : null)}
+                  </MessagePrimitive.Parts>
+                </div>
               )}
+              {files.length > 0 && <FileChips files={files} />}
+            </ContextMenuTrigger>
+            <ContextMenuContent>
+              {msg.content && (
+                <ContextMenuItem onClick={() => void copyMessageText(msg.content)}>
+                  <Copy className="size-3.5" />
+                  复制
+                </ContextMenuItem>
+              )}
+              <ContextMenuItem onClick={() => actions.onQuoteFollowUp(msg)}>
+                <MessageSquare className="size-3.5" />
+                基于此追问
+              </ContextMenuItem>
+              {msg.run_id && (
+                <>
+                  <ContextMenuSeparator />
+                  <ContextMenuItem
+                    onClick={() => actions.onOpenTask(msg.run_id!, taskTitle, runTone)}
+                  >
+                    <ArrowUpRight className="size-3.5" />
+                    查看对话
+                  </ContextMenuItem>
+                </>
+              )}
+            </ContextMenuContent>
+          </ContextMenu>
+        )}
+
+        {needsApproval && run && (
+          <button
+            type="button"
+            onClick={() => actions.onOpenTask(run.run_id, taskTitle, 'warning')}
+            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--nw-warning-bg)]/80"
+          >
+            <span className="flex min-w-0 items-center gap-2 text-foreground">
+              <ShieldAlert className="size-4 shrink-0 text-[var(--nw-warning)]" />
               <span className="truncate">
-                {run ? subagentStateLabel(run.state, run.interrupt_kind) : '已完成'}
-                {run?.execution_identity ? ` · ${run.execution_identity}` : ''}
+                该任务触发了需要人工审批的操作，需要人工确认后继续执行
               </span>
             </span>
-            <span className="inline-flex shrink-0 items-center gap-0.5 text-[var(--nw-text-tertiary)]">
-              查看过程
+            <span className="inline-flex shrink-0 items-center gap-0.5 font-semibold text-[var(--nw-warning-strong)]">
+              打开审批
               <ChevronRight className="size-3.5" />
             </span>
           </button>
-        )
-      )}
-
-      {msg.content && (
-        <div className="min-w-0">
-          <MessagePrimitive.Parts>
-            {({ part }) => (part.type === 'text' ? <ChatMarkdownText /> : null)}
-          </MessagePrimitive.Parts>
-        </div>
-      )}
-
-      {files.length > 0 && <FileChips files={files} />}
-
-      {needsApproval && run && (
-        <button
-          type="button"
-          onClick={() => actions.onOpenTask(run.run_id, taskTitle, 'warning')}
-          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--nw-warning-bg)]/80"
-        >
-          <span className="flex min-w-0 items-center gap-2 text-foreground">
-            <ShieldAlert className="size-4 shrink-0 text-[var(--nw-warning)]" />
-            <span className="truncate">该任务触发了需要手动授权的操作，需要人工确认后继续执行</span>
-          </span>
-          <span className="inline-flex shrink-0 items-center gap-0.5 font-semibold text-[var(--nw-warning-strong)]">
-            打开审批
-            <ChevronRight className="size-3.5" />
-          </span>
-        </button>
-      )}
-
-      <div className="flex min-h-6 items-center gap-2 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
-        {msg.content && <CopyActionButton text={msg.content} />}
-        <button
-          type="button"
-          onClick={() => actions.onQuoteFollowUp(msg)}
-          className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-[var(--nw-type-accent)] hover:underline"
-        >
-          基于此追问
-          <ChevronRight className="size-3" />
-        </button>
+        )}
       </div>
     </MessagePrimitive.Root>
   );

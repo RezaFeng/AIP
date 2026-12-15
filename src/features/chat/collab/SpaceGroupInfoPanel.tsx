@@ -4,7 +4,9 @@ import { toast } from 'sonner';
 import {
   spaceApi,
   type Space,
+  type SpaceAccessTier,
   type SpaceAgent,
+  type SpaceDefaultAccessTier,
   type SpaceMember,
   type SpaceRole,
   type UserDirectoryItem,
@@ -30,9 +32,22 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
 import { matchesKeyword } from '@/utils/search';
+import {
+  ACCESS_TIER_OPTIONS,
+  SPACE_DEFAULT_TIER_LABELS,
+  concreteSpaceTierOf,
+  formatEffectiveTierSummary,
+} from './accessTier';
 import { useSpaceCache, useUsableAgents, useUserDirectory } from './queries';
 import { SpaceAgentDetailView } from './SpaceAgentDetailView';
 import { SpaceAssistantDrawer } from './SpaceAssistantDrawer';
@@ -188,7 +203,7 @@ export function SpaceGroupInfoPanel({ space, agents, members, currentUserId, onD
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden bg-background">
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        <div className="flex flex-col gap-4 border-b border-border p-4">
+        <div className="flex flex-col gap-4 border-b border-[var(--nw-border-subtle)] p-4">
           <SearchInput value={keyword} onChange={setKeyword} placeholder="搜索群成员" />
 
           {unhealthyAgents.length > 0 && (
@@ -309,6 +324,8 @@ export function SpaceGroupInfoPanel({ space, agents, members, currentUserId, onD
                 <button
                   key={`a-${agent.agent_id}`}
                   type="button"
+                  data-space-agent-tile={agent.agent_id}
+                  aria-label={`查看 ${agent.name} 能力详情`}
                   onClick={() => {
                     if (removeMode) return;
                     if (agent.agent_id != null) setSelectedAgentId(agent.agent_id);
@@ -373,6 +390,7 @@ export function SpaceGroupInfoPanel({ space, agents, members, currentUserId, onD
 
       <AddMemberOrAgentDialog
         spaceId={space.id}
+        defaultAccessTier={concreteSpaceTierOf(space.default_access_tier)}
         existingUserIds={members.map((m) => m.user_id)}
         availableAgents={availableAgents}
         open={addDialogOpen}
@@ -390,12 +408,14 @@ export function SpaceGroupInfoPanel({ space, agents, members, currentUserId, onD
 
 function AddMemberOrAgentDialog({
   spaceId,
+  defaultAccessTier,
   existingUserIds,
   availableAgents,
   open,
   onOpenChange,
 }: {
   spaceId: string;
+  defaultAccessTier: SpaceDefaultAccessTier;
   existingUserIds: number[];
   availableAgents: { id: number; name: string; description?: string | null }[];
   open: boolean;
@@ -405,7 +425,15 @@ function AddMemberOrAgentDialog({
   const [tab, setTab] = useState<'human' | 'agent'>('human');
   const [query, setQuery] = useState('');
   const [selectedUsers, setSelectedUsers] = useState<UserDirectoryItem[]>([]);
+  const [agentAccessTier, setAgentAccessTier] = useState<SpaceAccessTier>('inherit');
   const [submitting, setSubmitting] = useState(false);
+
+  const handleDialogOpenChange = (next: boolean) => {
+    if (!next) {
+      setAgentAccessTier('inherit');
+    }
+    onOpenChange(next);
+  };
 
   const directory = useUserDirectory(query);
   const existingSet = new Set(existingUserIds);
@@ -438,10 +466,11 @@ function AddMemberOrAgentDialog({
     try {
       await spaceApi.addAgent(spaceId, {
         agent_id: agentId,
-        access_tier: 'read_only',
+        access_tier: agentAccessTier,
         workspace_mode: 'isolated',
       });
       await cache.refreshMembers(spaceId);
+      setAgentAccessTier('inherit');
       toast.success('已添加 AI员工');
       onOpenChange(false);
     } catch (error) {
@@ -452,7 +481,7 @@ function AddMemberOrAgentDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleDialogOpenChange}>
       <DialogContent className="sm:max-w-[460px]">
         <DialogHeader>
           <DialogTitle>添加群成员</DialogTitle>
@@ -541,7 +570,7 @@ function AddMemberOrAgentDialog({
             </DialogFooter>
           </TabsContent>
 
-          <TabsContent value="agent" className="mt-3 flex flex-col gap-2">
+          <TabsContent value="agent" className="mt-3 flex flex-col gap-2.5">
             {availableAgents.length === 0 ? (
               <EmptyState
                 compact
@@ -549,38 +578,68 @@ function AddMemberOrAgentDialog({
                 description="所有可用 AI员工均已在群内"
               />
             ) : (
-              <div className="flex max-h-64 flex-col gap-2 overflow-y-auto">
-                {availableAgents.map((emp) => (
-                  <div
-                    key={emp.id}
-                    className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card px-3 py-2.5"
+              <>
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-[var(--nw-surface-muted)] px-3 py-2">
+                  <span className="text-xs font-medium text-foreground">拉入执行权限</span>
+                  <Select
+                    value={agentAccessTier}
+                    disabled={submitting}
+                    onValueChange={(val) => val && setAgentAccessTier(val as SpaceAccessTier)}
                   >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <MemberAvatar name={emp.name} kind="agent" size="sm" />
-                      <div className="min-w-0">
-                        <div className="truncate text-sm font-medium text-foreground">
-                          {emp.name}
-                        </div>
-                        {emp.description && (
-                          <div className="truncate text-xs text-muted-foreground">
-                            {emp.description}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                    <Button
-                      type="button"
-                      variant="outline"
+                    <SelectTrigger
                       size="sm"
-                      disabled={submitting}
-                      onClick={() => void handleAddAgent(emp.id)}
+                      aria-label="拉入执行权限"
+                      className="h-7 min-w-44 bg-background text-xs"
                     >
-                      <Bot className="size-3.5" />
-                      添加
-                    </Button>
-                  </div>
-                ))}
-              </div>
+                      <SelectValue>
+                        {formatEffectiveTierSummary(agentAccessTier, null, defaultAccessTier)}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent align="end">
+                      {ACCESS_TIER_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.value === 'inherit'
+                            ? `跟随群默认（${SPACE_DEFAULT_TIER_LABELS[defaultAccessTier]}）`
+                            : opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="flex max-h-64 flex-col gap-2 overflow-y-auto">
+                  {availableAgents.map((emp) => (
+                    <div
+                      key={emp.id}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card px-3 py-2.5"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <MemberAvatar name={emp.name} kind="agent" size="sm" />
+                        <div className="min-w-0">
+                          <div className="truncate text-sm font-medium text-foreground">
+                            {emp.name}
+                          </div>
+                          {emp.description && (
+                            <div className="truncate text-xs text-muted-foreground">
+                              {emp.description}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={submitting}
+                        onClick={() => void handleAddAgent(emp.id)}
+                      >
+                        <Bot className="size-3.5" />
+                        添加
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              </>
             )}
           </TabsContent>
         </Tabs>

@@ -164,31 +164,47 @@ export function ResourceFilters({
 interface CardProps {
   icon: ReactNode;
   title: string;
-  /** 标题行右侧：操作菜单或添加状态。 */
+  /** 标题下方的次级标识（如连接器等宽服务地址）。 */
+  subtitle?: ReactNode;
+  /** 标题行右侧：标签、操作菜单或添加状态。 */
   extra?: ReactNode;
   description: ReactNode;
   meta: ReactNode;
   tag?: ReactNode;
+  /** 底栏右侧快捷操作（如“开始对话”）。 */
+  footerAction?: ReactNode;
   onOpen?: () => void;
 }
 
-/** 资源卡片：图标与名称、一行介绍、创建者与标签。 */
-export function ResourceCard({ icon, title, extra, description, meta, tag, onOpen }: CardProps) {
+/** 资源卡片：图标与名称、两行介绍、分隔底栏（元数据 + 标签/动作）。 */
+export function ResourceCard({
+  icon,
+  title,
+  subtitle,
+  extra,
+  description,
+  meta,
+  tag,
+  footerAction,
+  onOpen,
+}: CardProps) {
   const cardBody = (
     <>
       <div className="flex items-center gap-3">
         <span className="inline-flex size-9 shrink-0 items-center justify-center rounded-lg bg-[var(--nw-primary-subtle)] text-primary">
           {icon}
         </span>
-        <h3
-          className="min-w-0 flex-1 truncate text-base font-semibold text-foreground"
-          title={title}
-        >
-          {title}
-        </h3>
+        <div className="min-w-0 flex-1">
+          <h3 className="truncate text-sm font-semibold text-foreground" title={title}>
+            {title}
+          </h3>
+          {subtitle && (
+            <div className="mt-0.5 truncate text-xs text-[var(--nw-text-tertiary)]">{subtitle}</div>
+          )}
+        </div>
         {extra && (
           <span
-            className="inline-flex shrink-0 items-center"
+            className="inline-flex shrink-0 items-center gap-1.5"
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => e.stopPropagation()}
           >
@@ -196,10 +212,21 @@ export function ResourceCard({ icon, title, extra, description, meta, tag, onOpe
           </span>
         )}
       </div>
-      <p className="truncate text-sm text-muted-foreground">{description}</p>
-      <div className="flex items-center justify-between gap-2">
+      <p className="line-clamp-2 min-h-[2.4rem] text-ui leading-relaxed text-muted-foreground">
+        {description}
+      </p>
+      <div className="mt-auto flex items-center justify-between gap-2 border-t border-[var(--nw-border-subtle)] pt-2.5">
         <span className="min-w-0 truncate text-xs text-[var(--nw-text-tertiary)]">{meta}</span>
-        {tag}
+        {(tag || footerAction) && (
+          <span
+            className="inline-flex shrink-0 items-center gap-2"
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
+          >
+            {tag}
+            {footerAction}
+          </span>
+        )}
       </div>
     </>
   );

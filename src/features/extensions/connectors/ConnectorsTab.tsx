@@ -189,6 +189,29 @@ function BindingTag({ connection }: { connection: McpConnection }) {
   );
 }
 
+function formatToolsSummary(tools: McpConnection['tools'], emptyLabel: string): string {
+  const list = tools ?? [];
+  if (list.length === 0) return emptyLabel;
+  const names = list.map((t) => t.remote_name?.trim()).filter((n): n is string => Boolean(n));
+  return names.length > 0 ? `${list.length} 项工具 · ${names.join('、')}` : `${list.length} 项工具`;
+}
+
+function StatusMeta({ enabled, label }: { enabled: boolean; label: string }) {
+  return (
+    <span className="inline-flex min-w-0 items-center gap-1.5">
+      <span
+        aria-hidden="true"
+        className={
+          enabled
+            ? 'size-1.5 shrink-0 rounded-full bg-[var(--nw-success)]'
+            : 'size-1.5 shrink-0 rounded-full bg-[var(--nw-text-tertiary)]'
+        }
+      />
+      <span className="truncate">{label}</span>
+    </span>
+  );
+}
+
 function MyConnectorCard({
   connection,
   onEdit,
@@ -213,10 +236,24 @@ function MyConnectorCard({
       onConfirm: () => run(() => connectionApi.remove(connection), '连接器已删除'),
     });
 
+  const statusLabel = [
+    me ? displayName(me) : '',
+    statusOf(connection) || (connection.enabled ? '已连通' : '已停用'),
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
   return (
     <ResourceCard
       icon={<Plug className="size-[18px]" />}
       title={connection.name}
+      subtitle={
+        connection.url ? (
+          <span className="font-mono" title={connection.url}>
+            {connection.url}
+          </span>
+        ) : undefined
+      }
       onOpen={onEdit}
       extra={
         <DropdownMenu>
@@ -235,12 +272,8 @@ function MyConnectorCard({
           </DropdownMenuContent>
         </DropdownMenu>
       }
-      description={
-        tools.length
-          ? `${tools.length} 个工具：${tools.map((t) => t.remote_name).join('、')}`
-          : '还没有同步工具'
-      }
-      meta={[me ? displayName(me) : '', statusOf(connection)].filter(Boolean).join(' · ')}
+      description={formatToolsSummary(tools, '暂无已同步工具')}
+      meta={<StatusMeta enabled={connection.enabled} label={statusLabel} />}
       tag={
         <div className="flex shrink-0 items-center gap-1.5">
           <BindingTag connection={connection} />
@@ -283,6 +316,13 @@ function ReadOnlyConnectorCard({
     <ResourceCard
       icon={<Plug className="size-[18px]" />}
       title={connection.name}
+      subtitle={
+        connection.url ? (
+          <span className="font-mono" title={connection.url}>
+            {connection.url}
+          </span>
+        ) : undefined
+      }
       onOpen={onOpen}
       extra={
         bindable ? (
@@ -291,12 +331,8 @@ function ReadOnlyConnectorCard({
           </Button>
         ) : undefined
       }
-      description={
-        tools.length
-          ? `${tools.length} 个工具：${tools.map((t) => t.remote_name).join('、')}`
-          : '暂无可用工具'
-      }
-      meta={meta}
+      description={formatToolsSummary(tools, '暂无可用工具')}
+      meta={<StatusMeta enabled={connection.enabled} label={meta} />}
       tag={
         <div className="flex shrink-0 items-center gap-1.5">
           <BindingTag connection={connection} />

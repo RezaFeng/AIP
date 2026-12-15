@@ -82,28 +82,36 @@ function formatItemSummary(item: Automation): string {
 }
 
 function AutomationRowIcon({ item }: { item: Automation }) {
+  let boxClass = 'bg-[var(--nw-primary-subtle)] text-primary';
+  let icon = <Clock className="size-4 shrink-0" />;
+
   if (item.waiting_approval_count > 0 || item.pause_reason === 'agent_deleted') {
-    return <AlertTriangle className="size-4 shrink-0 text-[var(--nw-warning)]" />;
+    boxClass = 'bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]';
+    icon = <AlertTriangle className="size-4 shrink-0" />;
+  } else if (item.pause_reason === 'consecutive_failures') {
+    boxClass = 'bg-[var(--nw-error-bg)] text-[var(--nw-error)]';
+    icon = <AlertTriangle className="size-4 shrink-0" />;
+  } else if (item.state === 'paused') {
+    boxClass = 'bg-muted text-muted-foreground';
+    icon = <PauseCircle className="size-4 shrink-0" />;
+  } else if (item.state === 'completed') {
+    boxClass = 'bg-muted text-muted-foreground';
+    icon = <CheckCircle2 className="size-4 shrink-0" />;
+  } else if (item.trigger_type === 'webhook') {
+    icon = <Webhook className="size-4 shrink-0" />;
+  } else if (item.trigger_type === 'interval') {
+    icon = <Repeat className="size-4 shrink-0" />;
+  } else if (item.trigger_type === 'once') {
+    icon = <CalendarClock className="size-4 shrink-0" />;
   }
-  if (item.pause_reason === 'consecutive_failures') {
-    return <AlertTriangle className="size-4 shrink-0 text-[var(--nw-error)]" />;
-  }
-  if (item.state === 'paused') {
-    return <PauseCircle className="size-4 shrink-0 text-muted-foreground" />;
-  }
-  if (item.state === 'completed') {
-    return <CheckCircle2 className="size-4 shrink-0 text-muted-foreground" />;
-  }
-  if (item.trigger_type === 'webhook') {
-    return <Webhook className="size-4 shrink-0 text-primary" />;
-  }
-  if (item.trigger_type === 'interval') {
-    return <Repeat className="size-4 shrink-0 text-primary" />;
-  }
-  if (item.trigger_type === 'once') {
-    return <CalendarClock className="size-4 shrink-0 text-primary" />;
-  }
-  return <Clock className="size-4 shrink-0 text-primary" />;
+
+  return (
+    <span
+      className={cn('inline-flex size-9 shrink-0 items-center justify-center rounded-lg', boxClass)}
+    >
+      {icon}
+    </span>
+  );
 }
 
 export function AutomationsPage() {
@@ -266,7 +274,7 @@ export function AutomationsPage() {
                   value={keyword}
                   onChange={setKeyword}
                   placeholder={view === 'space' ? '搜索协作群自动任务' : '搜索自动任务'}
-                  className="min-w-[200px] flex-1"
+                  className="w-full md:w-[260px]"
                 />
               </PageFilters>
 
@@ -335,7 +343,7 @@ export function AutomationsPage() {
                 />
               ) : (
                 <>
-                  <div className="flex flex-col gap-1">
+                  <div className="flex flex-col gap-2.5">
                     {listQuery.data!.items.map((item) => {
                       const isSpaceRow = view === 'space' || item.scope === 'space';
                       const selected = isSpaceRow
@@ -360,25 +368,23 @@ export function AutomationsPage() {
                         <div
                           key={item.id}
                           className={cn(
-                            'flex w-full items-center gap-2 rounded-lg transition-colors',
+                            'flex w-full items-center gap-2 rounded-xl border bg-card transition-[border-color,box-shadow,background-color]',
                             selected
-                              ? 'bg-[var(--nw-nav-active-bg)]'
-                              : 'hover:bg-[var(--nw-surface-muted)]',
+                              ? 'border-[var(--nw-primary-border)] bg-[var(--nw-nav-active-bg)]/70'
+                              : 'border-border hover:border-[var(--nw-primary-border)] hover:shadow-[var(--nw-card-hover-shadow)]',
                           )}
                         >
                           <button
                             type="button"
                             onClick={handleSelectRow}
                             aria-current={selected ? 'true' : undefined}
-                            className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-4 rounded-lg px-4 py-3.5 text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                            className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-4 rounded-xl px-4 py-3.5 text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                           >
-                            <div className="flex min-w-0 flex-1 items-start gap-3">
-                              <div className="mt-0.5">
-                                <AutomationRowIcon item={item} />
-                              </div>
+                            <div className="flex min-w-0 flex-1 items-center gap-3">
+                              <AutomationRowIcon item={item} />
                               <div className="flex min-w-0 flex-1 flex-col gap-1">
                                 <div className="flex flex-wrap items-center gap-2">
-                                  <span className="truncate text-sm font-medium text-foreground">
+                                  <span className="truncate text-sm font-semibold text-foreground">
                                     {item.name}
                                   </span>
                                   {isSpaceRow && item.space_title && (

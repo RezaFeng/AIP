@@ -46,23 +46,26 @@ export function MyAgentCard({ agent, onEdit }: CardProps) {
       title={agent.name}
       onOpen={onEdit}
       extra={
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            render={<Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作" />}
-          >
-            <Ellipsis className="size-4" />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            <DropdownMenuItem disabled={!agent.enabled} onClick={() => void startChat()}>
-              开始对话
-            </DropdownMenuItem>
-            <DropdownMenuItem onClick={onEdit}>编辑</DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem variant="destructive" onClick={() => void remove()}>
-              删除
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
+        <>
+          <VisibilityTag visibility="private" />
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={<Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作" />}
+            >
+              <Ellipsis className="size-4" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem disabled={!agent.enabled} onClick={() => void startChat()}>
+                开始对话
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={onEdit}>编辑</DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem variant="destructive" onClick={() => void remove()}>
+                删除
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </>
       }
       description={description(agent.description)}
       meta={[
@@ -70,7 +73,17 @@ export function MyAgentCard({ agent, onEdit }: CardProps) {
         `连接器 ${(agent.mcp_connections ?? []).length}`,
         ...(agent.enabled ? [] : ['已停用']),
       ].join(' · ')}
-      tag={<VisibilityTag visibility="private" />}
+      footerAction={
+        agent.enabled ? (
+          <button
+            type="button"
+            onClick={() => void startChat()}
+            className="cursor-pointer text-xs font-medium text-[var(--nw-type-accent)] hover:underline"
+          >
+            开始对话
+          </button>
+        ) : undefined
+      }
     />
   );
 }
@@ -93,17 +106,25 @@ export function DefaultAgentCard({
       title={agent.name}
       onOpen={editable ? onEdit : startChat}
       extra={
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            render={<Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作" />}
+        <>
+          <Badge
+            variant="outline"
+            className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
           >
-            <Ellipsis className="size-4" />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            <DropdownMenuItem onClick={startChat}>开始对话</DropdownMenuItem>
-            {editable && <DropdownMenuItem onClick={onEdit}>编辑</DropdownMenuItem>}
-          </DropdownMenuContent>
-        </DropdownMenu>
+            专属主控
+          </Badge>
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={<Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作" />}
+            >
+              <Ellipsis className="size-4" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onClick={startChat}>开始对话</DropdownMenuItem>
+              {editable && <DropdownMenuItem onClick={onEdit}>编辑</DropdownMenuItem>}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </>
       }
       description={description(agent.description ?? '负责日常对话与多 AI员工协作调度')}
       meta={
@@ -114,13 +135,14 @@ export function DefaultAgentCard({
             ].join(' · ')
           : '个人专属主控'
       }
-      tag={
-        <Badge
-          variant="outline"
-          className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+      footerAction={
+        <button
+          type="button"
+          onClick={startChat}
+          className="cursor-pointer text-xs font-medium text-[var(--nw-type-accent)] hover:underline"
         >
-          专属主控
-        </Badge>
+          开始对话
+        </button>
       }
     />
   );
