@@ -17,6 +17,8 @@ from app.schemas.artifact import ArtifactOut
 from app.schemas.run import (
     InterruptOut,
     RunEvalSampleOut,
+    RunExternalEventIn,
+    RunExternalEventOut,
     RunInterruptResolveIn,
     RunOut,
     RunPageOut,
@@ -27,7 +29,11 @@ from app.schemas.run import (
     ToolApprovalResolveIn,
 )
 from app.services.artifacts.store import list_run_generated_artifacts
-from app.services.runs.interrupts import interrupt_output, resolve_interrupt_by_id
+from app.services.runs.interrupts import (
+    interrupt_output,
+    resolve_external_event_interrupt,
+    resolve_interrupt_by_id,
+)
 from app.services.runs.lifecycle import (
     RunConflictError,
     RunNotFoundError,
@@ -76,6 +82,45 @@ async def list_runs_route(
         include_subagents=include_subagents,
         page=page,
         page_size=page_size,
+    )
+
+
+@router.post("/events/{correlation_key}", response_model=RunExternalEventOut, summary="投递外部回调事件唤醒等待中的休眠运行")
+async def trigger_external_event_route(
+    correlation_key: str,
+    body: RunExternalEventIn,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> RunExternalEventOut:
+    effective_idem = body.idempotency_key or (idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None)
+    try:
+        resolved = await resolve_external_event_interrupt(
+            db,
+            correlation_key,
+            actor_id=actor.id,
+            event_payload=body.payload,
+            idempotency_key=effective_idem,
+        )
+        await db.commit()
+    except PermissionError as exc:
+        await db.rollback()
+        raise CustomException(status_code=403, detail=str(exc)) from None
+    except RunNotFoundError as exc:
+        await db.rollback()
+        raise CustomException(status_code=404, detail=str(exc)) from None
+    except RunConflictError as exc:
+        await db.rollback()
+        raise CustomException(status_code=409, detail=str(exc)) from None
+    except ValueError as exc:
+        await db.rollback()
+        raise CustomException(status_code=422, detail=str(exc)) from None
+    await drain_run_notifications(db, redis_enabled=get_config().REDIS_ENABLED)
+    return RunExternalEventOut(
+        correlation_key=correlation_key.strip(),
+        resolved_count=len(resolved),
+        run_ids=[item.run_id for item in resolved],
+        interrupt_ids=[item.id for item in resolved],
     )
 
 

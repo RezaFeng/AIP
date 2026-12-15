@@ -1,11 +1,15 @@
 import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from datetime import timedelta
 import re
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from loguru import logger
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai.capabilities import AbstractCapability, ToolSearchFunc
+from pydantic_ai.exceptions import CallDeferred, ModelRetry
 from pydantic_ai.tools import RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai_harness import AskUser, Planning
@@ -14,12 +18,19 @@ from pydantic_ai_harness.planning import PlanItem, TaskStatus
 from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate, WorkspaceOverflowStore
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums.run import RunCallKind, TaskItemStatus
+from app.core.enums.run import InterruptKind, RunCallKind, TaskItemStatus
 from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolSchemaMode
 from app.core.settings import AppSettings
+from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.services.runs.events import persist_run_task_list
+from app.services.runs.interrupts import (
+    format_external_event_resume_result,
+    format_stagnation_alert_resume_result,
+    format_timer_resume_result,
+    parse_shanghai_naive_datetime,
+)
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.sandbox.workspace import SandboxWorkspaceCapability
@@ -32,6 +43,7 @@ from app.services.tools.registry import (
     ResolvedToolset,
     RunSessionCloseAware,
     ToolCatalogEntry,
+    ToolContext,
     ToolRegistry,
     ToolResolver,
     ToolSearchMetadata,
@@ -40,8 +52,10 @@ from app.services.tools.registry import (
     ToolSpec,
     iter_builtin_tool_sources,
     iter_tool_sources,
+    make_native_tool,
     register_builtin_tool_source,
     register_catalog_entry,
+    register_deferred_resume_formatter,
     reserved_tool_names,
     resolve_run_access_tier,
     supports_tools,
@@ -52,6 +66,8 @@ TOOL_OUTPUT_SPILL_OVER_TOKENS = 10_000
 TOOL_OUTPUT_SPILL_PREVIEW_CHARS = 3_000
 TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS = 32_000
 DEFAULT_TOOL_MAX_RETRIES = 100
+SLEEP_EXECUTION_TOOL = "sleep_execution"
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 
 class _TruncateOnlyToolOutputLimits(ToolOutputLimits[Any]):
@@ -163,7 +179,7 @@ _PUBLIC_TO_PLAN_STATUS: dict[str, TaskStatus] = {
 
 
 class RunPlanStore:
-    """基于原生 PlanStore 协议的运行任务清单持久化适配器，直接同步至 AgentRun.task_list 并广播实时状态。"""
+    """基于原生 PlanStore 协议的真 DAG 任务计划持久化适配器，同步 parent_id/depends_on/关联运行与交付物至 AgentRun.task_list。"""
 
     def __init__(
         self,
@@ -179,12 +195,37 @@ class RunPlanStore:
         self._lease_token = lease_token
         self._redis_enabled = redis_enabled
         self._revision = int(initial_snapshot.get("revision") or 0) if isinstance(initial_snapshot, dict) else 0
+        self._item_meta: dict[str, dict[str, list[str]]] = self._extract_item_meta(initial_snapshot)
         self._items: list[PlanItem] = self._hydrate(initial_snapshot)
         # 单 Run 进程内串行锁：防止同一轮模型并发调用 update_task_status 等计划工具时乱序覆盖 revision / task_list。
         self._lock = asyncio.Lock()
 
     @staticmethod
-    def _hydrate(snapshot: dict[str, Any] | None) -> list[PlanItem]:
+    def _clean_str_list(raw: Any) -> list[str]:
+        if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+            return []
+        return list(dict.fromkeys(str(item).strip() for item in raw if isinstance(item, str) and item.strip()))
+
+    @classmethod
+    def _extract_item_meta(cls, snapshot: dict[str, Any] | None) -> dict[str, dict[str, list[str]]]:
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("items"), list):
+            return {}
+        meta: dict[str, dict[str, list[str]]] = {}
+        for idx, raw in enumerate(snapshot["items"], start=1):
+            if not isinstance(raw, dict):
+                continue
+            item_id = str(raw.get("id") or idx).strip() or str(idx)
+            assigned = cls._clean_str_list(raw.get("assigned_run_ids"))
+            deliverables = cls._clean_str_list(raw.get("deliverable_artifact_ids"))
+            if assigned or deliverables:
+                meta[item_id] = {
+                    "assigned_run_ids": assigned,
+                    "deliverable_artifact_ids": deliverables,
+                }
+        return meta
+
+    @classmethod
+    def _hydrate(cls, snapshot: dict[str, Any] | None) -> list[PlanItem]:
         if not isinstance(snapshot, dict) or not isinstance(snapshot.get("items"), list):
             return []
         result: list[PlanItem] = []
@@ -196,14 +237,71 @@ class RunPlanStore:
             if not title:
                 continue
             status = _PUBLIC_TO_PLAN_STATUS.get(str(raw.get("status") or ""), TaskStatus.pending)
-            result.append(PlanItem(id=item_id, content=title, status=status))
+            raw_parent = raw.get("parent_id")
+            parent_id = str(raw_parent).strip() or None if isinstance(raw_parent, str) else None
+            depends_on = cls._clean_str_list(raw.get("depends_on"))
+            active_form = str(raw.get("active_form") or "").strip() if isinstance(raw.get("active_form"), str) else ""
+            result.append(
+                PlanItem(
+                    id=item_id,
+                    content=title,
+                    status=status,
+                    active_form=active_form,
+                    parent_id=parent_id,
+                    depends_on=depends_on,
+                )
+            )
         return result
 
     def hydrate_snapshot(self, snapshot: dict[str, Any] | None) -> None:
         if not isinstance(snapshot, dict):
             return
         self._revision = int(snapshot.get("revision") or self._revision)
+        self._item_meta = self._extract_item_meta(snapshot)
         self._items = self._hydrate(snapshot)
+
+    def get_item_metadata(self, item_id: str) -> dict[str, list[str]]:
+        entry = self._item_meta.get(item_id) or {}
+        return {
+            "assigned_run_ids": list(entry.get("assigned_run_ids") or ()),
+            "deliverable_artifact_ids": list(entry.get("deliverable_artifact_ids") or ()),
+        }
+
+    async def link_item_metadata(
+        self,
+        item_id: str,
+        *,
+        assigned_run_ids: Sequence[str] | None = None,
+        deliverable_artifact_ids: Sequence[str] | None = None,
+    ) -> bool:
+        async with self._lock:
+            if not any(entry.id == item_id for entry in self._items):
+                return False
+            meta = self._item_meta.setdefault(item_id, {"assigned_run_ids": [], "deliverable_artifact_ids": []})
+            if assigned_run_ids is not None:
+                meta["assigned_run_ids"] = self._clean_str_list([*meta["assigned_run_ids"], *assigned_run_ids])
+            if deliverable_artifact_ids is not None:
+                meta["deliverable_artifact_ids"] = self._clean_str_list(
+                    [*meta["deliverable_artifact_ids"], *deliverable_artifact_ids]
+                )
+            await self._persist()
+            return True
+
+    def _serialize_item(self, item: PlanItem) -> dict[str, Any]:
+        meta = self._item_meta.get(item.id) or {}
+        assigned = self._clean_str_list(getattr(item, "assigned_run_ids", None) or meta.get("assigned_run_ids"))
+        deliverables = self._clean_str_list(
+            getattr(item, "deliverable_artifact_ids", None) or meta.get("deliverable_artifact_ids")
+        )
+        return {
+            "id": item.id,
+            "title": item.content,
+            "status": _PLAN_TO_PUBLIC_STATUS.get(item.status, TaskItemStatus.PENDING.value),
+            "parent_id": item.parent_id,
+            "depends_on": list(item.depends_on or ()),
+            "assigned_run_ids": assigned,
+            "deliverable_artifact_ids": deliverables,
+        }
 
     async def _persist(self) -> None:
         if not self._lease_token:
@@ -212,10 +310,7 @@ class RunPlanStore:
         snapshot = {
             "version": 1,
             "revision": self._revision,
-            "items": [
-                {"id": item.id, "title": item.content, "status": _PLAN_TO_PUBLIC_STATUS.get(item.status, TaskItemStatus.PENDING.value)}
-                for item in self._items
-            ],
+            "items": [self._serialize_item(item) for item in self._items],
         }
         async with self._sessions.begin() as db:
             await persist_run_task_list(db, self._run_id, self._lease_token, snapshot)
@@ -227,6 +322,8 @@ class RunPlanStore:
     async def set_items(self, items: list[PlanItem]) -> None:
         async with self._lock:
             self._items = [item.model_copy(deep=True) for item in items]
+            valid_ids = {item.id for item in self._items}
+            self._item_meta = {k: v for k, v in self._item_meta.items() if k in valid_ids}
             await self._persist()
 
     async def get_item(self, item_id: str) -> PlanItem | None:
@@ -274,6 +371,7 @@ class RunPlanStore:
             for index, item in enumerate(self._items):
                 if item.id == item_id:
                     self._items.pop(index)
+                    self._item_meta.pop(item_id, None)
                     await self._persist()
                     return True
             return False
@@ -281,23 +379,23 @@ class RunPlanStore:
 
 PLANNING_TOOL_DESCRIPTIONS: dict[str, str] = {
     "write_plan": (
-        "创建或整体替换当前运行的结构化任务清单。适用于 3 步及以上的多阶段工作、多源调研或多项待办"
-        "（单一简单动作或纯问答无需调用）。每次调用均须传入完整有序的步骤列表（含未变更、已完成或已跳过的步骤），"
-        "确保同一时刻仅 1 个步骤为 in_progress；在开始多步任务前首先调用，每步用简洁动宾短语写明具体可验证的动作。"
+        "创建或整体替换当前运行的结构化 DAG 任务计划。适用于 3 步及以上的多阶段工作、多源并行调研或复杂编排"
+        "（单一简单动作或纯问答无需调用）。支持通过 parent_id 组织父子层级、通过 depends_on 声明前置依赖关系，"
+        "互不依赖的并行分支允许多个步骤同时处于 in_progress；每次调用传入完整步骤列表，每步用简洁动宾短语写明具体可验证动作。"
     ),
     "read_plan": (
-        "读取当前任务清单的全部步骤（含步骤 id、内容、状态）及完成度摘要。"
+        "读取当前任务计划的全部步骤（含步骤 id、内容、状态、parent_id 与 depends_on 依赖）及完成度摘要。"
         "在进行单步增删改前调用以确认最新步骤 id 与剩余工作。"
     ),
     "add_task": (
-        "在不重写整张清单的前提下追加 1 个 pending 状态的新步骤（如执行途中新发现的排障或跟进项）。"
+        "在不重写整张计划的前提下追加 1 个 pending 状态的新步骤（支持指定 parent_id 与 depends_on 挂入 DAG）。"
     ),
     "update_task_status": (
-        "按步骤 id 实时更新单个步骤的状态。开始执行某步前设为 in_progress；"
+        "按步骤 id 实时更新单个步骤的状态。开始执行某步或并行分支前设为 in_progress；"
         "仅在该步彻底完成且无未解报错时立即设为 completed（严禁攒批延迟更新，未完成或受阻时保持 in_progress）。"
     ),
     "update_task_statuses": (
-        "在一次调用中原子更新多个步骤的状态，最适合在刚完成上一步（设为 completed）的同时将下一步切换为 in_progress；"
+        "在一次调用中原子更新多个步骤的状态，适用于同时收敛多个已完成分支并启动下一阶段并行步骤；"
         "请按实际先后顺序排列变更项。"
     ),
     "remove_task": (
@@ -311,7 +409,7 @@ class _NativePlanningToolSource:
         ToolCatalogEntry(
             model_name="write_plan",
             display_name="规划任务清单",
-            description="在复杂多步骤任务中创建并实时同步结构化执行计划",
+            description="在复杂多步骤任务中创建并实时同步结构化 DAG 执行计划",
             tier="system",
             prompt_group="task_list",
         ),
@@ -327,7 +425,7 @@ class _NativePlanningToolSource:
             initial_snapshot=run.task_list if isinstance(run.task_list, dict) else None,
             redis_enabled=context.settings.run.redis_enabled,
         )
-        return (Planning(store=store, guidance="", descriptions=PLANNING_TOOL_DESCRIPTIONS),)
+        return (Planning(store=store, guidance="", descriptions=PLANNING_TOOL_DESCRIPTIONS, enable_subtasks=True),)
 
     async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not supports_tools(context.model):
@@ -388,12 +486,132 @@ class _NativeAskUserToolSource:
         )
 
 
+class _SleepExecutionArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    duration_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        le=2_592_000,
+        description="相对当前时间休眠等待的秒数（1 秒至 30 天）",
+    )
+    until_iso: str | None = Field(
+        default=None,
+        max_length=64,
+        description="绝对恢复时间（ISO 8601 字符串，未带时区时默认东八区）",
+    )
+    wait_event_key: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="等待外部系统通过 POST /runs/events/{correlation_key} 触发回调的关联键",
+    )
+    reason: str = Field(
+        min_length=1,
+        max_length=512,
+        description="本次主动休眠或等待外部事件的原因说明",
+    )
+
+
+def make_sleep_execution_tool(context: ToolContext) -> Tool[Any]:
+    async def sleep_execution(_ctx: ToolContext, args: dict[str, Any]) -> str:
+        duration_seconds: int | None = args.get("duration_seconds")
+        raw_until: str | None = args.get("until_iso")
+        raw_event_key: str | None = args.get("wait_event_key")
+        reason = str(args.get("reason") or "").strip()
+
+        until_str = raw_until.strip() if isinstance(raw_until, str) and raw_until.strip() else None
+        event_key = raw_event_key.strip() if isinstance(raw_event_key, str) and raw_event_key.strip() else None
+        if duration_seconds is None and until_str is None and event_key is None:
+            raise ModelRetry("必须至少提供 duration_seconds、until_iso 或 wait_event_key 之一作为休眠唤醒条件")
+
+        resume_at_iso: str | None = None
+        if duration_seconds is not None:
+            resume_dt = shanghai_now() + timedelta(seconds=int(duration_seconds))
+            resume_at_iso = resume_dt.isoformat()
+        elif until_str is not None:
+            parsed_naive = parse_shanghai_naive_datetime(until_str)
+            if parsed_naive is None:
+                raise ModelRetry("until_iso 不是有效的 ISO 8601 时间格式，请传如 2026-12-16T09:00:00+08:00")
+            resume_at_iso = parsed_naive.replace(tzinfo=_SHANGHAI_TZ).isoformat()
+
+        interrupt_kind = (
+            InterruptKind.EXTERNAL_EVENT.value
+            if event_key is not None
+            else InterruptKind.TIMER.value
+        )
+        raise CallDeferred(
+            metadata={
+                "interrupt_kind": interrupt_kind,
+                "payload": {
+                    "resume_at": resume_at_iso,
+                    "correlation_key": event_key,
+                    "reason": reason,
+                },
+            },
+            kind="external",
+        )
+
+    desc = (
+        "主动挂起当前运行并立即释放执行槽，进入零资源休眠状态，直到指定时长/时间点到期（TIMER）"
+        "或外部系统触发关联事件回调（EXTERNAL_EVENT）后自动恢复执行。"
+    )
+    return make_native_tool(
+        name=SLEEP_EXECUTION_TOOL,
+        description=desc,
+        handler=sleep_execution,
+        args_model=_SleepExecutionArgs,
+        base_context=context,
+    )
+
+
+class _SleepExecutionToolSource:
+    catalog_entries: tuple[ToolCatalogEntry, ...] = (
+        ToolCatalogEntry(
+            model_name=SLEEP_EXECUTION_TOOL,
+            display_name="主动休眠等待",
+            description="挂起当前运行并释放执行槽，直到定时到期或外部事件回调后自动恢复",
+            tier="system",
+        ),
+    )
+
+    async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not supports_tools(context.model):
+            return ()
+        return (
+            ToolSpec(
+                name=SLEEP_EXECUTION_TOOL,
+                factory=make_sleep_execution_tool,
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                call_kind=RunCallKind.TOOL,
+                display_name="主动休眠等待",
+                consumes_tool_budget=False,
+                uses_execution_slot=False,
+                exclusive_scope="turn",
+            ),
+        )
+
+
+def register_sleep_and_stagnation_formatters() -> None:
+    register_deferred_resume_formatter(InterruptKind.TIMER, format_timer_resume_result)
+    register_deferred_resume_formatter(InterruptKind.EXTERNAL_EVENT, format_external_event_resume_result)
+    register_deferred_resume_formatter(InterruptKind.STAGNATION_ALERT, format_stagnation_alert_resume_result)
+
+
 def register_builtin_tool_sources() -> None:
     register_builtin_tool_source("workspace_files", WorkspaceToolSource())
     register_catalog_entry(TOOL_SEARCH_CATALOG_ENTRY)
     register_builtin_tool_source("task_list", _NativePlanningToolSource())
     register_builtin_tool_source("ask_user", _NativeAskUserToolSource())
+    register_builtin_tool_source("sleep_execution", _SleepExecutionToolSource())
     register_builtin_tool_source("code_execution", CodeExecutionToolSource())
+    register_sleep_and_stagnation_formatters()
+
+
+register_sleep_and_stagnation_formatters()
 
 
 def _fallback_tool_spec(tool_obj: Tool[Any], *, requires_approval: bool = False) -> ToolSpec:

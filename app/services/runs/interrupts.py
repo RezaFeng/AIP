@@ -1,5 +1,8 @@
 from collections.abc import Mapping, Set as AbstractSet
+from datetime import datetime
+import json
 from typing import Any, Protocol
+from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 from pydantic_ai_harness.ask_user import (
@@ -25,9 +28,34 @@ from app.services.runs.lifecycle import (
     RunNotFoundError,
     create_interrupt_request,
     get_accessible_run,
+    queue_run_notification,
     queue_worker_wakeup,
     transition_run_state,
 )
+
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def parse_shanghai_naive_datetime(raw: Any) -> datetime | None:
+    """将 ISO 8601 字符串或 datetime 规范化为东八区无时区 datetime，便于与数据库 ShanghaiDateTime 对齐。"""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.astimezone(_SHANGHAI_TZ).replace(tzinfo=None) if raw.tzinfo is not None else raw
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith(("Z", "z")):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(_SHANGHAI_TZ).replace(tzinfo=None)
+    return parsed
 
 
 class InterruptHandler(Protocol):
@@ -308,6 +336,12 @@ class DelegationInterruptHandler:
         tool_call_id = raw_payload.get("tool_call_id")
         if isinstance(tool_call_id, str) and tool_call_id:
             payload["tool_call_id"] = tool_call_id
+        tool_name = raw_payload.get("tool_name")
+        if isinstance(tool_name, str) and tool_name:
+            payload["tool_name"] = tool_name
+        map_config = raw_payload.get("map_config")
+        if isinstance(map_config, Mapping):
+            payload["map_config"] = dict(map_config)
         return payload
 
     def event_details(self, interrupt_id: str, payload: dict, expires_at: str | None) -> dict:
@@ -385,6 +419,379 @@ class DelegationInterruptHandler:
         return None
 
 
+class TimerInterruptHandler:
+    """定时休眠中断处理器（sleep_execution 定时触发，零资源挂起，由 Worker 巡检到期自动唤醒）。"""
+
+    kind = InterruptKind.TIMER
+
+    async def prepare_payload(
+        self,
+        db: AsyncSession,
+        run_id: str,
+        checkpoint_id: str,
+        raw_payload: dict,
+    ) -> dict:
+        del db, run_id, checkpoint_id
+        resume_dt = parse_shanghai_naive_datetime(raw_payload.get("resume_at"))
+        if resume_dt is None:
+            raise ValueError("定时休眠中断缺少有效的 resume_at 恢复时间")
+        reason = str(raw_payload.get("reason") or "定时休眠等待恢复").strip()[:512]
+        return {
+            "resume_at": resume_dt.replace(tzinfo=_SHANGHAI_TZ).isoformat(),
+            "reason": reason,
+        }
+
+    def event_details(self, interrupt_id: str, payload: dict, expires_at: str | None) -> dict:
+        return {
+            "version": 1,
+            "kind": InterruptKind.TIMER.value,
+            "interrupt_id": interrupt_id,
+            "expires_at": expires_at,
+            "resume_at": payload.get("resume_at"),
+            "reason": payload.get("reason"),
+        }
+
+    async def enrich_output(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        data: dict,
+        owner_id: int,
+        *,
+        run_settings: RunRuntimeSettings,
+    ) -> dict:
+        del db, run, owner_id, run_settings
+        data["allowed_scopes"] = []
+        return data
+
+    async def validate_and_resolve(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        decision: str,
+        *,
+        decisions: list[dict] | None,
+        answer: dict | None,
+        scope: SessionApprovalScope,
+        run_settings: RunRuntimeSettings,
+    ) -> tuple[InterruptState, dict, dict, bool]:
+        del db, run, interrupt, decision, decisions, answer, scope, run_settings
+        raise ValueError("定时休眠中断由系统到期自动唤醒，不支持人工提交")
+
+    async def apply_resolution(self, db: AsyncSession, run: AgentRun, grant: dict) -> None:
+        del db, run, grant
+        return None
+
+    async def verify_checkpoint(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        checkpoint_id: str,
+        kind: InterruptKind,
+        raw_payload: dict,
+        *,
+        interrupt_allowed_names: AbstractSet[str],
+    ) -> bool:
+        del db, raw_payload, interrupt_allowed_names
+        return (
+            kind == InterruptKind.TIMER
+            and checkpoint_id == run.checkpoint_id
+            and interrupt.state == InterruptState.RESOLVED
+            and isinstance(interrupt.resolution, dict)
+        )
+
+    async def before_resume(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        *,
+        lease_token: str,
+    ) -> None:
+        del db, run, interrupt, lease_token
+        return None
+
+
+class ExternalEventInterruptHandler:
+    """外部事件回调中断处理器（等待 POST /runs/events/{correlation_key} 触发唤醒）。"""
+
+    kind = InterruptKind.EXTERNAL_EVENT
+
+    async def prepare_payload(
+        self,
+        db: AsyncSession,
+        run_id: str,
+        checkpoint_id: str,
+        raw_payload: dict,
+    ) -> dict:
+        del db, run_id, checkpoint_id
+        raw_key = raw_payload.get("correlation_key")
+        correlation_key = raw_key.strip() if isinstance(raw_key, str) else ""
+        if not correlation_key or len(correlation_key) > 128:
+            raise ValueError("外部事件中断缺少有效的 correlation_key（1~128 字符）")
+        reason = str(raw_payload.get("reason") or "等待外部事件回调触发").strip()[:512]
+        payload: dict[str, Any] = {
+            "correlation_key": correlation_key,
+            "reason": reason,
+        }
+        resume_dt = parse_shanghai_naive_datetime(raw_payload.get("resume_at"))
+        if resume_dt is not None:
+            payload["resume_at"] = resume_dt.replace(tzinfo=_SHANGHAI_TZ).isoformat()
+        return payload
+
+    def event_details(self, interrupt_id: str, payload: dict, expires_at: str | None) -> dict:
+        return {
+            "version": 1,
+            "kind": InterruptKind.EXTERNAL_EVENT.value,
+            "interrupt_id": interrupt_id,
+            "expires_at": expires_at,
+            "correlation_key": payload.get("correlation_key"),
+            "resume_at": payload.get("resume_at"),
+            "reason": payload.get("reason"),
+        }
+
+    async def enrich_output(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        data: dict,
+        owner_id: int,
+        *,
+        run_settings: RunRuntimeSettings,
+    ) -> dict:
+        del db, run, owner_id, run_settings
+        data["allowed_scopes"] = []
+        return data
+
+    async def validate_and_resolve(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        decision: str,
+        *,
+        decisions: list[dict] | None,
+        answer: dict | None,
+        scope: SessionApprovalScope,
+        run_settings: RunRuntimeSettings,
+    ) -> tuple[InterruptState, dict, dict, bool]:
+        del db, run, interrupt, decision, decisions, answer, scope, run_settings
+        raise ValueError("外部事件中断请通过外部事件回调接口 POST /runs/events/{correlation_key} 触发恢复")
+
+    async def apply_resolution(self, db: AsyncSession, run: AgentRun, grant: dict) -> None:
+        del db, run, grant
+        return None
+
+    async def verify_checkpoint(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        checkpoint_id: str,
+        kind: InterruptKind,
+        raw_payload: dict,
+        *,
+        interrupt_allowed_names: AbstractSet[str],
+    ) -> bool:
+        del db, interrupt_allowed_names
+        saved_key = (interrupt.payload or {}).get("correlation_key")
+        raw_key = raw_payload.get("correlation_key")
+        key_matches = not raw_key or str(raw_key).strip() == str(saved_key or "").strip()
+        return (
+            kind == InterruptKind.EXTERNAL_EVENT
+            and checkpoint_id == run.checkpoint_id
+            and interrupt.state == InterruptState.RESOLVED
+            and isinstance(interrupt.resolution, dict)
+            and key_matches
+        )
+
+    async def before_resume(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        *,
+        lease_token: str,
+    ) -> None:
+        del db, run, interrupt, lease_token
+        return None
+
+
+class StagnationAlertInterruptHandler:
+    """语义停滞告警安全挂起中断处理器：允许用户或父控审查停滞诊断后决定继续推进、补充指导或终止运行。"""
+
+    kind = InterruptKind.STAGNATION_ALERT
+
+    async def prepare_payload(
+        self,
+        db: AsyncSession,
+        run_id: str,
+        checkpoint_id: str,
+        raw_payload: dict,
+    ) -> dict:
+        del db, run_id, checkpoint_id
+        reason = str(raw_payload.get("reason") or "检测到连续多步消耗预算但未产生有效进展，已安全暂停等待人工确认").strip()[:512]
+        diagnostics = raw_payload.get("diagnostics")
+        suggested = raw_payload.get("suggested_actions")
+        payload: dict[str, Any] = {
+            "reason": reason,
+            "diagnostics": dict(diagnostics) if isinstance(diagnostics, Mapping) else {
+                k: v for k, v in raw_payload.items() if k not in {"reason", "suggested_actions"}
+            },
+            "suggested_actions": (
+                [str(item).strip() for item in suggested if str(item).strip()][:6]
+                if isinstance(suggested, list)
+                else ["补充新的排查方向后继续执行", "停止本次运行并保留当前检查点"]
+            ),
+        }
+        return payload
+
+    def event_details(self, interrupt_id: str, payload: dict, expires_at: str | None) -> dict:
+        return {
+            "version": 1,
+            "kind": InterruptKind.STAGNATION_ALERT.value,
+            "interrupt_id": interrupt_id,
+            "expires_at": expires_at,
+            "reason": payload.get("reason"),
+            "diagnostics": payload.get("diagnostics") or {},
+            "suggested_actions": payload.get("suggested_actions") or [],
+        }
+
+    async def enrich_output(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        data: dict,
+        owner_id: int,
+        *,
+        run_settings: RunRuntimeSettings,
+    ) -> dict:
+        del db, run, owner_id, run_settings
+        data["allowed_scopes"] = [SessionApprovalScope.ONCE]
+        payload = data.get("payload")
+        if isinstance(payload, dict) and not payload.get("display_summary"):
+            reason = str(payload.get("reason") or "任务出现语义停滞")
+            data["payload"] = {**payload, "display_summary": f"停滞告警：{reason}"}
+        return data
+
+    async def validate_and_resolve(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        decision: str,
+        *,
+        decisions: list[dict] | None,
+        answer: dict | None,
+        scope: SessionApprovalScope,
+        run_settings: RunRuntimeSettings,
+    ) -> tuple[InterruptState, dict, dict, bool]:
+        del db, run, interrupt, run_settings
+        allowed = {
+            InterruptDecision.APPROVE,
+            InterruptDecision.RESOLVE,
+            InterruptDecision.ANSWER,
+            InterruptDecision.STOP,
+            InterruptDecision.REJECT,
+        }
+        if scope != SessionApprovalScope.ONCE or decisions is not None or decision not in allowed:
+            raise ValueError("停滞告警中断仅支持继续恢复（approve/resolve/answer）或停止任务（stop/reject）")
+        if decision in {InterruptDecision.STOP, InterruptDecision.REJECT}:
+            return InterruptState.CANCELLED, {"decision": decision, "scope": str(scope)}, {}, True
+        guidance = ""
+        if isinstance(answer, Mapping):
+            raw_g = answer.get("guidance") or answer.get("custom_text") or answer.get("message") or answer.get("note")
+            if isinstance(raw_g, str):
+                guidance = raw_g.strip()[:4000]
+        resolution: dict[str, Any] = {
+            "decision": decision,
+            "scope": str(scope),
+            "guidance": guidance,
+        }
+        if isinstance(answer, Mapping):
+            resolution["answer"] = dict(answer)
+        return InterruptState.RESOLVED, resolution, {}, False
+
+    async def apply_resolution(self, db: AsyncSession, run: AgentRun, grant: dict) -> None:
+        del db, run, grant
+        return None
+
+    async def verify_checkpoint(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        checkpoint_id: str,
+        kind: InterruptKind,
+        raw_payload: dict,
+        *,
+        interrupt_allowed_names: AbstractSet[str],
+    ) -> bool:
+        del db, raw_payload, interrupt_allowed_names
+        return (
+            kind == InterruptKind.STAGNATION_ALERT
+            and checkpoint_id == run.checkpoint_id
+            and interrupt.state == InterruptState.RESOLVED
+            and isinstance(interrupt.resolution, dict)
+        )
+
+    async def before_resume(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        *,
+        lease_token: str,
+    ) -> None:
+        del db, run, interrupt, lease_token
+        return None
+
+
+def format_timer_resume_result(payload: Mapping[str, Any], resolution: Mapping[str, Any]) -> str:
+    """将定时休眠恢复结果格式化为返回给模型的结构化 JSON 文本。"""
+    return json.dumps(
+        {
+            "resumed": True,
+            "trigger": str(resolution.get("trigger") or "timer_due"),
+            "scheduled_resume_at": payload.get("resume_at"),
+            "resumed_at": resolution.get("resumed_at"),
+            "reason": payload.get("reason"),
+        },
+        ensure_ascii=False,
+    )
+
+
+def format_external_event_resume_result(payload: Mapping[str, Any], resolution: Mapping[str, Any]) -> str:
+    """将外部事件回调恢复结果格式化为返回给模型的结构化 JSON 文本。"""
+    return json.dumps(
+        {
+            "resumed": True,
+            "trigger": str(resolution.get("trigger") or "external_event"),
+            "correlation_key": payload.get("correlation_key"),
+            "timed_out": bool(resolution.get("timed_out", False)),
+            "event_payload": resolution.get("event_payload") if isinstance(resolution.get("event_payload"), Mapping) else {},
+            "received_at": resolution.get("received_at") or resolution.get("resumed_at"),
+            "reason": payload.get("reason"),
+        },
+        ensure_ascii=False,
+    )
+
+
+def format_stagnation_alert_resume_result(payload: Mapping[str, Any], resolution: Mapping[str, Any]) -> str:
+    """将停滞告警人工确认后的恢复指导格式化为返回给模型的结构化 JSON 文本。"""
+    return json.dumps(
+        {
+            "resumed": True,
+            "decision": str(resolution.get("decision") or InterruptDecision.APPROVE),
+            "guidance": str(resolution.get("guidance") or ""),
+            "reason": payload.get("reason"),
+        },
+        ensure_ascii=False,
+    )
+
+
 _INTERRUPT_HANDLERS: dict[InterruptKind, InterruptHandler] = {}
 
 
@@ -402,6 +809,9 @@ def get_interrupt_handler(kind: str | InterruptKind) -> InterruptHandler:
 
 register_interrupt_handler(UserQuestionInterruptHandler())
 register_interrupt_handler(DelegationInterruptHandler())
+register_interrupt_handler(TimerInterruptHandler())
+register_interrupt_handler(ExternalEventInterruptHandler())
+register_interrupt_handler(StagnationAlertInterruptHandler())
 
 
 async def persist_interrupt(
@@ -437,6 +847,19 @@ async def persist_interrupt(
             db.info["_interrupt_run_settings"] = prev_settings
         else:
             db.info.pop("_interrupt_run_settings", None)
+    column_updated = False
+    if created.resume_at is None and payload.get("resume_at") is not None:
+        parsed_resume = parse_shanghai_naive_datetime(payload.get("resume_at"))
+        if parsed_resume is not None:
+            created.resume_at = parsed_resume
+            column_updated = True
+    if created.correlation_key is None and isinstance(payload.get("correlation_key"), str):
+        cleaned_key = payload["correlation_key"].strip()[:128]
+        if cleaned_key:
+            created.correlation_key = cleaned_key
+            column_updated = True
+    if column_updated:
+        await db.flush()
     for listener in iter_interrupt_persisted_listeners():
         await listener(db, created)
     return created
@@ -556,6 +979,10 @@ async def resolve_interrupt_by_id(
         raise PermissionError(access.denial_reason or "当前用户无权审批该运行中断")
     if interrupt.kind == InterruptKind.DELEGATION:
         raise RunConflictError("子代理委派中断由系统自动唤醒，不支持手动恢复")
+    if interrupt.kind == InterruptKind.TIMER:
+        raise RunConflictError("定时休眠中断由系统到期自动唤醒，不支持手动恢复")
+    if interrupt.kind == InterruptKind.EXTERNAL_EVENT:
+        raise RunConflictError("外部事件中断请通过外部事件回调接口触发恢复")
     if str(interrupt.kind) != kind:
         raise ValueError(f"中断类型不匹配：当前中断为 {interrupt.kind}")
     return await resolve_interrupt(
@@ -569,3 +996,178 @@ async def resolve_interrupt_by_id(
         scope=scope,
         run_settings=run_settings,
     )
+
+
+async def resolve_due_timer_interrupts(db: AsyncSession, *, limit: int = 100) -> int:
+    """扫描已到期的 TIMER（及带超时兜底的 EXTERNAL_EVENT）中断，CAS 置 RESOLVED 并唤醒 Worker。"""
+    if not 1 <= limit <= 1000:
+        raise ValueError("无效的定时中断扫描数量")
+    now = shanghai_now(naive=True)
+    now_iso = shanghai_now().isoformat()
+    due_rows = list(
+        (
+            await db.scalars(
+                select(RunInterrupt)
+                .where(
+                    RunInterrupt.state == InterruptState.PENDING,
+                    RunInterrupt.is_deleted == 0,
+                    RunInterrupt.kind.in_((InterruptKind.TIMER, InterruptKind.EXTERNAL_EVENT)),
+                    RunInterrupt.resume_at.is_not(None),
+                    RunInterrupt.resume_at <= now,
+                )
+                .order_by(RunInterrupt.resume_at.asc(), RunInterrupt.id.asc())
+                .limit(limit)
+            )
+        ).all()
+    )
+    resolved_count = 0
+    for interrupt in due_rows:
+        run = await db.get(AgentRun, interrupt.run_id)
+        if run is None or run.state != RunState.INTERRUPTED or run.checkpoint_id != interrupt.checkpoint_id:
+            continue
+        is_fallback = interrupt.kind == InterruptKind.EXTERNAL_EVENT
+        resolution = {
+            "decision": InterruptDecision.RESOLVE.value,
+            "trigger": "timer_fallback" if is_fallback else "timer_due",
+            "timed_out": is_fallback,
+            "resumed_at": now_iso,
+        }
+        res = await db.execute(
+            update(RunInterrupt)
+            .where(
+                RunInterrupt.id == interrupt.id,
+                RunInterrupt.state == InterruptState.PENDING,
+                RunInterrupt.is_deleted == 0,
+            )
+            .values(
+                state=InterruptState.RESOLVED,
+                resolution=resolution,
+                resolved_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if res.rowcount != 1:
+            continue
+        await db.refresh(interrupt)
+        queue_run_notification(db, run.id)
+        queue_worker_wakeup(db, "timer_interrupt_resolved")
+        for listener in iter_interrupt_resolved_listeners():
+            await listener(db, run, interrupt)
+        resolved_count += 1
+    return resolved_count
+
+
+async def resolve_external_event_interrupt(
+    db: AsyncSession,
+    correlation_key: str,
+    *,
+    actor_id: int,
+    event_payload: Mapping[str, Any] | None = None,
+    idempotency_key: str | None = None,
+) -> list[RunInterrupt]:
+    """在严格租户隔离与运行审批权限校验下，将匹配 correlation_key 的 pending EXTERNAL_EVENT 置 RESOLVED 并唤醒 Worker。"""
+    cleaned_key = (correlation_key or "").strip()
+    if not cleaned_key or len(cleaned_key) > 128:
+        raise ValueError("外部事件关联键无效（需为 1~128 字符）")
+    cleaned_idem = (idempotency_key or "").strip()[:128] or None
+
+    pending_rows = list(
+        (
+            await db.scalars(
+                select(RunInterrupt)
+                .where(
+                    RunInterrupt.kind == InterruptKind.EXTERNAL_EVENT,
+                    RunInterrupt.state == InterruptState.PENDING,
+                    RunInterrupt.correlation_key == cleaned_key,
+                    RunInterrupt.is_deleted == 0,
+                )
+                .order_by(RunInterrupt.create_time.asc(), RunInterrupt.id.asc())
+            )
+        ).all()
+    )
+
+    if not pending_rows:
+        if cleaned_idem is not None:
+            replayed_candidates = list(
+                (
+                    await db.scalars(
+                        select(RunInterrupt)
+                        .where(
+                            RunInterrupt.kind == InterruptKind.EXTERNAL_EVENT,
+                            RunInterrupt.state == InterruptState.RESOLVED,
+                            RunInterrupt.correlation_key == cleaned_key,
+                            RunInterrupt.is_deleted == 0,
+                        )
+                        .order_by(RunInterrupt.resolved_at.desc(), RunInterrupt.id.desc())
+                        .limit(20)
+                    )
+                ).all()
+            )
+            replayed: list[RunInterrupt] = []
+            for item in replayed_candidates:
+                if isinstance(item.resolution, Mapping) and item.resolution.get("idempotency_key") == cleaned_idem:
+                    try:
+                        _run, access = await get_accessible_run(db, item.run_id, actor_id)
+                    except RunNotFoundError:
+                        continue
+                    if access.can_approve:
+                        replayed.append(item)
+            if replayed:
+                return replayed
+        raise RunNotFoundError("未找到匹配该关联键的待触发外部事件中断")
+
+    now = shanghai_now(naive=True)
+    now_iso = shanghai_now().isoformat()
+    resolved_items: list[RunInterrupt] = []
+    denied_any = False
+
+    for interrupt in pending_rows:
+        try:
+            run, access = await get_accessible_run(db, interrupt.run_id, actor_id)
+        except RunNotFoundError:
+            denied_any = True
+            continue
+        if not access.can_approve:
+            denied_any = True
+            continue
+        if run.state != RunState.INTERRUPTED or run.checkpoint_id != interrupt.checkpoint_id:
+            continue
+        resolution: dict[str, Any] = {
+            "decision": InterruptDecision.RESOLVE.value,
+            "trigger": "external_event",
+            "correlation_key": cleaned_key,
+            "event_payload": dict(event_payload or {}),
+            "received_at": now_iso,
+            "timed_out": False,
+        }
+        if cleaned_idem is not None:
+            resolution["idempotency_key"] = cleaned_idem
+        res = await db.execute(
+            update(RunInterrupt)
+            .where(
+                RunInterrupt.id == interrupt.id,
+                RunInterrupt.state == InterruptState.PENDING,
+                RunInterrupt.is_deleted == 0,
+            )
+            .values(
+                state=InterruptState.RESOLVED,
+                resolution=resolution,
+                resolved_by=actor_id,
+                resolved_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if res.rowcount != 1:
+            continue
+        await db.refresh(interrupt)
+        queue_run_notification(db, run.id)
+        queue_worker_wakeup(db, "external_event_resolved")
+        for listener in iter_interrupt_resolved_listeners():
+            await listener(db, run, interrupt)
+        resolved_items.append(interrupt)
+
+    if not resolved_items:
+        if denied_any:
+            raise PermissionError("当前用户无权触发该外部事件对应的运行恢复")
+        raise RunConflictError("外部事件中断状态已变化，请刷新后确认")
+    return resolved_items

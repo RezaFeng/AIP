@@ -181,10 +181,54 @@ class UserQuestionResolveIn(BaseModel):
     answer: dict[str, Any] | None = Field(default=None, description="结构化答复内容", examples=[{"selected": ["选项A"]}])
 
 
+class StagnationAlertResolveIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["stagnation_alert"] = Field(default="stagnation_alert", description="语义停滞告警中断类型标识", examples=["stagnation_alert"])
+    decision: Literal["approve", "resolve", "answer", "stop", "reject"] = Field(description="停滞告警处置决定（继续或停止）", examples=["approve"])
+    answer: dict[str, Any] | None = Field(
+        default=None,
+        description="可选的继续执行纠偏指导或补充说明",
+        examples=[{"guidance": "跳过当前报错接口，改用本地历史数据继续分析"}],
+    )
+
+
 RunInterruptResolveIn = Annotated[
-    ToolApprovalResolveIn | UserQuestionResolveIn,
+    ToolApprovalResolveIn | UserQuestionResolveIn | StagnationAlertResolveIn,
     Field(discriminator="kind"),
 ]
+
+
+class RunExternalEventIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    payload: dict[str, Any] = Field(
+        default_factory=dict,
+        description="外部系统回调携带的结构化事件载荷",
+        examples=[{"status": "approved", "ticket_id": "TICK-001"}],
+    )
+    idempotency_key: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="可选的外部事件投递幂等键",
+        examples=["evt-20261215-001"],
+    )
+
+
+class RunExternalEventOut(BaseModel):
+    correlation_key: str = Field(description="外部事件关联匹配键", examples=["approval:ticket-001"])
+    resolved_count: int = Field(ge=0, description="本次成功唤醒的运行中断数量", examples=[1])
+    run_ids: list[str] = Field(
+        default_factory=list,
+        description="被本次外部事件唤醒的运行 ID 列表",
+        examples=[["550e8400-e29b-41d4-a716-446655440000"]],
+    )
+    interrupt_ids: list[str] = Field(
+        default_factory=list,
+        description="本次转为已解决状态的中断 ID 列表",
+        examples=[["550e8400-e29b-41d4-a716-446655440001"]],
+    )
 
 
 class InterruptOut(BaseModel):

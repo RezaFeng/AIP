@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime
 import json
 from typing import Any, Protocol
 from uuid import uuid4
@@ -16,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
+from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunCallKind, RunExecutionMode, RunState, RunTriggerSource
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
@@ -23,7 +25,7 @@ from app.core.settings import McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog
-from app.models.run import AgentRun
+from app.models.run import AgentRun, AgentRunMessage
 from app.models.session import AgentSession
 from app.schemas.task_list import summarize_task_list_progress
 from app.services.agents.service import (
@@ -37,12 +39,14 @@ from app.services.agents.service import (
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import ArtifactError
 from app.services.artifacts.context import filter_vision_context_ids, save_run_attachments, uploaded_artifacts
+from app.services.artifacts.store import list_ready_deliverables_by_runs
 from app.services.projects.service import get_owned_project_summary, touch_project_activity
 from app.services.providers.availability import effective_capabilities
 from app.services.runs.hooks import (
     ContextDocumentItem,
     RunContextContribution,
     register_run_context_provider,
+    register_run_state_listener,
 )
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
@@ -59,6 +63,7 @@ from app.services.runs.lifecycle import (
 )
 from app.services.runs.queries import load_run_user_message_and_attachments
 from app.services.sessions.delegation import load_delegatable_roster
+from app.services.sessions.inbox import INBOX_SOURCE_WORKSPACE_TASK_TERMINAL, enqueue_session_inbox_event
 from app.services.sessions.service import (
     effective_session_model,
     list_space_topic_sessions,
@@ -91,6 +96,7 @@ HANDOFF_TO_AGENT_TOOL = "handoff_to_agent"
 
 _MAX_HANDOFF_PROMPT_CHARS = 32_768
 _MAX_USER_EXCERPT_CHARS = 20_000
+_WORKSPACE_NOTIFY_KEY_PREFIX = "ws_task_notify:"
 
 
 class SpaceWorkspaceAdapter(Protocol):
@@ -211,6 +217,10 @@ class _DispatchWorkspaceTaskArgs(BaseModel):
     agent_id: int | None = Field(default=None, gt=0, description="目标专职智能体 ID；留空表示默认主控或群助手")
     session_id: str | None = Field(default=None, max_length=36, description="可选：续接指定开放会话 ID；留空则新建并行会话")
     topic_title: str | None = Field(default=None, max_length=64, description="新建会话时的简短中文标题")
+    notify_on_complete: bool = Field(
+        default=False,
+        description="为 true 时，该后台任务进入终态后自动向当前发起会话投递反应式收件箱通知唤醒主控",
+    )
 
 
 class _UpdateQueuedWorkspaceTaskArgs(BaseModel):
@@ -384,6 +394,7 @@ def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
         target_agent_id: int | None = args["agent_id"]
         explicit_session_id: str | None = (args["session_id"] or "").strip() or None
         topic_title: str | None = (args["topic_title"] or "").strip() or None
+        notify_on_complete: bool = bool(args.get("notify_on_complete", False))
         redis_enabled = bool(ctx.settings.run.redis_enabled) if ctx.settings is not None else False
         signals = PostCommitSignals()
 
@@ -422,8 +433,13 @@ def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
                     )
                 except CustomException as exc:
                     raise ModelRetry(str(exc.detail)) from None
+                if notify_on_complete and current_run.session_id and result.get("run_id"):
+                    spawned_space_run = await db.get(AgentRun, str(result["run_id"]))
+                    if spawned_space_run is not None:
+                        spawned_space_run.request_key = f"{_WORKSPACE_NOTIFY_KEY_PREFIX}{current_run.session_id}:{uuid4().hex[:12]}"
+                        await db.flush()
                 signals = pop_post_commit_signals(db)
-                payload = result
+                payload = {**result, "notify_on_complete": notify_on_complete}
             elif current_run.project_id is not None and current_run.space_id is None:
                 owner_id = current_run.owner_id
                 try:
@@ -512,6 +528,11 @@ def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
                     if not target_agent.is_system_default
                     else AgentWorkspaceMode.SHARED.value
                 )
+                task_request_key = (
+                    f"{_WORKSPACE_NOTIFY_KEY_PREFIX}{current_run.session_id}:{uuid4().hex[:12]}"
+                    if (notify_on_complete and current_run.session_id)
+                    else f"ws_task:{ctx.run_id}:{uuid4().hex[:12]}"
+                )
                 try:
                     spawned = await create_run(
                         db,
@@ -521,7 +542,7 @@ def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
                         thread_id=target_session.thread_id,
                         model_id=target_model.id,
                         input_text=prompt,
-                        request_key=f"ws_task:{ctx.run_id}:{uuid4().hex[:12]}",
+                        request_key=task_request_key,
                         allow_thread_queue=True,
                         execution_mode=RunExecutionMode.BACKGROUND.value,
                         agent_config_version=target_agent.version,
@@ -560,6 +581,7 @@ def _make_dispatch_workspace_task_tool(context: ToolContext) -> Tool[Any]:
                     "topic_title": target_session.title,
                     "agent_id": spawned.agent_id,
                     "state": spawned.state,
+                    "notify_on_complete": notify_on_complete,
                 }
             else:
                 raise ModelRetry("当前运行不在项目工作区或协作空间内，无法派发工作区任务")
@@ -1375,8 +1397,62 @@ class HandoffToolSource:
         )
 
 
+async def on_workspace_task_run_state_changed(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
+    """工作区任务（notify_on_complete=True）进入终态时，向发起会话写入 SessionInboxEvent 反应式唤醒。"""
+    if state not in TERMINAL_STATES or run.parent_run_id is not None:
+        return
+    req_key = run.request_key or ""
+    if not req_key.startswith(_WORKSPACE_NOTIFY_KEY_PREFIX):
+        return
+    parts = req_key.split(":", 2)
+    if len(parts) < 2 or not parts[1]:
+        return
+    origin_session_id = parts[1]
+    origin_session = await db.get(AgentSession, origin_session_id)
+    if origin_session is None or origin_session.is_deleted != 0 or origin_session.archived:
+        return
+    if origin_session.space_id != run.space_id:
+        return
+    if run.project_id is not None and origin_session.project_id != run.project_id:
+        return
+    raw_ans = await db.scalar(
+        select(AgentRunMessage.content).where(
+            AgentRunMessage.run_id == run.id,
+            AgentRunMessage.role == MessageRole.ASSISTANT,
+            AgentRunMessage.is_deleted == 0,
+        )
+    )
+    delivs = await list_ready_deliverables_by_runs(db, [run.id])
+    target_session = await db.get(AgentSession, run.session_id) if run.session_id else None
+    payload: dict[str, Any] = {
+        "run_id": run.id,
+        "session_id": run.session_id,
+        "thread_id": run.thread_id,
+        "topic_title": target_session.title if target_session is not None else (run.display_name or "工作区后台任务"),
+        "agent_id": run.agent_id,
+        "state": state,
+        "failure_code": run.failure_code,
+    }
+    if isinstance(raw_ans, str) and raw_ans.strip():
+        payload["answer_preview"] = " ".join(raw_ans.split())[:600]
+    if items := delivs.get(run.id):
+        payload["artifacts"] = items[:12]
+    await enqueue_session_inbox_event(
+        db,
+        session_id=origin_session.id,
+        thread_id=origin_session.thread_id,
+        owner_id=origin_session.owner_id,
+        space_id=origin_session.space_id,
+        source_kind=INBOX_SOURCE_WORKSPACE_TASK_TERMINAL,
+        source_run_id=run.id,
+        payload=payload,
+        now=now,
+    )
+
+
 def register_workspace_task_plugins() -> None:
-    """幂等注册工作区任务编排、专职受控转交与项目共享黑板插件。"""
+    """幂等注册工作区任务编排、专职受控转交、工作区任务完成回调与项目共享黑板插件。"""
     register_tool_source(WORKSPACE_TASKS_PLUGIN_NAME, WorkspaceTaskToolSource())
     register_tool_source(SPECIALIST_HANDOFF_PLUGIN_NAME, HandoffToolSource())
     register_run_context_provider(PROJECT_BLACKBOARD_PLUGIN_NAME, _project_blackboard_context_provider)
+    register_run_state_listener(WORKSPACE_TASKS_PLUGIN_NAME, on_workspace_task_run_state_changed)

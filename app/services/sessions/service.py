@@ -6,7 +6,7 @@ from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from pydantic_ai.messages import ModelResponse
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -73,10 +73,14 @@ class SpaceTopicSessionSummary:
     version: int
     created_at: datetime
     updated_at: datetime
+    last_reply_seq: int | None = None
+    last_reply_preview: str | None = None
+    topic_digest_json: dict[str, Any] | None = None
 
 
 def _to_space_topic_summary(session: AgentSession) -> SpaceTopicSessionSummary:
     now = shanghai_now(naive=True)
+    raw_digest = getattr(session, "topic_digest_json", None)
     return SpaceTopicSessionSummary(
         id=session.id,
         space_id=str(session.space_id or ""),
@@ -90,6 +94,9 @@ def _to_space_topic_summary(session: AgentSession) -> SpaceTopicSessionSummary:
         version=session.version,
         created_at=session.create_time or now,
         updated_at=session.update_time or now,
+        last_reply_seq=session.last_reply_seq,
+        last_reply_preview=session.last_reply_preview,
+        topic_digest_json=dict(raw_digest) if isinstance(raw_digest, dict) else None,
     )
 
 
@@ -145,8 +152,8 @@ async def get_space_topic_sessions_by_ids(
     db: AsyncSession,
     space_id: str,
     session_ids: Sequence[str],
-) -> dict[str, AgentSession]:
-    """按 space_id 与 session_ids 批量查询未删除的协作空间话题会话（单次 IN 查询）。"""
+) -> dict[str, SpaceTopicSessionSummary]:
+    """按 space_id 与 session_ids 批量查询未删除的协作空间话题会话摘要（单次 IN 查询）。"""
     unique_ids = list(dict.fromkeys(sid for sid in session_ids if sid))
     if not unique_ids:
         return {}
@@ -159,7 +166,63 @@ async def get_space_topic_sessions_by_ids(
             )
         )
     ).all()
-    return {row.id: row for row in rows}
+    return {row.id: _to_space_topic_summary(row) for row in rows}
+
+
+async def update_session_reply_digest(
+    db: AsyncSession,
+    session_id: str,
+    *,
+    reply_seq: int | None = None,
+    reply_preview: str | None = None,
+    topic_digest: dict[str, Any] | None = None,
+) -> None:
+    """按 session_id 原子更新话题回复投影与结构化进展摘要；仅当 reply_seq 不回退时更新序号与预览。"""
+    cleaned_sid = (session_id or "").strip()
+    if not cleaned_sid:
+        return
+    normalized_preview = " ".join(reply_preview.split())[:200] if isinstance(reply_preview, str) and reply_preview.strip() else None
+    normalized_digest = dict(topic_digest) if isinstance(topic_digest, dict) else None
+
+    if reply_seq is not None:
+        seq_val = int(reply_seq)
+        seq_values: dict[str, Any] = {"last_reply_seq": seq_val}
+        if reply_preview is not None:
+            seq_values["last_reply_preview"] = normalized_preview
+        if normalized_digest is not None:
+            seq_values["topic_digest_json"] = normalized_digest
+        res = await db.execute(
+            update(AgentSession)
+            .where(
+                AgentSession.id == cleaned_sid,
+                AgentSession.is_deleted == 0,
+                or_(AgentSession.last_reply_seq.is_(None), AgentSession.last_reply_seq <= seq_val),
+            )
+            .values(**seq_values)
+            .execution_options(synchronize_session="fetch")
+        )
+        if res.rowcount == 0 and normalized_digest is not None:
+            await db.execute(
+                update(AgentSession)
+                .where(AgentSession.id == cleaned_sid, AgentSession.is_deleted == 0)
+                .values(topic_digest_json=normalized_digest)
+                .execution_options(synchronize_session="fetch")
+            )
+        return
+
+    values: dict[str, Any] = {}
+    if reply_preview is not None:
+        values["last_reply_preview"] = normalized_preview
+    if normalized_digest is not None:
+        values["topic_digest_json"] = normalized_digest
+    if not values:
+        return
+    await db.execute(
+        update(AgentSession)
+        .where(AgentSession.id == cleaned_sid, AgentSession.is_deleted == 0)
+        .values(**values)
+        .execution_options(synchronize_session="fetch")
+    )
 
 
 async def load_project_sibling_session_digests(
@@ -286,9 +349,9 @@ async def list_space_topic_sessions(
     filter_by_agent: bool = False,
     include_archived: bool = False,
     include_automations: bool = False,
-    limit: int = 50,
+    limit: int | None = None,
 ) -> list[SpaceTopicSessionSummary]:
-    """按最近活跃时间倒序列出协作空间内的话题会话摘要。"""
+    """按最近活跃时间倒序列出协作空间内的话题会话摘要（limit=None 时不设硬截断）。"""
     conditions = [
         AgentSession.space_id == space_id,
         AgentSession.is_deleted == 0,
@@ -304,9 +367,10 @@ async def list_space_topic_sessions(
         conditions.append(AgentSession.archived.is_(False))
     if not include_automations:
         conditions.append(AgentSession.automation_id.is_(None))
-    rows = (
-        await db.scalars(select(AgentSession).where(*conditions).order_by(AgentSession.update_time.desc(), AgentSession.id.desc()).limit(max(1, int(limit))))
-    ).all()
+    stmt = select(AgentSession).where(*conditions).order_by(AgentSession.update_time.desc(), AgentSession.id.desc())
+    if limit is not None:
+        stmt = stmt.limit(max(1, int(limit)))
+    rows = (await db.scalars(stmt)).all()
     return [_to_space_topic_summary(item) for item in rows]
 
 
