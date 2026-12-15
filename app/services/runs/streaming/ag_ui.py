@@ -318,7 +318,8 @@ class AGUIEventBridge:
         ev_type = str(ev.get("type") or "")
         key_field = "toolCallId" if ev_type == EventType.TOOL_CALL_ARGS.value else "messageId"
         key_val = ev.get(key_field)
-        delta_text = ev.get("delta") if isinstance(ev.get("delta"), str) else ""
+        raw_delta = ev.get("delta")
+        delta_text = raw_delta if isinstance(raw_delta, str) else ""
 
         if self._active_block is not None and (
             self._active_block.event_type != ev_type or self._active_block.key_value != key_val

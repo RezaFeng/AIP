@@ -1353,16 +1353,54 @@ async def review_memory_proposal(
     now = shanghai_now(naive=True)
     generation = _generation()
     if body.decision == MemoryReviewDecision.REJECT:
-        proposal.state = MemoryItemState.REJECTED.value
-        proposal.revision = int(proposal.revision) + 1
-        proposal.content = ""
-        proposal.review_note = body.note
-        proposal.confirmed_by_user_id = actor.user_id
-        proposal.confirmed_at = now
+        rejected = await db.execute(
+            update(MemoryItem)
+            .where(
+                MemoryItem.tenant_id == actor.tenant_id,
+                MemoryItem.id == proposal_id,
+                MemoryItem.scope_id == scope.id,
+                MemoryItem.revision == expected_revision,
+                MemoryItem.state == MemoryItemState.PENDING_REVIEW.value,
+            )
+            .values(
+                state=MemoryItemState.REJECTED.value,
+                revision=MemoryItem.revision + 1,
+                content="",
+                review_note=body.note,
+                confirmed_by_user_id=actor.user_id,
+                confirmed_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if rejected.rowcount != 1:
+            await db.rollback()
+            raise _precondition_failed()
         await _suppress_item_evidence(db, proposal, MemorySuppressionReason.REJECTED)
+        await db.refresh(proposal)
         await db.flush()
         result_item = proposal
     elif proposal.target_item_id is not None:
+        proposal_applied = await db.execute(
+            update(MemoryItem)
+            .where(
+                MemoryItem.tenant_id == actor.tenant_id,
+                MemoryItem.id == proposal_id,
+                MemoryItem.scope_id == scope.id,
+                MemoryItem.revision == expected_revision,
+                MemoryItem.state == MemoryItemState.PENDING_REVIEW.value,
+            )
+            .values(
+                state=MemoryItemState.APPLIED.value,
+                revision=MemoryItem.revision + 1,
+                confirmed_by_user_id=actor.user_id,
+                confirmed_at=now,
+                review_note=body.note or proposal.review_note,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if proposal_applied.rowcount != 1:
+            await db.rollback()
+            raise _precondition_failed()
         target_values: dict[str, Any] = {
             "subject": (body.subject or proposal.subject).strip(),
             "content": (body.content or proposal.content).strip(),
@@ -1390,11 +1428,6 @@ async def review_memory_proposal(
             raise CustomException(status_code=409, error_code="MEMORY_TARGET_CHANGED", detail="被替换的记忆已被他人更改，请重新确认差异")
         target = await db.get(MemoryItem, proposal.target_item_id, populate_existing=True)
         assert target is not None
-        proposal.state = MemoryItemState.APPLIED.value
-        proposal.revision = int(proposal.revision) + 1
-        proposal.confirmed_by_user_id = actor.user_id
-        proposal.confirmed_at = now
-        proposal.review_note = body.note or proposal.review_note
         evidence_rows = (
             await db.scalars(
                 select(MemoryEvidence).where(
@@ -1412,21 +1445,38 @@ async def review_memory_proposal(
         await db.flush()
         result_item = target
     else:
+        activate_values: dict[str, Any] = {
+            "state": MemoryItemState.ACTIVE.value,
+            "revision": MemoryItem.revision + 1,
+            "confirmed_by_user_id": actor.user_id,
+            "confirmed_at": now,
+            "review_note": body.note or proposal.review_note,
+        }
         if body.subject is not None:
-            proposal.subject = body.subject.strip()
+            activate_values["subject"] = body.subject.strip()
         if body.content is not None:
-            proposal.content = body.content.strip()
-        proposal.state = MemoryItemState.ACTIVE.value
-        proposal.revision = int(proposal.revision) + 1
-        proposal.confirmed_by_user_id = actor.user_id
-        proposal.confirmed_at = now
-        proposal.review_note = body.note or proposal.review_note
+            activate_values["content"] = body.content.strip()
         try:
             async with db.begin_nested():
-                await db.flush()
+                activated = await db.execute(
+                    update(MemoryItem)
+                    .where(
+                        MemoryItem.tenant_id == actor.tenant_id,
+                        MemoryItem.id == proposal_id,
+                        MemoryItem.scope_id == scope.id,
+                        MemoryItem.revision == expected_revision,
+                        MemoryItem.state == MemoryItemState.PENDING_REVIEW.value,
+                    )
+                    .values(**activate_values)
+                    .execution_options(synchronize_session=False)
+                )
         except IntegrityError:
             await db.rollback()
             raise CustomException(status_code=409, error_code="MEMORY_WRITE_CONFLICT", detail="同一偏好键已有生效记忆，请改为修订") from None
+        if activated.rowcount != 1:
+            await db.rollback()
+            raise _precondition_failed()
+        await db.refresh(proposal)
         await enqueue_index_upsert(db, proposal, generation=generation)
         await db.flush()
         result_item = proposal
@@ -1788,7 +1838,11 @@ async def claim_memory_job(deps: MemoryDeps, kind: MemoryJobKind, worker_id: str
             rows = (
                 await db.execute(
                     select(MemoryJob.id, MemoryJob.tenant_id, MemoryJob.attempts, MemoryJob.lease_token)
-                    .where(MemoryJob.kind == kind.value, due)
+                    .where(
+                        MemoryJob.kind == kind.value,
+                        MemoryJob.state.in_((MemoryJobState.PENDING.value, MemoryJobState.CLAIMED.value)),
+                        due,
+                    )
                     .order_by(MemoryJob.due_at, MemoryJob.id)
                     .limit(max(1, settings.job_max_attempts))
                     .with_for_update(skip_locked=True)
@@ -2095,10 +2149,11 @@ async def execute_memory_index_job(deps: MemoryDeps, claim: MemoryJobClaim, work
                     )
                 ]
             )
-            async with deps.sessions.begin() as db:
+            async with deps.sessions() as db:
                 current = await db.scalar(select(MemoryItem.state).where(MemoryItem.tenant_id == claim.tenant_id, MemoryItem.id == item.id))
-                if current != MemoryItemState.ACTIVE.value:
-                    await deps.index.delete_projections(claim.tenant_id, [int(item.id)])
+            if current != MemoryItemState.ACTIVE.value:
+                await deps.index.delete_projections(claim.tenant_id, [int(item.id)])
+            async with deps.sessions.begin() as db:
                 await _settle_job(db, claim, MemoryJobState.DONE)
     except asyncio.CancelledError:
         raise

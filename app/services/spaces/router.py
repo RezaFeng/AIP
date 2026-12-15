@@ -253,7 +253,7 @@ class AmbientRoutingPromptContext:
     router_model_id: int
     provider_kind: str | None
     gateway_model: Any
-    output_type: Any
+    output_type: type[AmbientRouteOut] | PromptedOutput[AmbientRouteOut]
     instructions: str
     prompt: str
     runnable_agent_ids: frozenset[int]
