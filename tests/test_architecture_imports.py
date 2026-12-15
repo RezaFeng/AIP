@@ -872,8 +872,8 @@ def test_sessions_stays_pure_and_encapsulated() -> None:
     subdirs = [p.name for p in sessions_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
     assert not subdirs, f"app/services/sessions/ 禁止子目录: {subdirs}"
     files = {p.name for p in sessions_dir.glob("*.py")}
-    expected = {"__init__.py", "service.py", "execution.py", "protocol.py", "delegation.py"}
-    assert files == expected, f"app/services/sessions/ 仅允许 4 个领域模块: {files ^ expected}"
+    expected = {"__init__.py", "service.py", "execution.py", "protocol.py", "delegation.py", "workspace_tasks.py"}
+    assert files == expected, f"app/services/sessions/ 仅允许 5 个领域模块: {files ^ expected}"
     _assert_no_forbidden_imports(
         sessions_dir,
         ("app.services.orchestration", "app.models.orchestration", "app.models.workflow", "app.services.worker", "app.services.spaces", "app.models.space"),
@@ -1023,9 +1023,8 @@ def test_spaces_stays_pure_and_encapsulated() -> None:
         "automations.py",
         "streaming.py",
         "router.py",
-        "tool_source.py",
     }
-    assert files == expected, f"app/services/spaces/ 仅允许 8 个平铺领域模块: {files ^ expected}"
+    assert files == expected, f"app/services/spaces/ 仅允许 7 个平铺领域模块: {files ^ expected}"
     _assert_no_forbidden_imports(
         spaces_dir,
         (
@@ -1052,6 +1051,27 @@ def test_spaces_stays_pure_and_encapsulated() -> None:
             if module_name == "app.models.space" or module_name.startswith("app.models.space."):
                 model_violations.append(f"{rel}:{lineno} -> {module_name}")
     assert not model_violations, "app.models.space 仅允许在 app/services/spaces/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
+
+    # 单一真相源约束：协作空间域内仅允许 timeline.py（launch_space_task_run）直接调用 create_run
+    create_run_violations: list[str] = []
+    for path in sorted(spaces_dir.glob("*.py")):
+        if path.name == "timeline.py":
+            continue
+        rel = path.relative_to(APP_ROOT.parent)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and any(alias.name == "create_run" for alias in node.names):
+                create_run_violations.append(f"{rel}:{node.lineno} imports create_run")
+            elif isinstance(node, ast.Call):
+                func = node.func
+                if (isinstance(func, ast.Name) and func.id == "create_run") or (
+                    isinstance(func, ast.Attribute) and func.attr == "create_run"
+                ):
+                    create_run_violations.append(f"{rel}:{node.lineno} calls create_run")
+    assert not create_run_violations, (
+        "app/services/spaces/ 内仅允许 timeline.py 的 launch_space_task_run 调用 create_run，"
+        "禁止复制平行空间任务建 Run 实现:\n" + "\n".join(create_run_violations)
+    )
 
 
 def test_projects_stays_pure_and_encapsulated() -> None:

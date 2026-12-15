@@ -2,7 +2,7 @@
 """基于 Pydantic AI 原生 OpenAIChatModel / OpenAIResponsesModel 的薄 B2B 弹性装饰层：并发准入、半开熔断、Fallback 链与 Embedding/Rerank。"""
 
 import asyncio
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -55,7 +55,7 @@ from app.services.providers.client_pool import TransportProfile, close_all_provi
 from app.services.providers.dialects import (
     DialectProfile, ModelCircuitOpenError, ProviderConnectionError, ProviderContextOverflowError,
     ProviderStatusError, ProviderTimeoutError, build_thinking_payload, is_model_context_overflow,
-    resolve_dialect, strip_thinking_for_policy,
+    resolve_dialect, resolve_effective_context_window, strip_thinking_for_policy,
 )
 from app.services.providers.resilience import (
     FAILOVER_EXCEPTIONS, MODEL_RETRY_WINDOW_SECONDS as MODEL_RETRY_WINDOW_SECONDS, TargetSlotGuard,
@@ -88,6 +88,7 @@ class ModelTarget:
     stream_idle_timeout_seconds: int = 30
     max_concurrency: int | None = None
     context_window: int | None = None
+    standard_model: str | None = None
     max_output_tokens: int | None = None
     embedding_dimensions: int | None = None
     dialect: DialectProfile = field(default_factory=DialectProfile)
@@ -147,7 +148,12 @@ def build_model_target(model: ModelCatalog, provider: ProviderConnection) -> Mod
         first_token_timeout_seconds=int(getattr(provider, "first_token_timeout_seconds", 120) or 120),
         stream_idle_timeout_seconds=int(getattr(provider, "stream_idle_timeout_seconds", 30) or 30),
         max_concurrency=getattr(provider, "max_concurrency", None),
-        context_window=getattr(model, "context_window", None),
+        context_window=resolve_effective_context_window(
+            explicit_context_window=getattr(model, "context_window", None),
+            standard_model=getattr(model, "standard_model", None),
+            external_id=model.external_id,
+        ),
+        standard_model=getattr(model, "standard_model", None),
         max_output_tokens=getattr(model, "max_output_tokens", None),
         embedding_dimensions=getattr(model, "embedding_dimensions", None),
         dialect=resolve_dialect(getattr(model, "dialect_config", None)),
@@ -274,24 +280,21 @@ def _build_target_profile(target: ModelTarget) -> OpenAIModelProfile:
         structured_mode = "native" if has_structured else ("tool" if has_tools else "prompted")
     else:
         structured_mode = "tool" if has_tools else "prompted"
-    return cast(
-        OpenAIModelProfile,
-        {
-            **_DEFAULT_PROFILE,
-            "supports_tools": has_tools,
-            "supports_json_schema_output": bool(has_structured and d.structured_output_mode in {"json_schema", "native"}),
-            "default_structured_output_mode": structured_mode,
-            "thinking_tags": (d.think_open_tag, d.think_close_tag) if d.parse_inline_think_tags else _NO_THINK_TAGS,
-            "context_window": target.context_window,
-            "openai_supports_reasoning": bool(target.has_reasoning),
-            "openai_chat_thinking_field": "reasoning_content",
-            "openai_chat_send_back_thinking_parts": "field" if d.reasoning_history_policy == "keep_in_turn_strip_cross_turn" else False,
-            "openai_supports_strict_tool_definition": False,
-            "openai_chat_supports_max_completion_tokens": target.external_id.rsplit("/", 1)[-1].lower().startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")),
-            "openai_chat_function_tools_require_reasoning_off": False,
-            "openai_chat_supports_allowed_tools": False,
-        },
-    )
+    return {
+        **_DEFAULT_PROFILE,
+        "supports_tools": has_tools,
+        "supports_json_schema_output": bool(has_structured and d.structured_output_mode in {"json_schema", "native"}),
+        "default_structured_output_mode": structured_mode,
+        "thinking_tags": (d.think_open_tag, d.think_close_tag) if d.parse_inline_think_tags else _NO_THINK_TAGS,
+        "context_window": target.context_window,
+        "openai_supports_reasoning": bool(target.has_reasoning),
+        "openai_chat_thinking_field": "reasoning_content",
+        "openai_chat_send_back_thinking_parts": "field" if d.reasoning_history_policy == "keep_in_turn_strip_cross_turn" else False,
+        "openai_supports_strict_tool_definition": False,
+        "openai_chat_supports_max_completion_tokens": target.external_id.rsplit("/", 1)[-1].lower().startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")),
+        "openai_chat_function_tools_require_reasoning_off": False,
+        "openai_chat_supports_allowed_tools": False,
+    }
 
 
 def _stamp_details(
@@ -379,7 +382,7 @@ class _PrefillThinkStreamedResponse(OpenAIStreamedResponse):
                 choice is None or choice.finish_reason or (delta is not None and (delta.tool_calls or delta.refusal))
             )
 
-            if isinstance(content, str) and content:
+            if isinstance(content, str) and content and delta is not None:
                 combined = prefix_buf + content
                 if len(combined) < len(open_tag) and open_tag.startswith(combined) and not terminating:
                     prefix_buf = combined
@@ -918,7 +921,7 @@ class GatewayModel(Model):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
         run_context: RunContext[Any] | None = None,
-    ) -> AsyncIterator[StreamedResponse]:
+    ) -> AsyncGenerator[StreamedResponse, None]:
         del run_context
         settings_map = dict(merge_model_settings(self.settings, model_settings) or {})
         candidates = await self._ordered_candidates()

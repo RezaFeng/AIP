@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """请求级与后台任务级多租户上下文隔离原语（零数据库与业务域依赖）。"""
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -51,7 +51,7 @@ def require_current_tenant_id() -> int:
 
 
 @contextmanager
-def tenant_scope(tenant_id: int) -> Iterator[TenantScopeState]:
+def tenant_scope(tenant_id: int) -> Generator[TenantScopeState, None, None]:
     """在当前执行块内绑定指定租户 ID 的严格作用域。"""
     if isinstance(tenant_id, bool) or not isinstance(tenant_id, int) or tenant_id <= 0:
         raise ValueError(f"tenant_id 必须为正整数，实际收到: {tenant_id!r}")
@@ -64,7 +64,7 @@ def tenant_scope(tenant_id: int) -> Iterator[TenantScopeState]:
 
 
 @contextmanager
-def system_cross_tenant_scope(reason: str) -> Iterator[TenantScopeState]:
+def system_cross_tenant_scope(reason: str) -> Generator[TenantScopeState, None, None]:
     """显式进入受控系统跨租户作用域（仅用于后台调度、运维巡检或跨租户认证流程）。"""
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("system_cross_tenant_scope 必须提供非空 reason 说明")
@@ -81,7 +81,7 @@ def system_cross_tenant_scope(reason: str) -> Iterator[TenantScopeState]:
 
 
 @contextmanager
-def unset_tenant_scope() -> Iterator[TenantScopeState]:
+def unset_tenant_scope() -> Generator[TenantScopeState, None, None]:
     """显式清空当前租户作用域，用于测试或隔离边界清理。"""
     state = TenantScopeState(mode=TenantScopeMode.UNSET, tenant_id=None, reason=None)
     token = _TENANT_SCOPE.set(state)

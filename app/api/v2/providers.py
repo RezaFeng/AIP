@@ -16,6 +16,7 @@ from app.schemas.provider import (
     ProviderOut,
     ProviderPageOut,
     ProviderUpdateIn,
+    StandardModelOut,
 )
 from app.services.providers.catalog import (
     create_provider,
@@ -24,6 +25,7 @@ from app.services.providers.catalog import (
     get_provider_detail,
     list_provider_kinds,
     list_providers,
+    search_standard_models,
     test_provider_connection,
     update_provider,
 )
@@ -34,6 +36,16 @@ router = APIRouter(prefix="/providers", tags=["providers"])
 @router.get("/kinds", response_model=list[ProviderKindOut], summary="查询支持的模型供应商协议类型")
 async def get_provider_kinds(_: Admin = Depends(require_admin_user)) -> list[ProviderKindOut]:
     return list_provider_kinds()
+
+
+@router.get("/standard-models", response_model=list[StandardModelOut], summary="检索标准模型目录（用于手动映射上下文窗口等标准元信息）")
+async def get_standard_models(
+    q: str | None = Query(default=None, max_length=128, description="按标准模型标识、名称或厂商检索"),
+    provider_id: str | None = Query(default=None, max_length=64, description="按标准厂商 ID 筛选（如 openai / anthropic / deepseek）"),
+    limit: int = Query(default=50, ge=1, le=200, description="最多返回条数"),
+    _: Admin = Depends(require_admin_user),
+) -> list[StandardModelOut]:
+    return search_standard_models(q=q, provider_id=provider_id, limit=limit)
 
 
 @router.post("", response_model=ProviderOut, status_code=201, summary="创建模型供应商连接")

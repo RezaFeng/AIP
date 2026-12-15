@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import secrets
+from typing import Any
 from uuid import uuid4
 
 import jwt
@@ -367,7 +368,7 @@ async def require_platform_admin(actor: RequestActorContext = Depends(get_curren
     return actor
 
 
-def require_permission(perm: PermissionCode) -> Callable[..., RequestActorContext]:
+def require_permission(perm: PermissionCode) -> Callable[..., Any]:
     """构造 FastAPI 权限门控依赖，要求当前租户主体拥有指定租户级权限（平台管理员自动放行）。"""
 
     async def _check(actor: RequestActorContext = Depends(get_current_actor)) -> RequestActorContext:

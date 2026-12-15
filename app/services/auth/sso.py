@@ -622,7 +622,8 @@ async def complete_sso_callback(
     )
 
     sub = str(claims["sub"]).strip()
-    mapping = cfg.get("claim_mapping") if isinstance(cfg.get("claim_mapping"), dict) else {}
+    raw_mapping = cfg.get("claim_mapping")
+    mapping: dict[str, str] = {str(k): str(v) for k, v in raw_mapping.items()} if isinstance(raw_mapping, dict) else {}
     raw_email = _extract_mapped_claim(claims, mapping, "email", ("email", "mail"))
     email = str(raw_email).strip().lower() if isinstance(raw_email, str) and raw_email.strip() else None
     raw_username = _extract_mapped_claim(claims, mapping, "username", ("preferred_username", "username"))

@@ -2,7 +2,7 @@
 """B2B 有界并发排队准入（按 provider_id）与模型级半开熔断/AIMD 背压状态机（按 model_id）（providers 域私有模块）。"""
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -531,7 +531,7 @@ async def guarded_target_slot(
     sync_redis: bool = True,
     tenant_id: int | None = None,
     tenant_max_concurrency: int | None = None,
-) -> AsyncIterator[TargetSlotGuard]:
+) -> AsyncGenerator[TargetSlotGuard, None]:
     """统一执行模型半开熔断校验、租户并发配额准入与供应商有界并发槽位准入，并在退出时逆序归还资源。"""
     registry = get_resilience_registry()
     is_probe = await registry.check_circuit(model_id, redis_enabled=redis_enabled, sync_redis=sync_redis)

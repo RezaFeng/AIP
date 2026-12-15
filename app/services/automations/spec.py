@@ -203,7 +203,7 @@ class IntervalTriggerHandler:
     ) -> dict[str, Any]:
         del tz_name
         raw_minutes = config.get("every_minutes")
-        if isinstance(raw_minutes, bool):
+        if raw_minutes is None or isinstance(raw_minutes, bool):
             raise AutomationSpecError("固定间隔触发器缺少有效的 every_minutes 正整数")
         try:
             every_minutes = int(raw_minutes)

@@ -19,7 +19,8 @@ from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
 from app.services.tools.builtin.workspace import publish_workspace_output_deliverables
-from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
+from tests.sessions._helpers import session_test_env
+from tests.support.v2 import TestUserSpec
 
 _USERS = (
     TestUserSpec(id=1, username="deliv-admin", role=UserRole.ADMIN),
@@ -28,31 +29,9 @@ _USERS = (
 )
 
 
-def _seed_model(db) -> None:
-    seed_model(
-        db,
-        model_id=1,
-        provider_id=1,
-        provider_name="openai-local",
-        external_id="qwen3:8b",
-        display_name="Primary Chat",
-        creator_id=1,
-    )
-
-
-def _env(tmp_path: Path):
-    return v2_test_env(
-        tmp_path,
-        db_name="turn-deliverables.db",
-        users=_USERS,
-        seed=_seed_model,
-        seed_default_agent=True,
-    )
-
-
 @pytest.mark.anyio
 async def test_turn_deliverable_aggregation_visibility_supersede_and_session_files(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS) as env:
         client = env.client
         owner_headers = env.auth("deliv-owner")
         other_headers = env.auth("deliv-other")
@@ -209,7 +188,7 @@ async def test_turn_deliverable_aggregation_visibility_supersede_and_session_fil
 @pytest.mark.anyio
 async def test_workspace_output_auto_publishes_deliverables_and_skips_readonly(tmp_path: Path) -> None:
     """验证写入 /workspace/output/ 的最终交付物在结束前自动发布为 READY 产物，忽略非 output / 非白名单扩展名及只读运行。"""
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS) as env:
         client = env.client
         owner_headers = env.auth("deliv-owner")
 

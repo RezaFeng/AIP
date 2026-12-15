@@ -2,6 +2,7 @@ from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from pydantic_ai.messages import ModelResponse
@@ -140,6 +141,143 @@ async def get_space_topic_session(
     return _to_space_topic_summary(session) if session is not None else None
 
 
+async def get_space_topic_sessions_by_ids(
+    db: AsyncSession,
+    space_id: str,
+    session_ids: Sequence[str],
+) -> dict[str, AgentSession]:
+    """按 space_id 与 session_ids 批量查询未删除的协作空间话题会话（单次 IN 查询）。"""
+    unique_ids = list(dict.fromkeys(sid for sid in session_ids if sid))
+    if not unique_ids:
+        return {}
+    rows = (
+        await db.scalars(
+            select(AgentSession).where(
+                AgentSession.space_id == space_id,
+                AgentSession.id.in_(unique_ids),
+                AgentSession.is_deleted == 0,
+            )
+        )
+    ).all()
+    return {row.id: row for row in rows}
+
+
+async def load_project_sibling_session_digests(
+    db: AsyncSession,
+    *,
+    project_id: str,
+    owner_id: int,
+    exclude_session_id: str | None,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """查询同项目下其他活跃非归档、非自动化会话的近期运行摘要（窗口函数仅取每会话最新一条主运行）。"""
+    session_conds = [
+        AgentSession.project_id == project_id,
+        AgentSession.owner_id == owner_id,
+        AgentSession.space_id.is_(None),
+        AgentSession.is_deleted == 0,
+        AgentSession.archived.is_(False),
+        AgentSession.automation_id.is_(None),
+    ]
+    if exclude_session_id is not None:
+        session_conds.append(AgentSession.id != exclude_session_id)
+    sibling_sessions = list(
+        (
+            await db.scalars(
+                select(AgentSession)
+                .where(*session_conds)
+                .order_by(AgentSession.update_time.desc(), AgentSession.id.desc())
+                .limit(max(1, limit))
+            )
+        ).all()
+    )
+    if not sibling_sessions:
+        return []
+
+    sib_sids = [s.id for s in sibling_sessions]
+    ranked = (
+        select(
+            AgentRun.id,
+            AgentRun.session_id,
+            AgentRun.agent_id,
+            AgentRun.state,
+            func.row_number()
+            .over(
+                partition_by=AgentRun.session_id,
+                order_by=(AgentRun.create_time.desc(), AgentRun.id.desc()),
+            )
+            .label("rn"),
+        )
+        .where(
+            AgentRun.session_id.in_(sib_sids),
+            AgentRun.owner_id == owner_id,
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.is_deleted == 0,
+        )
+        .subquery()
+    )
+    latest_rows = (
+        await db.execute(
+            select(ranked.c.id, ranked.c.session_id, ranked.c.agent_id, ranked.c.state).where(ranked.c.rn == 1)
+        )
+    ).all()
+    latest_by_session = {str(row.session_id): row for row in latest_rows if row.session_id is not None}
+
+    latest_run_ids = [str(row.id) for row in latest_by_session.values()]
+    excerpt_by_run: dict[str, str] = {}
+    if latest_run_ids:
+        for msg_row in (
+            await db.execute(
+                select(AgentRunMessage.run_id, AgentRunMessage.content)
+                .where(
+                    AgentRunMessage.run_id.in_(latest_run_ids),
+                    AgentRunMessage.role == MessageRole.ASSISTANT,
+                    AgentRunMessage.is_deleted == 0,
+                )
+                .order_by(AgentRunMessage.id.asc())
+            )
+        ).all():
+            cleaned = " ".join(str(msg_row.content or "").split())
+            if cleaned:
+                excerpt_by_run[str(msg_row.run_id)] = cleaned[:180] + ("..." if len(cleaned) > 180 else "")
+
+    agent_ids = sorted(
+        {
+            int(aid)
+            for aid in (
+                *(s.agent_id for s in sibling_sessions),
+                *(row.agent_id for row in latest_by_session.values()),
+            )
+            if aid is not None
+        }
+    )
+    agent_names: dict[int, str] = {}
+    if agent_ids:
+        for agent_row in (
+            await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(agent_ids)))
+        ).all():
+            agent_names[int(agent_row.id)] = agent_row.name
+
+    digests: list[dict[str, Any]] = []
+    for session in sibling_sessions:
+        latest = latest_by_session.get(session.id)
+        agent_label = agent_names.get(session.agent_id, f"智能体#{session.agent_id}") if session.agent_id is not None else "默认主控"
+        digests.append(
+            {
+                "session_id": session.id,
+                "title": session.title,
+                "agent_id": session.agent_id,
+                "agent_name": agent_label,
+                "latest_run_id": str(latest.id) if latest is not None else None,
+                "latest_run_agent_id": int(latest.agent_id) if latest is not None and latest.agent_id is not None else None,
+                "latest_run_state": str(latest.state) if latest is not None else None,
+                "latest_excerpt": excerpt_by_run.get(str(latest.id), "") if latest is not None else "",
+                "updated_at": session.update_time,
+            }
+        )
+    return digests
+
+
 async def list_space_topic_sessions(
     db: AsyncSession,
     space_id: str,
@@ -264,7 +402,6 @@ class _SessionCheckpointPointerStore:
             session.id == session_id
             and space_id is None
             and session.owner_id == owner_id
-            and session.agent_id == agent_id
             and session.is_deleted == 0
             and not session.archived
         )
@@ -280,9 +417,9 @@ class _SessionApprovalPolicyStore:
         if session.space_id is not None:
             if run.space_id != session.space_id:
                 return None
+            if run.parent_run_id is None and session.agent_id != run.agent_id:
+                return None
         elif session.owner_id != run.owner_id or run.space_id is not None:
-            return None
-        if run.parent_run_id is None and session.agent_id != run.agent_id:
             return None
         return session.id, session.approval_policy, session.approval_policy_version
 

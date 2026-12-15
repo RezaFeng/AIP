@@ -160,6 +160,12 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml r
 - 外部网关终止 HTTPS 时，在 `.env` 保持 `STREAM_COOKIE_SECURE=True`（生产默认）；内网纯 HTTP 时按需设置 `STREAM_COOKIE_SECURE=False`。
 - `api` 容器自带 CORS 配置（`ALLOW_ORIGINS`、`ALLOW_CREDENTIALS`），与独立前端 `nashu-aip` 跨域联调时按需在 `.env` 收敛允许来源。
 
+### 内网离线使用 Swagger UI
+
+在允许查看接口文档的环境启用 `DOCS_ENABLE=True`。浏览器只需能访问后端，网关需同时转发 `/docs`、`/api/v2/openapi.json` 和 `/static/`。生产环境按访问策略限制这些路径。
+
+部署时保留 `app/static/` 下的 `swagger-ui-bundle.js`、`swagger-ui.css` 和 `favicon.png`。FastAPI 使用 bundle 内置的 `SwaggerUIStandalonePreset`，无需外部 CDN。断开公网后用无缓存浏览器打开 `/docs`，展开一个接口即可验证。
+
 ## 6. 纯 S3 存储、外部对象存储切换与日常运维
 
 - **持久化数据卷**：`postgres-data`（PostgreSQL 业务库与 `yp_run_step_snapshot`）、`redis-data`（Redis AOF）、`rustfs-data`（配套 RustFS 对象存储数据卷，保存全部产物、Skill 不可变包、派生缓存与沙箱休眠快照）、`phoenix-data`（Phoenix 本地数据）。业务容器 `api` 与 `worker` 全程以只读根文件系统（`read_only: true`）无状态运行，无本地持久化产物卷，支持直接多副本水平扩容。

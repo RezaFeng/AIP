@@ -36,7 +36,6 @@ from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from app.services.sandbox.bwrap import LocalBwrapBackend
 from app.services.sandbox.contract import (
     SandboxExecResult,
-    SandboxFileEntry,
     build_safe_tar_gz,
     extract_safe_tar_gz,
     validate_sandbox_relpath,
@@ -57,14 +56,13 @@ from app.services.tools.builtin.workspace import (
 from app.services.tools.registry import ToolContext
 from tests.support.models import invoke_tool
 from tests.support.paths import REPO_ROOT
+from tests.support.sandbox import InMemorySandboxFiles
 
 
-class _InMemorySandboxInstance:
+class _InMemorySandboxInstance(InMemorySandboxFiles):
     def __init__(self, sandbox_id: str, provider_registry: dict[str, "_InMemorySandboxInstance"]) -> None:
+        super().__init__()
         self.sandbox_id = sandbox_id
-        self.files: dict[str, bytes] = {}
-        self.inputs: dict[str, bytes] = {}
-        self.skills: dict[str, bytes] = {}
         self.py_ns: dict[str, object] = {}
         self.destroyed = False
         self.renewed_count = 0
@@ -123,18 +121,6 @@ class _InMemorySandboxInstance:
             duration_ms=4,
         )
 
-    async def write_file(self, rel_path: str, data: bytes, *, append: bool = False) -> int:
-        if append and rel_path in self.files:
-            self.files[rel_path] = self.files[rel_path] + data
-        else:
-            self.files[rel_path] = data
-        return len(self.files[rel_path])
-
-    async def read_file(self, rel_path: str) -> bytes:
-        if rel_path not in self.files:
-            raise FileNotFoundError(rel_path)
-        return self.files[rel_path]
-
     async def delete_file(self, rel_path: str) -> None:
         if rel_path not in self.files:
             raise FileNotFoundError(rel_path)
@@ -147,39 +133,6 @@ class _InMemorySandboxInstance:
             raise ValueError(f"目标文件已存在：{dst_rel_path}")
         self.files[dst_rel_path] = self.files.pop(src_rel_path)
         return len(self.files[dst_rel_path])
-
-    async def list_files(self) -> list[SandboxFileEntry]:
-        return [SandboxFileEntry(path=path, byte_size=len(raw)) for path, raw in sorted(self.files.items())]
-
-    async def write_input_file(self, filename: str, data: bytes) -> int:
-        self.inputs[filename] = data
-        return len(data)
-
-    async def read_input_file(self, filename: str) -> bytes:
-        if filename not in self.inputs:
-            raise FileNotFoundError(filename)
-        return self.inputs[filename]
-
-    async def delete_input_file(self, filename: str) -> None:
-        self.inputs.pop(filename, None)
-
-    async def list_input_files(self) -> list[SandboxFileEntry]:
-        return [SandboxFileEntry(path=name, byte_size=len(raw)) for name, raw in sorted(self.inputs.items())]
-
-    async def write_skill_file(self, rel_path: str, data: bytes) -> int:
-        self.skills[rel_path] = data
-        return len(data)
-
-    async def read_skill_file(self, rel_path: str) -> bytes:
-        if rel_path not in self.skills:
-            raise FileNotFoundError(rel_path)
-        return self.skills[rel_path]
-
-    async def delete_skill_file(self, rel_path: str) -> None:
-        self.skills.pop(rel_path, None)
-
-    async def list_skill_files(self) -> list[SandboxFileEntry]:
-        return [SandboxFileEntry(path=path, byte_size=len(raw)) for path, raw in sorted(self.skills.items())]
 
     async def export_workspace_tar(self) -> bytes:
         return build_safe_tar_gz(dict(self.files))

@@ -88,10 +88,38 @@ async def test_project_crud_etag_ordering_and_archived_filter(tmp_path: Path) ->
         r2 = await env.client.post(
             "/api/v2/projects",
             headers=h1,
-            json={"name": "置顶专项", "pinned": True},
+            json={
+                "name": "置顶专项",
+                "description": None,
+                "icon": "   ",
+                "instructions": "",
+                "default_agent_id": None,
+                "default_model_id": None,
+                "pinned": True,
+            },
         )
         assert r2.status_code == 201, r2.text
+        assert r2.json()["description"] is None
+        assert r2.json()["icon"] is None
         p2_id = r2.json()["id"]
+
+        # description 超长仍返回 422
+        too_long = await env.client.post(
+            "/api/v2/projects",
+            headers=h1,
+            json={"name": "超长描述", "description": "x" * 513},
+        )
+        assert too_long.status_code == 422
+
+        # 显式传 null 清除 description
+        cleared = await env.client.post(
+            f"/api/v2/projects/{p2_id}/update",
+            headers={**h1, "If-Match": r2.headers["etag"]},
+            json={"description": None, "icon": None},
+        )
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json()["description"] is None
+        assert cleared.json()["icon"] is None
 
         # 跨用户隔离
         assert (await env.client.get(f"/api/v2/projects/{p1_id}", headers=h2)).status_code == 404
@@ -366,6 +394,7 @@ async def test_project_files_bind_upload_limit_and_retention(tmp_path: Path) -> 
         )
         assert bound.status_code == 200, bound.text
         assert {item["artifact_id"] for item in bound.json()} == {uploaded_id, deliverable_id}
+        p1_uploaded_file_id = next(item["id"] for item in bound.json() if item["artifact_id"] == uploaded_id)
 
         # 2) 直传接口 /files/upload
         direct = await env.client.post(
@@ -402,24 +431,25 @@ async def test_project_files_bind_upload_limit_and_retention(tmp_path: Path) -> 
         bind_p2 = await env.client.post(
             f"/api/v2/projects/{p2}/files",
             headers=h1,
-            json={"artifact_ids": [uploaded_id]},
+            json={"artifact_ids": [uploaded_id], "note": None},
         )
         assert bind_p2.status_code == 200
+        p2_uploaded_file_id = next(item["id"] for item in bind_p2.json() if item["artifact_id"] == uploaded_id)
 
-        rem_p1 = await env.client.post(f"/api/v2/projects/{p1}/files/{uploaded_id}/remove", headers=h1)
+        rem_p1 = await env.client.post(f"/api/v2/projects/{p1}/files/{p1_uploaded_file_id}/delete", headers=h1)
         assert rem_p1.status_code == 204
         async with env.sessions() as db:
             assert (await db.get(Artifact, uploaded_id)).expires_at is None
 
-        rem_p2 = await env.client.post(f"/api/v2/projects/{p2}/files/{uploaded_id}/remove", headers=h1)
+        rem_p2 = await env.client.post(f"/api/v2/projects/{p2}/files/{p2_uploaded_file_id}/delete", headers=h1)
         assert rem_p2.status_code == 204
         async with env.sessions() as db:
             assert (await db.get(Artifact, uploaded_id)).expires_at is not None
 
-        # 5) 25 个共享文件上限校验（p1 当前有 deliverable_id + direct_item 共 2 个）
+        # 5) 移除 25 个数量上限：允许超过 25 个小文件，改为按 is_latest 活跃文件总字节数校验上限
         extra_ids = [
             await _seed_ready_artifact(env.sessions, tmp_path, owner_id=1, filename=f"ref_{i}.txt", content=b"x")
-            for i in range(23)
+            for i in range(24)
         ]
         fill_resp = await env.client.post(
             f"/api/v2/projects/{p1}/files",
@@ -427,15 +457,7 @@ async def test_project_files_bind_upload_limit_and_retention(tmp_path: Path) -> 
             json={"artifact_ids": extra_ids},
         )
         assert fill_resp.status_code == 200, fill_resp.text
-        assert len(fill_resp.json()) == 25
-
-        overflow_id = await _seed_ready_artifact(env.sessions, tmp_path, owner_id=1, filename="overflow.txt", content=b"x")
-        overflow_resp = await env.client.post(
-            f"/api/v2/projects/{p1}/files",
-            headers=h1,
-            json={"artifact_ids": [overflow_id]},
-        )
-        assert overflow_resp.status_code == 409
+        assert len(fill_resp.json()) == 26
 
 
 @pytest.mark.anyio

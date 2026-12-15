@@ -51,7 +51,11 @@ class McpConnectionCreateIn(BaseModel):
     share_credentials: bool = Field(default=False, strict=True, description="是否向获共享用户开放连接凭据", examples=[False])
     enabled: bool = Field(default=True, strict=True, description="是否启用该 MCP 连接", examples=[True])
     stateful: bool = Field(default=False, strict=True, description="远端服务是否需要维持有状态会话", examples=[False])
-    approval_mode: ToolApprovalMode = Field(default=ToolApprovalMode.WRITES, description="连接默认审批策略", examples=["writes"])
+    approval_mode: ToolApprovalMode = Field(
+        default=ToolApprovalMode.CONTROLLED_WRITE,
+        description="连接允许的最高工具权限档位：read_only / controlled_write / auto_approve",
+        examples=["controlled_write"],
+    )
     visibility: Visibility = Field(
         default=Visibility.PRIVATE,
         description="连接可见范围：private 私有或按人共享，public 平台全员可用（仅管理员）",
@@ -118,7 +122,11 @@ class McpConnectionUpdateIn(BaseModel):
     share_credentials: bool | None = Field(default=None, strict=True, description="是否向获共享用户开放连接凭据", examples=[False])
     enabled: bool | None = Field(default=None, strict=True, description="是否启用该 MCP 连接", examples=[True])
     stateful: bool | None = Field(default=None, strict=True, description="远端服务是否需要维持有状态会话", examples=[False])
-    approval_mode: ToolApprovalMode | None = Field(default=None, description="连接默认审批策略", examples=["writes"])
+    approval_mode: ToolApprovalMode | None = Field(
+        default=None,
+        description="连接允许的最高工具权限档位：read_only / controlled_write / auto_approve",
+        examples=["controlled_write"],
+    )
     visibility: Visibility | None = Field(
         default=None,
         description="连接可见范围：private 私有或按人共享，public 平台全员可用（仅管理员）",
@@ -219,7 +227,11 @@ class McpConnectionOut(BaseModel):
     share_credentials: bool = Field(default=False, description="是否允许共享凭据", examples=[False])
     enabled: bool = Field(description="是否启用", examples=[True])
     stateful: bool = Field(default=False, description="是否有状态会话", examples=[False])
-    approval_mode: str = Field(default="writes", description="默认审批策略", examples=["writes"])
+    approval_mode: str = Field(
+        default=ToolApprovalMode.CONTROLLED_WRITE.value,
+        description="连接允许的最高工具权限档位：read_only / controlled_write / auto_approve",
+        examples=["controlled_write"],
+    )
     visibility: str = Field(default="private", description="连接可见范围（private 或 public）", examples=["private"])
     share_scope: str = Field(
         default="private",

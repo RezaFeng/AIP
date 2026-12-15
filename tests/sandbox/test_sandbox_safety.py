@@ -178,7 +178,7 @@ async def test_readonly_workspace_mode_strips_writes_and_shell_but_keeps_execute
                 assert isinstance(ro_ws_caps[1], FileSystem) and ro_ws_caps[1].read_only is True
 
                 ro_ws_specs = {s.name for s in await ws_source.specs(db, loaded_ro, context=src_ctx)}
-                assert ro_ws_specs == {"read_file", "list_directory", "search_files", "find_files", "file_info"}
+                assert ro_ws_specs == {"read_file", "list_directory", "grep", "list_files", "file_info"}
 
                 ro_code_caps = await code_source.capabilities(db, loaded_ro, context=src_ctx)
                 assert ro_code_caps == ()

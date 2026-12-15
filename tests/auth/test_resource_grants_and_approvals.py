@@ -170,7 +170,7 @@ def test_mcp_tool_subset_multi_grant_union_and_v2_hmac_headers() -> None:
             "selection_mode": "selected",
             "allowed_tool_names": ["read_doc"],
             "allow_credentials": False,
-            "forced_approval_mode": "always",
+            "access_tier": "read_only",
         },
         granted_by_user_id=1,
     )
@@ -185,12 +185,12 @@ def test_mcp_tool_subset_multi_grant_union_and_v2_hmac_headers() -> None:
             "selection_mode": "selected",
             "allowed_tool_names": ["read_doc", "write_doc"],
             "allow_credentials": True,
-            "forced_approval_mode": "writes",
+            "access_tier": "controlled_write",
         },
         granted_by_user_id=1,
     )
 
-    # write_doc 命中 dept_grant：允许凭据且审批模式为 writes（不被 tenant_grant 降级）
+    # write_doc 命中 dept_grant：允许凭据且权限档位上限为 controlled_write（不被 tenant_grant 降级）
     res_write = evaluate_mcp_grant_access(
         [broad_tenant_grant, dept_grant],
         tool_name="write_doc",
@@ -200,7 +200,7 @@ def test_mcp_tool_subset_multi_grant_union_and_v2_hmac_headers() -> None:
     )
     assert res_write["allowed"] is True
     assert res_write["allow_credentials"] is True
-    assert res_write["forced_approval_mode"] == "writes"
+    assert res_write["grant_access_tier"] == "controlled_write"
 
     # 未授权工具 delete_doc 必须被拒绝
     res_denied = evaluate_mcp_grant_access(

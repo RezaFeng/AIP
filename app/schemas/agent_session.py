@@ -106,11 +106,6 @@ class SessionRunSubmitIn(BaseModel):
     )
     skill_ids: list[PositiveId] = Field(default_factory=list, max_length=32, description="本轮临时挂载的 Skill ID 列表", examples=[[]])
     mentioned_agent_ids: list[PositiveId] = Field(default_factory=list, max_length=8, description="本轮显式 @ 指定的专职智能体 ID 列表", examples=[[]])
-    thinking_mode: ModelThinkingMode | None = Field(
-        default=None,
-        description="本轮思考模式与强度覆盖；省略时跟随智能体默认配置（默认 auto）",
-        examples=["auto", "disabled", "low", "medium", "high", None],
-    )
 
     @model_validator(mode="after")
     def _validate_attachments_and_dedupe(self) -> "SessionRunSubmitIn":
@@ -295,6 +290,23 @@ class SessionMessageOut(BaseModel):
     id: str = Field(description="消息游标标识（数字 ID 字符串或继承消息 ID）", examples=["12"])
     run_id: str | None = Field(default=None, description="所属运行 ID；继承分支消息为空", examples=["550e8400-e29b-41d4-a716-446655440000"])
     inherited: bool = Field(default=False, description="是否为从父会话继承的历史消息", examples=[False])
+    agent_id: int | None = Field(default=None, description="该消息所属运行实际执行的智能体 ID", examples=[2, None])
+    agent_name: str | None = Field(default=None, description="该消息所属运行实际执行的智能体展示名称", examples=["法务审查专家", None])
+    handoff_from_run_id: str | None = Field(
+        default=None,
+        description="触发本轮受控转交的来源运行 ID；非转交消息为空",
+        examples=["550e8400-e29b-41d4-a716-446655440000", None],
+    )
+    handoff_from_agent_name: str | None = Field(
+        default=None,
+        description="发起本轮受控转交的来源智能体名称；非转交消息为空",
+        examples=["法务审查专家", None],
+    )
+    handoff_reason: str | None = Field(
+        default=None,
+        description="专职智能体发起受控转交的原因说明；非转交消息为空",
+        examples=["该问题涉及财务报表审计，转交财务助手处理", None],
+    )
     model_id: int | None = Field(default=None, description="该消息所属运行实际使用的模型 ID", examples=[1])
     model_name: str | None = Field(default=None, description="模型当前目录名称", examples=["本地模型"])
     provider_name: str | None = Field(default=None, description="模型供应商当前名称", examples=["本地 vLLM"])

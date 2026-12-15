@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
@@ -12,22 +13,25 @@ from uuid import uuid4
 from fastapi import Request
 from fastapi.responses import StreamingResponse
 from loguru import logger
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
-from app.core.enums.run import InterruptKind, InterruptState, RunState, RunTriggerSource, describe_run_failure
+from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState, RunTriggerSource, describe_run_failure
 from app.core.enums.space import (
-    SpaceAgentAccessTier,
     SpaceApprovalPolicy,
     SpaceAutoRespondMode,
     SpaceFileSource,
     SpaceMemberRole,
     SpaceSenderType,
+    resolve_space_access_tier,
+    resolve_space_approval_policy,
 )
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
+from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
+from app.db.session import AsyncSessionLocal
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
@@ -40,10 +44,10 @@ from app.schemas.space import (
     SpaceMessageCreateOut,
     SpaceMessageOut,
     SpaceMessagesPageOut,
-    SpaceQueuedRunUpdateIn,
     SpaceRunSummaryOut,
 )
-from app.services.agents.service import render_agent_prompt
+from app.schemas.task_list import TaskListSnapshotOut
+from app.services.agents.service import render_agent_prompt, require_available_text_model
 from app.services.artifacts.access import load_accessible_artifacts_by_ids
 from app.services.artifacts.codecs import (
     CONTEXT_MEDIA_TYPES,
@@ -59,9 +63,7 @@ from app.services.runs.hooks import RunAccessDecision
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     RunConflictError,
-    RunNotFoundError,
     create_run,
-    update_queued_run_input,
 )
 from app.services.runs.streaming.bus import notify_worker_wakeup
 from app.services.sessions.service import (
@@ -77,16 +79,20 @@ from app.services.spaces.router import (
     decide_space_target_session,
     derive_space_topic_title,
     schedule_ambient_space_routing,
+    schedule_explicit_space_routing,
     should_skip_ambient_prefilter,
+    try_plan_deterministic_space_target_session,
 )
 from app.services.spaces.service import (
     SPACE_ASSISTANT_BUILTIN_CAPABILITIES,
     SPACE_ASSISTANT_NAME,
     SPACE_ASSISTANT_SYSTEM_PROMPT,
     allocate_space_seq,
+    ensure_space_assistant_agent,
     get_active_space_and_member,
     get_runnable_space_specialist,
     load_runnable_space_specialists,
+    require_runnable_space_specialist,
     update_member_last_mention_seq,
     update_space_last_message_metadata,
 )
@@ -105,15 +111,27 @@ def compute_space_run_access(
     member: CollabSpaceMember,
     run: AgentRun,
     space_agent: CollabSpaceAgent | None,
+    *,
+    assistant_delegator_active: bool = True,
 ) -> RunAccessDecision:
     """纯内存计算协作空间运行权限（零额外 SQL），供列表批量序列化与单条鉴权复用。"""
     actor_id = member.user_id
     trigger_uid = run.triggered_by_user_id or run.owner_id
     is_admin = member.role in (SpaceMemberRole.OWNER.value, SpaceMemberRole.ADMIN.value)
-    delegator_id = space_agent.delegated_by_user_id if space_agent is not None else None
+    if space_agent is not None:
+        delegator_id = space_agent.delegated_by_user_id
+        policy = resolve_space_approval_policy(
+            space_agent.approval_policy,
+            space_default_policy=space.default_approval_policy,
+        )
+    else:
+        delegator_id = space.assistant_delegated_by_user_id if assistant_delegator_active else None
+        policy = resolve_space_approval_policy(
+            space.assistant_approval_policy,
+            space_default_policy=space.default_approval_policy,
+        )
     can_cancel = actor_id == trigger_uid or is_admin or (delegator_id is not None and actor_id == delegator_id)
 
-    policy = space_agent.approval_policy if space_agent is not None else space.default_approval_policy
     if policy == SpaceApprovalPolicy.SPACE_ADMIN.value:
         can_approve = is_admin
         denial = None if can_approve else "该任务需要空间群主或管理员审批"
@@ -167,7 +185,23 @@ async def evaluate_space_run_access(db: AsyncSession, run: AgentRun, actor_id: i
         if run.agent_id is not None
         else None
     )
-    return compute_space_run_access(space, member, run, space_agent)
+    assistant_delegator_active = True
+    if space_agent is None and space.assistant_delegated_by_user_id is not None:
+        active_id = await db.scalar(
+            select(CollabSpaceMember.id)
+            .join(Admin, Admin.id == CollabSpaceMember.user_id)
+            .where(
+                CollabSpaceMember.space_id == space.id,
+                CollabSpaceMember.user_id == space.assistant_delegated_by_user_id,
+                CollabSpaceMember.removed_at.is_(None),
+                CollabSpaceMember.is_deleted == 0,
+                Admin.is_deleted == 0,
+                Admin.status == 1,
+            )
+            .limit(1)
+        )
+        assistant_delegator_active = active_id is not None
+    return compute_space_run_access(space, member, run, space_agent, assistant_delegator_active=assistant_delegator_active)
 
 
 async def serialize_space_messages(db: AsyncSession, rows: Sequence[CollabMessage]) -> list[SpaceMessageOut]:
@@ -294,7 +328,7 @@ async def list_space_messages(
     )
 
 
-async def resolve_space_assistant_model(db: AsyncSession, space: CollabSpace) -> ModelCatalog:
+async def _resolve_space_assistant_model(db: AsyncSession, space: CollabSpace) -> ModelCatalog:
     """解析空间内置群助手模型：space.default_model_id -> CHAT 默认模型。"""
     if space.default_model_id is not None:
         model = await db.get(ModelCatalog, space.default_model_id)
@@ -307,7 +341,7 @@ async def resolve_space_assistant_model(db: AsyncSession, space: CollabSpace) ->
     raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail=f"「{SPACE_ASSISTANT_NAME}」暂无可用推理模型")
 
 
-async def resolve_space_specialist_model(db: AsyncSession, space: CollabSpace, agent: AgentConfig) -> ModelCatalog:
+async def _resolve_space_specialist_model(db: AsyncSession, space: CollabSpace, agent: AgentConfig) -> ModelCatalog:
     """解析空间入驻专职智能体模型：agent.default_model_id -> space.default_model_id -> CHAT 默认模型。"""
     for cand_id in (agent.default_model_id, space.default_model_id):
         if cand_id is not None:
@@ -328,18 +362,120 @@ async def resolve_space_specialist_model(db: AsyncSession, space: CollabSpace, a
     raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail=f"智能体「{agent.name}」暂无可用推理模型")
 
 
+async def resolve_space_model(
+    db: AsyncSession,
+    space: CollabSpace,
+    *,
+    agent: AgentConfig | None = None,
+    model_id_override: int | None = None,
+) -> ModelCatalog:
+    """协作空间统一模型解析（SSOT）：显式覆写严格校验，未覆写时按专职智能体或内置群助手规则优雅回退。"""
+    if model_id_override is not None:
+        return await require_available_text_model(
+            db,
+            model_id_override,
+            agent.max_output_tokens if agent is not None else None,
+            thinking_mode=agent.thinking_mode if agent is not None else ModelThinkingMode.AUTO,
+        )
+    if agent is not None:
+        return await _resolve_space_specialist_model(db, space, agent)
+    return await _resolve_space_assistant_model(db, space)
+
+
+@dataclass(frozen=True, slots=True)
+class SpaceExecutionTarget:
+    """协作空间已校验且已解析模型的可执行目标（解析一次、零重复查库）。"""
+
+    agent_id: int | None
+    agent: AgentConfig | None
+    space_agent: CollabSpaceAgent | None
+    display_name: str
+    model: ModelCatalog
+
+
+async def resolve_space_execution_target(
+    db: AsyncSession,
+    space: CollabSpace,
+    target_agent_id: int | None,
+    *,
+    model_id_override: int | None = None,
+    not_found_status: int = 404,
+) -> SpaceExecutionTarget:
+    """一次性完成空间目标智能体可用性校验与模型解析，供全部空间任务入口共享。"""
+    if target_agent_id is None:
+        assistant_ag = await ensure_space_assistant_agent(db, space)
+        model = await resolve_space_model(db, space, agent=assistant_ag, model_id_override=model_id_override)
+        return SpaceExecutionTarget(
+            agent_id=None,
+            agent=assistant_ag,
+            space_agent=None,
+            display_name=SPACE_ASSISTANT_NAME,
+            model=model,
+        )
+    sa, ag = await require_runnable_space_specialist(
+        db,
+        space.id,
+        target_agent_id,
+        not_found_status=not_found_status,
+    )
+    model = await resolve_space_model(db, space, agent=ag, model_id_override=model_id_override)
+    return SpaceExecutionTarget(
+        agent_id=ag.id,
+        agent=ag,
+        space_agent=sa,
+        display_name=ag.name,
+        model=model,
+    )
+
+
 async def _serialize_space_runs(
     db: AsyncSession,
     space: CollabSpace,
     member: CollabSpaceMember,
     runs: Sequence[AgentRun],
+    *,
+    include_children: bool = False,
 ) -> list[SpaceRunSummaryOut]:
     if not runs:
         return []
     space_id = space.id
-    run_ids = [r.id for r in runs]
-    agent_ids = sorted({r.agent_id for r in runs if r.agent_id is not None})
-    user_ids = sorted({uid for r in runs for uid in (r.triggered_by_user_id or r.owner_id, r.credential_actor_id) if uid is not None})
+    child_runs: list[AgentRun] = []
+    if include_children:
+        top_ids = [r.id for r in runs if r.parent_run_id is None]
+        if top_ids:
+            child_runs = list(
+                (
+                    await db.scalars(
+                        select(AgentRun)
+                        .where(
+                            AgentRun.space_id == space_id,
+                            AgentRun.parent_run_id.in_(top_ids),
+                            AgentRun.is_deleted == 0,
+                        )
+                        .order_by(AgentRun.create_time.asc(), AgentRun.id.asc())
+                    )
+                ).all()
+            )
+    all_runs = [*runs, *child_runs]
+    all_run_ids = [r.id for r in all_runs]
+
+    handoff_source_ids = sorted({r.handoff_from_run_id for r in all_runs if r.handoff_from_run_id})
+    handoff_sources: dict[str, tuple[int | None, str | None]] = {}
+    if handoff_source_ids:
+        for src_id, src_aid, src_display in (
+            await db.execute(
+                select(AgentRun.id, AgentRun.agent_id, AgentRun.display_name).where(AgentRun.id.in_(handoff_source_ids))
+            )
+        ).all():
+            handoff_sources[str(src_id)] = (int(src_aid) if src_aid is not None else None, src_display)
+
+    agent_ids = sorted(
+        {
+            *(r.agent_id for r in all_runs if r.agent_id is not None),
+            *(src_aid for src_aid, _ in handoff_sources.values() if src_aid is not None),
+        }
+    )
+    user_ids = sorted({uid for r in all_runs for uid in (r.triggered_by_user_id or r.owner_id, r.credential_actor_id) if uid is not None})
     agent_names: dict[int, str] = {}
     if agent_ids:
         for aid, name in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(agent_ids)))).all():
@@ -356,7 +492,7 @@ async def _serialize_space_runs(
     for rid, iid, kind in (
         await db.execute(
             select(RunInterrupt.run_id, RunInterrupt.id, RunInterrupt.kind)
-            .where(RunInterrupt.run_id.in_(run_ids), RunInterrupt.state == InterruptState.PENDING)
+            .where(RunInterrupt.run_id.in_(all_run_ids), RunInterrupt.state == InterruptState.PENDING)
             .order_by(RunInterrupt.create_time.desc(), RunInterrupt.id.desc())
         )
     ).all():
@@ -368,7 +504,7 @@ async def _serialize_space_runs(
                 select(CollabFile.run_id, func.count(CollabFile.id))
                 .where(
                     CollabFile.space_id == space_id,
-                    CollabFile.run_id.in_(run_ids),
+                    CollabFile.run_id.in_(all_run_ids),
                     CollabFile.removed_at.is_(None),
                     CollabFile.is_deleted == 0,
                 )
@@ -378,50 +514,101 @@ async def _serialize_space_runs(
         if rid is not None
     }
 
-    items: list[SpaceRunSummaryOut] = []
-    for run in runs:
-        is_assistant = run.agent_id is None
+    assistant_delegator_active = True
+    if space.assistant_delegated_by_user_id is not None:
+        active_delegator_id = await db.scalar(
+            select(CollabSpaceMember.id)
+            .join(Admin, Admin.id == CollabSpaceMember.user_id)
+            .where(
+                CollabSpaceMember.space_id == space_id,
+                CollabSpaceMember.user_id == space.assistant_delegated_by_user_id,
+                CollabSpaceMember.removed_at.is_(None),
+                CollabSpaceMember.is_deleted == 0,
+                Admin.is_deleted == 0,
+                Admin.status == 1,
+            )
+            .limit(1)
+        )
+        assistant_delegator_active = active_delegator_id is not None
+
+    def _build_item(run: AgentRun, children: list[SpaceRunSummaryOut]) -> SpaceRunSummaryOut:
+        is_subagent = run.parent_run_id is not None
+        is_assistant = run.agent_id is None and not is_subagent
         sa = space_agents.get(run.agent_id) if run.agent_id is not None else None
         trigger_uid = run.triggered_by_user_id or run.owner_id
         trigger_name = user_names.get(trigger_uid, f"用户#{trigger_uid}")
         if is_assistant:
-            exec_identity = "内置群助手（无个人凭据）"
+            agent_name = SPACE_ASSISTANT_NAME
+            if run.credential_actor_id is not None:
+                exec_identity = f"内置群助手（借用 {user_names.get(run.credential_actor_id, f'用户#{run.credential_actor_id}')} 委托凭据）"
+            else:
+                exec_identity = "内置群助手（无个人凭据）"
+        elif run.agent_id is None:
+            agent_name = run.display_name or "临时子代理"
+            exec_identity = "临时子代理（继承主控身份）"
         else:
+            agent_name = agent_names.get(run.agent_id, run.display_name or "智能体")
             cred_uid = run.credential_actor_id or (sa.delegated_by_user_id if sa is not None else trigger_uid)
             cred_name = user_names.get(cred_uid, f"用户#{cred_uid}")
             exec_identity = f"借用 {cred_name} 委托凭据执行"
         pend = pending_interrupts.get(run.id)
-        access = compute_space_run_access(space, member, run, sa)
-        can_approve = bool(pend is not None and pend[1] != InterruptKind.DELEGATION.value and access.can_approve)
-        items.append(
-            SpaceRunSummaryOut(
-                run_id=run.id,
-                session_id=run.session_id,
-                thread_id=run.thread_id,
-                agent_id=run.agent_id,
-                agent_name=(SPACE_ASSISTANT_NAME if is_assistant else agent_names.get(run.agent_id, run.display_name or "智能体")),
-                is_space_assistant=is_assistant,
-                triggered_by_user_id=trigger_uid,
-                triggered_by_name=trigger_name,
-                execution_identity=exec_identity,
-                trigger_message_seq=run.trigger_message_seq,
-                state=RunState(run.state),
-                version=int(run.version or 0),
-                failure_code=run.failure_code,
-                failure_message=(describe_run_failure(run.failure_code) if (run.failure_code or run.state in (RunState.FAILED, RunState.TIMED_OUT)) else None),
-                interrupt_kind=InterruptKind(pend[1]) if pend is not None else None,
-                pending_interrupt_id=pend[0] if pend is not None else None,
-                can_current_user_approve=can_approve,
-                artifact_count=file_counts.get(run.id, 0),
-                created_at=run.create_time,
-                updated_at=run.update_time,
-            )
+        access = compute_space_run_access(
+            space,
+            member,
+            run,
+            sa,
+            assistant_delegator_active=assistant_delegator_active,
         )
-    return items
+        can_approve = bool(pend is not None and pend[1] != InterruptKind.DELEGATION.value and access.can_approve)
+        handoff_from_name: str | None = None
+        if run.handoff_from_run_id and (src := handoff_sources.get(run.handoff_from_run_id)) is not None:
+            src_aid, src_display = src
+            handoff_from_name = SPACE_ASSISTANT_NAME if src_aid is None else agent_names.get(src_aid, src_display or f"智能体#{src_aid}")
+        return SpaceRunSummaryOut(
+            run_id=run.id,
+            parent_run_id=run.parent_run_id,
+            run_kind="subagent" if is_subagent else "main",
+            execution_mode=RunExecutionMode(run.execution_mode or RunExecutionMode.SYNC.value),
+            handoff_from_run_id=run.handoff_from_run_id,
+            handoff_from_agent_name=handoff_from_name,
+            handoff_reason=run.handoff_reason,
+            session_id=run.session_id,
+            thread_id=run.thread_id,
+            agent_id=run.agent_id,
+            agent_name=agent_name,
+            is_space_assistant=is_assistant,
+            triggered_by_user_id=trigger_uid,
+            triggered_by_name=trigger_name,
+            execution_identity=exec_identity,
+            trigger_message_seq=run.trigger_message_seq,
+            state=RunState(run.state),
+            version=int(run.version or 0),
+            failure_code=run.failure_code,
+            failure_message=(describe_run_failure(run.failure_code) if (run.failure_code or run.state in (RunState.FAILED, RunState.TIMED_OUT)) else None),
+            interrupt_kind=InterruptKind(pend[1]) if pend is not None else None,
+            pending_interrupt_id=pend[0] if pend is not None else None,
+            can_current_user_approve=can_approve,
+            artifact_count=file_counts.get(run.id, 0),
+            task_list=(TaskListSnapshotOut.model_validate(run.task_list) if isinstance(run.task_list, dict) else None),
+            children=children,
+            created_at=run.create_time,
+            updated_at=run.update_time,
+        )
+
+    children_by_parent: dict[str, list[SpaceRunSummaryOut]] = {}
+    for child in child_runs:
+        if child.parent_run_id is not None:
+            children_by_parent.setdefault(child.parent_run_id, []).append(_build_item(child, []))
+
+    return [_build_item(run, children_by_parent.get(run.id, [])) for run in runs]
+
+
+def _needs_human_attention(item: SpaceRunSummaryOut) -> bool:
+    return item.state == RunState.INTERRUPTED and item.interrupt_kind != InterruptKind.DELEGATION
 
 
 def _run_priority_key(item: SpaceRunSummaryOut) -> tuple[int, float]:
-    if item.state == RunState.INTERRUPTED and item.interrupt_kind != InterruptKind.DELEGATION:
+    if _needs_human_attention(item) or any(_needs_human_attention(child) for child in item.children):
         rank = 0
     elif item.state in (RunState.RUNNING, RunState.QUEUED, RunState.INTERRUPTED):
         rank = 1
@@ -449,14 +636,26 @@ async def list_space_runs(
         AgentRun.is_deleted == 0,
     ]
     if active_only:
-        conds.append(AgentRun.state.not_in(TERMINAL_STATES))
+        child_run = AgentRun.__table__.alias("active_space_child")
+        conds.append(
+            or_(
+                AgentRun.state.not_in(TERMINAL_STATES),
+                exists(
+                    select(child_run.c.id).where(
+                        child_run.c.parent_run_id == AgentRun.id,
+                        child_run.c.is_deleted == 0,
+                        child_run.c.state.not_in(TERMINAL_STATES),
+                    )
+                ),
+            )
+        )
     if agent_id is not None:
         if agent_id == 0:
             conds.append(AgentRun.agent_id.is_(None))
         else:
             conds.append(AgentRun.agent_id == agent_id)
     rows = list((await db.scalars(select(AgentRun).where(*conds).order_by(AgentRun.create_time.desc(), AgentRun.id.desc()).limit(limit))).all())
-    items = await _serialize_space_runs(db, space, member, rows)
+    items = await _serialize_space_runs(db, space, member, rows, include_children=True)
     items.sort(key=_run_priority_key)
     return items
 
@@ -491,39 +690,83 @@ async def stream_space_events(
 
 @dataclass(frozen=True, slots=True)
 class _ResolvedTarget:
-    agent_id: int | None
-    agent: AgentConfig | None
-    space_agent: CollabSpaceAgent | None
-    display_name: str
-    model: ModelCatalog
+    target: SpaceExecutionTarget
     context_artifact_ids: set[str]
+
+    @property
+    def agent_id(self) -> int | None:
+        return self.target.agent_id
+
+    @property
+    def display_name(self) -> str:
+        return self.target.display_name
+
+    @property
+    def model(self) -> ModelCatalog:
+        return self.target.model
 
 
 async def launch_space_task_run(
     db: AsyncSession,
     space: CollabSpace,
     *,
+    target: SpaceExecutionTarget,
     actor_id: int,
     actor_display_name: str,
-    target_agent_id: int | None,
     input_text: str,
     request_key: str,
     topic_session: SpaceTopicSessionSummary,
     allow_thread_queue: bool = True,
     trigger_message_seq: int | None = None,
     trigger_source: str | None = None,
+    handoff_from_run_id: str | None = None,
+    handoff_reason: str | None = None,
     artifacts: Sequence[Any] = (),
     context_artifact_ids: set[str] | None = None,
     extra_skill_ids: Sequence[int] = (),
     require_mcp_approval: bool = False,
     thinking_mode_override: ModelThinkingMode | str | None = None,
+    display_name_override: str | None = None,
+    automation_id: str | None = None,
+    automation_approval_policy: str | None = None,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
-    """统一创建空间任务标准 AgentRun（内置群助手零个人凭据，专职智能体走委托人共享凭据）。"""
+    """统一创建空间任务标准 AgentRun（直接消费已解析的 SpaceExecutionTarget，零重复查库）。"""
     active_run_settings = run_settings or RunRuntimeSettings()
-    if target_agent_id is None:
-        model = await resolve_space_assistant_model(db, space)
+    model = target.model
+    is_ambient = trigger_source == RunTriggerSource.AMBIENT.value
+    if target.agent_id is None or target.space_agent is None:
+        assistant_ag = target.agent or await ensure_space_assistant_agent(db, space)
+        eff_cred_actor_id: int | None = None
+        if space.assistant_delegated_by_user_id is not None:
+            delegator_ok = await db.scalar(
+                select(CollabSpaceMember.id)
+                .join(Admin, Admin.id == CollabSpaceMember.user_id)
+                .where(
+                    CollabSpaceMember.space_id == space.id,
+                    CollabSpaceMember.user_id == space.assistant_delegated_by_user_id,
+                    CollabSpaceMember.removed_at.is_(None),
+                    CollabSpaceMember.is_deleted == 0,
+                    Admin.is_deleted == 0,
+                    Admin.status == 1,
+                )
+                .limit(1)
+            )
+            if delegator_ok is not None:
+                eff_cred_actor_id = int(space.assistant_delegated_by_user_id)
+
+        raw_prompt = (assistant_ag.system_prompt or "").strip() or SPACE_ASSISTANT_SYSTEM_PROMPT
+        frozen_prompt = (
+            render_agent_prompt(
+                raw_prompt,
+                agent_name=SPACE_ASSISTANT_NAME,
+                user_name=actor_display_name,
+                enabled_variables=assistant_ag.prompt_variables,
+            )
+            if assistant_ag.prompt_variables
+            else raw_prompt
+        )
         run = await create_run(
             db,
             actor_id,
@@ -532,62 +775,65 @@ async def launch_space_task_run(
             model_id=model.id,
             thread_id=topic_session.thread_id,
             trigger_source=trigger_source,
-            display_name=SPACE_ASSISTANT_NAME,
-            agent_system_prompt=SPACE_ASSISTANT_SYSTEM_PROMPT,
-            agent_max_output_tokens=None,
+            handoff_from_run_id=handoff_from_run_id,
+            handoff_reason=handoff_reason,
+            display_name=(display_name_override or target.display_name)[:128],
+            agent_config_version=assistant_ag.version,
+            agent_system_prompt=frozen_prompt,
+            agent_temperature=assistant_ag.temperature,
+            agent_max_output_tokens=assistant_ag.max_output_tokens,
             agent_thinking_mode=(
                 ModelThinkingMode(thinking_mode_override).value
                 if thinking_mode_override is not None
-                else ModelThinkingMode.AUTO
+                else (assistant_ag.thinking_mode or ModelThinkingMode.AUTO)
             ),
             agent_builtin_capabilities=list(SPACE_ASSISTANT_BUILTIN_CAPABILITIES),
             workspace_mode="isolated",
             request_key=request_key,
             input_text=input_text,
+            model_timeout_seconds=assistant_ag.model_timeout_seconds,
+            tool_timeout_seconds=assistant_ag.tool_timeout_seconds,
             require_mcp_approval=require_mcp_approval,
+            automation_id=automation_id,
+            automation_approval_policy=automation_approval_policy,
             space_id=space.id,
             triggered_by_user_id=actor_id,
-            credential_actor_id=None,
+            credential_actor_id=eff_cred_actor_id,
             trigger_message_seq=trigger_message_seq,
             allow_thread_queue=allow_thread_queue,
             run_settings=active_run_settings,
         )
+        skill_owner_actor = eff_cred_actor_id if eff_cred_actor_id is not None else actor_id
+        await snapshot_run_skills(
+            db,
+            run.id,
+            assistant_ag.id,
+            skill_owner_actor,
+            extra_skill_ids=list(extra_skill_ids),
+            extra_actor_id=actor_id,
+            agent_owner_id=eff_cred_actor_id,
+            graceful_agent_degrade=True,
+            agent_public_only=(eff_cred_actor_id is None),
+        )
+        assistant_access_tier = resolve_space_access_tier(
+            space.assistant_access_tier,
+            space_default_tier=space.default_access_tier,
+            ambient_tier=space.ambient_access_tier,
+            is_ambient=is_ambient,
+        )
+        await snapshot_run_tools(
+            db,
+            run.id,
+            assistant_ag.id,
+            skill_owner_actor,
+            settings=mcp_settings,
+            access_tier=assistant_access_tier,
+            graceful_degrade=True,
+            public_shared_only=(eff_cred_actor_id is None),
+        )
     else:
-        runnable = await get_runnable_space_specialist(db, space.id, target_agent_id)
-        if runnable is None:
-            pair = (
-                await db.execute(
-                    select(CollabSpaceAgent, AgentConfig)
-                    .join(AgentConfig, AgentConfig.id == CollabSpaceAgent.agent_id)
-                    .where(
-                        CollabSpaceAgent.space_id == space.id,
-                        CollabSpaceAgent.agent_id == target_agent_id,
-                        CollabSpaceAgent.removed_at.is_(None),
-                        CollabSpaceAgent.enabled.is_(True),
-                        CollabSpaceAgent.is_deleted == 0,
-                        AgentConfig.is_deleted == 0,
-                        AgentConfig.enabled.is_(True),
-                        AgentConfig.is_system_default.is_(False),
-                    )
-                )
-            ).first()
-            if pair is None:
-                raise CustomException(status_code=404, custom_code=10002, detail=f"智能体 #{target_agent_id} 未加入或已在当前空间停用")
-            sa_err, ag_err = pair[0], pair[1]
-            delegator_member = await db.scalar(
-                select(CollabSpaceMember.id).where(
-                    CollabSpaceMember.space_id == space.id,
-                    CollabSpaceMember.user_id == sa_err.delegated_by_user_id,
-                    CollabSpaceMember.removed_at.is_(None),
-                    CollabSpaceMember.is_deleted == 0,
-                )
-            )
-            if delegator_member is None:
-                raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{ag_err.name}」的凭据委托人已离开空间，请重新授权")
-            raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{ag_err.name}」的凭据委托人账号已停用，请重新授权")
-        sa, ag = runnable
-
-        model = await resolve_space_specialist_model(db, space, ag)
+        assert target.agent is not None
+        sa, ag = target.space_agent, target.agent
         cred_actor_id = int(sa.delegated_by_user_id)
         frozen_prompt = (
             render_agent_prompt(
@@ -607,7 +853,9 @@ async def launch_space_task_run(
             model_id=model.id,
             thread_id=topic_session.thread_id,
             trigger_source=trigger_source,
-            display_name=ag.name[:128],
+            handoff_from_run_id=handoff_from_run_id,
+            handoff_reason=handoff_reason,
+            display_name=(display_name_override or ag.name)[:128],
             agent_config_version=ag.version,
             agent_system_prompt=frozen_prompt,
             agent_temperature=ag.temperature,
@@ -624,6 +872,8 @@ async def launch_space_task_run(
             model_timeout_seconds=ag.model_timeout_seconds,
             tool_timeout_seconds=ag.tool_timeout_seconds,
             require_mcp_approval=require_mcp_approval,
+            automation_id=automation_id,
+            automation_approval_policy=automation_approval_policy,
             space_id=space.id,
             triggered_by_user_id=actor_id,
             credential_actor_id=cred_actor_id,
@@ -631,14 +881,28 @@ async def launch_space_task_run(
             allow_thread_queue=allow_thread_queue,
             run_settings=active_run_settings,
         )
-        await snapshot_run_skills(db, run.id, ag.id, cred_actor_id, extra_skill_ids=list(extra_skill_ids), agent_owner_id=ag.owner_id)
+        await snapshot_run_skills(
+            db,
+            run.id,
+            ag.id,
+            cred_actor_id,
+            extra_skill_ids=list(extra_skill_ids),
+            extra_actor_id=actor_id,
+            agent_owner_id=ag.owner_id,
+        )
+        agent_access_tier = resolve_space_access_tier(
+            sa.access_tier,
+            space_default_tier=space.default_access_tier,
+            ambient_tier=space.ambient_access_tier,
+            is_ambient=is_ambient,
+        )
         await snapshot_run_tools(
             db,
             run.id,
             ag.id,
             cred_actor_id,
             settings=mcp_settings,
-            read_only_only=(sa.access_tier == SpaceAgentAccessTier.READ_ONLY.value),
+            access_tier=agent_access_tier,
         )
 
     if artifacts:
@@ -739,24 +1003,11 @@ async def dispatch_ambient_space_targets(
         seen_targets.add(target_aid)
 
         try:
-            if target_aid is None:
-                target_model = await resolve_space_assistant_model(db, fresh_space)
-            else:
-                runnable = await get_runnable_space_specialist(db, fresh_space.id, target_aid)
-                if runnable is None:
-                    logger.warning(
-                        "协作空间智能感知派发跳过不可运行专职智能体 space_id={} seq={} agent_id={}",
-                        fresh_space.id,
-                        fresh_msg.seq,
-                        target_aid,
-                    )
-                    continue
-                target_model = await resolve_space_specialist_model(db, fresh_space, runnable[1])
-
+            exec_target = await resolve_space_execution_target(db, fresh_space, target_aid)
             target_ctx_ids = await _filter_and_check_context_files(
                 artifacts,
                 raw_ctx_ids,
-                ModelCapability.VISION in effective_capabilities(target_model),
+                ModelCapability.VISION in effective_capabilities(exec_target.model),
                 artifact_settings,
             )
 
@@ -791,7 +1042,7 @@ async def dispatch_ambient_space_targets(
                     space_id=fresh_space.id,
                     creator_id=actor_id,
                     agent_id=target_aid,
-                    model_id=target_model.id,
+                    model_id=exec_target.model.id,
                     title=title,
                 )
                 allow_queue = False
@@ -801,9 +1052,9 @@ async def dispatch_ambient_space_targets(
             run = await launch_space_task_run(
                 db,
                 fresh_space,
+                target=exec_target,
                 actor_id=actor_id,
                 actor_display_name=str(actor_name).strip(),
-                target_agent_id=target_aid,
                 input_text=fresh_msg.content,
                 request_key=req_key,
                 topic_session=topic_sess,
@@ -859,6 +1110,269 @@ async def dispatch_ambient_space_targets(
     await notify_worker_wakeup("space_run_created", redis_enabled=redis_enabled)
     await drain_space_events(db, redis_enabled=redis_enabled)
     return spawned
+
+
+def _resolve_bg_session_factory(db: AsyncSession) -> async_sessionmaker[AsyncSession]:
+    """优先复用当前请求绑定的异步引擎构造短事务工厂，兼顾生产库与隔离测试库。"""
+    bind = getattr(db, "bind", None)
+    if isinstance(bind, AsyncEngine):
+        return async_sessionmaker(bind=bind, class_=AsyncSession, expire_on_commit=False)
+    if isinstance(bind, AsyncConnection):
+        return async_sessionmaker(bind=bind.engine, class_=AsyncSession, expire_on_commit=False)
+    return AsyncSessionLocal
+
+
+async def _dispatch_deferred_space_mentions(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    space_id: str,
+    msg_seq: int,
+    actor_id: int,
+    actor_display: str,
+    message_content: str,
+    idempotency_key: str,
+    total_target_count: int,
+    deferred_specs: Sequence[tuple[int | None, str, set[str]]],
+    replied_seq: int | None,
+    extra_skill_ids: Sequence[int],
+    require_mcp_approval: bool,
+    thinking_mode_override: ModelThinkingMode | None,
+    artifact_settings: ArtifactStorageSettings | None,
+    mcp_settings: McpSettings | None,
+    run_settings: RunRuntimeSettings | None,
+    redis_enabled: bool,
+    tenant_id: int | None = None,
+) -> None:
+    """后台 0 防抖并发执行显式 @ / 引用回复的外部话题路由推理与原子任务派发。"""
+    scope_state = get_tenant_scope()
+    resolved_tid = tenant_id if tenant_id is not None else (scope_state.tenant_id if scope_state.mode == TenantScopeMode.TENANT else None)
+    if resolved_tid is None:
+        with system_cross_tenant_scope("space_deferred_mentions"):
+            async with session_factory() as lookup_db:
+                resolved_tid = await lookup_db.scalar(
+                    select(CollabSpace.tenant_id).where(CollabSpace.id == space_id, CollabSpace.is_deleted == 0)
+                )
+        if resolved_tid is None:
+            return
+    with tenant_scope(int(resolved_tid)):
+        await _dispatch_deferred_space_mentions_in_scope(
+            session_factory,
+            space_id=space_id,
+            msg_seq=msg_seq,
+            actor_id=actor_id,
+            actor_display=actor_display,
+            message_content=message_content,
+            idempotency_key=idempotency_key,
+            total_target_count=total_target_count,
+            deferred_specs=deferred_specs,
+            replied_seq=replied_seq,
+            extra_skill_ids=extra_skill_ids,
+            require_mcp_approval=require_mcp_approval,
+            thinking_mode_override=thinking_mode_override,
+            artifact_settings=artifact_settings,
+            mcp_settings=mcp_settings,
+            run_settings=run_settings,
+            redis_enabled=redis_enabled,
+        )
+
+
+async def _dispatch_deferred_space_mentions_in_scope(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    space_id: str,
+    msg_seq: int,
+    actor_id: int,
+    actor_display: str,
+    message_content: str,
+    idempotency_key: str,
+    total_target_count: int,
+    deferred_specs: Sequence[tuple[int | None, str, set[str]]],
+    replied_seq: int | None,
+    extra_skill_ids: Sequence[int],
+    require_mcp_approval: bool,
+    thinking_mode_override: ModelThinkingMode | None,
+    artifact_settings: ArtifactStorageSettings | None,
+    mcp_settings: McpSettings | None,
+    run_settings: RunRuntimeSettings | None,
+    redis_enabled: bool,
+) -> None:
+
+    async def _route_one(target_aid: int | None, target_name: str) -> PlannedTopicRoute:
+        try:
+            async with session_factory() as ro_db:
+                ro_space = await ro_db.scalar(
+                    select(CollabSpace).where(CollabSpace.id == space_id, CollabSpace.is_deleted == 0)
+                )
+                if ro_space is None or ro_space.archived:
+                    return PlannedTopicRoute(
+                        existing_session=None,
+                        allow_thread_queue=False,
+                        topic_title=derive_space_topic_title(message_content, target_name),
+                    )
+                ro_replied: CollabMessage | None = None
+                if replied_seq is not None:
+                    ro_replied = await ro_db.scalar(
+                        select(CollabMessage).where(
+                            CollabMessage.space_id == space_id,
+                            CollabMessage.seq == replied_seq,
+                            CollabMessage.is_deleted == 0,
+                        )
+                    )
+                return await decide_space_target_session(
+                    ro_db,
+                    ro_space,
+                    target_agent_id=target_aid,
+                    target_name=target_name,
+                    message_content=message_content,
+                    explicit_session_id=None,
+                    replied_msg=ro_replied,
+                    before_seq=msg_seq,
+                    redis_enabled=redis_enabled,
+                )
+        except Exception as exc:
+            logger.warning(
+                "协作空间后台显式话题路由降级为新话题 space_id={} seq={} agent_id={}: {}",
+                space_id,
+                msg_seq,
+                target_aid,
+                exc,
+            )
+            return PlannedTopicRoute(
+                existing_session=None,
+                allow_thread_queue=False,
+                topic_title=derive_space_topic_title(message_content, target_name),
+            )
+
+    planned_routes = list(
+        await asyncio.gather(*(_route_one(aid, name) for aid, name, _ctx in deferred_specs))
+    )
+
+    async with session_factory() as bg_db:
+        fresh_space = await bg_db.scalar(
+            select(CollabSpace).where(CollabSpace.id == space_id, CollabSpace.is_deleted == 0)
+        )
+        if fresh_space is None or fresh_space.archived:
+            return
+        fresh_msg = await bg_db.scalar(
+            select(CollabMessage).where(
+                CollabMessage.space_id == space_id,
+                CollabMessage.seq == msg_seq,
+                CollabMessage.withdrawn_at.is_(None),
+                CollabMessage.is_deleted == 0,
+            )
+        )
+        if fresh_msg is None:
+            return
+
+        artifacts: list[Any] = []
+        if fresh_msg.artifact_ids:
+            try:
+                artifacts = list(await load_accessible_artifacts_by_ids(bg_db, actor_id, list(fresh_msg.artifact_ids)))
+            except ArtifactNotFoundError as exc:
+                logger.warning("协作空间后台显式派发忽略不可访问附件 space_id={} seq={}: {}", space_id, msg_seq, exc)
+                artifacts = []
+
+        spawned_runs: list[AgentRun] = []
+        first_session: SpaceTopicSessionSummary | None = None
+        for (target_aid, _target_name, target_ctx_ids), plan in zip(deferred_specs, planned_routes, strict=True):
+            try:
+                exec_target = await resolve_space_execution_target(bg_db, fresh_space, target_aid)
+                topic_session: SpaceTopicSessionSummary | None = None
+                allow_queue = False
+                if plan.existing_session is not None:
+                    cand = await get_space_topic_session(bg_db, space_id, plan.existing_session.id)
+                    if (
+                        cand is not None
+                        and not cand.archived
+                        and cand.automation_id is None
+                        and cand.agent_id == target_aid
+                    ):
+                        has_interrupted = await bg_db.scalar(
+                            select(AgentRun.id)
+                            .where(
+                                AgentRun.space_id == space_id,
+                                AgentRun.session_id == cand.id,
+                                AgentRun.parent_run_id.is_(None),
+                                AgentRun.state == RunState.INTERRUPTED,
+                                AgentRun.is_deleted == 0,
+                            )
+                            .limit(1)
+                        )
+                        if has_interrupted is None:
+                            topic_session = cand
+                            allow_queue = plan.allow_thread_queue
+                if topic_session is None:
+                    topic_session = await create_space_topic_session(
+                        bg_db,
+                        space_id=space_id,
+                        creator_id=actor_id,
+                        agent_id=target_aid,
+                        model_id=exec_target.model.id,
+                        title=plan.topic_title,
+                    )
+                    allow_queue = False
+
+                target_key = "assistant" if target_aid is None else str(target_aid)
+                req_key = build_space_run_request_key(space_id, idempotency_key, target_key)
+                run = await launch_space_task_run(
+                    bg_db,
+                    fresh_space,
+                    target=exec_target,
+                    actor_id=actor_id,
+                    actor_display_name=actor_display,
+                    input_text=fresh_msg.content,
+                    request_key=req_key,
+                    topic_session=topic_session,
+                    allow_thread_queue=allow_queue,
+                    trigger_message_seq=msg_seq,
+                    artifacts=artifacts,
+                    context_artifact_ids=target_ctx_ids,
+                    extra_skill_ids=extra_skill_ids,
+                    require_mcp_approval=require_mcp_approval,
+                    thinking_mode_override=thinking_mode_override,
+                    mcp_settings=mcp_settings,
+                    run_settings=run_settings,
+                )
+            except (CustomException, RunConflictError) as exc:
+                logger.warning(
+                    "协作空间后台显式派发跳过 space_id={} seq={} agent_id={}: {}",
+                    space_id,
+                    msg_seq,
+                    target_aid,
+                    getattr(exc, "detail", str(exc)),
+                )
+                continue
+            spawned_runs.append(run)
+            if first_session is None:
+                first_session = topic_session
+            queue_space_event(
+                bg_db,
+                space_id,
+                "run.state",
+                payload={
+                    "run_id": run.id,
+                    "state": run.state,
+                    "agent_id": run.agent_id,
+                    "session_id": topic_session.id,
+                    "topic_title": topic_session.title,
+                    "trigger_message_seq": msg_seq,
+                },
+                redis_enabled=redis_enabled,
+            )
+
+        if not spawned_runs:
+            return
+        if total_target_count == 1 and first_session is not None:
+            fresh_msg.session_id = first_session.id
+            fresh_msg.thread_id = first_session.thread_id
+            fresh_msg.payload = {
+                **(fresh_msg.payload or {}),
+                "session_id": first_session.id,
+                "topic_title": first_session.title,
+            }
+        await bg_db.commit()
+        await notify_worker_wakeup("space_run_created", redis_enabled=redis_enabled)
+        await drain_space_events(bg_db, redis_enabled=redis_enabled)
 
 
 async def post_space_message(
@@ -951,20 +1465,11 @@ async def post_space_message(
 
     resolved_targets: list[_ResolvedTarget] = []
     if body.mention_space_assistant:
-        assistant_model = await resolve_space_assistant_model(db, space)
-        supports_vis = ModelCapability.VISION in effective_capabilities(assistant_model)
+        assistant_target = await resolve_space_execution_target(db, space, None)
+        supports_vis = ModelCapability.VISION in effective_capabilities(assistant_target.model)
         assistant_ctx_ids = await _filter_and_check_context_files(artifacts, context_ids, supports_vis, artifact_settings)
         mentions.append({"type": "space_assistant", "id": None, "name": SPACE_ASSISTANT_NAME})
-        resolved_targets.append(
-            _ResolvedTarget(
-                agent_id=None,
-                agent=None,
-                space_agent=None,
-                display_name=SPACE_ASSISTANT_NAME,
-                model=assistant_model,
-                context_artifact_ids=assistant_ctx_ids,
-            )
-        )
+        resolved_targets.append(_ResolvedTarget(target=assistant_target, context_artifact_ids=assistant_ctx_ids))
 
     if body.mention_agent_ids:
         runnable_pairs = await load_runnable_space_specialists(db, space_id, agent_ids=body.mention_agent_ids)
@@ -1012,17 +1517,19 @@ async def post_space_message(
                     raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{ag_err.name}」的凭据委托人已离开空间，请重新授权")
                 raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{ag_err.name}」的凭据委托人账号已停用，请重新授权")
             sa, ag = runnable_pair
-            model = await resolve_space_specialist_model(db, space, ag)
+            model = await resolve_space_model(db, space, agent=ag)
             supports_vis = ModelCapability.VISION in effective_capabilities(model)
             agent_ctx_ids = await _filter_and_check_context_files(artifacts, context_ids, supports_vis, artifact_settings)
             mentions.append({"type": "agent", "id": ag.id, "name": ag.name})
             resolved_targets.append(
                 _ResolvedTarget(
-                    agent_id=ag.id,
-                    agent=ag,
-                    space_agent=sa,
-                    display_name=ag.name,
-                    model=model,
+                    target=SpaceExecutionTarget(
+                        agent_id=ag.id,
+                        agent=ag,
+                        space_agent=sa,
+                        display_name=ag.name,
+                        model=model,
+                    ),
                     context_artifact_ids=agent_ctx_ids,
                 )
             )
@@ -1038,35 +1545,28 @@ async def post_space_message(
         and replied_msg.sender_type == SpaceSenderType.AGENT.value
     ):
         if replied_msg.sender_agent_id is None:
-            assistant_model = await resolve_space_assistant_model(db, space)
-            supports_vis = ModelCapability.VISION in effective_capabilities(assistant_model)
+            assistant_target = await resolve_space_execution_target(db, space, None)
+            supports_vis = ModelCapability.VISION in effective_capabilities(assistant_target.model)
             assistant_ctx_ids = await _filter_and_check_context_files(artifacts, context_ids, supports_vis, artifact_settings)
-            resolved_targets.append(
-                _ResolvedTarget(
-                    agent_id=None,
-                    agent=None,
-                    space_agent=None,
-                    display_name=SPACE_ASSISTANT_NAME,
-                    model=assistant_model,
-                    context_artifact_ids=assistant_ctx_ids,
-                )
-            )
+            resolved_targets.append(_ResolvedTarget(target=assistant_target, context_artifact_ids=assistant_ctx_ids))
         else:
             quoted_pair = await get_runnable_space_specialist(db, space_id, int(replied_msg.sender_agent_id))
             if quoted_pair is None:
                 suppress_ambient = True
             else:
                 sa, ag = quoted_pair
-                model = await resolve_space_specialist_model(db, space, ag)
+                model = await resolve_space_model(db, space, agent=ag)
                 supports_vis = ModelCapability.VISION in effective_capabilities(model)
                 agent_ctx_ids = await _filter_and_check_context_files(artifacts, context_ids, supports_vis, artifact_settings)
                 resolved_targets.append(
                     _ResolvedTarget(
-                        agent_id=ag.id,
-                        agent=ag,
-                        space_agent=sa,
-                        display_name=ag.name,
-                        model=model,
+                        target=SpaceExecutionTarget(
+                            agent_id=ag.id,
+                            agent=ag,
+                            space_agent=sa,
+                            display_name=ag.name,
+                            model=model,
+                        ),
                         context_artifact_ids=agent_ctx_ids,
                     )
                 )
@@ -1074,21 +1574,23 @@ async def post_space_message(
     if body.session_id and len(resolved_targets) > 1:
         raise CustomException(status_code=400, custom_code=10006, detail="显式指定 session_id 时仅支持单目标唤醒")
 
-    # Phase 1：无锁只读话题路由规划（在 allocate_space_seq 行锁之前完成外部 LLM 路由 I/O）
-    planned_routes: list[PlannedTopicRoute] = []
+    # Phase 1：零外部 I/O 确定性快速路径规划；需路由模型判定空闲话题归属的目标留待落库后后台并发路由
+    immediate_routes: list[tuple[_ResolvedTarget, PlannedTopicRoute]] = []
+    deferred_targets: list[_ResolvedTarget] = []
     for target in resolved_targets:
-        planned_routes.append(
-            await decide_space_target_session(
-                db,
-                space,
-                target_agent_id=target.agent_id,
-                target_name=target.display_name,
-                message_content=body.content,
-                explicit_session_id=body.session_id,
-                replied_msg=replied_msg,
-                redis_enabled=redis_enabled,
-            )
+        deterministic = await try_plan_deterministic_space_target_session(
+            db,
+            space,
+            target_agent_id=target.agent_id,
+            target_name=target.display_name,
+            message_content=body.content,
+            explicit_session_id=body.session_id,
+            replied_msg=replied_msg,
         )
+        if deterministic is not None:
+            immediate_routes.append((target, deterministic))
+        else:
+            deferred_targets.append(target)
 
     # Phase 2：快速原子写入阶段（申请消息序号、落库消息、物化会话与运行）
     msg_seq = await allocate_space_seq(db, space_id, 1)
@@ -1168,7 +1670,7 @@ async def post_space_message(
 
     spawned_runs: list[AgentRun] = []
     actor_display = (actor.nickname or actor.username or f"用户#{actor.id}").strip()
-    for target, plan in zip(resolved_targets, planned_routes, strict=True):
+    for target, plan in immediate_routes:
         topic_session = plan.existing_session or await create_space_topic_session(
             db,
             space_id=space_id,
@@ -1183,9 +1685,9 @@ async def post_space_message(
         run = await launch_space_task_run(
             db,
             space,
+            target=target.target,
             actor_id=actor.id,
             actor_display_name=actor_display,
-            target_agent_id=target.agent_id,
             input_text=body.content,
             request_key=req_key,
             topic_session=topic_session,
@@ -1224,6 +1726,39 @@ async def post_space_message(
     if spawned_runs:
         await notify_worker_wakeup("space_run_created", redis_enabled=redis_enabled)
     await drain_space_events(db, redis_enabled=redis_enabled)
+
+    # 需外部路由模型判定空闲话题归属的显式 @ / 引用回复目标：消息落库与 201 零阻塞后立即并发路由并推送 run.state
+    if deferred_targets:
+        bg_session_factory = _resolve_bg_session_factory(db)
+        deferred_specs = [
+            (target.agent_id, target.display_name, set(target.context_artifact_ids))
+            for target in deferred_targets
+        ]
+        deferred_skill_ids = list(body.skill_ids or ())
+        deferred_total_targets = len(resolved_targets)
+
+        async def _run_deferred() -> None:
+            await _dispatch_deferred_space_mentions(
+                bg_session_factory,
+                space_id=space_id,
+                msg_seq=msg_seq,
+                actor_id=actor.id,
+                actor_display=actor_display,
+                message_content=body.content,
+                idempotency_key=idempotency_key,
+                total_target_count=deferred_total_targets,
+                deferred_specs=deferred_specs,
+                replied_seq=body.reply_to_seq,
+                extra_skill_ids=deferred_skill_ids,
+                require_mcp_approval=body.require_mcp_approval,
+                thinking_mode_override=body.thinking_mode,
+                artifact_settings=artifact_settings,
+                mcp_settings=mcp_settings,
+                run_settings=run_settings,
+                redis_enabled=redis_enabled,
+            )
+
+        schedule_explicit_space_routing(space_id, msg_seq, runner_fn=_run_deferred)
 
     # 无显式 @ 智能体且未被禁用专职引用抑制、且开启智能感知模式：零延迟返回后在后台防抖评估
     if not resolved_targets and not suppress_ambient and space.auto_respond_mode == SpaceAutoRespondMode.SMART_ASSIST.value:
@@ -1308,65 +1843,6 @@ async def _filter_and_check_context_files(
         except ArtifactError as exc:
             raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
     return agent_context_ids
-
-
-async def update_queued_space_run(
-    db: AsyncSession,
-    space_id: str,
-    run_id: str,
-    actor_id: int,
-    body: SpaceQueuedRunUpdateIn,
-    *,
-    expected_version: int | None = None,
-    redis_enabled: bool = False,
-) -> SpaceRunSummaryOut:
-    """修改协作空间内处于 queued 排队态的任务指令正文（已认领运行中则返回 409）。"""
-    space, member = await get_active_space_and_member(db, space_id, actor_id)
-    run = await db.scalar(
-        select(AgentRun).where(
-            AgentRun.id == run_id,
-            AgentRun.space_id == space_id,
-            AgentRun.parent_run_id.is_(None),
-            AgentRun.is_deleted == 0,
-        )
-    )
-    if run is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="空间任务不存在")
-    space_agent = (
-        await db.scalar(
-            select(CollabSpaceAgent).where(
-                CollabSpaceAgent.space_id == space_id,
-                CollabSpaceAgent.agent_id == run.agent_id,
-                CollabSpaceAgent.is_deleted == 0,
-            )
-        )
-        if run.agent_id is not None
-        else None
-    )
-    access = compute_space_run_access(space, member, run, space_agent)
-    if not access.can_cancel:
-        raise CustomException(status_code=403, custom_code=10003, detail="仅任务发起人或空间管理员可修改排队中的任务")
-    try:
-        updated = await update_queued_run_input(
-            db,
-            run_id,
-            input_text=body.input_text,
-            expected_version=expected_version,
-        )
-    except RunNotFoundError as exc:
-        raise CustomException(status_code=404, custom_code=10002, detail=str(exc)) from None
-    except RunConflictError as exc:
-        raise CustomException(status_code=409, error_code="RUN_NOT_QUEUED", detail=str(exc)) from None
-    queue_space_event(
-        db,
-        space_id,
-        "run.state",
-        payload={"run_id": updated.id, "state": updated.state, "agent_id": updated.agent_id, "updated_queued": True},
-        redis_enabled=redis_enabled,
-    )
-    await db.commit()
-    await drain_space_events(db, redis_enabled=redis_enabled)
-    return (await _serialize_space_runs(db, space, member, [updated]))[0]
 
 
 async def withdraw_space_message(

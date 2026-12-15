@@ -299,7 +299,7 @@ def test_first_class_subagent_parity_readonly_code_exec_isolated_scope_and_clean
                 ctx = ToolSourceContext(sessions=sessions, model=model_row, sandbox_manager=mgr, settings=settings)
                 ws_names = {s.name for s in await WorkspaceToolSource().specs(db, ro_orm, context=ctx)}
                 code_names = {s.name for s in await CodeExecutionToolSource().specs(db, ro_orm, context=ctx)}
-                assert ws_names == {"read_file", "list_directory", "search_files", "find_files", "file_info"}
+                assert ws_names == {"read_file", "list_directory", "grep", "list_files", "file_info"}
                 assert code_names == {"execute_python"}
 
             await client.post(f"/api/v2/runs/{run1_id}/cancel", headers=headers)

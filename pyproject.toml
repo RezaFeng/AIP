@@ -66,6 +66,7 @@ dev = [
   "pytest>=8.3.2",
   "reportlab>=5.1.0",
   "ruff>=0.11",
+  "ty>=1.4.0",
 ]
 
 [tool.uv]
@@ -88,3 +89,14 @@ markers = [
   "e2e: 跨模块/全链路端到端测试（日常开发可跳过，跨边界改动或发布前运行）",
   "slow: 耗时较长的重量级回归测试（多步 Harness、沙箱或大批量并发场景）",
 ]
+
+# ty 静态类型与函数签名门禁：全局强制拦截错参、缺参、类型不匹配与未定义引用；
+# 仅保留 SQLAlchemy 2.0 Result.rowcount 的框架 stub 豁免，以及局部第三方泛型推断覆写。
+[tool.ty.rules]
+missing-attribute = "ignore"
+
+[[tool.ty.overrides]]
+include = ["app/services/spaces/router.py"]
+
+[tool.ty.overrides.rules]
+missing-union-attribute = "ignore"

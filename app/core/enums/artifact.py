@@ -25,3 +25,11 @@ class ArtifactVisibility(StrEnum):
 
     DELIVERABLE = "deliverable"
     INTERNAL = "internal"
+
+
+class WorkspaceFileSource(StrEnum):
+    """项目工作区文件来源类型。"""
+
+    USER_UPLOAD = "user_upload"
+    AGENT_GENERATED = "agent_generated"
+    AUTOMATION_GENERATED = "automation_generated"

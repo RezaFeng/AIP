@@ -195,7 +195,7 @@ class WorkerWakeupSubscription:
     async def _redis_reader_loop(self) -> None:
         while not self._closed and self._redis is not None:
             try:
-                streams = {
+                streams: dict[bytes | str | memoryview, int | bytes | str | memoryview] = {
                     WORKER_WAKEUP_STREAM_KEY: self._redis_cursor,
                     WORKER_CONTROL_STREAM_KEY: self._control_cursor,
                 }
@@ -641,8 +641,9 @@ class LiveStreamSubscription:
     async def _xread_once(self) -> list[tuple[str, dict]]:
         if self._redis is None or not self._streams:
             return []
+        streams: dict[bytes | str | memoryview, int | bytes | str | memoryview] = dict(self._streams)
         response = await asyncio.wait_for(
-            self._redis.xread(self._streams, count=64),
+            self._redis.xread(streams, count=64),
             timeout=1.0,
         )
         results: list[tuple[str, dict]] = []

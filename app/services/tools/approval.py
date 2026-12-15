@@ -123,7 +123,7 @@ async def save_session_grant(db: AsyncSession, run: AgentRun, grant: dict) -> No
     if not await store.write(db, run, grant["session_id"], grant["version"], grant["policy"]):
         raise RunConflictError("会话放行策略已变化，请刷新后重试")
     seq, tools = await allocate_event_sequences(db, run.id, 1), grant["policy"]["tools"]
-    tools_desc = [f"{i['connection_id']}:{i['remote_name']}" if i.get("connection_id") is not None else f"tool:{i.get('tool_id')}" for i in tools]
+    tools_desc = [f"{i['connection_id']}:{i['remote_name']}" for i in tools if i.get("connection_id") is not None]
     details = {"mode": grant["policy"]["mode"], "tools": tools_desc, "policy_version": grant["version"] + 1}
     db.add(AgentRunEvent(run_id=run.id, sequence=seq, protocol_version=1, event_type=RunEventType.APPROVAL_POLICY_CHANGED, state=run.state, details=details))
     audit(db, "session.approval_policy_changed", actor_id=run.owner_id, target_id=None, subject=grant["session_id"])
@@ -143,7 +143,7 @@ async def revoke_session_tool_grant(db: AsyncSession, run: AgentRun, tool_name: 
 def serialize_policy_tools(policy: dict | None) -> list[dict[str, Any]]:
     return [
         {
-            "tool_id": i.get("connection_tool_id") or i.get("tool_id"),
+            "tool_id": i.get("connection_tool_id"),
             "connection_id": i.get("connection_id"),
             "remote_name": i.get("remote_name"),
             "name": str(i.get("name") or i.get("remote_name") or ""),
@@ -204,7 +204,8 @@ def _normalize_actions(raw_actions: Any) -> list[dict[str, Any]]:
 class ToolApprovalInterruptHandler:
     kind = InterruptKind.TOOL_APPROVAL
 
-    async def prepare_payload(self, _db: AsyncSession, _run_id: str, _checkpoint_id: str, raw_payload: dict) -> dict:
+    async def prepare_payload(self, db: AsyncSession, run_id: str, checkpoint_id: str, raw_payload: dict) -> dict:
+        del db, run_id, checkpoint_id
         return {"actions": _normalize_actions(raw_payload.get("actions"))}
 
     def event_details(self, interrupt_id: str, payload: dict, expires_at: str | None) -> dict:
@@ -263,7 +264,7 @@ class ToolApprovalInterruptHandler:
 
     async def verify_checkpoint(
         self,
-        _db: AsyncSession,
+        db: AsyncSession,
         run: AgentRun,
         interrupt: RunInterrupt,
         checkpoint_id: str,
@@ -272,6 +273,7 @@ class ToolApprovalInterruptHandler:
         *,
         interrupt_allowed_names: AbstractSet[str],
     ) -> bool:
+        del db
         if (
             kind != self.kind
             or interrupt.state != InterruptState.RESOLVED
@@ -289,8 +291,8 @@ class ToolApprovalInterruptHandler:
             )
         return False
 
-    async def before_resume(self, _db: AsyncSession, _run: AgentRun, _interrupt: RunInterrupt, *, lease_token: str) -> None:
-        del lease_token
+    async def before_resume(self, db: AsyncSession, run: AgentRun, interrupt: RunInterrupt, *, lease_token: str) -> None:
+        del db, run, interrupt, lease_token
 
 
 def register_tool_approval_interrupt_handler() -> None:

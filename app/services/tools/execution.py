@@ -193,10 +193,10 @@ def summarize_tool_call_activity(
         src = _basename_label(args.get("source_path") or args.get("src"), 24)
         dst = _basename_label(args.get("destination_path") or args.get("target_path") or args.get("dst"), 24)
         summary = f"移动文件 {src} → {dst}" if src and dst else "移动工作区文件"
-    elif tool_name in ("find_files", "glob_workspace_files"):
-        pat = _short_label(args.get("pattern"), 40)
+    elif tool_name in ("list_files", "find_files", "glob_workspace_files"):
+        pat = _short_label(args.get("glob") or args.get("pattern"), 40)
         summary = f"查找文件 {pat}" if pat else "查找工作区文件"
-    elif tool_name in ("search_files", "grep_workspace_files"):
+    elif tool_name in ("grep", "search_files", "grep_workspace_files"):
         pat = _short_label(args.get("pattern") or args.get("query"), 36)
         summary = f"搜索内容「{pat}」" if pat else "搜索文件内容"
     elif tool_name == "execute_python":
@@ -218,6 +218,9 @@ def summarize_tool_call_activity(
             raw_query = " ".join(str(q) for q in args["queries"] if isinstance(q, str) and q.strip())
         query = _short_label(raw_query, 36)
         summary = f"检索可用工具「{query}」" if query else "检索可用工具"
+    elif tool_name == "compact_context":
+        focus = _short_label(args.get("focus"), 36)
+        summary = f"整理压缩上下文（{focus}）" if focus else "整理压缩上下文"
     elif tool_name == "delegate_to_agent":
         tasks = args.get("tasks")
         if isinstance(tasks, list) and tasks:
@@ -490,11 +493,18 @@ async def tool_execution_slot(
     timeout_seconds: int,
     *,
     settings: RunRuntimeSettings | None = None,
+    wait_timeout_seconds: float | None = None,
 ):
     """基于共享 DistributedConcurrencyLimiter（Redis Lua ZSET + 本地 Semaphore）的三级工具并发准入。"""
     active = settings or RunRuntimeSettings()
     started = perf_counter()
     channel = "run" if run_id is not None else "api"
+    if wait_timeout_seconds is not None:
+        wait_budget = max(0.0, float(wait_timeout_seconds))
+    elif run_id is None:
+        wait_budget = 0.0
+    else:
+        wait_budget = min(float(max(1, timeout_seconds)), max(0.0, float(active.tool_call_wait_timeout_seconds)))
     buckets: list[tuple[str, int]] = [
         (f"yp:tool_slot:{kind}:global", active.tool_call_global_limit),
         (f"yp:tool_slot:{kind}:user:{owner_id}", active.tool_call_user_limit),
@@ -504,7 +514,7 @@ async def tool_execution_slot(
     try:
         async with _TOOL_CONCURRENCY_LIMITER.slots(
             buckets,
-            wait_timeout_seconds=0.0,
+            wait_timeout_seconds=wait_budget,
             lease_ttl_seconds=float(timeout_seconds) + 30.0,
             redis_enabled=active.redis_enabled,
         ) as lease:

@@ -24,6 +24,21 @@ class RunOut(BaseModel):
     triggered_by_user_id: int | None = Field(default=None, description="协作空间内发起本次运行的用户 ID", examples=[None])
     credential_actor_id: int | None = Field(default=None, description="工具与连接器凭据执行主体用户 ID", examples=[None])
     trigger_message_seq: int | None = Field(default=None, description="触发本次运行的空间消息序号", examples=[None])
+    handoff_from_run_id: str | None = Field(
+        default=None,
+        description="触发本轮受控转交的来源运行 ID；非转交运行为空",
+        examples=[None, "550e8400-e29b-41d4-a716-446655440000"],
+    )
+    handoff_from_agent_name: str | None = Field(
+        default=None,
+        description="触发本轮受控转交的来源运行展示名称；非转交运行为空",
+        examples=[None, "财务分析专员"],
+    )
+    handoff_reason: str | None = Field(
+        default=None,
+        description="专职智能体发起受控转交的原因说明",
+        examples=[None, "需要法务专员复核合同违约条款"],
+    )
     parent_run_id: str | None = Field(default=None, description="发起委派的父运行 ID", examples=[None])
     display_name: str | None = Field(default=None, description="运行时展示名称（如子代理角色或任务名）", examples=[None])
     run_kind: Literal["main", "subagent"] = Field(default="main", description="运行角色：main 主运行或 subagent 委派子代理", examples=["main"])
@@ -68,13 +83,23 @@ class RunOut(BaseModel):
         *,
         interrupt_kind: InterruptKind | str | None = None,
         pending_interrupt_id: str | None = None,
+        handoff_from_agent_name: str | None = None,
     ) -> "RunOut":
-        derived = {"event_seq", "run_kind", "interrupt_kind", "pending_interrupt_id", "created_at", "updated_at"}
+        derived = {
+            "event_seq",
+            "run_kind",
+            "interrupt_kind",
+            "pending_interrupt_id",
+            "handoff_from_agent_name",
+            "created_at",
+            "updated_at",
+        }
         payload = {field: getattr(run, field) for field in cls.model_fields if field not in derived}
         payload["event_seq"] = event_seq
         payload["run_kind"] = "subagent" if getattr(run, "parent_run_id", None) else "main"
         payload["interrupt_kind"] = interrupt_kind
         payload["pending_interrupt_id"] = pending_interrupt_id
+        payload["handoff_from_agent_name"] = handoff_from_agent_name
         payload["create_time"] = getattr(run, "create_time")
         payload["update_time"] = getattr(run, "update_time")
         return cls.model_validate(payload)
@@ -85,6 +110,17 @@ class RunPageOut(BaseModel):
     total: int = Field(ge=0, description="符合条件的运行总数", examples=[10])
     page: int = Field(ge=1, description="当前页码", examples=[1])
     page_size: int = Field(ge=1, description="每页数量", examples=[20])
+
+
+class RunQueuedUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    input_text: str = Field(
+        min_length=1,
+        max_length=32768,
+        description="修改后的排队运行用户输入正文",
+        examples=["请改为汇总华南区 2026 年 Q4 营收明细"],
+    )
 
 
 class RunSteerIn(BaseModel):

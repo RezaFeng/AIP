@@ -1,7 +1,8 @@
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+import json
 import re
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -15,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import InterruptKind, RunCallKind, RunState
 from app.core.enums.skill import SkillActivityPhase
-from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
+from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolEffect, ToolKind, narrow_access_tier
 from app.core.settings import AppSettings, McpSettings
 from app.models.auth import Admin
 from app.models.base import shanghai_now
@@ -30,6 +31,38 @@ from app.services.tools.execution import (
 )
 
 RESERVED_TOOL_NAMES = frozenset({"search_tools"})
+READ_ONLY_DESCRIPTION_SUFFIX = "[当前仅只读权限，写操作不可执行]"
+
+
+def build_read_only_refusal_json(tool_label: str) -> str:
+    return json.dumps(
+        {
+            "blocked": True,
+            "reason": "read_only_permission",
+            "tool": tool_label,
+            "message": (
+                "当前运行处于只读权限（read_only），禁止执行写操作。"
+                "请告知用户当前为只读权限，如需执行请管理员将群/智能体或 MCP 连接权限调整为人工审批或自动审批。"
+            ),
+        },
+        ensure_ascii=False,
+    )
+
+
+def resolve_builtin_write_policy(
+    access_tier: str | None,
+    *,
+    default_requires_approval: bool,
+    default_policy_verified: bool = False,
+) -> tuple[bool, bool, bool]:
+    """将统一三档权限映射为内置写工具的 (write_blocked, requires_approval, policy_verified)。"""
+    if access_tier is None:
+        return False, default_requires_approval, default_policy_verified
+    if access_tier == ToolApprovalMode.READ_ONLY.value:
+        return True, False, False
+    if access_tier == ToolApprovalMode.AUTO_APPROVE.value:
+        return False, False, True
+    return False, default_requires_approval, default_policy_verified
 
 ToolContent = str | Sequence[str | BinaryContent]
 ToolExecutionOutput = str | Sequence[str | BinaryContent] | ToolReturn[Any]
@@ -42,7 +75,7 @@ def active_tool_context() -> "ToolContext | None":
 
 
 @contextmanager
-def bind_tool_context(ctx: "ToolContext") -> Iterator[None]:
+def bind_tool_context(ctx: "ToolContext") -> Generator[None, None, None]:
     token = _ACTIVE_TOOL_CONTEXT.set(ctx)
     try:
         yield
@@ -185,6 +218,8 @@ class ToolSourceContext:
     model: ModelCatalog | None = None
     sandbox_manager: SandboxSessionManager | None = None
     settings: AppSettings = field(default_factory=AppSettings)
+    access_tier: str | None = None
+    cache: dict[str, Any] = field(default_factory=dict)
 
 
 def make_native_tool(
@@ -216,7 +251,7 @@ def make_native_tool(
             deps = getattr(run_ctx, "deps", None)
             if isinstance(deps, ToolContext):
                 effective_ctx = deps
-            elif isinstance(getattr(deps, "tool_context", None), ToolContext):
+            elif deps is not None and isinstance(getattr(deps, "tool_context", None), ToolContext):
                 effective_ctx = deps.tool_context
             elif base_context is not None:
                 effective_ctx = base_context
@@ -276,6 +311,8 @@ class ToolSpec:
     tool_id: int | None = None
     tool_kind: ToolKind | None = None
     policy_verified: bool = False
+    write_blocked: bool = False
+    respects_access_tier: bool = True
     require_active_on_resolve: bool = True
     is_available: Callable[[AsyncSession, AgentRun], Awaitable[bool]] | None = None
     authorize_call: ToolCallAuthorizer | None = None
@@ -306,9 +343,10 @@ ToolResolver = Callable[[AsyncSession, AgentRun], Awaitable[ResolvedToolset]]
 
 
 class ToolSource(Protocol):
-    catalog_entries: Sequence[ToolCatalogEntry] = ()
+    @property
+    def catalog_entries(self) -> Sequence[ToolCatalogEntry]: ...
 
-    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]: ...
+    async def specs(self, db: AsyncSession, run: AgentRun, /, *, context: ToolSourceContext) -> Sequence[ToolSpec]: ...
 
 
 @runtime_checkable
@@ -328,13 +366,46 @@ class ExtraToolsetSource(Protocol):
     ) -> Sequence[AbstractToolset[Any]]: ...
 
 
-RunToolSnapshotter = Callable[[AsyncSession, str, int, int, McpSettings | None], Awaitable[Any]]
+class RunToolSnapshotter(Protocol):
+    def __call__(
+        self,
+        db: AsyncSession,
+        run_id: str,
+        agent_id: int,
+        actor_id: int,
+        settings: McpSettings | None = None,
+        *,
+        access_tier: str | None = None,
+        graceful_degrade: bool = False,
+        public_shared_only: bool = False,
+    ) -> Awaitable[Any]: ...
 
 _BUILTIN_TOOL_SOURCES: dict[str, ToolSource] = {}
 _STATIC_CATALOG_ENTRIES: dict[str, ToolCatalogEntry] = {}
 _TOOL_SOURCES: dict[str, ToolSource] = {}
 _DEFERRED_RESUME_FORMATTERS: dict[InterruptKind, DeferredResumeFormatter] = {}
 _RUN_TOOL_SNAPSHOTTERS: dict[str, RunToolSnapshotter] = {}
+RunAccessTierProvider = Callable[[AsyncSession, AgentRun], Awaitable[str | None]]
+_RUN_ACCESS_TIER_PROVIDERS: dict[str, RunAccessTierProvider] = {}
+
+
+def register_run_access_tier_provider(name: str, provider: RunAccessTierProvider) -> None:
+    _RUN_ACCESS_TIER_PROVIDERS[name] = provider
+
+
+def unregister_run_access_tier_provider(name: str) -> None:
+    _RUN_ACCESS_TIER_PROVIDERS.pop(name, None)
+
+
+async def resolve_run_access_tier(db: AsyncSession, run: AgentRun) -> str | None:
+    tiers: list[str] = []
+    for provider in tuple(_RUN_ACCESS_TIER_PROVIDERS.values()):
+        tier = await provider(db, run)
+        if tier is not None:
+            tiers.append(tier)
+    if not tiers:
+        return None
+    return narrow_access_tier(*tiers)
 
 
 def register_run_tool_snapshotter(name: str, snapshotter: RunToolSnapshotter) -> None:
@@ -352,11 +423,24 @@ async def snapshot_run_tools(
     actor_id: int,
     *,
     settings: McpSettings | None = None,
-    read_only_only: bool = False,
+    access_tier: str | None = None,
+    graceful_degrade: bool = False,
+    public_shared_only: bool = False,
 ) -> None:
     for snapshotter in tuple(_RUN_TOOL_SNAPSHOTTERS.values()):
-        if read_only_only:
-            await snapshotter(db, run_id, agent_id, actor_id, settings, read_only_only=True)
+        if graceful_degrade or public_shared_only:
+            await snapshotter(
+                db,
+                run_id,
+                agent_id,
+                actor_id,
+                settings,
+                access_tier=access_tier,
+                graceful_degrade=graceful_degrade,
+                public_shared_only=public_shared_only,
+            )
+        elif access_tier is not None:
+            await snapshotter(db, run_id, agent_id, actor_id, settings, access_tier=access_tier)
         else:
             await snapshotter(db, run_id, agent_id, actor_id, settings)
 
@@ -474,7 +558,12 @@ class ToolRegistry:
             raise ValueError("工具副作用或恢复策略无效")
         if spec.effect == ToolEffect.WRITE and (
             spec.recovery == RecoveryPolicy.SAFE
-            or (not spec.policy_verified and not spec.requires_approval and not (spec.staged and spec.recovery == RecoveryPolicy.IDEMPOTENT))
+            or (
+                not spec.write_blocked
+                and not spec.policy_verified
+                and not spec.requires_approval
+                and not (spec.staged and spec.recovery == RecoveryPolicy.IDEMPOTENT)
+            )
         ):
             raise ValueError("写工具必须经过审批，或仅暂存并具备幂等策略")
         self._specs[spec.name] = spec
@@ -498,7 +587,7 @@ class ToolRegistry:
             sessions,
             run.id,
             run.owner_id,
-            run.lease_token,
+            run.lease_token or "",
             settings=settings if settings is not None else AppSettings(),
             sandbox_manager=sandbox_manager,
             supports_vision=supports_vision,
@@ -513,17 +602,52 @@ class ToolRegistry:
             tool_obj = spec.factory(context)
             if tool_obj.name != spec.name:
                 raise ValueError("工具实现名称与注册声明不一致")
-            tools.append(
-                replace(
-                    tool_obj,
-                    sequential=spec.control_plane or tool_obj.sequential,
-                    requires_approval=False,
-                    metadata={
-                        **(tool_obj.metadata or {}),
-                        "control_plane": spec.control_plane,
-                        "exclusive_scope": spec.exclusive_scope,
-                        "requires_approval": spec.requires_approval,
-                    },
+            if spec.write_blocked:
+                refusal_payload = build_read_only_refusal_json(spec.display_name or spec.name)
+
+                async def _blocked_handler(
+                    _ctx: ToolContext,
+                    _args: dict[str, Any],
+                    _payload: str = refusal_payload,
+                ) -> str:
+                    return _payload
+
+                desc = tool_obj.description or spec.display_name or spec.name
+                if READ_ONLY_DESCRIPTION_SUFFIX not in desc:
+                    desc = f"{desc}{READ_ONLY_DESCRIPTION_SUFFIX}"
+                tools.append(
+                    make_native_tool(
+                        name=tool_obj.name,
+                        description=desc,
+                        handler=_blocked_handler,
+                        parameters_json_schema=dict(tool_obj.function_schema.json_schema),
+                        strict=tool_obj.strict,
+                        sequential=spec.control_plane or tool_obj.sequential,
+                        requires_approval=False,
+                        defer_loading=tool_obj.defer_loading,
+                        timeout=tool_obj.timeout,
+                        metadata={
+                            **(tool_obj.metadata or {}),
+                            "control_plane": spec.control_plane,
+                            "exclusive_scope": spec.exclusive_scope,
+                            "requires_approval": False,
+                            "write_blocked": True,
+                        },
+                        base_context=context,
+                    )
                 )
-            )
-        return tools, {spec.name: True for spec in selected if spec.requires_approval}
+            else:
+                tools.append(
+                    replace(
+                        tool_obj,
+                        sequential=spec.control_plane or tool_obj.sequential,
+                        requires_approval=False,
+                        metadata={
+                            **(tool_obj.metadata or {}),
+                            "control_plane": spec.control_plane,
+                            "exclusive_scope": spec.exclusive_scope,
+                            "requires_approval": spec.requires_approval,
+                        },
+                    )
+                )
+        return tools, {spec.name: True for spec in selected if spec.requires_approval and not spec.write_blocked}

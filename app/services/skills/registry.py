@@ -901,12 +901,12 @@ async def get_skill_version_detail(
 
 async def _validate_skill_grant_target(
     db: AsyncSession,
-    tenant_id: int,
+    tenant_id: int | None,
     resource_id: str,
     policy_payload: dict[str, Any] | None = None,
 ) -> bool:
     del policy_payload
-    if not str(resource_id).isdecimal():
+    if tenant_id is None or not str(resource_id).isdecimal():
         return False
     skill = await db.scalar(
         select(Skill).where(

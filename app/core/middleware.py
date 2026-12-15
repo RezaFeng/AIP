@@ -3,10 +3,10 @@
 # @Author  : yangyuexiong
 # @File    : middleware.py
 
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 import json
 import time
-from typing import Iterable, Optional, Union
+from typing import Any, Iterable, Optional, Union
 from urllib.parse import parse_qs, parse_qsl, urlencode
 from uuid import uuid4
 
@@ -86,7 +86,7 @@ class ArtifactUploadLimitMiddleware:
             return
         received = 0
 
-        async def limited_receive() -> dict:
+        async def limited_receive() -> MutableMapping[str, Any]:
             """逐块累计实际请求字节数。"""
             nonlocal received
             message = await receive()
@@ -98,7 +98,7 @@ class ArtifactUploadLimitMiddleware:
 
         limit_sent = False
 
-        async def limited_send(message: dict) -> None:
+        async def limited_send(message: MutableMapping[str, Any]) -> None:
             """multipart 解析器可能转译异常，仍按实际接收量统一返回 413。"""
             nonlocal limit_sent
             if received > request_limit:
@@ -230,7 +230,7 @@ class RequestLoggingMiddleware:
         """构建先回放已读请求体、再读取原通道的接收函数。"""
         sent = False
 
-        async def receive() -> dict:
+        async def receive() -> MutableMapping[str, Any]:
             """回放缓存的请求体消息，耗尽后继续读取原接收通道。"""
             nonlocal sent
             if not sent:

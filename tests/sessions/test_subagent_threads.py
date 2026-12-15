@@ -35,35 +35,14 @@ from app.services.tools.registry import ToolContext
 from pydantic_ai import ModelRetry
 from tests.support.ag_ui import validate_frames
 from tests.support.models import ScriptedChatModel, ai_text, extract_all_text, invoke_tool
-from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
+from tests.sessions._helpers import session_test_env
+from tests.support.v2 import TestUserSpec
 
 _USERS = (
     TestUserSpec(id=1, username="sub-admin", role=UserRole.ADMIN),
     TestUserSpec(id=2, username="sub-owner", role=UserRole.USER),
     TestUserSpec(id=3, username="sub-other", role=UserRole.USER),
 )
-
-
-def _seed_model(db) -> None:
-    seed_model(
-        db,
-        model_id=1,
-        provider_id=1,
-        provider_name="openai-local",
-        external_id="qwen3:8b",
-        display_name="Primary Chat",
-        creator_id=1,
-    )
-
-
-def _env(tmp_path: Path):
-    return v2_test_env(
-        tmp_path,
-        db_name="subagent-threads.db",
-        users=_USERS,
-        seed=_seed_model,
-        seed_default_agent=True,
-    )
 
 
 def test_tool_preview_redaction_truncation_and_human_summary() -> None:
@@ -89,7 +68,7 @@ def test_tool_preview_redaction_truncation_and_human_summary() -> None:
 
 @pytest.mark.anyio
 async def test_subagent_threads_read_apis_and_ag_ui_1_0_frames(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS) as env:
         client = env.client
         owner_headers = env.auth("sub-owner")
         other_headers = env.auth("sub-other")
@@ -198,7 +177,7 @@ async def test_subagent_threads_read_apis_and_ag_ui_1_0_frames(tmp_path: Path) -
 
 @pytest.mark.anyio
 async def test_user_direct_subagent_run_validation_idempotency_and_checkpoint_memory(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS) as env:
         client = env.client
         owner_headers = env.auth("sub-owner")
 
@@ -299,7 +278,7 @@ async def test_user_direct_subagent_run_validation_idempotency_and_checkpoint_me
 
 @pytest.mark.anyio
 async def test_cross_turn_lead_send_message_to_subagent_reuses_thread(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS) as env:
         client = env.client
         owner_headers = env.auth("sub-owner")
 
@@ -414,7 +393,7 @@ async def test_cross_turn_lead_send_message_to_subagent_reuses_thread(tmp_path: 
 
 @pytest.mark.anyio
 async def test_lead_run_auto_receives_session_subagent_context(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS) as env:
         client = env.client
         owner_headers = env.auth("sub-owner")
 
@@ -547,7 +526,7 @@ async def test_subagent_delta_context_persists_lossless_deliverable_when_over_16
     art_settings = ArtifactStorageSettings()
     set_delegation_artifact_settings(art_settings)
     try:
-        async with _env(tmp_path) as env:
+        async with session_test_env(tmp_path, _USERS) as env:
             client = env.client
             owner_headers = env.auth("sub-owner")
 

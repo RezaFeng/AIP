@@ -1,3 +1,6 @@
+from collections.abc import Sequence
+from typing import Any
+
 from fastapi import Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
@@ -17,7 +20,7 @@ from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSe
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
 from app.models.session import AgentSession
 from app.schemas.agent_session import (
     SessionApprovalPolicyOut,
@@ -36,14 +39,42 @@ from app.schemas.run import RunOut
 from app.services.agents.service import can_access_run_agent
 from app.services.artifacts.context import load_message_artifacts, load_message_attachments
 from app.services.artifacts.store import list_session_files_overview
+from app.services.runs.events import STANDARD_AG_UI_EVENT_TYPES
 from app.services.runs.lifecycle import TERMINAL_STATES, drain_run_notifications, get_event_seq, get_event_seqs
 from app.services.runs.queries import load_run_presentation
-from app.services.runs.streaming.ag_ui import load_ag_ui_frames
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.runs.streaming.sse import build_run_stream
 from app.services.sessions.delegation import compute_unseen_async_runs_for_main, create_user_subagent_run
 from app.services.sessions.execution import create_session_run
 from app.services.tools.approval import session_policy_output
+
+
+async def _load_ag_ui_frames_by_runs(
+    db: AsyncSession,
+    run_ids: Sequence[str],
+) -> dict[str, list[dict[str, Any]]]:
+    """批量加载多个运行的标准 AG-UI 1.0 事件帧并按运行独立赋予 1-based 协议序号。"""
+    unique_ids = list(dict.fromkeys(run_ids))
+    if not unique_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(AgentRunEvent.run_id, AgentRunEvent.details)
+            .where(
+                AgentRunEvent.run_id.in_(unique_ids),
+                AgentRunEvent.event_type.in_(STANDARD_AG_UI_EVENT_TYPES),
+            )
+            .order_by(AgentRunEvent.run_id, AgentRunEvent.sequence)
+        )
+    ).all()
+    frames_by_run: dict[str, list[dict[str, Any]]] = {rid: [] for rid in unique_ids}
+    cursors: dict[str, int] = {}
+    for rid, details in rows:
+        seq = cursors.get(rid, 0) + 1
+        cursors[rid] = seq
+        if isinstance(details, dict):
+            frames_by_run[rid].append({"sequence": seq, "event": details})
+    return frames_by_run
 
 
 async def inherited_messages(db: AsyncSession, session_id: str, owner_id: int) -> list[dict]:
@@ -69,7 +100,6 @@ async def _load_subagents_by_parent(
             select(AgentRun)
             .where(
                 AgentRun.parent_run_id.in_(parent_run_ids),
-                AgentRun.owner_id == owner_id,
                 AgentRun.is_deleted == 0,
             )
             .order_by(AgentRun.create_time, AgentRun.id)
@@ -89,7 +119,6 @@ async def _load_subagents_by_parent(
         await db.scalars(
             select(AgentRunMessage).where(
                 AgentRunMessage.run_id.in_(child_ids),
-                AgentRunMessage.owner_id == owner_id,
                 AgentRunMessage.role == MessageRole.ASSISTANT,
                 AgentRunMessage.is_deleted == 0,
             )
@@ -194,7 +223,6 @@ async def list_session_subagent_threads(
                 select(AgentRun)
                 .where(
                     AgentRun.session_id == session.id,
-                    AgentRun.owner_id == owner_id,
                     AgentRun.parent_run_id.is_not(None),
                     AgentRun.is_deleted == 0,
                 )
@@ -224,7 +252,7 @@ async def list_session_subagent_threads(
     for run in visible_runs:
         threads.setdefault(run.thread_id, []).append(run)
 
-    unseen_runs = await compute_unseen_async_runs_for_main(db, session.id, owner_id)
+    unseen_runs = await compute_unseen_async_runs_for_main(db, session.id)
     unseen_by_thread: dict[str, list[AgentRun]] = {}
     for u_run in unseen_runs:
         unseen_by_thread.setdefault(u_run.thread_id, []).append(u_run)
@@ -237,7 +265,6 @@ async def list_session_subagent_threads(
             await db.scalars(
                 select(AgentRunMessage).where(
                     AgentRunMessage.run_id.in_(target_run_ids),
-                    AgentRunMessage.owner_id == owner_id,
                     AgentRunMessage.role == MessageRole.ASSISTANT,
                     AgentRunMessage.is_deleted == 0,
                 )
@@ -390,9 +417,10 @@ async def load_subagent_thread_detail(
         )
     ) is not None
 
+    frames_by_run = await _load_ag_ui_frames_by_runs(db, run_ids)
     turns: list[SubagentThreadTurnOut] = []
     for run in runs:
-        frames = await load_ag_ui_frames(db, run.id)
+        frames = frames_by_run.get(run.id, [])
         u_msg = user_msg_by_run.get(run.id)
         a_msg = assistant_msg_by_run.get(run.id)
         pres = pres_by_run.get(run.id, {})
@@ -420,7 +448,7 @@ async def load_subagent_thread_detail(
             )
         )
 
-    unseen_runs = await compute_unseen_async_runs_for_main(db, session.id, owner_id)
+    unseen_runs = await compute_unseen_async_runs_for_main(db, session.id)
     pending_sync_count = sum(1 for item in unseen_runs if item.thread_id == thread_id)
     latest_pend = pending_interrupts.get(latest.id)
     workspace_mode_val = latest.workspace_mode or AgentWorkspaceMode.SHARED.value
@@ -457,25 +485,29 @@ async def load_session_message_details(
     *,
     before_message_id: int | None = None,
     limit: int | None = None,
+    preloaded_messages: Sequence[AgentRunMessage] | None = None,
 ) -> dict:
-    statement = (
-        select(AgentRunMessage)
-        .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
-        .where(
-            AgentRun.owner_id == owner_id,
-            AgentRun.session_id == session_id,
-            AgentRun.parent_run_id.is_(None),
-            AgentRun.is_deleted == 0,
-            AgentRunMessage.owner_id == owner_id,
-        )
-    )
-    if before_message_id is not None:
-        statement = statement.where(AgentRunMessage.id < before_message_id)
-    if limit is not None:
-        statement = statement.order_by(AgentRunMessage.id.desc()).limit(limit)
-        messages = list(reversed((await db.scalars(statement)).all()))
+    if preloaded_messages is not None:
+        messages = list(preloaded_messages)
     else:
-        messages = list((await db.scalars(statement.order_by(AgentRunMessage.id))).all())
+        statement = (
+            select(AgentRunMessage)
+            .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
+            .where(
+                AgentRun.owner_id == owner_id,
+                AgentRun.session_id == session_id,
+                AgentRun.parent_run_id.is_(None),
+                AgentRun.is_deleted == 0,
+                AgentRunMessage.owner_id == owner_id,
+            )
+        )
+        if before_message_id is not None:
+            statement = statement.where(AgentRunMessage.id < before_message_id)
+        if limit is not None:
+            statement = statement.order_by(AgentRunMessage.id.desc()).limit(limit)
+            messages = list(reversed((await db.scalars(statement)).all()))
+        else:
+            messages = list((await db.scalars(statement.order_by(AgentRunMessage.id))).all())
     if not messages:
         return {}
     run_ids = list({item.run_id for item in messages})
@@ -487,6 +519,9 @@ async def load_session_message_details(
         await db.execute(
             select(
                 AgentRun.id,
+                AgentRun.agent_id,
+                AgentRun.handoff_from_run_id,
+                AgentRun.handoff_reason,
                 AgentRun.model_id,
                 AgentRun.task_list,
                 AgentRun.mentioned_agent_ids,
@@ -499,19 +534,30 @@ async def load_session_message_details(
         )
     ).all()
     model_labels = {row.id: row for row in model_rows}
-    all_mentioned_ids = sorted(
+    handoff_source_run_ids = sorted({str(row.handoff_from_run_id) for row in model_labels.values() if row.handoff_from_run_id})
+    handoff_source_agent_by_run: dict[str, int | None] = {}
+    if handoff_source_run_ids:
+        handoff_source_agent_by_run = {
+            row.id: row.agent_id
+            for row in (await db.execute(select(AgentRun.id, AgentRun.agent_id).where(AgentRun.id.in_(handoff_source_run_ids)))).all()
+        }
+    all_agent_ids = sorted(
         {
-            int(mid)
-            for row in model_labels.values()
-            for mid in (row.mentioned_agent_ids or ())
-            if isinstance(mid, int) and mid > 0
+            *[int(row.agent_id) for row in model_labels.values() if row.agent_id is not None],
+            *[int(aid) for aid in handoff_source_agent_by_run.values() if aid is not None],
+            *[
+                int(mid)
+                for row in model_labels.values()
+                for mid in (row.mentioned_agent_ids or ())
+                if isinstance(mid, int) and mid > 0
+            ],
         }
     )
-    mentioned_names: dict[int, str] = {}
-    if all_mentioned_ids:
-        mentioned_names = {
+    agent_names: dict[int, str] = {}
+    if all_agent_ids:
+        agent_names = {
             row.id: row.name
-            for row in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(all_mentioned_ids)))).all()
+            for row in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(all_agent_ids)))).all()
         }
     result = {}
     for item in messages:
@@ -523,6 +569,15 @@ async def load_session_message_details(
             created_at=item.create_time,
         ).model_dump(mode="json")
         label = model_labels.get(item.run_id)
+        data["agent_id"] = label.agent_id if label else None
+        data["agent_name"] = agent_names.get(label.agent_id) if (label and label.agent_id is not None) else None
+        data["handoff_from_run_id"] = label.handoff_from_run_id if label else None
+        if label and label.handoff_from_run_id:
+            src_aid = handoff_source_agent_by_run.get(label.handoff_from_run_id)
+            data["handoff_from_agent_name"] = agent_names.get(src_aid) if src_aid is not None else None
+        else:
+            data["handoff_from_agent_name"] = None
+        data["handoff_reason"] = label.handoff_reason if label else None
         data["model_id"] = label.model_id if label else None
         data["model_name"] = label.display_name if label else None
         data["provider_name"] = label.provider_name if label else None
@@ -532,7 +587,7 @@ async def load_session_message_details(
         data["subagents"] = subagents_by_run.get(item.run_id, [])
         if item.role == MessageRole.USER and label and label.mentioned_agent_ids:
             data["mentioned_agents"] = [
-                {"id": int(mid), "name": mentioned_names.get(int(mid), f"Agent #{mid}")}
+                {"id": int(mid), "name": agent_names.get(int(mid), f"Agent #{mid}")}
                 for mid in label.mentioned_agent_ids
                 if isinstance(mid, int) and mid > 0
             ]
@@ -583,8 +638,7 @@ async def load_session_messages_page(
         db,
         session.id,
         owner_id,
-        before_message_id=before_id,
-        limit=limit,
+        preloaded_messages=page_rows,
     )
     items: list[SessionMessageOut] = []
     if not has_more_db and before_id is None and prefix:
@@ -651,6 +705,7 @@ async def submit_session_run(
         artifact_settings=artifact_settings,
         mcp_settings=mcp_settings,
         run_settings=run_settings,
+        redis_enabled=redis_enabled,
     )
     event_seq = await get_event_seq(db, run.id)
     await notify_run_event(run.id, event_seq, redis_enabled=redis_enabled)

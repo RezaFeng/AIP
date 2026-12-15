@@ -89,7 +89,7 @@ async def probe_provider(provider: ProviderConnection, client: httpx.AsyncClient
 
     def _fail(reason: str, status: int | None = None) -> ConnectionTestOut:
         return ConnectionTestOut(
-            available=False, latency_ms=round((time.perf_counter() - started) * 1000), upstream_status_code=status, failure=reason  # type: ignore[arg-type]
+            available=False, latency_ms=round((time.perf_counter() - started) * 1000), upstream_status_code=status, failure=reason  # ty: ignore[invalid-argument-type]
         )
 
     try:

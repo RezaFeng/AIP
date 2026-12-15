@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """原生 Pydantic AI OpenTelemetry 遥测配置与跨 Worker W3C TraceContext 传递。"""
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 import hashlib
 from typing import Any
@@ -99,7 +99,7 @@ def shutdown_telemetry() -> None:
 
 
 @contextmanager
-def run_trace_context(trace_id: str | None, parent_run_id: str | None = None) -> Iterator[None]:
+def run_trace_context(trace_id: str | None, parent_run_id: str | None = None) -> Generator[None, None, None]:
     """为当前运行附加远程 W3C SpanContext，使主运行与跨 Worker 委派子代理共享同一 Trace 树。"""
     raw = (trace_id or "").strip()
     if len(raw) != 32:

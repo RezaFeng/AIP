@@ -14,14 +14,12 @@ Y-Point 聚焦企业内网与私有云场景下的 Agent 编排、多轮对话�
 
 | 能力 | 说明 |
 | --- | --- |
-| 原生多模型网关 | 基于 `GatewayModel` 委托 Pydantic AI 原生 `OpenAIChatModel` / `OpenAIResponsesModel` 与 `OpenAIEmbeddingModel`（并支持 Rerank），内置 `DistributedConcurrencyLimiter` 跨实例限流、半开熔断与备选模型故障转移；提供轻量连通性探活与模型目录直接能力配置。 |
-| Agent 与多轮会话 | 严格创建者隔离的 Agent 配置与每用户独立默认主控助手（Leader Agent）；基于 `Agent.iter()` 与单库 ACID `RunStepSnapshot`（`yp_run_step_snapshot`）实现多轮持久化、会话内模型切换、步骤级分叉（`/steps/{step_id}/fork`）与原生上下文分级压缩（`TieredCompaction` + `ClampOversizedMessages` + `DetectLoops`）。 |
-| 项目工作区与多人协作空间 | 个人长期上下文项目工作区（[单人项目工作区](docs/projects.md)）与 100% 共享多人多 Agent 协作空间（[多人多 Agent 协作空间](docs/spaces.md)）：支持内置零凭据 `群助手`、多话题并发会话、派生共享黑板、单响应者智能感知路由、版本化群文件与群自动任务。 |
-| 多 Worker 子代理委派 | 一等公民子代理协作（专职 Agent 与继承父能力的临时子代理），支持同步/后台异步派发（`background=True`）、多轮追问复用线程与级联取消；超过 16,000 字符的子代理交付自动无损持久化为正式产物。 |
-| 沙箱工作区与技能包 | 基于原生 `pydantic_ai.workspaces`（`AuthorityWorkspace` / `ReadOnlyWorkspace`）与 `pydantic_ai_harness`（`FileSystem`、`Shell`、`Skills`、`AskUser`、`Planning`、`ToolOutputLimits`），支持本地 `bwrap` 与独立 OpenSandbox 双模驱动；`/workspace/output/` 下的最终成果自动发布为可下载交付物。 |
-| MCP 与审批治理 | 基于原生 `pydantic_ai.mcp.MCPToolset` 接入远端 Streamable HTTP MCP 服务；写操作审批与人工提问统一落库 `RunInterrupt`，支持会话级/自动化常驻放行与撤销。 |
-| 无人值守自动化 | 复用集群选主 Worker 调度 `once` / `cron` / `interval` / `webhook` 四类触发器，提供站内收件箱、连续失败熔断与无头审批策略（`wait_approval` / `deny_unapproved` / `auto_approve`）。 |
-| 原生 OTLP 遥测 | 通过 `app/core/telemetry.py` 直连 Pydantic AI 原生 OpenTelemetry 追踪（`OTEL_EXPORTER_OTLP_ENDPOINT`），可选一键拉起离线 Arize Phoenix（`--profile observability`）在本地 `:6006` 观察全链路 Trace。 |
+| [多模型网关](docs/authentication-and-models.md) | 接入对话、向量和重排模型，支持跨实例限流、熔断与故障转移。 |
+| [会话与多 Agent 编排](docs/runs-and-sessions.md) | 持久化对话，支持排队、委派、转交、模型切换、步骤分叉与断线恢复。 |
+| [单人项目](docs/projects.md)与[协作空间](docs/spaces.md) | 跨会话共享资料，按话题并行工作，在任务面板跟进进度和审批。 |
+| [沙箱与工具](docs/sandbox-architecture-spec-261209.md) | 通过 bwrap 或 OpenSandbox 执行代码，加载技能、连接 MCP 并发布交付物。 |
+| [无人值守自动化](docs/automations.md) | 按时间或 Webhook 触发任务，管理写操作授权、失败熔断与站内通知。 |
+| [遥测](docs/configuration.md) | 通过 OTLP 发送追踪数据，可选用本地 Arize Phoenix 查看。 |
 
 架构与业务边界详见 [架构与核心业务](docs/architecture.md) 和 [Run、会话与实时恢复](docs/runs-and-sessions.md)。
 
@@ -94,9 +92,7 @@ flowchart LR
     Worker -.->|"可选 OTLP/HTTP"| Phoenix["离线 Arize Phoenix (:6006)"]
 ```
 
-- **数据与对象存储层**：生产仅支持 PostgreSQL，本地开发与测试支持 SQLite；Alembic 保持单一基线迁移 `migrations/versions/001_initial.py`；运行步骤快照（`yp_run_step_snapshot`）与业务表同库同事务原子提交。全部上传附件、交付产物、Skill 不可变包、派生缓存与沙箱休眠快照采用 **纯 S3 对象存储**（Compose 默认内置 Apache 2.0 协议的 **RustFS** `rustfs/rustfs:latest`，并可零改造切换至外部 Ceph RGW / OBS / OSS）。
-- **协议与高并发流式层**：`POST /api/v2/sessions/{session_id}/runs` 与 `GET /api/v2/runs/{run_id}/stream` 直接输出标准 `@ag-ui/core` 1.0 事件帧及 Y-Point 生命周期/子代理/产物信封事件，所有 v2 接口仅使用 `GET` 与 `POST`；多实例部署下通过进程级共享 Redis Pub/Sub 通道（每 API 进程仅占 **O(1)** 条连接）实现万级并发 SSE 实时唤醒，并配合 30 秒周期 DB 鉴权复核与零数据库内存 JWT 过期即断。
-- **核心技术栈**：Python 3.12+、FastAPI、SQLAlchemy 2 Async / Alembic、Pydantic AI 2.81.0（`pydantic-ai-slim` / `pydantic-evals`）、`pydantic-ai-harness` 0.81.0、OpenSandbox 1.3+、OpenTelemetry OTLP。
+生产环境使用 PostgreSQL，开发与测试可选 SQLite。文件存放在兼容 S3 的对象存储中，Compose 默认提供 RustFS。多实例部署通过 Redis 传递事件通知。
 
 ## 文档导航
 

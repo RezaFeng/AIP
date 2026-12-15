@@ -120,6 +120,50 @@ def normalize_delegation_card(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def resolve_direct_agent_workspace_mode(agent: AgentConfig, *, owner_id: int) -> str:
+    """解析用户直聊或受控转交目标专职智能体的工作区隔离模式。"""
+    mode = normalize_delegation_card(agent.delegation_card)["workspace_mode"]
+    if mode in (AgentWorkspaceMode.READONLY.value, AgentWorkspaceMode.ISOLATED.value):
+        return mode
+    if agent.owner_id != owner_id:
+        return AgentWorkspaceMode.ISOLATED.value
+    return AgentWorkspaceMode.SHARED.value
+
+
+def format_specialist_roster_line(
+    name: str,
+    *,
+    target_ref: str,
+    description: str | None = None,
+    delegation_card: Mapping[str, Any] | None = None,
+    skills: Sequence[str] = (),
+    mcp_tools: Sequence[str] = (),
+    tools: Sequence[str] = (),
+) -> str:
+    """单一真相源：统一格式化专职智能体名册条目（简介、适用场景、非职责、输入提示、交付规范与已装备技能/工具）。"""
+    parts = [f"- {target_ref} | 名称={name}"]
+    if desc := _optional_text(description, limit=240):
+        parts.append(f"职责={desc}")
+    card = normalize_delegation_card(delegation_card) if delegation_card is not None else {}
+    for key, label in (
+        ("when_to_use", "适用场景"),
+        ("non_goals", "非职责"),
+        ("input_hint", "输入提示"),
+        ("output_contract", "交付规范"),
+    ):
+        if val := card.get(key):
+            parts.append(f"{label}={val}")
+    for seq, label in (
+        (skills, "Skills"),
+        (tools, "Tools"),
+        (mcp_tools, "MCP"),
+    ):
+        cleaned = [str(item).strip() for item in seq if str(item).strip()][:8]
+        if cleaned:
+            parts.append(f"{label}={','.join(cleaned)}")
+    return " | ".join(parts)
+
+
 def render_agent_prompt(
     template: str,
     *,
@@ -179,9 +223,9 @@ async def can_invoke_agent(
     principal_ctx: GrantPrincipalContext | None = None,
     space_id: str | None = None,
 ) -> bool:
-    """检查用户是否可发起调用：必须未删除且启用，且为所有者或持有有效 ResourceGrant 授权。"""
+    """检查用户是否可发起调用：必须未删除且启用，非空间专属内置群助手，且为所有者或持有有效 ResourceGrant 授权。"""
     agent = await db.get(AgentConfig, agent_id)
-    if agent is None or agent.is_deleted != 0 or not bool(agent.enabled):
+    if agent is None or agent.is_deleted != 0 or agent.space_id is not None or not bool(agent.enabled):
         return False
     if agent.owner_id == user_id:
         return True
@@ -209,7 +253,7 @@ async def load_invokable_agent(
 ) -> AgentConfig:
     """单次主键查询加载当前用户可调用的智能体：不存在/已删除/未授权返 404，已停用返 409。"""
     agent = await db.get(AgentConfig, agent_id)
-    if agent is None or agent.is_deleted != 0:
+    if agent is None or agent.is_deleted != 0 or agent.space_id is not None:
         raise CustomException(status_code=404, custom_code=10002, detail=not_found_detail)
     if agent.owner_id != user_id:
         ctx = await _resolve_agent_ctx(
@@ -273,6 +317,7 @@ def accessible_agent_filter(
     granted_subq = authorized_resource_ids_subquery(ctx, ResourceType.AGENT)
     return and_(
         AgentConfig.is_deleted == 0,
+        AgentConfig.space_id.is_(None),
         AgentConfig.enabled.is_(True),
         or_(
             AgentConfig.owner_id == user_id,
@@ -458,6 +503,7 @@ async def ensure_system_default_agent(
             AgentConfig.tenant_id == resolved_tenant_id,
             AgentConfig.owner_id == target_owner,
             AgentConfig.is_system_default.is_(True),
+            AgentConfig.space_id.is_(None),
             AgentConfig.is_deleted == 0,
         )
         .order_by(AgentConfig.id.asc())
@@ -598,8 +644,14 @@ async def update_default_agent_config(
 
 
 async def get_owned_agent(db: AsyncSession, agent_id: int, owner_id: int) -> AgentConfig:
-    """读取当前用户拥有完全所有权的 Agent（含其个人专属 Leader Agent）。"""
-    agent = await db.scalar(select(AgentConfig).where(AgentConfig.id == agent_id, AgentConfig.is_deleted == 0))
+    """读取当前用户拥有完全所有权的 Agent（含其个人专属 Leader Agent，排除空间专属内置群助手）。"""
+    agent = await db.scalar(
+        select(AgentConfig).where(
+            AgentConfig.id == agent_id,
+            AgentConfig.space_id.is_(None),
+            AgentConfig.is_deleted == 0,
+        )
+    )
     if agent is None or agent.owner_id != owner_id:
         raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
     return agent
@@ -706,6 +758,7 @@ async def list_owned_agents(
         scope_cond = AgentConfig.owner_id == actor_id
     conditions = [
         scope_cond,
+        AgentConfig.space_id.is_(None),
         AgentConfig.is_deleted == 0,
     ]
     if scope != "usable":
@@ -1028,7 +1081,7 @@ async def _validate_agent_grant_target(
     tenant_id: int | None,
     resource_id: str,
 ) -> bool:
-    """校验智能体授权目标必须存在、未删除、已启用且非个人默认主控智能体。"""
+    """校验智能体授权目标必须存在、未删除、已启用、非个人默认主控智能体且非空间内置群助手。"""
     if not str(resource_id).isdecimal():
         return False
     agent = await db.scalar(
@@ -1037,6 +1090,7 @@ async def _validate_agent_grant_target(
             AgentConfig.is_deleted == 0,
             AgentConfig.enabled.is_(True),
             AgentConfig.is_system_default.is_(False),
+            AgentConfig.space_id.is_(None),
         )
     )
     if agent is None:

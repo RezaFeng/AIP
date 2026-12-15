@@ -69,6 +69,7 @@ class McpSettings:
 class RunRuntimeSettings:
 
     recursion_limit: int = 9999
+    request_limit: int | None = None
     stream_flush_interval_ms: int = 150
     stream_flush_max_chars: int = 2048
     redis_enabled: bool = False
@@ -80,9 +81,10 @@ class RunRuntimeSettings:
     agent_default_max_output_tokens: int | None = None
     model_retry_max_attempts: int = 1
     model_retry_delay_seconds: float = 1.0
-    tool_call_global_limit: int = 16
-    tool_call_user_limit: int = 4
-    tool_call_run_limit: int = 2
+    tool_call_global_limit: int = 32
+    tool_call_user_limit: int = 8
+    tool_call_run_limit: int = 4
+    tool_call_wait_timeout_seconds: float = 30.0
     session_allow_all: bool = True
     force_tool_approval: bool = False
     max_parallel_subagents: int = 4

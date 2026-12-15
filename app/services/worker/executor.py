@@ -181,6 +181,7 @@ async def execute_claimed_run(
     lease_seconds: int = 30,
     poll_seconds: float = 5,
     settings: AppSettings | None = None,
+    drain_event: asyncio.Event | None = None,
 ) -> AgentRun | None:
     redis_enabled = settings.run.redis_enabled if settings is not None else False
     effective_model_resolver: ModelResolver = resolve_model
@@ -221,6 +222,7 @@ async def execute_claimed_run(
                 poll_seconds=poll_seconds,
                 lease_watcher=None if registered else make_single_run_lease_watcher,
                 settings=settings,
+                drain_event=drain_event,
             )
     except RunConflictError:
         return None
@@ -239,6 +241,7 @@ async def dispatch_next_run(
     lease_seconds: int = 30,
     poll_seconds: float = 5,
     settings: AppSettings | None = None,
+    drain_event: asyncio.Event | None = None,
 ) -> AgentRun | None:
     max_parallel = settings.run.max_parallel_subagents if settings is not None else 4
     redis_enabled = settings.run.redis_enabled if settings is not None else False
@@ -261,4 +264,5 @@ async def dispatch_next_run(
         lease_seconds=lease_seconds,
         poll_seconds=poll_seconds,
         settings=settings,
+        drain_event=drain_event,
     )

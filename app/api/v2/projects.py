@@ -21,6 +21,7 @@ from app.schemas.project import (
 )
 from app.services.projects.files import (
     bind_project_files,
+    list_project_file_versions,
     list_project_files,
     remove_project_file,
     upload_project_files,
@@ -183,22 +184,36 @@ async def upload_project_files_route(
     )
 
 
+@router.get(
+    "/{project_id}/files/{file_id}/versions",
+    response_model=list[ProjectFileOut],
+    summary="查看项目工作区同名文件历史版本链",
+)
+async def list_project_file_versions_route(
+    project_id: str,
+    file_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> list[ProjectFileOut]:
+    return await list_project_file_versions(db, project_id, file_id, actor.id)
+
+
 @router.post(
-    "/{project_id}/files/{artifact_id}/remove",
+    "/{project_id}/files/{file_id}/delete",
     status_code=204,
     response_class=Response,
-    summary="从项目工作区解绑共享参考文件",
+    summary="从项目工作区移除共享参考文件",
 )
-async def remove_project_file_route(
+async def delete_project_file_route(
     project_id: str,
-    artifact_id: str,
+    file_id: str,
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
     await remove_project_file(
         db,
         project_id,
-        artifact_id,
+        file_id,
         actor.id,
         artifact_settings=get_config().to_artifact_settings(),
     )

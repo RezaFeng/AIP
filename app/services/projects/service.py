@@ -211,6 +211,8 @@ async def _serialize_projects_batch(
                 .where(
                     ProjectFile.project_id.in_(project_ids),
                     ProjectFile.owner_id == owner_id,
+                    ProjectFile.is_latest.is_(True),
+                    ProjectFile.removed_at.is_(None),
                     ProjectFile.is_deleted == 0,
                 )
                 .group_by(ProjectFile.project_id)

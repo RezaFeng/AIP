@@ -25,7 +25,7 @@ from app.models.run import AgentMessageAttachment, AgentRunMessage
 from app.services.artifacts.blob import write_bytes_blob
 from app.models.session import AgentSession
 from app.services.artifacts.codecs import MAX_FILES
-from app.services.harness.context import DEFAULT_COMPACTION_INPUT_BUDGET, RuntimeRunConfig
+from app.services.harness.context import RuntimeRunConfig
 from app.services.runs.lifecycle import claim_run, create_run
 from app.services.sandbox.contract import SandboxExecResult
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
@@ -220,7 +220,7 @@ async def test_code_execution_workspace_changed_files_and_input_hydration(tmp_pa
 
 
 def test_runtime_run_config_compaction_thresholds_without_context_window() -> None:
-    """未配置模型 context_window 时仍基于 DEFAULT_COMPACTION_INPUT_BUDGET 生成合理的原生压缩阈值。"""
+    """未配置且无法识别模型 context_window 时返回 (None, None)，交由原生溢出自愈接管而不再猜 64K 阈值。"""
     cfg = RuntimeRunConfig(
         run_id="r-1",
         owner_id=1,
@@ -230,7 +230,5 @@ def test_runtime_run_config_compaction_thresholds_without_context_window() -> No
         context_window=None,
     )
     assert cfg.input_budget() is None
-    trigger, target = cfg.compaction_thresholds()
-    assert trigger == int(DEFAULT_COMPACTION_INPUT_BUDGET * 0.80)
-    assert target == int(DEFAULT_COMPACTION_INPUT_BUDGET * 0.55)
-    assert target < trigger
+    assert cfg.compaction_thresholds() == (None, None)
+    assert cfg.compaction_keep_tokens() == 16_000

@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 import posixpath
 from pathlib import Path, PurePosixPath
 import shlex
+import time
 from typing import Any, Literal
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -39,7 +40,9 @@ from app.services.sandbox.contract import (
     normalize_skill_relpath,
     normalize_workspace_relpath,
 )
-from app.services.sandbox.sessions import SandboxSessionManager, resolve_sandbox_scope
+from app.services.sandbox.sessions import ManagedSandboxHandle, SandboxSessionManager, resolve_sandbox_scope
+
+_HANDLE_CACHE_TTL_SECONDS = 30.0
 
 VirtualRoot = Literal["root", "workspace", "input", "skills"]
 AuthorityLevel = Literal["operator", "user", "none"]
@@ -116,6 +119,9 @@ class SandboxWorkspaceBackend(
         self._ref = WorkspaceRef(provider=manager.backend.backend_name, id=self._scope.scope_key)
         self._known_dirs: set[str] = {"output"}
         self._acquired = False
+        self._cached_handle: ManagedSandboxHandle | None = None
+        self._cached_at: float = 0.0
+        self._cached_skill_revision: int = -1
 
     @property
     def ref(self) -> WorkspaceRef | None:
@@ -128,9 +134,25 @@ class SandboxWorkspaceBackend(
     async def working_dir(self) -> str:
         return "/workspace"
 
+    def _invalidate_handle_cache(self) -> None:
+        self._cached_handle = None
+        self._cached_at = 0.0
+
     async def _instance(self) -> SandboxInstance:
+        now_mono = time.monotonic()
+        skill_rev = self._manager.run_skill_revision(self._run.id)
+        if (
+            self._cached_handle is not None
+            and self._manager.has_active_run(self._run.id)
+            and (now_mono - self._cached_at) < _HANDLE_CACHE_TTL_SECONDS
+            and skill_rev == self._cached_skill_revision
+        ):
+            return self._cached_handle.instance
         handle = await self._manager.acquire_for_run(self._sessions, self._run, self._settings)
         self._acquired = True
+        self._cached_handle = handle
+        self._cached_at = time.monotonic()
+        self._cached_skill_revision = self._manager.run_skill_revision(self._run.id)
         return handle.instance
 
     async def _entries_for(self, instance: SandboxInstance, root: VirtualRoot) -> list[SandboxFileEntry]:
@@ -156,6 +178,16 @@ class SandboxWorkspaceBackend(
             raw = f"/workspace/{raw}"
         return posixpath.normpath(raw)
 
+    async def _stat_via_instance(self, instance: SandboxInstance, root: VirtualRoot, rel: str) -> tuple[bool, int | None] | None:
+        stat_fn = getattr(instance, "stat_entry", None)
+        if callable(stat_fn):
+            try:
+                return await stat_fn(root, rel)
+            except Exception:
+                self._invalidate_handle_cache()
+                raise
+        return None
+
     async def exists(self, path: str) -> bool:
         try:
             root, rel = parse_sandbox_virtual_path(path)
@@ -166,6 +198,10 @@ class SandboxWorkspaceBackend(
         if root == "workspace" and rel in self._known_dirs:
             return True
         instance = await self._instance()
+        if callable(getattr(instance, "stat_entry", None)):
+            if await self._stat_via_instance(instance, root, rel) is not None:
+                return True
+            return self._local_dir_exists(instance, root, rel)
         entries = await self._entries_for(instance, root)
         prefix = f"{rel}/"
         if any(e.path == rel or e.path.startswith(prefix) for e in entries):
@@ -182,6 +218,19 @@ class SandboxWorkspaceBackend(
         if not rel:
             return FileEntry(name=root, path=f"/{root}", is_dir=True, size=None)
         instance = await self._instance()
+        if callable(getattr(instance, "stat_entry", None)):
+            direct = await self._stat_via_instance(instance, root, rel)
+            if direct is not None:
+                is_dir, size = direct
+                return FileEntry(
+                    name=PurePosixPath(rel).name,
+                    path=f"/{root}/{rel}",
+                    is_dir=is_dir,
+                    size=None if is_dir else size,
+                )
+            if (root == "workspace" and rel in self._known_dirs) or self._local_dir_exists(instance, root, rel):
+                return FileEntry(name=PurePosixPath(rel).name, path=f"/{root}/{rel}", is_dir=True, size=None)
+            raise FileNotFoundError(path)
         entries = await self._entries_for(instance, root)
         for entry in entries:
             if entry.path == rel:

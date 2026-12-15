@@ -242,6 +242,7 @@ class WorkerRuntime:
                                         resolve_tools=self._resolve_tools,
                                         lease_seconds=lease_seconds,
                                         settings=self._settings,
+                                        drain_event=self._drain_event,
                                     ),
                                     name=f"worker-run-{run_id[:8]}",
                                 )
@@ -355,7 +356,7 @@ class WorkerRuntime:
         try:
             async with WorkerWakeupSubscription(
                 redis_enabled=self._settings.run.redis_enabled,
-                on_cancel=lease_manager.cancel_run,
+                on_cancel=lambda rid: (lease_manager.cancel_run(rid), None)[1],
             ) as wakeup:
                 lease_manager.start()
                 scheduler = MaintenanceScheduler(

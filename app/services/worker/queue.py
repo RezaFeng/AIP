@@ -4,7 +4,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from sqlalchemy import and_, or_, select, text
+from sqlalchemy import and_, case, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement
@@ -21,6 +21,7 @@ from app.services.runs.lifecycle import (
     flush_post_commit_signals,
     pop_post_commit_signals,
     resume_interrupted_run,
+    thread_queue_dispatch_filter,
 )
 
 
@@ -55,7 +56,10 @@ class DatabaseRunQueue:
         self._max_parallel_subagents = max(1, int(max_parallel_subagents))
 
     def _blocked_predicates(self) -> tuple[ColumnElement[bool], ...]:
-        return tuple(blocked_filter() for blocked_filter in iter_run_dispatch_filters())
+        return (
+            thread_queue_dispatch_filter(),
+            *(blocked_filter() for blocked_filter in iter_run_dispatch_filters()),
+        )
 
     @staticmethod
     def _supports_skip_locked(db: AsyncSession) -> bool:
@@ -92,13 +96,18 @@ class DatabaseRunQueue:
             AgentRun.create_time,
             AgentRun.parent_run_id,
             AgentRun.owner_id,
+            AgentRun.handoff_from_run_id,
         ).where(
             state_predicate,
             *(~predicate for predicate in blocked_predicates),
         )
         if exclude_ids:
             statement = statement.where(AgentRun.id.not_in(exclude_ids))
-        statement = statement.order_by(AgentRun.create_time, AgentRun.id).limit(limit)
+        statement = statement.order_by(
+            case((AgentRun.handoff_from_run_id.is_not(None), 0), else_=1),
+            AgentRun.create_time,
+            AgentRun.id,
+        ).limit(limit)
         if for_update and self._supports_skip_locked(db):
             statement = statement.with_for_update(skip_locked=True)
         return statement
@@ -107,7 +116,10 @@ class DatabaseRunQueue:
         """交互主运行优先 + 同层按租户/父运行轮转公平选槽，消除子代理洪峰队头饥饿。"""
         if not rows or limit <= 0:
             return []
-        ordered = sorted(rows, key=lambda row: (row.create_time, row.id))
+        ordered = sorted(
+            rows,
+            key=lambda row: (0 if getattr(row, "handoff_from_run_id", None) is not None else 1, row.create_time, row.id),
+        )
         primary_rows = [row for row in ordered if row.parent_run_id is None]
         subagent_rows = [row for row in ordered if row.parent_run_id is not None]
 

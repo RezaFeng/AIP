@@ -2,7 +2,7 @@
 """分布式并发限流原语：Redis Lua ZSET（带崩溃自愈 TTL）+ 按事件循环隔离的本地 Semaphore 优雅降级。"""
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from random import uniform
@@ -18,6 +18,7 @@ from app.db.redis_client import get_redis_pool
 _POLL_MIN_SECONDS = 0.05
 _POLL_MAX_SECONDS = 0.4
 _REDIS_OP_TIMEOUT_SECONDS = 0.5
+_REDIS_RELEASE_TIMEOUT_SECONDS = 1.5
 
 # 单桶原子并发租约 Lua：先按 score <= now 回收崩溃 worker 遗留租约，再判定 ZCARD < limit。
 _LUA_ACQUIRE_SINGLE = """
@@ -292,8 +293,23 @@ class DistributedConcurrencyLimiter:
         factory = redis_factory or self._redis_factory
         try:
             redis = await factory()
-            for key in lease.keys:
-                await asyncio.wait_for(redis.zrem(key, lease.token), timeout=0.3)
+            pipeline_fn = getattr(redis, "pipeline", None)
+            if callable(pipeline_fn):
+                try:
+                    pipe = pipeline_fn(transaction=False)
+                except TypeError:
+                    pipe = pipeline_fn()
+                for key in lease.keys:
+                    pipe.zrem(key, lease.token)
+                await asyncio.wait_for(pipe.execute(), timeout=_REDIS_RELEASE_TIMEOUT_SECONDS)
+            else:
+                await asyncio.gather(
+                    *(
+                        asyncio.wait_for(redis.zrem(key, lease.token), timeout=_REDIS_RELEASE_TIMEOUT_SECONDS)
+                        for key in lease.keys
+                    ),
+                    return_exceptions=True,
+                )
         except (RedisError, RuntimeError, TimeoutError, OSError):
             return
 
@@ -306,7 +322,7 @@ class DistributedConcurrencyLimiter:
         lease_ttl_seconds: float = 300.0,
         redis_enabled: bool = False,
         redis_factory: Callable[[], Awaitable[Any]] | None = None,
-    ) -> AsyncIterator[ConcurrencyLease | None]:
+    ) -> AsyncGenerator[ConcurrencyLease | None, None]:
         """受保护的多桶并发槽位上下文管理器，取消时仍确保归还租约。"""
         lease = await self.acquire_many(
             buckets,
@@ -339,7 +355,7 @@ class DistributedConcurrencyLimiter:
         lease_ttl_seconds: float = 300.0,
         redis_enabled: bool = False,
         redis_factory: Callable[[], Awaitable[Any]] | None = None,
-    ) -> AsyncIterator[ConcurrencyLease | None]:
+    ) -> AsyncGenerator[ConcurrencyLease | None, None]:
         """受保护的单桶并发槽位上下文管理器。"""
         async with self.slots(
             () if limit is None or limit <= 0 else ((key, limit),),

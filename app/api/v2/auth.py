@@ -96,7 +96,7 @@ async def create_browser_session(
 ) -> BrowserSessionOut:
     _require_same_origin(request)
     client_ip = request.client.host if request.client else "unknown"
-    prior_cookie = request.cookies.get(BROWSER_REFRESH_COOKIE)
+    prior_cookie = request.cookies.get(BROWSER_REFRESH_COOKIE) or ""
     session_out, refresh_token = await login_browser_session(
         db,
         identifier=body.identifier,

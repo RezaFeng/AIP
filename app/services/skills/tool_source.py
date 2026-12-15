@@ -101,7 +101,7 @@ class _MountedSkillPackagesBackend(WorkspaceBackend, SupportsFilesystem, Support
         st = await asyncio.to_thread(target.stat)
         is_dir = await asyncio.to_thread(target.is_dir)
         return FileEntry(
-            name=skill_name if norm == f"/{skill_name}" else target.name,
+            name=(skill_name or target.name) if norm == f"/{skill_name}" else target.name,
             path=norm,
             is_dir=is_dir,
             size=None if is_dir else st.st_size,
@@ -147,6 +147,10 @@ class _MountedSkillPackagesBackend(WorkspaceBackend, SupportsFilesystem, Support
     async def make_dir(self, path: str) -> None:
         del path
         raise WorkspaceReadOnlyError("技能包目录为只读")
+
+    @property
+    def ref(self) -> None:
+        return None
 
     async def remove(self, path: str) -> None:
         del path

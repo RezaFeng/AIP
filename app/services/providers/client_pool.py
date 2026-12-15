@@ -77,7 +77,7 @@ class _GatewayAsyncOpenAI(openai.AsyncOpenAI):
         super().__init__(**kwargs)
 
     @property
-    def custom_auth(self) -> httpx.Auth | None:
+    def custom_auth(self) -> httpx.Auth | None:  # ty: ignore[incompatible-property-override]
         return self._gateway_auth
 
     def _validate_headers(self, headers: Any, custom_headers: Any) -> None:

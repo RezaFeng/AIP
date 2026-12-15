@@ -111,7 +111,8 @@ def upgrade() -> None:
         sa.Column("model_timeout_seconds", sa.Integer(), nullable=True, comment="单次模型生成超时秒数，空值不设置平台倒计时"),
         sa.Column("tool_timeout_seconds", sa.Integer(), nullable=False, comment="单次工具执行超时秒数"),
         sa.Column("enabled", sa.Boolean(), nullable=False, comment="是否启用"),
-        sa.Column("is_system_default", sa.Boolean(), server_default=sa.text("0"), nullable=False, comment="是否为平台默认主控智能体（全局唯一、不可删除停用）"),
+        sa.Column("is_system_default", sa.Boolean(), server_default=sa.false(), nullable=False, comment="是否为平台默认主控智能体（全局唯一、不可删除停用）"),
+        sa.Column("space_id", sa.String(length=36), nullable=True, comment="归属协作空间 ID；非空表示该空间专属内置群助手配置实体，不在个人智能体列表暴露"),
         sa.Column("builtin_capabilities", sa.JSON(), nullable=False, comment="Agent 启用的平台内置能力列表"),
         sa.Column("delegation_card", sa.JSON(), server_default=sa.text("'{}'"), nullable=False, comment="多智能体协作委派契约（A2A DelegationCard）"),
         sa.Column("prompt_variables", sa.JSON(), server_default=sa.text("'[]'"), nullable=False, comment="允许在系统指令中渲染的安全运行时模板变量名"),
@@ -126,7 +127,16 @@ def upgrade() -> None:
     op.create_index(op.f("ix_yp_agent_config_category"), "yp_agent_config", ["category"], unique=False)
     op.create_index(op.f("ix_yp_agent_config_is_system_default"), "yp_agent_config", ["is_system_default"], unique=False)
     op.create_index(op.f("ix_yp_agent_config_owner_id"), "yp_agent_config", ["owner_id"], unique=False)
+    op.create_index(op.f("ix_yp_agent_config_space_id"), "yp_agent_config", ["space_id"], unique=False)
     op.create_index(op.f("ix_yp_agent_config_tenant_id"), "yp_agent_config", ["tenant_id"], unique=False)
+    op.create_index(
+        "uq_yp_agent_config_space_assistant",
+        "yp_agent_config",
+        ["space_id"],
+        unique=True,
+        sqlite_where=sa.text("space_id IS NOT NULL AND is_deleted = 0"),
+        postgresql_where=sa.text("space_id IS NOT NULL AND is_deleted = 0"),
+    )
     op.create_index(
         "uq_yp_agent_config_system_default",
         "yp_agent_config",
@@ -143,7 +153,13 @@ def upgrade() -> None:
         sa.Column("connection_id", sa.Integer(), nullable=False, comment="绑定的 MCP 连接 ID"),
         sa.Column("selection_mode", sa.String(length=16), nullable=False, comment="Agent 绑定工具选择模式"),
         sa.Column("allowed_tool_names", sa.JSON(), nullable=False, comment="白名单模式下绑定的工具名列表"),
-        sa.Column("approval_mode", sa.String(length=16), nullable=False, comment="Agent 级别审批覆盖策略"),
+        sa.Column(
+            "approval_mode",
+            sa.String(length=24),
+            server_default="inherit",
+            nullable=False,
+            comment="Agent 级别工具权限档位：inherit / read_only / controlled_write / auto_approve",
+        ),
         sa.Column("create_time", ShanghaiDateTime(timezone=True), nullable=False, comment="创建时间"),
         sa.Column("update_time", ShanghaiDateTime(timezone=True), nullable=False, comment="更新时间"),
         sa.Column("is_deleted", sa.BigInteger(), nullable=True, comment="逻辑删除标识"),
@@ -193,7 +209,7 @@ def upgrade() -> None:
             sa.String(length=16),
             server_default="user",
             nullable=False,
-            comment="运行发起源：user 主会话输入、delegation 主控委派、user_direct 用户直聊子代理",
+            comment="运行发起源：user 主会话输入、delegation 主控委派、user_direct 用户直聊子代理、ambient 智能感知、handoff 受控转交",
         ),
         sa.Column(
             "execution_mode",
@@ -253,6 +269,8 @@ def upgrade() -> None:
         sa.Column("triggered_by_user_id", sa.Integer(), nullable=True, comment="协作空间内发起本次唤醒的用户 ID"),
         sa.Column("credential_actor_id", sa.Integer(), nullable=True, comment="执行连接器与工具快照时使用的凭据主体用户 ID"),
         sa.Column("trigger_message_seq", sa.BigInteger(), nullable=True, comment="触发本次运行的空间消息单调序号"),
+        sa.Column("handoff_from_run_id", sa.String(length=36), nullable=True, comment="触发本轮受控转交的来源运行 ID；空值表示非转交运行"),
+        sa.Column("handoff_reason", sa.String(length=512), nullable=True, comment="专职智能体发起受控转交的原因说明"),
         sa.Column("create_time", ShanghaiDateTime(timezone=True), nullable=False, comment="创建时间"),
         sa.Column("update_time", ShanghaiDateTime(timezone=True), nullable=False, comment="更新时间"),
         sa.Column("is_deleted", sa.BigInteger(), nullable=True, comment="逻辑删除标识"),
@@ -264,6 +282,7 @@ def upgrade() -> None:
     )
     op.create_index(op.f("ix_yp_agent_run_automation_id"), "yp_agent_run", ["automation_id"], unique=False)
     op.create_index("ix_yp_agent_run_created_id", "yp_agent_run", ["create_time", "id"], unique=False)
+    op.create_index(op.f("ix_yp_agent_run_handoff_from_run_id"), "yp_agent_run", ["handoff_from_run_id"], unique=False)
     op.create_index(op.f("ix_yp_agent_run_org_unit_id"), "yp_agent_run", ["org_unit_id"], unique=False)
     op.create_index(op.f("ix_yp_agent_run_owner_id"), "yp_agent_run", ["owner_id"], unique=False)
     op.create_index(op.f("ix_yp_agent_run_parent_run_id"), "yp_agent_run", ["parent_run_id"], unique=False)
@@ -723,6 +742,20 @@ def upgrade() -> None:
         sa.Column("context_prompt", sa.Text(), nullable=False, comment="群协作背景与目标，自动注入群内 Agent 上下文"),
         sa.Column("default_model_id", sa.Integer(), nullable=True, comment="空间默认模型 ID；空值时回退 Agent 或平台默认模型"),
         sa.Column(
+            "default_access_tier",
+            sa.String(length=24),
+            server_default="controlled_write",
+            nullable=False,
+            comment="空间默认工具权限档位：read_only / controlled_write / auto_approve",
+        ),
+        sa.Column(
+            "ambient_access_tier",
+            sa.String(length=24),
+            server_default="inherit",
+            nullable=False,
+            comment="空间智能感知（AMBIENT）触发时的工具权限档位上限：inherit / controlled_write / read_only",
+        ),
+        sa.Column(
             "default_approval_policy",
             sa.String(length=24),
             server_default="trigger_user",
@@ -752,6 +785,20 @@ def upgrade() -> None:
             nullable=False,
             comment="协作空间路由与智能感知模型的思考模式与强度档位（默认 disabled）",
         ),
+        sa.Column("assistant_delegated_by_user_id", sa.Integer(), nullable=True, comment="内置群助手外部工具与私有技能的凭据授权管理员用户 ID"),
+        sa.Column(
+            "assistant_access_tier",
+            sa.String(length=24),
+            server_default="inherit",
+            nullable=False,
+            comment="内置群助手外部工具读写档位：inherit / read_only / controlled_write / auto_approve",
+        ),
+        sa.Column(
+            "assistant_approval_policy",
+            sa.String(length=24),
+            nullable=True,
+            comment="内置群助手写操作审批策略覆写；空值继承空间 default_approval_policy",
+        ),
         sa.Column("last_seq", sa.BigInteger(), server_default="0", nullable=False, comment="空间内消息单调递增序号"),
         sa.Column("last_message_seq", sa.BigInteger(), server_default="0", nullable=False, comment="空间最新有效消息序号（反范式冗余用于 O(1) 列表渲染）"),
         sa.Column("last_message_preview", sa.String(length=160), nullable=True, comment="空间最新有效消息预览摘要（反范式冗余用于 O(1) 列表渲染）"),
@@ -776,13 +823,19 @@ def upgrade() -> None:
         sa.Column("agent_id", sa.Integer(), nullable=False, comment="入驻智能体 ID"),
         sa.Column("added_by_user_id", sa.Integer(), nullable=False, comment="拉入该智能体的成员用户 ID"),
         sa.Column("delegated_by_user_id", sa.Integer(), nullable=False, comment="群共用智能体的凭据授权委托人用户 ID"),
-        sa.Column("access_tier", sa.String(length=24), server_default="read_only", nullable=False, comment="单员工具读写档位：read_only / controlled_write"),
+        sa.Column(
+            "access_tier",
+            sa.String(length=24),
+            server_default="inherit",
+            nullable=False,
+            comment="单员工具读写档位：inherit / read_only / controlled_write / auto_approve",
+        ),
         sa.Column(
             "approval_policy",
             sa.String(length=24),
-            server_default="trigger_user",
+            server_default="inherit",
             nullable=False,
-            comment="单员写操作审批策略：trigger_user / space_admin / agent_owner",
+            comment="单员写操作审批策略：inherit / trigger_user / space_admin / agent_owner",
         ),
         sa.Column("workspace_mode", sa.String(length=16), server_default="isolated", nullable=False, comment="群内任务沙箱工作区模式：isolated / readonly"),
         sa.Column("enabled", sa.Boolean(), server_default=sa.text("1"), nullable=False, comment="是否在群内启用"),
@@ -889,7 +942,13 @@ def upgrade() -> None:
         sa.Column("encrypted_credentials", sa.Text(), nullable=True, comment="加密存储的连接凭据密文"),
         sa.Column("enabled", sa.Boolean(), nullable=False, comment="是否启用该连接"),
         sa.Column("share_credentials", sa.Boolean(), nullable=False, comment="是否允许共享使用者复用连接凭据"),
-        sa.Column("approval_mode", sa.String(length=16), nullable=False, comment="连接默认工具审批策略"),
+        sa.Column(
+            "approval_mode",
+            sa.String(length=24),
+            server_default="controlled_write",
+            nullable=False,
+            comment="连接允许的最高工具权限档位：read_only / controlled_write / auto_approve",
+        ),
         sa.Column("create_time", ShanghaiDateTime(timezone=True), nullable=False, comment="创建时间"),
         sa.Column("update_time", ShanghaiDateTime(timezone=True), nullable=False, comment="更新时间"),
         sa.Column("is_deleted", sa.BigInteger(), nullable=True, comment="逻辑删除标识"),
@@ -1012,6 +1071,12 @@ def upgrade() -> None:
         sa.Column("context_window", sa.Integer(), nullable=True, comment="上下文窗口 Token 数"),
         sa.Column("max_output_tokens", sa.Integer(), nullable=True, comment="模型物理最大输出 Token 数"),
         sa.Column("embedding_dimensions", sa.Integer(), nullable=True, comment="向量模型输出维度"),
+        sa.Column(
+            "standard_model",
+            sa.String(length=128),
+            nullable=True,
+            comment="手动映射的标准模型标识（如 openai:gpt-5），用于自动继承标准上下文窗口等元信息",
+        ),
         sa.Column("dialect_config", sa.JSON(), server_default=sa.text("'{}'"), nullable=False, comment="协议参数与方言覆盖配置"),
         sa.Column("creator_id", sa.Integer(), nullable=False, comment="创建人 ID"),
         sa.Column("version", sa.Integer(), server_default="1", nullable=False, comment="并发乐观锁版本号"),
@@ -1111,11 +1176,27 @@ def upgrade() -> None:
     op.create_index(op.f("ix_yp_project_tenant_id"), "yp_project", ["tenant_id"], unique=False)
     op.create_table(
         "yp_project_file",
-        sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
+        sa.Column("id", sa.String(length=36), nullable=False, comment="项目文件记录 ID"),
         sa.Column("tenant_id", sa.Integer(), server_default="1", nullable=False, comment="所属租户 ID"),
         sa.Column("project_id", sa.String(length=36), nullable=False, comment="所属项目工作区 ID"),
         sa.Column("owner_id", sa.Integer(), nullable=False, comment="文件所属用户 ID"),
         sa.Column("artifact_id", sa.String(length=36), nullable=False, comment="关联正式产物或上传附件 ID"),
+        sa.Column("filename", sa.String(length=255), nullable=False, comment="项目文件展示名称"),
+        sa.Column("media_type", sa.String(length=128), nullable=False, comment="文件媒体类型"),
+        sa.Column("byte_size", sa.BigInteger(), nullable=False, comment="文件字节大小"),
+        sa.Column("version_no", sa.Integer(), server_default="1", nullable=False, comment="同名文件版本序号（1 起单调递增）"),
+        sa.Column("is_latest", sa.Boolean(), server_default=sa.true(), nullable=False, comment="是否为同名文件的当前最新版本"),
+        sa.Column(
+            "source_type",
+            sa.String(length=24),
+            server_default="user_upload",
+            nullable=False,
+            comment="文件来源：user_upload / agent_generated / automation_generated",
+        ),
+        sa.Column("producer_agent_id", sa.Integer(), nullable=True, comment="产出该文件的智能体 ID；空值表示用户上传或系统默认主控"),
+        sa.Column("run_id", sa.String(length=36), nullable=True, comment="产出该文件的运行 ID"),
+        sa.Column("change_summary", sa.String(length=255), nullable=True, comment="本版本变更摘要"),
+        sa.Column("removed_at", ShanghaiDateTime(), nullable=True, comment="从项目工作区移除时间；空值表示有效"),
         sa.Column("note", sa.String(length=255), nullable=True, comment="文件用途简注"),
         sa.Column("position", sa.Integer(), server_default="0", nullable=False, comment="工作区内展示与挂载排序序号"),
         sa.Column("create_time", ShanghaiDateTime(timezone=True), nullable=False, comment="创建时间"),
@@ -1123,14 +1204,24 @@ def upgrade() -> None:
         sa.Column("is_deleted", sa.BigInteger(), nullable=True, comment="逻辑删除标识"),
         sa.Column("status", sa.BigInteger(), nullable=True, comment="状态(通用字段)"),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("project_id", "artifact_id", name="uq_yp_project_file_project_artifact"),
-        comment="项目工作区共享参考文件关联表",
+        comment="项目工作区共享参考文件与版本演化记录表",
     )
     op.create_index(op.f("ix_yp_project_file_artifact_id"), "yp_project_file", ["artifact_id"], unique=False)
     op.create_index(op.f("ix_yp_project_file_owner_id"), "yp_project_file", ["owner_id"], unique=False)
+    op.create_index("ix_yp_project_file_proj_latest", "yp_project_file", ["project_id", "is_latest", "removed_at", "is_deleted"], unique=False)
+    op.create_index("ix_yp_project_file_proj_name_ver", "yp_project_file", ["project_id", "filename", "version_no"], unique=False)
     op.create_index("ix_yp_project_file_project_active", "yp_project_file", ["project_id", "is_deleted", "position", "id"], unique=False)
     op.create_index(op.f("ix_yp_project_file_project_id"), "yp_project_file", ["project_id"], unique=False)
+    op.create_index(op.f("ix_yp_project_file_run_id"), "yp_project_file", ["run_id"], unique=False)
     op.create_index(op.f("ix_yp_project_file_tenant_id"), "yp_project_file", ["tenant_id"], unique=False)
+    op.create_index(
+        "uq_yp_project_file_project_artifact",
+        "yp_project_file",
+        ["project_id", "artifact_id"],
+        unique=True,
+        sqlite_where=sa.text("removed_at IS NULL AND is_deleted = 0"),
+        postgresql_where=sa.text("removed_at IS NULL AND is_deleted = 0"),
+    )
     op.create_table(
         "yp_provider_connection",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
@@ -1736,9 +1827,13 @@ def downgrade() -> None:
     )
     op.drop_index(op.f("ix_yp_provider_connection_tenant_id"), table_name="yp_provider_connection")
     op.drop_table("yp_provider_connection")
+    op.drop_index("uq_yp_project_file_project_artifact", table_name="yp_project_file")
     op.drop_index(op.f("ix_yp_project_file_tenant_id"), table_name="yp_project_file")
+    op.drop_index(op.f("ix_yp_project_file_run_id"), table_name="yp_project_file")
     op.drop_index(op.f("ix_yp_project_file_project_id"), table_name="yp_project_file")
     op.drop_index("ix_yp_project_file_project_active", table_name="yp_project_file")
+    op.drop_index("ix_yp_project_file_proj_name_ver", table_name="yp_project_file")
+    op.drop_index("ix_yp_project_file_proj_latest", table_name="yp_project_file")
     op.drop_index(op.f("ix_yp_project_file_owner_id"), table_name="yp_project_file")
     op.drop_index(op.f("ix_yp_project_file_artifact_id"), table_name="yp_project_file")
     op.drop_table("yp_project_file")
@@ -1939,6 +2034,7 @@ def downgrade() -> None:
     op.drop_index(op.f("ix_yp_agent_run_parent_run_id"), table_name="yp_agent_run")
     op.drop_index(op.f("ix_yp_agent_run_owner_id"), table_name="yp_agent_run")
     op.drop_index(op.f("ix_yp_agent_run_org_unit_id"), table_name="yp_agent_run")
+    op.drop_index(op.f("ix_yp_agent_run_handoff_from_run_id"), table_name="yp_agent_run")
     op.drop_index("ix_yp_agent_run_created_id", table_name="yp_agent_run")
     op.drop_index(op.f("ix_yp_agent_run_automation_id"), table_name="yp_agent_run")
     op.drop_table("yp_agent_run")
@@ -1956,7 +2052,14 @@ def downgrade() -> None:
         sqlite_where=sa.text("is_system_default = 1 AND is_deleted = 0"),
         postgresql_where=sa.text("is_system_default IS TRUE AND is_deleted = 0"),
     )
+    op.drop_index(
+        "uq_yp_agent_config_space_assistant",
+        table_name="yp_agent_config",
+        sqlite_where=sa.text("space_id IS NOT NULL AND is_deleted = 0"),
+        postgresql_where=sa.text("space_id IS NOT NULL AND is_deleted = 0"),
+    )
     op.drop_index(op.f("ix_yp_agent_config_tenant_id"), table_name="yp_agent_config")
+    op.drop_index(op.f("ix_yp_agent_config_space_id"), table_name="yp_agent_config")
     op.drop_index(op.f("ix_yp_agent_config_owner_id"), table_name="yp_agent_config")
     op.drop_index(op.f("ix_yp_agent_config_is_system_default"), table_name="yp_agent_config")
     op.drop_index(op.f("ix_yp_agent_config_category"), table_name="yp_agent_config")

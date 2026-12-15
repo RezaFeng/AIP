@@ -2,7 +2,7 @@
 """推理通道可插拔认证签名器、httpx.Auth 适配器与动态上下文头透传（providers 域私有模块）。"""
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -311,7 +311,7 @@ class ProviderHttpxAuth(httpx.Auth):
         self._http_client = http_client
         self._context = context
 
-    async def async_auth_flow(self, request: httpx.Request) -> AsyncIterator[httpx.Request]:
+    async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
         incoming = {key: value for key, value in request.headers.items()}
         if self._context is not None:
             for header_name, raw_val in (

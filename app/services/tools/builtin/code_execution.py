@@ -28,7 +28,7 @@ from app.services.tools.registry import (
 _EXECUTE_PYTHON_ENTRY = ToolCatalogEntry(
     model_name="execute_python",
     display_name="Python 代码执行",
-    description="在独立无外网会话沙箱中运行 Python 数据分析、绘图与文档生成",
+    description="在独立会话沙箱中运行 Python 数据分析、绘图与文档生成",
     tier="capability",
     capability_key="code_execution",
     prompt_group="sandbox",
@@ -36,7 +36,7 @@ _EXECUTE_PYTHON_ENTRY = ToolCatalogEntry(
 _RUN_COMMAND_ENTRY = ToolCatalogEntry(
     model_name="run_command",
     display_name="沙箱 Shell 命令",
-    description="在独立无外网会话沙箱 /workspace 中执行受控非交互式 Shell 命令",
+    description="在独立会话沙箱 /workspace 中执行受控非交互式 Shell 命令",
     tier="capability",
     capability_key="code_execution",
     prompt_group="sandbox",
@@ -122,12 +122,18 @@ def code_execution_tool(context: ToolContext) -> Tool[Any]:
             payload["mounted_inputs_total"] = len(handle.mounted_inputs)
         return json.dumps(payload, ensure_ascii=False)
 
+    network_desc = (
+        "无外网沙箱"
+        if context.settings.code_sandbox.enable_network_deny_policy
+        else "沙箱（遵循部署宿主机网络与 DNS 策略）"
+    )
     return make_native_tool(
         name=_EXECUTE_PYTHON_ENTRY.model_name,
         description=(
-            "在当前会话专属的无外网沙箱中执行 Python 代码（工作目录 /workspace）。\n"
-            "预装 pandas、numpy、matplotlib、openpyxl、python-docx、python-pptx、reportlab、pymupdf、pdfplumber、Pillow 及中文字体，"
-            "适合数据分析、图表绘制、复杂 PDF 解析与二进制文档生成；外部附件位于只读 /input/<文件名>，已挂载技能位于只读 /skills/<技能名>/，"
+            f"在当前会话专属的{network_desc}中执行 Python 代码（工作目录 /workspace）。\n"
+            "预装 pandas、numpy、matplotlib、openpyxl、python-docx、python-pptx、reportlab、pymupdf、pdfplumber、Pillow、httpx、requests、pyyaml 及中文字体，"
+            "并内置 curl、jq、7z、pandoc、libreoffice、ffmpeg 等常用命令行与文档转换工具，适合数据分析、图表绘制、复杂 PDF 解析与二进制文档生成；"
+            "外部附件位于只读 /input/<文件名>，已挂载技能位于只读 /skills/<技能名>/，"
             "最终需要交付给用户下载的文件请写入 /workspace/output/（本轮结束后自动发布为用户可下载交付物）。"
         ),
         handler=execute_python,
@@ -158,7 +164,7 @@ class CodeExecutionToolSource:
             Shell(
                 tools=("run_command",),
                 default_timeout=timeout,
-                max_output_chars=24000,
+                max_output_chars=256_000,
                 denied_commands=_SHELL_DENIED_COMMANDS,
             ),
         )

@@ -122,13 +122,15 @@ async def record_login_failure(db: AsyncSession, identifier: str, client_ip: str
             "failures": 0,
             "window_started_at": now,
         }
+        assert db.bind is not None
         dialect = db.bind.dialect.name
         if dialect == "postgresql":
-            statement = postgres_insert(table).values(**values).on_conflict_do_nothing(index_elements=[table.c.id])
+            statement = postgres_insert(table).values(**values).on_conflict_do_nothing(index_elements=[table.c.id])  # ty: ignore[invalid-argument-type]
         else:
-            statement = sqlite_insert(table).values(**values).on_conflict_do_nothing(index_elements=[table.c.id])
+            statement = sqlite_insert(table).values(**values).on_conflict_do_nothing(index_elements=[table.c.id])  # ty: ignore[invalid-argument-type]
         await db.execute(statement)
         attempt = await db.get(AuthAttempt, attempt_id, with_for_update=True, populate_existing=True)
+        assert attempt is not None
         if now - attempt.window_started_at >= timedelta(minutes=15):
             attempt.failures = 0
             attempt.window_started_at = now

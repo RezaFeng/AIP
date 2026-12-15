@@ -126,6 +126,16 @@ def build_ag_ui_interrupt(
 class _ManagedAGUIEventStream(AGUIEventStream[Any, Any]):
     """基于原生 AGUIEventStream 的流式转换器；终态 RUN_FINISHED/RUN_ERROR 交由单库 ACID 状态事务原子落盘。"""
 
+    def __init__(self, *args: Any, suppress_run_started: bool = False, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._suppress_run_started = suppress_run_started
+
+    async def before_stream(self) -> AsyncIterator[BaseEvent]:
+        if self._suppress_run_started:
+            return
+        async for ev in super().before_stream():
+            yield ev
+
     async def after_stream(self) -> AsyncIterator[BaseEvent]:
         return
         yield
@@ -152,6 +162,7 @@ class AGUIEventBridge:
         flush_interval_ms: int = 50,
         flush_max_chars: int = 1024,
         redis_enabled: bool = False,
+        suppress_run_started: bool = False,
     ) -> None:
         self._sessions = sessions
         self._run_id = run_id
@@ -171,7 +182,12 @@ class AGUIEventBridge:
             forwarded_props={},
             protocol_version="1.0",
         )
-        self._stream = _ManagedAGUIEventStream(run_input=run_input, ag_ui_version="1.0.0", include_usage=True)
+        self._stream = _ManagedAGUIEventStream(
+            run_input=run_input,
+            ag_ui_version="1.0.0",
+            include_usage=True,
+            suppress_run_started=suppress_run_started,
+        )
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         self._consumer_task: asyncio.Task[None] | None = None
         self._buffer: list[dict[str, Any]] = []
@@ -233,7 +249,8 @@ class AGUIEventBridge:
             self.last_text_message_id = payload["messageId"]
         if ev_type in _COALESCE_EVENT_TYPES:
             key_field = "toolCallId" if ev_type == EventType.TOOL_CALL_ARGS.value else "messageId"
-            delta = payload.get("delta") if isinstance(payload.get("delta"), str) else ""
+            raw_delta = payload.get("delta")
+            delta = raw_delta if isinstance(raw_delta, str) else ""
             if self._buffer and self._buffer[-1].get("type") == ev_type and self._buffer[-1].get(key_field) == payload.get(key_field):
                 self._buffer[-1]["delta"] = f"{self._buffer[-1].get('delta', '')}{delta}"
             else:
@@ -347,7 +364,8 @@ async def _latest_ag_ui_context(db: AsyncSession, run: AgentRun) -> tuple[str, b
     return proto_run_id, open_run, last_text_id, "".join(last_text_chunks)
 
 
-async def emit_terminal_ag_ui_events(db: AsyncSession, run: AgentRun, state: str, _now: datetime) -> None:
+async def emit_terminal_ag_ui_events(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
+    del now
     """在运行进入中断或终态的同一数据库事务内原子落盘标准 AG-UI 1.0 终结帧（RUN_FINISHED / RUN_ERROR）。"""
     if state not in TERMINAL_STATES and state != RunState.INTERRUPTED:
         return

@@ -52,7 +52,7 @@ def _fake_connection(
     visibility: str = Visibility.PRIVATE.value,
     share_credentials: bool = False,
     encrypted_credentials: str | None = "enc-conn",
-    approval_mode: str = ToolApprovalMode.NEVER.value,
+    approval_mode: str = ToolApprovalMode.AUTO_APPROVE.value,
     config: dict | None = None,
     version: int = 1,
 ) -> SimpleNamespace:
@@ -339,21 +339,21 @@ def test_policy_visibility_identity_credentials_and_approval() -> None:
         owner_id=1,
         visibility=Visibility.PRIVATE.value,
         share_credentials=False,
-        approval_mode=ToolApprovalMode.NEVER.value,
+        approval_mode=ToolApprovalMode.AUTO_APPROVE.value,
         config={"transport": McpTransport.STREAMABLE_HTTP.value, "url": "https://mcp.example.com/mcp"},
     )
     classic_shared = _fake_connection(
         owner_id=1,
         visibility=Visibility.PUBLIC.value,
         share_credentials=True,
-        approval_mode=ToolApprovalMode.NEVER.value,
+        approval_mode=ToolApprovalMode.AUTO_APPROVE.value,
         config={"transport": McpTransport.STREAMABLE_HTTP.value, "url": "https://mcp.example.com/mcp"},
     )
     per_user_propagate = _fake_connection(
         owner_id=1,
         visibility=Visibility.PUBLIC.value,
         share_credentials=True,
-        approval_mode=ToolApprovalMode.NEVER.value,
+        approval_mode=ToolApprovalMode.AUTO_APPROVE.value,
         config={
             "transport": McpTransport.STREAMABLE_HTTP.value,
             "url": "https://mcp.example.com/mcp",
@@ -364,7 +364,7 @@ def test_policy_visibility_identity_credentials_and_approval() -> None:
         owner_id=1,
         visibility=Visibility.PUBLIC.value,
         share_credentials=False,
-        approval_mode=ToolApprovalMode.NEVER.value,
+        approval_mode=ToolApprovalMode.AUTO_APPROVE.value,
         config={
             "transport": McpTransport.STREAMABLE_HTTP.value,
             "url": "https://mcp.example.com/mcp",
@@ -410,7 +410,7 @@ def test_policy_visibility_identity_credentials_and_approval() -> None:
     assert filter_authorized_connection_tools([tool_a, tool_b], is_owner=False, share=None, is_public=False) == []
     assert filter_authorized_connection_tools([tool_a, tool_b], is_owner=False, share=None, is_public=True) == [tool_a, tool_b]
 
-    # 审批策略：非所有者在 per-user 连接上遵循 approval_mode="never" 静默直通，而在传统共享连接上触发 UNTRUSTED_TOOL
+    # 审批策略：非所有者在 per-user 连接上遵循 approval_mode="auto_approve" 静默直通，而在传统共享连接上触发 UNTRUSTED_TOOL
     per_user_policy = mcp_approval_policy(per_user_propagate, effect=ToolEffect.WRITE.value, actor_id=2)
     assert per_user_policy["requires_approval"] is False
     assert per_user_policy["constraints"] == []

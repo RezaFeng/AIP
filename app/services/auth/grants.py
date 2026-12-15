@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
+from app.core.enums.tool import ToolApprovalMode
 from app.core.enums.governance import (
     BuiltinRoleCode,
     GrantAccessLevel,
@@ -33,11 +34,11 @@ _ACCESS_LEVEL_RANK: dict[str, int] = {
     GrantAccessLevel.MANAGE.value: 2,
 }
 
-_FORCED_APPROVAL_RANK: dict[str, int] = {
-    "never": 0,
-    "inherit": 1,
-    "writes": 2,
-    "always": 3,
+_GRANT_ACCESS_TIER_RANK: dict[str, int] = {
+    ToolApprovalMode.READ_ONLY.value: 0,
+    ToolApprovalMode.CONTROLLED_WRITE.value: 1,
+    ToolApprovalMode.AUTO_APPROVE.value: 2,
+    ToolApprovalMode.INHERIT.value: 3,
 }
 
 _SHARE_SCOPE_RANK: dict[str, int] = {
@@ -224,7 +225,7 @@ def authorized_resource_ids_subquery(
     resource_type: ResourceType | str,
     *,
     now: datetime | None = None,
-) -> Select[tuple[int]]:
+) -> Select[Any]:
     """构造返回当前主体有权访问的资产 ID 子查询（自动排除已过期与软删除授权）。"""
     rtype = _norm_resource_type(resource_type)
     effective_now = shanghai_datetime(now, naive=True) if now is not None else shanghai_now(naive=True)
@@ -780,7 +781,7 @@ def evaluate_mcp_grant_access(
     has_user_secret: bool,
     connection_has_credentials: bool,
 ) -> dict[str, Any]:
-    """多授权确定性并集代数求值：判定 MCP 工具可见性、凭据借用权限与最宽松审批模式。"""
+    """多授权确定性并集代数求值：判定 MCP 工具可见性、凭据借用权限与最宽松授权权限档位上限。"""
     tool_matching: list[tuple[bool, str]] = []
     for grant in grants:
         payload = grant.policy_payload or {}
@@ -795,39 +796,43 @@ def evaluate_mcp_grant_access(
         else:
             grant_allows_creds = bool(connection_share_credentials)
 
-        raw_mode = str(payload.get("forced_approval_mode") or "inherit")
-        mode = raw_mode if raw_mode in _FORCED_APPROVAL_RANK else "inherit"
-        tool_matching.append((grant_allows_creds, mode))
+        raw_tier = payload.get("access_tier")
+        if raw_tier is None:
+            tier = ToolApprovalMode.INHERIT.value
+        else:
+            tier_str = str(raw_tier)
+            tier = tier_str if tier_str in _GRANT_ACCESS_TIER_RANK else ToolApprovalMode.READ_ONLY.value
+        tool_matching.append((grant_allows_creds, tier))
 
     if not tool_matching:
         return {
             "allowed": False,
             "allow_credentials": False,
-            "forced_approval_mode": "always",
+            "grant_access_tier": ToolApprovalMode.READ_ONLY.value,
         }
 
     needs_borrowed_creds = bool(connection_has_credentials) and not bool(has_user_secret)
     if needs_borrowed_creds:
-        cred_qualified = [mode for allow_creds, mode in tool_matching if allow_creds]
+        cred_qualified = [tier for allow_creds, tier in tool_matching if allow_creds]
         if cred_qualified:
-            best_mode = min(cred_qualified, key=lambda m: _FORCED_APPROVAL_RANK[m])
+            best_tier = max(cred_qualified, key=lambda t: _GRANT_ACCESS_TIER_RANK[t])
             return {
                 "allowed": True,
                 "allow_credentials": True,
-                "forced_approval_mode": best_mode,
+                "grant_access_tier": best_tier,
             }
-        best_mode = min((mode for _, mode in tool_matching), key=lambda m: _FORCED_APPROVAL_RANK[m])
+        best_tier = max((tier for _, tier in tool_matching), key=lambda t: _GRANT_ACCESS_TIER_RANK[t])
         return {
             "allowed": True,
             "allow_credentials": False,
-            "forced_approval_mode": best_mode,
+            "grant_access_tier": best_tier,
         }
 
-    best_mode = min((mode for _, mode in tool_matching), key=lambda m: _FORCED_APPROVAL_RANK[m])
+    best_tier = max((tier for _, tier in tool_matching), key=lambda t: _GRANT_ACCESS_TIER_RANK[t])
     return {
         "allowed": True,
         "allow_credentials": True,
-        "forced_approval_mode": best_mode,
+        "grant_access_tier": best_tier,
     }
 
 

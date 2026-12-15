@@ -86,17 +86,17 @@ class CustomBaseModel(Base):
         return f"{prefix}{suffix}"
 
     @declared_attr
-    def id(cls) -> Mapped[int]:
+    def id(cls) -> Mapped[Any]:
         """在启用自动主键时声明带注释的自增 ID 字段。"""
         if not getattr(cls, "__enable_auto_id__", True):
-            return None
+            return None  # ty: ignore[invalid-explicit-return]
         return mapped_column(Integer, primary_key=True, autoincrement=True, comment="主键 ID", sort_order=-1000)
 
     @declared_attr
     def create_time(cls) -> Mapped[datetime]:
         """在启用审计字段时声明上海本地创建时间。"""
         if not getattr(cls, "__enable_audit_columns__", True):
-            return None
+            return None  # ty: ignore[invalid-explicit-return]
         return mapped_column(
             ShanghaiDateTime(),
             nullable=False,
@@ -109,7 +109,7 @@ class CustomBaseModel(Base):
     def update_time(cls) -> Mapped[datetime]:
         """在启用审计字段时声明自动更新的上海本地时间。"""
         if not getattr(cls, "__enable_audit_columns__", True):
-            return None
+            return None  # ty: ignore[invalid-explicit-return]
         return mapped_column(
             ShanghaiDateTime(),
             nullable=False,
@@ -123,14 +123,14 @@ class CustomBaseModel(Base):
     def is_deleted(cls) -> Mapped[int]:
         """在启用审计字段时声明逻辑删除标识。"""
         if not getattr(cls, "__enable_audit_columns__", True):
-            return None
+            return None  # ty: ignore[invalid-explicit-return]
         return mapped_column(BigInteger, nullable=True, default=0, comment="逻辑删除标识", sort_order=1002)
 
     @declared_attr
     def status(cls) -> Mapped[int]:
         """在启用审计字段时声明通用状态标识。"""
         if not getattr(cls, "__enable_audit_columns__", True):
-            return None
+            return None  # ty: ignore[invalid-explicit-return]
         return mapped_column(BigInteger, nullable=True, default=1, comment="状态(通用字段)", sort_order=1003)
 
     def touch(self):

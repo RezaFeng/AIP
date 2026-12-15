@@ -10,13 +10,14 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
-from app.core.enums.common import Visibility
+from app.core.enums.governance import ResourceType
 from app.core.enums.run import RunState
 from app.core.settings import ArtifactStorageSettings
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
+from app.services.auth.grants import has_resource_grant, resolve_principal_context
 from app.services.artifacts.codecs import (
     GENERATED_CONTEXT_MEDIA_TYPES,
     ArtifactNotFoundError,
@@ -66,14 +67,21 @@ async def load_scoped_artifact_ids(db: AsyncSession, run: AgentRun) -> list[str]
     return None
 
 
-async def _can_read_run_agent(db: AsyncSession, agent_id: int | None, actor_id: int) -> bool:
-    """基础产物域零反向依赖校验：允许所有者审计已删除智能体的历史运行，以及未删除系统默认主控或公开智能体。"""
+async def _can_read_run_agent(db: AsyncSession, agent_id: int | None, actor_id: int, *, space_id: str | None = None) -> bool:
+    """基础产物域零反向依赖校验：允许所有者审计已删除智能体的历史运行，以及未删除系统默认主控或获授权智能体。"""
     if agent_id is None:
         return True
     agent = await db.get(AgentConfig, agent_id)
-    return agent is not None and (
-        agent.owner_id == actor_id or (agent.is_deleted == 0 and (agent.is_system_default or agent.visibility == Visibility.PUBLIC.value))
-    )
+    if agent is None:
+        return False
+    if agent.owner_id == actor_id:
+        return True
+    if agent.is_deleted != 0:
+        return False
+    if agent.is_system_default:
+        return True
+    ctx = await resolve_principal_context(db, tenant_id=agent.tenant_id, user_id=actor_id, space_id=space_id)
+    return await has_resource_grant(db, ctx, ResourceType.AGENT, agent.id)
 
 
 async def can_read_artifact_run(db: AsyncSession, run: AgentRun | None, actor_id: int) -> bool:
@@ -83,7 +91,7 @@ async def can_read_artifact_run(db: AsyncSession, run: AgentRun | None, actor_id
         decision = await provider(db, run, actor_id)
         if decision is not None:
             return bool(decision)
-    return run.owner_id == actor_id and await _can_read_run_agent(db, run.agent_id, actor_id)
+    return run.owner_id == actor_id and await _can_read_run_agent(db, run.agent_id, actor_id, space_id=run.space_id)
 
 
 async def _visible_run_ids(db: AsyncSession, runs_by_id: Mapping[str, AgentRun], actor_id: int | None = None) -> set[str]:

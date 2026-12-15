@@ -38,6 +38,7 @@ from app.services.sessions.delegation import (
     set_max_parallel_subagents,
 )
 from app.services.sessions.service import register_session_plugins
+from app.services.sessions.workspace_tasks import register_workspace_task_plugins
 from app.services.skills.package import MAX_PACKAGE_BYTES
 from app.services.skills.registry import MAX_IMPORT_FILES
 from app.services.skills.tool_source import register_skill_tool_sources
@@ -54,6 +55,7 @@ register_artifact_plugins()
 register_sandbox_plugins()
 register_session_plugins()
 register_delegation_plugins()
+register_workspace_task_plugins()
 register_skill_tool_sources()
 register_mcp_tool_source()
 register_ag_ui_delivery_hook()
@@ -64,7 +66,11 @@ register_project_plugins()
 register_agent_governance_plugins()
 register_provider_governance_plugins()
 register_provider_lifecycle()
-register_shutdown_hook("shutdown_telemetry", shutdown_telemetry)
+async def _shutdown_telemetry_runtime() -> None:
+    shutdown_telemetry()
+
+
+register_shutdown_hook("shutdown_telemetry", _shutdown_telemetry_runtime)
 
 
 async def _configure_telemetry_runtime() -> None:
@@ -158,7 +164,7 @@ def create_app() -> FastAPI:
         @app.get("/docs", summary="查看接口文档", include_in_schema=False)
         async def custom_swagger_ui_html():
             return get_swagger_ui_html(
-                openapi_url=app.openapi_url,
+                openapi_url=app.openapi_url or "/openapi.json",
                 title=f"{app.title} Swagger UI",
                 swagger_js_url="/static/swagger-ui-bundle.js",
                 swagger_css_url="/static/swagger-ui.css",

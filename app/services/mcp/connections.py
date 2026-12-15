@@ -174,7 +174,7 @@ def prepare_connection_payload(
     stateful = bool(data["stateful"]) if data.get("stateful") is not None else bool(previous.config.get("stateful", False) if previous else False)
     same_transport = previous is not None and previous.config.get("transport") == McpTransport.STREAMABLE_HTTP
     old_config = dict(previous.config) if same_transport else {}
-    if old_config and "auth_type" not in old_config:
+    if previous is not None and old_config and "auth_type" not in old_config:
         old_key, _ = decrypt_credentials(previous.encrypted_credentials)
         old_config["auth_type"] = McpAuthType.BEARER if old_key else McpAuthType.NONE
 
@@ -1471,7 +1471,7 @@ async def get_connection_user_binding_status(
     settings: McpSettings | None = None,
 ) -> dict[str, Any]:
     actor_ctx = actor if isinstance(actor, RequestActorContext) else None
-    actor_id = actor_ctx.user_id if actor_ctx is not None else actor.id
+    actor_id = actor.user_id if isinstance(actor, RequestActorContext) else actor.id
     item = await _load_accessible_connection(db, connection_id, actor_id, actor=actor_ctx)
     mode = McpUserBindingMode(connection_user_binding_mode(item))
     if mode == McpUserBindingMode.NONE:
@@ -1537,7 +1537,7 @@ async def start_connection_user_binding(
     settings: McpSettings | None = None,
 ) -> dict[str, Any]:
     actor_ctx = actor if isinstance(actor, RequestActorContext) else None
-    actor_id = actor_ctx.user_id if actor_ctx is not None else actor.id
+    actor_id = actor.user_id if isinstance(actor, RequestActorContext) else actor.id
     item = await _load_accessible_connection(db, connection_id, actor_id, actor=actor_ctx)
     if not item.enabled:
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接已停用")
@@ -1588,7 +1588,7 @@ async def save_connection_user_secret(
     body: McpUserSecretUpdateIn,
 ) -> dict[str, Any]:
     actor_ctx = actor if isinstance(actor, RequestActorContext) else None
-    actor_id = actor_ctx.user_id if actor_ctx is not None else actor.id
+    actor_id = actor.user_id if isinstance(actor, RequestActorContext) else actor.id
     item = await _load_accessible_connection(db, connection_id, actor_id, actor=actor_ctx)
     mode = McpUserBindingMode(connection_user_binding_mode(item))
     if mode != McpUserBindingMode.USER_SECRET:
@@ -1698,7 +1698,7 @@ async def unbind_connection_user(
     settings: McpSettings | None = None,
 ) -> dict[str, Any]:
     actor_ctx = actor if isinstance(actor, RequestActorContext) else None
-    actor_id = actor_ctx.user_id if actor_ctx is not None else actor.id
+    actor_id = actor.user_id if isinstance(actor, RequestActorContext) else actor.id
     item = await _load_accessible_connection(db, connection_id, actor_id, actor=actor_ctx)
     mode = McpUserBindingMode(connection_user_binding_mode(item))
     if mode == McpUserBindingMode.NONE:

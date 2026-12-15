@@ -29,12 +29,14 @@ from app.services.sessions.delegation import (
     make_delegation_tool,
     provide_session_subagent_context,
     set_max_parallel_subagents,
+    subagent_dispatch_blocked_predicate,
 )
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.registry import ToolContext
 from tests.support.ag_ui import validate_frames
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_all_text, invoke_tool
-from tests.support.v2 import TestUserSpec, seed_model, v2_test_env
+from tests.sessions._helpers import session_test_env
+from tests.support.v2 import TestUserSpec
 
 _USERS = (
     TestUserSpec(id=1, username="bg-admin", role=UserRole.ADMIN),
@@ -42,31 +44,9 @@ _USERS = (
 )
 
 
-def _seed_model(db) -> None:
-    seed_model(
-        db,
-        model_id=1,
-        provider_id=1,
-        provider_name="openai-local",
-        external_id="qwen3:8b",
-        display_name="Primary Chat",
-        creator_id=1,
-    )
-
-
-def _env(tmp_path: Path):
-    return v2_test_env(
-        tmp_path,
-        db_name="async-background-subagents.db",
-        users=_USERS,
-        seed=_seed_model,
-        seed_default_agent=True,
-    )
-
-
 @pytest.mark.anyio
 async def test_background_delegation_detached_and_main_can_continue(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS) as env:
         client = env.client
         owner_headers = env.auth("bg-owner")
 
@@ -158,7 +138,7 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
         assert main2_resp.status_code == 201
         main2_id = main2_resp.json()["id"]
 
-        # 5. 完成 main2 后，若存在活动中的 shared 工作区子代理，主对话仍被正确拦截（409 BUSY）
+        # 5. 完成 main2 后，若存在活动中的 shared 工作区子代理，主对话不再返回 409 BUSY，而是自动 FIFO 排队（queued）
         async with env.sessions.begin() as db:
             main2 = await claim_run(db, main2_id)
             assert main2.lease_token is not None
@@ -175,17 +155,22 @@ async def test_background_delegation_detached_and_main_can_continue(tmp_path: Pa
                 request_key=f"shared-active-{uuid4().hex[:8]}",
             )
 
-        blocked_resp = await client.post(
+        queued_resp = await client.post(
             f"/api/v2/sessions/{session_id}/runs",
             headers={**owner_headers, "Idempotency-Key": str(uuid4())},
             json={"input_text": "试图在 shared 子代理活动时发起主对话"},
         )
-        assert blocked_resp.status_code == 409
+        assert queued_resp.status_code == 201
+        assert queued_resp.json()["state"] == RunState.QUEUED.value
+        async with env.sessions() as db:
+            queued_run = await db.get(AgentRun, queued_resp.json()["id"])
+            assert queued_run is not None
+            assert queued_run.active_thread_id is None
 
 
 @pytest.mark.anyio
 async def test_background_subagent_context_sync_and_cross_turn_control(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS) as env:
         client = env.client
         owner_headers = env.auth("bg-owner")
 
@@ -349,7 +334,7 @@ async def test_session_level_subagent_claim_slot_guard(tmp_path: Path) -> None:
     prev_limit = get_max_parallel_subagents()
     set_max_parallel_subagents(1)
     try:
-        async with _env(tmp_path) as env:
+        async with session_test_env(tmp_path, _USERS) as env:
             client = env.client
             owner_headers = env.auth("bg-owner")
 
@@ -432,7 +417,7 @@ def test_default_specialist_delegation_uses_isolated_workspace() -> None:
 
 @pytest.mark.anyio
 async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS) as env:
         client = env.client
         owner_headers = env.auth("bg-owner")
 
@@ -592,7 +577,7 @@ async def test_detach_waiting_delegation_on_new_main_message_and_heal_checkpoint
 
 @pytest.mark.anyio
 async def test_human_interrupt_and_shared_child_not_detached_on_new_message(tmp_path: Path) -> None:
-    async with _env(tmp_path) as env:
+    async with session_test_env(tmp_path, _USERS) as env:
         client = env.client
         owner_headers = env.auth("bg-owner")
 
@@ -623,9 +608,102 @@ async def test_human_interrupt_and_shared_child_not_detached_on_new_message(tmp_
                 },
             )
 
-        blocked = await client.post(
+        queued = await client.post(
             f"/api/v2/sessions/{session_id}/runs",
             headers={**owner_headers, "Idempotency-Key": str(uuid4())},
             json={"input_text": "试图跳过人工提问"},
         )
-        assert blocked.status_code == 409
+        assert queued.status_code == 201
+        assert queued.json()["state"] == RunState.QUEUED.value
+        async with env.sessions() as db:
+            m1_after = await db.get(AgentRun, main1_id)
+            assert m1_after is not None
+            assert m1_after.state == RunState.INTERRUPTED
+            queued_run = await db.get(AgentRun, queued.json()["id"])
+            assert queued_run is not None
+            assert queued_run.active_thread_id is None
+
+
+@pytest.mark.anyio
+async def test_active_shared_child_blocks_queued_main_run_until_terminal(tmp_path: Path) -> None:
+    async with session_test_env(tmp_path, _USERS) as env:
+        client = env.client
+        owner_headers = env.auth("bg-owner")
+
+        created = await client.post("/api/v2/sessions", headers=owner_headers, json={"title": "共享子代理阻塞主运行"})
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+
+        main1_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "先启动共享工作区子代理"},
+        )
+        assert main1_resp.status_code == 201
+        main1_id = main1_resp.json()["id"]
+
+        async with env.sessions.begin() as db:
+            m1 = await claim_run(db, main1_id)
+            assert m1.lease_token is not None
+            shared_child = await create_run(
+                db,
+                owner_id=2,
+                session_id=session_id,
+                parent_run_id=main1_id,
+                model_id=1,
+                input_text="共享工作区子任务",
+                request_key=f"shared-child-{uuid4().hex[:8]}",
+                workspace_mode=AgentWorkspaceMode.SHARED.value,
+                execution_mode=RunExecutionMode.BACKGROUND.value,
+            )
+            claimed_child = await claim_run(db, shared_child.id)
+            assert claimed_child.lease_token is not None
+            child_id = claimed_child.id
+            child_lease = claimed_child.lease_token
+            await complete_run(db, main1_id, m1.lease_token, final_text="主运行已收尾，共享子代理仍在运行。")
+
+        main2_resp = await client.post(
+            f"/api/v2/sessions/{session_id}/runs",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"input_text": "新主消息应当等待共享子代理结束"},
+        )
+        assert main2_resp.status_code == 201
+        main2_id = main2_resp.json()["id"]
+        assert main2_resp.json()["state"] == RunState.QUEUED.value
+
+        async with env.sessions.begin() as db:
+            blocked_ids = set(
+                (
+                    await db.scalars(
+                        select(AgentRun.id).where(
+                            AgentRun.id == main2_id,
+                            subagent_dispatch_blocked_predicate(),
+                        )
+                    )
+                ).all()
+            )
+            assert main2_id in blocked_ids
+
+            main2 = await db.get(AgentRun, main2_id)
+            assert main2 is not None
+            with pytest.raises(RunConflictError, match="共享工作区子代理"):
+                await guard_subagent_claim_slot(db, main2)
+
+            await complete_run(db, child_id, child_lease, final_text="共享工作区子代理已完成。")
+
+        async with env.sessions.begin() as db:
+            blocked_after = set(
+                (
+                    await db.scalars(
+                        select(AgentRun.id).where(
+                            AgentRun.id == main2_id,
+                            subagent_dispatch_blocked_predicate(),
+                        )
+                    )
+                ).all()
+            )
+            assert main2_id not in blocked_after
+
+            main2_after = await db.get(AgentRun, main2_id)
+            assert main2_after is not None
+            await guard_subagent_claim_slot(db, main2_after)

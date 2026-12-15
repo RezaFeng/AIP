@@ -62,7 +62,7 @@ def _collect_scoped_targets(
                 scoped[local_table.name] = entry
     stmt = execute_state.statement
     if stmt is not None:
-        for elem in visitors.iterate(stmt):
+        for elem in visitors.iterate(stmt):  # ty: ignore[invalid-argument-type]
             if isinstance(elem, Table):
                 entry = table_map.get(elem.name)
                 if entry is not None and entry[1] in ("strict", "dual"):

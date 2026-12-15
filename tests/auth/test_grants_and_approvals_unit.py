@@ -324,7 +324,7 @@ def test_evaluate_mcp_grant_access_union_algebra() -> None:
         policy_payload={
             "selection_mode": "all",
             "allow_credentials": False,
-            "forced_approval_mode": "always",
+            "access_tier": "read_only",
         },
         granted_by_user_id=1,
     )
@@ -339,7 +339,7 @@ def test_evaluate_mcp_grant_access_union_algebra() -> None:
             "selection_mode": "selected",
             "allowed_tool_names": ["query_orders", "create_order"],
             "allow_credentials": True,
-            "forced_approval_mode": "inherit",
+            "access_tier": "inherit",
         },
         granted_by_user_id=1,
     )
@@ -355,10 +355,10 @@ def test_evaluate_mcp_grant_access_union_algebra() -> None:
     assert res == {
         "allowed": True,
         "allow_credentials": True,
-        "forced_approval_mode": "inherit",
+        "grant_access_tier": "inherit",
     }
 
-    # 未在部门白名单的工具，仅命中租户只读授权 -> 无凭据借用且 forced_approval_mode=always
+    # 未在部门白名单的工具，仅命中租户只读授权 -> 无凭据借用且 grant_access_tier=read_only
     res2 = evaluate_mcp_grant_access(
         [tenant_readonly, dept_high_priv],
         tool_name="delete_order",
@@ -369,32 +369,32 @@ def test_evaluate_mcp_grant_access_union_algebra() -> None:
     assert res2 == {
         "allowed": True,
         "allow_credentials": False,
-        "forced_approval_mode": "always",
+        "grant_access_tier": "read_only",
     }
 
-    # 无凭据授权的 never 模式不得污染需要借用凭据时的 writes 审批约束
-    no_cred_never = ResourceGrant(
+    # 无凭据授权的 auto_approve 模式不得污染需要借用凭据时的 controlled_write 权限上限
+    no_cred_auto = ResourceGrant(
         tenant_id=1,
         resource_type=ResourceType.MCP_CONNECTION.value,
         resource_id=10,
         grantee_type=GranteeType.TENANT.value,
         grantee_id="1",
         access_level=GrantAccessLevel.USE.value,
-        policy_payload={"selection_mode": "all", "allow_credentials": False, "forced_approval_mode": "never"},
+        policy_payload={"selection_mode": "all", "allow_credentials": False, "access_tier": "auto_approve"},
         granted_by_user_id=1,
     )
-    cred_writes = ResourceGrant(
+    cred_controlled = ResourceGrant(
         tenant_id=1,
         resource_type=ResourceType.MCP_CONNECTION.value,
         resource_id=10,
         grantee_type=GranteeType.USER.value,
         grantee_id="5",
         access_level=GrantAccessLevel.USE.value,
-        policy_payload={"selection_mode": "all", "allow_credentials": True, "forced_approval_mode": "writes"},
+        policy_payload={"selection_mode": "all", "allow_credentials": True, "access_tier": "controlled_write"},
         granted_by_user_id=1,
     )
     res3 = evaluate_mcp_grant_access(
-        [no_cred_never, cred_writes],
+        [no_cred_auto, cred_controlled],
         tool_name="query_orders",
         connection_share_credentials=False,
         has_user_secret=False,
@@ -403,7 +403,7 @@ def test_evaluate_mcp_grant_access_union_algebra() -> None:
     assert res3 == {
         "allowed": True,
         "allow_credentials": True,
-        "forced_approval_mode": "writes",
+        "grant_access_tier": "controlled_write",
     }
 
     # 无匹配授权 -> denied
@@ -417,7 +417,7 @@ def test_evaluate_mcp_grant_access_union_algebra() -> None:
     assert res4 == {
         "allowed": False,
         "allow_credentials": False,
-        "forced_approval_mode": "always",
+        "grant_access_tier": "read_only",
     }
 
 

@@ -14,7 +14,7 @@ from pydantic_ai.tools import ToolDenied
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.run import RunCallFailure, RunCallKind, call_failure_message
-from app.core.enums.tool import ToolEffect, ToolFeedbackFailure
+from app.core.enums.tool import ToolApprovalMode, ToolEffect, ToolFeedbackFailure, ToolKind
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.agents.service import can_execute_run_agent
@@ -25,6 +25,7 @@ from app.services.tools.execution import (
     RemoteToolError,
     ScriptInputToolError,
     ToolArgumentsError,
+    ToolCapacityError,
     ToolExecutionRuntime,
     ToolLeaseKind,
     effective_tool_timeout,
@@ -39,6 +40,8 @@ from app.services.tools.registry import (
     ToolContext,
     ToolSpec,
     bind_tool_context,
+    build_read_only_refusal_json,
+    resolve_run_access_tier,
 )
 
 _RETRYABLE_TOOL_FAILURES = frozenset(
@@ -157,14 +160,26 @@ async def run_governed_tool_call(
                 if run is None:
                     raise PermissionError("运行不存在")
                 resolved_owner = run.owner_id
-        async with tool_execution_slot(
-            resolved_owner,
-            run_id,
-            ToolLeaseKind.CALL,
-            tool_timeout_seconds,
-            settings=settings.run,
-        ):
-            return await run_inner()
+        try:
+            async with tool_execution_slot(
+                resolved_owner,
+                run_id,
+                ToolLeaseKind.CALL,
+                tool_timeout_seconds,
+                settings=settings.run,
+            ):
+                return await run_inner()
+        except ToolCapacityError as exc:
+            raise ModelRetry(
+                json.dumps(
+                    {
+                        "error": RunCallFailure.RATE_LIMITED.value,
+                        "message": "工具并发资源繁忙（排队等待超时），本次调用未发送；请减少单轮并行工具调用数量改为串行执行，或稍后重试。",
+                        "retryable": True,
+                    },
+                    ensure_ascii=False,
+                )
+            ) from exc
 
 
 async def _execute_governed_call(
@@ -232,37 +247,64 @@ async def _execute_governed_call(
     exec_started = time.perf_counter()
     owner_id = 0
 
+    blocked_by_readonly = False
     async with sessions.begin() as db:
         run = await db.get(AgentRun, run_id)
         if run is None or not await can_execute_run_agent(db, run):
             raise PermissionError("运行授权已失效")
         owner_id = run.owner_id
-        active_run_verified = (
-            await ToolContext(sessions, run.id, run.owner_id, lease_token, settings=settings).check_active(
-                db,
-                enabled=lambda _current: True,
-                run=run,
-                skip_agent_access=True,
+        if spec is not None and spec.effect == ToolEffect.WRITE:
+            if spec.write_blocked:
+                blocked_by_readonly = True
+            elif (
+                spec.respects_access_tier
+                and not spec.staged
+                and spec.tool_kind != ToolKind.MCP
+                and run.space_id is not None
+                and await resolve_run_access_tier(db, run) == ToolApprovalMode.READ_ONLY.value
+            ):
+                blocked_by_readonly = True
+        if not blocked_by_readonly:
+            active_run_verified = (
+                await ToolContext(sessions, run.id, run.owner_id, lease_token, settings=settings).check_active(
+                    db,
+                    enabled=lambda _current: True,
+                    run=run,
+                    skip_agent_access=True,
+                )
+                is not None
             )
-            is not None
-        )
-        if spec is not None and spec.authorize_call is not None:
-            auth = await spec.authorize_call(
-                db,
-                run,
-                tool_call_id,
-                call_id,
-                lease_token,
-                session_allowed_names,
-                approved_call_ids,
+            if spec is not None and spec.authorize_call is not None:
+                auth = await spec.authorize_call(
+                    db,
+                    run,
+                    tool_call_id,
+                    call_id,
+                    lease_token,
+                    session_allowed_names,
+                    approved_call_ids,
+                )
+                call_kind = auth.call_kind
+                auth_effect = auth.effect
+                if auth.display_name is not None:
+                    display_name = auth.display_name
+                if auth.call_timeout is not None:
+                    call_timeout = auth.call_timeout
+                verified_snapshot = auth.verified_snapshot
+
+    if blocked_by_readonly:
+        blocked_duration_ms = round((time.perf_counter() - exec_started) * 1000)
+        if spec is not None:
+            record_tool_execution_metric(
+                tool_name=tool_name,
+                tool_kind=spec.tool_kind,
+                call_kind=call_kind,
+                effect=spec.effect,
+                succeeded=False,
+                duration_ms=blocked_duration_ms,
+                owner_id=owner_id,
             )
-            call_kind = auth.call_kind
-            auth_effect = auth.effect
-            if auth.display_name is not None:
-                display_name = auth.display_name
-            if auth.call_timeout is not None:
-                call_timeout = auth.call_timeout
-            verified_snapshot = auth.verified_snapshot
+        return build_read_only_refusal_json(display_name)
 
     try:
         if args_error is not None:

@@ -74,7 +74,8 @@ uv run ruff format --check app docker/preflight.py docker/healthcheck.py migrati
 | 会话生命周期、多 Worker 子代理委派与后台异步执行 | `tests/sessions/` |
 | Skill 不可变包与原生 `pydantic_ai_harness.Skills` 加载 | `tests/skills/` |
 | 单人项目工作区、指令注入、共享参考文件与级联治理 | `tests/projects/` |
-| 多人多 Agent 协作空间、派生黑板单响应者路由、两阶段无锁消息流、RBAC/`AMBIENT` 门控与空间自动任务 | `tests/spaces/` |
+| 协作空间消息预筛（快速）与跨 HTTP、数据库、后台调度的路由场景（`slow`） | `tests/spaces/test_ambient_prefilter.py`、`tests/spaces/test_spaces_router.py` |
+| 空间权限、共享文件、群助手与群自动任务 | `tests/spaces/` |
 | 工具装配、纯 DB `RunInterrupt` 审批、并发租约与输出溢出限制 | `tests/tools/` |
 | Worker 队列认领、心跳监控与优雅排空 | `tests/worker/` |
 | Agent 自动化触发规范与无头治理 | `tests/test_automations_spec.py`、`tests/test_automations_api.py` |

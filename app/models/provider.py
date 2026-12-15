@@ -122,6 +122,11 @@ class ModelCatalog(CustomBaseModel):
     availability_failure: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="最近确认的模型访问故障，空值表示未被阻断")
     availability_checked_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="最近模型访问状态核验时间")
     context_window: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="上下文窗口 Token 数")
+    standard_model: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+        comment="手动映射的标准模型标识（如 openai:gpt-5），用于自动继承标准上下文窗口等元信息",
+    )
     max_output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="模型物理最大输出 Token 数")
     embedding_dimensions: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="向量模型输出维度")
     dialect_config: Mapped[dict] = mapped_column(

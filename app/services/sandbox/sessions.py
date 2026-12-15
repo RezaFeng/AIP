@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -242,7 +242,7 @@ class SandboxSessionManager:
         return run_id in self._run_handles
 
     @asynccontextmanager
-    async def _acquire_scope_lock(self, scope_key: str, *, redis_enabled: bool) -> AsyncIterator[None]:
+    async def _acquire_scope_lock(self, scope_key: str, *, redis_enabled: bool) -> AsyncGenerator[None, None]:
         lock, refs = self._scope_locks.get(scope_key, (None, 0))
         if lock is None:
             lock = asyncio.Lock()
@@ -287,7 +287,7 @@ class SandboxSessionManager:
                 finally:
                     if acquired_redis and redis_client is not None:
                         with suppress(Exception):
-                            await redis_client.eval(_REDIS_UNLOCK_LUA, 1, redis_key, redis_token)
+                            await redis_client.eval(_REDIS_UNLOCK_LUA, 1, redis_key, redis_token)  # ty: ignore[invalid-await]
         finally:
             cur = self._scope_locks.get(scope_key)
             if cur is not None:
@@ -296,6 +296,10 @@ class SandboxSessionManager:
                     self._scope_locks.pop(scope_key, None)
                 else:
                     self._scope_locks[scope_key] = (cur_lock, cur_refs - 1)
+
+    def run_skill_revision(self, run_id: str) -> int:
+        """返回当前 Run 的技能激活修订号。"""
+        return self._run_skill_revision.get(run_id, 0)
 
     def notify_run_skill_activated(self, run_id: str) -> None:
         """通知沙箱管理器当前 Run 激活了新的 Skill，下次沙箱操作将按哈希差量水合 /skills。"""
@@ -926,7 +930,8 @@ async def destroy_scope_sandbox(
 async def _referenced_sandbox_snapshot_keys(db: AsyncSession, keys: list[str]) -> set[str]:
     if not keys:
         return set()
-    return set((await db.scalars(select(SandboxLease.snapshot_storage_key).where(SandboxLease.snapshot_storage_key.in_(keys)))).all())
+    rows = (await db.scalars(select(SandboxLease.snapshot_storage_key).where(SandboxLease.snapshot_storage_key.in_(keys)))).all()
+    return {k for k in rows if k is not None}
 
 
 def register_sandbox_plugins() -> None:
@@ -985,8 +990,9 @@ async def prune_local_tool_directories(
     cutoff = time.time() - active.resource_grace_seconds
     with system_cross_tenant_scope("sandbox_local_dir_gc"):
         async with sessions() as db:
-            active_sandbox_ids = set(
-                (
+            active_sandbox_ids = {
+                sid
+                for sid in (
                     await db.scalars(
                         select(SandboxLease.sandbox_id).where(
                             SandboxLease.state.in_((SandboxLeaseState.ACTIVE, SandboxLeaseState.HIBERNATING)),
@@ -994,7 +1000,8 @@ async def prune_local_tool_directories(
                         )
                     )
                 ).all()
-            )
+                if sid is not None
+            }
     removed_dirs = await asyncio.to_thread(
         _prune_directories,
         active_sandbox_ids=active_sandbox_ids,

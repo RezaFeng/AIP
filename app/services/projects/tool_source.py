@@ -178,14 +178,16 @@ def _make_pin_file_tool(context: ToolContext) -> Tool[Any]:
             except CustomException as exc:
                 raise ModelRetry(str(exc.detail)) from None
 
-        matched = next(item for item in files if item.artifact_id == readable.id)
+        matched = next((item for item in files if item.artifact_id == readable.id), None)
         return _dump(
             {
                 "project_id": current_run.project_id,
+                "file_id": matched.id if matched is not None else None,
                 "artifact_id": readable.id,
-                "filename": matched.filename,
-                "sandbox_path": matched.sandbox_path,
-                "note": matched.note,
+                "filename": matched.filename if matched is not None else readable.filename,
+                "version_no": matched.version_no if matched is not None else None,
+                "sandbox_path": matched.sandbox_path if matched is not None else f"/input/{readable.filename}",
+                "note": matched.note if matched is not None else note,
             }
         )
 

@@ -49,7 +49,7 @@ from app.services.automations.dispatcher import (
     prune_automation_dispatches,
     register_automation_plugins,
 )
-from app.services.mcp.tool_source import create_worker_mcp_tool_source, register_mcp_tool_source
+from app.services.mcp.tool_source import register_mcp_tool_source
 from app.services.projects.hooks import register_project_plugins
 from app.services.providers.catalog import register_provider_governance_plugins
 from app.services.providers.gateway import shutdown_provider_gateway
@@ -76,6 +76,7 @@ from app.services.sessions.delegation import (
     set_max_parallel_subagents,
 )
 from app.services.sessions.service import register_session_plugins
+from app.services.sessions.workspace_tasks import register_workspace_task_plugins
 from app.services.skills.tool_source import register_skill_tool_sources
 from app.services.spaces.hooks import register_space_plugins
 from app.services.tools.approval import register_tool_approval_interrupt_handler
@@ -95,6 +96,7 @@ def _register_worker_plugins(app_settings: AppSettings | None = None) -> None:
     register_sandbox_plugins()
     register_session_plugins()
     register_delegation_plugins()
+    register_workspace_task_plugins()
     register_skill_tool_sources()
     register_mcp_tool_source()
     register_ag_ui_delivery_hook()
@@ -112,7 +114,6 @@ _register_worker_plugins()
 def _build_maintenance_tasks(
     *,
     settings: AppSettings,
-    mcp_source,
     sandbox_manager: SandboxSessionManager,
 ) -> list[MaintenanceTask]:
     redis_enabled = settings.run.redis_enabled
@@ -217,14 +218,6 @@ def _build_maintenance_tasks(
             handler=_maintain_cluster_gc,
         ),
         MaintenanceTask(
-            name="mcp_session_sweep",
-            scope="local",
-            interval_seconds=15.0,
-            timeout_seconds=10.0,
-            handler=mcp_source.sweep,
-            run_in_once=True,
-        ),
-        MaintenanceTask(
             name="local_tool_directories",
             scope="local",
             interval_seconds=float(settings.code_sandbox.resource_reconcile_seconds),
@@ -247,7 +240,6 @@ async def _serve(
     loop = asyncio.get_running_loop()
     terminating_signal: int | None = None
 
-    mcp_source = create_worker_mcp_tool_source(settings=app_settings.mcp)
     sandbox_manager = SandboxSessionManager(
         backend=get_shared_sandbox_backend(app_settings),
         settings=app_settings,
@@ -256,7 +248,6 @@ async def _serve(
     health_file = Path(config.WORKER_HEALTH_FILE) if config.WORKER_HEALTH_FILE and not once else None
     resolve_tools = make_worker_tool_resolver(
         AsyncSessionLocal,
-        source_overrides={"mcp": mcp_source},
         sandbox_manager=sandbox_manager,
         settings=app_settings,
     )
@@ -266,7 +257,6 @@ async def _serve(
         shutdown_telemetry()
 
     shutdown_hooks = (
-        mcp_source.aclose,
         sandbox_manager.aclose,
         shutdown_shared_sandbox_backend,
         shutdown_provider_gateway,
@@ -274,7 +264,6 @@ async def _serve(
     )
     maintenance_tasks = _build_maintenance_tasks(
         settings=app_settings,
-        mcp_source=mcp_source,
         sandbox_manager=sandbox_manager,
     )
 

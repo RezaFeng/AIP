@@ -31,7 +31,13 @@ class McpConnection(CustomBaseModel):
     encrypted_credentials: Mapped[str | None] = mapped_column(Text, nullable=True, comment="加密存储的连接凭据密文")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用该连接")
     share_credentials: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="是否允许共享使用者复用连接凭据")
-    approval_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=ToolApprovalMode.WRITES, comment="连接默认工具审批策略")
+    approval_mode: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=ToolApprovalMode.CONTROLLED_WRITE,
+        server_default=ToolApprovalMode.CONTROLLED_WRITE.value,
+        comment="连接允许的最高工具权限档位：read_only / controlled_write / auto_approve",
+    )
 
 
 class McpConnectionTool(CustomBaseModel):
@@ -105,7 +111,13 @@ class AgentMcpConnection(CustomBaseModel):
     connection_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="绑定的 MCP 连接 ID")
     selection_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=McpSelectionMode.ALL, comment="Agent 绑定工具选择模式")
     allowed_tool_names: Mapped[list] = mapped_column(JSON, nullable=False, default=list, comment="白名单模式下绑定的工具名列表")
-    approval_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=ToolApprovalMode.INHERIT, comment="Agent 级别审批覆盖策略")
+    approval_mode: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=ToolApprovalMode.INHERIT,
+        server_default=ToolApprovalMode.INHERIT.value,
+        comment="Agent 级别工具权限档位：inherit / read_only / controlled_write / auto_approve",
+    )
 
 
 class RunMcpTool(CustomBaseModel):

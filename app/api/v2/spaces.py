@@ -28,6 +28,8 @@ from app.schemas.space import (
     SpaceAgentOut,
     SpaceAgentThreadResetOut,
     SpaceAgentUpdateIn,
+    SpaceAssistantConfigOut,
+    SpaceAssistantUpdateIn,
     SpaceCreateIn,
     SpaceFileOut,
     SpaceMemberAddIn,
@@ -39,7 +41,6 @@ from app.schemas.space import (
     SpaceMessagesPageOut,
     SpaceOut,
     SpacePageOut,
-    SpaceQueuedRunUpdateIn,
     SpaceReadIn,
     SpaceReadOut,
     SpaceRunSummaryOut,
@@ -72,6 +73,7 @@ from app.services.spaces.service import (
     create_space,
     delete_space,
     get_space,
+    get_space_assistant_config,
     list_space_agents,
     list_space_members,
     list_space_sessions,
@@ -82,6 +84,7 @@ from app.services.spaces.service import (
     reset_space_agent_thread,
     update_space,
     update_space_agent,
+    update_space_assistant_config,
     update_space_member_role,
 )
 from app.services.spaces.timeline import (
@@ -89,7 +92,6 @@ from app.services.spaces.timeline import (
     list_space_runs,
     post_space_message,
     stream_space_events,
-    update_queued_space_run,
     withdraw_space_message,
 )
 
@@ -212,6 +214,39 @@ async def remove_space_member_route(
 ) -> Response:
     await remove_space_member(db, space_id, user_id, actor.id, redis_enabled=get_config().REDIS_ENABLED)
     return Response(status_code=204)
+
+
+@router.get("/{space_id}/assistant", response_model=SpaceAssistantConfigOut, summary="查看协作空间内置群助手配置")
+async def get_space_assistant_route(
+    space_id: str,
+    response: Response,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SpaceAssistantConfigOut:
+    out = await get_space_assistant_config(db, space_id, actor.id)
+    set_etag(response, out.version)
+    return out
+
+
+@router.post("/{space_id}/assistant/update", response_model=SpaceAssistantConfigOut, summary="更新协作空间内置群助手配置（仅群主或管理员）")
+async def update_space_assistant_route(
+    space_id: str,
+    body: SpaceAssistantUpdateIn,
+    response: Response,
+    expected_version: int = Depends(require_if_match_allow_zero),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> SpaceAssistantConfigOut:
+    out = await update_space_assistant_config(
+        db,
+        space_id,
+        actor.id,
+        body,
+        expected_version=expected_version,
+        redis_enabled=get_config().REDIS_ENABLED,
+    )
+    set_etag(response, out.version)
+    return out
 
 
 @router.get("/{space_id}/agents", response_model=list[SpaceAgentOut], summary="查看空间内置群助手及入驻智能体健康态")
@@ -369,29 +404,6 @@ async def list_space_runs_route(
     db: AsyncSession = Depends(get_db_session),
 ) -> list[SpaceRunSummaryOut]:
     return await list_space_runs(db, space_id, actor.id, active_only=active_only, agent_id=agent_id, limit=limit)
-
-
-@router.post("/{space_id}/runs/{run_id}/update-queued", response_model=SpaceRunSummaryOut, summary="修改排队中的空间任务指令正文")
-async def update_queued_space_run_route(
-    space_id: str,
-    run_id: str,
-    body: SpaceQueuedRunUpdateIn,
-    response: Response,
-    expected_version: int = Depends(require_if_match_allow_zero),
-    actor: Admin = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> SpaceRunSummaryOut:
-    out = await update_queued_space_run(
-        db,
-        space_id,
-        run_id,
-        actor.id,
-        body,
-        expected_version=expected_version,
-        redis_enabled=get_config().REDIS_ENABLED,
-    )
-    set_etag(response, out.version)
-    return out
 
 
 @router.get("/{space_id}/files", response_model=list[SpaceFileOut], summary="查看协作空间群文件总览（按文件名收敛最新版）")

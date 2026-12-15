@@ -43,12 +43,14 @@ from app.services.tools.registry import (
     register_builtin_tool_source,
     register_catalog_entry,
     reserved_tool_names,
+    resolve_run_access_tier,
     supports_tools,
 )
 
 STATIC_DYNAMIC_TOOL_THRESHOLD = 20
-TOOL_OUTPUT_SPILL_OVER_CHARS = 16_000
-TOOL_OUTPUT_SPILL_PREVIEW_CHARS = 2_000
+TOOL_OUTPUT_SPILL_OVER_TOKENS = 10_000
+TOOL_OUTPUT_SPILL_PREVIEW_CHARS = 3_000
+TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS = 32_000
 DEFAULT_TOOL_MAX_RETRIES = 100
 
 
@@ -65,19 +67,28 @@ def _build_tool_output_limits(capabilities: Sequence[AbstractCapability[Any]]) -
     )
     if has_writable_workspace:
         return ToolOutputLimits(
+            over_tokens=True,
             bands=[
                 Band(
-                    over=TOOL_OUTPUT_SPILL_OVER_CHARS,
+                    over=TOOL_OUTPUT_SPILL_OVER_TOKENS,
                     action=Spill(
                         preview_chars=TOOL_OUTPUT_SPILL_PREVIEW_CHARS,
-                        then=Truncate(max_chars=TOOL_OUTPUT_SPILL_OVER_CHARS),
+                        then=Truncate(max_chars=TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS),
                     ),
                 )
             ],
+            per_tool={"read_file": ()},
             store=WorkspaceOverflowStore(),
         )
     return _TruncateOnlyToolOutputLimits(
-        bands=[Band(over=TOOL_OUTPUT_SPILL_OVER_CHARS, action=Truncate(max_chars=TOOL_OUTPUT_SPILL_OVER_CHARS))],
+        over_tokens=True,
+        bands=[
+            Band(
+                over=TOOL_OUTPUT_SPILL_OVER_TOKENS,
+                action=Truncate(max_chars=TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS),
+            )
+        ],
+        per_tool={"read_file": ()},
     )
 
 
@@ -268,6 +279,33 @@ class RunPlanStore:
             return False
 
 
+PLANNING_TOOL_DESCRIPTIONS: dict[str, str] = {
+    "write_plan": (
+        "创建或整体替换当前运行的结构化任务清单。适用于 3 步及以上的多阶段工作、多源调研或多项待办"
+        "（单一简单动作或纯问答无需调用）。每次调用均须传入完整有序的步骤列表（含未变更、已完成或已跳过的步骤），"
+        "确保同一时刻仅 1 个步骤为 in_progress；在开始多步任务前首先调用，每步用简洁动宾短语写明具体可验证的动作。"
+    ),
+    "read_plan": (
+        "读取当前任务清单的全部步骤（含步骤 id、内容、状态）及完成度摘要。"
+        "在进行单步增删改前调用以确认最新步骤 id 与剩余工作。"
+    ),
+    "add_task": (
+        "在不重写整张清单的前提下追加 1 个 pending 状态的新步骤（如执行途中新发现的排障或跟进项）。"
+    ),
+    "update_task_status": (
+        "按步骤 id 实时更新单个步骤的状态。开始执行某步前设为 in_progress；"
+        "仅在该步彻底完成且无未解报错时立即设为 completed（严禁攒批延迟更新，未完成或受阻时保持 in_progress）。"
+    ),
+    "update_task_statuses": (
+        "在一次调用中原子更新多个步骤的状态，最适合在刚完成上一步（设为 completed）的同时将下一步切换为 in_progress；"
+        "请按实际先后顺序排列变更项。"
+    ),
+    "remove_task": (
+        "按步骤 id 永久移除不再相关或误建的步骤；已完成的步骤应使用 update_task_status 标为 completed 而非删除。"
+    ),
+}
+
+
 class _NativePlanningToolSource:
     catalog_entries: tuple[ToolCatalogEntry, ...] = (
         ToolCatalogEntry(
@@ -289,7 +327,7 @@ class _NativePlanningToolSource:
             initial_snapshot=run.task_list if isinstance(run.task_list, dict) else None,
             redis_enabled=context.settings.run.redis_enabled,
         )
-        return (Planning(store=store),)
+        return (Planning(store=store, guidance="", descriptions=PLANNING_TOOL_DESCRIPTIONS),)
 
     async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not supports_tools(context.model):
@@ -526,11 +564,13 @@ class WorkerToolResolver:
 
     async def __call__(self, db: AsyncSession, run: AgentRun) -> ResolvedToolset:
         model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
+        access_tier = await resolve_run_access_tier(db, run)
         source_context = ToolSourceContext(
             sessions=self._sessions,
             model=model,
             sandbox_manager=self._sandbox_manager,
             settings=self._settings,
+            access_tier=access_tier,
         )
         registry = ToolRegistry()
         active_sources = self._active_sources()

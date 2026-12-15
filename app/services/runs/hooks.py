@@ -19,6 +19,10 @@ class RunStateListener(Protocol):
     async def __call__(self, db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None: ...
 
 
+class QueuedRunUpdatedListener(Protocol):
+    async def __call__(self, db: AsyncSession, run: AgentRun) -> None: ...
+
+
 class RunDispatchFilter(Protocol):
     def __call__(self) -> ColumnElement[bool]: ...
 
@@ -121,6 +125,7 @@ def new_trace_id() -> str:
 
 _RUN_CLAIM_GUARDS: dict[str, RunClaimGuard] = {}
 _RUN_STATE_LISTENERS: dict[str, RunStateListener] = {}
+_QUEUED_RUN_UPDATED_LISTENERS: dict[str, QueuedRunUpdatedListener] = {}
 _RUN_DISPATCH_FILTERS: dict[str, RunDispatchFilter] = {}
 _INTERRUPT_PERSISTED_LISTENERS: dict[str, InterruptPersistedListener] = {}
 _INTERRUPT_RESOLVED_LISTENERS: dict[str, InterruptResolvedListener] = {}
@@ -188,6 +193,18 @@ def unregister_run_state_listener(name: str) -> None:
 
 def iter_run_state_listeners() -> tuple[RunStateListener, ...]:
     return tuple(_RUN_STATE_LISTENERS.values())
+
+
+def register_queued_run_updated_listener(name: str, listener: QueuedRunUpdatedListener) -> None:
+    _QUEUED_RUN_UPDATED_LISTENERS[name] = listener
+
+
+def unregister_queued_run_updated_listener(name: str) -> None:
+    _QUEUED_RUN_UPDATED_LISTENERS.pop(name, None)
+
+
+def iter_queued_run_updated_listeners() -> tuple[QueuedRunUpdatedListener, ...]:
+    return tuple(_QUEUED_RUN_UPDATED_LISTENERS.values())
 
 
 def register_run_dispatch_filter(name: str, dispatch_filter: RunDispatchFilter) -> None:
