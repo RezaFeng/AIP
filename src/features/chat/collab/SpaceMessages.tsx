@@ -831,6 +831,16 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
               {run.can_current_user_approve ? '待你审批' : '待审批'}
             </Badge>
           )}
+          {pendingChild && (
+            <Badge
+              variant="outline"
+              data-space-child-approval={pendingChild.run_id}
+              className="gap-1.5 border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
+            >
+              <span className="size-1.5 rounded-full bg-[var(--nw-warning)]" />
+              {pendingChild.agent_name} 待审批
+            </Badge>
+          )}
           <button
             type="button"
             onClick={() => actions.onOpenTask(run.run_id, taskTitle, runTone)}
@@ -883,56 +893,6 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
           <div className="min-w-0 rounded-xl border border-border bg-[var(--nw-surface-muted)]/75 px-4 py-3">
             <Markdown content={answerText} streaming={isRunning && !isQueued} />
           </div>
-        )}
-
-        {needsApproval && (
-          <button
-            type="button"
-            onClick={() => actions.onOpenTask(run.run_id, taskTitle, 'warning')}
-            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--nw-warning-bg)]/80"
-          >
-            <span className="flex min-w-0 items-center gap-2 text-foreground">
-              <ShieldAlert
-                aria-hidden="true"
-                className="size-4 shrink-0 text-[var(--nw-warning)]"
-              />
-              <span className="truncate">
-                {interruptKind === 'user_question'
-                  ? '该任务需要你补充信息后继续执行'
-                  : '该任务触发了需要人工审批的操作，需要人工确认后继续执行'}
-              </span>
-            </span>
-            <span className="inline-flex shrink-0 items-center gap-0.5 font-semibold text-[var(--nw-warning-strong)]">
-              {interruptKind === 'user_question' ? '前往回复' : '打开审批'}
-              <ChevronRight aria-hidden="true" className="size-3.5" />
-            </span>
-          </button>
-        )}
-
-        {pendingChild && (
-          <button
-            type="button"
-            data-space-child-approval={pendingChild.run_id}
-            aria-label={`去审批 ${pendingChild.agent_name}`}
-            onClick={() =>
-              actions.onOpenTask(pendingChild.run_id, pendingChild.agent_name, 'warning')
-            }
-            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--nw-warning-bg)]/80"
-          >
-            <span className="flex min-w-0 items-center gap-2 text-foreground">
-              <ShieldAlert
-                aria-hidden="true"
-                className="size-4 shrink-0 text-[var(--nw-warning)]"
-              />
-              <span className="truncate">
-                协作成员「{pendingChild.agent_name}」需要人工确认后继续执行
-              </span>
-            </span>
-            <span className="inline-flex shrink-0 items-center gap-0.5 font-semibold text-[var(--nw-warning-strong)]">
-              去审批
-              <ChevronRight aria-hidden="true" className="size-3.5" />
-            </span>
-          </button>
         )}
 
         {isFailed && (
@@ -1116,25 +1076,6 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({
               )}
             </ContextMenuContent>
           </ContextMenu>
-        )}
-
-        {needsApproval && run && (
-          <button
-            type="button"
-            onClick={() => actions.onOpenTask(run.run_id, taskTitle, 'warning')}
-            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--nw-warning-bg)]/80"
-          >
-            <span className="flex min-w-0 items-center gap-2 text-foreground">
-              <ShieldAlert className="size-4 shrink-0 text-[var(--nw-warning)]" />
-              <span className="truncate">
-                该任务触发了需要人工审批的操作，需要人工确认后继续执行
-              </span>
-            </span>
-            <span className="inline-flex shrink-0 items-center gap-0.5 font-semibold text-[var(--nw-warning-strong)]">
-              打开审批
-              <ChevronRight className="size-3.5" />
-            </span>
-          </button>
         )}
       </div>
     </MessagePrimitive.Root>

@@ -82,7 +82,14 @@ export function ApprovalCard({
   readOnlyMessage?: string;
 }) {
   if (approval.kind === 'user_question' && approval.question) {
-    return <QuestionCard approval={approval} onDecide={onDecide} />;
+    return (
+      <QuestionCard
+        approval={approval}
+        onDecide={onDecide}
+        headerBadge={headerBadge}
+        readOnlyMessage={readOnlyMessage}
+      />
+    );
   }
   return (
     <ToolApprovalCard
@@ -333,9 +340,13 @@ function ToolApprovalCard({
 function QuestionCard({
   approval,
   onDecide,
+  headerBadge,
+  readOnlyMessage,
 }: {
   approval: Approval;
   onDecide?: (decision: ApprovalDecision) => Promise<void>;
+  headerBadge?: ReactNode;
+  readOnlyMessage?: string;
 }) {
   const titleId = useId();
   const { decide: contextDecide } = useChatActions();
@@ -372,9 +383,10 @@ function QuestionCard({
         >
           <HelpCircle className="size-4" />
         </span>
-        <p id={titleId} className="text-sm font-medium text-foreground">
+        <p id={titleId} className="min-w-0 flex-1 text-sm font-medium text-foreground">
           {question.question}
         </p>
+        {headerBadge && <div className="shrink-0">{headerBadge}</div>}
       </div>
 
       {question.options.length > 0 &&
@@ -439,36 +451,42 @@ function QuestionCard({
         />
       )}
 
-      <div className="flex min-h-8 flex-wrap items-center justify-end gap-2">
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="rounded-full text-muted-foreground hover:text-foreground"
-          disabled={Boolean(pending)}
-          loading={pending === 'stop'}
-          onClick={() => void submit('stop', { kind: 'user_question', decision: 'stop' })}
-        >
-          停止本轮
-        </Button>
-        <Button
-          type="button"
-          variant="default"
-          size="sm"
-          className="rounded-full px-4"
-          disabled={Boolean(pending) || !canAnswer}
-          loading={pending === 'confirm'}
-          onClick={() =>
-            void submit('confirm', {
-              kind: 'user_question',
-              decision: 'answer',
-              answer: { selected, custom_text: customText.trim() || null },
-            })
-          }
-        >
-          提交回答
-        </Button>
-      </div>
+      {readOnlyMessage ? (
+        <div className="rounded-xl bg-muted/60 px-3 py-2 text-xs text-muted-foreground">
+          {readOnlyMessage}
+        </div>
+      ) : (
+        <div className="flex min-h-8 flex-wrap items-center justify-end gap-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="rounded-full text-muted-foreground hover:text-foreground"
+            disabled={Boolean(pending)}
+            loading={pending === 'stop'}
+            onClick={() => void submit('stop', { kind: 'user_question', decision: 'stop' })}
+          >
+            停止本轮
+          </Button>
+          <Button
+            type="button"
+            variant="default"
+            size="sm"
+            className="rounded-full px-4"
+            disabled={Boolean(pending) || !canAnswer}
+            loading={pending === 'confirm'}
+            onClick={() =>
+              void submit('confirm', {
+                kind: 'user_question',
+                decision: 'answer',
+                answer: { selected, custom_text: customText.trim() || null },
+              })
+            }
+          >
+            提交回答
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

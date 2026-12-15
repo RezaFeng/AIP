@@ -1,3 +1,4 @@
+import { spring, useShouldReduceMotion, useTempoTransition } from '@animate-ui/react/utils/motion';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
@@ -15,6 +16,7 @@ import {
   Timer,
   Upload,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import { toast } from 'sonner';
 import {
@@ -120,6 +122,8 @@ export function SpaceTaskTab({
 }: Props) {
   const queryClient = useQueryClient();
   const cache = useSpaceCache();
+  const reduce = useShouldReduceMotion();
+  const popTransition = useTempoTransition(spring.pop);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -613,27 +617,39 @@ export function SpaceTaskTab({
               </span>
             </div>
           ))}
-
-          {approval && isHumanInterrupt(state, interruptKind) && (
-            <ApprovalCard
-              approval={approval}
-              onDecide={handleDecide}
-              headerBadge={
-                <Badge
-                  variant="outline"
-                  className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
-                >
-                  {approverLabel}
-                </Badge>
-              }
-              identityNote={runSummary?.execution_identity}
-              readOnlyMessage={canApprove ? undefined : approverLabel}
-            />
-          )}
         </div>
       </div>
 
       <div className="shrink-0 border-t border-border bg-background p-3">
+        <AnimatePresence initial={false}>
+          {approval && isHumanInterrupt(state, interruptKind) && (
+            <motion.div
+              key={approval.id}
+              data-task-approval-dock={runId}
+              initial={reduce ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.985 }}
+              animate={reduce ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
+              exit={reduce ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.985 }}
+              transition={popTransition}
+              className="relative z-10 mb-2.5 origin-bottom"
+            >
+              <ApprovalCard
+                approval={approval}
+                onDecide={handleDecide}
+                headerBadge={
+                  <Badge
+                    variant="outline"
+                    className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
+                  >
+                    {approverLabel}
+                  </Badge>
+                }
+                identityNote={runSummary?.execution_identity}
+                readOnlyMessage={canApprove ? undefined : approverLabel}
+              />
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         <div className="flex flex-col gap-2 rounded-2xl border border-border bg-card px-3 py-2.5 shadow-[var(--nw-composer-shadow)] focus-within:border-[var(--nw-primary-border)] focus-within:shadow-[var(--nw-composer-focus-shadow)]">
           <textarea
             value={input}

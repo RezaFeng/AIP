@@ -101,6 +101,7 @@ import {
   type SpaceMessageActions,
   type SpaceOptimisticMeta,
 } from './SpaceMessages';
+import { SpacePendingApprovalDock } from './SpacePendingApprovalDock';
 import { aggregateSpaceAgentTasks, cleanTopicTitle, SpaceTasksPanel } from './SpaceTasksPanel';
 import { SpaceTaskTab } from './SpaceTaskTab';
 import {
@@ -168,6 +169,9 @@ interface SpaceComposerContextValue {
   hasNewerWindow: boolean;
   onJumpToLatest: () => void;
   disabled?: boolean;
+  spaceId: string;
+  spaceRuns: SpaceRunSummary[];
+  onOpenTask: (runId: string, title: string, tone: SubagentTone) => void;
   spaceTitle: string;
   humanCount: number;
   agentCount: number;
@@ -206,6 +210,9 @@ const SpaceComposerContext = createContext<SpaceComposerContextValue>({
   hasNewerWindow: false,
   onJumpToLatest: () => undefined,
   disabled: false,
+  spaceId: '',
+  spaceRuns: [],
+  onOpenTask: () => undefined,
   spaceTitle: '',
   humanCount: 0,
   agentCount: 0,
@@ -311,6 +318,9 @@ function SpaceScrollToBottom() {
 
 function SpaceComposerTop() {
   const {
+    spaceId,
+    spaceRuns,
+    onOpenTask,
     continuedSession,
     onClearContinuedSession,
     referencedFiles,
@@ -319,67 +329,74 @@ function SpaceComposerTop() {
     onClearReplyTarget,
   } = useContext(SpaceComposerContext);
 
-  if (!continuedSession && !replyTarget && referencedFiles.length === 0) return null;
+  const hasChips = Boolean(continuedSession || replyTarget || referencedFiles.length > 0);
 
   return (
-    <div className="mb-2 flex flex-wrap items-center gap-1.5">
-      {continuedSession && (
-        <Badge
-          variant="outline"
-          className="gap-1.5 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
-        >
-          <MessageSquarePlus className="size-3 shrink-0" />
-          <span className="max-w-64 truncate">
-            续接话题 · {continuedSession.agentName}：{continuedSession.title}
-          </span>
-          <button
-            type="button"
-            aria-label="取消续接话题"
-            onClick={onClearContinuedSession}
-            className="cursor-pointer opacity-75 hover:opacity-100"
-          >
-            <X className="size-3" />
-          </button>
-        </Badge>
+    <>
+      {spaceId && (
+        <SpacePendingApprovalDock spaceId={spaceId} runs={spaceRuns} onOpenTask={onOpenTask} />
       )}
-      {replyTarget && (
-        <Badge
-          variant="outline"
-          className="gap-1.5 border-border bg-muted font-normal text-foreground"
-        >
-          <Reply className="size-3 text-muted-foreground" />
-          <span className="max-w-56 truncate">
-            回复 {replyTarget.sender_name}：{replyTarget.content.slice(0, 28)}
-          </span>
-          <button
-            type="button"
-            aria-label="取消回复"
-            onClick={onClearReplyTarget}
-            className="cursor-pointer opacity-75 hover:opacity-100"
-          >
-            <X className="size-3" />
-          </button>
-        </Badge>
+      {hasChips && (
+        <div className="mb-2 flex flex-wrap items-center gap-1.5">
+          {continuedSession && (
+            <Badge
+              variant="outline"
+              className="gap-1.5 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+            >
+              <MessageSquarePlus className="size-3 shrink-0" />
+              <span className="max-w-64 truncate">
+                续接话题 · {continuedSession.agentName}：{continuedSession.title}
+              </span>
+              <button
+                type="button"
+                aria-label="取消续接话题"
+                onClick={onClearContinuedSession}
+                className="cursor-pointer opacity-75 hover:opacity-100"
+              >
+                <X className="size-3" />
+              </button>
+            </Badge>
+          )}
+          {replyTarget && (
+            <Badge
+              variant="outline"
+              className="gap-1.5 border-border bg-muted font-normal text-foreground"
+            >
+              <Reply className="size-3 text-muted-foreground" />
+              <span className="max-w-56 truncate">
+                回复 {replyTarget.sender_name}：{replyTarget.content.slice(0, 28)}
+              </span>
+              <button
+                type="button"
+                aria-label="取消回复"
+                onClick={onClearReplyTarget}
+                className="cursor-pointer opacity-75 hover:opacity-100"
+              >
+                <X className="size-3" />
+              </button>
+            </Badge>
+          )}
+          {referencedFiles.map((file) => (
+            <Badge
+              key={file.id}
+              variant="outline"
+              className="gap-1.5 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+            >
+              <FileText className="size-3" />
+              <span className="max-w-44 truncate">{file.filename}</span>
+              <button
+                type="button"
+                aria-label={`取消引用 ${file.filename}`}
+                onClick={() => onRemoveReferencedFile(file.id)}
+                className="cursor-pointer opacity-75 hover:opacity-100"
+              >
+                <X className="size-3" />
+              </button>
+            </Badge>
+          ))}
+        </div>
       )}
-      {referencedFiles.map((file) => (
-        <Badge
-          key={file.id}
-          variant="outline"
-          className="gap-1.5 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
-        >
-          <FileText className="size-3" />
-          <span className="max-w-44 truncate">{file.filename}</span>
-          <button
-            type="button"
-            aria-label={`取消引用 ${file.filename}`}
-            onClick={() => onRemoveReferencedFile(file.id)}
-            className="cursor-pointer opacity-75 hover:opacity-100"
-          >
-            <X className="size-3" />
-          </button>
-        </Badge>
-      ))}
-    </div>
+    </>
   );
 }
 
@@ -1573,6 +1590,9 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       hasNewerWindow: messageWindow.hasNewer,
       onJumpToLatest: messageWindow.jumpToLatest,
       disabled: Boolean(space?.archived),
+      spaceId,
+      spaceRuns,
+      onOpenTask: tabs.openTaskTab,
       spaceTitle: space?.title ?? '',
       humanCount: spaceMembers.length,
       agentCount: spaceAgents.length,
@@ -1604,7 +1624,9 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       spaceAgents.length,
       spaceAssistantMeta,
       spaceFiles,
+      spaceId,
       spaceMembers.length,
+      spaceRuns,
       tabs,
       thinkingCaps,
     ],
