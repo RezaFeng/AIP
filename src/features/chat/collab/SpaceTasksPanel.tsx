@@ -540,6 +540,7 @@ function AgentTaskGroupCard({
 }) {
   const cache = useSpaceCache();
   const [resetting, setResetting] = useState(false);
+  const [expandedTopics, setExpandedTopics] = useState<Record<string, boolean>>({});
   const [pagination, setPagination] = useState<{ filter: TaskFilter; limit: number }>({
     filter,
     limit: RUNS_BATCH_SIZE,
@@ -836,38 +837,79 @@ function AgentTaskGroupCard({
                   !spaceArchived &&
                   (group.isSpaceAssistant || group.agent?.enabled !== false),
                 );
+                const isTopicOpen = Boolean(expandedTopics[bucket.key]);
+                const topicDotTone: SubagentTone | undefined = bucket.runs.some((r) =>
+                  hasPendingApproval(r),
+                )
+                  ? 'warning'
+                  : bucket.runs.some((r) => !terminalStates.has(r.state))
+                    ? 'running'
+                    : bucket.runs.some((r) => r.state === 'failed' || r.state === 'timed_out')
+                      ? 'error'
+                      : undefined;
                 return (
-                  <div
+                  <Collapsible
                     key={bucket.key}
+                    open={isTopicOpen}
+                    onOpenChange={(next) =>
+                      setExpandedTopics((prev) => ({ ...prev, [bucket.key]: next }))
+                    }
                     data-space-session={bucket.sessionId ?? 'unlinked'}
                     className={cn(
-                      'flex flex-col gap-1.5',
-                      bucketIndex > 0 && 'border-t border-[var(--nw-border-subtle)] pt-2.5',
+                      'flex flex-col',
+                      bucketIndex > 0 && 'border-t border-[var(--nw-border-subtle)] pt-2',
                     )}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <MessageSquare
-                          aria-hidden="true"
-                          className={cn(
-                            'size-3 shrink-0',
-                            isActiveTopic ? 'text-primary' : 'text-[var(--nw-text-tertiary)]',
-                          )}
-                        />
-                        <span
-                          className={cn(
-                            'truncate text-xs font-medium',
-                            isActiveTopic ? 'text-foreground' : 'text-muted-foreground',
-                          )}
-                        >
-                          {bucket.title}
-                        </span>
-                        {bucket.archived && (
-                          <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] leading-none text-[var(--nw-text-tertiary)]">
-                            已归档
+                      <CollapsibleTrigger
+                        render={
+                          <button
+                            type="button"
+                            data-space-topic-trigger={bucket.sessionId ?? 'unlinked'}
+                            className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 rounded-md py-1 text-left transition-colors outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                          />
+                        }
+                      >
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <ChevronRight
+                            aria-hidden="true"
+                            className={cn(
+                              'size-3 shrink-0 text-[var(--nw-text-tertiary)] transition-transform duration-200',
+                              isTopicOpen && 'rotate-90',
+                            )}
+                          />
+                          <MessageSquare
+                            aria-hidden="true"
+                            className={cn(
+                              'size-3 shrink-0',
+                              isActiveTopic ? 'text-primary' : 'text-[var(--nw-text-tertiary)]',
+                            )}
+                          />
+                          <span
+                            className={cn(
+                              'truncate text-xs font-medium',
+                              isActiveTopic ? 'text-foreground' : 'text-muted-foreground',
+                            )}
+                            title={bucket.title}
+                          >
+                            {bucket.title}
                           </span>
-                        )}
-                      </div>
+                          {bucket.archived && (
+                            <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] leading-none text-[var(--nw-text-tertiary)]">
+                              已归档
+                            </span>
+                          )}
+                        </div>
+                        <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-[var(--nw-text-tertiary)] tabular-nums">
+                          {topicDotTone && (
+                            <span
+                              aria-hidden="true"
+                              className={cn('size-1.5 rounded-full', TONE_DOT_CLASS[topicDotTone])}
+                            />
+                          )}
+                          <span>{bucket.runs.length} 轮</span>
+                        </span>
+                      </CollapsibleTrigger>
 
                       {canContinue && bucket.session && (
                         <button
@@ -881,37 +923,39 @@ function AgentTaskGroupCard({
                       )}
                     </div>
 
-                    {bucket.runs.length === 0 ? (
-                      <div className="rounded-lg border border-[var(--nw-border-subtle)] bg-[var(--nw-surface-muted)] px-2.5 py-2 text-[11px] text-muted-foreground">
-                        暂无执行轮次
-                      </div>
-                    ) : (
-                      <div className="flex flex-col gap-1.5">
-                        {bucket.runs.map((run, runIndex) => {
-                          const canEditQueued = Boolean(
-                            run.state === 'queued' &&
-                            !spaceArchived &&
-                            (currentUserId === undefined ||
-                              isAdmin ||
-                              run.triggered_by_user_id === currentUserId ||
-                              group.agent?.delegated_by_user_id === currentUserId),
-                          );
-                          return (
-                            <SpaceRunRow
-                              key={run.run_id}
-                              run={run}
-                              roundNumber={bucket.runs.length - runIndex}
-                              messagesBySeq={messagesBySeq}
-                              canEditQueued={canEditQueued}
-                              onOpenTask={onOpenTask}
-                              onLocateMessage={onLocateMessage}
-                              onEditQueuedRun={onEditQueuedRun}
-                            />
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
+                    <CollapsibleContent className="pt-1.5">
+                      {bucket.runs.length === 0 ? (
+                        <div className="rounded-lg border border-[var(--nw-border-subtle)] bg-[var(--nw-surface-muted)] px-2.5 py-2 text-[11px] text-muted-foreground">
+                          暂无执行轮次
+                        </div>
+                      ) : (
+                        <div className="flex flex-col gap-1.5">
+                          {bucket.runs.map((run, runIndex) => {
+                            const canEditQueued = Boolean(
+                              run.state === 'queued' &&
+                              !spaceArchived &&
+                              (currentUserId === undefined ||
+                                isAdmin ||
+                                run.triggered_by_user_id === currentUserId ||
+                                group.agent?.delegated_by_user_id === currentUserId),
+                            );
+                            return (
+                              <SpaceRunRow
+                                key={run.run_id}
+                                run={run}
+                                roundNumber={bucket.runs.length - runIndex}
+                                messagesBySeq={messagesBySeq}
+                                canEditQueued={canEditQueued}
+                                onOpenTask={onOpenTask}
+                                onLocateMessage={onLocateMessage}
+                                onEditQueuedRun={onEditQueuedRun}
+                              />
+                            );
+                          })}
+                        </div>
+                      )}
+                    </CollapsibleContent>
+                  </Collapsible>
                 );
               })}
 
