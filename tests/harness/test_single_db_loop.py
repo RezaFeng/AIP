@@ -25,9 +25,9 @@ from app.services.harness.engine import execute_text_run
 from app.services.harness.loop import (
     HarnessDeps,
     _build_deferred_tool_results,
-    deserialize_messages,
     fork_checkpoint_state,
     load_latest_thread_snapshot,
+    load_snapshot_messages,
 )
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import create_run
@@ -329,7 +329,7 @@ async def test_tool_approval_mixed_control_and_action_zero_replay_resume(tmp_pat
             assert snap is not None and snap.pending_interrupt_json is not None
             assert snap.pending_interrupt_json["kind"] == InterruptKind.TOOL_APPROVAL.value
             assert snap.pending_interrupt_json["held_call_ids"] == ["call-sib-1"]
-            saved_messages = deserialize_messages(snap.messages_json)
+            saved_messages = await load_snapshot_messages(db, snap)
             assert any(part.tool_call_id == "call-ctrl-1" for part in extract_tool_returns(saved_messages))
 
         async with sessions.begin() as db:

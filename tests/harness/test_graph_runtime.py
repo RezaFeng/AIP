@@ -37,7 +37,7 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt, RunStepSnapshot
 from app.models.session import AgentSession
 from app.services.harness.engine import execute_text_run
-from app.services.harness.loop import fork_checkpoint_state
+from app.services.harness.loop import fork_checkpoint_state, load_snapshot_messages
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import claim_run, complete_run, create_run, enqueue_run_steering
 from app.services.tools.assembly import (
@@ -416,7 +416,7 @@ async def test_fork_checkpoint_state_clones_full_parent_tape(tmp_path: Path) -> 
         async with sessions() as db:
             cloned = await db.get(RunStepSnapshot, branch_ckpt)
             assert cloned is not None and cloned.thread_id == "child-thread"
-            restored = ModelMessagesTypeAdapter.validate_json(cloned.messages_json)
+            restored = await load_snapshot_messages(db, cloned)
             assert extract_all_text(restored).splitlines() == ["parent-question", "parent-reply"]
             assert cloned.state_json["active_skill_state"] == {"run_id": "r1", "allowed_tools": ["t1"]}
     finally:

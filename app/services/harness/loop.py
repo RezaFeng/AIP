@@ -2,6 +2,8 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+import hashlib
+import json
 import random
 import time
 from typing import Any
@@ -21,6 +23,7 @@ from pydantic_ai import (
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionRequest,
+    CompactionResult,
     CompactionThreshold,
     OutputContext,
     ToolSearch,
@@ -32,6 +35,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    RetryFeedbackPart,
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
@@ -60,7 +64,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.automation import AutomationApprovalPolicy
 from app.core.enums.model import ModelOutputLimitReason
-from app.core.enums.run import InterruptKind
+from app.core.enums.run import InterruptKind, RunExecutionPhase
 from app.core.enums.tool import ToolApprovalMode, ToolKind
 from app.core.settings import AppSettings
 from app.core.telemetry import run_trace_context
@@ -72,8 +76,11 @@ from app.services.harness.context import (
     RuntimeRunConfig as RuntimeRunConfig,
     deserialize_messages as deserialize_messages,
     fork_checkpoint_state as fork_checkpoint_state,
+    load_harness_state as load_harness_state,
     load_latest_thread_snapshot as load_latest_thread_snapshot,
+    load_snapshot_messages as load_snapshot_messages,
     load_step_snapshot as load_step_snapshot,
+    resolve_snapshot_messages as resolve_snapshot_messages,
     sanitize_messages_for_model,
     save_step_snapshot as save_step_snapshot,
     serialize_messages as serialize_messages,
@@ -81,8 +88,20 @@ from app.services.harness.context import (
 from app.services.harness.prompts import append_deferred_tools_reminder, build_system_prompt
 from app.services.providers.dialects import ModelRetryWindowExpired
 from app.services.providers.gateway import MODEL_RETRY_WINDOW_SECONDS, model_retry_hint
+from app.services.runs.hooks import (
+    iter_run_inbox_delivery_providers,
+    iter_run_source_extraction_listeners,
+    iter_wire_request_enrichers,
+)
 from app.services.runs.interrupts import build_native_ask_user_result
-from app.services.runs.lifecycle import ack_run_steering, peek_run_steering, record_run_usage
+from app.services.runs.lifecycle import (
+    ack_run_steering,
+    flush_post_commit_signals,
+    peek_run_steering,
+    pop_post_commit_signals,
+    record_run_usage,
+    set_run_execution_phase,
+)
 from app.services.runs.streaming.ag_ui import AGUIEventBridge
 from app.services.tools.approval import allowed_session_tools, approval_preview, is_automation_auto_approved
 from app.services.tools.assembly import make_cjk_tool_search
@@ -101,6 +120,26 @@ _CLAMP_MAX_PART_TOKENS = 50_000
 
 
 _COMPACT_CONTEXT_TOOL_NAME = "compact_context"
+_PLAN_TOOL_NAMES = frozenset({"write_plan", "update_plan", "manage_plan"})
+_EDIT_TOOL_NAMES = frozenset({"write_file", "edit_file", "replace_file", "patch_file", "str_replace", "apply_patch"})
+_MAX_SEEN_RESULT_HASHES = 512
+_MAX_RECENT_EDITS_PER_TARGET = 8
+_MAX_RECENT_TOOLS = 12
+
+
+async def _sync_execution_phase(deps: "HarnessDeps", phase: RunExecutionPhase) -> None:
+    """持有有效租约时轻量同步运行细粒度执行阶段，重复阶段短路且异常不阻断主循环。"""
+    normalized = phase.value
+    if not deps.lease_token or deps.current_execution_phase == normalized:
+        return
+    with suppress(Exception):
+        async with deps.sessions.begin() as db:
+            updated = await set_run_execution_phase(db, deps.run_config.run_id, deps.lease_token, phase)
+            signals = pop_post_commit_signals(db)
+        if updated:
+            deps.current_execution_phase = normalized
+            if signals:
+                await flush_post_commit_signals(deps.sessions, signals, redis_enabled=deps.settings.run.redis_enabled)
 
 
 class _AdaptiveTieredCompaction(TieredCompaction[Any]):
@@ -116,6 +155,302 @@ class _AdaptiveTieredCompaction(TieredCompaction[Any]):
             )
             return max(4_000, min(base_target, int(baseline * 0.55)))
         return base_target
+
+    async def compact_history(self, ctx: AgentRunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        if isinstance(ctx.deps, HarnessDeps):
+            await _sync_execution_phase(ctx.deps, RunExecutionPhase.COMPACTING)
+        return await super().compact_history(ctx, request)
+
+
+class StagnationAlertPause(Exception):
+    """语义停滞二次触发时的受控挂起信号（保存检查点并转为 STAGNATION_ALERT 中断而非粗暴终止）。"""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        super().__init__(str(payload.get("summary") or "检测到连续停滞，已安全挂起等待确认"))
+        self.payload = payload
+
+
+def _stable_digest(value: Any) -> str:
+    if isinstance(value, str):
+        raw = value
+    else:
+        try:
+            raw = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+        except Exception:
+            raw = str(value)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _normalize_error_signature(tool_name: str | None, content: Any) -> str:
+    text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, sort_keys=True, default=str)
+    compact = " ".join(text.strip().split())[:240]
+    return f"{tool_name or 'tool'}:{_stable_digest(compact)}"
+
+
+def _is_error_tool_return(part: ToolReturnPart) -> bool:
+    if part.outcome in ("failed", "retried"):
+        return True
+    if isinstance(part.metadata, Mapping) and part.metadata.get("is_error"):
+        return True
+    content = part.content
+    if isinstance(content, Mapping):
+        if content.get("ok") is False or content.get("is_error") is True:
+            return True
+        if isinstance(content.get("error"), str) and content["error"].strip():
+            return True
+    elif isinstance(content, str):
+        stripped = content.strip()
+        if stripped.startswith(("Error:", "ERROR:", "工具执行失败", "[工具执行失败")):
+            return True
+    return False
+
+
+def _is_edit_tool(tool_name: str) -> bool:
+    return tool_name in _EDIT_TOOL_NAMES or tool_name.endswith(("_write", "_edit", "_patch"))
+
+
+def _extract_edit_target(args: Mapping[str, Any]) -> str | None:
+    for key in ("path", "file_path", "target_path", "filename", "file"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _ensure_liveness_state(state: HarnessState) -> dict[str, Any]:
+    live = state.liveness_state
+    live.setdefault("seen_result_hashes", [])
+    live.setdefault("last_plan_digest", None)
+    live.setdefault("consecutive_error_sig", None)
+    live.setdefault("consecutive_error_count", 0)
+    live.setdefault("recent_edits", {})
+    live.setdefault("oscillation_hits", 0)
+    live.setdefault("no_progress_steps", 0)
+    live.setdefault("window_tokens", 0)
+    live.setdefault("last_recorded_tokens", 0)
+    live.setdefault("last_progress_step", 0)
+    live.setdefault("stagnation_strikes", 0)
+    live.setdefault("recent_tools", [])
+    return live
+
+
+def _format_inbox_event_content(item: Mapping[str, Any]) -> str:
+    source_kind = str(item.get("source_kind") or "inbox_event")
+    if isinstance(item.get("content"), str) and item["content"].strip():
+        return f"[运行期收件箱直投（{source_kind}）]\n{item['content'].strip()}"
+    if isinstance(item.get("summary"), str) and item["summary"].strip():
+        return f"[运行期收件箱直投（{source_kind}）]\n{item['summary'].strip()}"
+    payload = item.get("payload")
+    body = json.dumps(payload if payload is not None else dict(item), ensure_ascii=False, default=str)
+    return f"[运行期收件箱直投（{source_kind}）]\n{body}"
+
+
+class SemanticLivenessCapability(AbstractCapability["HarnessDeps"]):
+    """语义停滞与活性检测：维护滑动进展指纹，首犯结构化自省换路，再犯受控挂起为 STAGNATION_ALERT。"""
+
+    def __init__(
+        self,
+        *,
+        window_steps: int = 4,
+        strike2_window_steps: int = 3,
+        error_collision_threshold: int = 3,
+        strike2_error_threshold: int = 2,
+        oscillation_threshold: int = 2,
+        strike2_oscillation_threshold: int = 1,
+        min_window_tokens: int = 200,
+    ) -> None:
+        self._window_steps = max(2, window_steps)
+        self._strike2_window_steps = max(2, strike2_window_steps)
+        self._error_threshold = max(2, error_collision_threshold)
+        self._strike2_error_threshold = max(1, strike2_error_threshold)
+        self._oscillation_threshold = max(1, oscillation_threshold)
+        self._strike2_oscillation_threshold = max(1, strike2_oscillation_threshold)
+        self._min_window_tokens = max(0, min_window_tokens)
+
+    async def before_model_request(
+        self,
+        ctx: AgentRunContext["HarnessDeps"],
+        request_context: ModelRequestContext,
+    ) -> ModelRequestContext:
+        messages = request_context.messages
+        if not messages:
+            return request_context
+        last_resp_idx = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], ModelResponse)), -1)
+        if last_resp_idx < 0:
+            return request_context
+        trailing_reqs = [m for m in messages[last_resp_idx + 1 :] if isinstance(m, ModelRequest)]
+        if not trailing_reqs:
+            return request_context
+        tool_returns = [p for req in trailing_reqs for p in req.parts if isinstance(p, ToolReturnPart)]
+        retry_parts = [p for req in trailing_reqs for p in req.parts if isinstance(p, RetryFeedbackPart)]
+        if not tool_returns and not retry_parts:
+            return request_context
+
+        deps = ctx.deps
+        live = _ensure_liveness_state(deps.state)
+        prev_resp = messages[last_resp_idx]
+        assert isinstance(prev_resp, ModelResponse)
+        calls_by_id: dict[str, ToolCallPart] = {
+            tc.tool_call_id: tc
+            for tc in prev_resp.tool_calls
+            if tc.tool_call_id
+        }
+
+        seen_hashes: list[str] = list(live.get("seen_result_hashes") or ())
+        seen_set = set(seen_hashes)
+        recent_edits: dict[str, list[str]] = {
+            str(k): list(v)
+            for k, v in (live.get("recent_edits") or {}).items()
+            if isinstance(v, list)
+        }
+        recent_tools: list[str] = list(live.get("recent_tools") or ())
+
+        step_progress = False
+        oscillating_target: str | None = None
+        step_error_sigs: list[str] = []
+
+        for rp in retry_parts:
+            recent_tools.append("model_retry")
+            step_error_sigs.append(_normalize_error_signature("model_retry", rp.content))
+
+        for part in tool_returns:
+            recent_tools.append(part.tool_name)
+            call = calls_by_id.get(part.tool_call_id)
+            call_args = call.args_as_dict() if call is not None else {}
+
+            if _is_error_tool_return(part):
+                step_error_sigs.append(_normalize_error_signature(part.tool_name, part.content))
+                continue
+
+            if part.tool_name in _PLAN_TOOL_NAMES:
+                plan_digest = _stable_digest({"args": call_args, "content": part.content})
+                if plan_digest != live.get("last_plan_digest"):
+                    live["last_plan_digest"] = plan_digest
+                    step_progress = True
+
+            is_oscillating_call = False
+            if _is_edit_tool(part.tool_name):
+                target = _extract_edit_target(call_args)
+                if target is not None:
+                    edit_digest = _stable_digest(call_args)
+                    history = recent_edits.setdefault(target, [])
+                    if edit_digest in history:
+                        is_oscillating_call = True
+                        oscillating_target = target
+                    else:
+                        history.append(edit_digest)
+                        if len(history) > _MAX_RECENT_EDITS_PER_TARGET:
+                            del history[: len(history) - _MAX_RECENT_EDITS_PER_TARGET]
+                        step_progress = True
+
+            ret_digest = _stable_digest({"tool": part.tool_name, "content": part.content})
+            if not is_oscillating_call and ret_digest not in seen_set:
+                seen_set.add(ret_digest)
+                seen_hashes.append(ret_digest)
+                if len(seen_hashes) > _MAX_SEEN_RESULT_HASHES:
+                    removed = seen_hashes[: len(seen_hashes) - _MAX_SEEN_RESULT_HASHES]
+                    del seen_hashes[: len(seen_hashes) - _MAX_SEEN_RESULT_HASHES]
+                    seen_set.difference_update(removed)
+                step_progress = True
+
+        if len(recent_tools) > _MAX_RECENT_TOOLS:
+            recent_tools = recent_tools[-_MAX_RECENT_TOOLS:]
+        live["seen_result_hashes"] = seen_hashes
+        live["recent_edits"] = recent_edits
+        live["recent_tools"] = recent_tools
+
+        cur_tokens = int(getattr(ctx.usage, "total_tokens", 0) or 0)
+        prev_tokens = int(live.get("last_recorded_tokens") or 0)
+        token_delta = max(0, cur_tokens - prev_tokens)
+        live["last_recorded_tokens"] = cur_tokens
+
+        if step_error_sigs:
+            dominant_sig = step_error_sigs[0]
+            if dominant_sig == live.get("consecutive_error_sig"):
+                live["consecutive_error_count"] = int(live.get("consecutive_error_count") or 0) + 1
+            else:
+                live["consecutive_error_sig"] = dominant_sig
+                live["consecutive_error_count"] = 1
+        elif step_progress and oscillating_target is None:
+            live["consecutive_error_sig"] = None
+            live["consecutive_error_count"] = 0
+
+        if oscillating_target is not None:
+            live["oscillation_hits"] = int(live.get("oscillation_hits") or 0) + 1
+
+        if step_progress and oscillating_target is None and not step_error_sigs:
+            live["no_progress_steps"] = 0
+            live["window_tokens"] = 0
+            live["oscillation_hits"] = 0
+            live["last_progress_step"] = deps.current_model_step
+            live["stagnation_strikes"] = 0
+            return request_context
+
+        live["no_progress_steps"] = int(live.get("no_progress_steps") or 0) + 1
+        live["window_tokens"] = int(live.get("window_tokens") or 0) + token_delta
+
+        strikes = int(live.get("stagnation_strikes") or 0)
+        err_limit = self._strike2_error_threshold if strikes >= 1 else self._error_threshold
+        osc_limit = self._strike2_oscillation_threshold if strikes >= 1 else self._oscillation_threshold
+        win_limit = self._strike2_window_steps if strikes >= 1 else self._window_steps
+
+        reason: str | None = None
+        summary = ""
+        if int(live["consecutive_error_count"]) >= err_limit:
+            reason = "repeated_error_collision"
+            summary = f"同类错误连续碰撞 {live['consecutive_error_count']} 次（signature={live['consecutive_error_sig']}）"
+        elif oscillating_target is not None and int(live["oscillation_hits"]) >= osc_limit:
+            reason = "oscillating_edits"
+            summary = f"检测到对目标 {oscillating_target} 的反复振荡回改（hits={live['oscillation_hits']}）"
+        elif int(live["no_progress_steps"]) >= win_limit:
+            win_tokens = int(live["window_tokens"])
+            if win_tokens == 0 or win_tokens >= self._min_window_tokens or int(live["no_progress_steps"]) >= win_limit + 2:
+                reason = "zero_progress_window"
+                summary = f"连续 {live['no_progress_steps']} 步未产生新增有效进展（滑窗消耗 {win_tokens} tokens）"
+
+        if reason is None:
+            return request_context
+
+        strikes += 1
+        live["stagnation_strikes"] = strikes
+        diagnostics = {
+            "reason": reason,
+            "strikes": strikes,
+            "no_progress_steps": int(live["no_progress_steps"]),
+            "window_tokens": int(live["window_tokens"]),
+            "last_progress_step": int(live["last_progress_step"]),
+            "consecutive_error_sig": live.get("consecutive_error_sig"),
+            "consecutive_error_count": int(live["consecutive_error_count"]),
+            "oscillating_target": oscillating_target,
+            "recent_tools": list(recent_tools[-6:]),
+        }
+
+        if strikes == 1:
+            live["no_progress_steps"] = 0
+            live["consecutive_error_count"] = 0
+            live["oscillation_hits"] = 0
+            live["window_tokens"] = 0
+            ctx.enqueue(
+                UserPromptPart(
+                    content=(
+                        f"[系统停滞自省与换路提示] 检测到当前任务陷入停滞：{summary}。\n"
+                        "请立即停止重复当前路径，并按以下结构自省后调整策略：\n"
+                        "1. 列出已确认的客观事实与当前受阻根因；\n"
+                        "2. 提出与前几步明显不同的新排查/实现路径，或拆解更小的可验证子步骤；\n"
+                        "3. 若缺少外部权限、输入信息或人工决策，请直接向用户说明受阻点并请求确认。"
+                    )
+                )
+            )
+            return request_context
+
+        raise StagnationAlertPause(
+            {
+                "reason": reason,
+                "summary": summary,
+                "diagnostics": diagnostics,
+                "suggested_actions": ["continue", "redirect", "stop"],
+            }
+        )
 
 
 class ModelOutputLimitExceeded(Exception):
@@ -251,6 +586,10 @@ class HarnessDeps:
     current_step_deadline: float | None = None
     pending_steering_messages: list[ModelRequest] = field(default_factory=list)
     pending_steer_ids: list[str] = field(default_factory=list)
+    pending_steer_items: list[dict[str, Any]] = field(default_factory=list)
+    pending_inbox_messages: list[ModelRequest] = field(default_factory=list)
+    pending_resume_context_messages: list[ModelRequest] = field(default_factory=list)
+    current_execution_phase: str | None = None
     unavailable_tools: set[str] = field(default_factory=set)
     _approval_batch: tuple[int, frozenset[str], frozenset[str]] | None = None
     _approval_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -326,6 +665,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             if isinstance(m, ModelRequest) and isinstance(m.metadata, dict) and isinstance(m.metadata.get("msg_id"), str)
         }
         deps.pending_steer_ids = [item["id"] for item in pending_steers]
+        deps.pending_steer_items = [dict(item) for item in pending_steers]
         deps.pending_steering_messages = [
             ModelRequest(
                 parts=[
@@ -342,12 +682,65 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             for item in pending_steers
             if f"steer:{item['id']}" not in existing_ids
         ]
-        effective = [*request_context.messages, *deps.pending_steering_messages]
+
+        inbox_providers = iter_run_inbox_delivery_providers()
+        wire_enrichers = iter_wire_request_enrichers()
+        current_run: AgentRun | None = None
+        deps.pending_inbox_messages = []
+        if inbox_providers:
+            inbox_items: list[dict[str, Any]] = []
+            try:
+                async with deps.sessions.begin() as db:
+                    current_run = await db.get(AgentRun, cfg.run_id)
+                    if current_run is not None:
+                        for provider in inbox_providers:
+                            delivered = await provider(db, current_run)
+                            if delivered:
+                                inbox_items.extend(delivered)
+            except Exception as exc:
+                logger.warning("运行期收件箱直投失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
+            for idx, item in enumerate(inbox_items):
+                if not isinstance(item, Mapping):
+                    continue
+                ev_id = str(item.get("id") or f"step-{deps.current_model_step}-{idx}")
+                msg_id = f"inbox:{ev_id}"
+                if msg_id in existing_ids:
+                    continue
+                existing_ids.add(msg_id)
+                deps.pending_inbox_messages.append(
+                    ModelRequest(
+                        parts=[UserPromptPart(content=_format_inbox_event_content(item))],
+                        metadata={"is_inbox_event": True, "msg_id": msg_id, "source_kind": str(item.get("source_kind") or "")},
+                    )
+                )
+
+        effective = [
+            *request_context.messages,
+            *deps.pending_resume_context_messages,
+            *deps.pending_steering_messages,
+            *deps.pending_inbox_messages,
+        ]
         sanitized = sanitize_messages_for_model(effective)
         unloaded = tuple(
             n for n in sorted(tb.deferred_tool_names) if n not in ctx.discovered_tool_names and n not in deps.unavailable_tools and n in deps.allowed_names
         )
-        wire = append_deferred_tools_reminder(sanitized, unloaded)
+        wire: list[ModelMessage] = list(append_deferred_tools_reminder(sanitized, unloaded))
+
+        if wire_enrichers:
+            if current_run is None:
+                with suppress(Exception):
+                    async with deps.sessions() as db:
+                        current_run = await db.get(AgentRun, cfg.run_id)
+            if current_run is not None:
+                for enricher in wire_enrichers:
+                    try:
+                        enriched = await enricher(current_run, tuple(wire), context_window=cfg.context_window)
+                        if enriched is not None:
+                            wire = list(enriched)
+                    except Exception as exc:
+                        logger.warning("出站请求增强回调失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
+
+        await _sync_execution_phase(deps, RunExecutionPhase.THINKING)
         deps.current_step_retry_until = asyncio.get_running_loop().time() + MODEL_RETRY_WINDOW_SECONDS
         return replace(request_context, messages=_coalesce_request_metadata(wire))
 
@@ -464,6 +857,7 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
                 if approval_ids:
                     raise ApprovalRequired(metadata={"needs_user_approval": call.tool_call_id in approval_ids})
 
+        await _sync_execution_phase(deps, RunExecutionPhase.TOOL_EXECUTING)
         result = await run_governed_tool_call(
             sessions=deps.sessions,
             run_id=deps.run_config.run_id,
@@ -507,8 +901,15 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
         return await handler(output)
 
 
-async def _build_deferred_tool_results(interrupt: RunInterrupt, pending_json: Mapping[str, Any], deps: HarnessDeps) -> DeferredToolResults:
+async def _build_deferred_tool_results(interrupt: RunInterrupt, pending_json: Mapping[str, Any], deps: HarnessDeps) -> DeferredToolResults | None:
     kind = InterruptKind(str(pending_json.get("kind") or ""))
+    if kind == InterruptKind.STAGNATION_ALERT:
+        dc = pending_json.get("deferred_call")
+        if isinstance(dc, Mapping) and dc.get("tool_call_id"):
+            call_id = str(dc["tool_call_id"])
+            result = format_deferred_resume_result(kind, interrupt.payload or {}, interrupt.resolution or {})
+            return DeferredToolResults(calls={call_id: result})
+        return None
     if kind == InterruptKind.TOOL_APPROVAL:
         saved_actions = list((interrupt.payload or {}).get("actions") or [])
         resolution = interrupt.resolution or {}
@@ -533,7 +934,7 @@ async def _build_deferred_tool_results(interrupt: RunInterrupt, pending_json: Ma
             if isinstance(held_id, str) and held_id and held_id not in approvals:
                 approvals[held_id] = ToolDenied(_REJECTED_TOOL_MESSAGE) if any_rejected else ToolApproved()
         return DeferredToolResults(approvals=dict(approvals))
-    if kind in (InterruptKind.USER_QUESTION, InterruptKind.DELEGATION):
+    if kind in (InterruptKind.USER_QUESTION, InterruptKind.DELEGATION, InterruptKind.TIMER, InterruptKind.EXTERNAL_EVENT):
         dc = pending_json.get("deferred_call")
         if not isinstance(dc, Mapping) or not dc.get("tool_call_id"):
             raise ValueError("延迟恢复中断缺少工具调用标识")
@@ -644,6 +1045,7 @@ async def run_harness_loop(
         threshold_cap,
         CompactOnRequest(min_tokens=16_000, max_per_run=6),
         tiered_compaction,
+        SemanticLivenessCapability(),
         _make_loop_capability(),
         WrapUpAtLimits(),
         ContextAndSteeringCapability(),
@@ -677,7 +1079,19 @@ async def run_harness_loop(
     deps.active_bridge = bridge
     last_cp_id, step_index, snapshot_meta = parent_checkpoint_id, initial_step_index, cfg.snapshot_metadata()
     run_checkpoint_id: str | None = initial_run_checkpoint_id
-    recorded_usage = [0, 0, 0]  # [requests, tool_calls, total_tokens]
+    recorded_usage = [0, 0, 0, 0, 0, 0, 0]  # [requests, tool_calls, total, input, cached_input, output, reasoning]
+
+    def _usage_detail_count(usage: Any, attr_name: str, detail_keys: tuple[str, ...]) -> int:
+        primary = int(getattr(usage, attr_name, 0) or 0)
+        details = getattr(usage, "details", None)
+        detail_val = 0
+        if isinstance(details, Mapping):
+            for key in detail_keys:
+                raw = details.get(key)
+                if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+                    detail_val = raw
+                    break
+        return max(primary, detail_val)
 
     async def _flush_usage(db: AsyncSession, usage: Any) -> None:
         if usage is None:
@@ -685,10 +1099,26 @@ async def run_harness_loop(
         req_total = int(getattr(usage, "requests", 0) or 0)
         tool_total = int(getattr(usage, "tool_calls", 0) or 0)
         tok_total = int(getattr(usage, "total_tokens", 0) or 0)
+        in_total = int(getattr(usage, "input_tokens", 0) or 0)
+        cached_total = _usage_detail_count(
+            usage,
+            "cache_read_tokens",
+            ("cached_tokens", "cache_read_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens"),
+        )
+        out_total = int(getattr(usage, "output_tokens", 0) or 0)
+        reason_total = _usage_detail_count(
+            usage,
+            "output_reasoning_tokens",
+            ("reasoning_tokens", "output_reasoning_tokens"),
+        )
         d_req = max(0, req_total - recorded_usage[0])
         d_tool = max(0, tool_total - recorded_usage[1])
         d_tok = max(0, tok_total - recorded_usage[2])
-        if d_req or d_tool or d_tok:
+        d_in = max(0, in_total - recorded_usage[3])
+        d_cached = max(0, cached_total - recorded_usage[4])
+        d_out = max(0, out_total - recorded_usage[5])
+        d_reason = max(0, reason_total - recorded_usage[6])
+        if d_req or d_tool or d_tok or d_in or d_cached or d_out or d_reason:
             await record_run_usage(
                 db,
                 cfg.run_id,
@@ -696,17 +1126,52 @@ async def run_harness_loop(
                 model_calls_delta=d_req,
                 tool_calls_delta=d_tool,
                 total_tokens_delta=d_tok,
+                input_tokens_delta=d_in,
+                cached_input_tokens_delta=d_cached,
+                output_tokens_delta=d_out,
+                reasoning_tokens_delta=d_reason,
             )
             recorded_usage[0] += d_req
             recorded_usage[1] += d_tool
             recorded_usage[2] += d_tok
+            recorded_usage[3] += d_in
+            recorded_usage[4] += d_cached
+            recorded_usage[5] += d_out
+            recorded_usage[6] += d_reason
 
-    async def _commit_snapshot(node_name: str, *, usage: Any = None, ack_steer_ids: Sequence[str] = ()) -> str:
+    async def _commit_snapshot(
+        node_name: str,
+        *,
+        usage: Any = None,
+        ack_steer_ids: Sequence[str] = (),
+        acked_steer_items: Sequence[Mapping[str, Any]] = (),
+    ) -> str:
         nonlocal last_cp_id, run_checkpoint_id, step_index
         step_index += 1
         async with deps.sessions.begin() as db:
             if ack_steer_ids and cfg.lease_token:
                 await ack_run_steering(db, cfg.run_id, cfg.lease_token, ack_steer_ids)
+                if acked_steer_items and (source_listeners := iter_run_source_extraction_listeners()):
+                    current_run = await db.get(AgentRun, cfg.run_id)
+                    sources = [
+                        {
+                            "source_kind": "user_steering",
+                            "source_id": str(item.get("id") or ""),
+                            "run_id": cfg.run_id,
+                            "thread_id": cfg.thread_id,
+                            "content": str(item.get("content") or ""),
+                            "sender_user_id": item.get("sender_user_id"),
+                            "sender_name": item.get("sender_name"),
+                        }
+                        for item in acked_steer_items
+                        if isinstance(item.get("content"), str) and item["content"].strip()
+                    ]
+                    if sources:
+                        for listener in source_listeners:
+                            try:
+                                await listener(db, current_run, sources)
+                            except Exception as exc:
+                                logger.warning("引导来源提炼监听回调失败 run_id={} error_type={}", cfg.run_id, type(exc).__name__)
             await _flush_usage(db, usage)
             snap = await save_step_snapshot(
                 db,
@@ -802,6 +1267,8 @@ async def run_harness_loop(
                                 raise ModelProviderTimeout("模型上游读取超时") from exc
                             logger.warning("模型调用超时 run_id={} timeout={} elapsed_ms={}", cfg.run_id, timeout_s, elapsed)
                             raise ModelExecutionTimeout("单次模型调用超过时限") from exc
+                        except StagnationAlertPause:
+                            raise
                         except Exception as exc:
                             elapsed = round((time.perf_counter() - started) * 1000)
                             logger.warning("模型调用失败 run_id={} elapsed_ms={} err={} causes={}", cfg.run_id, elapsed, type(exc).__name__, _cause_types(exc))
@@ -810,17 +1277,31 @@ async def run_harness_loop(
                             deps.current_step_deadline = None
 
                         history = agent_run.ctx.state.message_history
-                        injected = list(deps.pending_steering_messages)
+                        injected = [
+                            *deps.pending_resume_context_messages,
+                            *deps.pending_steering_messages,
+                            *deps.pending_inbox_messages,
+                        ]
+                        deps.pending_resume_context_messages = []
                         deps.pending_steering_messages = []
+                        deps.pending_inbox_messages = []
                         if injected and history:
                             history[-1:-1] = injected
                         state.messages = list(history)
                         seen_steer_ids, deps.pending_steer_ids = list(deps.pending_steer_ids), []
+                        seen_steer_items, deps.pending_steer_items = list(deps.pending_steer_items), []
                         active_usage = agent_run.usage
-                        await _commit_snapshot("model", usage=active_usage, ack_steer_ids=seen_steer_ids)
+                        await _commit_snapshot(
+                            "model",
+                            usage=active_usage,
+                            ack_steer_ids=seen_steer_ids,
+                            acked_steer_items=seen_steer_items,
+                        )
                         bridge.reset_step_text()
 
                     elif Agent.is_call_tools_node(node):
+                        if node.model_response.tool_calls:
+                            await _sync_execution_phase(deps, RunExecutionPhase.TOOL_EXECUTING)
                         async with node.stream(agent_run.ctx) as tool_stream:
                             async for ev in tool_stream:
                                 await bridge.push(ev)
@@ -851,6 +1332,17 @@ async def run_harness_loop(
                                 paused_interrupt=_build_paused_interrupt(node.data.output),
                             )
                         return LoopOutcome(checkpoint_id=last_cp_id, messages=list(state.messages), state=state, step_index=step_index)
+    except StagnationAlertPause as pause_exc:
+        return LoopOutcome(
+            checkpoint_id=last_cp_id,
+            messages=list(state.messages),
+            state=state,
+            step_index=step_index + 1,
+            paused_interrupt={
+                "kind": InterruptKind.STAGNATION_ALERT.value,
+                "raw_payload": dict(pause_exc.payload),
+            },
+        )
     except asyncio.CancelledError:
         close_cancelled = True
         raise

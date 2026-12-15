@@ -27,7 +27,7 @@ from app.core.enums.run import (
 )
 from app.core.enums.tool import BuiltinCapability
 from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings
-from app.models.base import shanghai_now
+from app.models.base import shanghai_datetime, shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, RunInterrupt
 from app.schemas.task_list import reconcile_task_list_for_terminal_state
 from app.services.runs.hooks import (
@@ -450,18 +450,38 @@ async def record_run_usage(
     model_calls_delta: int = 0,
     tool_calls_delta: int = 0,
     total_tokens_delta: int = 0,
+    input_tokens_delta: int = 0,
+    cached_input_tokens_delta: int = 0,
+    output_tokens_delta: int = 0,
+    reasoning_tokens_delta: int = 0,
 ) -> None:
-    """在步骤快照或终态落盘同一事务内轻量累加只读统计计数（零按调用数据库锁）。"""
-    if model_calls_delta <= 0 and tool_calls_delta <= 0 and total_tokens_delta <= 0:
+    """在步骤快照或终态落盘同一事务内轻量累加只读统计计数与分项 Token（零按调用数据库锁）。"""
+    if (
+        model_calls_delta <= 0
+        and tool_calls_delta <= 0
+        and total_tokens_delta <= 0
+        and input_tokens_delta <= 0
+        and cached_input_tokens_delta <= 0
+        and output_tokens_delta <= 0
+        and reasoning_tokens_delta <= 0
+    ):
         return
     now = shanghai_now(naive=True)
-    values: dict = {}
+    values: dict[str, Any] = {}
     if model_calls_delta > 0:
         values["model_call_count"] = AgentRun.model_call_count + model_calls_delta
     if tool_calls_delta > 0:
         values["tool_call_count"] = AgentRun.tool_call_count + tool_calls_delta
     if total_tokens_delta > 0:
         values["reported_total_tokens"] = AgentRun.reported_total_tokens + total_tokens_delta
+    if input_tokens_delta > 0:
+        values["reported_input_tokens"] = AgentRun.reported_input_tokens + input_tokens_delta
+    if cached_input_tokens_delta > 0:
+        values["reported_cached_input_tokens"] = AgentRun.reported_cached_input_tokens + cached_input_tokens_delta
+    if output_tokens_delta > 0:
+        values["reported_output_tokens"] = AgentRun.reported_output_tokens + output_tokens_delta
+    if reasoning_tokens_delta > 0:
+        values["reported_reasoning_tokens"] = AgentRun.reported_reasoning_tokens + reasoning_tokens_delta
     await db.execute(
         update(AgentRun)
         .where(
@@ -1101,6 +1121,36 @@ async def pause_for_interrupt(
     )
 
 
+def _normalize_interrupt_resume_at(raw: Any) -> datetime | None:
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return shanghai_datetime(raw, naive=True)
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        try:
+            parsed = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("无效的中断计划恢复时间") from exc
+        return shanghai_datetime(parsed, naive=True)
+    raise ValueError("无效的中断计划恢复时间")
+
+
+def _normalize_interrupt_correlation_key(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("无效的外部事件关联键")
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 128:
+        raise ValueError("外部事件关联键长度不能超过 128 字符")
+    return cleaned
+
+
 async def create_interrupt_request(
     db: AsyncSession,
     run_id: str,
@@ -1111,11 +1161,17 @@ async def create_interrupt_request(
     payload: dict,
     event_details_builder: Callable[[str, dict, str | None], dict] | None = None,
     ttl_seconds: int | None = None,
+    resume_at: datetime | str | None = None,
+    correlation_key: str | None = None,
 ) -> RunInterrupt:
     if ttl_seconds is not None and ttl_seconds <= 0:
         raise ValueError("无效的中断到期时长")
     if not isinstance(payload, dict):
         raise ValueError("无效的中断载荷")
+    resolved_resume_at = _normalize_interrupt_resume_at(resume_at if resume_at is not None else payload.get("resume_at"))
+    resolved_correlation_key = _normalize_interrupt_correlation_key(
+        correlation_key if correlation_key is not None else payload.get("correlation_key")
+    )
     run = await db.get(AgentRun, run_id)
     if run is None or run.state != RunState.RUNNING or run.lease_token != lease_token:
         raise RunConflictError("执行器未持有运行租约")
@@ -1137,6 +1193,8 @@ async def create_interrupt_request(
         payload=payload,
         state=InterruptState.PENDING,
         expires_at=now + timedelta(seconds=ttl_seconds) if ttl_seconds is not None else None,
+        resume_at=resolved_resume_at,
+        correlation_key=resolved_correlation_key,
     )
     db.add(interrupt)
     await db.flush()

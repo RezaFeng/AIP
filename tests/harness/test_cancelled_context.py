@@ -19,7 +19,7 @@ from app.services.harness.context import (
     CANCELLED_CONTEXT_NOTE,
     HarnessState,
     close_interrupted_messages,
-    deserialize_messages,
+    load_snapshot_messages,
     persist_closed_interrupted_snapshot,
 )
 from app.services.harness.engine import execute_text_run
@@ -129,7 +129,7 @@ async def test_cancelled_or_failed_stream_persists_closed_snapshot_and_continues
             assert [m.role for m in await get_owned_messages(db, run.id, 1)] == [MessageRole.USER]
             snap = await db.get(RunStepSnapshot, result.checkpoint_id)
             assert snap is not None and snap.node_name == "interrupted"
-            saved_msgs = deserialize_messages(snap.messages_json)
+            saved_msgs = await load_snapshot_messages(db, snap)
             assert isinstance(saved_msgs[-1], ModelResponse)
 
         async with sessions.begin() as db:
