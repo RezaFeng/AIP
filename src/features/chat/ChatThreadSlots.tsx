@@ -76,7 +76,9 @@ function ChatWelcome() {
         <span>嗨，我是你的专属AI</span>
       </h2>
       {defaultAgent?.welcome_message && (
-        <p className="max-w-lg text-sm text-muted-foreground">{defaultAgent.welcome_message}</p>
+        <p className="max-w-2xl text-sm text-pretty text-muted-foreground">
+          {defaultAgent.welcome_message}
+        </p>
       )}
     </div>
   );

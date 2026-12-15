@@ -256,7 +256,7 @@ function SpaceWelcome() {
       <h2 className="text-xl font-semibold tracking-tight text-foreground">
         {spaceTitle || '新建协作群'}
       </h2>
-      <p className="max-w-lg text-sm text-muted-foreground">
+      <p className="max-w-2xl text-sm text-pretty text-muted-foreground">
         {totalCount} 位成员已就绪（{humanCount} 位同事 · {agentCount} 位 AI员工），@ 对应
         AI员工或直接发送消息开始协作
       </p>
@@ -1778,6 +1778,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       automationsPanel={
         <SpaceAutomationsPanel
           spaceId={spaceId}
+          space={space}
           automations={spaceAutomations}
           agents={spaceAgents}
           canManage={canManageAutomations}
@@ -1820,6 +1821,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         <SpaceAutomationDetailTab
           key={automationId}
           spaceId={spaceId}
+          space={space}
           automationId={automationId}
           automation={spaceAutomations.find((a) => a.id === automationId)}
           agents={spaceAgents}
