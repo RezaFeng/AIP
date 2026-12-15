@@ -33,13 +33,14 @@ class RunExecutionPhase(StrEnum):
 
 
 class RunTriggerSource(StrEnum):
-    """运行发起源：主会话用户输入、主控委派、用户直聊子代理、协作空间主动观察或专职智能体受控转交。"""
+    """运行发起源：主会话用户输入、主控委派、用户直聊子代理、协作空间主动观察、专职智能体受控转交或收件箱响应式唤醒。"""
 
     USER = "user"
     DELEGATION = "delegation"
     USER_DIRECT = "user_direct"
     AMBIENT = "ambient"
     HANDOFF = "handoff"
+    REACTIVE_WAKEUP = "reactive_wakeup"
 
 
 class RunExecutionMode(StrEnum):
@@ -203,6 +204,9 @@ class InterruptKind(StrEnum):
     TOOL_APPROVAL = "tool_approval"
     USER_QUESTION = "user_question"
     DELEGATION = "delegation"
+    TIMER = "timer"
+    EXTERNAL_EVENT = "external_event"
+    STAGNATION_ALERT = "stagnation_alert"
 
 
 class InterruptState(StrEnum):

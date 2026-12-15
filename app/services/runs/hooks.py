@@ -1,7 +1,7 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import uuid4
 
 from pydantic_ai.messages import ModelMessage
@@ -98,6 +98,23 @@ class WireRequestEnricher(Protocol):
     ) -> list[ModelMessage]: ...
 
 
+class RunSourceExtractionListener(Protocol):
+    """运行/空间来源提炼回调协议：供上游域解耦投递待提炼来源引用或文本。"""
+
+    async def __call__(
+        self,
+        db: AsyncSession,
+        run: AgentRun | None,
+        sources: Sequence[Mapping[str, Any]],
+    ) -> None: ...
+
+
+class RunInboxDeliveryProvider(Protocol):
+    """运行态收件箱直投消费协议：供 harness/loop 在步间消费待处理收件箱事件而不反向依赖 sessions。"""
+
+    async def __call__(self, db: AsyncSession, run: AgentRun) -> list[dict[str, Any]]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class RunAccessDecision:
     can_read: bool = False
@@ -147,6 +164,8 @@ _RUN_COMPLETION_GUARDS: dict[str, RunCompletionGuard] = {}
 _RUN_COMPLETION_HOOKS: dict[str, RunCompletionHook] = {}
 _RUN_CONTEXT_PROVIDERS: dict[str, RunContextProvider] = {}
 _WIRE_REQUEST_ENRICHERS: dict[str, WireRequestEnricher] = {}
+_RUN_SOURCE_EXTRACTION_LISTENERS: dict[str, RunSourceExtractionListener] = {}
+_RUN_INBOX_DELIVERY_PROVIDERS: dict[str, RunInboxDeliveryProvider] = {}
 _CHECKPOINT_POINTER_STORES: dict[str, CheckpointPointerStore] = {}
 _RUN_ACCESS_POLICIES: dict[str, RunAccessPolicy] = {}
 _RUN_EXECUTION_POLICIES: dict[str, RunExecutionPolicy] = {}
@@ -302,6 +321,30 @@ def unregister_wire_request_enricher(name: str) -> None:
 
 def iter_wire_request_enrichers() -> tuple[WireRequestEnricher, ...]:
     return tuple(_WIRE_REQUEST_ENRICHERS.values())
+
+
+def register_run_source_extraction_listener(name: str, listener: RunSourceExtractionListener) -> None:
+    _RUN_SOURCE_EXTRACTION_LISTENERS[name] = listener
+
+
+def unregister_run_source_extraction_listener(name: str) -> None:
+    _RUN_SOURCE_EXTRACTION_LISTENERS.pop(name, None)
+
+
+def iter_run_source_extraction_listeners() -> tuple[RunSourceExtractionListener, ...]:
+    return tuple(_RUN_SOURCE_EXTRACTION_LISTENERS.values())
+
+
+def register_run_inbox_delivery_provider(name: str, provider: RunInboxDeliveryProvider) -> None:
+    _RUN_INBOX_DELIVERY_PROVIDERS[name] = provider
+
+
+def unregister_run_inbox_delivery_provider(name: str) -> None:
+    _RUN_INBOX_DELIVERY_PROVIDERS.pop(name, None)
+
+
+def iter_run_inbox_delivery_providers() -> tuple[RunInboxDeliveryProvider, ...]:
+    return tuple(_RUN_INBOX_DELIVERY_PROVIDERS.values())
 
 
 def register_checkpoint_pointer_store(name: str, store: CheckpointPointerStore) -> None:

@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 
-from sqlalchemy import Boolean, Index, Integer, JSON, String, UniqueConstraint, false
+from datetime import datetime
+
+from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, String, UniqueConstraint, false, text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.models.base import CustomBaseModel
+from app.models.base import CustomBaseModel, ShanghaiDateTime
 
 
 class AgentSession(CustomBaseModel):
@@ -46,3 +48,66 @@ class AgentSession(CustomBaseModel):
         server_default=false(),
         comment="是否在普通 /chat 会话侧栏中默认隐藏（自动化产出会话人工追问后自动取消隐藏）",
     )
+    last_reply_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="话题最近一次回复对应的空间消息序号")
+    last_reply_preview: Mapped[str | None] = mapped_column(String(200), nullable=True, comment="话题最近一次回复摘要预览")
+    topic_digest_json: Mapped[dict | None] = mapped_column(
+        JSON(none_as_null=True),
+        nullable=True,
+        comment="话题结构化进展摘要投影（结论、未决事项与更新时间）",
+    )
+
+
+class SessionInboxEvent(CustomBaseModel):
+    """会话响应式事件收件箱表（承接子代理终态、阻塞告警、工作区任务完成与外部信号）。"""
+
+    __table_name__ = "session_inbox_event"
+    __enable_auto_id__ = False
+    __tenant_scope__ = "strict"
+    __table_args__ = (
+        Index(
+            "ix_yp_session_inbox_pending_due",
+            "state",
+            "due_at",
+            "thread_id",
+            sqlite_where=text("state IN ('pending', 'claimed') AND is_deleted = 0"),
+            postgresql_where=text("state IN ('pending', 'claimed') AND is_deleted = 0"),
+        ),
+        Index(
+            "uq_yp_session_inbox_source",
+            "tenant_id",
+            "session_id",
+            "source_kind",
+            "source_run_id",
+            unique=True,
+            sqlite_where=text("source_run_id IS NOT NULL AND is_deleted = 0"),
+            postgresql_where=text("source_run_id IS NOT NULL AND is_deleted = 0"),
+        ),
+        {
+            "comment": "会话响应式事件收件箱表",
+        },
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="收件箱事件 ID")
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
+    session_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="目标会话 ID")
+    thread_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="目标检查点线程 ID")
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="会话所属用户 ID")
+    space_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="所属协作空间 ID；个人会话为空")
+    source_kind: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        comment="事件来源类型：subagent_terminal / subagent_blocked / workspace_task_terminal / external_signal",
+    )
+    source_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="产生该事件的来源运行 ID")
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict, comment="事件结构化载荷")
+    state: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="pending",
+        server_default="pending",
+        comment="收件箱事件状态：pending / claimed / consumed / expired",
+    )
+    due_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, comment="最早可唤醒或消费时间")
+    lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="当前认领该事件的 Worker 租约令牌")
+    lease_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="事件认领租约过期时间")
+    consumed_by_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="最终消费该事件的主运行 ID")

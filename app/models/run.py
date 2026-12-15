@@ -120,6 +120,22 @@ class AgentRun(CustomBaseModel):
     queue_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, index=True, comment="排队等待截止时间")
     model_call_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="已开始的模型调用次数")
     reported_total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="本次运行上游已报告的总 Token 数")
+    reported_input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="本次运行上游已报告的输入 Token 数")
+    reported_cached_input_tokens: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="本次运行上游已报告的缓存命中输入 Token 数",
+    )
+    reported_output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="本次运行上游已报告的输出 Token 数")
+    reported_reasoning_tokens: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="本次运行上游已报告的推理思考 Token 数",
+    )
     require_mcp_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="本轮使用者要求所有 MCP 调用均审批")
     tool_call_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="已开始的工具调用次数")
     thread_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="检查点线程 ID")
@@ -262,6 +278,20 @@ class RunInterrupt(CustomBaseModel):
         UniqueConstraint("run_id", "checkpoint_id", name="uq_yp_run_interrupt_run_checkpoint"),
         Index("ix_yp_run_interrupt_state_kind_created", "state", "kind", "create_time"),
         Index("ix_yp_run_interrupt_state_expires", "state", "expires_at"),
+        Index(
+            "ix_yp_run_interrupt_pending_resume",
+            "kind",
+            "resume_at",
+            sqlite_where=text("state = 'pending' AND is_deleted = 0"),
+            postgresql_where=text("state = 'pending' AND is_deleted = 0"),
+        ),
+        Index(
+            "ix_yp_run_interrupt_pending_corr",
+            "tenant_id",
+            "correlation_key",
+            sqlite_where=text("state = 'pending' AND correlation_key IS NOT NULL AND is_deleted = 0"),
+            postgresql_where=text("state = 'pending' AND correlation_key IS NOT NULL AND is_deleted = 0"),
+        ),
         {
             "comment": "运行人工中断请求表",
         },
@@ -291,6 +321,8 @@ class RunInterrupt(CustomBaseModel):
         comment="中断状态：pending、resolved、cancelled 或 expired",
     )
     expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="中断到期时间，空值表示等待用户决定")
+    resume_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="定时唤醒中断的计划恢复时间；非定时中断为空")
+    correlation_key: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="外部事件中断的关联匹配键；非外部事件中断为空")
     resolved_by: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="作出处置决定的用户 ID")
     resolved_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="中断处置时间")
 
@@ -367,6 +399,11 @@ class RunStepSnapshot(CustomBaseModel):
         nullable=False,
         comment="Pydantic AI ModelMessagesTypeAdapter 序列化的完整消息历史 JSON",
     )
+    message_refs_json: Mapped[list[int] | None] = mapped_column(
+        JSON(none_as_null=True),
+        nullable=True,
+        comment="分块消息历史引用序号列表（空值表示旧全量 messages_json 快照）",
+    )
     state_json: Mapped[dict] = mapped_column(
         JSON,
         nullable=False,
@@ -383,3 +420,25 @@ class RunStepSnapshot(CustomBaseModel):
         nullable=True,
         comment="步骤快照扩展元信息",
     )
+
+
+class ThreadMessageChunk(CustomBaseModel):
+    """线程消息历史追加分块表（与 RunStepSnapshot.message_refs_json 配合消除 O(N^2) 写放大）。"""
+
+    __table_name__ = "thread_message_chunk"
+    __tenant_scope__ = "strict"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "thread_id", "chunk_seq", name="uq_yp_thread_message_chunk_seq"),
+        Index("ix_yp_thread_message_chunk_thread_seq", "thread_id", "chunk_seq"),
+        {
+            "comment": "线程消息历史追加分块表",
+        },
+    )
+
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", index=True, comment="所属租户 ID")
+    thread_id: Mapped[str] = mapped_column(String(128), nullable=False, comment="所属对话或运行线程 ID")
+    chunk_seq: Mapped[int] = mapped_column(Integer, nullable=False, comment="线程内单调递增消息分块序号")
+    run_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True, comment="写入该消息分块的运行 ID")
+    message_json: Mapped[str] = mapped_column(Text, nullable=False, comment="序列化后的单条或批次 Pydantic AI 消息 JSON")
+    byte_size: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="消息分块 UTF-8 字节大小")
+    content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="消息分块内容 SHA-256 摘要")

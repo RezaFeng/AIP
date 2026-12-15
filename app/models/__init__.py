@@ -19,9 +19,10 @@ from app.models.run import (
     RunInterrupt,
     RunStepSnapshot,
     RunWorkerHeartbeat,
+    ThreadMessageChunk,
 )
 from app.models.sandbox import SandboxLease
-from app.models.session import AgentSession
+from app.models.session import AgentSession, SessionInboxEvent
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.space import CollabFile, CollabMessage, CollabSpace, CollabSpaceAgent, CollabSpaceMember
 from app.models.tenant import MemberOrgAffiliation, OrgUnit, Tenant, TenantMember
@@ -75,8 +76,10 @@ __all__ = [
     "RunStepSnapshot",
     "RunWorkerHeartbeat",
     "SandboxLease",
+    "SessionInboxEvent",
     "Skill",
     "SkillVersion",
     "Tenant",
     "TenantMember",
+    "ThreadMessageChunk",
 ]
