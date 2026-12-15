@@ -240,6 +240,7 @@ class WorkerRuntime:
                                     resolve_tools=self._resolve_tools,
                                     lease_seconds=lease_seconds,
                                     settings=self._settings,
+                                    drain_event=self._drain_event,
                                 ),
                                 name=f"worker-run-{run_id[:8]}",
                             )

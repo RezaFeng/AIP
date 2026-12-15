@@ -15,9 +15,8 @@ from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import InterruptKind, RunState, RunTriggerSource, describe_run_failure
-from app.core.enums.tool import BuiltinCapability
+from app.core.enums.tool import BuiltinCapability, ToolApprovalMode
 from app.core.enums.space import (
-    SpaceAgentAccessTier,
     SpaceFileSource,
     SpaceMemberRole,
     SpaceSenderType,
@@ -92,8 +91,10 @@ from app.services.spaces.service import (
     get_runnable_space_specialist,
     load_runnable_space_specialists,
     load_space_specialist_capability_summaries,
+    resolve_space_target_access_tier,
     update_space_last_message_metadata,
 )
+from app.services.tools.registry import register_run_access_tier_provider
 from app.services.spaces.streaming import drain_space_events, queue_space_event
 from app.services.spaces.timeline import (
     build_space_run_request_key,
@@ -107,6 +108,35 @@ _CONTEXT_HISTORY_LIMIT = 32
 _CONTEXT_MESSAGE_MAX_CHARS = 3000
 _CONTEXT_TIMELINE_TOTAL_CHARS = 24000
 _space_redis_enabled = False
+
+
+async def _space_run_access_tier_provider(db: AsyncSession, run: AgentRun) -> str | None:
+    if run.space_id is None:
+        return None
+    effective_agent_id = run.agent_id
+    is_ambient = run.trigger_source == RunTriggerSource.AMBIENT.value
+    if run.parent_run_id is not None:
+        parent_row = (
+            await db.execute(
+                select(AgentRun.agent_id, AgentRun.trigger_source).where(
+                    AgentRun.id == run.parent_run_id,
+                    AgentRun.is_deleted == 0,
+                )
+            )
+        ).first()
+        if parent_row is None:
+            return ToolApprovalMode.READ_ONLY.value
+        parent_agent_id, parent_trigger_source = parent_row[0], parent_row[1]
+        if effective_agent_id is None:
+            effective_agent_id = parent_agent_id
+        if parent_trigger_source == RunTriggerSource.AMBIENT.value:
+            is_ambient = True
+    return await resolve_space_target_access_tier(
+        db,
+        run.space_id,
+        effective_agent_id,
+        is_ambient=is_ambient,
+    )
 
 
 async def _space_run_access_policy(db: AsyncSession, run: AgentRun, actor_id: int):
@@ -729,11 +759,17 @@ async def _space_delegation_target_resolver(db: AsyncSession, parent: AgentRun, 
         return None
     sa, _ag = pair
     is_ambient = parent.trigger_source == RunTriggerSource.AMBIENT.value
+    effective_tier = await resolve_space_target_access_tier(
+        db,
+        parent.space_id,
+        target_agent_id,
+        is_ambient=is_ambient,
+    )
     return SpaceDelegationTarget(
         agent_id=target_agent_id,
         credential_actor_id=int(sa.delegated_by_user_id),
         workspace_mode=("readonly" if sa.workspace_mode == "readonly" else "isolated"),
-        read_only_only=(is_ambient or sa.access_tier == SpaceAgentAccessTier.READ_ONLY.value),
+        access_tier=effective_tier,
         fallback_model_id=space_row[1],
     )
 
@@ -1111,3 +1147,4 @@ def register_space_plugins(*, redis_enabled: bool = False) -> None:
     )
     register_space_automation_tool_bridge(SpaceAutomationToolBridgeImpl())
     register_space_workspace_adapter(_SpaceWorkspaceAdapterImpl())
+    register_run_access_tier_provider(SPACE_PLUGIN_NAME, _space_run_access_tier_provider)

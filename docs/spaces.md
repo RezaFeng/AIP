@@ -38,8 +38,10 @@
 
 - 专职必须在空间内启用，关联的 Agent 和委托成员均须有效。`load_runnable_space_specialists` 和 `get_runnable_space_specialist` 提供统一判定。
 - 群助手的受限凭据失效时，`credential_healthy=False`。群助手跳过受限能力，保留公开技能、公共连接和沙箱能力。现任管理员可重新保存授权。
-- 外部 MCP 写操作受 `access_tier` 和 `approval_policy` 约束。审批人可为触发者、空间管理员或 Agent 所有者。空间交互运行禁用 `SessionApprovalScope.ALL`。
-- `AMBIENT` 触发的主运行及子代理只能读取外部 MCP。看板隐藏改单和取消工具，自动化工具仅开放 `list_automations`。
+- 空间、群助手、入驻专职与 MCP 连接统一采用三档权限全序：`read_only`（只读）< `controlled_write`（人工审批）< `auto_approve`（自动审批），子层支持 `inherit`。实际生效档位按最小权限单调收紧：`min(MCP连接器上限, Agent绑定覆盖, 空间/单员解析档位[, 空间智能感知档位])`；单员审批人策略（`approval_policy`）与 `access_tier` 对称支持 `inherit` 跟随群默认策略。空间交互运行禁用 `SessionApprovalScope.ALL`。
+- 三档权限（`access_tier`）管控外部 MCP 与群持久化写操作（自动化规则、看板改单/取消、专职转交），与沙箱工作区模式（`workspace_mode`: `isolated` / `readonly`）保持解耦：`read_only` 群仍允许智能体在隔离沙箱内运行分析脚本并生成报告/表格等交付物。
+- 群内 MCP 工具与内置写工具统一采用不隐藏策略：只读档位下写工具仍保持可见并附加只读提示，若模型尝试调用则在执行层直接拦截返回拒绝结果，不弹窗审批亦不执行写操作。
+- `AMBIENT` 触发的外部 MCP 与内置写工具统一受空间 `ambient_access_tier`（默认 `inherit` 跟随群/单员档位，可单独收紧为 `controlled_write` 或 `read_only`）控制。
 
 ## 任务、文件与自动化
 

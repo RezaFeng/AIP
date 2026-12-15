@@ -43,12 +43,14 @@ from app.services.tools.registry import (
     register_builtin_tool_source,
     register_catalog_entry,
     reserved_tool_names,
+    resolve_run_access_tier,
     supports_tools,
 )
 
 STATIC_DYNAMIC_TOOL_THRESHOLD = 20
-TOOL_OUTPUT_SPILL_OVER_CHARS = 16_000
-TOOL_OUTPUT_SPILL_PREVIEW_CHARS = 2_000
+TOOL_OUTPUT_SPILL_OVER_TOKENS = 10_000
+TOOL_OUTPUT_SPILL_PREVIEW_CHARS = 3_000
+TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS = 32_000
 DEFAULT_TOOL_MAX_RETRIES = 100
 
 
@@ -65,19 +67,28 @@ def _build_tool_output_limits(capabilities: Sequence[AbstractCapability[Any]]) -
     )
     if has_writable_workspace:
         return ToolOutputLimits(
+            over_tokens=True,
             bands=[
                 Band(
-                    over=TOOL_OUTPUT_SPILL_OVER_CHARS,
+                    over=TOOL_OUTPUT_SPILL_OVER_TOKENS,
                     action=Spill(
                         preview_chars=TOOL_OUTPUT_SPILL_PREVIEW_CHARS,
-                        then=Truncate(max_chars=TOOL_OUTPUT_SPILL_OVER_CHARS),
+                        then=Truncate(max_chars=TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS),
                     ),
                 )
             ],
+            per_tool={"read_file": ()},
             store=WorkspaceOverflowStore(),
         )
     return _TruncateOnlyToolOutputLimits(
-        bands=[Band(over=TOOL_OUTPUT_SPILL_OVER_CHARS, action=Truncate(max_chars=TOOL_OUTPUT_SPILL_OVER_CHARS))],
+        over_tokens=True,
+        bands=[
+            Band(
+                over=TOOL_OUTPUT_SPILL_OVER_TOKENS,
+                action=Truncate(max_chars=TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS),
+            )
+        ],
+        per_tool={"read_file": ()},
     )
 
 
@@ -553,11 +564,13 @@ class WorkerToolResolver:
 
     async def __call__(self, db: AsyncSession, run: AgentRun) -> ResolvedToolset:
         model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
+        access_tier = await resolve_run_access_tier(db, run)
         source_context = ToolSourceContext(
             sessions=self._sessions,
             model=model,
             sandbox_manager=self._sandbox_manager,
             settings=self._settings,
+            access_tier=access_tier,
         )
         registry = ToolRegistry()
         active_sources = self._active_sources()

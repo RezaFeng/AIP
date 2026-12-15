@@ -20,6 +20,7 @@ from pydantic_ai import (
 )
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    CompactionRequest,
     CompactionThreshold,
     OutputContext,
     ToolSearch,
@@ -44,13 +45,23 @@ from pydantic_ai_harness import (
     DetectLoops,
     SummarizingCompaction,
 )
-from pydantic_ai_harness.compaction import TieredCompaction
+from pydantic_ai_harness.compaction import (
+    ClearToolResults,
+    CompactOnRequest,
+    FallbackCompaction,
+    InContextCompaction,
+    SlidingWindowCompaction,
+    TieredCompaction,
+    estimate_context_tokens,
+)
 from pydantic_ai_harness.detect_loops import DetectedLoop, LoopDetectedError
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.automation import AutomationApprovalPolicy
 from app.core.enums.model import ModelOutputLimitReason
 from app.core.enums.run import InterruptKind
+from app.core.enums.tool import ToolApprovalMode, ToolKind
 from app.core.settings import AppSettings
 from app.core.telemetry import run_trace_context
 from app.models.run import AgentRun, RunInterrupt
@@ -76,7 +87,7 @@ from app.services.runs.streaming.ag_ui import AGUIEventBridge
 from app.services.tools.approval import allowed_session_tools, approval_preview, is_automation_auto_approved
 from app.services.tools.assembly import make_cjk_tool_search
 from app.services.tools.call_runner import run_governed_tool_call
-from app.services.tools.registry import ControlStateContext, ResolvedToolset, format_deferred_resume_result
+from app.services.tools.registry import ControlStateContext, ResolvedToolset, format_deferred_resume_result, resolve_run_access_tier
 
 _REJECTED_TOOL_MESSAGE = "用户已拒绝该操作；该工具未执行，请根据已完成的结果继续或向用户说明。"
 _DENY_UNAPPROVED_MESSAGE = (
@@ -87,6 +98,24 @@ _IN_RESPONSE_LOOP_PATTERNS = frozenset(
     {"repeated_thinking", "repeated_stream_text", "repeated_tool_args", "repeated_parallel_call"}
 )
 _CLAMP_MAX_PART_TOKENS = 50_000
+
+
+_COMPACT_CONTEXT_TOOL_NAME = "compact_context"
+
+
+class _AdaptiveTieredCompaction(TieredCompaction[Any]):
+    """自适应分级压缩：常规阈值沿用目标水位；真实 context_overflow 时按溢出请求实测 token 的 55% 作为安全压缩目标。"""
+
+    def _target(self, request: CompactionRequest) -> int:
+        base_target = super()._target(request)
+        if request.reason == "context_overflow":
+            baseline = estimate_context_tokens(
+                request.messages,
+                self.tokenizer,
+                model_request_parameters=request.conversation_request.parameters,
+            )
+            return max(4_000, min(base_target, int(baseline * 0.55)))
+        return base_target
 
 
 class ModelOutputLimitExceeded(Exception):
@@ -104,6 +133,7 @@ class LoopOutcome:
     state: HarnessState
     step_index: int
     paused_interrupt: dict[str, Any] | None = None
+    yielded_for_drain: bool = False
 
 
 def check_model_output(response: ModelResponse) -> None:
@@ -252,7 +282,9 @@ class HarnessDeps:
         )
 
     def is_control_tool(self, name: str) -> bool:
-        return name == ToolSearch.function_tool_name or bool((s := self.resolved_toolset.tool_specs.get(name)) is not None and s.control_plane)
+        return name in (ToolSearch.function_tool_name, _COMPACT_CONTEXT_TOOL_NAME) or bool(
+            (s := self.resolved_toolset.tool_specs.get(name)) is not None and s.control_plane
+        )
 
     def active_skill_allowed(self) -> set[str] | None:
         raw = self.state.active_skill_state
@@ -378,13 +410,21 @@ async def _evaluate_action_batch_approval(
             deps.session_allowed_names = frozenset(
                 await allowed_session_tools(db, current_run, run_settings=deps.settings.run) if current_run is not None else {}
             )
+            live_space_tier = (
+                await resolve_run_access_tier(db, current_run)
+                if (current_run is not None and current_run.space_id is not None)
+                else None
+            )
         auto_approve = is_automation_auto_approved(current_run, run_settings=deps.settings.run)
+        if auto_approve and current_run is not None and current_run.space_id is not None:
+            auto_approve = live_space_tier == ToolApprovalMode.AUTO_APPROVE.value
         deny_unapproved = (
             current_run is not None
             and current_run.automation_id is not None
             and current_run.automation_approval_policy == AutomationApprovalPolicy.DENY_UNAPPROVED.value
         )
         interrupt_on = deps.resolved_toolset.interrupt_on
+        tool_specs = deps.resolved_toolset.tool_specs
         approval_ids: set[str] = set()
         for tc in action_calls:
             if (
@@ -392,7 +432,11 @@ async def _evaluate_action_batch_approval(
                 and tc.tool_call_id not in deps.approved_call_ids
                 and tc.tool_name not in deps.session_allowed_names
             ):
-                (deps.approved_call_ids if auto_approve else approval_ids).add(tc.tool_call_id)
+                spec = tool_specs.get(tc.tool_name)
+                # MCP 工具已在 allowed_session_tools() 中过滤掉含 UNTRUSTED_TOOL/CALLER/DEPLOYMENT 等硬约束项，
+                # 不在 session_allowed_names 中的 MCP 工具绝不允许由 auto_approve 旁路放行。
+                can_bypass = auto_approve and (spec is None or spec.tool_kind != ToolKind.MCP)
+                (deps.approved_call_ids if can_bypass else approval_ids).add(tc.tool_call_id)
         frozen = frozenset(approval_ids)
         result = (frozenset(), frozen) if approval_ids and deny_unapproved else (frozen, frozenset())
         deps._approval_batch = (batch_key, result[0], result[1])
@@ -540,24 +584,68 @@ async def run_harness_loop(
     publish_text: bool = True,
     publish_reasoning: bool = True,
     on_model_step: Callable[[], int] | None = None,
+    run_timeout_seconds: float | None = None,
+    drain_event: asyncio.Event | None = None,
+    can_yield_for_drain: Callable[[], bool] | None = None,
+    suppress_run_started: bool = False,
+    initial_run_checkpoint_id: str | None = None,
 ) -> LoopOutcome:
     """基于 pydantic_ai.Agent.iter() + 原生 Harness 能力（Compaction / DetectLoops / Planning / AskUser）的主循环。"""
     cfg, state, tb = deps.run_config, deps.state, deps.resolved_toolset
     trigger_tokens, target_tokens = cfg.compaction_thresholds()
+    keep_tokens = cfg.compaction_keep_tokens()
     extra_caps = tuple(getattr(tb, "capabilities", ()) or ())
     extra_toolsets = tuple(getattr(tb, "extra_toolsets", ()) or ())
+    summarizer = SummarizingCompaction(
+        model=deps.summary_model,
+        keep_tokens=keep_tokens,
+        keep_user_messages=True,
+        incremental=True,
+        receipts=True,
+    )
+    sliding_fallback = SlidingWindowCompaction(
+        keep_tokens=keep_tokens,
+        preserve_first_user_message=True,
+        receipts=True,
+    )
+    semantic_chain: list[AbstractCapability[Any]] = (
+        [InContextCompaction(), summarizer, sliding_fallback]
+        if deps.summary_model is None
+        else [summarizer, sliding_fallback]
+    )
+    semantic_compactor = FallbackCompaction(fallback_chain=semantic_chain)
+    tiered_compaction = (
+        _AdaptiveTieredCompaction(
+            tiers=[
+                DeduplicateFileReads(file_key=_workspace_file_key),
+                ClearToolResults(keep_turns=0, min_clear_tokens=2_000),
+                semantic_compactor,
+            ],
+            target_tokens=target_tokens,
+        )
+        if target_tokens is not None
+        else _AdaptiveTieredCompaction(
+            tiers=[
+                DeduplicateFileReads(file_key=_workspace_file_key),
+                ClearToolResults(keep_turns=0, min_clear_tokens=2_000),
+                semantic_compactor,
+            ],
+            target_fraction=0.55,
+        )
+    )
+    threshold_cap = (
+        CompactionThreshold(tokens=trigger_tokens)
+        if trigger_tokens is not None
+        else CompactionThreshold(fraction=0.80)
+    )
     capabilities: list[AbstractCapability[Any]] = [
         *extra_caps,
         ClampOversizedMessages(max_part_tokens=_CLAMP_MAX_PART_TOKENS),
-        CompactionThreshold(tokens=trigger_tokens),
-        TieredCompaction(
-            tiers=[
-                DeduplicateFileReads(file_key=_workspace_file_key),
-                SummarizingCompaction(model=deps.summary_model, keep_messages=12, incremental=True),
-            ],
-            target_tokens=target_tokens,
-        ),
+        threshold_cap,
+        CompactOnRequest(min_tokens=16_000, max_per_run=6),
+        tiered_compaction,
         _make_loop_capability(),
+        WrapUpAtLimits(),
         ContextAndSteeringCapability(),
         ToolGovernanceCapability(),
     ]
@@ -570,7 +658,7 @@ async def run_harness_loop(
         output_type=[str, DeferredToolRequests, None],
         toolsets=[tb.toolset, *extra_toolsets],
         capabilities=capabilities,
-        retries=AgentRetries(tools=max(10, cfg.recursion_limit), output=1),
+        retries=AgentRetries(tools=50, output=1),
         end_strategy="graceful",
     )
     bridge = AGUIEventBridge(
@@ -584,10 +672,11 @@ async def run_harness_loop(
         flush_interval_ms=deps.settings.run.stream_flush_interval_ms,
         flush_max_chars=deps.settings.run.stream_flush_max_chars,
         redis_enabled=deps.settings.run.redis_enabled,
+        suppress_run_started=suppress_run_started,
     )
     deps.active_bridge = bridge
-    last_cp_id, step_index, loop_iterations, snapshot_meta = parent_checkpoint_id, initial_step_index, 0, cfg.snapshot_metadata()
-    max_iterations = max(1, int(cfg.recursion_limit))
+    last_cp_id, step_index, snapshot_meta = parent_checkpoint_id, initial_step_index, cfg.snapshot_metadata()
+    run_checkpoint_id: str | None = initial_run_checkpoint_id
     recorded_usage = [0, 0, 0]  # [requests, tool_calls, total_tokens]
 
     async def _flush_usage(db: AsyncSession, usage: Any) -> None:
@@ -613,7 +702,7 @@ async def run_harness_loop(
             recorded_usage[2] += d_tok
 
     async def _commit_snapshot(node_name: str, *, usage: Any = None, ack_steer_ids: Sequence[str] = ()) -> str:
-        nonlocal last_cp_id, step_index
+        nonlocal last_cp_id, run_checkpoint_id, step_index
         step_index += 1
         async with deps.sessions.begin() as db:
             if ack_steer_ids and cfg.lease_token:
@@ -631,11 +720,25 @@ async def run_harness_loop(
                 metadata=snapshot_meta,
             )
             last_cp_id = snap.id
+            run_checkpoint_id = snap.id
         if deps.on_checkpoint is not None:
             deps.on_checkpoint(last_cp_id, step_index)
         return last_cp_id
 
     deferred_results = await _build_deferred_tool_results(*resume_interrupt, deps=deps) if resume_interrupt is not None else None
+    if (
+        drain_event is not None
+        and drain_event.is_set()
+        and deferred_results is None
+        and (can_yield_for_drain is None or can_yield_for_drain())
+    ):
+        return LoopOutcome(
+            checkpoint_id=run_checkpoint_id,
+            messages=list(state.messages),
+            state=state,
+            step_index=step_index,
+            yielded_for_drain=True,
+        )
     await bridge.start()
     close_err: Exception | None = None
     close_cancelled = False
@@ -655,15 +758,26 @@ async def run_harness_loop(
                 deps=deps,
                 message_history=list(state.messages),
                 deferred_tool_results=deferred_results,
-                usage_limits=UsageLimits(request_limit=None),
+                usage_limits=UsageLimits(request_limit=cfg.request_limit),
+                timeout=run_timeout_seconds,
                 metadata=trace_metadata,
             ) as agent_run:
                 async for node in agent_run:
                     active_usage = agent_run.usage
                     if Agent.is_model_request_node(node):
-                        loop_iterations += 1
-                        if loop_iterations > max_iterations:
-                            raise StepLimitExceededError("达到单次运行最大步数上限")
+                        if (
+                            drain_event is not None
+                            and drain_event.is_set()
+                            and run_checkpoint_id is not None
+                            and (can_yield_for_drain is None or can_yield_for_drain())
+                        ):
+                            return LoopOutcome(
+                                checkpoint_id=run_checkpoint_id,
+                                messages=list(state.messages),
+                                state=state,
+                                step_index=step_index,
+                                yielded_for_drain=True,
+                            )
                         deps.current_model_step = on_model_step() if on_model_step is not None else (step_index + 1)
                         started, timeout_s = time.perf_counter(), deps.model_timeout_seconds
                         logger.info("模型调用开始 run_id={} timeout_seconds={}", cfg.run_id, timeout_s)
@@ -718,9 +832,6 @@ async def run_harness_loop(
                             state.messages = [*agent_run.ctx.state.message_history, next_node.request]
                             await _commit_snapshot("guard", usage=active_usage)
                             continue
-                        loop_iterations += 1
-                        if loop_iterations > max_iterations:
-                            raise StepLimitExceededError("达到单次运行最大步数上限")
                         action_returns = [p for p in next_node.request.parts if isinstance(p, ToolReturnPart) and not deps.is_control_tool(p.tool_name)]
                         state.messages = [*agent_run.ctx.state.message_history, next_node.request]
                         await _commit_snapshot("action" if action_returns else "control", usage=active_usage)

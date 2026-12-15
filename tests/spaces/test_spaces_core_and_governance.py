@@ -208,7 +208,7 @@ async def test_space_member_governance_owner_transfer_delegator_cascade_and_leas
                 config={"transport": "streamable_http", "url": "http://127.0.0.1:9991/mcp"},
                 encrypted_credentials=None,
                 share_credentials=False,
-                approval_mode="writes",
+                approval_mode="controlled_write",
                 enabled=True,
                 status=1,
                 is_deleted=0,

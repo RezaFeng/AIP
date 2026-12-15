@@ -15,9 +15,32 @@ class ToolEffect(StrEnum):
 class ToolApprovalMode(StrEnum):
 
     INHERIT = "inherit"
-    WRITES = "writes"
-    ALWAYS = "always"
-    NEVER = "never"
+    READ_ONLY = "read_only"
+    CONTROLLED_WRITE = "controlled_write"
+    AUTO_APPROVE = "auto_approve"
+
+
+CONCRETE_ACCESS_TIERS: tuple[ToolApprovalMode, ...] = (
+    ToolApprovalMode.READ_ONLY,
+    ToolApprovalMode.CONTROLLED_WRITE,
+    ToolApprovalMode.AUTO_APPROVE,
+)
+
+ACCESS_TIER_RANK: dict[str, int] = {
+    ToolApprovalMode.READ_ONLY.value: 0,
+    ToolApprovalMode.CONTROLLED_WRITE.value: 1,
+    ToolApprovalMode.AUTO_APPROVE.value: 2,
+}
+
+
+def narrow_access_tier(*tiers: str | None) -> str:
+    """按最小权限单调收紧多个权限档位（忽略 None/inherit；遇未知值 fail-closed 至 read_only）。"""
+    active = [str(t) for t in tiers if t is not None and str(t) != ToolApprovalMode.INHERIT.value]
+    if not active:
+        return ToolApprovalMode.CONTROLLED_WRITE.value
+    if any(t not in ACCESS_TIER_RANK for t in active):
+        return ToolApprovalMode.READ_ONLY.value
+    return min(active, key=lambda t: ACCESS_TIER_RANK[t])
 
 
 class ToolCallability(StrEnum):

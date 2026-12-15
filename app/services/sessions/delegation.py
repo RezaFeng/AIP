@@ -89,6 +89,7 @@ from app.services.tools.registry import (
     make_native_tool,
     register_deferred_resume_formatter,
     register_tool_source,
+    resolve_run_access_tier,
     snapshot_run_tools,
     supports_tools,
 )
@@ -108,7 +109,7 @@ class SpaceDelegationTarget:
     agent_id: int
     credential_actor_id: int
     workspace_mode: str
-    read_only_only: bool
+    access_tier: str
     fallback_model_id: int | None = None
 
 
@@ -448,17 +449,15 @@ async def _inherit_run_bindings(
     target_run_id: str,
     actor_id: int,
     mcp_settings: McpSettings | None = None,
-    read_only_only: bool = False,
+    access_tier: str | None = None,
 ) -> None:
     c_skills = await copy_run_skills(db, source_run.id, target_run_id)
-    c_mcp = 0
-    if not read_only_only or (source_run.agent_id is None and source_run.trigger_source == RunTriggerSource.AMBIENT.value):
-        c_mcp = await copy_run_mcp_tools(db, source_run.id, target_run_id)
+    c_mcp = await copy_run_mcp_tools(db, source_run.id, target_run_id)
     if source_run.agent_id is not None:
         if c_skills == 0:
             await snapshot_run_skills(db, target_run_id, source_run.agent_id, actor_id)
         if c_mcp == 0:
-            await snapshot_run_tools(db, target_run_id, source_run.agent_id, actor_id, settings=mcp_settings, read_only_only=read_only_only)
+            await snapshot_run_tools(db, target_run_id, source_run.agent_id, actor_id, settings=mcp_settings, access_tier=access_tier)
 
 
 async def _require_eligible_model(
@@ -546,9 +545,12 @@ async def _spawn_child_run(
         workspace_mode = space_target.workspace_mode
     if parent.space_id is not None and workspace_mode == AgentWorkspaceMode.SHARED.value:
         workspace_mode = AgentWorkspaceMode.ISOLATED.value
-    force_read_only_mcp = (parent.trigger_source == RunTriggerSource.AMBIENT.value) or (
-        space_target.read_only_only if space_target is not None else False
-    )
+    if space_target is not None:
+        child_access_tier: str | None = space_target.access_tier
+    elif parent.space_id is not None:
+        child_access_tier = await resolve_run_access_tier(db, source_run or parent)
+    else:
+        child_access_tier = None
     cred_actor_id = space_target.credential_actor_id if space_target is not None else int(parent.credential_actor_id or parent.owner_id)
     if specialist is not None:
         card = normalize_delegation_card(specialist.delegation_card)
@@ -628,7 +630,7 @@ async def _spawn_child_run(
             specialist.id,
             cred_actor_id,
             settings=mcp_settings,
-            read_only_only=force_read_only_mcp,
+            access_tier=child_access_tier,
         )
     else:
         await _inherit_run_bindings(
@@ -637,7 +639,7 @@ async def _spawn_child_run(
             target_run_id=run.id,
             actor_id=cred_actor_id,
             mcp_settings=mcp_settings,
-            read_only_only=force_read_only_mcp,
+            access_tier=child_access_tier,
         )
     if artifacts:
         await save_run_attachments(

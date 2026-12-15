@@ -97,6 +97,7 @@ class RuntimeRunConfig:
     tool_prompt_groups: tuple[str, ...] = ()
     tool_prompt_fragments: tuple[str, ...] = ()
     recursion_limit: int = 9999
+    request_limit: int | None = None
     trace_id: str | None = None
     parent_run_id: str | None = None
     session_id: str | None = None
@@ -116,6 +117,7 @@ class RuntimeRunConfig:
         model_name: str | None = None,
         model_external_id: str | None = None,
         recursion_limit: int = 9999,
+        request_limit: int | None = None,
     ) -> "RuntimeRunConfig":
         names = tuple(dict.fromkeys([*(tool.name for tool in tools), *extra_tool_names]))
         specs = [spec for name in names if tool_specs is not None and (spec := tool_specs.get(name)) is not None]
@@ -134,6 +136,7 @@ class RuntimeRunConfig:
             tool_prompt_groups=tuple(dict.fromkeys(s.prompt_group for s in specs if s.prompt_group)),
             tool_prompt_fragments=tuple(dict.fromkeys(s.prompt_fragment for s in specs if s.prompt_fragment)),
             recursion_limit=recursion_limit,
+            request_limit=request_limit,
             trace_id=run.trace_id,
             parent_run_id=run.parent_run_id,
             session_id=run.session_id,
@@ -151,12 +154,21 @@ class RuntimeRunConfig:
             raise ValueError("模型上下文窗口无法容纳输出上限和最低输入空间")
         return budget
 
-    def compaction_thresholds(self) -> tuple[int, int]:
-        """返回原生 CompactionThreshold(tokens=trigger) 与 TieredCompaction(target_tokens=target) 的安全阈值。"""
-        base = self.input_budget() or DEFAULT_COMPACTION_INPUT_BUDGET
+    def compaction_thresholds(self) -> tuple[int | None, int | None]:
+        """返回原生 CompactionThreshold 与 TieredCompaction 的阈值；未知窗口返回 (None, None) 交由原生溢出自愈接管。"""
+        base = self.input_budget()
+        if base is None:
+            return None, None
         trigger = max(MIN_CONTEXT_INPUT_TOKENS, int(base * 0.80))
         target = max(MIN_CONTEXT_INPUT_TOKENS // 2, min(int(base * 0.55), trigger - 128))
         return trigger, target
+
+    def compaction_keep_tokens(self) -> int:
+        """摘要/滑窗压缩时按 token 预算保留的近期工作记忆尾部，避免按固定消息条数失真。"""
+        base = self.input_budget()
+        if base is None:
+            return 16_000
+        return min(32_000, max(8_000, int(base * 0.20)))
 
     def snapshot_metadata(self) -> dict[str, Any]:
         return {"run_id": self.run_id, "owner_id": self.owner_id, "model_id": self.model_id, "tool_count": len(self.tool_names)}

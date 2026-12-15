@@ -73,6 +73,8 @@ from app.services.tools.registry import (
     ToolSpec,
     make_native_tool,
     register_tool_source,
+    resolve_builtin_write_policy,
+    resolve_run_access_tier,
     snapshot_run_tools,
     supports_tools,
 )
@@ -587,8 +589,6 @@ def _make_update_queued_workspace_task_tool(context: ToolContext) -> Tool[Any]:
             if current_run is None:
                 raise ModelRetry("当前运行不存在")
             if current_run.space_id is not None:
-                if current_run.trigger_source == RunTriggerSource.AMBIENT.value:
-                    raise ModelRetry("当前为未显式 @ 的智能感知主动协助模式，禁止修改或取消群任务；请提醒成员显式 @群助手 确认后再执行")
                 target = await db.scalar(
                     select(AgentRun).where(
                         AgentRun.id == run_id,
@@ -649,8 +649,6 @@ def _make_cancel_workspace_task_tool(context: ToolContext) -> Tool[Any]:
             if current_run is None:
                 raise ModelRetry("当前运行不存在")
             if current_run.space_id is not None:
-                if current_run.trigger_source == RunTriggerSource.AMBIENT.value:
-                    raise ModelRetry("当前为未显式 @ 的智能感知主动协助模式，禁止修改或取消群任务；请提醒成员显式 @群助手 确认后再执行")
                 target = await db.scalar(
                     select(AgentRun).where(
                         AgentRun.id == run_id,
@@ -709,13 +707,22 @@ class WorkspaceTaskToolSource:
         CANCEL_WORKSPACE_TASK_ENTRY,
     )
 
-    async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not supports_tools(context.model) or run.parent_run_id is not None or run.automation_id is not None:
             return ()
         is_project_main = run.project_id is not None and run.space_id is None
         is_space_assistant = run.space_id is not None and run.agent_id is None
         if not (is_project_main or is_space_assistant):
             return ()
+
+        effective_tier = (
+            context.access_tier if context.access_tier is not None else await resolve_run_access_tier(db, run)
+        )
+        write_blocked, write_requires_approval, write_policy_verified = resolve_builtin_write_policy(
+            effective_tier,
+            default_requires_approval=False,
+            default_policy_verified=True,
+        )
 
         list_spec = ToolSpec(
             name=LIST_WORKSPACE_TASKS_ENTRY.model_name,
@@ -737,11 +744,10 @@ class WorkspaceTaskToolSource:
             effect=ToolEffect.WRITE,
             recovery=RecoveryPolicy.MANUAL,
             policy_verified=True,
+            respects_access_tier=False,
             call_kind=RunCallKind.TOOL,
             display_name=DISPATCH_WORKSPACE_TASK_ENTRY.display_name,
         )
-        if is_space_assistant and run.trigger_source == RunTriggerSource.AMBIENT.value:
-            return (list_spec, dispatch_spec)
         return (
             list_spec,
             dispatch_spec,
@@ -749,10 +755,11 @@ class WorkspaceTaskToolSource:
                 name=UPDATE_QUEUED_WORKSPACE_TASK_ENTRY.model_name,
                 factory=_make_update_queued_workspace_task_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=False,
+                requires_approval=write_requires_approval,
                 effect=ToolEffect.WRITE,
                 recovery=RecoveryPolicy.MANUAL,
-                policy_verified=True,
+                policy_verified=write_policy_verified,
+                write_blocked=write_blocked,
                 call_kind=RunCallKind.TOOL,
                 display_name=UPDATE_QUEUED_WORKSPACE_TASK_ENTRY.display_name,
             ),
@@ -760,10 +767,11 @@ class WorkspaceTaskToolSource:
                 name=CANCEL_WORKSPACE_TASK_ENTRY.model_name,
                 factory=_make_cancel_workspace_task_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=False,
+                requires_approval=write_requires_approval,
                 effect=ToolEffect.WRITE,
                 recovery=RecoveryPolicy.MANUAL,
-                policy_verified=True,
+                policy_verified=write_policy_verified,
+                write_blocked=write_blocked,
                 call_kind=RunCallKind.TOOL,
                 display_name=CANCEL_WORKSPACE_TASK_ENTRY.display_name,
             ),
@@ -994,8 +1002,6 @@ def _make_handoff_to_agent_tool(context: ToolContext) -> Tool[Any]:
                 or ro_run.agent_id is None
             ):
                 raise ModelRetry("当前运行状态已失效，无法发起受控转交")
-            if ro_run.trigger_source == RunTriggerSource.AMBIENT.value:
-                raise ModelRetry("智能感知主动协助模式下禁止发起受控转交")
             if ro_run.handoff_from_run_id is not None:
                 raise ModelRetry("受控转交严格限制为 1 跳，接棒运行不允许再次转交")
             if parsed_agent_id is not None and parsed_agent_id == ro_run.agent_id:
@@ -1081,8 +1087,6 @@ def _make_handoff_to_agent_tool(context: ToolContext) -> Tool[Any]:
                 or current_run.agent_id is None
             ):
                 raise ModelRetry("当前运行状态已失效，无法发起受控转交")
-            if current_run.trigger_source == RunTriggerSource.AMBIENT.value:
-                raise ModelRetry("智能感知主动协助模式下禁止发起受控转交")
             if current_run.handoff_from_run_id is not None:
                 raise ModelRetry("受控转交严格限制为 1 跳，接棒运行不允许再次转交")
             if parsed_agent_id is not None and parsed_agent_id == current_run.agent_id:
@@ -1133,6 +1137,11 @@ def _make_handoff_to_agent_tool(context: ToolContext) -> Tool[Any]:
                         topic_title=None,
                         trigger_message_seq=current_run.trigger_message_seq,
                         dispatched_by_run_id=current_run.id,
+                        trigger_source=(
+                            RunTriggerSource.AMBIENT.value
+                            if current_run.trigger_source == RunTriggerSource.AMBIENT.value
+                            else None
+                        ),
                         handoff_from_run_id=current_run.id,
                         handoff_reason=reason,
                         handoff_plan=handoff_plan,
@@ -1310,7 +1319,6 @@ class HandoffToolSource:
             or run.agent_id is None
             or run.parent_run_id is not None
             or run.automation_id is not None
-            or run.trigger_source == RunTriggerSource.AMBIENT.value
             or run.handoff_from_run_id is not None
         ):
             return ()
@@ -1337,16 +1345,25 @@ class HandoffToolSource:
         if not targets:
             return ()
 
+        effective_tier = (
+            context.access_tier if context.access_tier is not None else await resolve_run_access_tier(db, run)
+        )
+        write_blocked, write_requires_approval, write_policy_verified = resolve_builtin_write_policy(
+            effective_tier,
+            default_requires_approval=False,
+            default_policy_verified=True,
+        )
         fragment = _build_handoff_prompt_fragment(agent, targets)
         return (
             ToolSpec(
                 name=HANDOFF_TO_AGENT_ENTRY.model_name,
                 factory=_make_handoff_to_agent_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=False,
+                requires_approval=write_requires_approval,
                 effect=ToolEffect.WRITE,
                 recovery=RecoveryPolicy.IDEMPOTENT,
-                policy_verified=True,
+                policy_verified=write_policy_verified,
+                write_blocked=write_blocked,
                 call_kind=RunCallKind.TOOL,
                 display_name=HANDOFF_TO_AGENT_ENTRY.display_name,
                 prompt_fragment=fragment,

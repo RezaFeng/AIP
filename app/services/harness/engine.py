@@ -13,6 +13,7 @@ from pydantic_ai.exceptions import (
     ModelRequestTimeout,
     ModelTimeoutError,
     OutputTokenLimitExceeded,
+    UsageLimitExceeded,
 )
 from pydantic_ai.messages import BinaryContent, ImageUrl, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models import Model
@@ -71,6 +72,7 @@ from app.services.providers.dialects import (
     ProviderContextOverflowError,
     ProviderTimeoutError,
     classify_model_failure,
+    resolve_effective_context_window,
 )
 from app.services.providers.gateway import RequestContext, build_chat_model
 from app.services.runs.events import persist_run_task_list
@@ -93,6 +95,7 @@ from app.services.runs.lifecycle import (
     fail_run,
     flush_post_commit_signals,
     pop_post_commit_signals,
+    requeue_run_for_drain,
     request_cancel,
     resume_interrupted_run,
     timeout_run,
@@ -101,7 +104,7 @@ from app.services.runs.streaming.ag_ui import AGUIEventBridge
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.tools.approval import allowed_session_tools
 from app.services.tools.assembly import RunPlanStore, resolve_run_toolset
-from app.services.tools.builtin.workspace import publish_workspace_output_deliverables
+from app.services.tools.builtin.workspace import has_ephemeral_workspace_acquired, publish_workspace_output_deliverables
 from app.services.tools.call_runner import ToolExecutionTimeoutError
 from app.services.tools.execution import ToolCapacityError, ToolExecutionError
 from app.services.tools.registry import ResolvedToolset, RunSessionCloseAware, ToolResolver, ToolSpec
@@ -150,6 +153,7 @@ class RunExecutionContext:
     last_checkpoint_id: str | None = None
     last_step_index: int = 0
     active_deps: HarnessDeps | None = None
+    drain_event: asyncio.Event | None = None
 
     @property
     def run_id(self) -> str:
@@ -177,6 +181,7 @@ class PreparedExecution:
     parent_checkpoint_id: str | None
     step_index: int
     resume_interrupt: tuple[RunInterrupt, dict[str, Any]] | None = None
+    resumed_from_drain: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,7 +193,7 @@ class _ExceptionPolicy:
 EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
     _ExceptionPolicy((ProviderContextOverflowError, ModelContextWindowExceededError), RunModelFailureReason.CONTEXT),
     _ExceptionPolicy((ModelOutputLimitExceeded, OutputTokenLimitExceeded), RunModelFailureReason.OUTPUT_LIMIT),
-    _ExceptionPolicy(StepLimitExceededError, RunRuntimeFailureReason.GRAPH_STEP_LIMIT),
+    _ExceptionPolicy((StepLimitExceededError, UsageLimitExceeded), RunRuntimeFailureReason.GRAPH_STEP_LIMIT),
     _ExceptionPolicy(LoopDetectedError, RunRuntimeFailureReason.DOOM_LOOP),
     _ExceptionPolicy(ToolCapacityError, RunRuntimeFailureReason.TOOL_CAPACITY),
     _ExceptionPolicy(ToolExecutionError, RunRuntimeFailureReason.TOOL),
@@ -324,6 +329,7 @@ async def prepare_run_context(
     lease_seconds: int = 30,
     poll_seconds: float = 5,
     settings: AppSettings | None = None,
+    drain_event: asyncio.Event | None = None,
 ) -> RunExecutionContext | AgentRun:
     active_settings = settings if settings is not None else AppSettings()
     if timeout_seconds is not None and timeout_seconds <= 0 or lease_seconds <= 0 or not 0 < poll_seconds < lease_seconds / 2:
@@ -359,20 +365,30 @@ async def prepare_run_context(
                     if not await can_execute_run_agent(db, run):
                         return await fail_run(db, run_id, lease_token, "agent_access_revoked")
                 image_blocks: list[str | BinaryContent] = []
-                try:
-                    attachment_text = await load_model_attachment_context(db, run_id, run.owner_id, settings=active_settings.artifact)
-                    if not resume:
-                        image_blocks = await load_model_image_context(db, run_id, run.owner_id, settings=active_settings.artifact)
-                except AttachmentContextUnavailable:
-                    return await fail_run(db, run_id, lease_token, "attachment_unavailable")
-                if image_blocks and (catalog_model is None or ModelCapability.VISION not in effective_capabilities(catalog_model)):
-                    return await fail_run(db, run_id, lease_token, "attachment_unavailable")
+                resuming_from_drain = False
+                if not resume and run.checkpoint_id:
+                    own_snap = await load_step_snapshot(db, run.checkpoint_id, thread_id=run.thread_id)
+                    resuming_from_drain = (
+                        own_snap is not None
+                        and own_snap.run_id == run_id
+                        and own_snap.pending_interrupt_json is None
+                    )
+                attachment_text = ""
                 context_contributions = []
-                try:
-                    for provider in iter_run_context_providers():
-                        context_contributions.extend(await provider(db, run, catalog_model=catalog_model, resume=resume))
-                except RunContextUnavailableError as exc:
-                    return await fail_run(db, run_id, lease_token, exc.failure_code)
+                if not resuming_from_drain:
+                    try:
+                        attachment_text = await load_model_attachment_context(db, run_id, run.owner_id, settings=active_settings.artifact)
+                        if not resume:
+                            image_blocks = await load_model_image_context(db, run_id, run.owner_id, settings=active_settings.artifact)
+                    except AttachmentContextUnavailable:
+                        return await fail_run(db, run_id, lease_token, "attachment_unavailable")
+                    if image_blocks and (catalog_model is None or ModelCapability.VISION not in effective_capabilities(catalog_model)):
+                        return await fail_run(db, run_id, lease_token, "attachment_unavailable")
+                    try:
+                        for provider in iter_run_context_providers():
+                            context_contributions.extend(await provider(db, run, catalog_model=catalog_model, resume=resume))
+                    except RunContextUnavailableError as exc:
+                        return await fail_run(db, run_id, lease_token, exc.failure_code)
                 if resolve_model is not None:
                     try:
                         model = await resolve_model(db, run)
@@ -438,15 +454,25 @@ async def prepare_run_context(
                 context_messages.append(att_msg)
 
     input_content = build_user_prompt_content(input_text, image_blocks)
+    effective_window = (
+        resolve_effective_context_window(
+            explicit_context_window=catalog_model.context_window,
+            standard_model=catalog_model.standard_model,
+            external_id=catalog_model.external_id,
+        )
+        if catalog_model is not None
+        else None
+    )
     runtime_config = RuntimeRunConfig.from_run(
         run,
         toolset.tools,
         tool_specs=toolset.tool_specs,
         extra_tool_names=tuple(toolset.tool_specs),
-        context_window=catalog_model.context_window if catalog_model is not None else None,
+        context_window=effective_window,
         model_name=catalog_model.display_name if catalog_model is not None else None,
         model_external_id=catalog_model.external_id if catalog_model is not None else None,
         recursion_limit=active_settings.run.recursion_limit,
+        request_limit=active_settings.run.request_limit,
     )
     try:
         runtime_config.input_budget()
@@ -479,6 +505,7 @@ async def prepare_run_context(
         summary_model=summary_model,
         context_messages=context_messages,
         step_counter=int(run.model_call_count or 0),
+        drain_event=drain_event,
     )
 
 
@@ -520,6 +547,24 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
         state = HarnessState.from_snapshot(snapshot)
         ctx.active_state, ctx.last_checkpoint_id, ctx.last_step_index = state, snapshot.id, snapshot.step_index
         return PreparedExecution(state=state, parent_checkpoint_id=snapshot.id, step_index=snapshot.step_index, resume_interrupt=(ctx.interrupt, pending_json))
+
+    if not ctx.resume and ctx.run.checkpoint_id:
+        async with ctx.sessions() as db:
+            drain_snap = await load_step_snapshot(db, ctx.run.checkpoint_id, thread_id=ctx.thread_id)
+        if drain_snap is not None and drain_snap.run_id == ctx.run_id and drain_snap.pending_interrupt_json is None:
+            state = HarnessState.from_snapshot(drain_snap)
+            if isinstance(ctx.run.task_list, dict):
+                for cap in ctx.resolved_toolset.capabilities:
+                    if isinstance(cap, Planning) and isinstance(cap.store, RunPlanStore):
+                        cap.store.hydrate_snapshot(ctx.run.task_list)
+            ctx.active_state, ctx.last_checkpoint_id, ctx.last_step_index = state, drain_snap.id, drain_snap.step_index
+            return PreparedExecution(
+                state=state,
+                parent_checkpoint_id=drain_snap.id,
+                step_index=drain_snap.step_index,
+                resume_interrupt=None,
+                resumed_from_drain=True,
+            )
 
     async with ctx.sessions() as db:
         expected_checkpoint_id = await read_committed_checkpoint(db, ctx.run)
@@ -593,6 +638,27 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
             )
         if run is not None and (run.state != RunState.RUNNING or run.lease_token != ctx.lease_token):
             return run
+        if (
+            ctx.drain_event is not None
+            and ctx.drain_event.is_set()
+            and run is not None
+            and run.state == RunState.RUNNING
+            and run.lease_token == ctx.lease_token
+        ):
+            return await asyncio.wait_for(
+                asyncio.shield(
+                    finish_interrupted(
+                        ctx.sessions,
+                        ctx.run_id,
+                        ctx.lease_token,
+                        RunRuntimeFailureReason.WORKER_RESTARTED.value,
+                        catalog_model=ctx.catalog_model,
+                        redis_enabled=ctx.settings.run.redis_enabled,
+                        **snapshot_kwargs,
+                    )
+                ),
+                timeout=10.0,
+            )
         raise exc
     if isinstance(exc, RunConflictError):
         cancelled_result: AgentRun | None = None
@@ -709,6 +775,10 @@ async def run_loop(
         on_checkpoint=_on_checkpoint,
     )
     ctx.active_deps = deps
+    def _can_yield_for_drain() -> bool:
+        return not has_ephemeral_workspace_acquired(ctx.resolved_toolset.capabilities)
+
+    remaining_timeout = max(1.0, ctx.deadline - time.monotonic()) if ctx.deadline is not None else None
     outcome = await _await_with_lease_watcher(
         ctx,
         run_harness_loop(
@@ -720,9 +790,44 @@ async def run_loop(
             publish_text=ctx.publish_text_live(),
             publish_reasoning=ctx.run.agent_thinking_mode != ModelThinkingMode.DISABLED,
             on_model_step=_next_model_step,
+            run_timeout_seconds=remaining_timeout,
+            drain_event=ctx.drain_event,
+            can_yield_for_drain=_can_yield_for_drain,
+            suppress_run_started=prepared.resumed_from_drain,
+            initial_run_checkpoint_id=prepared.parent_checkpoint_id if prepared.resumed_from_drain else None,
         ),
         lease_watcher=lease_watcher,
     )
+
+    if outcome.yielded_for_drain:
+        signals = PostCommitSignals()
+        requeued: AgentRun | None = None
+        async with ctx.sessions.begin() as db:
+            requeued = await requeue_run_for_drain(
+                db,
+                ctx.run_id,
+                ctx.lease_token,
+                checkpoint_id=outcome.checkpoint_id,
+            )
+            signals = pop_post_commit_signals(db)
+        if requeued is not None:
+            await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
+            if signals:
+                await flush_post_commit_signals(ctx.sessions, signals, redis_enabled=ctx.settings.run.redis_enabled)
+            logger.info("Worker 排空协作让出：运行 {} 已回退至 QUEUED（checkpoint={}）", ctx.run_id, outcome.checkpoint_id)
+            return requeued
+        return await finish_interrupted(
+            ctx.sessions,
+            ctx.run_id,
+            ctx.lease_token,
+            RunRuntimeFailureReason.WORKER_RESTARTED.value,
+            catalog_model=ctx.catalog_model,
+            redis_enabled=ctx.settings.run.redis_enabled,
+            state=outcome.state,
+            parent_checkpoint_id=outcome.checkpoint_id or ctx.last_checkpoint_id,
+            step_index=outcome.step_index,
+            metadata=ctx.runtime_config.snapshot_metadata(),
+        )
 
     if outcome.paused_interrupt is not None:
         pending = outcome.paused_interrupt
@@ -849,6 +954,7 @@ async def execute_text_run(
     poll_seconds: float = 5,
     lease_watcher: LeaseWatcher | None = None,
     settings: AppSettings | None = None,
+    drain_event: asyncio.Event | None = None,
 ) -> AgentRun:
     ctx = await prepare_run_context(
         sessions,
@@ -863,6 +969,7 @@ async def execute_text_run(
         lease_seconds=lease_seconds,
         poll_seconds=poll_seconds,
         settings=settings,
+        drain_event=drain_event,
     )
     if isinstance(ctx, AgentRun):
         return ctx

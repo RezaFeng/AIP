@@ -1,17 +1,43 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.common import Visibility
 from app.core.enums.mcp import McpApprovalConstraint, McpSelectionMode, McpTransport, McpUserBindingMode
-from app.core.enums.tool import ToolApprovalMode, ToolBlockReason, ToolCallability, ToolEffect
+from app.core.enums.tool import ACCESS_TIER_RANK, ToolApprovalMode, ToolBlockReason, ToolCallability, ToolEffect
 from app.core.settings import McpSettings
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun
 from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, RunNotFoundError, request_cancel_by_system
+
+
+@dataclass(frozen=True, slots=True)
+class StoredMcpPolicy:
+    access_tier: str
+    binding_mode: str
+    scope_access_tier: str | None
+    write_blocked: bool
+    source: str
+
+
+def parse_stored_mcp_policy(raw: Mapping[str, Any] | None) -> StoredMcpPolicy:
+    """单一真相源解析持久化在 RunMcpTool.approval_policy 中的策略快照。"""
+    data = raw if isinstance(raw, Mapping) else {}
+    access_tier = str(data.get("access_tier") or ToolApprovalMode.CONTROLLED_WRITE.value)
+    binding_mode = str(data.get("binding_mode") or ToolApprovalMode.INHERIT.value)
+    raw_scope = data.get("scope_access_tier")
+    scope_access_tier = str(raw_scope) if raw_scope is not None else None
+    return StoredMcpPolicy(
+        access_tier=access_tier,
+        binding_mode=binding_mode,
+        scope_access_tier=scope_access_tier,
+        write_blocked=bool(data.get("write_blocked")),
+        source=str(data.get("source") or "connection"),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,35 +184,66 @@ def mcp_approval_policy(
     effect: str,
     actor_id: int,
     binding_approval_mode: str = ToolApprovalMode.INHERIT,
+    scope_access_tier: str | None = None,
     require_all: bool = False,
     settings: McpSettings | None = None,
 ) -> dict:
     active = settings or McpSettings()
-    if binding_approval_mode and binding_approval_mode != ToolApprovalMode.INHERIT:
-        mode = binding_approval_mode
-        source = "agent"
+    conn_mode = str(connection.approval_mode or "")
+    raw_binding = str(binding_approval_mode or ToolApprovalMode.INHERIT.value)
+    raw_scope = str(scope_access_tier) if scope_access_tier is not None else None
+
+    invalid = conn_mode not in ACCESS_TIER_RANK
+    bind_concrete: str | None = None
+    if raw_binding != ToolApprovalMode.INHERIT.value:
+        if raw_binding not in ACCESS_TIER_RANK:
+            invalid = True
+        else:
+            bind_concrete = raw_binding
+    scope_concrete: str | None = None
+    if raw_scope is not None and raw_scope != ToolApprovalMode.INHERIT.value:
+        if raw_scope not in ACCESS_TIER_RANK:
+            invalid = True
+        else:
+            scope_concrete = raw_scope
+
+    if invalid:
+        effective_tier = ToolApprovalMode.READ_ONLY.value
+        source = "invalid_policy"
     else:
-        mode = connection.approval_mode
+        effective_tier = conn_mode
         source = "connection"
-    if mode not in (ToolApprovalMode.ALWAYS, ToolApprovalMode.WRITES, ToolApprovalMode.NEVER):
-        mode, source = ToolApprovalMode.ALWAYS, "invalid_policy"
+        if bind_concrete is not None and ACCESS_TIER_RANK[bind_concrete] < ACCESS_TIER_RANK[effective_tier]:
+            effective_tier = bind_concrete
+            source = "agent"
+        if scope_concrete is not None and ACCESS_TIER_RANK[scope_concrete] < ACCESS_TIER_RANK[effective_tier]:
+            effective_tier = scope_concrete
+            source = "space"
+
     readonly = effect == ToolEffect.READ
-    required = mode == ToolApprovalMode.ALWAYS or (mode == ToolApprovalMode.WRITES and not readonly)
+    write_blocked = effective_tier == ToolApprovalMode.READ_ONLY.value and not readonly
+    required = effective_tier == ToolApprovalMode.CONTROLLED_WRITE.value and not readonly
     constraints: list[str] = []
     if actor_id != connection.owner_id and not readonly and not is_per_user_identity_connection(connection):
-        required = True
         constraints.append(McpApprovalConstraint.UNTRUSTED_TOOL)
+        if not write_blocked:
+            required = True
     if require_all:
-        required = True
         constraints.append(McpApprovalConstraint.CALLER)
+        if not write_blocked:
+            required = True
     if active.force_approval:
-        required = True
         constraints.append(McpApprovalConstraint.DEPLOYMENT)
+        if not write_blocked:
+            required = True
     return {
-        "schema_version": 2,
-        "mode": mode,
+        "schema_version": 3,
+        "access_tier": effective_tier,
+        "binding_mode": raw_binding,
+        "scope_access_tier": raw_scope,
         "source": source,
         "connection_policy_version": connection.version,
+        "write_blocked": bool(write_blocked),
         "requires_approval": bool(required),
         "constraints": constraints,
     }
@@ -199,6 +256,7 @@ def mcp_tool_callability(
     *,
     share: McpConnectionShare | None = None,
     binding_approval_mode: str = ToolApprovalMode.INHERIT,
+    scope_access_tier: str | None = None,
     require_all: bool = False,
     settings: McpSettings | None = None,
 ) -> dict:
@@ -232,9 +290,18 @@ def mcp_tool_callability(
         effect=tool.effect,
         actor_id=actor_id,
         binding_approval_mode=binding_approval_mode,
+        scope_access_tier=scope_access_tier,
         require_all=require_all,
         settings=settings,
     )
+    if policy["write_blocked"]:
+        return {
+            "status": ToolCallability.BLOCKED,
+            "reason": ToolBlockReason.ACCESS_DENIED,
+            "message": "当前权限档位为只读，禁止执行写操作",
+            "action": "请调整连接器、智能体或协作空间权限档位",
+            "policy": policy,
+        }
     return {
         "status": ToolCallability.APPROVAL_REQUIRED if policy["requires_approval"] else ToolCallability.DIRECT,
         "reason": None,
@@ -283,19 +350,20 @@ async def cancel_affected_mcp_runs(
             continue
         effective_actor_id = effective_mcp_actor_for_connection(run, connection)
         if only_newly_requiring_approval:
-            if fixed.requires_approval:
-                continue
-            binding_mode = (fixed.approval_policy or {}).get("mode") if (fixed.approval_policy or {}).get("source") == "agent" else ToolApprovalMode.INHERIT
+            stored = parse_stored_mcp_policy(fixed.approval_policy)
             effective_effect = (effect_overrides or {}).get(fixed.remote_name, fixed.effect)
             policy = mcp_approval_policy(
                 connection,
                 effect=effective_effect,
                 actor_id=effective_actor_id,
-                binding_approval_mode=binding_mode or ToolApprovalMode.INHERIT,
+                binding_approval_mode=stored.binding_mode,
+                scope_access_tier=stored.scope_access_tier,
                 require_all=run.require_mcp_approval,
                 settings=settings,
             )
-            if not policy["requires_approval"]:
+            newly_blocked = (not stored.write_blocked) and bool(policy["write_blocked"])
+            newly_approval = (not fixed.requires_approval) and bool(policy["requires_approval"])
+            if not (newly_blocked or newly_approval):
                 continue
         with suppress(RunNotFoundError, RunConflictError):
             await request_cancel_by_system(db, run.id)

@@ -69,6 +69,7 @@ class McpSettings:
 class RunRuntimeSettings:
 
     recursion_limit: int = 9999
+    request_limit: int | None = None
     stream_flush_interval_ms: int = 150
     stream_flush_max_chars: int = 2048
     redis_enabled: bool = False

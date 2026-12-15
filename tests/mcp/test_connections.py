@@ -209,7 +209,7 @@ async def test_native_mcp_toolset_and_result_delivery(tmp_path: Path):
                 version=1,
                 config={"transport": "streamable_http", "url": "https://mcp.example.invalid/mcp", "auth_type": "none", "headers": {}},
                 enabled=True,
-                approval_mode="never",
+                approval_mode="auto_approve",
                 share_credentials=False,
             )
             conn_tool = McpConnectionTool(
@@ -269,7 +269,7 @@ async def test_run_mcp_tool_schema_hash_dedup_and_toctou_rejection(tmp_path: Pat
                 version=1,
                 config={"transport": "streamable_http", "url": "https://mcp.example.invalid/mcp", "auth_type": "none", "headers": {}},
                 enabled=True,
-                approval_mode="never",
+                approval_mode="auto_approve",
                 share_credentials=False,
             )
             conn_tool = McpConnectionTool(

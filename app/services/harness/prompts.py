@@ -182,7 +182,7 @@ PROMPT_GROUP_POLICIES: dict[str, str] = {
     ),
     "sandbox": (
         "- 专用文件工具与沙箱路径：探索、检索、读取与编辑工作区文件时优先使用专用结构化工具"
-        "（先用 find_files / search_files / list_directory 定位文件与行号，"
+        "（先用 list_files / grep / list_directory 定位文件与行号，"
         "再用 read_file 按行号范围读取，最后用 edit_file / write_file 精确修改），"
         "避免使用 run_command 执行脆弱的 find/grep/cat/sed 拼接或覆盖改写。"
         "沙箱内 /input 为外部上传与挂载资料的独立只读目录，/skills/<slug>/ 为已挂载 Skill 包静态资产与脚本的独立只读目录"

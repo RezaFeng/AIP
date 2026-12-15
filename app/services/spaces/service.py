@@ -19,16 +19,19 @@ from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode
 from app.core.enums.common import Visibility
 from app.core.enums.model import ModelCapability, ModelThinkingMode
-from app.core.enums.run import InterruptKind, InterruptState, RunState
+from app.core.enums.run import InterruptKind, InterruptState, RunState, RunTriggerSource
 from app.core.enums.space import (
     SpaceAgentAccessTier,
+    SpaceAmbientAccessTier,
     SpaceApprovalPolicy,
     SpaceAutoRespondMode,
     SpaceAutomationManagePolicy,
     SpaceMemberRole,
     SpaceSenderType,
+    resolve_space_access_tier,
+    resolve_space_approval_policy,
 )
-from app.core.enums.tool import BuiltinCapability
+from app.core.enums.tool import ACCESS_TIER_RANK, BuiltinCapability, ToolApprovalMode
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
@@ -680,6 +683,8 @@ async def _serialize_spaces_batch(
                 context_prompt=space.context_prompt,
                 default_model_id=space.default_model_id,
                 default_approval_policy=SpaceApprovalPolicy(space.default_approval_policy),
+                default_access_tier=SpaceAgentAccessTier(space.default_access_tier or SpaceAgentAccessTier.CONTROLLED_WRITE.value),
+                ambient_access_tier=SpaceAmbientAccessTier(space.ambient_access_tier or SpaceAmbientAccessTier.INHERIT.value),
                 automation_manage_policy=SpaceAutomationManagePolicy(space.automation_manage_policy),
                 auto_respond_mode=SpaceAutoRespondMode(space.auto_respond_mode or SpaceAutoRespondMode.SMART_ASSIST.value),
                 router_prompt=space.router_prompt or "",
@@ -736,6 +741,9 @@ async def create_space(
         context_prompt=body.context_prompt,
         default_model_id=body.default_model_id,
         default_approval_policy=body.default_approval_policy.value,
+        default_access_tier=body.default_access_tier.value,
+        ambient_access_tier=body.ambient_access_tier.value,
+        assistant_access_tier=SpaceAgentAccessTier.INHERIT.value,
         automation_manage_policy=body.automation_manage_policy.value,
         auto_respond_mode=body.auto_respond_mode.value,
         router_prompt=body.router_prompt,
@@ -785,7 +793,7 @@ async def create_space(
                 added_by_user_id=actor.id,
                 delegated_by_user_id=actor.id,
                 access_tier=spec.access_tier.value,
-                approval_policy=(spec.approval_policy or body.default_approval_policy).value,
+                approval_policy=(spec.approval_policy or SpaceApprovalPolicy.INHERIT).value,
                 workspace_mode=spec.workspace_mode,
                 enabled=True,
                 is_deleted=0,
@@ -837,6 +845,97 @@ async def get_space(db: AsyncSession, space_id: str, actor_id: int) -> SpaceOut:
     return (await _serialize_spaces_batch(db, [(space, member)]))[0]
 
 
+_AMBIENT_TIER_RANK: dict[str, int] = {
+    SpaceAmbientAccessTier.READ_ONLY.value: 0,
+    SpaceAmbientAccessTier.CONTROLLED_WRITE.value: 1,
+    SpaceAmbientAccessTier.INHERIT.value: 3,
+}
+
+
+async def resolve_space_target_access_tier(
+    db: AsyncSession,
+    space_id: str,
+    agent_id: int | None,
+    *,
+    is_ambient: bool = False,
+) -> str:
+    """单一真相源解析协作空间内群助手或入驻专职智能体的生效三档权限。"""
+    space_row = (
+        await db.execute(
+            select(
+                CollabSpace.default_access_tier,
+                CollabSpace.ambient_access_tier,
+                CollabSpace.assistant_access_tier,
+            ).where(
+                CollabSpace.id == space_id,
+                CollabSpace.is_deleted == 0,
+            )
+        )
+    ).first()
+    if space_row is None:
+        return ToolApprovalMode.READ_ONLY.value
+    default_tier, ambient_tier, assistant_tier = space_row[0], space_row[1], space_row[2]
+    if agent_id is None:
+        configured = assistant_tier
+    else:
+        configured = await db.scalar(
+            select(CollabSpaceAgent.access_tier).where(
+                CollabSpaceAgent.space_id == space_id,
+                CollabSpaceAgent.agent_id == agent_id,
+                CollabSpaceAgent.removed_at.is_(None),
+                CollabSpaceAgent.is_deleted == 0,
+                CollabSpaceAgent.enabled.is_(True),
+            )
+        )
+        if configured is None:
+            return ToolApprovalMode.READ_ONLY.value
+    return resolve_space_access_tier(
+        configured,
+        space_default_tier=default_tier,
+        ambient_tier=ambient_tier,
+        is_ambient=is_ambient,
+    )
+
+
+async def _cancel_space_active_runs_on_tightening(
+    db: AsyncSession,
+    space_id: str,
+    *,
+    agent_id: int | None = None,
+    assistant_only: bool = False,
+    ambient_only: bool = False,
+    agent_ids_filter: Sequence[int] | None = None,
+    include_assistant: bool = False,
+) -> bool:
+    """空间或单员权限收紧时取消受影响的未终态运行，杜绝在途任务沿用旧宽权限。"""
+    conds: list[Any] = [
+        AgentRun.space_id == space_id,
+        AgentRun.state.not_in(TERMINAL_STATES),
+    ]
+    if assistant_only:
+        conds.append(AgentRun.agent_id.is_(None))
+    elif agent_id is not None:
+        conds.append(AgentRun.agent_id == agent_id)
+    elif agent_ids_filter is not None or include_assistant:
+        or_clauses: list[Any] = []
+        if agent_ids_filter:
+            or_clauses.append(AgentRun.agent_id.in_(list(agent_ids_filter)))
+        if include_assistant:
+            or_clauses.append(AgentRun.agent_id.is_(None))
+        if not or_clauses:
+            return False
+        conds.append(or_(*or_clauses))
+    if ambient_only:
+        conds.append(AgentRun.trigger_source == RunTriggerSource.AMBIENT.value)
+    active_runs = list((await db.scalars(select(AgentRun).where(*conds))).all())
+    if not active_runs:
+        return False
+    for active in active_runs:
+        cancelled = await request_cancel_by_system(db, active.id)
+        queue_run_notification(db, cancelled.id, terminal=(cancelled.state in TERMINAL_STATES))
+    return True
+
+
 async def update_space(
     db: AsyncSession,
     space_id: str,
@@ -859,12 +958,31 @@ async def update_space(
             updates[key] = changes[key]
     if "default_approval_policy" in changes and changes["default_approval_policy"] is not None:
         updates["default_approval_policy"] = SpaceApprovalPolicy(changes["default_approval_policy"]).value
+    if "default_access_tier" in changes and changes["default_access_tier"] is not None:
+        updates["default_access_tier"] = SpaceAgentAccessTier(changes["default_access_tier"]).value
+    if "ambient_access_tier" in changes and changes["ambient_access_tier"] is not None:
+        updates["ambient_access_tier"] = SpaceAmbientAccessTier(changes["ambient_access_tier"]).value
     if "automation_manage_policy" in changes and changes["automation_manage_policy"] is not None:
         updates["automation_manage_policy"] = SpaceAutomationManagePolicy(changes["automation_manage_policy"]).value
     if "auto_respond_mode" in changes and changes["auto_respond_mode"] is not None:
         updates["auto_respond_mode"] = SpaceAutoRespondMode(changes["auto_respond_mode"]).value
     if "router_thinking_mode" in changes and changes["router_thinking_mode"] is not None:
         updates["router_thinking_mode"] = ModelThinkingMode(changes["router_thinking_mode"]).value
+
+    old_default_tier = space.default_access_tier or SpaceAgentAccessTier.CONTROLLED_WRITE.value
+    old_ambient_tier = space.ambient_access_tier or SpaceAmbientAccessTier.INHERIT.value
+    new_default_tier = (
+        SpaceAgentAccessTier(changes["default_access_tier"]).value
+        if "default_access_tier" in changes and changes["default_access_tier"] is not None
+        else old_default_tier
+    )
+    new_ambient_tier = (
+        SpaceAmbientAccessTier(changes["ambient_access_tier"]).value
+        if "ambient_access_tier" in changes and changes["ambient_access_tier"] is not None
+        else old_ambient_tier
+    )
+    default_tightened = ACCESS_TIER_RANK.get(new_default_tier, 0) < ACCESS_TIER_RANK.get(old_default_tier, 0)
+    ambient_tightened = _AMBIENT_TIER_RANK.get(new_ambient_tier, 0) < _AMBIENT_TIER_RANK.get(old_ambient_tier, 0)
 
     res = await db.execute(
         update(CollabSpace)
@@ -874,9 +992,36 @@ async def update_space(
     )
     if res.rowcount != 1:
         raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="协作空间版本已变化，请刷新后重试")
+    cancelled_any = False
+    if default_tightened:
+        inherit_agent_ids = list(
+            (
+                await db.scalars(
+                    select(CollabSpaceAgent.agent_id).where(
+                        CollabSpaceAgent.space_id == space_id,
+                        CollabSpaceAgent.access_tier == SpaceAgentAccessTier.INHERIT.value,
+                        CollabSpaceAgent.removed_at.is_(None),
+                        CollabSpaceAgent.is_deleted == 0,
+                    )
+                )
+            ).all()
+        )
+        include_asst = (space.assistant_access_tier or SpaceAgentAccessTier.INHERIT.value) == SpaceAgentAccessTier.INHERIT.value
+        if await _cancel_space_active_runs_on_tightening(
+            db,
+            space_id,
+            agent_ids_filter=inherit_agent_ids,
+            include_assistant=include_asst,
+        ):
+            cancelled_any = True
+    if ambient_tightened:
+        if await _cancel_space_active_runs_on_tightening(db, space_id, ambient_only=True):
+            cancelled_any = True
     queue_space_event(db, space_id, "member.updated", payload={"action": "space_updated"}, redis_enabled=redis_enabled)
     await db.commit()
     await db.refresh(space)
+    if cancelled_any:
+        await drain_run_notifications(db, redis_enabled=redis_enabled)
     await drain_space_events(db, redis_enabled=redis_enabled)
     return (await _serialize_spaces_batch(db, [(space, member)]))[0]
 
@@ -1266,8 +1411,21 @@ async def list_space_agents(db: AsyncSession, space_id: str, actor_id: int) -> l
         active_member_ids,
         delegators_by_id,
     )
-    assistant_policy = SpaceApprovalPolicy(space.assistant_approval_policy or space.default_approval_policy)
-    assistant_tier = SpaceAgentAccessTier(space.assistant_access_tier or SpaceAgentAccessTier.CONTROLLED_WRITE.value)
+    assistant_policy = (
+        SpaceApprovalPolicy(space.assistant_approval_policy)
+        if space.assistant_approval_policy is not None
+        else SpaceApprovalPolicy.INHERIT
+    )
+    assistant_effective_policy = SpaceApprovalPolicy(
+        resolve_space_approval_policy(
+            space.assistant_approval_policy,
+            space_default_policy=space.default_approval_policy,
+        )
+    )
+    assistant_tier = SpaceAgentAccessTier(space.assistant_access_tier or SpaceAgentAccessTier.INHERIT.value)
+    assistant_effective_tier = SpaceAgentAccessTier(
+        resolve_space_access_tier(assistant_tier.value, space_default_tier=space.default_access_tier)
+    )
 
     out: list[SpaceAgentOut] = [
         SpaceAgentOut(
@@ -1284,7 +1442,9 @@ async def list_space_agents(db: AsyncSession, space_id: str, actor_id: int) -> l
                 else None
             ),
             access_tier=assistant_tier,
+            effective_access_tier=assistant_effective_tier,
             approval_policy=assistant_policy,
+            effective_approval_policy=assistant_effective_policy,
             workspace_mode="isolated",
             enabled=True,
             credential_healthy=assistant_healthy,
@@ -1313,7 +1473,16 @@ async def list_space_agents(db: AsyncSession, space_id: str, actor_id: int) -> l
                 delegated_by_user_id=item.delegated_by_user_id,
                 delegated_by_name=delegator_names.get(item.delegated_by_user_id),
                 access_tier=SpaceAgentAccessTier(item.access_tier),
+                effective_access_tier=SpaceAgentAccessTier(
+                    resolve_space_access_tier(item.access_tier, space_default_tier=space.default_access_tier)
+                ),
                 approval_policy=SpaceApprovalPolicy(item.approval_policy),
+                effective_approval_policy=SpaceApprovalPolicy(
+                    resolve_space_approval_policy(
+                        item.approval_policy,
+                        space_default_policy=space.default_approval_policy,
+                    )
+                ),
                 workspace_mode="readonly" if item.workspace_mode == "readonly" else "isolated",
                 enabled=bool(item.enabled and agent.enabled),
                 credential_healthy=healthy,
@@ -1368,8 +1537,19 @@ async def _serialize_space_assistant_config(
         system_prompt=(assistant_agent.system_prompt or SPACE_ASSISTANT_SYSTEM_PROMPT),
         default_model_id=assistant_agent.default_model_id,
         thinking_mode=ModelThinkingMode(assistant_agent.thinking_mode or ModelThinkingMode.AUTO.value),
-        access_tier=SpaceAgentAccessTier(space.assistant_access_tier or SpaceAgentAccessTier.CONTROLLED_WRITE.value),
-        approval_policy=SpaceApprovalPolicy(space.assistant_approval_policy or space.default_approval_policy),
+        access_tier=SpaceAgentAccessTier(space.assistant_access_tier or SpaceAgentAccessTier.INHERIT.value),
+        effective_access_tier=SpaceAgentAccessTier(
+            resolve_space_access_tier(
+                space.assistant_access_tier or SpaceAgentAccessTier.INHERIT.value,
+                space_default_tier=space.default_access_tier,
+            )
+        ),
+        approval_policy=SpaceApprovalPolicy(
+            resolve_space_approval_policy(
+                space.assistant_approval_policy,
+                space_default_policy=space.default_approval_policy,
+            )
+        ),
         explicit_approval_policy=(
             SpaceApprovalPolicy(space.assistant_approval_policy) if space.assistant_approval_policy is not None else None
         ),
@@ -1503,14 +1683,23 @@ async def update_space_assistant_config(
     if validated_mcps is not None:
         await replace_agent_mcp_connections(db, assistant_agent.id, validated_mcps)
 
+    old_asst_eff = resolve_space_access_tier(space.assistant_access_tier, space_default_tier=space.default_access_tier)
     if "access_tier" in changes and changes["access_tier"] is not None:
         space.assistant_access_tier = SpaceAgentAccessTier(changes["access_tier"]).value
+    new_asst_eff = resolve_space_access_tier(space.assistant_access_tier, space_default_tier=space.default_access_tier)
+    asst_tightened = ACCESS_TIER_RANK.get(new_asst_eff, 0) < ACCESS_TIER_RANK.get(old_asst_eff, 0)
     if "approval_policy" in changes:
-        space.assistant_approval_policy = (
-            SpaceApprovalPolicy(changes["approval_policy"]).value if changes["approval_policy"] is not None else None
-        )
+        raw_ap = changes["approval_policy"]
+        if raw_ap is None or SpaceApprovalPolicy(raw_ap) == SpaceApprovalPolicy.INHERIT:
+            space.assistant_approval_policy = None
+        else:
+            space.assistant_approval_policy = SpaceApprovalPolicy(raw_ap).value
     space.assistant_delegated_by_user_id = actor_id if (target_skill_ids or target_mcps) else None
     space.update_time = now
+
+    cancelled_asst = False
+    if asst_tightened:
+        cancelled_asst = await _cancel_space_active_runs_on_tightening(db, space_id, assistant_only=True)
 
     audit(db, "space.assistant.updated", actor_id=actor_id, target_id=assistant_agent.id, subject=space.id)
     queue_space_event(
@@ -1523,6 +1712,8 @@ async def update_space_assistant_config(
     await db.commit()
     await db.refresh(space)
     await db.refresh(assistant_agent)
+    if cancelled_asst:
+        await drain_run_notifications(db, redis_enabled=redis_enabled)
     await drain_space_events(db, redis_enabled=redis_enabled)
     return await _serialize_space_assistant_config(db, space, member, assistant_agent)
 
@@ -1542,7 +1733,7 @@ async def add_space_agent(
     await _validate_agent_for_space(db, actor_id, agent_id=body.agent_id)
 
     existing = await db.scalar(select(CollabSpaceAgent).where(CollabSpaceAgent.space_id == space_id, CollabSpaceAgent.agent_id == body.agent_id))
-    policy_val = (body.approval_policy or SpaceApprovalPolicy(space.default_approval_policy)).value
+    policy_val = (body.approval_policy or SpaceApprovalPolicy.INHERIT).value
     if existing is not None:
         if existing.removed_at is None and existing.is_deleted == 0:
             raise CustomException(status_code=409, custom_code=10005, detail="该智能体已在协作空间中")
@@ -1592,7 +1783,7 @@ async def update_space_agent(
     redis_enabled: bool = False,
 ) -> SpaceAgentOut:
     """调整群内智能体权限配置；停用时同步取消其在途任务并暂停关联空间自动任务。"""
-    _space, actor_member = await get_active_space_and_member(db, space_id, actor_id)
+    space, actor_member = await get_active_space_and_member(db, space_id, actor_id)
     require_space_admin(actor_member)
     row = await db.scalar(
         select(CollabSpaceAgent).where(
@@ -1609,8 +1800,11 @@ async def update_space_agent(
         await _validate_agent_for_space(db, actor_id, agent_id=agent_id)
         row.delegated_by_user_id = actor_id
 
+    old_eff_tier = resolve_space_access_tier(row.access_tier, space_default_tier=space.default_access_tier)
     if body.access_tier is not None:
         row.access_tier = body.access_tier.value
+    new_eff_tier = resolve_space_access_tier(row.access_tier, space_default_tier=space.default_access_tier)
+    tier_tightened = ACCESS_TIER_RANK.get(new_eff_tier, 0) < ACCESS_TIER_RANK.get(old_eff_tier, 0)
     if body.approval_policy is not None:
         row.approval_policy = body.approval_policy.value
     if body.workspace_mode is not None:
@@ -1620,22 +1814,12 @@ async def update_space_agent(
     if body.enabled is not None:
         row.enabled = body.enabled
 
+    cancelled_runs = False
     if disabling:
         await pause_space_automations_by_agents(db, space_id, [agent_id])
-        active_runs = list(
-            (
-                await db.scalars(
-                    select(AgentRun).where(
-                        AgentRun.space_id == space_id,
-                        AgentRun.agent_id == agent_id,
-                        AgentRun.state.not_in(TERMINAL_STATES),
-                    )
-                )
-            ).all()
-        )
-        for run in active_runs:
-            cancelled = await request_cancel_by_system(db, run.id)
-            queue_run_notification(db, cancelled.id, terminal=(cancelled.state in TERMINAL_STATES))
+        cancelled_runs = await _cancel_space_active_runs_on_tightening(db, space_id, agent_id=agent_id)
+    elif tier_tightened:
+        cancelled_runs = await _cancel_space_active_runs_on_tightening(db, space_id, agent_id=agent_id)
 
     queue_space_event(
         db,
@@ -1645,7 +1829,7 @@ async def update_space_agent(
         redis_enabled=redis_enabled,
     )
     await db.commit()
-    if disabling:
+    if cancelled_runs:
         await drain_run_notifications(db, redis_enabled=redis_enabled)
     await drain_space_events(db, redis_enabled=redis_enabled)
     items = await list_space_agents(db, space_id, actor_id)

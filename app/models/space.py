@@ -10,6 +10,7 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.space import (
     SpaceAgentAccessTier,
+    SpaceAmbientAccessTier,
     SpaceApprovalPolicy,
     SpaceAutoRespondMode,
     SpaceAutomationManagePolicy,
@@ -41,6 +42,20 @@ class CollabSpace(CustomBaseModel):
         default=SpaceApprovalPolicy.TRIGGER_USER.value,
         server_default=SpaceApprovalPolicy.TRIGGER_USER.value,
         comment="空间默认审批策略：trigger_user / space_admin / agent_owner",
+    )
+    default_access_tier: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=SpaceAgentAccessTier.CONTROLLED_WRITE.value,
+        server_default=SpaceAgentAccessTier.CONTROLLED_WRITE.value,
+        comment="空间默认工具权限档位：read_only / controlled_write / auto_approve",
+    )
+    ambient_access_tier: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=SpaceAmbientAccessTier.INHERIT.value,
+        server_default=SpaceAmbientAccessTier.INHERIT.value,
+        comment="空间智能感知（AMBIENT）触发时的工具权限档位上限：inherit / controlled_write / read_only",
     )
     automation_manage_policy: Mapped[str] = mapped_column(
         String(24),
@@ -83,9 +98,9 @@ class CollabSpace(CustomBaseModel):
     assistant_access_tier: Mapped[str] = mapped_column(
         String(24),
         nullable=False,
-        default=SpaceAgentAccessTier.CONTROLLED_WRITE.value,
-        server_default=SpaceAgentAccessTier.CONTROLLED_WRITE.value,
-        comment="内置群助手外部工具读写档位：read_only / controlled_write",
+        default=SpaceAgentAccessTier.INHERIT.value,
+        server_default=SpaceAgentAccessTier.INHERIT.value,
+        comment="内置群助手外部工具权限档位：inherit（跟随群默认）/ read_only / controlled_write / auto_approve",
     )
     assistant_approval_policy: Mapped[str | None] = mapped_column(
         String(24),
@@ -174,16 +189,16 @@ class CollabSpaceAgent(CustomBaseModel):
     access_tier: Mapped[str] = mapped_column(
         String(24),
         nullable=False,
-        default=SpaceAgentAccessTier.READ_ONLY.value,
-        server_default=SpaceAgentAccessTier.READ_ONLY.value,
-        comment="单员工具读写档位：read_only / controlled_write",
+        default=SpaceAgentAccessTier.INHERIT.value,
+        server_default=SpaceAgentAccessTier.INHERIT.value,
+        comment="单员工具权限档位：inherit（跟随群默认）/ read_only / controlled_write / auto_approve",
     )
     approval_policy: Mapped[str] = mapped_column(
         String(24),
         nullable=False,
-        default=SpaceApprovalPolicy.TRIGGER_USER.value,
-        server_default=SpaceApprovalPolicy.TRIGGER_USER.value,
-        comment="单员写操作审批策略：trigger_user / space_admin / agent_owner",
+        default=SpaceApprovalPolicy.INHERIT.value,
+        server_default=SpaceApprovalPolicy.INHERIT.value,
+        comment="单员写操作审批策略：inherit（跟随群默认）/ trigger_user / space_admin / agent_owner",
     )
     workspace_mode: Mapped[str] = mapped_column(
         String(16),

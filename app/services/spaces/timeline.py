@@ -21,12 +21,13 @@ from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
 from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState, RunTriggerSource, describe_run_failure
 from app.core.enums.space import (
-    SpaceAgentAccessTier,
     SpaceApprovalPolicy,
     SpaceAutoRespondMode,
     SpaceFileSource,
     SpaceMemberRole,
     SpaceSenderType,
+    resolve_space_access_tier,
+    resolve_space_approval_policy,
 )
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.db.session import AsyncSessionLocal
@@ -118,10 +119,16 @@ def compute_space_run_access(
     is_admin = member.role in (SpaceMemberRole.OWNER.value, SpaceMemberRole.ADMIN.value)
     if space_agent is not None:
         delegator_id = space_agent.delegated_by_user_id
-        policy = space_agent.approval_policy
+        policy = resolve_space_approval_policy(
+            space_agent.approval_policy,
+            space_default_policy=space.default_approval_policy,
+        )
     else:
         delegator_id = space.assistant_delegated_by_user_id if assistant_delegator_active else None
-        policy = space.assistant_approval_policy or space.default_approval_policy
+        policy = resolve_space_approval_policy(
+            space.assistant_approval_policy,
+            space_default_policy=space.default_approval_policy,
+        )
     can_cancel = actor_id == trigger_uid or is_admin or (delegator_id is not None and actor_id == delegator_id)
 
     if policy == SpaceApprovalPolicy.SPACE_ADMIN.value:
@@ -807,14 +814,19 @@ async def launch_space_task_run(
             graceful_agent_degrade=True,
             agent_public_only=(eff_cred_actor_id is None),
         )
-        assistant_read_only = is_ambient or (space.assistant_access_tier == SpaceAgentAccessTier.READ_ONLY.value)
+        assistant_access_tier = resolve_space_access_tier(
+            space.assistant_access_tier,
+            space_default_tier=space.default_access_tier,
+            ambient_tier=space.ambient_access_tier,
+            is_ambient=is_ambient,
+        )
         await snapshot_run_tools(
             db,
             run.id,
             assistant_ag.id,
             skill_owner_actor,
             settings=mcp_settings,
-            read_only_only=assistant_read_only,
+            access_tier=assistant_access_tier,
             graceful_degrade=True,
             public_shared_only=(eff_cred_actor_id is None),
         )
@@ -877,13 +889,19 @@ async def launch_space_task_run(
             extra_actor_id=actor_id,
             agent_owner_id=ag.owner_id,
         )
+        agent_access_tier = resolve_space_access_tier(
+            sa.access_tier,
+            space_default_tier=space.default_access_tier,
+            ambient_tier=space.ambient_access_tier,
+            is_ambient=is_ambient,
+        )
         await snapshot_run_tools(
             db,
             run.id,
             ag.id,
             cred_actor_id,
             settings=mcp_settings,
-            read_only_only=(is_ambient or sa.access_tier == SpaceAgentAccessTier.READ_ONLY.value),
+            access_tier=agent_access_tier,
         )
 
     if artifacts:

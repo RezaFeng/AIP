@@ -122,6 +122,14 @@ class ProviderKindOut(BaseModel):
     suggested_base_url: str | None = Field(default=None, description="建议的服务根地址示例", examples=["http://127.0.0.1:8000/v1"])
 
 
+class StandardModelOut(BaseModel):
+    canonical_id: str = Field(description="标准模型唯一标识（provider:model_id）", examples=["openai:gpt-5"])
+    provider_id: str = Field(description="标准厂商标识", examples=["openai"])
+    model_id: str = Field(description="标准模型 ID", examples=["gpt-5"])
+    display_name: str = Field(description="标准模型显示名称", examples=["GPT-5"])
+    context_window: int | None = Field(default=None, description="权威上下文窗口大小（Token 数）", examples=[400000])
+
+
 class ModelCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -140,6 +148,12 @@ class ModelCreateIn(BaseModel):
         examples=[{"tools": True}],
     )
     context_window: int | None = Field(default=None, gt=0, description="上下文窗口大小（Token 数）", examples=[131072])
+    standard_model: str | None = Field(
+        default=None,
+        max_length=128,
+        description="手动映射的标准模型标识（如 openai:gpt-5），用于自动继承权威上下文窗口",
+        examples=["openai:gpt-5", None],
+    )
     max_output_tokens: int | None = Field(default=None, gt=0, description="模型物理最大输出 Token 数", examples=[16384])
     embedding_dimensions: int | None = Field(default=None, gt=0, description="向量模型输出维度", examples=[1024])
     dialect_config: dict[str, Any] = Field(default_factory=dict, description="协议参数与方言覆盖配置", examples=[{}])
@@ -164,6 +178,12 @@ class ModelUpdateIn(BaseModel):
         examples=[{"vision": False}],
     )
     context_window: int | None = Field(default=None, gt=0, description="上下文窗口大小（Token 数）", examples=[131072])
+    standard_model: str | None = Field(
+        default=None,
+        max_length=128,
+        description="手动映射的标准模型标识（如 openai:gpt-5），用于自动继承权威上下文窗口",
+        examples=["openai:gpt-5", None],
+    )
     max_output_tokens: int | None = Field(default=None, gt=0, description="模型物理最大输出 Token 数", examples=[16384])
     embedding_dimensions: int | None = Field(default=None, gt=0, description="向量模型输出维度", examples=[1024])
     dialect_config: dict[str, Any] | None = Field(default=None, description="协议参数与方言覆盖配置", examples=[{}])
@@ -211,6 +231,16 @@ class ModelOut(BaseModel):
     availability_failure: str | None = Field(default=None, description="最近确认的模型访问故障", examples=[None])
     availability_checked_at: UtcDatetime | None = Field(default=None, description="最近模型访问状态核验时间（UTC）", examples=["2026-12-10T10:00:00Z"])
     context_window: int | None = Field(default=None, description="上下文窗口大小（Token 数）", examples=[131072])
+    standard_model: str | None = Field(
+        default=None,
+        description="手动映射的标准模型标识（如 openai:gpt-5）",
+        examples=["openai:gpt-5", None],
+    )
+    effective_context_window: int | None = Field(
+        default=None,
+        description="综合手动配置、标准模型映射与自动识别后的当前生效上下文窗口（Token 数）",
+        examples=[400000, None],
+    )
     max_output_tokens: int | None = Field(default=None, description="模型物理最大输出 Token 数", examples=[16384])
     embedding_dimensions: int | None = Field(default=None, description="向量模型输出维度", examples=[1024])
     dialect_config: dict[str, Any] = Field(default_factory=dict, description="协议参数与方言覆盖配置", examples=[{}])
@@ -254,6 +284,12 @@ class ModelImportItem(BaseModel):
         examples=[{}],
     )
     context_window: int | None = Field(default=None, gt=0, description="上下文窗口大小（Token 数）", examples=[131072])
+    standard_model: str | None = Field(
+        default=None,
+        max_length=128,
+        description="手动映射的标准模型标识（如 openai:gpt-5）",
+        examples=["openai:gpt-5", None],
+    )
     max_output_tokens: int | None = Field(default=None, gt=0, description="物理最大输出 Token 数", examples=[16384])
     embedding_dimensions: int | None = Field(default=None, gt=0, description="向量模型输出维度", examples=[1024])
     status: Literal[0, 1] = Field(default=1, description="状态：1 启用，0 停用", examples=[1])

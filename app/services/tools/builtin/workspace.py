@@ -48,12 +48,20 @@ WORKSPACE_OUTPUT_DIR = "/workspace/output"
 MAX_AUTO_PUBLISH_DELIVERABLES = 20
 
 _WORKSPACE_ALLOWED_PATTERNS = ("workspace", "workspace/**", "input", "input/**", "skills", "skills/**")
-_WORKSPACE_READONLY_PATTERNS = ("input", "input/**", "skills", "skills/**")
+_WORKSPACE_READONLY_PATTERNS = ("input", "input/**", "skills", "skills/**", "**/.pydantic-ai-harness/**")
 
 
 def is_readonly_workspace_run(run: AgentRun) -> bool:
     """判断运行是否处于工作区只读模式（结构化剥离写/改/删与发布能力）。"""
     return run.workspace_mode == AgentWorkspaceMode.READONLY.value
+
+
+def has_ephemeral_workspace_acquired(capabilities: Sequence[AbstractCapability[Any]]) -> bool:
+    """检查当前运行是否已实际获取了非持久化临时沙箱（临时沙箱会在 close_run 时销毁，不宜排空重排）。"""
+    for cap in capabilities:
+        if isinstance(cap, SandboxWorkspaceCapability) and cap.backend.was_acquired and not cap.backend._scope.persistent:
+            return True
+    return False
 
 
 async def has_workspace_file_access(db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> bool:
@@ -78,8 +86,8 @@ def _fs_entry(model_name: str, display_name: str, description: str) -> ToolCatal
 _NATIVE_FS_READ_ENTRIES: tuple[ToolCatalogEntry, ...] = (
     _fs_entry("read_file", "读取工作区文件", "按行号范围读取 /workspace、只读 /input 或 /skills 文件，视觉模型下可直接查看图片"),
     _fs_entry("list_directory", "列出工作区目录", "列出 /workspace、只读 /input 或 /skills 目录条目"),
-    _fs_entry("search_files", "检索工作区内容", "按正则表达式检索 /workspace、只读 /input 或 /skills 文本内容"),
-    _fs_entry("find_files", "匹配工作区文件", "按通配符查找 /workspace、只读 /input 或 /skills 文件清单"),
+    _fs_entry("grep", "检索工作区内容", "使用正则或字面量检索 /workspace、只读 /input 或 /skills 文本内容（支持上下文行与 glob/类型过滤）"),
+    _fs_entry("list_files", "列出工作区文件", "按通配符列出 /workspace、只读 /input 或 /skills 文件清单"),
     _fs_entry("file_info", "查看文件元信息", "查看 /workspace、/input 或 /skills 文件路径与体积信息"),
 )
 _NATIVE_FS_WRITE_ENTRIES: tuple[ToolCatalogEntry, ...] = (
@@ -90,6 +98,9 @@ _NATIVE_FS_WRITE_ENTRIES: tuple[ToolCatalogEntry, ...] = (
     ),
     _fs_entry("edit_file", "编辑工作区文件", "对会话沙箱 /workspace 文本文件执行精确片段替换"),
     _fs_entry("create_directory", "创建工作区目录", "在会话沙箱 /workspace 内创建目录"),
+)
+_NATIVE_FS_TOOL_NAMES: tuple[str, ...] = tuple(
+    entry.model_name for entry in (*_NATIVE_FS_READ_ENTRIES, *_NATIVE_FS_WRITE_ENTRIES)
 )
 _DELETE_WORKSPACE_ENTRY = ToolCatalogEntry(
     model_name="delete_workspace_file",
@@ -389,12 +400,15 @@ class WorkspaceToolSource:
         )
         fs_capability = FileSystem(
             root_dir="/",
+            tools=_NATIVE_FS_TOOL_NAMES,
             allowed_patterns=_WORKSPACE_ALLOWED_PATTERNS,
             read_only_patterns=_WORKSPACE_READONLY_PATTERNS,
             read_only=readonly,
-            max_read_lines=500,
-            max_read_chars=32000,
+            content_hashes=False,
+            max_read_lines=2000,
+            max_read_chars=32_000,
             max_line_chars=2000,
+            max_retries=5,
             max_media_bytes=MAX_WORKSPACE_IMAGE_BYTES if supports_vision else 1,
             max_find_results=500,
             max_search_results=200,

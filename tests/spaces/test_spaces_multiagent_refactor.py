@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -30,9 +31,7 @@ from app.services.spaces.service import SPACE_ASSISTANT_BUILTIN_CAPABILITIES
 from app.services.spaces.timeline import dispatch_ambient_space_targets
 from app.services.sessions.workspace_tasks import (
     WorkspaceTaskToolSource,
-    _make_cancel_workspace_task_tool,
     _make_dispatch_workspace_task_tool,
-    _make_update_queued_workspace_task_tool,
 )
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.registry import ToolContext, ToolSourceContext
@@ -261,7 +260,7 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
             assert bob_own_after is not None
             assert bob_own_after.state == RunState.CANCELLED
 
-        # AMBIENT 触发源校验：SpaceTaskToolSource 仅暴露 list/dispatch；AutomationToolSource 仅暴露 list；直接调用写工具抛 ModelRetry
+        # AMBIENT 触发源校验：默认 inherit 跟随群权限暴露全部工具；收紧为 read_only 时 V1 保留可见且写工具 write_blocked=True
         async with env.sessions() as db:
             await db.execute(
                 update(AgentRun)
@@ -275,25 +274,64 @@ async def test_space_task_tool_rbac_and_ambient_trigger_guards(tmp_path: Path):
 
             ctx_src = ToolSourceContext(sessions=env.sessions, model=model, settings=AppSettings())
             space_specs = await WorkspaceTaskToolSource().specs(db, ambient_run, context=ctx_src)
-            assert [s.name for s in space_specs] == ["list_workspace_tasks", "dispatch_workspace_task"]
+            assert [s.name for s in space_specs] == [
+                "list_workspace_tasks",
+                "dispatch_workspace_task",
+                "update_queued_workspace_task",
+                "cancel_workspace_task",
+            ]
+            assert all(not s.write_blocked for s in space_specs)
 
             auto_specs = await AutomationToolSource().specs(db, ambient_run, context=ctx_src)
-            assert [s.name for s in auto_specs] == ["list_automations"]
+            assert [s.name for s in auto_specs] == [
+                "list_automations",
+                "create_automation",
+                "update_automation",
+                "toggle_automation",
+                "delete_automation",
+            ]
+            assert all(s.requires_approval and not s.write_blocked for s in auto_specs if s.name != "list_automations")
 
-            tool_ctx = ToolContext(
-                run_id=ambient_run.id,
-                owner_id=ambient_run.owner_id,
-                lease_token="test-lease",
-                sessions=env.sessions,
+            # 将空间智能感知档位收紧为 read_only 后：V1 保留全部工具，写工具标记 write_blocked=True，直接调用返回拒绝 JSON
+            sp = await db.get(CollabSpace, space_id)
+            assert sp is not None
+            sp.ambient_access_tier = "read_only"
+            await db.commit()
+
+            ro_space_specs = await WorkspaceTaskToolSource().specs(db, ambient_run, context=ctx_src)
+            ro_space_by_name = {s.name: s for s in ro_space_specs}
+            assert ro_space_by_name["dispatch_workspace_task"].write_blocked is False
+            assert ro_space_by_name["update_queued_workspace_task"].write_blocked is True
+            assert ro_space_by_name["cancel_workspace_task"].write_blocked is True
+
+            ro_auto_specs = await AutomationToolSource().specs(db, ambient_run, context=ctx_src)
+            assert all(
+                s.write_blocked and not s.requires_approval for s in ro_auto_specs if s.name != "list_automations"
+            )
+
+            # 通过真实 WorkerToolResolver 装配后调用只读拦截写工具，返回 read_only_permission JSON
+            from datetime import timedelta
+            from app.models.base import shanghai_now
+
+            ambient_run.state = RunState.RUNNING
+            ambient_run.lease_token = "test-lease"
+            ambient_run.lease_expires_at = shanghai_now(naive=True) + timedelta(minutes=5)
+            await db.commit()
+
+            ro_resolver = make_worker_tool_resolver(
+                env.sessions,
+                sources=(WorkspaceTaskToolSource(),),
                 settings=AppSettings(),
             )
-            upd_tool = _make_update_queued_workspace_task_tool(tool_ctx)
-            with pytest.raises(ModelRetry, match="智能感知主动协助模式"):
-                await upd_tool.function(None, run_id=r1["run_id"], input_text="不应生效")
+            ro_resolved = await ro_resolver(db, ambient_run)
+            ro_tools = {t.name: t for t in ro_resolved.tools}
+            upd_res = json.loads(
+                await ro_tools["update_queued_workspace_task"].function(None, run_id=r1["run_id"], input_text="不应生效")
+            )
+            assert upd_res["blocked"] is True and upd_res["reason"] == "read_only_permission"
 
-            cancel_tool = _make_cancel_workspace_task_tool(tool_ctx)
-            with pytest.raises(ModelRetry, match="智能感知主动协助模式"):
-                await cancel_tool.function(None, run_id=r1["run_id"])
+            cancel_res = json.loads(await ro_tools["cancel_workspace_task"].function(None, run_id=r1["run_id"]))
+            assert cancel_res["blocked"] is True and cancel_res["reason"] == "read_only_permission"
 
 
 @pytest.mark.anyio

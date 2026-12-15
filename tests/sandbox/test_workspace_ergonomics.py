@@ -253,7 +253,7 @@ async def test_native_filesystem_shell_and_output_auto_publish_end_to_end(tmp_pa
                         ]
                     ),
                     ai_tool_calls([{"id": "tc-3", "name": "read_file", "args": {"path": "/workspace/output/sla_summary.md"}}]),
-                    ai_tool_calls([{"id": "tc-4", "name": "search_files", "args": {"pattern": "SLA=", "path": "/workspace/output"}}]),
+                    ai_tool_calls([{"id": "tc-4", "name": "grep", "args": {"pattern": "SLA=", "path": "/workspace/output"}}]),
                     ai_tool_calls([{"id": "tc-5", "name": "run_command", "args": {"command": "cat /workspace/output/sla_summary.md"}}]),
                     ai_text("已写入并核验 /workspace/output/sla_summary.md。"),
                 ]
@@ -272,7 +272,7 @@ async def test_native_filesystem_shell_and_output_auto_publish_end_to_end(tmp_pa
             all_returns = extract_tool_returns(scripted.seen_messages[-1])
             by_name = {part.tool_name: str(part.content) for part in all_returns}
             assert "SLA=99.95%" in by_name["read_file"]
-            assert "SLA=99.95%" in by_name["search_files"]
+            assert "SLA=99.95%" in by_name["grep"]
             assert "SLA=99.95%" in by_name["run_command"]
 
             async with env.sessions() as db:

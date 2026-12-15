@@ -18,7 +18,7 @@ from app.core.enums.automation import (
     AutomationSessionMode,
     AutomationTriggerType,
 )
-from app.core.enums.run import RunCallKind, RunTriggerSource
+from app.core.enums.run import RunCallKind
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AutomationSettings
 from app.models.run import AgentRun
@@ -44,6 +44,8 @@ from app.services.tools.registry import (
     ToolSourceContext,
     ToolSpec,
     make_native_tool,
+    resolve_builtin_write_policy,
+    resolve_run_access_tier,
     supports_tools,
 )
 
@@ -540,10 +542,17 @@ class AutomationToolSource:
         DELETE_AUTOMATION_ENTRY,
     )
 
-    async def specs(self, _db: Any, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         # 防套娃硬红线：仅向人类发起的交互式主运行开放；子代理与自动化运行自身一律不装配
         if not supports_tools(context.model) or run.parent_run_id is not None or run.automation_id is not None:
             return ()
+        effective_tier = (
+            context.access_tier if context.access_tier is not None else await resolve_run_access_tier(db, run)
+        )
+        write_blocked, requires_approval, policy_verified = resolve_builtin_write_policy(
+            effective_tier,
+            default_requires_approval=True,
+        )
         list_spec = ToolSpec(
             name=LIST_AUTOMATIONS_ENTRY.model_name,
             factory=_make_list_tool,
@@ -556,15 +565,15 @@ class AutomationToolSource:
             prompt_fragment=AUTOMATION_PROMPT_FRAGMENT,
             prompt_group="automations",
         )
-        if run.trigger_source == RunTriggerSource.AMBIENT.value:
-            return (list_spec,)
         return (
             list_spec,
             ToolSpec(
                 name=CREATE_AUTOMATION_ENTRY.model_name,
                 factory=_make_create_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=True,
+                requires_approval=requires_approval,
+                policy_verified=policy_verified,
+                write_blocked=write_blocked,
                 effect=ToolEffect.WRITE,
                 recovery=RecoveryPolicy.MANUAL,
                 call_kind=RunCallKind.TOOL,
@@ -574,7 +583,9 @@ class AutomationToolSource:
                 name=UPDATE_AUTOMATION_ENTRY.model_name,
                 factory=_make_update_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=True,
+                requires_approval=requires_approval,
+                policy_verified=policy_verified,
+                write_blocked=write_blocked,
                 effect=ToolEffect.WRITE,
                 recovery=RecoveryPolicy.MANUAL,
                 call_kind=RunCallKind.TOOL,
@@ -584,7 +595,9 @@ class AutomationToolSource:
                 name=TOGGLE_AUTOMATION_ENTRY.model_name,
                 factory=_make_toggle_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=True,
+                requires_approval=requires_approval,
+                policy_verified=policy_verified,
+                write_blocked=write_blocked,
                 effect=ToolEffect.WRITE,
                 recovery=RecoveryPolicy.MANUAL,
                 call_kind=RunCallKind.TOOL,
@@ -594,7 +607,9 @@ class AutomationToolSource:
                 name=DELETE_AUTOMATION_ENTRY.model_name,
                 factory=_make_delete_tool,
                 enabled=lambda current: current.id == run.id,
-                requires_approval=True,
+                requires_approval=requires_approval,
+                policy_verified=policy_verified,
+                write_blocked=write_blocked,
                 effect=ToolEffect.WRITE,
                 recovery=RecoveryPolicy.MANUAL,
                 call_kind=RunCallKind.TOOL,

@@ -9,7 +9,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums.automation import AutomationState, AutomationTriggerType
+from app.core.enums.automation import AutomationApprovalPolicy, AutomationState, AutomationTriggerType
+from app.core.enums.tool import ToolApprovalMode
 from app.core.enums.space import (
     SpaceAutomationManagePolicy,
     SpaceFileSource,
@@ -57,6 +58,7 @@ from app.services.spaces.service import (
     allocate_space_seq,
     get_active_space_and_member,
     require_runnable_space_specialist,
+    resolve_space_target_access_tier,
     update_space_last_message_metadata,
 )
 from app.services.spaces.streaming import is_active_space_member, queue_space_event
@@ -98,6 +100,32 @@ async def _validate_space_automation_agent(
     return await require_runnable_space_specialist(db, space_id, agent_id, not_found_status=409)
 
 
+async def _validate_space_automation_approval_policy(
+    db: AsyncSession,
+    space: CollabSpace,
+    member: CollabSpaceMember,
+    *,
+    agent_id: int | None,
+    approval_policy: AutomationApprovalPolicy | None,
+) -> None:
+    """防止普通成员或在非自动审批空间中通过自动任务 AUTO_APPROVE 绕过审批门禁。"""
+    if approval_policy != AutomationApprovalPolicy.AUTO_APPROVE:
+        return
+    if member.role not in (SpaceMemberRole.OWNER.value, SpaceMemberRole.ADMIN.value):
+        raise CustomException(
+            status_code=403,
+            error_code="FORBIDDEN",
+            detail="仅群主或管理员可为群自动任务开启自动审批（auto_approve）",
+        )
+    target_tier = await resolve_space_target_access_tier(db, space.id, agent_id, is_ambient=False)
+    if target_tier != ToolApprovalMode.AUTO_APPROVE.value:
+        raise CustomException(
+            status_code=403,
+            error_code="FORBIDDEN",
+            detail="仅当群与目标智能体生效权限档位为自动审批（auto_approve）时，才可开启自动任务自动审批",
+        )
+
+
 async def create_space_automation(
     db: AsyncSession,
     space_id: str,
@@ -112,6 +140,13 @@ async def create_space_automation(
         raise CustomException(status_code=409, error_code="SPACE_ARCHIVED", detail="协作空间已归档，无法创建自动任务")
     _require_automation_creator(space, member)
     await _validate_space_automation_agent(db, space_id, body.agent_id)
+    await _validate_space_automation_approval_policy(
+        db,
+        space,
+        member,
+        agent_id=body.agent_id,
+        approval_policy=body.approval_policy,
+    )
     return await create_space_automation_record(
         db,
         space_id,
@@ -174,9 +209,26 @@ async def update_space_automation(
     owner_still_active = await is_active_space_member(db, space_id, owner_id)
     new_owner_id = actor_id if not owner_still_active else None
     changes = body.model_dump(exclude_unset=True)
+    target_aid = changes["agent_id"] if "agent_id" in changes else current_agent_id
     if "agent_id" in changes or new_owner_id is not None:
-        target_aid = changes["agent_id"] if "agent_id" in changes else current_agent_id
         await _validate_space_automation_agent(db, space_id, target_aid)
+    if "approval_policy" in changes and changes["approval_policy"] is not None:
+        await _validate_space_automation_approval_policy(
+            db,
+            space,
+            member,
+            agent_id=target_aid,
+            approval_policy=AutomationApprovalPolicy(changes["approval_policy"]),
+        )
+    elif "agent_id" in changes:
+        existing_rec = await get_space_automation_record(db, space_id, automation_id, actor_id=actor_id)
+        await _validate_space_automation_approval_policy(
+            db,
+            space,
+            member,
+            agent_id=target_aid,
+            approval_policy=existing_rec.approval_policy,
+        )
     return await update_space_automation_record(
         db,
         space_id,
@@ -387,6 +439,13 @@ class SpaceAutomationToolBridgeImpl:
             raise CustomException(status_code=409, error_code="SPACE_ARCHIVED", detail="协作空间已归档，无法创建自动任务")
         _require_automation_creator(space, member)
         await _validate_space_automation_agent(db, space_id, body.agent_id)
+        await _validate_space_automation_approval_policy(
+            db,
+            space,
+            member,
+            agent_id=body.agent_id,
+            approval_policy=body.approval_policy,
+        )
         return await create_space_automation_record(
             db,
             space_id,

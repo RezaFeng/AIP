@@ -83,7 +83,7 @@ async def test_space_automation_lifecycle_broadcasts_artifacts_and_personal_isol
                 config={"transport": "streamable_http", "url": "http://127.0.0.1:9997/mcp"},
                 encrypted_credentials=None,
                 share_credentials=True,
-                approval_mode="writes",
+                approval_mode="controlled_write",
                 enabled=True,
                 status=1,
                 is_deleted=0,

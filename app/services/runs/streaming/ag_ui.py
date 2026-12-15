@@ -126,6 +126,16 @@ def build_ag_ui_interrupt(
 class _ManagedAGUIEventStream(AGUIEventStream[Any, Any]):
     """基于原生 AGUIEventStream 的流式转换器；终态 RUN_FINISHED/RUN_ERROR 交由单库 ACID 状态事务原子落盘。"""
 
+    def __init__(self, *args: Any, suppress_run_started: bool = False, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._suppress_run_started = suppress_run_started
+
+    async def before_stream(self) -> AsyncIterator[BaseEvent]:
+        if self._suppress_run_started:
+            return
+        async for ev in super().before_stream():
+            yield ev
+
     async def after_stream(self) -> AsyncIterator[BaseEvent]:
         return
         yield
@@ -152,6 +162,7 @@ class AGUIEventBridge:
         flush_interval_ms: int = 50,
         flush_max_chars: int = 1024,
         redis_enabled: bool = False,
+        suppress_run_started: bool = False,
     ) -> None:
         self._sessions = sessions
         self._run_id = run_id
@@ -171,7 +182,12 @@ class AGUIEventBridge:
             forwarded_props={},
             protocol_version="1.0",
         )
-        self._stream = _ManagedAGUIEventStream(run_input=run_input, ag_ui_version="1.0.0", include_usage=True)
+        self._stream = _ManagedAGUIEventStream(
+            run_input=run_input,
+            ag_ui_version="1.0.0",
+            include_usage=True,
+            suppress_run_started=suppress_run_started,
+        )
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         self._consumer_task: asyncio.Task[None] | None = None
         self._buffer: list[dict[str, Any]] = []

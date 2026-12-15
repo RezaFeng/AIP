@@ -45,7 +45,7 @@ from app.services.providers.client_pool import TransportProfile, close_all_provi
 from app.services.providers.dialects import (
     DialectProfile, ModelCircuitOpenError, ProviderConnectionError, ProviderContextOverflowError,
     ProviderStatusError, ProviderTimeoutError, build_thinking_payload, is_model_context_overflow,
-    resolve_dialect, strip_thinking_for_policy,
+    resolve_dialect, resolve_effective_context_window, strip_thinking_for_policy,
 )
 from app.services.providers.resilience import (
     FAILOVER_EXCEPTIONS, MODEL_RETRY_WINDOW_SECONDS as MODEL_RETRY_WINDOW_SECONDS, TargetSlotGuard,
@@ -78,6 +78,7 @@ class ModelTarget:
     stream_idle_timeout_seconds: int = 30
     max_concurrency: int | None = None
     context_window: int | None = None
+    standard_model: str | None = None
     max_output_tokens: int | None = None
     embedding_dimensions: int | None = None
     dialect: DialectProfile = field(default_factory=DialectProfile)
@@ -136,7 +137,12 @@ def build_model_target(model: ModelCatalog, provider: ProviderConnection) -> Mod
         first_token_timeout_seconds=int(getattr(provider, "first_token_timeout_seconds", 120) or 120),
         stream_idle_timeout_seconds=int(getattr(provider, "stream_idle_timeout_seconds", 30) or 30),
         max_concurrency=getattr(provider, "max_concurrency", None),
-        context_window=getattr(model, "context_window", None),
+        context_window=resolve_effective_context_window(
+            explicit_context_window=getattr(model, "context_window", None),
+            standard_model=getattr(model, "standard_model", None),
+            external_id=model.external_id,
+        ),
+        standard_model=getattr(model, "standard_model", None),
         max_output_tokens=getattr(model, "max_output_tokens", None),
         embedding_dimensions=getattr(model, "embedding_dimensions", None),
         dialect=resolve_dialect(getattr(model, "dialect_config", None)),

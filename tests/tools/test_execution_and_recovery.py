@@ -39,7 +39,8 @@ from app.services.tools.approval import (
     unregister_approval_policy_store,
 )
 from app.services.tools.assembly import (
-    TOOL_OUTPUT_SPILL_OVER_CHARS,
+    TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS,
+    TOOL_OUTPUT_SPILL_OVER_TOKENS,
     _build_tool_output_limits,
     _TruncateOnlyToolOutputLimits,
 )
@@ -668,6 +669,8 @@ async def test_tool_output_limits_spill_and_truncate(tmp_path: Path) -> None:
     # 1) 能力装配分支断言
     trunc_cap = _build_tool_output_limits(())
     assert isinstance(trunc_cap, _TruncateOnlyToolOutputLimits)
+    assert trunc_cap.over_tokens is True
+    assert trunc_cap.per_tool.get("read_file") == ()
     assert trunc_cap.get_toolset() is None
 
     ro_cap = SandboxWorkspaceCapability(ReadOnlyWorkspace(Workspace(object())))  # type: ignore[arg-type]
@@ -676,11 +679,14 @@ async def test_tool_output_limits_spill_and_truncate(tmp_path: Path) -> None:
     rw_cap = SandboxWorkspaceCapability(Workspace(object()))  # type: ignore[arg-type]
     spill_cap = _build_tool_output_limits((rw_cap,))
     assert isinstance(spill_cap, ToolOutputLimits) and not isinstance(spill_cap, _TruncateOnlyToolOutputLimits)
+    assert spill_cap.over_tokens is True
+    assert spill_cap.per_tool.get("read_file") == ()
     assert isinstance(spill_cap.store, WorkspaceOverflowStore)
+    assert spill_cap.bands[0].over == TOOL_OUTPUT_SPILL_OVER_TOKENS
     assert isinstance(spill_cap.bands[0].action, Spill)
     assert isinstance(spill_cap.bands[0].action.then, Truncate)
 
-    # 2) 真实运行中 >16k 工具输出被原生 ToolOutputLimits 自动截断
+    # 2) 真实运行中超过 token 阈值的工具输出被原生 ToolOutputLimits 自动截断
     async with v2_test_env(
         tmp_path,
         db_name="output-limits.db",
@@ -690,7 +696,7 @@ async def test_tool_output_limits_spill_and_truncate(tmp_path: Path) -> None:
         async with env.sessions.begin() as db:
             run = await create_run(db, 1, input_text="读取超大工具返回")
 
-        huge_text = "A" * (TOOL_OUTPUT_SPILL_OVER_CHARS + 8000)
+        huge_text = "A" * (TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS * 2)
 
         async def dump_big() -> str:
             return huge_text
@@ -728,4 +734,4 @@ async def test_tool_output_limits_spill_and_truncate(tmp_path: Path) -> None:
         assert done.state == RunState.COMPLETED
         assert len(seen_contents) == 1
         assert len(seen_contents[0]) < len(huge_text)
-        assert len(seen_contents[0]) <= TOOL_OUTPUT_SPILL_OVER_CHARS + 512
+        assert len(seen_contents[0]) <= TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS + 512

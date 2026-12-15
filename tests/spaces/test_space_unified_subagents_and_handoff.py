@@ -336,12 +336,20 @@ async def test_space_assistant_ambient_delegation_forces_readonly(tmp_path: Path
 
             explicit_target = await _space_delegation_target_resolver(db, run, spec_id)
             assert explicit_target is not None
-            assert explicit_target.read_only_only is False
+            assert explicit_target.access_tier == SpaceAgentAccessTier.CONTROLLED_WRITE.value
 
             run.trigger_source = RunTriggerSource.AMBIENT.value
-            ambient_target = await _space_delegation_target_resolver(db, run, spec_id)
-            assert ambient_target is not None
-            assert ambient_target.read_only_only is True
+            ambient_inherit_target = await _space_delegation_target_resolver(db, run, spec_id)
+            assert ambient_inherit_target is not None
+            assert ambient_inherit_target.access_tier == SpaceAgentAccessTier.CONTROLLED_WRITE.value
+
+            space_obj = await db.get(CollabSpace, space_id)
+            assert space_obj is not None
+            space_obj.ambient_access_tier = SpaceAgentAccessTier.READ_ONLY.value
+            await db.flush()
+            ambient_readonly_target = await _space_delegation_target_resolver(db, run, spec_id)
+            assert ambient_readonly_target is not None
+            assert ambient_readonly_target.access_tier == SpaceAgentAccessTier.READ_ONLY.value
 
 
 @pytest.mark.anyio
@@ -560,21 +568,22 @@ async def test_ambient_specialist_readonly_and_dispatch_propagation_and_handoff_
             )
         ).json()["id"]
 
-        captured_read_only: list[bool] = []
+        captured_tiers: list[str | None] = []
         import app.services.spaces.timeline as timeline_mod
 
         orig_snapshot_tools = timeline_mod.snapshot_run_tools
 
         async def _spy_snapshot_tools(*args, **kwargs):
-            captured_read_only.append(bool(kwargs.get("read_only_only", False)))
+            captured_tiers.append(kwargs.get("access_tier"))
             return await orig_snapshot_tools(*args, **kwargs)
 
         monkeypatch.setattr(timeline_mod, "snapshot_run_tools", _spy_snapshot_tools)
 
-        # P0-1: AMBIENT 专职运行必须 read_only_only=True，显式触发则为 False
+        # AMBIENT 专职运行在 ambient_access_tier=read_only 时生效 read_only，显式触发则为 controlled_write
         async with env.sessions.begin() as db:
             space = await db.get(CollabSpace, space_id)
             assert space is not None
+            space.ambient_access_tier = SpaceAgentAccessTier.READ_ONLY.value
             target = await resolve_space_execution_target(db, space, spec_id)
             sess_ambient = await create_space_topic_session(
                 db, space_id=space_id, creator_id=1, agent_id=spec_id, model_id=target.model.id, title="环境触发话题"
@@ -604,7 +613,10 @@ async def test_ambient_specialist_readonly_and_dispatch_propagation_and_handoff_
                 topic_session=sess_explicit,
                 trigger_source=None,
             )
-        assert captured_read_only == [True, False]
+        assert captured_tiers == [
+            SpaceAgentAccessTier.READ_ONLY.value,
+            SpaceAgentAccessTier.CONTROLLED_WRITE.value,
+        ]
 
         # P0-2: AMBIENT 助手通过 adapter.dispatch_task 派发专职时保留 trigger_source=AMBIENT
         adapter = _SpaceWorkspaceAdapterImpl()
@@ -625,7 +637,7 @@ async def test_ambient_specialist_readonly_and_dispatch_propagation_and_handoff_
             spawned_run = await db.get(AgentRun, dispatched["run_id"])
             assert spawned_run is not None
             assert spawned_run.trigger_source == RunTriggerSource.AMBIENT.value
-        assert captured_read_only[-1] is True
+        assert captured_tiers[-1] == SpaceAgentAccessTier.READ_ONLY.value
 
         # P0-3: 提供 handoff_plan 时 dispatch_task 不再调用 decide_space_target_session
         import app.services.spaces.hooks as hooks_mod

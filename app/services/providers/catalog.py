@@ -40,6 +40,7 @@ from app.schemas.provider import (
     ProviderOut,
     ProviderPageOut,
     ProviderUpdateIn,
+    StandardModelOut,
 )
 from app.services.auth.identity import audit
 from app.services.providers.availability import (
@@ -50,7 +51,16 @@ from app.services.providers.availability import (
     record_model_availability,
 )
 from app.services.providers.client_pool import get_provider_client_pool
-from app.services.providers.dialects import infer_model_kind, resolve_dialect, supports_reasoning_effort, validate_base_url, validate_headers
+from app.services.providers.dialects import (
+    infer_model_kind,
+    list_standard_models,
+    normalize_standard_model_id,
+    resolve_dialect,
+    resolve_effective_context_window,
+    supports_reasoning_effort,
+    validate_base_url,
+    validate_headers,
+)
 from app.services.providers.gateway import build_model_target
 from app.services.providers.probe import probe_model, probe_provider
 
@@ -494,6 +504,31 @@ async def discover_provider_models(db: AsyncSession, provider_id: int) -> ModelD
     )
 
 
+def search_standard_models(
+    *,
+    q: str | None = None,
+    provider_id: str | None = None,
+    limit: int = 50,
+) -> list[StandardModelOut]:
+    return [
+        StandardModelOut(
+            canonical_id=spec.canonical_id,
+            provider_id=spec.provider_id,
+            model_id=spec.model_id,
+            display_name=spec.display_name,
+            context_window=spec.context_window,
+        )
+        for spec in list_standard_models(q=q, provider_id=provider_id, limit=limit)
+    ]
+
+
+def _validate_standard_model_or_422(raw: str | None) -> str | None:
+    try:
+        return normalize_standard_model_id(raw)
+    except ValueError as exc:
+        raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail=str(exc)) from None
+
+
 async def _serialize_models_batch(
     db: AsyncSession,
     models: Sequence[ModelCatalog],
@@ -539,6 +574,12 @@ async def _serialize_models_batch(
             availability_failure=model.availability_failure,
             availability_checked_at=model.availability_checked_at,
             context_window=model.context_window,
+            standard_model=model.standard_model,
+            effective_context_window=resolve_effective_context_window(
+                explicit_context_window=model.context_window,
+                standard_model=model.standard_model,
+                external_id=model.external_id,
+            ),
             max_output_tokens=model.max_output_tokens,
             embedding_dimensions=model.embedding_dimensions,
             dialect_config=dict(model.dialect_config or {}),
@@ -564,6 +605,7 @@ async def _serialize_models_batch(
 
 async def create_model(db: AsyncSession, actor_id: int, body: ModelCreateIn) -> ModelOut:
     provider = await get_provider_or_404(db, body.provider_id)
+    standard_model = _validate_standard_model_or_422(body.standard_model)
     model = ModelCatalog(
         provider_id=provider.id,
         external_id=body.external_id.strip(),
@@ -573,6 +615,7 @@ async def create_model(db: AsyncSession, actor_id: int, body: ModelCreateIn) -> 
         capability_overrides=_normalize_overrides(body.capability_overrides),
         probe_status=ModelProbeStatus.IDLE.value,
         context_window=body.context_window,
+        standard_model=standard_model,
         max_output_tokens=body.max_output_tokens,
         embedding_dimensions=body.embedding_dimensions,
         dialect_config=dict(body.dialect_config or {}),
@@ -618,6 +661,7 @@ async def import_models(db: AsyncSession, actor_id: int, body: ModelImportIn) ->
             capability_overrides=_normalize_overrides(item.capability_overrides),
             probe_status=ModelProbeStatus.IDLE.value,
             context_window=item.context_window,
+            standard_model=_validate_standard_model_or_422(item.standard_model),
             max_output_tokens=item.max_output_tokens,
             embedding_dimensions=item.embedding_dimensions,
             dialect_config={},
@@ -799,6 +843,8 @@ async def update_model(
             raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="必填字段不能为空")
         setattr(model, name, value.strip() if name in {"external_id", "display_name"} else value)
 
+    if "standard_model" in fields:
+        model.standard_model = _validate_standard_model_or_422(body.standard_model)
     if "dialect_config" in fields:
         model.dialect_config = dict(body.dialect_config or {})
     if "capabilities" in fields:

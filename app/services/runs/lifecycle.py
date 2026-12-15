@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from types import EllipsisType
+from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import and_, exists, or_, select, update
@@ -87,9 +88,11 @@ async def allocate_event_sequences(db: AsyncSession, run_id: str, count: int = 1
 
 
 TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT})
+MAX_DRAIN_REQUEUE_COUNT = 3
+DRAIN_REQUEUE_REASON = "worker_drain"
 ALLOWED_TRANSITIONS = {
     RunState.QUEUED: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
-    RunState.RUNNING: frozenset({RunState.INTERRUPTED, RunState.COMPLETED, RunState.FAILED, RunState.CANCEL_REQUESTED, RunState.TIMED_OUT}),
+    RunState.RUNNING: frozenset({RunState.QUEUED, RunState.INTERRUPTED, RunState.COMPLETED, RunState.FAILED, RunState.CANCEL_REQUESTED, RunState.TIMED_OUT}),
     RunState.INTERRUPTED: frozenset({RunState.RUNNING, RunState.COMPLETED, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
     RunState.CANCEL_REQUESTED: frozenset({RunState.CANCELLED, RunState.FAILED, RunState.TIMED_OUT}),
 }
@@ -500,6 +503,8 @@ async def transition_run_state(
     require_lease: bool = False,
     require_expired_lease: bool = False,
     notify_listeners: bool = True,
+    queue_expires_at: datetime | None | EllipsisType = ...,
+    event_details: dict[str, Any] | None = None,
 ) -> AgentRun:
     if state not in ALLOWED_TRANSITIONS.get(run.state, ()):
         raise RunConflictError("不允许的运行状态转换")
@@ -526,6 +531,8 @@ async def transition_run_state(
         "active_thread_id": None if state in TERMINAL_STATES else (run.active_thread_id or run.thread_id),
         "finished_at": (run.finished_at or now) if state in TERMINAL_STATES else run.finished_at,
     }
+    if not isinstance(queue_expires_at, EllipsisType):
+        values["queue_expires_at"] = queue_expires_at
     if state in TERMINAL_STATES and run.task_list is not None:
         reconciled, changed = reconcile_task_list_for_terminal_state(run.task_list, state)
         if changed:
@@ -551,6 +558,7 @@ async def transition_run_state(
             event_type=RunEventType.STATE,
             state=state,
             failure_code=failure_code,
+            details=event_details,
         ),
     )
     await db.flush()
@@ -601,6 +609,59 @@ async def claim_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -
     for guard in iter_run_claim_guards():
         await guard(db, run)
     return await transition_run_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
+
+
+async def count_drain_requeues(db: AsyncSession, run_id: str) -> int:
+    """统计该运行因 Worker 优雅排空协作让出而被重新入队的次数（基于 STATE 事件明细，零额外表结构）。"""
+    rows = (
+        await db.scalars(
+            select(AgentRunEvent.details).where(
+                AgentRunEvent.run_id == run_id,
+                AgentRunEvent.event_type == RunEventType.STATE,
+                AgentRunEvent.state == RunState.QUEUED,
+            )
+        )
+    ).all()
+    return sum(1 for item in rows if isinstance(item, dict) and item.get("requeue_reason") == DRAIN_REQUEUE_REASON)
+
+
+async def requeue_run_for_drain(
+    db: AsyncSession,
+    run_id: str,
+    lease_token: str,
+    *,
+    checkpoint_id: str | None,
+) -> AgentRun | None:
+    """Worker 优雅排空时在闭合步边界将运行原子退回 QUEUED，保留 active_thread_id 与检查点供新 Worker 无感续跑。
+
+    并发边界：通过 transition_run_state 的 version + lease_token + state='running' CAS 与用户取消/租约回收互斥；
+    达到最大重排次数上限时返回 None，交由上层按 worker_restarted 清晰收口，避免重启死循环。
+    """
+    run = await db.get(AgentRun, run_id)
+    if run is None:
+        raise RunNotFoundError("运行不存在")
+    if await count_drain_requeues(db, run_id) >= MAX_DRAIN_REQUEUE_COUNT:
+        return None
+    now = shanghai_now(naive=True)
+    refreshed_queue_expires_at = (
+        now + timedelta(seconds=max(300, int(run.max_queue_wait_seconds)))
+        if run.max_queue_wait_seconds
+        else None
+    )
+    updated = await transition_run_state(
+        db,
+        run,
+        RunState.QUEUED,
+        now=now,
+        lease_token=lease_token,
+        checkpoint_id=checkpoint_id,
+        failure_code=None,
+        require_lease=True,
+        queue_expires_at=refreshed_queue_expires_at,
+        event_details={"requeue_reason": DRAIN_REQUEUE_REASON},
+    )
+    queue_worker_wakeup(db, "drain_requeue")
+    return updated
 
 
 async def list_child_runs(db: AsyncSession, parent_run_id: str) -> list[AgentRun]:

@@ -480,7 +480,7 @@ async def test_space_assistant_entity_config_isolation_skills_mcp_ambient_and_gr
             )
             assert {r.remote_name for r in mcp_rows} == {"search_kb", "create_ticket"}
 
-        # 4) 无 `@` 智能感知（AMBIENT）派发群助手：外部 MCP 必须强制 read_only_only=True（仅保留 search_kb，剔除 create_ticket）
+        # 4) 无 `@` 智能感知（AMBIENT）派发群助手：收紧为 read_only 时按 V1 不隐藏工具，写工具标记 write_blocked=True
         m_ambient = await client.post(
             f"/api/v2/spaces/{space_a}/messages",
             headers={**carol_h, "Idempotency-Key": str(uuid4())},
@@ -494,6 +494,7 @@ async def test_space_assistant_entity_config_isolation_skills_mcp_ambient_and_gr
                 select(CollabMessage).where(CollabMessage.space_id == space_a, CollabMessage.seq == ambient_seq)
             )
             assert sp is not None and tmsg is not None
+            sp.ambient_access_tier = "read_only"
             ambient_runs = await dispatch_ambient_space_targets(
                 db,
                 sp,
@@ -501,10 +502,14 @@ async def test_space_assistant_entity_config_isolation_skills_mcp_ambient_and_gr
                 [AmbientTargetDecision(kind="space_assistant", topic_title="查接口文档")],
             )
             assert len(ambient_runs) == 1
-            amb_mcp_names = set(
-                (await db.scalars(select(RunMcpTool.remote_name).where(RunMcpTool.run_id == ambient_runs[0].id))).all()
+            amb_mcp_rows = list(
+                (await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == ambient_runs[0].id))).all()
             )
-            assert amb_mcp_names == {"search_kb"}
+            amb_by_name = {r.remote_name: r for r in amb_mcp_rows}
+            assert set(amb_by_name) == {"search_kb", "create_ticket"}
+            assert (amb_by_name["search_kb"].approval_policy or {}).get("write_blocked") is False
+            assert (amb_by_name["create_ticket"].approval_policy or {}).get("write_blocked") is True
+            assert amb_by_name["create_ticket"].requires_approval is False
 
         # 5) 授权管理员 Bob 退群后：群助手永不停用，标黄提示 credential_healthy=False，Carol 再次 @群助手 优雅降级保留公开 Skill、跳过 Bob 私有 Skill 与私有 MCP
         rm_bob = await client.post(f"/api/v2/spaces/{space_a}/members/2/remove", headers=alice_h)

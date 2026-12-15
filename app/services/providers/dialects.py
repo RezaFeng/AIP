@@ -3,9 +3,11 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import lru_cache
 import ipaddress
 from typing import Any
 
+from genai_prices.data import providers as _GENAI_PROVIDERS
 import httpx
 from pydantic_ai.exceptions import ModelContextWindowExceededError
 from pydantic_ai.messages import (
@@ -68,8 +70,175 @@ class ProviderTimeoutError(TimeoutError, ProviderError):
         self.phase = phase
 
 
-class ProviderContextOverflowError(ProviderError):
-    """明确识别的上下文长度超限异常。"""
+class ProviderContextOverflowError(ModelContextWindowExceededError, ProviderError):
+    """明确识别的上下文长度超限异常（继承原生 ModelContextWindowExceededError 以自动触发 pydantic-ai 溢出压缩与重发）。"""
+
+    def __init__(self, message: str = "模型上下文窗口已满", *, model_name: str = "") -> None:
+        ModelContextWindowExceededError.__init__(self, model_name=model_name, message=message)
+
+
+_FIRST_PARTY_PROVIDER_PRIORITY: tuple[str, ...] = (
+    "openai",
+    "anthropic",
+    "google",
+    "deepseek",
+    "qwen",
+    "alibaba",
+    "moonshot",
+    "zhipu",
+    "minimax",
+    "xai",
+    "mistral",
+    "cohere",
+    "meta",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class StandardModelSpec:
+    """源自 genai_prices 的标准模型元信息快照（单一真相源，零手工维护）。"""
+
+    canonical_id: str
+    provider_id: str
+    model_id: str
+    display_name: str
+    context_window: int | None
+
+
+@lru_cache(maxsize=1)
+def _ordered_genai_providers() -> tuple[Any, ...]:
+    rank = {pid: idx for idx, pid in enumerate(_FIRST_PARTY_PROVIDER_PRIORITY)}
+    return tuple(sorted(_GENAI_PROVIDERS, key=lambda p: (rank.get(str(p.id).lower(), 999), str(p.id).lower())))
+
+
+@lru_cache(maxsize=1)
+def _standard_model_index() -> tuple[tuple[StandardModelSpec, ...], dict[str, StandardModelSpec], dict[str, StandardModelSpec]]:
+    specs: list[StandardModelSpec] = []
+    by_canonical: dict[str, StandardModelSpec] = {}
+    by_model_id: dict[str, StandardModelSpec] = {}
+    for provider in _ordered_genai_providers():
+        pid = str(provider.id).strip().lower()
+        for model in provider.models:
+            cw = getattr(model, "context_window", None)
+            if not isinstance(cw, int) or cw <= 0:
+                continue
+            mid = str(model.id).strip()
+            if not mid:
+                continue
+            canonical = f"{pid}:{mid}".lower()
+            if canonical in by_canonical:
+                continue
+            display = str(getattr(model, "name", None) or mid).strip() or mid
+            spec = StandardModelSpec(
+                canonical_id=canonical,
+                provider_id=pid,
+                model_id=mid,
+                display_name=display,
+                context_window=cw,
+            )
+            specs.append(spec)
+            by_canonical[canonical] = spec
+            by_model_id.setdefault(mid.lower(), spec)
+    return tuple(specs), by_canonical, by_model_id
+
+
+def get_standard_model(canonical_id: str | None) -> StandardModelSpec | None:
+    if not isinstance(canonical_id, str) or not canonical_id.strip():
+        return None
+    _, by_canonical, _ = _standard_model_index()
+    return by_canonical.get(canonical_id.strip().lower())
+
+
+def normalize_standard_model_id(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    spec = get_standard_model(cleaned)
+    if spec is None:
+        raise ValueError(f"未在标准模型目录中找到 {raw!r}，请从标准模型列表中选择有效标识（如 openai:gpt-5）")
+    return spec.canonical_id
+
+
+def list_standard_models(
+    *,
+    q: str | None = None,
+    provider_id: str | None = None,
+    limit: int = 50,
+) -> list[StandardModelSpec]:
+    specs, _, _ = _standard_model_index()
+    pid_filter = provider_id.strip().lower() if isinstance(provider_id, str) and provider_id.strip() else None
+    needle = q.strip().lower() if isinstance(q, str) and q.strip() else None
+    cap = max(1, min(int(limit), 200))
+    matched: list[tuple[int, int, StandardModelSpec]] = []
+    for idx, spec in enumerate(specs):
+        if pid_filter is not None and spec.provider_id != pid_filter:
+            continue
+        if needle is None:
+            matched.append((0, idx, spec))
+            if len(matched) >= cap:
+                break
+            continue
+        cid = spec.canonical_id
+        mid = spec.model_id.lower()
+        name = spec.display_name.lower()
+        if needle in (cid, mid, name):
+            score = 0
+        elif mid.startswith(needle) or cid.startswith(needle) or name.startswith(needle):
+            score = 1
+        elif needle in cid or needle in name or needle in spec.provider_id:
+            score = 2
+        else:
+            continue
+        matched.append((score, idx, spec))
+    matched.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in matched[:cap]]
+
+
+@lru_cache(maxsize=512)
+def _auto_resolve_context_window(external_id: str) -> int | None:
+    cleaned = external_id.strip()
+    if not cleaned:
+        return None
+    candidates: list[str] = [cleaned]
+    if "/" in cleaned:
+        tail = cleaned.rsplit("/", 1)[-1].strip()
+        if tail and tail not in candidates:
+            candidates.append(tail)
+    _, by_canonical, by_model_id = _standard_model_index()
+    for cand in candidates:
+        low = cand.lower()
+        if spec := by_canonical.get(low):
+            return spec.context_window
+        if spec := by_model_id.get(low):
+            return spec.context_window
+    for cand in candidates:
+        for provider in _ordered_genai_providers():
+            found = provider.find_model(cand)
+            if found is not None:
+                cw = getattr(found, "context_window", None)
+                if isinstance(cw, int) and cw > 0:
+                    return cw
+    return None
+
+
+def resolve_effective_context_window(
+    *,
+    explicit_context_window: int | None,
+    standard_model: str | None = None,
+    external_id: str | None = None,
+) -> int | None:
+    """四级 SSOT 上下文窗口解析：手动显式值 > 手动标准模型映射 > external_id 自动识别 > None（交由原生溢出自愈）。"""
+    if isinstance(explicit_context_window, int) and explicit_context_window > 0:
+        return explicit_context_window
+    if standard_model:
+        spec = get_standard_model(standard_model)
+        if spec is not None and spec.context_window is not None:
+            return spec.context_window
+    if isinstance(external_id, str) and external_id.strip():
+        return _auto_resolve_context_window(external_id)
+    return None
 
 
 class ModelRetryWindowExpired(TimeoutError, ProviderError):

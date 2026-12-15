@@ -553,7 +553,7 @@ async def test_space_assistant_delegation_ad_hoc_and_ambient_restrictions(tmp_pa
             space_resp = await env.client.post(
                 "/api/v2/spaces",
                 headers=headers,
-                json={"title": "编排测试空间"},
+                json={"title": "编排测试空间", "ambient_access_tier": "read_only"},
             )
             assert space_resp.status_code == 201
             space_id = space_resp.json()["id"]
@@ -589,13 +589,22 @@ async def test_space_assistant_delegation_ad_hoc_and_ambient_restrictions(tmp_pa
                     "cancel_subagent",
                 }
 
-                # 2. AMBIENT 模式下 WorkspaceTaskToolSource 隐藏修改/取消写工具
+                # 2. AMBIENT + 只读档位下 WorkspaceTaskToolSource 按 V1 不隐藏工具，改单/取消写工具标记 write_blocked=True
                 ws_specs = await WorkspaceTaskToolSource().specs(
                     db,
                     claimed,
                     context=ToolSourceContext(sessions=env.sessions, model=model),
                 )
-                assert {s.name for s in ws_specs} == {"list_workspace_tasks", "dispatch_workspace_task"}
+                ws_by_name = {s.name: s for s in ws_specs}
+                assert set(ws_by_name) == {
+                    "list_workspace_tasks",
+                    "dispatch_workspace_task",
+                    "update_queued_workspace_task",
+                    "cancel_workspace_task",
+                }
+                assert ws_by_name["dispatch_workspace_task"].write_blocked is False
+                assert ws_by_name["update_queued_workspace_task"].write_blocked is True
+                assert ws_by_name["cancel_workspace_task"].write_blocked is True
 
                 # 3. 空间子代理禁止显式 shared 工作区
                 del_ctx = ToolContext(sessions=env.sessions, run_id=claimed.id, owner_id=2, lease_token=claimed.lease_token)
