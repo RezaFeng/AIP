@@ -261,7 +261,6 @@ class AmbientRoutingPromptContext:
 
 
 _LEADING_MENTION_RE = re.compile(r"^@\S+[\s,:：，]+")
-_SESSION_FETCH_BATCH_SIZE = 200
 _HISTORY_FETCH_BATCH_SIZE = 200
 _HUMAN_WAIT_INTERRUPT_KINDS: frozenset[str] = frozenset(
     {
@@ -607,7 +606,7 @@ async def build_space_blackboard_snapshot(
         space_id,
         include_archived=False,
         include_automations=False,
-        limit=_SESSION_FETCH_BATCH_SIZE,
+        limit=None,
     )
     active_runs = await _load_ordered_active_space_runs(db, space_id)
 
@@ -796,7 +795,7 @@ async def build_peer_in_flight_blackboard_lines(
         space_id,
         include_archived=False,
         include_automations=False,
-        limit=_SESSION_FETCH_BATCH_SIZE,
+        limit=None,
     )
     session_titles = {s.id: s.title for s in open_sessions}
     missing_sids = sorted({r.session_id for r in active_runs if r.session_id and r.session_id not in session_titles})
@@ -933,7 +932,7 @@ async def _plan_deterministic_or_collect_candidates(
         filter_by_agent=True,
         include_archived=False,
         include_automations=False,
-        limit=_SESSION_FETCH_BATCH_SIZE,
+        limit=None,
     )
     if open_sessions:
         open_ids = [s.id for s in open_sessions]

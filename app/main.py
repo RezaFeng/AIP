@@ -31,7 +31,7 @@ from app.services.mcp.tool_source import register_mcp_tool_source
 from app.services.memory.extractor import build_default_memory_model_resolver
 from app.services.memory.hooks import build_memory_deps, register_memory_plugins
 from app.services.memory.service import MemoryRuntimeSettings
-from app.services.projects.hooks import register_project_plugins
+from app.services.projects.hooks import register_project_plugins, register_project_session_digest_updater
 from app.services.providers.catalog import register_provider_governance_plugins
 from app.services.providers.gateway import RequestContext, register_provider_lifecycle
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
@@ -41,12 +41,12 @@ from app.services.sessions.delegation import (
     set_delegation_artifact_settings,
     set_max_parallel_subagents,
 )
-from app.services.sessions.service import register_session_plugins
+from app.services.sessions.service import register_session_plugins, update_session_reply_digest
 from app.services.sessions.workspace_tasks import register_workspace_task_plugins
 from app.services.skills.package import MAX_PACKAGE_BYTES
 from app.services.skills.registry import MAX_IMPORT_FILES
 from app.services.skills.tool_source import register_skill_tool_sources
-from app.services.spaces.hooks import register_space_plugins
+from app.services.spaces.hooks import register_session_digest_updater, register_space_plugins
 from app.services.tools.approval import register_tool_approval_interrupt_handler
 from app.services.tools.assembly import register_builtin_tool_sources
 
@@ -66,7 +66,9 @@ register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
 register_automation_plugins(settings=project_config.to_automation_settings())
 register_space_plugins(redis_enabled=project_config.REDIS_ENABLED)
+register_session_digest_updater(update_session_reply_digest)
 register_project_plugins()
+register_project_session_digest_updater(update_session_reply_digest)
 register_agent_governance_plugins()
 register_provider_governance_plugins()
 register_provider_lifecycle()

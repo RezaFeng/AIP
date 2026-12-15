@@ -19,8 +19,8 @@
 ### 收到 201 后如何跟踪任务
 
 1. `try_plan_deterministic_space_target_session` 先判断哪些目标能直接确定话题。写事务分配消息序号、保存消息和附件，并为这些目标创建运行。
-2. 需要模型判断空闲话题归属的目标在提交后由 `schedule_explicit_space_routing` 并行处理。HTTP `201` 确认消息已保存，响应中的运行列表可能尚不完整。
-3. 后台派发前重新检查空间、消息和候选话题。消息已撤回或空间已归档时停止派发。后续普通发言不会取消显式点名。客户端可通过空间 SSE 的 `run.state` 事件和任务列表跟进。
+2. 需要模型判断空闲话题归属或环境感知的目标在同事务将 `routing_state="pending"` 与 `routing_due_at` 持久化到 `yp_collab_message` 并唤醒 Worker `space_routing` 作业池（零 API 进程内后台协程，重启不丢任务）。HTTP `201` 确认消息已保存，响应中的运行列表可能尚不完整。
+3. Worker 在跨租户短事务 `FOR UPDATE SKIP LOCKED` 认领后，锁外调路由模型再短事务 CAS 复核空间、消息未撤回与租约，使用确定性 `request_key` 幂等派发，且所有分支均原子 settle 租约。客户端可通过空间 SSE 的 `run.state` 事件和任务列表跟进。
 
 消息重试使用相同的幂等键和请求内容。历史查询支持 `before_seq`、`after_seq` 和 `around_seq`。空间事件在事务提交后通知订阅者，[事件流](../app/services/spaces/streaming.py) 分批追平并定期复核成员身份。
 
@@ -28,9 +28,9 @@
 
 [路由器](../app/services/spaces/router.py) 先用 `should_skip_ambient_prefilter` 处理空消息、纯表情、附件和相邻话轮的简短确认。例如，真人之间回复“好的”可跳过，回复 Agent 时则允许模型判断是否继续。该路径使用 1.5 秒防抖合并连续发言。
 
-`SpaceBlackboardSnapshot` 从可运行专职、话题、在途任务、最新进展和共享文件构造候选集。路由器将历史消息与当前发言分开，只接受候选集中的 `target_ref`，派发前复核目标和待审批状态。可通过 `router_model_id`、`router_thinking_mode` 和 `router_prompt` 调整决策。
+`SpaceBlackboardSnapshot` 以 $O(1)$ 读取会话 `last_reply_preview` 与结构化 `topic_digest_json`（替代窗口函数扫描），按 `active_interrupt_kind` 精确区分 `waiting_human`、`coordinating_subagents` 与 `sleeping`，并经 [比例上下文预算器](../app/core/context_budget.py) 动态比例装填话题、任务与带 `change_summary` 的共享文件清单（溢出项折叠为导航摘要，不再硬截断 10/12 条）。可通过 `router_model_id`、`router_thinking_mode` 和 `router_prompt` 调整决策。
 
-[运行上下文](../app/services/spaces/hooks.py) 从上一次有检查点的已完成运行取得消息水位。失败、超时和取消不会推进水位。预算不足时保留最近的发言，按时间顺序提供给模型。
+[运行上下文](../app/services/spaces/hooks.py) 从上一次有检查点的已完成运行取得消息水位，在 `resume=True` 恢复态也会增量追加挂起期间新增的群消息、文件与在途任务变化；运行完成时同步更新 `AgentSession` 的 `last_reply_seq`/`last_reply_preview`/`topic_digest_json`，并经生命周期监听器与[多租户五维记忆](memory.md)联动提炼、撤回级联失效与归档隐藏。
 
 ## 群助手与专职权限
 

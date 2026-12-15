@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 from sqlalchemy import and_, case, func, or_, select, update
@@ -94,6 +94,46 @@ from app.services.skills.bindings import (
     validate_agent_skills,
 )
 from app.services.spaces.streaming import drain_space_events, queue_space_event
+
+
+class SpaceLifecycleListener(Protocol):
+    async def __call__(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: int,
+        space_id: str,
+        event: Literal["archived", "deleted"],
+    ) -> None: ...
+
+
+_SPACE_LIFECYCLE_LISTENERS: dict[str, SpaceLifecycleListener] = {}
+
+
+def register_space_lifecycle_listener(name: str, listener: SpaceLifecycleListener) -> None:
+    """注册协作空间归档/删除生命周期监听器（供记忆域即时取消空间范围可见性）。"""
+    _SPACE_LIFECYCLE_LISTENERS[name] = listener
+
+
+def unregister_space_lifecycle_listener(name: str) -> None:
+    """注销协作空间生命周期监听器。"""
+    _SPACE_LIFECYCLE_LISTENERS.pop(name, None)
+
+
+async def notify_space_lifecycle(
+    db: AsyncSession,
+    *,
+    tenant_id: int,
+    space_id: str,
+    event: Literal["archived", "deleted"],
+) -> None:
+    for listener in tuple(_SPACE_LIFECYCLE_LISTENERS.values()):
+        await listener(
+            db,
+            tenant_id=tenant_id,
+            space_id=space_id,
+            event=event,
+        )
 
 SPACE_ASSISTANT_NAME = "群助手"
 SPACE_ASSISTANT_DESCRIPTION = "协作空间内置群助手（负责群内对话、知识检索、文件处理、多话题并行编排与自动任务管理）"
@@ -1042,6 +1082,13 @@ async def update_space(
     if ambient_tightened:
         if await _cancel_space_active_runs_on_tightening(db, space_id, ambient_only=True):
             cancelled_any = True
+    if changes.get("archived") is True and not space.archived:
+        await notify_space_lifecycle(
+            db,
+            tenant_id=int(space.tenant_id),
+            space_id=space.id,
+            event="archived",
+        )
     queue_space_event(db, space_id, "member.updated", payload={"action": "space_updated"}, redis_enabled=redis_enabled)
     await db.commit()
     await db.refresh(space)
@@ -1090,6 +1137,12 @@ async def delete_space(
         cancelled = await request_cancel_by_system(db, run.id)
         queue_run_notification(db, cancelled.id, terminal=(cancelled.state in TERMINAL_STATES))
     audit(db, "space.deleted", actor_id=actor_id, target_id=None, subject=space.id)
+    await notify_space_lifecycle(
+        db,
+        tenant_id=int(space.tenant_id),
+        space_id=space.id,
+        event="deleted",
+    )
     queue_space_event(db, space_id, "space.deleted", payload={"space_id": space_id}, redis_enabled=redis_enabled)
     await db.commit()
     await drain_run_notifications(db, redis_enabled=redis_enabled)

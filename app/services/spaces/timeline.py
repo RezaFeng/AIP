@@ -106,12 +106,16 @@ from app.services.spaces.service import (
     SPACE_ASSISTANT_BUILTIN_CAPABILITIES,
     SPACE_ASSISTANT_NAME,
     SPACE_ASSISTANT_SYSTEM_PROMPT,
+    SpaceLifecycleListener as SpaceLifecycleListener,
     allocate_space_seq,
     ensure_space_assistant_agent,
     get_active_space_and_member,
     get_runnable_space_specialist,
     load_runnable_space_specialists,
+    notify_space_lifecycle as notify_space_lifecycle,
+    register_space_lifecycle_listener as register_space_lifecycle_listener,
     require_runnable_space_specialist,
+    unregister_space_lifecycle_listener as unregister_space_lifecycle_listener,
     update_member_last_mention_seq,
     update_space_last_message_metadata,
 )
@@ -163,20 +167,8 @@ class SpaceMessageWithdrawnListener(Protocol):
     ) -> None: ...
 
 
-class SpaceLifecycleListener(Protocol):
-    async def __call__(
-        self,
-        db: AsyncSession,
-        *,
-        tenant_id: int,
-        space_id: str,
-        event: Literal["archived", "deleted"],
-    ) -> None: ...
-
-
 _SPACE_MESSAGE_CREATED_LISTENERS: dict[str, SpaceMessageCreatedListener] = {}
 _SPACE_MESSAGE_WITHDRAWN_LISTENERS: dict[str, SpaceMessageWithdrawnListener] = {}
-_SPACE_LIFECYCLE_LISTENERS: dict[str, SpaceLifecycleListener] = {}
 
 
 def register_space_message_created_listener(name: str, listener: SpaceMessageCreatedListener) -> None:
@@ -232,32 +224,6 @@ async def notify_space_message_withdrawn(
             tenant_id=tenant_id,
             space_id=space_id,
             message_id=message_id,
-        )
-
-
-def register_space_lifecycle_listener(name: str, listener: SpaceLifecycleListener) -> None:
-    """注册协作空间归档/删除生命周期监听器（供记忆域即时取消空间范围可见性）。"""
-    _SPACE_LIFECYCLE_LISTENERS[name] = listener
-
-
-def unregister_space_lifecycle_listener(name: str) -> None:
-    """注销协作空间生命周期监听器。"""
-    _SPACE_LIFECYCLE_LISTENERS.pop(name, None)
-
-
-async def notify_space_lifecycle(
-    db: AsyncSession,
-    *,
-    tenant_id: int,
-    space_id: str,
-    event: Literal["archived", "deleted"],
-) -> None:
-    for listener in tuple(_SPACE_LIFECYCLE_LISTENERS.values()):
-        await listener(
-            db,
-            tenant_id=tenant_id,
-            space_id=space_id,
-            event=event,
         )
 
 

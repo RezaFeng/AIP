@@ -142,6 +142,8 @@ class BaseConfig(BaseSettings):
     WORKER_LEASE_SECONDS: int = Field(default=30, ge=10, le=300, description="单个运行租约有效期（秒）", examples=[30])
     WORKER_LEASE_RENEW_SECONDS: float = Field(default=10.0, gt=0, description="Worker 集中批量续租周期（秒）", examples=[10.0])
     WORKER_MAINTENANCE_LEASE_SECONDS: int = Field(default=30, ge=10, le=300, description="集群运维选主分布式租约 TTL（秒）", examples=[30])
+    WORKER_SNAPSHOT_RETENTION_DAYS: int = Field(default=7, ge=0, le=3650, description="终态运行中间步骤快照与孤儿消息分块保留天数", examples=[7])
+    WORKER_SNAPSHOT_ARCHIVE_TO_S3: bool = Field(default=False, description="清理中间步骤快照前是否将轨迹 gzip 归档至 S3", examples=[False])
     MAX_PARALLEL_SUBAGENTS: int = Field(default=4, ge=1, le=32, description="单轮多 Agent 委派允许并发执行的子运行上限", examples=[4, 8])
 
     AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS: int | None = Field(
@@ -449,6 +451,8 @@ class BaseConfig(BaseSettings):
             lease_seconds=self.WORKER_LEASE_SECONDS,
             lease_renew_seconds=self.WORKER_LEASE_RENEW_SECONDS,
             maintenance_lease_seconds=self.WORKER_MAINTENANCE_LEASE_SECONDS,
+            snapshot_retention_days=self.WORKER_SNAPSHOT_RETENTION_DAYS,
+            snapshot_archive_to_s3=self.WORKER_SNAPSHOT_ARCHIVE_TO_S3,
         )
 
     def to_automation_settings(self) -> AutomationSettings:

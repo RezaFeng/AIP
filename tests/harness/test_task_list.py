@@ -116,8 +116,24 @@ async def test_run_plan_store_crud_and_db_persistence(tmp_path: Path) -> None:
             assert refreshed is not None and refreshed.task_list is not None
             assert refreshed.task_list["revision"] == 4
             assert refreshed.task_list["items"] == [
-                {"id": "s1", "title": "读取数据", "status": "completed"},
-                {"id": "s2", "title": "计算指标", "status": "completed"},
+                {
+                    "id": "s1",
+                    "title": "读取数据",
+                    "status": "completed",
+                    "parent_id": None,
+                    "depends_on": [],
+                    "assigned_run_ids": [],
+                    "deliverable_artifact_ids": [],
+                },
+                {
+                    "id": "s2",
+                    "title": "计算指标",
+                    "status": "completed",
+                    "parent_id": None,
+                    "depends_on": [],
+                    "assigned_run_ids": [],
+                    "deliverable_artifact_ids": [],
+                },
             ]
             tl_events = list(
                 (

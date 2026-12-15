@@ -64,9 +64,10 @@ from app.services.memory.service import (
     execute_memory_extract_job,
     execute_memory_index_job,
 )
-from app.services.projects.hooks import register_project_plugins
+from app.services.projects.hooks import register_project_plugins, register_project_session_digest_updater
 from app.services.providers.catalog import register_provider_governance_plugins
 from app.services.providers.gateway import RequestContext, shutdown_provider_gateway
+from app.services.runs.interrupts import resolve_due_timer_interrupts
 from app.services.runs.lifecycle import (
     PostCommitSignals,
     expire_interrupts,
@@ -89,15 +90,20 @@ from app.services.sessions.delegation import (
     set_delegation_artifact_settings,
     set_max_parallel_subagents,
 )
-from app.services.sessions.service import register_session_plugins
+from app.services.sessions.inbox import (
+    SESSION_INBOX_WAKEUP_REASON,
+    claim_due_session_inbox_batch,
+    execute_session_inbox_wakeup,
+)
+from app.services.sessions.service import register_session_plugins, update_session_reply_digest
 from app.services.sessions.workspace_tasks import register_workspace_task_plugins
 from app.services.skills.tool_source import register_skill_tool_sources
-from app.services.spaces.hooks import register_space_plugins
+from app.services.spaces.hooks import register_session_digest_updater, register_space_plugins
 from app.services.spaces.router import SPACE_ROUTING_WAKEUP_REASON, claim_due_space_routing_job
 from app.services.spaces.timeline import execute_space_routing_job
 from app.services.tools.approval import register_tool_approval_interrupt_handler
 from app.services.tools.assembly import make_worker_tool_resolver, register_builtin_tool_sources
-from app.services.worker.maintenance import MaintenanceTask, reconcile_and_recover_expired_runs
+from app.services.worker.maintenance import MaintenanceTask, prune_terminal_step_snapshots, reconcile_and_recover_expired_runs
 from app.services.worker.monitor import prune_worker_heartbeats
 from app.services.worker.runtime import JobSpec, WorkerRuntime, run_worker_once
 
@@ -149,7 +155,9 @@ def _register_worker_plugins(app_settings: AppSettings | None = None) -> MemoryD
     register_tool_approval_interrupt_handler()
     register_automation_plugins(settings=app_settings.automation if app_settings is not None else None)
     register_space_plugins(redis_enabled=app_settings.run.redis_enabled if app_settings is not None else False)
+    register_session_digest_updater(update_session_reply_digest)
     register_project_plugins()
+    register_project_session_digest_updater(update_session_reply_digest)
     register_agent_governance_plugins()
     register_provider_governance_plugins()
     memory_deps = _build_worker_memory_deps(effective)
@@ -177,6 +185,7 @@ def _build_maintenance_tasks(
             signals = PostCommitSignals()
             async with AsyncSessionLocal.begin() as db:
                 expired = await expire_interrupts(db)
+                timers_resolved = await resolve_due_timer_interrupts(db)
                 queue_expired = await expire_queued_runs(db)
                 delegations_resolved = await reconcile_pending_delegations(db)
                 signals = pop_post_commit_signals(db)
@@ -188,6 +197,8 @@ def _build_maintenance_tasks(
             logger.warning("已回收 {} 个过期运行", recovered)
         if delegations_resolved:
             logger.info("已对账唤醒 {} 个等待中的委派主运行", delegations_resolved)
+        if timers_resolved:
+            logger.info("已到期唤醒 {} 个休眠定时中断运行", timers_resolved)
         if expired:
             logger.info("已关闭 {} 个到期审批", expired)
         if queue_expired:
@@ -222,6 +233,14 @@ def _build_maintenance_tasks(
             )
             if pruned_dispatches:
                 logger.info("已清理 {} 条超期自动化触发审计记录", pruned_dispatches)
+            snapshot_gc = await prune_terminal_step_snapshots(
+                AsyncSessionLocal,
+                retention_days=settings.worker.snapshot_retention_days,
+                archive_to_s3=settings.worker.snapshot_archive_to_s3,
+                artifact_settings=settings.artifact,
+            )
+            if snapshot_gc.get("deleted_snapshots") or snapshot_gc.get("deleted_chunks"):
+                logger.info("终态步骤快照冷热清理完成：{}", snapshot_gc)
 
     async def _dispatch_automations() -> None:
         dispatched = await dispatch_due_automations(AsyncSessionLocal, settings=settings)
@@ -315,6 +334,21 @@ async def _serve(
             ),
             concurrency=4,
             wakeup_reasons=frozenset({SPACE_ROUTING_WAKEUP_REASON}),
+            poll_seconds=1.0,
+        ),
+        JobSpec(
+            name="session_inbox",
+            claim=lambda wid: claim_due_session_inbox_batch(wid, sessions=AsyncSessionLocal),
+            execute=lambda batch, wid: execute_session_inbox_wakeup(
+                batch,
+                wid,
+                sessions=AsyncSessionLocal,
+                mcp_settings=app_settings.mcp,
+                run_settings=app_settings.run,
+                redis_enabled=app_settings.run.redis_enabled,
+            ),
+            concurrency=4,
+            wakeup_reasons=frozenset({SESSION_INBOX_WAKEUP_REASON}),
             poll_seconds=1.0,
         ),
     ]

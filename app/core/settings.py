@@ -102,6 +102,8 @@ class WorkerSettings:
     lease_seconds: int = 30
     lease_renew_seconds: float = 10.0
     maintenance_lease_seconds: int = 30
+    snapshot_retention_days: int = 7
+    snapshot_archive_to_s3: bool = False
 
 
 @dataclass(frozen=True, slots=True)
