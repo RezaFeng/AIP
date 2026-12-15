@@ -239,7 +239,7 @@ def _build_maintenance_tasks(
                 archive_to_s3=settings.worker.snapshot_archive_to_s3,
                 artifact_settings=settings.artifact,
             )
-            if snapshot_gc.get("deleted_snapshots") or snapshot_gc.get("deleted_chunks"):
+            if snapshot_gc.get("snapshots_deleted") or snapshot_gc.get("chunks_deleted"):
                 logger.info("终态步骤快照冷热清理完成：{}", snapshot_gc)
 
     async def _dispatch_automations() -> None:

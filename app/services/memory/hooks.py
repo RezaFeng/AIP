@@ -373,23 +373,27 @@ async def _memory_run_source_extraction_listener(
     need_latest_steer = False
     need_latest_ask_user = False
     need_user_message = not sources
+    pending_steering_uuids: list[tuple[str, str]] = []
     for src in sources:
-        raw_type = str(src.get("source_type") or src.get("kind") or "").strip().lower()
+        raw_type = str(src.get("source_type") or src.get("source_kind") or src.get("kind") or "").strip().lower()
         raw_id = str(src.get("source_id") or src.get("id") or "").strip()
         raw_ver = str(src.get("source_version") or run.id).strip() or run.id
-        if raw_type in ("run_message", "session_message", "user_input"):
+        if raw_type in ("run_message", "session_message", "user_input", "user_prompt"):
             if raw_id:
                 _add_ref(MemorySourceType.RUN_MESSAGE.value, raw_id, raw_ver)
             else:
                 need_user_message = True
         elif raw_type in ("steer", "user_steering", "steering"):
             ev_id = str(src.get("event_id") or raw_id).strip()
-            if ev_id:
-                norm_id = ev_id if ev_id.startswith("event:") else f"event:{ev_id}"
-                _add_ref(MemorySourceType.RUN_MESSAGE.value, norm_id, raw_ver)
-            else:
+            if not ev_id:
                 need_latest_steer = True
-        elif raw_type in ("ask_user", "user_question", "interrupt"):
+            elif ev_id.startswith("event:"):
+                _add_ref(MemorySourceType.RUN_MESSAGE.value, ev_id, raw_ver)
+            elif ev_id.isdigit():
+                _add_ref(MemorySourceType.RUN_MESSAGE.value, f"event:{ev_id}", raw_ver)
+            else:
+                pending_steering_uuids.append((ev_id, raw_ver))
+        elif raw_type in ("ask_user", "ask_user_answer", "user_question", "interrupt"):
             int_id = str(src.get("interrupt_id") or raw_id).strip()
             if int_id:
                 norm_id = int_id if int_id.startswith("interrupt:") else f"interrupt:{int_id}"
@@ -398,6 +402,31 @@ async def _memory_run_source_extraction_listener(
                 need_latest_ask_user = True
         elif raw_id:
             _add_ref(MemorySourceType.RUN_MESSAGE.value, raw_id, raw_ver)
+
+    if pending_steering_uuids:
+        steer_rows = (
+            await db.execute(
+                select(AgentRunEvent.id, AgentRunEvent.details)
+                .where(
+                    AgentRunEvent.run_id == run.id,
+                    AgentRunEvent.event_type == RunEventType.USER_STEERING.value,
+                    AgentRunEvent.is_deleted == 0,
+                )
+                .order_by(AgentRunEvent.id.desc())
+            )
+        ).all()
+        by_steering_uuid: dict[str, int] = {}
+        for ev_pk, details in steer_rows:
+            if isinstance(details, Mapping):
+                st_id = str(details.get("steering_id") or "").strip()
+                if st_id and st_id not in by_steering_uuid:
+                    by_steering_uuid[st_id] = int(ev_pk)
+        for st_uuid, raw_ver in pending_steering_uuids:
+            matched_pk = by_steering_uuid.get(st_uuid)
+            if matched_pk is not None:
+                _add_ref(MemorySourceType.RUN_MESSAGE.value, f"event:{matched_pk}", raw_ver)
+            else:
+                need_latest_steer = True
 
     if need_latest_steer:
         ev_id_row = await db.scalar(

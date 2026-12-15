@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Set as AbstractSet
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 import json
@@ -27,16 +27,13 @@ from app.core.concurrency import QoSLane
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
 from app.core.enums.run import (
-    InterruptDecision,
     InterruptKind,
-    InterruptState,
     RunModelFailureReason,
     RunRuntimeFailureReason,
     RunState,
     RunTimeoutReason,
 )
-from app.core.enums.tool import SessionApprovalScope
-from app.core.settings import AppSettings, RunRuntimeSettings
+from app.core.settings import AppSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
@@ -90,7 +87,7 @@ from app.services.runs.hooks import (
     new_trace_id,
     read_committed_checkpoint,
 )
-from app.services.runs.interrupts import get_interrupt_handler, persist_interrupt, register_interrupt_handler
+from app.services.runs.interrupts import get_interrupt_handler, persist_interrupt
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     LeaseMonitorError,
@@ -115,128 +112,6 @@ from app.services.tools.builtin.workspace import has_ephemeral_workspace_acquire
 from app.services.tools.call_runner import ToolExecutionTimeoutError
 from app.services.tools.execution import ToolCapacityError, ToolExecutionError
 from app.services.tools.registry import ResolvedToolset, RunSessionCloseAware, ToolResolver, ToolSpec
-
-class StagnationAlertInterruptHandler:
-    """语义停滞告警中断处理器：支持人工/父控确认继续、调整方向或安全停止。"""
-
-    kind = InterruptKind.STAGNATION_ALERT
-
-    async def prepare_payload(
-        self,
-        db: AsyncSession,
-        run_id: str,
-        checkpoint_id: str,
-        raw_payload: dict,
-    ) -> dict:
-        del db, run_id, checkpoint_id
-        reason = str(raw_payload.get("reason") or "zero_progress_window").strip() or "zero_progress_window"
-        summary = str(raw_payload.get("summary") or "检测到连续停滞，已安全挂起等待确认").strip()
-        diagnostics = dict(raw_payload.get("diagnostics") or {}) if isinstance(raw_payload.get("diagnostics"), Mapping) else {}
-        raw_actions = raw_payload.get("suggested_actions")
-        suggested = (
-            [str(item) for item in raw_actions if isinstance(item, str) and item.strip()]
-            if isinstance(raw_actions, list)
-            else ["continue", "redirect", "stop"]
-        )
-        return {
-            "reason": reason[:64],
-            "summary": summary[:1024],
-            "diagnostics": diagnostics,
-            "suggested_actions": suggested,
-        }
-
-    def event_details(self, interrupt_id: str, payload: dict, expires_at: str | None) -> dict:
-        return {
-            "version": 1,
-            "kind": InterruptKind.STAGNATION_ALERT.value,
-            "interrupt_id": interrupt_id,
-            "expires_at": expires_at,
-            "reason": payload.get("reason"),
-            "summary": payload.get("summary"),
-            "diagnostics": payload.get("diagnostics") or {},
-        }
-
-    async def enrich_output(
-        self,
-        db: AsyncSession,
-        run: AgentRun,
-        data: dict,
-        owner_id: int,
-        *,
-        run_settings: RunRuntimeSettings,
-    ) -> dict:
-        del db, run, owner_id, run_settings
-        data["allowed_scopes"] = [SessionApprovalScope.ONCE]
-        return data
-
-    async def validate_and_resolve(
-        self,
-        db: AsyncSession,
-        run: AgentRun,
-        interrupt: RunInterrupt,
-        decision: str,
-        *,
-        decisions: list[dict] | None,
-        answer: dict | None,
-        scope: SessionApprovalScope,
-        run_settings: RunRuntimeSettings,
-    ) -> tuple[InterruptState, dict, dict, bool]:
-        del db, run, interrupt, run_settings
-        if scope != SessionApprovalScope.ONCE or decisions is not None:
-            raise ValueError("停滞告警中断不支持会话级放行或逐项审批参数")
-        if decision in {InterruptDecision.STOP, InterruptDecision.REJECT}:
-            return InterruptState.CANCELLED, {"decision": decision, "scope": str(scope)}, {}, True
-        if decision not in {InterruptDecision.APPROVE, InterruptDecision.RESOLVE, InterruptDecision.ANSWER}:
-            raise ValueError("停滞告警中断仅支持继续、补充指导或停止")
-        resolution: dict[str, Any] = {"decision": decision, "scope": str(scope)}
-        if isinstance(answer, Mapping):
-            resolution["answer"] = dict(answer)
-        return InterruptState.RESOLVED, resolution, {}, False
-
-    async def apply_resolution(self, db: AsyncSession, run: AgentRun, grant: dict) -> None:
-        del db, run, grant
-        return None
-
-    async def verify_checkpoint(
-        self,
-        db: AsyncSession,
-        run: AgentRun,
-        interrupt: RunInterrupt,
-        checkpoint_id: str,
-        kind: InterruptKind,
-        raw_payload: dict,
-        *,
-        interrupt_allowed_names: AbstractSet[str],
-    ) -> bool:
-        del db, raw_payload, interrupt_allowed_names
-        return (
-            kind == InterruptKind.STAGNATION_ALERT
-            and checkpoint_id == run.checkpoint_id
-            and interrupt.checkpoint_id == checkpoint_id
-            and interrupt.state == InterruptState.RESOLVED
-        )
-
-    async def before_resume(
-        self,
-        db: AsyncSession,
-        run: AgentRun,
-        interrupt: RunInterrupt,
-        *,
-        lease_token: str,
-    ) -> None:
-        del db, run, interrupt, lease_token
-        return None
-
-
-def ensure_stagnation_interrupt_handler() -> None:
-    """若 runs/interrupts 尚未注册 STAGNATION_ALERT 处理器，则自动补齐默认处理器。"""
-    try:
-        get_interrupt_handler(InterruptKind.STAGNATION_ALERT)
-    except ValueError:
-        register_interrupt_handler(StagnationAlertInterruptHandler())
-
-
-ensure_stagnation_interrupt_handler()
 
 
 def _extract_plain_text_input(content: str | list[str | BinaryContent | ImageUrl]) -> str:
@@ -685,8 +560,6 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
     if ctx.resume:
         if ctx.interrupt is None or not ctx.run.checkpoint_id:
             return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
-        if ctx.interrupt.kind == InterruptKind.STAGNATION_ALERT:
-            ensure_stagnation_interrupt_handler()
         handler = get_interrupt_handler(ctx.interrupt.kind)
         interrupt_allowed_names = {name for name, gated in ctx.resolved_toolset.interrupt_on.items() if gated}
         state: HarnessState | None = None
@@ -1080,8 +953,6 @@ async def run_loop(
     if outcome.paused_interrupt is not None:
         pending = outcome.paused_interrupt
         pending_kind = InterruptKind(str(pending["kind"]))
-        if pending_kind == InterruptKind.STAGNATION_ALERT:
-            ensure_stagnation_interrupt_handler()
         raw_payload = dict(pending["raw_payload"])
         signals = PostCommitSignals()
         async with ctx.sessions.begin() as db:

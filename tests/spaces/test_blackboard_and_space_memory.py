@@ -891,12 +891,14 @@ async def test_space_memory_end_to_end_extract_withdraw_invalidation_and_wire_en
                     p_run = await db.get(AgentRun, personal_run_id)
                     assert p_run is not None
                     u_msg = AgentRunMessage(run_id=personal_run_id, owner_id=OWNER, role=MessageRole.USER.value, content="以后周报先列风险项")
+                    steer_uuid = str(uuid4())
                     steer_ev = AgentRunEvent(
                         run_id=personal_run_id,
                         sequence=1,
                         event_type=RunEventType.USER_STEERING.value,
                         state=RunState.RUNNING,
                         content="补充要求：金额保留两位小数",
+                        details={"version": 1, "steering_id": steer_uuid},
                     )
                     ask_intr = RunInterrupt(
                         id=str(uuid4()),
@@ -911,24 +913,32 @@ async def test_space_memory_end_to_end_extract_withdraw_invalidation_and_wire_en
                     db.add_all([u_msg, steer_ev, ask_intr])
                     await db.flush()
 
+                    # 以 harness/engine.py & harness/loop.py 真实发射形态入队（source_kind + run_id / steering_uuid / interrupt_id）
                     for listener in iter_run_source_extraction_listeners():
                         await listener(
                             db,
                             p_run,
                             [
-                                {"source_type": "session_message", "source_id": str(u_msg.id)},
-                                {"source_type": "steer", "event_id": str(steer_ev.id)},
-                                {"source_type": "ask_user", "interrupt_id": ask_intr.id},
+                                {"source_kind": "user_prompt", "source_id": personal_run_id},
+                                {"source_kind": "user_steering", "source_id": steer_uuid},
+                                {"source_kind": "ask_user_answer", "source_id": ask_intr.id},
                             ],
                         )
-                    snips = await load_session_message_sources(
-                        db,
-                        [
-                            {"source_type": "session_message", "source_id": str(u_msg.id)},
-                            {"source_type": "session_message", "source_id": f"event:{steer_ev.id}"},
-                            {"source_type": "session_message", "source_id": f"interrupt:{ask_intr.id}"},
-                        ],
+                    await db.flush()
+                    extract_job = await db.scalar(
+                        select(MemoryJob)
+                        .where(MemoryJob.kind == MemoryJobKind.EXTRACT.value, MemoryJob.tenant_id == 1)
+                        .order_by(MemoryJob.id.desc())
+                        .limit(1)
                     )
+                    assert extract_job is not None
+                    queued_sources = list((extract_job.payload or {}).get("sources") or ())
+                    queued_ids = [str(s.get("source_id")) for s in queued_sources]
+                    assert personal_run_id in queued_ids
+                    assert f"event:{steer_ev.id}" in queued_ids
+                    assert f"interrupt:{ask_intr.id}" in queued_ids
+
+                    snips = await load_session_message_sources(db, queued_sources)
                     joined_snips = "\n".join(s.text for s in snips)
                     assert "以后周报先列风险项" in joined_snips
                     assert "金额保留两位小数" in joined_snips
