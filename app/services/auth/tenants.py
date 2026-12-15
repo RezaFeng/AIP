@@ -73,10 +73,11 @@ def _record_tenant_audit(
 
 async def _lock_org_tree(db: AsyncSession, tenant_id: int) -> None:
     """在 PostgreSQL 下通过事务级 advisory lock 串行化同一租户的组织树写操作。"""
-    if db.bind is not None and db.bind.dialect.name == "postgresql":
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
         await db.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext('org_tree:' || CAST(:tid AS text)))"),
-            {"tid": tenant_id},
+            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+            {"lock_key": f"org_tree:{int(tenant_id)}"},
         )
 
 

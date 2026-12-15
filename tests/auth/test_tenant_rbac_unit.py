@@ -4,6 +4,8 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 
 import httpx
 import jwt
@@ -48,6 +50,7 @@ from app.schemas.tenant import (
     MemberOrgAffiliationItemIn,
     MemberOrgAffiliationsSetIn,
     OrgUnitCreateIn,
+    OrgUnitUpdateIn,
     RoleBindingCreateIn,
     RoleCreateIn,
     TenantMemberUpdateIn,
@@ -69,11 +72,13 @@ from app.services.auth.rbac import (
     ensure_builtin_roles,
 )
 from app.services.auth.tenants import (
+    _lock_org_tree,
     create_org_unit,
     delete_org_unit,
     ensure_default_tenant,
     move_org_unit,
     set_member_org_affiliations,
+    update_org_unit,
     update_tenant,
     update_tenant_member,
 )
@@ -597,3 +602,50 @@ async def test_api_v2_tenant_switch_headers_directory_and_rbac(tmp_path: Path) -
             )
             assert locked_switch.status_code == 403
             assert locked_switch.json()["code"] == "TENANT_SWITCH_LOCKED"
+
+
+@pytest.mark.anyio
+async def test_lock_org_tree_postgresql_passes_string_lock_key_for_asyncpg(tmp_path: Path) -> None:
+    """回归：PostgreSQL + asyncpg 下 _lock_org_tree 必须使用 get_bind() 并传入 str 参数，避免 expected str, got int。"""
+    executed: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakePgSession:
+        bind = None  # 模拟连接级绑定场景，确保使用 get_bind() 而非 db.bind
+
+        def get_bind(self) -> Any:
+            return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+        async def execute(self, clause: Any, params: dict[str, Any]) -> None:
+            executed.append((str(clause), params))
+
+    await _lock_org_tree(cast(AsyncSession, _FakePgSession()), 1)
+    assert len(executed) == 1
+    sql_text, params = executed[0]
+    assert "pg_advisory_xact_lock(hashtext(:lock_key))" in sql_text
+    assert "CAST(" not in sql_text
+    assert params == {"lock_key": "org_tree:1"}
+    assert all(isinstance(v, str) for v in params.values())
+
+    async with _unit_db(tmp_path, "org-update-unit.db") as sf:
+        async with sf() as db:
+            admin = await bootstrap_first_admin(
+                db,
+                SetupAdminIn(username="orgupd", password="OrgUpdPassword123!", nickname="组织管理员"),
+            )
+            created = await create_org_unit(
+                db,
+                tenant_id=1,
+                actor_id=admin.id,
+                body=OrgUnitCreateIn(parent_id=1, code="ops", name="运维部", unit_kind=OrgUnitKind.DEPARTMENT),
+            )
+            updated = await update_org_unit(
+                db,
+                tenant_id=1,
+                org_unit_id=created.id,
+                actor_id=admin.id,
+                body=OrgUnitUpdateIn(name="平台运维中心", unit_kind=OrgUnitKind.TEAM),
+                expected_version=created.version,
+            )
+            assert updated.name == "平台运维中心"
+            assert updated.unit_kind == OrgUnitKind.TEAM
+            assert updated.version == created.version + 1
