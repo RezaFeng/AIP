@@ -305,6 +305,10 @@ class SandboxSessionManager:
         """通知沙箱管理器当前 Run 激活了新的 Skill，下次沙箱操作将按哈希差量水合 /skills。"""
         self._run_skill_revision[run_id] = self._run_skill_revision.get(run_id, 0) + 1
 
+    def run_skill_revision(self, run_id: str) -> int:
+        """读取当前 Run 的 Skill 水合版本号，供短 TTL 句柄缓存判定是否需要重新水合。"""
+        return self._run_skill_revision.get(run_id, 0)
+
     @property
     def backend(self) -> SandboxBackend:
         return self._backend

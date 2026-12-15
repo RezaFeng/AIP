@@ -13,7 +13,7 @@
 | 文件 | 作用 |
 | --- | --- |
 | `docker/Dockerfile` | 精简 API / Worker 统一后端镜像（Python 3.12 + `uv.lock` 生产依赖含 OTLP，仅含 `ca-certificates` 与 `libstdc++6`，运行用户 `10001:10001`）。 |
-| `docker/Dockerfile.code-sandbox` | 唯一代码执行沙箱镜像（预装 CJK/公文字体、办公与 PDF 库、`ripgrep` 与 `sandbox/yp_fs.py`）。 |
+| `docker/Dockerfile.code-sandbox` | 唯一代码执行沙箱镜像（预装 CJK/公文字体、办公/PDF 与联网 Python 库、`curl`/`wget`/`ping`/`dig`/`jq`/`7z`/`git`/`ripgrep`/`pandoc`/`ffmpeg`/`libreoffice-nogui` 等 CLI 工具与 `sandbox/yp_fs.py`）。 |
 | `docker/docker-compose.yml` | 主编排文件：包含 `db`（PostgreSQL 16）、`redis`（Redis 7.4）、`rustfs`（RustFS S3 对象存储，Apache 2.0，端口 `9000` S3 API / `9001` Console）、`migrate`、`api`、`worker`，以及可选 `--profile sandbox`（OpenSandbox 控制面）与 `--profile observability`（离线 Arize Phoenix）。 |
 | `docker/docker-compose.local.yml` | 本地开发热挂载覆盖文件：仅构建 `runtime-base` 依赖层并只读挂载 `app`、`migrations`、`sandbox`、`docker` 与 `alembic.ini`。 |
 | `docker/entrypoint.sh`、`docker/preflight.py` | 容器启动前自动执行安全预检：校验密钥强度与纯 S3 凭据（拒绝生产默认 `rustfsadmin`），并幂等自动创建 S3 存储桶。 |
@@ -68,11 +68,11 @@ python3 -c "import secrets; print(secrets.token_urlsafe(48))"
 docker run --rm python:3.12-slim python -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
 ```
 
-启动核心服务栈并等待健康检查通过：
+启动核心服务栈并等待健康检查通过（因 Compose 文件位于 `docker/` 而 `.env` 位于仓库根目录，需显式携带 `--env-file .env` 使 Compose 的 `${VAR}` 变量插值生效）：
 
 ```bash
-docker compose -f docker/docker-compose.yml up -d
-docker compose -f docker/docker-compose.yml ps
+docker compose --env-file .env -f docker/docker-compose.yml up -d
+docker compose --env-file .env -f docker/docker-compose.yml ps
 ```
 
 启动顺序：`db` 与 `rustfs` 健康 -> `migrate` 执行预检（自动确保 S3 桶存在）并运行 `alembic upgrade head`（单一基线 `migrations/versions/001_initial.py`）后退出 0 -> `redis` 健康 -> `api` 与 `worker` 就绪。RustFS 默认同时在 `127.0.0.1:9000`（S3 API）与 `127.0.0.1:9001`（Web Console）提供服务。
@@ -82,7 +82,7 @@ docker compose -f docker/docker-compose.yml ps
 仅在新数据库首次部署时执行一次，交互输入两次密码：
 
 ```bash
-docker compose -f docker/docker-compose.yml exec api python -m app.ops create-admin admin
+docker compose --env-file .env -f docker/docker-compose.yml exec api python -m app.ops create-admin admin
 ```
 
 核对健康探针：
@@ -120,8 +120,10 @@ OPENSANDBOX_CONFIG=/absolute/path/to/opensandbox.toml
 启动核心栈与独立沙箱控制面：
 
 ```bash
-docker compose -f docker/docker-compose.yml --profile sandbox up -d
+docker compose --env-file .env -f docker/docker-compose.yml --profile sandbox up -d
 ```
+
+开启 `--profile sandbox` 时，Compose 会自动创建独立的自定义桥接网络 `y-point-sandbox`（可通过 `YPOINT_SANDBOX_NETWORK` 覆盖，默认 `enable_icc=false`）。沙箱默认配置 `SANDBOX_NETWORK_DENY_DEFAULT=False`，接入 `y-point-sandbox` 后经 Docker 内嵌 DNS `127.0.0.11` 继承宿主机 DNS 与出网策略，同时与 `backend` 内部服务及沙箱间横向直连隔离；如需严格断网隔离，请在 `.env` 中设置 `SANDBOX_NETWORK_DENY_DEFAULT=True` 并将 `opensandbox.toml` 的 `[docker].network_mode` 改回 `"bridge"`（OpenSandbox 1.3.0 的 egress sidecar 仅支持 `"bridge"` 模式）。
 
 业务容器 `api` 与 `worker` 始终不挂载宿主 `/var/run/docker.sock`、不安装 `docker-cli`，控制面/数据面分离设计详见 [独立沙箱与工具架构规范](sandbox-architecture-spec-261209.md)。
 
@@ -136,7 +138,7 @@ Y-Point 内置原生 Pydantic AI OpenTelemetry OTLP/HTTP 导出（[app/core/tele
    ```
 2. 启动含 `observability` Profile 的服务栈：
    ```bash
-   docker compose -f docker/docker-compose.yml --profile observability up -d
+   docker compose --env-file .env -f docker/docker-compose.yml --profile observability up -d
    ```
 3. 浏览器打开 `http://127.0.0.1:6006` 即可按 W3C Trace 树查看主运行、模型调用、工具调用及跨 Worker 子代理全链路追踪。留空 `OTEL_EXPORTER_OTLP_ENDPOINT` 时零开销关闭。
 
@@ -144,11 +146,11 @@ Y-Point 内置原生 Pydantic AI OpenTelemetry OTLP/HTTP 导出（[app/core/tele
 
 ```bash
 # 同时启用沙箱 + 离线 Phoenix
-docker compose -f docker/docker-compose.yml --profile sandbox --profile observability up -d
+docker compose --env-file .env -f docker/docker-compose.yml --profile sandbox --profile observability up -d
 
 # 本地源码热挂载开发（修改 app/ 后直接 restart api worker 生效，无需重打完整镜像）
-docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
-docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml restart api worker
+docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
+docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml restart api worker
 ```
 
 ## 5. 反向代理与 HTTPS
@@ -177,23 +179,23 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml r
 - **日常命令**：
   ```bash
   # 查看状态与近期日志（容器默认按 20m x 5 压缩轮转）
-  docker compose -f docker/docker-compose.yml ps
-  docker compose -f docker/docker-compose.yml logs --tail 100 -f api worker
+  docker compose --env-file .env -f docker/docker-compose.yml ps
+  docker compose --env-file .env -f docker/docker-compose.yml logs --tail 100 -f api worker
 
   # 更新镜像并自动执行数据库迁移（停机维护窗口前务必先备份 postgres-data、rustfs-data 与 .env）
-  docker compose -f docker/docker-compose.yml build
-  docker compose -f docker/docker-compose.yml up -d
+  docker compose --env-file .env -f docker/docker-compose.yml build
+  docker compose --env-file .env -f docker/docker-compose.yml up -d
 
   # 优雅停止（保留全部数据卷，切勿随意加 -v）
-  docker compose -f docker/docker-compose.yml down
+  docker compose --env-file .env -f docker/docker-compose.yml down
   ```
 
 ## 7. 常见排查
 
 | 现象 | 检查与处理 |
 | --- | --- |
-| `migrate` / `api` / `worker` 启动即退出 | 执行 `docker compose -f docker/docker-compose.yml logs migrate api` 查看 `docker/preflight.py` 报错，确认 `ENV=production`（或 `staging`）、`DEBUG=False`、`SECRET_KEY >= 32`、`CREDENTIAL_ENCRYPTION_KEY` 为合法 Fernet 密钥，且 `ARTIFACT_S3_ACCESS_KEY_ID` / `ARTIFACT_S3_SECRET_ACCESS_KEY` 已替换为非 `rustfsadmin` 的强凭据。 |
-| `rustfs` 不健康或对象读写失败 | 查看 `docker compose -f docker/docker-compose.yml logs rustfs` 核对 `http://127.0.0.1:9000/health/ready`，并确认 `.env` 中 `ARTIFACT_S3_ACCESS_KEY_ID` / `ARTIFACT_S3_SECRET_ACCESS_KEY` 在初始化 `rustfs-data` 卷后保持一致。 |
+| `migrate` / `api` / `worker` 启动即退出 | 执行 `docker compose --env-file .env -f docker/docker-compose.yml logs migrate api` 查看 `docker/preflight.py` 报错，确认 `ENV=production`（或 `staging`）、`DEBUG=False`、`SECRET_KEY >= 32`、`CREDENTIAL_ENCRYPTION_KEY` 为合法 Fernet 密钥，且 `ARTIFACT_S3_ACCESS_KEY_ID` / `ARTIFACT_S3_SECRET_ACCESS_KEY` 已替换为非 `rustfsadmin` 的强凭据。 |
+| `rustfs` 不健康或对象读写失败 | 查看 `docker compose --env-file .env -f docker/docker-compose.yml logs rustfs` 核对 `http://127.0.0.1:9000/health/ready`，并确认 `.env` 中 `ARTIFACT_S3_ACCESS_KEY_ID` / `ARTIFACT_S3_SECRET_ACCESS_KEY` 在初始化 `rustfs-data` 卷后保持一致。 |
 | `redis` 容器不健康或报错密码非法 | 核对 `.env` 中 `REDIS_PWD` 仅含字母、数字、下划线或短横线，且不要在初始化卷后随意改动导致前后端不匹配。 |
 | `/health/ready` 返回 503 | 查看 `worker` 日志确认进程正常心跳且未因数据库、Redis 或 S3 连接异常退出。 |
 | 独立沙箱不可用 | 确认启动命令携带 `--profile sandbox`，已构建 `y-point-code-sandbox:1` 镜像，`.env` 中 `SANDBOX_SERVICE_URL=http://sandbox:8090` 与 `opensandbox.toml` 密钥一致，且 `YPOINT_DOCKER_GID` 拥有宿主机 Docker socket 访问权。 |

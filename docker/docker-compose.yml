@@ -2,12 +2,12 @@ name: ${COMPOSE_PROJECT_NAME:-y-point}
 
 # 标准 Docker Compose 部署（配合仓库根目录 .env 直接启动）：
 #   cp .env.example .env
-#   docker compose -f docker/docker-compose.yml up -d
+#   docker compose --env-file .env -f docker/docker-compose.yml up -d
 # 可选 Profile：
 #   --profile sandbox        启动独立 OpenSandbox 容器沙箱服务
 #   --profile observability  启动离线 Arize Phoenix OTLP 追踪看板
 # 本地热挂载覆盖：
-#   docker compose -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
+#   docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.local.yml up -d
 
 x-logging: &logging
   driver: local
@@ -114,6 +114,9 @@ services:
 
   rustfs:
     image: ${YPOINT_RUSTFS_IMAGE:-rustfs/rustfs:latest}
+    env_file:
+      - path: ../.env
+        required: false
     ports:
       - "${YPOINT_BIND_IP:-127.0.0.1}:${YPOINT_RUSTFS_PORT:-9000}:9000"
       - "${YPOINT_BIND_IP:-127.0.0.1}:${YPOINT_RUSTFS_CONSOLE_PORT:-9001}:9001"
@@ -221,7 +224,7 @@ services:
     mem_limit: ${YPOINT_SANDBOX_SERVER_MEMORY:-512m}
     cpus: ${YPOINT_SANDBOX_SERVER_CPUS:-1.0}
     logging: *logging
-    networks: [ backend ]
+    networks: [ backend, sandbox_egress ]
 
   phoenix:
     profiles: [ "observability" ]
@@ -240,6 +243,11 @@ services:
 
 networks:
   backend:
+  sandbox_egress:
+    name: ${YPOINT_SANDBOX_NETWORK:-y-point-sandbox}
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "false"
 
 volumes:
   postgres-data:

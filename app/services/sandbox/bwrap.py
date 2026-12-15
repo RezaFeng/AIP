@@ -33,14 +33,18 @@ from app.services.sandbox.contract import (
 )
 
 
-_FULL_BWRAP_FLAGS = (
+_BASE_BWRAP_FLAGS = (
     "--unshare-pid",
     "--unshare-ipc",
     "--unshare-uts",
-    "--unshare-net",
     "--die-with-parent",
     "--new-session",
 )
+_FULL_BWRAP_FLAGS = (*_BASE_BWRAP_FLAGS, "--unshare-net")
+
+
+def _bwrap_flags(network_deny: bool) -> tuple[str, ...]:
+    return _FULL_BWRAP_FLAGS if network_deny else _BASE_BWRAP_FLAGS
 _CHILD_MAX_NOFILE = 512
 _BWRAP_ID_RE = re.compile(r"^bwrap-[0-9a-f]{32}$")
 
@@ -89,6 +93,7 @@ class LocalBwrapInstance:
         bwrap_bin: str | None,
         bwrap_mode: str,
         registry: dict[str, "LocalBwrapInstance"],
+        network_deny: bool = False,
     ) -> None:
         self.sandbox_id = sandbox_id
         self.root_dir = root_dir
@@ -99,6 +104,7 @@ class LocalBwrapInstance:
         self._bwrap_bin = bwrap_bin
         self._bwrap_mode = bwrap_mode
         self._registry = registry
+        self._network_deny = network_deny
         for d in (self.workspace_dir, self.workspace_dir / "output", self.inputs_dir, self.skills_dir, self.ctrl_dir):
             d.mkdir(mode=0o755, parents=True, exist_ok=True)
 
@@ -118,7 +124,7 @@ class LocalBwrapInstance:
         }
         if self._bwrap_mode != "full" or not self._bwrap_bin:
             return inner, env
-        cmd = [self._bwrap_bin, *_FULL_BWRAP_FLAGS]
+        cmd = [self._bwrap_bin, *_bwrap_flags(self._network_deny)]
         for sysdir in ("/usr", "/bin", "/lib", "/lib64", "/etc", "/opt"):
             if Path(sysdir).exists():
                 cmd.extend(["--ro-bind", sysdir, sysdir])
@@ -309,6 +315,36 @@ class LocalBwrapInstance:
             if not target.is_file() or target.is_symlink():
                 raise FileNotFoundError(f"工作区文件不存在：{rel_path}")
             return target.read_bytes()
+
+        return await asyncio.to_thread(_do)
+
+    async def stat_entry(self, root: str, rel: str) -> tuple[bool, int | None] | None:
+        """O(1) 单路径元信息探测，避免 exists/stat 退化为全量递归扫描。"""
+        base_map = {"workspace": self.workspace_dir, "input": self.inputs_dir, "skills": self.skills_dir}
+        base = base_map.get(root)
+        if base is None:
+            return None
+
+        def _do() -> tuple[bool, int | None] | None:
+            resolved_base = base.resolve()
+            current = resolved_base
+            for part in rel.split("/"):
+                if not part or part in {".", ".."} or part.startswith(".yp-"):
+                    return None
+                candidate = current / part
+                if candidate.is_symlink():
+                    return None
+                current = candidate
+            if not current.exists():
+                return None
+            resolved = current.resolve()
+            if not resolved.is_relative_to(resolved_base) or resolved == resolved_base:
+                return None
+            if current.is_dir():
+                return (True, None)
+            if current.is_file():
+                return (False, int(current.lstat().st_size))
+            return None
 
         return await asyncio.to_thread(_do)
 
@@ -610,6 +646,7 @@ class LocalBwrapBackend:
             bwrap_bin=self._bwrap_bin,
             bwrap_mode=mode,
             registry=self._instances,
+            network_deny=self._settings.enable_network_deny_policy,
         )
         self._instances[sid] = inst
         return inst
@@ -630,6 +667,7 @@ class LocalBwrapBackend:
                 bwrap_bin=self._bwrap_bin,
                 bwrap_mode=mode,
                 registry=self._instances,
+                network_deny=self._settings.enable_network_deny_policy,
             )
             self._instances[sandbox_id] = inst
             return inst

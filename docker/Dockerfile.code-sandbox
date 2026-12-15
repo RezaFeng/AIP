@@ -18,10 +18,30 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
       libpng16-16 \
       zlib1g \
       procps \
+      ca-certificates \
+      curl \
+      wget \
+      iputils-ping \
+      dnsutils \
+      netcat-openbsd \
       zip \
       unzip \
+      bzip2 \
+      xz-utils \
+      p7zip-full \
+      zstd \
+      jq \
+      file \
+      tree \
+      less \
+      sqlite3 \
+      patch \
+      git \
       ripgrep \
-      poppler-utils && \
+      poppler-utils \
+      pandoc \
+      ffmpeg \
+      libreoffice-nogui && \
     rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /usr/share/fonts/soe && \
@@ -48,9 +68,12 @@ COPY sandbox/matplotlibrc /opt/code-sandbox/matplotlibrc
 COPY sandbox/soe_fonts.py /opt/code-sandbox/soe_fonts.py
 COPY sandbox/yp_fs.py /opt/code-sandbox/yp_fs.py
 
-# OpenSandbox execd 以容器运行用户 10001:10001 执行文件水合，因此 /input 与 /skills 需归属 10001:10001
+# OpenSandbox execd 以容器运行用户 10001:10001 执行文件水合，因此 /input 与 /skills 需归属 10001:10001；
+# 同时移除 /usr/bin/ping 的文件 capability（cap_net_raw+ep），避免在 cap_drop=NET_RAW + no_new_privileges 下触发 execve EPERM，
+# 使其通过容器默认 net.ipv4.ping_group_range 走非特权 ICMP socket。
 RUN groupadd --gid 10001 ypoint && \
     useradd --uid 10001 --gid 10001 --no-create-home ypoint && \
+    python -c "import os; os.removexattr('/usr/bin/ping', 'security.capability')" && \
     mkdir -p /workspace /input /skills && \
     chmod -R a+rX /opt/code-sandbox /usr/share/fonts/soe && \
     chown -R 10001:10001 /workspace /input /skills && \

@@ -178,7 +178,10 @@ class BaseConfig(BaseSettings):
     SANDBOX_SERVICE_API_KEY: str = Field(default="", description="OpenSandbox 服务认证密钥")
     SANDBOX_IDLE_TTL_SECONDS: int = Field(default=1200, ge=30, le=86400, description="会话沙箱空闲休眠阈值（秒）")
     SANDBOX_WARM_POOL_MAX_IDLE: int = Field(default=1, ge=0, le=32, description="OpenSandbox 预热池空闲实例数")
-    SANDBOX_NETWORK_DENY_DEFAULT: bool = Field(default=True, description="是否对沙箱实例启用默认拒绝外网策略")
+    SANDBOX_NETWORK_DENY_DEFAULT: bool = Field(
+        default=False,
+        description="是否对沙箱实例启用默认拒绝外网策略（默认 False，跟随宿主机网络与 DNS 策略；设为 True 可启用严格断网隔离）",
+    )
     SANDBOX_OCI_RUNTIME: str = Field(default="", description="可选 OCI 隔离运行时，如 runsc（gVisor）")
     CODE_SANDBOX_IMAGE: str = Field(default="y-point-code-sandbox:1", min_length=1, description="内置 Python 代码执行沙箱镜像名称或摘要")
     CODE_SANDBOX_TIMEOUT_SECONDS: int = Field(default=300, gt=0, le=1800, description="单次内置代码与命令行沙箱执行时限（秒）")

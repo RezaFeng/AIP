@@ -349,6 +349,26 @@ class OpenSandboxInstance:
         clean = validate_sandbox_relpath(rel_path)
         return await self._atomic_read("workspace", clean, action_label="沙箱读取文件")
 
+    async def stat_entry(self, root: str, rel: str) -> tuple[bool, int | None] | None:
+        """通过单路径 get_file_info 探测元信息，避免 exists/stat 退化为全量递归 search。"""
+        if root not in ("workspace", "input", "skills") or not rel:
+            return None
+        abs_path = f"/{root}/{rel}"
+        try:
+            info_map = await self._sandbox.files.get_file_info([abs_path])
+        except SandboxException as exc:
+            if _is_sandbox_missing_error(exc):
+                return None
+            raise
+        info = info_map.get(abs_path)
+        if info is None:
+            return None
+        entry_type = getattr(info, "entry_type", None) or getattr(info, "type", None)
+        if entry_type == "directory" or getattr(info, "is_dir", False):
+            return (True, None)
+        size = getattr(info, "size", None)
+        return (False, int(size) if size is not None else None)
+
     async def delete_file(self, rel_path: str) -> None:
         clean = validate_sandbox_relpath(rel_path)
         await self._run_fs_helper("delete", clean, action_label="沙箱删除文件")
