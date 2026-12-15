@@ -525,6 +525,97 @@ async def current_stream_tail(stream_key: str, *, redis_enabled: bool = False) -
     return bucket.entries[-1][0] if bucket is not None and bucket.entries else "0-0"
 
 
+def _extract_contiguous_buffered_frames(
+    entries: list[dict[str, Any]],
+    *,
+    after: int,
+    limit: int,
+) -> list[dict[str, Any]]:
+    by_seq: dict[int, dict[str, Any]] = {}
+    for entry in entries:
+        if entry.get("kind") != "ag_ui":
+            continue
+        ev = entry.get("event")
+        if not isinstance(ev, dict):
+            continue
+        seq = int(entry.get("sequence", 0))
+        if seq <= after:
+            continue
+        by_seq.setdefault(seq, ev)
+    if not by_seq:
+        return []
+    expected = after + 1
+    out: list[dict[str, Any]] = []
+    for seq in sorted(by_seq):
+        if seq < expected:
+            continue
+        if seq > expected:
+            break
+        out.append({"sequence": seq, "prev_seq": expected - 1, "event": dict(by_seq[seq])})
+        expected += 1
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def buffered_tail_seq(run_id: str, *, redis_enabled: bool = False) -> int:
+    """返回指定运行流缓冲中最新 AG-UI 协议帧序号（忽略非 ag_ui 通知条目）。"""
+    stream_key = run_stream_key(run_id)
+    if redis_enabled:
+        try:
+            redis = await get_redis_pool()
+            raw_entries = await asyncio.wait_for(
+                redis.xrevrange(stream_key, "+", "-", count=_REDIS_STREAM_MAXLEN),
+                timeout=0.5,
+            )
+            for _raw_id, fields in raw_entries or ():
+                parsed = _decode_stream_entry(fields)
+                if parsed is not None and parsed.get("kind") == "ag_ui":
+                    return int(parsed.get("sequence", 0))
+            return 0
+        except (RedisError, RuntimeError, TimeoutError, OSError):
+            pass
+    bucket = _LOCAL_STREAMS.get(stream_key)
+    if bucket is None or not bucket.entries:
+        return 0
+    for _eid, payload in reversed(bucket.entries):
+        if payload.get("kind") == "ag_ui":
+            return int(payload.get("sequence", 0))
+    return 0
+
+
+async def read_buffered_frames_after(
+    run_id: str,
+    after: int = 0,
+    *,
+    limit: int = 500,
+    redis_enabled: bool = False,
+) -> list[dict[str, Any]]:
+    """从流缓冲读取严格连续衔接 after+1 的 AG-UI 帧；缓冲缺失 after+1 时返回空列表以回退 PG。"""
+    if after < 0 or limit < 1:
+        raise ValueError("无效的流缓冲游标或数量")
+    stream_key = run_stream_key(run_id)
+    if redis_enabled:
+        try:
+            redis = await get_redis_pool()
+            raw_entries = await asyncio.wait_for(
+                redis.xrange(stream_key, "-", "+", count=_REDIS_STREAM_MAXLEN),
+                timeout=0.5,
+            )
+            parsed_entries: list[dict[str, Any]] = []
+            for _raw_id, fields in raw_entries or ():
+                parsed = _decode_stream_entry(fields)
+                if parsed is not None:
+                    parsed_entries.append(parsed)
+            return _extract_contiguous_buffered_frames(parsed_entries, after=after, limit=limit)
+        except (RedisError, RuntimeError, TimeoutError, OSError):
+            pass
+    bucket = _LOCAL_STREAMS.get(stream_key)
+    if bucket is None or not bucket.entries:
+        return []
+    return _extract_contiguous_buffered_frames([payload for _eid, payload in bucket.entries], after=after, limit=limit)
+
+
 async def publish_ag_ui_frame(
     run_id: str,
     sequence: int,

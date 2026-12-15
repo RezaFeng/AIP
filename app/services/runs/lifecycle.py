@@ -18,6 +18,7 @@ from app.core.enums.run import (
     InterruptState,
     RunEventType,
     RunExecutionMode,
+    RunExecutionPhase,
     RunModelFailureReason,
     RunRuntimeFailureReason,
     RunState,
@@ -96,6 +97,15 @@ ALLOWED_TRANSITIONS = {
     RunState.INTERRUPTED: frozenset({RunState.RUNNING, RunState.COMPLETED, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
     RunState.CANCEL_REQUESTED: frozenset({RunState.CANCELLED, RunState.FAILED, RunState.TIMED_OUT}),
 }
+
+
+def _interrupt_kind_to_execution_phase(interrupt_kind: InterruptKind | str | None) -> str:
+    kind_str = str(interrupt_kind) if interrupt_kind is not None else ""
+    if kind_str == InterruptKind.DELEGATION.value:
+        return RunExecutionPhase.WAITING_SUBAGENTS.value
+    if kind_str in ("timer", "external_event"):
+        return RunExecutionPhase.SLEEPING.value
+    return RunExecutionPhase.WAITING_HUMAN.value
 
 
 def thread_queue_dispatch_filter() -> ColumnElement[bool]:
@@ -339,6 +349,8 @@ async def create_run(
         queue_expires_at=now + timedelta(seconds=max_queue_wait_seconds) if max_queue_wait_seconds is not None else None,
         create_time=now,
         state=RunState.QUEUED,
+        execution_phase=RunExecutionPhase.QUEUED.value,
+        active_interrupt_kind=None,
         version=0,
         model_call_count=0,
         reported_total_tokens=0,
@@ -462,6 +474,37 @@ async def record_run_usage(
     )
 
 
+async def set_run_execution_phase(
+    db: AsyncSession,
+    run_id: str,
+    lease_token: str,
+    phase: RunExecutionPhase | str,
+) -> bool:
+    """在持有有效执行租约时原子更新运行细粒度执行阶段（不递增业务 version，避免与 /steer、/cancel 冲突）。"""
+    normalized_phase = RunExecutionPhase(phase).value
+    now = shanghai_now(naive=True)
+    allowed_states = (
+        (RunState.RUNNING, RunState.CANCEL_REQUESTED)
+        if normalized_phase == RunExecutionPhase.FINISHING.value
+        else (RunState.RUNNING,)
+    )
+    result = await db.execute(
+        update(AgentRun)
+        .where(
+            AgentRun.id == run_id,
+            AgentRun.state.in_(allowed_states),
+            AgentRun.lease_token == lease_token,
+            AgentRun.lease_expires_at > now,
+        )
+        .values(execution_phase=normalized_phase)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount == 1:
+        queue_run_notification(db, run_id)
+        return True
+    return False
+
+
 async def get_owned_run(db: AsyncSession, run_id: str, owner_id: int) -> AgentRun:
     run = await db.scalar(select(AgentRun).where(AgentRun.id == run_id, AgentRun.owner_id == owner_id))
     if run is None:
@@ -505,6 +548,8 @@ async def transition_run_state(
     notify_listeners: bool = True,
     queue_expires_at: datetime | None | EllipsisType = ...,
     event_details: dict[str, Any] | None = None,
+    execution_phase: RunExecutionPhase | str | None = None,
+    active_interrupt_kind: InterruptKind | str | None | EllipsisType = ...,
 ) -> AgentRun:
     if state not in ALLOWED_TRANSITIONS.get(run.state, ()):
         raise RunConflictError("不允许的运行状态转换")
@@ -514,8 +559,33 @@ async def transition_run_state(
         raise RunConflictError("运行租约尚未过期")
     if lease_seconds is not None and lease_seconds <= 0:
         raise ValueError("租约时长必须大于零")
+    if state == RunState.INTERRUPTED:
+        resolved_interrupt_kind: str | None = (
+            (str(active_interrupt_kind) if active_interrupt_kind is not None else None)
+            if not isinstance(active_interrupt_kind, EllipsisType)
+            else None
+        )
+        resolved_phase = (
+            RunExecutionPhase(execution_phase).value
+            if execution_phase is not None
+            else _interrupt_kind_to_execution_phase(resolved_interrupt_kind)
+        )
+    elif state == RunState.RUNNING:
+        resolved_interrupt_kind = None
+        resolved_phase = RunExecutionPhase(execution_phase).value if execution_phase is not None else RunExecutionPhase.PREPARING.value
+    elif state == RunState.QUEUED:
+        resolved_interrupt_kind = None
+        resolved_phase = RunExecutionPhase(execution_phase).value if execution_phase is not None else RunExecutionPhase.QUEUED.value
+    elif state == RunState.CANCEL_REQUESTED:
+        resolved_interrupt_kind = None
+        resolved_phase = RunExecutionPhase(execution_phase).value if execution_phase is not None else RunExecutionPhase.FINISHING.value
+    else:
+        resolved_interrupt_kind = None
+        resolved_phase = RunExecutionPhase(execution_phase).value if execution_phase is not None else RunExecutionPhase.TERMINAL.value
     values = {
         "state": state,
+        "execution_phase": resolved_phase,
+        "active_interrupt_kind": resolved_interrupt_kind,
         "version": run.version + 1,
         "lease_token": lease_token if state == RunState.RUNNING else run.lease_token if state == RunState.CANCEL_REQUESTED else None,
         "lease_expires_at": (
@@ -1008,6 +1078,7 @@ async def pause_for_interrupt(
     lease_token: str,
     checkpoint_id: str,
     *,
+    interrupt_kind: InterruptKind | str | None = None,
     notify_listeners: bool = True,
 ) -> AgentRun:
     if not checkpoint_id:
@@ -1015,6 +1086,7 @@ async def pause_for_interrupt(
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
+    normalized_kind = str(interrupt_kind) if interrupt_kind is not None else None
     return await transition_run_state(
         db,
         run,
@@ -1024,6 +1096,8 @@ async def pause_for_interrupt(
         checkpoint_id=checkpoint_id,
         require_lease=True,
         notify_listeners=notify_listeners,
+        execution_phase=_interrupt_kind_to_execution_phase(normalized_kind),
+        active_interrupt_kind=normalized_kind,
     )
 
 
@@ -1046,7 +1120,14 @@ async def create_interrupt_request(
     if run is None or run.state != RunState.RUNNING or run.lease_token != lease_token:
         raise RunConflictError("执行器未持有运行租约")
     now = shanghai_now(naive=True)
-    paused = await pause_for_interrupt(db, run_id, lease_token, checkpoint_id, notify_listeners=False)
+    paused = await pause_for_interrupt(
+        db,
+        run_id,
+        lease_token,
+        checkpoint_id,
+        interrupt_kind=kind,
+        notify_listeners=False,
+    )
     interrupt = RunInterrupt(
         id=str(uuid4()),
         run_id=run_id,

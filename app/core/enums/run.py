@@ -17,6 +17,21 @@ class RunState(StrEnum):
     TIMED_OUT = "timed_out"
 
 
+class RunExecutionPhase(StrEnum):
+    """运行任务的细粒度执行阶段投影。"""
+
+    QUEUED = "queued"
+    PREPARING = "preparing"
+    THINKING = "thinking"
+    TOOL_EXECUTING = "tool_executing"
+    COMPACTING = "compacting"
+    WAITING_HUMAN = "waiting_human"
+    WAITING_SUBAGENTS = "waiting_subagents"
+    SLEEPING = "sleeping"
+    FINISHING = "finishing"
+    TERMINAL = "terminal"
+
+
 class RunTriggerSource(StrEnum):
     """运行发起源：主会话用户输入、主控委派、用户直聊子代理、协作空间主动观察或专职智能体受控转交。"""
 

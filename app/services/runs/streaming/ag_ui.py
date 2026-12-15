@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime
 import time
 from typing import Any
@@ -44,16 +45,18 @@ from app.core.enums.tool import SessionApprovalScope
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
 from app.services.providers.availability import MODEL_AVAILABILITY_MESSAGES
 from app.services.runs.events import (
+    RunningEventDraft,
     STANDARD_AG_UI_EVENT_TYPES,
-    append_ag_ui_events,
+    append_running_events,
     append_system_ag_ui_events,
-    count_ag_ui_events,
-    replay_ag_ui_events,
+    build_ag_ui_draft,
+    max_ag_ui_seq,
+    replay_ag_ui_frames,
 )
 from app.services.runs.hooks import register_run_state_listener
 from app.services.runs.interrupts import interrupt_output
 from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, RunNotFoundError, queue_run_notification
-from app.services.runs.streaming.bus import publish_ag_ui_frame
+from app.services.runs.streaming.bus import buffered_tail_seq, publish_ag_ui_frame
 
 EVENT_ADAPTER = TypeAdapter(Event)
 _COALESCE_EVENT_TYPES = frozenset(
@@ -146,8 +149,22 @@ class _ManagedAGUIEventStream(AGUIEventStream[Any, Any]):
         yield
 
 
+@dataclass(slots=True)
+class _FoldedBlock:
+    """流式增量块内存折叠态：记录首帧序号与每帧字符长度，边界事件到来时单行落库。"""
+
+    event_type: str
+    key_field: str
+    key_value: Any
+    template: dict[str, Any]
+    start_seq: int
+    end_seq: int
+    parts: list[str]
+    lens: list[int]
+
+
 class AGUIEventBridge:
-    """将 Pydantic AI 原生流事件经 AGUIEventStream.transform_stream() 实时落库并推送至 Redis Streams。"""
+    """将 Pydantic AI 原生流事件经 AGUIEventStream.transform_stream() 实时推送至流缓冲，仅在结构边界折叠落库。"""
 
     def __init__(
         self,
@@ -159,7 +176,7 @@ class AGUIEventBridge:
         lease_token: str,
         publish_text: bool = True,
         publish_reasoning: bool = True,
-        flush_interval_ms: int = 50,
+        flush_interval_ms: int = 150,
         flush_max_chars: int = 1024,
         redis_enabled: bool = False,
         suppress_run_started: bool = False,
@@ -169,7 +186,7 @@ class AGUIEventBridge:
         self._lease_token = lease_token
         self._publish_text = publish_text
         self._publish_reasoning = publish_reasoning
-        self._flush_interval = max(0.005, flush_interval_ms / 1000.0)
+        self._flush_interval = max(0.0, flush_interval_ms / 1000.0)
         self._flush_max_chars = max(64, int(flush_max_chars))
         self._redis_enabled = redis_enabled
         run_input = RunAgentInput(
@@ -190,9 +207,10 @@ class AGUIEventBridge:
         )
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         self._consumer_task: asyncio.Task[None] | None = None
-        self._buffer: list[dict[str, Any]] = []
-        self._buffered_chars = 0
-        self._last_flush = time.monotonic()
+        self._pending_live_event: dict[str, Any] | None = None
+        self._pending_live_chars = 0
+        self._last_live_flush = time.monotonic()
+        self._active_block: _FoldedBlock | None = None
         self._prev_seq = 0
         self._closed = False
         self.last_text_message_id: str | None = None
@@ -209,7 +227,9 @@ class AGUIEventBridge:
         if self._consumer_task is not None:
             return
         async with self._sessions() as db:
-            self._prev_seq = await count_ag_ui_events(db, self._run_id)
+            pg_seq = await max_ag_ui_seq(db, self._run_id)
+        buf_seq = await buffered_tail_seq(self._run_id, redis_enabled=self._redis_enabled)
+        self._prev_seq = max(pg_seq, buf_seq)
         self._consumer_task = asyncio.create_task(self._consume())
 
     def _should_forward(self, event: NativeEvent) -> bool:
@@ -236,14 +256,106 @@ class AGUIEventBridge:
 
     async def _iter_native(self) -> AsyncIterator[NativeEvent]:
         while True:
-            item = await self._queue.get()
+            if self._pending_live_event is not None:
+                elapsed = time.monotonic() - self._last_live_flush
+                timeout = max(0.005, self._flush_interval - elapsed)
+                try:
+                    item = await asyncio.wait_for(self._queue.get(), timeout=timeout)
+                except TimeoutError:
+                    await self._emit_pending_live_chunk()
+                    continue
+            else:
+                item = await self._queue.get()
             if item is _STREAM_END:
                 return
             if isinstance(item, BaseException):
                 raise item
             yield item
 
-    def _enqueue_event(self, payload: dict[str, Any]) -> bool:
+    def _pop_active_block_draft(self) -> RunningEventDraft | None:
+        block = self._active_block
+        if block is None:
+            return None
+        self._active_block = None
+        full_delta = "".join(block.parts)
+        details = dict(block.template)
+        details["delta"] = full_delta
+        return build_ag_ui_draft(
+            details,
+            ag_ui_seq=block.end_seq,
+            ag_ui_chunks={"start": block.start_seq, "lens": list(block.lens)},
+        )
+
+    async def _persist_drafts(
+        self,
+        drafts: Sequence[RunningEventDraft],
+        *,
+        allow_cancel_requested: bool = False,
+    ) -> bool:
+        if not drafts:
+            return True
+        try:
+            async with self._sessions.begin() as db:
+                await append_running_events(
+                    db,
+                    self._run_id,
+                    self._lease_token,
+                    drafts,
+                    allow_cancel_requested=allow_cancel_requested,
+                )
+        except RunConflictError:
+            return False
+        return True
+
+    async def _emit_pending_live_chunk(self) -> None:
+        ev = self._pending_live_event
+        if ev is None:
+            return
+        self._pending_live_event = None
+        self._pending_live_chars = 0
+        self._last_live_flush = time.monotonic()
+
+        ev_type = str(ev.get("type") or "")
+        key_field = "toolCallId" if ev_type == EventType.TOOL_CALL_ARGS.value else "messageId"
+        key_val = ev.get(key_field)
+        delta_text = ev.get("delta") if isinstance(ev.get("delta"), str) else ""
+
+        if self._active_block is not None and (
+            self._active_block.event_type != ev_type or self._active_block.key_value != key_val
+        ):
+            prev_draft = self._pop_active_block_draft()
+            if prev_draft is not None:
+                await self._persist_drafts([prev_draft])
+
+        prev_seq = self._prev_seq
+        frame_seq = prev_seq + 1
+        self._prev_seq = frame_seq
+
+        if self._active_block is None:
+            self._active_block = _FoldedBlock(
+                event_type=ev_type,
+                key_field=key_field,
+                key_value=key_val,
+                template=dict(ev),
+                start_seq=frame_seq,
+                end_seq=frame_seq,
+                parts=[delta_text],
+                lens=[len(delta_text)],
+            )
+        else:
+            self._active_block.end_seq = frame_seq
+            self._active_block.parts.append(delta_text)
+            self._active_block.lens.append(len(delta_text))
+
+        await publish_ag_ui_frame(
+            self._run_id,
+            frame_seq,
+            prev_seq,
+            ev,
+            redis_enabled=self._redis_enabled,
+        )
+
+    async def _handle_event(self, payload: dict[str, Any]) -> None:
         ev_type = payload.get("type")
         if ev_type == EventType.TEXT_MESSAGE_START.value and isinstance(payload.get("messageId"), str):
             self.last_text_message_id = payload["messageId"]
@@ -251,51 +363,59 @@ class AGUIEventBridge:
             key_field = "toolCallId" if ev_type == EventType.TOOL_CALL_ARGS.value else "messageId"
             raw_delta = payload.get("delta")
             delta = raw_delta if isinstance(raw_delta, str) else ""
-            if self._buffer and self._buffer[-1].get("type") == ev_type and self._buffer[-1].get(key_field) == payload.get(key_field):
-                self._buffer[-1]["delta"] = f"{self._buffer[-1].get('delta', '')}{delta}"
+            if self._pending_live_event is not None:
+                if (
+                    self._pending_live_event.get("type") == ev_type
+                    and self._pending_live_event.get(key_field) == payload.get(key_field)
+                ):
+                    self._pending_live_event["delta"] = f"{self._pending_live_event.get('delta', '')}{delta}"
+                    self._pending_live_chars += len(delta)
+                else:
+                    await self._emit_pending_live_chunk()
+                    self._pending_live_event = dict(payload)
+                    self._pending_live_chars = len(delta)
+                    self._last_live_flush = time.monotonic()
             else:
-                self._buffer.append(payload)
-            self._buffered_chars += len(delta)
-            return self._buffered_chars >= self._flush_max_chars or (time.monotonic() - self._last_flush) >= self._flush_interval
-        self._buffer.append(payload)
-        return True
+                self._pending_live_event = dict(payload)
+                self._pending_live_chars = len(delta)
+                self._last_live_flush = time.monotonic()
+            if (
+                self._pending_live_chars >= self._flush_max_chars
+                or (time.monotonic() - self._last_live_flush) >= self._flush_interval
+            ):
+                await self._emit_pending_live_chunk()
+            return
 
-    async def _flush(self, *, allow_cancel_requested: bool = False) -> None:
-        if not self._buffer:
-            return
-        batch = self._buffer
-        self._buffer = []
-        self._buffered_chars = 0
-        self._last_flush = time.monotonic()
-        try:
-            async with self._sessions.begin() as db:
-                rows = await append_ag_ui_events(
-                    db,
-                    self._run_id,
-                    self._lease_token,
-                    batch,
-                    allow_cancel_requested=allow_cancel_requested,
-                )
-                total_ag_ui = await count_ag_ui_events(db, self._run_id)
-        except RunConflictError:
-            return
-        base_frame_seq = total_ag_ui - len(rows)
-        for offset, (_row, ev_dict) in enumerate(zip(rows, batch, strict=True), start=1):
-            frame_seq = base_frame_seq + offset
+        if self._pending_live_event is not None:
+            await self._emit_pending_live_chunk()
+        prev_seq = self._prev_seq
+        boundary_seq = prev_seq + 1
+        self._prev_seq = boundary_seq
+        drafts: list[RunningEventDraft] = []
+        folded = self._pop_active_block_draft()
+        if folded is not None:
+            drafts.append(folded)
+        drafts.append(build_ag_ui_draft(payload, ag_ui_seq=boundary_seq))
+        committed = await self._persist_drafts(drafts)
+        if committed:
             await publish_ag_ui_frame(
                 self._run_id,
-                frame_seq,
-                frame_seq - 1,
-                ev_dict,
+                boundary_seq,
+                prev_seq,
+                payload,
                 redis_enabled=self._redis_enabled,
             )
-            self._prev_seq = frame_seq
 
     async def _consume(self) -> None:
-        async for ev in self._stream.transform_stream(self._iter_native()):
-            if self._enqueue_event(serialize_ag_ui_event(ev)):
-                await self._flush()
-        await self._flush(allow_cancel_requested=True)
+        try:
+            async for ev in self._stream.transform_stream(self._iter_native()):
+                await self._handle_event(serialize_ag_ui_event(ev))
+        finally:
+            if self._pending_live_event is not None:
+                await self._emit_pending_live_chunk()
+            folded = self._pop_active_block_draft()
+            if folded is not None:
+                await self._persist_drafts([folded], allow_cancel_requested=True)
 
     async def close(self, *, error: Exception | None = None, cancelled: bool = False) -> None:
         if self._closed:
@@ -317,18 +437,16 @@ async def load_ag_ui_frames(
     after: int = 0,
     through: int | None = None,
 ) -> list[dict[str, Any]]:
-    """直接从 AgentRunEvent 读取已持久化的标准 AG-UI 1.0 事件帧并赋予连续 1-based 协议序号。"""
+    """直接从 AgentRunEvent 读取已持久化的标准 AG-UI 1.0 事件帧并展开折叠块为严格连续 1-based 协议序号帧。"""
     frames: list[dict[str, Any]] = []
     cursor = after
     while True:
-        rows = await replay_ag_ui_events(db, run_id, after=cursor, limit=500, through=through)
-        if not rows:
+        batch = await replay_ag_ui_frames(db, run_id, after=cursor, limit=500, through=through)
+        if not batch:
             break
-        for row in rows:
-            cursor += 1
-            if isinstance(row.details, dict):
-                frames.append({"sequence": cursor, "event": row.details})
-        if len(rows) < 500:
+        frames.extend(batch)
+        cursor = int(batch[-1]["sequence"])
+        if len(batch) < 500:
             break
     return frames
 
@@ -360,7 +478,8 @@ async def _latest_ag_ui_context(db: AsyncSession, run: AgentRun) -> tuple[str, b
             last_text_id = ev["messageId"]
             last_text_chunks = []
         elif ev_type == EventType.TEXT_MESSAGE_CONTENT.value and ev.get("messageId") == last_text_id:
-            last_text_chunks.append(str(ev.get("delta") or ""))
+            delta_val = ev.get("delta") if isinstance(ev.get("delta"), str) else (row.content or "")
+            last_text_chunks.append(str(delta_val))
     return proto_run_id, open_run, last_text_id, "".join(last_text_chunks)
 
 

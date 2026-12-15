@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.model import ModelThinkingMode
-from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState, RunTriggerSource
+from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunExecutionPhase, RunState, RunTriggerSource
 from app.core.enums.tool import SessionApprovalScope
 from app.core.http import UtcDatetime
 from app.schemas.task_list import TaskListSnapshotOut
@@ -68,6 +68,16 @@ class RunOut(BaseModel):
     tool_call_count: int = Field(description="本次运行已开始的工具调用次数", examples=[2])
     thread_id: str = Field(description="检查点线程 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     state: RunState = Field(description="运行状态", examples=["queued"])
+    execution_phase: str = Field(
+        default=RunExecutionPhase.QUEUED.value,
+        description="细粒度执行阶段投影（queued/preparing/thinking/tool_executing/compacting/waiting_human/waiting_subagents/sleeping/finishing/terminal）",
+        examples=["queued", "thinking", "tool_executing", "waiting_human"],
+    )
+    active_interrupt_kind: str | None = Field(
+        default=None,
+        description="当前活跃中断类型投影；非中断态为空",
+        examples=[None, "tool_approval", "delegation"],
+    )
     version: int = Field(default=0, ge=0, description="运行乐观锁版本号", examples=[1])
     event_seq: int = Field(description="最新事件序号", examples=[1])
     task_list: TaskListSnapshotOut | None = Field(default=None, description="运行期动态任务清单最新快照", examples=[None])
@@ -95,6 +105,8 @@ class RunOut(BaseModel):
             "updated_at",
         }
         payload = {field: getattr(run, field) for field in cls.model_fields if field not in derived}
+        if not payload.get("execution_phase"):
+            payload["execution_phase"] = RunExecutionPhase.QUEUED.value
         payload["event_seq"] = event_seq
         payload["run_kind"] = "subagent" if getattr(run, "parent_run_id", None) else "main"
         payload["interrupt_kind"] = interrupt_kind

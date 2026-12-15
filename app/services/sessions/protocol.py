@@ -1,5 +1,4 @@
 from collections.abc import Sequence
-from typing import Any
 
 from fastapi import Request
 from fastapi.responses import StreamingResponse
@@ -20,7 +19,7 @@ from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSe
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.models.session import AgentSession
 from app.schemas.agent_session import (
     SessionApprovalPolicyOut,
@@ -39,7 +38,7 @@ from app.schemas.run import RunOut
 from app.services.agents.service import can_access_run_agent
 from app.services.artifacts.context import load_message_artifacts, load_message_attachments
 from app.services.artifacts.store import list_session_files_overview
-from app.services.runs.events import STANDARD_AG_UI_EVENT_TYPES
+from app.services.runs.events import load_ag_ui_frames_by_runs
 from app.services.runs.lifecycle import TERMINAL_STATES, drain_run_notifications, get_event_seq, get_event_seqs
 from app.services.runs.queries import load_run_presentation
 from app.services.runs.streaming.bus import notify_run_event
@@ -47,34 +46,6 @@ from app.services.runs.streaming.sse import build_run_stream
 from app.services.sessions.delegation import compute_unseen_async_runs_for_main, create_user_subagent_run
 from app.services.sessions.execution import create_session_run
 from app.services.tools.approval import session_policy_output
-
-
-async def _load_ag_ui_frames_by_runs(
-    db: AsyncSession,
-    run_ids: Sequence[str],
-) -> dict[str, list[dict[str, Any]]]:
-    """批量加载多个运行的标准 AG-UI 1.0 事件帧并按运行独立赋予 1-based 协议序号。"""
-    unique_ids = list(dict.fromkeys(run_ids))
-    if not unique_ids:
-        return {}
-    rows = (
-        await db.execute(
-            select(AgentRunEvent.run_id, AgentRunEvent.details)
-            .where(
-                AgentRunEvent.run_id.in_(unique_ids),
-                AgentRunEvent.event_type.in_(STANDARD_AG_UI_EVENT_TYPES),
-            )
-            .order_by(AgentRunEvent.run_id, AgentRunEvent.sequence)
-        )
-    ).all()
-    frames_by_run: dict[str, list[dict[str, Any]]] = {rid: [] for rid in unique_ids}
-    cursors: dict[str, int] = {}
-    for rid, details in rows:
-        seq = cursors.get(rid, 0) + 1
-        cursors[rid] = seq
-        if isinstance(details, dict):
-            frames_by_run[rid].append({"sequence": seq, "event": details})
-    return frames_by_run
 
 
 async def inherited_messages(db: AsyncSession, session_id: str, owner_id: int) -> list[dict]:
@@ -417,7 +388,7 @@ async def load_subagent_thread_detail(
         )
     ) is not None
 
-    frames_by_run = await _load_ag_ui_frames_by_runs(db, run_ids)
+    frames_by_run = await load_ag_ui_frames_by_runs(db, run_ids)
     turns: list[SubagentThreadTurnOut] = []
     for run in runs:
         frames = frames_by_run.get(run.id, [])

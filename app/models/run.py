@@ -3,12 +3,12 @@
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, false
+from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, false, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.model import ModelThinkingMode
-from app.core.enums.run import InterruptKind, InterruptState
+from app.core.enums.run import InterruptKind, InterruptState, RunExecutionPhase
 from app.core.settings import RunRuntimeSettings
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 
@@ -26,6 +26,14 @@ class AgentRun(CustomBaseModel):
         Index("ix_yp_agent_run_state_lease_expires", "state", "lease_expires_at"),
         Index("ix_yp_agent_run_state_queue_expires", "state", "queue_expires_at"),
         Index("ix_yp_agent_run_space_state_created", "space_id", "parent_run_id", "state", "create_time"),
+        Index(
+            "ix_yp_agent_run_active_queue",
+            "state",
+            "create_time",
+            "id",
+            sqlite_where=text("state IN ('queued', 'running', 'interrupted', 'cancel_requested') AND is_deleted = 0"),
+            postgresql_where=text("state IN ('queued', 'running', 'interrupted', 'cancel_requested') AND is_deleted = 0"),
+        ),
         {
             "comment": "智能体运行任务表",
         },
@@ -119,6 +127,18 @@ class AgentRun(CustomBaseModel):
     request_key: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="用户提交幂等键")
     ag_ui_run_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="标准 AG-UI 请求指定的首轮协议运行 ID")
     state: Mapped[str] = mapped_column(String(32), nullable=False, comment="运行状态")
+    execution_phase: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=RunExecutionPhase.QUEUED.value,
+        server_default=RunExecutionPhase.QUEUED.value,
+        comment="细粒度执行阶段投影（queued/preparing/thinking/tool_executing/compacting/waiting_human/waiting_subagents/sleeping/finishing/terminal）",
+    )
+    active_interrupt_kind: Mapped[str | None] = mapped_column(
+        String(24),
+        nullable=True,
+        comment="当前活跃中断类型投影；非中断态为空",
+    )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="并发更新版本号")
     lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="执行器租约令牌")
     lease_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行器租约到期时间")
@@ -148,6 +168,7 @@ class AgentRunEvent(CustomBaseModel):
         UniqueConstraint("run_id", "sequence", name="uq_yp_agent_run_event_run_sequence"),
         Index("ix_run_event_run_type_state_seq", "run_id", "event_type", "state", "sequence"),
         Index("ix_run_event_run_call_type_seq", "run_id", "tool_call_id", "event_type", "sequence"),
+        Index("ix_run_event_run_ag_ui_seq", "run_id", "ag_ui_seq"),
         {
             "comment": "智能体运行事件表",
         },
@@ -169,6 +190,16 @@ class AgentRunEvent(CustomBaseModel):
         comment="公开事件的版本化结构数据（工具入参与输出均经脱敏和截断，不含明文凭据或私有思考）",
     )
     artifact_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="已发布生成产物 ID")
+    ag_ui_seq: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="标准 AG-UI 协议帧块末尾序号（空值表示历史逐行协议事件或非 AG-UI 内部事件）",
+    )
+    ag_ui_chunks: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
+        comment="折叠增量块切片元数据，格式 {\"start\": 起始帧序号, \"lens\": [分片字符长度, ...]}",
+    )
 
 
 class AgentRunEventSequence(CustomBaseModel):
