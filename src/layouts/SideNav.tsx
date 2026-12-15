@@ -1,5 +1,7 @@
 import * as SidebarPrimitive from '@animate-ui/react/primitives/sidebar';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { Link, matchPath, useLocation } from 'react-router';
+import { breakpoints } from '@/app/breakpoints';
 import { PanelLeftClose } from '@/components/animate-ui/icons/panel-left-close';
 import { PanelLeftOpen } from '@/components/animate-ui/icons/panel-left-open';
 import { BrandMark } from '@/components/BrandMark';
@@ -16,10 +18,13 @@ import {
   SidebarTrigger,
   useSidebar,
 } from '@/components/ui/sidebar';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useSpaces } from '@/features/chat/collab/queries';
+import { useMinWidth } from '@/hooks/useMediaQuery';
 import { AccountMenu, type ShellSwitch } from './AccountMenu';
 import { DesktopNotifyButton } from './DesktopNotifyControl';
 import type { NavItem } from './navigation';
+import { useUiStore } from './uiStore';
 
 interface Props {
   items: NavItem[];
@@ -31,8 +36,13 @@ interface Props {
 
 export function SideNav({ items, collapsed, onToggle, switchTo }: Props) {
   const { pathname } = useLocation();
-  const selected = items.find((item) => pathname.startsWith(item.path))?.path;
+  const activeItem = items.find((item) => pathname.startsWith(item.path));
+  const selected = activeItem?.path;
   const { isMobile } = useSidebar();
+  const isLaptopUp = useMinWidth(breakpoints.laptop);
+  const conversationsHidden = useUiStore((s) => s.conversationsHidden);
+  const toggleConversations = useUiStore((s) => s.toggleConversations);
+  const showConversationsToggle = Boolean(activeItem?.hasConversations && isLaptopUp && !isMobile);
   const { data: spaces = [] } = useSpaces(false);
   const activeSpaceId = matchPath('/chat/spaces/:spaceId', pathname)?.params.spaceId;
   const totalSpaceUnread = spaces.reduce(
@@ -106,6 +116,36 @@ export function SideNav({ items, collapsed, onToggle, switchTo }: Props) {
         <SidebarSeparator className="mx-0" />
         <AccountMenu switchTo={switchTo} />
       </SidebarFooter>
+
+      {showConversationsToggle && (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                data-slot="conversations-edge-toggle"
+                aria-label={conversationsHidden ? '展开会话列表' : '收起会话列表'}
+                aria-expanded={!conversationsHidden}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleConversations();
+                }}
+                className="absolute top-1/2 right-0 z-30 inline-flex size-6 translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-border bg-card text-muted-foreground shadow-sm transition-colors hover:border-[var(--nw-primary-border)] hover:bg-[var(--nw-primary-subtle)] hover:text-[var(--nw-type-accent)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              />
+            }
+          >
+            {conversationsHidden ? (
+              <ChevronRight className="size-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronLeft className="size-3.5" aria-hidden="true" />
+            )}
+          </TooltipTrigger>
+          <TooltipContent side="right" sideOffset={8}>
+            {conversationsHidden ? '展开会话列表' : '收起会话列表'}
+          </TooltipContent>
+        </Tooltip>
+      )}
     </>
   );
 }

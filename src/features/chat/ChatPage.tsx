@@ -4,7 +4,6 @@ import {
   useShouldReduceMotion,
   useTempoTransition,
 } from '@animate-ui/react/utils/motion';
-import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { motion } from 'motion/react';
 import {
   createContext,
@@ -19,7 +18,6 @@ import {
 import { useLocation } from 'react-router';
 import { breakpoints } from '@/app/breakpoints';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { ChatWorkspace } from './ChatSession';
@@ -91,35 +89,10 @@ export function ChatPage() {
     );
   }
 
-  // 中间会话列表栏由左侧栏与中间栏交界垂直居中把手统一切换，不受左侧栏收起影响
+  // 中间会话列表栏由 SideNav 右缘横跨中线的圆形按钮统一切换，不受左侧栏收起影响
   return (
     <ChatLayoutContext.Provider value={conversationsHidden ? hiddenLayout : EMPTY_LAYOUT}>
       <div ref={containerRef} className="relative flex h-full min-h-0 w-full overflow-hidden">
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <button
-                type="button"
-                data-slot="conversations-edge-toggle"
-                aria-label={conversationsHidden ? '展开会话列表' : '收起会话列表'}
-                aria-expanded={!conversationsHidden}
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={toggleConversations}
-                className="absolute top-1/2 left-0 z-20 inline-flex h-11 w-4 -translate-y-1/2 cursor-pointer items-center justify-center rounded-r-lg border border-l-0 border-border bg-card/95 text-muted-foreground shadow-xs transition-colors hover:border-[var(--nw-primary-border)] hover:bg-[var(--nw-primary-subtle)] hover:text-[var(--nw-type-accent)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-              />
-            }
-          >
-            {conversationsHidden ? (
-              <ChevronRight className="size-3.5" aria-hidden="true" />
-            ) : (
-              <ChevronLeft className="size-3.5" aria-hidden="true" />
-            )}
-          </TooltipTrigger>
-          <TooltipContent side="right" sideOffset={6}>
-            {conversationsHidden ? '展开会话列表' : '收起会话列表'}
-          </TooltipContent>
-        </Tooltip>
-
         <DesktopConversationsDrawer
           hidden={conversationsHidden}
           storedWidth={conversationsWidth}
