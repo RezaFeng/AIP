@@ -236,7 +236,7 @@ const ThreadRoot: FC<{
 
   return (
     <ThreadPrimitive.Root
-      className="aui-root aui-thread-root @container relative flex h-full min-h-0 flex-col overflow-hidden bg-transparent"
+      className="aui-root aui-thread-root @container relative flex h-full min-h-0 flex-col overflow-hidden bg-background"
       style={{
         ['--thread-max-width' as string]: 'var(--nw-content-width)',
         ['--composer-bg' as string]: 'var(--card)',
@@ -278,10 +278,10 @@ const ThreadRoot: FC<{
           <ThreadPrimitive.ViewportFooter
             ref={footerRef}
             className={cn(
-              'aui-thread-viewport-footer relative flex flex-col overflow-visible',
+              'aui-thread-viewport-footer relative flex flex-col overflow-visible bg-background',
               isEmpty
-                ? 'gap-4 bg-transparent pb-4 md:pb-6'
-                : 'sticky bottom-0 z-10 mt-auto bg-background/75 pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-md before:pointer-events-none before:absolute before:inset-x-0 before:-top-5 before:h-5 before:bg-gradient-to-b before:from-transparent before:to-background/75 md:pb-4',
+                ? 'gap-4 pb-4 md:pb-6'
+                : 'sticky bottom-0 z-10 mt-auto pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))] before:pointer-events-none before:absolute before:inset-x-0 before:-top-5 before:h-5 before:bg-gradient-to-b before:from-transparent before:to-background md:pb-4',
             )}
           >
             {ScrollToBottom && <ScrollToBottom />}
@@ -316,7 +316,7 @@ const Composer: FC<{
       <ComposerPrimitive.AttachmentDropzone asChild>
         <div
           data-slot="aui_composer-shell"
-          className="@container/composer relative flex w-full min-w-0 cursor-text flex-col gap-2 rounded-(--composer-radius) border border-border bg-card/92 px-3 pt-3 pb-3 shadow-[var(--nw-composer-shadow)] backdrop-blur-md transition-[border-color,box-shadow] focus-within:border-[var(--nw-primary-border)] focus-within:shadow-[var(--nw-composer-focus-shadow)] data-[dragging=true]:border-dashed data-[dragging=true]:border-ring data-[dragging=true]:bg-[color-mix(in_oklab,var(--color-accent)_50%,var(--color-background))] @sm/composer:px-4 @sm/composer:pt-4 @sm/composer:pb-3"
+          className="@container/composer relative flex w-full min-w-0 cursor-text flex-col gap-2 rounded-(--composer-radius) border border-border bg-card px-3 pt-3 pb-3 shadow-[var(--nw-composer-shadow)] transition-[border-color,box-shadow] focus-within:border-[var(--nw-primary-border)] focus-within:shadow-[var(--nw-composer-focus-shadow)] data-[dragging=true]:border-dashed data-[dragging=true]:border-ring data-[dragging=true]:bg-[color-mix(in_oklab,var(--color-accent)_50%,var(--color-background))] @sm/composer:px-4 @sm/composer:pt-4 @sm/composer:pb-3"
         >
           <ComposerAttachments />
           {ComposerInput ? (

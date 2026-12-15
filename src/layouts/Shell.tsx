@@ -10,7 +10,6 @@ import {
   useSidebar,
 } from '@/components/ui/sidebar';
 import type { ShellSwitch } from './AccountMenu';
-import { AmbientBackdrop } from './AmbientBackdrop';
 import type { NavItem } from './navigation';
 import { SideNav } from './SideNav';
 import { useUiStore } from './uiStore';
@@ -37,12 +36,9 @@ export function Shell(props: Props) {
         <SideNav {...props} collapsed={navCollapsed} onToggle={toggleNav} />
         <SidebarRail />
       </Sidebar>
-      <SidebarInset className="relative isolate overflow-hidden bg-background">
-        <AmbientBackdrop />
-        <div className="relative z-1 flex min-h-0 flex-1 flex-col overflow-auto">
-          <MobileHeader />
-          <Outlet />
-        </div>
+      <SidebarInset>
+        <MobileHeader />
+        <Outlet />
       </SidebarInset>
     </SidebarProvider>
   );

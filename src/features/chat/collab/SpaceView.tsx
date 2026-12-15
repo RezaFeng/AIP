@@ -560,7 +560,7 @@ export function SpaceView() {
 
   if (!spaceId) {
     return (
-      <div className="flex h-full min-h-0 flex-1 items-center justify-center p-8">
+      <div className="flex h-full min-h-0 flex-1 items-center justify-center bg-background p-8">
         <EmptyState
           title="选择一个协作群或新建协作群"
           description="支持多位同事与多位 AI员工并发协作、共享群文件版本与全状态自动任务播报"
@@ -1644,7 +1644,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
 
   if (!space) {
     return (
-      <div className="flex h-full min-h-0 flex-1 items-center justify-center p-8">
+      <div className="flex h-full min-h-0 flex-1 items-center justify-center bg-background p-8">
         <EmptyState
           title="协作群暂未就绪"
           description="协作群不存在或后端接口暂未开放"
@@ -1663,7 +1663,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const canManageAutomations = space.automation_manage_policy === 'all_members' || isAdmin;
 
   const mainPane = (
-    <section className="relative flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+    <section className="relative flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background">
       <SpaceHeader
         space={space}
         activeSection={tabs.section}
