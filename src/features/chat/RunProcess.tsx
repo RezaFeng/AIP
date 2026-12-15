@@ -47,13 +47,38 @@ interface PhaseInfo {
   full: string;
 }
 
-function phaseInfo(reply: Reply, steps: Step[], callLabel: (name: string) => string): PhaseInfo {
+function extractLiveSnippet(text: string): string {
+  const lines = text
+    .split(/[\r\n]+/)
+    .map((line) =>
+      line
+        .trim()
+        .replace(/^([#>*\-•]+|\d+[.)、])\s*/, '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    )
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (lines[i].length >= 2) return lines[i];
+  }
+  return lines.at(-1) ?? '';
+}
+
+function phaseInfo(
+  reply: Reply,
+  steps: Step[],
+  callLabel: (name: string) => string,
+  thinking: boolean,
+): PhaseInfo {
   const isDelegationWait =
     reply.interruptKind === 'delegation' &&
     (reply.state === 'running' || reply.state === 'interrupted');
   if (reply.state !== 'running' && !isDelegationWait) {
     if (reply.state === 'interrupted' && reply.interruptKind === 'user_question') {
       return { status: '等待你的回复', full: '等待你的回复' };
+    }
+    if (reply.state === 'interrupted') {
+      return { status: '等待审批确认', full: '等待审批确认' };
     }
     const label = runStateLabels[reply.state];
     return { status: label, full: label };
@@ -75,16 +100,88 @@ function phaseInfo(reply: Reply, steps: Step[], callLabel: (name: string) => str
     const label = callLabel(call.call.name);
     return { status: '正在调用', separator: '', subject: label, full: `正在调用${label}` };
   }
-  const label = answerOf(reply) ? '正在回答' : runStateLabels.running;
+  if (thinking) {
+    return { status: '正在思考', full: '正在思考' };
+  }
+  const activeTask = reply.taskList?.items?.find((item) => item.status === 'in_progress');
+  if (activeTask?.title) {
+    return {
+      status: '正在执行',
+      separator: '：',
+      subject: activeTask.title,
+      full: `正在执行：${activeTask.title}`,
+    };
+  }
+  const label = answerOf(reply) ? '正在生成回答' : runStateLabels.running;
   return { status: label, full: label };
+}
+
+function liveStatusLine(
+  reply: Reply,
+  steps: Step[],
+  callLabel: (name: string) => string,
+  thinking: boolean,
+): string | null {
+  const finished = terminalStates.has(reply.state);
+  if (finished) return null;
+
+  if (reply.state === 'interrupted' && reply.interruptKind === 'user_question') {
+    return '等待你补充信息后继续执行';
+  }
+  if (reply.state === 'interrupted' && reply.interruptKind !== 'delegation') {
+    return '等待人工审批确认后继续执行';
+  }
+
+  const activeSubagent = reply.subagents.find((s) => !terminalStates.has(s.state));
+  if (activeSubagent) {
+    const runningSubCall = activeSubagent.calls.findLast((c) => c.status === 'running');
+    if (runningSubCall) {
+      return `协作成员「${activeSubagent.name}」正在调用 ${callLabel(runningSubCall.name)}`;
+    }
+    const subSnippet = extractLiveSnippet(activeSubagent.reasoning);
+    if (subSnippet) {
+      return `协作成员「${activeSubagent.name}」：${subSnippet}`;
+    }
+    return `协作成员「${activeSubagent.name}」正在执行中…`;
+  }
+
+  const runningCall = steps.findLast((s) => s.kind === 'call' && s.call.status === 'running');
+  if (runningCall?.kind === 'call') {
+    const detail = runningCall.call.actionSummary?.trim() || runningCall.call.summary?.trim();
+    if (detail) return detail;
+    return `正在调用${callKindLabels[runningCall.call.kind]}「${callLabel(runningCall.call.name)}」…`;
+  }
+
+  const last = steps.at(-1);
+  if (thinking && last?.kind === 'reasoning') {
+    const snippet = extractLiveSnippet(last.text);
+    return snippet || '正在分析问题与规划步骤…';
+  }
+
+  const activeTask = reply.taskList?.items?.find((item) => item.status === 'in_progress');
+  if (activeTask?.title) {
+    return `当前步骤：${activeTask.title}`;
+  }
+
+  if (answerOf(reply)) {
+    return '思考与调用已完成，正在整理回复…';
+  }
+
+  return '正在分析并执行中…';
 }
 
 const seconds = (from: number, to: number) => `${((to - from) / 1000).toFixed(1)} 秒`;
 
 /**
- * 运行过程：按实际顺序列出公开思考、任务清单、中间说明、能力调用以及委派 AI员工协作卡片。
+ * 运行过程：默认折叠并在执行中展示动态单行状态小字，展开后按实际顺序列出思考、说明、能力调用及协作成员卡片。
  */
-export function RunProcess({ reply }: { reply: Reply }) {
+export function RunProcess({
+  reply,
+  defaultOpen = false,
+}: {
+  reply: Reply;
+  defaultOpen?: boolean;
+}) {
   const callLabel = useCallLabel();
   const finished = terminalStates.has(reply.state);
   const [expanded, setExpanded] = useState<boolean>();
@@ -95,14 +192,14 @@ export function RunProcess({ reply }: { reply: Reply }) {
   const last = steps.at(-1);
   const thinking =
     !finished && last?.kind === 'reasoning' && last.finishedAt === undefined && !answerOf(reply);
-  const open = expanded ?? !finished;
+  const open = expanded ?? defaultOpen;
 
   const expandable = steps.length > 0 || hasSubagents;
   if (!expandable && (!finished || reply.elapsedMs === undefined)) return null;
 
   const calls = steps.flatMap((s) => (s.kind === 'call' ? [s.call] : []));
   const failed = calls.filter((c) => c.status === 'failed').length;
-  const expandedSet = new Set(userKeys ?? (thinking && last ? [last.id] : []));
+  const expandedSet = new Set(userKeys ?? []);
 
   const toggleStep = (id: string, nextOpen: boolean) => {
     const next = new Set(expandedSet);
@@ -111,7 +208,9 @@ export function RunProcess({ reply }: { reply: Reply }) {
     setUserKeys([...next]);
   };
 
-  const phase = phaseInfo(reply, steps, callLabel);
+  const phase = phaseInfo(reply, steps, callLabel, thinking);
+  const liveHint = !open ? liveStatusLine(reply, steps, callLabel, thinking) : null;
+  const isWaitingInterrupt = reply.state === 'interrupted' && reply.interruptKind !== 'delegation';
   const metaItems: Array<{ key: string; node: ReactNode }> = [];
   if (calls.length > 0) {
     metaItems.push({
@@ -166,84 +265,111 @@ export function RunProcess({ reply }: { reply: Reply }) {
             type="button"
             disabled={!expandable}
             className={cn(
-              'flex w-full items-start gap-2 px-3 py-2 text-left text-xs text-muted-foreground transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
-              rowAtLg ? '@lg:items-center' : '@md:items-center',
+              'flex w-full flex-col gap-1 px-3 py-2 text-left text-xs text-muted-foreground transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
               expandable ? 'cursor-pointer hover:text-foreground' : 'cursor-default',
             )}
           />
         }
       >
-        <StepIcon
-          icon={Brain}
-          hint="运行过程"
-          failed={finished && failed > 0}
-          className={rowAtLg ? 'mt-0.5 @lg:mt-0' : 'mt-0.5 @md:mt-0'}
-        />
-        <span
+        <div
           className={cn(
-            'flex min-w-0 flex-1 flex-col gap-1',
-            rowAtLg
-              ? '@lg:flex-row @lg:items-center @lg:gap-2'
-              : '@md:flex-row @md:items-center @md:gap-2',
+            'flex w-full items-start gap-2',
+            rowAtLg ? '@lg:items-center' : '@md:items-center',
           )}
         >
+          {!finished && !isWaitingInterrupt ? (
+            <LoaderCircle
+              aria-hidden="true"
+              className={cn(
+                'size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-pulse',
+                rowAtLg ? 'mt-0.5 @lg:mt-0' : 'mt-0.5 @md:mt-0',
+              )}
+            />
+          ) : (
+            <StepIcon
+              icon={Brain}
+              hint="运行过程"
+              failed={finished && failed > 0}
+              warning={isWaitingInterrupt}
+              className={rowAtLg ? 'mt-0.5 @lg:mt-0' : 'mt-0.5 @md:mt-0'}
+            />
+          )}
           <span
-            className="flex min-w-0 items-center font-medium text-foreground"
-            title={phase.full}
+            className={cn(
+              'flex min-w-0 flex-1 flex-col gap-1',
+              rowAtLg
+                ? '@lg:flex-row @lg:items-center @lg:gap-2'
+                : '@md:flex-row @md:items-center @md:gap-2',
+            )}
           >
-            {finished ? (
-              <span className="min-w-0 truncate">{phase.full}</span>
-            ) : (
-              <>
-                <ShimmeringText
-                  text={phase.status}
-                  color="var(--foreground)"
-                  shimmeringColor="var(--primary)"
-                  duration={1.4}
-                  className="shrink-0 whitespace-nowrap"
-                />
-                {phase.subject && (
-                  <span className="min-w-0 truncate">
-                    {phase.separator}
-                    {phase.subject}
-                  </span>
+            <span
+              className="flex min-w-0 items-center font-medium text-foreground"
+              title={phase.full}
+            >
+              {finished ? (
+                <span className="min-w-0 truncate">{phase.full}</span>
+              ) : (
+                <>
+                  <ShimmeringText
+                    text={phase.status}
+                    color="var(--foreground)"
+                    shimmeringColor="var(--primary)"
+                    duration={1.4}
+                    className="shrink-0 whitespace-nowrap"
+                  />
+                  {phase.subject && (
+                    <span className="min-w-0 truncate">
+                      {phase.separator}
+                      {phase.subject}
+                    </span>
+                  )}
+                </>
+              )}
+            </span>
+            {metaItems.length > 0 && (
+              <span
+                className={cn(
+                  'flex shrink-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[var(--nw-text-tertiary)]',
+                  rowAtLg ? '@lg:flex-nowrap' : '@md:flex-nowrap',
                 )}
-              </>
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn('hidden', rowAtLg ? '@lg:inline' : '@md:inline')}
+                >
+                  ·
+                </span>
+                {metaItems.map((item, idx) => (
+                  <span
+                    key={item.key}
+                    className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap"
+                  >
+                    {idx > 0 && <span aria-hidden="true">·</span>}
+                    {item.node}
+                  </span>
+                ))}
+              </span>
             )}
           </span>
-          {metaItems.length > 0 && (
-            <span
+          {expandable && (
+            <ChevronDown
               className={cn(
-                'flex shrink-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[var(--nw-text-tertiary)]',
-                rowAtLg ? '@lg:flex-nowrap' : '@md:flex-nowrap',
+                'size-4 shrink-0 text-muted-foreground transition-transform duration-200',
+                rowAtLg ? 'mt-0.5 @lg:mt-0' : 'mt-0.5 @md:mt-0',
+                open && 'rotate-180',
               )}
-            >
-              <span
-                aria-hidden="true"
-                className={cn('hidden', rowAtLg ? '@lg:inline' : '@md:inline')}
-              >
-                ·
-              </span>
-              {metaItems.map((item, idx) => (
-                <span
-                  key={item.key}
-                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap"
-                >
-                  {idx > 0 && <span aria-hidden="true">·</span>}
-                  {item.node}
-                </span>
-              ))}
-            </span>
+            />
           )}
-        </span>
-        {expandable && (
-          <ChevronDown
-            className={cn(
-              'size-4 shrink-0 text-muted-foreground transition-transform duration-200',
-              rowAtLg ? 'mt-0.5 @lg:mt-0' : 'mt-0.5 @md:mt-0',
-              open && 'rotate-180',
-            )}
-          />
+        </div>
+        {liveHint && (
+          <span
+            data-run-live-status="true"
+            aria-live="polite"
+            title={liveHint}
+            className="block w-full truncate pl-5.5 text-xs leading-4 text-[var(--nw-text-tertiary)]"
+          >
+            {liveHint}
+          </span>
         )}
       </CollapsibleTrigger>
 
@@ -530,15 +656,16 @@ interface StepIconProps {
   icon: LucideIcon;
   hint: string;
   failed?: boolean;
+  warning?: boolean;
   className?: string;
 }
 
-function StepIcon({ icon: Icon, hint, failed = false, className }: StepIconProps) {
+function StepIcon({ icon: Icon, hint, failed = false, warning = false, className }: StepIconProps) {
   return (
     <span
       className={cn(
         'inline-flex shrink-0 items-center',
-        failed ? 'text-[var(--nw-error)]' : 'text-primary',
+        failed ? 'text-[var(--nw-error)]' : warning ? 'text-[var(--nw-warning)]' : 'text-primary',
         className,
       )}
       title={hint}
