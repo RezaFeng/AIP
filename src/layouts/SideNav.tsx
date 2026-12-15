@@ -1,5 +1,4 @@
 import * as SidebarPrimitive from '@animate-ui/react/primitives/sidebar';
-import { ArrowLeftRight } from 'lucide-react';
 import { Link, matchPath, useLocation } from 'react-router';
 import { PanelLeftClose } from '@/components/animate-ui/icons/panel-left-close';
 import { PanelLeftOpen } from '@/components/animate-ui/icons/panel-left-open';
@@ -11,19 +10,16 @@ import {
   SidebarGroupContent,
   SidebarHeader,
   SidebarMenu,
-  SidebarMenuAction,
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarSeparator,
   SidebarTrigger,
   useSidebar,
 } from '@/components/ui/sidebar';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useSpaces } from '@/features/chat/collab/queries';
 import { AccountMenu, type ShellSwitch } from './AccountMenu';
 import { DesktopNotifyButton } from './DesktopNotifyControl';
 import type { NavItem } from './navigation';
-import { useUiStore } from './uiStore';
 
 interface Props {
   items: NavItem[];
@@ -37,8 +33,6 @@ export function SideNav({ items, collapsed, onToggle, switchTo }: Props) {
   const { pathname } = useLocation();
   const selected = items.find((item) => pathname.startsWith(item.path))?.path;
   const { isMobile } = useSidebar();
-  const conversationsHidden = useUiStore((s) => s.conversationsHidden);
-  const toggleConversations = useUiStore((s) => s.toggleConversations);
   const { data: spaces = [] } = useSpaces(false);
   const activeSpaceId = matchPath('/chat/spaces/:spaceId', pathname)?.params.spaceId;
   const totalSpaceUnread = spaces.reduce(
@@ -66,9 +60,8 @@ export function SideNav({ items, collapsed, onToggle, switchTo }: Props) {
             <SidebarMenu>
               {items.map(({ path, label, icon: Icon, hasConversations }) => {
                 const isSelected = path === selected;
-                const showPanelToggle = Boolean(hasConversations && isSelected);
                 const showUnreadBadge = Boolean(
-                  hasConversations && !showPanelToggle && totalSpaceUnread > 0,
+                  hasConversations && !isSelected && totalSpaceUnread > 0,
                 );
 
                 return (
@@ -89,25 +82,6 @@ export function SideNav({ items, collapsed, onToggle, switchTo }: Props) {
                         </span>
                       )}
                     </SidebarMenuButton>
-                    {showPanelToggle && (
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={
-                            <SidebarMenuAction
-                              type="button"
-                              aria-label={conversationsHidden ? '展开会话列表' : '收起会话列表'}
-                              aria-pressed={!conversationsHidden}
-                              onClick={toggleConversations}
-                            />
-                          }
-                        >
-                          <ArrowLeftRight />
-                        </TooltipTrigger>
-                        <TooltipContent side="right" sideOffset={8}>
-                          {conversationsHidden ? '展开会话列表' : '收起会话列表'}
-                        </TooltipContent>
-                      </Tooltip>
-                    )}
                   </SidebarMenuItem>
                 );
               })}
