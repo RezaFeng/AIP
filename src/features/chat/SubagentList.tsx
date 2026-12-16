@@ -1,12 +1,13 @@
 import { Bot, ChevronRight } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { terminalStates } from '@/api/chat';
+import { terminalStates, type BlackboardSnapshot, type FileRef } from '@/api/chat';
 import { EmptyState } from '@/components/EmptyState';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
+import { blackboardIndicatorDotClass, BlackboardPanelView } from './PinnedBlackboard';
 import {
   aggregateSubagentStatus,
   isHumanInterrupt,
@@ -20,6 +21,7 @@ import {
 import type { SubagentTabTarget } from './Workspace';
 
 type SubagentFilter = 'all' | 'warning' | 'running' | 'error' | 'success';
+type SubagentPanelTab = SubagentFilter | 'blackboard';
 
 const SUBAGENT_BATCH_SIZE = 20;
 
@@ -27,6 +29,10 @@ interface Props {
   threads: SubagentThreadView[];
   selectedThreadId?: string;
   onOpenSubagent: (target: SubagentTabTarget) => void;
+  blackboard?: BlackboardSnapshot | null;
+  isProjectSession?: boolean;
+  onOpenSession?: (sessionId: string) => void;
+  onOpenFile?: (file: FileRef) => void;
 }
 
 const CARD_TONE_CLASS: Record<SubagentTone, string> = {
@@ -59,8 +65,17 @@ function ctaText(tone: SubagentTone) {
   return '查看对话';
 }
 
-/** 个人对话右侧「协作成员」抽屉：标准线型 Tabs 筛选、白色卡片布局与窗口滚动加载。 */
-export function SubagentList({ threads, selectedThreadId, onOpenSubagent }: Props) {
+/** 个人/项目对话右侧「协作成员」抽屉：标准线型 Tabs 筛选（含协作黑板分项）、白色卡片布局与窗口滚动加载。 */
+export function SubagentList({
+  threads,
+  selectedThreadId,
+  onOpenSubagent,
+  blackboard,
+  isProjectSession = false,
+  onOpenSession,
+  onOpenFile,
+}: Props) {
+  const [activeTab, setActiveTab] = useState<SubagentPanelTab>('all');
   const [filter, setFilter] = useState<SubagentFilter>('all');
   const [batch, setBatch] = useState<{ filter: SubagentFilter; limit: number }>({
     filter: 'all',
@@ -84,6 +99,7 @@ export function SubagentList({ threads, selectedThreadId, onOpenSubagent }: Prop
   const hasMore = visible.length < filtered.length;
 
   useEffect(() => {
+    if (activeTab === 'blackboard') return;
     const root = scrollRef.current;
     const target = sentinelRef.current;
     if (!root || !target || !hasMore) return;
@@ -104,30 +120,48 @@ export function SubagentList({ threads, selectedThreadId, onOpenSubagent }: Prop
     );
     observer.observe(target);
     return () => observer.disconnect();
-  }, [filter, filtered.length, hasMore, visible.length]);
+  }, [activeTab, filter, filtered.length, hasMore, visible.length]);
 
-  const filterItems: Array<{ key: SubagentFilter; label: string; dot?: boolean }> = [
+  const blackboardDotClass = useMemo(() => blackboardIndicatorDotClass(blackboard), [blackboard]);
+
+  const tabItems: Array<{ key: SubagentPanelTab; label: string; dotClass?: string }> = [
     { key: 'all', label: `全部 ${threads.length}` },
-    { key: 'warning', label: `待确认 ${agg.waitingCount}`, dot: agg.waitingCount > 0 },
+    {
+      key: 'warning',
+      label: `待确认 ${agg.waitingCount}`,
+      dotClass: agg.waitingCount > 0 ? 'bg-[var(--nw-warning)]' : undefined,
+    },
     { key: 'running', label: `运行中 ${agg.runningCount}` },
     { key: 'error', label: `异常 ${agg.failedCount}` },
     { key: 'success', label: `已完成 ${agg.completedCount}` },
+    {
+      key: 'blackboard',
+      label: '协作黑板',
+      dotClass: blackboardDotClass,
+    },
   ];
+
+  const handleSelectTab = (next: SubagentPanelTab) => {
+    setActiveTab(next);
+    if (next !== 'blackboard') {
+      setFilter(next);
+    }
+  };
 
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-[var(--nw-surface-muted)]">
       <Tabs
-        value={filter}
-        onValueChange={(value) => setFilter(value as SubagentFilter)}
-        className="shrink-0 gap-0 bg-background"
+        value={activeTab}
+        onValueChange={(value) => handleSelectTab(value as SubagentPanelTab)}
+        className="shrink-0 gap-0 border-b border-border bg-background"
       >
-        <TabsList variant="line" className="no-scrollbar gap-4 overflow-x-auto px-4 pt-1">
-          {filterItems.map((item) => (
+        <TabsList variant="line" className="no-scrollbar h-9 gap-4 overflow-x-auto px-4">
+          {tabItems.map((item) => (
             <TabsTrigger key={item.key} value={item.key} className="text-xs tabular-nums">
-              {item.dot && (
+              {item.dotClass && (
                 <span
                   aria-hidden="true"
-                  className="size-1.5 shrink-0 rounded-full bg-[var(--nw-warning)]"
+                  className={cn('size-1.5 shrink-0 rounded-full', item.dotClass)}
                 />
               )}
               <span>{item.label}</span>
@@ -137,7 +171,15 @@ export function SubagentList({ threads, selectedThreadId, onOpenSubagent }: Prop
       </Tabs>
 
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3">
-        {visible.length > 0 ? (
+        {activeTab === 'blackboard' ? (
+          <BlackboardPanelView
+            blackboard={blackboard}
+            fallbackScopeKind={isProjectSession ? 'project' : 'session'}
+            onOpenSubagent={onOpenSubagent}
+            onOpenSession={onOpenSession}
+            onOpenFile={onOpenFile}
+          />
+        ) : visible.length > 0 ? (
           <div data-subagent-list className="flex flex-col gap-3">
             {visible.map((thread) => {
               const tone = subagentStateTone(thread.latest_state, thread.interrupt_kind);

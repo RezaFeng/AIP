@@ -1,13 +1,4 @@
-import {
-  ArrowUpRight,
-  BellRing,
-  ChevronUp,
-  FileText,
-  Layers,
-  MessageSquare,
-  Sparkles,
-} from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { ArrowUpRight, BellRing, FileText, Layers, MessageSquare, Sparkles } from 'lucide-react';
 import type {
   BlackboardRelatedTopic,
   BlackboardSharedFile,
@@ -17,7 +8,6 @@ import type {
 } from '@/api/chat';
 import { EmptyState } from '@/components/EmptyState';
 import { Badge } from '@/components/ui/badge';
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { cn } from '@/lib/utils';
 import { formatBytes, formatTime } from '@/utils/format';
 import { TONE_BADGE_CLASS, TONE_DOT_CLASS, type SubagentTone } from './subagentStatus';
@@ -27,6 +17,12 @@ const SCOPE_TITLES: Record<BlackboardSnapshot['scope_kind'], string> = {
   session: '协作黑板',
   project: '项目黑板',
   space: '群协作黑板',
+};
+
+const EMPTY_DESCRIPTIONS: Record<BlackboardSnapshot['scope_kind'], string> = {
+  space: '当群内 AI员工开展任务、沉淀话题进展或产出共享文件时，将在此实时汇总群协作态势',
+  project: '当项目内各对话推进目标、沉淀进展或产出共享文件时，将在此实时汇总项目协作态势',
+  session: '当对话沉淀目标结论、委派协作成员或产出会话文件时，将在此实时汇总协作态势',
 };
 
 const SIGNAL_STATE_LABELS: Record<string, string> = {
@@ -146,15 +142,23 @@ export function isBlackboardEmpty(blackboard?: BlackboardSnapshot | null): boole
   );
 }
 
-/** 计算协作黑板分项菜单状态指示灯颜色（待确认优先警告色，进行中或待汇入信号用主色）。 */
+/** 计算协作黑板状态指示语义色（待确认优先 warning，进行中或待汇入信号为 running）。 */
+export function blackboardIndicatorTone(
+  blackboard?: BlackboardSnapshot | null,
+): SubagentTone | undefined {
+  if (!blackboard) return undefined;
+  const { waitingCount, runningCount, pendingSignalCount } = summarizeBlackboard(blackboard);
+  if (waitingCount > 0) return 'warning';
+  if (runningCount > 0 || pendingSignalCount > 0) return 'running';
+  return undefined;
+}
+
+/** 计算协作黑板分项菜单状态指示灯样式类。 */
 export function blackboardIndicatorDotClass(
   blackboard?: BlackboardSnapshot | null,
 ): string | undefined {
-  if (!blackboard) return undefined;
-  const { waitingCount, runningCount, pendingSignalCount } = summarizeBlackboard(blackboard);
-  if (waitingCount > 0) return 'bg-[var(--nw-warning)]';
-  if (runningCount > 0 || pendingSignalCount > 0) return 'bg-primary';
-  return undefined;
+  const tone = blackboardIndicatorTone(blackboard);
+  return tone ? TONE_DOT_CLASS[tone] : undefined;
 }
 
 interface BlackboardSectionsProps {
@@ -533,144 +537,32 @@ function BlackboardSections({
   );
 }
 
-interface Props {
+export interface BlackboardPanelViewProps {
   blackboard?: BlackboardSnapshot | null;
+  fallbackScopeKind?: BlackboardSnapshot['scope_kind'];
   onOpenSubagent?: (target: SubagentTabTarget) => void;
-  onOpenSession?: (sessionId: string) => void;
   onOpenTask?: (runId: string, title: string, tone: SubagentTone) => void;
+  onOpenSession?: (sessionId: string) => void;
   onOpenFile?: (file: FileRef) => void;
-  defaultOpen?: boolean;
-  className?: string;
 }
 
-/**
- * 实时动态协作黑板：位于个人/项目对话任务清单正上方，默认折叠，支持展开查看话题态势、活跃任务、反应式信号、关联话题与共享文件变更摘要。
- */
-export function PinnedBlackboard({
+/** 统一平铺式协作黑板分项视图（覆盖个人对话、项目工作区与协作群）。 */
+export function BlackboardPanelView({
   blackboard,
+  fallbackScopeKind = 'session',
   onOpenSubagent,
-  onOpenSession,
-  onOpenTask,
-  onOpenFile,
-  defaultOpen = false,
-  className,
-}: Props) {
-  const [open, setOpen] = useState(defaultOpen);
-  const [pulseState, setPulseState] = useState<{ fp?: string; active: boolean }>(() => ({
-    fp: blackboard?.fingerprint,
-    active: false,
-  }));
-
-  const currentFp = blackboard?.fingerprint;
-  if (currentFp && currentFp !== pulseState.fp) {
-    setPulseState({ fp: currentFp, active: Boolean(pulseState.fp) });
-  }
-
-  useEffect(() => {
-    if (!pulseState.active) return;
-    const timer = setTimeout(() => {
-      setPulseState((prev) => (prev.active ? { ...prev, active: false } : prev));
-    }, 2500);
-    return () => clearTimeout(timer);
-  }, [pulseState.active, pulseState.fp]);
-
-  const recentlyUpdated = pulseState.active;
-
-  if (!blackboard || isBlackboardEmpty(blackboard)) return null;
-
-  const { runningCount, waitingCount, pendingSignalCount, summaryText } =
-    summarizeBlackboard(blackboard);
-  const hasPulse =
-    runningCount > 0 || waitingCount > 0 || pendingSignalCount > 0 || recentlyUpdated;
-  const pulseDotClass = waitingCount > 0 ? 'bg-[var(--nw-warning)]' : 'bg-primary';
-  const title = SCOPE_TITLES[blackboard.scope_kind] ?? '协作黑板';
-
-  return (
-    <Collapsible
-      open={open}
-      onOpenChange={setOpen}
-      data-slot="pinned-blackboard"
-      className={cn(
-        'mx-2 mb-2 overflow-hidden rounded-xl border border-border bg-card shadow-xs',
-        className,
-      )}
-    >
-      <CollapsibleTrigger
-        render={
-          <button
-            type="button"
-            aria-label={title}
-            className="flex w-full cursor-pointer items-center gap-2 px-3.5 py-2.5 text-left transition-colors outline-none hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-ring"
-          />
-        }
-      >
-        <span className="relative inline-flex shrink-0 items-center justify-center text-muted-foreground">
-          <Layers className="size-4" />
-          {hasPulse && (
-            <span className="absolute -top-0.5 -right-0.5 flex size-2">
-              <span
-                aria-hidden="true"
-                className={cn(
-                  'absolute inline-flex size-full animate-ping rounded-full opacity-75 motion-reduce:animate-none',
-                  pulseDotClass,
-                )}
-              />
-              <span
-                aria-hidden="true"
-                className={cn('relative inline-flex size-2 rounded-full', pulseDotClass)}
-              />
-            </span>
-          )}
-        </span>
-        <span className="shrink-0 text-sm font-medium text-foreground">{title}</span>
-        {summaryText && (
-          <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground tabular-nums">
-            {summaryText}
-          </span>
-        )}
-        <ChevronUp
-          className={cn(
-            'size-4 shrink-0 text-muted-foreground transition-transform duration-200',
-            open && 'rotate-180',
-          )}
-        />
-      </CollapsibleTrigger>
-
-      <CollapsibleContent>
-        <div className="max-h-64 overflow-y-auto border-t border-border/60 px-3 py-2.5">
-          <BlackboardSections
-            blackboard={blackboard}
-            onOpenSubagent={onOpenSubagent}
-            onOpenSession={onOpenSession}
-            onOpenTask={onOpenTask}
-            onOpenFile={onOpenFile}
-          />
-        </div>
-      </CollapsibleContent>
-    </Collapsible>
-  );
-}
-
-interface SpaceBlackboardViewProps {
-  blackboard?: BlackboardSnapshot | null;
-  onOpenTask?: (runId: string, title: string, tone: SubagentTone) => void;
-  onOpenSession?: (sessionId: string) => void;
-  onOpenFile?: (file: FileRef) => void;
-}
-
-/** 协作群任务清单「协作黑板」分项视图：平铺展示群实时态势、动态任务、关联话题与共享文件摘要。 */
-export function SpaceBlackboardView({
-  blackboard,
   onOpenTask,
   onOpenSession,
   onOpenFile,
-}: SpaceBlackboardViewProps) {
+}: BlackboardPanelViewProps) {
+  const scopeKind = blackboard?.scope_kind ?? fallbackScopeKind;
+
   if (!blackboard || isBlackboardEmpty(blackboard)) {
     return (
       <EmptyState
         compact
         title="暂无黑板动态"
-        description="当群内 AI员工开展任务、沉淀话题进展或产出共享文件时，将在此实时汇总群协作态势"
+        description={EMPTY_DESCRIPTIONS[scopeKind] ?? EMPTY_DESCRIPTIONS.session}
       />
     );
   }
@@ -684,26 +576,35 @@ export function SpaceBlackboardView({
       : hasActive
         ? 'bg-primary'
         : 'bg-muted-foreground/50';
+  const scopeTitle = SCOPE_TITLES[blackboard.scope_kind] ?? '协作黑板';
 
   return (
-    <div data-slot="space-blackboard-view" className="flex flex-col gap-2.5">
+    <div
+      data-slot="blackboard-panel-view"
+      data-blackboard-scope={blackboard.scope_kind}
+      className="flex flex-col gap-2.5"
+    >
       <div className="flex items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2 text-xs">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="relative flex size-2 shrink-0">
-            {hasActive && (
+          <span className="relative inline-flex shrink-0 items-center justify-center text-muted-foreground">
+            <Layers className="size-3.5" />
+            <span className="absolute -top-0.5 -right-0.5 flex size-2">
+              {hasActive && (
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    'absolute inline-flex size-full animate-ping rounded-full opacity-75 motion-reduce:animate-none',
+                    dotClass,
+                  )}
+                />
+              )}
               <span
                 aria-hidden="true"
-                className={cn(
-                  'absolute inline-flex size-full animate-ping rounded-full opacity-75 motion-reduce:animate-none',
-                  dotClass,
-                )}
+                className={cn('relative inline-flex size-2 rounded-full', dotClass)}
               />
-            )}
-            <span
-              aria-hidden="true"
-              className={cn('relative inline-flex size-2 rounded-full', dotClass)}
-            />
+            </span>
           </span>
+          <span className="shrink-0 font-medium text-foreground">{scopeTitle}</span>
           <span className="min-w-0 truncate text-muted-foreground tabular-nums">
             {summaryText || '协作态势已同步'}
           </span>
@@ -718,6 +619,7 @@ export function SpaceBlackboardView({
       <div className="rounded-xl border border-border bg-card p-3">
         <BlackboardSections
           blackboard={blackboard}
+          onOpenSubagent={onOpenSubagent}
           onOpenTask={onOpenTask}
           onOpenSession={onOpenSession}
           onOpenFile={onOpenFile}
@@ -726,3 +628,5 @@ export function SpaceBlackboardView({
     </div>
   );
 }
+
+export const SpaceBlackboardView = BlackboardPanelView;

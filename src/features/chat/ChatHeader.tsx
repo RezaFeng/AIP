@@ -30,8 +30,10 @@ interface Props {
   projectName?: string | null;
   onOpenProject?: () => void;
   menu?: ConversationMenuItem[];
-  /** 当前对话的协作成员聚合状态；存在成员时在右上角展示协作入口。 */
+  /** 当前对话的协作成员聚合状态；始终在已有对话右上角展示协作入口。 */
   subagentSummary?: HeaderSubagentSummary;
+  /** 协作黑板活跃/待确认状态语义色；当协作成员无更高优先级状态时用于顶栏状态点。 */
+  blackboardTone?: SubagentTone;
   activeSection?: ChatWorkspaceSection;
   workspaceOpen?: boolean;
   onToggleSection?: (section: ChatWorkspaceSection) => void;
@@ -47,6 +49,7 @@ export function ChatHeader({
   onOpenProject,
   menu,
   subagentSummary,
+  blackboardTone,
   activeSection = 'files',
   workspaceOpen = false,
   onToggleSection,
@@ -54,11 +57,15 @@ export function ChatHeader({
   bordered = true,
 }: Props) {
   const { openConversations } = useChatLayout();
-  const hasSubagents = Boolean(
-    onToggleSection &&
-    ((subagentSummary && subagentSummary.count > 0) ||
-      (workspaceOpen && activeSection === 'subagents')),
-  );
+  const hasSubagentMembers = Boolean(subagentSummary && subagentSummary.count > 0);
+  const subagentLabel =
+    hasSubagentMembers && subagentSummary
+      ? `协作成员（${subagentSummary.count} 位 · ${subagentSummary.label}）`
+      : '协作成员';
+  const subagentTone =
+    hasSubagentMembers && subagentSummary && subagentSummary.tone !== 'muted'
+      ? subagentSummary.tone
+      : blackboardTone;
 
   return (
     <header
@@ -98,24 +105,14 @@ export function ChatHeader({
         <div className="flex shrink-0 items-center gap-1">
           {onToggleSection && (
             <>
-              {hasSubagents && (
-                <HeaderIconButton
-                  icon={<Bot className="size-4" />}
-                  ariaLabel={
-                    subagentSummary
-                      ? `协作成员（${subagentSummary.count} 位 · ${subagentSummary.label}）`
-                      : '协作成员'
-                  }
-                  tooltip={
-                    subagentSummary
-                      ? `协作成员（${subagentSummary.count} 位 · ${subagentSummary.label}）`
-                      : '协作成员'
-                  }
-                  active={workspaceOpen && activeSection === 'subagents'}
-                  tone={subagentSummary?.tone}
-                  onClick={() => onToggleSection('subagents')}
-                />
-              )}
+              <HeaderIconButton
+                icon={<Bot className="size-4" />}
+                ariaLabel={subagentLabel}
+                tooltip={subagentLabel}
+                active={workspaceOpen && activeSection === 'subagents'}
+                tone={subagentTone}
+                onClick={() => onToggleSection('subagents')}
+              />
               <HeaderIconButton
                 icon={<FolderOpen className="size-4" />}
                 ariaLabel={`会话文件（${fileCount}）`}

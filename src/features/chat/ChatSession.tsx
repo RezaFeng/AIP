@@ -28,6 +28,7 @@ import { useConversationMenu } from './conversationActions';
 import { downloadFile } from './download';
 import { useLiveBlackboard, useLiveRuns, useRunning, isBusy, trackRun } from './liveRuns';
 import type { ModelOption } from './ModelPicker';
+import { blackboardIndicatorTone } from './PinnedBlackboard';
 import { DeleteProjectDialog } from './projects/DeleteProjectDialog';
 import { ProjectDrawer } from './projects/ProjectDrawer';
 import { useProjectCache, useProjects } from './projects/queries';
@@ -648,14 +649,11 @@ function ChatConversation({
       onProjectChange: setDraftProjectId,
       onCreateProject: openCreateProjectDrawer,
       pendingApproval,
-      blackboard: effectiveBlackboard,
       activeTaskList,
       subagents: mergedSubagents,
       activeSubagentThreadId: tabs.open ? tabs.activeSubagentThreadId : undefined,
       onOpenSubagent: tabs.openSubagent,
       onOpenSubagentList: tabs.openSubagents,
-      onOpenSession: openSiblingSession,
-      onOpenFile: tabs.openPreview,
     }),
     [
       defaultAgent,
@@ -677,15 +675,12 @@ function ChatConversation({
       draftProjectId,
       openCreateProjectDrawer,
       pendingApproval,
-      effectiveBlackboard,
       activeTaskList,
       mergedSubagents,
       tabs.open,
       tabs.activeSubagentThreadId,
       tabs.openSubagent,
       tabs.openSubagents,
-      openSiblingSession,
-      tabs.openPreview,
     ],
   );
 
@@ -698,6 +693,7 @@ function ChatConversation({
         onOpenProject={effectiveSession?.project_id ? openCurrentProjectDrawer : undefined}
         menu={effectiveSession ? menuFor(effectiveSession) : undefined}
         subagentSummary={effectiveSession ? subagentAggregate : undefined}
+        blackboardTone={effectiveSession ? blackboardIndicatorTone(effectiveBlackboard) : undefined}
         activeSection={tabs.section}
         workspaceOpen={tabs.open}
         onToggleSection={effectiveSession ? tabs.toggleSection : undefined}
@@ -745,9 +741,14 @@ function ChatConversation({
       onRefreshFiles={
         effectiveSession ? () => void cache.refreshFiles(effectiveSession.id) : undefined
       }
-      subagentsRefreshing={subagentsQuery.isFetching}
+      subagentsRefreshing={subagentsQuery.isFetching || blackboardQuery.isFetching}
       onRefreshSubagents={
-        effectiveSession ? () => void cache.refreshSubagents(effectiveSession.id) : undefined
+        effectiveSession
+          ? () => {
+              void cache.refreshSubagents(effectiveSession.id);
+              void cache.refreshBlackboard(effectiveSession.id);
+            }
+          : undefined
       }
       subagentsByThreadId={subagentsByThreadId}
       latestGeneratedByName={latestGeneratedByName}
@@ -767,6 +768,10 @@ function ChatConversation({
           threads={mergedSubagents}
           selectedThreadId={tabs.activeSubagentThreadId}
           onOpenSubagent={tabs.openSubagent}
+          blackboard={effectiveBlackboard}
+          isProjectSession={Boolean(currentProjectId)}
+          onOpenSession={openSiblingSession}
+          onOpenFile={tabs.openPreview}
         />
       }
       renderSubagent={(threadId, title) =>
