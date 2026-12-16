@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
@@ -115,6 +115,9 @@ class RunInboxDeliveryProvider(Protocol):
     async def __call__(self, db: AsyncSession, run: AgentRun) -> list[dict[str, Any]]: ...
 
 
+RunBlackboardProvider = Callable[[AsyncSession, AgentRun, int], Awaitable[dict[str, Any] | None]]
+
+
 @dataclass(frozen=True, slots=True)
 class RunAccessDecision:
     can_read: bool = False
@@ -166,6 +169,7 @@ _RUN_CONTEXT_PROVIDERS: dict[str, RunContextProvider] = {}
 _WIRE_REQUEST_ENRICHERS: dict[str, WireRequestEnricher] = {}
 _RUN_SOURCE_EXTRACTION_LISTENERS: dict[str, RunSourceExtractionListener] = {}
 _RUN_INBOX_DELIVERY_PROVIDERS: dict[str, RunInboxDeliveryProvider] = {}
+_RUN_BLACKBOARD_PROVIDERS: dict[str, RunBlackboardProvider] = {}
 _CHECKPOINT_POINTER_STORES: dict[str, CheckpointPointerStore] = {}
 _RUN_ACCESS_POLICIES: dict[str, RunAccessPolicy] = {}
 _RUN_EXECUTION_POLICIES: dict[str, RunExecutionPolicy] = {}
@@ -345,6 +349,18 @@ def unregister_run_inbox_delivery_provider(name: str) -> None:
 
 def iter_run_inbox_delivery_providers() -> tuple[RunInboxDeliveryProvider, ...]:
     return tuple(_RUN_INBOX_DELIVERY_PROVIDERS.values())
+
+
+def register_run_blackboard_provider(name: str, provider: RunBlackboardProvider) -> None:
+    _RUN_BLACKBOARD_PROVIDERS[name] = provider
+
+
+def unregister_run_blackboard_provider(name: str) -> None:
+    _RUN_BLACKBOARD_PROVIDERS.pop(name, None)
+
+
+def iter_run_blackboard_providers() -> tuple[RunBlackboardProvider, ...]:
+    return tuple(_RUN_BLACKBOARD_PROVIDERS.values())
 
 
 def register_checkpoint_pointer_store(name: str, store: CheckpointPointerStore) -> None:

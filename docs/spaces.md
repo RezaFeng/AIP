@@ -28,7 +28,7 @@
 
 [路由器](../app/services/spaces/router.py) 先用 `should_skip_ambient_prefilter` 处理空消息、纯表情、附件和相邻话轮的简短确认。例如，真人之间回复“好的”可跳过，回复 Agent 时则允许模型判断是否继续。该路径使用 1.5 秒防抖合并连续发言。
 
-`SpaceBlackboardSnapshot` 以 $O(1)$ 读取会话 `last_reply_preview` 与结构化 `topic_digest_json`（替代窗口函数扫描），按 `active_interrupt_kind` 精确区分 `waiting_human`、`coordinating_subagents` 与 `sleeping`，并经 [比例上下文预算器](../app/core/context_budget.py) 动态比例装填话题、任务与带 `change_summary` 的共享文件清单（溢出项折叠为导航摘要，不再硬截断 10/12 条）。可通过 `router_model_id`、`router_thinking_mode` 和 `router_prompt` 调整决策。
+`SpaceBlackboardSnapshot` 以 $O(1)$ 读取会话 `last_reply_preview` 与结构化 `topic_digest_json`（替代窗口函数扫描），按 `active_interrupt_kind` 精确区分 `waiting_human`、`coordinating_subagents` 与 `sleeping`，并经 [比例上下文预算器](../app/core/context_budget.py) 动态比例装填话题、任务与带 `change_summary` 的共享文件清单（溢出项折叠为导航摘要，不再硬截断 10/12 条）。对外通过 `GET /api/v2/spaces/{space_id}/blackboard` 暴露结构化 `BlackboardSnapshotOut`（[app/schemas/blackboard.py](../app/schemas/blackboard.py)），空间主运行 SSE 流通过 `y-point.blackboard` 按 `fingerprint` 去重实时推送，空间运行完成更新进展摘要或归档文件后同步向空间事件流广播 `blackboard.updated`。可通过 `router_model_id`、`router_thinking_mode` 和 `router_prompt` 调整决策。
 
 [运行上下文](../app/services/spaces/hooks.py) 从上一次有检查点的已完成运行取得消息水位，在 `resume=True` 恢复态也会增量追加挂起期间新增的群消息、文件与在途任务变化；运行完成时同步更新 `AgentSession` 的 `last_reply_seq`/`last_reply_preview`/`topic_digest_json`，并经生命周期监听器与[多租户五维记忆](memory.md)联动提炼、撤回级联失效与归档隐藏。
 

@@ -392,6 +392,27 @@ def require_space_owner(member: CollabSpaceMember) -> None:
         raise CustomException(status_code=403, custom_code=10003, detail="仅空间群主可执行该操作")
 
 
+async def list_actor_space_summaries(
+    db: AsyncSession,
+    actor_id: int,
+) -> list[tuple[str, str, str, bool]]:
+    """窄查询辅助：列出当前用户活跃参与的未删除协作空间 (space_id, title, role, archived) 元组列表。"""
+    rows = (
+        await db.execute(
+            select(CollabSpace.id, CollabSpace.title, CollabSpaceMember.role, CollabSpace.archived)
+            .join(CollabSpaceMember, CollabSpaceMember.space_id == CollabSpace.id)
+            .where(
+                CollabSpace.is_deleted == 0,
+                CollabSpaceMember.user_id == actor_id,
+                CollabSpaceMember.removed_at.is_(None),
+                CollabSpaceMember.is_deleted == 0,
+            )
+            .order_by(CollabSpace.last_message_at.desc(), CollabSpace.update_time.desc(), CollabSpace.id.desc())
+        )
+    ).all()
+    return [(str(sid), str(title), str(role), bool(archived)) for sid, title, role, archived in rows]
+
+
 async def allocate_space_seq(db: AsyncSession, space_id: str, count: int = 1) -> int:
     """在当前事务内原子递增并返回起始消息序号（兼容 PostgreSQL 与 SQLite）。"""
     if count < 1:

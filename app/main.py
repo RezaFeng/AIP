@@ -41,6 +41,7 @@ from app.services.sessions.delegation import (
     set_delegation_artifact_settings,
     set_max_parallel_subagents,
 )
+from app.services.sessions.protocol import register_session_blackboard_plugin
 from app.services.sessions.service import register_session_plugins, update_session_reply_digest
 from app.services.sessions.workspace_tasks import register_workspace_task_plugins
 from app.services.skills.package import MAX_PACKAGE_BYTES
@@ -58,6 +59,7 @@ register_builtin_tool_sources()
 register_artifact_plugins()
 register_sandbox_plugins()
 register_session_plugins()
+register_session_blackboard_plugin()
 register_delegation_plugins()
 register_workspace_task_plugins()
 register_skill_tool_sources()

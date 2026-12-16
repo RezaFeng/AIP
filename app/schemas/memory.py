@@ -167,3 +167,66 @@ class MemorySearchOut(BaseModel):
     budget_tokens: int = Field(description="本次召回的动态 Token 预算", examples=[1638])
     used_tokens: int = Field(description="已占用的估算 Token 数", examples=[120])
     semantic_enabled: bool = Field(description="本次是否启用向量语义检索（无可用向量模型时自动降级纯词法）", examples=[False])
+
+
+class MemoryKindCountsOut(BaseModel):
+    """四类长期记忆的生效数量分布。"""
+
+    preference: int = Field(default=0, ge=0, description="偏好类生效记忆数量", examples=[3])
+    fact: int = Field(default=0, ge=0, description="事实类生效记忆数量", examples=[5])
+    decision: int = Field(default=0, ge=0, description="决策类生效记忆数量", examples=[2])
+    experience: int = Field(default=0, ge=0, description="经验类生效记忆数量", examples=[1])
+
+
+class MemoryScopeOverviewItemOut(BaseModel):
+    """单个授权可见记忆范围的聚合总览卡片。"""
+
+    scope_kind: MemoryScopeKind = Field(description="记忆范围维度（personal / agent / project / project_agent / space）", examples=["project"])
+    scope_id: int | None = Field(default=None, description="已建立的记忆范围 ID；尚未建档时为空", examples=[3, None])
+    label: str = Field(description="范围展示名称（如 个人通用记忆、智能体名、项目名或协作空间标题）", examples=["产品研发工作区"])
+    agent_id: int | None = Field(default=None, description="关联专职 Agent ID；通用范围为空", examples=[12, None])
+    project_id: str | None = Field(default=None, description="所属项目工作区 ID；非项目范围为空", examples=["0b6f3c1e-1d2a-4c55-9a51-2d0a9f7c1b11", None])
+    space_id: str | None = Field(default=None, description="所属协作空间 ID；非空间范围为空", examples=["3f2a8e9b-7c41-4a6d-b2c0-5d1e8f9a0b12", None])
+    can_manage: bool = Field(default=True, description="当前用户是否对该范围具备新增、修订、审核与策略管理权", examples=[True])
+    enabled: bool = Field(default=True, description="该范围是否开启记忆读取", examples=[True])
+    active_count: int = Field(default=0, ge=0, description="当前生效记忆条目数量", examples=[6])
+    pending_review_count: int = Field(default=0, ge=0, description="待确认记忆建议数量（非空间管理员视角恒为 0）", examples=[1])
+    pinned_count: int = Field(default=0, ge=0, description="已置顶常驻生效记忆数量", examples=[2])
+    by_kind: MemoryKindCountsOut = Field(
+        default_factory=MemoryKindCountsOut,
+        description="该范围生效记忆的四类数量分布",
+        examples=[{"preference": 2, "fact": 3, "decision": 1, "experience": 0}],
+    )
+    updated_at: UtcDatetime | None = Field(default=None, description="该范围最近一次记忆变更时间（UTC）", examples=["2026-12-16T08:00:00Z", None])
+
+
+class MemoryOverviewOut(BaseModel):
+    """当前用户在当前租户下跨四维授权可见记忆范围的分类总览。"""
+
+    total_active: int = Field(default=0, ge=0, description="全部授权可见范围的生效记忆总数", examples=[18])
+    total_pending_review: int = Field(default=0, ge=0, description="全部可管理范围的待审建议总数", examples=[2])
+    total_pinned: int = Field(default=0, ge=0, description="全部授权可见范围的置顶常驻记忆总数", examples=[4])
+    totals_by_kind: MemoryKindCountsOut = Field(
+        default_factory=MemoryKindCountsOut,
+        description="全部授权可见生效记忆按类别汇总分布",
+        examples=[{"preference": 5, "fact": 8, "decision": 3, "experience": 2}],
+    )
+    personal: MemoryScopeOverviewItemOut = Field(
+        description="个人通用记忆范围总览",
+        examples=[{"scope_kind": "personal", "label": "个人通用记忆", "active_count": 4}],
+    )
+    agents: list[MemoryScopeOverviewItemOut] = Field(
+        default_factory=list,
+        description="个人与专职智能体专属记忆范围列表（非零项排前）",
+        examples=[[]],
+    )
+    projects: list[MemoryScopeOverviewItemOut] = Field(
+        default_factory=list,
+        description="未归档自有项目工作区（含项目内专职 Agent）记忆范围列表（非零项排前）",
+        examples=[[]],
+    )
+    spaces: list[MemoryScopeOverviewItemOut] = Field(
+        default_factory=list,
+        description="未归档已加入协作空间记忆范围列表（非零项排前）",
+        examples=[[]],
+    )

@@ -18,7 +18,7 @@ from typing import Any
 from uuid import uuid4
 
 from loguru import logger
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -40,6 +40,7 @@ from app.core.enums.memory import (
     ProjectMemoryMode,
 )
 from app.core.tenant import system_cross_tenant_scope, tenant_scope
+from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
 from app.models.memory import MemoryEvidence, MemoryItem, MemoryJob, MemoryScope
 from app.models.run import AgentRun, AgentRunMessage
@@ -49,10 +50,13 @@ from app.schemas.memory import (
     MemoryForgetIn,
     MemoryItemOut,
     MemoryItemPageOut,
+    MemoryKindCountsOut,
+    MemoryOverviewOut,
     MemoryRecallItemOut,
     MemoryReviewIn,
     MemoryReviseIn,
     MemoryScopeOut,
+    MemoryScopeOverviewItemOut,
     MemoryScopeTargetIn,
     MemorySearchOut,
     MemorySettingsOut,
@@ -75,8 +79,9 @@ from app.services.memory.protocols import (
     rerank_with_deadline,
 )
 from app.services.projects.files import find_owned_project
+from app.services.projects.service import list_owned_project_summaries
 from app.services.runs.streaming.bus import notify_worker_wakeup
-from app.services.spaces.service import get_active_space_and_member, require_space_admin
+from app.services.spaces.service import get_active_space_and_member, list_actor_space_summaries, require_space_admin
 
 MEMORY_EXTRACT_WAKEUP = "memory_extract_due"
 MEMORY_INDEX_WAKEUP = "memory_index_due"
@@ -1146,6 +1151,252 @@ async def serialize_items(db: AsyncSession, items: Sequence[MemoryItem], scopes:
             )
         )
     return out
+
+
+async def get_memory_overview(
+    db: AsyncSession,
+    actor: MemoryActor,
+) -> MemoryOverviewOut:
+    """单批 SQL 零 N+1 聚合当前用户在当前租户下跨四维授权可见记忆范围的分类总览。"""
+    project_summaries = await list_owned_project_summaries(db, actor.user_id)
+    unarchived_projects = [(pid, name) for pid, name, archived in project_summaries if not archived]
+    project_name_by_id = {pid: name for pid, name in unarchived_projects}
+
+    space_summaries = await list_actor_space_summaries(db, actor.user_id)
+    unarchived_spaces = [(sid, title, role) for sid, title, role, archived in space_summaries if not archived]
+    space_info_by_id = {sid: (title, role) for sid, title, role in unarchived_spaces}
+
+    user_subject = str(int(actor.user_id))
+    scope_branches = [
+        and_(MemoryScope.kind == MemoryScopeKind.PERSONAL.value, MemoryScope.subject_key == user_subject),
+        and_(MemoryScope.kind == MemoryScopeKind.AGENT.value, MemoryScope.subject_key == user_subject),
+    ]
+    if project_name_by_id:
+        scope_branches.append(
+            and_(
+                MemoryScope.kind.in_((MemoryScopeKind.PROJECT.value, MemoryScopeKind.PROJECT_AGENT.value)),
+                MemoryScope.subject_key.in_(list(project_name_by_id)),
+            )
+        )
+    if space_info_by_id:
+        scope_branches.append(
+            and_(
+                MemoryScope.kind == MemoryScopeKind.SPACE.value,
+                MemoryScope.subject_key.in_(list(space_info_by_id)),
+            )
+        )
+
+    scopes = list(
+        (
+            await db.scalars(
+                select(MemoryScope).where(
+                    MemoryScope.tenant_id == actor.tenant_id,
+                    MemoryScope.is_deleted == 0,
+                    MemoryScope.archived.is_(False),
+                    or_(*scope_branches),
+                )
+            )
+        ).all()
+    )
+    scopes_by_key = {scope_key_of(scope): scope for scope in scopes}
+    scope_ids = [int(scope.id) for scope in scopes]
+
+    @dataclass
+    class _ScopeAgg:
+        active_count: int = 0
+        pending_review_count: int = 0
+        pinned_count: int = 0
+        preference: int = 0
+        fact: int = 0
+        decision: int = 0
+        experience: int = 0
+        active_updated_at: datetime | None = None
+        any_updated_at: datetime | None = None
+
+    agg_by_scope: dict[int, _ScopeAgg] = {}
+    if scope_ids:
+        agg_rows = (
+            await db.execute(
+                select(
+                    MemoryItem.scope_id,
+                    MemoryItem.state,
+                    MemoryItem.kind,
+                    func.count(MemoryItem.id).label("cnt"),
+                    func.sum(case((MemoryItem.pinned.is_(True), 1), else_=0)).label("pinned_cnt"),
+                    func.max(MemoryItem.update_time).label("max_updated_at"),
+                )
+                .where(
+                    MemoryItem.tenant_id == actor.tenant_id,
+                    MemoryItem.scope_id.in_(scope_ids),
+                    MemoryItem.state.in_((MemoryItemState.ACTIVE.value, MemoryItemState.PENDING_REVIEW.value)),
+                    MemoryItem.is_deleted == 0,
+                )
+                .group_by(MemoryItem.scope_id, MemoryItem.state, MemoryItem.kind)
+            )
+        ).all()
+        for raw_sid, state, kind, cnt, pinned_cnt, max_upd in agg_rows:
+            sid = int(raw_sid)
+            bucket = agg_by_scope.setdefault(sid, _ScopeAgg())
+            count_val = int(cnt or 0)
+            if max_upd is not None and (bucket.any_updated_at is None or max_upd > bucket.any_updated_at):
+                bucket.any_updated_at = max_upd
+            if state == MemoryItemState.ACTIVE.value:
+                bucket.active_count += count_val
+                bucket.pinned_count += int(pinned_cnt or 0)
+                if max_upd is not None and (bucket.active_updated_at is None or max_upd > bucket.active_updated_at):
+                    bucket.active_updated_at = max_upd
+                if kind == MemoryKind.PREFERENCE.value:
+                    bucket.preference += count_val
+                elif kind == MemoryKind.FACT.value:
+                    bucket.fact += count_val
+                elif kind == MemoryKind.DECISION.value:
+                    bucket.decision += count_val
+                elif kind == MemoryKind.EXPERIENCE.value:
+                    bucket.experience += count_val
+            elif state == MemoryItemState.PENDING_REVIEW.value:
+                bucket.pending_review_count += count_val
+
+    agent_ids = sorted({int(scope.agent_id) for scope in scopes if scope.agent_id is not None})
+    agent_names: dict[int, str] = {}
+    if agent_ids:
+        for aid, aname in (
+            await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(agent_ids)))
+        ).all():
+            agent_names[int(aid)] = str(aname)
+
+    def _build_item(
+        *,
+        scope_kind: MemoryScopeKind,
+        scope: MemoryScope | None,
+        label: str,
+        can_manage: bool,
+        agent_id: int | None = None,
+        project_id: str | None = None,
+        space_id: str | None = None,
+    ) -> MemoryScopeOverviewItemOut:
+        agg = agg_by_scope.get(int(scope.id)) if scope is not None else None
+        active_count = agg.active_count if agg is not None else 0
+        pending_count = (agg.pending_review_count if agg is not None else 0) if can_manage else 0
+        pinned_count = agg.pinned_count if agg is not None else 0
+        by_kind = MemoryKindCountsOut(
+            preference=agg.preference if agg is not None else 0,
+            fact=agg.fact if agg is not None else 0,
+            decision=agg.decision if agg is not None else 0,
+            experience=agg.experience if agg is not None else 0,
+        )
+        if agg is not None:
+            updated_at = agg.any_updated_at if can_manage else agg.active_updated_at
+        else:
+            updated_at = None
+        if updated_at is None and scope is not None:
+            updated_at = scope.update_time
+        return MemoryScopeOverviewItemOut(
+            scope_kind=scope_kind,
+            scope_id=int(scope.id) if scope is not None else None,
+            label=label,
+            agent_id=agent_id,
+            project_id=project_id,
+            space_id=space_id,
+            can_manage=can_manage,
+            enabled=bool(scope_setting(scope, "enabled")),
+            active_count=active_count,
+            pending_review_count=pending_count,
+            pinned_count=pinned_count,
+            by_kind=by_kind,
+            updated_at=updated_at,
+        )
+
+    def _sort_key(item: MemoryScopeOverviewItemOut) -> tuple[int, int, int, str]:
+        total_items = item.active_count + item.pending_review_count
+        return (0 if total_items > 0 else 1, -total_items, -item.pinned_count, item.label)
+
+    personal_scope = scopes_by_key.get(ScopeKey.personal(actor.user_id))
+    personal_item = _build_item(
+        scope_kind=MemoryScopeKind.PERSONAL,
+        scope=personal_scope,
+        label="个人通用记忆",
+        can_manage=True,
+    )
+
+    agent_items: list[MemoryScopeOverviewItemOut] = []
+    for scope in scopes:
+        if scope.kind != MemoryScopeKind.AGENT.value or scope.agent_id is None:
+            continue
+        aid = int(scope.agent_id)
+        agent_items.append(
+            _build_item(
+                scope_kind=MemoryScopeKind.AGENT,
+                scope=scope,
+                label=agent_names.get(aid, f"智能体#{aid}"),
+                can_manage=True,
+                agent_id=aid,
+            )
+        )
+    agent_items.sort(key=_sort_key)
+
+    project_items: list[MemoryScopeOverviewItemOut] = []
+    for pid, pname in unarchived_projects:
+        proj_scope = scopes_by_key.get(ScopeKey.project(pid))
+        project_items.append(
+            _build_item(
+                scope_kind=MemoryScopeKind.PROJECT,
+                scope=proj_scope,
+                label=pname,
+                can_manage=True,
+                project_id=pid,
+            )
+        )
+    for scope in scopes:
+        if scope.kind != MemoryScopeKind.PROJECT_AGENT.value or scope.agent_id is None:
+            continue
+        pid = scope.subject_key
+        if pid not in project_name_by_id:
+            continue
+        aid = int(scope.agent_id)
+        project_items.append(
+            _build_item(
+                scope_kind=MemoryScopeKind.PROJECT_AGENT,
+                scope=scope,
+                label=f"{project_name_by_id[pid]} · {agent_names.get(aid, f'智能体#{aid}')}",
+                can_manage=True,
+                agent_id=aid,
+                project_id=pid,
+            )
+        )
+    project_items.sort(key=_sort_key)
+
+    space_items: list[MemoryScopeOverviewItemOut] = []
+    for sid, title, role in unarchived_spaces:
+        sp_scope = scopes_by_key.get(ScopeKey.space(sid))
+        can_manage = role in ("owner", "admin")
+        space_items.append(
+            _build_item(
+                scope_kind=MemoryScopeKind.SPACE,
+                scope=sp_scope,
+                label=title,
+                can_manage=can_manage,
+                space_id=sid,
+            )
+        )
+    space_items.sort(key=_sort_key)
+
+    all_items = [personal_item, *agent_items, *project_items, *space_items]
+    totals_by_kind = MemoryKindCountsOut(
+        preference=sum(item.by_kind.preference for item in all_items),
+        fact=sum(item.by_kind.fact for item in all_items),
+        decision=sum(item.by_kind.decision for item in all_items),
+        experience=sum(item.by_kind.experience for item in all_items),
+    )
+    return MemoryOverviewOut(
+        total_active=sum(item.active_count for item in all_items),
+        total_pending_review=sum(item.pending_review_count for item in all_items),
+        total_pinned=sum(item.pinned_count for item in all_items),
+        totals_by_kind=totals_by_kind,
+        personal=personal_item,
+        agents=agent_items,
+        projects=project_items,
+        spaces=space_items,
+    )
 
 
 async def list_memory_items(

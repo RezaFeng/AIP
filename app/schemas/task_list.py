@@ -23,10 +23,28 @@ _INCOMPLETE_RUN_STATES = frozenset(
 )
 
 
+def _clean_str_list(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return list(dict.fromkeys(item.strip() for item in raw if isinstance(item, str) and item.strip()))
+
+
 class TaskListItemOut(BaseModel):
     id: str = Field(..., description="步骤标识", examples=["1"])
     title: str = Field(..., description="步骤标题", examples=["核对本月账单明细"])
     status: TaskItemStatus = Field(..., description="步骤状态", examples=["completed"])
+    parent_id: str | None = Field(default=None, description="父任务步骤标识；顶层任务为空", examples=["1", None])
+    depends_on: list[str] = Field(default_factory=list, description="前置依赖任务步骤标识列表", examples=[["1"], []])
+    assigned_run_ids: list[str] = Field(
+        default_factory=list,
+        description="关联执行该任务项的子运行 ID 列表",
+        examples=[["550e8400-e29b-41d4-a716-446655440001"], []],
+    )
+    deliverable_artifact_ids: list[str] = Field(
+        default_factory=list,
+        description="该任务项关联产出的正式交付物 ID 列表",
+        examples=[["550e8400-e29b-41d4-a716-446655440010"], []],
+    )
 
 
 class TaskListSnapshotOut(BaseModel):
@@ -57,7 +75,7 @@ def prepare_inherited_task_list(
         unfinished.add(TaskItemStatus.SKIPPED.value)
     if not any(item.get("status") in unfinished for item in items):
         return None
-    inherited: list[dict[str, str]] = []
+    inherited: list[dict[str, Any]] = []
     activated = False
     for index, item in enumerate(items, start=1):
         status = str(item.get("status") or TaskItemStatus.PENDING.value)
@@ -69,7 +87,21 @@ def prepare_inherited_task_list(
             activated = True
         else:
             next_status = status
-        inherited.append({"id": item_id, "title": title, "status": next_status})
+        entry: dict[str, Any] = {"id": item_id, "title": title, "status": next_status}
+        raw_parent = item.get("parent_id")
+        parent_id = raw_parent.strip() if isinstance(raw_parent, str) and raw_parent.strip() else None
+        if parent_id is not None:
+            entry["parent_id"] = parent_id
+        depends_on = _clean_str_list(item.get("depends_on"))
+        if depends_on:
+            entry["depends_on"] = depends_on
+        assigned_run_ids = _clean_str_list(item.get("assigned_run_ids"))
+        if assigned_run_ids:
+            entry["assigned_run_ids"] = assigned_run_ids
+        deliverable_artifact_ids = _clean_str_list(item.get("deliverable_artifact_ids"))
+        if deliverable_artifact_ids:
+            entry["deliverable_artifact_ids"] = deliverable_artifact_ids
+        inherited.append(entry)
     return {"version": 1, "revision": 1, "items": inherited}
 
 

@@ -12,9 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentWorkspaceMode
+from app.core.enums.artifact import ArtifactVisibility
 from app.core.enums.common import MessageRole
-from app.core.enums.run import InterruptKind, InterruptState, RunState, SessionModelReason
-from app.core.settings import AppSettings, RunRuntimeSettings
+from app.core.enums.run import InterruptKind, InterruptState, RunExecutionMode, RunState, SessionModelReason
+from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
@@ -33,6 +34,7 @@ from app.services.agents.service import (
     ensure_user_default_agent,
     load_invokable_agent,
 )
+from app.services.artifacts.store import list_ready_deliverables_by_runs
 from app.services.auth.identity import audit
 from app.services.harness.loop import fork_checkpoint_state
 from app.services.projects.service import (
@@ -44,8 +46,8 @@ from app.services.projects.service import (
     touch_project_activity,
 )
 from app.services.providers.availability import check_model_eligibility, list_eligible_text_models
-from app.services.runs.hooks import register_checkpoint_pointer_store
-from app.services.runs.lifecycle import TERMINAL_STATES
+from app.services.runs.hooks import register_checkpoint_pointer_store, register_run_completion_hook
+from app.services.runs.lifecycle import TERMINAL_STATES, list_child_runs
 from app.services.sandbox.sessions import destroy_scope_sandbox
 from app.services.tools.approval import (
     build_revoked_policy,
@@ -598,11 +600,83 @@ async def _on_project_deleted(
     return list(proj_sids)
 
 
+async def _personal_session_run_completion_hook(
+    db: AsyncSession,
+    run: AgentRun,
+    completed_at: datetime,
+    *,
+    artifact_settings: ArtifactStorageSettings | None = None,
+) -> None:
+    """默认工作区个人会话主运行完成时，同事务更新 last_reply_preview 与结构化 topic_digest_json。"""
+    del artifact_settings
+    if run.session_id is None or run.project_id is not None or run.space_id is not None or run.parent_run_id is not None:
+        return
+    msg_rows = (
+        await db.execute(
+            select(AgentRunMessage.role, AgentRunMessage.content).where(
+                AgentRunMessage.run_id == run.id,
+                AgentRunMessage.is_deleted == 0,
+            )
+        )
+    ).all()
+    user_goal = ""
+    assistant_answer = ""
+    for role, content in msg_rows:
+        if role == MessageRole.USER.value and not user_goal:
+            user_goal = str(content or "")
+        elif role == MessageRole.ASSISTANT.value and not assistant_answer:
+            assistant_answer = str(content or "")
+
+    child_runs = await list_child_runs(db, run.id)
+    sync_children = [
+        child
+        for child in child_runs
+        if child.execution_mode == RunExecutionMode.SYNC.value and child.state == RunState.COMPLETED
+    ]
+    ordered_runs = [*sync_children, run]
+    deliverables_map = await list_ready_deliverables_by_runs(db, [item.id for item in ordered_runs])
+    key_artifacts: list[str] = []
+    seen_names: set[str] = set()
+    for src_run in ordered_runs:
+        for item in deliverables_map.get(src_run.id, ()):
+            if item.get("visibility") != ArtifactVisibility.DELIVERABLE.value:
+                continue
+            fname = str(item.get("filename") or "").strip()
+            if fname and fname not in seen_names:
+                seen_names.add(fname)
+                key_artifacts.append(fname)
+
+    if not assistant_answer.strip() and not key_artifacts:
+        return
+
+    session_title = await db.scalar(
+        select(AgentSession.title).where(AgentSession.id == run.session_id, AgentSession.is_deleted == 0)
+    )
+    goal_text = " ".join((user_goal or run.display_name or str(session_title or "")).strip().split())[:160]
+    conclusion_text = " ".join(assistant_answer.strip().split())[:200]
+    topic_digest = {
+        "goal": goal_text,
+        "latest_conclusion": conclusion_text,
+        "key_artifacts": key_artifacts[:10],
+        "updated_at": completed_at.isoformat(),
+    }
+    reply_preview = conclusion_text or None
+    await update_session_reply_digest(
+        db,
+        run.session_id,
+        reply_seq=None,
+        reply_preview=reply_preview,
+        topic_digest=topic_digest,
+    )
+    await db.flush()
+
+
 def register_session_plugins() -> None:
     register_checkpoint_pointer_store(SESSION_PLUGIN_NAME, _SessionCheckpointPointerStore())
     register_approval_policy_store(SESSION_PLUGIN_NAME, _SessionApprovalPolicyStore())
     register_project_counts_provider(SESSION_PLUGIN_NAME, _count_project_sessions)
     register_project_delete_listener(SESSION_PLUGIN_NAME, _on_project_deleted)
+    register_run_completion_hook(SESSION_PLUGIN_NAME, _personal_session_run_completion_hook)
 
 
 def session_model_conflict(reason: SessionModelReason, detail: str, *, version: int | None = None) -> CustomException:
@@ -791,10 +865,21 @@ async def serialize_session_out(
     run_settings: RunRuntimeSettings | None = None,
 ) -> SessionOut:
     data = {
-        name: getattr(session, "create_time" if name == "created_at" else "update_time" if name == "updated_at" else name)
+        name: getattr(
+            session,
+            "create_time"
+            if name == "created_at"
+            else "update_time"
+            if name == "updated_at"
+            else "topic_digest_json"
+            if name == "topic_digest"
+            else name,
+        )
         for name in SessionOut.model_fields
         if name not in ("approval_policy", "agent_name", "project_name")
     }
+    raw_digest = data.get("topic_digest")
+    data["topic_digest"] = dict(raw_digest) if isinstance(raw_digest, dict) else None
     data["approval_policy"] = session_policy_output(session, run_settings=run_settings)
     resolved_agent = agent
     if session.agent_id is not None:

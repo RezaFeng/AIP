@@ -13,6 +13,7 @@ from app.schemas.memory import (
     MemoryForgetIn,
     MemoryItemOut,
     MemoryItemPageOut,
+    MemoryOverviewOut,
     MemoryReviewIn,
     MemoryReviseIn,
     MemoryScopeTargetIn,
@@ -25,6 +26,7 @@ from app.services.memory.service import (
     create_memory_item,
     forget_memory_item,
     get_memory_item,
+    get_memory_overview,
     get_memory_runtime,
     get_memory_settings,
     list_memory_items,
@@ -60,6 +62,14 @@ async def list_memories_route(
     db: AsyncSession = Depends(get_db_session),
 ) -> MemoryItemPageOut:
     return await list_memory_items(db, _actor(actor), target, state=state, page=page, page_size=page_size)
+
+
+@router.get("/overview", response_model=MemoryOverviewOut, summary="获取当前用户跨四维授权可见记忆范围的分类总览")
+async def get_memory_overview_route(
+    actor: RequestActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db_session),
+) -> MemoryOverviewOut:
+    return await get_memory_overview(db, _actor(actor))
 
 
 @router.get("/search", response_model=MemorySearchOut, summary="在指定范围内预览记忆召回结果")

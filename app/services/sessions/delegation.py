@@ -289,6 +289,135 @@ def _defer_delegation(
     return CallDeferred(metadata={"interrupt_kind": InterruptKind.DELEGATION.value, "payload": payload}, kind="external")
 
 
+def _clean_task_str_list(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return list(dict.fromkeys(str(item).strip() for item in raw if isinstance(item, str) and str(item).strip()))
+
+
+def _match_parent_task_item_index(items: Sequence[dict[str, Any]], *, title_hint: str | None = None) -> int | None:
+    """按标题匹配或唯一 in_progress 规则定位父运行 task_list 中的目标任务项索引。"""
+    hint = " ".join((title_hint or "").strip().lower().split())
+    finished_states = {"completed", "skipped"}
+    if hint:
+        for idx, item in enumerate(items):
+            title = " ".join(str(item.get("title") or "").strip().lower().split())
+            if title and str(item.get("status") or "") not in finished_states and title == hint:
+                return idx
+        if len(hint) >= 2:
+            for idx, item in enumerate(items):
+                title = " ".join(str(item.get("title") or "").strip().lower().split())
+                if len(title) >= 2 and str(item.get("status") or "") not in finished_states and (hint in title or title in hint):
+                    return idx
+        for idx, item in enumerate(items):
+            title = " ".join(str(item.get("title") or "").strip().lower().split())
+            if title and title == hint:
+                return idx
+    in_progress_indices = [idx for idx, item in enumerate(items) if str(item.get("status") or "") == "in_progress"]
+    if len(in_progress_indices) == 1:
+        return in_progress_indices[0]
+    return None
+
+
+async def _link_subagent_runs_to_parent_task_list(
+    db: AsyncSession,
+    parent: AgentRun,
+    bindings: Sequence[tuple[str, str]],
+) -> None:
+    """将新派生的子运行 ID 绑定回父运行 task_list 对应任务项的 assigned_run_ids。"""
+    snapshot = parent.task_list
+    if not bindings or not isinstance(snapshot, dict) or not isinstance(snapshot.get("items"), list):
+        return
+    raw_items = [dict(item) for item in snapshot["items"] if isinstance(item, dict)]
+    if not raw_items:
+        return
+    changed = False
+    for child_run_id, title_hint in bindings:
+        cleaned_rid = (child_run_id or "").strip()
+        if not cleaned_rid:
+            continue
+        idx = _match_parent_task_item_index(raw_items, title_hint=title_hint)
+        if idx is None:
+            continue
+        existing = _clean_task_str_list(raw_items[idx].get("assigned_run_ids"))
+        if cleaned_rid not in existing:
+            raw_items[idx]["assigned_run_ids"] = [*existing, cleaned_rid]
+            changed = True
+    if not changed:
+        return
+    updated = {
+        **snapshot,
+        "version": int(snapshot.get("version") or 1),
+        "revision": int(snapshot.get("revision") or 0) + 1,
+        "items": raw_items,
+    }
+    await db.execute(
+        update(AgentRun)
+        .where(AgentRun.id == parent.id, AgentRun.is_deleted == 0)
+        .values(task_list=updated)
+        .execution_options(synchronize_session=False)
+    )
+    parent.task_list = updated
+    queue_run_notification(db, parent.id)
+
+
+async def _link_subagent_deliverables_to_parent_task_list(db: AsyncSession, child: AgentRun) -> None:
+    """子运行完成且产出交付物时，将 artifact_id 回流写入父运行 task_list 对应项的 deliverable_artifact_ids。"""
+    if child.parent_run_id is None or child.state != RunState.COMPLETED:
+        return
+    parent = await db.get(AgentRun, child.parent_run_id)
+    if parent is None or not isinstance(parent.task_list, dict) or not isinstance(parent.task_list.get("items"), list):
+        return
+    raw_items = [dict(item) for item in parent.task_list["items"] if isinstance(item, dict)]
+    if not raw_items:
+        return
+    deliverables = (await list_ready_deliverables_by_runs(db, [child.id])).get(child.id, [])
+    artifact_ids = list(
+        dict.fromkeys(
+            str(d.get("artifact_id") or "").strip()
+            for d in deliverables
+            if isinstance(d, Mapping) and str(d.get("artifact_id") or "").strip()
+        )
+    )
+    if not artifact_ids:
+        return
+    target_indices = [
+        idx
+        for idx, item in enumerate(raw_items)
+        if child.id in _clean_task_str_list(item.get("assigned_run_ids"))
+    ]
+    if not target_indices:
+        matched = _match_parent_task_item_index(raw_items, title_hint=child.display_name)
+        if matched is not None:
+            target_indices = [matched]
+    if not target_indices:
+        return
+    changed = False
+    for idx in target_indices:
+        existing_arts = _clean_task_str_list(raw_items[idx].get("deliverable_artifact_ids"))
+        merged = list(dict.fromkeys([*existing_arts, *artifact_ids]))
+        if merged != existing_arts:
+            raw_items[idx]["deliverable_artifact_ids"] = merged
+            changed = True
+    if not changed:
+        return
+    updated = {
+        **parent.task_list,
+        "version": int(parent.task_list.get("version") or 1),
+        "revision": int(parent.task_list.get("revision") or 0) + 1,
+        "items": raw_items,
+    }
+    await db.execute(
+        update(AgentRun)
+        .where(AgentRun.id == parent.id, AgentRun.is_deleted == 0)
+        .values(task_list=updated)
+        .execution_options(synchronize_session=False)
+    )
+    parent.task_list = updated
+    if parent.state not in TERMINAL_STATES:
+        queue_run_notification(db, parent.id)
+
+
 def _agent_label(run: AgentRun, agent_names: Mapping[int, str], default: str = "子代理") -> str:
     return (agent_names.get(run.agent_id) if run.agent_id is not None else (run.display_name or "临时子代理")) or default
 
@@ -1285,6 +1414,11 @@ def make_delegation_tool(context: ToolContext, *, allowed_agent_ids: frozenset[i
                         raise ModelRetry(f"创建子代理任务失败：{exc.detail if isinstance(exc, CustomException) else exc}") from None
                     queue_run_notification(db, child.id)
                     dispatched.append(child)
+                await _link_subagent_runs_to_parent_task_list(
+                    db,
+                    parent,
+                    [(child.id, item.task or child.display_name or "") for child, item in zip(dispatched, tasks, strict=False)],
+                )
                 queue_worker_wakeup(db, "subagent_queued")
                 created_new = True
             signals = pop_post_commit_signals(db)
@@ -1703,6 +1837,11 @@ def make_map_subagents_tool(context: ToolContext, *, allowed_agent_ids: frozense
                         raise ModelRetry(f"批处理派生第 {idx + 1} 项子代理失败：{exc.detail if isinstance(exc, CustomException) else exc}") from None
                     queue_run_notification(db, child.id)
                     dispatched.append(child)
+                await _link_subagent_runs_to_parent_task_list(
+                    db,
+                    parent,
+                    [(child.id, child.display_name or role) for child in dispatched],
+                )
                 queue_worker_wakeup(db, "subagent_map_queued")
                 created_new = True
             signals = pop_post_commit_signals(db)
@@ -2142,6 +2281,7 @@ async def on_delegation_run_state_changed(db: AsyncSession, run: AgentRun, state
                     except (RunNotFoundError, RunConflictError):
                         continue
             return
+        await _link_subagent_deliverables_to_parent_task_list(db, run)
         await _notify_waiting_session_parents(db, run, now)
         await _enqueue_background_subagent_inbox(db, run, source_kind=INBOX_SOURCE_SUBAGENT_TERMINAL, now=now)
         return

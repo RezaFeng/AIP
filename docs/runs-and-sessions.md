@@ -13,14 +13,16 @@
 | 重连 | `GET /runs/{run_id}/stream` | 使用 Bearer 鉴权，传 `after` 或 `Last-Event-ID: {run_id}:{sequence}`。需要合并子代理事件时传 `include_children=true`。 |
 | 查历史 | `GET /sessions/{session_id}/messages` | 游标分页。用户附件在 `attachments`，助手交付物在 `artifacts`。 |
 | 查文件 | `GET /sessions/{session_id}/files` | 汇总上传附件与各轮最新正式交付物。 |
+| 查黑板 | `GET /sessions/{session_id}/blackboard` | 返回结构化协作黑板快照（`BlackboardSnapshotOut`），含进展摘要、活跃/待同步任务、收件箱信号、项目兄弟话题与带 `change_summary` 的共享文件。 |
 
 ### SSE 事件与鉴权
 
-[AG-UI 适配器](../app/services/runs/streaming/ag_ui.py) 输出 `@ag-ui/core` 1.0 事件。平台扩展事件分为三类。
+[AG-UI 适配器](../app/services/runs/streaming/ag_ui.py) 输出 `@ag-ui/core` 1.0 事件。平台扩展事件分为四类（均不占用 AG-UI 帧序号 `sequence`）。
 
-- `y-point.run-state` 与 `y-point.subagent-state` 通知主、子运行状态、细粒度 `execution_phase` 和 `active_interrupt_kind` 变化。
+- `y-point.run-state` 与 `y-point.subagent-state` 通知主、子运行状态、细粒度 `execution_phase`、`active_interrupt_kind`、DAG `task_list`（含 `parent_id`/`depends_on`/`assigned_run_ids`/`deliverable_artifact_ids`）与分项 Token（`reported_input_tokens`/`reported_cached_input_tokens`/`reported_output_tokens`/`reported_reasoning_tokens`）变化。
 - `y-point.subagent-frame` 封装子运行的 AG-UI 帧。
 - `y-point.resource` 与 `y-point.subagent-resource` 通知正式交付物发布。
+- `y-point.blackboard` 在主运行流初始同步及状态刷新时由 `RunBlackboardProvider` 生成并按 `fingerprint` 去重推送结构化协作黑板更新。
 
 [事件总线](../app/services/runs/streaming/bus.py) 在单机模式使用进程内通知与环形缓冲；启用 Redis 后通过共享 Pub/Sub 与 Redis Stream 承载高频增量帧（`TEXT_MESSAGE_CONTENT`、`REASONING_MESSAGE_CONTENT`、`TOOL_CALL_ARGS`），仅在结构边界将完整折叠块连同切片元数据（`ag_ui_seq`/`ag_ui_chunks`）一次性落盘。[运行事件](../app/services/runs/events.py) 与 [SSE 订阅](../app/services/runs/streaming/sse.py) 在重连时按 `after+1` 严格连续展开帧号，无损兼容历史逐行事件。
 
@@ -44,7 +46,7 @@ Worker 通过数据库租约认领和续租，队列按 `handoff > P0 > P1 > P2`
 
 | 目标 | 入口 | 执行方式 |
 | --- | --- | --- |
-| 主控汇总与批处理 | [DelegationToolSource](../app/services/sessions/delegation.py) | `delegate_to_agent` 无固定 8 条派单硬上限，支持 `wait="all"|"any"`、`input_artifact_ids` 跨子代理直通、`model_tier` 分档与 `waiting_human` 冒泡唤醒；`map_subagents` 确定性扇出批处理并按 Schema 汇总 JSONL 交付物；`write_plan` 支持多步并发 DAG 依赖。 |
+| 主控汇总与批处理 | [DelegationToolSource](../app/services/sessions/delegation.py) | `delegate_to_agent` 无固定 8 条派单硬上限，支持 `wait="all"|"any"`、`input_artifact_ids` 跨子代理直通、`model_tier` 分档与 `waiting_human` 冒泡唤醒；`map_subagents` 确定性扇出批处理并按 Schema 汇总 JSONL 交付物；`write_plan` 支持多步并发 DAG 依赖，派生子运行与交付物回流自动绑定父清单的 `assigned_run_ids` 与 `deliverable_artifact_ids`。默认工作区个人会话主运行完成时同步更新 `last_reply_preview` 与 `topic_digest_json` 并在 `SessionOut` 暴露。 |
 | 在项目或空间看板跟进话题 | [WorkspaceTaskToolSource](../app/services/sessions/workspace_tasks.py) | `list_workspace_tasks`、`dispatch_workspace_task`、`update_queued_workspace_task`、`cancel_workspace_task` 按作用域校验权限。 |
 | 专职直接回答或转交 | `handoff_to_agent` | 个人通用会话点名单个专职时由其直接回答，点名多个时主控汇总。直达专职最多转交一次，记录 `handoff_from_run_id` 和 `handoff_reason`，目标使用自己的权限与凭据。 |
 

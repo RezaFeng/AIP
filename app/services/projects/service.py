@@ -110,6 +110,24 @@ async def get_project_names_map(
     return {str(pid): str(name) for pid, name in rows}
 
 
+async def list_owned_project_summaries(
+    db: AsyncSession,
+    owner_id: int,
+) -> list[tuple[str, str, bool]]:
+    """窄查询辅助：列出当前用户未删除项目工作区的 (id, name, archived) 元组列表。"""
+    rows = (
+        await db.execute(
+            select(Project.id, Project.name, Project.archived)
+            .where(
+                Project.owner_id == owner_id,
+                Project.is_deleted == 0,
+            )
+            .order_by(Project.pinned.desc(), Project.last_activity_at.desc(), Project.id.desc())
+        )
+    ).all()
+    return [(str(pid), str(name), bool(archived)) for pid, name, archived in rows]
+
+
 async def touch_project_activity(
     db: AsyncSession,
     project_id: str | None,

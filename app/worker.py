@@ -95,6 +95,7 @@ from app.services.sessions.inbox import (
     claim_due_session_inbox_batch,
     execute_session_inbox_wakeup,
 )
+from app.services.sessions.protocol import register_session_blackboard_plugin
 from app.services.sessions.service import register_session_plugins, update_session_reply_digest
 from app.services.sessions.workspace_tasks import register_workspace_task_plugins
 from app.services.skills.tool_source import register_skill_tool_sources
@@ -147,6 +148,7 @@ def _register_worker_plugins(app_settings: AppSettings | None = None) -> MemoryD
     register_artifact_plugins()
     register_sandbox_plugins()
     register_session_plugins()
+    register_session_blackboard_plugin()
     register_delegation_plugins()
     register_workspace_task_plugins()
     register_skill_tool_sources()

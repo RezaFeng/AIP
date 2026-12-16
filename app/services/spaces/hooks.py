@@ -63,6 +63,7 @@ from app.services.runs.hooks import (
     register_interrupt_resolved_listener,
     register_queued_run_updated_listener,
     register_run_access_policy,
+    register_run_blackboard_provider,
     register_run_claim_guard,
     register_run_completion_hook,
     register_run_context_provider,
@@ -93,7 +94,11 @@ from app.services.spaces.files import (
     list_run_scoped_space_artifact_ids,
     list_run_visible_space_files,
 )
-from app.services.spaces.router import build_peer_in_flight_blackboard_lines, decide_space_target_session
+from app.services.spaces.router import (
+    build_peer_in_flight_blackboard_lines,
+    build_space_blackboard_out,
+    decide_space_target_session,
+)
 from app.services.spaces.service import (
     SPACE_ASSISTANT_DESCRIPTION,
     SPACE_ASSISTANT_NAME,
@@ -705,6 +710,13 @@ async def _space_run_completion_hook(
         if archived_payloads:
             await db.flush()
             db.info.setdefault("_space_late_child_file_events", {}).setdefault(run.id, []).extend(archived_payloads)
+            queue_space_event(
+                db,
+                run.space_id,
+                "blackboard.updated",
+                payload={"run_id": run.id, "session_id": run.session_id, "reason": "file_archived"},
+                redis_enabled=_space_redis_enabled,
+            )
         return
     existing = await db.scalar(
         select(CollabMessage.id).where(
@@ -822,6 +834,14 @@ async def _space_run_completion_hook(
             reply_seq=seq,
             reply_preview=reply_preview,
             topic_digest=topic_digest,
+        )
+    if archive_items or (run.session_id and _SESSION_DIGEST_UPDATER is not None):
+        queue_space_event(
+            db,
+            run.space_id,
+            "blackboard.updated",
+            payload={"run_id": run.id, "session_id": run.session_id, "seq": seq, "reason": "run_completed"},
+            redis_enabled=_space_redis_enabled,
         )
     await db.flush()
 
@@ -1576,6 +1596,20 @@ async def _on_space_grant_revoked(
         )
 
 
+async def _space_run_blackboard_provider(
+    db: AsyncSession,
+    run: AgentRun,
+    actor_id: int,
+) -> dict[str, Any] | None:
+    if run.space_id is None or run.parent_run_id is not None:
+        return None
+    try:
+        snapshot = await build_space_blackboard_out(db, run.space_id, actor_id)
+    except CustomException:
+        return None
+    return snapshot.model_dump(mode="json")
+
+
 def register_space_plugins(*, redis_enabled: bool = False) -> None:
     """幂等注册协作空间域全部解耦扩展钩子（API 与 Worker 对称调用）。"""
     global _space_redis_enabled
@@ -1584,6 +1618,7 @@ def register_space_plugins(*, redis_enabled: bool = False) -> None:
     register_grantee_validator(GranteeType.COLLAB_SPACE.value, _validate_collab_space_grantee)
     register_grant_revoked_listener(SPACE_PLUGIN_NAME, _on_space_grant_revoked)
     register_run_access_policy(SPACE_PLUGIN_NAME, _space_run_access_policy)
+    register_run_blackboard_provider(SPACE_PLUGIN_NAME, _space_run_blackboard_provider)
     register_run_execution_policy(SPACE_PLUGIN_NAME, _space_run_execution_policy)
     register_run_claim_guard(SPACE_PLUGIN_NAME, _space_run_claim_guard)
     register_run_context_provider(SPACE_PLUGIN_NAME, _space_run_context_provider)

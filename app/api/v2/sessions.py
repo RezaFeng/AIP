@@ -23,8 +23,10 @@ from app.schemas.agent_session import (
     SubagentThreadDetailOut,
     SubagentThreadSummaryOut,
 )
+from app.schemas.blackboard import BlackboardSnapshotOut
 from app.schemas.run import RunOut
 from app.services.sessions.protocol import (
+    build_session_blackboard_out,
     list_session_files,
     list_session_subagent_threads,
     load_session_messages_page,
@@ -201,6 +203,16 @@ async def list_session_files_route(
 ) -> list[SessionFileOut]:
     session = await get_visible_session(db, session_id, actor.id)
     return await list_session_files(db, session, actor.id)
+
+
+@router.get("/{session_id}/blackboard", response_model=BlackboardSnapshotOut, summary="查看会话或所属项目工作区的结构化协作黑板快照")
+async def get_session_blackboard_route(
+    session_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> BlackboardSnapshotOut:
+    session = await get_visible_session(db, session_id, actor.id)
+    return await build_session_blackboard_out(db, session, actor.id)
 
 
 @router.get("/{session_id}/subagents", response_model=list[SubagentThreadSummaryOut], summary="查看会话内按线程聚合的子代理列表")

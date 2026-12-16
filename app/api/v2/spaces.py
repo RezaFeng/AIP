@@ -23,6 +23,7 @@ from app.schemas.automation import (
     StandingGrantRevokeIn,
     WebhookSecretRotateOut,
 )
+from app.schemas.blackboard import BlackboardSnapshotOut
 from app.schemas.space import (
     SpaceAgentAttachIn,
     SpaceAgentOut,
@@ -67,6 +68,7 @@ from app.services.spaces.files import (
     list_space_files,
     upload_space_files,
 )
+from app.services.spaces.router import build_space_blackboard_out
 from app.services.spaces.service import (
     add_space_agent,
     add_space_members,
@@ -131,6 +133,15 @@ async def get_space_route(
     out = await get_space(db, space_id, actor.id)
     set_etag(response, out.version)
     return out
+
+
+@router.get("/{space_id}/blackboard", response_model=BlackboardSnapshotOut, summary="查看协作空间实时共享结构化黑板快照")
+async def get_space_blackboard_route(
+    space_id: str,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> BlackboardSnapshotOut:
+    return await build_space_blackboard_out(db, space_id, actor.id)
 
 
 @router.post("/{space_id}/update", response_model=SpaceOut, summary="更新协作空间配置")

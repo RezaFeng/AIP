@@ -77,6 +77,25 @@ class SessionOut(BaseModel):
     title: str = Field(description="会话标题", examples=["产品需求讨论"])
     archived: bool = Field(description="是否已归档", examples=[False])
     version: int = Field(description="会话并发乐观锁版本号", examples=[1])
+    last_reply_preview: str | None = Field(
+        default=None,
+        description="会话最近一次助手回复摘要预览",
+        examples=["已完成本月账单核对并汇总关键差异。", None],
+    )
+    topic_digest: dict[str, Any] | None = Field(
+        default=None,
+        validation_alias="topic_digest_json",
+        description="会话结构化进展摘要投影（含目标、最新结论、关键产物与更新时间）",
+        examples=[
+            {
+                "goal": "核对本月账单明细",
+                "latest_conclusion": "已完成核对并输出汇总报告。",
+                "key_artifacts": ["bill-summary.md"],
+                "updated_at": "2026-12-16T08:00:00",
+            },
+            None,
+        ],
+    )
     approval_policy: SessionApprovalPolicyOut = Field(default_factory=SessionApprovalPolicyOut, description="当前会话 MCP 放行策略", examples=[{}])
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-10-26T14:00:00Z"])
     updated_at: UtcDatetime = Field(validation_alias="update_time", description="更新时间（UTC）", examples=["2026-10-26T14:00:00Z"])

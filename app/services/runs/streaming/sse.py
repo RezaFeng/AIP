@@ -22,7 +22,7 @@ from app.services.runs.events import (
     replay_ag_ui_frames,
     replay_published_artifact_events,
 )
-from app.services.runs.hooks import evaluate_run_access
+from app.services.runs.hooks import evaluate_run_access, iter_run_blackboard_providers
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     RunNotFoundError,
@@ -105,6 +105,7 @@ class RunStreamTracker:
     last_active_interrupt_kind: str | None = None
     last_interrupt_kind: str | None = None
     last_task_rev: int | None = None
+    last_blackboard_fingerprint: str | None = None
     seen_resource_seq: int = 0
     terminal_drained: bool = False
 
@@ -495,6 +496,18 @@ async def build_run_stream(
                                 child_live_frames.pop(cid, None)
                                 subscription.remove_stream(run_stream_key(cid))
                                 completed_child_ids.add(cid)
+
+                        if current_run.parent_run_id is None:
+                            for bb_provider in iter_run_blackboard_providers():
+                                bb_snap = await bb_provider(db, current_run, owner_id)
+                                if not isinstance(bb_snap, dict):
+                                    continue
+                                bb_fp = str(bb_snap.get("fingerprint") or "")
+                                if bb_fp != tracker.last_blackboard_fingerprint:
+                                    outgoing.append(("y-point.blackboard", bb_snap))
+                                    tracker.last_blackboard_fingerprint = bb_fp
+                                    had_activity = True
+                                break
 
                         need_pg_sync = False
                         last_pg_poll_at = time.monotonic()

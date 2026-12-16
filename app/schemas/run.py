@@ -64,6 +64,10 @@ class RunOut(BaseModel):
     queue_expires_at: UtcDatetime | None = Field(description="排队等待截止时间（UTC）", examples=["2026-10-22T14:05:00Z"])
     model_call_count: int = Field(description="本次运行已开始的模型调用次数", examples=[1])
     reported_total_tokens: int = Field(description="本次运行上游已报告的总 Token 数", examples=[1250])
+    reported_input_tokens: int = Field(default=0, ge=0, description="本次运行上游已报告的输入 Token 数", examples=[900])
+    reported_cached_input_tokens: int = Field(default=0, ge=0, description="本次运行上游已报告的缓存命中输入 Token 数", examples=[300])
+    reported_output_tokens: int = Field(default=0, ge=0, description="本次运行上游已报告的输出 Token 数", examples=[350])
+    reported_reasoning_tokens: int = Field(default=0, ge=0, description="本次运行上游已报告的推理思考 Token 数", examples=[120])
     require_mcp_approval: bool = Field(default=False, description="本轮使用者是否要求全部 MCP 调用审批", examples=[False])
     tool_call_count: int = Field(description="本次运行已开始的工具调用次数", examples=[2])
     thread_id: str = Field(description="检查点线程 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
@@ -103,8 +107,19 @@ class RunOut(BaseModel):
             "handoff_from_agent_name",
             "created_at",
             "updated_at",
+            "reported_input_tokens",
+            "reported_cached_input_tokens",
+            "reported_output_tokens",
+            "reported_reasoning_tokens",
         }
         payload = {field: getattr(run, field) for field in cls.model_fields if field not in derived}
+        for token_field in (
+            "reported_input_tokens",
+            "reported_cached_input_tokens",
+            "reported_output_tokens",
+            "reported_reasoning_tokens",
+        ):
+            payload[token_field] = max(0, int(getattr(run, token_field, 0) or 0))
         if not payload.get("execution_phase"):
             payload["execution_phase"] = RunExecutionPhase.QUEUED.value
         payload["event_seq"] = event_seq

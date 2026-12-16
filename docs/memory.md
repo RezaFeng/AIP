@@ -12,7 +12,7 @@
 - [app/services/memory/service.py](../app/services/memory/service.py)：五维权限矩阵、回表二次核验（租户、范围、`active`、修订号、有效期、未抑制有效证据）、唯一写入入口（幂等键与摘要校验、策略门禁、冲突转待审修订行）、群审批成员行锁（`for_update=True`）+ 原子 CAS 乐观锁（412 / 409）、遗忘抑制墓碑与后台作业（`claim_memory_extract_job`/`execute_memory_extract_job`、`claim_memory_index_job`/`execute_memory_index_job`）。
 - [app/services/memory/extractor.py](../app/services/memory/extractor.py)：基于平台模型目录默认槽位（`EMBEDDING`、`SUMMARY` 回退 `CHAT`、可选 `RERANK`）的生产模型解析器；后台提炼与向量化统一走 `QoSLane.P2_BACKGROUND`。
 - [app/services/memory/tool_source.py](../app/services/memory/tool_source.py) 与 [app/services/memory/hooks.py](../app/services/memory/hooks.py)：装配 `search_memory`（只读）与 `save_memory`（受策略门禁约束）工具、`MemoryWireRequestEnricher`（仅向压缩后的出站请求副本注入记忆参考，绝不污染快照与历史）、`RunSourceExtractionListener`、来源解析器（`space_message`、`session_message`）以及消息撤回、项目/空间归档删除级联失效监听器。
-- [app/api/v2/memories.py](../app/api/v2/memories.py) 与 [app/schemas/memory.py](../app/schemas/memory.py)：纯 `GET`/`POST` 薄路由与全中文 Schema 契约。
+- [app/api/v2/memories.py](../app/api/v2/memories.py) 与 [app/schemas/memory.py](../app/schemas/memory.py)：纯 `GET`/`POST` 薄路由与全中文 Schema 契约。`GET /api/v2/memories/overview` 以单批 SQL 零 N+1 聚合当前用户在当前租户下跨四维（个人、专职 Agent、未归档自有项目含项目内 Agent、未归档已加入协作空间）授权可见记忆范围的生效数、待审数、置顶数与四类分布（非零项排前；非管理员空间成员不暴露 `pending_review_count`）。
 
 ## 2. 五维权限与子代理只读继承
 
