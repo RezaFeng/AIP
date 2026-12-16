@@ -50,5 +50,5 @@ stateDiagram-v2
 
 平台内置能力目录可通过 `GET /api/v2/builtin-capabilities`（[app/api/v2/platform.py](../app/api/v2/platform.py)）查询；外部工具扩展统一走远端 Streamable HTTP MCP 协议（[app/services/mcp/](../app/services/mcp/)）：
 
-- **原生 `MCPToolset` 适配**：[app/services/mcp/client.py](../app/services/mcp/client.py) 委托原生 `pydantic_ai.mcp.MCPToolset` 连接远端服务并管理连接池与凭据加密头，[app/services/mcp/connections.py](../app/services/mcp/connections.py) 与 [app/services/mcp/policy.py](../app/services/mcp/policy.py) 负责连接 CRUD、共享授权、目录同步与审批策略。
+- **原生 `MCPToolset` 适配**：[app/services/mcp/client.py](../app/services/mcp/client.py) 委托原生 `pydantic_ai.mcp.MCPToolset` 连接远端服务并管理连接池与凭据加密头，[app/services/mcp/connections.py](../app/services/mcp/connections.py) 与 [app/services/mcp/policy.py](../app/services/mcp/policy.py) 负责连接 CRUD、共享授权、目录同步与审批策略。共享 MCP 服务的通道鉴权、`v2` 调用者身份签名与个人绑定（`/bindings/*`）协议详见 [共享 MCP 鉴权与身份协议](mcp-authentication.md)。
 - **并发、超时与写操作安全**：[app/services/tools/execution.py](../app/services/tools/execution.py) 经 [app/core/concurrency.py](../app/core/concurrency.py) `DistributedConcurrencyLimiter` 强制全局/用户/Run 三级并发限流；[app/services/tools/call_runner.py](../app/services/tools/call_runner.py) 透传可恢复的 `ModelRetry`，当写操作工具发生超时或传输中断导致执行结果不确定时，自动撤销该工具的会话免审批授权并上抛 `delivery_uncertain=True` 错误阻止盲目重试；所有人工审批统一经 [app/services/tools/approval.py](../app/services/tools/approval.py) 落库 `RunInterrupt` 校验 `call_id` 决议。
