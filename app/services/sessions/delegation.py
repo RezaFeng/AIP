@@ -115,6 +115,7 @@ from app.services.sessions.subagent_tools import (
     format_delegation_resume_result,
 )
 from app.services.skills.bindings import copy_run_skills, list_authorized_agent_skill_summaries, snapshot_run_skills
+from app.services.tools.assembly import link_run_task_metadata
 from app.services.tools.registry import (
     ToolContext,
     register_deferred_resume_formatter,
@@ -261,7 +262,7 @@ async def _link_parent_task_metadata(
     deliverable_artifact_ids: Sequence[str] = (),
     parent_instance: AgentRun | None = None,
 ) -> bool:
-    """在 SELECT ... FOR UPDATE 行锁下原子合并父运行 task_list 元数据，防止并发覆盖丢失。"""
+    """复用 link_run_task_metadata 在行锁下原子合并父运行 task_list 元数据并同步刷新本进程活跃 RunPlanStore。"""
     if not assigned_run_bindings and not deliverable_artifact_ids:
         return False
     bind = db.get_bind()
@@ -272,10 +273,12 @@ async def _link_parent_task_metadata(
     parent = await db.scalar(stmt.execution_options(populate_existing=True))
     if parent is None or not isinstance(parent.task_list, dict) or not isinstance(parent.task_list.get("items"), list):
         return False
-    snapshot = parent.task_list
-    raw_items = [dict(item) for item in snapshot["items"] if isinstance(item, dict)]
+    raw_items = [dict(item) for item in parent.task_list["items"] if isinstance(item, dict)]
     if not raw_items:
         return False
+
+    def _item_id_at(idx: int) -> str:
+        return str(raw_items[idx].get("id") or (idx + 1)).strip() or str(idx + 1)
 
     changed = False
     for child_run_id, title_hint in assigned_run_bindings:
@@ -285,10 +288,17 @@ async def _link_parent_task_metadata(
         idx = _match_parent_task_item_index(raw_items, title_hint=title_hint)
         if idx is None:
             continue
-        existing = _clean_task_str_list(raw_items[idx].get("assigned_run_ids"))
-        if cleaned_rid not in existing:
-            raw_items[idx]["assigned_run_ids"] = [*existing, cleaned_rid]
+        linked = await link_run_task_metadata(
+            db,
+            run_id=parent.id,
+            item_id=_item_id_at(idx),
+            assigned_run_id=cleaned_rid,
+        )
+        if linked:
             changed = True
+            existing = _clean_task_str_list(raw_items[idx].get("assigned_run_ids"))
+            if cleaned_rid not in existing:
+                raw_items[idx]["assigned_run_ids"] = [*existing, cleaned_rid]
 
     cleaned_arts = list(dict.fromkeys(str(aid).strip() for aid in deliverable_artifact_ids if str(aid).strip()))
     if cleaned_arts:
@@ -306,30 +316,20 @@ async def _link_parent_task_metadata(
             if matched is not None:
                 target_indices = [matched]
         for idx in target_indices:
-            existing_arts = _clean_task_str_list(raw_items[idx].get("deliverable_artifact_ids"))
-            merged = list(dict.fromkeys([*existing_arts, *cleaned_arts]))
-            if merged != existing_arts:
-                raw_items[idx]["deliverable_artifact_ids"] = merged
+            linked = await link_run_task_metadata(
+                db,
+                run_id=parent.id,
+                item_id=_item_id_at(idx),
+                deliverable_artifact_ids=cleaned_arts,
+            )
+            if linked:
                 changed = True
 
     if not changed:
         return False
 
-    updated = {
-        **snapshot,
-        "version": int(snapshot.get("version") or 1),
-        "revision": int(snapshot.get("revision") or 0) + 1,
-        "items": raw_items,
-    }
-    await db.execute(
-        update(AgentRun)
-        .where(AgentRun.id == parent.id, AgentRun.is_deleted == 0)
-        .values(task_list=updated)
-        .execution_options(synchronize_session=False)
-    )
-    parent.task_list = updated
     if parent_instance is not None and parent_instance is not parent:
-        parent_instance.task_list = updated
+        parent_instance.task_list = parent.task_list
     if parent.state not in TERMINAL_STATES:
         queue_run_notification(db, parent.id)
     return True

@@ -7,7 +7,6 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 import hashlib
-import json
 from typing import Any, Literal
 
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
@@ -54,6 +53,7 @@ from app.services.memory.service import (
 from app.services.memory.tool_source import MemoryToolSource
 from app.services.projects.service import register_project_archive_listener, register_project_delete_listener
 from app.services.runs.hooks import (
+    RunSourceRecord,
     register_run_source_extraction_listener,
     register_run_state_listener,
     register_wire_request_enricher,
@@ -62,6 +62,7 @@ from app.services.runs.hooks import (
     unregister_run_state_listener,
     unregister_wire_request_enricher,
 )
+from app.services.runs.interrupts import format_ask_user_resolution_text
 from app.services.runs.lifecycle import TERMINAL_STATES, queue_worker_wakeup
 from app.services.spaces.timeline import (
     load_space_messages_by_ids,
@@ -130,37 +131,6 @@ def build_memory_deps(
         backend = build_same_database_memory_index(MemoryIndexDeps(sessions=sessions), dialect_name=dialect_name)
     register_memory_index_backend(backend.name, backend)
     return MemoryDeps(sessions=sessions, index=backend, model_resolver=model_resolver, settings=settings)
-
-
-def _extract_interrupt_answer_text(resolution: Any) -> str:
-    """从 AskUser 中断的人类回答载荷提取纯文本片段。"""
-    if not isinstance(resolution, dict):
-        return ""
-    if isinstance(resolution.get("text"), str) and resolution["text"].strip():
-        return resolution["text"].strip()
-    raw_answers = resolution.get("answers")
-    if isinstance(raw_answers, dict):
-        parts = [f"{k}: {v}" for k, v in raw_answers.items() if str(v).strip()]
-        if parts:
-            return "\n".join(parts)
-    if isinstance(raw_answers, list):
-        parts = []
-        for item in raw_answers:
-            if isinstance(item, dict):
-                q = str(item.get("question") or item.get("header") or "").strip()
-                ans = item.get("answer") or item.get("selected") or item.get("value") or ""
-                if isinstance(ans, list):
-                    ans_str = ", ".join(str(x) for x in ans if str(x).strip())
-                else:
-                    ans_str = str(ans).strip()
-                if ans_str:
-                    parts.append(f"{q}: {ans_str}" if q else ans_str)
-            elif str(item).strip():
-                parts.append(str(item).strip())
-        if parts:
-            return "\n".join(parts)
-    dumped = json.dumps(resolution, ensure_ascii=False)
-    return dumped if dumped and dumped != "{}" else ""
 
 
 async def load_space_message_sources(
@@ -275,7 +245,7 @@ async def load_ask_user_answer_sources(
     ).all()
     snippets: list[ExtractionSourceSnippet] = []
     for intr in rows:
-        answer_text = _extract_interrupt_answer_text(intr.resolution)
+        answer_text = format_ask_user_resolution_text(intr.resolution)
         if not answer_text:
             continue
         snippets.append(
@@ -342,21 +312,36 @@ async def _resolve_user_message_id(db: AsyncSession, run_id: str) -> str | None:
 async def _memory_run_source_extraction_listener(
     db: AsyncSession,
     run: AgentRun | None,
-    sources: Sequence[Mapping[str, Any]],
+    sources: Sequence[RunSourceRecord | Mapping[str, Any]],
 ) -> None:
-    """运行/空间来源提炼唯一入口：按强类型 source_type + 规范 ID 单次入队，彻底消除重复提炼与前缀补丁。"""
+    """运行/空间来源提炼唯一入口：按强类型 RunSourceRecord / source_type + 规范 ID 单次入队，彻底消除重复提炼与前缀补丁。"""
     deps = memory_runtime_or_none()
     if deps is None:
         return
 
+    def _source_fields(src: RunSourceRecord | Mapping[str, Any], default_version: str = "") -> tuple[str, str, str, Mapping[str, Any]]:
+        if isinstance(src, RunSourceRecord):
+            return (
+                src.source_type.strip().lower(),
+                src.source_id.strip(),
+                (src.source_version or default_version).strip() or default_version,
+                src.extra,
+            )
+        return (
+            str(src.get("source_type") or src.get("source_kind") or "").strip().lower(),
+            str(src.get("source_id") or "").strip(),
+            str(src.get("source_version") or default_version).strip() or default_version,
+            src,
+        )
+
     if run is None:
         created_any = False
         for src in sources:
-            if str(src.get("source_type") or "") == MemorySourceType.SPACE_MESSAGE.value:
-                sid = str(src.get("source_id") or "").strip()
-                space_id = str(src.get("space_id") or "").strip()
-                tid_raw = src.get("tenant_id")
-                seq_raw = src.get("seq", src.get("source_version"))
+            raw_type, sid, raw_ver, extra = _source_fields(src)
+            if raw_type == MemorySourceType.SPACE_MESSAGE.value:
+                space_id = str(extra.get("space_id") or "").strip()
+                tid_raw = extra.get("tenant_id")
+                seq_raw = extra.get("seq", raw_ver)
                 if sid and space_id and isinstance(tid_raw, int):
                     seq_int = int(seq_raw) if isinstance(seq_raw, int) or (isinstance(seq_raw, str) and seq_raw.isdigit()) else 0
                     if await register_space_message_for_extraction(
@@ -377,9 +362,9 @@ async def _memory_run_source_extraction_listener(
     if run.space_id:
         created_space = False
         for src in sources:
-            if str(src.get("source_type") or "") == MemorySourceType.SPACE_MESSAGE.value:
-                sid = str(src.get("source_id") or "").strip()
-                seq_raw = src.get("seq", src.get("source_version", run.trigger_message_seq or 0))
+            raw_type, sid, raw_ver, extra = _source_fields(src)
+            if raw_type == MemorySourceType.SPACE_MESSAGE.value:
+                seq_raw = extra.get("seq", raw_ver or (run.trigger_message_seq or 0))
                 seq_int = int(seq_raw) if isinstance(seq_raw, int) or (isinstance(seq_raw, str) and seq_raw.isdigit()) else 0
                 if sid and await register_space_message_for_extraction(
                     db,
@@ -418,16 +403,14 @@ async def _memory_run_source_extraction_listener(
     pending_steering_uuids: list[tuple[str, str]] = []
 
     for src in sources:
-        raw_type = str(src.get("source_type") or src.get("source_kind") or "").strip().lower()
-        raw_id = str(src.get("source_id") or "").strip()
-        raw_ver = str(src.get("source_version") or run.id).strip() or run.id
+        raw_type, raw_id, raw_ver, extra = _source_fields(src, run.id)
         if raw_type in (MemorySourceType.RUN_MESSAGE.value, "user_prompt", "user_input"):
             if raw_id.isdigit():
                 _add_ref(MemorySourceType.RUN_MESSAGE, raw_id, raw_ver)
             else:
                 need_user_message = True
         elif raw_type in (MemorySourceType.RUN_STEERING.value, "user_steering"):
-            ev_id = str(src.get("event_id") or raw_id).strip()
+            ev_id = str(extra.get("event_id") or raw_id).strip()
             if not ev_id:
                 need_latest_steer = True
             elif ev_id.isdigit():
@@ -435,7 +418,7 @@ async def _memory_run_source_extraction_listener(
             else:
                 pending_steering_uuids.append((ev_id, raw_ver))
         elif raw_type == MemorySourceType.ASK_USER_ANSWER.value:
-            int_id = str(src.get("interrupt_id") or raw_id).strip()
+            int_id = str(extra.get("interrupt_id") or raw_id).strip()
             if int_id:
                 _add_ref(MemorySourceType.ASK_USER_ANSWER, int_id, raw_ver)
             else:

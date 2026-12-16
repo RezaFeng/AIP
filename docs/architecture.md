@@ -23,7 +23,7 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 | [auth](../app/services/auth/) | 登录失败、凭据过期 | 账号、浏览器会话与 Bearer 身份 |
 | [agents](../app/services/agents/) | 助手配置、能力绑定 | 个人主控和专职 Agent 的配置与可见性 |
 | [providers](../app/services/providers/) | 模型请求失败、限流 | 供应商连接、模型目录、三车道 QoS 自适应背压与分项 Token 用量 |
-| [sessions](../app/services/sessions/) | 历史、委派、收件箱、转交 | 会话、反应式收件箱、DAG 委派/批处理与工作区任务工具 |
+| [sessions](../app/services/sessions/) | 历史、委派、黑板、收件箱、转交 | 会话、反应式收件箱、协作黑板（`blackboard.py`）、DAG 委派/批处理工具（`subagent_tools.py`）与工作区任务工具 |
 | [runs](../app/services/runs/) | 排队、审批、休眠、重连 | 运行生命周期、执行阶段投影、中断与流式卸载回放 |
 | [worker](../app/services/worker/) | 任务未执行、进程退出 | 层次公平队列认领、租约续期、后台作业池与快照 GC |
 | [harness](../app/services/harness/) | 模型上下文、停滞、工具循环 | 提示词、增量消息分块、比例预算、语义停滞告警与出站增强 |
@@ -33,9 +33,9 @@ Y-Point 的 API 和 Worker 独立运行。外部前端 `nashu-aip` 和其他客�
 | [skills](../app/services/skills/) | 技能发布和加载 | 不可变包、版本与挂载 |
 | [artifacts](../app/services/artifacts/) | 附件、下载与交付物 | 访问控制、内容提取与私有对象存储 |
 | [projects](../app/services/projects/) | 个人项目 | 跨会话动态黑板、文件版本摘要与任务联动 |
-| [spaces](../app/services/spaces/) | 群消息、话题、成员权限 | 持久化异步路由、$O(1)$ 动态黑板、群助手和群文件 |
+| [spaces](../app/services/spaces/) | 群消息、话题、成员权限 | 持久化异步路由执行（`router.py`/`routing_executor.py`）、$O(1)$ 动态黑板（`blackboard.py`）、群助手和群文件 |
 | [automations](../app/services/automations/) | 定时或 Webhook 未触发 | 调度、派发、无人值守审批与收件箱 |
-| [memory](../app/services/memory/) | 记忆召回、提炼、审核、遗忘 | 多租户五维长期记忆、可拔插 PG 双路 RRF 检索与出站副本注入 |
+| [memory](../app/services/memory/) | 记忆召回、提炼、审核、遗忘 | 多租户五维长期记忆（`store_pg.py`/`policy.py`/`recall.py`/`jobs.py`）、可拔插原生 PG `vector` HNSW+GIN 双路 RRF 检索与出站副本注入 |
 
 领域服务不得反向导入 API。运行核心通过 [hooks](../app/services/runs/hooks.py) 接收领域扩展，例如 [空间钩子](../app/services/spaces/hooks.py) 提供访问策略、上下文和完成后的归档。模块白名单、禁止导入方向及依赖环检查由架构测试维护。
 

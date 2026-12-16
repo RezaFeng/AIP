@@ -53,12 +53,11 @@ from app.services.automations.dispatcher import (
 )
 from app.services.mcp.tool_source import register_mcp_tool_source
 from app.services.memory.extractor import build_default_memory_model_resolver
-from app.services.memory.hooks import build_memory_deps, register_memory_plugins
+from app.services.memory.hooks import build_memory_deps, build_memory_runtime_settings, register_memory_plugins
 from app.services.memory.service import (
     MEMORY_EXTRACT_WAKEUP,
     MEMORY_INDEX_WAKEUP,
     MemoryDeps,
-    MemoryRuntimeSettings,
     claim_memory_extract_job,
     claim_memory_index_job,
     execute_memory_extract_job,
@@ -111,26 +110,11 @@ from app.services.worker.runtime import JobSpec, WorkerRuntime, run_worker_once
 
 def _build_worker_memory_deps(app_settings: AppSettings) -> MemoryDeps:
     mem = app_settings.memory
-    mem_defaults = MemoryRuntimeSettings()
     redis_enabled = app_settings.run.redis_enabled
     return build_memory_deps(
         AsyncSessionLocal,
         dialect_name=engine.dialect.name,
-        settings=MemoryRuntimeSettings(
-            enabled=mem.enabled,
-            recall_budget_ratio=mem.recall_budget_ratio,
-            default_context_window=mem.default_context_window,
-            search_depth=mem.search_depth,
-            index_generation=mem.index_generation,
-            query_timeout_seconds=mem.query_timeout_seconds,
-            rerank_timeout_seconds=mem.rerank_timeout_seconds,
-            automation_recall_enabled=mem.automation_recall_enabled,
-            job_lease_seconds=mem.job_lease_seconds,
-            job_max_attempts=mem.job_max_attempts,
-            job_retry_base_seconds=float(getattr(mem, "job_retry_base_seconds", mem_defaults.job_retry_base_seconds)),
-            extraction_existing_limit=int(getattr(mem, "extraction_existing_limit", mem_defaults.extraction_existing_limit)),
-            redis_enabled=redis_enabled,
-        ),
+        settings=build_memory_runtime_settings(mem, redis_enabled=redis_enabled),
         model_resolver=build_default_memory_model_resolver(
             AsyncSessionLocal,
             redis_enabled=redis_enabled,

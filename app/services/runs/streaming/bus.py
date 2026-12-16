@@ -295,8 +295,20 @@ def _prune_local_blackboard_revisions(now: float) -> None:
         _LOCAL_BLACKBOARD_REVISIONS.pop(key, None)
 
 
+def _record_local_blackboard_revision(cleaned: str, value: int | None = None) -> int:
+    now = time.monotonic()
+    _prune_local_blackboard_revisions(now)
+    current, _ts = _LOCAL_BLACKBOARD_REVISIONS.get(cleaned, (0, now))
+    next_rev = max(current + 1, value) if value is not None else current + 1
+    _LOCAL_BLACKBOARD_REVISIONS[cleaned] = (next_rev, now)
+    _LOCAL_BLACKBOARD_REVISIONS.move_to_end(cleaned)
+    while len(_LOCAL_BLACKBOARD_REVISIONS) > _LOCAL_BLACKBOARD_MAX_ENTRIES:
+        _LOCAL_BLACKBOARD_REVISIONS.popitem(last=False)
+    return next_rev
+
+
 async def bump_blackboard_revision(scope_key: str, *, redis_enabled: bool | None = None) -> int:
-    """递增协作黑板修订号：启用且可达 Redis 时走 INCR + EXPIRE 3600，否则回退有界进程内字典。"""
+    """递增协作黑板修订号：启用且可达 Redis 时走 INCR + EXPIRE 3600，同时刷新有界本地镜像，避免无 Redis 读端漏检。"""
     cleaned = (scope_key or "").strip()
     if not cleaned:
         return 0
@@ -310,22 +322,18 @@ async def bump_blackboard_revision(scope_key: str, *, redis_enabled: bool | None
                     pipe.incr(key)
                     pipe.expire(key, _BLACKBOARD_REV_TTL_SECONDS)
                     results = await asyncio.wait_for(pipe.execute(), timeout=0.3)
-                return int(results[0] or 0)
+                val = int(results[0] or 0)
+                _record_local_blackboard_revision(cleaned, val)
+                return val
             next_val = await asyncio.wait_for(redis.incr(key), timeout=0.3)
             with suppress(RedisError, RuntimeError, TimeoutError, OSError):
                 await asyncio.wait_for(redis.expire(key, _BLACKBOARD_REV_TTL_SECONDS), timeout=0.3)
-            return int(next_val or 0)
+            val = int(next_val or 0)
+            _record_local_blackboard_revision(cleaned, val)
+            return val
         except (RedisError, RuntimeError, TimeoutError, OSError):
             pass
-    now = time.monotonic()
-    _prune_local_blackboard_revisions(now)
-    current, _ts = _LOCAL_BLACKBOARD_REVISIONS.get(cleaned, (0, now))
-    next_rev = current + 1
-    _LOCAL_BLACKBOARD_REVISIONS[cleaned] = (next_rev, now)
-    _LOCAL_BLACKBOARD_REVISIONS.move_to_end(cleaned)
-    while len(_LOCAL_BLACKBOARD_REVISIONS) > _LOCAL_BLACKBOARD_MAX_ENTRIES:
-        _LOCAL_BLACKBOARD_REVISIONS.popitem(last=False)
-    return next_rev
+    return _record_local_blackboard_revision(cleaned)
 
 
 async def get_blackboard_revision(scope_key: str, *, redis_enabled: bool | None = None) -> int:

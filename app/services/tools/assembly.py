@@ -485,13 +485,17 @@ async def link_run_task_metadata(
     bind = db.get_bind()
     if bind is not None and bind.dialect.name == "postgresql":
         stmt = stmt.with_for_update()
-    run = await db.scalar(stmt)
+    run = await db.scalar(stmt.execution_options(populate_existing=True))
     if run is None or not isinstance(run.task_list, dict) or not isinstance(run.task_list.get("items"), list):
         return False
 
     raw_items = [dict(item) for item in run.task_list["items"] if isinstance(item, dict)]
     target_idx = next(
-        (idx for idx, entry in enumerate(raw_items) if str(entry.get("id") or "").strip() == cleaned_item_id),
+        (
+            idx
+            for idx, entry in enumerate(raw_items)
+            if (str(entry.get("id") or (idx + 1)).strip() or str(idx + 1)) == cleaned_item_id
+        ),
         None,
     )
     if target_idx is None:

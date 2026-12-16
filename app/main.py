@@ -29,8 +29,7 @@ from app.services.auth.tenants import ensure_default_tenant
 from app.services.automations.dispatcher import register_automation_plugins
 from app.services.mcp.tool_source import register_mcp_tool_source
 from app.services.memory.extractor import build_default_memory_model_resolver
-from app.services.memory.hooks import build_memory_deps, register_memory_plugins
-from app.services.memory.service import MemoryRuntimeSettings
+from app.services.memory.hooks import build_memory_deps, build_memory_runtime_settings, register_memory_plugins
 from app.services.projects.hooks import register_project_plugins, register_project_session_digest_updater
 from app.services.providers.catalog import register_provider_governance_plugins
 from app.services.providers.gateway import RequestContext, register_provider_lifecycle
@@ -75,25 +74,10 @@ register_agent_governance_plugins()
 register_provider_governance_plugins()
 register_provider_lifecycle()
 _memory_settings = project_config.to_memory_settings()
-_memory_runtime_defaults = MemoryRuntimeSettings()
 _memory_deps = build_memory_deps(
     AsyncSessionLocal,
     dialect_name=engine.dialect.name,
-    settings=MemoryRuntimeSettings(
-        enabled=_memory_settings.enabled,
-        recall_budget_ratio=_memory_settings.recall_budget_ratio,
-        default_context_window=_memory_settings.default_context_window,
-        search_depth=_memory_settings.search_depth,
-        index_generation=_memory_settings.index_generation,
-        query_timeout_seconds=_memory_settings.query_timeout_seconds,
-        rerank_timeout_seconds=_memory_settings.rerank_timeout_seconds,
-        automation_recall_enabled=_memory_settings.automation_recall_enabled,
-        job_lease_seconds=_memory_settings.job_lease_seconds,
-        job_max_attempts=_memory_settings.job_max_attempts,
-        job_retry_base_seconds=float(getattr(_memory_settings, "job_retry_base_seconds", _memory_runtime_defaults.job_retry_base_seconds)),
-        extraction_existing_limit=int(getattr(_memory_settings, "extraction_existing_limit", _memory_runtime_defaults.extraction_existing_limit)),
-        redis_enabled=project_config.REDIS_ENABLED,
-    ),
+    settings=build_memory_runtime_settings(_memory_settings, redis_enabled=project_config.REDIS_ENABLED),
     model_resolver=build_default_memory_model_resolver(
         AsyncSessionLocal,
         redis_enabled=project_config.REDIS_ENABLED,

@@ -880,8 +880,18 @@ def test_sessions_stays_pure_and_encapsulated() -> None:
     subdirs = [p.name for p in sessions_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
     assert not subdirs, f"app/services/sessions/ 禁止子目录: {subdirs}"
     files = {p.name for p in sessions_dir.glob("*.py")}
-    expected = {"__init__.py", "service.py", "execution.py", "protocol.py", "delegation.py", "workspace_tasks.py", "inbox.py"}
-    assert files == expected, f"app/services/sessions/ 仅允许 6 个领域模块: {files ^ expected}"
+    expected = {
+        "__init__.py",
+        "service.py",
+        "execution.py",
+        "protocol.py",
+        "delegation.py",
+        "workspace_tasks.py",
+        "inbox.py",
+        "blackboard.py",
+        "subagent_tools.py",
+    }
+    assert files == expected, f"app/services/sessions/ 仅允许 8 个领域模块: {files ^ expected}"
     _assert_no_forbidden_imports(
         sessions_dir,
         ("app.services.orchestration", "app.models.orchestration", "app.models.workflow", "app.services.worker", "app.services.spaces", "app.models.space"),
@@ -1031,8 +1041,10 @@ def test_spaces_stays_pure_and_encapsulated() -> None:
         "automations.py",
         "streaming.py",
         "router.py",
+        "blackboard.py",
+        "routing_executor.py",
     }
-    assert files == expected, f"app/services/spaces/ 仅允许 7 个平铺领域模块: {files ^ expected}"
+    assert files == expected, f"app/services/spaces/ 仅允许 9 个平铺领域模块: {files ^ expected}"
     _assert_no_forbidden_imports(
         spaces_dir,
         (
@@ -1128,13 +1140,17 @@ def test_memory_stays_pure_and_encapsulated() -> None:
     expected = {
         "__init__.py",
         "protocols.py",
+        "store_pg.py",
+        "policy.py",
+        "recall.py",
+        "jobs.py",
         "service.py",
         "index_pg.py",
         "extractor.py",
         "hooks.py",
         "tool_source.py",
     }
-    assert files == expected, f"app/services/memory/ 仅允许 6 个平铺领域模块: {files ^ expected}"
+    assert files == expected, f"app/services/memory/ 仅允许 10 个平铺领域模块: {files ^ expected}"
     _assert_no_forbidden_imports(
         memory_dir,
         (

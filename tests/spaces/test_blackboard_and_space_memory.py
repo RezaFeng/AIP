@@ -16,7 +16,7 @@ from sqlalchemy import event, select
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility, WorkspaceFileSource
 from app.core.enums.common import MessageRole, UserRole
-from app.core.enums.memory import MemoryItemState, MemoryJobKind, MemoryReviewDecision, MemoryScopeKind, MemorySourceState
+from app.core.enums.memory import MemoryItemState, MemoryJobKind, MemoryReviewDecision, MemoryScopeKind, MemorySourceState, MemorySourceType
 from app.core.enums.run import InterruptKind, InterruptState, RunEventType, RunState
 from app.core.enums.space import SpaceFileSource, SpaceSenderType
 from app.core.tenant import tenant_scope
@@ -53,6 +53,7 @@ from app.services.projects.hooks import (
 from app.services.projects.service import update_project
 from app.schemas.project import ProjectUpdateIn
 from app.services.runs.hooks import (
+    RunSourceRecord,
     iter_run_completion_hooks,
     iter_run_context_providers,
     iter_run_source_extraction_listeners,
@@ -922,15 +923,15 @@ async def test_space_memory_end_to_end_extract_withdraw_invalidation_and_wire_en
                     db.add_all([u_msg, steer_ev, ask_intr])
                     await db.flush()
 
-                    # 以 harness/engine.py & harness/loop.py 真实发射形态入队（source_kind + run_id / steering_uuid / interrupt_id）
+                    # 以 harness/engine.py & harness/loop.py 强类型 RunSourceRecord 真实发射形态入队（含兼容映射形态）
                     for listener in iter_run_source_extraction_listeners():
                         await listener(
                             db,
                             p_run,
                             [
-                                {"source_kind": "user_prompt", "source_id": personal_run_id},
-                                {"source_kind": "user_steering", "source_id": steer_uuid},
-                                {"source_kind": "ask_user_answer", "source_id": ask_intr.id},
+                                RunSourceRecord(source_type="user_prompt", source_id=str(u_msg.id), run_id=personal_run_id),
+                                RunSourceRecord(source_type="user_steering", source_id=steer_uuid, run_id=personal_run_id),
+                                RunSourceRecord(source_type="ask_user_answer", source_id=ask_intr.id, run_id=personal_run_id),
                             ],
                         )
                     await db.flush()
@@ -942,10 +943,11 @@ async def test_space_memory_end_to_end_extract_withdraw_invalidation_and_wire_en
                     )
                     assert extract_job is not None
                     queued_sources = list((extract_job.payload or {}).get("sources") or ())
-                    queued_ids = [str(s.get("source_id")) for s in queued_sources]
-                    assert personal_run_id in queued_ids
-                    assert f"event:{steer_ev.id}" in queued_ids
-                    assert f"interrupt:{ask_intr.id}" in queued_ids
+                    queued_pairs = {(str(s.get("source_type")), str(s.get("source_id"))) for s in queued_sources}
+                    assert (MemorySourceType.RUN_MESSAGE.value, str(u_msg.id)) in queued_pairs
+                    assert (MemorySourceType.RUN_STEERING.value, str(steer_ev.id)) in queued_pairs
+                    assert (MemorySourceType.ASK_USER_ANSWER.value, str(ask_intr.id)) in queued_pairs
+                    assert all(not str(s.get("source_id")).startswith(("event:", "interrupt:")) for s in queued_sources)
 
                     snips = await load_session_message_sources(db, queued_sources)
                     joined_snips = "\n".join(s.text for s in snips)
