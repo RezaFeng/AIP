@@ -20,14 +20,11 @@ import {
 } from './subagentStatus';
 import type { SubagentTabTarget } from './Workspace';
 
-type LinkedTaskItem = NonNullable<TaskListSnapshot['items']>[number] & {
-  subagent_thread_id?: string | null;
-  subagent_name?: string | null;
-};
+type TaskItem = NonNullable<TaskListSnapshot['items']>[number];
 
-/** 优先按后端 assigned_run_ids 匹配，再回退 subagent_thread_id 与名称匹配。 */
+/** 优先按后端 assigned_run_ids 匹配，再回退任务标题与协作成员名称匹配。 */
 function matchTaskSubagent(
-  item: LinkedTaskItem,
+  item: TaskItem,
   subagents: SubagentThreadView[],
 ): SubagentThreadView | undefined {
   if (subagents.length === 0) return undefined;
@@ -35,10 +32,6 @@ function matchTaskSubagent(
     const runIds = new Set(item.assigned_run_ids);
     const byRun = subagents.find((s) => runIds.has(s.latest_run_id));
     if (byRun) return byRun;
-  }
-  if (item.subagent_thread_id) {
-    const byThread = subagents.find((s) => s.thread_id === item.subagent_thread_id);
-    if (byThread) return byThread;
   }
   const title = item.title.toLowerCase();
   return subagents.find((s) => {
@@ -70,7 +63,7 @@ export function PinnedTaskList({
   className,
 }: Props) {
   const [open, setOpen] = useState(defaultOpen);
-  const items = (taskList.items ?? []) as LinkedTaskItem[];
+  const items = taskList.items ?? [];
   if (items.length === 0) return null;
 
   const itemById = new Map(items.map((item) => [item.id, item]));
@@ -154,7 +147,7 @@ export function PinnedTaskList({
               ? subagentStateTone(linked.latest_state, linked.interrupt_kind)
               : undefined;
             const linkedLabel = linked
-              ? linked.agent_name || linked.display_name || item.subagent_name || 'AI员工'
+              ? linked.agent_name || linked.display_name || 'AI员工'
               : undefined;
             const linkedTitle = linked
               ? linked.display_name || linked.agent_name || 'AI员工'

@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
-import { blackboardIndicatorDotClass, BlackboardPanelView } from './PinnedBlackboard';
+import { blackboardIndicatorDotClass, BlackboardPanelView } from './BlackboardPanel';
 import {
   aggregateSubagentStatus,
   isHumanInterrupt,

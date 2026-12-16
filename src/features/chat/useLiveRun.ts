@@ -5,6 +5,7 @@ import { ApiError } from '@/api/client';
 import { dropRun, isTrackingRun, liveRunOf, observeRun, submitting, trackRun } from './liveRuns';
 import { useChatCache } from './queries';
 import { emptyReply } from './reply';
+import { isSystemWaitInterrupt } from './subagentStatus';
 import {
   resolveInterrupt,
   submitMessage,
@@ -68,7 +69,9 @@ export function useLiveRun(
       return submitting(sessionId, async () => {
         const active = liveRunOf(sessionId);
         const shouldQueue = Boolean(
-          active && !terminalStates.has(active.state) && active.interruptKind !== 'delegation',
+          active &&
+          !terminalStates.has(active.state) &&
+          !isSystemWaitInterrupt(active.state, active.interruptKind),
         );
 
         if (shouldQueue) {

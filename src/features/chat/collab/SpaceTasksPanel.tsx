@@ -38,9 +38,10 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { cn } from '@/lib/utils';
 import { formatListTime } from '@/utils/format';
 import { failureLabel } from '../labels';
-import { blackboardIndicatorDotClass, SpaceBlackboardView } from '../PinnedBlackboard';
+import { blackboardIndicatorDotClass, BlackboardPanelView } from '../BlackboardPanel';
 import {
   isHumanInterrupt,
+  isSystemWaitInterrupt,
   subagentStateLabel,
   subagentStateTone,
   TONE_BADGE_CLASS,
@@ -164,7 +165,7 @@ function buildAgentGroup(
       !hasPendingApproval(r) &&
       (r.state === 'running' ||
         r.state === 'cancel_requested' ||
-        (r.state === 'interrupted' && r.interrupt_kind === 'delegation')),
+        isSystemWaitInterrupt(r.state, r.interrupt_kind)),
   );
   const queuedRuns = sorted.filter((r) => r.state === 'queued');
   const latestRun = sorted[0];
@@ -427,8 +428,9 @@ export function SpaceTasksPanel({
 
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
         {activeTab === 'blackboard' ? (
-          <SpaceBlackboardView
+          <BlackboardPanelView
             blackboard={blackboard}
+            fallbackScopeKind="space"
             onOpenTask={onOpenTask}
             onOpenFile={onOpenFile}
             onOpenSession={(sid) => {

@@ -9,11 +9,12 @@ import {
   applySubagentState,
   approvalFromInterrupt,
   emptyReply,
-  isDelegationInterruptEvent,
   isDelta,
+  isSystemWaitInterruptEvent,
   isTerminalFrame,
   type Reply,
 } from '../reply';
+import { isSystemWaitInterrupt } from '../subagentStatus';
 
 const DENIED_STATUSES = new Set([401, 403, 404]);
 const RECONNECT_DELAY_MS = 1_500;
@@ -209,7 +210,11 @@ async function hydrateSpaceRun(
   let reply = mergeRunMeta(initialReply, run, fallbackStartedAt);
   if (signal.aborted) return { reply, run };
 
-  if (run.state === 'interrupted' && run.interrupt_kind !== 'delegation' && !reply.approval) {
+  if (
+    run.state === 'interrupted' &&
+    !isSystemWaitInterrupt(run.state, reply.interruptKind) &&
+    !reply.approval
+  ) {
     const interrupts = await runApi.interrupts(runId, 'pending', signal).catch(() => []);
     if (!signal.aborted && interrupts[0]) {
       const approval = approvalFromInterrupt(interrupts[0]);
@@ -286,7 +291,7 @@ async function consumeRunEvents(
       if (
         event.frame.event.type === EventType.RUN_FINISHED &&
         event.frame.event.outcome?.type === 'interrupt' &&
-        !isDelegationInterruptEvent(event.frame.event)
+        !isSystemWaitInterruptEvent(event.frame.event)
       ) {
         invokeStateChange(runId);
       }
@@ -313,13 +318,12 @@ async function consumeRunEvents(
         terminalRunState = event.run;
         continue;
       }
-      if (event.run.state === 'interrupted' || event.run.state === 'cancel_requested') {
+      const isNonSystemInterrupt =
+        event.run.state === 'interrupted' &&
+        !isSystemWaitInterrupt(event.run.state, reply.interruptKind);
+      if (isNonSystemInterrupt || event.run.state === 'cancel_requested') {
         invokeStateChange(runId);
-        if (
-          event.run.state === 'interrupted' &&
-          event.run.interrupt_kind !== 'delegation' &&
-          !reply.approval
-        ) {
+        if (isNonSystemInterrupt && !reply.approval) {
           void runApi
             .interrupts(runId, 'pending', abort.signal)
             .then((items) => {

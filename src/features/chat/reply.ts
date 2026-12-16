@@ -2,7 +2,6 @@ import { EventType, type AGUIEvent } from '@ag-ui/core';
 import type {
   ApprovalScope,
   ArtifactVisibility,
-  BlackboardSnapshot,
   CallKind,
   CallStatus,
   ExecutionMode,
@@ -65,10 +64,10 @@ export interface AskUserQuestion {
 }
 
 export interface StagnationAlertInfo {
+  code?: string;
   reason: string;
-  displaySummary?: string;
   diagnostics?: Record<string, unknown>;
-  suggestedActions?: string[];
+  suggestedPrompts?: string[];
 }
 
 /** 等待人工处置的中断（工具审批、用户提问或停滞告警）。 */
@@ -117,7 +116,6 @@ export interface Reply {
   approval?: Approval;
   subagents: SubagentReply[];
   taskList?: TaskListSnapshot;
-  blackboard?: BlackboardSnapshot;
   /** 整轮耗时（毫秒），来自历史；运行中由界面从 startedAt 起计时。 */
   elapsedMs?: number;
   /** 运行开始时间（RUN_STARTED 的时间戳），审批恢复后保持不变。 */
@@ -338,46 +336,57 @@ function resolveRunInterruptKind(run: RunSummary): InterruptKind | null {
   return run.interrupt_kind ?? normalizeInterruptKind(run.active_interrupt_kind);
 }
 
+const STAGNATION_REASON_FALLBACKS: Record<string, string> = {
+  zero_progress_window: '连续多步未产生新增有效进展，已暂停等待你的确认',
+  repeated_error_collision: '连续多次遇到相同工具执行错误，无法自行突破，已暂停等待指导',
+  oscillating_edits: '检测到反复来回修改同一目标，已暂停等待你的纠偏指令',
+};
+
+const STAGNATION_ACTION_CODES = new Set(['continue', 'redirect', 'stop']);
+
+function normalizeStagnationPrompts(rawList: unknown): string[] | undefined {
+  if (!Array.isArray(rawList)) return undefined;
+  const prompts = rawList
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0 && !STAGNATION_ACTION_CODES.has(item.toLowerCase()));
+  return prompts.length > 0 ? prompts : undefined;
+}
+
 function parseStagnationAlert(raw: Record<string, unknown>): StagnationAlertInfo {
-  const reason =
-    typeof raw.reason === 'string' && raw.reason.trim()
-      ? raw.reason.trim()
-      : '检测到连续多步未产生有效进展，已安全暂停等待人工确认';
-  const displaySummary =
-    typeof raw.display_summary === 'string' && raw.display_summary.trim()
-      ? raw.display_summary.trim()
-      : undefined;
+  const rawCode = typeof raw.code === 'string' && raw.code.trim() ? raw.code.trim() : undefined;
+  const rawReason = typeof raw.reason === 'string' ? raw.reason.trim() : '';
+  const rawSummary = typeof raw.summary === 'string' ? raw.summary.trim() : '';
+
+  let code = rawCode;
+  let reason: string;
+  if (rawReason && rawReason in STAGNATION_REASON_FALLBACKS) {
+    code = code ?? rawReason;
+    reason = rawSummary || STAGNATION_REASON_FALLBACKS[rawReason];
+  } else if (rawReason) {
+    reason = rawReason;
+  } else if (rawSummary) {
+    reason = rawSummary;
+  } else if (rawCode && rawCode in STAGNATION_REASON_FALLBACKS) {
+    reason = STAGNATION_REASON_FALLBACKS[rawCode];
+  } else {
+    reason = '检测到连续多步未产生有效进展，已安全暂停等待人工确认';
+  }
+
   const diagnostics =
     raw.diagnostics && typeof raw.diagnostics === 'object' && !Array.isArray(raw.diagnostics)
       ? (raw.diagnostics as Record<string, unknown>)
       : undefined;
-  const suggestedActions = Array.isArray(raw.suggested_actions)
-    ? raw.suggested_actions
-        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-        .map((item) => item.trim())
-    : undefined;
-  return {
-    reason,
-    displaySummary,
-    diagnostics,
-    suggestedActions: suggestedActions?.length ? suggestedActions : undefined,
-  };
-}
+  const suggestedPrompts =
+    normalizeStagnationPrompts(raw.suggested_prompts) ??
+    normalizeStagnationPrompts(raw.suggested_actions);
 
-/** 判断 RUN_FINISHED 中断是否为子代理委派中断（后端自动唤醒，不向用户弹审批卡片）。 */
-export function isDelegationInterruptEvent(event: AGUIEvent): boolean {
-  if (event.type !== EventType.RUN_FINISHED) return false;
-  const outcome = event.outcome as
-    { type?: string; interrupts?: Array<{ reason?: string }> } | undefined;
-  if (
-    !outcome ||
-    outcome.type !== 'interrupt' ||
-    !Array.isArray(outcome.interrupts) ||
-    !outcome.interrupts.length
-  ) {
-    return false;
-  }
-  return outcome.interrupts.every((item) => item?.reason === 'delegation');
+  return {
+    code,
+    reason,
+    diagnostics,
+    suggestedPrompts,
+  };
 }
 
 /** 判断 RUN_FINISHED 中断是否为系统自动等待中断（delegation / timer / external_event）。 */

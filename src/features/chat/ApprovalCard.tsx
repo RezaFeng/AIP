@@ -523,7 +523,7 @@ function StagnationAlertCard({
   const diagnosticEntries = Object.entries(stagnation?.diagnostics ?? {}).filter(
     ([, value]) => value !== null && value !== undefined && value !== '',
   );
-  const suggestedActions = stagnation?.suggestedActions ?? [];
+  const suggestedPrompts = stagnation?.suggestedPrompts ?? [];
 
   const submit = async (kind: Pending, decision: ApprovalDecision) => {
     setPending(kind);
@@ -573,9 +573,9 @@ function StagnationAlertCard({
         )}
       </div>
 
-      {!readOnlyMessage && suggestedActions.length > 0 && (
+      {!readOnlyMessage && suggestedPrompts.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5">
-          {suggestedActions.slice(0, 3).map((item) => (
+          {suggestedPrompts.slice(0, 3).map((item) => (
             <button
               key={item}
               type="button"

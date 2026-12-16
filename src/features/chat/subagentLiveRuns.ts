@@ -17,6 +17,7 @@ import {
   isTerminalFrame,
   type Reply,
 } from './reply';
+import { isSystemWaitInterrupt } from './subagentStatus';
 
 const DENIED_STATUSES = new Set([401, 403, 404]);
 const RECONNECT_DELAY_MS = 1_500;
@@ -205,7 +206,7 @@ async function followSubagentLive(
       let nextReply = applyRunState(entry.reply, run);
       if (
         run.state === 'interrupted' &&
-        run.interrupt_kind !== 'delegation' &&
+        !isSystemWaitInterrupt(run.state, nextReply.interruptKind) &&
         !nextReply.approval
       ) {
         const interrupts = await runApi

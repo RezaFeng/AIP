@@ -44,6 +44,7 @@ import { matchesKeyword } from '@/utils/search';
 import { SpaceList } from './collab/SpaceList';
 import { useConversationMenu, type ConversationMenuItem } from './conversationActions';
 import { useLiveRuns } from './liveRuns';
+import { isSystemWaitInterrupt } from './subagentStatus';
 import { DeleteProjectDialog } from './projects/DeleteProjectDialog';
 import { ProjectDrawer } from './projects/ProjectDrawer';
 import { ProjectSidebarSection } from './projects/ProjectSidebarSection';
@@ -403,7 +404,7 @@ function ContextMenuItems({ items }: { items: ConversationMenuItem[] }) {
 function ConversationIcon({ sessionId }: { sessionId: string }) {
   const state = useLiveRuns((s) => s.runs[sessionId]?.state);
   const interruptKind = useLiveRuns((s) => s.runs[sessionId]?.interruptKind);
-  if (state === 'interrupted' && interruptKind !== 'delegation') {
+  if (state === 'interrupted' && !isSystemWaitInterrupt(state, interruptKind)) {
     return (
       <ShieldAlert className="size-4 shrink-0 text-[var(--nw-warning)]" aria-label="等待你的确认" />
     );

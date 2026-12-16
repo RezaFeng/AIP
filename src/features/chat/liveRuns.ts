@@ -48,21 +48,9 @@ const sleep = (ms: number, signal: AbortSignal) =>
  */
 export const useLiveRuns = create<{
   runs: Record<string, Reply>;
-  blackboards: Record<string, BlackboardSnapshot>;
   submitting: Record<string, true>;
   hydrating: Record<string, true>;
-}>(() => ({ runs: {}, blackboards: {}, submitting: {}, hydrating: {} }));
-
-export const useLiveBlackboard = (sessionId?: string) =>
-  useLiveRuns((s) => (sessionId ? s.blackboards[sessionId] : undefined));
-
-export function putLiveBlackboard(sessionId: string, blackboard: BlackboardSnapshot) {
-  useLiveRuns.setState(({ blackboards }) => {
-    const prev = blackboards[sessionId];
-    if (prev && prev.fingerprint === blackboard.fingerprint) return {};
-    return { blackboards: { ...blackboards, [sessionId]: blackboard } };
-  });
-}
+}>(() => ({ runs: {}, submitting: {}, hydrating: {} }));
 
 const controllers = new Map<string, AbortController>();
 const activeRunIds = new Map<string, string>();
@@ -200,11 +188,8 @@ function handleStreamEvent(
     return { reply: next, action: terminalStates.has(event.run.state) ? 'terminal' : 'continue' };
   }
   if (event.kind === 'blackboard') {
-    putLiveBlackboard(sessionId, event.blackboard);
     onBlackboard?.(event.blackboard);
-    const next = { ...reply, blackboard: event.blackboard };
-    put(sessionId, next);
-    return { reply: next, action: 'continue' };
+    return { reply, action: 'continue' };
   }
   if (event.kind === 'subagent-state') {
     const next = applySubagentState(reply, event.run);

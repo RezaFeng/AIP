@@ -4,6 +4,7 @@ import type {
   BlackboardSharedFile,
   BlackboardSnapshot,
   BlackboardTaskItem,
+  BlackboardTopicDigest,
   FileRef,
 } from '@/api/chat';
 import { EmptyState } from '@/components/EmptyState';
@@ -39,6 +40,23 @@ const ACTIVE_STATUS_KINDS = new Set<BlackboardTaskItem['status_kind']>([
   'sleeping',
 ]);
 
+interface BlackboardSummary {
+  digest: BlackboardTopicDigest | null | undefined;
+  hasDigest: boolean;
+  activeTasks: BlackboardTaskItem[];
+  pendingSignals: NonNullable<BlackboardSnapshot['pending_signals']>;
+  relatedTopics: BlackboardRelatedTopic[];
+  sharedFiles: BlackboardSharedFile[];
+  runningCount: number;
+  waitingCount: number;
+  pendingSignalCount: number;
+  totalFileCount: number;
+  totalTopicCount: number;
+  statParts: string[];
+  summaryText: string;
+  isEmpty: boolean;
+}
+
 function toneFromStatusKind(kind: BlackboardTaskItem['status_kind']): SubagentTone {
   if (kind === 'waiting_human') return 'warning';
   if (ACTIVE_STATUS_KINDS.has(kind)) return 'running';
@@ -73,7 +91,7 @@ function sharedFileToFileRef(file: BlackboardSharedFile): FileRef {
   };
 }
 
-function summarizeBlackboard(blackboard: BlackboardSnapshot) {
+function summarizeBlackboard(blackboard: BlackboardSnapshot): BlackboardSummary {
   const digest = blackboard.topic_digest;
   const hasDigest = Boolean(
     digest &&
@@ -112,6 +130,13 @@ function summarizeBlackboard(blackboard: BlackboardSnapshot) {
     digest?.goal?.trim() ||
     (totalTopicCount > 0 ? `${totalTopicCount} 个关联话题` : '');
 
+  const isEmpty =
+    !hasDigest &&
+    activeTasks.length === 0 &&
+    pendingSignals.length === 0 &&
+    relatedTopics.length === 0 &&
+    sharedFiles.length === 0;
+
   return {
     digest,
     hasDigest,
@@ -126,20 +151,13 @@ function summarizeBlackboard(blackboard: BlackboardSnapshot) {
     totalTopicCount,
     statParts,
     summaryText: statParts.length > 0 ? statParts.join(' · ') : idlePreview,
+    isEmpty,
   };
 }
 
 export function isBlackboardEmpty(blackboard?: BlackboardSnapshot | null): boolean {
   if (!blackboard) return true;
-  const { hasDigest, activeTasks, pendingSignals, relatedTopics, sharedFiles } =
-    summarizeBlackboard(blackboard);
-  return (
-    !hasDigest &&
-    activeTasks.length === 0 &&
-    pendingSignals.length === 0 &&
-    relatedTopics.length === 0 &&
-    sharedFiles.length === 0
-  );
+  return summarizeBlackboard(blackboard).isEmpty;
 }
 
 /** 计算协作黑板状态指示语义色（待确认优先 warning，进行中或待汇入信号为 running）。 */
@@ -163,6 +181,7 @@ export function blackboardIndicatorDotClass(
 
 interface BlackboardSectionsProps {
   blackboard: BlackboardSnapshot;
+  summary: BlackboardSummary;
   onOpenSubagent?: (target: SubagentTabTarget) => void;
   onOpenSession?: (sessionId: string) => void;
   onOpenTask?: (runId: string, title: string, tone: SubagentTone) => void;
@@ -171,6 +190,7 @@ interface BlackboardSectionsProps {
 
 function BlackboardSections({
   blackboard,
+  summary,
   onOpenSubagent,
   onOpenSession,
   onOpenTask,
@@ -184,7 +204,7 @@ function BlackboardSections({
     relatedTopics,
     sharedFiles,
     pendingSignalCount,
-  } = summarizeBlackboard(blackboard);
+  } = summary;
   const sharedFilesByName = new Map(sharedFiles.map((file) => [file.filename, file]));
 
   const handleTaskClick = (task: BlackboardTaskItem) => {
@@ -556,8 +576,9 @@ export function BlackboardPanelView({
   onOpenFile,
 }: BlackboardPanelViewProps) {
   const scopeKind = blackboard?.scope_kind ?? fallbackScopeKind;
+  const summary = blackboard ? summarizeBlackboard(blackboard) : null;
 
-  if (!blackboard || isBlackboardEmpty(blackboard)) {
+  if (!blackboard || !summary || summary.isEmpty) {
     return (
       <EmptyState
         compact
@@ -567,8 +588,7 @@ export function BlackboardPanelView({
     );
   }
 
-  const { runningCount, waitingCount, pendingSignalCount, summaryText } =
-    summarizeBlackboard(blackboard);
+  const { runningCount, waitingCount, pendingSignalCount, summaryText } = summary;
   const hasActive = runningCount > 0 || waitingCount > 0 || pendingSignalCount > 0;
   const dotClass =
     waitingCount > 0
@@ -619,6 +639,7 @@ export function BlackboardPanelView({
       <div className="rounded-xl border border-border bg-card p-3">
         <BlackboardSections
           blackboard={blackboard}
+          summary={summary}
           onOpenSubagent={onOpenSubagent}
           onOpenTask={onOpenTask}
           onOpenSession={onOpenSession}
@@ -628,5 +649,3 @@ export function BlackboardPanelView({
     </div>
   );
 }
-
-export const SpaceBlackboardView = BlackboardPanelView;

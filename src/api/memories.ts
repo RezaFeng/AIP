@@ -38,6 +38,8 @@ export interface MemoryScopeQuery {
 
 export interface MemoryListParams extends MemoryScopeQuery {
   state?: MemoryItemState;
+  kind?: MemoryKind;
+  q?: string;
   page?: number;
   page_size?: number;
 }
@@ -78,6 +80,8 @@ export const memoryApi = {
         project_id: params.project_id,
         space_id: params.space_id,
         state: params.state,
+        kind: params.kind,
+        q: params.q?.trim() || undefined,
         page: params.page ?? 1,
         page_size: params.page_size ?? 50,
       })}`,

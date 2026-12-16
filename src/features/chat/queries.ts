@@ -92,26 +92,33 @@ export const useTurns = (sessionId: string | undefined) =>
     select: (page) => buildTurnsFromMessages(page.items),
   });
 
-/** 当前对话的统一结构化协作黑板快照；存在跨话题在途任务或待消费信号时每 5 秒轻量刷新。 */
+export interface SessionBlackboardPollOptions {
+  /** 主运行正在通过 SSE 实时推送黑板时关闭定时轮询，避免双通道重复查询。 */
+  liveRunning?: boolean;
+  /** 存在活跃子成员或右侧工作区正停留在协作成员/黑板抽屉时启用按需轮询。 */
+  pollWhenIdle?: boolean;
+}
+
+/** 当前对话的统一结构化协作黑板快照；仅在无 SSE 实时流且有活跃外部协作或抽屉可见时每 5 秒按需刷新。 */
 export const useSessionBlackboard = (
   sessionId: string | undefined,
-  hasExternalActiveWork = false,
+  options?: SessionBlackboardPollOptions,
 ) =>
   useQuery({
     queryKey: chatKeys.blackboard(sessionId ?? ''),
     enabled: Boolean(sessionId),
     queryFn: ({ signal }) => sessionApi.blackboard(sessionId!, signal),
     refetchInterval: (query) => {
+      if (options?.liveRunning) return false;
       const data = query.state.data;
-      const shouldPoll =
-        hasExternalActiveWork ||
+      const hasPendingSnapshotWork =
         (data?.pending_inbox_count ?? 0) > 0 ||
         Boolean(
           data?.active_tasks?.some(
             (task) => task.status_kind !== 'completed' && task.status_kind !== 'failed',
           ),
         );
-      return shouldPoll ? 5_000 : false;
+      return options?.pollWhenIdle || hasPendingSnapshotWork ? 5_000 : false;
     },
   });
 

@@ -26,9 +26,9 @@ import { ChatHeader } from './ChatHeader';
 import { ChatComposerContext, THREAD_COMPONENTS, type ChatComposerState } from './ChatThreadSlots';
 import { useConversationMenu } from './conversationActions';
 import { downloadFile } from './download';
-import { useLiveBlackboard, useLiveRuns, useRunning, isBusy, trackRun } from './liveRuns';
+import { useLiveRuns, useRunning, isBusy, trackRun } from './liveRuns';
 import type { ModelOption } from './ModelPicker';
-import { blackboardIndicatorTone } from './PinnedBlackboard';
+import { blackboardIndicatorTone } from './BlackboardPanel';
 import { DeleteProjectDialog } from './projects/DeleteProjectDialog';
 import { ProjectDrawer } from './projects/ProjectDrawer';
 import { useProjectCache, useProjects } from './projects/queries';
@@ -314,18 +314,13 @@ function ChatConversation({
     [mergedSubagents],
   );
 
-  const liveBlackboard = useLiveBlackboard(effectiveSessionId);
-  const hasExternalActiveWork = Boolean(
-    currentProjectId || mergedSubagents.some((s) => !terminalStates.has(s.latest_state)),
-  );
-  const blackboardQuery = useSessionBlackboard(effectiveSessionId, hasExternalActiveWork);
-  const effectiveBlackboard = useMemo(() => {
-    const server = blackboardQuery.data;
-    if (liveBlackboard && server) {
-      return liveBlackboard.updated_at >= server.updated_at ? liveBlackboard : server;
-    }
-    return liveBlackboard ?? server ?? null;
-  }, [blackboardQuery.data, liveBlackboard]);
+  const hasActiveSubagents = mergedSubagents.some((s) => !terminalStates.has(s.latest_state));
+  const isSubagentsDrawerVisible = tabs.open && tabs.section === 'subagents';
+  const blackboardQuery = useSessionBlackboard(effectiveSessionId, {
+    liveRunning,
+    pollWhenIdle: hasActiveSubagents || isSubagentsDrawerVisible,
+  });
+  const effectiveBlackboard = blackboardQuery.data ?? null;
 
   const prevBlackboardStateRef = useRef<{
     sessionId?: string;

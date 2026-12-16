@@ -43,9 +43,13 @@ const roleLabel = { admin: '平台管理员', user: '普通用户' } as const;
 export function AccountMenu({ switchTo }: Props) {
   const navigate = useNavigate();
   const signOut = useSignOut();
+  const [menuEverOpened, setMenuEverOpened] = useState(false);
+  const [memoryMounted, setMemoryMounted] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const { data: user } = useCurrentUser();
-  const { data: memoryOverview } = useMemoryOverview(Boolean(user));
+  const { data: memoryOverview } = useMemoryOverview(
+    Boolean(user) && (menuEverOpened || memoryOpen),
+  );
   const { data: tenants = [] } = useMyTenants();
   const switchTenant = useSwitchTenant();
   const desktopNotify = useDesktopNotifyControl();
@@ -70,7 +74,11 @@ export function AccountMenu({ switchTo }: Props) {
     <>
       <SidebarMenu>
         <SidebarMenuItem>
-          <DropdownMenu>
+          <DropdownMenu
+            onOpenChange={(nextOpen) => {
+              if (nextOpen) setMenuEverOpened(true);
+            }}
+          >
             <DropdownMenuTrigger render={<SidebarMenuButton type="button" size="lg" />}>
               <MemberAvatar
                 name={avatarName}
@@ -119,7 +127,12 @@ export function AccountMenu({ switchTo }: Props) {
                   <DropdownMenuSeparator />
                 </>
               )}
-              <DropdownMenuItem onClick={() => setMemoryOpen(true)}>
+              <DropdownMenuItem
+                onClick={() => {
+                  setMemoryMounted(true);
+                  setMemoryOpen(true);
+                }}
+              >
                 <Brain className="size-4" />
                 <span>记忆管理</span>
                 {pendingMemoryCount > 0 && (
@@ -150,7 +163,7 @@ export function AccountMenu({ switchTo }: Props) {
           </DropdownMenu>
         </SidebarMenuItem>
       </SidebarMenu>
-      <MemoryCenterDialog open={memoryOpen} onOpenChange={setMemoryOpen} />
+      {memoryMounted && <MemoryCenterDialog open={memoryOpen} onOpenChange={setMemoryOpen} />}
     </>
   );
 }
