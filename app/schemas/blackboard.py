@@ -117,6 +117,7 @@ class BlackboardRelatedTopicOut(BaseModel):
         examples=["idle", "running"],
     )
     status_label: str = Field(description="话题状态中文展示标签", examples=["空闲", "思考生成中"])
+    goal: str = Field(default="", description="关联话题的核心目标摘要", examples=["核对华南区 Q4 营收差异", ""])
     latest_conclusion: str = Field(default="", description="该话题最新进展或答复结论摘要", examples=["已完成初步合规筛查。"])
     progress_summary: str = Field(default="", description="当前在途任务的任务清单进度摘要", examples=["已完成 1/3", ""])
     updated_at: UtcDatetime = Field(description="话题最近活跃时间（UTC）", examples=["2026-12-16T08:02:00Z"])
@@ -127,12 +128,18 @@ class BlackboardSharedFileOut(BaseModel):
 
     artifact_id: str = Field(description="文件产物唯一 ID", examples=["550e8400-e29b-41d4-a716-446655440040"])
     filename: str = Field(description="文件名", examples=["Q4营收分析报告.md"])
+    sandbox_path: str | None = Field(
+        default=None,
+        description="文件在智能体代码沙箱与 read_file 工具中的只读挂载路径",
+        examples=["/input/Q4营收分析报告.md", None],
+    )
     version_no: int = Field(default=1, ge=1, description="当前最新版本号", examples=[2])
     producer_name: str = Field(description="文件产出者或上传者名称", examples=["财务分析专家"])
     producer_thread_id: str | None = Field(default=None, description="产出该文件的子代理线程 ID；非子代理产出为空", examples=[None])
     media_type: str = Field(description="服务端核验后的媒体类型", examples=["text/markdown"])
     byte_size: int = Field(default=0, ge=0, description="文件字节大小", examples=[12480])
     change_summary: str | None = Field(default=None, description="本版本变更或内容语义摘要", examples=["补充了华南区 Q4 同比拆解与风险提示。", None])
+    note: str | None = Field(default=None, description="共享参考文件附带备注；无备注时为空", examples=["财务部核定口径", None])
     updated_at: UtcDatetime = Field(description="文件最新版本更新时间（UTC）", examples=["2026-12-16T08:03:00Z"])
 
 
@@ -175,6 +182,11 @@ class BlackboardSnapshotOut(BaseModel):
         examples=[[]],
     )
     files_overflow_count: int = Field(default=0, ge=0, description="因展示上限未展开的其余共享文件数量", examples=[0])
+    rendered_prompt: str = Field(
+        default="",
+        description="后端按本黑板快照渲染并实际注入给智能体运行上下文的完整 Markdown 原文；无活跃协作黑板内容时为空字符串",
+        examples=["## 项目工作区协作黑板（Q4财务复盘工作区）...", ""],
+    )
 
 
 def safe_interrupt_kind(raw: InterruptKind | str | None) -> InterruptKind | None:
@@ -394,71 +406,132 @@ def format_topic_digest_snippet(
     return ""
 
 
+def format_blackboard_task_line(task: BlackboardTaskItemOut) -> str:
+    """将协同任务态势条目格式化为前后端与 Agent 运行上下文严格同源的单行摘要。"""
+    line = f"- [{task.relation}] {task.title} | 执行者={task.actor_name} | 状态={task.status_label} (run_id={task.run_id})"
+    if task.session_id:
+        line += f" | session_id={task.session_id}"
+    if task.progress_summary:
+        line += f" [{task.progress_summary}]"
+    if task.pending_sync:
+        line += " [待同步]"
+    return line
+
+
+def format_blackboard_topic_line(topic: BlackboardRelatedTopicOut) -> str:
+    """将关联开放话题条目格式化为前后端与 Agent 运行上下文严格同源的单行摘要。"""
+    line = f"- {topic.title} (session_id={topic.session_id}) | 归属={topic.actor_name} | 状态={topic.status_label}"
+    if topic.progress_summary:
+        line += f" [{topic.progress_summary}]"
+    if topic.goal:
+        line += f' | 目标="{topic.goal}"'
+    if topic.latest_conclusion:
+        line += f' | 进展="{topic.latest_conclusion}"'
+    return line
+
+
+def format_blackboard_file_line(fitem: BlackboardSharedFileOut) -> str:
+    """将共享文件条目格式化为前后端与 Agent 运行上下文严格同源的单行索引。"""
+    line = (
+        f"- {fitem.sandbox_path or fitem.filename} | 文件名={fitem.filename} | 版本=v{fitem.version_no}"
+        f" | 来源={fitem.producer_name} | 类型={fitem.media_type}"
+        f" | 大小={fitem.byte_size} B | artifact_id={fitem.artifact_id}"
+    )
+    if fitem.change_summary:
+        line += f" | 摘要={fitem.change_summary}"
+    if fitem.note:
+        line += f" | 备注={fitem.note}"
+    return line
+
+
+def render_blackboard_tasks_markdown(
+    tasks: Sequence[BlackboardTaskItemOut],
+    *,
+    overflow_count: int = 0,
+) -> str:
+    """将在途与待同步协同任务列表渲染为统一 Markdown 分节；无任务时返回空字符串。"""
+    if not tasks and overflow_count <= 0:
+        return ""
+    lines = [format_blackboard_task_line(task) for task in tasks]
+    if overflow_count > 0:
+        lines.append(f"… 另有 {overflow_count} 个在途/排队任务未展开")
+    return "### 在途与待同步任务\n" + "\n".join(lines)
+
+
+def render_blackboard_signals_markdown(
+    signals: Sequence[BlackboardSignalItemOut],
+    *,
+    pending_count: int,
+) -> str:
+    """将异步事件信号列表渲染为统一 Markdown 分节；无信号时返回空字符串。"""
+    if not signals:
+        return ""
+    sig_lines = [f"- [{sig.state}] {sig.summary}" for sig in signals]
+    return f"### 异步事件信号（待消费 {pending_count}）\n" + "\n".join(sig_lines)
+
+
+def render_blackboard_topics_markdown(
+    topics: Sequence[BlackboardRelatedTopicOut],
+    *,
+    overflow_count: int = 0,
+) -> str:
+    """将关联开放话题列表渲染为统一 Markdown 分节；无话题时返回空字符串。"""
+    if not topics and overflow_count <= 0:
+        return ""
+    topic_lines = [format_blackboard_topic_line(topic) for topic in topics]
+    if overflow_count > 0:
+        topic_lines.append(f"… 另有 {overflow_count} 个关联话题未展开")
+    return "### 关联开放话题\n" + "\n".join(topic_lines)
+
+
+def render_blackboard_files_markdown(
+    files: Sequence[BlackboardSharedFileOut],
+    *,
+    overflow_count: int = 0,
+) -> str:
+    """将共享文件与交付物列表渲染为统一 Markdown 分节；无文件时返回空字符串。"""
+    if not files and overflow_count <= 0:
+        return ""
+    file_lines = [format_blackboard_file_line(fitem) for fitem in files]
+    if overflow_count > 0:
+        file_lines.append(f"… 另有 {overflow_count} 个共享文件未展开")
+    return "### 共享文件与交付物\n" + "\n".join(file_lines)
+
+
 def render_blackboard_prompt_markdown(snapshot: BlackboardSnapshotOut) -> str:
-    """将统一结构化协作黑板快照渲染为面向 LLM 上下文注入的简洁 Markdown 视图。"""
+    """将统一结构化协作黑板快照渲染为面向 LLM 上下文注入的完整 Markdown 原文；无活跃协作内容时返回空字符串。"""
+    body_sections = [
+        section
+        for section in (
+            render_blackboard_tasks_markdown(snapshot.active_tasks),
+            render_blackboard_signals_markdown(
+                snapshot.pending_signals,
+                pending_count=snapshot.pending_inbox_count,
+            ),
+            render_blackboard_topics_markdown(
+                snapshot.related_topics,
+                overflow_count=snapshot.topics_overflow_count,
+            ),
+            render_blackboard_files_markdown(
+                snapshot.shared_files,
+                overflow_count=snapshot.files_overflow_count,
+            ),
+        )
+        if section
+    ]
+    if not body_sections:
+        return ""
     scope_titles = {
         "session": "个人会话协作黑板",
         "project": f"项目工作区协作黑板（{snapshot.project_name or snapshot.project_id or ''}）",
         "space": f"协作空间共享黑板（{snapshot.space_title or snapshot.space_id or ''}）",
     }
-    sections: list[str] = [f"## {scope_titles.get(snapshot.scope_kind, '协作黑板')}"]
-
-    if snapshot.topic_digest is not None:
-        digest_lines: list[str] = []
-        if snapshot.topic_digest.goal:
-            digest_lines.append(f"- 目标：{snapshot.topic_digest.goal}")
-        if snapshot.topic_digest.latest_conclusion:
-            digest_lines.append(f"- 最新进展：{snapshot.topic_digest.latest_conclusion}")
-        if snapshot.topic_digest.key_artifacts:
-            digest_lines.append(f"- 关键交付物：{', '.join(snapshot.topic_digest.key_artifacts)}")
-        if digest_lines:
-            sections.append("### 当前话题进展\n" + "\n".join(digest_lines))
-
-    if snapshot.active_tasks:
-        task_lines: list[str] = []
-        for task in snapshot.active_tasks:
-            line = f"- [{task.relation}] {task.title} | 执行者={task.actor_name} | 状态={task.status_label} (run_id={task.run_id})"
-            if task.progress_summary:
-                line += f" [{task.progress_summary}]"
-            if task.pending_sync:
-                line += " [待同步]"
-            task_lines.append(line)
-        sections.append("### 在途与待同步任务\n" + "\n".join(task_lines))
-
-    if snapshot.pending_signals:
-        sig_lines = [f"- [{sig.state}] {sig.summary}" for sig in snapshot.pending_signals]
-        sections.append(f"### 异步事件信号（待消费 {snapshot.pending_inbox_count}）\n" + "\n".join(sig_lines))
-
-    if snapshot.related_topics:
-        topic_lines: list[str] = []
-        for topic in snapshot.related_topics:
-            line = f"- {topic.title} (session_id={topic.session_id}) | 归属={topic.actor_name} | 状态={topic.status_label}"
-            if topic.progress_summary:
-                line += f" [{topic.progress_summary}]"
-            if topic.latest_conclusion:
-                line += f' | 进展="{topic.latest_conclusion}"'
-            topic_lines.append(line)
-        if snapshot.topics_overflow_count > 0:
-            topic_lines.append(f"… 另有 {snapshot.topics_overflow_count} 个关联话题未展开")
-        sections.append("### 关联开放话题\n" + "\n".join(topic_lines))
-
-    if snapshot.shared_files:
-        file_lines: list[str] = []
-        for fitem in snapshot.shared_files:
-            line = f"- {fitem.filename} (v{fitem.version_no}, 来源={fitem.producer_name}, artifact_id={fitem.artifact_id})"
-            if fitem.change_summary:
-                line += f" | 摘要={fitem.change_summary}"
-            file_lines.append(line)
-        if snapshot.files_overflow_count > 0:
-            file_lines.append(f"… 另有 {snapshot.files_overflow_count} 个共享文件未展开")
-        sections.append("### 共享文件与交付物\n" + "\n".join(file_lines))
-
-    return "\n\n".join(sections)
+    return "\n\n".join([f"## {scope_titles.get(snapshot.scope_kind, '协作黑板')}", *body_sections])
 
 
 def compute_blackboard_fingerprint(snapshot: BlackboardSnapshotOut) -> str:
-    """基于黑板实质内容计算稳定 SHA-256 短指纹（忽略 fingerprint 与顶层 updated_at）。"""
-    payload = snapshot.model_dump(mode="json", exclude={"fingerprint", "updated_at"})
+    """基于黑板实质内容计算稳定 SHA-256 短指纹（忽略 fingerprint、顶层 updated_at 与派生 rendered_prompt）。"""
+    payload = snapshot.model_dump(mode="json", exclude={"fingerprint", "updated_at", "rendered_prompt"})
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return sha256(raw.encode("utf-8")).hexdigest()[:24]
 

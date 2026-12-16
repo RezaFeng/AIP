@@ -15,6 +15,7 @@ from pydantic_ai.tools import Tool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.context_budget import ProportionalContextBudgeter, pack_items_within_budget
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.common import MessageRole
@@ -27,6 +28,12 @@ from app.models.auth import Admin
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage
 from app.models.session import AgentSession
+from app.schemas.blackboard import (
+    format_blackboard_task_line,
+    format_blackboard_topic_line,
+    render_blackboard_tasks_markdown,
+    render_blackboard_topics_markdown,
+)
 from app.schemas.task_list import summarize_task_list_progress
 from app.services.agents.service import (
     ensure_user_default_agent,
@@ -62,12 +69,12 @@ from app.services.runs.lifecycle import (
     update_queued_run_by_actor,
 )
 from app.services.runs.queries import load_run_user_message_and_attachments
+from app.services.sessions.blackboard import build_session_blackboard_out
 from app.services.sessions.delegation import load_delegatable_roster
 from app.services.sessions.inbox import INBOX_SOURCE_WORKSPACE_TASK_TERMINAL, enqueue_session_inbox_event
 from app.services.sessions.service import (
     effective_session_model,
     list_space_topic_sessions,
-    load_project_sibling_session_digests,
     validate_session_model,
 )
 from app.services.skills.bindings import snapshot_run_skills
@@ -807,60 +814,68 @@ async def _project_blackboard_context_provider(
     catalog_model: ModelCatalog | None,
     resume: bool,
 ) -> list[RunContextContribution]:
-    """为单人项目工作区主运行注入同项目其他活跃/排队/挂起运行与其他开放会话的共享黑板动态。"""
-    del catalog_model
-    if resume or run.project_id is None or run.space_id is not None or run.parent_run_id is not None:
+    """为单人项目工作区主运行注入与前端黑板严格同源的项目共享黑板动态（同项目活跃任务与兄弟开放话题）。"""
+    if (
+        resume
+        or run.project_id is None
+        or run.space_id is not None
+        or run.parent_run_id is not None
+        or run.session_id is None
+    ):
         return []
 
-    peer_runs = list(
-        (
-            await db.scalars(
-                select(AgentRun)
-                .where(
-                    AgentRun.project_id == run.project_id,
-                    AgentRun.owner_id == run.owner_id,
-                    AgentRun.space_id.is_(None),
-                    AgentRun.parent_run_id.is_(None),
-                    AgentRun.id != run.id,
-                    AgentRun.state.not_in(TERMINAL_STATES),
-                    AgentRun.is_deleted == 0,
-                )
-                .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
-                .limit(12)
-            )
-        ).all()
+    session = await db.scalar(
+        select(AgentSession).where(
+            AgentSession.id == run.session_id,
+            AgentSession.owner_id == run.owner_id,
+            AgentSession.project_id == run.project_id,
+            AgentSession.space_id.is_(None),
+            AgentSession.is_deleted == 0,
+        )
     )
-
-    sibling_digests = await load_project_sibling_session_digests(
-        db,
-        project_id=run.project_id,
-        owner_id=run.owner_id,
-        exclude_session_id=run.session_id,
-        limit=8,
-    )
-
-    if not peer_runs and not sibling_digests:
+    if session is None:
         return []
 
-    agent_names = await _load_agent_names_map(db, [r.agent_id for r in peer_runs])
-    lines: list[str] = []
+    snapshot = await build_session_blackboard_out(db, session, run.owner_id, exclude_run_id=run.id)
+    peer_tasks = [task for task in snapshot.active_tasks if task.relation == "peer_project"]
+    if not peer_tasks and not snapshot.related_topics:
+        return []
 
-    if peer_runs:
-        lines.append("### 同项目在途 / 排队 / 待审批运行")
-        for r in peer_runs:
-            agent_label = agent_names.get(r.agent_id, f"智能体#{r.agent_id}") if r.agent_id is not None else "默认主控"
-            progress = summarize_task_list_progress(r.task_list)
-            prog_part = f" | {progress}" if progress else ""
-            lines.append(f"- run_id={r.id} | session_id={r.session_id or '-'} | 执行者={agent_label} | 状态={r.state}{prog_part}")
+    context_window = catalog_model.context_window if catalog_model is not None else None
+    budget = ProportionalContextBudgeter().allocate(context_window=context_window)
+    if peer_tasks and snapshot.related_topics:
+        task_budget = max(32, int(budget.blackboard_tokens * 0.45))
+        topic_budget = max(32, budget.blackboard_tokens - task_budget)
+    else:
+        task_budget = budget.blackboard_tokens
+        topic_budget = budget.blackboard_tokens
 
-    if sibling_digests:
-        lines.append("### 同项目其他开放会话近期进展")
-        for digest in sibling_digests:
-            agent_label = digest["agent_name"]
-            state_part = f" | 最近状态={digest['latest_run_state']}" if digest["latest_run_state"] else ""
-            excerpt = digest["latest_excerpt"]
-            excerpt_part = f" | 最近结论={excerpt}" if excerpt else ""
-            lines.append(f"- session_id={digest['session_id']} | 标题={digest['title']} | 绑定={agent_label}{state_part}{excerpt_part}")
+    sections: list[str] = []
+    if peer_tasks:
+        selected_tasks, task_overflow = pack_items_within_budget(
+            peer_tasks,
+            task_budget,
+            render_fn=format_blackboard_task_line,
+        )
+        tasks_md = render_blackboard_tasks_markdown(selected_tasks, overflow_count=task_overflow)
+        if tasks_md:
+            sections.append(tasks_md)
+
+    if snapshot.related_topics:
+        selected_topics, topic_overflow = pack_items_within_budget(
+            snapshot.related_topics,
+            topic_budget,
+            render_fn=format_blackboard_topic_line,
+        )
+        topics_md = render_blackboard_topics_markdown(
+            selected_topics,
+            overflow_count=snapshot.topics_overflow_count + topic_overflow,
+        )
+        if topics_md:
+            sections.append(topics_md)
+
+    if not sections:
+        return []
 
     return [
         RunContextContribution(
@@ -869,7 +884,7 @@ async def _project_blackboard_context_provider(
                 ContextDocumentItem(
                     source=PROJECT_BLACKBOARD_PLUGIN_NAME,
                     title="项目工作区共享黑板",
-                    content="\n".join(lines),
+                    content="\n\n".join(sections),
                 ),
             ),
             guidance="你可通过工作区任务编排工具查看、派发或管理同项目下的其他会话与后台任务。",

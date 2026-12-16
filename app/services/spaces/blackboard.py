@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -18,7 +18,7 @@ from app.core.enums.space import SpaceFileSource, SpaceSenderType
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
-from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
+from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunInterrupt
 from app.models.space import CollabMessage, CollabSpace
 from app.schemas.blackboard import (
     BlackboardRelatedTopicOut,
@@ -28,17 +28,25 @@ from app.schemas.blackboard import (
     blackboard_timestamp_seconds,
     classify_blackboard_task_status,
     compute_blackboard_fingerprint,
+    format_blackboard_file_line,
     format_blackboard_prompt_run_state,
+    format_blackboard_task_line,
+    format_blackboard_topic_line,
     format_topic_digest_snippet,
     max_blackboard_timestamp,
     normalize_topic_digest,
+    render_blackboard_files_markdown,
+    render_blackboard_prompt_markdown,
+    render_blackboard_tasks_markdown,
+    render_blackboard_topics_markdown,
     safe_interrupt_kind,
 )
 from app.schemas.task_list import summarize_task_list_progress
 from app.services.agents.service import format_specialist_roster_line, normalize_delegation_card
-from app.services.artifacts.access import load_accessible_artifacts_by_ids
+from app.services.artifacts.access import load_accessible_artifacts_by_ids, safe_input_filename
 from app.services.artifacts.codecs import ArtifactNotFoundError
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
+from app.services.runs.hooks import ContextDocumentItem
 from app.services.runs.lifecycle import TERMINAL_STATES
 from app.services.sessions.service import (
     SpaceTopicSessionSummary,
@@ -67,6 +75,7 @@ class SpaceBlackboardFileItem:
 
     artifact_id: str
     filename: str
+    sandbox_path: str
     version_no: int
     producer_name: str
     media_type: str
@@ -161,20 +170,25 @@ async def load_visible_space_blackboard_files(
             actor_id,
             [item.artifact_id for item in raw_out],
         )
-        return [
-            SpaceBlackboardFileItem(
-                artifact_id=item.artifact_id,
-                filename=item.filename,
-                version_no=max(1, int(item.version_no or 1)),
-                producer_name=item.producer_name,
-                media_type=item.media_type,
-                byte_size=max(0, int(item.byte_size or 0)),
-                change_summary=item.change_summary,
-                updated_at=item.created_at or now,
+        used_names: set[str] = set()
+        items: list[SpaceBlackboardFileItem] = []
+        for item in raw_out:
+            if item.artifact_id not in allowed_ids:
+                continue
+            items.append(
+                SpaceBlackboardFileItem(
+                    artifact_id=item.artifact_id,
+                    filename=item.filename,
+                    sandbox_path=f"/input/{safe_input_filename(item.filename, used_names)}",
+                    version_no=max(1, int(item.version_no or 1)),
+                    producer_name=item.producer_name,
+                    media_type=item.media_type,
+                    byte_size=max(0, int(item.byte_size or 0)),
+                    change_summary=item.change_summary,
+                    updated_at=item.created_at or now,
+                )
             )
-            for item in raw_out
-            if item.artifact_id in allowed_ids
-        ]
+        return items
 
     # 无显式调用成员（如后台智能感知路由）：复用 list_run_visible_space_files 并以空间所有者身份核验 READY 与非 INTERNAL 可见性
     effective_actor = space_owner_id
@@ -214,7 +228,8 @@ async def load_visible_space_blackboard_files(
         if agent_ids
         else {}
     )
-    items: list[SpaceBlackboardFileItem] = []
+    used_names = set()
+    items = []
     for fitem in filtered:
         if fitem.producer_agent_id is not None:
             producer = agent_names.get(int(fitem.producer_agent_id), f"智能体#{fitem.producer_agent_id}")
@@ -228,6 +243,7 @@ async def load_visible_space_blackboard_files(
             SpaceBlackboardFileItem(
                 artifact_id=fitem.artifact_id,
                 filename=fitem.filename,
+                sandbox_path=f"/input/{safe_input_filename(fitem.filename, used_names)}",
                 version_no=max(1, int(fitem.version_no or 1)),
                 producer_name=producer,
                 media_type=fitem.media_type,
@@ -661,75 +677,15 @@ async def build_space_blackboard_snapshot(
     )
 
 
-async def build_peer_in_flight_blackboard_lines(
-    db: AsyncSession,
-    space_id: str,
+def _project_space_blackboard_tasks(
+    state: _SpaceBlackboardDomainState,
     *,
-    exclude_run_id: str,
-    context_window: int | None = None,
-    budgeter: ProportionalContextBudgeter | None = None,
-) -> list[str]:
-    """供空间运行上下文注入：复用统一黑板底层查询返回同群其他在途/排队/中断任务实时状态。"""
-    state = await _load_space_blackboard_domain_state(
-        db,
-        space_id,
-        include_subagents=False,
-        include_files=False,
-        include_snippets=False,
-        include_pending_interrupts=False,
-        exclude_run_id=exclude_run_id,
-    )
-    if not state.active_main_runs:
-        return []
-    all_lines = [
-        _format_in_flight_line(
-            run,
-            agent_names=state.agent_names,
-            session_title_by_id=state.session_title_by_id,
-            input_by_run_id=state.input_by_run_id,
-            include_session_id=False,
-        )
-        for run in state.active_main_runs
-    ]
-    budget = (budgeter or ProportionalContextBudgeter()).allocate(context_window=context_window)
-    selected, overflow = pack_items_within_budget(
-        all_lines,
-        budget.blackboard_tokens,
-        render_fn=lambda line: line,
-    )
-    if overflow > 0:
-        selected.append(f"… 另有 {overflow} 个在途/排队任务未展开")
-    return selected
-
-
-async def build_space_blackboard_out(
-    db: AsyncSession,
-    space_id: str,
-    actor_id: int,
-) -> BlackboardSnapshotOut:
-    """校验空间成员身份后，复用统一受控查询构造对外协作空间结构化黑板快照。"""
-    space, _member = await get_active_space_and_member(db, space_id, actor_id)
-    now = shanghai_now(naive=True)
-
-    state = await _load_space_blackboard_domain_state(
-        db,
-        space.id,
-        actor_id=actor_id,
-        space_owner_id=int(space.owner_id),
-        include_subagents=True,
-        include_files=True,
-        include_snippets=True,
-        include_pending_interrupts=True,
-    )
-    all_active_runs = [*state.active_main_runs, *state.active_subagent_runs]
-
-    runs_by_session: dict[str, list[AgentRun]] = {}
-    for run in state.active_main_runs:
-        if run.session_id:
-            runs_by_session.setdefault(run.session_id, []).append(run)
-
+    include_subagents: bool,
+    now: datetime,
+) -> list[BlackboardTaskItemOut]:
+    runs = [*state.active_main_runs, *state.active_subagent_runs] if include_subagents else list(state.active_main_runs)
     active_tasks: list[BlackboardTaskItemOut] = []
-    for run in all_active_runs:
+    for run in runs:
         is_sub = run.parent_run_id is not None
         if run.agent_id is not None:
             actor_name = state.agent_names.get(int(run.agent_id), f"智能体#{run.agent_id}")
@@ -769,21 +725,19 @@ async def build_space_blackboard_out(
             item.run_id,
         )
     )
+    return active_tasks
 
-    topic_digest = None
-    for sess in state.open_sessions:
-        candidate = normalize_topic_digest(
-            sess.topic_digest_json,
-            fallback_preview=sess.last_reply_preview,
-            fallback_updated_at=sess.updated_at,
-        )
-        if candidate is not None:
-            topic_digest = candidate
-            break
 
-    topics_overflow_count = max(0, len(state.open_sessions) - _SPACE_BLACKBOARD_MAX_TOPICS)
+def _project_space_blackboard_topics(
+    state: _SpaceBlackboardDomainState,
+) -> list[BlackboardRelatedTopicOut]:
+    runs_by_session: dict[str, list[AgentRun]] = {}
+    for run in state.active_main_runs:
+        if run.session_id:
+            runs_by_session.setdefault(run.session_id, []).append(run)
+
     related_topics: list[BlackboardRelatedTopicOut] = []
-    for sess in state.open_sessions[:_SPACE_BLACKBOARD_MAX_TOPICS]:
+    for sess in state.open_sessions:
         actor_name = (
             SPACE_ASSISTANT_NAME
             if sess.agent_id is None
@@ -804,9 +758,8 @@ async def build_space_blackboard_out(
             fallback_preview=sess.last_reply_preview or state.latest_msg_by_session.get(sess.id),
             fallback_updated_at=sess.updated_at,
         )
+        goal = s_digest.goal if s_digest is not None else ""
         conclusion = s_digest.latest_conclusion if s_digest is not None else state.latest_msg_by_session.get(sess.id, "")
-        if not conclusion and s_digest is not None:
-            conclusion = s_digest.goal
         related_topics.append(
             BlackboardRelatedTopicOut(
                 session_id=sess.id,
@@ -815,33 +768,211 @@ async def build_space_blackboard_out(
                 actor_name=actor_name,
                 busy_state=busy_state,
                 status_label=status_label,
+                goal=goal,
                 latest_conclusion=conclusion,
                 progress_summary=progress_summary,
                 updated_at=sess.updated_at,
             )
         )
+    return related_topics
 
-    files_overflow_count = max(0, len(state.visible_files) - _SPACE_BLACKBOARD_MAX_FILES)
-    shared_files = [
+
+def _project_space_blackboard_files(
+    visible_files: Sequence[SpaceBlackboardFileItem],
+    *,
+    mounted_path_by_artifact: Mapping[str, str] | None = None,
+) -> list[BlackboardSharedFileOut]:
+    return [
         BlackboardSharedFileOut(
             artifact_id=fitem.artifact_id,
             filename=fitem.filename,
+            sandbox_path=(
+                mounted_path_by_artifact.get(fitem.artifact_id, fitem.sandbox_path)
+                if mounted_path_by_artifact is not None
+                else fitem.sandbox_path
+            ),
             version_no=fitem.version_no,
             producer_name=fitem.producer_name,
             producer_thread_id=None,
             media_type=fitem.media_type,
             byte_size=fitem.byte_size,
             change_summary=fitem.change_summary,
+            note=None,
             updated_at=fitem.updated_at,
         )
-        for fitem in state.visible_files[:_SPACE_BLACKBOARD_MAX_FILES]
+        for fitem in visible_files
     ]
+
+
+async def build_peer_in_flight_blackboard_lines(
+    db: AsyncSession,
+    space_id: str,
+    *,
+    exclude_run_id: str,
+    context_window: int | None = None,
+    budgeter: ProportionalContextBudgeter | None = None,
+) -> list[str]:
+    """供空间运行恢复增量上下文注入：复用统一黑板底层查询返回同群其他在途/排队/中断任务实时状态。"""
+    now = shanghai_now(naive=True)
+    state = await _load_space_blackboard_domain_state(
+        db,
+        space_id,
+        include_subagents=False,
+        include_files=False,
+        include_snippets=False,
+        include_pending_interrupts=True,
+        exclude_run_id=exclude_run_id,
+    )
+    active_tasks = _project_space_blackboard_tasks(state, include_subagents=False, now=now)
+    if not active_tasks:
+        return []
+    budget = (budgeter or ProportionalContextBudgeter()).allocate(context_window=context_window)
+    selected, overflow = pack_items_within_budget(
+        active_tasks,
+        budget.blackboard_tokens,
+        render_fn=format_blackboard_task_line,
+    )
+    lines = [format_blackboard_task_line(task) for task in selected]
+    if overflow > 0:
+        lines.append(f"… 另有 {overflow} 个在途/排队任务未展开")
+    return lines
+
+
+async def build_space_run_blackboard_documents(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    context_window: int | None = None,
+    budgeter: ProportionalContextBudgeter | None = None,
+) -> list[ContextDocumentItem]:
+    """与前端空间黑板严格同源：复用 _load_space_blackboard_domain_state 产出在途任务、开放话题与群共享文件三块文档。"""
+    if run.space_id is None:
+        return []
+    now = shanghai_now(naive=True)
+    space_owner_id = await db.scalar(
+        select(CollabSpace.owner_id).where(CollabSpace.id == run.space_id, CollabSpace.is_deleted == 0)
+    )
+    state = await _load_space_blackboard_domain_state(
+        db,
+        run.space_id,
+        actor_id=None,
+        space_owner_id=int(space_owner_id) if space_owner_id is not None else None,
+        include_subagents=False,
+        include_files=True,
+        include_snippets=True,
+        include_pending_interrupts=True,
+        exclude_run_id=run.id,
+    )
+
+    budget = (budgeter or ProportionalContextBudgeter()).allocate(context_window=context_window)
+    docs: list[ContextDocumentItem] = []
+
+    active_tasks = _project_space_blackboard_tasks(state, include_subagents=False, now=now)
+    if active_tasks:
+        selected_tasks, task_overflow = pack_items_within_budget(
+            active_tasks,
+            budget.blackboard_tokens,
+            render_fn=format_blackboard_task_line,
+        )
+        tasks_md = render_blackboard_tasks_markdown(selected_tasks, overflow_count=task_overflow)
+        if tasks_md:
+            docs.append(
+                ContextDocumentItem(
+                    source="collab_space_blackboard_tasks",
+                    title="空间共享黑板：当前群内其他在途与排队任务实时看板",
+                    content=tasks_md,
+                )
+            )
+
+    related_topics = _project_space_blackboard_topics(state)
+    if related_topics:
+        selected_topics, topic_overflow = pack_items_within_budget(
+            related_topics,
+            budget.blackboard_tokens,
+            render_fn=format_blackboard_topic_line,
+        )
+        topics_md = render_blackboard_topics_markdown(selected_topics, overflow_count=topic_overflow)
+        if topics_md:
+            docs.append(
+                ContextDocumentItem(
+                    source="collab_space_blackboard_topics",
+                    title="空间共享黑板：群内开放话题目标与最新结论进展",
+                    content=topics_md,
+                )
+            )
+
+    if state.visible_files:
+        explicit_rows = (
+            await db.execute(
+                select(AgentMessageAttachment.artifact_id, AgentMessageAttachment.filename)
+                .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
+                .where(AgentRunMessage.run_id == run.id)
+                .order_by(AgentMessageAttachment.position)
+            )
+        ).all()
+        used_names: set[str] = set()
+        mounted_path_by_artifact: dict[str, str] = {}
+        for art_id, fname in explicit_rows:
+            art_key = str(art_id)
+            if art_key not in mounted_path_by_artifact:
+                mounted_path_by_artifact[art_key] = f"/input/{safe_input_filename(str(fname), used_names)}"
+        for fitem in state.visible_files:
+            if fitem.artifact_id not in mounted_path_by_artifact:
+                mounted_path_by_artifact[fitem.artifact_id] = f"/input/{safe_input_filename(fitem.filename, used_names)}"
+        shared_files = _project_space_blackboard_files(
+            state.visible_files,
+            mounted_path_by_artifact=mounted_path_by_artifact,
+        )
+        selected_files, file_overflow = pack_items_within_budget(
+            shared_files,
+            budget.blackboard_tokens,
+            render_fn=format_blackboard_file_line,
+        )
+        files_md = render_blackboard_files_markdown(selected_files, overflow_count=file_overflow)
+        if files_md:
+            docs.append(
+                ContextDocumentItem(
+                    source="collab_space_files",
+                    title="已挂载至 /input 的群共享文件清单（最新版本，可直接用 read_file 或代码沙箱读取）",
+                    content=files_md,
+                )
+            )
+
+    return docs
+
+
+async def build_space_blackboard_out(
+    db: AsyncSession,
+    space_id: str,
+    actor_id: int,
+) -> BlackboardSnapshotOut:
+    """校验空间成员身份后，复用统一受控查询构造对外协作空间结构化黑板快照。"""
+    space, _member = await get_active_space_and_member(db, space_id, actor_id)
+    now = shanghai_now(naive=True)
+
+    state = await _load_space_blackboard_domain_state(
+        db,
+        space.id,
+        actor_id=actor_id,
+        space_owner_id=int(space.owner_id),
+        include_subagents=True,
+        include_files=True,
+        include_snippets=True,
+        include_pending_interrupts=True,
+    )
+
+    active_tasks = _project_space_blackboard_tasks(state, include_subagents=True, now=now)
+    all_topics = _project_space_blackboard_topics(state)
+    topics_overflow_count = max(0, len(all_topics) - _SPACE_BLACKBOARD_MAX_TOPICS)
+    related_topics = all_topics[:_SPACE_BLACKBOARD_MAX_TOPICS]
+
+    files_overflow_count = max(0, len(state.visible_files) - _SPACE_BLACKBOARD_MAX_FILES)
+    shared_files = _project_space_blackboard_files(state.visible_files[:_SPACE_BLACKBOARD_MAX_FILES])
 
     snapshot_updated_at = max_blackboard_timestamp(
         [
             space.last_message_at,
             space.update_time or space.create_time,
-            topic_digest.updated_at if topic_digest is not None else None,
             *(t.updated_at for t in active_tasks),
             *(rt.updated_at for rt in related_topics),
             *(sf.updated_at for sf in shared_files),
@@ -858,7 +989,7 @@ async def build_space_blackboard_out(
         space_title=space.title,
         fingerprint="",
         updated_at=snapshot_updated_at,
-        topic_digest=topic_digest,
+        topic_digest=None,
         active_tasks=active_tasks,
         pending_inbox_count=0,
         pending_signals=[],
@@ -866,5 +997,12 @@ async def build_space_blackboard_out(
         topics_overflow_count=topics_overflow_count,
         shared_files=shared_files,
         files_overflow_count=files_overflow_count,
+        rendered_prompt="",
     )
-    return draft.model_copy(update={"fingerprint": compute_blackboard_fingerprint(draft)})
+    rendered_prompt = render_blackboard_prompt_markdown(draft)
+    return draft.model_copy(
+        update={
+            "fingerprint": compute_blackboard_fingerprint(draft),
+            "rendered_prompt": rendered_prompt,
+        }
+    )

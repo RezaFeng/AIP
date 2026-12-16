@@ -156,6 +156,14 @@ async def test_space_shared_files_is_latest_fifo_queue_and_persistent_sandbox_pr
             files_doc = next(d for d in all_docs if d.source == "collab_space_files")
             assert "/input/plan.md" in files_doc.content
             assert "/input/budget.xlsx" in files_doc.content
+            assert "类型=" in files_doc.content
+
+        bb_resp = await client.get(f"/api/v2/spaces/{space_id}/blackboard", headers=alice_h)
+        assert bb_resp.status_code == 200
+        bb_data = bb_resp.json()
+        assert bb_data["topic_digest"] is None
+        assert {item["sandbox_path"] for item in bb_data["shared_files"]} == {"/input/plan.md", "/input/budget.xlsx"}
+        assert files_doc.content in bb_data["rendered_prompt"]
 
         # 3) Worker 认领 run_1 进入 RUNNING，验证持久沙箱在活跃期不会被 hibernate_expired_sandboxes 误销毁
         queue = DatabaseRunQueue(env.sessions)

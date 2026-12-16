@@ -17,7 +17,13 @@ from app.core.settings import ArtifactStorageSettings
 from app.models.project import ProjectFile
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage
-from app.schemas.blackboard import build_topic_digest_payload, format_blackboard_prompt_run_state
+from app.schemas.blackboard import (
+    BlackboardSharedFileOut,
+    build_topic_digest_payload,
+    format_blackboard_file_line,
+    format_blackboard_prompt_run_state,
+)
+from app.schemas.project import ProjectFileOut
 from app.services.agents.service import register_agent_deleted_listener
 from app.services.artifacts.access import register_scoped_artifact_ids_provider
 from app.services.artifacts.store import list_ready_deliverables_by_runs
@@ -114,17 +120,22 @@ async def _load_project_peer_active_lines(
     return selected
 
 
-def _format_project_file_entry(item: Any) -> str:
-    entry = (
-        f"- {item.sandbox_path} | 文件名={item.filename} | 版本=v{item.version_no}"
-        f" | 来源={item.producer_name} | 类型={item.media_type}"
-        f" | 大小={item.byte_size} B | artifact_id={item.artifact_id}"
+def _format_project_file_entry(item: ProjectFileOut) -> str:
+    return format_blackboard_file_line(
+        BlackboardSharedFileOut(
+            artifact_id=item.artifact_id,
+            filename=item.filename,
+            sandbox_path=item.sandbox_path,
+            version_no=item.version_no,
+            producer_name=item.producer_name,
+            producer_thread_id=None,
+            media_type=item.media_type,
+            byte_size=item.byte_size,
+            change_summary=item.change_summary,
+            note=item.note,
+            updated_at=item.created_at,
+        )
     )
-    if item.change_summary:
-        entry = f"{entry} | 摘要={item.change_summary}"
-    if item.note:
-        entry = f"{entry} | 备注={item.note}"
-    return entry
 
 
 async def _load_project_scoped_artifact_ids(db: AsyncSession, run: AgentRun) -> list[str] | None:

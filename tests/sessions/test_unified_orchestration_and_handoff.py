@@ -376,6 +376,12 @@ async def test_workspace_tasks_project_mode_and_blackboard(tmp_path: Path) -> No
             assert "已完成 1/2" in blackboard_docs[0].content
             assert "竞品定价调研" in blackboard_docs[0].content
 
+        bb_http = await client.get(f"/api/v2/sessions/{session_id}/blackboard", headers=headers)
+        assert bb_http.status_code == 200
+        bb_json = bb_http.json()
+        assert bb_json["topic_digest"] is None
+        assert blackboard_docs[0].content in bb_json["rendered_prompt"]
+
         # 4. 列出工作区任务 & 取消排队任务
         list_tool = spec_by_name["list_workspace_tasks"].factory(tool_ctx)
         listed = json.loads(await invoke_tool(list_tool, tool_ctx, {"active_only": True, "limit": 10}))

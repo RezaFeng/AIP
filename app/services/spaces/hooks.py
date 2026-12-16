@@ -31,7 +31,11 @@ from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunInterrupt
 from app.models.space import CollabMessage, CollabSpace, CollabSpaceAgent, CollabSpaceMember
-from app.schemas.blackboard import build_topic_digest_payload
+from app.schemas.blackboard import (
+    BlackboardSharedFileOut,
+    build_topic_digest_payload,
+    format_blackboard_file_line,
+)
 from app.services.agents.service import normalize_delegation_card, register_agent_deleted_listener
 from app.services.artifacts.access import (
     register_artifact_access_provider,
@@ -88,7 +92,10 @@ from app.services.spaces.automations import (
     launch_space_automation_run,
     make_space_automation_observer,
 )
-from app.services.spaces.blackboard import build_peer_in_flight_blackboard_lines
+from app.services.spaces.blackboard import (
+    build_peer_in_flight_blackboard_lines,
+    build_space_run_blackboard_documents,
+)
 from app.services.spaces.files import (
     archive_artifact_to_space,
     check_space_artifacts_access,
@@ -391,6 +398,7 @@ async def _format_space_files_within_budget(
         if file_agent_ids
         else {}
     )
+    now = shanghai_now(naive=True)
     all_lines: list[str] = []
     for fitem in visible_files:
         if fitem.producer_agent_id is not None:
@@ -402,10 +410,22 @@ async def _format_space_files_within_budget(
         else:
             producer = "系统"
         mount_path = mounted_path_by_artifact[fitem.artifact_id]
-        summary_suffix = f" | 摘要={fitem.change_summary}" if fitem.change_summary else ""
         all_lines.append(
-            f"- {mount_path} | 文件名={fitem.filename} | 版本=v{fitem.version_no}"
-            f" | 来源={producer} | 大小={fitem.byte_size} B | artifact_id={fitem.artifact_id}{summary_suffix}"
+            format_blackboard_file_line(
+                BlackboardSharedFileOut(
+                    artifact_id=fitem.artifact_id,
+                    filename=fitem.filename,
+                    sandbox_path=mount_path,
+                    version_no=max(1, int(fitem.version_no or 1)),
+                    producer_name=producer,
+                    producer_thread_id=None,
+                    media_type=fitem.media_type,
+                    byte_size=max(0, int(fitem.byte_size or 0)),
+                    change_summary=fitem.change_summary,
+                    note=None,
+                    updated_at=fitem.update_time or fitem.create_time or now,
+                )
+            )
         )
     selected, overflow = pack_items_within_budget(
         all_lines,
@@ -586,37 +606,14 @@ async def _space_run_context_provider(
         )
     )
 
-    peer_task_lines = await build_peer_in_flight_blackboard_lines(
-        db,
-        run.space_id,
-        exclude_run_id=run.id,
-        context_window=context_window,
-        budgeter=budgeter,
-    )
-    if peer_task_lines:
-        docs.append(
-            ContextDocumentItem(
-                source="collab_space_blackboard_tasks",
-                title="空间共享黑板：当前群内其他在途与排队任务实时看板",
-                content="\n".join(peer_task_lines),
-            )
+    docs.extend(
+        await build_space_run_blackboard_documents(
+            db,
+            run,
+            context_window=context_window,
+            budgeter=budgeter,
         )
-
-    visible_files = await list_run_visible_space_files(db, run, limit=500)
-    file_lines = await _format_space_files_within_budget(
-        db,
-        run,
-        visible_files,
-        budget_tokens=budget.blackboard_tokens,
     )
-    if file_lines:
-        docs.append(
-            ContextDocumentItem(
-                source="collab_space_files",
-                title="已挂载至 /input 的群共享文件清单（最新版本，可直接用 read_file 或代码沙箱读取）",
-                content="\n".join(file_lines),
-            )
-        )
 
     timeline_lines, _ = await _pack_space_timeline_within_budget(
         db,

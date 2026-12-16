@@ -27,9 +27,11 @@ from app.schemas.blackboard import (
     compute_blackboard_fingerprint,
     max_blackboard_timestamp,
     normalize_topic_digest,
+    render_blackboard_prompt_markdown,
     safe_interrupt_kind,
 )
 from app.schemas.task_list import summarize_task_list_progress
+from app.services.artifacts.access import safe_input_filename
 from app.services.artifacts.store import list_session_files_overview
 from app.services.auth.grants import load_effective_grants, resolve_principal_context
 from app.services.projects.files import load_active_project_file_items
@@ -96,6 +98,8 @@ async def build_session_blackboard_out(
     db: AsyncSession,
     session: AgentSession,
     actor_id: int,
+    *,
+    exclude_run_id: str | None = None,
 ) -> BlackboardSnapshotOut:
     """聚合默认个人会话或项目工作区会话的结构化协作黑板快照（零 N+1，合并收件箱计数与列表查询）。"""
     is_project = session.project_id is not None
@@ -106,11 +110,6 @@ async def build_session_blackboard_out(
         project_name = project_names.get(session.project_id)
 
     now = shanghai_now(naive=True)
-    topic_digest = normalize_topic_digest(
-        session.topic_digest_json,
-        fallback_preview=session.last_reply_preview,
-        fallback_updated_at=session.update_time or session.create_time,
-    )
 
     # 1. 当前会话未结束子代理 + 待同步异步完成子代理（批量授权校验消除 can_access_run_agent N+1）
     active_subagents = list(
@@ -141,19 +140,22 @@ async def build_session_blackboard_out(
     # 2. 同项目其他活跃主运行（仅项目工作区）
     peer_project_runs: list[AgentRun] = []
     if session.project_id is not None:
+        peer_conds = [
+            AgentRun.project_id == session.project_id,
+            AgentRun.owner_id == actor_id,
+            AgentRun.space_id.is_(None),
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.session_id != session.id,
+            AgentRun.state.not_in(TERMINAL_STATES),
+            AgentRun.is_deleted == 0,
+        ]
+        if exclude_run_id is not None:
+            peer_conds.append(AgentRun.id != exclude_run_id)
         peer_project_runs = list(
             (
                 await db.scalars(
                     select(AgentRun)
-                    .where(
-                        AgentRun.project_id == session.project_id,
-                        AgentRun.owner_id == actor_id,
-                        AgentRun.space_id.is_(None),
-                        AgentRun.parent_run_id.is_(None),
-                        AgentRun.session_id != session.id,
-                        AgentRun.state.not_in(TERMINAL_STATES),
-                        AgentRun.is_deleted == 0,
-                    )
+                    .where(*peer_conds)
                     .order_by(AgentRun.update_time.desc(), AgentRun.create_time.desc(), AgentRun.id.desc())
                 )
             ).all()
@@ -358,9 +360,8 @@ async def build_session_blackboard_out(
             fallback_preview=sib.last_reply_preview,
             fallback_updated_at=sib.update_time or sib.create_time,
         )
+        goal = sib_digest.goal if sib_digest is not None else ""
         conclusion = sib_digest.latest_conclusion if sib_digest is not None else ""
-        if not conclusion and sib_digest is not None:
-            conclusion = sib_digest.goal
         related_topics.append(
             BlackboardRelatedTopicOut(
                 session_id=sib.id,
@@ -369,13 +370,14 @@ async def build_session_blackboard_out(
                 actor_name=actor_name,
                 busy_state=busy_state,
                 status_label=status_label,
+                goal=goal,
                 latest_conclusion=conclusion,
                 progress_summary=progress_summary,
                 updated_at=sib.update_time or sib.create_time or now,
             )
         )
 
-    # 6. 共享文件（项目工作区）或会话生成交付物（默认工作区）
+    # 6. 共享文件（项目工作区）或子代理跨线程产出交付物（个人单对话）
     shared_files: list[BlackboardSharedFileOut] = []
     files_overflow_count = 0
     if session.project_id is not None:
@@ -386,30 +388,43 @@ async def build_session_blackboard_out(
                 BlackboardSharedFileOut(
                     artifact_id=item.artifact_id,
                     filename=item.filename,
+                    sandbox_path=item.sandbox_path,
                     version_no=item.version_no,
                     producer_name=item.producer_name,
                     producer_thread_id=None,
                     media_type=item.media_type,
                     byte_size=item.byte_size,
                     change_summary=item.change_summary,
+                    note=item.note,
                     updated_at=item.created_at,
                 )
             )
     else:
         sess_files = await list_session_files_overview(db, session.id, actor_id)
-        deliverables = [f for f in sess_files if str(f.get("source") or "") == ArtifactOrigin.GENERATED.value]
+        deliverables = [
+            f
+            for f in sess_files
+            if str(f.get("source") or "") == ArtifactOrigin.GENERATED.value
+            and f.get("producer_thread_id")
+            and str(f["producer_thread_id"]) != session.thread_id
+        ]
         files_overflow_count = max(0, len(deliverables) - _BLACKBOARD_MAX_SHARED_FILES)
+        used_sandbox_names: set[str] = set()
         for item in deliverables[:_BLACKBOARD_MAX_SHARED_FILES]:
+            filename = str(item["filename"])
+            sandbox_path = f"/input/{safe_input_filename(filename, used_sandbox_names)}"
             shared_files.append(
                 BlackboardSharedFileOut(
                     artifact_id=str(item["artifact_id"]),
-                    filename=str(item["filename"]),
+                    filename=filename,
+                    sandbox_path=sandbox_path,
                     version_no=max(1, int(item.get("version_count") or 1)),
-                    producer_name=str(item.get("producer_name") or "主控助手"),
-                    producer_thread_id=str(item["producer_thread_id"]) if item.get("producer_thread_id") else None,
+                    producer_name=str(item.get("producer_name") or "子代理"),
+                    producer_thread_id=str(item["producer_thread_id"]),
                     media_type=str(item.get("media_type") or "application/octet-stream"),
                     byte_size=max(0, int(item.get("byte_size") or 0)),
                     change_summary=str(item["change_summary"]) if item.get("change_summary") else None,
+                    note=None,
                     updated_at=item.get("created_at") or now,
                 )
             )
@@ -417,7 +432,6 @@ async def build_session_blackboard_out(
     snapshot_updated_at = max_blackboard_timestamp(
         [
             session.update_time or session.create_time,
-            topic_digest.updated_at if topic_digest is not None else None,
             *(t.updated_at for t in active_tasks),
             *(s.created_at for s in pending_signals),
             *(rt.updated_at for rt in related_topics),
@@ -435,7 +449,7 @@ async def build_session_blackboard_out(
         space_title=None,
         fingerprint="",
         updated_at=snapshot_updated_at,
-        topic_digest=topic_digest,
+        topic_digest=None,
         active_tasks=active_tasks,
         pending_inbox_count=pending_inbox_count,
         pending_signals=pending_signals,
@@ -443,8 +457,15 @@ async def build_session_blackboard_out(
         topics_overflow_count=topics_overflow_count,
         shared_files=shared_files,
         files_overflow_count=files_overflow_count,
+        rendered_prompt="",
     )
-    return draft.model_copy(update={"fingerprint": compute_blackboard_fingerprint(draft)})
+    rendered_prompt = render_blackboard_prompt_markdown(draft)
+    return draft.model_copy(
+        update={
+            "fingerprint": compute_blackboard_fingerprint(draft),
+            "rendered_prompt": rendered_prompt,
+        }
+    )
 
 
 async def _session_run_blackboard_provider(

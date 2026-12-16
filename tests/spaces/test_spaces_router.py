@@ -743,6 +743,12 @@ async def test_space_blackboard_snapshot_exposes_delegation_cards_inflight_progr
             assert pm_run_id in bb_doc.content
             assert "已完成 1/2（进行中：撰写核心PRD）" in bb_doc.content
             assert assistant_run_id not in bb_doc.content
+            topics_doc = next(d for d in all_docs if d.source == "collab_space_blackboard_topics")
+            assert pm_session_id in topics_doc.content
+            assert "已完成 1/2（进行中：撰写核心PRD）" in topics_doc.content
+            files_doc = next(d for d in all_docs if d.source == "collab_space_files")
+            assert "/input/roadmap_v1.md" in files_doc.content
+            assert "类型=text/markdown" in files_doc.content
 
 
 
