@@ -20,6 +20,7 @@ from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.services.providers.dialects import ProviderConnectionError
 from app.services.tools.registry import ResolvedToolset, ToolSpec, bind_tool_context, make_native_tool
 
 ReplyHandler = Callable[[list[ModelMessage], ModelSettings | None, ModelRequestParameters], ModelResponse | Awaitable[ModelResponse]]
@@ -133,7 +134,7 @@ class ScriptedChatModel(FunctionModel):
         self, messages: list[ModelMessage], model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
         if self.fail_on_call is not None and len(self.seen_messages) == self.fail_on_call:
-            raise self.fail_exc or RuntimeError("upstream stream dropped")
+            raise self.fail_exc or ProviderConnectionError("upstream stream dropped")
         if self._handler is not None:
             item: Any = self._handler
         elif self._responses:
@@ -153,7 +154,7 @@ class ScriptedChatModel(FunctionModel):
         self._record_call(messages, info)
         if self._stream_factory is not None:
             if self.fail_on_call is not None and len(self.seen_messages) == self.fail_on_call:
-                raise self.fail_exc or RuntimeError("upstream stream dropped")
+                raise self.fail_exc or ProviderConnectionError("upstream stream dropped")
             async for item in self._stream_factory(messages, info):
                 yield item
             return

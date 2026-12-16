@@ -9,7 +9,8 @@ from typing import Any
 
 from genai_prices.data import providers as _GENAI_PROVIDERS
 import httpx
-from pydantic_ai.exceptions import ModelContextWindowExceededError
+from openai import OpenAIError
+from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError, UnexpectedModelBehavior
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -486,19 +487,32 @@ def is_model_context_overflow(error: BaseException) -> bool:
     return False
 
 
+_MODEL_FAILURE_EXCEPTION_TYPES: tuple[type[BaseException], ...] = (
+    ProviderError,
+    ModelAPIError,
+    UnexpectedModelBehavior,
+    OpenAIError,
+    httpx.HTTPError,
+)
+
+
 def classify_model_failure(error: BaseException) -> tuple[str, int | None]:
-    """读取有界异常链中的结构化 HTTP 状态，不暴露上游错误正文。"""
+    """读取有界异常链中的结构化 HTTP 状态与上游异常边界，区分模型故障与内部运行时异常。"""
     context_overflow = is_model_context_overflow(error)
     current: BaseException | None = error
     seen: set[int] = set()
     status: int | None = None
+    is_model_failure = False
     while current is not None and id(current) not in seen and len(seen) < 8:
         seen.add(id(current))
+        if isinstance(current, _MODEL_FAILURE_EXCEPTION_TYPES):
+            is_model_failure = True
         candidate = getattr(current, "status_code", None)
         if candidate is None:
             candidate = getattr(getattr(current, "response", None), "status_code", None)
         if type(candidate) is int and 400 <= candidate <= 599:
             status = candidate
+            is_model_failure = True
             reason = {
                 404: RunModelFailureReason.NOT_FOUND,
                 401: RunModelFailureReason.AUTHENTICATION,
@@ -507,7 +521,11 @@ def classify_model_failure(error: BaseException) -> tuple[str, int | None]:
             if reason is not None and not context_overflow:
                 return reason, status
         current = current.__cause__ or current.__context__
-    return RunModelFailureReason.CONTEXT if context_overflow else RunModelFailureReason.UPSTREAM, status
+    if context_overflow:
+        return RunModelFailureReason.CONTEXT, status
+    if is_model_failure:
+        return RunModelFailureReason.UPSTREAM, status
+    return "runtime_error", None
 
 
 def validate_base_url(value: str | None) -> str:

@@ -466,6 +466,9 @@ async def test_native_tool_search_cjk_discovery_usage_counters_and_test_model_sm
             erp_invocations.append(keyword)
             return f"INVOICE:{keyword}:180000"
 
+        async def query_crm_customer(keyword: str) -> str:
+            return f"CRM:{keyword}"
+
         class _ErpArgs(BaseModel):
             keyword: str
 
@@ -476,9 +479,16 @@ async def test_native_tool_search_cjk_discovery_usage_counters_and_test_model_sm
             args_model=_ErpArgs,
             defer_loading=True,
         )
+        deferred_crm = make_test_tool(
+            "mcp_crm_customer_query",
+            query_crm_customer,
+            description="按关键字查询客户档案与联系人",
+            args_model=_ErpArgs,
+            defer_loading=True,
+        )
 
         async def resolve_tools(_db, _run):
-            return resolved_toolset([], deferred_tools=[deferred_erp])
+            return resolved_toolset([], deferred_tools=[deferred_erp, deferred_crm])
 
         async with sessions.begin() as db:
             run = await create_run(db, 1, input_text="帮我查一下星河项目的 ERP 发票金额")
@@ -504,7 +514,15 @@ async def test_native_tool_search_cjk_discovery_usage_counters_and_test_model_sm
         assert erp_invocations == ["星河"]
         assert "search_tools" in model.bound_tool_names[0]
         assert "mcp_erp_invoice_query" not in model.bound_tool_names[0]
+        assert "mcp_crm_customer_query" not in model.bound_tool_names[0]
         assert "mcp_erp_invoice_query" in model.bound_tool_names[1]
+        assert "mcp_crm_customer_query" not in model.bound_tool_names[1]
+        # 仍有未加载延迟工具时，search_tools 返回的 ToolSearchReturnPart 结构化 content 保持完好（不被改写为 str）
+        search_returns = [p for p in extract_tool_returns(model.seen_messages[1]) if p.tool_name == "search_tools"]
+        assert len(search_returns) == 1
+        assert isinstance(search_returns[0].content, dict)
+        assert search_returns[0].content["discovered_tools"] == [{"name": "mcp_erp_invoice_query"}]
+        assert "<system-reminder>" not in extract_all_text(model.seen_messages[1])
         # 只读用量计数器准确记录模型调用次数、工具调用次数与总 Token
         assert finished.model_call_count == 3
         assert finished.tool_call_count == 2

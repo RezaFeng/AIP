@@ -85,8 +85,8 @@ from app.services.harness.context import (
     save_step_snapshot as save_step_snapshot,
     serialize_messages as serialize_messages,
 )
-from app.services.harness.prompts import append_deferred_tools_reminder, build_system_prompt
-from app.services.providers.dialects import ModelRetryWindowExpired
+from app.services.harness.prompts import build_system_prompt
+from app.services.providers.dialects import ModelRetryWindowExpired, classify_model_failure
 from app.services.providers.gateway import MODEL_RETRY_WINDOW_SECONDS, model_retry_hint
 from app.services.runs.hooks import (
     RunSourceRecord,
@@ -615,6 +615,7 @@ class HarnessDeps:
             tool_names=cfg.tool_names,
             tool_prompt_groups=cfg.tool_prompt_groups,
             tool_prompt_fragments=cfg.tool_prompt_fragments,
+            deferred_tool_names=sorted(tb.deferred_tool_names),
             model_id=cfg.model_id,
             model_name=cfg.model_name,
             model_external_id=cfg.model_external_id,
@@ -660,7 +661,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
         ]
 
     async def before_model_request(self, ctx: AgentRunContext[HarnessDeps], request_context: ModelRequestContext) -> ModelRequestContext:
-        deps, cfg, tb = ctx.deps, ctx.deps.run_config, ctx.deps.resolved_toolset
+        deps, cfg = ctx.deps, ctx.deps.run_config
         pending_steers: list[dict[str, Any]] = []
         if cfg.lease_token:
             async with deps.sessions() as db:
@@ -727,10 +728,7 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
             *deps.pending_inbox_messages,
         ]
         sanitized = sanitize_messages_for_model(effective)
-        unloaded = tuple(
-            n for n in sorted(tb.deferred_tool_names) if n not in ctx.discovered_tool_names and n not in deps.unavailable_tools and n in deps.allowed_names
-        )
-        wire: list[ModelMessage] = list(append_deferred_tools_reminder(sanitized, unloaded))
+        wire: list[ModelMessage] = list(sanitized)
 
         if wire_enrichers:
             if current_run is None:
@@ -1285,7 +1283,23 @@ async def run_harness_loop(
                             raise
                         except Exception as exc:
                             elapsed = round((time.perf_counter() - started) * 1000)
-                            logger.warning("模型调用失败 run_id={} elapsed_ms={} err={} causes={}", cfg.run_id, elapsed, type(exc).__name__, _cause_types(exc))
+                            reason, _ = classify_model_failure(exc)
+                            if reason == "runtime_error":
+                                logger.opt(exception=exc).error(
+                                    "模型调用阶段发生内部异常 run_id={} elapsed_ms={} err={} causes={}",
+                                    cfg.run_id,
+                                    elapsed,
+                                    type(exc).__name__,
+                                    _cause_types(exc),
+                                )
+                            else:
+                                logger.warning(
+                                    "模型调用失败 run_id={} elapsed_ms={} err={} causes={}",
+                                    cfg.run_id,
+                                    elapsed,
+                                    type(exc).__name__,
+                                    _cause_types(exc),
+                                )
                             raise
                         finally:
                             deps.current_step_deadline = None

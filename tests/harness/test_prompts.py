@@ -4,16 +4,16 @@
 import json
 import re
 
-from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import ModelRequest
 import pytest
 
 from app.services.harness.context import RuntimeRunConfig
 from app.services.harness.prompts import (
-    MAX_DEFERRED_TOOL_REMINDER_NAMES,
+    MAX_DEFERRED_TOOL_CATALOG_NAMES,
     UntrustedDocument,
-    append_deferred_tools_reminder,
     build_system_prompt,
     build_untrusted_context_message,
+    format_deferred_tools_section,
     wrap_untrusted_documents,
 )
 
@@ -161,19 +161,27 @@ async def test_native_planning_tool_source_uses_chinese_descriptions_without_eng
     }
 
 
-def test_append_deferred_tools_reminder_anchors_tail_and_caps_overflow() -> None:
-    """延迟加载工具提醒以 <system-reminder> 附着在末尾 User/ToolReturn 且超出 40 项时截断提示。"""
-    many = [f"mcp_1_tool_{idx}" for idx in range(MAX_DEFERRED_TOOL_REMINDER_NAMES + 5)]
-    user_tail = [ModelRequest(parts=[UserPromptPart(content="请查询财务数据")])]
-    reminded_user = append_deferred_tools_reminder(user_tail, many)
-    user_text = str(reminded_user[-1].parts[0].content)
-    assert "<system-reminder>" in user_text
-    assert "search_tools" in user_text
-    assert "另有 5 个延迟加载工具" in user_text
-    # 不原地篡改原始消息
-    assert "<system-reminder>" not in str(user_tail[-1].parts[0].content)
+def test_format_deferred_tools_section_sorts_caps_overflow_and_embeds_in_static_prompt() -> None:
+    """延迟加载工具目录静态嵌入系统提示前缀，确定性排序并在超出上限时截断提示。"""
+    assert format_deferred_tools_section(()) is None
+    base_prompt = build_system_prompt(tool_names=("read_file",), deferred_tool_names=())
+    assert "# 延迟加载工具目录" not in base_prompt
 
-    tool_tail = [ModelRequest(parts=[ToolReturnPart(tool_name="read_file", content="ok", tool_call_id="c1")])]
-    reminded_tool = append_deferred_tools_reminder(tool_tail, ("mcp_1_invoice",))
-    tool_text = str(reminded_tool[-1].parts[0].content)
-    assert "<system-reminder>" in tool_text and "mcp_1_invoice" in tool_text
+    many = [f"mcp_1_tool_{idx:02d}" for idx in range(MAX_DEFERRED_TOOL_CATALOG_NAMES + 5)]
+    section = format_deferred_tools_section(list(reversed(many)))
+    assert section is not None
+    assert "# 延迟加载工具目录" in section
+    assert "search_tools" in section
+    assert "另有 5 个延迟加载工具" in section
+    assert "- mcp_1_tool_00" in section
+    assert f"- mcp_1_tool_{MAX_DEFERRED_TOOL_CATALOG_NAMES:02d}" not in section
+
+    prompt = build_system_prompt(
+        tool_names=("read_file",),
+        tool_prompt_groups=("progressive_loading",),
+        deferred_tool_names=("mcp_2_beta", "mcp_1_alpha", "mcp_2_beta"),
+    )
+    assert "# 延迟加载工具目录" in prompt
+    assert prompt.index("- mcp_1_alpha") < prompt.index("- mcp_2_beta")
+    assert prompt.count("- mcp_2_beta") == 1
+    assert "<system-reminder>" not in prompt

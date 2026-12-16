@@ -1,19 +1,17 @@
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import json
 from typing import Any
 from uuid import uuid4
 
 from pydantic_ai.messages import (
-    ModelMessage,
     ModelRequest,
-    ToolReturnPart,
     UserPromptPart,
 )
 
 from app.services.tools.registry import prompt_groups_for_tool_names
 
-MAX_DEFERRED_TOOL_REMINDER_NAMES = 40
+MAX_DEFERRED_TOOL_CATALOG_NAMES = 40
 
 AGENT_INTRO_SECTION = "你是一个与用户协作达成目标的智能体。在推进工作的过程中充分发挥专业判断力。"
 
@@ -191,7 +189,7 @@ PROMPT_GROUP_POLICIES: dict[str, str] = {
     ),
     "progressive_loading": (
         "- 渐进式能力加载：已挂载的 Skill 目录可通过 load_capability / read_skill_file 按需读取完整 SKILL.md 指令与参考文件。"
-        "在 <system-reminder> 中列出的延迟加载工具尚未加载完整参数 Schema，直接调用将触发校验失败，须先调用 search_tools 加载 Schema 后再调用。"
+        "延迟加载工具目录中列出的工具尚未注入完整参数 Schema，直接调用将触发校验失败，须先调用 search_tools 加载 Schema 后再调用。"
     ),
 }
 
@@ -208,6 +206,27 @@ def build_tool_usage_section(prompt_groups: Sequence[str] = ()) -> str:
     return "# 工具使用策略\n" + "\n".join(bullets)
 
 
+def format_deferred_tools_section(
+    deferred_tools: Sequence[str],
+    *,
+    max_names: int = MAX_DEFERRED_TOOL_CATALOG_NAMES,
+) -> str | None:
+    names = sorted({name.strip() for name in deferred_tools if isinstance(name, str) and name.strip()})
+    if not names:
+        return None
+    shown = names[:max_names]
+    overflow = len(names) - len(shown)
+    listing = "\n".join(f"- {name}" for name in shown)
+    if overflow > 0:
+        listing += f"\n- ... 另有 {overflow} 个延迟加载工具可用 search_tools 按关键词检索"
+    return (
+        "# 延迟加载工具目录\n"
+        "以下工具采用按需延迟加载，其完整参数 Schema 尚未注入，直接调用会失败；"
+        "需要使用时请先调用 search_tools（支持精确名称或关键词检索）加载对应工具的 Schema：\n"
+        f"{listing}"
+    )
+
+
 def build_system_prompt(
     *,
     agent_instructions: str | None = None,
@@ -215,6 +234,7 @@ def build_system_prompt(
     tool_names: Sequence[str] = (),
     tool_prompt_groups: Sequence[str] = (),
     tool_prompt_fragments: Sequence[str] = (),
+    deferred_tool_names: Sequence[str] = (),
     model_id: int | None = None,
     model_name: str | None = None,
     model_external_id: str | None = None,
@@ -235,48 +255,10 @@ def build_system_prompt(
         cleaned = fragment.strip()
         if cleaned and cleaned not in sections:
             sections.append(cleaned)
+    if deferred_section := format_deferred_tools_section(deferred_tool_names):
+        sections.append(deferred_section)
     if agent_instructions and agent_instructions.strip():
         sections.append(f"# 智能体指令\n<agent_instructions>\n{agent_instructions.strip()}\n</agent_instructions>")
     if project_instructions and project_instructions.strip():
         sections.append(f"# 项目工作区指令\n<project_instructions>\n{project_instructions.strip()}\n</project_instructions>")
     return "\n\n".join(sections)
-
-
-def append_deferred_tools_reminder(
-    messages: list[ModelMessage],
-    unloaded_deferred_tools: Sequence[str],
-) -> list[ModelMessage]:
-    if not messages or not unloaded_deferred_tools:
-        return messages
-    shown = list(unloaded_deferred_tools[:MAX_DEFERRED_TOOL_REMINDER_NAMES])
-    overflow = len(unloaded_deferred_tools) - len(shown)
-    listing = "\n".join(f"- {name}" for name in shown)
-    if overflow > 0:
-        listing += f"\n- ... 另有 {overflow} 个延迟加载工具可用 search_tools 按关键词检索"
-    block = (
-        "\n\n<system-reminder>\n"
-        "以下延迟加载工具可通过 search_tools 按需加载。它们当前的完整参数 Schema 尚未注入，直接调用会失败；"
-        "请先调用 search_tools（支持精确名称或关键词检索）加载所需工具的 Schema 后再调用：\n"
-        f"{listing}\n"
-        "</system-reminder>"
-    )
-    last = messages[-1]
-    if not isinstance(last, ModelRequest) or not last.parts:
-        return messages
-    last_part = last.parts[-1]
-    if isinstance(last_part, UserPromptPart):
-        updated_part: UserPromptPart | ToolReturnPart = replace(
-            last_part,
-            content=f"{last_part.content}{block}" if isinstance(last_part.content, str) else [*last_part.content, block],
-        )
-    elif isinstance(last_part, ToolReturnPart):
-        if isinstance(last_part.content, str):
-            updated_part = replace(last_part, content=f"{last_part.content}{block}")
-        elif isinstance(last_part.content, Sequence) and not isinstance(last_part.content, (str, bytes)):
-            updated_part = replace(last_part, content=[*last_part.content, block])
-        else:
-            rendered = json.dumps(last_part.content, ensure_ascii=False, default=str)
-            updated_part = replace(last_part, content=f"{rendered}{block}")
-    else:
-        return messages
-    return [*messages[:-1], replace(last, parts=[*last.parts[:-1], updated_part])]

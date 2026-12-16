@@ -8,7 +8,7 @@ import time
 import httpx
 import pytest
 from pydantic_ai.direct import model_request, model_request_stream
-from pydantic_ai.exceptions import ModelContextWindowExceededError, ModelHTTPError, ModelTimeoutError
+from pydantic_ai.exceptions import ModelContextWindowExceededError, ModelHTTPError, ModelTimeoutError, UnexpectedModelBehavior
 from pydantic_ai.messages import ModelResponse, PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta
 from pydantic_ai.usage import RequestUsage
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -331,6 +331,13 @@ def test_classify_model_failure_and_retry_hint() -> None:
     assert classify_model_failure(ProviderStatusError(403)) == (RunModelFailureReason.ACCESS_DENIED, 403)
     assert classify_model_failure(ProviderStatusError(404)) == (RunModelFailureReason.NOT_FOUND, 404)
     assert classify_model_failure(ProviderStatusError(500)) == (RunModelFailureReason.UPSTREAM, 500)
+    assert classify_model_failure(ProviderConnectionError("conn")) == (RunModelFailureReason.UPSTREAM, None)
+    assert classify_model_failure(UnexpectedModelBehavior("bad payload")) == (RunModelFailureReason.UPSTREAM, None)
+    assert classify_model_failure(httpx.ConnectError("refused")) == (RunModelFailureReason.UPSTREAM, None)
+    assert classify_model_failure(ProviderContextOverflowError("overflow")) == (RunModelFailureReason.CONTEXT, None)
+    assert classify_model_failure(TypeError("string indices must be integers, not 'str'")) == ("runtime_error", None)
+    assert classify_model_failure(KeyError("missing")) == ("runtime_error", None)
+    assert classify_model_failure(ValueError("bad")) == ("runtime_error", None)
 
     assert model_retry_hint(ProviderTimeoutError("timeout")) is None
     assert model_retry_hint(ProviderConnectionError("conn")) == (0.0, None)
