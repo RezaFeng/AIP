@@ -49,7 +49,7 @@ class SessionUpdateIn(BaseModel):
 
 class SessionApprovalToolOut(BaseModel):
     tool_id: int = Field(gt=0, description="已允许的 MCP 工具 ID", examples=[1])
-    tool_version: int = Field(ge=1, description="授权时固定的工具版本", examples=[1])
+    tool_version: int = Field(ge=1, description="授权时固定的 MCP 连接版本", examples=[1])
     name: str = Field(description="已允许工具的展示名称", examples=["浏览器点击"])
 
 

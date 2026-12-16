@@ -144,6 +144,7 @@ def serialize_policy_tools(policy: dict | None) -> list[dict[str, Any]]:
     return [
         {
             "tool_id": i.get("connection_tool_id"),
+            "tool_version": i.get("connection_version"),
             "connection_id": i.get("connection_id"),
             "remote_name": i.get("remote_name"),
             "name": str(i.get("name") or i.get("remote_name") or ""),

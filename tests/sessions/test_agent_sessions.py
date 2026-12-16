@@ -8,11 +8,39 @@ from uuid import uuid4
 import pytest
 
 from app.core.enums.common import UserRole
+from app.core.enums.tool import SessionApprovalMode
+from app.core.tenant import tenant_scope
+from app.models.session import AgentSession
 from app.services.harness.engine import execute_text_run
 from app.services.sessions import protocol as session_protocol
 from tests.support.ag_ui import _submission_stream
 from tests.support.models import ScriptedChatModel, ai_text
 from tests.support.v2 import TestUserSpec, v2_test_env
+
+
+@pytest.mark.anyio
+async def test_personal_session_list_with_mcp_grant_and_new_session(tmp_path: Path) -> None:
+    async with v2_test_env(tmp_path, seed_default_model=True, seed_default_agent=True) as env:
+        headers = env.auth("user")
+        created = await env.client.post("/api/v2/sessions", headers=headers, json={"title": "已授权对话"})
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+        async with env.sessions.begin() as db:
+            with tenant_scope(1):
+                session = await db.get(AgentSession, session_id)
+                assert session is not None
+                session.approval_policy = {
+                    "mode": SessionApprovalMode.ALLOW_ALL,
+                    "tools": [{"connection_id": 3, "connection_tool_id": 42, "connection_version": 7, "remote_name": "search", "name": "搜索"}],
+                }
+
+        fresh = await env.client.post("/api/v2/sessions", headers=headers, json={"title": "新对话"})
+        assert fresh.status_code == 201
+        page = await env.client.get("/api/v2/sessions?archived=false&unassigned=true&page_size=100", headers=headers)
+        assert page.status_code == 200, page.text
+        policies = {item["id"]: item["approval_policy"] for item in page.json()["items"]}
+        assert policies[fresh.json()["id"]]["tools"] == []
+        assert policies[session_id]["tools"] == [{"tool_id": 42, "tool_version": 7, "name": "搜索"}]
 
 
 @pytest.mark.anyio
