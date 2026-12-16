@@ -11,6 +11,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import BinaryContent, ToolReturn, ToolReturnPart
 from pydantic_ai.tools import RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from pydantic_ai_harness import FileSystem, Shell
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.model import ModelCapability
@@ -337,6 +338,16 @@ class ResolvedToolset:
     interrupt_on: dict[str, bool] = field(default_factory=dict)
     deferred_tool_names: frozenset[str] = frozenset()
     aliases: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def has_file_read_tool(self) -> bool:
+        return any(isinstance(cap, FileSystem) for cap in self.capabilities)
+
+    @property
+    def has_code_sandbox(self) -> bool:
+        return any(tool.name == "execute_python" for tool in self.tools) or any(
+            isinstance(cap, Shell) for cap in self.capabilities
+        )
 
 
 ToolResolver = Callable[[AsyncSession, AgentRun], Awaitable[ResolvedToolset]]

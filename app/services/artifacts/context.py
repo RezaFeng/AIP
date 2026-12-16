@@ -14,6 +14,7 @@ from pydantic_ai.messages import BinaryContent
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.context_budget import estimate_tokens
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.common import MessageRole
 from app.core.settings import ArtifactStorageSettings
@@ -27,6 +28,7 @@ from app.services.artifacts.codecs import (
     CONTEXT_MEDIA_TYPES,
     IMAGE_CONTEXT_MEDIA_TYPES,
     MAX_IMAGE_BYTES,
+    UTF8_TEXT_MEDIA_TYPES,
     ArtifactConflictError,
     ArtifactNotFoundError,
     ArtifactTooLargeError,
@@ -135,7 +137,30 @@ async def check_context_files(
     return len((text or "").encode("utf-8"))
 
 
-def _format_non_inlined_manifest(item: Artifact, *, sandbox_name: str) -> str:
+def _truncate_text_to_token_budget(text: str, max_tokens: int) -> tuple[str, bool]:
+    """按保守 Token 估算将文本截断至给定预算内，返回 `(clipped_text, was_truncated)`。"""
+    if not text:
+        return "", False
+    if max_tokens <= 0:
+        return "", True
+    if estimate_tokens(text) <= max_tokens:
+        return text, False
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if estimate_tokens(text[:mid]) <= max_tokens:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo], True
+
+
+def _format_non_inlined_manifest(
+    item: Artifact,
+    *,
+    sandbox_name: str,
+    notice: str = "用户本轮附加了该文件但未内联正文；如需处理请通过 read_file 或代码沙箱读取 sandbox_path。",
+) -> str:
     payload: dict[str, Any] = {
         "artifact_id": item.id,
         "filename": item.filename,
@@ -143,7 +168,7 @@ def _format_non_inlined_manifest(item: Artifact, *, sandbox_name: str) -> str:
         "byte_size": item.byte_size,
         "included_in_context": False,
         "sandbox_path": f"/input/{sandbox_name}",
-        "notice": "用户本轮附加了该文件但未内联正文；如需处理请通过 read_file 或代码沙箱读取 sandbox_path。",
+        "notice": notice,
     }
     return json.dumps(payload, ensure_ascii=False)
 
@@ -153,6 +178,7 @@ async def _build_attachment_chunks(
     *,
     settings: ArtifactStorageSettings | None = None,
     sandbox_names: dict[str, str] | None = None,
+    max_inline_tokens: int | None = None,
 ) -> tuple[list[tuple[str, str]], int]:
     """对已授权文件执行带完整性校验的派生缓存提取，返回 [(artifact_id, json_chunk), ...] 与总字节预算。"""
     active = settings if settings is not None else ArtifactStorageSettings()
@@ -163,6 +189,7 @@ async def _build_attachment_chunks(
     else:
         resolved_names = sandbox_names
 
+    remaining_tokens = max(0, max_inline_tokens) if max_inline_tokens is not None else None
     chunks: list[tuple[str, str]] = []
     for item in items:
         try:
@@ -182,28 +209,41 @@ async def _build_attachment_chunks(
             raise AttachmentContextUnavailable(f"附件「{item.filename}」读取失败，请重新上传后重试") from None
         except Exception:  # noqa: BLE001 - 第三方解析器的损坏文件错误统一归类。
             raise AttachmentContextUnavailable(f"附件「{item.filename}」格式损坏或无法解析") from None
+        sandbox_name = resolved_names.get(item.id) or safe_input_filename(item.filename, set())
+        sandbox_path = f"/input/{sandbox_name}"
         if is_no_text_layer_pdf(doc.metadata):
-            sandbox_name = resolved_names.get(item.id) or safe_input_filename(item.filename, set())
             payload: dict[str, Any] = {
                 "artifact_id": item.id,
                 "filename": item.filename,
                 "media_type": item.media_type,
                 "byte_size": item.byte_size,
                 **build_no_text_layer_pdf_fields(
-                    sandbox_path=f"/input/{sandbox_name}",
+                    sandbox_path=sandbox_path,
                     outline=doc.outline,
                     warnings=doc.warnings,
                     metadata=doc.metadata,
                 ),
             }
         else:
+            text_body = doc.text
+            budget_truncated = False
+            if remaining_tokens is not None:
+                text_body, budget_truncated = _truncate_text_to_token_budget(text_body, remaining_tokens)
+                remaining_tokens = max(0, remaining_tokens - estimate_tokens(text_body))
             payload = {
                 "artifact_id": item.id,
                 "filename": item.filename,
                 "media_type": item.media_type,
-                "content": doc.text,
+                "byte_size": item.byte_size,
+                "sandbox_path": sandbox_path,
+                "content": text_body,
             }
-            if doc.truncated:
+            if budget_truncated:
+                payload["truncated"] = True
+                if doc.outline:
+                    payload["outline"] = doc.outline
+                payload["notice"] = "文档内容超出当前模型上下文安全预算，仅内联前序片段；完整内容请拆分文档或通过工作区工具读取 /input 对应文件。"
+            elif doc.truncated:
                 payload["truncated"] = True
                 payload["outline"] = doc.outline
                 payload["notice"] = "文档内容较长，仅内联前序片段；完整内容请通过 read_file 或代码沙箱读取只读目录 /input 对应文件处理。"
@@ -271,8 +311,11 @@ async def load_model_attachment_context(
     owner_id: int,
     *,
     settings: ArtifactStorageSettings | None = None,
+    has_file_read_tool: bool = False,
+    has_code_sandbox: bool = False,
+    max_inline_tokens: int | None = None,
 ) -> str | None:
-    """按提交顺序验证并提取选中文件；未内联的非视觉附件注入精简清单以便模型知晓 /input 文件。"""
+    """按运行工具能力构建本轮附件上下文：具备沙箱/文件读取能力时走 Pointer-Only 清单，仅无工具回退时做有界文本内联。"""
     all_references = (
         await db.scalars(
             select(AgentMessageAttachment)
@@ -304,15 +347,28 @@ async def load_model_attachment_context(
     )
     by_id = {item.id: item for item in items}
     inline_items: list[Artifact] = []
+    pointer_only_ids: set[str] = set()
     for reference in inline_refs:
         item = by_id.get(reference.artifact_id)
         if item is None or item.media_type not in CONTEXT_MEDIA_TYPES:
             raise AttachmentContextUnavailable("模型上下文附件不可用")
         if item.byte_size != reference.byte_size or item.filename != reference.filename or item.media_type != reference.media_type:
             raise AttachmentContextUnavailable("模型上下文附件已变化")
-        inline_items.append(item)
+        if has_code_sandbox or (has_file_read_tool and item.media_type in UTF8_TEXT_MEDIA_TYPES):
+            pointer_only_ids.add(item.id)
+        else:
+            inline_items.append(item)
 
-    inline_chunks, _ = await _build_attachment_chunks(inline_items, settings=settings, sandbox_names=sandbox_names) if inline_items else ([], 0)
+    inline_chunks, _ = (
+        await _build_attachment_chunks(
+            inline_items,
+            settings=settings,
+            sandbox_names=sandbox_names,
+            max_inline_tokens=max_inline_tokens,
+        )
+        if inline_items
+        else ([], 0)
+    )
     inline_chunks_by_id = dict(inline_chunks)
 
     ordered_chunks: list[str] = []
@@ -322,7 +378,16 @@ async def load_model_attachment_context(
             continue
         item = by_id.get(reference.artifact_id)
         if item is not None:
-            ordered_chunks.append(_format_non_inlined_manifest(item, sandbox_name=sandbox_names[reference.artifact_id]))
+            if reference.artifact_id in pointer_only_ids:
+                ordered_chunks.append(
+                    _format_non_inlined_manifest(
+                        item,
+                        sandbox_name=sandbox_names[reference.artifact_id],
+                        notice="文件已挂载至只读目录 sandbox_path，请按需使用 read_file 或代码沙箱读取处理。",
+                    )
+                )
+            else:
+                ordered_chunks.append(_format_non_inlined_manifest(item, sandbox_name=sandbox_names[reference.artifact_id]))
     return "\n".join(ordered_chunks) if ordered_chunks else None
 
 

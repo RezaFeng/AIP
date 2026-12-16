@@ -32,10 +32,12 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.exceptions import ApprovalRequired, RetryModelRequest
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     RetryFeedbackPart,
+    SystemPromptPart,
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
@@ -143,8 +145,139 @@ async def _sync_execution_phase(deps: "HarnessDeps", phase: RunExecutionPhase) -
                 await flush_post_commit_signals(deps.sessions, signals, redis_enabled=deps.settings.run.redis_enabled)
 
 
+_COLLAPSED_ATTACHMENT_MARKER = "[历史附件正文已折叠]"
+_ATTACHMENT_COMPACTION_NOTE = "Earlier uploaded attachment contents were collapsed to file references to save context."
+
+
+def _collapse_attachment_part_content(content: str) -> str:
+    entries: list[str] = []
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line.startswith('{"artifact_id"'):
+            continue
+        with suppress(Exception):
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                filename = str(obj.get("filename") or "附件")
+                sandbox_path = str(obj.get("sandbox_path") or f"/input/{filename}")
+                entries.append(f"- {filename} (sandbox_path: {sandbox_path})")
+    if entries:
+        return "\n".join(
+            [
+                "<environment_context>",
+                f"{_COLLAPSED_ATTACHMENT_MARKER} 原文件保留在沙箱只读目录，如需复查请按路径读取：",
+                *entries,
+                "</environment_context>",
+            ]
+        )
+    return "\n".join(
+        [
+            "<environment_context>",
+            f"{_COLLAPSED_ATTACHMENT_MARKER} 历史轮次上传的附件正文已折叠，如需复查请通过工作区 /input 目录读取。",
+            "</environment_context>",
+        ]
+    )
+
+
+@dataclass
+class _CollapseStaleAttachments(AbstractCapability[Any]):
+    """零成本折叠历史轮次上传附件正文为 /input 路径存根，保留用户原始提问且不触碰当前轮附件。"""
+
+    strategy_id = "collapse_stale_attachments"
+    min_reclaim_chars: int = 2_000
+
+    async def compact_history(self, ctx: AgentRunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        del ctx
+        messages = list(request.messages)
+        latest: tuple[int, CompactionPart] | None = None
+        for idx in range(len(messages) - 1, -1, -1):
+            msg = messages[idx]
+            for part in reversed(msg.parts):
+                if isinstance(part, CompactionPart):
+                    if isinstance(msg, ModelResponse):
+                        return None
+                    latest = (idx, part)
+                    break
+            if latest is not None:
+                break
+
+        last_user_turn_idx: int | None = None
+        for idx in range(len(messages) - 1, -1, -1):
+            msg = messages[idx]
+            if isinstance(msg, ModelRequest) and any(isinstance(p, UserPromptPart) for p in msg.parts):
+                last_user_turn_idx = idx
+                break
+        if last_user_turn_idx is None:
+            return None
+
+        start = 0 if latest is None else latest[0]
+        rebuilt = list(messages)
+        reclaimed_chars = 0
+        for idx in range(start, last_user_turn_idx):
+            msg = rebuilt[idx]
+            if not isinstance(msg, ModelRequest):
+                continue
+            new_parts = list(msg.parts)
+            changed = False
+            for part_idx, part in enumerate(new_parts):
+                if (
+                    isinstance(part, UserPromptPart)
+                    and isinstance(part.content, str)
+                    and part.content.startswith("<environment_context>")
+                    and '"source_type": "uploaded_attachment"' in part.content
+                    and _COLLAPSED_ATTACHMENT_MARKER not in part.content
+                ):
+                    stub = _collapse_attachment_part_content(part.content)
+                    if len(stub) < len(part.content):
+                        reclaimed_chars += len(part.content) - len(stub)
+                        new_parts[part_idx] = replace(part, content=stub)
+                        changed = True
+            if changed:
+                rebuilt[idx] = replace(msg, parts=new_parts)
+
+        if reclaimed_chars < self.min_reclaim_chars:
+            return None
+
+        if latest is not None:
+            idx, prev_part = latest
+            holder = rebuilt[idx]
+            assert isinstance(holder, ModelRequest)
+            prev_text = prev_part.content or ""
+            note = (
+                prev_text
+                if _ATTACHMENT_COMPACTION_NOTE in prev_text
+                else (f"{prev_text}\n\n{_ATTACHMENT_COMPACTION_NOTE}" if prev_text else _ATTACHMENT_COMPACTION_NOTE)
+            )
+            compaction_part = replace(prev_part, content=note)
+            rebuilt[idx] = replace(holder, parts=[compaction_part if p is prev_part else p for p in holder.parts])
+            compacted = rebuilt
+        else:
+            compaction_part = CompactionPart(content=_ATTACHMENT_COMPACTION_NOTE, kind="truncation")
+            if rebuilt and isinstance(rebuilt[0], ModelRequest):
+                first = rebuilt[0]
+                standing = [p for p in first.parts if isinstance(p, SystemPromptPart)]
+                non_standing = [p for p in first.parts if not isinstance(p, SystemPromptPart)]
+                if standing and non_standing:
+                    compacted = [
+                        ModelRequest(parts=[*standing, compaction_part]),
+                        replace(first, parts=non_standing),
+                        *rebuilt[1:],
+                    ]
+                elif standing:
+                    compacted = [replace(first, parts=[*standing, compaction_part]), *rebuilt[1:]]
+                else:
+                    compacted = [ModelRequest(parts=[compaction_part]), *rebuilt]
+            else:
+                compacted = [ModelRequest(parts=[compaction_part]), *rebuilt]
+
+        return CompactionResult(messages=compacted, part=compaction_part, handler=self.strategy_id)
+
+
+@dataclass
 class _AdaptiveTieredCompaction(TieredCompaction[Any]):
     """自适应分级压缩：常规阈值沿用目标水位；真实 context_overflow 时按溢出请求实测 token 的 55% 作为安全压缩目标。"""
+
+    _last_noop_message_count: int | None = field(default=None, init=False, repr=False)
 
     def _target(self, request: CompactionRequest) -> int:
         base_target = super()._target(request)
@@ -158,9 +291,20 @@ class _AdaptiveTieredCompaction(TieredCompaction[Any]):
         return base_target
 
     async def compact_history(self, ctx: AgentRunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        if (
+            request.reason == "threshold"
+            and self._last_noop_message_count is not None
+            and len(request.messages) <= self._last_noop_message_count + 1
+        ):
+            return None
         if isinstance(ctx.deps, HarnessDeps):
             await _sync_execution_phase(ctx.deps, RunExecutionPhase.COMPACTING)
-        return await super().compact_history(ctx, request)
+        result = await super().compact_history(ctx, request)
+        if result is None and request.reason == "threshold":
+            self._last_noop_message_count = len(request.messages)
+        elif result is not None:
+            self._last_noop_message_count = None
+        return result
 
 
 class StagnationAlertPause(Exception):
@@ -1022,6 +1166,7 @@ async def run_harness_loop(
     tiered_compaction = (
         _AdaptiveTieredCompaction(
             tiers=[
+                _CollapseStaleAttachments(),
                 DeduplicateFileReads(file_key=_workspace_file_key),
                 ClearToolResults(keep_turns=0, min_clear_tokens=2_000),
                 semantic_compactor,
@@ -1031,6 +1176,7 @@ async def run_harness_loop(
         if target_tokens is not None
         else _AdaptiveTieredCompaction(
             tiers=[
+                _CollapseStaleAttachments(),
                 DeduplicateFileReads(file_key=_workspace_file_key),
                 ClearToolResults(keep_turns=0, min_clear_tokens=2_000),
                 semantic_compactor,
