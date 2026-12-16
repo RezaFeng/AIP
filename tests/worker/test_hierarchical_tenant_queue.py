@@ -59,6 +59,12 @@ async def test_priority_layers_handoff_gt_p0_gt_p1_gt_p2(tmp_path: Path) -> None
                 trigger_source=RunTriggerSource.DELEGATION.value,
                 input_text="sync-sub",
             )
+            r_p1_wakeup = await create_run(
+                db,
+                7,
+                trigger_source=RunTriggerSource.REACTIVE_WAKEUP.value,
+                input_text="reactive-wakeup",
+            )
             r_p0_user = await create_run(db, 5, input_text="interactive")
             r_handoff = await create_run(
                 db,
@@ -68,17 +74,17 @@ async def test_priority_layers_handoff_gt_p0_gt_p1_gt_p2(tmp_path: Path) -> None
                 trigger_source=RunTriggerSource.HANDOFF.value,
             )
 
-            # 刻意让 P2 最早、handoff 最晚，验证优先级层压倒单纯 FIFO
-            for offset, run in enumerate((r_p2_auto, r_p2_ambient, r_p2_bg, r_p1_sync, r_p0_user, r_handoff), start=1):
+            # 刻意让 P2 最早、handoff 最晚，验证优先级层压倒单纯 FIFO（且 REACTIVE_WAKEUP 归入 P1 不抢占 P0）
+            for offset, run in enumerate((r_p2_auto, r_p2_ambient, r_p2_bg, r_p1_sync, r_p1_wakeup, r_p0_user, r_handoff), start=1):
                 run.create_time = base + timedelta(seconds=offset)
 
         queue = DatabaseRunQueue(sessions, max_parallel_subagents=4)
-        claimed = await queue.claim_batch(6, include_approved=False)
+        claimed = await queue.claim_batch(7, include_approved=False)
         claimed_ids = [item.run.id for item in claimed]
         assert claimed_ids[0] == r_handoff.id
         assert claimed_ids[1] == r_p0_user.id
-        assert claimed_ids[2] == r_p1_sync.id
-        assert set(claimed_ids[3:]) == {r_p2_auto.id, r_p2_ambient.id, r_p2_bg.id}
+        assert set(claimed_ids[2:4]) == {r_p1_sync.id, r_p1_wakeup.id}
+        assert set(claimed_ids[4:]) == {r_p2_auto.id, r_p2_ambient.id, r_p2_bg.id}
     finally:
         await engine.dispose()
 
@@ -354,3 +360,41 @@ async def test_executor_resolve_stored_model_injects_qos_lane_and_tenant_id(tmp_
                 assert resolved._request_context.tenant_id == tenant.id
     finally:
         await engine.dispose()
+
+
+def test_maintenance_archive_s3_client_reused_by_endpoint_region_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 worker/maintenance.py 按 (endpoint, region, key) 缓存复用 boto3 S3 客户端，避免每次归档重建连接池。"""
+    from app.core.settings import ArtifactStorageSettings
+    from app.services.worker import maintenance as worker_maintenance
+
+    created: list[dict] = []
+
+    def _fake_boto3_client(service: str, **kwargs):
+        assert service == "s3"
+        token = {"seq": len(created) + 1, "kwargs": kwargs}
+        created.append(token)
+        return token
+
+    worker_maintenance._S3_ARCHIVE_CLIENTS.clear()
+    monkeypatch.setattr(worker_maintenance.boto3, "client", _fake_boto3_client)
+    try:
+        s1 = ArtifactStorageSettings(
+            s3_endpoint_url="http://127.0.0.1:9000",
+            s3_region="us-east-1",
+            s3_access_key_id="ak-1",
+            s3_secret_access_key="sk-1",
+        )
+        s2 = ArtifactStorageSettings(
+            s3_endpoint_url="http://127.0.0.1:9000",
+            s3_region="us-east-1",
+            s3_access_key_id="ak-2",
+            s3_secret_access_key="sk-2",
+        )
+        c1_a = worker_maintenance._get_archive_s3_client(s1)
+        c1_b = worker_maintenance._get_archive_s3_client(s1)
+        c2 = worker_maintenance._get_archive_s3_client(s2)
+        assert c1_a is c1_b
+        assert c1_a is not c2
+        assert len(created) == 2
+    finally:
+        worker_maintenance._S3_ARCHIVE_CLIENTS.clear()

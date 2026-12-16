@@ -18,7 +18,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.tools import Tool
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.context_budget import ContextBudgetAllocation, ProportionalContextBudgeter
@@ -121,6 +121,9 @@ class HarnessState:
     active_skill_state: dict[str, Any] = field(default_factory=dict)
     completion_guard_retries: int = 0
     liveness_state: dict[str, Any] = field(default_factory=dict)
+    _serialization_cache: dict[int, tuple[ModelMessage, str, str]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     def to_state_json(self) -> dict[str, Any]:
         return {k: (dict(v) if isinstance(v, dict) else v) for k in _STATE_KEYS for v in (getattr(self, k),)}
@@ -155,9 +158,49 @@ class HarnessState:
 
 
 async def load_harness_state(db: AsyncSession, snapshot: RunStepSnapshot) -> HarnessState:
-    """异步从步骤快照完整还原 HarnessState（兼容增量分块与历史 messages_json）。"""
-    messages = await load_snapshot_messages(db, snapshot)
-    return HarnessState.from_snapshot(snapshot, messages=messages)
+    """异步从步骤快照完整还原 HarnessState（兼容增量分块与历史 messages_json，并预热增量序列化缓存）。"""
+    refs = snapshot.message_refs_json
+    if refs is None:
+        messages = deserialize_messages(snapshot.messages_json)
+        return HarnessState.from_snapshot(snapshot, messages=messages)
+    unique_seqs = list(dict.fromkeys(int(seq) for seq in refs))
+    if not unique_seqs:
+        return HarnessState.from_snapshot(snapshot, messages=[])
+    chunks_by_seq: dict[int, tuple[str, str]] = {}
+    for offset in range(0, len(unique_seqs), _CHUNK_QUERY_BATCH_SIZE):
+        batch = unique_seqs[offset : offset + _CHUNK_QUERY_BATCH_SIZE]
+        rows = (
+            await db.execute(
+                select(
+                    ThreadMessageChunk.chunk_seq,
+                    ThreadMessageChunk.message_json,
+                    ThreadMessageChunk.content_sha256,
+                ).where(
+                    ThreadMessageChunk.tenant_id == snapshot.tenant_id,
+                    ThreadMessageChunk.thread_id == snapshot.thread_id,
+                    ThreadMessageChunk.is_deleted == 0,
+                    ThreadMessageChunk.chunk_seq.in_(batch),
+                )
+            )
+        ).all()
+        for seq, raw_json, sha in rows:
+            chunks_by_seq[int(seq)] = (raw_json, sha or _chunk_sha256(raw_json))
+    restored: list[ModelMessage] = []
+    cache: dict[int, tuple[ModelMessage, str, str]] = {}
+    for raw_seq in refs:
+        seq = int(raw_seq)
+        chunk = chunks_by_seq.get(seq)
+        if chunk is None:
+            raise ValueError(f"步骤快照 {snapshot.id} 缺少消息分块 seq={seq}")
+        raw_json, sha = chunk
+        parsed = deserialize_messages(raw_json)
+        restored.extend(parsed)
+        if len(parsed) == 1:
+            msg = parsed[0]
+            cache[id(msg)] = (msg, raw_json, sha)
+    state = HarnessState.from_snapshot(snapshot, messages=restored)
+    state._serialization_cache = cache
+    return state
 
 
 @dataclass(frozen=True)
@@ -268,7 +311,7 @@ async def _resolve_snapshot_tenant_id(db: AsyncSession, *, run_id: str, tenant_i
         run_tid = await db.scalar(select(AgentRun.tenant_id).where(AgentRun.id == run_id).limit(1))
         if run_tid is not None:
             return int(run_tid)
-    return 1
+    raise RuntimeError(f"无法解析步骤快照租户上下文：未提供 tenant_id、当前无租户作用域且运行 {run_id!r} 不存在")
 
 
 async def save_step_snapshot(
@@ -287,10 +330,25 @@ async def save_step_snapshot(
     tenant_id: int | None = None,
 ) -> RunStepSnapshot:
     resolved_tenant_id = await _resolve_snapshot_tenant_id(db, run_id=run_id, tenant_id=tenant_id)
+    prev_cache = state._serialization_cache
+    next_cache: dict[int, tuple[ModelMessage, str, str]] = {}
     serialized_items: list[tuple[str, str]] = []
     for msg in state.messages:
-        raw_msg = serialize_single_message(msg)
-        serialized_items.append((raw_msg, _chunk_sha256(raw_msg)))
+        msg_id = id(msg)
+        cached = prev_cache.get(msg_id)
+        if cached is not None and cached[0] is msg:
+            raw_msg, sha = cached[1], cached[2]
+        else:
+            normalized_msg = (
+                replace(msg, instructions=None)
+                if isinstance(msg, ModelRequest) and msg.instructions is not None
+                else msg
+            )
+            raw_msg = serialize_single_message(normalized_msg)
+            sha = _chunk_sha256(raw_msg)
+        next_cache[msg_id] = (msg, raw_msg, sha)
+        serialized_items.append((raw_msg, sha))
+    state._serialization_cache = next_cache
 
     message_refs: list[int] = []
     if serialized_items:
@@ -346,30 +404,62 @@ async def save_step_snapshot(
 
         to_insert_indices = [idx for idx, (_, sha) in enumerate(serialized_items) if sha not in sha_to_seq]
         if to_insert_indices:
-            max_seq = await db.scalar(
-                select(func.coalesce(func.max(ThreadMessageChunk.chunk_seq), 0)).where(
-                    ThreadMessageChunk.tenant_id == resolved_tenant_id,
-                    ThreadMessageChunk.thread_id == thread_id,
+            bind = db.get_bind()
+            if bind is not None and bind.dialect.name == "postgresql":
+                await db.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                    {"lock_key": f"thread_chunk:{resolved_tenant_id}:{thread_id}"},
                 )
-            )
-            next_seq = int(max_seq or 0)
-            for idx in to_insert_indices:
-                raw_msg, sha = serialized_items[idx]
-                if sha in sha_to_seq:
-                    continue
-                next_seq += 1
-                db.add(
-                    ThreadMessageChunk(
-                        tenant_id=resolved_tenant_id,
-                        thread_id=thread_id,
-                        chunk_seq=next_seq,
-                        run_id=run_id,
-                        message_json=raw_msg,
-                        byte_size=len(raw_msg.encode("utf-8")),
-                        content_sha256=sha,
+                recheck_shas = list(
+                    dict.fromkeys(
+                        serialized_items[idx][1]
+                        for idx in to_insert_indices
+                        if serialized_items[idx][1] not in sha_to_seq
                     )
                 )
-                sha_to_seq[sha] = next_seq
+                for offset in range(0, len(recheck_shas), _CHUNK_QUERY_BATCH_SIZE):
+                    batch_shas = recheck_shas[offset : offset + _CHUNK_QUERY_BATCH_SIZE]
+                    locked_rows = (
+                        await db.execute(
+                            select(ThreadMessageChunk.chunk_seq, ThreadMessageChunk.content_sha256)
+                            .where(
+                                ThreadMessageChunk.tenant_id == resolved_tenant_id,
+                                ThreadMessageChunk.thread_id == thread_id,
+                                ThreadMessageChunk.is_deleted == 0,
+                                ThreadMessageChunk.content_sha256.in_(batch_shas),
+                            )
+                            .order_by(ThreadMessageChunk.chunk_seq.asc())
+                        )
+                    ).all()
+                    for seq, sha in locked_rows:
+                        if isinstance(sha, str) and sha and sha not in sha_to_seq:
+                            sha_to_seq[sha] = int(seq)
+                to_insert_indices = [idx for idx in to_insert_indices if serialized_items[idx][1] not in sha_to_seq]
+            if to_insert_indices:
+                max_seq = await db.scalar(
+                    select(func.coalesce(func.max(ThreadMessageChunk.chunk_seq), 0)).where(
+                        ThreadMessageChunk.tenant_id == resolved_tenant_id,
+                        ThreadMessageChunk.thread_id == thread_id,
+                    )
+                )
+                next_seq = int(max_seq or 0)
+                for idx in to_insert_indices:
+                    raw_msg, sha = serialized_items[idx]
+                    if sha in sha_to_seq:
+                        continue
+                    next_seq += 1
+                    db.add(
+                        ThreadMessageChunk(
+                            tenant_id=resolved_tenant_id,
+                            thread_id=thread_id,
+                            chunk_seq=next_seq,
+                            run_id=run_id,
+                            message_json=raw_msg,
+                            byte_size=len(raw_msg.encode("utf-8")),
+                            content_sha256=sha,
+                        )
+                    )
+                    sha_to_seq[sha] = next_seq
 
         message_refs = [sha_to_seq[sha] for _, sha in serialized_items]
 

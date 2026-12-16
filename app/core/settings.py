@@ -88,6 +88,10 @@ class RunRuntimeSettings:
     session_allow_all: bool = True
     force_tool_approval: bool = False
     max_parallel_subagents: int = 4
+    stagnation_window_steps: int = 4
+    stagnation_strike2_window_steps: int = 3
+    stagnation_error_collision_threshold: int = 3
+    stagnation_min_window_tokens: int = 200
 
     @property
     def tool_call_concurrency(self) -> int:

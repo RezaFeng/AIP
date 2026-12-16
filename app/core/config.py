@@ -145,6 +145,10 @@ class BaseConfig(BaseSettings):
     WORKER_SNAPSHOT_RETENTION_DAYS: int = Field(default=7, ge=0, le=3650, description="终态运行中间步骤快照与孤儿消息分块保留天数", examples=[7])
     WORKER_SNAPSHOT_ARCHIVE_TO_S3: bool = Field(default=False, description="清理中间步骤快照前是否将轨迹 gzip 归档至 S3", examples=[False])
     MAX_PARALLEL_SUBAGENTS: int = Field(default=4, ge=1, le=32, description="单轮多 Agent 委派允许并发执行的子运行上限", examples=[4, 8])
+    STAGNATION_WINDOW_STEPS: int = Field(default=4, ge=2, le=50, description="语义停滞检测首次滑窗步数阈值", examples=[4])
+    STAGNATION_STRIKE2_WINDOW_STEPS: int = Field(default=3, ge=2, le=50, description="语义停滞二次触发滑窗步数阈值", examples=[3])
+    STAGNATION_ERROR_COLLISION_THRESHOLD: int = Field(default=3, ge=2, le=20, description="语义停滞同类错误连续碰撞次数阈值", examples=[3])
+    STAGNATION_MIN_WINDOW_TOKENS: int = Field(default=200, ge=0, le=100_000, description="语义停滞零进展滑窗最低 Token 消耗门槛", examples=[200])
 
     AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS: int | None = Field(
         default=None, gt=0, description="新建 Agent 或独立 Run 的默认单次模型超时秒数，空值不设置平台倒计时", examples=[300, None]
@@ -442,6 +446,10 @@ class BaseConfig(BaseSettings):
             session_allow_all=self.MCP_SESSION_ALLOW_ALL,
             force_tool_approval=self.MCP_FORCE_APPROVAL,
             max_parallel_subagents=self.MAX_PARALLEL_SUBAGENTS,
+            stagnation_window_steps=self.STAGNATION_WINDOW_STEPS,
+            stagnation_strike2_window_steps=self.STAGNATION_STRIKE2_WINDOW_STEPS,
+            stagnation_error_collision_threshold=self.STAGNATION_ERROR_COLLISION_THRESHOLD,
+            stagnation_min_window_tokens=self.STAGNATION_MIN_WINDOW_TOKENS,
         )
 
     def to_worker_settings(self) -> WorkerSettings:

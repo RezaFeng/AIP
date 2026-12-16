@@ -21,16 +21,18 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.concurrency import QoSLane
-from app.core.enums.common import UserRole
+from app.core.enums.common import MessageRole, UserRole
 from app.core.enums.model import ModelCapability, ModelKind, ProviderAuthType, ProviderKind
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunExecutionPhase, RunState
-from app.core.settings import ArtifactStorageSettings
+from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
+from app.core.tenant import system_cross_tenant_scope
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, RunInterrupt, RunStepSnapshot, ThreadMessageChunk
+from app.models.run import AgentRun, AgentRunMessage, RunInterrupt, RunStepSnapshot, ThreadMessageChunk
 from app.models.session import AgentSession
+from app.services.harness import context as harness_context
 from app.services.harness.context import (
     HarnessState,
     RuntimeRunConfig,
@@ -43,6 +45,7 @@ from app.services.harness.context import (
 )
 from app.services.harness.engine import _resolve_default_summary_model, execute_text_run
 from app.services.runs.hooks import (
+    RunSourceRecord,
     register_run_inbox_delivery_provider,
     register_run_source_extraction_listener,
     register_wire_request_enricher,
@@ -50,7 +53,7 @@ from app.services.runs.hooks import (
     unregister_run_source_extraction_listener,
     unregister_wire_request_enricher,
 )
-from app.services.runs.interrupts import resolve_interrupt
+from app.services.runs.interrupts import format_ask_user_resolution_text, resolve_interrupt
 from app.services.runs.lifecycle import claim_run, create_interrupt_request, create_run, enqueue_run_steering
 from app.services.worker import maintenance as worker_maintenance
 from app.services.worker.maintenance import prune_terminal_step_snapshots, reconcile_and_recover_expired_runs
@@ -476,7 +479,10 @@ async def test_semantic_stagnation_strike1_nudges_strike2_pauses_stagnation_aler
             intr = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run.id))
             assert intr is not None
             assert intr.kind == InterruptKind.STAGNATION_ALERT
-            assert intr.payload["reason"] == "repeated_error_collision"
+            assert intr.payload["code"] == "repeated_error_collision"
+            assert "碰撞" in intr.payload["reason"]
+            assert isinstance(intr.payload["suggested_prompts"], list) and len(intr.payload["suggested_prompts"]) >= 2
+            assert not (set(intr.payload["suggested_prompts"]) & {"continue", "redirect", "stop"})
             assert intr.payload["diagnostics"]["strikes"] == 2
 
         # 用户/父控确认并注入调整方向后恢复运行，顺利切换备选方案完成
@@ -486,9 +492,11 @@ async def test_semantic_stagnation_strike1_nudges_strike2_pauses_stagnation_aler
                 run.id,
                 1,
                 InterruptDecision.ANSWER.value,
-                answer={"instruction": "请改用 attempt=100 的备用端口"},
+                answer={"guidance": "请改用 attempt=100 的备用端口"},
             )
             assert resolved.state == InterruptState.RESOLVED
+            assert resolved.resolution is not None
+            assert resolved.resolution["guidance"] == "请改用 attempt=100 的备用端口"
 
         resume_model = ScriptedChatModel(
             responses=[
@@ -520,7 +528,32 @@ async def test_semantic_stagnation_strike1_nudges_strike2_pauses_stagnation_aler
         assert any("[系统停滞自省与换路提示]" in extract_all_text(step) for step in osc_model.seen_messages)
         async with sessions() as db:
             osc_intr = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == osc_run.id))
-            assert osc_intr is not None and osc_intr.payload["reason"] == "oscillating_edits"
+            assert osc_intr is not None
+            assert osc_intr.payload["code"] == "oscillating_edits"
+            assert "振荡" in osc_intr.payload["reason"]
+
+        # 3) 验证 RunRuntimeSettings 配置化阈值注入 SemanticLivenessCapability（collision=2 提前触发）
+        async with sessions.begin() as db:
+            cfg_run = await create_run(db, 1, input_text="验证配置化停滞阈值")
+        cfg_model = ScriptedChatModel(
+            responses=[
+                ai_tool_calls([{"id": "c1", "name": "flaky_checker", "args": {"attempt": 1}}]),
+                ai_tool_calls([{"id": "c2", "name": "flaky_checker", "args": {"attempt": 2}}]),
+                ai_tool_calls([{"id": "c3", "name": "flaky_checker", "args": {"attempt": 3}}]),
+                ai_tool_calls([{"id": "c4", "name": "flaky_checker", "args": {"attempt": 4}}]),
+                ai_text("unreachable"),
+            ]
+        )
+        custom_settings = AppSettings(run=RunRuntimeSettings(stagnation_error_collision_threshold=2))
+        cfg_paused = await execute_text_run(
+            sessions,
+            cfg_run.id,
+            cfg_model,
+            resolve_tools=resolve_tools,
+            settings=custom_settings,
+        )
+        assert cfg_paused.state == RunState.INTERRUPTED
+        assert cfg_paused.active_interrupt_kind == InterruptKind.STAGNATION_ALERT.value
     finally:
         await engine.dispose()
 
@@ -743,16 +776,123 @@ async def test_wire_enricher_does_not_pollute_snapshot_and_inbox_plus_source_ext
         finished = await execute_text_run(sessions, run.id, model_phase2, resolve_tools=resolve_tools, resume=True)
         assert finished.state == RunState.COMPLETED, finished.failure_code
 
-        # 验证三类人类指令来源均触发了 RunSourceExtractionListener
+        # 验证三类人类指令来源均触发了 RunSourceExtractionListener，且 user_prompt 传递真实 AgentRunMessage.id
         kinds = [item["source_kind"] for item in extracted_sources]
         assert "user_prompt" in kinds
         assert "user_steering" in kinds
         assert "ask_user_answer" in kinds
-        assert any("分析系统吞吐量" in item["content"] for item in extracted_sources if item["source_kind"] == "user_prompt")
+        async with sessions() as db:
+            user_msg_id = await db.scalar(
+                select(AgentRunMessage.id).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER)
+            )
+            assert user_msg_id is not None
+        prompt_sources = [item for item in extracted_sources if item["source_kind"] == "user_prompt"]
+        assert prompt_sources and prompt_sources[0]["source_id"] == str(user_msg_id)
+        assert prompt_sources[0]["source_id"] != run.id
+        assert any("分析系统吞吐量" in item["content"] for item in prompt_sources)
         assert any("请重点关注吞吐量指标" in item["content"] for item in extracted_sources if item["source_kind"] == "user_steering")
         assert any("prod" in item["content"] for item in extracted_sources if item["source_kind"] == "ask_user_answer")
     finally:
         unregister_wire_request_enricher(hook_name)
         unregister_run_inbox_delivery_provider(hook_name)
         unregister_run_source_extraction_listener(hook_name)
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_chunk_snapshot_delta_cache_strict_tenant_and_ask_user_formatter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 HarnessState O(Δ) 增量序列化缓存、缺失租户上下文显式抛 RuntimeError 及 AskUser 单一真相源解析。"""
+    # 1) AskUser 解析单一真相源
+    assert format_ask_user_resolution_text({"decision": "answer", "answer": {"selected": ["prod"], "custom_text": "只读"}}) == "prod, 只读"
+    assert (
+        format_ask_user_resolution_text(
+            {"answers": [{"header": "环境", "selected": ["staging"]}, {"header": "备注", "custom_answer": "优先灰度"}]}
+        )
+        == "环境: staging\n备注: 优先灰度"
+    )
+    assert format_ask_user_resolution_text({"decision": "stop", "scope": "once"}) == ""
+    rec = RunSourceRecord(source_type="user_prompt", source_id="42", text="hello")
+    assert rec.source_type == "user_prompt" and rec["source_id"] == "42" and rec["content"] == "hello"
+
+    # 2) O(Δ) 增量序列化缓存与缺失租户上下文严格报错
+    engine, sessions = await _make_sessions(tmp_path, "delta-cache.db")
+    try:
+        async with sessions.begin() as db:
+            run = await create_run(db, 1, input_text="delta-cache-test")
+
+        calls: list[ModelMessage] = []
+        orig_serialize = harness_context.serialize_single_message
+
+        def _counting_serialize(msg: ModelMessage) -> str:
+            calls.append(msg)
+            return orig_serialize(msg)
+
+        monkeypatch.setattr(harness_context, "serialize_single_message", _counting_serialize)
+
+        m1 = ModelRequest(parts=[UserPromptPart(content="u1")])
+        m2 = ModelResponse(parts=[TextPart(content="a1")])
+        m3 = ModelRequest(parts=[UserPromptPart(content="u2")])
+        state = HarnessState(messages=[m1, m2])
+
+        async with sessions.begin() as db:
+            s1 = await save_step_snapshot(
+                db,
+                thread_id=run.thread_id,
+                run_id=run.id,
+                owner_id=1,
+                node_name="model",
+                step_index=1,
+                state=state,
+                tenant_id=1,
+            )
+            assert len(calls) == 2
+
+            # 追加 1 条新消息：仅序列化新增的 m3（1 次）
+            state.messages.append(m3)
+            s2 = await save_step_snapshot(
+                db,
+                thread_id=run.thread_id,
+                run_id=run.id,
+                owner_id=1,
+                node_name="action",
+                step_index=2,
+                state=state,
+                parent_checkpoint_id=s1.id,
+                tenant_id=1,
+            )
+            assert len(calls) == 3
+
+            # 模拟 Compaction 替换首条消息对象：仅对被替换的新对象重算（1 次），m2/m3 继续命中缓存
+            compacted = ModelRequest(parts=[UserPromptPart(content="u1-compacted")])
+            state.messages = [compacted, m2, m3]
+            await save_step_snapshot(
+                db,
+                thread_id=run.thread_id,
+                run_id=run.id,
+                owner_id=1,
+                node_name="model",
+                step_index=3,
+                state=state,
+                parent_checkpoint_id=s2.id,
+                tenant_id=1,
+            )
+            assert len(calls) == 4
+
+        # 缺失 tenant_id、无 TENANT 作用域且查不到 run 时，严禁静默 return 1，必须显式抛 RuntimeError
+        with system_cross_tenant_scope("test_missing_tenant"):
+            async with sessions.begin() as db:
+                with pytest.raises(RuntimeError, match="租户上下文"):
+                    await save_step_snapshot(
+                        db,
+                        thread_id="orphan-thread",
+                        run_id="non-existent-run-id",
+                        owner_id=1,
+                        node_name="model",
+                        step_index=1,
+                        state=HarnessState(messages=[m1]),
+                    )
+    finally:
         await engine.dispose()

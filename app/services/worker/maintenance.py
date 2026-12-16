@@ -8,6 +8,7 @@ from datetime import timedelta
 import gzip
 import json
 import random
+import threading
 from typing import Any, Literal
 
 import boto3
@@ -185,6 +186,39 @@ async def reconcile_and_recover_expired_runs(
     return completed, recovered
 
 
+_S3_ARCHIVE_CLIENTS: dict[tuple[str | None, str | None, str | None, str | None], Any] = {}
+_S3_ARCHIVE_CLIENTS_LOCK = threading.Lock()
+_S3_ARCHIVE_CLIENTS_MAX = 16
+
+
+def _get_archive_s3_client(settings: ArtifactStorageSettings) -> Any:
+    """按 (endpoint, region, access_key, secret_key) 缓存复用 boto3 S3 客户端连接池。"""
+    cache_key = (
+        settings.s3_endpoint_url or None,
+        settings.s3_region or None,
+        settings.s3_access_key_id or None,
+        settings.s3_secret_access_key or None,
+    )
+    with _S3_ARCHIVE_CLIENTS_LOCK:
+        cached = _S3_ARCHIVE_CLIENTS.get(cache_key)
+        if cached is not None:
+            return cached
+        options: dict[str, Any] = {
+            "endpoint_url": cache_key[0],
+            "region_name": cache_key[1],
+            "config": Config(connect_timeout=5, read_timeout=30),
+        }
+        if cache_key[2]:
+            options["aws_access_key_id"] = cache_key[2]
+            options["aws_secret_access_key"] = settings.s3_secret_access_key
+        client = boto3.client("s3", **options)
+        if len(_S3_ARCHIVE_CLIENTS) >= _S3_ARCHIVE_CLIENTS_MAX:
+            oldest_key = next(iter(_S3_ARCHIVE_CLIENTS))
+            _S3_ARCHIVE_CLIENTS.pop(oldest_key, None)
+        _S3_ARCHIVE_CLIENTS[cache_key] = client
+        return client
+
+
 def _put_run_archive_object_sync(
     settings: ArtifactStorageSettings,
     *,
@@ -193,15 +227,7 @@ def _put_run_archive_object_sync(
 ) -> None:
     if not settings.s3_bucket:
         raise ValueError("未配置对象存储桶")
-    options: dict[str, Any] = {
-        "endpoint_url": settings.s3_endpoint_url or None,
-        "region_name": settings.s3_region or None,
-        "config": Config(connect_timeout=5, read_timeout=30),
-    }
-    if settings.s3_access_key_id:
-        options["aws_access_key_id"] = settings.s3_access_key_id
-        options["aws_secret_access_key"] = settings.s3_secret_access_key
-    client = boto3.client("s3", **options)
+    client = _get_archive_s3_client(settings)
     client.put_object(
         Bucket=settings.s3_bucket,
         Key=object_key,

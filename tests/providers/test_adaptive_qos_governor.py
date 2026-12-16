@@ -99,6 +99,16 @@ def test_qos_lane_for_run_ssot_classification() -> None:
         )
     ) == QoSLane.P1_SYNC_SUBAGENT
 
+    # 无人值守收件箱唤醒（REACTIVE_WAKEUP）归入 P1_SYNC_SUBAGENT，不再挤占真人 P0 保底槽位
+    assert qos_lane_for_run(
+        SimpleNamespace(
+            parent_run_id=None,
+            execution_mode=RunExecutionMode.SYNC.value,
+            trigger_source=RunTriggerSource.REACTIVE_WAKEUP.value,
+            automation_id=None,
+        )
+    ) == QoSLane.P1_SYNC_SUBAGENT
+
     assert qos_lane_for_run(
         SimpleNamespace(
             parent_run_id="parent-1",
@@ -135,6 +145,39 @@ def test_qos_lane_for_run_ssot_classification() -> None:
         RequestContext(tenant_id=42, qos_lane=QoSLane.P2_BACKGROUND),
     )
     assert headers == {"X-QoS-Lane": "p2_background", "X-Tenant-Id": "42"}
+
+
+@pytest.mark.anyio
+async def test_rate_governor_and_resilience_registry_bounded_ttl_eviction() -> None:
+    """验证 DistributedRateGovernor 与 ModelResilienceRegistry 具备空闲 TTL 与容量上限惰性淘汰，根除内存泄漏。"""
+    from app.services.providers.resilience import ModelResilienceRegistry
+
+    gov = DistributedRateGovernor(idle_ttl_seconds=0.05, max_scopes=3, max_local_buckets=3)
+    for idx in range(6):
+        gov.record_success(f"scope:{idx}")
+        await gov.consume_many([RateBucketSpec(key=f"bkt:{idx}", limit=10, window_seconds=60.0, cost=1.0)])
+    assert len(gov._aimd_states) <= 3
+    assert len(gov._local_buckets) <= 3
+
+    await asyncio.sleep(0.06)
+    gov.record_success("scope:fresh")
+    await gov.consume_many([RateBucketSpec(key="bkt:fresh", limit=10, window_seconds=60.0, cost=1.0)])
+    assert list(gov._aimd_states.keys()) == ["scope:fresh"]
+    assert list(gov._local_buckets.keys()) == ["bkt:fresh"]
+
+    reg = ModelResilienceRegistry(idle_ttl_seconds=0.05, max_models=3, max_providers=2)
+    for mid in range(1, 7):
+        reg.get_state(mid)
+    for pid in range(1, 6):
+        reg.get_provider_state(pid)
+    assert len(reg._states) <= 3
+    assert len(reg._provider_states) <= 2
+
+    await asyncio.sleep(0.06)
+    reg.get_state(999)
+    reg.get_provider_state(888)
+    assert list(reg._states.keys()) == [999]
+    assert list(reg._provider_states.keys()) == [888]
 
 
 @pytest.mark.anyio

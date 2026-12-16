@@ -1,5 +1,7 @@
 """运行期动态任务清单对外 DTO 与跨轮继承/终态收敛纯函数（配合原生 pydantic_ai_harness.Planning 使用）。"""
 
+from collections import deque
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -22,11 +24,92 @@ _INCOMPLETE_RUN_STATES = frozenset(
     }
 )
 
+_SATISFIED_DEPENDENCY_STATUSES = frozenset(
+    {
+        TaskItemStatus.COMPLETED.value,
+        TaskItemStatus.SKIPPED.value,
+    }
+)
+
 
 def _clean_str_list(raw: Any) -> list[str]:
-    if not isinstance(raw, list):
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
         return []
     return list(dict.fromkeys(item.strip() for item in raw if isinstance(item, str) and item.strip()))
+
+
+def _extract_dag_fields(item: Any) -> tuple[str, str | None, list[str]]:
+    if isinstance(item, Mapping):
+        raw_id = item.get("id")
+        raw_parent = item.get("parent_id")
+        raw_deps = item.get("depends_on")
+    else:
+        raw_id = getattr(item, "id", None)
+        raw_parent = getattr(item, "parent_id", None)
+        raw_deps = getattr(item, "depends_on", None)
+    item_id = raw_id.strip() if isinstance(raw_id, str) else ""
+    parent_id = raw_parent.strip() if isinstance(raw_parent, str) and raw_parent.strip() else None
+    depends_on = _clean_str_list(raw_deps)
+    return item_id, parent_id, depends_on
+
+
+def validate_task_dag(items: Sequence[Any]) -> None:
+    """严格校验任务清单 DAG 不变量：唯一 ID、非悬空 parent_id/depends_on、无自环、无父子环与 Kahn 拓扑无有向环。"""
+    nodes: list[tuple[str, str | None, list[str]]] = []
+    seen_ids: set[str] = set()
+    for raw_item in items:
+        item_id, parent_id, depends_on = _extract_dag_fields(raw_item)
+        if not item_id:
+            raise ValueError("任务清单包含缺少有效步骤 id 的任务项")
+        if item_id in seen_ids:
+            raise ValueError(f"任务清单存在重复的步骤 id：{item_id}")
+        seen_ids.add(item_id)
+        nodes.append((item_id, parent_id, depends_on))
+
+    parent_map: dict[str, str | None] = {}
+    dependents: dict[str, list[str]] = {item_id: [] for item_id, _, _ in nodes}
+    in_degree: dict[str, int] = {item_id: 0 for item_id, _, _ in nodes}
+
+    for item_id, parent_id, depends_on in nodes:
+        if parent_id is not None:
+            if parent_id == item_id:
+                raise ValueError(f"任务项 {item_id} 的 parent_id 不能指向自身")
+            if parent_id not in seen_ids:
+                raise ValueError(f"任务项 {item_id} 引用了不存在的父任务 parent_id={parent_id}")
+        parent_map[item_id] = parent_id
+
+        for dep_id in depends_on:
+            if dep_id == item_id:
+                raise ValueError(f"任务项 {item_id} 不能在 depends_on 中依赖自身")
+            if dep_id not in seen_ids:
+                raise ValueError(f"任务项 {item_id} 引用了不存在的前置依赖 depends_on={dep_id}")
+            dependents[dep_id].append(item_id)
+            in_degree[item_id] += 1
+
+    # 校验 parent_id 父子层级无环
+    for start_id in seen_ids:
+        visited_ancestors: set[str] = {start_id}
+        cur = parent_map[start_id]
+        while cur is not None:
+            if cur in visited_ancestors:
+                raise ValueError(f"任务清单的父子层级 parent_id 存在循环引用（涉及步骤 {cur}）")
+            visited_ancestors.add(cur)
+            cur = parent_map[cur]
+
+    # Kahn 拓扑排序校验 depends_on 无有向环
+    queue: deque[str] = deque(item_id for item_id, _, _ in nodes if in_degree[item_id] == 0)
+    visited_count = 0
+    while queue:
+        current = queue.popleft()
+        visited_count += 1
+        for nxt in dependents[current]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+
+    if visited_count != len(nodes):
+        cycle_ids = [item_id for item_id, _, _ in nodes if in_degree[item_id] > 0]
+        raise ValueError(f"任务清单的 depends_on 存在有向环路，涉及步骤：{', '.join(cycle_ids)}")
 
 
 class TaskListItemOut(BaseModel):
@@ -76,18 +159,19 @@ def prepare_inherited_task_list(
     if not any(item.get("status") in unfinished for item in items):
         return None
     inherited: list[dict[str, Any]] = []
-    activated = False
+    preliminary_status_by_id: dict[str, str] = {}
+    unfinished_flags: list[bool] = []
     for index, item in enumerate(items, start=1):
         status = str(item.get("status") or TaskItemStatus.PENDING.value)
         raw_id = item.get("id")
         item_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else str(index)
         title = str(item.get("title") or "").strip()
-        if status in unfinished:
-            next_status = TaskItemStatus.IN_PROGRESS.value if not activated else TaskItemStatus.PENDING.value
-            activated = True
-        else:
-            next_status = status
-        entry: dict[str, Any] = {"id": item_id, "title": title, "status": next_status}
+        is_unfinished = status in unfinished
+        preliminary_status = TaskItemStatus.PENDING.value if is_unfinished else status
+        preliminary_status_by_id[item_id] = preliminary_status
+        unfinished_flags.append(is_unfinished)
+
+        entry: dict[str, Any] = {"id": item_id, "title": title, "status": preliminary_status}
         raw_parent = item.get("parent_id")
         parent_id = raw_parent.strip() if isinstance(raw_parent, str) and raw_parent.strip() else None
         if parent_id is not None:
@@ -102,6 +186,15 @@ def prepare_inherited_task_list(
         if deliverable_artifact_ids:
             entry["deliverable_artifact_ids"] = deliverable_artifact_ids
         inherited.append(entry)
+
+    # 跨轮恢复时仅将 depends_on 全部处于 completed/skipped 的首个未完成项置为 in_progress
+    for entry, is_unfinished in zip(inherited, unfinished_flags):
+        if not is_unfinished:
+            continue
+        deps = entry.get("depends_on") or ()
+        if all(preliminary_status_by_id.get(dep_id) in _SATISFIED_DEPENDENCY_STATUSES for dep_id in deps):
+            entry["status"] = TaskItemStatus.IN_PROGRESS.value
+            break
     return {"version": 1, "revision": 1, "items": inherited}
 
 

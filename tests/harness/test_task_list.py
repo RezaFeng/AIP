@@ -3,6 +3,7 @@
 
 from pathlib import Path
 
+from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai_harness import Planning
 from pydantic_ai_harness.planning import PlanItem, TaskStatus
 import pytest
@@ -15,10 +16,16 @@ from app.schemas.task_list import (
     TaskListSnapshotOut,
     prepare_inherited_task_list,
     reconcile_task_list_for_terminal_state,
+    validate_task_dag,
 )
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import claim_run, create_run, fail_run, get_event_seq, timeout_run
-from app.services.tools.assembly import RunPlanStore, _NativePlanningToolSource, make_worker_tool_resolver
+from app.services.tools.assembly import (
+    RunPlanStore,
+    _NativePlanningToolSource,
+    link_run_task_metadata,
+    make_worker_tool_resolver,
+)
 from tests.support.ag_ui import environment
 from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_tool_returns
 
@@ -291,3 +298,136 @@ async def test_native_planning_end_to_end_reconciliation_and_cross_run_inheritan
             refreshed_fl = await db.get(AgentRun, c_fl.id)
             assert refreshed_fl is not None and refreshed_fl.task_list is not None
             assert refreshed_fl.task_list["items"][0]["status"] == "failed"
+
+
+def test_validate_task_dag_and_dependency_aware_inheritance() -> None:
+    """验证 validate_task_dag 校验重复 ID、悬空引用、自环、父子环与有向环，且跨轮继承仅激活依赖已满足的首项。"""
+    # 合法菱形 DAG 与父子层级
+    validate_task_dag(
+        [
+            {"id": "1", "title": "根任务"},
+            {"id": "1.1", "title": "分支 A", "parent_id": "1"},
+            {"id": "1.2", "title": "分支 B", "parent_id": "1", "depends_on": ["1.1"]},
+            {"id": "2", "title": "汇合", "depends_on": ["1.1", "1.2"]},
+        ]
+    )
+
+    with pytest.raises(ValueError, match="重复"):
+        validate_task_dag([{"id": "1", "title": "A"}, {"id": "1", "title": "B"}])
+    with pytest.raises(ValueError, match="parent_id"):
+        validate_task_dag([{"id": "1", "title": "A", "parent_id": "missing"}])
+    with pytest.raises(ValueError, match="parent_id"):
+        validate_task_dag([{"id": "1", "title": "A", "parent_id": "1"}])
+    with pytest.raises(ValueError, match="循环引用"):
+        validate_task_dag([{"id": "1", "title": "A", "parent_id": "2"}, {"id": "2", "title": "B", "parent_id": "1"}])
+    with pytest.raises(ValueError, match="依赖自身"):
+        validate_task_dag([{"id": "1", "title": "A", "depends_on": ["1"]}])
+    with pytest.raises(ValueError, match="不存在的前置依赖"):
+        validate_task_dag([{"id": "1", "title": "A", "depends_on": ["ghost"]}])
+    with pytest.raises(ValueError, match="有向环路"):
+        validate_task_dag(
+            [
+                {"id": "1", "title": "A", "depends_on": ["3"]},
+                {"id": "2", "title": "B", "depends_on": ["1"]},
+                {"id": "3", "title": "C", "depends_on": ["2"]},
+            ]
+        )
+
+    # 跨轮继承：step1 依赖尚未完成的 step2，则仅把依赖已满足的 step2 置为 in_progress
+    dag_snapshot = {
+        "version": 1,
+        "revision": 2,
+        "items": [
+            {"id": "1", "title": "后置汇总", "status": "pending", "depends_on": ["2"]},
+            {"id": "2", "title": "前置采样", "status": "failed", "depends_on": ["0"]},
+            {"id": "0", "title": "初始化", "status": "completed"},
+        ],
+    }
+    inherited = prepare_inherited_task_list(dag_snapshot, RunState.FAILED)
+    assert inherited is not None
+    status_by_id = {item["id"]: item["status"] for item in inherited["items"]}
+    assert status_by_id == {"1": "pending", "2": "in_progress", "0": "completed"}
+
+
+@pytest.mark.anyio
+async def test_run_plan_store_dag_guards_cleanup_and_concurrent_lost_update_prevention(tmp_path: Path) -> None:
+    """验证 RunPlanStore DAG 违规抛 ModelRetry、remove_item 清理悬空引用及行锁并集合并杜绝 Lost Update。"""
+    async with environment(tmp_path) as (sessions, _, _):
+        async with sessions.begin() as db:
+            run = await create_run(
+                db,
+                1,
+                input_text="并发 DAG 测试",
+                session_id=None,
+                agent_id=1,
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=0.1,
+                model_id=1,
+            )
+            claimed = await claim_run(db, run.id)
+
+        store = RunPlanStore(sessions, claimed.id, claimed.lease_token or "")
+        with pytest.raises(ModelRetry, match="有向环路"):
+            await store.set_items(
+                [
+                    PlanItem(id="a", content="A", depends_on=["b"]),
+                    PlanItem(id="b", content="B", depends_on=["a"]),
+                ]
+            )
+
+        await store.set_items(
+            [
+                PlanItem(id="s1", content="阶段一", status=TaskStatus.in_progress),
+                PlanItem(id="s2", content="阶段二", status=TaskStatus.pending, parent_id="s1", depends_on=["s1"]),
+            ]
+        )
+        with pytest.raises(ModelRetry, match="不存在的前置依赖"):
+            await store.add_item(PlanItem(id="s3", content="阶段三", depends_on=["missing"]))
+        with pytest.raises(ModelRetry, match="有向环路"):
+            await store.update_item("s1", depends_on=["s2"])
+
+        # 模拟同进程子代理委派通过 link_run_task_metadata 写入元数据
+        async with sessions.begin() as db:
+            changed = await link_run_task_metadata(
+                db,
+                run_id=claimed.id,
+                item_id="s1",
+                assigned_run_id="child-run-1",
+                deliverable_artifact_ids=("art-1",),
+            )
+            assert changed is True
+
+        # 模拟外部/跨进程直接向数据库追加新元数据（内存 store 未感知）
+        stale_store = RunPlanStore(sessions, claimed.id, claimed.lease_token or "")
+        stale_store._items = await store.get_items()
+        stale_store._item_meta = {}  # 故意置空内存元数据模拟陈旧缓存
+        stale_store._revision = 1
+        async with sessions.begin() as db:
+            changed2 = await link_run_task_metadata(
+                db,
+                run_id=claimed.id,
+                item_id="s1",
+                assigned_run_id="child-run-2",
+                deliverable_artifact_ids=("art-2",),
+            )
+            assert changed2 is True
+
+        # 陈旧内存 store 写回状态更新，必须并集保留数据库最新的子运行与交付物元数据
+        await stale_store.update_item("s2", status=TaskStatus.in_progress)
+        async with sessions() as db:
+            refreshed = await db.get(AgentRun, claimed.id)
+            assert refreshed is not None and refreshed.task_list is not None
+            items_by_id = {item["id"]: item for item in refreshed.task_list["items"]}
+            assert items_by_id["s1"]["assigned_run_ids"] == ["child-run-1", "child-run-2"]
+            assert items_by_id["s1"]["deliverable_artifact_ids"] == ["art-1", "art-2"]
+            assert items_by_id["s2"]["status"] == "in_progress"
+            assert refreshed.task_list["revision"] >= 4
+
+        # remove_item 必须自动清理下游悬空 depends_on 与 parent_id
+        assert await stale_store.remove_item("s1") is True
+        remaining = await stale_store.get_items()
+        assert len(remaining) == 1
+        assert remaining[0].id == "s2"
+        assert remaining[0].parent_id is None
+        assert remaining[0].depends_on == []
