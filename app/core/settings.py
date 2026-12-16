@@ -35,8 +35,12 @@ class CodeSandboxSettings:
     service_api_key: str = ""
     image: str = "y-point-code-sandbox:1"
     timeout_seconds: int = 300
-    memory_mib: int = 512
-    cpus: float = 1.0
+    memory_mib: int = 2048
+    cpus: float = 2.0
+    heavy_memory_mib: int = 4096
+    heavy_cpus: float = 4.0
+    heavy_input_threshold_bytes: int = 5 * 1024 * 1024
+    max_active_containers: int = 8
     max_input_bytes: int = 50 * 1024 * 1024
     idle_ttl_seconds: int = 1200
     warm_pool_max_idle: int = 1

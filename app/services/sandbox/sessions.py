@@ -2,14 +2,15 @@ import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 import hashlib
+import inspect
 import os
 from pathlib import Path
 import re
 import stat
 import time
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from loguru import logger
@@ -47,8 +48,10 @@ from app.services.sandbox.contract import (
     SandboxConfigurationError,
     SandboxExecutionError,
     SandboxInstance,
+    SandboxResourceSpec,
     SandboxSkillMount,
     remove_tree,
+    resolve_sandbox_resource_spec,
     scope_workspace_subpath,
 )
 from app.services.sandbox.opensandbox import OpenSandboxBackend
@@ -488,11 +491,37 @@ class SandboxSessionManager:
 
             if instance is None:
                 synced_inputs = _skill_mount_entries(desired_skill_mounts) if native_skill_mounts else {}
-                instance = await self._backend.create_session_sandbox(
-                    scope_key=scope.scope_key,
-                    ttl_seconds=ttl_seconds,
-                    skill_mounts=desired_skill_mounts,
+                run_input_bytes = await self._estimate_run_input_bytes(
+                    sessions,
+                    run,
+                    active_settings,
+                    extra_input_ids=extra_input_ids,
                 )
+                resource_spec: SandboxResourceSpec = resolve_sandbox_resource_spec(
+                    active_settings.code_sandbox,
+                    input_bytes=run_input_bytes,
+                )
+                await self._enforce_active_container_admission(
+                    sessions,
+                    active_settings,
+                    exclude_scope_key=scope.scope_key,
+                )
+                create_kwargs: dict[str, Any] = {
+                    "scope_key": scope.scope_key,
+                    "ttl_seconds": ttl_seconds,
+                    "skill_mounts": desired_skill_mounts,
+                }
+                if "resource_spec" in inspect.signature(self._backend.create_session_sandbox).parameters:
+                    create_kwargs["resource_spec"] = resource_spec
+                logger.info(
+                    "创建会话沙箱 scope={} profile={} cpus={} memory_mib={} input_bytes={}",
+                    scope.scope_key,
+                    resource_spec.profile,
+                    resource_spec.cpus,
+                    resource_spec.memory_mib,
+                    run_input_bytes,
+                )
+                instance = await self._backend.create_session_sandbox(**create_kwargs)
                 created_new = True
                 migrated_legacy_snapshot = False
                 try:
@@ -581,6 +610,75 @@ class SandboxSessionManager:
                     skill_mounts=desired_skill_mounts,
                 )
             return handle
+
+    async def _estimate_run_input_bytes(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        run: AgentRun,
+        active_settings: AppSettings,
+        *,
+        extra_input_ids: Sequence[str] = (),
+    ) -> int:
+        desired_inputs = await resolve_sandbox_input_artifacts(
+            sessions,
+            run,
+            max_input_bytes=active_settings.code_sandbox.max_input_bytes,
+            extra_input_ids=extra_input_ids,
+        )
+        return sum(int(art.byte_size or 0) for _, art in desired_inputs)
+
+    async def _enforce_active_container_admission(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        active_settings: AppSettings,
+        *,
+        exclude_scope_key: str,
+    ) -> None:
+        max_active = int(active_settings.code_sandbox.max_active_containers)
+        if max_active <= 0:
+            return
+        with system_cross_tenant_scope("sandbox_admission"):
+            async with sessions() as db:
+                active_rows = list(
+                    (
+                        await db.scalars(
+                            select(SandboxLease)
+                            .where(SandboxLease.state == SandboxLeaseState.ACTIVE)
+                            .order_by(SandboxLease.last_active_at.asc(), SandboxLease.id.asc())
+                        )
+                    ).all()
+                )
+            excess = len(active_rows) - max_active + 1
+            if excess <= 0:
+                return
+            local_busy_scopes = {h.scope.scope_key for h in self._run_handles.values()} | {exclude_scope_key}
+            evicted = 0
+            for row in active_rows:
+                if evicted >= excess:
+                    break
+                if row.scope_key in local_busy_scopes:
+                    continue
+                outcome = await _hibernate_single_lease(
+                    sessions,
+                    lease_id=int(row.id),
+                    backend=self._backend,
+                    settings=active_settings,
+                    require_expired_before=None,
+                )
+                if outcome in {"hibernated", "destroyed"}:
+                    evicted += 1
+                    logger.info(
+                        "活跃沙箱达上限，LRU 回收空闲实例 scope={} outcome={} max_active={}",
+                        row.scope_key,
+                        outcome,
+                        max_active,
+                    )
+            if evicted < excess:
+                logger.warning(
+                    "活跃沙箱达上限但空闲实例不足，允许本次突发创建 remaining_excess={} max_active={}",
+                    excess - evicted,
+                    max_active,
+                )
 
     async def _hydrate_handle(
         self,
@@ -844,6 +942,114 @@ async def _is_lease_busy(db: AsyncSession, lease: SandboxLease) -> bool:
     return False
 
 
+async def _hibernate_single_lease(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    lease_id: int,
+    backend: SandboxBackend,
+    settings: AppSettings,
+    require_expired_before: datetime | None = None,
+) -> Literal["hibernated", "destroyed", "skipped_busy", "export_failed", "skipped"]:
+    # 原子 CAS 抢占 ACTIVE -> HIBERNATING，防止新请求在导出 tar 期间并发写入或续期丢失数据
+    claimed_scope: str | None = None
+    claimed_persistent = False
+    claimed_sandbox_id: str | None = None
+    old_snapshot_key: str | None = None
+    async with sessions.begin() as db:
+        row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
+        if row is None or row.state != SandboxLeaseState.ACTIVE:
+            return "skipped"
+        if require_expired_before is not None and (row.idle_expires_at is None or row.idle_expires_at > require_expired_before):
+            return "skipped"
+        if await _is_lease_busy(db, row):
+            return "skipped_busy"
+        row.state = SandboxLeaseState.HIBERNATING
+        claimed_scope = row.scope_key
+        claimed_persistent = _is_persistent_scope_key(row.scope_key, row.session_id)
+        claimed_sandbox_id = row.sandbox_id
+        old_snapshot_key = row.snapshot_storage_key
+
+    new_snapshot_key: str | None = None
+    new_snapshot_sha: str | None = None
+    new_snapshot_bytes = 0
+    export_failed = False
+    persistent_ws_volumes = bool(getattr(backend, "supports_persistent_workspace_volumes", False))
+    if claimed_sandbox_id:
+        inst = None
+        try:
+            inst = await backend.connect_session_sandbox(claimed_sandbox_id)
+        except Exception as exc:
+            export_failed = True
+            logger.warning(
+                "休眠连接会话沙箱失败，保留租约并延期重试 scope={} err={}",
+                claimed_scope,
+                type(exc).__name__,
+            )
+        if inst is not None:
+            if claimed_persistent and not persistent_ws_volumes:
+                try:
+                    archive = await inst.export_workspace_tar()
+                    if archive:
+                        new_snapshot_key = uuid4().hex
+                        new_snapshot_sha = hashlib.sha256(archive).hexdigest()
+                        new_snapshot_bytes = len(archive)
+                        await write_bytes_blob(
+                            new_snapshot_key,
+                            archive,
+                            namespace=SANDBOX_BLOB_NAMESPACE,
+                            settings=settings.artifact,
+                        )
+                except Exception as exc:
+                    export_failed = True
+                    logger.warning(
+                        "休眠导出工作区快照失败，保留活跃容器并延期重试 scope={} err={}",
+                        claimed_scope,
+                        type(exc).__name__,
+                    )
+            if export_failed:
+                await _close_client_if_supported(inst)
+            else:
+                with suppress(Exception):
+                    await inst.destroy()
+
+    if export_failed:
+        async with sessions.begin() as db:
+            row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
+            if row is not None and row.state == SandboxLeaseState.HIBERNATING:
+                row.state = SandboxLeaseState.ACTIVE
+                row.idle_expires_at = shanghai_now(naive=True) + timedelta(seconds=300)
+        return "export_failed"
+
+    target_state = SandboxLeaseState.HIBERNATED if claimed_persistent else SandboxLeaseState.DESTROYED
+    async with sessions.begin() as db:
+        row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
+        if row is None or row.state != SandboxLeaseState.HIBERNATING:
+            if new_snapshot_key:
+                with suppress(Exception):
+                    await delete_blob(
+                        new_snapshot_key,
+                        namespace=SANDBOX_BLOB_NAMESPACE,
+                        settings=settings.artifact,
+                    )
+            return "skipped"
+        row.state = target_state
+        row.sandbox_id = None
+        row.synced_inputs = None
+        row.idle_expires_at = None
+        if new_snapshot_key:
+            row.snapshot_storage_key = new_snapshot_key
+            row.snapshot_sha256 = new_snapshot_sha
+            row.snapshot_bytes = new_snapshot_bytes
+    if new_snapshot_key and old_snapshot_key and old_snapshot_key != new_snapshot_key:
+        with suppress(Exception):
+            await delete_blob(
+                old_snapshot_key,
+                namespace=SANDBOX_BLOB_NAMESPACE,
+                settings=settings.artifact,
+            )
+    return "hibernated" if target_state == SandboxLeaseState.HIBERNATED else "destroyed"
+
+
 async def hibernate_expired_sandboxes(
     sessions: async_sessionmaker[AsyncSession],
     *,
@@ -913,104 +1119,15 @@ async def hibernate_expired_sandboxes(
             counts["recovered_hibernating"] += 1
 
         for lease_id in candidate_ids:
-            # 原子 CAS 抢占 ACTIVE -> HIBERNATING，防止新请求在导出 tar 期间并发写入或续期丢失数据
-            claimed_scope: str | None = None
-            claimed_persistent = False
-            claimed_sandbox_id: str | None = None
-            old_snapshot_key: str | None = None
-            async with sessions.begin() as db:
-                row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
-                if row is None or row.state != SandboxLeaseState.ACTIVE or row.idle_expires_at is None or row.idle_expires_at > now:
-                    continue
-                if await _is_lease_busy(db, row):
-                    counts["skipped_busy"] += 1
-                    continue
-                row.state = SandboxLeaseState.HIBERNATING
-                claimed_scope = row.scope_key
-                claimed_persistent = _is_persistent_scope_key(row.scope_key, row.session_id)
-                claimed_sandbox_id = row.sandbox_id
-                old_snapshot_key = row.snapshot_storage_key
-
-            new_snapshot_key: str | None = None
-            new_snapshot_sha: str | None = None
-            new_snapshot_bytes = 0
-            export_failed = False
-            persistent_ws_volumes = bool(getattr(backend, "supports_persistent_workspace_volumes", False))
-            if claimed_sandbox_id:
-                inst = None
-                try:
-                    inst = await backend.connect_session_sandbox(claimed_sandbox_id)
-                except Exception as exc:
-                    export_failed = True
-                    logger.warning(
-                        "休眠连接会话沙箱失败，保留租约并延期重试 scope={} err={}",
-                        claimed_scope,
-                        type(exc).__name__,
-                    )
-                if inst is not None:
-                    if claimed_persistent and not persistent_ws_volumes:
-                        try:
-                            archive = await inst.export_workspace_tar()
-                            if archive:
-                                new_snapshot_key = uuid4().hex
-                                new_snapshot_sha = hashlib.sha256(archive).hexdigest()
-                                new_snapshot_bytes = len(archive)
-                                await write_bytes_blob(
-                                    new_snapshot_key,
-                                    archive,
-                                    namespace=SANDBOX_BLOB_NAMESPACE,
-                                    settings=settings.artifact,
-                                )
-                        except Exception as exc:
-                            export_failed = True
-                            logger.warning(
-                                "休眠导出工作区快照失败，保留活跃容器并延期重试 scope={} err={}",
-                                claimed_scope,
-                                type(exc).__name__,
-                            )
-                    if export_failed:
-                        await _close_client_if_supported(inst)
-                    else:
-                        with suppress(Exception):
-                            await inst.destroy()
-
-            if export_failed:
-                async with sessions.begin() as db:
-                    row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
-                    if row is not None and row.state == SandboxLeaseState.HIBERNATING:
-                        row.state = SandboxLeaseState.ACTIVE
-                        row.idle_expires_at = shanghai_now(naive=True) + timedelta(seconds=300)
-                counts["export_failed"] += 1
-                continue
-
-            target_state = SandboxLeaseState.HIBERNATED if claimed_persistent else SandboxLeaseState.DESTROYED
-            async with sessions.begin() as db:
-                row = await db.scalar(select(SandboxLease).where(SandboxLease.id == lease_id).with_for_update())
-                if row is None or row.state != SandboxLeaseState.HIBERNATING:
-                    if new_snapshot_key:
-                        with suppress(Exception):
-                            await delete_blob(
-                                new_snapshot_key,
-                                namespace=SANDBOX_BLOB_NAMESPACE,
-                                settings=settings.artifact,
-                            )
-                    continue
-                row.state = target_state
-                row.sandbox_id = None
-                row.synced_inputs = None
-                row.idle_expires_at = None
-                if new_snapshot_key:
-                    row.snapshot_storage_key = new_snapshot_key
-                    row.snapshot_sha256 = new_snapshot_sha
-                    row.snapshot_bytes = new_snapshot_bytes
-            if new_snapshot_key and old_snapshot_key and old_snapshot_key != new_snapshot_key:
-                with suppress(Exception):
-                    await delete_blob(
-                        old_snapshot_key,
-                        namespace=SANDBOX_BLOB_NAMESPACE,
-                        settings=settings.artifact,
-                    )
-            counts["hibernated" if target_state == SandboxLeaseState.HIBERNATED else "destroyed"] += 1
+            outcome = await _hibernate_single_lease(
+                sessions,
+                lease_id=lease_id,
+                backend=backend,
+                settings=settings,
+                require_expired_before=now,
+            )
+            if outcome != "skipped":
+                counts[outcome] += 1
     return counts
 
 

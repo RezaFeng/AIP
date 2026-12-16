@@ -45,6 +45,7 @@ from app.services.sandbox.contract import (
     SandboxExecResult,
     SandboxExecutionError,
     SandboxFileEntry,
+    SandboxResourceSpec,
     SandboxSkillMount,
     scope_workspace_subpath,
     truncate_text,
@@ -744,8 +745,12 @@ class OpenSandboxBackend:
         scope_key: str,
         ttl_seconds: int,
         skill_mounts: Sequence[SandboxSkillMount] = (),
+        resource_spec: SandboxResourceSpec | None = None,
     ) -> OpenSandboxInstance:
         timeout = timedelta(seconds=max(120, ttl_seconds))
+        eff_cpus = resource_spec.cpus if resource_spec is not None else self._settings.cpus
+        eff_memory_mib = resource_spec.memory_mib if resource_spec is not None else self._settings.memory_mib
+        use_warm_pool = (resource_spec is None or resource_spec.profile == "standard")
         volumes: list[Volume] = []
         ws_dir: Path | None = None
         if self.supports_persistent_workspace_volumes:
@@ -755,10 +760,10 @@ class OpenSandboxBackend:
         pool = (
             await self._ensure_pool(
                 image=self._settings.image,
-                cpus=self._settings.cpus,
-                memory_mib=self._settings.memory_mib,
+                cpus=eff_cpus,
+                memory_mib=eff_memory_mib,
             )
-            if not volumes
+            if (not volumes and use_warm_pool)
             else None
         )
         sandbox: Sandbox | None = None
@@ -771,8 +776,8 @@ class OpenSandboxBackend:
             else:
                 spec = self._creation_spec(
                     image=self._settings.image,
-                    cpus=self._settings.cpus,
-                    memory_mib=self._settings.memory_mib,
+                    cpus=eff_cpus,
+                    memory_mib=eff_memory_mib,
                 )
                 sandbox = await Sandbox.create(
                     spec.image,

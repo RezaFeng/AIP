@@ -1,0 +1,344 @@
+# -*- coding: utf-8 -*-
+"""验证沙箱资源档位（standard / heavy）与全局活跃容器 LRU 准入回收。"""
+
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
+from app.core.enums.run import RunState
+from app.core.enums.tool import BuiltinCapability, SandboxLeaseState
+from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
+from app.models.agent import AgentConfig
+from app.models.artifact import Artifact
+from app.models.auth import Admin
+from app.models.base import CustomBaseModel, shanghai_now
+from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
+from app.models.sandbox import SandboxLease
+from app.models.session import AgentSession
+from app.services.runs.lifecycle import claim_run, create_run
+from app.services.sandbox.contract import SandboxResourceSpec, resolve_sandbox_resource_spec
+from app.services.sandbox.opensandbox import OpenSandboxBackend
+from app.services.sandbox.sessions import SandboxSessionManager, resolve_sandbox_scope
+
+
+def test_resolve_sandbox_resource_spec_profiles_and_thresholds() -> None:
+    """按 5 MiB 阈值与显式档位选择 standard(2C/2GiB) 与 heavy(4C/4GiB)。"""
+    settings = CodeSandboxSettings()
+    assert settings.cpus == 2.0
+    assert settings.memory_mib == 2048
+    assert settings.heavy_cpus == 4.0
+    assert settings.heavy_memory_mib == 4096
+    assert settings.heavy_input_threshold_bytes == 5 * 1024 * 1024
+    assert settings.max_active_containers == 8
+
+    small = resolve_sandbox_resource_spec(settings, input_bytes=5 * 1024 * 1024 - 1)
+    assert small == SandboxResourceSpec(profile="standard", cpus=2.0, memory_mib=2048)
+
+    large = resolve_sandbox_resource_spec(settings, input_bytes=5 * 1024 * 1024)
+    assert large == SandboxResourceSpec(profile="heavy", cpus=4.0, memory_mib=4096)
+
+    explicit_heavy = resolve_sandbox_resource_spec(settings, input_bytes=0, profile="heavy")
+    assert explicit_heavy == SandboxResourceSpec(profile="heavy", cpus=4.0, memory_mib=4096)
+
+    disabled = CodeSandboxSettings(heavy_input_threshold_bytes=0)
+    assert resolve_sandbox_resource_spec(disabled, input_bytes=50 * 1024 * 1024) == SandboxResourceSpec(
+        profile="standard",
+        cpus=2.0,
+        memory_mib=2048,
+    )
+
+
+@pytest.mark.anyio
+async def test_opensandbox_backend_uses_warm_pool_for_standard_and_bypasses_for_heavy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """standard 档走预热池，heavy 档跳过预热池并以 4.0 CPU / 4096Mi 直接创建。"""
+    settings = CodeSandboxSettings(
+        backend="opensandbox",
+        service_url="http://127.0.0.1:8080",
+        warm_pool_max_idle=1,
+        workspace_volume="",
+        workspace_dir="",
+    )
+    backend = OpenSandboxBackend(settings)
+
+    pool_sandbox = SimpleNamespace(
+        id="sb-pool-1",
+        files=SimpleNamespace(create_directories=AsyncMock()),
+        commands=SimpleNamespace(run=AsyncMock()),
+    )
+    fake_pool = SimpleNamespace(acquire=AsyncMock(return_value=pool_sandbox))
+    ensure_pool_mock = AsyncMock(return_value=fake_pool)
+    monkeypatch.setattr(backend, "_ensure_pool", ensure_pool_mock)
+
+    direct_sandbox = SimpleNamespace(
+        id="sb-heavy-1",
+        files=SimpleNamespace(create_directories=AsyncMock()),
+        commands=SimpleNamespace(run=AsyncMock()),
+    )
+    create_calls: list[dict] = []
+
+    async def fake_sandbox_create(image: str, **kwargs):
+        create_calls.append({"image": image, **kwargs})
+        return direct_sandbox
+
+    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.create", fake_sandbox_create)
+
+    std_spec = SandboxResourceSpec(profile="standard", cpus=2.0, memory_mib=2048)
+    std_inst = await backend.create_session_sandbox(
+        scope_key="u1:session:s-std",
+        ttl_seconds=600,
+        resource_spec=std_spec,
+    )
+    assert std_inst.sandbox_id == "sb-pool-1"
+    ensure_pool_mock.assert_awaited_once_with(image=settings.image, cpus=2.0, memory_mib=2048)
+    assert create_calls == []
+
+    ensure_pool_mock.reset_mock()
+    heavy_spec = SandboxResourceSpec(profile="heavy", cpus=4.0, memory_mib=4096)
+    heavy_inst = await backend.create_session_sandbox(
+        scope_key="u1:session:s-heavy",
+        ttl_seconds=600,
+        resource_spec=heavy_spec,
+    )
+    assert heavy_inst.sandbox_id == "sb-heavy-1"
+    ensure_pool_mock.assert_not_called()
+    assert len(create_calls) == 1
+    assert create_calls[0]["resource"] == {"cpu": "4.0", "memory": "4096Mi"}
+
+
+class _RecordingSandboxInstance:
+    def __init__(self, sandbox_id: str, scope_key: str) -> None:
+        self.sandbox_id = sandbox_id
+        self.scope_key = scope_key
+        self.destroyed = False
+
+    async def renew(self, ttl_seconds: int) -> None:
+        del ttl_seconds
+
+    async def export_workspace_tar(self) -> bytes:
+        return b""
+
+    async def import_workspace_tar(self, archive_bytes: bytes) -> None:
+        del archive_bytes
+
+    async def destroy(self) -> None:
+        self.destroyed = True
+
+
+class _RecordingSandboxBackend:
+    backend_name = "recording"
+    supports_native_skill_mounts = False
+    supports_persistent_workspace_volumes = False
+
+    def __init__(self) -> None:
+        self.created_specs: list[tuple[str, SandboxResourceSpec | None]] = []
+        self.instances: dict[str, _RecordingSandboxInstance] = {}
+        self._seq = 0
+
+    async def create_session_sandbox(
+        self,
+        *,
+        scope_key: str,
+        ttl_seconds: int,
+        skill_mounts=(),
+        resource_spec: SandboxResourceSpec | None = None,
+    ) -> _RecordingSandboxInstance:
+        del ttl_seconds, skill_mounts
+        self._seq += 1
+        sid = f"rec-{self._seq}"
+        inst = _RecordingSandboxInstance(sid, scope_key)
+        self.instances[sid] = inst
+        self.created_specs.append((scope_key, resource_spec))
+        return inst
+
+    async def connect_session_sandbox(self, sandbox_id: str) -> _RecordingSandboxInstance | None:
+        inst = self.instances.get(sandbox_id)
+        if inst is None or inst.destroyed:
+            return None
+        return inst
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def _make_session_db(tmp_path: Path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'sandbox_profiles.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(CustomBaseModel.metadata.create_all)
+    async with sessions.begin() as db:
+        db.add(Admin(id=1, username="tester", password="x", role="admin"))
+        db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
+    return engine, sessions
+
+
+async def _create_claimed_run(
+    sessions: async_sessionmaker,
+    *,
+    session_id: str,
+    attachment_bytes: int | None = None,
+) -> AgentRun:
+    async with sessions.begin() as db:
+        db.add(AgentSession(id=session_id, owner_id=1, agent_id=1, thread_id=f"t-{session_id}", title=session_id))
+        run = await create_run(
+            db,
+            1,
+            input_text="analyze",
+            agent_id=1,
+            session_id=session_id,
+            thread_id=f"t-{session_id}",
+            agent_config_version=1,
+            agent_system_prompt="",
+            agent_temperature=Decimal("1"),
+            agent_max_output_tokens=None,
+            agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
+        )
+        if attachment_bytes is not None:
+            art = Artifact(
+                id=f"art-{session_id}",
+                owner_id=1,
+                source=ArtifactOrigin.UPLOAD,
+                state=ArtifactState.READY,
+                visibility=ArtifactVisibility.DELIVERABLE,
+                filename="data.xlsx",
+                media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                byte_size=attachment_bytes,
+                sha256="0" * 64,
+                storage_key=f"blob-{session_id}",
+            )
+            db.add(art)
+            msg = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id).limit(1))
+            assert msg is not None
+            db.add(
+                AgentMessageAttachment(
+                    message_id=msg.id,
+                    artifact_id=art.id,
+                    position=0,
+                    filename=art.filename,
+                    media_type=art.media_type,
+                    byte_size=art.byte_size,
+                )
+            )
+        claimed = await claim_run(db, run.id)
+    return claimed
+
+
+@pytest.mark.anyio
+async def test_session_manager_auto_selects_heavy_profile_for_large_attachments(tmp_path: Path) -> None:
+    """run 附件总字节 >= 5 MiB 自动选用 heavy，小于 5 MiB 选用 standard。"""
+    engine, sessions = await _make_session_db(tmp_path)
+    backend = _RecordingSandboxBackend()
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(),
+        code_sandbox=CodeSandboxSettings(max_active_containers=8),
+    )
+    manager = SandboxSessionManager(backend=backend, settings=settings)
+    try:
+        small_run = await _create_claimed_run(sessions, session_id="s-small", attachment_bytes=1024 * 1024)
+        large_run = await _create_claimed_run(sessions, session_id="s-large", attachment_bytes=6 * 1024 * 1024)
+
+        await manager.acquire_for_run(sessions, small_run, settings, hydrate=False)
+        await manager.acquire_for_run(sessions, large_run, settings, hydrate=False)
+
+        assert len(backend.created_specs) == 2
+        assert backend.created_specs[0][1] == SandboxResourceSpec(profile="standard", cpus=2.0, memory_mib=2048)
+        assert backend.created_specs[1][1] == SandboxResourceSpec(profile="heavy", cpus=4.0, memory_mib=4096)
+    finally:
+        await manager.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_session_manager_evicts_oldest_idle_lease_on_max_active_containers(tmp_path: Path) -> None:
+    """活跃沙箱达到 max_active_containers 上限时，按 last_active_at 优先 LRU 回收最久空闲租约，跳过运行中租约。"""
+    engine, sessions = await _make_session_db(tmp_path)
+    backend = _RecordingSandboxBackend()
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(),
+        code_sandbox=CodeSandboxSettings(max_active_containers=2),
+    )
+    manager = SandboxSessionManager(backend=backend, settings=settings)
+    try:
+        run_busy = await _create_claimed_run(sessions, session_id="s-busy")
+        run_old_idle = await _create_claimed_run(sessions, session_id="s-old-idle")
+        run_new_idle = await _create_claimed_run(sessions, session_id="s-new-idle")
+        run_incoming = await _create_claimed_run(sessions, session_id="s-incoming")
+
+        # 准备 3 个历史 ACTIVE 租约：s-busy（最早但仍在运行）、s-old-idle（最久空闲）、s-new-idle（较新空闲）
+        now = shanghai_now(naive=True)
+        for sid, scope_key in [
+            ("sb-busy", "u1:session:s-busy"),
+            ("sb-old", "u1:session:s-old-idle"),
+            ("sb-new", "u1:session:s-new-idle"),
+        ]:
+            backend.instances[sid] = _RecordingSandboxInstance(sid, scope_key)
+
+        async with sessions.begin() as db:
+            # 将两个空闲租约对应的 run 标记为已完成，s-busy 保持 RUNNING
+            for r in (run_old_idle, run_new_idle):
+                row = await db.get(AgentRun, r.id)
+                assert row is not None
+                row.state = RunState.COMPLETED
+            db.add_all(
+                [
+                    SandboxLease(
+                        scope_key="u1:session:s-busy",
+                        owner_id=1,
+                        session_id="s-busy",
+                        provider="recording",
+                        sandbox_id="sb-busy",
+                        state=SandboxLeaseState.ACTIVE,
+                        last_active_at=now - timedelta(minutes=30),
+                        idle_expires_at=now + timedelta(minutes=10),
+                    ),
+                    SandboxLease(
+                        scope_key="u1:session:s-old-idle",
+                        owner_id=1,
+                        session_id="s-old-idle",
+                        provider="recording",
+                        sandbox_id="sb-old",
+                        state=SandboxLeaseState.ACTIVE,
+                        last_active_at=now - timedelta(minutes=20),
+                        idle_expires_at=now + timedelta(minutes=10),
+                    ),
+                    SandboxLease(
+                        scope_key="u1:session:s-new-idle",
+                        owner_id=1,
+                        session_id="s-new-idle",
+                        provider="recording",
+                        sandbox_id="sb-new",
+                        state=SandboxLeaseState.ACTIVE,
+                        last_active_at=now - timedelta(minutes=5),
+                        idle_expires_at=now + timedelta(minutes=10),
+                    ),
+                ]
+            )
+
+        # max_active_containers=2，当前 3 个活跃，准备创建第 4 个 -> excess=2：
+        # s-busy 因运行中被跳过，s-old-idle 与 s-new-idle 被按 LRU 依次回收
+        await manager.acquire_for_run(sessions, run_incoming, settings, hydrate=False)
+
+        assert backend.instances["sb-busy"].destroyed is False
+        assert backend.instances["sb-old"].destroyed is True
+        assert backend.instances["sb-new"].destroyed is True
+
+        async with sessions() as db:
+            leases = {
+                row.scope_key: row
+                for row in (await db.scalars(select(SandboxLease))).all()
+            }
+            assert leases["u1:session:s-busy"].state == SandboxLeaseState.ACTIVE
+            assert leases["u1:session:s-old-idle"].state == SandboxLeaseState.HIBERNATED
+            assert leases["u1:session:s-new-idle"].state == SandboxLeaseState.HIBERNATED
+            incoming_scope = resolve_sandbox_scope(run_incoming).scope_key
+            assert leases[incoming_scope].state == SandboxLeaseState.ACTIVE
+            assert run_busy.id is not None
+    finally:
+        await manager.aclose()
+        await engine.dispose()

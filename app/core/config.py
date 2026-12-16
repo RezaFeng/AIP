@@ -225,8 +225,22 @@ class BaseConfig(BaseSettings):
     SANDBOX_OCI_RUNTIME: str = Field(default="", description="可选 OCI 隔离运行时，如 runsc（gVisor）")
     CODE_SANDBOX_IMAGE: str = Field(default="y-point-code-sandbox:1", min_length=1, description="内置 Python 代码执行沙箱镜像名称或摘要")
     CODE_SANDBOX_TIMEOUT_SECONDS: int = Field(default=300, gt=0, le=1800, description="单次内置代码与命令行沙箱执行时限（秒）")
-    CODE_SANDBOX_MEMORY_MIB: int = Field(default=512, ge=128, le=8192, description="单次代码沙箱内存上限 MiB")
-    CODE_SANDBOX_CPUS: float = Field(default=1.0, gt=0, le=8, description="单次代码沙箱 CPU 配额")
+    CODE_SANDBOX_MEMORY_MIB: int = Field(default=2048, ge=128, le=32768, description="标准档代码沙箱内存突发上限 MiB")
+    CODE_SANDBOX_CPUS: float = Field(default=2.0, gt=0, le=16, description="标准档代码沙箱 CPU 突发配额")
+    CODE_SANDBOX_HEAVY_MEMORY_MIB: int = Field(default=4096, ge=256, le=65536, description="高配档代码沙箱内存突发上限 MiB")
+    CODE_SANDBOX_HEAVY_CPUS: float = Field(default=4.0, gt=0, le=32, description="高配档代码沙箱 CPU 突发配额")
+    CODE_SANDBOX_HEAVY_INPUT_THRESHOLD_BYTES: int = Field(
+        default=5 * 1024 * 1024,
+        ge=0,
+        le=200 * 1024 * 1024,
+        description="本轮上传附件总字节数达到该阈值时自动选用 heavy 高配沙箱（0 表示关闭自动升档）",
+    )
+    CODE_SANDBOX_MAX_ACTIVE_CONTAINERS: int = Field(
+        default=8,
+        ge=0,
+        le=256,
+        description="全局允许同时处于活跃态的会话沙箱上限，超限时优先回收最久空闲实例（0 表示不限制）",
+    )
     CODE_SANDBOX_MAX_INPUT_BYTES: int = Field(default=50 * 1024 * 1024, ge=1024 * 1024, le=200 * 1024 * 1024, description="单次挂载到 /input 的文件总字节上限")
 
     MCP_TOOL_SCHEMA_MODE: ToolSchemaMode = Field(
@@ -431,6 +445,10 @@ class BaseConfig(BaseSettings):
             timeout_seconds=self.CODE_SANDBOX_TIMEOUT_SECONDS,
             memory_mib=self.CODE_SANDBOX_MEMORY_MIB,
             cpus=self.CODE_SANDBOX_CPUS,
+            heavy_memory_mib=self.CODE_SANDBOX_HEAVY_MEMORY_MIB,
+            heavy_cpus=self.CODE_SANDBOX_HEAVY_CPUS,
+            heavy_input_threshold_bytes=self.CODE_SANDBOX_HEAVY_INPUT_THRESHOLD_BYTES,
+            max_active_containers=self.CODE_SANDBOX_MAX_ACTIVE_CONTAINERS,
             max_input_bytes=self.CODE_SANDBOX_MAX_INPUT_BYTES,
             idle_ttl_seconds=self.SANDBOX_IDLE_TTL_SECONDS,
             warm_pool_max_idle=self.SANDBOX_WARM_POOL_MAX_IDLE,

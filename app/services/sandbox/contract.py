@@ -9,6 +9,7 @@ import tarfile
 from typing import Protocol, runtime_checkable
 
 from app.core.enums.run import RunCallFailure
+from app.core.settings import CodeSandboxSettings
 
 MAX_CODE_BYTES = 64 * 1024
 MAX_COMMAND_BYTES = 16 * 1024
@@ -257,6 +258,40 @@ class SandboxSkillMount:
     volume_sub_path: str
 
 
+@dataclass(frozen=True, slots=True)
+class SandboxResourceSpec:
+    """离散沙箱资源规格（standard 走预热池，heavy 按需创建）。"""
+
+    profile: str
+    cpus: float
+    memory_mib: int
+
+
+def resolve_sandbox_resource_spec(
+    settings: CodeSandboxSettings,
+    *,
+    input_bytes: int = 0,
+    profile: str | None = None,
+) -> SandboxResourceSpec:
+    """按声明档位或 /input 体量选择标准/高配沙箱资源规格。"""
+    use_heavy = profile == "heavy" or (
+        profile is None
+        and settings.heavy_input_threshold_bytes > 0
+        and input_bytes >= settings.heavy_input_threshold_bytes
+    )
+    if use_heavy:
+        return SandboxResourceSpec(
+            profile="heavy",
+            cpus=max(float(settings.cpus), float(settings.heavy_cpus)),
+            memory_mib=max(int(settings.memory_mib), int(settings.heavy_memory_mib)),
+        )
+    return SandboxResourceSpec(
+        profile="standard",
+        cpus=float(settings.cpus),
+        memory_mib=int(settings.memory_mib),
+    )
+
+
 @runtime_checkable
 class SandboxBackend(Protocol):
     backend_name: str
@@ -267,6 +302,7 @@ class SandboxBackend(Protocol):
         scope_key: str,
         ttl_seconds: int,
         skill_mounts: Sequence[SandboxSkillMount] = (),
+        resource_spec: SandboxResourceSpec | None = None,
     ) -> SandboxInstance: ...
 
     async def connect_session_sandbox(self, sandbox_id: str) -> SandboxInstance | None: ...

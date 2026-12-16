@@ -23,6 +23,7 @@ from app.services.sandbox.contract import (
     SandboxConfigurationError,
     SandboxExecResult,
     SandboxFileEntry,
+    SandboxResourceSpec,
     SandboxSkillMount,
     build_safe_tar_gz,
     extract_safe_tar_gz,
@@ -707,7 +708,9 @@ class LocalBwrapBackend:
         scope_key: str,
         ttl_seconds: int,
         skill_mounts: Sequence[SandboxSkillMount] = (),
+        resource_spec: SandboxResourceSpec | None = None,
     ) -> LocalBwrapInstance:
+        del resource_spec
         mode = await self._ensure_isolation_available()
         sid = f"bwrap-{uuid4().hex}"
         root_dir = self._base_root() / sid
