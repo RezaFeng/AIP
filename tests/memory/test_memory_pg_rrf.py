@@ -17,7 +17,7 @@ from app.core.tenant import system_cross_tenant_scope, tenant_scope
 from app.models.base import Base
 from app.models.memory import MemoryScope
 from app.services.memory.index_pg import RRF_K, MemoryIndexDeps, PgHybridMemoryIndex
-from app.services.memory.protocols import MemoryProjectionRecord, ScopedSearchQuery
+from app.services.memory.protocols import MemoryProjectionRecord, ProjectionDeleteSpec, ScopedSearchQuery
 from app.services.memory.service import (
     EvidenceRef,
     MemoryDeps,
@@ -129,7 +129,7 @@ async def test_pg_sql_cte_dual_route_rrf_scope_tenant_and_no_scan_cap(pg_session
             await db.execute(text("CREATE EXTENSION vector"))
     index.reset_capabilities()
 
-    await index.delete_projections(1, [1])
+    await index.delete_projections(ProjectionDeleteSpec(tenant_id=1, item_ids=(1,)))
     assert 1 not in {h.item_id for h in await index.search(query)}
 
 

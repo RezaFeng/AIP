@@ -69,3 +69,53 @@ async def test_memory_api_crud_etag_and_isolation(tmp_path: Path) -> None:
         assert member_view.status_code == 200 and len(member_view.json()["items"]) == 1
         member_pending = await client.get("/api/v2/memories", params={"scope_kind": "space", "space_id": SPACE_1}, headers=member)
         assert member_pending.status_code == 403
+
+
+@pytest.mark.anyio
+async def test_memory_api_server_side_kind_and_q_filtering_pagination(tmp_path: Path) -> None:
+    async with memory_test_env(tmp_path) as m, memory_api_client(m) as client:
+        owner = m.env.auth("owner")
+        entries = [
+            ("preference", "周报格式", "周报先列风险再列进展", "撰写周报时"),
+            ("fact", "华东验收", "华东一期 12 月 18 日验收", "华东交付"),
+            ("decision", "合同口径", "华东区统一按含税金额结算", None),
+            ("experience", "发布检查", "上线前必须执行数据库迁移演练", "发布窗口"),
+        ]
+        for kind, subject, content, applies_when in entries:
+            res = await client.post(
+                "/api/v2/memories",
+                json={
+                    "scope": {"kind": "personal"},
+                    "kind": kind,
+                    "subject": subject,
+                    "content": content,
+                    "applies_when": applies_when,
+                },
+                headers=owner,
+            )
+            assert res.status_code == 201, res.text
+
+        by_kind = await client.get("/api/v2/memories", params={"scope_kind": "personal", "kind": "decision"}, headers=owner)
+        assert by_kind.status_code == 200
+        assert by_kind.json()["total"] == 1
+        assert [i["subject"] for i in by_kind.json()["items"]] == ["合同口径"]
+
+        by_q = await client.get("/api/v2/memories", params={"scope_kind": "personal", "q": "华东"}, headers=owner)
+        assert by_q.status_code == 200
+        assert by_q.json()["total"] == 2
+        assert {i["subject"] for i in by_q.json()["items"]} == {"华东验收", "合同口径"}
+
+        by_applies = await client.get("/api/v2/memories", params={"scope_kind": "personal", "q": "发布窗口"}, headers=owner)
+        assert by_applies.status_code == 200
+        assert by_applies.json()["total"] == 1
+        assert by_applies.json()["items"][0]["subject"] == "发布检查"
+
+        combined = await client.get(
+            "/api/v2/memories",
+            params={"scope_kind": "personal", "kind": "fact", "q": "华东", "page": 1, "page_size": 1},
+            headers=owner,
+        )
+        assert combined.status_code == 200
+        assert combined.json()["total"] == 1
+        assert len(combined.json()["items"]) == 1
+        assert combined.json()["items"][0]["subject"] == "华东验收"

@@ -16,7 +16,7 @@ from app.models.memory import MemoryItem
 from app.models.run import AgentRun
 from app.models.space import CollabSpaceMember
 from app.schemas.memory import MemoryCreateIn, MemoryReviewIn, MemoryReviseIn, MemoryScopeTargetIn
-import app.services.memory.service as memory_service
+import app.services.memory.policy as memory_policy
 from app.services.memory.service import (
     MemoryActor,
     MemoryWriteCommand,
@@ -53,13 +53,13 @@ async def _propose(m, content: str, *, subject: str = "华东一期验收") -> i
 @pytest.mark.anyio
 async def test_admin_review_locks_member_row_and_publishes_across_topics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[dict] = []
-    original = memory_service.get_active_space_and_member
+    original = memory_policy.get_active_space_and_member
 
     async def spy(db, space_id, user_id, **kwargs):
         calls.append({"user_id": user_id, **kwargs})
         return await original(db, space_id, user_id, **kwargs)
 
-    monkeypatch.setattr(memory_service, "get_active_space_and_member", spy)
+    monkeypatch.setattr(memory_policy, "get_active_space_and_member", spy)
     async with memory_test_env(tmp_path) as m:
         proposal_id = await _propose(m, "华东一期 12 月 18 日验收")
         topic_b = await m.make_run(agent_id=7, space_id=SPACE_1, session_id="topic-b", triggered_by_user_id=MEMBER, owner_id=MEMBER)
