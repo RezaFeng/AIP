@@ -6857,10 +6857,11 @@ export interface components {
             parent_external_id?: string | null;
             /**
              * Code
-             * @description 租户内唯一组织编码
+             * @description 租户内唯一组织编码（外部目录未提供时自动生成）
              * @example rd-platform
+             * @example null
              */
-            code: string;
+            code?: string | null;
             /**
              * Name
              * @description 组织单元名称
@@ -9545,12 +9546,6 @@ export interface components {
              */
             parent_id?: number | null;
             /**
-             * Code
-             * @description 租户内唯一组织编码
-             * @example rd-platform
-             */
-            code: string;
-            /**
              * Name
              * @description 组织单元名称
              * @example 研发平台部
@@ -9619,8 +9614,8 @@ export interface components {
             parent_id: number | null;
             /**
              * Code
-             * @description 组织编码
-             * @example root
+             * @description 组织编码（本地创建由系统自动生成，外部同步沿用上游编码）
+             * @example ORG-000001
              */
             code: string;
             /**
@@ -15311,13 +15306,6 @@ export interface components {
             governance_policy?: {
                 [key: string]: unknown;
             };
-            /**
-             * Root Org Code
-             * @description 默认根组织编码
-             * @default root
-             * @example root
-             */
-            root_org_code: string;
             /**
              * Root Org Name
              * @description 默认根组织名称

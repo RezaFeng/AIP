@@ -28,7 +28,7 @@ import {
   ORG_UNIT_KIND_OPTIONS,
   type OrgTree,
 } from './constants';
-import { FormField, IDENTIFIER_INPUT_PROPS } from './FormField';
+import { FormField } from './FormField';
 import { OrgSelect } from './OrgSelect';
 import { useRefreshUserAdmin } from './queries';
 import {
@@ -55,7 +55,7 @@ interface Props {
 const TITLES = { create: '新建下级组织', edit: '编辑组织', move: '移动组织' } as const;
 const DESCRIPTIONS = {
   create: '在所选上级组织下创建新的组织单元',
-  edit: '修改组织名称与类型，组织编码创建后不可修改',
+  edit: '修改组织名称与类型，组织编码由系统自动生成，不可修改',
   move: '将组织及其全部下级移动到新的上级组织下',
 } as const;
 
@@ -159,7 +159,7 @@ function CreateOrgForm({
     formState: { errors },
   } = useForm<OrgUnitCreateFormValues>({
     resolver: zodResolver(orgUnitCreateSchema),
-    defaultValues: { parentId: String(parent.id), code: '', name: '', unitKind: 'department' },
+    defaultValues: { parentId: String(parent.id), name: '', unitKind: 'department' },
   });
 
   return (
@@ -171,7 +171,6 @@ function CreateOrgForm({
           () =>
             tenantApi.createOrg({
               parent_id: Number(values.parentId),
-              code: values.code.trim(),
               name: values.name.trim(),
               unit_kind: values.unitKind,
               sort_order: 0,
@@ -205,18 +204,6 @@ function CreateOrgForm({
           placeholder="如：研发平台部"
           aria-invalid={Boolean(errors.name)}
           {...register('name')}
-        />
-      </FormField>
-      <FormField id="org-create-code" label="组织编码" error={errors.code?.message}>
-        <Input
-          id="org-create-code"
-          maxLength={64}
-          disabled={pending}
-          placeholder="单位内唯一，如 rd-platform"
-          className="font-mono"
-          aria-invalid={Boolean(errors.code)}
-          {...IDENTIFIER_INPUT_PROPS}
-          {...register('code')}
         />
       </FormField>
       <FormField id="org-create-kind" label="组织类型">
@@ -264,7 +251,7 @@ function EditOrgForm({ org, onClose }: { org: OrgUnit; onClose: () => void }) {
         if (ok) onClose();
       })}
     >
-      <FormField id="org-edit-code" label="组织编码">
+      <FormField id="org-edit-code" label="组织编码" hint="组织编码由系统自动生成，不可修改">
         <Input id="org-edit-code" value={org.code} disabled className="font-mono" />
       </FormField>
       <FormField id="org-edit-name" label="组织名称" error={errors.name?.message}>

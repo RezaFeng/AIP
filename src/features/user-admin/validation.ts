@@ -3,7 +3,6 @@ import type { UserRole } from '@/api/users';
 import { MAX_ORG_DEPTH } from './constants';
 
 export const USERNAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{2,63}$/;
-export const ORG_CODE_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 export const TENANT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
 export const ROLE_CODE_RE = /^[a-z][a-z0-9_-]{1,63}$/;
 
@@ -86,15 +85,10 @@ export const resetPasswordSchema = z
 export type ResetPasswordFormValues = z.infer<typeof resetPasswordSchema>;
 
 const orgKindSchema = z.enum(['company', 'bureau', 'department', 'team', 'virtual']);
-const orgCodeSchema = z
-  .string()
-  .trim()
-  .regex(ORG_CODE_RE, '1–64 位，字母或数字开头，仅支持字母、数字、下划线和连字符');
 const orgNameSchema = z.string().trim().min(1, '请输入组织名称').max(128, '最多 128 个字');
 
 export const orgUnitCreateSchema = z.object({
   parentId: z.string().min(1, '请选择上级组织'),
-  code: orgCodeSchema,
   name: orgNameSchema,
   unitKind: orgKindSchema,
 });
@@ -205,7 +199,6 @@ export const tenantCreateSchema = z.object({
   name: tenantNameSchema,
   kind: z.enum(['enterprise', 'personal']),
   orgSyncMode: syncModeSchema,
-  rootOrgCode: orgCodeSchema,
   rootOrgName: orgNameSchema,
 });
 export type TenantCreateFormValues = z.infer<typeof tenantCreateSchema>;

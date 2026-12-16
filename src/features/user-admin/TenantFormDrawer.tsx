@@ -136,7 +136,6 @@ function CreateTenantBody({ onClose }: { onClose: () => void }) {
       name: '',
       kind: 'enterprise',
       orgSyncMode: 'local',
-      rootOrgCode: 'root',
       rootOrgName: '总部',
     },
   });
@@ -164,7 +163,6 @@ function CreateTenantBody({ onClose }: { onClose: () => void }) {
                   idp_config: {},
                   quota_policy: {},
                   governance_policy: {},
-                  root_org_code: values.rootOrgCode.trim(),
                   root_org_name: values.rootOrgName.trim(),
                 }),
               '单位已创建',
@@ -240,17 +238,6 @@ function CreateTenantBody({ onClose }: { onClose: () => void }) {
               disabled={pending}
               aria-invalid={Boolean(errors.rootOrgName)}
               {...register('rootOrgName')}
-            />
-          </FormField>
-          <FormField id="tenant-root-code" label="根组织编码" error={errors.rootOrgCode?.message}>
-            <Input
-              id="tenant-root-code"
-              maxLength={64}
-              disabled={pending}
-              className="font-mono"
-              aria-invalid={Boolean(errors.rootOrgCode)}
-              {...IDENTIFIER_INPUT_PROPS}
-              {...register('rootOrgCode')}
             />
           </FormField>
         </form>
