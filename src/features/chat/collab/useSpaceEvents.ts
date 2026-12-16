@@ -78,6 +78,7 @@ export function useSpaceEvents(
                   void cache.refreshMessages(spaceId!);
                 }
                 void cache.refreshSessions(spaceId!);
+                void cache.refreshBlackboard(spaceId!);
                 void cache.refreshList();
                 break;
               case 'message.withdrawn':
@@ -92,15 +93,21 @@ export function useSpaceEvents(
                 void cache.refreshRuns(spaceId!);
                 void cache.refreshSessions(spaceId!);
                 void cache.refreshMessages(spaceId!);
+                void cache.refreshBlackboard(spaceId!);
                 void cache.refreshList();
                 break;
               case 'session.updated':
                 void cache.refreshSessions(spaceId!);
                 void cache.refreshMembers(spaceId!);
                 void cache.refreshMessages(spaceId!);
+                void cache.refreshBlackboard(spaceId!);
                 break;
               case 'file.updated':
                 void cache.refreshFiles(spaceId!);
+                void cache.refreshBlackboard(spaceId!);
+                break;
+              case 'blackboard.updated':
+                void cache.refreshBlackboard(spaceId!);
                 break;
               case 'automation.dispatch':
                 onMessageEventRef.current?.(event);
@@ -108,6 +115,7 @@ export function useSpaceEvents(
                 void cache.refreshSessions(spaceId!);
                 void cache.refreshMessages(spaceId!);
                 void cache.refreshFiles(spaceId!);
+                void cache.refreshBlackboard(spaceId!);
                 void cache.refreshList();
                 break;
               case 'member.updated':

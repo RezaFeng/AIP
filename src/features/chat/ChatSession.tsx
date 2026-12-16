@@ -26,7 +26,7 @@ import { ChatHeader } from './ChatHeader';
 import { ChatComposerContext, THREAD_COMPONENTS, type ChatComposerState } from './ChatThreadSlots';
 import { useConversationMenu } from './conversationActions';
 import { downloadFile } from './download';
-import { useLiveRuns, useRunning, isBusy, trackRun } from './liveRuns';
+import { useLiveBlackboard, useLiveRuns, useRunning, isBusy, trackRun } from './liveRuns';
 import type { ModelOption } from './ModelPicker';
 import { DeleteProjectDialog } from './projects/DeleteProjectDialog';
 import { ProjectDrawer } from './projects/ProjectDrawer';
@@ -37,6 +37,7 @@ import {
   useChatSkills,
   useDefaultAgent,
   useSession,
+  useSessionBlackboard,
   useSessionFiles,
   useSessionModels,
   useSessionSubagents,
@@ -312,6 +313,49 @@ function ChatConversation({
     [mergedSubagents],
   );
 
+  const liveBlackboard = useLiveBlackboard(effectiveSessionId);
+  const hasExternalActiveWork = Boolean(
+    currentProjectId || mergedSubagents.some((s) => !terminalStates.has(s.latest_state)),
+  );
+  const blackboardQuery = useSessionBlackboard(effectiveSessionId, hasExternalActiveWork);
+  const effectiveBlackboard = useMemo(() => {
+    const server = blackboardQuery.data;
+    if (liveBlackboard && server) {
+      return liveBlackboard.updated_at >= server.updated_at ? liveBlackboard : server;
+    }
+    return liveBlackboard ?? server ?? null;
+  }, [blackboardQuery.data, liveBlackboard]);
+
+  const prevBlackboardStateRef = useRef<{
+    sessionId?: string;
+    fingerprint?: string;
+    pendingInboxCount: number;
+  }>({ sessionId: effectiveSessionId, pendingInboxCount: 0 });
+  useEffect(() => {
+    const prev = prevBlackboardStateRef.current;
+    if (prev.sessionId !== effectiveSessionId) {
+      prevBlackboardStateRef.current = {
+        sessionId: effectiveSessionId,
+        fingerprint: effectiveBlackboard?.fingerprint,
+        pendingInboxCount: effectiveBlackboard?.pending_inbox_count ?? 0,
+      };
+      return;
+    }
+    if (!effectiveSessionId || !effectiveBlackboard) return;
+    const nextFp = effectiveBlackboard.fingerprint;
+    const nextPending = effectiveBlackboard.pending_inbox_count ?? 0;
+    const changed = Boolean(prev.fingerprint && prev.fingerprint !== nextFp);
+    const inboxConsumed = prev.pendingInboxCount > 0 && nextPending < prev.pendingInboxCount;
+    prevBlackboardStateRef.current = {
+      sessionId: effectiveSessionId,
+      fingerprint: nextFp,
+      pendingInboxCount: nextPending,
+    };
+    if (!running && (inboxConsumed || changed)) {
+      void cache.refreshSession(effectiveSessionId);
+    }
+  }, [cache, effectiveBlackboard, effectiveSessionId, running]);
+
   const subagentLiveEntries = useSubagentLiveRuns((s) => s.entries);
   const activeTrackedRunIds = useMemo(() => {
     const ids = new Set<string>();
@@ -417,6 +461,7 @@ function ChatConversation({
               projectCache.refreshAll(),
             ]),
           () => void cache.refreshSubagents(created.id),
+          (snapshot) => cache.putBlackboard(created.id, snapshot),
         );
         const submittedSession: Session = { ...created, version: created.version + 1 };
         cache.putSession(submittedSession);
@@ -570,6 +615,14 @@ function ChatConversation({
     setProjectDrawerOpen(true);
   }, [currentProjectId]);
 
+  const openSiblingSession = useCallback(
+    (targetSessionId: string) => {
+      if (!targetSessionId || targetSessionId === effectiveSessionId) return;
+      void navigate(`/chat/${targetSessionId}`);
+    },
+    [effectiveSessionId, navigate],
+  );
+
   const composerState = useMemo<ChatComposerState>(
     () => ({
       defaultAgent,
@@ -595,11 +648,14 @@ function ChatConversation({
       onProjectChange: setDraftProjectId,
       onCreateProject: openCreateProjectDrawer,
       pendingApproval,
+      blackboard: effectiveBlackboard,
       activeTaskList,
       subagents: mergedSubagents,
       activeSubagentThreadId: tabs.open ? tabs.activeSubagentThreadId : undefined,
       onOpenSubagent: tabs.openSubagent,
       onOpenSubagentList: tabs.openSubagents,
+      onOpenSession: openSiblingSession,
+      onOpenFile: tabs.openPreview,
     }),
     [
       defaultAgent,
@@ -621,12 +677,15 @@ function ChatConversation({
       draftProjectId,
       openCreateProjectDrawer,
       pendingApproval,
+      effectiveBlackboard,
       activeTaskList,
       mergedSubagents,
       tabs.open,
       tabs.activeSubagentThreadId,
       tabs.openSubagent,
       tabs.openSubagents,
+      openSiblingSession,
+      tabs.openPreview,
     ],
   );
 

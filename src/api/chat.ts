@@ -25,6 +25,12 @@ export type MentionedAgent = components['schemas']['MentionedAgentOut'];
 export type ApprovalPolicy = components['schemas']['SessionApprovalPolicyOut'];
 export type ApprovalScope = components['schemas']['SessionApprovalScope'];
 export type TaskListSnapshot = components['schemas']['TaskListSnapshotOut'];
+export type BlackboardSnapshot = components['schemas']['BlackboardSnapshotOut'];
+export type BlackboardTopicDigest = components['schemas']['BlackboardTopicDigestOut'];
+export type BlackboardTaskItem = components['schemas']['BlackboardTaskItemOut'];
+export type BlackboardSignalItem = components['schemas']['BlackboardSignalItemOut'];
+export type BlackboardRelatedTopic = components['schemas']['BlackboardRelatedTopicOut'];
+export type BlackboardSharedFile = components['schemas']['BlackboardSharedFileOut'];
 export type WorkspaceMode = components['schemas']['AgentWorkspaceMode'];
 export type TriggerSource = components['schemas']['RunTriggerSource'];
 export type ExecutionMode = components['schemas']['RunExecutionMode'];
@@ -42,7 +48,11 @@ export type RunInterrupt = components['schemas']['InterruptOut'];
 export type RunSteerResult = components['schemas']['RunSteerOut'];
 export type ToolApprovalResolveInput = components['schemas']['ToolApprovalResolveIn'];
 export type UserQuestionResolveInput = components['schemas']['UserQuestionResolveIn'];
-export type InterruptResolveInput = ToolApprovalResolveInput | UserQuestionResolveInput;
+export type StagnationAlertResolveInput = components['schemas']['StagnationAlertResolveIn'];
+export type InterruptResolveInput =
+  ToolApprovalResolveInput | UserQuestionResolveInput | StagnationAlertResolveInput;
+export type RunExternalEventInput = components['schemas']['RunExternalEventIn'];
+export type RunExternalEventResult = components['schemas']['RunExternalEventOut'];
 export type Artifact = components['schemas']['ArtifactOut'];
 
 export const terminalStates: ReadonlySet<RunState> = new Set([
@@ -91,6 +101,7 @@ export type RunStreamEvent =
   | { kind: 'frame'; frame: RunFrame }
   | { kind: 'run-state'; run: RunSummary }
   | { kind: 'resource'; artifactId?: string }
+  | { kind: 'blackboard'; blackboard: BlackboardSnapshot }
   | { kind: 'subagent-state'; run: RunSummary }
   | { kind: 'subagent-frame'; runId: string; frame: RunFrame }
   | { kind: 'subagent-resource'; runId: string; artifactId?: string };
@@ -200,6 +211,9 @@ export const sessionApi = {
       },
       signal: options.signal,
     }),
+  /** 查询当前对话统一结构化协作黑板快照。 */
+  blackboard: (sessionId: string, signal?: AbortSignal) =>
+    request<BlackboardSnapshot>(`${sessionPath(sessionId)}/blackboard`, { signal }),
   /** 查询当前对话全部上传附件与各轮最新正式交付物（服务端按文件名去重并聚合版本）。 */
   files: (sessionId: string, signal?: AbortSignal) =>
     request<SessionFile[]>(`${sessionPath(sessionId)}/files`, { signal }),
@@ -273,6 +287,13 @@ export const runApi = {
       `/runs/${encodeURIComponent(runId)}/interrupts/${encodeURIComponent(interruptId)}/resolve`,
       { method: 'POST', json: body },
     ),
+  /** 投递外部事件回调并唤醒挂起中的关联运行。 */
+  triggerExternalEvent: (correlationKey: string, body: RunExternalEventInput = {}, key?: string) =>
+    request<RunExternalEventResult>(`/runs/events/${encodeURIComponent(correlationKey)}`, {
+      method: 'POST',
+      json: body,
+      headers: idempotencyKey(key),
+    }),
   children: (runId: string, signal?: AbortSignal) =>
     request<RunSummary[]>(`/runs/${encodeURIComponent(runId)}/children`, { signal }),
   artifacts: (runId: string, includeChildren = true, signal?: AbortSignal) =>

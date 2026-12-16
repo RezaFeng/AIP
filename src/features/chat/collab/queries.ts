@@ -16,6 +16,7 @@ export const spaceKeys = {
   all: ['spaces'] as const,
   list: (archived: boolean) => ['spaces', archived] as const,
   detail: (spaceId: string) => ['space-detail', spaceId] as const,
+  blackboard: (spaceId: string) => ['space-blackboard', spaceId] as const,
   messages: (spaceId: string) => ['space-messages', spaceId] as const,
   sessionsRoot: (spaceId: string) => ['space-sessions', spaceId] as const,
   sessions: (spaceId: string, includeArchived = false) =>
@@ -52,6 +53,13 @@ export const useSpace = (spaceId: string | undefined) =>
     queryKey: spaceKeys.detail(spaceId ?? ''),
     enabled: Boolean(spaceId),
     queryFn: ({ signal }) => spaceApi.get(spaceId!, signal),
+  });
+
+export const useSpaceBlackboard = (spaceId: string | undefined) =>
+  useQuery({
+    queryKey: spaceKeys.blackboard(spaceId ?? ''),
+    enabled: Boolean(spaceId),
+    queryFn: ({ signal }) => spaceApi.blackboard(spaceId!, signal),
   });
 
 export const useSpaceMessages = (spaceId: string | undefined) =>
@@ -216,6 +224,7 @@ export function useSpaceCache() {
       refreshSpace: (spaceId: string) =>
         Promise.all([
           client.invalidateQueries({ queryKey: spaceKeys.detail(spaceId) }),
+          client.invalidateQueries({ queryKey: spaceKeys.blackboard(spaceId) }),
           client.invalidateQueries({ queryKey: spaceKeys.messages(spaceId) }),
           client.invalidateQueries({ queryKey: spaceKeys.sessionsRoot(spaceId) }),
           client.invalidateQueries({ queryKey: spaceKeys.runs(spaceId) }),
@@ -225,6 +234,8 @@ export function useSpaceCache() {
           client.invalidateQueries({ queryKey: spaceKeys.agents(spaceId) }),
           client.invalidateQueries({ queryKey: spaceKeys.assistantConfig(spaceId) }),
         ]),
+      refreshBlackboard: (spaceId: string) =>
+        client.invalidateQueries({ queryKey: spaceKeys.blackboard(spaceId) }),
       refreshMessages: (spaceId: string) =>
         client.invalidateQueries({ queryKey: spaceKeys.messages(spaceId) }),
       refreshSessions: (spaceId: string) =>

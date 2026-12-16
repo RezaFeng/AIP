@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { toast } from 'sonner';
-import { runApi, terminalStates, type RunState } from '@/api/chat';
+import { runApi, terminalStates, type BlackboardSnapshot, type RunState } from '@/api/chat';
 import { ApiError } from '@/api/client';
 import { dropRun, isTrackingRun, liveRunOf, observeRun, submitting, trackRun } from './liveRuns';
 import { useChatCache } from './queries';
@@ -50,10 +50,17 @@ export function useLiveRun(
     if (sessionId) void cache.refreshSubagents(sessionId);
   }, [cache, sessionId]);
 
+  const onBlackboard = useCallback(
+    (snapshot: BlackboardSnapshot) => {
+      if (sessionId) cache.putBlackboard(sessionId, snapshot);
+    },
+    [cache, sessionId],
+  );
+
   useEffect(() => {
     if (!sessionId || !activeRunId || isTrackingRun(sessionId, activeRunId)) return;
-    void observeRun(sessionId, activeRunId, finish, onSubagentChange);
-  }, [activeRunId, sessionId, finish, onSubagentChange]);
+    void observeRun(sessionId, activeRunId, finish, onSubagentChange, onBlackboard);
+  }, [activeRunId, sessionId, finish, onSubagentChange, onBlackboard]);
 
   const send = useCallback(
     (input: ChatInput) => {
@@ -91,11 +98,18 @@ export function useLiveRun(
           }
           throw error;
         }
-        void trackRun(sessionId, emptyReply(stream.runId), stream, finish, onSubagentChange);
+        void trackRun(
+          sessionId,
+          emptyReply(stream.runId),
+          stream,
+          finish,
+          onSubagentChange,
+          onBlackboard,
+        );
         void Promise.all([cache.refreshSession(sessionId), cache.refreshConversations()]);
       });
     },
-    [sessionId, cache, finish, onSubagentChange],
+    [sessionId, cache, finish, onSubagentChange, onBlackboard],
   );
 
   const decide = useCallback(
@@ -105,7 +119,7 @@ export function useLiveRun(
       if (!current?.approval) return;
       try {
         await resolveInterrupt(current.runId, current.approval.id, decision);
-        void observeRun(sessionId, current.runId, finish, onSubagentChange);
+        void observeRun(sessionId, current.runId, finish, onSubagentChange, onBlackboard);
       } catch (error) {
         const latest = await runApi.get(current.runId).catch(() => null);
         if (latest && terminalStates.has(latest.state)) {
@@ -115,14 +129,14 @@ export function useLiveRun(
           return;
         }
         if (latest) {
-          void observeRun(sessionId, current.runId, finish, onSubagentChange);
+          void observeRun(sessionId, current.runId, finish, onSubagentChange, onBlackboard);
           toast.info('审批状态已更新，已同步最新进度');
           return;
         }
         toast.error(error instanceof Error ? error.message : '审批提交失败，请重试');
       }
     },
-    [sessionId, finish, onSubagentChange],
+    [sessionId, finish, onSubagentChange, onBlackboard],
   );
 
   const cancel = useCallback(async () => {

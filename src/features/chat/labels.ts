@@ -109,6 +109,10 @@ const builtinToolLabels: Record<string, string> = {
   dispatch_space_task: '派发群任务',
   update_queued_space_task: '修改排队任务',
   cancel_space_task: '取消群任务',
+  save_memory: '保存记忆',
+  search_memory: '检索记忆',
+  sleep_execution: '休眠等待',
+  map_subagents: '批量并行委派',
 };
 
 /** 内置工具的中文名称；连接器工具的名称由连接目录提供（见 useCallLabel）。 */

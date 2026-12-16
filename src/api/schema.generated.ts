@@ -1724,6 +1724,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/sessions/{session_id}/blackboard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看会话或所属项目工作区的结构化协作黑板快照 */
+        get: operations["get_session_blackboard_route_api_v2_sessions__session_id__blackboard_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/sessions/{session_id}/subagents": {
         parameters: {
             query?: never;
@@ -1991,6 +2008,23 @@ export interface paths {
         };
         /** 查看协作空间详情 */
         get: operations["get_space_route_api_v2_spaces__space_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/spaces/{space_id}/blackboard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看协作空间实时共享结构化黑板快照 */
+        get: operations["get_space_blackboard_route_api_v2_spaces__space_id__blackboard_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2558,6 +2592,23 @@ export interface paths {
         get: operations["list_runs_route_api_v2_runs_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/runs/events/{correlation_key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 投递外部回调事件唤醒等待中的休眠运行 */
+        post: operations["trigger_external_event_route_api_v2_runs_events__correlation_key__post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3242,6 +3293,144 @@ export interface paths {
         put?: never;
         /** 解除当前用户在 MCP 连接上的个人绑定 */
         post: operations["unbind_mcp_connection_user_route_api_v2_mcp_connections__connection_id__binding_unbind_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/memories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 分页查看范围内的记忆与待确认建议 */
+        get: operations["list_memories_route_api_v2_memories_get"];
+        put?: never;
+        /** 人工新增记忆 */
+        post: operations["create_memory_route_api_v2_memories_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/memories/overview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 获取当前用户跨四维授权可见记忆范围的分类总览 */
+        get: operations["get_memory_overview_route_api_v2_memories_overview_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/memories/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 在指定范围内预览记忆召回结果 */
+        get: operations["search_memories_route_api_v2_memories_search_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/memories/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看范围记忆策略 */
+        get: operations["get_memory_settings_route_api_v2_memories_settings_get"];
+        put?: never;
+        /** 更新范围记忆策略 */
+        post: operations["update_memory_settings_route_api_v2_memories_settings_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/memories/{item_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看单条记忆 */
+        get: operations["get_memory_route_api_v2_memories__item_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/memories/{item_id}/revise": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 更正生效记忆（If-Match 乐观锁） */
+        post: operations["revise_memory_route_api_v2_memories__item_id__revise_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/memories/{item_id}/forget": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 遗忘记忆（If-Match 乐观锁） */
+        post: operations["forget_memory_route_api_v2_memories__item_id__forget_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/memories/{item_id}/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 确认、编辑后确认或驳回待审建议（If-Match 乐观锁） */
+        post: operations["review_memory_route_api_v2_memories__item_id__review_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5669,6 +5858,440 @@ export interface components {
              */
             has_secret: boolean;
         };
+        /**
+         * BlackboardRelatedTopicOut
+         * @description 同项目或协作空间内的关联开放话题摘要。
+         */
+        BlackboardRelatedTopicOut: {
+            /**
+             * Session Id
+             * @description 关联话题会话 ID
+             * @example 550e8400-e29b-41d4-a716-446655440030
+             */
+            session_id: string;
+            /**
+             * Title
+             * @description 话题标题
+             * @example 华南区合规复核
+             */
+            title: string;
+            /**
+             * Agent Id
+             * @description 话题归属专职智能体 ID；内置群助手或默认主控为空
+             * @example 3
+             * @example null
+             */
+            agent_id?: number | null;
+            /**
+             * Actor Name
+             * @description 话题归属执行者展示名称
+             * @example 合规顾问
+             */
+            actor_name: string;
+            /**
+             * Busy State
+             * @description 话题当前忙碌状态键（idle/running/queued/waiting_human/coordinating_subagents/sleeping）
+             * @example idle
+             * @example running
+             */
+            busy_state: string;
+            /**
+             * Status Label
+             * @description 话题状态中文展示标签
+             * @example 空闲
+             * @example 思考生成中
+             */
+            status_label: string;
+            /**
+             * Latest Conclusion
+             * @description 该话题最新进展或答复结论摘要
+             * @default
+             * @example 已完成初步合规筛查。
+             */
+            latest_conclusion: string;
+            /**
+             * Progress Summary
+             * @description 当前在途任务的任务清单进度摘要
+             * @default
+             * @example 已完成 1/3
+             * @example
+             */
+            progress_summary: string;
+            /**
+             * Updated At
+             * @description 话题最近活跃时间（UTC）
+             * @example 2026-12-16T08:02:00Z
+             */
+            updated_at: string;
+        };
+        /**
+         * BlackboardSharedFileOut
+         * @description 黑板展示的共享参考文件或正式交付物摘要。
+         */
+        BlackboardSharedFileOut: {
+            /**
+             * Artifact Id
+             * @description 文件产物唯一 ID
+             * @example 550e8400-e29b-41d4-a716-446655440040
+             */
+            artifact_id: string;
+            /**
+             * Filename
+             * @description 文件名
+             * @example Q4营收分析报告.md
+             */
+            filename: string;
+            /**
+             * Version No
+             * @description 当前最新版本号
+             * @default 1
+             * @example 2
+             */
+            version_no: number;
+            /**
+             * Producer Name
+             * @description 文件产出者或上传者名称
+             * @example 财务分析专家
+             */
+            producer_name: string;
+            /**
+             * Producer Thread Id
+             * @description 产出该文件的子代理线程 ID；非子代理产出为空
+             * @example null
+             */
+            producer_thread_id?: string | null;
+            /**
+             * Media Type
+             * @description 服务端核验后的媒体类型
+             * @example text/markdown
+             */
+            media_type: string;
+            /**
+             * Byte Size
+             * @description 文件字节大小
+             * @default 0
+             * @example 12480
+             */
+            byte_size: number;
+            /**
+             * Change Summary
+             * @description 本版本变更或内容语义摘要
+             * @example 补充了华南区 Q4 同比拆解与风险提示。
+             * @example null
+             */
+            change_summary?: string | null;
+            /**
+             * Updated At
+             * @description 文件最新版本更新时间（UTC）
+             * @example 2026-12-16T08:03:00Z
+             */
+            updated_at: string;
+        };
+        /**
+         * BlackboardSignalItemOut
+         * @description 会话反应式收件箱中的异步事件信号条目。
+         */
+        BlackboardSignalItemOut: {
+            /**
+             * Id
+             * @description 收件箱事件唯一 ID
+             * @example 550e8400-e29b-41d4-a716-446655440020
+             */
+            id: string;
+            /**
+             * Source Kind
+             * @description 事件来源类型：subagent_terminal/subagent_blocked/workspace_task_terminal/external_signal
+             * @example subagent_terminal
+             */
+            source_kind: string;
+            /**
+             * Source Run Id
+             * @description 产生该事件的来源运行 ID
+             * @example 550e8400-e29b-41d4-a716-446655440001
+             * @example null
+             */
+            source_run_id?: string | null;
+            /**
+             * State
+             * @description 收件箱投递状态：pending/claimed/consumed/expired
+             * @example pending
+             */
+            state: string;
+            /**
+             * Summary
+             * @description 人类与模型均易读的结构化信号摘要
+             * @example [后台子代理终态] 合同核查 (state=completed)
+             */
+            summary: string;
+            /**
+             * Created At
+             * @description 信号入队时间（UTC）
+             * @example 2026-12-16T08:05:10Z
+             */
+            created_at: string;
+        };
+        /**
+         * BlackboardSnapshotOut
+         * @description 统一结构化协作黑板快照（覆盖默认个人会话、项目工作区与协作空间三类作用域）。
+         */
+        BlackboardSnapshotOut: {
+            /**
+             * Scope Kind
+             * @description 黑板作用域类型：session / project / space
+             * @example project
+             * @enum {string}
+             */
+            scope_kind: "session" | "project" | "space";
+            /**
+             * Session Id
+             * @description 当前会话 ID；空间级黑板为空
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             * @example null
+             */
+            session_id?: string | null;
+            /**
+             * Project Id
+             * @description 所属项目工作区 ID；非项目作用域为空
+             * @example 550e8400-e29b-41d4-a716-446655440100
+             * @example null
+             */
+            project_id?: string | null;
+            /**
+             * Project Name
+             * @description 所属项目工作区名称
+             * @example Q4财务复盘工作区
+             * @example null
+             */
+            project_name?: string | null;
+            /**
+             * Space Id
+             * @description 所属协作空间 ID；非空间作用域为空
+             * @example 550e8400-e29b-41d4-a716-446655440200
+             * @example null
+             */
+            space_id?: string | null;
+            /**
+             * Space Title
+             * @description 所属协作空间标题
+             * @example 研发产品协同群
+             * @example null
+             */
+            space_title?: string | null;
+            /**
+             * Fingerprint
+             * @description 内容稳定 SHA-256 短指纹，用于 SSE 增量去重
+             * @example a1b2c3d4e5f60718293a4b5c
+             */
+            fingerprint: string;
+            /**
+             * Updated At
+             * @description 黑板快照内容最近更新时间（UTC）
+             * @example 2026-12-16T08:05:10Z
+             */
+            updated_at: string;
+            /**
+             * @description 当前话题结构化进展摘要；尚无进展时为空
+             * @example {
+             *       "goal": "核对 Q4 营收",
+             *       "key_artifacts": [],
+             *       "latest_conclusion": "已完成初步核对"
+             *     }
+             * @example null
+             */
+            topic_digest?: components["schemas"]["BlackboardTopicDigestOut"] | null;
+            /**
+             * Active Tasks
+             * @description 活跃在途、排队、挂起及待同步回流的协同任务列表
+             * @example []
+             */
+            active_tasks?: components["schemas"]["BlackboardTaskItemOut"][];
+            /**
+             * Pending Inbox Count
+             * @description 当前尚未被主对话消费的待处理异步事件数量
+             * @default 0
+             * @example 1
+             */
+            pending_inbox_count: number;
+            /**
+             * Pending Signals
+             * @description 当前待消费与最近已投递的异步事件信号列表
+             * @example []
+             */
+            pending_signals?: components["schemas"]["BlackboardSignalItemOut"][];
+            /**
+             * Related Topics
+             * @description 同项目兄弟话题或协作空间开放话题摘要列表
+             * @example []
+             */
+            related_topics?: components["schemas"]["BlackboardRelatedTopicOut"][];
+            /**
+             * Topics Overflow Count
+             * @description 因展示上限未展开的其余关联话题数量
+             * @default 0
+             * @example 0
+             */
+            topics_overflow_count: number;
+            /**
+             * Shared Files
+             * @description 项目/空间共享文件或会话正式交付物列表（含变更摘要）
+             * @example []
+             */
+            shared_files?: components["schemas"]["BlackboardSharedFileOut"][];
+            /**
+             * Files Overflow Count
+             * @description 因展示上限未展开的其余共享文件数量
+             * @default 0
+             * @example 0
+             */
+            files_overflow_count: number;
+        };
+        /**
+         * BlackboardTaskItemOut
+         * @description 黑板中的单个协同任务态势条目（子代理、同项目并发任务或协作空间在途任务）。
+         */
+        BlackboardTaskItemOut: {
+            /**
+             * Run Id
+             * @description 关联运行 ID
+             * @example 550e8400-e29b-41d4-a716-446655440001
+             */
+            run_id: string;
+            /**
+             * Session Id
+             * @description 所属会话 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             * @example null
+             */
+            session_id?: string | null;
+            /**
+             * Thread Id
+             * @description 检查点线程 ID
+             * @example 550e8400-e29b-41d4-a716-446655440099
+             */
+            thread_id: string;
+            /**
+             * Relation
+             * @description 任务归属关系：subagent 子代理、peer_project 同项目兄弟任务、space_task 协作空间任务
+             * @example subagent
+             * @enum {string}
+             */
+            relation: "subagent" | "peer_project" | "space_task";
+            /**
+             * Agent Id
+             * @description 执行该任务的专职智能体 ID；临时子代理或群助手为空
+             * @example 2
+             * @example null
+             */
+            agent_id?: number | null;
+            /**
+             * Actor Name
+             * @description 执行者展示名称
+             * @example 法务审查专家
+             */
+            actor_name: string;
+            /**
+             * Title
+             * @description 任务标题或委派目标摘要
+             * @example 核查违约金与不可抗力条款
+             */
+            title: string;
+            /**
+             * @description 运行生命周期状态
+             * @example running
+             */
+            state: components["schemas"]["RunState"];
+            /**
+             * Execution Phase
+             * @description 细粒度执行阶段投影
+             * @default queued
+             * @example thinking
+             * @example tool_executing
+             * @example waiting_human
+             */
+            execution_phase: string;
+            /**
+             * @description 当前挂起中的中断类型；非中断态为空
+             * @example tool_approval
+             * @example null
+             */
+            interrupt_kind?: components["schemas"]["InterruptKind"] | null;
+            /**
+             * Status Kind
+             * @description 前端统一展示态势分类：running/queued/waiting_human/coordinating_subagents/sleeping/completed/failed
+             * @example running
+             * @enum {string}
+             */
+            status_kind: "running" | "queued" | "waiting_human" | "coordinating_subagents" | "sleeping" | "completed" | "failed";
+            /**
+             * Status Label
+             * @description 面向用户的中文执行态势标签
+             * @example 思考生成中
+             * @example 执行工具中
+             * @example 整理上下文中
+             * @example 等待人工确认
+             * @example 协同子任务中
+             * @example 休眠等待唤醒
+             * @example 排队中
+             */
+            status_label: string;
+            /**
+             * Progress Summary
+             * @description 基于任务清单压缩的进度摘要
+             * @default
+             * @example 已完成 2/4（进行中：核查违约金）
+             * @example
+             */
+            progress_summary: string;
+            /**
+             * Pending Sync
+             * @description 是否已完成但尚未同步回主对话上下文
+             * @default false
+             * @example false
+             */
+            pending_sync: boolean;
+            /**
+             * Updated At
+             * @description 任务最近状态更新时间（UTC）
+             * @example 2026-12-16T08:05:00Z
+             */
+            updated_at: string;
+        };
+        /**
+         * BlackboardTopicDigestOut
+         * @description 当前话题或会话的轻量结构化进展摘要。
+         */
+        BlackboardTopicDigestOut: {
+            /**
+             * Goal
+             * @description 当前话题或任务的核心目标
+             * @default
+             * @example 完成 Q4 营收差异归因与汇总报告
+             */
+            goal: string;
+            /**
+             * Latest Conclusion
+             * @description 最近一轮执行产出的核心结论摘要
+             * @default
+             * @example 已完成华东与华南区核对并输出初稿。
+             */
+            latest_conclusion: string;
+            /**
+             * Key Artifacts
+             * @description 本话题关键交付物文件名列表
+             * @example [
+             *       "Q4营收分析报告.md"
+             *     ]
+             * @example []
+             */
+            key_artifacts?: string[];
+            /**
+             * Updated At
+             * @description 进展摘要最近更新时间（UTC）
+             * @example 2026-12-16T08:00:00Z
+             * @example null
+             */
+            updated_at?: string | null;
+        };
         /** Body_import_skill_route_api_v2_skills_post */
         Body_import_skill_route_api_v2_skills_post: {
             /**
@@ -6350,7 +6973,7 @@ export interface components {
          * InterruptKind
          * @enum {string}
          */
-        InterruptKind: "tool_approval" | "user_question" | "delegation";
+        InterruptKind: "tool_approval" | "user_question" | "delegation" | "timer" | "external_event" | "stagnation_alert";
         /** InterruptOut */
         InterruptOut: {
             /**
@@ -7312,6 +7935,831 @@ export interface components {
              */
             affiliations: components["schemas"]["MemberOrgAffiliationItemIn"][];
         };
+        /**
+         * MemoryCreateIn
+         * @description 人工新增记忆条目。
+         */
+        MemoryCreateIn: {
+            /**
+             * @description 归属范围
+             * @example {
+             *       "kind": "personal"
+             *     }
+             */
+            scope: components["schemas"]["MemoryScopeTargetIn"];
+            /**
+             * @description 记忆类别
+             * @example preference
+             */
+            kind: components["schemas"]["MemoryKind"];
+            /**
+             * Subject
+             * @description 主题或适用对象
+             * @example 周报格式
+             */
+            subject: string;
+            /**
+             * Content
+             * @description 记忆正文
+             * @example 周报先列风险，再列进展
+             */
+            content: string;
+            /**
+             * Applies When
+             * @description 适用条件
+             * @example 撰写周报时
+             * @example null
+             */
+            applies_when?: string | null;
+            /**
+             * Pref Key
+             * @description 可枚举偏好的稳定键
+             * @example weekly_report.section_order
+             * @example null
+             */
+            pref_key?: string | null;
+            /**
+             * Valid From
+             * @description 有效期起点
+             * @example null
+             */
+            valid_from?: string | null;
+            /**
+             * Valid To
+             * @description 有效期终点
+             * @example null
+             */
+            valid_to?: string | null;
+            /**
+             * Pinned
+             * @description 是否置顶为常驻记忆
+             * @default false
+             * @example false
+             */
+            pinned: boolean;
+            /**
+             * Operation Key
+             * @description 同范围幂等键：相同键相同内容返回原结果，同键异参拒绝
+             * @example create-weekly-pref-1
+             * @example null
+             */
+            operation_key?: string | null;
+        };
+        /**
+         * MemoryEvidenceOut
+         * @description 记忆证据来源引用（不复制来源正文）。
+         */
+        MemoryEvidenceOut: {
+            /**
+             * @description 来源类型
+             * @example run_message
+             */
+            source_type: components["schemas"]["MemorySourceType"];
+            /**
+             * Source Id
+             * @description 来源 ID
+             * @example 9c1f0a7e-52f3-4b9e-a0c1-4d2b7e8f9a10
+             */
+            source_id: string;
+            /**
+             * Source Version
+             * @description 来源版本或序号
+             * @example 42
+             * @example null
+             */
+            source_version?: string | null;
+            /**
+             * Locator
+             * @description 证据定位信息
+             * @example seq=42
+             * @example null
+             */
+            locator?: string | null;
+            /**
+             * @description 来源有效性
+             * @example valid
+             */
+            source_state: components["schemas"]["MemorySourceState"];
+        };
+        /**
+         * MemoryForgetIn
+         * @description 遗忘条目（需 If-Match 携带当前修订号）。
+         */
+        MemoryForgetIn: {
+            /**
+             * Note
+             * @description 可选遗忘说明
+             * @example 客户已更换联系人
+             * @example null
+             */
+            note?: string | null;
+        };
+        /**
+         * MemoryItemOrigin
+         * @description 记忆条目写入来源。
+         * @enum {string}
+         */
+        MemoryItemOrigin: "manual" | "tool" | "extractor";
+        /**
+         * MemoryItemOut
+         * @description 记忆条目或待审建议详情。
+         */
+        MemoryItemOut: {
+            /**
+             * Id
+             * @description 条目 ID
+             * @example 101
+             */
+            id: number;
+            /**
+             * @description 所属范围
+             * @example {
+             *       "id": 3,
+             *       "kind": "personal"
+             *     }
+             */
+            scope: components["schemas"]["MemoryScopeOut"];
+            /**
+             * @description 记忆类别
+             * @example preference
+             */
+            kind: components["schemas"]["MemoryKind"];
+            /**
+             * Subject
+             * @description 主题或适用对象
+             * @example 周报格式
+             */
+            subject: string;
+            /**
+             * Content
+             * @description 记忆正文（遗忘后为空）
+             * @example 周报先列风险，再列进展
+             */
+            content: string;
+            /**
+             * Applies When
+             * @description 适用条件
+             * @example 撰写周报时
+             * @example null
+             */
+            applies_when?: string | null;
+            /**
+             * Pref Key
+             * @description 可枚举偏好的稳定键
+             * @example weekly_report.section_order
+             * @example null
+             */
+            pref_key?: string | null;
+            /**
+             * Valid From
+             * @description 有效期起点
+             * @example null
+             */
+            valid_from?: string | null;
+            /**
+             * Valid To
+             * @description 有效期终点
+             * @example null
+             */
+            valid_to?: string | null;
+            /**
+             * Revision
+             * @description 乐观锁修订号（同时通过 ETag 返回）
+             * @example 1
+             */
+            revision: number;
+            /**
+             * @description 条目状态
+             * @example active
+             */
+            state: components["schemas"]["MemoryItemState"];
+            /**
+             * Pinned
+             * @description 是否置顶为常驻记忆
+             * @example false
+             */
+            pinned: boolean;
+            /**
+             * @description 写入来源
+             * @example manual
+             */
+            origin: components["schemas"]["MemoryItemOrigin"];
+            /**
+             * Target Item Id
+             * @description 修订建议所替换的条目 ID
+             * @example null
+             */
+            target_item_id?: number | null;
+            /**
+             * Expected Revision
+             * @description 修订建议基于的目标修订号
+             * @example null
+             */
+            expected_revision?: number | null;
+            /**
+             * Proposed By Agent Id
+             * @description 提议该条目的 Agent ID
+             * @example null
+             */
+            proposed_by_agent_id?: number | null;
+            /**
+             * Created By User Id
+             * @description 创建或触发用户 ID
+             * @example 2
+             */
+            created_by_user_id?: number | null;
+            /**
+             * Confirmed By User Id
+             * @description 确认生效用户 ID
+             * @example 2
+             * @example null
+             */
+            confirmed_by_user_id?: number | null;
+            /**
+             * Confirmed At
+             * @description 确认时间
+             * @example null
+             */
+            confirmed_at?: string | null;
+            /**
+             * Review Note
+             * @description 提议原因或审核备注
+             * @example null
+             */
+            review_note?: string | null;
+            /**
+             * Recallable
+             * @description 当前是否满足召回条件（生效、在有效期内且来源仍有效）
+             * @example true
+             */
+            recallable: boolean;
+            /**
+             * Sources
+             * @description 证据来源引用列表
+             * @example []
+             */
+            sources?: components["schemas"]["MemoryEvidenceOut"][];
+            /**
+             * Create Time
+             * @description 创建时间
+             * @example 2026-12-15T08:00:00Z
+             */
+            create_time: string;
+            /**
+             * Update Time
+             * @description 更新时间
+             * @example 2026-12-15T08:00:00Z
+             */
+            update_time: string;
+        };
+        /**
+         * MemoryItemPageOut
+         * @description 记忆条目分页结果。
+         */
+        MemoryItemPageOut: {
+            /**
+             * Items
+             * @description 当前页数据列表
+             * @example []
+             */
+            items: components["schemas"]["MemoryItemOut"][];
+            /**
+             * Total
+             * @description 符合条件的总记录数
+             * @example 42
+             */
+            total: number;
+            /**
+             * Page
+             * @description 当前页码，从 1 开始
+             * @example 1
+             */
+            page: number;
+            /**
+             * Page Size
+             * @description 每页记录数
+             * @example 20
+             */
+            page_size: number;
+        };
+        /**
+         * MemoryItemState
+         * @description 记忆条目生命周期状态；仅 active 参与召回与检索。
+         * @enum {string}
+         */
+        MemoryItemState: "pending_review" | "active" | "applied" | "rejected" | "invalidated" | "forgotten";
+        /**
+         * MemoryKind
+         * @description 首版支持的记忆类别。
+         * @enum {string}
+         */
+        MemoryKind: "preference" | "fact" | "decision" | "experience";
+        /**
+         * MemoryKindCountsOut
+         * @description 四类长期记忆的生效数量分布。
+         */
+        MemoryKindCountsOut: {
+            /**
+             * Preference
+             * @description 偏好类生效记忆数量
+             * @default 0
+             * @example 3
+             */
+            preference: number;
+            /**
+             * Fact
+             * @description 事实类生效记忆数量
+             * @default 0
+             * @example 5
+             */
+            fact: number;
+            /**
+             * Decision
+             * @description 决策类生效记忆数量
+             * @default 0
+             * @example 2
+             */
+            decision: number;
+            /**
+             * Experience
+             * @description 经验类生效记忆数量
+             * @default 0
+             * @example 1
+             */
+            experience: number;
+        };
+        /**
+         * MemoryLearningMode
+         * @description 个人、Agent 与项目范围的学习策略。
+         * @enum {string}
+         */
+        MemoryLearningMode: "semi_auto" | "auto" | "review" | "off";
+        /**
+         * MemoryOverviewOut
+         * @description 当前用户在当前租户下跨四维授权可见记忆范围的分类总览。
+         */
+        MemoryOverviewOut: {
+            /**
+             * Total Active
+             * @description 全部授权可见范围的生效记忆总数
+             * @default 0
+             * @example 18
+             */
+            total_active: number;
+            /**
+             * Total Pending Review
+             * @description 全部可管理范围的待审建议总数
+             * @default 0
+             * @example 2
+             */
+            total_pending_review: number;
+            /**
+             * Total Pinned
+             * @description 全部授权可见范围的置顶常驻记忆总数
+             * @default 0
+             * @example 4
+             */
+            total_pinned: number;
+            /**
+             * @description 全部授权可见生效记忆按类别汇总分布
+             * @example {
+             *       "decision": 3,
+             *       "experience": 2,
+             *       "fact": 8,
+             *       "preference": 5
+             *     }
+             */
+            totals_by_kind?: components["schemas"]["MemoryKindCountsOut"];
+            /**
+             * @description 个人通用记忆范围总览
+             * @example {
+             *       "active_count": 4,
+             *       "label": "个人通用记忆",
+             *       "scope_kind": "personal"
+             *     }
+             */
+            personal: components["schemas"]["MemoryScopeOverviewItemOut"];
+            /**
+             * Agents
+             * @description 个人与专职智能体专属记忆范围列表（非零项排前）
+             * @example []
+             */
+            agents?: components["schemas"]["MemoryScopeOverviewItemOut"][];
+            /**
+             * Projects
+             * @description 未归档自有项目工作区（含项目内专职 Agent）记忆范围列表（非零项排前）
+             * @example []
+             */
+            projects?: components["schemas"]["MemoryScopeOverviewItemOut"][];
+            /**
+             * Spaces
+             * @description 未归档已加入协作空间记忆范围列表（非零项排前）
+             * @example []
+             */
+            spaces?: components["schemas"]["MemoryScopeOverviewItemOut"][];
+        };
+        /**
+         * MemoryRecallItemOut
+         * @description 召回预览中的单条记忆及其检索分数。
+         */
+        MemoryRecallItemOut: {
+            /**
+             * @description 回表核验后的记忆条目
+             * @example {
+             *       "id": 101
+             *     }
+             */
+            item: components["schemas"]["MemoryItemOut"];
+            /**
+             * Lexical Score
+             * @description 词法分
+             * @example 0.42
+             */
+            lexical_score: number;
+            /**
+             * Semantic Score
+             * @description 语义分
+             * @example 0.81
+             */
+            semantic_score: number;
+            /**
+             * Fused Score
+             * @description RRF 融合分
+             * @example 0.0325
+             */
+            fused_score: number;
+            /**
+             * Pinned Resident
+             * @description 是否为置顶常驻条目
+             * @example false
+             */
+            pinned_resident: boolean;
+        };
+        /**
+         * MemoryReviewDecision
+         * @description 待审建议处理决定。
+         * @enum {string}
+         */
+        MemoryReviewDecision: "approve" | "reject";
+        /**
+         * MemoryReviewIn
+         * @description 审核待审建议（需 If-Match 携带建议当前修订号）。
+         */
+        MemoryReviewIn: {
+            /**
+             * @description 处理决定：approve 确认 / reject 驳回
+             * @example approve
+             */
+            decision: components["schemas"]["MemoryReviewDecision"];
+            /**
+             * Subject
+             * @description 编辑后确认的主题；留空沿用建议
+             * @example null
+             */
+            subject?: string | null;
+            /**
+             * Content
+             * @description 编辑后确认的正文；留空沿用建议
+             * @example 华东一期 12 月 18 日验收
+             */
+            content?: string | null;
+            /**
+             * Note
+             * @description 审核备注
+             * @example null
+             */
+            note?: string | null;
+        };
+        /**
+         * MemoryReviseIn
+         * @description 更正生效条目（需 If-Match 携带当前修订号，过期返回 412）。
+         */
+        MemoryReviseIn: {
+            /**
+             * Subject
+             * @description 新主题；留空保持不变
+             * @example 周报格式
+             */
+            subject?: string | null;
+            /**
+             * Content
+             * @description 新正文；留空保持不变
+             * @example 周报先列风险和阻塞，再列进展
+             */
+            content?: string | null;
+            /**
+             * Applies When
+             * @description 新适用条件；留空保持不变
+             * @example null
+             */
+            applies_when?: string | null;
+            /**
+             * Valid To
+             * @description 新有效期终点；留空保持不变
+             * @example null
+             */
+            valid_to?: string | null;
+            /**
+             * Pinned
+             * @description 是否置顶；留空保持不变
+             * @example true
+             * @example null
+             */
+            pinned?: boolean | null;
+        };
+        /**
+         * MemoryScopeKind
+         * @description 记忆归属范围维度（根为租户）。
+         * @enum {string}
+         */
+        MemoryScopeKind: "personal" | "agent" | "project" | "project_agent" | "space";
+        /**
+         * MemoryScopeOut
+         * @description 记忆归属范围摘要。
+         */
+        MemoryScopeOut: {
+            /**
+             * Id
+             * @description 范围 ID
+             * @example 3
+             */
+            id: number;
+            /**
+             * @description 范围维度
+             * @example project
+             */
+            kind: components["schemas"]["MemoryScopeKind"];
+            /**
+             * Agent Id
+             * @description Agent 专属范围的 Agent ID
+             * @example 12
+             * @example null
+             */
+            agent_id?: number | null;
+            /**
+             * Project Id
+             * @description 所属项目工作区 ID
+             * @example 0b6f3c1e-1d2a-4c55-9a51-2d0a9f7c1b11
+             * @example null
+             */
+            project_id?: string | null;
+            /**
+             * Space Id
+             * @description 所属协作空间 ID
+             * @example null
+             */
+            space_id?: string | null;
+        };
+        /**
+         * MemoryScopeOverviewItemOut
+         * @description 单个授权可见记忆范围的聚合总览卡片。
+         */
+        MemoryScopeOverviewItemOut: {
+            /**
+             * @description 记忆范围维度（personal / agent / project / project_agent / space）
+             * @example project
+             */
+            scope_kind: components["schemas"]["MemoryScopeKind"];
+            /**
+             * Scope Id
+             * @description 已建立的记忆范围 ID；尚未建档时为空
+             * @example 3
+             * @example null
+             */
+            scope_id?: number | null;
+            /**
+             * Label
+             * @description 范围展示名称（如 个人通用记忆、智能体名、项目名或协作空间标题）
+             * @example 产品研发工作区
+             */
+            label: string;
+            /**
+             * Agent Id
+             * @description 关联专职 Agent ID；通用范围为空
+             * @example 12
+             * @example null
+             */
+            agent_id?: number | null;
+            /**
+             * Project Id
+             * @description 所属项目工作区 ID；非项目范围为空
+             * @example 0b6f3c1e-1d2a-4c55-9a51-2d0a9f7c1b11
+             * @example null
+             */
+            project_id?: string | null;
+            /**
+             * Space Id
+             * @description 所属协作空间 ID；非空间范围为空
+             * @example 3f2a8e9b-7c41-4a6d-b2c0-5d1e8f9a0b12
+             * @example null
+             */
+            space_id?: string | null;
+            /**
+             * Can Manage
+             * @description 当前用户是否对该范围具备新增、修订、审核与策略管理权
+             * @default true
+             * @example true
+             */
+            can_manage: boolean;
+            /**
+             * Enabled
+             * @description 该范围是否开启记忆读取
+             * @default true
+             * @example true
+             */
+            enabled: boolean;
+            /**
+             * Active Count
+             * @description 当前生效记忆条目数量
+             * @default 0
+             * @example 6
+             */
+            active_count: number;
+            /**
+             * Pending Review Count
+             * @description 待确认记忆建议数量（非空间管理员视角恒为 0）
+             * @default 0
+             * @example 1
+             */
+            pending_review_count: number;
+            /**
+             * Pinned Count
+             * @description 已置顶常驻生效记忆数量
+             * @default 0
+             * @example 2
+             */
+            pinned_count: number;
+            /**
+             * @description 该范围生效记忆的四类数量分布
+             * @example {
+             *       "decision": 1,
+             *       "experience": 0,
+             *       "fact": 3,
+             *       "preference": 2
+             *     }
+             */
+            by_kind?: components["schemas"]["MemoryKindCountsOut"];
+            /**
+             * Updated At
+             * @description 该范围最近一次记忆变更时间（UTC）
+             * @example 2026-12-16T08:00:00Z
+             * @example null
+             */
+            updated_at?: string | null;
+        };
+        /**
+         * MemoryScopeTargetIn
+         * @description 记忆归属范围定位；服务端按当前登录用户校验管理权，禁止指定其他用户。
+         */
+        MemoryScopeTargetIn: {
+            /**
+             * @description 范围维度：personal / agent / project / project_agent / space
+             * @example personal
+             */
+            kind: components["schemas"]["MemoryScopeKind"];
+            /**
+             * Agent Id
+             * @description Agent 专属范围的 Agent ID（agent、project_agent 必填）
+             * @example 12
+             * @example null
+             */
+            agent_id?: number | null;
+            /**
+             * Project Id
+             * @description 项目工作区 ID（project、project_agent 必填）
+             * @example 0b6f3c1e-1d2a-4c55-9a51-2d0a9f7c1b11
+             * @example null
+             */
+            project_id?: string | null;
+            /**
+             * Space Id
+             * @description 协作空间 ID（space 必填）
+             * @example 3f2a8e9b-7c41-4a6d-b2c0-5d1e8f9a0b12
+             * @example null
+             */
+            space_id?: string | null;
+        };
+        /**
+         * MemorySearchOut
+         * @description 当前用户在指定范围内的记忆检索预览。
+         */
+        MemorySearchOut: {
+            /**
+             * Items
+             * @description 回表核验后的命中列表
+             * @example []
+             */
+            items: components["schemas"]["MemoryRecallItemOut"][];
+            /**
+             * Budget Tokens
+             * @description 本次召回的动态 Token 预算
+             * @example 1638
+             */
+            budget_tokens: number;
+            /**
+             * Used Tokens
+             * @description 已占用的估算 Token 数
+             * @example 120
+             */
+            used_tokens: number;
+            /**
+             * Semantic Enabled
+             * @description 本次是否启用向量语义检索（无可用向量模型时自动降级纯词法）
+             * @example false
+             */
+            semantic_enabled: boolean;
+        };
+        /**
+         * MemorySettingsOut
+         * @description 范围记忆策略设置。
+         */
+        MemorySettingsOut: {
+            /**
+             * @description 已建立的范围；尚未建立时为空
+             * @example null
+             */
+            scope?: components["schemas"]["MemoryScopeOut"] | null;
+            /**
+             * Enabled
+             * @description 是否启用该范围记忆读取
+             * @example true
+             */
+            enabled: boolean;
+            /**
+             * @description 学习策略
+             * @example semi_auto
+             */
+            learning_mode: components["schemas"]["MemoryLearningMode"];
+            /**
+             * @description 项目读取模式
+             * @example default
+             */
+            project_mode: components["schemas"]["ProjectMemoryMode"];
+            /**
+             * Extraction Enabled
+             * @description 是否开启后台提炼
+             * @example true
+             */
+            extraction_enabled: boolean;
+            /**
+             * Policy Version
+             * @description 策略版本
+             * @example 1
+             */
+            policy_version: number;
+        };
+        /**
+         * MemorySettingsUpdateIn
+         * @description 更新范围记忆策略设置（字段留空保持不变）。
+         */
+        MemorySettingsUpdateIn: {
+            /**
+             * @description 归属范围
+             * @example {
+             *       "kind": "project",
+             *       "project_id": "0b6f3c1e-1d2a-4c55-9a51-2d0a9f7c1b11"
+             *     }
+             */
+            scope: components["schemas"]["MemoryScopeTargetIn"];
+            /**
+             * Enabled
+             * @description 是否启用该范围记忆读取
+             * @example true
+             * @example null
+             */
+            enabled?: boolean | null;
+            /**
+             * @description 学习策略（个人、Agent 与项目范围）
+             * @example semi_auto
+             * @example null
+             */
+            learning_mode?: components["schemas"]["MemoryLearningMode"] | null;
+            /**
+             * @description 项目读取模式（仅 project 范围）
+             * @example project_isolated
+             * @example null
+             */
+            project_mode?: components["schemas"]["ProjectMemoryMode"] | null;
+            /**
+             * Extraction Enabled
+             * @description 是否开启后台提炼（群范围为后台提议）
+             * @example true
+             * @example null
+             */
+            extraction_enabled?: boolean | null;
+        };
+        /**
+         * MemorySourceState
+         * @description 证据来源当前有效性。
+         * @enum {string}
+         */
+        MemorySourceState: "valid" | "withdrawn";
+        /**
+         * MemorySourceType
+         * @description 证据来源类型。
+         * @enum {string}
+         */
+        MemorySourceType: "manual" | "run_message" | "space_message";
         /** MentionedAgentOut */
         MentionedAgentOut: {
             /**
@@ -8490,6 +9938,12 @@ export interface components {
             created_at: string;
         };
         /**
+         * ProjectMemoryMode
+         * @description 单人项目读取模式：默认继承个人与当前 Agent 记忆，或仅限项目。
+         * @enum {string}
+         */
+        ProjectMemoryMode: "default" | "project_isolated";
+        /**
          * ProjectOut
          * @description 单人项目工作区详情与汇总计数响应。
          */
@@ -9509,6 +10963,57 @@ export interface components {
          * @enum {string}
          */
         RunExecutionMode: "sync" | "background";
+        /** RunExternalEventIn */
+        RunExternalEventIn: {
+            /**
+             * Payload
+             * @description 外部系统回调携带的结构化事件载荷
+             * @example {
+             *       "status": "approved",
+             *       "ticket_id": "TICK-001"
+             *     }
+             */
+            payload?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Idempotency Key
+             * @description 可选的外部事件投递幂等键
+             * @example evt-20261215-001
+             */
+            idempotency_key?: string | null;
+        };
+        /** RunExternalEventOut */
+        RunExternalEventOut: {
+            /**
+             * Correlation Key
+             * @description 外部事件关联匹配键
+             * @example approval:ticket-001
+             */
+            correlation_key: string;
+            /**
+             * Resolved Count
+             * @description 本次成功唤醒的运行中断数量
+             * @example 1
+             */
+            resolved_count: number;
+            /**
+             * Run Ids
+             * @description 被本次外部事件唤醒的运行 ID 列表
+             * @example [
+             *       "550e8400-e29b-41d4-a716-446655440000"
+             *     ]
+             */
+            run_ids?: string[];
+            /**
+             * Interrupt Ids
+             * @description 本次转为已解决状态的中断 ID 列表
+             * @example [
+             *       "550e8400-e29b-41d4-a716-446655440001"
+             *     ]
+             */
+            interrupt_ids?: string[];
+        };
         /** RunInterruptActionIn */
         RunInterruptActionIn: {
             /**
@@ -9704,6 +11209,34 @@ export interface components {
              */
             reported_total_tokens: number;
             /**
+             * Reported Input Tokens
+             * @description 本次运行上游已报告的输入 Token 数
+             * @default 0
+             * @example 900
+             */
+            reported_input_tokens: number;
+            /**
+             * Reported Cached Input Tokens
+             * @description 本次运行上游已报告的缓存命中输入 Token 数
+             * @default 0
+             * @example 300
+             */
+            reported_cached_input_tokens: number;
+            /**
+             * Reported Output Tokens
+             * @description 本次运行上游已报告的输出 Token 数
+             * @default 0
+             * @example 350
+             */
+            reported_output_tokens: number;
+            /**
+             * Reported Reasoning Tokens
+             * @description 本次运行上游已报告的推理思考 Token 数
+             * @default 0
+             * @example 120
+             */
+            reported_reasoning_tokens: number;
+            /**
              * Require Mcp Approval
              * @description 本轮使用者是否要求全部 MCP 调用审批
              * @default false
@@ -9727,6 +11260,24 @@ export interface components {
              * @example queued
              */
             state: components["schemas"]["RunState"];
+            /**
+             * Execution Phase
+             * @description 细粒度执行阶段投影（queued/preparing/thinking/tool_executing/compacting/waiting_human/waiting_subagents/sleeping/finishing/terminal）
+             * @default queued
+             * @example queued
+             * @example thinking
+             * @example tool_executing
+             * @example waiting_human
+             */
+            execution_phase: string;
+            /**
+             * Active Interrupt Kind
+             * @description 当前活跃中断类型投影；非中断态为空
+             * @example null
+             * @example tool_approval
+             * @example delegation
+             */
+            active_interrupt_kind?: string | null;
             /**
              * Version
              * @description 运行乐观锁版本号
@@ -9942,10 +11493,10 @@ export interface components {
         };
         /**
          * RunTriggerSource
-         * @description 运行发起源：主会话用户输入、主控委派、用户直聊子代理、协作空间主动观察或专职智能体受控转交。
+         * @description 运行发起源：主会话用户输入、主控委派、用户直聊子代理、协作空间主动观察、专职智能体受控转交或收件箱响应式唤醒。
          * @enum {string}
          */
-        RunTriggerSource: "user" | "delegation" | "user_direct" | "ambient" | "handoff";
+        RunTriggerSource: "user" | "delegation" | "user_direct" | "ambient" | "handoff" | "reactive_wakeup";
         /**
          * RuntimeLimitsOut
          * @description 仅公开业务限额和默认参数，不包含部署凭据。
@@ -10487,6 +12038,29 @@ export interface components {
              * @example 1
              */
             version: number;
+            /**
+             * Last Reply Preview
+             * @description 会话最近一次助手回复摘要预览
+             * @example 已完成本月账单核对并汇总关键差异。
+             * @example null
+             */
+            last_reply_preview?: string | null;
+            /**
+             * Topic Digest
+             * @description 会话结构化进展摘要投影（含目标、最新结论、关键产物与更新时间）
+             * @example {
+             *       "goal": "核对本月账单明细",
+             *       "key_artifacts": [
+             *         "bill-summary.md"
+             *       ],
+             *       "latest_conclusion": "已完成核对并输出汇总报告。",
+             *       "updated_at": "2026-12-16T08:00:00"
+             *     }
+             * @example null
+             */
+            topic_digest?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * @description 当前会话 MCP 放行策略
              * @example {}
@@ -12952,6 +14526,31 @@ export interface components {
                 [key: string]: string;
             };
         };
+        /** StagnationAlertResolveIn */
+        StagnationAlertResolveIn: {
+            /**
+             * @description 语义停滞告警中断类型标识 (enum property replaced by openapi-typescript)
+             * @enum {string}
+             */
+            kind: "stagnation_alert";
+            /**
+             * Decision
+             * @description 停滞告警处置决定（继续或停止）
+             * @example approve
+             * @enum {string}
+             */
+            decision: "approve" | "resolve" | "answer" | "stop" | "reject";
+            /**
+             * Answer
+             * @description 可选的继续执行纠偏指导或补充说明
+             * @example {
+             *       "guidance": "跳过当前报错接口，改用本地历史数据继续分析"
+             *     }
+             */
+            answer?: {
+                [key: string]: unknown;
+            } | null;
+        };
         /** StandardModelOut */
         StandardModelOut: {
             /**
@@ -13569,6 +15168,40 @@ export interface components {
              * @example completed
              */
             status: components["schemas"]["TaskItemStatus"];
+            /**
+             * Parent Id
+             * @description 父任务步骤标识；顶层任务为空
+             * @example 1
+             * @example null
+             */
+            parent_id?: string | null;
+            /**
+             * Depends On
+             * @description 前置依赖任务步骤标识列表
+             * @example [
+             *       "1"
+             *     ]
+             * @example []
+             */
+            depends_on?: string[];
+            /**
+             * Assigned Run Ids
+             * @description 关联执行该任务项的子运行 ID 列表
+             * @example [
+             *       "550e8400-e29b-41d4-a716-446655440001"
+             *     ]
+             * @example []
+             */
+            assigned_run_ids?: string[];
+            /**
+             * Deliverable Artifact Ids
+             * @description 该任务项关联产出的正式交付物 ID 列表
+             * @example [
+             *       "550e8400-e29b-41d4-a716-446655440010"
+             *     ]
+             * @example []
+             */
+            deliverable_artifact_ids?: string[];
         };
         /** TaskListSnapshotOut */
         TaskListSnapshotOut: {
@@ -18817,6 +20450,44 @@ export interface operations {
             };
         };
     };
+    get_session_blackboard_route_api_v2_sessions__session_id__blackboard_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BlackboardSnapshotOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_session_subagents_route_api_v2_sessions__session_id__subagents_get: {
         parameters: {
             query?: never;
@@ -19573,6 +21244,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SpaceOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_space_blackboard_route_api_v2_spaces__space_id__blackboard_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BlackboardSnapshotOut"];
                 };
             };
             /** @description Not found */
@@ -21138,6 +22847,50 @@ export interface operations {
             };
         };
     };
+    trigger_external_event_route_api_v2_runs_events__correlation_key__post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path: {
+                correlation_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunExternalEventIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunExternalEventOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_run_route_api_v2_runs__run_id__get: {
         parameters: {
             query?: never;
@@ -21631,7 +23384,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["ToolApprovalResolveIn"] | components["schemas"]["UserQuestionResolveIn"];
+                "application/json": components["schemas"]["ToolApprovalResolveIn"] | components["schemas"]["UserQuestionResolveIn"] | components["schemas"]["StagnationAlertResolveIn"];
             };
         };
         responses: {
@@ -22878,6 +24631,428 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["McpUserBindingUnbindOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_memories_route_api_v2_memories_get: {
+        parameters: {
+            query: {
+                /** @description 按状态筛选；留空返回生效与待确认 */
+                state?: components["schemas"]["MemoryItemState"] | null;
+                /** @description 页码 */
+                page?: number;
+                /** @description 每页数量 */
+                page_size?: number;
+                /** @description 范围维度：personal / agent / project / project_agent / space */
+                scope_kind: components["schemas"]["MemoryScopeKind"];
+                /** @description Agent 专属范围的 Agent ID */
+                agent_id?: number | null;
+                /** @description 项目工作区 ID */
+                project_id?: string | null;
+                /** @description 协作空间 ID */
+                space_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryItemPageOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_memory_route_api_v2_memories_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoryCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryItemOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_memory_overview_route_api_v2_memories_overview_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryOverviewOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    search_memories_route_api_v2_memories_search_get: {
+        parameters: {
+            query: {
+                /** @description 检索问题 */
+                q: string;
+                /** @description 按模型上下文窗口计算动态召回预算；留空使用保守默认窗口 */
+                context_window?: number | null;
+                /** @description 范围维度：personal / agent / project / project_agent / space */
+                scope_kind: components["schemas"]["MemoryScopeKind"];
+                /** @description Agent 专属范围的 Agent ID */
+                agent_id?: number | null;
+                /** @description 项目工作区 ID */
+                project_id?: string | null;
+                /** @description 协作空间 ID */
+                space_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemorySearchOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_memory_settings_route_api_v2_memories_settings_get: {
+        parameters: {
+            query: {
+                /** @description 范围维度：personal / agent / project / project_agent / space */
+                scope_kind: components["schemas"]["MemoryScopeKind"];
+                /** @description Agent 专属范围的 Agent ID */
+                agent_id?: number | null;
+                /** @description 项目工作区 ID */
+                project_id?: string | null;
+                /** @description 协作空间 ID */
+                space_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemorySettingsOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_memory_settings_route_api_v2_memories_settings_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemorySettingsUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemorySettingsOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_memory_route_api_v2_memories__item_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryItemOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revise_memory_route_api_v2_memories__item_id__revise_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                item_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoryReviseIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryItemOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    forget_memory_route_api_v2_memories__item_id__forget_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                item_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoryForgetIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryItemOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    review_memory_route_api_v2_memories__item_id__review_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                item_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoryReviewIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryItemOut"];
                 };
             };
             /** @description Not found */

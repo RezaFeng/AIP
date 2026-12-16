@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef } from 'react';
 import { runApi, terminalStates, type RunState, type SubagentThreadSummary } from '@/api/chat';
 import { ApiError } from '@/api/client';
 import { useChatCache } from './queries';
-import { isDelegationInterruptEvent, isTerminalFrame } from './reply';
+import { isSystemWaitInterruptEvent, isTerminalFrame } from './reply';
 
 const DENIED_STATUSES = new Set([401, 403, 404]);
 const MAX_RECONNECT_ATTEMPTS = 6;
@@ -66,7 +66,7 @@ async function watchBackgroundRun(
           if (
             event.frame.event.type === EventType.RUN_FINISHED &&
             event.frame.event.outcome?.type === 'interrupt' &&
-            !isDelegationInterruptEvent(event.frame.event) &&
+            !isSystemWaitInterruptEvent(event.frame.event) &&
             lastState !== 'interrupted'
           ) {
             lastState = 'interrupted';
@@ -189,9 +189,11 @@ export function useBackgroundSubagents(
           Promise.all([cache.refreshSession(sessionId), cache.refreshConversations()]),
         onStateChange: () => {
           void cache.refreshSubagents(sessionId);
+          void cache.refreshBlackboard(sessionId);
         },
         onResource: () => {
           void cache.refreshFiles(sessionId);
+          void cache.refreshBlackboard(sessionId);
           void cache.refreshSession(sessionId);
         },
       }).finally(() => {

@@ -50,7 +50,7 @@ export function submitMessageQueued(
   return sessionApi.enqueueRun(sessionId, buildRunPayload(input), options);
 }
 
-/** 中断处置决定：工具审批（含放行范围）或回答提问。 */
+/** 中断处置决定：工具审批（含放行范围）、回答提问或停滞告警确认。 */
 export type ApprovalDecision =
   | {
       kind?: 'tool_approval';
@@ -67,9 +67,14 @@ export type ApprovalDecision =
       kind: 'user_question';
       decision: 'answer' | 'stop' | 'reject';
       answer?: { selected: string[]; custom_text?: string | null };
+    }
+  | {
+      kind: 'stagnation_alert';
+      decision: 'approve' | 'stop';
+      answer?: { guidance?: string };
     };
 
-/** V2 原生接口处置人工中断（工具审批或提问），完成后由前端续跟事件流。 */
+/** V2 原生接口处置人工中断（工具审批、提问或停滞告警），完成后由前端续跟事件流。 */
 export function resolveInterrupt(runId: string, interruptId: string, decision: ApprovalDecision) {
   const payload: InterruptResolveInput =
     decision.kind === 'user_question'
@@ -78,11 +83,17 @@ export function resolveInterrupt(runId: string, interruptId: string, decision: A
           decision: decision.decision,
           answer: decision.answer ?? null,
         }
-      : {
-          kind: 'tool_approval',
-          decision: decision.decision,
-          decisions: 'decisions' in decision ? decision.decisions : null,
-          scope: decision.scope ?? 'once',
-        };
+      : decision.kind === 'stagnation_alert'
+        ? {
+            kind: 'stagnation_alert',
+            decision: decision.decision,
+            answer: decision.answer ?? null,
+          }
+        : {
+            kind: 'tool_approval',
+            decision: decision.decision,
+            decisions: 'decisions' in decision ? decision.decisions : null,
+            scope: decision.scope ?? 'once',
+          };
   return runApi.resolveInterrupt(runId, interruptId, payload);
 }

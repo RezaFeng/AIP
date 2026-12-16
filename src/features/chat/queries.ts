@@ -1,7 +1,12 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import { agentApi } from '@/api/agents';
-import { sessionApi, type Session, type SessionMessagesPage } from '@/api/chat';
+import {
+  sessionApi,
+  type BlackboardSnapshot,
+  type Session,
+  type SessionMessagesPage,
+} from '@/api/chat';
 import { connectionApi, skillApi, type McpConnection } from '@/api/extensions';
 import { builtinCallLabel } from './labels';
 import { buildTurnsFromMessages } from './reply';
@@ -18,6 +23,7 @@ export const chatKeys = {
   ],
   session: (id: string) => ['session', id],
   messages: (id: string) => ['session-messages', id],
+  blackboard: (id: string) => ['session-blackboard', id],
   files: (id: string) => ['session-files', id],
   subagents: (id: string) => ['session-subagents', id],
   subagentDetail: (sessionId: string, threadId: string) => [
@@ -86,6 +92,29 @@ export const useTurns = (sessionId: string | undefined) =>
     select: (page) => buildTurnsFromMessages(page.items),
   });
 
+/** 当前对话的统一结构化协作黑板快照；存在跨话题在途任务或待消费信号时每 5 秒轻量刷新。 */
+export const useSessionBlackboard = (
+  sessionId: string | undefined,
+  hasExternalActiveWork = false,
+) =>
+  useQuery({
+    queryKey: chatKeys.blackboard(sessionId ?? ''),
+    enabled: Boolean(sessionId),
+    queryFn: ({ signal }) => sessionApi.blackboard(sessionId!, signal),
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      const shouldPoll =
+        hasExternalActiveWork ||
+        (data?.pending_inbox_count ?? 0) > 0 ||
+        Boolean(
+          data?.active_tasks?.some(
+            (task) => task.status_kind !== 'completed' && task.status_kind !== 'failed',
+          ),
+        );
+      return shouldPoll ? 5_000 : false;
+    },
+  });
+
 /** 当前对话的统一文件总览（含所有子智能体交付物最新版与用户上传附件）。 */
 export const useSessionFiles = (sessionId: string | undefined) =>
   useQuery({
@@ -136,9 +165,17 @@ export function useChatCache() {
         Promise.all([
           client.invalidateQueries({ queryKey: chatKeys.session(id) }),
           client.invalidateQueries({ queryKey: chatKeys.messages(id) }),
+          client.invalidateQueries({ queryKey: chatKeys.blackboard(id) }),
           client.invalidateQueries({ queryKey: chatKeys.files(id) }),
           client.invalidateQueries({ queryKey: chatKeys.subagents(id) }),
         ]),
+      refreshBlackboard: (id: string) =>
+        client.invalidateQueries({ queryKey: chatKeys.blackboard(id) }),
+      putBlackboard: (id: string, snapshot: BlackboardSnapshot) => {
+        client.setQueryData<BlackboardSnapshot>(chatKeys.blackboard(id), (prev) =>
+          prev && prev.fingerprint === snapshot.fingerprint ? prev : snapshot,
+        );
+      },
       refreshFiles: (id: string) => client.invalidateQueries({ queryKey: chatKeys.files(id) }),
       refreshSubagents: (id: string) =>
         client.invalidateQueries({ queryKey: chatKeys.subagents(id) }),

@@ -3,7 +3,7 @@ import { Sparkles } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { createContext, useContext } from 'react';
 import type { Agent, DefaultAgentSummary, ThinkingMode } from '@/api/agents';
-import type { TaskListSnapshot } from '@/api/chat';
+import type { BlackboardSnapshot, FileRef, TaskListSnapshot } from '@/api/chat';
 import type { SkillSummary } from '@/api/extensions';
 import type { Project } from '@/api/projects';
 import type { ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
@@ -12,6 +12,7 @@ import { ComposerStartControls } from './Composer';
 import { ComposerMentionInput } from './MentionInput';
 import { YPointAssistantMessage, YPointUserMessage } from './MessageList';
 import { ModelPicker, type ModelOption } from './ModelPicker';
+import { PinnedBlackboard } from './PinnedBlackboard';
 import { PinnedTaskList } from './PinnedTaskList';
 import type { ModelThinkingCapabilities } from './reasoning';
 import type { Approval } from './reply';
@@ -42,11 +43,14 @@ export interface ChatComposerState {
   onProjectChange?: (projectId: string | null) => void;
   onCreateProject?: () => void;
   pendingApproval?: Approval;
+  blackboard?: BlackboardSnapshot | null;
   activeTaskList?: TaskListSnapshot;
   subagents?: SubagentThreadView[];
   activeSubagentThreadId?: string;
   onOpenSubagent?: (target: SubagentTabTarget) => void;
   onOpenSubagentList?: () => void;
+  onOpenSession?: (sessionId: string) => void;
+  onOpenFile?: (file: FileRef) => void;
 }
 
 export const ChatComposerContext = createContext<ChatComposerState>({
@@ -92,11 +96,14 @@ function SessionScrollToBottom() {
 function SessionComposerTop() {
   const {
     pendingApproval,
+    blackboard,
     activeTaskList,
     subagents,
     activeSubagentThreadId,
     onOpenSubagent,
     onOpenSubagentList,
+    onOpenSession,
+    onOpenFile,
   } = useContext(ChatComposerContext);
   const reduce = useShouldReduceMotion();
   const popTransition = useTempoTransition(spring.pop);
@@ -117,6 +124,15 @@ function SessionComposerTop() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      {blackboard && (
+        <PinnedBlackboard
+          blackboard={blackboard}
+          onOpenSubagent={onOpenSubagent}
+          onOpenSession={onOpenSession}
+          onOpenFile={onOpenFile}
+        />
+      )}
 
       {activeTaskList && (
         <PinnedTaskList

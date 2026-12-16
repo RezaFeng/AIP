@@ -11,6 +11,7 @@ import type {
   AutomationUpdateInput,
   WebhookSecretRotateResult,
 } from './automations';
+import type { BlackboardSnapshot } from './chat';
 import { ApiError, authorizedFetch, idempotencyKey, ifMatch, request, type Page } from './client';
 import type { components } from './schema.generated';
 import { parseSseStream } from './sse';
@@ -69,6 +70,7 @@ export type SpaceStreamEventType =
   | 'automation.dispatch'
   | 'member.updated'
   | 'session.updated'
+  | 'blackboard.updated'
   | 'space.deleted';
 
 export interface SpaceRunsParams {
@@ -103,6 +105,7 @@ const KNOWN_STREAM_EVENTS = new Set<string>([
   'automation.dispatch',
   'member.updated',
   'session.updated',
+  'blackboard.updated',
   'space.deleted',
 ]);
 
@@ -152,6 +155,12 @@ export const spaceApi = {
     ),
 
   get: (spaceId: string, signal?: AbortSignal) => request<Space>(spacePath(spaceId), { signal }),
+
+  blackboard: (spaceId: string, signal?: AbortSignal) =>
+    readOrEmpty(
+      () => request<BlackboardSnapshot>(`${spacePath(spaceId)}/blackboard`, { signal }),
+      null,
+    ),
 
   create: (body: SpaceCreateInput) =>
     writeOrNotify(() =>

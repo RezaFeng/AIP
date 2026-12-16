@@ -1,4 +1,4 @@
-import { HelpCircle, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, HelpCircle, ShieldAlert } from 'lucide-react';
 import { useId, useState, type ReactNode } from 'react';
 import { toast } from 'sonner';
 import type { ApprovalScope } from '@/api/chat';
@@ -66,7 +66,7 @@ function confirmLabel(allowed: number, total: number) {
 }
 
 /**
- * 人工中断处置卡片：支持工具调用审批（含逐项勾选与会话放行范围）及用户提问作答。
+ * 人工中断处置卡片：支持工具调用审批（含逐项勾选与对话放行范围）、用户提问作答及停滞告警确认。
  */
 export function ApprovalCard({
   approval,
@@ -81,6 +81,16 @@ export function ApprovalCard({
   identityNote?: string;
   readOnlyMessage?: string;
 }) {
+  if (approval.kind === 'stagnation_alert') {
+    return (
+      <StagnationAlertCard
+        approval={approval}
+        onDecide={onDecide}
+        headerBadge={headerBadge}
+        readOnlyMessage={readOnlyMessage}
+      />
+    );
+  }
   if (approval.kind === 'user_question' && approval.question) {
     return (
       <QuestionCard
@@ -484,6 +494,144 @@ function QuestionCard({
             }
           >
             提交回答
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StagnationAlertCard({
+  approval,
+  onDecide,
+  headerBadge,
+  readOnlyMessage,
+}: {
+  approval: Approval;
+  onDecide?: (decision: ApprovalDecision) => Promise<void>;
+  headerBadge?: ReactNode;
+  readOnlyMessage?: string;
+}) {
+  const titleId = useId();
+  const { decide: contextDecide } = useChatActions();
+  const decide = onDecide ?? contextDecide;
+  const [pending, setPending] = useState<Pending>();
+  const [guidance, setGuidance] = useState('');
+
+  const stagnation = approval.stagnation;
+  const reason = stagnation?.reason || '检测到连续多步未产生有效进展，已暂停等待你的确认';
+  const diagnosticEntries = Object.entries(stagnation?.diagnostics ?? {}).filter(
+    ([, value]) => value !== null && value !== undefined && value !== '',
+  );
+  const suggestedActions = stagnation?.suggestedActions ?? [];
+
+  const submit = async (kind: Pending, decision: ApprovalDecision) => {
+    setPending(kind);
+    try {
+      await decide(decision);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '操作失败，请重试');
+    } finally {
+      setPending(undefined);
+    }
+  };
+
+  return (
+    <div
+      role="group"
+      data-slot="approval-card"
+      aria-labelledby={titleId}
+      className="flex w-full flex-col gap-3 rounded-2xl border border-[var(--nw-warning-border)] bg-card p-4 shadow-[var(--nw-composer-shadow)]"
+    >
+      <div className="flex items-center gap-3">
+        <span
+          aria-hidden
+          className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]"
+        >
+          <AlertTriangle className="size-4" />
+        </span>
+        <div className="flex min-w-0 flex-1 flex-col">
+          <p id={titleId} className="truncate text-sm font-medium text-foreground">
+            执行停滞，等待你的确认
+          </p>
+          <p className="text-xs text-muted-foreground">可补充纠偏指导后继续执行，或停止当前轮次</p>
+        </div>
+        {headerBadge && <div className="shrink-0">{headerBadge}</div>}
+      </div>
+
+      <div className="flex flex-col gap-2 rounded-xl bg-muted/60 px-3.5 py-2.5 text-xs">
+        <p className="leading-relaxed break-words text-foreground">{reason}</p>
+        {diagnosticEntries.length > 0 && (
+          <dl className="flex flex-col gap-1 border-t border-border/60 pt-2">
+            {diagnosticEntries.slice(0, 4).map(([key, value]) => (
+              <div key={key} className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-3 text-xs">
+                <dt className="truncate font-mono text-muted-foreground">{key}</dt>
+                <dd className="break-words text-foreground">{previewValue(value)}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+      </div>
+
+      {!readOnlyMessage && suggestedActions.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {suggestedActions.slice(0, 3).map((item) => (
+            <button
+              key={item}
+              type="button"
+              disabled={Boolean(pending)}
+              onClick={() => setGuidance(item)}
+              className="max-w-full cursor-pointer truncate rounded-full border border-border bg-background px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:border-[var(--nw-primary-border)] hover:text-foreground"
+            >
+              {item}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {!readOnlyMessage && (
+        <Input
+          value={guidance}
+          disabled={Boolean(pending)}
+          placeholder="输入纠偏指导或新的排查方向（可选）"
+          onChange={(e) => setGuidance(e.target.value)}
+        />
+      )}
+
+      {readOnlyMessage ? (
+        <div className="flex items-center justify-end text-xs font-medium text-[var(--nw-warning-strong)]">
+          {readOnlyMessage}
+        </div>
+      ) : (
+        <div className="flex min-h-8 flex-wrap items-center justify-end gap-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="rounded-full text-muted-foreground hover:text-foreground"
+            disabled={Boolean(pending)}
+            loading={pending === 'stop'}
+            onClick={() => void submit('stop', { kind: 'stagnation_alert', decision: 'stop' })}
+          >
+            停止
+          </Button>
+          <Button
+            type="button"
+            variant="default"
+            size="sm"
+            className="rounded-full px-4"
+            disabled={Boolean(pending)}
+            loading={pending === 'confirm'}
+            onClick={() => {
+              const trimmed = guidance.trim();
+              void submit('confirm', {
+                kind: 'stagnation_alert',
+                decision: 'approve',
+                answer: trimmed ? { guidance: trimmed } : undefined,
+              });
+            }}
+          >
+            继续执行
           </Button>
         </div>
       )}

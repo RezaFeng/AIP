@@ -25,14 +25,20 @@ type LinkedTaskItem = NonNullable<TaskListSnapshot['items']>[number] & {
   subagent_name?: string | null;
 };
 
-/** 优先按后端显式 subagent_thread_id 匹配；缺省时仅在任务标题显式包含成员名称时关联。 */
+/** 优先按后端 assigned_run_ids 匹配，再回退 subagent_thread_id 与名称匹配。 */
 function matchTaskSubagent(
   item: LinkedTaskItem,
   subagents: SubagentThreadView[],
 ): SubagentThreadView | undefined {
   if (subagents.length === 0) return undefined;
+  if (item.assigned_run_ids?.length) {
+    const runIds = new Set(item.assigned_run_ids);
+    const byRun = subagents.find((s) => runIds.has(s.latest_run_id));
+    if (byRun) return byRun;
+  }
   if (item.subagent_thread_id) {
-    return subagents.find((s) => s.thread_id === item.subagent_thread_id);
+    const byThread = subagents.find((s) => s.thread_id === item.subagent_thread_id);
+    if (byThread) return byThread;
   }
   const title = item.title.toLowerCase();
   return subagents.find((s) => {
@@ -66,6 +72,8 @@ export function PinnedTaskList({
   const [open, setOpen] = useState(defaultOpen);
   const items = (taskList.items ?? []) as LinkedTaskItem[];
   if (items.length === 0) return null;
+
+  const itemById = new Map(items.map((item) => [item.id, item]));
 
   let completed = 0;
   let inProgress = 0;
@@ -151,12 +159,18 @@ export function PinnedTaskList({
             const linkedTitle = linked
               ? linked.display_name || linked.agent_name || 'AI员工'
               : undefined;
+            const isChild = Boolean(item.parent_id);
+            const unresolvedDeps = (item.depends_on ?? []).filter((depId) => {
+              const dep = itemById.get(depId);
+              return !dep || (dep.status !== 'completed' && dep.status !== 'skipped');
+            });
 
             return (
               <li
                 key={item.id}
                 className={cn(
                   'flex items-center gap-2 rounded-md px-2 py-1.5 text-sm leading-5 transition-colors',
+                  isChild && 'ml-5 border-l border-border/70 pl-2.5',
                   isSelected
                     ? 'border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]'
                     : item.status === 'in_progress'
@@ -192,6 +206,15 @@ export function PinnedTaskList({
                 >
                   {item.title}
                 </span>
+
+                {unresolvedDeps.length > 0 && (
+                  <span
+                    title={`等待前置步骤：${unresolvedDeps.map((depId) => `#${depId}`).join('、')}`}
+                    className="shrink-0 rounded-full border border-border bg-muted px-1.5 py-0.5 text-xs text-muted-foreground tabular-nums"
+                  >
+                    依赖 {unresolvedDeps.map((depId) => `#${depId}`).join(' ')}
+                  </span>
+                )}
 
                 {linked && linkedTone && linkedLabel && linkedTitle && onOpenSubagent && (
                   <button

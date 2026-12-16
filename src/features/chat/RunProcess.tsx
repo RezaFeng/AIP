@@ -27,6 +27,8 @@ import { callKindLabels, runStateLabels } from './labels';
 import { useCallLabel } from './queries';
 import { answerOf, processSteps, type Reply, type Step, type SubagentReply } from './reply';
 import {
+  isHumanInterrupt,
+  isSystemWaitInterrupt,
   subagentStateLabel,
   subagentStateTone,
   TONE_BADGE_CLASS,
@@ -70,18 +72,28 @@ function phaseInfo(
   callLabel: (name: string) => string,
   thinking: boolean,
 ): PhaseInfo {
-  const isDelegationWait =
-    reply.interruptKind === 'delegation' &&
-    (reply.state === 'running' || reply.state === 'interrupted');
-  if (reply.state !== 'running' && !isDelegationWait) {
+  const isSystemWait = isSystemWaitInterrupt(reply.state, reply.interruptKind);
+  if (reply.state !== 'running' && !isSystemWait) {
     if (reply.state === 'interrupted' && reply.interruptKind === 'user_question') {
       return { status: '等待你的回复', full: '等待你的回复' };
+    }
+    if (reply.state === 'interrupted' && reply.interruptKind === 'stagnation_alert') {
+      return { status: '执行停滞，等待确认', full: '执行停滞，等待确认' };
     }
     if (reply.state === 'interrupted') {
       return { status: '等待审批确认', full: '等待审批确认' };
     }
     const label = runStateLabels[reply.state];
     return { status: label, full: label };
+  }
+  if (reply.interruptKind === 'external_event') {
+    return { status: '等待外部事件', full: '等待外部事件' };
+  }
+  if (reply.executionPhase === 'sleeping' || reply.interruptKind === 'timer') {
+    return { status: '定时等待唤醒', full: '定时等待唤醒' };
+  }
+  if (reply.executionPhase === 'compacting') {
+    return { status: '整理上下文中', full: '整理上下文中' };
   }
   const activeSubagent = reply.subagents.find((s) => !terminalStates.has(s.state));
   if (activeSubagent) {
@@ -92,8 +104,8 @@ function phaseInfo(
       full: `正在协作：${activeSubagent.name}`,
     };
   }
-  if (isDelegationWait) {
-    return { status: '等待协作成员执行', full: '等待协作成员执行' };
+  if (reply.executionPhase === 'waiting_subagents' || reply.interruptKind === 'delegation') {
+    return { status: '等待协作成员', full: '等待协作成员' };
   }
   const call = steps.findLast((s) => s.kind === 'call' && s.call.status === 'running');
   if (call?.kind === 'call') {
@@ -128,8 +140,20 @@ function liveStatusLine(
   if (reply.state === 'interrupted' && reply.interruptKind === 'user_question') {
     return '等待你补充信息后继续执行';
   }
-  if (reply.state === 'interrupted' && reply.interruptKind !== 'delegation') {
+  if (reply.state === 'interrupted' && reply.interruptKind === 'stagnation_alert') {
+    return '执行出现停滞，等待确认是否继续或补充指导';
+  }
+  if (isHumanInterrupt(reply.state, reply.interruptKind)) {
     return '等待人工审批确认后继续执行';
+  }
+  if (reply.interruptKind === 'external_event') {
+    return '等待外部事件回调后自动继续执行';
+  }
+  if (reply.executionPhase === 'sleeping' || reply.interruptKind === 'timer') {
+    return '已进入定时休眠，到点将自动唤醒继续执行';
+  }
+  if (reply.executionPhase === 'compacting') {
+    return '正在压缩整理上下文记忆…';
   }
 
   const activeSubagent = reply.subagents.find((s) => !terminalStates.has(s.state));
@@ -143,6 +167,10 @@ function liveStatusLine(
       return `协作成员「${activeSubagent.name}」：${subSnippet}`;
     }
     return `协作成员「${activeSubagent.name}」正在执行中…`;
+  }
+
+  if (reply.executionPhase === 'waiting_subagents' || reply.interruptKind === 'delegation') {
+    return '等待协作成员返回执行结果…';
   }
 
   const runningCall = steps.findLast((s) => s.kind === 'call' && s.call.status === 'running');
@@ -210,7 +238,7 @@ export function RunProcess({
 
   const phase = phaseInfo(reply, steps, callLabel, thinking);
   const liveHint = !open ? liveStatusLine(reply, steps, callLabel, thinking) : null;
-  const isWaitingInterrupt = reply.state === 'interrupted' && reply.interruptKind !== 'delegation';
+  const isWaitingInterrupt = isHumanInterrupt(reply.state, reply.interruptKind);
   const metaItems: Array<{ key: string; node: ReactNode }> = [];
   if (calls.length > 0) {
     metaItems.push({

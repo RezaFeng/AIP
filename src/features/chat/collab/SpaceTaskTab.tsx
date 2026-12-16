@@ -55,6 +55,7 @@ import { ACCEPT } from '../Composer';
 import { FileChips } from '../FileChip';
 import { failureDisplay } from '../labels';
 import { Markdown } from '../Markdown';
+import { PinnedBlackboard } from '../PinnedBlackboard';
 import { PinnedTaskList } from '../PinnedTaskList';
 import {
   answerOf,
@@ -71,10 +72,11 @@ import {
   subagentStateTone,
   TONE_BADGE_CLASS,
   TONE_DOT_CLASS,
+  type SubagentTone,
 } from '../subagentStatus';
 import { resolveInterrupt, type ApprovalDecision } from '../submit';
 import { ThinkingIndicator } from '../ThinkingIndicator';
-import { useSpaceCache } from './queries';
+import { useSpaceBlackboard, useSpaceCache } from './queries';
 import {
   ensureSpaceRunObserved,
   subscribeSpaceRunCallbacks,
@@ -93,6 +95,8 @@ interface Props {
   replyMessage?: SpaceMessage;
   onBack: () => void;
   onOpenFiles?: () => void;
+  onOpenFile?: (file: FileRef) => void;
+  onOpenTask?: (runId: string, title: string, tone: SubagentTone) => void;
   onLocateMessage?: (seq: number) => void;
 }
 
@@ -118,10 +122,13 @@ export function SpaceTaskTab({
   replyMessage,
   onBack,
   onOpenFiles,
+  onOpenFile,
+  onOpenTask,
   onLocateMessage,
 }: Props) {
   const queryClient = useQueryClient();
   const cache = useSpaceCache();
+  const blackboardQuery = useSpaceBlackboard(spaceId);
   const reduce = useShouldReduceMotion();
   const popTransition = useTempoTransition(spring.pop);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -168,16 +175,19 @@ export function SpaceTaskTab({
           cache.refreshRuns(spaceId),
           cache.refreshMessages(spaceId),
           cache.refreshFiles(spaceId),
+          cache.refreshBlackboard(spaceId),
           cache.refreshList(),
         ]),
       onStateChange: () => {
         void queryClient.invalidateQueries({ queryKey: ['space-run-v2', runId] });
         void queryClient.invalidateQueries({ queryKey: ['space-run-interrupts', runId] });
         void cache.refreshRuns(spaceId);
+        void cache.refreshBlackboard(spaceId);
       },
       onResource: () => {
         void queryClient.invalidateQueries({ queryKey: ['space-run-artifacts', runId] });
         void cache.refreshFiles(spaceId);
+        void cache.refreshBlackboard(spaceId);
       },
     });
     ensureSpaceRunObserved(spaceId, runId, {
@@ -230,7 +240,9 @@ export function SpaceTaskTab({
 
   const pendingInterrupt = useMemo(
     () =>
-      (interruptsQuery.data ?? []).find((i) => i.state === 'pending' && i.kind !== 'delegation'),
+      (interruptsQuery.data ?? []).find(
+        (i) => i.state === 'pending' && isHumanInterrupt('interrupted', i.kind),
+      ),
     [interruptsQuery.data],
   );
 
@@ -546,6 +558,15 @@ export function SpaceTaskTab({
                 </span>
               )}
             </div>
+
+            {blackboardQuery.data && (
+              <PinnedBlackboard
+                blackboard={blackboardQuery.data}
+                onOpenTask={onOpenTask}
+                onOpenFile={onOpenFile}
+                className="mx-0 mb-0"
+              />
+            )}
 
             {hasTaskList && effectiveReply.taskList && (
               <PinnedTaskList

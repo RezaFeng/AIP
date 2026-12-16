@@ -35,7 +35,21 @@ export function isHumanInterrupt(
 ): boolean {
   return (
     state === 'interrupted' &&
-    (interruptKind === 'tool_approval' || interruptKind === 'user_question')
+    (interruptKind === 'tool_approval' ||
+      interruptKind === 'user_question' ||
+      interruptKind === 'stagnation_alert')
+  );
+}
+
+export function isSystemWaitInterrupt(
+  state?: RunState | null,
+  interruptKind?: InterruptKind | null,
+): boolean {
+  return (
+    state === 'interrupted' &&
+    (interruptKind === 'delegation' ||
+      interruptKind === 'timer' ||
+      interruptKind === 'external_event')
   );
 }
 
@@ -44,7 +58,12 @@ export function subagentStateLabel(
   interruptKind?: InterruptKind | null,
 ): string {
   if (!state) return '未知';
-  if (state === 'interrupted' && interruptKind === 'delegation') return '运行中';
+  if (state === 'interrupted') {
+    if (interruptKind === 'delegation') return '运行中';
+    if (interruptKind === 'timer') return '定时休眠中';
+    if (interruptKind === 'external_event') return '等待外部事件';
+    if (interruptKind === 'stagnation_alert') return '执行停滞待确认';
+  }
   return STATE_LABELS[state] ?? state;
 }
 
@@ -58,7 +77,7 @@ export function subagentStateTone(
     state === 'running' ||
     state === 'queued' ||
     state === 'cancel_requested' ||
-    (state === 'interrupted' && interruptKind === 'delegation')
+    isSystemWaitInterrupt(state, interruptKind)
   ) {
     return 'running';
   }
@@ -76,6 +95,9 @@ export function workspaceModeLabel(mode?: WorkspaceMode | null): string {
 export function triggerSourceLabel(source?: TriggerSource | null): string {
   if (source === 'delegation') return '主控委派';
   if (source === 'user_direct') return '我 · 补充上下文';
+  if (source === 'reactive_wakeup') return '进展自动唤醒';
+  if (source === 'handoff') return 'AI员工转交';
+  if (source === 'ambient') return '群聊自动响应';
   return '我';
 }
 

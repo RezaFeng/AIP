@@ -76,7 +76,9 @@ export function SpacePendingApprovalDock({ spaceId, runs, onOpenTask }: Props) {
 
   const pendingInterrupt = useMemo(
     () =>
-      (interruptsQuery.data ?? []).find((i) => i.state === 'pending' && i.kind !== 'delegation'),
+      (interruptsQuery.data ?? []).find(
+        (i) => i.state === 'pending' && isHumanInterrupt('interrupted', i.kind),
+      ),
     [interruptsQuery.data],
   );
 

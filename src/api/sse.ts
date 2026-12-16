@@ -1,5 +1,5 @@
 import type { AGUIEvent } from '@ag-ui/core';
-import type { RunStreamEvent, RunSummary } from './chat';
+import type { BlackboardSnapshot, RunStreamEvent, RunSummary } from './chat';
 
 export interface SseMessage {
   id?: string;
@@ -108,6 +108,10 @@ export async function* readRunStream(
     if (msg.event === 'y-point.resource') {
       const payload = JSON.parse(msg.data) as { artifactId?: string };
       yield { kind: 'resource', artifactId: payload.artifactId };
+      continue;
+    }
+    if (msg.event === 'y-point.blackboard') {
+      yield { kind: 'blackboard', blackboard: JSON.parse(msg.data) as BlackboardSnapshot };
       continue;
     }
     if (msg.event === 'y-point.subagent-state') {

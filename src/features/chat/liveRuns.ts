@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import {
   runApi,
   terminalStates,
+  type BlackboardSnapshot,
+  type InterruptKind,
   type RunStream,
   type RunStreamEvent,
   type RunSummary,
@@ -18,6 +20,7 @@ import {
   isTerminalFrame,
   type Reply,
 } from './reply';
+import { isHumanInterrupt } from './subagentStatus';
 
 const RECONNECT_DELAY = 1500;
 const DENIED_STATUSES = new Set([401, 403, 404]);
@@ -45,9 +48,21 @@ const sleep = (ms: number, signal: AbortSignal) =>
  */
 export const useLiveRuns = create<{
   runs: Record<string, Reply>;
+  blackboards: Record<string, BlackboardSnapshot>;
   submitting: Record<string, true>;
   hydrating: Record<string, true>;
-}>(() => ({ runs: {}, submitting: {}, hydrating: {} }));
+}>(() => ({ runs: {}, blackboards: {}, submitting: {}, hydrating: {} }));
+
+export const useLiveBlackboard = (sessionId?: string) =>
+  useLiveRuns((s) => (sessionId ? s.blackboards[sessionId] : undefined));
+
+export function putLiveBlackboard(sessionId: string, blackboard: BlackboardSnapshot) {
+  useLiveRuns.setState(({ blackboards }) => {
+    const prev = blackboards[sessionId];
+    if (prev && prev.fingerprint === blackboard.fingerprint) return {};
+    return { blackboards: { ...blackboards, [sessionId]: blackboard } };
+  });
+}
 
 const controllers = new Map<string, AbortController>();
 const activeRunIds = new Map<string, string>();
@@ -142,8 +157,10 @@ async function hydrateRun(
   if (signal.aborted) return { reply, run };
 
   reply = applyRunState(reply, run);
-  // 挂起于人工中断且尚未加载审批/提问详情时，主动拉取 pending interrupt 补齐
-  if (run.state === 'interrupted' && run.interrupt_kind !== 'delegation' && !reply.approval) {
+  // 挂起于人工中断（审批/提问/停滞告警）且尚未加载详情时，主动拉取 pending interrupt 补齐
+  const effectiveInterruptKind =
+    run.interrupt_kind ?? (run.active_interrupt_kind as InterruptKind | null) ?? null;
+  if (isHumanInterrupt(run.state, effectiveInterruptKind) && !reply.approval) {
     const interrupts = await runApi.interrupts(runId, 'pending', signal).catch(() => []);
     if (!signal.aborted && interrupts[0]) {
       const approval = approvalFromInterrupt(interrupts[0]);
@@ -168,6 +185,7 @@ function handleStreamEvent(
   event: RunStreamEvent,
   onResource: () => void,
   onSubagentChange?: () => void,
+  onBlackboard?: (blackboard: BlackboardSnapshot) => void,
 ): { reply: Reply; action: StreamAction } {
   if (event.kind === 'frame') {
     if (event.frame.sequence <= reply.cursor) return { reply, action: 'continue' };
@@ -180,6 +198,13 @@ function handleStreamEvent(
     const next = applyRunState(reply, event.run);
     put(sessionId, next);
     return { reply: next, action: terminalStates.has(event.run.state) ? 'terminal' : 'continue' };
+  }
+  if (event.kind === 'blackboard') {
+    putLiveBlackboard(sessionId, event.blackboard);
+    onBlackboard?.(event.blackboard);
+    const next = { ...reply, blackboard: event.blackboard };
+    put(sessionId, next);
+    return { reply: next, action: 'continue' };
   }
   if (event.kind === 'subagent-state') {
     const next = applySubagentState(reply, event.run);
@@ -211,6 +236,7 @@ async function followLive(
   onFinish: () => Promise<unknown>,
   needsInitialHydrate: boolean,
   onSubagentChange?: () => void,
+  onBlackboard?: (blackboard: BlackboardSnapshot) => void,
 ) {
   let reply = initialReply;
   let shouldHydrate = needsInitialHydrate;
@@ -241,6 +267,7 @@ async function followLive(
           event,
           () => void onFinish(),
           onSubagentChange,
+          onBlackboard,
         );
         reply = result.reply;
         if (result.action === 'terminal') {
@@ -279,10 +306,19 @@ export async function observeRun(
   runId: string,
   onFinish: () => Promise<unknown>,
   onSubagentChange?: () => void,
+  onBlackboard?: (blackboard: BlackboardSnapshot) => void,
 ) {
   const abort = beginTracking(sessionId, runId);
   setFlag('hydrating', sessionId, true);
-  await followLive(sessionId, abort, emptyReply(runId), onFinish, true, onSubagentChange);
+  await followLive(
+    sessionId,
+    abort,
+    emptyReply(runId),
+    onFinish,
+    true,
+    onSubagentChange,
+    onBlackboard,
+  );
 }
 
 export async function trackRun(
@@ -291,6 +327,7 @@ export async function trackRun(
   stream: RunStream,
   onFinish: () => Promise<unknown>,
   onSubagentChange?: () => void,
+  onBlackboard?: (blackboard: BlackboardSnapshot) => void,
 ) {
   const abort = beginTracking(sessionId, stream.runId);
   setFlag('hydrating', sessionId, false);
@@ -300,7 +337,15 @@ export async function trackRun(
   let streamError = false;
   if (stream.after > reply.cursor) {
     // 幂等重放已有游标时直接从 after=0 完整观察，避免丢失前置事件
-    await followLive(sessionId, abort, emptyReply(stream.runId), onFinish, true, onSubagentChange);
+    await followLive(
+      sessionId,
+      abort,
+      emptyReply(stream.runId),
+      onFinish,
+      true,
+      onSubagentChange,
+      onBlackboard,
+    );
     return;
   }
 
@@ -313,6 +358,7 @@ export async function trackRun(
         event,
         () => void onFinish(),
         onSubagentChange,
+        onBlackboard,
       );
       reply = result.reply;
       if (result.action === 'terminal') {
@@ -337,7 +383,7 @@ export async function trackRun(
     await sleep(RECONNECT_DELAY, abort.signal);
     if (abort.signal.aborted || controllers.get(sessionId) !== abort) return;
   }
-  await followLive(sessionId, abort, reply, onFinish, streamError, onSubagentChange);
+  await followLive(sessionId, abort, reply, onFinish, streamError, onSubagentChange, onBlackboard);
 }
 
 export function dropRun(sessionId: string) {

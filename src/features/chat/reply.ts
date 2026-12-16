@@ -2,6 +2,7 @@ import { EventType, type AGUIEvent } from '@ag-ui/core';
 import type {
   ApprovalScope,
   ArtifactVisibility,
+  BlackboardSnapshot,
   CallKind,
   CallStatus,
   ExecutionMode,
@@ -63,13 +64,21 @@ export interface AskUserQuestion {
   custom_placeholder?: string | null;
 }
 
-/** 等待人工处置的中断（工具审批或用户提问）。 */
+export interface StagnationAlertInfo {
+  reason: string;
+  displaySummary?: string;
+  diagnostics?: Record<string, unknown>;
+  suggestedActions?: string[];
+}
+
+/** 等待人工处置的中断（工具审批、用户提问或停滞告警）。 */
 export interface Approval {
   id: string;
-  kind: 'tool_approval' | 'user_question';
+  kind: 'tool_approval' | 'user_question' | 'stagnation_alert';
   actions: ApprovalAction[];
   allowedScopes: ApprovalScope[];
   question?: AskUserQuestion;
+  stagnation?: StagnationAlertInfo;
 }
 
 /** 委派子代理执行摘要（来自历史消息或实时多路复用流）。 */
@@ -97,6 +106,7 @@ export interface SubagentReply {
 export interface Reply {
   runId: string;
   state: RunState;
+  executionPhase?: string | null;
   failureCode: string | null;
   failureMessage?: string | null;
   interruptKind?: InterruptKind | null;
@@ -107,6 +117,7 @@ export interface Reply {
   approval?: Approval;
   subagents: SubagentReply[];
   taskList?: TaskListSnapshot;
+  blackboard?: BlackboardSnapshot;
   /** 整轮耗时（毫秒），来自历史；运行中由界面从 startedAt 起计时。 */
   elapsedMs?: number;
   /** 运行开始时间（RUN_STARTED 的时间戳），审批恢复后保持不变。 */
@@ -308,6 +319,51 @@ export function buildTurnsFromMessages(items: SessionMessage[]): Turn[] {
   return turns;
 }
 
+const SYSTEM_WAIT_INTERRUPT_KINDS = new Set<string>(['delegation', 'timer', 'external_event']);
+const HUMAN_INTERRUPT_KINDS = new Set<string>([
+  'tool_approval',
+  'user_question',
+  'stagnation_alert',
+]);
+
+function normalizeInterruptKind(value?: string | null): InterruptKind | null {
+  if (!value) return null;
+  if (SYSTEM_WAIT_INTERRUPT_KINDS.has(value) || HUMAN_INTERRUPT_KINDS.has(value)) {
+    return value as InterruptKind;
+  }
+  return null;
+}
+
+function resolveRunInterruptKind(run: RunSummary): InterruptKind | null {
+  return run.interrupt_kind ?? normalizeInterruptKind(run.active_interrupt_kind);
+}
+
+function parseStagnationAlert(raw: Record<string, unknown>): StagnationAlertInfo {
+  const reason =
+    typeof raw.reason === 'string' && raw.reason.trim()
+      ? raw.reason.trim()
+      : '检测到连续多步未产生有效进展，已安全暂停等待人工确认';
+  const displaySummary =
+    typeof raw.display_summary === 'string' && raw.display_summary.trim()
+      ? raw.display_summary.trim()
+      : undefined;
+  const diagnostics =
+    raw.diagnostics && typeof raw.diagnostics === 'object' && !Array.isArray(raw.diagnostics)
+      ? (raw.diagnostics as Record<string, unknown>)
+      : undefined;
+  const suggestedActions = Array.isArray(raw.suggested_actions)
+    ? raw.suggested_actions
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim())
+    : undefined;
+  return {
+    reason,
+    displaySummary,
+    diagnostics,
+    suggestedActions: suggestedActions?.length ? suggestedActions : undefined,
+  };
+}
+
 /** 判断 RUN_FINISHED 中断是否为子代理委派中断（后端自动唤醒，不向用户弹审批卡片）。 */
 export function isDelegationInterruptEvent(event: AGUIEvent): boolean {
   if (event.type !== EventType.RUN_FINISHED) return false;
@@ -324,13 +380,40 @@ export function isDelegationInterruptEvent(event: AGUIEvent): boolean {
   return outcome.interrupts.every((item) => item?.reason === 'delegation');
 }
 
+/** 判断 RUN_FINISHED 中断是否为系统自动等待中断（delegation / timer / external_event）。 */
+export function isSystemWaitInterruptEvent(event: AGUIEvent): boolean {
+  if (event.type !== EventType.RUN_FINISHED) return false;
+  const outcome = event.outcome as
+    { type?: string; interrupts?: Array<{ reason?: string }> } | undefined;
+  if (
+    !outcome ||
+    outcome.type !== 'interrupt' ||
+    !Array.isArray(outcome.interrupts) ||
+    !outcome.interrupts.length
+  ) {
+    return false;
+  }
+  return outcome.interrupts.every(
+    (item) => typeof item?.reason === 'string' && SYSTEM_WAIT_INTERRUPT_KINDS.has(item.reason),
+  );
+}
+
 /** 将后端 GET /runs/{id}/interrupts 的待处理中断转换为前端 Approval 结构。 */
 export function approvalFromInterrupt(interrupt: RunInterrupt): Approval | undefined {
-  if (interrupt.kind === 'delegation') return undefined;
-  const payload = interrupt.payload as {
+  if (SYSTEM_WAIT_INTERRUPT_KINDS.has(interrupt.kind)) return undefined;
+  const payload = (interrupt.payload ?? {}) as Record<string, unknown> & {
     actions?: ApprovalAction[];
     question?: AskUserQuestion;
   };
+  if (interrupt.kind === 'stagnation_alert') {
+    return {
+      id: interrupt.id,
+      kind: 'stagnation_alert',
+      actions: [],
+      allowedScopes: ['once'],
+      stagnation: parseStagnationAlert(payload),
+    };
+  }
   if (interrupt.kind === 'user_question' && payload.question) {
     return {
       id: interrupt.id,
@@ -566,18 +649,22 @@ const TIMEOUT_CODES = new Set([
   'approval_expired',
 ]);
 
-/** 用服务端权威运行状态同步内存状态；脱离中断态后清空旧审批卡片。 */
+/** 用服务端权威运行状态同步内存状态；脱离人工中断态后清空旧审批卡片。 */
 export function applyRunState(reply: Reply, run: RunSummary): Reply {
-  const keepApproval = run.state === 'interrupted' && run.interrupt_kind !== 'delegation';
+  const nextInterruptKind = resolveRunInterruptKind(run);
+  const keepApproval =
+    run.state === 'interrupted' &&
+    Boolean(nextInterruptKind && HUMAN_INTERRUPT_KINDS.has(nextInterruptKind));
   return {
     ...reply,
     state: run.state,
+    executionPhase: run.execution_phase ?? reply.executionPhase,
     version: run.version,
     agentId: run.agent_id ?? reply.agentId,
     handoffFromRunId: run.handoff_from_run_id ?? reply.handoffFromRunId,
     handoffFromAgentName: run.handoff_from_agent_name ?? reply.handoffFromAgentName,
     handoffReason: run.handoff_reason ?? reply.handoffReason,
-    interruptKind: run.interrupt_kind ?? null,
+    interruptKind: nextInterruptKind,
     failureCode: run.failure_code ?? reply.failureCode,
     taskList: run.task_list ?? reply.taskList,
     approval: keepApproval ? reply.approval : undefined,
@@ -587,6 +674,7 @@ export function applyRunState(reply: Reply, run: RunSummary): Reply {
 /** 同步委派子代理状态更新。 */
 export function applySubagentState(reply: Reply, run: RunSummary): Reply {
   const existing = reply.subagents.find((s) => s.id === run.id);
+  const nextInterruptKind = resolveRunInterruptKind(run);
   const nextItem: SubagentReply = existing
     ? {
         ...existing,
@@ -595,7 +683,7 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
         executionMode: run.execution_mode ?? existing.executionMode ?? 'sync',
         state: run.state,
         failureCode: run.failure_code ?? existing.failureCode,
-        interruptKind: run.interrupt_kind ?? null,
+        interruptKind: nextInterruptKind,
         name: run.display_name || existing.name,
       }
     : {
@@ -608,7 +696,7 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
         executionMode: run.execution_mode ?? 'sync',
         state: run.state,
         failureCode: run.failure_code ?? null,
-        interruptKind: run.interrupt_kind ?? null,
+        interruptKind: nextInterruptKind,
         answer: '',
         reasoning: '',
         calls: [],
@@ -647,11 +735,18 @@ export function applySubagentFrame(
   } else if (event.type === EventType.RUN_FINISHED && event.outcome?.type === 'interrupt') {
     const [interrupt] = event.outcome.interrupts;
     const reason = interrupt?.reason;
-    if (reason && reason !== 'delegation') {
+    const normalized = normalizeInterruptKind(reason);
+    if (normalized) {
       updated = {
         ...updated,
         state: 'interrupted',
-        interruptKind: reason === 'user_question' ? 'user_question' : 'tool_approval',
+        interruptKind: normalized,
+      };
+    } else if (reason) {
+      updated = {
+        ...updated,
+        state: 'interrupted',
+        interruptKind: 'tool_approval',
       };
     }
   }
@@ -787,23 +882,39 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
       const outcome = event.outcome;
       if (outcome?.type === 'interrupt') {
         const settledSteps = settleRunningCalls(next.steps, 'interrupted', event.timestamp);
-        if (isDelegationInterruptEvent(event)) {
-          // 子代理委派挂起由系统自动唤醒，与服务端权威态保持一致为 interrupted(delegation)，不弹审批卡片
+        const [interrupt] = outcome.interrupts;
+        const reason = interrupt?.reason;
+        if (reason && SYSTEM_WAIT_INTERRUPT_KINDS.has(reason)) {
+          // 系统等待中断（delegation/timer/external_event）由后端自动唤醒，绝不弹审批卡片
           return {
             ...next,
             steps: settledSteps,
             state: 'interrupted',
-            interruptKind: 'delegation',
+            interruptKind: reason as InterruptKind,
             approval: undefined,
           };
         }
-        const [interrupt] = outcome.interrupts;
-        const meta = (interrupt.metadata ?? {}) as {
+        const meta = (interrupt?.metadata ?? {}) as Record<string, unknown> & {
           actions?: ApprovalAction[];
           allowed_scopes?: ApprovalScope[];
           question?: AskUserQuestion;
         };
-        const isQuestion = interrupt.reason === 'user_question' || Boolean(meta.question);
+        if (reason === 'stagnation_alert') {
+          return {
+            ...next,
+            steps: settledSteps,
+            state: 'interrupted',
+            interruptKind: 'stagnation_alert',
+            approval: {
+              id: interrupt.id,
+              kind: 'stagnation_alert',
+              actions: [],
+              allowedScopes: ['once'],
+              stagnation: parseStagnationAlert(meta),
+            },
+          };
+        }
+        const isQuestion = reason === 'user_question' || Boolean(meta.question);
         return {
           ...next,
           steps: settledSteps,
