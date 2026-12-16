@@ -21,6 +21,7 @@ import { LoadingDots } from '@/components/LoadingDots';
 import { Badge } from '@/components/ui/badge';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { cn } from '@/lib/utils';
+import { splitDuration } from '@/utils/format';
 import { useChatActions } from './chatContext';
 import { formatDuration } from './format';
 import { callKindLabels, runStateLabels } from './labels';
@@ -198,7 +199,10 @@ function liveStatusLine(
   return '正在分析并执行中…';
 }
 
-const seconds = (from: number, to: number) => `${((to - from) / 1000).toFixed(1)} 秒`;
+const formatStepElapsed = (from: number, to: number) => {
+  const ms = Math.max(0, to - from);
+  return ms < 60_000 ? `${(ms / 1000).toFixed(1)} 秒` : formatDuration(ms);
+};
 
 /**
  * 运行过程：默认折叠并在执行中展示动态单行状态小字，展开后按实际顺序列出思考、说明、能力调用及协作成员卡片。
@@ -261,10 +265,7 @@ export function RunProcess({
       key: 'elapsed',
       node: (
         <span className="inline-flex items-center gap-1.5 text-muted-foreground tabular-nums">
-          <span className="inline-flex items-center gap-0.5">
-            <SlidingNumber number={elapsed} />
-            <span>秒</span>
-          </span>
+          <LiveElapsed totalSeconds={elapsed} />
           <LoadingDots />
         </span>
       ),
@@ -431,7 +432,7 @@ export function RunProcess({
                             )}
                             <span className="flex-1">
                               {step.startedAt && step.finishedAt
-                                ? `已思考 ${Math.max(1, Math.round((step.finishedAt - step.startedAt) / 1000))} 秒`
+                                ? `已思考 ${formatDuration(step.finishedAt - step.startedAt)}`
                                 : '思考过程'}
                             </span>
                             <ChevronDown
@@ -536,7 +537,7 @@ export function RunProcess({
                         </span>
                         {call.finishedAt && (
                           <span className="shrink-0 text-[var(--nw-text-tertiary)] tabular-nums whitespace-nowrap">
-                            {seconds(call.startedAt, call.finishedAt)}
+                            {formatStepElapsed(call.startedAt, call.finishedAt)}
                           </span>
                         )}
                       </div>
@@ -703,6 +704,54 @@ function StepIcon({ icon: Icon, hint, failed = false, warning = false, className
   );
 }
 
+function LiveElapsed({ totalSeconds }: { totalSeconds: number }) {
+  const { days, hours, minutes, seconds } = splitDuration(totalSeconds);
+  if (days > 0) {
+    return (
+      <span className="inline-flex items-center gap-0.5">
+        <SlidingNumber number={days} />
+        <span>天</span>
+        {hours > 0 && (
+          <>
+            <SlidingNumber number={hours} className="ml-0.5" />
+            <span>小时</span>
+          </>
+        )}
+      </span>
+    );
+  }
+  if (hours > 0) {
+    return (
+      <span className="inline-flex items-center gap-0.5">
+        <SlidingNumber number={hours} />
+        <span>小时</span>
+        {minutes > 0 && (
+          <>
+            <SlidingNumber number={minutes} className="ml-0.5" />
+            <span>分</span>
+          </>
+        )}
+      </span>
+    );
+  }
+  if (minutes > 0) {
+    return (
+      <span className="inline-flex items-center gap-0.5">
+        <SlidingNumber number={minutes} />
+        <span>分</span>
+        <SlidingNumber number={seconds} className="ml-0.5" />
+        <span>秒</span>
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-0.5">
+      <SlidingNumber number={seconds} />
+      <span>秒</span>
+    </span>
+  );
+}
+
 function useElapsedSeconds(startedAt: number | undefined, running: boolean) {
   const [mountedAt] = useState(() => Date.now());
   const [now, setNow] = useState(mountedAt);
@@ -712,7 +761,7 @@ function useElapsedSeconds(startedAt: number | undefined, running: boolean) {
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [running]);
-  return Math.max(0, Math.round((now - start) / 1000));
+  return Math.max(0, Math.floor((now - start) / 1000));
 }
 
 function ReasoningText({ text, follow }: { text: string; follow: boolean }) {

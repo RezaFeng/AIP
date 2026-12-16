@@ -50,3 +50,34 @@ export function formatBytes(bytes: number) {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
+
+export interface DurationParts {
+  days: number;
+  hours: number;
+  minutes: number;
+  seconds: number;
+}
+
+/** 将总秒数拆分为 天 / 时 / 分 / 秒（非负向下取整）。 */
+export function splitDuration(totalSeconds: number): DurationParts {
+  const clamped = Math.max(0, Math.floor(totalSeconds));
+  const days = Math.floor(clamped / 86_400);
+  const hours = Math.floor((clamped % 86_400) / 3600);
+  const minutes = Math.floor((clamped % 3600) / 60);
+  const seconds = clamped % 60;
+  return { days, hours, minutes, seconds };
+}
+
+/** 按秒 / 分 / 小时 / 天自动进位格式化总秒数。 */
+export function formatDurationSeconds(totalSeconds: number): string {
+  const { days, hours, minutes, seconds } = splitDuration(totalSeconds);
+  if (days > 0) return hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`;
+  if (hours > 0) return minutes > 0 ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`;
+  if (minutes > 0) return seconds > 0 ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分`;
+  return `${seconds} 秒`;
+}
+
+/** 耗时格式化（毫秒）：至少显示 1 秒，依次按秒 / 分 / 小时 / 天进位。 */
+export function formatDuration(ms: number): string {
+  return formatDurationSeconds(Math.max(1, Math.round(ms / 1000)));
+}

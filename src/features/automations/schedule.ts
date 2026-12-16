@@ -12,6 +12,8 @@ import type {
   WebhookAuthMode,
 } from '@/api/automations';
 
+import { formatDurationSeconds } from '@/utils/format';
+
 export type CronPresetKind = 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'custom';
 export type IntervalUnit = 'minutes' | 'hours' | 'days';
 
@@ -322,12 +324,7 @@ export function formatDuration(startedAt: string, finishedAt: string | null | un
   if (!Number.isFinite(ms) || ms < 0) return '';
   const totalSec = Math.round(ms / 1000);
   if (totalSec < 1) return '耗时 < 1 秒';
-  const hours = Math.floor(totalSec / 3600);
-  const mins = Math.floor((totalSec % 3600) / 60);
-  const secs = totalSec % 60;
-  if (hours > 0) return `耗时 ${hours} 小时 ${mins} 分`;
-  if (mins > 0) return secs > 0 ? `耗时 ${mins} 分 ${secs} 秒` : `耗时 ${mins} 分`;
-  return `耗时 ${secs} 秒`;
+  return `耗时 ${formatDurationSeconds(totalSec)}`;
 }
 
 export function buildWebhookUrl(callbackPath: string): string {
