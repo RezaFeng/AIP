@@ -34,12 +34,6 @@ class TenantCreateIn(BaseModel):
     idp_config: dict[str, Any] = Field(default_factory=dict, description="身份提供商公开配置", examples=[{}])
     quota_policy: dict[str, Any] = Field(default_factory=dict, description="租户配额策略", examples=[{}])
     governance_policy: dict[str, Any] = Field(default_factory=dict, description="租户治理策略", examples=[{}])
-    root_org_code: str = Field(
-        default="root",
-        pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$",
-        description="默认根组织编码",
-        examples=["root"],
-    )
     root_org_name: str = Field(default="总部", min_length=1, max_length=128, description="默认根组织名称", examples=["总部"])
 
 
@@ -106,11 +100,6 @@ class OrgUnitCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     parent_id: int | None = Field(default=None, ge=1, description="上级组织单元 ID（为空时挂在根组织或创建根组织）", examples=[1])
-    code: str = Field(
-        pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$",
-        description="租户内唯一组织编码",
-        examples=["rd-platform"],
-    )
     name: str = Field(min_length=1, max_length=128, description="组织单元名称", examples=["研发平台部"])
     unit_kind: OrgUnitKind = Field(default=OrgUnitKind.DEPARTMENT, description="组织单元类型", examples=["department"])
     sort_order: int = Field(default=0, description="同级排序序号", examples=[10])
@@ -140,7 +129,7 @@ class OrgUnitOut(BaseModel):
     id: int = Field(description="组织单元 ID", examples=[1])
     tenant_id: int = Field(description="所属租户 ID", examples=[1])
     parent_id: int | None = Field(description="上级组织单元 ID", examples=[None])
-    code: str = Field(description="组织编码", examples=["root"])
+    code: str = Field(description="组织编码（本地创建由系统自动生成，外部同步沿用上游编码）", examples=["ORG-000001"])
     name: str = Field(description="组织名称", examples=["总部"])
     unit_kind: OrgUnitKind = Field(description="组织单元类型", examples=["company"])
     path: str = Field(description="物化路径", examples=["/1/"])
@@ -297,10 +286,11 @@ class ExternalOrgSyncUnitIn(BaseModel):
         description="上级组织的外部目录唯一标识（根组织为空）",
         examples=["ext-root", None],
     )
-    code: str = Field(
+    code: str | None = Field(
+        default=None,
         pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$",
-        description="租户内唯一组织编码",
-        examples=["rd-platform"],
+        description="租户内唯一组织编码（外部目录未提供时自动生成）",
+        examples=["rd-platform", None],
     )
     name: str = Field(min_length=1, max_length=128, description="组织单元名称", examples=["研发平台部"])
     unit_kind: OrgUnitKind = Field(default=OrgUnitKind.DEPARTMENT, description="组织单元类型", examples=["department"])

@@ -53,6 +53,7 @@ from app.schemas.tenant import (
     OrgUnitUpdateIn,
     RoleBindingCreateIn,
     RoleCreateIn,
+    TenantCreateIn,
     TenantMemberUpdateIn,
     TenantUpdateIn,
 )
@@ -72,8 +73,10 @@ from app.services.auth.rbac import (
     ensure_builtin_roles,
 )
 from app.services.auth.tenants import (
+    _allocate_auto_org_code,
     _lock_org_tree,
     create_org_unit,
+    create_tenant,
     delete_org_unit,
     ensure_default_tenant,
     move_org_unit,
@@ -202,20 +205,23 @@ async def test_org_tree_move_cycle_depth_and_delete_guards(tmp_path: Path) -> No
                 db,
                 tenant_id=1,
                 actor_id=admin_id,
-                body=OrgUnitCreateIn(parent_id=1, code="dept-a", name="研发中心", unit_kind=OrgUnitKind.DEPARTMENT),
+                body=OrgUnitCreateIn(parent_id=1, name="研发中心", unit_kind=OrgUnitKind.DEPARTMENT),
             )
             dept_b = await create_org_unit(
                 db,
                 tenant_id=1,
                 actor_id=admin_id,
-                body=OrgUnitCreateIn(parent_id=1, code="dept-b", name="产品中心", unit_kind=OrgUnitKind.DEPARTMENT),
+                body=OrgUnitCreateIn(parent_id=1, name="产品中心", unit_kind=OrgUnitKind.DEPARTMENT),
             )
             team_a1 = await create_org_unit(
                 db,
                 tenant_id=1,
                 actor_id=admin_id,
-                body=OrgUnitCreateIn(parent_id=dept_a.id, code="team-a1", name="平台组", unit_kind=OrgUnitKind.TEAM),
+                body=OrgUnitCreateIn(parent_id=dept_a.id, name="平台组", unit_kind=OrgUnitKind.TEAM),
             )
+            assert dept_a.code == f"ORG-{dept_a.id:06d}"
+            assert dept_b.code == f"ORG-{dept_b.id:06d}"
+            assert team_a1.code == f"ORG-{team_a1.id:06d}"
             assert dept_a.path == f"/1/{dept_a.id}/" and dept_a.depth == 2
             assert team_a1.path == f"/1/{dept_a.id}/{team_a1.id}/" and team_a1.depth == 3
 
@@ -242,6 +248,7 @@ async def test_org_tree_move_cycle_depth_and_delete_guards(tmp_path: Path) -> No
                 expected_version=dept_a.version,
             )
             assert moved.parent_id == dept_b.id
+            assert moved.code == dept_a.code
             assert moved.path == f"/1/{dept_b.id}/{dept_a.id}/"
             assert moved.depth == 3
 
@@ -309,7 +316,7 @@ async def test_org_tree_move_cycle_depth_and_delete_guards(tmp_path: Path) -> No
                     db,
                     tenant_id=1,
                     actor_id=admin_id,
-                    body=OrgUnitCreateIn(parent_id=parent_id, code=f"lvl-{idx}", name=f"层级{idx}"),
+                    body=OrgUnitCreateIn(parent_id=parent_id, name=f"层级{idx}"),
                 )
                 parent_id = node.id
             with pytest.raises(CustomException) as exc_depth:
@@ -317,7 +324,7 @@ async def test_org_tree_move_cycle_depth_and_delete_guards(tmp_path: Path) -> No
                     db,
                     tenant_id=1,
                     actor_id=admin_id,
-                    body=OrgUnitCreateIn(parent_id=parent_id, code="lvl-13", name="超深层"),
+                    body=OrgUnitCreateIn(parent_id=parent_id, name="超深层"),
                 )
             assert exc_depth.value.error_code == "ORG_DEPTH_LIMIT_EXCEEDED"
 
@@ -336,7 +343,7 @@ async def test_org_tree_move_cycle_depth_and_delete_guards(tmp_path: Path) -> No
                     db,
                     tenant_id=1,
                     actor_id=admin_id,
-                    body=OrgUnitCreateIn(parent_id=1, code="blocked", name="只读拦截"),
+                    body=OrgUnitCreateIn(parent_id=1, name="只读拦截"),
                 )
             assert exc_ro.value.error_code == "ORG_EXTERNAL_READONLY"
 
@@ -374,19 +381,19 @@ async def test_rbac_subtree_scoped_permissions_and_member_deactivation_hooks(tmp
                     db,
                     tenant_id=1,
                     actor_id=admin.id,
-                    body=OrgUnitCreateIn(parent_id=1, code="sec-dept", name="安全部"),
+                    body=OrgUnitCreateIn(parent_id=1, name="安全部"),
                 )
                 team = await create_org_unit(
                     db,
                     tenant_id=1,
                     actor_id=admin.id,
-                    body=OrgUnitCreateIn(parent_id=dept.id, code="sec-team", name="安全一组"),
+                    body=OrgUnitCreateIn(parent_id=dept.id, name="安全一组"),
                 )
                 other = await create_org_unit(
                     db,
                     tenant_id=1,
                     actor_id=admin.id,
-                    body=OrgUnitCreateIn(parent_id=1, code="mkt-dept", name="市场部"),
+                    body=OrgUnitCreateIn(parent_id=1, name="市场部"),
                 )
 
                 # Reject 0 or 2 primary orgs
@@ -574,6 +581,20 @@ async def test_api_v2_tenant_switch_headers_directory_and_rbac(tmp_path: Path) -
             assert dir_t2_after.status_code == 200
             assert len(dir_t2_after.json()) == 1 and dir_t2_after.json()[0]["username"] == "charlie"
 
+            # Manual code / root_org_code inputs must be rejected (422 extra="forbid")
+            reject_org_code = await client.post(
+                "/api/v2/tenants/current/orgs",
+                headers=h2,
+                json={"parent_id": 1, "code": "manual-code", "name": "非法手工编码"},
+            )
+            assert reject_org_code.status_code == 422
+            reject_root_code = await client.post(
+                "/api/v2/tenants",
+                headers=h2,
+                json={"slug": "bad-root-code", "name": "非法根编码租户", "root_org_code": "manual-root"},
+            )
+            assert reject_root_code.status_code == 422
+
             # 10. Non-admin charlie lacks org:manage -> 403 PERMISSION_DENIED
             c_login = await client.post(
                 "/api/v2/auth/tokens",
@@ -583,7 +604,7 @@ async def test_api_v2_tenant_switch_headers_directory_and_rbac(tmp_path: Path) -
             forbidden_org = await client.post(
                 "/api/v2/tenants/current/orgs",
                 headers=c_h,
-                json={"parent_id": 1, "code": "unauth", "name": "越权部门"},
+                json={"parent_id": 1, "name": "越权部门"},
             )
             assert forbidden_org.status_code == 403
             assert forbidden_org.json()["code"] == "PERMISSION_DENIED"
@@ -636,8 +657,9 @@ async def test_lock_org_tree_postgresql_passes_string_lock_key_for_asyncpg(tmp_p
                 db,
                 tenant_id=1,
                 actor_id=admin.id,
-                body=OrgUnitCreateIn(parent_id=1, code="ops", name="运维部", unit_kind=OrgUnitKind.DEPARTMENT),
+                body=OrgUnitCreateIn(parent_id=1, name="运维部", unit_kind=OrgUnitKind.DEPARTMENT),
             )
+            assert created.code == f"ORG-{created.id:06d}"
             updated = await update_org_unit(
                 db,
                 tenant_id=1,
@@ -646,6 +668,49 @@ async def test_lock_org_tree_postgresql_passes_string_lock_key_for_asyncpg(tmp_p
                 body=OrgUnitUpdateIn(name="平台运维中心", unit_kind=OrgUnitKind.TEAM),
                 expected_version=created.version,
             )
+            assert updated.code == created.code
             assert updated.name == "平台运维中心"
             assert updated.unit_kind == OrgUnitKind.TEAM
             assert updated.version == created.version + 1
+
+            # 碰撞回退：若同租户已存在占用 ORG-{id:06d} 的外部组织，自动追加短后缀避让
+            with tenant_scope(1):
+                fallback_code = await _allocate_auto_org_code(db, tenant_id=1, org_id=created.id + 999)
+                assert fallback_code == f"ORG-{created.id + 999:06d}"
+                collided = await _allocate_auto_org_code(db, tenant_id=1, org_id=created.id)
+                assert collided == f"ORG-{created.id:06d}"
+                occupier = OrgUnit(
+                    tenant_id=1,
+                    parent_id=1,
+                    code=f"ORG-{created.id + 500:06d}",
+                    name="外部占用组织",
+                    unit_kind=OrgUnitKind.DEPARTMENT.value,
+                    path="/1/999/",
+                    depth=2,
+                    sort_order=0,
+                    version=1,
+                    status=1,
+                    is_deleted=0,
+                )
+                db.add(occupier)
+                await db.flush()
+                resolved = await _allocate_auto_org_code(db, tenant_id=1, org_id=created.id + 500)
+                assert resolved.startswith(f"ORG-{created.id + 500:06d}-")
+                assert resolved != occupier.code
+
+            # 新建租户时默认根组织也自动生成 ORG-xxxxxx 编码
+            new_tenant = await create_tenant(
+                db,
+                actor_id=admin.id,
+                body=TenantCreateIn(slug="auto-root-org", name="自动编码集团", root_org_name="自动总部"),
+            )
+            with tenant_scope(new_tenant.id):
+                new_root = await db.scalar(
+                    select(OrgUnit).where(
+                        OrgUnit.tenant_id == new_tenant.id,
+                        OrgUnit.parent_id.is_(None),
+                        OrgUnit.is_deleted == 0,
+                    )
+                )
+                assert new_root is not None
+                assert new_root.code == f"ORG-{new_root.id:06d}"

@@ -328,7 +328,7 @@ async def test_org_unit_tree_crud_move_cycle_and_delete_prechecks(tmp_path: Path
         dept_a = await env.client.post(
             "/api/v2/tenants/current/orgs",
             headers=h,
-            json={"parent_id": 1, "code": "dept-a", "name": "研发一部", "unit_kind": OrgUnitKind.DEPARTMENT.value},
+            json={"parent_id": 1, "name": "研发一部", "unit_kind": OrgUnitKind.DEPARTMENT.value},
         )
         assert dept_a.status_code == 201, dept_a.text
         a_id = dept_a.json()["id"]
@@ -337,7 +337,7 @@ async def test_org_unit_tree_crud_move_cycle_and_delete_prechecks(tmp_path: Path
         team_a1 = await env.client.post(
             "/api/v2/tenants/current/orgs",
             headers=h,
-            json={"parent_id": a_id, "code": "team-a1", "name": "平台组", "unit_kind": OrgUnitKind.TEAM.value},
+            json={"parent_id": a_id, "name": "平台组", "unit_kind": OrgUnitKind.TEAM.value},
         )
         assert team_a1.status_code == 201
         a1_id = team_a1.json()["id"]
@@ -345,7 +345,7 @@ async def test_org_unit_tree_crud_move_cycle_and_delete_prechecks(tmp_path: Path
         dept_b = await env.client.post(
             "/api/v2/tenants/current/orgs",
             headers=h,
-            json={"parent_id": 1, "code": "dept-b", "name": "研发二部", "unit_kind": OrgUnitKind.DEPARTMENT.value},
+            json={"parent_id": 1, "name": "研发二部", "unit_kind": OrgUnitKind.DEPARTMENT.value},
         )
         assert dept_b.status_code == 201
         b_id = dept_b.json()["id"]
@@ -420,21 +420,21 @@ async def test_scoped_role_binding_org_subtree_isolation(tmp_path: Path) -> None
             await env.client.post(
                 "/api/v2/tenants/current/orgs",
                 headers=h,
-                json={"parent_id": 1, "code": "alpha", "name": "阿尔法部"},
+                json={"parent_id": 1, "name": "阿尔法部"},
             )
         ).json()
         org_alpha_sub = (
             await env.client.post(
                 "/api/v2/tenants/current/orgs",
                 headers=h,
-                json={"parent_id": org_alpha["id"], "code": "alpha-sub", "name": "阿尔法一组"},
+                json={"parent_id": org_alpha["id"], "name": "阿尔法一组"},
             )
         ).json()
         org_beta = (
             await env.client.post(
                 "/api/v2/tenants/current/orgs",
                 headers=h,
-                json={"parent_id": 1, "code": "beta", "name": "贝塔部"},
+                json={"parent_id": 1, "name": "贝塔部"},
             )
         ).json()
 

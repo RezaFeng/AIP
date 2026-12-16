@@ -2,6 +2,7 @@
 """多租户管理、组织架构树、租户成员与组织归属领域服务。"""
 
 from collections.abc import Sequence
+from uuid import uuid4
 
 from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
@@ -79,6 +80,29 @@ async def _lock_org_tree(db: AsyncSession, tenant_id: int) -> None:
             text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
             {"lock_key": f"org_tree:{int(tenant_id)}"},
         )
+
+
+def _pending_org_code() -> str:
+    """落库 flush 分配主键前的临时占位编码，避免唯一索引冲突。"""
+    return f"__pending_{uuid4().hex[:16]}"
+
+
+async def _allocate_auto_org_code(db: AsyncSession, *, tenant_id: int, org_id: int) -> str:
+    """生成租户内唯一且与层级解耦的稳定组织编码（默认 ORG-000001；若被外部同步占用则追加短后缀）。"""
+    candidate = f"ORG-{org_id:06d}"
+    for _ in range(8):
+        conflict = await db.scalar(
+            select(OrgUnit.id).where(
+                OrgUnit.tenant_id == tenant_id,
+                OrgUnit.code == candidate,
+                OrgUnit.id != org_id,
+                OrgUnit.is_deleted == 0,
+            )
+        )
+        if conflict is None:
+            return candidate
+        candidate = f"ORG-{org_id:06d}-{uuid4().hex[:4].upper()}"
+    return f"ORG-{org_id:06d}-{uuid4().hex[:8].upper()}"
 
 
 async def _require_local_org_mode(db: AsyncSession, tenant_id: int) -> Tenant:
@@ -318,7 +342,7 @@ async def create_tenant(db: AsyncSession, *, actor_id: int, body: TenantCreateIn
         root_org = OrgUnit(
             tenant_id=tenant.id,
             parent_id=None,
-            code=body.root_org_code.strip(),
+            code=_pending_org_code(),
             name=body.root_org_name.strip(),
             unit_kind=OrgUnitKind.COMPANY.value,
             path="/",
@@ -330,6 +354,7 @@ async def create_tenant(db: AsyncSession, *, actor_id: int, body: TenantCreateIn
         )
         db.add(root_org)
         await db.flush()
+        root_org.code = f"ORG-{root_org.id:06d}"
         root_org.path = f"/{root_org.id}/"
 
         await enroll_tenant_member(
@@ -458,13 +483,6 @@ async def create_org_unit(
             )
         new_depth = 1
 
-    code = body.code.strip()
-    dup_code = await db.scalar(
-        select(OrgUnit.id).where(OrgUnit.tenant_id == tenant_id, OrgUnit.code == code, OrgUnit.is_deleted == 0)
-    )
-    if dup_code is not None:
-        raise CustomException(status_code=409, error_code="ORG_CODE_CONFLICT", detail="租户内组织编码已存在")
-
     if body.external_id:
         dup_ext = await db.scalar(
             select(OrgUnit.id).where(
@@ -479,7 +497,7 @@ async def create_org_unit(
     org = OrgUnit(
         tenant_id=tenant_id,
         parent_id=parent.id if parent is not None else None,
-        code=code,
+        code=_pending_org_code(),
         name=body.name.strip(),
         unit_kind=body.unit_kind.value,
         path="/",
@@ -498,6 +516,7 @@ async def create_org_unit(
         await db.rollback()
         raise CustomException(status_code=409, error_code="ORG_CONFLICT", detail="组织编码或外部 ID 冲突") from None
 
+    org.code = await _allocate_auto_org_code(db, tenant_id=tenant_id, org_id=org.id)
     org.path = f"{parent.path}{org.id}/" if parent is not None else f"/{org.id}/"
     _record_tenant_audit(
         db,
@@ -1195,13 +1214,14 @@ def _topo_sort_external_orgs(
     seen_codes: set[str] = set()
     for item in items:
         ext_id = item.external_id.strip()
-        code = item.code.strip()
         if ext_id in by_ext:
             raise CustomException(status_code=422, error_code="ORG_SYNC_DUPLICATE_EXTERNAL_ID", detail=f"同步数据包含重复的 external_id: {ext_id}")
-        if code in seen_codes:
-            raise CustomException(status_code=422, error_code="ORG_SYNC_DUPLICATE_CODE", detail=f"同步数据包含重复的组织编码: {code}")
+        if item.code is not None:
+            code = item.code.strip()
+            if code in seen_codes:
+                raise CustomException(status_code=422, error_code="ORG_SYNC_DUPLICATE_CODE", detail=f"同步数据包含重复的组织编码: {code}")
+            seen_codes.add(code)
         by_ext[ext_id] = item
-        seen_codes.add(code)
 
     ordered: list[ExternalOrgSyncUnitIn] = []
     visiting: set[str] = set()
@@ -1275,7 +1295,7 @@ async def sync_external_org_tree(
         for unit in ordered_units:
             ext_id = unit.external_id.strip()
             parent_ext = unit.parent_external_id.strip() if unit.parent_external_id else None
-            code = unit.code.strip()
+            provided_code = unit.code.strip() if unit.code is not None else None
             name = unit.name.strip()
             synced_ext_ids.add(ext_id)
 
@@ -1304,7 +1324,7 @@ async def sync_external_org_tree(
                 node = OrgUnit(
                     tenant_id=tenant_id,
                     parent_id=parent_node.id if parent_node is not None else None,
-                    code=code,
+                    code=provided_code if provided_code is not None else _pending_org_code(),
                     name=name,
                     unit_kind=unit.unit_kind.value,
                     path="/",
@@ -1317,6 +1337,8 @@ async def sync_external_org_tree(
                 )
                 db.add(node)
                 await db.flush()
+                if provided_code is None:
+                    node.code = await _allocate_auto_org_code(db, tenant_id=tenant_id, org_id=node.id)
                 node.path = f"{parent_node.path}{node.id}/" if parent_node is not None else f"/{node.id}/"
                 existing_by_ext[ext_id] = node
                 if parent_node is None:
@@ -1325,9 +1347,10 @@ async def sync_external_org_tree(
             else:
                 expected_parent_id = parent_node.id if parent_node is not None else None
                 expected_path = f"{parent_node.path}{node.id}/" if parent_node is not None else f"/{node.id}/"
+                target_code = provided_code if provided_code is not None else node.code
                 changed = (
                     node.parent_id != expected_parent_id
-                    or node.code != code
+                    or node.code != target_code
                     or node.name != name
                     or node.unit_kind != unit.unit_kind.value
                     or node.sort_order != unit.sort_order
@@ -1335,7 +1358,7 @@ async def sync_external_org_tree(
                     or node.depth != new_depth
                 )
                 node.parent_id = expected_parent_id
-                node.code = code
+                node.code = target_code
                 node.name = name
                 node.unit_kind = unit.unit_kind.value
                 node.sort_order = unit.sort_order

@@ -71,14 +71,14 @@ async def test_all_seven_grantee_types_resolution(tmp_path: Path) -> None:
             await env.client.post(
                 "/api/v2/tenants/current/orgs",
                 headers=h,
-                json={"parent_id": 1, "code": "eng", "name": "研发部", "unit_kind": OrgUnitKind.DEPARTMENT.value},
+                json={"parent_id": 1, "name": "研发部", "unit_kind": OrgUnitKind.DEPARTMENT.value},
             )
         ).json()
         team = (
             await env.client.post(
                 "/api/v2/tenants/current/orgs",
                 headers=h,
-                json={"parent_id": dept["id"], "code": "eng-core", "name": "核心组", "unit_kind": OrgUnitKind.TEAM.value},
+                json={"parent_id": dept["id"], "name": "核心组", "unit_kind": OrgUnitKind.TEAM.value},
             )
         ).json()
 
@@ -386,11 +386,11 @@ async def test_lca_approval_bubbling_hollow_org_escalation_and_sod(tmp_path: Pat
     )
     async with v2_test_env(tmp_path, db_name="w2-lca-approval.db", users=users) as env:
         h = env.auth("padmin")
-        dept_a = (await env.client.post("/api/v2/tenants/current/orgs", headers=h, json={"parent_id": 1, "code": "da", "name": "A部"})).json()
+        dept_a = (await env.client.post("/api/v2/tenants/current/orgs", headers=h, json={"parent_id": 1, "name": "A部"})).json()
         team_a1 = (
-            await env.client.post("/api/v2/tenants/current/orgs", headers=h, json={"parent_id": dept_a["id"], "code": "ta1", "name": "A1组"})
+            await env.client.post("/api/v2/tenants/current/orgs", headers=h, json={"parent_id": dept_a["id"], "name": "A1组"})
         ).json()
-        dept_b = (await env.client.post("/api/v2/tenants/current/orgs", headers=h, json={"parent_id": 1, "code": "db", "name": "B部"})).json()
+        dept_b = (await env.client.post("/api/v2/tenants/current/orgs", headers=h, json={"parent_id": 1, "name": "B部"})).json()
 
         # requester 归属空心组织 team_a1（无审批员），dept_approver 管 dept_a，root_approver 管 root
         await env.client.post(

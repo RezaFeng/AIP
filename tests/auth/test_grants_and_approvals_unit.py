@@ -203,7 +203,6 @@ async def _seed_org_and_users(db: AsyncSession) -> dict[str, Any]:
             actor_id=admin.id,
             body=OrgUnitCreateIn(
                 parent_id=root_org.id,
-                code="dept-a",
                 name="研发中心",
                 unit_kind=OrgUnitKind.DEPARTMENT,
                 leader_user_id=carol.id,
@@ -215,7 +214,6 @@ async def _seed_org_and_users(db: AsyncSession) -> dict[str, Any]:
             actor_id=admin.id,
             body=OrgUnitCreateIn(
                 parent_id=dept_a.id,
-                code="team-a1",
                 name="基础架构组",
                 unit_kind=OrgUnitKind.TEAM,
                 leader_user_id=bob.id,
@@ -227,7 +225,6 @@ async def _seed_org_and_users(db: AsyncSession) -> dict[str, Any]:
             actor_id=admin.id,
             body=OrgUnitCreateIn(
                 parent_id=dept_a.id,
-                code="team-a2",
                 name="前端体验组",
                 unit_kind=OrgUnitKind.TEAM,
             ),
@@ -238,7 +235,6 @@ async def _seed_org_and_users(db: AsyncSession) -> dict[str, Any]:
             actor_id=admin.id,
             body=OrgUnitCreateIn(
                 parent_id=root_org.id,
-                code="dept-b",
                 name="安全合规部",
                 unit_kind=OrgUnitKind.DEPARTMENT,
                 leader_user_id=dave.id,

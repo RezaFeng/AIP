@@ -449,7 +449,7 @@ async def test_external_readonly_org_sync_and_lifecycle_hooks(tmp_path: Path) ->
                             db,
                             tenant_id=t2.id,
                             actor_id=admin.id,
-                            body=OrgUnitCreateIn(code="manual-dept", name="手工部门"),
+                            body=OrgUnitCreateIn(name="手工部门"),
                         )
                 assert exc_ro.value.status_code == 409
                 assert exc_ro.value.error_code == "ORG_EXTERNAL_READONLY"
