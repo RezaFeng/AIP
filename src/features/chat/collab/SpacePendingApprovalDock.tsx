@@ -21,7 +21,32 @@ interface Props {
 }
 
 /**
- * 协作群主窗口底部停靠审批坞：将当前群所有待人工审批/提问的运行直接下沉停靠至输入框上方，
+ * 筛选当前用户有权审批的待人工中断运行（主运行与幕后子代理去重并按创建时间升序）。
+ */
+export function selectApprovablePendingRuns(runs: SpaceRunSummary[]): SpaceRunSummary[] {
+  const map = new Map<string, SpaceRunSummary>();
+  const visit = (item: SpaceRunSummary) => {
+    if (
+      isHumanInterrupt(item.state, item.interrupt_kind) &&
+      item.can_current_user_approve === true &&
+      !map.has(item.run_id)
+    ) {
+      map.set(item.run_id, item);
+    }
+    for (const child of item.children ?? []) {
+      visit(child);
+    }
+  };
+  for (const run of runs) visit(run);
+
+  return [...map.values()].sort((a, b) => {
+    const diff = Date.parse(a.created_at) - Date.parse(b.created_at);
+    return Number.isFinite(diff) && diff !== 0 ? diff : a.run_id.localeCompare(b.run_id);
+  });
+}
+
+/**
+ * 协作群主窗口底部停靠审批坞：将当前用户有权审批的待人工确认运行下沉停靠至输入框上方，
  * 支持无需打开右侧任务栏即可一键处置，并支持多条并发待审批快速切换。
  */
 export function SpacePendingApprovalDock({ spaceId, runs, onOpenTask }: Props) {
@@ -31,26 +56,7 @@ export function SpacePendingApprovalDock({ spaceId, runs, onOpenTask }: Props) {
   const popTransition = useTempoTransition(spring.pop);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
 
-  const pendingRuns = useMemo(() => {
-    const map = new Map<string, SpaceRunSummary>();
-    const visit = (item: SpaceRunSummary) => {
-      if (isHumanInterrupt(item.state, item.interrupt_kind) && !map.has(item.run_id)) {
-        map.set(item.run_id, item);
-      }
-      for (const child of item.children ?? []) {
-        visit(child);
-      }
-    };
-    for (const run of runs) visit(run);
-
-    return [...map.values()].sort((a, b) => {
-      const aMine = a.can_current_user_approve ? 1 : 0;
-      const bMine = b.can_current_user_approve ? 1 : 0;
-      if (aMine !== bMine) return bMine - aMine;
-      const diff = Date.parse(a.created_at) - Date.parse(b.created_at);
-      return Number.isFinite(diff) && diff !== 0 ? diff : a.run_id.localeCompare(b.run_id);
-    });
-  }, [runs]);
+  const pendingRuns = useMemo(() => selectApprovablePendingRuns(runs), [runs]);
 
   const activeIndex = useMemo(() => {
     if (pendingRuns.length === 0) return -1;
@@ -88,11 +94,11 @@ export function SpacePendingApprovalDock({ spaceId, runs, onOpenTask }: Props) {
   );
 
   const canApprove =
-    pendingInterrupt?.can_current_user_approve ?? activeRun?.can_current_user_approve ?? false;
-  const approverLabel = canApprove ? '待你审批' : '仅指定审批人可确认';
+    (pendingInterrupt?.can_current_user_approve ?? activeRun?.can_current_user_approve ?? false) ===
+    true;
 
   const handleDecide = async (decision: ApprovalDecision) => {
-    if (!activeRun || !approval) return;
+    if (!activeRun || !approval || !canApprove) return;
     await resolveInterrupt(activeRun.run_id, approval.id, decision);
     const createdMs = Date.parse(activeRun.created_at);
     ensureSpaceRunObserved(spaceId, activeRun.run_id, {
@@ -118,7 +124,7 @@ export function SpacePendingApprovalDock({ spaceId, runs, onOpenTask }: Props) {
 
   return (
     <AnimatePresence initial={false}>
-      {activeRun && approval && (
+      {activeRun && approval && canApprove && (
         <motion.div
           key={`${activeRun.run_id}-${approval.id}`}
           data-space-approval-dock={activeRun.run_id}
@@ -185,11 +191,10 @@ export function SpacePendingApprovalDock({ spaceId, runs, onOpenTask }: Props) {
                 variant="outline"
                 className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
               >
-                {approverLabel}
+                待你审批
               </Badge>
             }
             identityNote={activeRun.execution_identity}
-            readOnlyMessage={canApprove ? undefined : approverLabel}
           />
         </motion.div>
       )}

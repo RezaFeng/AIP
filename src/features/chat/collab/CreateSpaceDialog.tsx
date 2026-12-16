@@ -52,6 +52,7 @@ import {
   formatEffectiveTierSummary,
 } from './accessTier';
 import {
+  SPACE_APPROVAL_POLICY_HINT,
   SPACE_APPROVAL_POLICY_OPTIONS,
   SPACE_DEFAULT_APPROVAL_LABELS,
   SPACE_DEFAULT_APPROVAL_OPTIONS,
@@ -350,7 +351,7 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
                       >
                         <SelectTrigger
                           size="sm"
-                          aria-label={`${item.name} 审批人策略`}
+                          aria-label={`${item.name} 工具审批`}
                           className="h-7 w-full gap-1 rounded-md border border-border bg-muted px-2 text-xs font-normal text-foreground shadow-none"
                         >
                           <SelectValue>
@@ -465,12 +466,20 @@ export function CreateSpaceDialog({ open, onOpenChange }: Props) {
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="space-default-approval-policy">工具审批归属</Label>
+              <FieldHint
+                htmlFor="space-default-approval-policy"
+                label="工具审批"
+                hint={SPACE_APPROVAL_POLICY_HINT}
+              />
               <Select
                 value={approvalPolicy}
                 onValueChange={(v) => v && setApprovalPolicy(v as SpaceDefaultApprovalPolicy)}
               >
-                <SelectTrigger id="space-default-approval-policy" className="w-full">
+                <SelectTrigger
+                  id="space-default-approval-policy"
+                  aria-label="工具审批"
+                  className="w-full"
+                >
                   <SelectValue>{SPACE_DEFAULT_APPROVAL_LABELS[approvalPolicy]}</SelectValue>
                 </SelectTrigger>
                 <SelectContent>

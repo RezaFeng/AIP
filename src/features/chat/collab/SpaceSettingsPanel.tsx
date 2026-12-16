@@ -38,6 +38,7 @@ import {
   concreteSpaceTierOf,
 } from './accessTier';
 import {
+  SPACE_APPROVAL_POLICY_HINT,
   SPACE_DEFAULT_APPROVAL_LABELS,
   SPACE_DEFAULT_APPROVAL_OPTIONS,
   concreteSpaceApprovalPolicyOf,
@@ -211,9 +212,9 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
     try {
       await spaceApi.update(space, { default_approval_policy: nextPolicy });
       await cache.refreshMembers(space.id);
-      toast.success(`已将工具审批归属设为「${SPACE_DEFAULT_APPROVAL_LABELS[nextPolicy]}」`);
+      toast.success(`已将工具审批设为「${SPACE_DEFAULT_APPROVAL_LABELS[nextPolicy]}」`);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '更新审批策略失败');
+      toast.error(error instanceof Error ? error.message : '更新工具审批失败');
     } finally {
       setUpdatingPolicy(false);
     }
@@ -637,7 +638,23 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
           </div>
 
           <div className="flex min-h-11 items-center justify-between gap-3 py-2">
-            <span className="shrink-0 text-ui text-foreground">工具审批归属</span>
+            <div className="flex items-center gap-1">
+              <span className="shrink-0 text-ui text-foreground">工具审批</span>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <button
+                      type="button"
+                      aria-label="工具审批说明"
+                      className="inline-flex cursor-help items-center text-[var(--nw-text-tertiary)] transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                    />
+                  }
+                >
+                  <CircleHelp className="size-3.5" />
+                </TooltipTrigger>
+                <TooltipContent className="max-w-xs">{SPACE_APPROVAL_POLICY_HINT}</TooltipContent>
+              </Tooltip>
+            </div>
             {canManage ? (
               <Select
                 value={defaultApprovalPolicy}
@@ -648,7 +665,7 @@ export function SpaceSettingsPanel({ space, onDeleted }: Props) {
               >
                 <SelectTrigger
                   size="sm"
-                  aria-label="工具审批归属"
+                  aria-label="工具审批"
                   className="h-7 min-w-36 border-transparent bg-transparent px-1.5 text-xs font-medium shadow-none hover:bg-muted"
                 >
                   <SelectValue>{SPACE_DEFAULT_APPROVAL_LABELS[defaultApprovalPolicy]}</SelectValue>

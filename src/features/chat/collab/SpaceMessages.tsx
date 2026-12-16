@@ -846,7 +846,7 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
             onClick={() => actions.onOpenTask(run.run_id, taskTitle, runTone)}
             className="ml-auto inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-[var(--nw-primary-subtle)]"
           >
-            {needsApproval ? '进入审批' : '查看对话'}
+            {needsApproval && run.can_current_user_approve ? '进入审批' : '查看对话'}
             <ArrowUpRight className="size-3.5" />
           </button>
         </div>
@@ -1120,7 +1120,7 @@ function AutomationBroadcastCard({
 
   if (state === 'waiting_approval') {
     const interruptId = payload.interrupt_id || run?.pending_interrupt_id || undefined;
-    const canApprove = Boolean(runId && interruptId && (run?.can_current_user_approve ?? true));
+    const canApprove = Boolean(runId && interruptId) && Boolean(run?.can_current_user_approve);
     return (
       <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)]/60 p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1189,7 +1189,7 @@ function AutomationBroadcastCard({
                   className="rounded-full"
                   onClick={() => actions.onOpenTask(runId, automationName, 'warning')}
                 >
-                  打开审批
+                  {run?.can_current_user_approve ? '打开审批' : '查看过程'}
                 </Button>
               )
             )}

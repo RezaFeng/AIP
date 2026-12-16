@@ -106,6 +106,13 @@ function artifactToFileRef(item: Artifact): FileRef {
   };
 }
 
+export function canApproveTaskInterrupt(
+  pendingInterruptCanApprove?: boolean | null,
+  runSummaryCanApprove?: boolean | null,
+): boolean {
+  return (pendingInterruptCanApprove ?? runSummaryCanApprove ?? false) === true;
+}
+
 /** 协作群单 AI员工任务独立标签页：直接对接 v2 /runs/{runId} 全链路（详情、实时 AG-UI 流、中断审批、交付物、steer 与停止）。 */
 export function SpaceTaskTab({
   spaceId,
@@ -296,9 +303,10 @@ export function SpaceTaskTab({
   const triggerSeq = triggerMessage?.seq ?? runSummary?.trigger_message_seq ?? null;
   const answerText =
     answerOf(effectiveReply) || (state === 'completed' ? (replyMessage?.content ?? '') : '');
-  const canApprove =
-    pendingInterrupt?.can_current_user_approve ?? runSummary?.can_current_user_approve ?? false;
-  const approverLabel = canApprove ? '待你审批' : '仅指定审批人可确认';
+  const canApprove = canApproveTaskInterrupt(
+    pendingInterrupt?.can_current_user_approve,
+    runSummary?.can_current_user_approve,
+  );
   const failureCode = effectiveReply.failureCode ?? run?.failure_code ?? runSummary?.failure_code;
   const backendFailureMessage = runSummary?.failure_message?.trim() || undefined;
   const failure = backendFailureMessage
@@ -348,7 +356,7 @@ export function SpaceTaskTab({
   };
 
   const handleDecide = async (decision: ApprovalDecision) => {
-    if (!approval) return;
+    if (!approval || !canApprove) return;
     await resolveInterrupt(runId, approval.id, decision);
     ensureSpaceRunObserved(spaceId, runId, {
       allowTerminalReplay: true,
@@ -627,7 +635,7 @@ export function SpaceTaskTab({
 
       <div className="shrink-0 border-t border-border bg-background p-3">
         <AnimatePresence initial={false}>
-          {approval && isHumanInterrupt(state, interruptKind) && (
+          {canApprove && approval && isHumanInterrupt(state, interruptKind) && (
             <motion.div
               key={approval.id}
               data-task-approval-dock={runId}
@@ -645,11 +653,10 @@ export function SpaceTaskTab({
                     variant="outline"
                     className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-[var(--nw-warning-strong)]"
                   >
-                    {approverLabel}
+                    待你审批
                   </Badge>
                 }
                 identityNote={runSummary?.execution_identity}
-                readOnlyMessage={canApprove ? undefined : approverLabel}
               />
             </motion.div>
           )}

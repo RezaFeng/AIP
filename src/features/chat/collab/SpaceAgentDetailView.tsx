@@ -61,6 +61,7 @@ import {
   type SpaceWorkspaceMode,
 } from './accessTier';
 import {
+  SPACE_APPROVAL_POLICY_HINT,
   SPACE_APPROVAL_POLICY_OPTIONS,
   SPACE_DEFAULT_APPROVAL_LABELS,
   concreteSpaceApprovalPolicyOf,
@@ -187,11 +188,11 @@ export function SpaceAgentDetailView({ space, agent, canManage, onBack, onRemove
       await cache.refreshMembers(space.id);
       toast.success(
         next === 'inherit'
-          ? `已将「${agent.name}」的审批策略设为跟随群默认（${SPACE_DEFAULT_APPROVAL_LABELS[spaceDefaultPolicy]}）`
-          : `已将「${agent.name}」的审批策略调整为${SPACE_DEFAULT_APPROVAL_LABELS[next]}`,
+          ? `已将「${agent.name}」的工具审批设为跟随群默认（${SPACE_DEFAULT_APPROVAL_LABELS[spaceDefaultPolicy]}）`
+          : `已将「${agent.name}」的工具审批调整为${SPACE_DEFAULT_APPROVAL_LABELS[next]}`,
       );
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : '更新审批归属失败');
+      toast.error(error instanceof Error ? error.message : '更新工具审批失败');
     } finally {
       setUpdating(false);
     }
@@ -510,7 +511,23 @@ export function SpaceAgentDetailView({ space, agent, canManage, onBack, onRemove
 
           <div className="flex flex-col gap-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-foreground">写操作审批归属</span>
+              <div className="flex items-center gap-1">
+                <span className="text-xs font-semibold text-foreground">工具审批</span>
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <button
+                        type="button"
+                        aria-label="工具审批说明"
+                        className="inline-flex cursor-help items-center text-[var(--nw-text-tertiary)] transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                      />
+                    }
+                  >
+                    <CircleHelp className="size-3.5" />
+                  </TooltipTrigger>
+                  <TooltipContent className="max-w-xs">{SPACE_APPROVAL_POLICY_HINT}</TooltipContent>
+                </Tooltip>
+              </div>
               <Badge
                 variant="outline"
                 className="h-5 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] px-1.5 text-[11px] font-normal text-[var(--nw-type-accent)]"
@@ -525,7 +542,7 @@ export function SpaceAgentDetailView({ space, agent, canManage, onBack, onRemove
                 if (val) void handleApprovalChange(val as SpaceApprovalPolicy);
               }}
             >
-              <SelectTrigger className="w-full" aria-label="写操作审批归属">
+              <SelectTrigger className="w-full" aria-label="工具审批">
                 <SelectValue>{effectiveApprovalSummary}</SelectValue>
               </SelectTrigger>
               <SelectContent>

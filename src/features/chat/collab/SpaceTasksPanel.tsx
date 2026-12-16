@@ -1041,7 +1041,7 @@ function SpaceRunRow({
   const title = deriveRunTitle(run, messagesBySeq);
   const statusText = needsApproval
     ? run.can_current_user_approve
-      ? '待审批'
+      ? '待你审批'
       : '待审批'
     : subagentStateLabel(run.state, run.interrupt_kind);
   const artifactCount = run.artifact_count ?? 0;
@@ -1167,7 +1167,7 @@ function SpaceRunRow({
                 needsApproval ? 'text-[var(--nw-warning-strong)]' : 'text-primary',
               )}
             >
-              <span>{needsApproval ? '进入审批' : '查看'}</span>
+              <span>{needsApproval && run.can_current_user_approve ? '进入审批' : '查看'}</span>
               <ChevronRight aria-hidden="true" className="size-3" />
             </button>
           </div>
@@ -1190,7 +1190,7 @@ function SpaceRunRow({
                 type="button"
                 data-space-child-run={child.run_id}
                 aria-label={
-                  childNeedsApproval
+                  childNeedsApproval && child.can_current_user_approve
                     ? `去审批 ${child.agent_name}`
                     : `查看 ${child.agent_name} 执行详情`
                 }
@@ -1223,7 +1223,7 @@ function SpaceRunRow({
                     childNeedsApproval ? 'text-[var(--nw-warning-strong)]' : 'text-primary',
                   )}
                 >
-                  {childNeedsApproval ? '进入审批' : '查看'}
+                  {childNeedsApproval && child.can_current_user_approve ? '进入审批' : '查看'}
                   <ChevronRight aria-hidden="true" className="size-3" />
                 </span>
               </button>

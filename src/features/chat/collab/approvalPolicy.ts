@@ -5,12 +5,15 @@ export interface ApprovalPolicyOption<T extends string = SpaceApprovalPolicy> {
   label: string;
 }
 
-/** 协作群写操作审批人策略（不可为 inherit 的三档具体策略）。 */
+/** 协作群工具审批人策略（不可为 inherit 的三档具体策略）。 */
 export const SPACE_DEFAULT_APPROVAL_LABELS: Record<SpaceDefaultApprovalPolicy, string> = {
-  trigger_user: '发起人或管理员',
-  space_admin: '仅群主与管理员',
-  agent_owner: '仅 AI员工所有者',
+  trigger_user: '仅发起人',
+  space_admin: '群主与管理员',
+  agent_owner: 'AI员工所属人',
 };
+
+export const SPACE_APPROVAL_POLICY_HINT =
+  '指定工具需要人工确认时的审批人（内置群助手归属群主）；目标发起人或 AI员工所属人不在当前群内时，自动回退由群主与管理员审批。';
 
 export const SPACE_DEFAULT_APPROVAL_OPTIONS: readonly ApprovalPolicyOption<SpaceDefaultApprovalPolicy>[] =
   [

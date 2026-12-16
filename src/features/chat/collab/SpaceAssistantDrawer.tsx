@@ -53,17 +53,16 @@ import {
   resolveEffectiveSpaceTier,
   spaceAccessTierOf,
 } from './accessTier';
-import { SPACE_DEFAULT_APPROVAL_LABELS, concreteSpaceApprovalPolicyOf } from './approvalPolicy';
+import {
+  SPACE_APPROVAL_POLICY_HINT,
+  SPACE_DEFAULT_APPROVAL_LABELS,
+  SPACE_DEFAULT_APPROVAL_OPTIONS,
+  concreteSpaceApprovalPolicyOf,
+} from './approvalPolicy';
 import { useSpaceAssistantConfig, useSpaceCache } from './queries';
 
 const FORM_ID = 'space-assistant-form';
 const SPACE_DEFAULT_POLICY_VALUE = '__space_default__';
-
-const APPROVAL_POLICY_LABELS: Record<SpaceDefaultApprovalPolicy, string> = {
-  trigger_user: '仅任务发起人或具权限管理员可确认',
-  space_admin: '仅群主与管理员可确认',
-  agent_owner: '仅 AI员工所有者可确认',
-};
 
 const assistantSchema = z.object({
   description: z.string().max(1024, '职责简介最多 1024 个字'),
@@ -694,7 +693,11 @@ function SpaceAssistantForm({
 
           <div className="flex flex-col gap-2">
             <div className="flex min-h-6 items-center">
-              <Label htmlFor="space-assistant-approval-policy">写操作审批策略</Label>
+              <FieldHint
+                htmlFor="space-assistant-approval-policy"
+                label="工具审批"
+                hint={SPACE_APPROVAL_POLICY_HINT}
+              />
             </div>
             <Controller
               control={control}
@@ -704,7 +707,7 @@ function SpaceAssistantForm({
                 const displayLabel =
                   field.value == null
                     ? `跟随群默认（${SPACE_DEFAULT_APPROVAL_LABELS[spaceDefaultPolicy]}）`
-                    : APPROVAL_POLICY_LABELS[field.value];
+                    : SPACE_DEFAULT_APPROVAL_LABELS[field.value];
                 return (
                   <Select
                     disabled={disabled}
@@ -720,6 +723,7 @@ function SpaceAssistantForm({
                   >
                     <SelectTrigger
                       id="space-assistant-approval-policy"
+                      aria-label="工具审批"
                       className="w-full bg-background"
                     >
                       <SelectValue>{displayLabel}</SelectValue>
@@ -728,15 +732,11 @@ function SpaceAssistantForm({
                       <SelectItem value={SPACE_DEFAULT_POLICY_VALUE}>
                         跟随群默认（{SPACE_DEFAULT_APPROVAL_LABELS[spaceDefaultPolicy]}）
                       </SelectItem>
-                      <SelectItem value="trigger_user">
-                        {APPROVAL_POLICY_LABELS.trigger_user}
-                      </SelectItem>
-                      <SelectItem value="space_admin">
-                        {APPROVAL_POLICY_LABELS.space_admin}
-                      </SelectItem>
-                      <SelectItem value="agent_owner">
-                        {APPROVAL_POLICY_LABELS.agent_owner}
-                      </SelectItem>
+                      {SPACE_DEFAULT_APPROVAL_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 );
