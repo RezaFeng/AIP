@@ -24,7 +24,8 @@ import { answerOf, processSteps, type Reply, type Turn } from './reply';
 import type { ChatInput } from './submit';
 
 export type ChatEntry =
-  { kind: 'user'; turn: Turn } | { kind: 'assistant'; turn: Turn; reply: Reply };
+  | { kind: 'user'; turn: Turn }
+  | { kind: 'assistant'; turn: Turn; reply: Reply; queuedBehindActive?: boolean };
 
 export interface ProcessPartData {
   reply: Reply;
@@ -138,37 +139,51 @@ export function buildChatEntries(
   cache?: WeakMap<Turn, readonly [ChatEntry, ChatEntry]>,
 ): ChatEntry[] {
   const entries: ChatEntry[] = [];
+  const hasActiveLive = Boolean(liveReply && !terminalStates.has(liveReply.state));
+  let hasPriorActive = false;
+
   for (const turn of turns) {
     if (liveReply && turn.runId === liveReply.runId) {
+      const reply: Reply = {
+        ...liveReply,
+        agentId: liveReply.agentId ?? turn.reply.agentId,
+        agentName: liveReply.agentName ?? turn.reply.agentName,
+        handoffFromRunId: liveReply.handoffFromRunId ?? turn.reply.handoffFromRunId,
+        handoffFromAgentName: liveReply.handoffFromAgentName ?? turn.reply.handoffFromAgentName,
+        handoffReason: liveReply.handoffReason ?? turn.reply.handoffReason,
+        artifacts: turn.reply.artifacts,
+      };
       entries.push(
         { kind: 'user', turn },
-        {
-          kind: 'assistant',
-          turn,
-          reply: {
-            ...liveReply,
-            agentId: liveReply.agentId ?? turn.reply.agentId,
-            agentName: liveReply.agentName ?? turn.reply.agentName,
-            handoffFromRunId: liveReply.handoffFromRunId ?? turn.reply.handoffFromRunId,
-            handoffFromAgentName: liveReply.handoffFromAgentName ?? turn.reply.handoffFromAgentName,
-            handoffReason: liveReply.handoffReason ?? turn.reply.handoffReason,
-            artifacts: turn.reply.artifacts,
-          },
-        },
+        { kind: 'assistant', turn, reply, queuedBehindActive: false },
       );
+      if (!terminalStates.has(reply.state)) {
+        hasPriorActive = true;
+      }
       continue;
     }
-    const cached = cache?.get(turn);
-    if (cached) {
-      entries.push(cached[0], cached[1]);
+
+    if (terminalStates.has(turn.reply.state)) {
+      const cached = cache?.get(turn);
+      if (cached) {
+        entries.push(cached[0], cached[1]);
+        continue;
+      }
+      const pair: readonly [ChatEntry, ChatEntry] = [
+        { kind: 'user', turn },
+        { kind: 'assistant', turn, reply: turn.reply },
+      ];
+      cache?.set(turn, pair);
+      entries.push(pair[0], pair[1]);
       continue;
     }
-    const pair: readonly [ChatEntry, ChatEntry] = [
+
+    const queuedBehindActive = turn.reply.state === 'queued' && (hasPriorActive || hasActiveLive);
+    entries.push(
       { kind: 'user', turn },
-      { kind: 'assistant', turn, reply: turn.reply },
-    ];
-    cache?.set(turn, pair);
-    entries.push(pair[0], pair[1]);
+      { kind: 'assistant', turn, reply: turn.reply, queuedBehindActive },
+    );
+    hasPriorActive = true;
   }
   return entries;
 }
@@ -187,7 +202,7 @@ export function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
     };
   }
 
-  const { turn, reply } = entry;
+  const { turn, reply, queuedBehindActive } = entry;
   const finished = terminalStates.has(reply.state);
   const parts: NonNullable<Exclude<ThreadMessageLike['content'], string>[number]>[] = [];
 
@@ -203,7 +218,12 @@ export function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
     });
   }
   const answer = answerOf(reply);
-  if (reply.state === 'queued' && processSteps(reply).length === 0 && !answer.trim()) {
+  if (
+    queuedBehindActive &&
+    reply.state === 'queued' &&
+    processSteps(reply).length === 0 &&
+    !answer.trim()
+  ) {
     parts.push({
       type: 'data-y-point-queued',
       id: `queued-${reply.runId}`,
