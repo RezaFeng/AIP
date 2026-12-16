@@ -63,6 +63,8 @@ class MemorySourceType(StrEnum):
 
     MANUAL = "manual"
     RUN_MESSAGE = "run_message"
+    RUN_STEERING = "run_steering"
+    ASK_USER_ANSWER = "ask_user_answer"
     SPACE_MESSAGE = "space_message"
 
 

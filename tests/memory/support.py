@@ -25,6 +25,11 @@ from app.models.memory import MemoryItem, MemoryScope
 from app.models.project import Project
 from app.models.run import AgentRun, AgentRunMessage
 from app.models.space import CollabSpace, CollabSpaceMember
+from app.services.memory.hooks import (
+    load_ask_user_answer_sources,
+    load_run_message_sources,
+    load_run_steering_sources,
+)
 from app.services.memory.index_pg import MemoryIndexDeps, SqliteLexicalMemoryIndex
 from app.services.memory.protocols import (
     EmbeddingBatch,
@@ -43,6 +48,7 @@ from app.services.memory.service import (
     ScopeKey,
     configure_memory_runtime,
     get_or_create_scope,
+    register_memory_source_loader,
     write_memory,
 )
 from tests.support.v2 import TestUserSpec, V2TestEnv, v2_test_env
@@ -214,6 +220,9 @@ async def memory_test_env(
             settings=settings or MemoryRuntimeSettings(query_timeout_seconds=5.0),
         )
         configure_memory_runtime(deps)
+        register_memory_source_loader(MemorySourceType.RUN_MESSAGE.value, load_run_message_sources)
+        register_memory_source_loader(MemorySourceType.RUN_STEERING.value, load_run_steering_sources)
+        register_memory_source_loader(MemorySourceType.ASK_USER_ANSWER.value, load_ask_user_answer_sources)
         yield MemoryTestEnv(env=env, deps=deps, resolver=resolver)
 
 

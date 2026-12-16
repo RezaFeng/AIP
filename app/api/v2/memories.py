@@ -4,7 +4,7 @@
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.memory import MemoryItemState, MemoryScopeKind
+from app.core.enums.memory import MemoryItemState, MemoryKind, MemoryScopeKind
 from app.core.http import require_if_match, set_etag
 from app.core.security import RequestActorContext, get_current_actor
 from app.db.session import get_db_session
@@ -56,12 +56,23 @@ def _target(
 async def list_memories_route(
     target: MemoryScopeTargetIn = Depends(_target),
     state: MemoryItemState | None = Query(default=None, description="按状态筛选；留空返回生效与待确认"),
+    kind: MemoryKind | None = Query(default=None, description="按记忆类别筛选：preference / fact / decision / experience"),
+    q: str | None = Query(default=None, max_length=200, description="按主题、正文或适用条件关键词模糊筛选"),
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=50, ge=1, le=100, description="每页数量"),
     actor: RequestActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db_session),
 ) -> MemoryItemPageOut:
-    return await list_memory_items(db, _actor(actor), target, state=state, page=page, page_size=page_size)
+    return await list_memory_items(
+        db,
+        _actor(actor),
+        target,
+        state=state,
+        kind=kind,
+        q=q,
+        page=page,
+        page_size=page_size,
+    )
 
 
 @router.get("/overview", response_model=MemoryOverviewOut, summary="获取当前用户跨四维授权可见记忆范围的分类总览")

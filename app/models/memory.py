@@ -2,9 +2,13 @@
 """多租户五维记忆域 ORM 模型（5 张严格租户隔离表：范围、条目、证据、任务、检索投影）。"""
 
 from datetime import datetime
+import json
+from typing import Any
 
-from sqlalchemy import Boolean, Index, Integer, JSON, String, Text, text
+from sqlalchemy import Boolean, Index, Integer, JSON, String, Text, cast, text
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.types import UserDefinedType
 
 from app.core.enums.memory import (
     MemoryItemOrigin,
@@ -15,6 +19,43 @@ from app.core.enums.memory import (
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 
 _ACTIVE_JOB_WHERE = text("state IN ('pending', 'claimed')")
+
+
+class PgVectorType(UserDefinedType):
+    """轻量原生 pgvector 列类型：PostgreSQL 编译为 VECTOR，SQLite 退化为 TEXT（零新增第三方依赖）。"""
+
+    cache_ok = True
+
+    def get_col_spec(self, **kw: Any) -> str:
+        del kw
+        return "VECTOR"
+
+    def bind_processor(self, dialect: Any):
+        del dialect
+
+        def process(value: Any) -> str | None:
+            if value is None:
+                return None
+            if isinstance(value, str):
+                return value
+            return json.dumps([float(v) for v in value], separators=(",", ":"))
+
+        return process
+
+    def bind_expression(self, bindvalue: Any) -> Any:
+        return cast(bindvalue, self)
+
+
+@compiles(PgVectorType, "postgresql")
+def _compile_pg_vector_postgresql(type_: PgVectorType, compiler: Any, **kw: Any) -> str:
+    del type_, compiler, kw
+    return "VECTOR"
+
+
+@compiles(PgVectorType, "sqlite")
+def _compile_pg_vector_sqlite(type_: PgVectorType, compiler: Any, **kw: Any) -> str:
+    del type_, compiler, kw
+    return "TEXT"
 
 
 class MemoryScope(CustomBaseModel):
@@ -132,7 +173,11 @@ class MemoryEvidence(CustomBaseModel):
     scope_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="所属记忆范围 ID")
     item_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="关联记忆条目 ID")
     item_revision: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="证据对应的条目修订号")
-    source_type: Mapped[str] = mapped_column(String(24), nullable=False, comment="来源类型：manual / run_message / space_message")
+    source_type: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        comment="来源类型：manual / run_message / run_steering / ask_user_answer / space_message",
+    )
     source_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="不可变来源 ID")
     source_version: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="来源版本或序号")
     locator: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="证据定位信息")
@@ -200,6 +245,11 @@ class MemoryProjection(CustomBaseModel):
     revision: Mapped[int] = mapped_column(Integer, nullable=False, comment="投影对应的条目修订号")
     index_generation: Mapped[str] = mapped_column(String(64), nullable=False, comment="索引代号（向量模型、维数或切分规则变化时更换）")
     search_text: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="词法检索文本")
-    embedding_json: Mapped[str | None] = mapped_column(Text, nullable=True, comment="向量 JSON 数组文本；无可用向量模型时为空")
+    embedding: Mapped[str | None] = mapped_column(
+        PgVectorType(),
+        nullable=True,
+        comment="原生 pgvector 向量列（SQLite 退化为 TEXT）；无可用向量模型时为空",
+    )
+    embedding_json: Mapped[str | None] = mapped_column(Text, nullable=True, comment="向量 JSON 数组文本（兼容 SQLite 与回退路径）；无可用向量模型时为空")
     embedding_key: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="向量模型与维数标识")
     embedding_dim: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="向量维数")

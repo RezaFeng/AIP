@@ -26,10 +26,13 @@ from app.services.harness.prompts import UntrustedDocument, wrap_untrusted_docum
 from app.services.memory.protocols import (
     EmbeddingBatch,
     ExtractionSourceBatch,
+    MemoryExtractorBackend,
     MemoryProposalDraft,
-    NoopReranker,
     RerankDocument,
     ResolvedMemoryModels,
+    get_memory_extractor,
+    get_memory_reranker,
+    has_memory_reranker,
 )
 
 from app.services.providers.availability import effective_capabilities, resolve_default_model
@@ -194,23 +197,40 @@ class PlatformMemoryModelResolver:
     rerank_enabled: bool = False
     extraction_timeout_seconds: float = 60.0
     extraction_max_output_tokens: int | None = None
+    extractor_backend: str | None = None
+    reranker_backend: str | None = None
 
     async def resolve(self, tenant_id: int, *, background: bool) -> ResolvedMemoryModels:
         context = (self.background_context if background else self.interactive_context)(tenant_id)
+        registered_extractor = get_memory_extractor(self.extractor_backend) if background else None
+        registered_reranker = (
+            get_memory_reranker(self.reranker_backend)
+            if (not background and self.reranker_backend and has_memory_reranker(self.reranker_backend))
+            else None
+        )
         with tenant_scope(tenant_id):
             async with self.sessions() as db:
                 embedding_pair = await resolve_default_model(db, ModelDefaultSlot.EMBEDDING, tenant_id=tenant_id)
                 chat_pair = None
-                if background:
+                if background and registered_extractor is None:
                     chat_pair = await resolve_default_model(db, ModelDefaultSlot.SUMMARY, tenant_id=tenant_id) or await resolve_default_model(
                         db, ModelDefaultSlot.CHAT, tenant_id=tenant_id
                     )
                 rerank_pair = None
-                if self.rerank_enabled and not background:
+                if self.rerank_enabled and not background and registered_reranker is None:
                     rerank_pair = await resolve_default_model(db, ModelDefaultSlot.RERANK, tenant_id=tenant_id)
                 embedder = GatewayMemoryEmbedder(build_model_target(*embedding_pair), context, self.redis_enabled) if embedding_pair is not None else None
-                reranker = GatewayMemoryReranker(build_model_target(*rerank_pair), context, self.redis_enabled) if rerank_pair is not None else NoopReranker()
-                extractor = self._build_extractor(chat_pair, context) if chat_pair is not None else None
+                if registered_reranker is not None:
+                    reranker = registered_reranker
+                elif rerank_pair is not None:
+                    reranker = GatewayMemoryReranker(build_model_target(*rerank_pair), context, self.redis_enabled)
+                else:
+                    reranker = get_memory_reranker("noop")
+                extractor: MemoryExtractorBackend | None = (
+                    registered_extractor
+                    if registered_extractor is not None
+                    else (self._build_extractor(chat_pair, context) if chat_pair is not None else None)
+                )
         return ResolvedMemoryModels(embedder=embedder, extractor=extractor, reranker=reranker)
 
     def _build_extractor(self, pair: tuple[ModelCatalog, ProviderConnection], context: RequestContext) -> PydanticAIMemoryExtractor:
@@ -244,6 +264,8 @@ def build_default_memory_model_resolver(
     background_context: RequestContextFactory = default_request_context,
     rerank_enabled: bool = False,
     extraction_timeout_seconds: float = 60.0,
+    extractor_backend: str | None = None,
+    reranker_backend: str | None = None,
 ) -> PlatformMemoryModelResolver:
     """生产模型解析器工厂（API 与 Worker 对称挂载；后台上下文工厂用于注入后台优先级车道）。"""
     return PlatformMemoryModelResolver(
@@ -253,4 +275,6 @@ def build_default_memory_model_resolver(
         background_context=background_context,
         rerank_enabled=rerank_enabled,
         extraction_timeout_seconds=extraction_timeout_seconds,
+        extractor_backend=extractor_backend,
+        reranker_backend=reranker_backend,
     )

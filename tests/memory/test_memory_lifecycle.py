@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
@@ -18,11 +20,18 @@ from app.core.enums.memory import (
     MemoryScopeKind,
     MemorySourceType,
 )
+from app.core.enums.run import InterruptKind, InterruptState, RunEventType, RunState
 from app.core.tenant import tenant_scope
 from app.models.base import shanghai_now
-from app.models.memory import MemoryEvidence, MemoryItem, MemoryJob, MemoryProjection
-from app.models.run import AgentRun, AgentRunMessage
+from app.models.memory import MemoryEvidence, MemoryItem, MemoryJob, MemoryProjection, MemoryScope
+from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, RunInterrupt
 from app.schemas.memory import MemoryCreateIn, MemoryForgetIn, MemoryReviewIn, MemoryReviseIn, MemoryScopeTargetIn
+from app.services.memory.hooks import (
+    load_ask_user_answer_sources,
+    load_run_message_sources,
+    load_run_steering_sources,
+    register_memory_plugins,
+)
 from app.services.memory.protocols import MemoryProposalDraft
 from app.services.memory.service import (
     MemoryActor,
@@ -43,7 +52,8 @@ from app.services.memory.service import (
     revise_memory_item,
     save_memory_from_run,
 )
-from tests.memory.support import OWNER, PROJECT_1, SPACE_1, StubExtractor, memory_test_env, item_of
+from app.services.runs.hooks import iter_run_completion_hooks, iter_run_source_extraction_listeners
+from tests.memory.support import OWNER, PROJECT_1, SPACE_1, StubEmbedder, StubExtractor, item_of, memory_test_env
 
 ACTOR = MemoryActor(tenant_id=1, user_id=OWNER)
 PERSONAL = MemoryScopeTargetIn(kind=MemoryScopeKind.PERSONAL)
@@ -350,3 +360,146 @@ async def test_learning_off_and_subagent_runs_register_no_extraction(tmp_path: P
                 scope.settings = {"learning_mode": "off"}
             async with m.sessions.begin() as db:
                 assert not await register_run_sources_for_extraction(db, await db.get(AgentRun, parent), settings=m.deps.settings)
+
+
+@pytest.mark.anyio
+async def test_enabled_since_at_watermark_filters_stale_sources(tmp_path: Path) -> None:
+    extractor = StubExtractor(
+        drafts=[MemoryProposalDraft(kind="preference", subject="语言", claim="以后用中文", source_refs=("S1",), long_term=True, pref_key="lang")]
+    )
+    async with memory_test_env(tmp_path, extractor=extractor) as m:
+        old_run = await m.make_run(agent_id=None, user_text="旧消息：以后用中文")
+        with tenant_scope(1):
+            async with m.sessions.begin() as db:
+                scope = await m.scope_of(ScopeKey.personal(OWNER))
+                scope_row = await db.get(MemoryScope, scope.id)
+                assert scope_row is not None
+                # 将启用水位设置在旧消息之后 10 分钟
+                scope_row.enabled_since_at = shanghai_now(naive=True) + timedelta(minutes=10)
+            async with m.sessions.begin() as db:
+                assert await register_run_sources_for_extraction(db, await db.get(AgentRun, old_run), settings=m.deps.settings)
+        await drain_memory_jobs(m.deps)
+        assert extractor.calls == []
+        with tenant_scope(1):
+            async with m.sessions() as db:
+                job = await db.scalar(select(MemoryJob).where(MemoryJob.kind == MemoryJobKind.EXTRACT.value))
+                assert job is not None and job.state == MemoryJobState.SKIPPED.value
+
+        # 水位早于消息发生时间时正常放行提炼
+        with tenant_scope(1):
+            async with m.sessions.begin() as db:
+                scope_row = await db.get(MemoryScope, scope.id)
+                assert scope_row is not None
+                scope_row.enabled_since_at = shanghai_now(naive=True) - timedelta(minutes=10)
+                scope_row.policy_version = int(scope_row.policy_version) + 1
+            async with m.sessions.begin() as db:
+                assert await register_run_sources_for_extraction(db, await db.get(AgentRun, old_run), settings=m.deps.settings)
+        await drain_memory_jobs(m.deps)
+        assert len(extractor.calls) == 1
+
+
+@pytest.mark.anyio
+async def test_single_enqueue_dedupe_and_strongly_typed_source_loaders(tmp_path: Path) -> None:
+    async with memory_test_env(tmp_path) as m:
+        register_memory_plugins(m.deps)
+        # 确认运行完成钩子已彻底移除，避免与来源监听器双重入队
+        assert not any(getattr(h, "__name__", "") == "_memory_run_completion_hook" for h in iter_run_completion_hooks())
+
+        run_id = await m.make_run(agent_id=None, user_text="以后周报先列风险")
+        steer_uuid = str(uuid4())
+        with tenant_scope(1):
+            async with m.sessions.begin() as db:
+                run = await db.get(AgentRun, run_id)
+                assert run is not None
+                msg_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run_id))
+                steer_ev = AgentRunEvent(
+                    run_id=run_id,
+                    sequence=1,
+                    event_type=RunEventType.USER_STEERING.value,
+                    state=RunState.RUNNING,
+                    content="补充：保留两位小数",
+                    details={"version": 1, "steering_id": steer_uuid},
+                )
+                ask_intr = RunInterrupt(
+                    id=str(uuid4()),
+                    run_id=run_id,
+                    owner_id=OWNER,
+                    checkpoint_id="cp-ask",
+                    kind=InterruptKind.USER_QUESTION.value,
+                    payload={"question": "语言？"},
+                    resolution={"text": "简体中文"},
+                    state=InterruptState.RESOLVED.value,
+                )
+                db.add_all([steer_ev, ask_intr])
+                await db.flush()
+
+                # 1) 同一运行用户提问通过 listener 与 register_run_sources_for_extraction 只会产生 1 条 EXTRACT 任务
+                for listener in iter_run_source_extraction_listeners():
+                    await listener(db, run, [{"source_kind": "user_prompt", "source_id": run_id}])
+                assert not await register_run_sources_for_extraction(db, run, settings=m.deps.settings)
+                extract_jobs = (await db.scalars(select(MemoryJob).where(MemoryJob.kind == MemoryJobKind.EXTRACT.value))).all()
+                assert len(extract_jobs) == 1
+                assert extract_jobs[0].payload["sources"] == [
+                    {"source_type": MemorySourceType.RUN_MESSAGE.value, "source_id": str(msg_id), "source_version": run_id}
+                ]
+
+                # 2) steer 与 ask_user 入队携带强类型 source_type + 规范 ID（无 event:/interrupt: 前缀）
+                for listener in iter_run_source_extraction_listeners():
+                    await listener(
+                        db,
+                        run,
+                        [
+                            {"source_kind": "user_steering", "source_id": steer_uuid},
+                            {"source_kind": "ask_user_answer", "source_id": ask_intr.id},
+                        ],
+                    )
+                all_jobs = (await db.scalars(select(MemoryJob).where(MemoryJob.kind == MemoryJobKind.EXTRACT.value).order_by(MemoryJob.id.asc()))).all()
+                assert len(all_jobs) == 2
+                typed_sources = {(s["source_type"], s["source_id"]) for s in all_jobs[1].payload["sources"]}
+                assert typed_sources == {
+                    (MemorySourceType.RUN_STEERING.value, str(steer_ev.id)),
+                    (MemorySourceType.ASK_USER_ANSWER.value, str(ask_intr.id)),
+                }
+
+                # 3) 强类型加载器按规范 ID 精确加载
+                m_snips = await load_run_message_sources(db, [{"source_id": str(msg_id)}])
+                s_snips = await load_run_steering_sources(db, [{"source_id": str(steer_ev.id)}])
+                a_snips = await load_ask_user_answer_sources(db, [{"source_id": str(ask_intr.id)}])
+                assert len(m_snips) == 1 and m_snips[0].source_type == MemorySourceType.RUN_MESSAGE.value
+                assert len(s_snips) == 1 and s_snips[0].source_type == MemorySourceType.RUN_STEERING.value
+                assert len(a_snips) == 1 and a_snips[0].source_type == MemorySourceType.ASK_USER_ANSWER.value
+                # 严禁再兼容旧前缀猜测
+                assert await load_run_steering_sources(db, [{"source_id": f"event:{steer_ev.id}"}]) == []
+
+
+@pytest.mark.anyio
+async def test_micro_batch_indexing_and_embedding_key_drift_self_healing(tmp_path: Path) -> None:
+    embedder = StubEmbedder()
+    async with memory_test_env(tmp_path, embedder=embedder) as m:
+        for idx in range(5):
+            await m.seed_item(ScopeKey.personal(OWNER), f"华东一期规则 {idx}：周报先列风险", subject=f"规则{idx}")
+        processed = await drain_memory_jobs(m.deps)
+        assert processed == 5
+        # 同租户 5 条 INDEX 任务在单次微批内合并完成，仅调用 1 次 embedder.embed
+        assert embedder.calls == 1
+
+        # 模拟租户切换向量模型导致 embedding_key 漂移
+        embedder.vocabulary = ("验收", "周报", "风险", "含税", "华东", "华南", "新维")
+        run_id = await m.make_run(agent_id=None)
+        await recall_for_run(m.deps, run_id, tenant_id=1, query="华东周报", context_window=32_768)
+        with tenant_scope(1):
+            async with m.sessions() as db:
+                pending_rebuilds = (
+                    await db.scalars(
+                        select(MemoryJob).where(
+                            MemoryJob.kind == MemoryJobKind.INDEX.value,
+                            MemoryJob.state == MemoryJobState.PENDING.value,
+                        )
+                    )
+                ).all()
+                assert len(pending_rebuilds) == 5
+        await drain_memory_jobs(m.deps)
+        with tenant_scope(1):
+            async with m.sessions() as db:
+                keys = set((await db.scalars(select(MemoryProjection.embedding_key))).all())
+                assert keys == {"stub:d8"}
