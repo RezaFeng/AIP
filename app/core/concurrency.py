@@ -75,7 +75,10 @@ def qos_lane_for_run(
         return QoSLane.P2_BACKGROUND
     if trigger_text == RunTriggerSource.USER_DIRECT.value:
         return QoSLane.P0_INTERACTIVE
-    if resolved_parent is not None or trigger_text == RunTriggerSource.DELEGATION.value:
+    if resolved_parent is not None or trigger_text in (
+        RunTriggerSource.DELEGATION.value,
+        RunTriggerSource.REACTIVE_WAKEUP.value,
+    ):
         return QoSLane.P1_SYNC_SUBAGENT
     return QoSLane.P0_INTERACTIVE
 
@@ -589,12 +592,18 @@ class RateLimitDecision:
 class _AimdScopeState:
     scale: float = 1.0
     congested_until: float = 0.0
+    last_touched_mono: float = 0.0
 
 
 @dataclass(slots=True)
 class _LocalTokenBucket:
     tokens: float
     last_refill_mono: float
+
+
+_DEFAULT_GOVERNOR_IDLE_TTL_SECONDS = 3600.0
+_DEFAULT_GOVERNOR_MAX_SCOPES = 2048
+_DEFAULT_GOVERNOR_MAX_LOCAL_BUCKETS = 4096
 
 
 class DistributedRateGovernor:
@@ -608,33 +617,94 @@ class DistributedRateGovernor:
         max_scale: float = 1.0,
         additive_increase: float = 0.05,
         multiplicative_decrease: float = 0.5,
+        idle_ttl_seconds: float = _DEFAULT_GOVERNOR_IDLE_TTL_SECONDS,
+        max_scopes: int = _DEFAULT_GOVERNOR_MAX_SCOPES,
+        max_local_buckets: int = _DEFAULT_GOVERNOR_MAX_LOCAL_BUCKETS,
     ) -> None:
         self._redis_factory = redis_factory
         self._min_scale = max(0.05, min(1.0, float(min_scale)))
         self._max_scale = max(self._min_scale, float(max_scale))
         self._additive_increase = max(0.01, float(additive_increase))
         self._multiplicative_decrease = max(0.1, min(0.95, float(multiplicative_decrease)))
+        self._idle_ttl_seconds = max(0.01, float(idle_ttl_seconds))
+        self._max_scopes = max(1, int(max_scopes))
+        self._max_local_buckets = max(1, int(max_local_buckets))
         self._aimd_states: dict[str, _AimdScopeState] = {}
         self._local_buckets: dict[str, _LocalTokenBucket] = {}
         self._cached_scripts: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+        self._last_scope_evict_mono: float = 0.0
+        self._last_bucket_evict_mono: float = 0.0
 
     def reset(self) -> None:
         """清空 AIMD 缩放状态、本地令牌桶与脚本缓存。"""
         self._aimd_states.clear()
         self._local_buckets.clear()
         self._cached_scripts.clear()
+        self._last_scope_evict_mono = 0.0
+        self._last_bucket_evict_mono = 0.0
+
+    def _evict_aimd_states(self, now: float, *, force: bool = False) -> None:
+        evict_interval = min(60.0, self._idle_ttl_seconds)
+        if not force and len(self._aimd_states) <= self._max_scopes and (now - self._last_scope_evict_mono) < evict_interval:
+            return
+        self._last_scope_evict_mono = now
+        expired = [
+            key
+            for key, st in self._aimd_states.items()
+            if st.congested_until <= now and (now - st.last_touched_mono) >= self._idle_ttl_seconds
+        ]
+        for key in expired:
+            self._aimd_states.pop(key, None)
+        overflow = len(self._aimd_states) - self._max_scopes
+        if overflow > 0:
+            victims = sorted(
+                self._aimd_states.items(),
+                key=lambda item: (item[1].congested_until > now, item[1].last_touched_mono),
+            )[:overflow]
+            for key, _ in victims:
+                self._aimd_states.pop(key, None)
+
+    def _evict_local_buckets(self, now: float, *, force: bool = False) -> None:
+        evict_interval = min(60.0, self._idle_ttl_seconds)
+        if not force and len(self._local_buckets) <= self._max_local_buckets and (now - self._last_bucket_evict_mono) < evict_interval:
+            return
+        self._last_bucket_evict_mono = now
+        expired = [
+            key
+            for key, bkt in self._local_buckets.items()
+            if (now - bkt.last_refill_mono) >= self._idle_ttl_seconds
+        ]
+        for key in expired:
+            self._local_buckets.pop(key, None)
+        overflow = len(self._local_buckets) - self._max_local_buckets
+        if overflow > 0:
+            victims = sorted(self._local_buckets.items(), key=lambda item: item[1].last_refill_mono)[:overflow]
+            for key, _ in victims:
+                self._local_buckets.pop(key, None)
 
     def _scope(self, scope_key: str) -> _AimdScopeState:
+        now = time.monotonic()
         state = self._aimd_states.get(scope_key)
         if state is None:
-            state = _AimdScopeState(scale=self._max_scale)
+            self._evict_aimd_states(now, force=len(self._aimd_states) >= self._max_scopes)
+            state = _AimdScopeState(scale=self._max_scale, last_touched_mono=now)
             self._aimd_states[scope_key] = state
+            if len(self._aimd_states) > self._max_scopes:
+                self._evict_aimd_states(now, force=True)
+        else:
+            state.last_touched_mono = now
         return state
 
     def aimd_scale(self, scope_key: str) -> float:
         """返回指定作用域当前的 AIMD 动态容量缩放因子。"""
+        now = time.monotonic()
         state = self._aimd_states.get(scope_key)
-        return state.scale if state is not None else self._max_scale
+        if state is None:
+            return self._max_scale
+        if state.congested_until <= now and (now - state.last_touched_mono) >= self._idle_ttl_seconds:
+            self._aimd_states.pop(scope_key, None)
+            return self._max_scale
+        return state.scale
 
     def effective_limit(self, scope_key: str, base_limit: int) -> int:
         """将基础容量配额按当前 AIMD 缩放因子折算为有效配额（至少保留 1）。"""
@@ -647,8 +717,13 @@ class DistributedRateGovernor:
         state = self._aimd_states.get(scope_key)
         if state is None:
             return 0.0
-        remaining = state.congested_until - time.monotonic()
-        return remaining if remaining > 0 else 0.0
+        now = time.monotonic()
+        remaining = state.congested_until - now
+        if remaining > 0:
+            return remaining
+        if (now - state.last_touched_mono) >= self._idle_ttl_seconds:
+            self._aimd_states.pop(scope_key, None)
+        return 0.0
 
     def is_congested(self, scope_key: str) -> bool:
         return self.congestion_remaining(scope_key) > 0.0
@@ -767,6 +842,7 @@ class DistributedRateGovernor:
             remaining = max(0.0, tokens - effective_cost)
             self._local_buckets[key] = _LocalTokenBucket(tokens=remaining, last_refill_mono=now)
             min_rem = remaining if min_rem is None else min(min_rem, remaining)
+        self._evict_local_buckets(now, force=len(self._local_buckets) > self._max_local_buckets)
 
         return RateLimitDecision(
             allowed=True,

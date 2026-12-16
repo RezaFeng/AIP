@@ -89,6 +89,7 @@ from app.services.harness.prompts import append_deferred_tools_reminder, build_s
 from app.services.providers.dialects import ModelRetryWindowExpired
 from app.services.providers.gateway import MODEL_RETRY_WINDOW_SECONDS, model_retry_hint
 from app.services.runs.hooks import (
+    RunSourceRecord,
     iter_run_inbox_delivery_providers,
     iter_run_source_extraction_listeners,
     iter_wire_request_enrichers,
@@ -445,10 +446,15 @@ class SemanticLivenessCapability(AbstractCapability["HarnessDeps"]):
 
         raise StagnationAlertPause(
             {
+                "code": reason,
                 "reason": reason,
                 "summary": summary,
                 "diagnostics": diagnostics,
-                "suggested_actions": ["continue", "redirect", "stop"],
+                "suggested_prompts": [
+                    "换一种实现路径，避免重复调用失败命令",
+                    "先总结当前卡点并向我确认下一步",
+                    "缩小修改范围，分步验证",
+                ],
             }
         )
 
@@ -1045,7 +1051,12 @@ async def run_harness_loop(
         threshold_cap,
         CompactOnRequest(min_tokens=16_000, max_per_run=6),
         tiered_compaction,
-        SemanticLivenessCapability(),
+        SemanticLivenessCapability(
+            window_steps=deps.settings.run.stagnation_window_steps,
+            strike2_window_steps=deps.settings.run.stagnation_strike2_window_steps,
+            error_collision_threshold=deps.settings.run.stagnation_error_collision_threshold,
+            min_window_tokens=deps.settings.run.stagnation_min_window_tokens,
+        ),
         _make_loop_capability(),
         WrapUpAtLimits(),
         ContextAndSteeringCapability(),
@@ -1154,15 +1165,18 @@ async def run_harness_loop(
                 if acked_steer_items and (source_listeners := iter_run_source_extraction_listeners()):
                     current_run = await db.get(AgentRun, cfg.run_id)
                     sources = [
-                        {
-                            "source_kind": "user_steering",
-                            "source_id": str(item.get("id") or ""),
-                            "run_id": cfg.run_id,
-                            "thread_id": cfg.thread_id,
-                            "content": str(item.get("content") or ""),
-                            "sender_user_id": item.get("sender_user_id"),
-                            "sender_name": item.get("sender_name"),
-                        }
+                        RunSourceRecord(
+                            source_type="user_steering",
+                            source_id=str(item.get("id") or ""),
+                            text=str(item.get("content") or ""),
+                            run_id=cfg.run_id,
+                            thread_id=cfg.thread_id,
+                            source_version=cfg.run_id,
+                            extra={
+                                "sender_user_id": item.get("sender_user_id"),
+                                "sender_name": item.get("sender_name"),
+                            },
+                        )
                         for item in acked_steer_items
                         if isinstance(item.get("content"), str) and item["content"].strip()
                     ]

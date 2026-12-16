@@ -1,8 +1,7 @@
 import asyncio
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-import json
 import time
 from typing import Any, Protocol
 
@@ -81,13 +80,14 @@ from app.services.providers.gateway import RequestContext, build_chat_model
 from app.services.runs.events import persist_run_task_list
 from app.services.runs.hooks import (
     RunContextUnavailableError,
+    RunSourceRecord,
     iter_run_completion_guards,
     iter_run_context_providers,
     iter_run_source_extraction_listeners,
     new_trace_id,
     read_committed_checkpoint,
 )
-from app.services.runs.interrupts import get_interrupt_handler, persist_interrupt
+from app.services.runs.interrupts import format_ask_user_resolution_text, get_interrupt_handler, persist_interrupt
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     LeaseMonitorError,
@@ -120,29 +120,7 @@ def _extract_plain_text_input(content: str | list[str | BinaryContent | ImageUrl
     return "\n".join(part.strip() for part in content if isinstance(part, str) and part.strip()).strip()
 
 
-def _format_ask_user_answer_text(answer: Mapping[str, Any]) -> str:
-    raw_answers = answer.get("answers")
-    if isinstance(raw_answers, list) and raw_answers:
-        parts: list[str] = []
-        for entry in raw_answers:
-            if not isinstance(entry, Mapping):
-                continue
-            header = str(entry.get("header") or "").strip()
-            selected = [str(v).strip() for v in (entry.get("selected") or ()) if str(v).strip()]
-            custom = str(entry.get("custom_answer") or entry.get("custom_text") or "").strip()
-            chunks = [*selected, *([custom] if custom else [])]
-            if chunks:
-                parts.append(f"{header}: {', '.join(chunks)}" if header else ", ".join(chunks))
-        if parts:
-            return "\n".join(parts)
-    selected = [str(v).strip() for v in (answer.get("selected") or ()) if str(v).strip()]
-    custom = str(answer.get("custom_text") or answer.get("custom_answer") or "").strip()
-    if selected or custom:
-        return ", ".join([*selected, *([custom] if custom else [])])
-    return json.dumps(dict(answer), ensure_ascii=False, default=str)
-
-
-async def _emit_run_sources(db: AsyncSession, run: AgentRun, sources: list[dict[str, Any]]) -> None:
+async def _emit_run_sources(db: AsyncSession, run: AgentRun, sources: Sequence[RunSourceRecord | Mapping[str, Any]]) -> None:
     listeners = iter_run_source_extraction_listeners()
     if not listeners or not sources:
         return
@@ -198,6 +176,7 @@ class RunExecutionContext:
     last_step_index: int = 0
     active_deps: HarnessDeps | None = None
     drain_event: asyncio.Event | None = None
+    input_message_id: int | None = None
 
     @property
     def run_id(self) -> str:
@@ -402,7 +381,16 @@ async def prepare_run_context(
                     run.trace_id = new_trace_id()
                 lease_token = run.lease_token or ""
                 catalog_model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
-                input_text = await db.scalar(select(AgentRunMessage.content).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER))
+                user_msg_row = (
+                    await db.execute(
+                        select(AgentRunMessage.id, AgentRunMessage.content)
+                        .where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER)
+                        .order_by(AgentRunMessage.id.asc())
+                        .limit(1)
+                    )
+                ).first()
+                input_message_id = int(user_msg_row[0]) if user_msg_row is not None else None
+                input_text = user_msg_row[1] if user_msg_row is not None else None
                 if not input_text:
                     return await fail_run(db, run_id, lease_token, "runtime_error")
                 if run.agent_id is not None:
@@ -552,6 +540,7 @@ async def prepare_run_context(
         context_messages=context_messages,
         step_counter=int(run.model_call_count or 0),
         drain_event=drain_event,
+        input_message_id=input_message_id,
     )
 
 
@@ -595,24 +584,26 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
             await handler.before_resume(db, ctx.run, ctx.interrupt, lease_token=ctx.lease_token)
             if ctx.interrupt.kind == InterruptKind.USER_QUESTION and isinstance(ctx.interrupt.resolution, Mapping):
                 raw_answer = ctx.interrupt.resolution.get("answer")
-                if isinstance(raw_answer, Mapping):
-                    answer_text = _format_ask_user_answer_text(raw_answer)
-                    if answer_text:
-                        await _emit_run_sources(
-                            db,
-                            ctx.run,
-                            [
-                                {
-                                    "source_kind": "ask_user_answer",
-                                    "source_id": ctx.interrupt.id,
-                                    "run_id": ctx.run_id,
-                                    "thread_id": ctx.thread_id,
-                                    "content": answer_text,
+                answer_text = format_ask_user_resolution_text(ctx.interrupt.resolution)
+                if answer_text:
+                    await _emit_run_sources(
+                        db,
+                        ctx.run,
+                        [
+                            RunSourceRecord(
+                                source_type="ask_user_answer",
+                                source_id=ctx.interrupt.id,
+                                text=answer_text,
+                                run_id=ctx.run_id,
+                                thread_id=ctx.thread_id,
+                                source_version=ctx.run_id,
+                                extra={
                                     "question": (ctx.interrupt.payload or {}).get("question"),
-                                    "answer": dict(raw_answer),
-                                }
-                            ],
-                        )
+                                    "answer": dict(raw_answer) if isinstance(raw_answer, Mapping) else {},
+                                },
+                            )
+                        ],
+                    )
         if ctx.interrupt.kind == InterruptKind.STAGNATION_ALERT:
             live = state.liveness_state
             live["stagnation_strikes"] = 0
@@ -621,14 +612,8 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
             live["oscillation_hits"] = 0
             live["window_tokens"] = 0
             resolution = ctx.interrupt.resolution if isinstance(ctx.interrupt.resolution, Mapping) else {}
-            answer = resolution.get("answer") if isinstance(resolution.get("answer"), Mapping) else {}
-            guidance = ""
-            if isinstance(answer, Mapping):
-                for key in ("instruction", "guidance", "custom_text", "custom_answer", "text"):
-                    val = answer.get(key)
-                    if isinstance(val, str) and val.strip():
-                        guidance = val.strip()
-                        break
+            raw_guidance = resolution.get("guidance")
+            guidance = raw_guidance.strip() if isinstance(raw_guidance, str) else ""
             resume_prompt = (
                 f"[停滞告警已由用户确认恢复，新的方向指导如下]\n{guidance}"
                 if guidance
@@ -697,19 +682,34 @@ async def reconcile_checkpoint(ctx: RunExecutionContext) -> PreparedExecution | 
         plain_input = _extract_plain_text_input(ctx.input_content)
         if plain_input:
             async with ctx.sessions.begin() as db:
-                await _emit_run_sources(
-                    db,
-                    ctx.run,
-                    [
-                        {
-                            "source_kind": "user_prompt",
-                            "source_id": ctx.run_id,
-                            "run_id": ctx.run_id,
-                            "thread_id": ctx.thread_id,
-                            "content": plain_input,
-                        }
-                    ],
-                )
+                msg_id = ctx.input_message_id
+                if msg_id is None:
+                    fetched_id = await db.scalar(
+                        select(AgentRunMessage.id)
+                        .where(
+                            AgentRunMessage.run_id == ctx.run_id,
+                            AgentRunMessage.role == MessageRole.USER,
+                            AgentRunMessage.is_deleted == 0,
+                        )
+                        .order_by(AgentRunMessage.id.asc())
+                        .limit(1)
+                    )
+                    msg_id = int(fetched_id) if fetched_id is not None else None
+                if msg_id is not None:
+                    await _emit_run_sources(
+                        db,
+                        ctx.run,
+                        [
+                            RunSourceRecord(
+                                source_type="user_prompt",
+                                source_id=str(msg_id),
+                                text=plain_input,
+                                run_id=ctx.run_id,
+                                thread_id=ctx.thread_id,
+                                source_version=ctx.run_id,
+                            )
+                        ],
+                    )
     prior_task_list = prior_run.task_list if prior_run is not None else None
     prior_state = prior_run.state if prior_run is not None else RunState.COMPLETED
     inherited_task_list = prepare_inherited_task_list(prior_task_list, prior_state)

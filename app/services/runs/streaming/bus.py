@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import Callable, Collection
+from collections import OrderedDict
+from collections.abc import Callable, Collection, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 import inspect
@@ -31,6 +32,10 @@ _LOCAL_WAKEUP_SEQ = 0
 _LOCAL_WAKEUP_REASON_SEQS: dict[str, int] = {}
 _LOCAL_WAKEUP_LISTENERS: set[Callable[[str], None]] = set()
 _LOCAL_CANCEL_LISTENERS: set[Callable[[str], None]] = set()
+_BLACKBOARD_REV_TTL_SECONDS = 3600
+_LOCAL_BLACKBOARD_MAX_ENTRIES = 4096
+_LOCAL_BLACKBOARD_REVISIONS: OrderedDict[str, tuple[int, float]] = OrderedDict()
+_TAIL_SCAN_COUNT = 8
 
 
 def _bump_local_wakeup(reason: str = "run_ready") -> None:
@@ -270,10 +275,92 @@ def run_stream_key(run_id: str) -> str:
     return f"ypoint:run_stream:{run_id}"
 
 
+def run_tail_seq_key(run_id: str) -> str:
+    return f"ypoint:run_tail_seq:{run_id}"
+
+
+def _blackboard_revision_key(scope_key: str) -> str:
+    return f"ypoint:blackboard:rev:{scope_key}"
+
+
+def _prune_local_blackboard_revisions(now: float) -> None:
+    if len(_LOCAL_BLACKBOARD_REVISIONS) <= 64:
+        return
+    expired = [
+        key
+        for key, (_rev, ts) in _LOCAL_BLACKBOARD_REVISIONS.items()
+        if now - ts >= _BLACKBOARD_REV_TTL_SECONDS
+    ]
+    for key in expired:
+        _LOCAL_BLACKBOARD_REVISIONS.pop(key, None)
+
+
+async def bump_blackboard_revision(scope_key: str, *, redis_enabled: bool | None = None) -> int:
+    """递增协作黑板修订号：启用且可达 Redis 时走 INCR + EXPIRE 3600，否则回退有界进程内字典。"""
+    cleaned = (scope_key or "").strip()
+    if not cleaned:
+        return 0
+    if redis_enabled is not False:
+        try:
+            redis = await get_redis_pool()
+            key = _blackboard_revision_key(cleaned)
+            pipeline_fn = getattr(redis, "pipeline", None)
+            if callable(pipeline_fn):
+                async with pipeline_fn(transaction=False) as pipe:
+                    pipe.incr(key)
+                    pipe.expire(key, _BLACKBOARD_REV_TTL_SECONDS)
+                    results = await asyncio.wait_for(pipe.execute(), timeout=0.3)
+                return int(results[0] or 0)
+            next_val = await asyncio.wait_for(redis.incr(key), timeout=0.3)
+            with suppress(RedisError, RuntimeError, TimeoutError, OSError):
+                await asyncio.wait_for(redis.expire(key, _BLACKBOARD_REV_TTL_SECONDS), timeout=0.3)
+            return int(next_val or 0)
+        except (RedisError, RuntimeError, TimeoutError, OSError):
+            pass
+    now = time.monotonic()
+    _prune_local_blackboard_revisions(now)
+    current, _ts = _LOCAL_BLACKBOARD_REVISIONS.get(cleaned, (0, now))
+    next_rev = current + 1
+    _LOCAL_BLACKBOARD_REVISIONS[cleaned] = (next_rev, now)
+    _LOCAL_BLACKBOARD_REVISIONS.move_to_end(cleaned)
+    while len(_LOCAL_BLACKBOARD_REVISIONS) > _LOCAL_BLACKBOARD_MAX_ENTRIES:
+        _LOCAL_BLACKBOARD_REVISIONS.popitem(last=False)
+    return next_rev
+
+
+async def get_blackboard_revision(scope_key: str, *, redis_enabled: bool | None = None) -> int:
+    """读取协作黑板当前修订号（O(1) 零 SQL 空闲判变）。"""
+    cleaned = (scope_key or "").strip()
+    if not cleaned:
+        return 0
+    if redis_enabled is not False:
+        try:
+            redis = await get_redis_pool()
+            raw = await asyncio.wait_for(redis.get(_blackboard_revision_key(cleaned)), timeout=0.3)
+            if raw is None:
+                return 0
+            if isinstance(raw, bytes):
+                raw = raw.decode("ascii", errors="replace")
+            return int(raw)
+        except (RedisError, RuntimeError, TimeoutError, OSError, ValueError, TypeError):
+            pass
+    now = time.monotonic()
+    entry = _LOCAL_BLACKBOARD_REVISIONS.get(cleaned)
+    if entry is None:
+        return 0
+    rev, ts = entry
+    if now - ts >= _BLACKBOARD_REV_TTL_SECONDS:
+        _LOCAL_BLACKBOARD_REVISIONS.pop(cleaned, None)
+        return 0
+    _LOCAL_BLACKBOARD_REVISIONS.move_to_end(cleaned)
+    return rev
+
+
 @dataclass(slots=True)
 class _LocalStreamBucket:
     entries: list[tuple[str, dict]] = field(default_factory=list)
     seq: int = 0
+    tail_ag_ui_seq: int = 0
     waiters: set[asyncio.Event] = field(default_factory=set)
     updated_at: float = field(default_factory=time.monotonic)
     terminal_at: float | None = None
@@ -308,6 +395,10 @@ def _append_local_stream(stream_key: str, entry: dict, *, terminal: bool = False
     bucket.seq += 1
     entry_id = f"{bucket.seq}-0"
     bucket.entries.append((entry_id, entry))
+    if entry.get("kind") == "ag_ui":
+        entry_seq = int(entry.get("sequence", 0))
+        if entry_seq > bucket.tail_ag_ui_seq:
+            bucket.tail_ag_ui_seq = entry_seq
     if len(bucket.entries) > _LOCAL_STREAM_MAX_ENTRIES:
         del bucket.entries[: len(bucket.entries) - _LOCAL_STREAM_MAX_ENTRIES]
     bucket.updated_at = now
@@ -494,15 +585,25 @@ async def publish_stream_entry(
     *,
     redis_enabled: bool = False,
     terminal: bool = False,
+    tail_seq_key: str | None = None,
 ) -> str:
     if redis_enabled:
         try:
             redis = await get_redis_pool()
             payload = json.dumps(entry, ensure_ascii=False)
             ttl = _REDIS_STREAM_TERMINAL_TTL if terminal else _REDIS_STREAM_ACTIVE_TTL
+            fields: dict[Any, Any] = {"data": payload}
+            kind = entry.get("kind")
+            if isinstance(kind, str) and kind:
+                fields["kind"] = kind
+            seq_val = entry.get("sequence")
+            if isinstance(seq_val, int) and not isinstance(seq_val, bool):
+                fields["seq"] = str(seq_val)
             async with redis.pipeline(transaction=False) as pipe:
-                pipe.xadd(stream_key, {"data": payload}, maxlen=_REDIS_STREAM_MAXLEN, approximate=True)
+                pipe.xadd(stream_key, fields, maxlen=_REDIS_STREAM_MAXLEN, approximate=True)
                 pipe.expire(stream_key, ttl)
+                if tail_seq_key is not None and kind == "ag_ui" and isinstance(seq_val, int):
+                    pipe.set(tail_seq_key, str(seq_val), ex=ttl)
                 pipe.publish(_STREAM_NOTIFY_CHANNEL, stream_key)
                 results = await asyncio.wait_for(pipe.execute(), timeout=0.5)
             return _decode_stream_id(results[0])
@@ -558,30 +659,92 @@ def _extract_contiguous_buffered_frames(
     return out
 
 
+def _entry_header_meta(fields: dict) -> tuple[str | None, int | None]:
+    """在不反序列化 JSON 正文的前提下读取 Stream 轻量头字段 (kind, seq)。"""
+    kind = _decode_field(fields, "kind")
+    seq_raw = _decode_field(fields, "seq")
+    seq_int: int | None = None
+    if seq_raw is not None:
+        with suppress(ValueError):
+            seq_int = int(seq_raw)
+    return kind, seq_int
+
+
+async def _redis_tail_seq_fast(redis: Any, run_id: str, stream_key: str) -> int:
+    """O(1) 获取 Redis 中指定运行的最新 AG-UI 帧序号：优先读单键 tail_seq，未命中再逆向扫最近 8 条。"""
+    get_fn = getattr(redis, "get", None)
+    if callable(get_fn):
+        with suppress(RedisError, RuntimeError, TimeoutError, OSError, ValueError, TypeError):
+            raw_tail = await asyncio.wait_for(get_fn(run_tail_seq_key(run_id)), timeout=0.3)
+            if raw_tail is not None:
+                if isinstance(raw_tail, bytes):
+                    raw_tail = raw_tail.decode("ascii", errors="replace")
+                val = int(raw_tail)
+                if val > 0:
+                    return val
+    raw_entries = await asyncio.wait_for(
+        redis.xrevrange(stream_key, "+", "-", count=_TAIL_SCAN_COUNT),
+        timeout=0.3,
+    )
+    for _raw_id, fields in raw_entries or ():
+        kind, seq_int = _entry_header_meta(fields)
+        if kind is not None:
+            if kind == "ag_ui" and seq_int is not None:
+                return seq_int
+            continue
+        parsed = _decode_stream_entry(fields)
+        if parsed is not None and parsed.get("kind") == "ag_ui":
+            return int(parsed.get("sequence", 0))
+    return 0
+
+
 async def buffered_tail_seq(run_id: str, *, redis_enabled: bool = False) -> int:
-    """返回指定运行流缓冲中最新 AG-UI 协议帧序号（忽略非 ag_ui 通知条目）。"""
+    """O(1) 返回指定运行流缓冲中最新 AG-UI 协议帧序号（忽略非 ag_ui 通知条目）。"""
     stream_key = run_stream_key(run_id)
     if redis_enabled:
         try:
             redis = await get_redis_pool()
-            raw_entries = await asyncio.wait_for(
-                redis.xrevrange(stream_key, "+", "-", count=_REDIS_STREAM_MAXLEN),
-                timeout=0.5,
-            )
-            for _raw_id, fields in raw_entries or ():
-                parsed = _decode_stream_entry(fields)
-                if parsed is not None and parsed.get("kind") == "ag_ui":
-                    return int(parsed.get("sequence", 0))
-            return 0
+            return await _redis_tail_seq_fast(redis, run_id, stream_key)
         except (RedisError, RuntimeError, TimeoutError, OSError):
             pass
     bucket = _LOCAL_STREAMS.get(stream_key)
     if bucket is None or not bucket.entries:
         return 0
+    if bucket.tail_ag_ui_seq > 0:
+        return bucket.tail_ag_ui_seq
     for _eid, payload in reversed(bucket.entries):
         if payload.get("kind") == "ag_ui":
             return int(payload.get("sequence", 0))
     return 0
+
+
+def _decode_needed_ag_ui_entries(
+    raw_entries: Sequence[tuple[Any, dict]],
+    *,
+    after: int,
+) -> tuple[list[dict[str, Any]], int | None]:
+    """仅反序列化 seq > after 的 ag_ui 帧，返回 (解析后条目, 观测到的最小 ag_ui seq)。"""
+    parsed_entries: list[dict[str, Any]] = []
+    min_ag_ui_seq: int | None = None
+    for _raw_id, fields in raw_entries:
+        kind, seq_int = _entry_header_meta(fields)
+        if kind is not None:
+            if kind != "ag_ui":
+                continue
+            if seq_int is not None:
+                if min_ag_ui_seq is None or seq_int < min_ag_ui_seq:
+                    min_ag_ui_seq = seq_int
+                if seq_int <= after:
+                    continue
+        parsed = _decode_stream_entry(fields)
+        if parsed is None or parsed.get("kind") != "ag_ui":
+            continue
+        p_seq = int(parsed.get("sequence", 0))
+        if min_ag_ui_seq is None or p_seq < min_ag_ui_seq:
+            min_ag_ui_seq = p_seq
+        if p_seq > after:
+            parsed_entries.append(parsed)
+    return parsed_entries, min_ag_ui_seq
 
 
 async def read_buffered_frames_after(
@@ -591,27 +754,50 @@ async def read_buffered_frames_after(
     limit: int = 500,
     redis_enabled: bool = False,
 ) -> list[dict[str, Any]]:
-    """从流缓冲读取严格连续衔接 after+1 的 AG-UI 帧；缓冲缺失 after+1 时返回空列表以回退 PG。"""
+    """从流缓冲读取严格连续衔接 after+1 的 AG-UI 帧；按尾部增量窗口读取避免全流反序列化，缺失时返回空列表以回退 PG。"""
     if after < 0 or limit < 1:
         raise ValueError("无效的流缓冲游标或数量")
     stream_key = run_stream_key(run_id)
     if redis_enabled:
         try:
             redis = await get_redis_pool()
-            raw_entries = await asyncio.wait_for(
-                redis.xrange(stream_key, "-", "+", count=_REDIS_STREAM_MAXLEN),
-                timeout=0.5,
+            tail_seq = await _redis_tail_seq_fast(redis, run_id, stream_key)
+            if tail_seq > 0 and tail_seq <= after:
+                return []
+
+            if after == 0:
+                fetch_count = min(_REDIS_STREAM_MAXLEN, max(limit * 2 + 16, 64))
+                raw_entries = list(
+                    (await asyncio.wait_for(redis.xrange(stream_key, "-", "+", count=fetch_count), timeout=0.5)) or ()
+                )
+                parsed_entries, _ = _decode_needed_ag_ui_entries(raw_entries, after=0)
+                frames = _extract_contiguous_buffered_frames(parsed_entries, after=0, limit=limit)
+                if len(frames) >= limit or len(raw_entries) < fetch_count:
+                    return frames
+            elif tail_seq > after:
+                delta = tail_seq - after
+                fetch_count = min(_REDIS_STREAM_MAXLEN, max(delta * 2 + 16, 32))
+                raw_rev = list(
+                    (await asyncio.wait_for(redis.xrevrange(stream_key, "+", "-", count=fetch_count), timeout=0.5)) or ()
+                )
+                raw_asc = list(reversed(raw_rev))
+                parsed_entries, min_seen = _decode_needed_ag_ui_entries(raw_asc, after=after)
+                if (min_seen is not None and min_seen <= after + 1) or len(raw_rev) < fetch_count:
+                    return _extract_contiguous_buffered_frames(parsed_entries, after=after, limit=limit)
+
+            # 仅当流中夹杂大量非 ag_ui 通知条目导致首窗口未覆盖 after+1 时回退扫描，但仍通过头字段跳过 seq <= after 避免无效 JSON 反序列化
+            raw_all = list(
+                (await asyncio.wait_for(redis.xrange(stream_key, "-", "+", count=_REDIS_STREAM_MAXLEN), timeout=0.5))
+                or ()
             )
-            parsed_entries: list[dict[str, Any]] = []
-            for _raw_id, fields in raw_entries or ():
-                parsed = _decode_stream_entry(fields)
-                if parsed is not None:
-                    parsed_entries.append(parsed)
-            return _extract_contiguous_buffered_frames(parsed_entries, after=after, limit=limit)
+            parsed_all, _ = _decode_needed_ag_ui_entries(raw_all, after=after)
+            return _extract_contiguous_buffered_frames(parsed_all, after=after, limit=limit)
         except (RedisError, RuntimeError, TimeoutError, OSError):
             pass
     bucket = _LOCAL_STREAMS.get(stream_key)
     if bucket is None or not bucket.entries:
+        return []
+    if bucket.tail_ag_ui_seq > 0 and bucket.tail_ag_ui_seq <= after:
         return []
     return _extract_contiguous_buffered_frames([payload for _eid, payload in bucket.entries], after=after, limit=limit)
 
@@ -636,6 +822,7 @@ async def publish_ag_ui_frame(
         },
         redis_enabled=redis_enabled,
         terminal=terminal,
+        tail_seq_key=run_tail_seq_key(run_id),
     )
 
 

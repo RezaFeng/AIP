@@ -185,7 +185,12 @@ class DatabaseRunQueue:
                 and_(
                     AgentRun.automation_id.is_(None),
                     AgentRun.execution_mode != RunExecutionMode.BACKGROUND.value,
-                    AgentRun.trigger_source != RunTriggerSource.AMBIENT.value,
+                    AgentRun.trigger_source.not_in(
+                        (
+                            RunTriggerSource.AMBIENT.value,
+                            RunTriggerSource.REACTIVE_WAKEUP.value,
+                        )
+                    ),
                     or_(
                         AgentRun.parent_run_id.is_(None),
                         AgentRun.trigger_source == RunTriggerSource.USER_DIRECT.value,

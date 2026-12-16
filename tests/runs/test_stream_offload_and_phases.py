@@ -702,3 +702,143 @@ async def test_execution_phase_projections_and_waiting_human_vs_subagents(tmp_pa
             assert second_sub_states[0]["id"] == child_id
             assert second_sub_states[0]["execution_phase"] == "tool_executing"
             await iterator.aclose()
+
+
+@pytest.mark.anyio
+async def test_bus_o1_tail_seq_incremental_read_and_blackboard_revisions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 bus.py Redis O(1) tail_seq 游标、尾部增量读取避免全流 XRANGE 与黑板修订号总线（Redis + 本地回退）。"""
+
+    class _FakePipe:
+        def __init__(self, client: "_FakeRedis") -> None:
+            self._client = client
+            self._ops: list[tuple] = []
+
+        async def __aenter__(self) -> "_FakePipe":
+            return self
+
+        async def __aexit__(self, *_exc) -> None:
+            return None
+
+        def xadd(self, key: str, fields: dict, **_kw) -> None:
+            self._ops.append(("xadd", key, dict(fields)))
+
+        def expire(self, key: str, ttl: int) -> None:
+            self._ops.append(("expire", key, ttl))
+
+        def set(self, key: str, val: str, ex: int | None = None) -> None:
+            self._ops.append(("set", key, val, ex))
+
+        def publish(self, channel: str, msg: str) -> None:
+            self._ops.append(("publish", channel, msg))
+
+        def incr(self, key: str) -> None:
+            self._ops.append(("incr", key))
+
+        async def execute(self) -> list:
+            out: list = []
+            for op in self._ops:
+                kind = op[0]
+                if kind == "xadd":
+                    _, key, fields = op
+                    stream = self._client.streams.setdefault(key, [])
+                    eid = f"{len(stream) + 1}-0"
+                    stream.append((eid, fields))
+                    out.append(eid)
+                elif kind == "expire":
+                    _, key, ttl = op
+                    self._client.ttls[key] = ttl
+                    out.append(True)
+                elif kind == "set":
+                    _, key, val, ex = op
+                    self._client.kv[key] = val
+                    if ex is not None:
+                        self._client.ttls[key] = ex
+                    out.append(True)
+                elif kind == "publish":
+                    out.append(1)
+                elif kind == "incr":
+                    _, key = op
+                    nxt = int(self._client.kv.get(key, 0)) + 1
+                    self._client.kv[key] = str(nxt)
+                    out.append(nxt)
+            return out
+
+    class _FakeRedis:
+        def __init__(self) -> None:
+            self.streams: dict[str, list[tuple[str, dict]]] = {}
+            self.kv: dict[str, str] = {}
+            self.ttls: dict[str, int] = {}
+            self.xrange_calls = 0
+            self.xrevrange_counts: list[int | None] = []
+            self.get_calls = 0
+
+        def pipeline(self, transaction: bool = False) -> _FakePipe:
+            del transaction
+            return _FakePipe(self)
+
+        async def get(self, key: str) -> str | None:
+            self.get_calls += 1
+            return self.kv.get(key)
+
+        async def xrevrange(self, key: str, _max: str = "+", _min: str = "-", count: int | None = None):
+            self.xrevrange_counts.append(count)
+            entries = list(reversed(self.streams.get(key, [])))
+            return entries[:count] if count is not None else entries
+
+        async def xrange(self, key: str, _min: str = "-", _max: str = "+", count: int | None = None):
+            self.xrange_calls += 1
+            entries = list(self.streams.get(key, []))
+            return entries[:count] if count is not None else entries
+
+    fake_redis = _FakeRedis()
+
+    async def _get_fake_pool():
+        return fake_redis
+
+    monkeypatch.setattr(bus_module, "get_redis_pool", _get_fake_pool)
+
+    run_id = "run-o1-cursor"
+    for seq in range(1, 51):
+        await bus_module.publish_ag_ui_frame(
+            run_id,
+            seq,
+            seq - 1,
+            {"type": "TEXT_MESSAGE_CONTENT", "delta": f"d{seq}"},
+            redis_enabled=True,
+        )
+
+    # 1) buffered_tail_seq 命中单键 GET（O(1)，零 XRANGE / XREVRANGE）
+    tail = await bus_module.buffered_tail_seq(run_id, redis_enabled=True)
+    assert tail == 50
+    assert fake_redis.get_calls == 1
+    assert fake_redis.xrange_calls == 0
+    assert fake_redis.xrevrange_counts == []
+
+    # 2) 单键丢失时仅逆向扫最近 8 条（O(1)），绝不扫全流
+    fake_redis.kv.pop(bus_module.run_tail_seq_key(run_id), None)
+    tail_fallback = await bus_module.buffered_tail_seq(run_id, redis_enabled=True)
+    assert tail_fallback == 50
+    assert fake_redis.xrevrange_counts == [8]
+
+    # 3) read_buffered_frames_after 尾部已追平时 O(1) 短路返回空列表，增量拉取仅用小窗口 XREVRANGE 不走全流 XRANGE
+    fake_redis.kv[bus_module.run_tail_seq_key(run_id)] = "50"
+    fake_redis.xrevrange_counts.clear()
+    assert await bus_module.read_buffered_frames_after(run_id, after=50, redis_enabled=True) == []
+    assert fake_redis.xrange_calls == 0 and fake_redis.xrevrange_counts == []
+
+    delta_frames = await bus_module.read_buffered_frames_after(run_id, after=46, redis_enabled=True)
+    assert [f["sequence"] for f in delta_frames] == [47, 48, 49, 50]
+    assert fake_redis.xrange_calls == 0
+    assert fake_redis.xrevrange_counts == [32]
+
+    # 4) 黑板修订号总线：Redis 模式走 INCR + EXPIRE 3600 / GET；无 Redis 时走有界本地字典
+    assert await bus_module.get_blackboard_revision("session:s1", redis_enabled=True) == 0
+    assert await bus_module.bump_blackboard_revision("session:s1", redis_enabled=True) == 1
+    assert await bus_module.bump_blackboard_revision("session:s1", redis_enabled=True) == 2
+    assert await bus_module.get_blackboard_revision("session:s1", redis_enabled=True) == 2
+    assert fake_redis.ttls["ypoint:blackboard:rev:session:s1"] == 3600
+
+    bus_module._LOCAL_BLACKBOARD_REVISIONS.clear()
+    assert await bus_module.get_blackboard_revision("session:local-1", redis_enabled=False) == 0
+    assert await bus_module.bump_blackboard_revision("session:local-1", redis_enabled=False) == 1
+    assert await bus_module.get_blackboard_revision("session:local-1", redis_enabled=False) == 1

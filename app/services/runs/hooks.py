@@ -1,5 +1,5 @@
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 from uuid import uuid4
@@ -96,6 +96,47 @@ class WireRequestEnricher(Protocol):
         *,
         context_window: int | None,
     ) -> list[ModelMessage]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class RunSourceRecord(Mapping[str, Any]):
+    """强类型运行记忆来源记录，同时实现只读 Mapping 协议以向后兼容既有监听器。"""
+
+    source_type: str
+    source_id: str
+    text: str | None = None
+    run_id: str | None = None
+    thread_id: str | None = None
+    source_version: str | None = None
+    extra: Mapping[str, Any] = field(default_factory=dict)
+
+    def _to_mapping(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "source_type": self.source_type,
+            "source_kind": self.source_type,
+            "source_id": self.source_id,
+        }
+        if self.text is not None:
+            payload["text"] = self.text
+            payload["content"] = self.text
+        if self.run_id is not None:
+            payload["run_id"] = self.run_id
+        if self.thread_id is not None:
+            payload["thread_id"] = self.thread_id
+        if self.source_version is not None:
+            payload["source_version"] = self.source_version
+        for key, value in self.extra.items():
+            payload.setdefault(key, value)
+        return payload
+
+    def __getitem__(self, key: str) -> Any:
+        return self._to_mapping()[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._to_mapping())
+
+    def __len__(self) -> int:
+        return len(self._to_mapping())
 
 
 class RunSourceExtractionListener(Protocol):

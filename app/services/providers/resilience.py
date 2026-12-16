@@ -259,6 +259,7 @@ class ProviderRateLimitState:
     recovery_until: float = 0.0
     last_status_code: int | None = None
     last_observed_at: float = 0.0
+    last_touched_mono: float = 0.0
 
 
 @dataclass(slots=True)
@@ -271,35 +272,113 @@ class ModelHealthState:
     consecutive_failures: int = 0
     probe_in_flight: bool = False
     probe_token: str | None = None
+    last_touched_mono: float = 0.0
+
+
+_DEFAULT_RESILIENCE_IDLE_TTL_SECONDS = 3600.0
+_DEFAULT_RESILIENCE_MAX_MODELS = 2048
+_DEFAULT_RESILIENCE_MAX_PROVIDERS = 512
 
 
 class ModelResilienceRegistry:
     """按 provider_id 管理三车道 QoS 并发排队与限流观测，按 model_id 管理 AIMD/Retry-After 冷却与半开熔断。"""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        idle_ttl_seconds: float = _DEFAULT_RESILIENCE_IDLE_TTL_SECONDS,
+        max_models: int = _DEFAULT_RESILIENCE_MAX_MODELS,
+        max_providers: int = _DEFAULT_RESILIENCE_MAX_PROVIDERS,
+    ) -> None:
+        self._idle_ttl_seconds = max(0.01, float(idle_ttl_seconds))
+        self._max_models = max(1, int(max_models))
+        self._max_providers = max(1, int(max_providers))
         self._states: dict[int, ModelHealthState] = {}
         self._provider_states: dict[int, ProviderRateLimitState] = {}
         self._limiter = DistributedConcurrencyLimiter(redis_factory=lambda: get_redis_pool())
         self._rate_governor = DistributedRateGovernor(redis_factory=lambda: get_redis_pool())
         self._held_leases: dict[str, ConcurrencyLease] = {}
         self._release_probe_scripts: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+        self._last_model_evict_mono: float = 0.0
+        self._last_provider_evict_mono: float = 0.0
 
     @property
     def rate_governor(self) -> DistributedRateGovernor:
         return self._rate_governor
 
+    def _evict_model_states(self, now: float, *, force: bool = False) -> None:
+        evict_interval = min(60.0, self._idle_ttl_seconds)
+        if not force and len(self._states) <= self._max_models and (now - self._last_model_evict_mono) < evict_interval:
+            return
+        self._last_model_evict_mono = now
+        expired = [
+            mid
+            for mid, st in self._states.items()
+            if not st.probe_in_flight
+            and st.blocked_until <= now
+            and st.recovery_until <= now
+            and (now - st.last_touched_mono) >= self._idle_ttl_seconds
+        ]
+        for mid in expired:
+            self._states.pop(mid, None)
+        overflow = len(self._states) - self._max_models
+        if overflow > 0:
+            victims = sorted(
+                ((mid, st) for mid, st in self._states.items() if not st.probe_in_flight),
+                key=lambda item: (item[1].blocked_until > now or item[1].recovery_until > now, item[1].last_touched_mono),
+            )[:overflow]
+            for mid, _ in victims:
+                self._states.pop(mid, None)
+
+    def _evict_provider_states(self, now: float, *, force: bool = False) -> None:
+        evict_interval = min(60.0, self._idle_ttl_seconds)
+        if (
+            not force
+            and len(self._provider_states) <= self._max_providers
+            and (now - self._last_provider_evict_mono) < evict_interval
+        ):
+            return
+        self._last_provider_evict_mono = now
+        expired = [
+            pid
+            for pid, st in self._provider_states.items()
+            if st.recovery_until <= now and (now - st.last_touched_mono) >= self._idle_ttl_seconds
+        ]
+        for pid in expired:
+            self._provider_states.pop(pid, None)
+        overflow = len(self._provider_states) - self._max_providers
+        if overflow > 0:
+            victims = sorted(
+                self._provider_states.items(),
+                key=lambda item: (item[1].recovery_until > now, item[1].last_touched_mono),
+            )[:overflow]
+            for pid, _ in victims:
+                self._provider_states.pop(pid, None)
+
     def _state(self, model_id: int) -> ModelHealthState:
+        now = time.monotonic()
         state = self._states.get(model_id)
         if state is None:
-            state = ModelHealthState()
+            self._evict_model_states(now, force=len(self._states) >= self._max_models)
+            state = ModelHealthState(last_touched_mono=now)
             self._states[model_id] = state
+            if len(self._states) > self._max_models:
+                self._evict_model_states(now, force=True)
+        else:
+            state.last_touched_mono = now
         return state
 
     def _provider_state(self, provider_id: int) -> ProviderRateLimitState:
+        now = time.monotonic()
         state = self._provider_states.get(provider_id)
         if state is None:
-            state = ProviderRateLimitState()
+            self._evict_provider_states(now, force=len(self._provider_states) >= self._max_providers)
+            state = ProviderRateLimitState(last_touched_mono=now)
             self._provider_states[provider_id] = state
+            if len(self._provider_states) > self._max_providers:
+                self._evict_provider_states(now, force=True)
+        else:
+            state.last_touched_mono = now
         return state
 
     def reset(self) -> None:
@@ -309,6 +388,8 @@ class ModelResilienceRegistry:
         self._limiter.reset()
         self._rate_governor.reset()
         self._release_probe_scripts.clear()
+        self._last_model_evict_mono = 0.0
+        self._last_provider_evict_mono = 0.0
 
     def get_state(self, model_id: int) -> ModelHealthState:
         return self._state(model_id)

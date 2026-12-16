@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import timedelta
 import re
 from typing import Any
+import weakref
 from zoneinfo import ZoneInfo
 
 from loguru import logger
@@ -16,6 +17,7 @@ from pydantic_ai_harness import AskUser, Planning
 from pydantic_ai_harness.ask_user import TOOL_NAME as ASK_USER_TOOL_NAME
 from pydantic_ai_harness.planning import PlanItem, TaskStatus
 from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate, WorkspaceOverflowStore
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.run import InterruptKind, RunCallKind, TaskItemStatus
@@ -24,6 +26,7 @@ from app.core.settings import AppSettings
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
+from app.schemas.task_list import validate_task_dag
 from app.services.runs.events import persist_run_task_list
 from app.services.runs.interrupts import (
     format_external_event_resume_result,
@@ -178,6 +181,21 @@ _PUBLIC_TO_PLAN_STATUS: dict[str, TaskStatus] = {
 }
 
 
+_ACTIVE_PLAN_STORES: weakref.WeakValueDictionary[str, "RunPlanStore"] = weakref.WeakValueDictionary()
+
+
+def get_active_plan_store(run_id: str) -> "RunPlanStore | None":
+    """返回本进程内指定 run_id 活跃持有的 RunPlanStore 实例（无则返回 None）。"""
+    return _ACTIVE_PLAN_STORES.get(run_id)
+
+
+def unregister_plan_store(run_id: str, store: "RunPlanStore | None" = None) -> None:
+    """在运行结束清理期注销活跃 RunPlanStore 引用。"""
+    current = _ACTIVE_PLAN_STORES.get(run_id)
+    if current is not None and (store is None or current is store):
+        _ACTIVE_PLAN_STORES.pop(run_id, None)
+
+
 class RunPlanStore:
     """基于原生 PlanStore 协议的真 DAG 任务计划持久化适配器，同步 parent_id/depends_on/关联运行与交付物至 AgentRun.task_list。"""
 
@@ -199,6 +217,37 @@ class RunPlanStore:
         self._items: list[PlanItem] = self._hydrate(initial_snapshot)
         # 单 Run 进程内串行锁：防止同一轮模型并发调用 update_task_status 等计划工具时乱序覆盖 revision / task_list。
         self._lock = asyncio.Lock()
+        if run_id:
+            _ACTIVE_PLAN_STORES[run_id] = self
+
+    @staticmethod
+    def _validate_dag_or_retry(items: Sequence[PlanItem]) -> None:
+        try:
+            validate_task_dag(items)
+        except ValueError as exc:
+            raise ModelRetry(f"任务清单 DAG 校验失败：{exc}。请修正步骤 id、parent_id 或 depends_on 后重试。") from exc
+
+    def merge_item_metadata(
+        self,
+        item_id: str,
+        *,
+        assigned_run_ids: Sequence[str] = (),
+        deliverable_artifact_ids: Sequence[str] = (),
+        revision: int | None = None,
+    ) -> None:
+        """同步合并来自数据库侧（如子代理委派/交付物回流）的最新任务项元数据，消除内存缓存陈旧覆写。"""
+        cleaned_id = (item_id or "").strip()
+        if not cleaned_id:
+            return
+        meta = self._item_meta.setdefault(cleaned_id, {"assigned_run_ids": [], "deliverable_artifact_ids": []})
+        if assigned_run_ids:
+            meta["assigned_run_ids"] = self._clean_str_list([*meta["assigned_run_ids"], *assigned_run_ids])
+        if deliverable_artifact_ids:
+            meta["deliverable_artifact_ids"] = self._clean_str_list(
+                [*meta["deliverable_artifact_ids"], *deliverable_artifact_ids]
+            )
+        if revision is not None and revision > self._revision:
+            self._revision = int(revision)
 
     @staticmethod
     def _clean_str_list(raw: Any) -> list[str]:
@@ -306,14 +355,41 @@ class RunPlanStore:
     async def _persist(self) -> None:
         if not self._lease_token:
             return
-        self._revision += 1
-        snapshot = {
-            "version": 1,
-            "revision": self._revision,
-            "items": [self._serialize_item(item) for item in self._items],
-        }
         async with self._sessions.begin() as db:
+            stmt = select(AgentRun).where(AgentRun.id == self._run_id, AgentRun.is_deleted == 0)
+            bind = db.get_bind()
+            if bind is not None and bind.dialect.name == "postgresql":
+                stmt = stmt.with_for_update()
+            current_run = await db.scalar(stmt)
+            db_snapshot = current_run.task_list if (current_run is not None and isinstance(current_run.task_list, dict)) else None
+            db_meta = self._extract_item_meta(db_snapshot)
+            db_revision = int(db_snapshot.get("revision") or 0) if db_snapshot is not None else 0
+
+            # 行锁下与数据库最新 assigned_run_ids / deliverable_artifact_ids 并集保留，彻底根除并发 Lost Update
+            merged_meta: dict[str, dict[str, list[str]]] = {}
+            for item in self._items:
+                local_entry = self._item_meta.get(item.id) or {}
+                db_entry = db_meta.get(item.id) or {}
+                assigned = self._clean_str_list(
+                    [*(local_entry.get("assigned_run_ids") or ()), *(db_entry.get("assigned_run_ids") or ())]
+                )
+                deliverables = self._clean_str_list(
+                    [*(local_entry.get("deliverable_artifact_ids") or ()), *(db_entry.get("deliverable_artifact_ids") or ())]
+                )
+                if assigned or deliverables:
+                    merged_meta[item.id] = {
+                        "assigned_run_ids": assigned,
+                        "deliverable_artifact_ids": deliverables,
+                    }
+            self._item_meta = merged_meta
+            next_revision = max(self._revision, db_revision) + 1
+            snapshot = {
+                "version": 1,
+                "revision": next_revision,
+                "items": [self._serialize_item(item) for item in self._items],
+            }
             await persist_run_task_list(db, self._run_id, self._lease_token, snapshot)
+            self._revision = next_revision
         await notify_run_event(self._run_id, redis_enabled=self._redis_enabled)
 
     async def get_items(self) -> list[PlanItem]:
@@ -321,7 +397,9 @@ class RunPlanStore:
 
     async def set_items(self, items: list[PlanItem]) -> None:
         async with self._lock:
-            self._items = [item.model_copy(deep=True) for item in items]
+            candidates = [item.model_copy(deep=True) for item in items]
+            self._validate_dag_or_retry(candidates)
+            self._items = candidates
             valid_ids = {item.id for item in self._items}
             self._item_meta = {k: v for k, v in self._item_meta.items() if k in valid_ids}
             await self._persist()
@@ -335,6 +413,7 @@ class RunPlanStore:
             if any(existing.id == item.id for existing in self._items):
                 raise ValueError(f"A step with id {item.id!r} is already in this plan.")
             stored = item.model_copy(deep=True)
+            self._validate_dag_or_retry([*self._items, stored])
             self._items.append(stored)
             await self._persist()
             return stored.model_copy(deep=True)
@@ -350,21 +429,26 @@ class RunPlanStore:
         depends_on: list[str] | None = None,
     ) -> PlanItem | None:
         async with self._lock:
-            item = next((entry for entry in self._items if entry.id == item_id), None)
-            if item is None:
+            idx = next((i for i, entry in enumerate(self._items) if entry.id == item_id), None)
+            if idx is None:
                 return None
+            candidate = self._items[idx].model_copy(deep=True)
             if content is not None:
-                item.content = content
+                candidate.content = content
             if status is not None:
-                item.status = status
+                candidate.status = status
             if active_form is not None:
-                item.active_form = active_form
+                candidate.active_form = active_form
             if parent_id is not None:
-                item.parent_id = parent_id
+                candidate.parent_id = parent_id
             if depends_on is not None:
-                item.depends_on = list(depends_on)
+                candidate.depends_on = list(depends_on)
+            candidates = list(self._items)
+            candidates[idx] = candidate
+            self._validate_dag_or_retry(candidates)
+            self._items[idx] = candidate
             await self._persist()
-            return item.model_copy(deep=True)
+            return candidate.model_copy(deep=True)
 
     async def remove_item(self, item_id: str) -> bool:
         async with self._lock:
@@ -372,9 +456,87 @@ class RunPlanStore:
                 if item.id == item_id:
                     self._items.pop(index)
                     self._item_meta.pop(item_id, None)
+                    for remaining in self._items:
+                        if remaining.parent_id == item_id:
+                            remaining.parent_id = None
+                        if remaining.depends_on and item_id in remaining.depends_on:
+                            remaining.depends_on = [dep for dep in remaining.depends_on if dep != item_id]
                     await self._persist()
                     return True
             return False
+
+
+async def link_run_task_metadata(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    item_id: str,
+    assigned_run_id: str | None = None,
+    deliverable_artifact_ids: Sequence[str] = (),
+) -> bool:
+    """并发安全地向 AgentRun.task_list 指定任务项合并子运行与交付物元数据，并同步刷新本进程活跃 RunPlanStore。"""
+    cleaned_item_id = (item_id or "").strip()
+    new_runs = [assigned_run_id.strip()] if isinstance(assigned_run_id, str) and assigned_run_id.strip() else []
+    new_arts = RunPlanStore._clean_str_list(deliverable_artifact_ids)
+    if not run_id or not cleaned_item_id or (not new_runs and not new_arts):
+        return False
+
+    stmt = select(AgentRun).where(AgentRun.id == run_id, AgentRun.is_deleted == 0)
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    run = await db.scalar(stmt)
+    if run is None or not isinstance(run.task_list, dict) or not isinstance(run.task_list.get("items"), list):
+        return False
+
+    raw_items = [dict(item) for item in run.task_list["items"] if isinstance(item, dict)]
+    target_idx = next(
+        (idx for idx, entry in enumerate(raw_items) if str(entry.get("id") or "").strip() == cleaned_item_id),
+        None,
+    )
+    if target_idx is None:
+        return False
+
+    target = raw_items[target_idx]
+    existing_runs = RunPlanStore._clean_str_list(target.get("assigned_run_ids"))
+    existing_arts = RunPlanStore._clean_str_list(target.get("deliverable_artifact_ids"))
+    merged_runs = RunPlanStore._clean_str_list([*existing_runs, *new_runs])
+    merged_arts = RunPlanStore._clean_str_list([*existing_arts, *new_arts])
+    changed = merged_runs != existing_runs or merged_arts != existing_arts
+
+    active_store = _ACTIVE_PLAN_STORES.get(run_id)
+    if not changed:
+        if active_store is not None:
+            active_store.merge_item_metadata(
+                cleaned_item_id,
+                assigned_run_ids=merged_runs,
+                deliverable_artifact_ids=merged_arts,
+            )
+        return False
+
+    target["assigned_run_ids"] = merged_runs
+    target["deliverable_artifact_ids"] = merged_arts
+    updated = {
+        **run.task_list,
+        "version": int(run.task_list.get("version") or 1),
+        "revision": int(run.task_list.get("revision") or 0) + 1,
+        "items": raw_items,
+    }
+    await db.execute(
+        update(AgentRun)
+        .where(AgentRun.id == run.id, AgentRun.is_deleted == 0)
+        .values(task_list=updated)
+        .execution_options(synchronize_session=False)
+    )
+    run.task_list = updated
+    if active_store is not None:
+        active_store.merge_item_metadata(
+            cleaned_item_id,
+            assigned_run_ids=merged_runs,
+            deliverable_artifact_ids=merged_arts,
+            revision=updated["revision"],
+        )
+    return True
 
 
 PLANNING_TOOL_DESCRIPTIONS: dict[str, str] = {
@@ -830,6 +992,7 @@ class WorkerToolResolver:
 
     async def close_run(self, run_id: str) -> None:
         try:
+            unregister_plan_store(run_id)
             for source in self._active_sources():
                 if isinstance(source, RunSessionCloseAware):
                     await source.close_run(run_id)

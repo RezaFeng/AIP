@@ -155,6 +155,65 @@ def _normalize_native_questions(raw_payload: Mapping[str, Any]) -> tuple[list[di
     return dumped, compat_question
 
 
+def format_ask_user_resolution_text(resolution: Any) -> str:
+    """单一真相源：从 AskUser 中断的 resolution（或 answer 子载荷）提取人类可读回答纯文本。"""
+    if not isinstance(resolution, Mapping):
+        return ""
+    payload: Mapping[str, Any] = (
+        resolution["answer"]
+        if isinstance(resolution.get("answer"), Mapping)
+        else resolution
+    )
+    if isinstance(payload.get("text"), str) and payload["text"].strip():
+        return payload["text"].strip()
+    raw_answers = payload.get("answers")
+    if isinstance(raw_answers, Mapping):
+        parts = [f"{k}: {v}" for k, v in raw_answers.items() if str(v).strip()]
+        if parts:
+            return "\n".join(parts)
+    if isinstance(raw_answers, list) and raw_answers:
+        parts: list[str] = []
+        for entry in raw_answers:
+            if isinstance(entry, Mapping):
+                header = str(entry.get("header") or entry.get("question") or "").strip()
+                raw_selected = entry.get("selected")
+                selected = (
+                    [str(v).strip() for v in raw_selected if str(v).strip()]
+                    if isinstance(raw_selected, list)
+                    else ([str(raw_selected).strip()] if isinstance(raw_selected, str) and raw_selected.strip() else [])
+                )
+                raw_custom = (
+                    entry.get("custom_answer")
+                    or entry.get("custom_text")
+                    or entry.get("answer")
+                    or entry.get("value")
+                )
+                if isinstance(raw_custom, list):
+                    custom = ", ".join(str(x).strip() for x in raw_custom if str(x).strip())
+                else:
+                    custom = str(raw_custom or "").strip()
+                chunks = [*selected, *([custom] if custom else [])]
+                if chunks:
+                    parts.append(f"{header}: {', '.join(chunks)}" if header else ", ".join(chunks))
+            elif str(entry).strip():
+                parts.append(str(entry).strip())
+        if parts:
+            return "\n".join(parts)
+    raw_selected = payload.get("selected")
+    selected = (
+        [str(v).strip() for v in raw_selected if str(v).strip()]
+        if isinstance(raw_selected, list)
+        else []
+    )
+    custom = str(payload.get("custom_text") or payload.get("custom_answer") or "").strip()
+    if selected or custom:
+        return ", ".join([*selected, *([custom] if custom else [])])
+    if payload is resolution and set(payload.keys()) <= {"decision", "scope"}:
+        return ""
+    dumped = json.dumps(dict(payload), ensure_ascii=False, default=str)
+    return dumped if dumped and dumped != "{}" else ""
+
+
 def build_native_ask_user_result(payload: Mapping[str, Any], resolution: Mapping[str, Any]) -> Any:
     """将已持久化的用户提问分辨率转换回原生 AskUserResult，注入 DeferredToolResults。"""
     dumped, _ = _normalize_native_questions(payload)
@@ -619,6 +678,15 @@ class ExternalEventInterruptHandler:
         return None
 
 
+_STAGNATION_MACHINE_CODES = frozenset({"repeated_error_collision", "oscillating_edits", "zero_progress_window"})
+_STAGNATION_ACTION_ENUMS = frozenset({"continue", "redirect", "stop"})
+_DEFAULT_STAGNATION_SUGGESTED_PROMPTS: tuple[str, ...] = (
+    "换一种实现路径，避免重复调用失败命令",
+    "先总结当前卡点并向我确认下一步",
+    "缩小修改范围，分步验证",
+)
+
+
 class StagnationAlertInterruptHandler:
     """语义停滞告警安全挂起中断处理器：允许用户或父控审查停滞诊断后决定继续推进、补充指导或终止运行。"""
 
@@ -632,19 +700,52 @@ class StagnationAlertInterruptHandler:
         raw_payload: dict,
     ) -> dict:
         del db, run_id, checkpoint_id
-        reason = str(raw_payload.get("reason") or "检测到连续多步消耗预算但未产生有效进展，已安全暂停等待人工确认").strip()[:512]
+        raw_code = raw_payload.get("code")
+        raw_reason = raw_payload.get("reason")
+        raw_summary = raw_payload.get("summary")
+        if isinstance(raw_code, str) and raw_code.strip():
+            code = raw_code.strip()[:64]
+        elif isinstance(raw_reason, str) and raw_reason.strip() and (
+            (isinstance(raw_summary, str) and raw_summary.strip()) or raw_reason.strip() in _STAGNATION_MACHINE_CODES
+        ):
+            code = raw_reason.strip()[:64]
+        else:
+            code = "stagnation_detected"
+
+        if isinstance(raw_summary, str) and raw_summary.strip():
+            reason = raw_summary.strip()[:512]
+        elif isinstance(raw_reason, str) and raw_reason.strip():
+            reason = raw_reason.strip()[:512]
+        else:
+            reason = "检测到连续多步消耗预算但未产生有效进展，已安全暂停等待人工确认"
+
         diagnostics = raw_payload.get("diagnostics")
-        suggested = raw_payload.get("suggested_actions")
+        raw_prompts = raw_payload.get("suggested_prompts")
+        if not isinstance(raw_prompts, list):
+            raw_prompts = raw_payload.get("suggested_actions")
+        cleaned_prompts = (
+            [
+                str(item).strip()
+                for item in raw_prompts
+                if isinstance(item, str)
+                and item.strip()
+                and item.strip().lower() not in _STAGNATION_ACTION_ENUMS
+            ][:6]
+            if isinstance(raw_prompts, list)
+            else []
+        )
+        if not cleaned_prompts:
+            cleaned_prompts = list(_DEFAULT_STAGNATION_SUGGESTED_PROMPTS)
+
         payload: dict[str, Any] = {
+            "code": code,
             "reason": reason,
             "diagnostics": dict(diagnostics) if isinstance(diagnostics, Mapping) else {
-                k: v for k, v in raw_payload.items() if k not in {"reason", "suggested_actions"}
+                k: v
+                for k, v in raw_payload.items()
+                if k not in {"code", "reason", "summary", "suggested_prompts", "suggested_actions"}
             },
-            "suggested_actions": (
-                [str(item).strip() for item in suggested if str(item).strip()][:6]
-                if isinstance(suggested, list)
-                else ["补充新的排查方向后继续执行", "停止本次运行并保留当前检查点"]
-            ),
+            "suggested_prompts": cleaned_prompts,
         }
         return payload
 
@@ -654,9 +755,10 @@ class StagnationAlertInterruptHandler:
             "kind": InterruptKind.STAGNATION_ALERT.value,
             "interrupt_id": interrupt_id,
             "expires_at": expires_at,
+            "code": payload.get("code"),
             "reason": payload.get("reason"),
             "diagnostics": payload.get("diagnostics") or {},
-            "suggested_actions": payload.get("suggested_actions") or [],
+            "suggested_prompts": payload.get("suggested_prompts") or [],
         }
 
     async def enrich_output(
@@ -702,7 +804,7 @@ class StagnationAlertInterruptHandler:
             return InterruptState.CANCELLED, {"decision": decision, "scope": str(scope)}, {}, True
         guidance = ""
         if isinstance(answer, Mapping):
-            raw_g = answer.get("guidance") or answer.get("custom_text") or answer.get("message") or answer.get("note")
+            raw_g = answer.get("guidance")
             if isinstance(raw_g, str):
                 guidance = raw_g.strip()[:4000]
         resolution: dict[str, Any] = {
