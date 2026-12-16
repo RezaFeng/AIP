@@ -5903,6 +5903,14 @@ export interface components {
              */
             status_label: string;
             /**
+             * Goal
+             * @description 关联话题的核心目标摘要
+             * @default
+             * @example 核对华南区 Q4 营收差异
+             * @example
+             */
+            goal: string;
+            /**
              * Latest Conclusion
              * @description 该话题最新进展或答复结论摘要
              * @default
@@ -5942,6 +5950,13 @@ export interface components {
              */
             filename: string;
             /**
+             * Sandbox Path
+             * @description 文件在智能体代码沙箱与 read_file 工具中的只读挂载路径
+             * @example /input/Q4营收分析报告.md
+             * @example null
+             */
+            sandbox_path?: string | null;
+            /**
              * Version No
              * @description 当前最新版本号
              * @default 1
@@ -5980,6 +5995,13 @@ export interface components {
              * @example null
              */
             change_summary?: string | null;
+            /**
+             * Note
+             * @description 共享参考文件附带备注；无备注时为空
+             * @example 财务部核定口径
+             * @example null
+             */
+            note?: string | null;
             /**
              * Updated At
              * @description 文件最新版本更新时间（UTC）
@@ -6144,6 +6166,14 @@ export interface components {
              * @example 0
              */
             files_overflow_count: number;
+            /**
+             * Rendered Prompt
+             * @description 后端按本黑板快照渲染并实际注入给智能体运行上下文的完整 Markdown 原文；无活跃协作黑板内容时为空字符串
+             * @default
+             * @example ## 项目工作区协作黑板（Q4财务复盘工作区）...
+             * @example
+             */
+            rendered_prompt: string;
         };
         /**
          * BlackboardTaskItemOut

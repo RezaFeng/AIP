@@ -1,4 +1,15 @@
-import { ArrowUpRight, BellRing, FileText, Layers, MessageSquare, Sparkles } from 'lucide-react';
+import {
+  ArrowUpRight,
+  BellRing,
+  Check,
+  Copy,
+  FileText,
+  Layers,
+  MessageSquare,
+  Sparkles,
+} from 'lucide-react';
+import { useState } from 'react';
+import { toast } from 'sonner';
 import type {
   BlackboardRelatedTopic,
   BlackboardSharedFile,
@@ -8,11 +19,22 @@ import type {
   FileRef,
 } from '@/api/chat';
 import { EmptyState } from '@/components/EmptyState';
+import { SegmentedControl, type SegmentedOption } from '@/components/SegmentedControl';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { useCopyState } from '@/hooks/useCopyState';
 import { cn } from '@/lib/utils';
+import { copyText } from '@/utils/clipboard';
 import { formatBytes, formatTime } from '@/utils/format';
 import { TONE_BADGE_CLASS, TONE_DOT_CLASS, type SubagentTone } from './subagentStatus';
 import type { SubagentTabTarget } from './Workspace';
+
+type BlackboardViewMode = 'structured' | 'raw';
+
+const VIEW_MODE_OPTIONS: SegmentedOption<BlackboardViewMode>[] = [
+  { value: 'structured', label: '结构化' },
+  { value: 'raw', label: 'Agent 原文' },
+];
 
 const SCOPE_TITLES: Record<BlackboardSnapshot['scope_kind'], string> = {
   session: '协作黑板',
@@ -21,9 +43,12 @@ const SCOPE_TITLES: Record<BlackboardSnapshot['scope_kind'], string> = {
 };
 
 const EMPTY_DESCRIPTIONS: Record<BlackboardSnapshot['scope_kind'], string> = {
-  space: '当群内 AI员工开展任务、沉淀话题进展或产出共享文件时，将在此实时汇总群协作态势',
-  project: '当项目内各对话推进目标、沉淀进展或产出共享文件时，将在此实时汇总项目协作态势',
-  session: '当对话沉淀目标结论、委派协作成员或产出会话文件时，将在此实时汇总协作态势',
+  session:
+    '当主控委派后台协作成员、收到异步回流信号或子成员产出交付物时，将在此同步展示注入给 AI员工的实时协作黑板',
+  project:
+    '当同项目存在其他开放对话进展、并发任务或挂载至 /input 的项目共享文件时，将在此同步展示注入给 AI员工的项目黑板',
+  space:
+    '当群内存在在途任务、开放话题进展或挂载至 /input 的群共享文件时，将在此同步展示注入给群 AI员工的共享黑板',
 };
 
 const SIGNAL_STATE_LABELS: Record<string, string> = {
@@ -43,6 +68,8 @@ const ACTIVE_STATUS_KINDS = new Set<BlackboardTaskItem['status_kind']>([
 interface BlackboardSummary {
   digest: BlackboardTopicDigest | null | undefined;
   hasDigest: boolean;
+  hasStructuredContent: boolean;
+  rawPrompt: string;
   activeTasks: BlackboardTaskItem[];
   pendingSignals: NonNullable<BlackboardSnapshot['pending_signals']>;
   relatedTopics: BlackboardRelatedTopic[];
@@ -122,24 +149,26 @@ function summarizeBlackboard(blackboard: BlackboardSnapshot): BlackboardSummary 
     runningCount > 0 ? `${runningCount} 项进行中` : null,
     waitingCount > 0 ? `${waitingCount} 项待确认` : null,
     pendingSignalCount > 0 ? `${pendingSignalCount} 条待汇入信号` : null,
+    totalTopicCount > 0 ? `${totalTopicCount} 个关联话题` : null,
     totalFileCount > 0 ? `${totalFileCount} 份共享文件` : null,
   ].filter((part): part is string => Boolean(part));
 
-  const idlePreview =
-    digest?.latest_conclusion?.trim() ||
-    digest?.goal?.trim() ||
-    (totalTopicCount > 0 ? `${totalTopicCount} 个关联话题` : '');
+  const idlePreview = digest?.latest_conclusion?.trim() || digest?.goal?.trim() || '';
+  const rawPrompt = (blackboard.rendered_prompt ?? '').trim();
+  const hasStructuredContent =
+    hasDigest ||
+    activeTasks.length > 0 ||
+    pendingSignals.length > 0 ||
+    relatedTopics.length > 0 ||
+    sharedFiles.length > 0;
 
-  const isEmpty =
-    !hasDigest &&
-    activeTasks.length === 0 &&
-    pendingSignals.length === 0 &&
-    relatedTopics.length === 0 &&
-    sharedFiles.length === 0;
+  const isEmpty = !hasStructuredContent && !rawPrompt;
 
   return {
     digest,
     hasDigest,
+    hasStructuredContent,
+    rawPrompt,
     activeTasks,
     pendingSignals,
     relatedTopics,
@@ -422,7 +451,7 @@ function BlackboardSections({
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1 font-medium text-foreground">
               <MessageSquare className="size-3.5 text-primary" />
-              关联话题动态
+              关联开放话题
             </span>
             {(blackboard.topics_overflow_count ?? 0) > 0 && (
               <span className="text-[var(--nw-text-tertiary)] tabular-nums">
@@ -430,23 +459,45 @@ function BlackboardSections({
               </span>
             )}
           </div>
-          <ul className="flex flex-col gap-1">
+          <ul className="flex flex-col gap-1.5">
             {relatedTopics.map((topic) => {
               const tone = toneFromBusyState(topic.busy_state);
               const clickable = canNavigateTopic(topic);
-              const detail = topic.progress_summary || topic.latest_conclusion;
+              const goalText = topic.goal?.trim() ?? '';
+              const conclusionText = topic.latest_conclusion?.trim() ?? '';
+              const showConclusion = Boolean(conclusionText && conclusionText !== goalText);
+              const progressText = topic.progress_summary?.trim() ?? '';
               const body = (
                 <>
-                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate font-medium text-foreground">{topic.title}</span>
+                  <div className="flex min-w-0 flex-1 flex-col gap-1">
+                    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                      <span className="max-w-full truncate font-medium text-foreground">
+                        {topic.title}
+                      </span>
                       <span className="shrink-0 text-[var(--nw-text-tertiary)]">
                         · {topic.actor_name}
                       </span>
                     </div>
-                    {detail && <span className="truncate text-muted-foreground">{detail}</span>}
+                    {goalText && (
+                      <p className="line-clamp-2 leading-relaxed break-words text-foreground">
+                        <span className="font-medium text-muted-foreground">目标：</span>
+                        {goalText}
+                      </p>
+                    )}
+                    {showConclusion && (
+                      <p className="line-clamp-2 leading-relaxed break-words text-muted-foreground">
+                        <span className="font-medium text-foreground">最新进展：</span>
+                        {conclusionText}
+                      </p>
+                    )}
+                    {progressText && (
+                      <p className="truncate text-[var(--nw-text-tertiary)]">
+                        <span className="font-medium text-muted-foreground">进度：</span>
+                        {progressText}
+                      </p>
+                    )}
                   </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
                     <Badge
                       variant="outline"
                       className={cn(
@@ -471,12 +522,12 @@ function BlackboardSections({
                     <button
                       type="button"
                       onClick={() => onOpenSession?.(topic.session_id)}
-                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-1.5 text-left transition-colors hover:border-[var(--nw-primary-border)] hover:bg-[var(--nw-surface-muted)] focus-visible:ring-2 focus-visible:ring-ring"
+                      className="flex w-full cursor-pointer items-start gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-2 text-left transition-colors hover:border-[var(--nw-primary-border)] hover:bg-[var(--nw-surface-muted)] focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       {body}
                     </button>
                   ) : (
-                    <div className="flex items-center gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-1.5">
+                    <div className="flex items-start gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-2">
                       {body}
                     </div>
                   )}
@@ -492,7 +543,7 @@ function BlackboardSections({
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1 font-medium text-foreground">
               <FileText className="size-3.5 text-primary" />
-              共享文件摘要
+              共享文件
             </span>
             {(blackboard.files_overflow_count ?? 0) > 0 && (
               <span className="text-[var(--nw-text-tertiary)] tabular-nums">
@@ -500,29 +551,49 @@ function BlackboardSections({
               </span>
             )}
           </div>
-          <ul className="flex flex-col gap-1">
+          <ul className="flex flex-col gap-1.5">
             {sharedFiles.map((file) => {
               const ref = sharedFileToFileRef(file);
+              const sandboxPath = file.sandbox_path?.trim() ?? '';
+              const changeSummary = file.change_summary?.trim() ?? '';
+              const noteText = file.note?.trim() ?? '';
               const row = (
                 <>
                   <FileText className="mt-0.5 size-3.5 shrink-0 text-primary" />
-                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <div className="flex min-w-0 flex-1 flex-col gap-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="truncate font-medium text-foreground">{file.filename}</span>
+                      <span className="max-w-full truncate font-medium text-foreground">
+                        {file.filename}
+                      </span>
                       <Badge
                         variant="outline"
                         className="bg-muted px-1.5 py-0 font-mono text-xs font-normal text-muted-foreground"
                       >
                         v{file.version_no}
                       </Badge>
+                      {sandboxPath && (
+                        <Badge
+                          variant="outline"
+                          title={sandboxPath}
+                          className="max-w-full shrink border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/70 px-1.5 py-0 font-mono text-xs font-normal text-[var(--nw-type-accent)]"
+                        >
+                          <span className="truncate">{sandboxPath}</span>
+                        </Badge>
+                      )}
                       <span className="truncate text-[var(--nw-text-tertiary)]">
                         {file.producer_name}
                         {file.byte_size > 0 ? ` · ${formatBytes(file.byte_size)}` : ''}
                       </span>
                     </div>
-                    {file.change_summary?.trim() && (
+                    {changeSummary && (
                       <p className="line-clamp-2 leading-relaxed break-words text-muted-foreground">
-                        {file.change_summary.trim()}
+                        {changeSummary}
+                      </p>
+                    )}
+                    {noteText && (
+                      <p className="line-clamp-2 leading-relaxed break-words text-[var(--nw-text-tertiary)]">
+                        <span className="font-medium text-muted-foreground">备注：</span>
+                        {noteText}
                       </p>
                     )}
                   </div>
@@ -538,12 +609,12 @@ function BlackboardSections({
                     <button
                       type="button"
                       onClick={() => onOpenFile(ref)}
-                      className="flex w-full cursor-pointer items-start gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-1.5 text-left transition-colors hover:border-[var(--nw-primary-border)] hover:bg-[var(--nw-surface-muted)] focus-visible:ring-2 focus-visible:ring-ring"
+                      className="flex w-full cursor-pointer items-start gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-2 text-left transition-colors hover:border-[var(--nw-primary-border)] hover:bg-[var(--nw-surface-muted)] focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       {row}
                     </button>
                   ) : (
-                    <div className="flex items-start gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-1.5">
+                    <div className="flex items-start gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-2">
                       {row}
                     </div>
                   )}
@@ -553,6 +624,53 @@ function BlackboardSections({
           </ul>
         </section>
       )}
+    </div>
+  );
+}
+
+function BlackboardRawPromptView({ rawPrompt }: { rawPrompt: string }) {
+  const { copied, runCopy } = useCopyState(3000);
+
+  const handleCopy = () => {
+    if (!rawPrompt) return;
+    void runCopy(
+      () => copyText(rawPrompt),
+      () => {
+        toast.success('已复制 Agent 黑板原文');
+      },
+    );
+  };
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/60 px-3 py-2 text-xs">
+        <span className="min-w-0 flex-1 leading-relaxed text-[var(--nw-type-accent)]">
+          以下为后端由同一份黑板快照渲染、实际注入给 AI员工运行上下文的 Markdown 原文
+        </span>
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          onClick={handleCopy}
+          className="shrink-0 bg-card text-foreground"
+        >
+          {copied ? (
+            <Check className="size-3 text-[var(--nw-success)]" />
+          ) : (
+            <Copy className="size-3" />
+          )}
+          <span>{copied ? '已复制' : '复制原文'}</span>
+        </Button>
+      </div>
+
+      <div className="rounded-xl border border-border bg-card p-3">
+        <pre
+          data-slot="blackboard-raw-prompt"
+          className="m-0 max-w-full overflow-x-auto font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground"
+        >
+          {rawPrompt}
+        </pre>
+      </div>
     </div>
   );
 }
@@ -575,6 +693,7 @@ export function BlackboardPanelView({
   onOpenSession,
   onOpenFile,
 }: BlackboardPanelViewProps) {
+  const [viewMode, setViewMode] = useState<BlackboardViewMode>('structured');
   const scopeKind = blackboard?.scope_kind ?? fallbackScopeKind;
   const summary = blackboard ? summarizeBlackboard(blackboard) : null;
 
@@ -588,7 +707,22 @@ export function BlackboardPanelView({
     );
   }
 
-  const { runningCount, waitingCount, pendingSignalCount, summaryText } = summary;
+  const {
+    runningCount,
+    waitingCount,
+    pendingSignalCount,
+    summaryText,
+    rawPrompt,
+    hasStructuredContent,
+  } = summary;
+  const hasRawPrompt = Boolean(rawPrompt);
+  const activeMode: BlackboardViewMode =
+    viewMode === 'raw' && hasRawPrompt
+      ? 'raw'
+      : !hasStructuredContent && hasRawPrompt
+        ? 'raw'
+        : 'structured';
+
   const hasActive = runningCount > 0 || waitingCount > 0 || pendingSignalCount > 0;
   const dotClass =
     waitingCount > 0
@@ -604,8 +738,8 @@ export function BlackboardPanelView({
       data-blackboard-scope={blackboard.scope_kind}
       className="flex flex-col gap-2.5"
     >
-      <div className="flex items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2 text-xs">
-        <div className="flex min-w-0 items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2 text-xs">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           <span className="relative inline-flex shrink-0 items-center justify-center text-muted-foreground">
             <Layers className="size-3.5" />
             <span className="absolute -top-0.5 -right-0.5 flex size-2">
@@ -629,23 +763,38 @@ export function BlackboardPanelView({
             {summaryText || '协作态势已同步'}
           </span>
         </div>
-        {blackboard.updated_at && (
-          <span className="shrink-0 text-[var(--nw-text-tertiary)] tabular-nums">
-            {formatTime(blackboard.updated_at)}
-          </span>
-        )}
+        <div className="flex shrink-0 items-center gap-2">
+          {blackboard.updated_at && (
+            <span className="shrink-0 text-[var(--nw-text-tertiary)] tabular-nums">
+              {formatTime(blackboard.updated_at)}
+            </span>
+          )}
+          {hasRawPrompt && (
+            <SegmentedControl
+              size="sm"
+              aria-label="黑板视图模式"
+              value={activeMode}
+              onChange={setViewMode}
+              options={VIEW_MODE_OPTIONS}
+            />
+          )}
+        </div>
       </div>
 
-      <div className="rounded-xl border border-border bg-card p-3">
-        <BlackboardSections
-          blackboard={blackboard}
-          summary={summary}
-          onOpenSubagent={onOpenSubagent}
-          onOpenTask={onOpenTask}
-          onOpenSession={onOpenSession}
-          onOpenFile={onOpenFile}
-        />
-      </div>
+      {activeMode === 'raw' ? (
+        <BlackboardRawPromptView rawPrompt={rawPrompt} />
+      ) : (
+        <div className="rounded-xl border border-border bg-card p-3">
+          <BlackboardSections
+            blackboard={blackboard}
+            summary={summary}
+            onOpenSubagent={onOpenSubagent}
+            onOpenTask={onOpenTask}
+            onOpenSession={onOpenSession}
+            onOpenFile={onOpenFile}
+          />
+        </div>
+      )}
     </div>
   );
 }
