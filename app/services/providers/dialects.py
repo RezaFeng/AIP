@@ -345,6 +345,31 @@ def supports_reasoning_effort(
     )
 
 
+def allows_sampling_params(
+    dialect: DialectProfile,
+    thinking_mode: str | None,
+    *,
+    provider_kind: str | None = None,
+    external_id: str | None = None,
+    has_reasoning: bool | None = None,
+) -> bool:
+    """依据模型推理能力与思考模式裁决当前请求是否允许下发 temperature 等采样参数。"""
+    if not has_reasoning:
+        return True
+    mode = ModelThinkingMode(thinking_mode or ModelThinkingMode.AUTO)
+    if mode == ModelThinkingMode.DISABLED:
+        style = dialect.thinking_param_style
+        if style in {"auto", ""}:
+            style = infer_thinking_param_style(
+                dialect,
+                provider_kind=provider_kind or ProviderKind.OPENAI_CHAT,
+                external_id=external_id or "",
+                has_reasoning=True,
+            )
+        return style != "openai_o_series"
+    return False
+
+
 def build_thinking_payload(
     dialect: DialectProfile,
     thinking_mode: str | None,

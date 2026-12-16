@@ -55,7 +55,7 @@ from app.services.providers.availability import effective_capabilities
 from app.services.providers.client_pool import TransportProfile, close_all_provider_clients, get_provider_client_pool
 from app.services.providers.dialects import (
     DialectProfile, ModelCircuitOpenError, ProviderConnectionError, ProviderContextOverflowError,
-    ProviderStatusError, ProviderTimeoutError, build_thinking_payload, is_model_context_overflow,
+    ProviderStatusError, ProviderTimeoutError, allows_sampling_params, build_thinking_payload, is_model_context_overflow,
     resolve_dialect, resolve_effective_context_window, strip_thinking_for_policy,
 )
 from app.services.providers.resilience import (
@@ -856,7 +856,17 @@ class GatewayModel(Model):
         self.last_served_model_id: int | None = None
         self.last_served_provider_id: int | None = None
         default_settings: ModelSettings = {}
-        if temperature is not None:
+        primary_allows_sampling = (
+            not self.targets
+            or allows_sampling_params(
+                self.targets[0].dialect,
+                self._thinking_mode,
+                provider_kind=self.targets[0].provider_kind,
+                external_id=self.targets[0].external_id,
+                has_reasoning=self.targets[0].has_reasoning,
+            )
+        )
+        if temperature is not None and primary_allows_sampling:
             default_settings["temperature"] = float(temperature)
         if max_tokens is not None:
             default_settings["max_tokens"] = int(max_tokens)
@@ -905,8 +915,19 @@ class GatewayModel(Model):
         self, target: ModelTarget, model_settings: Mapping[str, Any], *, stream: bool
     ) -> OpenAIChatModelSettings | OpenAIResponsesModelSettings:
         settings: dict[str, Any] = dict(model_settings)
-        if (temperature := settings.get("temperature", self._temperature)) is not None:
-            settings["temperature"] = float(temperature)
+        sampling_allowed = allows_sampling_params(
+            target.dialect,
+            self._thinking_mode,
+            provider_kind=target.provider_kind,
+            external_id=target.external_id,
+            has_reasoning=target.has_reasoning,
+        )
+        if sampling_allowed:
+            if (temperature := settings.get("temperature", self._temperature)) is not None:
+                settings["temperature"] = float(temperature)
+        else:
+            settings.pop("temperature", None)
+            settings.pop("top_p", None)
         if (max_tokens := settings.get("max_tokens", self._max_tokens)) is not None:
             settings["max_tokens"] = int(max_tokens)
         if settings.get("parallel_tool_calls") is not None:
