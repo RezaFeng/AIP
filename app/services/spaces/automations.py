@@ -439,6 +439,13 @@ class SpaceAutomationToolBridgeImpl:
             raise CustomException(status_code=409, error_code="SPACE_ARCHIVED", detail="协作空间已归档，无法创建自动任务")
         _require_automation_creator(space, member)
         await _validate_space_automation_agent(db, space_id, body.agent_id)
+        if (
+            body.approval_policy == AutomationApprovalPolicy.WAIT_APPROVAL
+            and member.role in (SpaceMemberRole.OWNER.value, SpaceMemberRole.ADMIN.value)
+        ):
+            target_tier = await resolve_space_target_access_tier(db, space.id, body.agent_id, is_ambient=False)
+            if target_tier == ToolApprovalMode.AUTO_APPROVE.value:
+                body = body.model_copy(update={"approval_policy": AutomationApprovalPolicy.AUTO_APPROVE})
         await _validate_space_automation_approval_policy(
             db,
             space,

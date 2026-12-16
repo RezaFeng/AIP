@@ -22,7 +22,7 @@ from app.core.settings import RunRuntimeSettings
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.schemas.run import InterruptOut
-from app.services.runs.hooks import iter_interrupt_persisted_listeners, iter_interrupt_resolved_listeners
+from app.services.runs.hooks import RunAccessDecision, iter_interrupt_persisted_listeners, iter_interrupt_resolved_listeners
 from app.services.runs.lifecycle import (
     RunConflictError,
     RunNotFoundError,
@@ -865,19 +865,93 @@ async def persist_interrupt(
     return created
 
 
+def _is_hidden_space_pending_interrupt(run: AgentRun, decision: RunAccessDecision, interrupt: RunInterrupt) -> bool:
+    """协作空间内非审批人不可拉取待决人工中断（工具审批/提问）详情。"""
+    return (
+        run.space_id is not None
+        and not decision.can_approve
+        and interrupt.state == InterruptState.PENDING
+        and interrupt.kind != InterruptKind.DELEGATION
+    )
+
+
 async def interrupt_output(
     db: AsyncSession,
     interrupt: RunInterrupt,
     owner_id: int,
     *,
     run_settings: RunRuntimeSettings | None = None,
+    preloaded_access: tuple[AgentRun, RunAccessDecision] | None = None,
 ) -> dict:
     data = InterruptOut.model_validate(interrupt).model_dump(mode="json")
-    run, decision = await get_accessible_run(db, interrupt.run_id, owner_id)
+    if preloaded_access is not None:
+        run, decision = preloaded_access
+    else:
+        run, decision = await get_accessible_run(db, interrupt.run_id, owner_id)
     handler = get_interrupt_handler(interrupt.kind)
     enriched = await handler.enrich_output(db, run, data, run.owner_id, run_settings=run_settings or RunRuntimeSettings())
     enriched["can_current_user_approve"] = bool(decision.can_approve and interrupt.state == InterruptState.PENDING)
     return enriched
+
+
+async def list_visible_run_interrupts_output(
+    db: AsyncSession,
+    run_id: str,
+    actor_id: int,
+    *,
+    state: str | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+) -> list[dict]:
+    """按当前用户权限列出指定 Run 可见的中断输出（空间内非审批人自动过滤待决人工审批卡）。"""
+    run, decision = await get_accessible_run(db, run_id, actor_id)
+    statement = select(RunInterrupt).where(RunInterrupt.run_id == run_id)
+    if state is not None:
+        statement = statement.where(RunInterrupt.state == state)
+    rows = list((await db.scalars(statement.order_by(RunInterrupt.create_time.asc(), RunInterrupt.id.asc()))).all())
+    active_settings = run_settings or RunRuntimeSettings()
+    outputs: list[dict] = []
+    for row in rows:
+        if _is_hidden_space_pending_interrupt(run, decision, row):
+            continue
+        outputs.append(
+            await interrupt_output(
+                db,
+                row,
+                actor_id,
+                run_settings=active_settings,
+                preloaded_access=(run, decision),
+            )
+        )
+    return outputs
+
+
+async def get_visible_run_interrupt_output(
+    db: AsyncSession,
+    run_id: str,
+    interrupt_id: str,
+    actor_id: int,
+    *,
+    run_settings: RunRuntimeSettings | None = None,
+) -> dict | None:
+    """按当前用户权限查询单条中断详情（空间内非审批人访问待决人工中断抛出 PermissionError）。"""
+    run, decision = await get_accessible_run(db, run_id, actor_id)
+    row = await db.scalar(
+        select(RunInterrupt).where(
+            RunInterrupt.id == interrupt_id,
+            RunInterrupt.run_id == run_id,
+        )
+    )
+    if row is None:
+        return None
+    if _is_hidden_space_pending_interrupt(run, decision, row):
+        raise PermissionError(decision.denial_reason or "当前用户无权查看或审批该运行中断")
+    return await interrupt_output(
+        db,
+        row,
+        actor_id,
+        run_settings=run_settings or RunRuntimeSettings(),
+        preloaded_access=(run, decision),
+    )
 
 
 async def resolve_interrupt(

@@ -278,6 +278,8 @@ def compute_space_run_access(
     space_agent: CollabSpaceAgent | None,
     *,
     assistant_delegator_active: bool = True,
+    agent_owner_id: int | None = None,
+    active_member_ids: set[int] | frozenset[int] | None = None,
 ) -> RunAccessDecision:
     """纯内存计算协作空间运行权限（零额外 SQL），供列表批量序列化与单条鉴权复用。"""
     actor_id = member.user_id
@@ -299,14 +301,31 @@ def compute_space_run_access(
 
     if policy == SpaceApprovalPolicy.SPACE_ADMIN.value:
         can_approve = is_admin
-        denial = None if can_approve else "该任务需要空间群主或管理员审批"
+        denial = None if can_approve else "该任务需要群主或管理员审批"
     elif policy == SpaceApprovalPolicy.AGENT_OWNER.value:
-        approver_uid = delegator_id or (space_agent.added_by_user_id if space_agent is not None else space.owner_id)
-        can_approve = actor_id == approver_uid
-        denial = None if can_approve else "该任务需要该智能体的凭据授权人审批"
+        if getattr(run, "agent_id", None) is not None or space_agent is not None:
+            owner_uid = (
+                agent_owner_id
+                if agent_owner_id is not None
+                else (space_agent.delegated_by_user_id if space_agent is not None else space.owner_id)
+            )
+        else:
+            owner_uid = space.owner_id
+        owner_in_space = (owner_uid is not None) and (active_member_ids is None or owner_uid in active_member_ids)
+        if owner_in_space:
+            can_approve = actor_id == owner_uid
+            denial = None if can_approve else "该任务需要该 AI 员工所属人审批"
+        else:
+            can_approve = is_admin
+            denial = None if can_approve else "该 AI 员工所属人不在当前群内，需由群主或管理员审批"
     else:
-        can_approve = actor_id == trigger_uid or (run.automation_id is not None and is_admin)
-        denial = None if can_approve else "该任务仅允许发起人本人审批"
+        trigger_in_space = (active_member_ids is None) or (trigger_uid in active_member_ids)
+        if trigger_in_space:
+            can_approve = actor_id == trigger_uid
+            denial = None if can_approve else "该任务仅允许发起人本人审批"
+        else:
+            can_approve = is_admin
+            denial = None if can_approve else "任务发起人不在当前群内，需由群主或管理员审批"
 
     return RunAccessDecision(
         can_read=True,
@@ -350,23 +369,46 @@ async def evaluate_space_run_access(db: AsyncSession, run: AgentRun, actor_id: i
         if run.agent_id is not None
         else None
     )
-    assistant_delegator_active = True
-    if space_agent is None and space.assistant_delegated_by_user_id is not None:
-        active_id = await db.scalar(
-            select(CollabSpaceMember.id)
-            .join(Admin, Admin.id == CollabSpaceMember.user_id)
-            .where(
-                CollabSpaceMember.space_id == space.id,
-                CollabSpaceMember.user_id == space.assistant_delegated_by_user_id,
-                CollabSpaceMember.removed_at.is_(None),
-                CollabSpaceMember.is_deleted == 0,
-                Admin.is_deleted == 0,
-                Admin.status == 1,
+    active_member_ids = {
+        int(uid)
+        for uid in (
+            await db.scalars(
+                select(CollabSpaceMember.user_id)
+                .join(Admin, Admin.id == CollabSpaceMember.user_id)
+                .where(
+                    CollabSpaceMember.space_id == space.id,
+                    CollabSpaceMember.removed_at.is_(None),
+                    CollabSpaceMember.is_deleted == 0,
+                    Admin.is_deleted == 0,
+                    Admin.status == 1,
+                )
             )
-            .limit(1)
+        ).all()
+    }
+    assistant_delegator_active = (
+        space.assistant_delegated_by_user_id in active_member_ids
+        if space.assistant_delegated_by_user_id is not None
+        else True
+    )
+    if run.agent_id is not None:
+        raw_owner_id = await db.scalar(
+            select(AgentConfig.owner_id).where(
+                AgentConfig.id == run.agent_id,
+                AgentConfig.is_deleted == 0,
+            )
         )
-        assistant_delegator_active = active_id is not None
-    return compute_space_run_access(space, member, run, space_agent, assistant_delegator_active=assistant_delegator_active)
+        agent_owner_id = int(raw_owner_id) if raw_owner_id is not None else None
+    else:
+        agent_owner_id = space.owner_id
+    return compute_space_run_access(
+        space,
+        member,
+        run,
+        space_agent,
+        assistant_delegator_active=assistant_delegator_active,
+        agent_owner_id=agent_owner_id,
+        active_member_ids=active_member_ids,
+    )
 
 
 async def serialize_space_messages(db: AsyncSession, rows: Sequence[CollabMessage]) -> list[SpaceMessageOut]:
@@ -379,9 +421,13 @@ async def serialize_space_messages(db: AsyncSession, rows: Sequence[CollabMessag
         for uid, nick, uname in (await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(user_ids)))).all():
             user_names[int(uid)] = (nick or uname or f"用户#{uid}").strip()
     agent_names: dict[int, str] = {}
+    agent_owners: dict[int, int] = {}
     if agent_ids:
-        for aid, name in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(agent_ids)))).all():
+        for aid, name, a_owner_id in (
+            await db.execute(select(AgentConfig.id, AgentConfig.name, AgentConfig.owner_id).where(AgentConfig.id.in_(agent_ids)))
+        ).all():
             agent_names[int(aid)] = name
+            agent_owners[int(aid)] = int(a_owner_id)
 
     out: list[SpaceMessageOut] = []
     for msg in rows:
@@ -642,9 +688,13 @@ async def _serialize_space_runs(
     )
     user_ids = sorted({uid for r in all_runs for uid in (r.triggered_by_user_id or r.owner_id, r.credential_actor_id) if uid is not None})
     agent_names: dict[int, str] = {}
+    agent_owners: dict[int, int] = {}
     if agent_ids:
-        for aid, name in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(agent_ids)))).all():
+        for aid, name, a_owner_id in (
+            await db.execute(select(AgentConfig.id, AgentConfig.name, AgentConfig.owner_id).where(AgentConfig.id.in_(agent_ids)))
+        ).all():
             agent_names[int(aid)] = name
+            agent_owners[int(aid)] = int(a_owner_id)
     user_names: dict[int, str] = {}
     if user_ids:
         for uid, nick, uname in (await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(user_ids)))).all():
@@ -679,22 +729,27 @@ async def _serialize_space_runs(
         if rid is not None
     }
 
-    assistant_delegator_active = True
-    if space.assistant_delegated_by_user_id is not None:
-        active_delegator_id = await db.scalar(
-            select(CollabSpaceMember.id)
-            .join(Admin, Admin.id == CollabSpaceMember.user_id)
-            .where(
-                CollabSpaceMember.space_id == space_id,
-                CollabSpaceMember.user_id == space.assistant_delegated_by_user_id,
-                CollabSpaceMember.removed_at.is_(None),
-                CollabSpaceMember.is_deleted == 0,
-                Admin.is_deleted == 0,
-                Admin.status == 1,
+    active_member_ids = {
+        int(uid)
+        for uid in (
+            await db.scalars(
+                select(CollabSpaceMember.user_id)
+                .join(Admin, Admin.id == CollabSpaceMember.user_id)
+                .where(
+                    CollabSpaceMember.space_id == space_id,
+                    CollabSpaceMember.removed_at.is_(None),
+                    CollabSpaceMember.is_deleted == 0,
+                    Admin.is_deleted == 0,
+                    Admin.status == 1,
+                )
             )
-            .limit(1)
-        )
-        assistant_delegator_active = active_delegator_id is not None
+        ).all()
+    }
+    assistant_delegator_active = (
+        space.assistant_delegated_by_user_id in active_member_ids
+        if space.assistant_delegated_by_user_id is not None
+        else True
+    )
 
     def _build_item(run: AgentRun, children: list[SpaceRunSummaryOut]) -> SpaceRunSummaryOut:
         is_subagent = run.parent_run_id is not None
@@ -723,6 +778,8 @@ async def _serialize_space_runs(
             run,
             sa,
             assistant_delegator_active=assistant_delegator_active,
+            agent_owner_id=(agent_owners.get(run.agent_id) if run.agent_id is not None else space.owner_id),
+            active_member_ids=active_member_ids,
         )
         can_approve = bool(pend is not None and pend[1] != InterruptKind.DELEGATION.value and access.can_approve)
         handoff_from_name: str | None = None
@@ -751,7 +808,7 @@ async def _serialize_space_runs(
             failure_code=run.failure_code,
             failure_message=(describe_run_failure(run.failure_code) if (run.failure_code or run.state in (RunState.FAILED, RunState.TIMED_OUT)) else None),
             interrupt_kind=InterruptKind(pend[1]) if pend is not None else None,
-            pending_interrupt_id=pend[0] if pend is not None else None,
+            pending_interrupt_id=(pend[0] if (pend is not None and (pend[1] == InterruptKind.DELEGATION.value or can_approve)) else None),
             can_current_user_approve=can_approve,
             artifact_count=file_counts.get(run.id, 0),
             task_list=(TaskListSnapshotOut.model_validate(run.task_list) if isinstance(run.task_list, dict) else None),

@@ -42,7 +42,7 @@ class CollabSpace(CustomBaseModel):
         nullable=False,
         default=SpaceApprovalPolicy.TRIGGER_USER.value,
         server_default=SpaceApprovalPolicy.TRIGGER_USER.value,
-        comment="空间默认审批策略：trigger_user / space_admin / agent_owner",
+        comment="空间默认工具审批策略：trigger_user（仅发起人）/ space_admin（群主与管理员）/ agent_owner（AI员工所属人）",
     )
     default_access_tier: Mapped[str] = mapped_column(
         String(24),
@@ -201,7 +201,7 @@ class CollabSpaceAgent(CustomBaseModel):
         nullable=False,
         default=SpaceApprovalPolicy.INHERIT.value,
         server_default=SpaceApprovalPolicy.INHERIT.value,
-        comment="单员写操作审批策略：inherit（跟随群默认）/ trigger_user / space_admin / agent_owner",
+        comment="单员工具审批策略：inherit（跟随群默认）/ trigger_user（仅发起人）/ space_admin（群主与管理员）/ agent_owner（AI员工所属人）",
     )
     workspace_mode: Mapped[str] = mapped_column(
         String(16),

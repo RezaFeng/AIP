@@ -30,7 +30,9 @@ from app.schemas.run import (
 )
 from app.services.artifacts.store import list_run_generated_artifacts
 from app.services.runs.interrupts import (
+    get_visible_run_interrupt_output,
     interrupt_output,
+    list_visible_run_interrupts_output,
     resolve_external_event_interrupt,
     resolve_interrupt_by_id,
 )
@@ -46,9 +48,7 @@ from app.services.runs.lifecycle import (
 )
 from app.services.runs.queries import (
     extract_evaluation_sample,
-    get_run_interrupt_by_id,
     list_run_children_with_interrupts,
-    list_run_interrupts,
     list_run_steps,
     list_user_runs,
     read_run_detail,
@@ -336,10 +336,12 @@ async def list_run_interrupts_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> list[InterruptOut]:
-    await get_authorized_run(db, run_id, actor.id)
-    rows = await list_run_interrupts(db, run_id, state=state)
     run_settings = get_config().to_run_runtime_settings()
-    return [InterruptOut.model_validate(await interrupt_output(db, row, actor.id, run_settings=run_settings)) for row in rows]
+    try:
+        items = await list_visible_run_interrupts_output(db, run_id, actor.id, state=state, run_settings=run_settings)
+    except RunNotFoundError as exc:
+        raise CustomException(status_code=404, detail=str(exc)) from None
+    return [InterruptOut.model_validate(item) for item in items]
 
 
 @router.get("/{run_id}/interrupts/{interrupt_id}", response_model=InterruptOut, summary="查看单个中断详情")
@@ -349,11 +351,21 @@ async def get_run_interrupt_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> InterruptOut:
-    await get_authorized_run(db, run_id, actor.id)
-    row = await get_run_interrupt_by_id(db, run_id, interrupt_id)
-    if row is None:
+    try:
+        item = await get_visible_run_interrupt_output(
+            db,
+            run_id,
+            interrupt_id,
+            actor.id,
+            run_settings=get_config().to_run_runtime_settings(),
+        )
+    except PermissionError as exc:
+        raise CustomException(status_code=403, detail=str(exc)) from None
+    except RunNotFoundError as exc:
+        raise CustomException(status_code=404, detail=str(exc)) from None
+    if item is None:
         raise CustomException(status_code=404, detail="中断记录不存在")
-    return InterruptOut.model_validate(await interrupt_output(db, row, actor.id, run_settings=get_config().to_run_runtime_settings()))
+    return InterruptOut.model_validate(item)
 
 
 @router.post("/{run_id}/interrupts/{interrupt_id}/resolve", response_model=InterruptOut, summary="审批或回答人工中断以恢复运行")

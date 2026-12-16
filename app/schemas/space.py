@@ -35,7 +35,10 @@ class SpaceAgentAttachIn(BaseModel):
     )
     approval_policy: SpaceApprovalPolicy | None = Field(
         default=SpaceApprovalPolicy.INHERIT,
-        description="单员审批策略覆写：inherit（默认跟随群默认）/ trigger_user / space_admin / agent_owner；传 null 等价于 inherit",
+        description=(
+            "单员工具审批策略覆写：inherit（默认跟随群默认）/ trigger_user（仅发起人）"
+            "/ space_admin（群主与管理员）/ agent_owner（AI员工所属人）；传 null 等价于 inherit"
+        ),
         examples=["inherit", "trigger_user", "space_admin", None],
     )
     workspace_mode: Literal["isolated", "readonly"] = Field(
@@ -55,7 +58,7 @@ class SpaceAgentUpdateIn(BaseModel):
     )
     approval_policy: SpaceApprovalPolicy | None = Field(
         default=None,
-        description="调整写操作审批策略：inherit / trigger_user / space_admin / agent_owner",
+        description="调整工具审批策略：inherit / trigger_user（仅发起人）/ space_admin（群主与管理员）/ agent_owner（AI员工所属人）",
         examples=["inherit", "space_admin"],
     )
     workspace_mode: Literal["isolated", "readonly"] | None = Field(default=None, description="调整沙箱工作区模式", examples=["isolated"])
@@ -75,7 +78,10 @@ class SpaceCreateIn(BaseModel):
     default_model_id: int | None = Field(default=None, gt=0, description="空间默认模型 ID", examples=[1, None])
     default_approval_policy: SpaceApprovalPolicy = Field(
         default=SpaceApprovalPolicy.TRIGGER_USER,
-        description="空间默认写操作审批策略",
+        description=(
+            "空间默认工具审批策略：trigger_user 仅发起人 / space_admin 群主与管理员"
+            " / agent_owner AI员工所属人（目标成员不在群内时自动回退至群主与管理员）"
+        ),
         examples=["trigger_user"],
     )
     default_access_tier: SpaceAgentAccessTier = Field(
@@ -160,7 +166,11 @@ class SpaceUpdateIn(BaseModel):
     title: SpaceTitle | None = Field(default=None, description="更新空间名称", examples=["华东保电专项群"])
     context_prompt: str | None = Field(default=None, max_length=16384, description="更新群协作背景与目标", examples=["更新后的保电背景"])
     default_model_id: int | None = Field(default=None, gt=0, description="更新空间默认模型 ID；null 清除", examples=[1, None])
-    default_approval_policy: SpaceApprovalPolicy | None = Field(default=None, description="更新默认审批策略", examples=["space_admin"])
+    default_approval_policy: SpaceApprovalPolicy | None = Field(
+        default=None,
+        description="更新空间默认工具审批策略：trigger_user 仅发起人 / space_admin 群主与管理员 / agent_owner AI员工所属人",
+        examples=["space_admin"],
+    )
     default_access_tier: SpaceAgentAccessTier | None = Field(
         default=None,
         description="更新空间默认工具权限档位：read_only / controlled_write / auto_approve（不可为 inherit）",
@@ -214,7 +224,10 @@ class SpaceOut(BaseModel):
     title: str = Field(description="协作空间名称", examples=["迎峰度冬保电协同群"])
     context_prompt: str = Field(description="群协作背景与目标", examples=["聚焦迎峰度冬保电协同"])
     default_model_id: int | None = Field(default=None, description="空间默认模型 ID", examples=[1, None])
-    default_approval_policy: SpaceApprovalPolicy = Field(description="空间默认审批策略", examples=["trigger_user"])
+    default_approval_policy: SpaceApprovalPolicy = Field(
+        description="空间默认工具审批策略：trigger_user 仅发起人 / space_admin 群主与管理员 / agent_owner AI员工所属人",
+        examples=["trigger_user"],
+    )
     default_access_tier: SpaceAgentAccessTier = Field(
         default=SpaceAgentAccessTier.CONTROLLED_WRITE,
         description="空间默认工具权限档位",

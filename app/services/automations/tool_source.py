@@ -55,7 +55,7 @@ AUTOMATION_PROMPT_FRAGMENT = (
     "`list_automations` / `create_automation` / `update_automation` / `toggle_automation` / `delete_automation`。\n"
     "- 创建前请补齐清晰的名称、触发规则（`once` 需完整 ISO 时间，`cron` 需 5 段表达式，"
     "`interval` 需 `every_minutes >= 5`，`webhook` 需 `auth_mode`）以及自包含的执行指令（`prompt`）。\n"
-    "- 所有写操作均会向用户展示确认卡片，经用户确认后才会落库生效；"
+    "- 受控写模式下写操作会向审批人展示确认卡片，自动审批模式下将直接落库生效；"
     "切勿在对话中索要或编造 Webhook 密钥，创建后引导用户前往自动化详情页查看或轮换一次性密钥。"
 )
 
