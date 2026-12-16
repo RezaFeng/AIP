@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 import json
 import time
@@ -41,6 +42,100 @@ from app.services.runs.streaming.bus import (
 )
 
 SSE_AUTH_RECHECK_SECONDS: float = 30.0
+
+BlackboardRevisionGetter = Callable[[str, str | None], Awaitable[int]]
+BlackboardRevisionBumper = Callable[[str, str | None], Awaitable[int]]
+
+_LOCAL_BLACKBOARD_REVISIONS: dict[str, int] = {}
+_LOCAL_BLACKBOARD_REV_MAX_ENTRIES = 10_000
+_BLACKBOARD_REVISION_GETTER: BlackboardRevisionGetter | None = None
+_BLACKBOARD_REVISION_BUMPER: BlackboardRevisionBumper | None = None
+
+
+def register_blackboard_revision_hooks(
+    *,
+    getter: BlackboardRevisionGetter,
+    bumper: BlackboardRevisionBumper,
+) -> None:
+    """注册外部黑板修订号读写钩子（供跨进程 Redis bus 注入，替代纯内存修订计数）。"""
+    global _BLACKBOARD_REVISION_GETTER, _BLACKBOARD_REVISION_BUMPER
+    _BLACKBOARD_REVISION_GETTER = getter
+    _BLACKBOARD_REVISION_BUMPER = bumper
+
+
+def unregister_blackboard_revision_hooks() -> None:
+    """注销外部黑板修订号钩子，回退至进程内轻量修订计数器。"""
+    global _BLACKBOARD_REVISION_GETTER, _BLACKBOARD_REVISION_BUMPER
+    _BLACKBOARD_REVISION_GETTER = None
+    _BLACKBOARD_REVISION_BUMPER = None
+
+
+def _local_blackboard_keys(session_id: str | None, project_id: str | None) -> tuple[str, ...]:
+    keys: list[str] = []
+    if session_id:
+        keys.append(f"session:{session_id}")
+    if project_id:
+        keys.append(f"project:{project_id}")
+    return tuple(keys)
+
+
+def _evict_local_revisions_if_needed() -> None:
+    if len(_LOCAL_BLACKBOARD_REVISIONS) >= _LOCAL_BLACKBOARD_REV_MAX_ENTRIES:
+        drop_count = max(1, _LOCAL_BLACKBOARD_REV_MAX_ENTRIES // 10)
+        for key in list(_LOCAL_BLACKBOARD_REVISIONS.keys())[:drop_count]:
+            _LOCAL_BLACKBOARD_REVISIONS.pop(key, None)
+
+
+def bump_blackboard_revision_local(
+    *,
+    session_id: str | None = None,
+    project_id: str | None = None,
+) -> int:
+    """同步递增进程内黑板修订号，用于在状态写点标记黑板已发生变更。"""
+    keys = _local_blackboard_keys(session_id, project_id)
+    if not keys:
+        return 0
+    _evict_local_revisions_if_needed()
+    latest = 0
+    for key in keys:
+        nxt = _LOCAL_BLACKBOARD_REVISIONS.get(key, 0) + 1
+        _LOCAL_BLACKBOARD_REVISIONS[key] = nxt
+        latest = max(latest, nxt)
+    return latest
+
+
+async def bump_blackboard_revision(
+    *,
+    session_id: str | None = None,
+    project_id: str | None = None,
+) -> int:
+    """递增会话与/或项目工作区黑板修订号，驱动 SSE 跳过空闲期无差别查库。"""
+    local_rev = bump_blackboard_revision_local(session_id=session_id, project_id=project_id)
+    if _BLACKBOARD_REVISION_BUMPER is not None and (session_id or project_id):
+        try:
+            return int(await _BLACKBOARD_REVISION_BUMPER(session_id or "", project_id))
+        except Exception:
+            return local_rev
+    return local_rev
+
+
+async def get_blackboard_revision(
+    *,
+    session_id: str | None = None,
+    project_id: str | None = None,
+) -> int:
+    """读取会话与/或项目工作区黑板当前聚合修订号。"""
+    keys = _local_blackboard_keys(session_id, project_id)
+    if not keys:
+        return 0
+    local_total = sum(_LOCAL_BLACKBOARD_REVISIONS.get(key, 0) for key in keys)
+    if _BLACKBOARD_REVISION_GETTER is not None:
+        try:
+            remote = int(await _BLACKBOARD_REVISION_GETTER(session_id or "", project_id))
+            return remote + local_total if remote >= 0 else local_total
+        except Exception:
+            return local_total
+    return local_total
 
 
 async def can_read_run(db: AsyncSession, run: AgentRun, actor_id: int) -> bool:
@@ -106,6 +201,7 @@ class RunStreamTracker:
     last_interrupt_kind: str | None = None
     last_task_rev: int | None = None
     last_blackboard_fingerprint: str | None = None
+    last_blackboard_revision: int | None = None
     seen_resource_seq: int = 0
     terminal_drained: bool = False
 
@@ -498,16 +594,29 @@ async def build_run_stream(
                                 completed_child_ids.add(cid)
 
                         if current_run.parent_run_id is None:
-                            for bb_provider in iter_run_blackboard_providers():
-                                bb_snap = await bb_provider(db, current_run, owner_id)
-                                if not isinstance(bb_snap, dict):
-                                    continue
-                                bb_fp = str(bb_snap.get("fingerprint") or "")
-                                if bb_fp != tracker.last_blackboard_fingerprint:
-                                    outgoing.append(("y-point.blackboard", bb_snap))
-                                    tracker.last_blackboard_fingerprint = bb_fp
-                                    had_activity = True
-                                break
+                            bb_providers = iter_run_blackboard_providers()
+                            if bb_providers:
+                                current_bb_rev = await get_blackboard_revision(
+                                    session_id=current_run.session_id,
+                                    project_id=current_run.project_id,
+                                )
+                                bb_due = (
+                                    tracker.last_blackboard_revision is None
+                                    or had_activity
+                                    or current_bb_rev != tracker.last_blackboard_revision
+                                )
+                                if bb_due:
+                                    tracker.last_blackboard_revision = current_bb_rev
+                                    for bb_provider in bb_providers:
+                                        bb_snap = await bb_provider(db, current_run, owner_id)
+                                        if not isinstance(bb_snap, dict):
+                                            continue
+                                        bb_fp = str(bb_snap.get("fingerprint") or "")
+                                        if bb_fp != tracker.last_blackboard_fingerprint:
+                                            outgoing.append(("y-point.blackboard", bb_snap))
+                                            tracker.last_blackboard_fingerprint = bb_fp
+                                            had_activity = True
+                                        break
 
                         need_pg_sync = False
                         last_pg_poll_at = time.monotonic()

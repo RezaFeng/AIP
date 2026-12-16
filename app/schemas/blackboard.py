@@ -26,14 +26,14 @@ BlackboardStatusKind = Literal[
     "failed",
 ]
 
-_HUMAN_WAIT_INTERRUPTS: frozenset[str] = frozenset(
+HUMAN_WAIT_INTERRUPT_KINDS: frozenset[str] = frozenset(
     {
         InterruptKind.TOOL_APPROVAL.value,
         InterruptKind.USER_QUESTION.value,
         InterruptKind.STAGNATION_ALERT.value,
     }
 )
-_SLEEP_INTERRUPTS: frozenset[str] = frozenset(
+SLEEP_INTERRUPT_KINDS: frozenset[str] = frozenset(
     {
         InterruptKind.TIMER.value,
         InterruptKind.EXTERNAL_EVENT.value,
@@ -177,12 +177,35 @@ class BlackboardSnapshotOut(BaseModel):
     files_overflow_count: int = Field(default=0, ge=0, description="因展示上限未展开的其余共享文件数量", examples=[0])
 
 
-def classify_run_blackboard_status(
+def safe_interrupt_kind(raw: InterruptKind | str | None) -> InterruptKind | None:
+    """安全解析中断类型枚举值；非法或空值返回 None。"""
+    if raw is None:
+        return None
+    if isinstance(raw, InterruptKind):
+        return raw
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    try:
+        return InterruptKind(cleaned)
+    except ValueError:
+        return None
+
+
+def is_human_waiting_interrupt(active_interrupt_kind: InterruptKind | str | None) -> bool:
+    """判断中断态运行是否正在等待人工确认（未知旧行 None 保守按人工待确认处理，阻止直接续接）。"""
+    if active_interrupt_kind is None:
+        return True
+    kind_val = active_interrupt_kind.value if isinstance(active_interrupt_kind, InterruptKind) else str(active_interrupt_kind).strip()
+    return not kind_val or kind_val in HUMAN_WAIT_INTERRUPT_KINDS
+
+
+def classify_blackboard_task_status(
     state: RunState | str,
     execution_phase: str | None = None,
     interrupt_kind: InterruptKind | str | None = None,
 ) -> tuple[BlackboardStatusKind, str]:
-    """将运行状态、细粒度执行阶段与中断类型统一投影为黑板态势键与中文文案。"""
+    """将运行状态、细粒度执行阶段与中断类型统一投影为黑板态势键与中文文案（唯一真相源）。"""
     state_val = state.value if isinstance(state, RunState) else str(state)
     phase_val = str(execution_phase or "").strip()
     intr_val = interrupt_kind.value if isinstance(interrupt_kind, InterruptKind) else (str(interrupt_kind).strip() if interrupt_kind else None)
@@ -200,9 +223,9 @@ def classify_run_blackboard_status(
     if state_val == RunState.INTERRUPTED.value:
         if intr_val == InterruptKind.DELEGATION.value:
             return "coordinating_subagents", "协同子任务中"
-        if intr_val in _SLEEP_INTERRUPTS:
+        if intr_val in SLEEP_INTERRUPT_KINDS:
             return "sleeping", "休眠等待唤醒"
-        if intr_val in _HUMAN_WAIT_INTERRUPTS or intr_val is None:
+        if intr_val in HUMAN_WAIT_INTERRUPT_KINDS or intr_val is None:
             return "waiting_human", "等待人工确认"
         return "waiting_human", "等待人工确认"
 
@@ -225,7 +248,78 @@ def classify_run_blackboard_status(
     return "running", "思考生成中"
 
 
-def parse_blackboard_topic_digest(
+def classify_run_blackboard_status(
+    state: RunState | str,
+    execution_phase: str | None = None,
+    interrupt_kind: InterruptKind | str | None = None,
+) -> tuple[BlackboardStatusKind, str]:
+    """兼容别名：转调 classify_blackboard_task_status。"""
+    return classify_blackboard_task_status(state, execution_phase, interrupt_kind)
+
+
+def format_interrupted_prompt_state(
+    active_interrupt_kind: InterruptKind | str | None,
+    *,
+    extra_queued: int = 0,
+) -> tuple[str, str]:
+    """按 active_interrupt_kind 统一映射 INTERRUPTED 运行的黑板 Prompt 态势键与语义文案。"""
+    kind_val = (
+        active_interrupt_kind.value
+        if isinstance(active_interrupt_kind, InterruptKind)
+        else (str(active_interrupt_kind).strip() if active_interrupt_kind else None)
+    )
+    queue_suffix = f"，+{extra_queued}排队" if extra_queued > 0 else ""
+    if kind_val in HUMAN_WAIT_INTERRUPT_KINDS:
+        return (
+            RunState.INTERRUPTED.value,
+            f"waiting_human(等待人工确认，不可直接续接{queue_suffix})",
+        )
+    if kind_val == InterruptKind.DELEGATION.value:
+        return (
+            "coordinating_subagents",
+            f"coordinating_subagents(正在协同汇总子代理，可排队续接{queue_suffix})",
+        )
+    if kind_val in SLEEP_INTERRUPT_KINDS:
+        return (
+            "sleeping",
+            f"sleeping(休眠等待触发{queue_suffix})",
+        )
+    return (
+        RunState.INTERRUPTED.value,
+        f"waiting_approval(等待人工审批，不可直接续接{queue_suffix})",
+    )
+
+
+def format_blackboard_prompt_run_state(
+    state: RunState | str,
+    active_interrupt_kind: InterruptKind | str | None = None,
+    *,
+    extra_queued: int = 0,
+) -> tuple[str, str]:
+    """将运行状态统一格式化为路由/上下文 Prompt 所需的态势键与中文语义标签。"""
+    state_val = state.value if isinstance(state, RunState) else str(state)
+    if state_val == RunState.INTERRUPTED.value:
+        return format_interrupted_prompt_state(active_interrupt_kind, extra_queued=extra_queued)
+    return state_val, (f"{state_val}(+{extra_queued}排队)" if extra_queued > 0 else state_val)
+
+
+def build_topic_digest_payload(
+    *,
+    goal: str,
+    latest_conclusion: str,
+    key_artifacts: Sequence[str],
+    updated_at: datetime,
+) -> dict[str, Any]:
+    """统一构造轻量结构化话题滚动摘要（Episodic Topic Digest），供个人、项目与空间共用。"""
+    return {
+        "goal": " ".join((goal or "").strip().split())[:160],
+        "latest_conclusion": " ".join((latest_conclusion or "").strip().split())[:200],
+        "key_artifacts": list(dict.fromkeys(str(name).strip() for name in key_artifacts if str(name).strip()))[:10],
+        "updated_at": updated_at.isoformat(),
+    }
+
+
+def normalize_topic_digest(
     raw: dict[str, Any] | None,
     *,
     fallback_preview: str | None = None,
@@ -261,6 +355,105 @@ def parse_blackboard_topic_digest(
             updated_at=fallback_updated_at,
         )
     return None
+
+
+def parse_blackboard_topic_digest(
+    raw: dict[str, Any] | None,
+    *,
+    fallback_preview: str | None = None,
+    fallback_updated_at: datetime | None = None,
+) -> BlackboardTopicDigestOut | None:
+    """兼容别名：转调 normalize_topic_digest。"""
+    return normalize_topic_digest(
+        raw,
+        fallback_preview=fallback_preview,
+        fallback_updated_at=fallback_updated_at,
+    )
+
+
+def format_topic_digest_snippet(
+    raw: BlackboardTopicDigestOut | dict[str, Any] | None,
+    *,
+    fallback_preview: str | None = None,
+    max_chars: int = 160,
+) -> str:
+    """将结构化 topic_digest 或回退预览格式化为单行黑板摘要片段。"""
+    digest = raw if isinstance(raw, BlackboardTopicDigestOut) else normalize_topic_digest(raw, fallback_preview=None)
+    if digest is not None:
+        parts: list[str] = []
+        if digest.latest_conclusion:
+            parts.append(digest.latest_conclusion)
+        elif digest.goal:
+            parts.append(f"目标：{digest.goal}")
+        if digest.key_artifacts:
+            parts.append(f"[产物: {', '.join(digest.key_artifacts[:3])}]")
+        if parts:
+            return " ".join(parts)[:max_chars]
+    if isinstance(fallback_preview, str) and fallback_preview.strip():
+        return " ".join(fallback_preview.strip().split())[:max_chars]
+    return ""
+
+
+def render_blackboard_prompt_markdown(snapshot: BlackboardSnapshotOut) -> str:
+    """将统一结构化协作黑板快照渲染为面向 LLM 上下文注入的简洁 Markdown 视图。"""
+    scope_titles = {
+        "session": "个人会话协作黑板",
+        "project": f"项目工作区协作黑板（{snapshot.project_name or snapshot.project_id or ''}）",
+        "space": f"协作空间共享黑板（{snapshot.space_title or snapshot.space_id or ''}）",
+    }
+    sections: list[str] = [f"## {scope_titles.get(snapshot.scope_kind, '协作黑板')}"]
+
+    if snapshot.topic_digest is not None:
+        digest_lines: list[str] = []
+        if snapshot.topic_digest.goal:
+            digest_lines.append(f"- 目标：{snapshot.topic_digest.goal}")
+        if snapshot.topic_digest.latest_conclusion:
+            digest_lines.append(f"- 最新进展：{snapshot.topic_digest.latest_conclusion}")
+        if snapshot.topic_digest.key_artifacts:
+            digest_lines.append(f"- 关键交付物：{', '.join(snapshot.topic_digest.key_artifacts)}")
+        if digest_lines:
+            sections.append("### 当前话题进展\n" + "\n".join(digest_lines))
+
+    if snapshot.active_tasks:
+        task_lines: list[str] = []
+        for task in snapshot.active_tasks:
+            line = f"- [{task.relation}] {task.title} | 执行者={task.actor_name} | 状态={task.status_label} (run_id={task.run_id})"
+            if task.progress_summary:
+                line += f" [{task.progress_summary}]"
+            if task.pending_sync:
+                line += " [待同步]"
+            task_lines.append(line)
+        sections.append("### 在途与待同步任务\n" + "\n".join(task_lines))
+
+    if snapshot.pending_signals:
+        sig_lines = [f"- [{sig.state}] {sig.summary}" for sig in snapshot.pending_signals]
+        sections.append(f"### 异步事件信号（待消费 {snapshot.pending_inbox_count}）\n" + "\n".join(sig_lines))
+
+    if snapshot.related_topics:
+        topic_lines: list[str] = []
+        for topic in snapshot.related_topics:
+            line = f"- {topic.title} (session_id={topic.session_id}) | 归属={topic.actor_name} | 状态={topic.status_label}"
+            if topic.progress_summary:
+                line += f" [{topic.progress_summary}]"
+            if topic.latest_conclusion:
+                line += f' | 进展="{topic.latest_conclusion}"'
+            topic_lines.append(line)
+        if snapshot.topics_overflow_count > 0:
+            topic_lines.append(f"… 另有 {snapshot.topics_overflow_count} 个关联话题未展开")
+        sections.append("### 关联开放话题\n" + "\n".join(topic_lines))
+
+    if snapshot.shared_files:
+        file_lines: list[str] = []
+        for fitem in snapshot.shared_files:
+            line = f"- {fitem.filename} (v{fitem.version_no}, 来源={fitem.producer_name}, artifact_id={fitem.artifact_id})"
+            if fitem.change_summary:
+                line += f" | 摘要={fitem.change_summary}"
+            file_lines.append(line)
+        if snapshot.files_overflow_count > 0:
+            file_lines.append(f"… 另有 {snapshot.files_overflow_count} 个共享文件未展开")
+        sections.append("### 共享文件与交付物\n" + "\n".join(file_lines))
+
+    return "\n\n".join(sections)
 
 
 def compute_blackboard_fingerprint(snapshot: BlackboardSnapshotOut) -> str:

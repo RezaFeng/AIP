@@ -47,6 +47,7 @@ from app.services.runs.lifecycle import (
     queue_run_notification,
     queue_worker_wakeup,
 )
+from app.services.runs.streaming.sse import bump_blackboard_revision
 from app.services.sessions.service import effective_session_model, validate_session_model
 from app.services.skills.bindings import snapshot_run_skills
 from app.services.tools.registry import snapshot_run_tools
@@ -161,6 +162,7 @@ async def enqueue_session_inbox_event(
         .execution_options(synchronize_session=False)
     )
     queue_worker_wakeup(db, SESSION_INBOX_WAKEUP_REASON)
+    await bump_blackboard_revision(session_id=cleaned_sid)
     return event
 
 
@@ -280,6 +282,7 @@ async def consume_running_inbox_events(db: AsyncSession, run: AgentRun) -> list[
                 "created_at": (ev.create_time or now).isoformat(),
             }
         )
+    await bump_blackboard_revision(session_id=run.session_id, project_id=run.project_id)
     return delivered
 
 
@@ -631,6 +634,7 @@ async def execute_session_inbox_wakeup(
             queue_worker_wakeup(db, "reactive_wakeup_created")
             signals = pop_post_commit_signals(db)
 
+    await bump_blackboard_revision(session_id=batch.session_id, project_id=project_id)
     if signals:
         await flush_post_commit_signals(sessions, signals, redis_enabled=redis_enabled)
     return created_run

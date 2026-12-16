@@ -31,6 +31,7 @@ from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunInterrupt
 from app.models.space import CollabMessage, CollabSpace, CollabSpaceAgent, CollabSpaceMember
+from app.schemas.blackboard import build_topic_digest_payload
 from app.services.agents.service import normalize_delegation_card, register_agent_deleted_listener
 from app.services.artifacts.access import (
     register_artifact_access_provider,
@@ -63,7 +64,6 @@ from app.services.runs.hooks import (
     register_interrupt_resolved_listener,
     register_queued_run_updated_listener,
     register_run_access_policy,
-    register_run_blackboard_provider,
     register_run_claim_guard,
     register_run_completion_hook,
     register_run_context_provider,
@@ -88,6 +88,7 @@ from app.services.spaces.automations import (
     launch_space_automation_run,
     make_space_automation_observer,
 )
+from app.services.spaces.blackboard import build_peer_in_flight_blackboard_lines
 from app.services.spaces.files import (
     archive_artifact_to_space,
     check_space_artifacts_access,
@@ -95,10 +96,10 @@ from app.services.spaces.files import (
     list_run_visible_space_files,
 )
 from app.services.spaces.router import (
-    build_peer_in_flight_blackboard_lines,
-    build_space_blackboard_out,
     decide_space_target_session,
+    register_space_routing_executor,
 )
+from app.services.spaces.routing_executor import execute_space_routing_job
 from app.services.spaces.service import (
     SPACE_ASSISTANT_DESCRIPTION,
     SPACE_ASSISTANT_NAME,
@@ -153,22 +154,6 @@ def unregister_session_digest_updater() -> None:
     """注销会话话题摘要持久化回调。"""
     global _SESSION_DIGEST_UPDATER
     _SESSION_DIGEST_UPDATER = None
-
-
-def build_topic_digest(
-    *,
-    goal: str,
-    latest_conclusion: str,
-    key_artifacts: Sequence[str],
-    updated_at: datetime,
-) -> dict[str, Any]:
-    """构造轻量结构化话题滚动摘要（Episodic Topic Digest），支撑 O(1) 黑板读取。"""
-    return {
-        "goal": " ".join((goal or "").strip().split())[:160],
-        "latest_conclusion": " ".join((latest_conclusion or "").strip().split())[:200],
-        "key_artifacts": [str(name).strip() for name in key_artifacts if str(name).strip()][:10],
-        "updated_at": updated_at.isoformat(),
-    }
 
 
 async def _space_run_access_tier_provider(db: AsyncSession, run: AgentRun) -> str | None:
@@ -821,7 +806,7 @@ async def _space_run_completion_hook(
                 AgentRunMessage.is_deleted == 0,
             )
         )
-        topic_digest = build_topic_digest(
+        topic_digest = build_topic_digest_payload(
             goal=str(user_goal or run.display_name or ""),
             latest_conclusion=answer,
             key_artifacts=[str(item["filename"]) for _src_run, item in archive_items],
@@ -1596,20 +1581,6 @@ async def _on_space_grant_revoked(
         )
 
 
-async def _space_run_blackboard_provider(
-    db: AsyncSession,
-    run: AgentRun,
-    actor_id: int,
-) -> dict[str, Any] | None:
-    if run.space_id is None or run.parent_run_id is not None:
-        return None
-    try:
-        snapshot = await build_space_blackboard_out(db, run.space_id, actor_id)
-    except CustomException:
-        return None
-    return snapshot.model_dump(mode="json")
-
-
 def register_space_plugins(*, redis_enabled: bool = False) -> None:
     """幂等注册协作空间域全部解耦扩展钩子（API 与 Worker 对称调用）。"""
     global _space_redis_enabled
@@ -1618,7 +1589,6 @@ def register_space_plugins(*, redis_enabled: bool = False) -> None:
     register_grantee_validator(GranteeType.COLLAB_SPACE.value, _validate_collab_space_grantee)
     register_grant_revoked_listener(SPACE_PLUGIN_NAME, _on_space_grant_revoked)
     register_run_access_policy(SPACE_PLUGIN_NAME, _space_run_access_policy)
-    register_run_blackboard_provider(SPACE_PLUGIN_NAME, _space_run_blackboard_provider)
     register_run_execution_policy(SPACE_PLUGIN_NAME, _space_run_execution_policy)
     register_run_claim_guard(SPACE_PLUGIN_NAME, _space_run_claim_guard)
     register_run_context_provider(SPACE_PLUGIN_NAME, _space_run_context_provider)
@@ -1649,3 +1619,4 @@ def register_space_plugins(*, redis_enabled: bool = False) -> None:
     register_space_automation_tool_bridge(SpaceAutomationToolBridgeImpl())
     register_space_workspace_adapter(_SpaceWorkspaceAdapterImpl())
     register_run_access_tier_provider(SPACE_PLUGIN_NAME, _space_run_access_tier_provider)
+    register_space_routing_executor(execute_space_routing_job)

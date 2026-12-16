@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -13,11 +12,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.context_budget import ProportionalContextBudgeter, pack_items_within_budget
 from app.core.enums.artifact import ArtifactVisibility, WorkspaceFileSource
 from app.core.enums.common import MessageRole
-from app.core.enums.run import InterruptKind, RunExecutionMode, RunState
+from app.core.enums.run import RunExecutionMode, RunState
 from app.core.settings import ArtifactStorageSettings
 from app.models.project import ProjectFile
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage
+from app.schemas.blackboard import build_topic_digest_payload, format_blackboard_prompt_run_state
 from app.services.agents.service import register_agent_deleted_listener
 from app.services.artifacts.access import register_scoped_artifact_ids_provider
 from app.services.artifacts.store import list_ready_deliverables_by_runs
@@ -41,23 +41,11 @@ from app.services.runs.hooks import (
     register_run_context_provider,
 )
 from app.services.runs.lifecycle import TERMINAL_STATES, list_child_runs
+from app.services.runs.streaming.sse import bump_blackboard_revision
 from app.services.tools.approval import register_approval_preview_provider
 from app.services.tools.registry import register_tool_source
 
 PROJECT_PLUGIN_NAME = "projects"
-_HUMAN_WAIT_INTERRUPT_KINDS: frozenset[str] = frozenset(
-    {
-        InterruptKind.TOOL_APPROVAL.value,
-        InterruptKind.USER_QUESTION.value,
-        InterruptKind.STAGNATION_ALERT.value,
-    }
-)
-_SLEEP_INTERRUPT_KINDS: frozenset[str] = frozenset(
-    {
-        InterruptKind.TIMER.value,
-        InterruptKind.EXTERNAL_EVENT.value,
-    }
-)
 
 
 class ProjectSessionDigestUpdater(Protocol):
@@ -89,35 +77,6 @@ def unregister_project_session_digest_updater() -> None:
     _PROJECT_SESSION_DIGEST_UPDATER = None
 
 
-def build_project_topic_digest(
-    *,
-    goal: str,
-    latest_conclusion: str,
-    key_artifacts: Sequence[str],
-    updated_at: datetime,
-) -> dict[str, Any]:
-    """构造项目工作区轻量结构化话题摘要（Episodic Topic Digest）。"""
-    return {
-        "goal": " ".join((goal or "").strip().split())[:160],
-        "latest_conclusion": " ".join((latest_conclusion or "").strip().split())[:200],
-        "key_artifacts": [str(name).strip() for name in key_artifacts if str(name).strip()][:10],
-        "updated_at": updated_at.isoformat(),
-    }
-
-
-def _format_project_run_state(run: AgentRun) -> str:
-    if run.state != RunState.INTERRUPTED:
-        return str(run.state)
-    kind = run.active_interrupt_kind
-    if kind in _HUMAN_WAIT_INTERRUPT_KINDS:
-        return "waiting_human(等待人工确认，不可直接续接)"
-    if kind == InterruptKind.DELEGATION.value:
-        return "coordinating_subagents(正在协同汇总子代理，可排队续接)"
-    if kind in _SLEEP_INTERRUPT_KINDS:
-        return "sleeping(休眠等待触发)"
-    return "waiting_approval(等待人工审批，不可直接续接)"
-
-
 async def _load_project_peer_active_lines(
     db: AsyncSession,
     *,
@@ -145,7 +104,7 @@ async def _load_project_peer_active_lines(
     if not active_runs:
         return []
     all_lines = [
-        f"- run_id={r.id} | session_id={r.session_id} | 状态={_format_project_run_state(r)}"
+        f"- run_id={r.id} | session_id={r.session_id} | 状态={format_blackboard_prompt_run_state(r.state, r.active_interrupt_kind)[1]}"
         + (f" | 名称={r.display_name}" if r.display_name else "")
         for r in active_runs
     ]
@@ -320,6 +279,7 @@ async def _archive_runs_deliverables(
     if archived_filenames:
         await touch_project_activity(db, project_id, owner_id)
         await db.flush()
+        await bump_blackboard_revision(project_id=project_id)
     return archived_filenames
 
 
@@ -396,7 +356,7 @@ async def _project_run_completion_hook(
             elif role == MessageRole.ASSISTANT.value and not assistant_answer:
                 assistant_answer = str(content or "")
         if assistant_answer.strip() or archived_filenames:
-            topic_digest = build_project_topic_digest(
+            topic_digest = build_topic_digest_payload(
                 goal=user_goal or run.display_name or project.name,
                 latest_conclusion=assistant_answer,
                 key_artifacts=archived_filenames,
@@ -411,6 +371,7 @@ async def _project_run_completion_hook(
                 topic_digest=topic_digest,
             )
             await db.flush()
+    await bump_blackboard_revision(session_id=run.session_id, project_id=run.project_id)
 
 
 def register_project_plugins() -> None:

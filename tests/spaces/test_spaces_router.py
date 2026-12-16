@@ -594,12 +594,34 @@ async def test_space_blackboard_snapshot_exposes_delegation_cards_inflight_progr
         assert created.status_code == 201, created.text
         space_id = created.json()["id"]
 
-        # 1) 写入共享成果文件，并启动一个正在运行的「产品经理」任务（带 task_list 进度）
+        # 1) 写入共享成果文件（含 READY 产物记录），并启动一个正在运行的「产品经理」任务（带 task_list 进度）
+        from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
+        from app.models.artifact import Artifact
+
         async with env.sessions() as db:
+            roadmap_art_id = str(uuid4())
+            db.add(
+                Artifact(
+                    id=roadmap_art_id,
+                    tenant_id=1,
+                    owner_id=1,
+                    filename="roadmap_v1.md",
+                    media_type="text/markdown",
+                    byte_size=1024,
+                    sha256="a" * 64,
+                    storage_key=f"space/{roadmap_art_id}",
+                    source=ArtifactOrigin.GENERATED.value,
+                    visibility=ArtifactVisibility.DELIVERABLE.value,
+                    state=ArtifactState.READY.value,
+                    status=1,
+                    is_deleted=0,
+                )
+            )
+            await db.flush()
             await archive_artifact_to_space(
                 db,
                 space_id=space_id,
-                artifact_id=str(uuid4()),
+                artifact_id=roadmap_art_id,
                 filename="roadmap_v1.md",
                 media_type="text/markdown",
                 byte_size=1024,
@@ -1045,7 +1067,7 @@ async def test_explicit_mentions_return_201_immediately_and_route_concurrently_i
         claim_due_space_routing_job,
     )
     from app.services.spaces.streaming import space_stream_key
-    from app.services.spaces.timeline import execute_space_routing_job
+    from app.services.spaces.routing_executor import execute_space_routing_job
     from app.services.worker.runtime import BackgroundJobPool, JobSpec
 
     async with v2_test_env(

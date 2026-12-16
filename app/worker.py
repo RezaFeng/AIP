@@ -84,6 +84,7 @@ from app.services.sandbox.sessions import (
     register_sandbox_plugins,
     shutdown_shared_sandbox_backend,
 )
+from app.services.sessions.blackboard import register_session_blackboard_plugin
 from app.services.sessions.delegation import (
     reconcile_pending_delegations,
     register_delegation_plugins,
@@ -95,13 +96,12 @@ from app.services.sessions.inbox import (
     claim_due_session_inbox_batch,
     execute_session_inbox_wakeup,
 )
-from app.services.sessions.protocol import register_session_blackboard_plugin
 from app.services.sessions.service import register_session_plugins, update_session_reply_digest
 from app.services.sessions.workspace_tasks import register_workspace_task_plugins
 from app.services.skills.tool_source import register_skill_tool_sources
 from app.services.spaces.hooks import register_session_digest_updater, register_space_plugins
 from app.services.spaces.router import SPACE_ROUTING_WAKEUP_REASON, claim_due_space_routing_job
-from app.services.spaces.timeline import execute_space_routing_job
+from app.services.spaces.routing_executor import execute_space_routing_job
 from app.services.tools.approval import register_tool_approval_interrupt_handler
 from app.services.tools.assembly import make_worker_tool_resolver, register_builtin_tool_sources
 from app.services.worker.maintenance import MaintenanceTask, prune_terminal_step_snapshots, reconcile_and_recover_expired_runs
@@ -111,6 +111,7 @@ from app.services.worker.runtime import JobSpec, WorkerRuntime, run_worker_once
 
 def _build_worker_memory_deps(app_settings: AppSettings) -> MemoryDeps:
     mem = app_settings.memory
+    mem_defaults = MemoryRuntimeSettings()
     redis_enabled = app_settings.run.redis_enabled
     return build_memory_deps(
         AsyncSessionLocal,
@@ -126,6 +127,8 @@ def _build_worker_memory_deps(app_settings: AppSettings) -> MemoryDeps:
             automation_recall_enabled=mem.automation_recall_enabled,
             job_lease_seconds=mem.job_lease_seconds,
             job_max_attempts=mem.job_max_attempts,
+            job_retry_base_seconds=float(getattr(mem, "job_retry_base_seconds", mem_defaults.job_retry_base_seconds)),
+            extraction_existing_limit=int(getattr(mem, "extraction_existing_limit", mem_defaults.extraction_existing_limit)),
             redis_enabled=redis_enabled,
         ),
         model_resolver=build_default_memory_model_resolver(
@@ -165,9 +168,6 @@ def _register_worker_plugins(app_settings: AppSettings | None = None) -> MemoryD
     memory_deps = _build_worker_memory_deps(effective)
     register_memory_plugins(memory_deps)
     return memory_deps
-
-
-_register_worker_plugins()
 
 
 def _build_maintenance_tasks(
