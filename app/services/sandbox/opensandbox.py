@@ -67,6 +67,20 @@ def _parse_service_url(service_url: str) -> tuple[str, str]:
     return protocol, domain
 
 
+_METADATA_LABEL_MAX_LEN = 63
+
+
+def _sanitize_metadata_label(value: str) -> str:
+    """将任意 scope 键规范化为符合 K8s label 规则的值（<=63 字符、仅含 [A-Za-z0-9._-]、首尾为字母数字）。"""
+    suffix = hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
+    sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", value)
+    cleaned = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", sanitized)
+    if cleaned == value and 1 <= len(cleaned) <= _METADATA_LABEL_MAX_LEN:
+        return cleaned
+    prefix = cleaned[: _METADATA_LABEL_MAX_LEN - 1 - len(suffix)].rstrip("._-")
+    return f"{prefix}-{suffix}" if prefix else f"scope-{suffix}"
+
+
 def _format_execution_streams(execution: Execution) -> tuple[int, str, str]:
     stdout_parts: list[str] = []
     stdout_text = _format_output_messages(execution.logs.stdout, preserve_fragments=False)
@@ -683,7 +697,7 @@ class OpenSandboxBackend:
                     volumes=volumes or None,
                     timeout=timeout,
                     ready_timeout=timedelta(seconds=45),
-                    metadata={"y_point_scope": scope_key[:64]},
+                    metadata={"y_point_scope": _sanitize_metadata_label(scope_key)},
                     connection_config=self._connection_config,
                 )
             await sandbox.files.create_directories(

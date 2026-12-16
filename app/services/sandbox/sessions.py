@@ -59,6 +59,12 @@ SandboxSkillMountLoader = Callable[
 ]
 _SANDBOX_SKILL_MOUNT_LOADER: SandboxSkillMountLoader | None = None
 
+ReferencedSkillHashLoader = Callable[
+    [AsyncSession, Sequence[str]],
+    Awaitable[set[str]],
+]
+_REFERENCED_SKILL_HASH_LOADER: ReferencedSkillHashLoader | None = None
+
 _SHARED_SANDBOX_BACKEND: SandboxBackend | None = None
 _SHARED_SANDBOX_BACKEND_KEY: tuple[object, ...] | None = None
 _RETIRED_SANDBOX_BACKENDS: list[SandboxBackend] = []
@@ -74,6 +80,11 @@ _REDIS_UNLOCK_LUA = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.
 def register_sandbox_skill_mount_loader(loader: SandboxSkillMountLoader) -> None:
     global _SANDBOX_SKILL_MOUNT_LOADER
     _SANDBOX_SKILL_MOUNT_LOADER = loader
+
+
+def register_referenced_skill_hash_loader(loader: ReferencedSkillHashLoader) -> None:
+    global _REFERENCED_SKILL_HASH_LOADER
+    _REFERENCED_SKILL_HASH_LOADER = loader
 
 
 def _skill_mount_entries(mounts: Sequence[SandboxSkillMount]) -> dict[str, dict[str, str | int]]:
@@ -1030,9 +1041,24 @@ def register_sandbox_plugins() -> None:
     register_shutdown_hook("sandbox_shared_backend", shutdown_shared_sandbox_backend)
 
 
+def _list_cached_skill_package_hashes(sandbox_root: Path) -> list[str]:
+    packages_dir = sandbox_root / SKILL_PACKAGE_CACHE_SUBDIR
+    if not packages_dir.is_dir() or packages_dir.is_symlink():
+        return []
+    hashes: list[str] = []
+    for path in packages_dir.iterdir():
+        if path.is_symlink() or not path.is_dir():
+            continue
+        if re.fullmatch(r"[a-f0-9]{64}", path.name) is not None:
+            hashes.append(path.name)
+    return hashes
+
+
 def _prune_directories(
     *,
     active_sandbox_ids: set[str],
+    protected_skill_hashes: set[str],
+    prune_unreferenced_packages: bool,
     cutoff: float,
     settings: CodeSandboxSettings | None = None,
 ) -> int:
@@ -1045,7 +1071,13 @@ def _prune_directories(
         for path in packages_dir.iterdir():
             if path.is_symlink() or not path.is_dir():
                 continue
-            if re.fullmatch(r"[a-f0-9]{64}", path.name) is None and not path.name.startswith(".tmp-"):
+            if path.name.startswith(".tmp-"):
+                should_check = True
+            elif re.fullmatch(r"[a-f0-9]{64}", path.name) is not None:
+                should_check = prune_unreferenced_packages and path.name not in protected_skill_hashes
+            else:
+                should_check = False
+            if not should_check:
                 continue
             try:
                 if path.stat().st_mtime < cutoff:
@@ -1076,26 +1108,36 @@ async def prune_local_tool_directories(
     *,
     settings: CodeSandboxSettings | None = None,
 ) -> dict:
-    """进程本地维护：清理本节点过期技能包缓存与崩溃残留的孤儿 bwrap 实例目录。"""
+    """进程本地维护：清理临时解压残留、孤儿 bwrap 实例目录及无可达引用的废弃技能包缓存。"""
     active = settings or CodeSandboxSettings()
     cutoff = time.time() - active.resource_grace_seconds
+    sandbox_root = resolve_sandbox_root(active.storage_dir)
+    candidate_hashes = await asyncio.to_thread(_list_cached_skill_package_hashes, sandbox_root)
+    hash_loader = _REFERENCED_SKILL_HASH_LOADER
+    active_sandbox_ids: set[str] = set()
+    mounted_skill_hashes: set[str] = set()
+    db_referenced_hashes: set[str] = set()
     with system_cross_tenant_scope("sandbox_local_dir_gc"):
         async with sessions() as db:
-            active_sandbox_ids = {
-                sid
-                for sid in (
-                    await db.scalars(
-                        select(SandboxLease.sandbox_id).where(
-                            SandboxLease.state.in_((SandboxLeaseState.ACTIVE, SandboxLeaseState.HIBERNATING)),
-                            SandboxLease.sandbox_id.is_not(None),
-                        )
+            lease_rows = (
+                await db.execute(
+                    select(SandboxLease.sandbox_id, SandboxLease.synced_inputs).where(
+                        SandboxLease.state.in_((SandboxLeaseState.ACTIVE, SandboxLeaseState.HIBERNATING)),
                     )
-                ).all()
-                if sid is not None
-            }
+                )
+            ).all()
+            for sid, synced_inputs in lease_rows:
+                if sid is not None:
+                    active_sandbox_ids.add(sid)
+                if isinstance(synced_inputs, Mapping):
+                    mounted_skill_hashes.update(_extract_mounted_skill_hashes(synced_inputs).values())
+            if hash_loader is not None and candidate_hashes:
+                db_referenced_hashes = set(await hash_loader(db, candidate_hashes))
     removed_dirs = await asyncio.to_thread(
         _prune_directories,
         active_sandbox_ids=active_sandbox_ids,
+        protected_skill_hashes=mounted_skill_hashes | db_referenced_hashes,
+        prune_unreferenced_packages=hash_loader is not None,
         cutoff=cutoff,
         settings=active,
     )
@@ -1113,6 +1155,7 @@ __all__ = [
     "get_shared_sandbox_backend",
     "hibernate_expired_sandboxes",
     "prune_local_tool_directories",
+    "register_referenced_skill_hash_loader",
     "register_sandbox_plugins",
     "register_sandbox_skill_mount_loader",
     "resolve_default_sandbox_backend",

@@ -820,3 +820,23 @@ async def load_sandbox_skill_mounts(
             )
     mounts.sort(key=lambda item: item.name)
     return mounts
+
+
+async def load_referenced_skill_package_hashes(db: AsyncSession, hashes: Sequence[str]) -> set[str]:
+    """查询仍被有效 Skill 版本引用的 CAS content_hash 集合，供节点本地缓存 GC 做可达性保护。"""
+    unique_hashes = list(dict.fromkeys(h for h in hashes if h))
+    if not unique_hashes:
+        return set()
+    rows = (
+        await db.scalars(
+            select(SkillVersion.content_hash)
+            .join(Skill, Skill.id == SkillVersion.skill_id)
+            .where(
+                Skill.is_deleted == 0,
+                SkillVersion.is_deleted == 0,
+                SkillVersion.content_hash.in_(unique_hashes),
+            )
+            .distinct()
+        )
+    ).all()
+    return {h for h in rows if isinstance(h, str)}

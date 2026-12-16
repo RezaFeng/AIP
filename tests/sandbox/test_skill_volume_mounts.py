@@ -4,22 +4,34 @@
 from collections.abc import Sequence
 from decimal import Decimal
 import io
+import os
 from pathlib import Path
+import re
 import stat
+import time
 import zipfile
 
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.core.enums.tool import SandboxLeaseState
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import CustomBaseModel
+from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
+from app.models.skill import Skill, SkillVersion
 from app.services.runs.lifecycle import claim_run, create_run
 from app.services.sandbox.contract import SandboxSkillMount, build_safe_tar_gz, extract_safe_tar_gz
-from app.services.sandbox.opensandbox import OpenSandboxBackend
-from app.services.sandbox.sessions import SandboxSessionManager, register_sandbox_skill_mount_loader
+from app.services.sandbox.opensandbox import OpenSandboxBackend, _sanitize_metadata_label
+from app.services.sandbox.sessions import (
+    SandboxSessionManager,
+    prune_local_tool_directories,
+    register_referenced_skill_hash_loader,
+    register_sandbox_skill_mount_loader,
+)
+from app.services.skills.bindings import load_referenced_skill_package_hashes
 from app.services.skills.package import materialize_package_cache
 from tests.support.sandbox import InMemorySandboxFiles
 
@@ -204,4 +216,182 @@ async def test_session_manager_native_skill_mounts_zero_copy_and_rebuild_on_chan
     finally:
         sessions_mod._SANDBOX_SKILL_MOUNT_LOADER = prev_loader
         await manager.aclose()
+        await engine.dispose()
+
+
+_K8S_LABEL_VALUE_RE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$")
+
+
+def test_sanitize_metadata_label_enforces_k8s_rules_and_avoids_collisions() -> None:
+    """OpenSandbox metadata 标签必须满足 K8s label 规则，且不同原始 scope 不碰撞。"""
+    samples = [
+        "t1:u1:session:83d1780c-3402-48c5-b281-e45c1e93d372",
+        "t1:u1:session:" + "x" * 90,
+        ":::",
+        "---leading-and-trailing---",
+        "smoke-ro-mount",
+        "t1:u1",
+        "t1-u1",
+    ]
+    for raw in samples:
+        out = _sanitize_metadata_label(raw)
+        assert 1 <= len(out) <= 63, f"len={len(out)} for {raw!r} -> {out!r}"
+        assert _K8S_LABEL_VALUE_RE.fullmatch(out), f"invalid label {out!r} for {raw!r}"
+
+    assert _sanitize_metadata_label("smoke-ro-mount") == "smoke-ro-mount"
+    assert _sanitize_metadata_label("t1:u1") != _sanitize_metadata_label("t1-u1")
+    assert _sanitize_metadata_label("t1:u1:session:" + "a" * 80) != _sanitize_metadata_label("t1:u1:session:" + "a" * 79 + "b")
+
+
+@pytest.mark.anyio
+async def test_opensandbox_create_passes_sanitized_scope_metadata(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """带只读卷直建会话沙箱时，传给 OpenSandbox 的 metadata['y_point_scope'] 必须经过 K8s label 规范化。"""
+    captured: dict[str, object] = {}
+
+    class _FakeFiles:
+        async def create_directories(self, entries: list[object]) -> None:
+            del entries
+
+    class _FakeSandbox:
+        id = "sbx-meta-1"
+        files = _FakeFiles()
+
+    async def _fake_create(*args: object, **kwargs: object) -> _FakeSandbox:
+        del args
+        captured.update(kwargs)
+        return _FakeSandbox()
+
+    monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.create", _fake_create)
+    backend = OpenSandboxBackend(
+        CodeSandboxSettings(
+            backend="opensandbox",
+            service_url="http://sandbox:8090",
+            skill_cache_volume="y-point-skill-cache",
+        )
+    )
+    mount = SandboxSkillMount(
+        name="demo-skill",
+        content_hash="a" * 64,
+        host_dir=tmp_path / ("a" * 64),
+        volume_sub_path=f"packages/{'a' * 64}",
+    )
+    scope_key = "t1:u1:session:83d1780c-3402-48c5-b281-e45c1e93d372"
+    inst = await backend.create_session_sandbox(scope_key=scope_key, ttl_seconds=600, skill_mounts=[mount])
+    assert inst.sandbox_id == "sbx-meta-1"
+    meta = captured.get("metadata")
+    assert isinstance(meta, dict)
+    label = meta.get("y_point_scope")
+    assert isinstance(label, str)
+    assert label == _sanitize_metadata_label(scope_key)
+    assert ":" not in label
+    assert _K8S_LABEL_VALUE_RE.fullmatch(label)
+
+
+@pytest.mark.anyio
+async def test_prune_local_tool_directories_uses_mark_and_sweep_for_cas_skills(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """CAS Skill 目录应按可达性保护：保留活跃 Skill/在用沙箱挂载，仅清理无引用废弃包与 .tmp-* 残留。"""
+    import app.services.sandbox.sessions as sessions_mod
+
+    db_path = tmp_path / "cas_gc.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(CustomBaseModel.metadata.create_all)
+
+    storage_dir = tmp_path / "sandbox-cache"
+    packages_dir = storage_dir / "packages"
+    packages_dir.mkdir(parents=True, mode=0o755)
+
+    active_db_hash = "a" * 64
+    deleted_but_mounted_hash = "b" * 64
+    unreferenced_deleted_hash = "c" * 64
+    orphan_unknown_hash = "d" * 64
+
+    old_ts = time.time() - 3600
+    dirs = {
+        "active_db": packages_dir / active_db_hash,
+        "mounted": packages_dir / deleted_but_mounted_hash,
+        "deleted_unused": packages_dir / unreferenced_deleted_hash,
+        "unknown": packages_dir / orphan_unknown_hash,
+        "tmp_crash": packages_dir / ".tmp-crash-123",
+    }
+    for d in dirs.values():
+        d.mkdir(parents=True, mode=0o755)
+        os.utime(d, (old_ts, old_ts))
+
+    async with sessions.begin() as db:
+        active_skill = Skill(owner_id=1, name="active-skill", description="ok", enabled=True, current_version=1, is_deleted=0)
+        deleted_skill = Skill(owner_id=1, name="deleted-skill", description="old", enabled=False, current_version=1, is_deleted=1)
+        db.add_all([active_skill, deleted_skill])
+        await db.flush()
+        db.add_all(
+            [
+                SkillVersion(
+                    skill_id=active_skill.id,
+                    version=1,
+                    description="ok",
+                    content_hash=active_db_hash,
+                    package_artifact_id="art-active",
+                    manifest=[],
+                    is_deleted=0,
+                ),
+                SkillVersion(
+                    skill_id=deleted_skill.id,
+                    version=1,
+                    description="old-mounted",
+                    content_hash=deleted_but_mounted_hash,
+                    package_artifact_id="art-mounted",
+                    manifest=[],
+                    is_deleted=0,
+                ),
+                SkillVersion(
+                    skill_id=deleted_skill.id,
+                    version=2,
+                    description="old-unused",
+                    content_hash=unreferenced_deleted_hash,
+                    package_artifact_id="art-unused",
+                    manifest=[],
+                    is_deleted=0,
+                ),
+                SandboxLease(
+                    scope_key="t1:u1:session:mounted",
+                    owner_id=1,
+                    session_id="s-mounted",
+                    provider="opensandbox",
+                    sandbox_id="sbx-mounted",
+                    state=SandboxLeaseState.ACTIVE,
+                    synced_inputs={"skill_mount:deleted-skill": {"content_hash": deleted_but_mounted_hash}},
+                ),
+            ]
+        )
+
+    settings = CodeSandboxSettings(storage_dir=str(storage_dir), resource_grace_seconds=60)
+    try:
+        # 1) 未注册 skill loader 时的 fail-safe：仅清理 .tmp-*，不误删任何 64 位 CAS 目录
+        monkeypatch.setattr(sessions_mod, "_REFERENCED_SKILL_HASH_LOADER", None)
+        res_unregistered = await prune_local_tool_directories(sessions, settings=settings)
+        assert res_unregistered["directories"] == 1
+        assert not dirs["tmp_crash"].exists()
+        assert dirs["active_db"].exists()
+        assert dirs["mounted"].exists()
+        assert dirs["deleted_unused"].exists()
+        assert dirs["unknown"].exists()
+
+        # 2) 注册真实 DB 引用查询器后：保护活跃 Skill 与在用沙箱挂载，清理无引用废弃包
+        tmp_crash_2 = packages_dir / ".tmp-crash-456"
+        tmp_crash_2.mkdir(parents=True, mode=0o755)
+        os.utime(tmp_crash_2, (old_ts, old_ts))
+
+        register_referenced_skill_hash_loader(load_referenced_skill_package_hashes)
+        res_registered = await prune_local_tool_directories(sessions, settings=settings)
+        assert res_registered["directories"] == 3
+        assert dirs["active_db"].exists()
+        assert dirs["mounted"].exists()
+        assert not dirs["deleted_unused"].exists()
+        assert not dirs["unknown"].exists()
+        assert not tmp_crash_2.exists()
+    finally:
         await engine.dispose()
