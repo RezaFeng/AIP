@@ -41,6 +41,7 @@ class CodeSandboxSettings:
     warm_pool_max_idle: int = 1
     enable_network_deny_policy: bool = False
     storage_dir: str = ".run-private/tool-sandbox"
+    skill_cache_volume: str = ""
     resource_grace_seconds: int = 300
     resource_reconcile_seconds: int = 60
 

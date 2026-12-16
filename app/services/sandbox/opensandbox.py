@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Sequence
 import hashlib
 import json
 import re
@@ -24,7 +25,7 @@ from opensandbox.models.execd import (
     _format_output_messages,
 )
 from opensandbox.models.filesystem import DirectoryListEntry, SearchEntry, WriteEntry
-from opensandbox.models.sandboxes import NetworkPolicy, NetworkRule
+from opensandbox.models.sandboxes import PVC, NetworkPolicy, NetworkRule, Volume
 from opensandbox.pool_async import SandboxPoolAsync
 from opensandbox.pool_types import AcquirePolicy, PoolCreationSpec
 
@@ -42,6 +43,7 @@ from app.services.sandbox.contract import (
     SandboxExecResult,
     SandboxExecutionError,
     SandboxFileEntry,
+    SandboxSkillMount,
     truncate_text,
     validate_input_filename,
     validate_sandbox_relpath,
@@ -617,12 +619,47 @@ class OpenSandboxBackend:
             self._pool_is_in_memory[key] = is_in_memory
             return pool
 
-    async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int) -> OpenSandboxInstance:
+    @property
+    def supports_native_skill_mounts(self) -> bool:
+        return bool(self._settings.skill_cache_volume.strip())
+
+    def _build_skill_volumes(self, skill_mounts: Sequence[SandboxSkillMount]) -> list[Volume]:
+        claim_name = self._settings.skill_cache_volume.strip()
+        if not claim_name or not skill_mounts:
+            return []
+        volumes: list[Volume] = []
+        for idx, mount in enumerate(sorted(skill_mounts, key=lambda item: item.name)):
+            clean_name = validate_skill_relpath(mount.name)
+            if "/" in clean_name:
+                raise ValueError(f"非法的 Skill 挂载目录名：{mount.name}")
+            volumes.append(
+                Volume(
+                    name=f"skill-{idx}",
+                    pvc=PVC(claim_name=claim_name, create_if_not_exists=False),
+                    sub_path=mount.volume_sub_path,
+                    mount_path=f"/skills/{clean_name}",
+                    read_only=True,
+                )
+            )
+        return volumes
+
+    async def create_session_sandbox(
+        self,
+        *,
+        scope_key: str,
+        ttl_seconds: int,
+        skill_mounts: Sequence[SandboxSkillMount] = (),
+    ) -> OpenSandboxInstance:
         timeout = timedelta(seconds=max(120, ttl_seconds))
-        pool = await self._ensure_pool(
-            image=self._settings.image,
-            cpus=self._settings.cpus,
-            memory_mib=self._settings.memory_mib,
+        volumes = self._build_skill_volumes(skill_mounts)
+        pool = (
+            await self._ensure_pool(
+                image=self._settings.image,
+                cpus=self._settings.cpus,
+                memory_mib=self._settings.memory_mib,
+            )
+            if not volumes
+            else None
         )
         sandbox: Sandbox | None = None
         try:
@@ -643,6 +680,7 @@ class OpenSandboxBackend:
                     resource=spec.resource,
                     env=spec.env,
                     network_policy=spec.network_policy,
+                    volumes=volumes or None,
                     timeout=timeout,
                     ready_timeout=timedelta(seconds=45),
                     metadata={"y_point_scope": scope_key[:64]},

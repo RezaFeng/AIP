@@ -26,7 +26,9 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
       ca-certificates libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 ypoint \
-    && useradd --uid 10001 --gid 10001 --no-create-home ypoint
+    && useradd --uid 10001 --gid 10001 --no-create-home ypoint \
+    && mkdir -p /var/cache/y-point-sandbox \
+    && chmod 1777 /var/cache/y-point-sandbox
 COPY --from=dependencies /app/.venv /app/.venv
 WORKDIR /app
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOME=/tmp

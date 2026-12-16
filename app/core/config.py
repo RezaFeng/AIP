@@ -176,7 +176,12 @@ class BaseConfig(BaseSettings):
         default=".run-private/tool-sandbox",
         min_length=1,
         description="沙箱临时工作目录（用于本地 bwrap 与技能包缓存）",
-        examples=["/tmp/y-point-sandbox"],
+        examples=["/var/cache/y-point-sandbox"],
+    )
+    SANDBOX_SKILL_CACHE_VOLUME: str = Field(
+        default="",
+        description="OpenSandbox 共享只读 Skill CAS 缓存卷名（Docker Named Volume / K8s PVC claimName）",
+        examples=["y-point-skill-cache"],
     )
 
     CODE_SANDBOX_ENABLED: bool = Field(default=True, description="是否全局允许模型调用内置代码与命令行沙箱")
@@ -402,6 +407,7 @@ class BaseConfig(BaseSettings):
             warm_pool_max_idle=self.SANDBOX_WARM_POOL_MAX_IDLE,
             enable_network_deny_policy=self.SANDBOX_NETWORK_DENY_DEFAULT,
             storage_dir=self.SANDBOX_STORAGE_DIR,
+            skill_cache_volume=self.SANDBOX_SKILL_CACHE_VOLUME,
             resource_grace_seconds=self.TOOL_RESOURCE_GRACE_SECONDS,
             resource_reconcile_seconds=self.TOOL_RESOURCE_RECONCILE_SECONDS,
         )

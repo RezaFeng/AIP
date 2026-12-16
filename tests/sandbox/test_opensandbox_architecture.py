@@ -156,8 +156,14 @@ class _InMemorySandboxBackend:
         self.instances: dict[str, _InMemorySandboxInstance] = {}
         self.created_ids: list[str] = []
 
-    async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int) -> _InMemorySandboxInstance:
-        del scope_key, ttl_seconds
+    async def create_session_sandbox(
+        self,
+        *,
+        scope_key: str,
+        ttl_seconds: int,
+        skill_mounts=(),
+    ) -> _InMemorySandboxInstance:
+        del scope_key, ttl_seconds, skill_mounts
         sid = f"sbx-{len(self.created_ids) + 1}"
         inst = _InMemorySandboxInstance(sid, self.instances)
         self.instances[sid] = inst

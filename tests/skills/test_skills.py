@@ -260,7 +260,7 @@ async def test_mounted_skill_packages_backend_readonly_and_native_skills_source(
             loaded_run = await db.get(AgentRun, "run-skill-1")
             assert loaded_model is not None and loaded_run is not None
 
-            # 有沙箱时直接挂载 /skills 只读目录
+            # 即使存在沙箱管理器，控制面 Skills 仍统一走只读 _MountedSkillPackagesBackend（不在首轮拉起沙箱）
             sandbox_ctx = ToolSourceContext(
                 sessions=env.sessions,
                 model=loaded_model,
@@ -269,7 +269,8 @@ async def test_mounted_skill_packages_backend_readonly_and_native_skills_source(
             )
             sandbox_caps = await source.capabilities(db, loaded_run, context=sandbox_ctx)
             assert len(sandbox_caps) == 1 and isinstance(sandbox_caps[0], Skills)
-            assert sandbox_caps[0].directories == ("/skills",)
+            assert sandbox_caps[0].directories == ("/",)
+            assert sandbox_caps[0].workspace is not None
             assert sandbox_caps[0].read_files is True
 
             # 无沙箱时回退至 _MountedSkillPackagesBackend

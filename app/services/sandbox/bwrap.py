@@ -7,7 +7,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from uuid import uuid4
@@ -23,6 +23,7 @@ from app.services.sandbox.contract import (
     SandboxConfigurationError,
     SandboxExecResult,
     SandboxFileEntry,
+    SandboxSkillMount,
     build_safe_tar_gz,
     extract_safe_tar_gz,
     remove_tree,
@@ -94,6 +95,7 @@ class LocalBwrapInstance:
         bwrap_mode: str,
         registry: dict[str, "LocalBwrapInstance"],
         network_deny: bool = False,
+        skill_mounts: Sequence[SandboxSkillMount] = (),
     ) -> None:
         self.sandbox_id = sandbox_id
         self.root_dir = root_dir
@@ -105,6 +107,7 @@ class LocalBwrapInstance:
         self._bwrap_mode = bwrap_mode
         self._registry = registry
         self._network_deny = network_deny
+        self._skill_mounts: dict[str, Path] = {mount.name: mount.host_dir.resolve() for mount in skill_mounts}
         for d in (self.workspace_dir, self.workspace_dir / "output", self.inputs_dir, self.skills_dir, self.ctrl_dir):
             d.mkdir(mode=0o755, parents=True, exist_ok=True)
 
@@ -148,6 +151,11 @@ class LocalBwrapInstance:
                 "--ro-bind",
                 str(self.skills_dir),
                 "/skills",
+                *[
+                    arg
+                    for name, host_dir in sorted(self._skill_mounts.items())
+                    for arg in ("--ro-bind", str(host_dir), f"/skills/{name}")
+                ],
                 "--ro-bind",
                 str(self.ctrl_dir),
                 "/ctrl",
@@ -326,6 +334,28 @@ class LocalBwrapInstance:
             return None
 
         def _do() -> tuple[bool, int | None] | None:
+            if root == "skills" and self._skill_mounts:
+                parts = [p for p in rel.split("/") if p]
+                if parts and parts[0] in self._skill_mounts:
+                    mount_base = self._skill_mounts[parts[0]]
+                    current = mount_base
+                    for part in parts[1:]:
+                        if part in {".", ".."} or part.startswith(".yp-"):
+                            return None
+                        candidate = current / part
+                        if candidate.is_symlink():
+                            return None
+                        current = candidate
+                    if not current.exists():
+                        return None
+                    resolved = current.resolve()
+                    if not resolved.is_relative_to(mount_base):
+                        return None
+                    if current.is_dir():
+                        return (True, None)
+                    if current.is_file():
+                        return (False, int(current.lstat().st_size))
+                    return None
             resolved_base = base.resolve()
             current = resolved_base
             for part in rel.split("/"):
@@ -519,9 +549,29 @@ class LocalBwrapInstance:
 
         return await asyncio.to_thread(_do)
 
+    def _resolve_mounted_skill_path(self, clean_rel: str) -> Path | None:
+        if not self._skill_mounts:
+            return None
+        parts = clean_rel.split("/", 1)
+        if len(parts) != 2 or parts[0] not in self._skill_mounts:
+            return None
+        mount_base = self._skill_mounts[parts[0]]
+        current = mount_base
+        for part in parts[1].split("/"):
+            candidate = current / part
+            if candidate.is_symlink():
+                raise ValueError("不允许访问或写入符号链接技能路径")
+            current = candidate
+        resolved = current.resolve()
+        if not resolved.is_relative_to(mount_base) or resolved == mount_base:
+            raise ValueError("目标路径超出 /skills 允许边界")
+        return resolved
+
     async def read_skill_file(self, rel_path: str) -> bytes:
         def _do() -> bytes:
-            target = self._safe_skill_host_path(rel_path)
+            clean = validate_skill_relpath(rel_path)
+            mounted = self._resolve_mounted_skill_path(clean)
+            target = mounted if mounted is not None else self._safe_skill_host_path(rel_path)
             if target.is_symlink() or not target.is_file():
                 raise FileNotFoundError(f"技能文件不存在：{rel_path}")
             return target.read_bytes()
@@ -548,33 +598,47 @@ class LocalBwrapInstance:
 
     async def list_skill_files(self) -> list[SandboxFileEntry]:
         def _do() -> list[SandboxFileEntry]:
-            if not self.skills_dir.is_dir():
-                return []
-            base = self.skills_dir.resolve()
-            items: list[SandboxFileEntry] = []
-            for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-                dirnames[:] = [
-                    d for d in sorted(dirnames) if not d.startswith(".") and not (Path(dirpath) / d).is_symlink()
-                ]
-                for fname in sorted(filenames):
-                    if fname.startswith("."):
-                        continue
-                    full = Path(dirpath) / fname
-                    if full.is_symlink():
-                        continue
-                    try:
-                        st = full.lstat()
-                    except FileNotFoundError:
-                        continue
-                    if stat.S_ISREG(st.st_mode):
-                        items.append(
-                            SandboxFileEntry(
-                                path=full.relative_to(base).as_posix(),
-                                byte_size=st.st_size,
-                                mtime_ns=int(st.st_mtime_ns),
-                            )
-                        )
-            return items
+            by_path: dict[str, SandboxFileEntry] = {}
+            if self.skills_dir.is_dir():
+                base = self.skills_dir.resolve()
+                for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+                    dirnames[:] = [
+                        d for d in sorted(dirnames) if not d.startswith(".") and not (Path(dirpath) / d).is_symlink()
+                    ]
+                    for fname in sorted(filenames):
+                        if fname.startswith("."):
+                            continue
+                        full = Path(dirpath) / fname
+                        if full.is_symlink():
+                            continue
+                        try:
+                            st = full.lstat()
+                        except FileNotFoundError:
+                            continue
+                        if stat.S_ISREG(st.st_mode):
+                            rel = full.relative_to(base).as_posix()
+                            by_path[rel] = SandboxFileEntry(path=rel, byte_size=st.st_size, mtime_ns=int(st.st_mtime_ns))
+            for skill_name, mount_base in sorted(self._skill_mounts.items()):
+                if not mount_base.is_dir():
+                    continue
+                for dirpath, dirnames, filenames in os.walk(mount_base, followlinks=False):
+                    dirnames[:] = [
+                        d for d in sorted(dirnames) if not d.startswith(".") and not (Path(dirpath) / d).is_symlink()
+                    ]
+                    for fname in sorted(filenames):
+                        if fname.startswith("."):
+                            continue
+                        full = Path(dirpath) / fname
+                        if full.is_symlink():
+                            continue
+                        try:
+                            st = full.lstat()
+                        except FileNotFoundError:
+                            continue
+                        if stat.S_ISREG(st.st_mode):
+                            rel = f"{skill_name}/{full.relative_to(mount_base).as_posix()}"
+                            by_path[rel] = SandboxFileEntry(path=rel, byte_size=st.st_size, mtime_ns=int(st.st_mtime_ns))
+            return [by_path[k] for k in sorted(by_path)]
 
         return await asyncio.to_thread(_do)
 
@@ -611,6 +675,7 @@ class LocalBwrapInstance:
 
 class LocalBwrapBackend:
     backend_name = "bwrap"
+    supports_native_skill_mounts = True
 
     def __init__(self, settings: CodeSandboxSettings, *, allow_unsafe_fallback: bool = False) -> None:
         self._settings = settings
@@ -636,7 +701,13 @@ class LocalBwrapBackend:
         root.mkdir(mode=0o755, parents=True, exist_ok=True)
         return root
 
-    async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int) -> LocalBwrapInstance:
+    async def create_session_sandbox(
+        self,
+        *,
+        scope_key: str,
+        ttl_seconds: int,
+        skill_mounts: Sequence[SandboxSkillMount] = (),
+    ) -> LocalBwrapInstance:
         mode = await self._ensure_isolation_available()
         sid = f"bwrap-{uuid4().hex}"
         root_dir = self._base_root() / sid
@@ -647,6 +718,7 @@ class LocalBwrapBackend:
             bwrap_mode=mode,
             registry=self._instances,
             network_deny=self._settings.enable_network_deny_policy,
+            skill_mounts=skill_mounts,
         )
         self._instances[sid] = inst
         return inst

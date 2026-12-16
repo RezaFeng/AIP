@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 import io
 import os
@@ -231,11 +232,27 @@ class SandboxInstance(Protocol):
     async def destroy(self) -> None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class SandboxSkillMount:
+    """只读 Skill CAS 目录挂载描述符（用于 OpenSandbox 原生 Volume / Bwrap --ro-bind 零拷贝挂载）。"""
+
+    name: str
+    content_hash: str
+    host_dir: Path
+    volume_sub_path: str
+
+
 @runtime_checkable
 class SandboxBackend(Protocol):
     backend_name: str
 
-    async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int) -> SandboxInstance: ...
+    async def create_session_sandbox(
+        self,
+        *,
+        scope_key: str,
+        ttl_seconds: int,
+        skill_mounts: Sequence[SandboxSkillMount] = (),
+    ) -> SandboxInstance: ...
 
     async def connect_session_sandbox(self, sandbox_id: str) -> SandboxInstance | None: ...
 

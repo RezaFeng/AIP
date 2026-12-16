@@ -5,7 +5,6 @@
 app/models/skill.py 严格私有于 app/services/skills/；agents、sessions、workspace 仅通过本模块协作。
 """
 
-import asyncio
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -16,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.custom_exception import CustomException
 from app.core.enums.governance import GranteeType, ResourceType
 from app.core.security import RequestActorContext
-from app.core.settings import AppSettings
+from app.core.settings import SKILL_PACKAGE_CACHE_SUBDIR, AppSettings
 from app.core.tenant import require_current_tenant_id
 from app.models.run import AgentRun
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
@@ -28,8 +27,7 @@ from app.services.auth.grants import (
     resolve_principal_context,
     resolve_skill_max_approved_version,
 )
-from app.services.sandbox.sessions import SandboxSkillFileSpec
-from app.services.skills.package import read_cached_file_bytes
+from app.services.sandbox.contract import SandboxSkillMount
 from app.services.skills.registry import ensure_version_package_dir
 
 
@@ -793,51 +791,32 @@ async def load_run_mounted_skill_dirs(
     return result
 
 
-async def load_sandbox_skill_manifest(
+async def load_sandbox_skill_mounts(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
     owner_id: int,
     settings: AppSettings | None = None,
-) -> list[SandboxSkillFileSpec]:
-    """L3 只读水合清单：单条三表 JOIN 拉取本轮全部已挂载且仍有效的 Skill，供原生 pydantic_ai_harness.Skills 扫描发现与沙箱脚本执行。
-
-    仅返回轻量 SHA-256 描述符（相对 /skills 根目录），沙箱命中缓存时 0 磁盘/S3 读取；
-    冷未命中并发读取由 ensure_version_package_dir 进程内单飞锁合并为最多 1 次 ZIP 拉取与解压。
-    """
+) -> list[SandboxSkillMount]:
+    """解析并物化本轮已挂载 Skill 的不可变只读 CAS 目录挂载清单，供沙箱零拷贝只读卷挂载。"""
     active_settings = settings if settings is not None else AppSettings()
     async with sessions() as db:
         rows = await _load_run_mounted_skill_rows(db, run_id, owner_id)
-
-    specs: list[SandboxSkillFileSpec] = []
-    for skill, version in rows:
-        for entry in version.manifest or ():
-            if not isinstance(entry, dict) or not entry.get("path"):
-                continue
-            rel = str(entry["path"])
-            sha = str(entry.get("sha256") or "")
-            byte_size = int(entry.get("bytes") or 0)
-
-            async def _read_file(
-                _owner_id: int = skill.owner_id,
-                _version: SkillVersion = version,
-                _rel: str = rel,
-            ) -> bytes:
-                async with sessions() as fetch_db:
-                    pkg_dir = await ensure_version_package_dir(
-                        fetch_db,
-                        _owner_id,
-                        _version,
-                        sandbox_storage_dir=active_settings.code_sandbox.storage_dir,
-                        artifact_settings=active_settings.artifact,
-                    )
-                return await asyncio.to_thread(read_cached_file_bytes, pkg_dir, _rel)
-
-            specs.append(
-                SandboxSkillFileSpec(
-                    rel_path=f"{skill.name}/{rel}",
-                    sha256=sha,
-                    byte_size=byte_size,
-                    read_bytes=_read_file,
+        mounts: list[SandboxSkillMount] = []
+        for skill, version in rows:
+            pkg_dir = await ensure_version_package_dir(
+                db,
+                skill.owner_id,
+                version,
+                sandbox_storage_dir=active_settings.code_sandbox.storage_dir,
+                artifact_settings=active_settings.artifact,
+            )
+            mounts.append(
+                SandboxSkillMount(
+                    name=skill.name,
+                    content_hash=version.content_hash,
+                    host_dir=pkg_dir,
+                    volume_sub_path=f"{SKILL_PACKAGE_CACHE_SUBDIR}/{version.content_hash}",
                 )
             )
-    return specs
+    mounts.sort(key=lambda item: item.name)
+    return mounts

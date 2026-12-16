@@ -180,8 +180,12 @@ async def test_code_execution_workspace_changed_files_and_input_hydration(tmp_pa
             )
 
         class FakeProvider(StaticCodeSandbox):
-            async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int):
-                inst = await super().create_session_sandbox(scope_key=scope_key, ttl_seconds=ttl_seconds)
+            async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int, skill_mounts=()):
+                inst = await super().create_session_sandbox(
+                    scope_key=scope_key,
+                    ttl_seconds=ttl_seconds,
+                    skill_mounts=skill_mounts,
+                )
                 orig_exec = inst.exec_python
 
                 async def _exec(code: str, *, timeout_seconds: int):

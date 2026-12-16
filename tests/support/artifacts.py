@@ -192,7 +192,14 @@ class StaticCodeSandbox:
         self._instances: dict[str, _StaticSandboxInstance] = {}
         self._counter = 0
 
-    async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int) -> _StaticSandboxInstance:
+    async def create_session_sandbox(
+        self,
+        *,
+        scope_key: str,
+        ttl_seconds: int,
+        skill_mounts: Sequence[Any] = (),
+    ) -> _StaticSandboxInstance:
+        del scope_key, ttl_seconds, skill_mounts
         self._counter += 1
         inst = _StaticSandboxInstance(self, f"static-{self._counter}")
         self._instances[inst.sandbox_id] = inst

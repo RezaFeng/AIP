@@ -23,16 +23,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums.run import RunCallKind
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.models.run import AgentRun
-from app.services.sandbox.sessions import register_sandbox_skill_package_loader
+from app.services.sandbox.sessions import register_sandbox_skill_mount_loader
 from app.services.sandbox.workspace import register_skill_authority_loader
 from app.services.skills.registry import register_skill_governance_plugins
 from app.services.skills.bindings import (
     list_run_mounted_skill_ids,
     load_run_mounted_skill_authorities,
     load_run_mounted_skill_dirs,
-    load_sandbox_skill_manifest,
+    load_sandbox_skill_mounts,
 )
-from app.services.tools.builtin.workspace import has_workspace_file_access
 from app.services.tools.registry import (
     ToolCatalogEntry,
     ToolSourceContext,
@@ -171,16 +170,7 @@ class SkillToolSource:
         mounted_ids = await list_run_mounted_skill_ids(db, run.id)
         if not mounted_ids:
             return ()
-        has_sandbox = context.sandbox_manager is not None and await has_workspace_file_access(db, run, context=context)
-        if has_sandbox:
-            return (
-                Skills(
-                    directories=("/skills",),
-                    read_files=True,
-                    missing_directories="skip",
-                    duplicate_names="keep_first",
-                ),
-            )
+        # 控制面 Skill 元数据扫描与 read_skill_file 始终走本地只读 CAS 缓存，绝不在首轮触发沙箱容器启动。
         skill_dirs = await load_run_mounted_skill_dirs(db, run.id, run.owner_id, settings=context.settings)
         if not skill_dirs:
             return ()
@@ -227,6 +217,6 @@ class SkillToolSource:
 
 def register_skill_tool_sources() -> None:
     register_tool_source("skills", SkillToolSource())
-    register_sandbox_skill_package_loader(load_sandbox_skill_manifest)
+    register_sandbox_skill_mount_loader(load_sandbox_skill_mounts)
     register_skill_authority_loader(load_run_mounted_skill_authorities)
     register_skill_governance_plugins()

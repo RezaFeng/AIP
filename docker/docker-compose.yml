@@ -36,7 +36,10 @@ x-server: &server
     ARTIFACT_S3_ENDPOINT_URL: ${DOCKER_ARTIFACT_S3_ENDPOINT_URL:-http://rustfs:9000}
     WORKER_LOG_STDOUT: "true"
     WORKER_HEALTH_FILE: /tmp/y-point-worker-id
-    SANDBOX_STORAGE_DIR: /tmp/y-point-sandbox
+    SANDBOX_STORAGE_DIR: /var/cache/y-point-sandbox
+    SANDBOX_SKILL_CACHE_VOLUME: ${SANDBOX_SKILL_CACHE_VOLUME:-y-point-skill-cache}
+  volumes:
+    - skill-cache:/var/cache/y-point-sandbox
   read_only: true
   tmpfs:
     - /tmp:rw,nosuid,nodev,size=512m,mode=1777
@@ -253,4 +256,6 @@ volumes:
   postgres-data:
   redis-data:
   rustfs-data:
+  skill-cache:
+    name: ${SANDBOX_SKILL_CACHE_VOLUME:-y-point-skill-cache}
   phoenix-data:

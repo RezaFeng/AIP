@@ -6,6 +6,7 @@
 """
 
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, datetime
 import hashlib
@@ -521,7 +522,9 @@ def materialize_package_cache(
     if has_cached_package(target, content_hash):
         return target
     packages_root = target.parent
-    packages_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    packages_root.mkdir(parents=True, exist_ok=True, mode=0o755)
+    with suppress(OSError):
+        os.chmod(packages_root, 0o755)
     staging = packages_root / f".tmp-{uuid4().hex}"
     staging.mkdir(mode=0o755)
     try:

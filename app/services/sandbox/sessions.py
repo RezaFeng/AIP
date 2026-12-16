@@ -1,11 +1,15 @@
 import asyncio
-import hashlib
-import re
-import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+import time
+from typing import Any
 from uuid import uuid4
 
 from loguru import logger
@@ -43,24 +47,17 @@ from app.services.sandbox.contract import (
     SandboxConfigurationError,
     SandboxExecutionError,
     SandboxInstance,
+    SandboxSkillMount,
     remove_tree,
 )
 from app.services.sandbox.opensandbox import OpenSandboxBackend
 
 
-@dataclass(frozen=True, slots=True)
-class SandboxSkillFileSpec:
-    rel_path: str
-    sha256: str
-    byte_size: int
-    read_bytes: Callable[[], Awaitable[bytes]]
-
-
-SandboxSkillPackageLoader = Callable[
+SandboxSkillMountLoader = Callable[
     [async_sessionmaker[AsyncSession], str, int, AppSettings],
-    Awaitable[Sequence[SandboxSkillFileSpec]],
+    Awaitable[Sequence[SandboxSkillMount]],
 ]
-_SANDBOX_SKILL_PACKAGE_LOADER: SandboxSkillPackageLoader | None = None
+_SANDBOX_SKILL_MOUNT_LOADER: SandboxSkillMountLoader | None = None
 
 _SHARED_SANDBOX_BACKEND: SandboxBackend | None = None
 _SHARED_SANDBOX_BACKEND_KEY: tuple[object, ...] | None = None
@@ -74,9 +71,49 @@ _HIBERNATING_STALE_SECONDS = 300
 _REDIS_UNLOCK_LUA = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
 
 
-def register_sandbox_skill_package_loader(loader: SandboxSkillPackageLoader) -> None:
-    global _SANDBOX_SKILL_PACKAGE_LOADER
-    _SANDBOX_SKILL_PACKAGE_LOADER = loader
+def register_sandbox_skill_mount_loader(loader: SandboxSkillMountLoader) -> None:
+    global _SANDBOX_SKILL_MOUNT_LOADER
+    _SANDBOX_SKILL_MOUNT_LOADER = loader
+
+
+def _skill_mount_entries(mounts: Sequence[SandboxSkillMount]) -> dict[str, dict[str, str | int]]:
+    return {f"skill_mount:{mount.name}": {"content_hash": mount.content_hash} for mount in mounts}
+
+
+def _extract_mounted_skill_hashes(synced_inputs: Mapping[str, Any]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for key, value in synced_inputs.items():
+        if key.startswith("skill_mount:") and isinstance(value, Mapping):
+            digest = value.get("content_hash")
+            if isinstance(digest, str):
+                result[key] = digest
+    return result
+
+
+def _walk_skill_mount_files(mounts: Sequence[SandboxSkillMount]) -> list[tuple[str, str, int, bytes]]:
+    files: list[tuple[str, str, int, bytes]] = []
+    for mount in mounts:
+        base = mount.host_dir.resolve()
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".") and not (Path(dirpath) / d).is_symlink()]
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                full = Path(dirpath) / fname
+                if full.is_symlink():
+                    continue
+                try:
+                    st = full.lstat()
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                data = full.read_bytes()
+                rel = f"{mount.name}/{full.relative_to(base).as_posix()}"
+                files.append((rel, hashlib.sha256(data).hexdigest(), len(data), data))
+    return files
 
 
 def resolve_default_sandbox_backend(settings: AppSettings) -> SandboxBackend:
@@ -97,6 +134,7 @@ def _backend_cache_key(settings: AppSettings) -> tuple[object, ...]:
         cs.service_api_key,
         cs.image,
         cs.storage_dir,
+        cs.skill_cache_volume.strip(),
         cs.idle_ttl_seconds,
         cs.warm_pool_max_idle,
         cs.cpus,
@@ -322,6 +360,15 @@ class SandboxSessionManager:
         ttl_seconds = max(60, active_settings.code_sandbox.idle_ttl_seconds)
         now_mono = time.monotonic()
         scope = resolve_sandbox_scope(run)
+        native_skill_mounts = bool(getattr(self._backend, "supports_native_skill_mounts", False))
+        desired_skill_mounts: list[SandboxSkillMount] = (
+            list(await _SANDBOX_SKILL_MOUNT_LOADER(sessions, run.id, run.owner_id, active_settings))
+            if hydrate and _SANDBOX_SKILL_MOUNT_LOADER is not None
+            else []
+        )
+        desired_mount_hashes = {f"skill_mount:{m.name}": m.content_hash for m in desired_skill_mounts}
+        rebuilt_workspace_archive: bytes | None = None
+
         async with self._acquire_scope_lock(scope.scope_key, redis_enabled=active_settings.run.redis_enabled):
             cached_handle = self._run_handles.get(run.id)
             if cached_handle is not None:
@@ -331,6 +378,13 @@ class SandboxSessionManager:
                 if row is None or row[0] != SandboxLeaseState.ACTIVE or row[1] != cached_handle.instance.sandbox_id:
                     self._run_handles.pop(run.id, None)
                     await _close_client_if_supported(cached_handle.instance)
+                    cached_handle = None
+                elif native_skill_mounts and hydrate and _extract_mounted_skill_hashes(cached_handle.synced_inputs) != desired_mount_hashes:
+                    with suppress(Exception):
+                        rebuilt_workspace_archive = await cached_handle.instance.export_workspace_tar()
+                    with suppress(Exception):
+                        await cached_handle.instance.destroy()
+                    self._run_handles.pop(run.id, None)
                     cached_handle = None
                 elif now_mono - cached_handle.last_renewed_at >= LEASE_RENEW_THROTTLE_SECONDS:
                     try:
@@ -344,7 +398,14 @@ class SandboxSessionManager:
                         cached_handle = None
                 if cached_handle is not None:
                     if hydrate:
-                        await self._hydrate_handle(sessions, run, cached_handle, active_settings, extra_input_ids=extra_input_ids)
+                        await self._hydrate_handle(
+                            sessions,
+                            run,
+                            cached_handle,
+                            active_settings,
+                            extra_input_ids=extra_input_ids,
+                            skill_mounts=desired_skill_mounts,
+                        )
                     return cached_handle
 
             lease: SandboxLease | None = None
@@ -372,18 +433,34 @@ class SandboxSessionManager:
 
             instance: SandboxInstance | None = None
             created_new = False
-            if existing_id:
+            if existing_id and rebuilt_workspace_archive is None:
                 instance = await self._backend.connect_session_sandbox(existing_id)
                 if instance is not None:
-                    with suppress(Exception):
-                        await instance.renew(ttl_seconds)
+                    if native_skill_mounts and hydrate and _extract_mounted_skill_hashes(synced_inputs) != desired_mount_hashes:
+                        with suppress(Exception):
+                            rebuilt_workspace_archive = await instance.export_workspace_tar()
+                        with suppress(Exception):
+                            await instance.destroy()
+                        instance = None
+                    else:
+                        with suppress(Exception):
+                            await instance.renew(ttl_seconds)
 
             if instance is None:
-                synced_inputs = {}
-                instance = await self._backend.create_session_sandbox(scope_key=scope.scope_key, ttl_seconds=ttl_seconds)
+                synced_inputs = _skill_mount_entries(desired_skill_mounts) if native_skill_mounts else {}
+                instance = await self._backend.create_session_sandbox(
+                    scope_key=scope.scope_key,
+                    ttl_seconds=ttl_seconds,
+                    skill_mounts=desired_skill_mounts,
+                )
                 created_new = True
                 try:
-                    if snapshot_key:
+                    if rebuilt_workspace_archive:
+                        try:
+                            await instance.import_workspace_tar(rebuilt_workspace_archive)
+                        except Exception as exc:
+                            logger.warning("重建沙箱恢复工作区失败 scope={} err={}", scope.scope_key, type(exc).__name__)
+                    elif snapshot_key:
                         try:
                             archive = await read_blob(
                                 snapshot_key,
@@ -435,7 +512,14 @@ class SandboxSessionManager:
             )
             self._run_handles[run.id] = handle
             if hydrate:
-                await self._hydrate_handle(sessions, run, handle, active_settings, extra_input_ids=extra_input_ids)
+                await self._hydrate_handle(
+                    sessions,
+                    run,
+                    handle,
+                    active_settings,
+                    extra_input_ids=extra_input_ids,
+                    skill_mounts=desired_skill_mounts,
+                )
             return handle
 
     async def _hydrate_handle(
@@ -446,6 +530,7 @@ class SandboxSessionManager:
         settings: AppSettings,
         *,
         extra_input_ids: Sequence[str] = (),
+        skill_mounts: Sequence[SandboxSkillMount] = (),
     ) -> None:
         max_input_bytes = settings.code_sandbox.max_input_bytes
         desired_inputs = await resolve_sandbox_input_artifacts(
@@ -454,11 +539,9 @@ class SandboxSessionManager:
             max_input_bytes=max_input_bytes,
             extra_input_ids=extra_input_ids,
         )
+        native_skill_mounts = bool(getattr(self._backend, "supports_native_skill_mounts", False))
         current_skill_rev = self._run_skill_revision.get(run.id, 0)
-        need_skill_sync = handle.hydrated_skill_revision != current_skill_rev and _SANDBOX_SKILL_PACKAGE_LOADER is not None
-        skill_specs: list[SandboxSkillFileSpec] = []
-        if need_skill_sync:
-            skill_specs = list(await _SANDBOX_SKILL_PACKAGE_LOADER(sessions, run.id, run.owner_id, settings))
+        need_skill_sync = not native_skill_mounts and handle.hydrated_skill_revision != current_skill_rev and bool(skill_mounts)
 
         desired_names = {safe_name for safe_name, _ in desired_inputs}
         new_synced = dict(handle.synced_inputs)
@@ -494,7 +577,7 @@ class SandboxSessionManager:
 
         if not has_concurrent_siblings:
             for old_key in list(new_synced.keys()):
-                if old_key.startswith("skill:"):
+                if old_key.startswith(("skill:", "skill_mount:")):
                     continue
                 if old_key not in desired_names:
                     await handle.instance.delete_input_file(old_key)
@@ -527,8 +610,11 @@ class SandboxSessionManager:
             changed = True
             mounted_summary.append({"artifact_id": item.id, "filename": safe_name, "path": f"/input/{safe_name}", "byte_size": item.byte_size})
 
-        if need_skill_sync:
-            desired_skill_keys = {f"skill:{spec.rel_path.lstrip('/')}" for spec in skill_specs}
+        if native_skill_mounts:
+            handle.hydrated_skill_revision = current_skill_rev
+        elif need_skill_sync:
+            walked = await asyncio.to_thread(_walk_skill_mount_files, skill_mounts)
+            desired_skill_keys = {f"skill:{rel}" for rel, _, _, _ in walked}
             if not has_concurrent_siblings:
                 for old_key in list(new_synced.keys()):
                     if old_key.startswith("skill:") and old_key not in desired_skill_keys:
@@ -538,20 +624,25 @@ class SandboxSessionManager:
                         del new_synced[old_key]
                         changed = True
 
-            pending_specs: list[tuple[str, str, SandboxSkillFileSpec]] = []
-            for spec in skill_specs:
-                rel_skill_path = spec.rel_path.lstrip("/")
-                sync_key = f"skill:{rel_skill_path}"
-                existing_skill = new_synced.get(sync_key)
-                if isinstance(existing_skill, dict) and existing_skill.get("sha256") == spec.sha256 and existing_skill.get("byte_size") == spec.byte_size:
-                    continue
-                pending_specs.append((sync_key, rel_skill_path, spec))
+            pending_files = [
+                (f"skill:{rel}", rel, digest, size, data)
+                for rel, digest, size, data in walked
+                if not (
+                    isinstance(existing_skill := new_synced.get(f"skill:{rel}"), dict)
+                    and existing_skill.get("sha256") == digest
+                    and existing_skill.get("byte_size") == size
+                )
+            ]
+            if pending_files:
+                sem = asyncio.Semaphore(8)
 
-            if pending_specs:
-                fetched_blobs = await asyncio.gather(*(spec.read_bytes() for _, _, spec in pending_specs))
-                for (sync_key, rel_skill_path, spec), raw_blob in zip(pending_specs, fetched_blobs, strict=True):
-                    await handle.instance.write_skill_file(rel_skill_path, raw_blob)
-                    new_synced[sync_key] = {"sha256": spec.sha256, "byte_size": len(raw_blob)}
+                async def _write_one(rel: str, data: bytes) -> None:
+                    async with sem:
+                        await handle.instance.write_skill_file(rel, data)
+
+                await asyncio.gather(*(_write_one(rel, data) for _, rel, _, _, data in pending_files))
+                for sync_key, _, digest, size, _ in pending_files:
+                    new_synced[sync_key] = {"sha256": digest, "byte_size": size}
                     changed = True
             handle.hydrated_skill_revision = current_skill_rev
 
@@ -1017,13 +1108,13 @@ __all__ = [
     "SandboxExecutionError",
     "SandboxScope",
     "SandboxSessionManager",
-    "SandboxSkillFileSpec",
+    "SandboxSkillMount",
     "destroy_scope_sandbox",
     "get_shared_sandbox_backend",
     "hibernate_expired_sandboxes",
     "prune_local_tool_directories",
     "register_sandbox_plugins",
-    "register_sandbox_skill_package_loader",
+    "register_sandbox_skill_mount_loader",
     "resolve_default_sandbox_backend",
     "resolve_sandbox_scope",
     "shutdown_shared_sandbox_backend",
