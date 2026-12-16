@@ -8759,7 +8759,7 @@ export interface components {
          * @description 证据来源类型。
          * @enum {string}
          */
-        MemorySourceType: "manual" | "run_message" | "space_message";
+        MemorySourceType: "manual" | "run_message" | "run_steering" | "ask_user_answer" | "space_message";
         /** MentionedAgentOut */
         MentionedAgentOut: {
             /**
@@ -11639,7 +11639,7 @@ export interface components {
             tool_id: number;
             /**
              * Tool Version
-             * @description 授权时固定的工具版本
+             * @description 授权时固定的 MCP 连接版本
              * @example 1
              */
             tool_version: number;
@@ -12645,7 +12645,7 @@ export interface components {
              */
             access_tier: components["schemas"]["ToolApprovalMode"];
             /**
-             * @description 单员审批策略覆写：inherit（默认跟随群默认）/ trigger_user / space_admin / agent_owner；传 null 等价于 inherit
+             * @description 单员工具审批策略覆写：inherit（默认跟随群默认）/ trigger_user（仅发起人）/ space_admin（群主与管理员）/ agent_owner（AI员工所属人）；传 null 等价于 inherit
              * @default inherit
              * @example inherit
              * @example trigger_user
@@ -12833,7 +12833,7 @@ export interface components {
              */
             access_tier?: components["schemas"]["ToolApprovalMode"] | null;
             /**
-             * @description 调整写操作审批策略：inherit / trigger_user / space_admin / agent_owner
+             * @description 调整工具审批策略：inherit / trigger_user（仅发起人）/ space_admin（群主与管理员）/ agent_owner（AI员工所属人）
              * @example inherit
              * @example space_admin
              */
@@ -13083,7 +13083,7 @@ export interface components {
              */
             default_model_id?: number | null;
             /**
-             * @description 空间默认写操作审批策略
+             * @description 空间默认工具审批策略：trigger_user 仅发起人 / space_admin 群主与管理员 / agent_owner AI员工所属人（目标成员不在群内时自动回退至群主与管理员）
              * @default trigger_user
              * @example trigger_user
              */
@@ -13631,7 +13631,7 @@ export interface components {
              */
             default_model_id?: number | null;
             /**
-             * @description 空间默认审批策略
+             * @description 空间默认工具审批策略：trigger_user 仅发起人 / space_admin 群主与管理员 / agent_owner AI员工所属人
              * @example trigger_user
              */
             default_approval_policy: components["schemas"]["SpaceApprovalPolicy"];
@@ -14122,7 +14122,7 @@ export interface components {
              */
             default_model_id?: number | null;
             /**
-             * @description 更新默认审批策略
+             * @description 更新空间默认工具审批策略：trigger_user 仅发起人 / space_admin 群主与管理员 / agent_owner AI员工所属人
              * @example space_admin
              */
             default_approval_policy?: components["schemas"]["SpaceApprovalPolicy"] | null;
@@ -24656,6 +24656,10 @@ export interface operations {
             query: {
                 /** @description 按状态筛选；留空返回生效与待确认 */
                 state?: components["schemas"]["MemoryItemState"] | null;
+                /** @description 按记忆类别筛选：preference / fact / decision / experience */
+                kind?: components["schemas"]["MemoryKind"] | null;
+                /** @description 按主题、正文或适用条件关键词模糊筛选 */
+                q?: string | null;
                 /** @description 页码 */
                 page?: number;
                 /** @description 每页数量 */
