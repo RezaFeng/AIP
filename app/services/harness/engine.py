@@ -1035,13 +1035,22 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             metadata=ctx.runtime_config.snapshot_metadata(),
         )
     # 在完成运行及释放沙箱前自动将 /workspace/output/ 下的交付物发布为 READY Artifact
+    skipped_deliverables: list[dict[str, Any]] = []
     published = await publish_workspace_output_deliverables(
         ctx.sessions,
         ctx.run,
         ctx.lease_token,
         ctx.resolved_toolset.capabilities,
         settings=ctx.settings,
+        skipped_out=skipped_deliverables,
     )
+    if skipped_deliverables:
+        notice_lines = ["\n\n> ⚠️ 以下 `/workspace/output/` 文件未能自动发布为下载交付物："]
+        for item in skipped_deliverables:
+            size_bytes = int(item.get("byte_size") or 0)
+            size_label = f"{size_bytes / (1024 * 1024):.2f} MiB" if size_bytes >= 1024 * 1024 else f"{size_bytes} B"
+            notice_lines.append(f"> - `{item.get('filename', '')}`（{size_label}）：{item.get('reason', '校验未通过')}")
+        final_text = f"{final_text.rstrip()}{'\n'.join(notice_lines)}"
     if published:
         await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
 

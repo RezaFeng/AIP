@@ -52,13 +52,13 @@ from app.services.artifacts.blob import (
     open_blob_stream,
     read_blob,
     stage_temp_stream,
+    store_blob,
     verify_blob_integrity,
     write_bytes_blob,
 )
 from app.services.artifacts.codecs import (
     GENERATED_MEDIA_TYPES,
     MAX_FILES,
-    MAX_GENERATED_FILE_BYTES,
     UTF8_TEXT_MEDIA_TYPES,
     ArtifactConflictError,
     ArtifactError,
@@ -68,6 +68,7 @@ from app.services.artifacts.codecs import (
     ArtifactUnsupportedMediaError,
     ArtifactValidationError,
     artifact_read_max_bytes,
+    generated_max_bytes,
     upload_max_bytes,
     validate_file,
 )
@@ -870,14 +871,27 @@ async def cleanup_revoked_blobs(
             pass
 
 
-async def stage_generated_artifact(
+def _hash_and_stat_file(path: Path) -> tuple[int, str]:
+    hasher = hashlib.sha256()
+    total = 0
+    with path.open("rb") as stream:
+        while chunk := stream.read(64 * 1024):
+            total += len(chunk)
+            hasher.update(chunk)
+    return total, hasher.hexdigest()
+
+
+async def _stage_generated_artifact_core(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
     owner_id: int,
     lease_token: str,
     filename: str,
-    data: bytes,
     *,
+    byte_size: int,
+    digest: str,
+    source_file_path: Path,
+    unlink_source: bool,
     publish_ready: bool = False,
     replace_pending: bool = False,
     visibility: ArtifactVisibility = ArtifactVisibility.DELIVERABLE,
@@ -886,13 +900,13 @@ async def stage_generated_artifact(
     redis_enabled: bool = False,
 ) -> Artifact:
     active = settings if settings is not None else ArtifactStorageSettings()
+    limit = generated_max_bytes(active)
     suffix = Path(filename).suffix.lower()
     if suffix not in GENERATED_MEDIA_TYPES or len(filename) > 120:
         raise ArtifactValidationError("生成文件格式不支持或文件名超过 120 字符")
-    if not data or len(data) > MAX_GENERATED_FILE_BYTES:
-        raise ArtifactValidationError("生成文件为空或超过 10 MiB")
+    if byte_size <= 0 or byte_size > limit:
+        raise ArtifactValidationError(f"生成文件为空或超过 {limit // (1024 * 1024)} MiB")
     publication_key = "model-file-" + hashlib.sha256(filename.encode("utf-8")).hexdigest()
-    digest = hashlib.sha256(data).hexdigest()
     immediate_ready = publish_ready
 
     async def existing_artifact() -> Artifact | None:
@@ -919,31 +933,27 @@ async def stage_generated_artifact(
             and existing.visibility == visibility.value
             and (source_path is None or existing.source_path == source_path)
         ):
+            if unlink_source:
+                await asyncio.to_thread(source_file_path.unlink, True)
             return existing
         if not can_replace:
+            if unlink_source:
+                await asyncio.to_thread(source_file_path.unlink, True)
             raise ArtifactValidationError("同名生成文件内容冲突")
 
     key = uuid4().hex
     remote_attempted = False
     try:
-
-        def _write_tmp() -> Path:
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                prefix=f"yp-gen-{key}-",
-                suffix=".tmp",
-                delete=False,
-            ) as stream:
-                stream.write(data)
-                return Path(stream.name)
-
-        temporary = await asyncio.to_thread(_write_tmp)
         try:
-            media_type = await asyncio.to_thread(validate_file, temporary, filename, generated=True)
+            media_type = await asyncio.to_thread(validate_file, source_file_path, filename, generated=True)
             remote_attempted = True
-            await commit_temp_blob(temporary, key, settings=active)
+            if unlink_source:
+                await commit_temp_blob(source_file_path, key, settings=active)
+            else:
+                await store_blob(key, source_file_path, settings=active)
         finally:
-            await asyncio.to_thread(temporary.unlink, True)
+            if unlink_source:
+                await asyncio.to_thread(source_file_path.unlink, True)
 
         published_sequence = None
         replaced_storage_key = None
@@ -973,12 +983,12 @@ async def stage_generated_artifact(
                     or current_existing.status != 1
                 ):
                     raise ArtifactValidationError("同名生成文件内容冲突")
-                delta_bytes = len(data) - current_existing.byte_size
+                delta_bytes = byte_size - current_existing.byte_size
                 if delta_bytes > 0:
                     await enforce_owner_quota(db, owner_id, add_count=0, add_bytes=delta_bytes, settings=active)
                 replaced_storage_key = current_existing.storage_key
                 current_existing.media_type = media_type
-                current_existing.byte_size = len(data)
+                current_existing.byte_size = byte_size
                 current_existing.sha256 = digest
                 current_existing.storage_key = key
                 current_existing.visibility = visibility.value
@@ -989,7 +999,7 @@ async def stage_generated_artifact(
             else:
                 if publish_ready and active.retention_days < 1:
                     raise ArtifactValidationError("文件保留期限配置不允许继续保存")
-                await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(data), settings=active)
+                await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=byte_size, settings=active)
                 artifact = Artifact(
                     id=str(uuid4()),
                     owner_id=owner_id,
@@ -997,7 +1007,7 @@ async def stage_generated_artifact(
                     publication_key=publication_key,
                     filename=filename,
                     media_type=media_type,
-                    byte_size=len(data),
+                    byte_size=byte_size,
                     sha256=digest,
                     storage_key=key,
                     source=ArtifactOrigin.GENERATED,
@@ -1052,6 +1062,104 @@ async def stage_generated_artifact(
         if remote_attempted:
             await _cleanup_uncommitted_blob(key, settings=active)
         raise
+
+
+async def stage_generated_artifact(
+    sessions: async_sessionmaker[AsyncSession],
+    run_id: str,
+    owner_id: int,
+    lease_token: str,
+    filename: str,
+    data: bytes,
+    *,
+    publish_ready: bool = False,
+    replace_pending: bool = False,
+    visibility: ArtifactVisibility = ArtifactVisibility.DELIVERABLE,
+    source_path: str | None = None,
+    settings: ArtifactStorageSettings | None = None,
+    redis_enabled: bool = False,
+) -> Artifact:
+    active = settings if settings is not None else ArtifactStorageSettings()
+    limit = generated_max_bytes(active)
+    if not data or len(data) > limit:
+        raise ArtifactValidationError(f"生成文件为空或超过 {limit // (1024 * 1024)} MiB")
+    digest = hashlib.sha256(data).hexdigest()
+
+    def _write_tmp() -> Path:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f"yp-gen-{uuid4().hex}-",
+            suffix=".tmp",
+            delete=False,
+        ) as stream:
+            stream.write(data)
+            return Path(stream.name)
+
+    temporary = await asyncio.to_thread(_write_tmp)
+    try:
+        return await _stage_generated_artifact_core(
+            sessions,
+            run_id,
+            owner_id,
+            lease_token,
+            filename,
+            byte_size=len(data),
+            digest=digest,
+            source_file_path=temporary,
+            unlink_source=True,
+            publish_ready=publish_ready,
+            replace_pending=replace_pending,
+            visibility=visibility,
+            source_path=source_path,
+            settings=active,
+            redis_enabled=redis_enabled,
+        )
+    except BaseException:
+        await asyncio.to_thread(temporary.unlink, True)
+        raise
+
+
+async def stage_generated_artifact_from_path(
+    sessions: async_sessionmaker[AsyncSession],
+    run_id: str,
+    owner_id: int,
+    lease_token: str,
+    filename: str,
+    file_path: Path,
+    *,
+    publish_ready: bool = False,
+    replace_pending: bool = False,
+    visibility: ArtifactVisibility = ArtifactVisibility.DELIVERABLE,
+    source_path: str | None = None,
+    settings: ArtifactStorageSettings | None = None,
+    redis_enabled: bool = False,
+) -> Artifact:
+    """零内存拷贝流式发布本地磁盘文件为交付物（不删除源文件）。"""
+    active = settings if settings is not None else ArtifactStorageSettings()
+    if file_path.is_symlink() or not file_path.is_file():
+        raise ArtifactValidationError("交付文件不存在或不是常规文件")
+    limit = generated_max_bytes(active)
+    stat_size = file_path.stat().st_size
+    if stat_size <= 0 or stat_size > limit:
+        raise ArtifactValidationError(f"生成文件为空或超过 {limit // (1024 * 1024)} MiB")
+    byte_size, digest = await asyncio.to_thread(_hash_and_stat_file, file_path)
+    return await _stage_generated_artifact_core(
+        sessions,
+        run_id,
+        owner_id,
+        lease_token,
+        filename,
+        byte_size=byte_size,
+        digest=digest,
+        source_file_path=file_path,
+        unlink_source=False,
+        publish_ready=publish_ready,
+        replace_pending=replace_pending,
+        visibility=visibility,
+        source_path=source_path,
+        settings=active,
+        redis_enabled=redis_enabled,
+    )
 
 
 async def resolve_owned_artifact_names(db: AsyncSession, owner_id: int, artifact_ids: Sequence[str]) -> dict[str, str]:
@@ -1284,9 +1392,10 @@ async def save_deliverable_text(
 ) -> dict[str, Any]:
     """将超长子代理输出幂等持久化为 READY 态正式交付物，返回与 list_ready_deliverables_by_runs 一致的句柄字典。"""
     active = settings if settings is not None else ArtifactStorageSettings()
+    limit = generated_max_bytes(active)
     data = text.encode("utf-8")
-    if not data or len(data) > MAX_GENERATED_FILE_BYTES:
-        raise ArtifactValidationError("交付文本为空或超过 10 MiB")
+    if not data or len(data) > limit:
+        raise ArtifactValidationError(f"交付文本为空或超过 {limit // (1024 * 1024)} MiB")
     publication_key = "delivery-" + hashlib.sha256(f"{run_id}:{filename}".encode("utf-8")).hexdigest()
     digest = hashlib.sha256(data).hexdigest()
     existing = await db.scalar(select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key, Artifact.is_deleted == 0))

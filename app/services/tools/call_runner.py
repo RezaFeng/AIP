@@ -61,7 +61,7 @@ class ToolExecutionTimeoutError(Exception):
     failure_code = RunCallFailure.TIMEOUT
 
 
-def tool_error_content(exc: Exception, failure_code: RunCallFailure) -> str:
+def tool_error_content(exc: Exception, failure_code: RunCallFailure, *, timeout_seconds: int | None = None) -> str:
     if isinstance(exc, (ToolArgumentsError, ScriptInputToolError, RemoteToolError, RemoteCallTimeoutError)):
         return exc.message or str(exc)
     raw_detail = (exc.message if isinstance(exc, ModelRetry) else str(exc)).strip()
@@ -90,6 +90,18 @@ def tool_error_content(exc: Exception, failure_code: RunCallFailure) -> str:
             {
                 "error": failure_code.value,
                 "message": detail,
+                "retryable": failure_code in _RETRYABLE_TOOL_FAILURES,
+            },
+            ensure_ascii=False,
+        )
+    if failure_code == RunCallFailure.TIMEOUT and timeout_seconds is not None and timeout_seconds > 0:
+        return json.dumps(
+            {
+                "error": failure_code.value,
+                "message": (
+                    f"调用超过单次执行时限（当前上限 {timeout_seconds} 秒）。"
+                    "如为长耗时沙箱命令，请改用 start_command 后台启动并用 check_command 查询进度。"
+                ),
                 "retryable": failure_code in _RETRYABLE_TOOL_FAILURES,
             },
             ensure_ascii=False,
@@ -323,10 +335,11 @@ async def _execute_governed_call(
             active_call_id=tool_call_id,
             runtime=tool_runtime,
         )
+        outer_timeout = call_timeout + 10 if (spec is not None and spec.timeout_cap is not None) else call_timeout
         with bind_tool_context(invoke_ctx):
             raw_output = await asyncio.wait_for(
                 handler(args_dict),
-                timeout=call_timeout,
+                timeout=outer_timeout,
             )
     except (CallDeferred, ApprovalRequired):
         raise
@@ -403,7 +416,7 @@ async def _execute_governed_call(
                     ensure_ascii=False,
                 )
             ) from None
-        raise ToolFailed(tool_error_content(unwrapped, failure_code)) from None
+        raise ToolFailed(tool_error_content(unwrapped, failure_code, timeout_seconds=call_timeout)) from None
 
     if isinstance(raw_output, ToolDenied):
         result_content: Any = raw_output.message

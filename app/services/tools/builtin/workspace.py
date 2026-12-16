@@ -20,10 +20,10 @@ from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.artifacts.codecs import (
     GENERATED_MEDIA_TYPES,
-    MAX_GENERATED_FILE_BYTES,
     ArtifactValidationError,
+    generated_max_bytes,
 )
-from app.services.artifacts.store import stage_generated_artifact
+from app.services.artifacts.store import stage_generated_artifact, stage_generated_artifact_from_path
 from app.services.providers.availability import effective_capabilities
 from app.services.sandbox.contract import MAX_WORKSPACE_IMAGE_BYTES, normalize_workspace_relpath
 from app.services.sandbox.sessions import SandboxSessionManager
@@ -147,21 +147,36 @@ async def _acquire_run_workspace(
 
 def _resolve_publishable_workspace(
     workspace_or_caps: Workspace | SandboxWorkspaceCapability | Sequence[AbstractCapability[Any]] | None,
-) -> Workspace | None:
+) -> tuple[Workspace | None, Path | None]:
     if workspace_or_caps is None:
-        return None
+        return None, None
     if isinstance(workspace_or_caps, SandboxWorkspaceCapability):
         if not workspace_or_caps.is_writable or not workspace_or_caps.was_acquired:
-            return None
-        return workspace_or_caps.workspace
+            return None, None
+        return workspace_or_caps.workspace, workspace_or_caps.local_workspace_dir
     if isinstance(workspace_or_caps, Workspace):
-        return None if isinstance(workspace_or_caps, ReadOnlyWorkspace) else workspace_or_caps
+        return (None, None) if isinstance(workspace_or_caps, ReadOnlyWorkspace) else (workspace_or_caps, None)
     for cap in workspace_or_caps:
         if isinstance(cap, SandboxWorkspaceCapability):
             if not cap.is_writable or not cap.was_acquired:
-                return None
-            return cap.workspace
-    return None
+                return None, None
+            return cap.workspace, cap.local_workspace_dir
+    return None, None
+
+
+def _resolve_safe_local_output_file(local_workspace_dir: Path | None, rel_under_output: str) -> Path | None:
+    if local_workspace_dir is None:
+        return None
+    output_root = (local_workspace_dir / "output").resolve()
+    if not output_root.is_dir() or output_root.is_symlink():
+        return None
+    candidate = local_workspace_dir / "output" / rel_under_output
+    if candidate.is_symlink() or not candidate.is_file():
+        return None
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(output_root):
+        return None
+    return resolved
 
 
 def _unique_delivery_filename(rel_under_output: str, used: set[str]) -> str:
@@ -210,11 +225,12 @@ async def publish_workspace_output_deliverables(
     workspace_or_caps: Workspace | SandboxWorkspaceCapability | Sequence[AbstractCapability[Any]] | None,
     *,
     settings: AppSettings | None = None,
+    skipped_out: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """扫描 /workspace/output/ 并将有效最终交付物自动发布为 READY 态 Artifact（未启沙箱或只读模式零冷启动直接返回）。"""
     if is_readonly_workspace_run(run) or not lease_token:
         return []
-    workspace = _resolve_publishable_workspace(workspace_or_caps)
+    workspace, local_workspace_dir = _resolve_publishable_workspace(workspace_or_caps)
     if workspace is None:
         return []
 
@@ -224,9 +240,22 @@ async def publish_workspace_output_deliverables(
         return []
 
     active = settings if settings is not None else AppSettings()
+    max_bytes = generated_max_bytes(active.artifact)
+    max_mib = max(1, max_bytes // (1024 * 1024))
     used_names: set[str] = set()
     published: list[dict[str, Any]] = []
     output_prefix = f"{WORKSPACE_OUTPUT_DIR}/"
+
+    def _record_skipped(entry_obj: FileEntry, size_val: int | None, reason: str) -> None:
+        if skipped_out is not None:
+            skipped_out.append(
+                {
+                    "path": entry_obj.path,
+                    "filename": entry_obj.name,
+                    "byte_size": int(size_val or 0),
+                    "reason": reason,
+                }
+            )
 
     for entry in files:
         if not entry.path.startswith(output_prefix):
@@ -235,34 +264,63 @@ async def publish_workspace_output_deliverables(
         suffix = Path(entry.name).suffix.lower()
         if suffix not in GENERATED_MEDIA_TYPES:
             logger.debug("跳过不支持自动发布的交付文件扩展名 run_id={} path={}", run.id, entry.path)
+            _record_skipped(entry, entry.size, f"不支持自动发布的文件格式（{suffix or '无扩展名'}）")
             continue
-        if entry.size is not None and (entry.size <= 0 or entry.size > MAX_GENERATED_FILE_BYTES):
-            logger.warning("跳过空文件或超限交付物 run_id={} path={} size={}", run.id, entry.path, entry.size)
+        if entry.size is not None and entry.size <= 0:
+            logger.warning("跳过空交付物 run_id={} path={} size={}", run.id, entry.path, entry.size)
+            _record_skipped(entry, entry.size, "文件为空")
             continue
-        try:
-            data = await workspace.read_bytes(entry.path)
-        except (FileNotFoundError, IsADirectoryError, PermissionError, OSError) as exc:
-            logger.warning("读取自动发布交付文件失败 run_id={} path={} err={}", run.id, entry.path, type(exc).__name__)
-            continue
-        if not data or len(data) > MAX_GENERATED_FILE_BYTES:
+        if entry.size is not None and entry.size > max_bytes:
+            logger.warning("跳过超限交付物 run_id={} path={} size={} limit={}", run.id, entry.path, entry.size, max_bytes)
+            _record_skipped(entry, entry.size, f"超过单交付物大小上限（{max_mib} MiB）")
             continue
         delivery_name = _unique_delivery_filename(rel_under_output, used_names)
+        local_file = _resolve_safe_local_output_file(local_workspace_dir, rel_under_output)
         try:
-            artifact = await stage_generated_artifact(
-                sessions,
-                run.id,
-                run.owner_id,
-                lease_token,
-                delivery_name,
-                data,
-                publish_ready=True,
-                visibility=ArtifactVisibility.DELIVERABLE,
-                source_path=f"output/{rel_under_output}",
-                settings=active.artifact,
-                redis_enabled=active.run.redis_enabled,
-            )
+            if local_file is not None:
+                artifact = await stage_generated_artifact_from_path(
+                    sessions,
+                    run.id,
+                    run.owner_id,
+                    lease_token,
+                    delivery_name,
+                    local_file,
+                    publish_ready=True,
+                    visibility=ArtifactVisibility.DELIVERABLE,
+                    source_path=f"output/{rel_under_output}",
+                    settings=active.artifact,
+                    redis_enabled=active.run.redis_enabled,
+                )
+            else:
+                try:
+                    data = await workspace.read_bytes(entry.path)
+                except (FileNotFoundError, IsADirectoryError, PermissionError, OSError) as exc:
+                    logger.warning("读取自动发布交付文件失败 run_id={} path={} err={}", run.id, entry.path, type(exc).__name__)
+                    _record_skipped(entry, entry.size, f"读取工作区文件失败（{type(exc).__name__}）")
+                    continue
+                if not data:
+                    _record_skipped(entry, 0, "文件为空")
+                    continue
+                if len(data) > max_bytes:
+                    logger.warning("跳过超限交付物 run_id={} path={} size={} limit={}", run.id, entry.path, len(data), max_bytes)
+                    _record_skipped(entry, len(data), f"超过单交付物大小上限（{max_mib} MiB）")
+                    continue
+                artifact = await stage_generated_artifact(
+                    sessions,
+                    run.id,
+                    run.owner_id,
+                    lease_token,
+                    delivery_name,
+                    data,
+                    publish_ready=True,
+                    visibility=ArtifactVisibility.DELIVERABLE,
+                    source_path=f"output/{rel_under_output}",
+                    settings=active.artifact,
+                    redis_enabled=active.run.redis_enabled,
+                )
         except ArtifactValidationError as exc:
             logger.warning("自动发布工作区交付物校验失败 run_id={} path={} reason={}", run.id, entry.path, exc)
+            _record_skipped(entry, entry.size, str(exc))
             continue
         published.append(
             {

@@ -131,6 +131,12 @@ class BaseConfig(BaseSettings):
     ARTIFACT_S3_ACCESS_KEY_ID: str = "rustfsadmin"
     ARTIFACT_S3_SECRET_ACCESS_KEY: str = "rustfsadmin"
     ARTIFACT_UPLOAD_MAX_BYTES: int = Field(default=20 * 1024 * 1024, gt=0, description="单个对话上传文件字节上限", examples=[20971520])
+    ARTIFACT_GENERATED_MAX_BYTES: int = Field(
+        default=100 * 1024 * 1024,
+        gt=0,
+        description="单个生成交付物文件字节上限（始终不低于上传上限）",
+        examples=[104857600],
+    )
     ATTACHMENT_CONTEXT_MAX_BYTES: int = Field(default=20 * 1024 * 1024, gt=0, description="本轮附件提取文本及元数据的 UTF-8 字节上限", examples=[20971520])
 
     WORKER_LOG_FILE: str = ".logs/worker.log"
@@ -182,6 +188,28 @@ class BaseConfig(BaseSettings):
         default="",
         description="OpenSandbox 共享只读 Skill CAS 缓存卷名（Docker Named Volume / K8s PVC claimName）",
         examples=["y-point-skill-cache"],
+    )
+    SANDBOX_WORKSPACE_VOLUME: str = Field(
+        default="",
+        description="OpenSandbox 会话持久化工作区卷名（Docker Named Volume / K8s PVC claimName）",
+        examples=["y-point-workspaces"],
+    )
+    SANDBOX_WORKSPACE_DIR: str = Field(
+        default="",
+        description="Worker/API 容器内对应的持久化工作区卷挂载目录，与 SANDBOX_WORKSPACE_VOLUME 配对启用零 tar 持久化工作区",
+        examples=["/var/lib/y-point-workspaces"],
+    )
+    SANDBOX_WORKSPACE_MAX_BYTES: int = Field(
+        default=512 * 1024 * 1024,
+        gt=0,
+        description="单会话工作区在回退快照或单次写入模式下的总字节上限",
+        examples=[536870912],
+    )
+    SANDBOX_WORKSPACE_MAX_FILES: int = Field(
+        default=2000,
+        gt=0,
+        description="单会话工作区在回退快照或单次写入模式下的最大文件数上限",
+        examples=[2000],
     )
 
     CODE_SANDBOX_ENABLED: bool = Field(default=True, description="是否全局允许模型调用内置代码与命令行沙箱")
@@ -387,6 +415,7 @@ class BaseConfig(BaseSettings):
             s3_access_key_id=self.ARTIFACT_S3_ACCESS_KEY_ID,
             s3_secret_access_key=self.ARTIFACT_S3_SECRET_ACCESS_KEY,
             upload_max_bytes=self.ARTIFACT_UPLOAD_MAX_BYTES,
+            generated_max_bytes=self.ARTIFACT_GENERATED_MAX_BYTES,
             attachment_context_max_bytes=self.ATTACHMENT_CONTEXT_MAX_BYTES,
             mcp_result_max_per_run=self.MCP_RESULT_MAX_PER_RUN,
             is_dev=self.IS_DEV,
@@ -408,6 +437,10 @@ class BaseConfig(BaseSettings):
             enable_network_deny_policy=self.SANDBOX_NETWORK_DENY_DEFAULT,
             storage_dir=self.SANDBOX_STORAGE_DIR,
             skill_cache_volume=self.SANDBOX_SKILL_CACHE_VOLUME,
+            workspace_volume=self.SANDBOX_WORKSPACE_VOLUME,
+            workspace_dir=self.SANDBOX_WORKSPACE_DIR,
+            workspace_max_bytes=self.SANDBOX_WORKSPACE_MAX_BYTES,
+            workspace_max_files=self.SANDBOX_WORKSPACE_MAX_FILES,
             resource_grace_seconds=self.TOOL_RESOURCE_GRACE_SECONDS,
             resource_reconcile_seconds=self.TOOL_RESOURCE_RECONCILE_SECONDS,
         )

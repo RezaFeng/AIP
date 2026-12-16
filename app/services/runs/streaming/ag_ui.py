@@ -535,11 +535,16 @@ async def emit_terminal_ag_ui_events(db: AsyncSession, run: AgentRun, state: str
         )
         if final_msg is not None:
             if final_msg.content and final_msg.content != last_text:
-                msg_id = str(uuid4())
-                out.append(TextMessageStartEvent(message_id=msg_id, role="assistant", timestamp=ts))
-                out.append(TextMessageContentEvent(message_id=msg_id, delta=final_msg.content, timestamp=ts))
-                out.append(TextMessageEndEvent(message_id=msg_id, timestamp=ts))
-                final_msg.ag_ui_message_id = msg_id
+                if last_text and final_msg.content.startswith(last_text):
+                    delta_text = final_msg.content[len(last_text) :].lstrip("\n")
+                else:
+                    delta_text = final_msg.content
+                if delta_text:
+                    msg_id = str(uuid4())
+                    out.append(TextMessageStartEvent(message_id=msg_id, role="assistant", timestamp=ts))
+                    out.append(TextMessageContentEvent(message_id=msg_id, delta=delta_text, timestamp=ts))
+                    out.append(TextMessageEndEvent(message_id=msg_id, timestamp=ts))
+                    final_msg.ag_ui_message_id = last_text_id if (last_text and final_msg.content.startswith(last_text) and last_text_id) else msg_id
             elif last_text_id:
                 final_msg.ag_ui_message_id = last_text_id
         out.append(

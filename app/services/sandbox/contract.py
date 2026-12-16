@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -14,10 +15,15 @@ MAX_COMMAND_BYTES = 16 * 1024
 MAX_OUTPUT_BYTES = 64 * 1024
 MAX_STDOUT_BYTES = 4 * 1024 * 1024
 MAX_STDERR_BYTES = 512 * 1024
-MAX_WORKSPACE_FILES = 128
-MAX_WORKSPACE_BYTES = 100 * 1024 * 1024
+MAX_WORKSPACE_FILES = 2000
+MAX_WORKSPACE_BYTES = 512 * 1024 * 1024
 MAX_WORKSPACE_TEXT_BYTES = 2 * 1024 * 1024
 MAX_WORKSPACE_IMAGE_BYTES = 5 * 1024 * 1024
+
+
+def scope_workspace_subpath(scope_key: str) -> str:
+    """将任意会话 scope_key 映射为稳定、安全且无碰撞的持久化工作区子目录名。"""
+    return f"ws-{hashlib.sha256(scope_key.encode('utf-8')).hexdigest()[:32]}"
 
 
 def remove_tree(path: Path) -> None:
@@ -40,6 +46,15 @@ class SandboxExecutionError(ValueError):
 
 class SandboxConfigurationError(ValueError):
     pass
+
+
+class SandboxCommandTimeoutError(TimeoutError):
+    """沙箱命令超时异常，携带已流式捕获的部分标准输出与错误输出。"""
+
+    def __init__(self, message: str = "沙箱命令执行超时", *, stdout: str = "", stderr: str = "") -> None:
+        super().__init__(message)
+        self.stdout = stdout
+        self.stderr = stderr
 
 
 def normalize_workspace_relpath(raw_path: str, *, allow_root: bool = False, strip_prefix: bool = True) -> str:

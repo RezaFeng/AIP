@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Sequence
 import hashlib
 import json
+import os
 import re
 import shlex
 import time
@@ -39,11 +40,13 @@ from app.services.sandbox.contract import (
     MAX_STDOUT_BYTES,
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
+    SandboxCommandTimeoutError,
     SandboxConfigurationError,
     SandboxExecResult,
     SandboxExecutionError,
     SandboxFileEntry,
     SandboxSkillMount,
+    scope_workspace_subpath,
     truncate_text,
     validate_input_filename,
     validate_sandbox_relpath,
@@ -137,6 +140,9 @@ def _pool_slug(
     return f"y-point-{cleaned}-{digest}"
 
 
+_TIMEOUT_PARTIAL_CAPTURE_BYTES = 16 * 1024
+
+
 async def _run_command_with_interrupt(
     sandbox: Sandbox,
     command: str,
@@ -145,22 +151,54 @@ async def _run_command_with_interrupt(
     wait_timeout: int,
 ) -> Execution:
     exec_id_holder: list[str | None] = [None]
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    stdout_len = 0
+    stderr_len = 0
 
     async def _on_init(init_event: Any) -> None:
         exec_id = getattr(init_event, "id", None)
         if exec_id:
             exec_id_holder[0] = str(exec_id)
 
+    async def _on_stdout(msg: Any) -> None:
+        nonlocal stdout_len
+        text = getattr(msg, "text", None)
+        if not text or stdout_len >= _TIMEOUT_PARTIAL_CAPTURE_BYTES:
+            return
+        chunk = str(text)[: _TIMEOUT_PARTIAL_CAPTURE_BYTES - stdout_len]
+        stdout_chunks.append(chunk)
+        stdout_len += len(chunk)
+
+    async def _on_stderr(msg: Any) -> None:
+        nonlocal stderr_len
+        text = getattr(msg, "text", None)
+        if not text or stderr_len >= _TIMEOUT_PARTIAL_CAPTURE_BYTES:
+            return
+        chunk = str(text)[: _TIMEOUT_PARTIAL_CAPTURE_BYTES - stderr_len]
+        stderr_chunks.append(chunk)
+        stderr_len += len(chunk)
+
     try:
         return await asyncio.wait_for(
             sandbox.commands.run(
                 command,
                 opts=opts,
-                handlers=ExecutionHandlers(on_init=_on_init),
+                handlers=ExecutionHandlers(on_init=_on_init, on_stdout=_on_stdout, on_stderr=_on_stderr),
             ),
             timeout=wait_timeout,
         )
-    except (TimeoutError, asyncio.CancelledError):
+    except TimeoutError:
+        exec_id = exec_id_holder[0]
+        if exec_id:
+            with suppress(Exception):
+                await asyncio.wait_for(sandbox.commands.interrupt(exec_id), timeout=2)
+        raise SandboxCommandTimeoutError(
+            "沙箱命令执行超时",
+            stdout="\n".join(stdout_chunks),
+            stderr="\n".join(stderr_chunks),
+        ) from None
+    except asyncio.CancelledError:
         exec_id = exec_id_holder[0]
         if exec_id:
             with suppress(Exception):
@@ -169,9 +207,19 @@ async def _run_command_with_interrupt(
 
 
 class OpenSandboxInstance:
-    def __init__(self, sandbox: Sandbox) -> None:
+    def __init__(
+        self,
+        sandbox: Sandbox,
+        *,
+        workspace_dir: Path | None = None,
+        max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
+        max_workspace_files: int = MAX_WORKSPACE_FILES,
+    ) -> None:
         self._sandbox = sandbox
         self.sandbox_id = sandbox.id
+        self.workspace_dir: Path | None = workspace_dir
+        self._max_workspace_bytes = max(1, int(max_workspace_bytes))
+        self._max_workspace_files = max(1, int(max_workspace_files))
 
     async def _run_fs_helper(
         self,
@@ -317,8 +365,8 @@ class OpenSandboxInstance:
 
     async def write_file(self, rel_path: str, data: bytes, *, append: bool = False) -> int:
         clean = validate_sandbox_relpath(rel_path)
-        if len(data) > MAX_WORKSPACE_BYTES:
-            raise ValueError(f"工作区文件超过 {MAX_WORKSPACE_BYTES} 字节限制")
+        if len(data) > self._max_workspace_bytes:
+            raise ValueError(f"工作区文件超过 {self._max_workspace_bytes} 字节限制")
         stage_path = f"/tmp/.yp-stage-{uuid4().hex}"
         try:
             await self._sandbox.files.write_file(stage_path, data, mode=600)
@@ -327,8 +375,8 @@ class OpenSandboxInstance:
                 clean,
                 stage_path,
                 "1" if append else "0",
-                str(MAX_WORKSPACE_FILES),
-                str(MAX_WORKSPACE_BYTES),
+                str(self._max_workspace_files),
+                str(self._max_workspace_bytes),
                 action_label="沙箱写入文件",
             )
             return int(payload["byte_size"])
@@ -419,7 +467,7 @@ class OpenSandboxInstance:
                 continue
             rel = entry.path[len(prefix) :]
             parts = rel.split("/")
-            if not rel or any(part.startswith(".yp-") for part in parts):
+            if not rel or any(part.startswith(".yp-") or part == ".pydantic-ai-harness" for part in parts):
                 continue
             items.append(SandboxFileEntry(path=rel, byte_size=int(entry.size), mtime_ns=_entry_mtime_ns(entry)))
         items.sort(key=lambda item: item.path)
@@ -493,8 +541,8 @@ class OpenSandboxInstance:
             await self._run_fs_helper(
                 "export_tar",
                 tmp_archive,
-                str(MAX_WORKSPACE_FILES),
-                str(MAX_WORKSPACE_BYTES),
+                str(self._max_workspace_files),
+                str(self._max_workspace_bytes),
                 action_label="导出工作区快照",
             )
             return await self._sandbox.files.read_bytes(tmp_archive)
@@ -513,8 +561,8 @@ class OpenSandboxInstance:
             await self._run_fs_helper(
                 "import_tar",
                 tmp_archive,
-                str(MAX_WORKSPACE_FILES),
-                str(MAX_WORKSPACE_BYTES),
+                str(self._max_workspace_files),
+                str(self._max_workspace_bytes),
                 action_label="恢复工作区快照",
             )
         except SandboxException as exc:
@@ -637,6 +685,39 @@ class OpenSandboxBackend:
     def supports_native_skill_mounts(self) -> bool:
         return bool(self._settings.skill_cache_volume.strip())
 
+    @property
+    def supports_persistent_workspace_volumes(self) -> bool:
+        return bool(self._settings.workspace_volume.strip() and self._settings.workspace_dir.strip())
+
+    def resolve_workspace_host_dir(self, scope_key: str) -> Path | None:
+        if not self.supports_persistent_workspace_volumes:
+            return None
+        return Path(self._settings.workspace_dir.strip()).expanduser() / scope_workspace_subpath(scope_key)
+
+    def _prepare_workspace_host_dir(self, scope_key: str) -> tuple[Path, str]:
+        sub_path = scope_workspace_subpath(scope_key)
+        root = Path(self._settings.workspace_dir.strip()).expanduser()
+        root.mkdir(parents=True, exist_ok=True)
+        ws_dir = root / sub_path
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        with suppress(PermissionError):
+            os.chmod(ws_dir, 0o777)
+        output_dir = ws_dir / "output"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        with suppress(PermissionError):
+            os.chmod(output_dir, 0o777)
+        return ws_dir, sub_path
+
+    def _build_workspace_volume(self, sub_path: str) -> Volume:
+        claim_name = self._settings.workspace_volume.strip()
+        return Volume(
+            name="workspace",
+            pvc=PVC(claim_name=claim_name, create_if_not_exists=False),
+            sub_path=sub_path,
+            mount_path="/workspace",
+            read_only=False,
+        )
+
     def _build_skill_volumes(self, skill_mounts: Sequence[SandboxSkillMount]) -> list[Volume]:
         claim_name = self._settings.skill_cache_volume.strip()
         if not claim_name or not skill_mounts:
@@ -665,7 +746,12 @@ class OpenSandboxBackend:
         skill_mounts: Sequence[SandboxSkillMount] = (),
     ) -> OpenSandboxInstance:
         timeout = timedelta(seconds=max(120, ttl_seconds))
-        volumes = self._build_skill_volumes(skill_mounts)
+        volumes: list[Volume] = []
+        ws_dir: Path | None = None
+        if self.supports_persistent_workspace_volumes:
+            ws_dir, ws_sub_path = await asyncio.to_thread(self._prepare_workspace_host_dir, scope_key)
+            volumes.append(self._build_workspace_volume(ws_sub_path))
+        volumes.extend(self._build_skill_volumes(skill_mounts))
         pool = (
             await self._ensure_pool(
                 image=self._settings.image,
@@ -700,14 +786,19 @@ class OpenSandboxBackend:
                     metadata={"y_point_scope": _sanitize_metadata_label(scope_key)},
                     connection_config=self._connection_config,
                 )
-            await sandbox.files.create_directories(
-                [
-                    WriteEntry(path="/workspace", mode=755),
-                    WriteEntry(path="/input", mode=755),
-                    WriteEntry(path="/skills", mode=755),
-                ]
+            dirs_to_create = [
+                WriteEntry(path="/input", mode=755),
+                WriteEntry(path="/skills", mode=755),
+            ]
+            if ws_dir is None:
+                dirs_to_create.insert(0, WriteEntry(path="/workspace", mode=755))
+            await sandbox.files.create_directories(dirs_to_create)
+            return OpenSandboxInstance(
+                sandbox,
+                workspace_dir=ws_dir,
+                max_workspace_bytes=self._settings.workspace_max_bytes,
+                max_workspace_files=self._settings.workspace_max_files,
             )
-            return OpenSandboxInstance(sandbox)
         except BaseException as exc:
             if sandbox is not None:
                 with suppress(Exception):
@@ -725,7 +816,11 @@ class OpenSandboxBackend:
                 connection_config=self._connection_config,
                 connect_timeout=timedelta(seconds=10),
             )
-            return OpenSandboxInstance(sandbox)
+            return OpenSandboxInstance(
+                sandbox,
+                max_workspace_bytes=self._settings.workspace_max_bytes,
+                max_workspace_files=self._settings.workspace_max_files,
+            )
         except Exception as exc:
             if _is_sandbox_missing_error(exc):
                 return None

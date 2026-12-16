@@ -196,6 +196,6 @@ async def test_readonly_workspace_mode_strips_writes_and_shell_but_keeps_execute
                 rw_code_caps = await code_source.capabilities(db, loaded_rw, context=src_ctx)
                 assert len(rw_code_caps) == 1 and isinstance(rw_code_caps[0], Shell)
                 rw_code_specs = {s.name for s in await code_source.specs(db, loaded_rw, context=src_ctx)}
-                assert rw_code_specs == {"execute_python", "run_command"}
+                assert rw_code_specs == {"execute_python", "run_command", "start_command", "check_command", "stop_command"}
         finally:
             await manager.aclose()

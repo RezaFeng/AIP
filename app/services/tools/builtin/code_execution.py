@@ -41,6 +41,36 @@ _RUN_COMMAND_ENTRY = ToolCatalogEntry(
     capability_key="code_execution",
     prompt_group="sandbox",
 )
+_START_COMMAND_ENTRY = ToolCatalogEntry(
+    model_name="start_command",
+    display_name="后台启动沙箱命令",
+    description="在独立会话沙箱 /workspace 中后台启动长耗时命令并返回 command_id，避免同步阻塞超时",
+    tier="capability",
+    capability_key="code_execution",
+    prompt_group="sandbox",
+)
+_CHECK_COMMAND_ENTRY = ToolCatalogEntry(
+    model_name="check_command",
+    display_name="查询后台沙箱命令",
+    description="按 command_id 查询后台沙箱命令运行状态、退出码与最新输出",
+    tier="capability",
+    capability_key="code_execution",
+    prompt_group="sandbox",
+)
+_STOP_COMMAND_ENTRY = ToolCatalogEntry(
+    model_name="stop_command",
+    display_name="停止后台沙箱命令",
+    description="按 command_id 终止后台沙箱命令并回收其临时日志",
+    tier="capability",
+    capability_key="code_execution",
+    prompt_group="sandbox",
+)
+_SHELL_TOOL_ENTRIES = (
+    _RUN_COMMAND_ENTRY,
+    _START_COMMAND_ENTRY,
+    _CHECK_COMMAND_ENTRY,
+    _STOP_COMMAND_ENTRY,
+)
 _SHELL_DENIED_COMMANDS = ("mkfs", "dd", "format", "shutdown", "reboot", "halt", "poweroff", "init")
 
 
@@ -143,11 +173,11 @@ def code_execution_tool(context: ToolContext) -> Tool[Any]:
 
 
 class CodeExecutionToolSource:
-    """会话沙箱代码执行工具源：原生 pydantic_ai_harness.Shell（run_command）+ Y-Point 专用 execute_python。"""
+    """会话沙箱代码执行工具源：原生 pydantic_ai_harness.Shell（前台+后台命令原语）+ Y-Point 专用 execute_python。"""
 
     catalog_entries: tuple[ToolCatalogEntry, ...] = (
         _EXECUTE_PYTHON_ENTRY,
-        _RUN_COMMAND_ENTRY,
+        *_SHELL_TOOL_ENTRIES,
     )
 
     async def capabilities(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[AbstractCapability[Any]]:
@@ -162,7 +192,7 @@ class CodeExecutionToolSource:
         )
         return (
             Shell(
-                tools=("run_command",),
+                tools=("run_command", "start_command", "check_command", "stop_command"),
                 default_timeout=timeout,
                 max_output_chars=256_000,
                 denied_commands=_SHELL_DENIED_COMMANDS,
@@ -188,22 +218,23 @@ class CodeExecutionToolSource:
             ),
         ]
         if not is_readonly_workspace_run(run):
-            specs.append(
-                ToolSpec(
-                    name=_RUN_COMMAND_ENTRY.model_name,
-                    factory=None,
-                    enabled=lambda current: (
-                        current.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ())
+            for entry in _SHELL_TOOL_ENTRIES:
+                specs.append(
+                    ToolSpec(
+                        name=entry.model_name,
+                        factory=None,
+                        enabled=lambda current: (
+                            current.model_id is not None and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ())
+                        ),
+                        requires_approval=False,
+                        effect=ToolEffect.READ,
+                        recovery=RecoveryPolicy.SAFE if entry.model_name == "check_command" else RecoveryPolicy.IDEMPOTENT,
+                        staged=True,
+                        display_name=entry.display_name,
+                        prompt_group=entry.prompt_group,
+                        timeout_cap=_code_sandbox_timeout_cap,
+                        require_active_on_resolve=False,
+                        uses_execution_slot=True,
                     ),
-                    requires_approval=False,
-                    effect=ToolEffect.READ,
-                    recovery=RecoveryPolicy.IDEMPOTENT,
-                    staged=True,
-                    display_name=_RUN_COMMAND_ENTRY.display_name,
-                    prompt_group=_RUN_COMMAND_ENTRY.prompt_group,
-                    timeout_cap=_code_sandbox_timeout_cap,
-                    require_active_on_resolve=False,
-                    uses_execution_slot=True,
-                ),
-            )
+                )
         return tuple(specs)

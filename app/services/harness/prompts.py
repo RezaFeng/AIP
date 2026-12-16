@@ -185,6 +185,8 @@ PROMPT_GROUP_POLICIES: dict[str, str] = {
         "避免使用 run_command 执行脆弱的 find/grep/cat/sed 拼接或覆盖改写。"
         "沙箱内 /input 为外部上传与挂载资料的独立只读目录，/skills/<slug>/ 为已挂载 Skill 包静态资产与脚本的独立只读目录"
         "（拒绝写入或修改，可直接用 run_command 执行包内脚本），/workspace 为同会话持久化读写工作目录；"
+        "遇到预计耗时较长的脚本或批处理任务（如大表导出、构建、编译），请优先使用 start_command 后台启动"
+        "并通过 check_command 查询进度、完成后用 stop_command 清理，避免在 run_command 中手工拼接 nohup/sleep 或触发同步超时。"
         "请将任何需要用户下载的最终交付物文件（报告、图表、数据表、源码等）直接写入 /workspace/output/，运行结束后会自动发布为用户可下载的持久化交付物。"
     ),
     "progressive_loading": (

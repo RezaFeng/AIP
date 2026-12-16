@@ -49,6 +49,7 @@ from app.services.sandbox.contract import (
     SandboxInstance,
     SandboxSkillMount,
     remove_tree,
+    scope_workspace_subpath,
 )
 from app.services.sandbox.opensandbox import OpenSandboxBackend
 
@@ -99,6 +100,29 @@ def _extract_mounted_skill_hashes(synced_inputs: Mapping[str, Any]) -> dict[str,
             if isinstance(digest, str):
                 result[key] = digest
     return result
+
+
+def _has_workspace_files(ws_dir: Path | None) -> bool:
+    if ws_dir is None or not ws_dir.is_dir() or ws_dir.is_symlink():
+        return False
+    for entry in ws_dir.iterdir():
+        if entry.name == "output" and entry.is_dir() and not entry.is_symlink():
+            if any(entry.iterdir()):
+                return True
+            continue
+        return True
+    return False
+
+
+def _attach_workspace_dir(backend: SandboxBackend, instance: SandboxInstance, scope_key: str) -> None:
+    if getattr(instance, "workspace_dir", None) is not None:
+        return
+    resolver = getattr(backend, "resolve_workspace_host_dir", None)
+    if callable(resolver):
+        ws_dir = resolver(scope_key)
+        if isinstance(ws_dir, Path):
+            with suppress(AttributeError):
+                setattr(instance, "workspace_dir", ws_dir)
 
 
 def _walk_skill_mount_files(mounts: Sequence[SandboxSkillMount]) -> list[tuple[str, str, int, bytes]]:
@@ -372,6 +396,7 @@ class SandboxSessionManager:
         now_mono = time.monotonic()
         scope = resolve_sandbox_scope(run)
         native_skill_mounts = bool(getattr(self._backend, "supports_native_skill_mounts", False))
+        persistent_ws_volumes = bool(getattr(self._backend, "supports_persistent_workspace_volumes", False))
         desired_skill_mounts: list[SandboxSkillMount] = (
             list(await _SANDBOX_SKILL_MOUNT_LOADER(sessions, run.id, run.owner_id, active_settings))
             if hydrate and _SANDBOX_SKILL_MOUNT_LOADER is not None
@@ -391,8 +416,9 @@ class SandboxSessionManager:
                     await _close_client_if_supported(cached_handle.instance)
                     cached_handle = None
                 elif native_skill_mounts and hydrate and _extract_mounted_skill_hashes(cached_handle.synced_inputs) != desired_mount_hashes:
-                    with suppress(Exception):
-                        rebuilt_workspace_archive = await cached_handle.instance.export_workspace_tar()
+                    if not persistent_ws_volumes:
+                        with suppress(Exception):
+                            rebuilt_workspace_archive = await cached_handle.instance.export_workspace_tar()
                     with suppress(Exception):
                         await cached_handle.instance.destroy()
                     self._run_handles.pop(run.id, None)
@@ -448,12 +474,15 @@ class SandboxSessionManager:
                 instance = await self._backend.connect_session_sandbox(existing_id)
                 if instance is not None:
                     if native_skill_mounts and hydrate and _extract_mounted_skill_hashes(synced_inputs) != desired_mount_hashes:
-                        with suppress(Exception):
-                            rebuilt_workspace_archive = await instance.export_workspace_tar()
+                        if not persistent_ws_volumes:
+                            with suppress(Exception):
+                                rebuilt_workspace_archive = await instance.export_workspace_tar()
                         with suppress(Exception):
                             await instance.destroy()
                         instance = None
                     else:
+                        if persistent_ws_volumes:
+                            _attach_workspace_dir(self._backend, instance, scope.scope_key)
                         with suppress(Exception):
                             await instance.renew(ttl_seconds)
 
@@ -465,6 +494,7 @@ class SandboxSessionManager:
                     skill_mounts=desired_skill_mounts,
                 )
                 created_new = True
+                migrated_legacy_snapshot = False
                 try:
                     if rebuilt_workspace_archive:
                         try:
@@ -472,18 +502,24 @@ class SandboxSessionManager:
                         except Exception as exc:
                             logger.warning("重建沙箱恢复工作区失败 scope={} err={}", scope.scope_key, type(exc).__name__)
                     elif snapshot_key:
-                        try:
-                            archive = await read_blob(
-                                snapshot_key,
-                                max_bytes=MAX_WORKSPACE_BYTES,
-                                namespace=SANDBOX_BLOB_NAMESPACE,
-                                settings=active_settings.artifact,
-                            )
-                            if snapshot_sha and hashlib.sha256(archive).hexdigest() != snapshot_sha:
-                                raise ValueError("休眠工作区快照完整性校验失败")
-                            await instance.import_workspace_tar(archive)
-                        except Exception as exc:
-                            logger.warning("恢复工作区快照失败 scope={} err={}", scope.scope_key, type(exc).__name__)
+                        ws_host_dir = getattr(instance, "workspace_dir", None)
+                        need_restore = (not persistent_ws_volumes) or (
+                            not await asyncio.to_thread(_has_workspace_files, ws_host_dir if isinstance(ws_host_dir, Path) else None)
+                        )
+                        if need_restore:
+                            try:
+                                archive = await read_blob(
+                                    snapshot_key,
+                                    max_bytes=max(MAX_WORKSPACE_BYTES, active_settings.code_sandbox.workspace_max_bytes),
+                                    namespace=SANDBOX_BLOB_NAMESPACE,
+                                    settings=active_settings.artifact,
+                                )
+                                if snapshot_sha and hashlib.sha256(archive).hexdigest() != snapshot_sha:
+                                    raise ValueError("休眠工作区快照完整性校验失败")
+                                await instance.import_workspace_tar(archive)
+                                migrated_legacy_snapshot = persistent_ws_volumes
+                            except Exception as exc:
+                                logger.warning("恢复工作区快照失败 scope={} err={}", scope.scope_key, type(exc).__name__)
 
                     now = shanghai_now(naive=True)
                     expires_at = now + timedelta(seconds=ttl_seconds)
@@ -495,6 +531,19 @@ class SandboxSessionManager:
                         now=now,
                         expires_at=expires_at,
                     )
+                    if migrated_legacy_snapshot and snapshot_key:
+                        async with sessions.begin() as db:
+                            lease_row = await db.get(SandboxLease, lease_id)
+                            if lease_row is not None and lease_row.snapshot_storage_key == snapshot_key:
+                                lease_row.snapshot_storage_key = None
+                                lease_row.snapshot_sha256 = None
+                                lease_row.snapshot_bytes = 0
+                        with suppress(Exception):
+                            await delete_blob(
+                                snapshot_key,
+                                namespace=SANDBOX_BLOB_NAMESPACE,
+                                settings=active_settings.artifact,
+                            )
                 except BaseException:
                     if created_new:
                         with suppress(Exception):
@@ -886,6 +935,7 @@ async def hibernate_expired_sandboxes(
             new_snapshot_sha: str | None = None
             new_snapshot_bytes = 0
             export_failed = False
+            persistent_ws_volumes = bool(getattr(backend, "supports_persistent_workspace_volumes", False))
             if claimed_sandbox_id:
                 inst = None
                 try:
@@ -898,7 +948,7 @@ async def hibernate_expired_sandboxes(
                         type(exc).__name__,
                     )
                 if inst is not None:
-                    if claimed_persistent:
+                    if claimed_persistent and not persistent_ws_volumes:
                         try:
                             archive = await inst.export_workspace_tar()
                             if archive:
@@ -982,7 +1032,7 @@ async def destroy_scope_sandbox(
     else:
         scope_key = _safe_scope_token(f"u{owner_id}:session:{session_id}")
     escaped_prefix = f"{_escape_sql_like(scope_key)}:sub:%"
-    destroyed_targets: list[tuple[str | None, str | None]] = []
+    destroyed_targets: list[tuple[str, str | None, str | None]] = []
     async with sessions.begin() as db:
         leases = list(
             (
@@ -1004,7 +1054,7 @@ async def destroy_scope_sandbox(
         if not leases:
             return
         for lease in leases:
-            destroyed_targets.append((lease.sandbox_id, lease.snapshot_storage_key))
+            destroyed_targets.append((lease.scope_key, lease.sandbox_id, lease.snapshot_storage_key))
             lease.state = SandboxLeaseState.DESTROYED
             lease.sandbox_id = None
             lease.snapshot_storage_key = None
@@ -1012,14 +1062,32 @@ async def destroy_scope_sandbox(
             lease.snapshot_bytes = 0
             lease.synced_inputs = None
             lease.idle_expires_at = None
-    for sandbox_id, snapshot_key in destroyed_targets:
+    persistent_ws_volumes = bool(getattr(active_backend, "supports_persistent_workspace_volumes", False))
+    ws_dir_root = active_settings.code_sandbox.workspace_dir.strip()
+    for lease_scope_key, sandbox_id, snapshot_key in destroyed_targets:
         if sandbox_id:
             inst = None
             with suppress(Exception):
                 inst = await active_backend.connect_session_sandbox(sandbox_id)
             if inst is not None:
+                if persistent_ws_volumes:
+                    with suppress(Exception):
+                        await inst.exec_bash(
+                            "rm -rf /workspace/* /workspace/.[!.]* /workspace/..?*",
+                            cwd="/workspace",
+                            timeout_seconds=15,
+                        )
                 with suppress(Exception):
                     await inst.destroy()
+        if ws_dir_root:
+            ws_dir = Path(ws_dir_root).expanduser() / scope_workspace_subpath(lease_scope_key)
+            if ws_dir.is_dir() and not ws_dir.is_symlink():
+                try:
+                    await asyncio.to_thread(remove_tree, ws_dir)
+                except PermissionError:
+                    logger.warning("删除持久化工作区目录权限不足，等待权限对齐后清理 path={}", ws_dir)
+                except FileNotFoundError:
+                    pass
         if snapshot_key:
             with suppress(Exception):
                 await delete_blob(
@@ -1058,6 +1126,7 @@ def _prune_directories(
     *,
     active_sandbox_ids: set[str],
     protected_skill_hashes: set[str],
+    protected_workspace_subpaths: set[str],
     prune_unreferenced_packages: bool,
     cutoff: float,
     settings: CodeSandboxSettings | None = None,
@@ -1100,6 +1169,24 @@ def _prune_directories(
             except FileNotFoundError:
                 continue
 
+    ws_root_raw = active.workspace_dir.strip()
+    if ws_root_raw:
+        ws_root = Path(ws_root_raw).expanduser()
+        if ws_root.is_dir() and not ws_root.is_symlink():
+            for path in ws_root.iterdir():
+                if path.is_symlink() or not path.is_dir():
+                    continue
+                if re.fullmatch(r"ws-[a-f0-9]{32}", path.name) is None or path.name in protected_workspace_subpaths:
+                    continue
+                try:
+                    if path.stat().st_mtime < cutoff:
+                        remove_tree(path)
+                        removed += 1
+                except PermissionError:
+                    logger.warning("清理孤儿持久化工作区目录权限不足，已跳过 path={}", path)
+                except FileNotFoundError:
+                    continue
+
     return removed
 
 
@@ -1108,7 +1195,7 @@ async def prune_local_tool_directories(
     *,
     settings: CodeSandboxSettings | None = None,
 ) -> dict:
-    """进程本地维护：清理临时解压残留、孤儿 bwrap 实例目录及无可达引用的废弃技能包缓存。"""
+    """进程本地维护：清理临时解压残留、孤儿 bwrap 实例目录、无引用废弃技能包及已销毁会话的持久化工作区目录。"""
     active = settings or CodeSandboxSettings()
     cutoff = time.time() - active.resource_grace_seconds
     sandbox_root = resolve_sandbox_root(active.storage_dir)
@@ -1116,27 +1203,43 @@ async def prune_local_tool_directories(
     hash_loader = _REFERENCED_SKILL_HASH_LOADER
     active_sandbox_ids: set[str] = set()
     mounted_skill_hashes: set[str] = set()
+    protected_workspace_subpaths: set[str] = set()
     db_referenced_hashes: set[str] = set()
     with system_cross_tenant_scope("sandbox_local_dir_gc"):
         async with sessions() as db:
             lease_rows = (
                 await db.execute(
-                    select(SandboxLease.sandbox_id, SandboxLease.synced_inputs).where(
-                        SandboxLease.state.in_((SandboxLeaseState.ACTIVE, SandboxLeaseState.HIBERNATING)),
+                    select(
+                        SandboxLease.state,
+                        SandboxLease.scope_key,
+                        SandboxLease.sandbox_id,
+                        SandboxLease.synced_inputs,
+                    ).where(
+                        SandboxLease.state.in_(
+                            (
+                                SandboxLeaseState.ACTIVE,
+                                SandboxLeaseState.HIBERNATING,
+                                SandboxLeaseState.HIBERNATED,
+                            )
+                        ),
                     )
                 )
             ).all()
-            for sid, synced_inputs in lease_rows:
-                if sid is not None:
-                    active_sandbox_ids.add(sid)
-                if isinstance(synced_inputs, Mapping):
-                    mounted_skill_hashes.update(_extract_mounted_skill_hashes(synced_inputs).values())
+            for state, lease_scope_key, sid, synced_inputs in lease_rows:
+                if lease_scope_key:
+                    protected_workspace_subpaths.add(scope_workspace_subpath(lease_scope_key))
+                if state in (SandboxLeaseState.ACTIVE, SandboxLeaseState.HIBERNATING):
+                    if sid is not None:
+                        active_sandbox_ids.add(sid)
+                    if isinstance(synced_inputs, Mapping):
+                        mounted_skill_hashes.update(_extract_mounted_skill_hashes(synced_inputs).values())
             if hash_loader is not None and candidate_hashes:
                 db_referenced_hashes = set(await hash_loader(db, candidate_hashes))
     removed_dirs = await asyncio.to_thread(
         _prune_directories,
         active_sandbox_ids=active_sandbox_ids,
         protected_skill_hashes=mounted_skill_hashes | db_referenced_hashes,
+        protected_workspace_subpaths=protected_workspace_subpaths,
         prune_unreferenced_packages=hash_loader is not None,
         cutoff=cutoff,
         settings=active,

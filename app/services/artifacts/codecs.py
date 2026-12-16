@@ -66,7 +66,7 @@ CODEC_VERSION = 4
 VISION_CODEC_VERSION = 1
 
 MAX_FILES = 5
-MAX_GENERATED_FILE_BYTES = 10 * 1024 * 1024
+MAX_GENERATED_FILE_BYTES = 100 * 1024 * 1024
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_UPLOAD_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_VISION_IMAGE_DIMENSION = 2048
@@ -160,8 +160,13 @@ def upload_max_bytes(settings: ArtifactStorageSettings | None = None) -> int:
     return (settings if settings is not None else ArtifactStorageSettings()).upload_max_bytes
 
 
+def generated_max_bytes(settings: ArtifactStorageSettings | None = None) -> int:
+    active = settings if settings is not None else ArtifactStorageSettings()
+    return max(active.generated_max_bytes, active.upload_max_bytes)
+
+
 def artifact_read_max_bytes(settings: ArtifactStorageSettings | None = None) -> int:
-    return max(upload_max_bytes(settings), MAX_GENERATED_FILE_BYTES)
+    return max(upload_max_bytes(settings), generated_max_bytes(settings))
 
 
 def context_max_bytes(settings: ArtifactStorageSettings | None = None) -> int:

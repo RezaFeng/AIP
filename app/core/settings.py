@@ -21,6 +21,7 @@ class ArtifactStorageSettings:
     s3_access_key_id: str = "rustfsadmin"
     s3_secret_access_key: str = "rustfsadmin"
     upload_max_bytes: int = 20 * 1024 * 1024
+    generated_max_bytes: int = 100 * 1024 * 1024
     attachment_context_max_bytes: int = 20 * 1024 * 1024
     mcp_result_max_per_run: int = 20
     is_dev: bool = True
@@ -42,6 +43,10 @@ class CodeSandboxSettings:
     enable_network_deny_policy: bool = False
     storage_dir: str = ".run-private/tool-sandbox"
     skill_cache_volume: str = ""
+    workspace_volume: str = ""
+    workspace_dir: str = ""
+    workspace_max_bytes: int = 512 * 1024 * 1024
+    workspace_max_files: int = 2000
     resource_grace_seconds: int = 300
     resource_reconcile_seconds: int = 60
 

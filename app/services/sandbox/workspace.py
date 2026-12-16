@@ -131,6 +131,19 @@ class SandboxWorkspaceBackend(
     def was_acquired(self) -> bool:
         return self._acquired or self._manager.has_active_run(self._run.id)
 
+    @property
+    def local_workspace_dir(self) -> Path | None:
+        if self._cached_handle is not None:
+            ws_dir = getattr(self._cached_handle.instance, "workspace_dir", None)
+            if isinstance(ws_dir, Path):
+                return ws_dir
+        resolver = getattr(self._manager.backend, "resolve_workspace_host_dir", None)
+        if callable(resolver):
+            ws_dir = resolver(self._scope.scope_key)
+            if isinstance(ws_dir, Path):
+                return ws_dir
+        return None
+
     async def working_dir(self) -> str:
         return "/workspace"
 
@@ -326,7 +339,7 @@ class SandboxWorkspaceBackend(
             self._known_dirs.add("/".join(parts[:idx]))
         instance = await self._instance()
         ws_dir = getattr(instance, "workspace_dir", None)
-        if isinstance(ws_dir, Path):
+        if isinstance(ws_dir, Path) and self._manager.backend.backend_name == "bwrap":
             await asyncio.to_thread((ws_dir / rel).mkdir, mode=0o755, parents=True, exist_ok=True)
         else:
             await instance.exec_bash(f"mkdir -p -- {shlex.quote(f'/workspace/{rel}')}", cwd="/workspace", timeout_seconds=10)
@@ -388,7 +401,10 @@ class SandboxWorkspaceBackend(
 
         if timeout is not None and (timeout <= 0 or timeout != timeout):
             raise ValueError("timeout must be a positive finite number")
-        eff_timeout = max(1, int(timeout)) if timeout is not None else self._settings.code_sandbox.timeout_seconds
+        run_timeout = getattr(self._run, "tool_timeout_seconds", None)
+        sandbox_cap = max(1, int(self._settings.code_sandbox.timeout_seconds))
+        max_timeout = min(max(1, int(run_timeout)), sandbox_cap) if isinstance(run_timeout, int) and run_timeout > 0 else sandbox_cap
+        eff_timeout = min(max(1, int(timeout)), max_timeout) if timeout is not None else max_timeout
         instance = await self._instance()
         try:
             res = await instance.exec_bash(
@@ -398,7 +414,14 @@ class SandboxWorkspaceBackend(
                 env=dict(env) if env else None,
             )
         except TimeoutError as exc:
-            raise WorkspaceTimeoutError(f"沙箱命令执行超时（{eff_timeout}s）", stdout="", stderr="") from exc
+            partial_stdout = str(getattr(exc, "stdout", "") or "")
+            partial_stderr = str(getattr(exc, "stderr", "") or "")
+            raise WorkspaceTimeoutError(
+                f"沙箱命令执行超时（{eff_timeout}s；当前单次上限 {max_timeout}s）。"
+                "如需运行更长任务，请改用 start_command 后台启动并用 check_command 查询进度。",
+                stdout=partial_stdout,
+                stderr=partial_stderr,
+            ) from exc
         return CommandResult(exit_code=res.exit_code, stdout=res.stdout, stderr=res.stderr)
 
     async def run(
@@ -465,6 +488,10 @@ class SandboxWorkspaceCapability(AbstractCapability[Any]):
     @property
     def was_acquired(self) -> bool:
         return self._backend.was_acquired if self._backend is not None else True
+
+    @property
+    def local_workspace_dir(self) -> Path | None:
+        return self._backend.local_workspace_dir if self._backend is not None else None
 
     def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> Workspace:
         del ctx, ref

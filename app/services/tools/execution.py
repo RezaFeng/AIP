@@ -205,6 +205,16 @@ def summarize_tool_call_activity(
         cmd = args.get("command") or args.get("cmd")
         first_line = _short_label(cmd.splitlines()[0] if isinstance(cmd, str) and cmd.splitlines() else cmd, 40)
         summary = f"执行命令「{first_line}」" if first_line else "执行终端命令"
+    elif tool_name == "start_command":
+        cmd = args.get("command") or args.get("cmd")
+        first_line = _short_label(cmd.splitlines()[0] if isinstance(cmd, str) and cmd.splitlines() else cmd, 40)
+        summary = f"后台启动命令「{first_line}」" if first_line else "后台启动终端命令"
+    elif tool_name == "check_command":
+        cid = _short_label(args.get("command_id"), 24)
+        summary = f"查询后台命令 {cid}" if cid else "查询后台命令状态"
+    elif tool_name == "stop_command":
+        cid = _short_label(args.get("command_id"), 24)
+        summary = f"停止后台命令 {cid}" if cid else "停止后台命令"
     elif tool_name == "load_capability":
         skill = _short_label(args.get("id") or args.get("capability_id") or args.get("name"), 36)
         summary = f"加载技能「{skill}」" if skill else "加载扩展能力"
@@ -434,6 +444,13 @@ def tool_exception_failure(error: BaseException) -> RunCallFailure:
     if isinstance(error, ScriptInputToolError):
         return RunCallFailure.INPUT_REJECTED
     if isinstance(error, ModelRetry):
+        msg = (error.message or "").strip()
+        if (
+            msg.startswith(("No capability found with id ", "Load the skill "))
+            or "cannot be read with this tool" in msg
+            or "is past the end of " in msg
+        ):
+            return RunCallFailure.INVALID_ARGUMENTS
         return tool_result_failure(error.message)
     if isinstance(error, SandboxExecutionError):
         return error.failure_code

@@ -38,8 +38,11 @@ x-server: &server
     WORKER_HEALTH_FILE: /tmp/y-point-worker-id
     SANDBOX_STORAGE_DIR: /var/cache/y-point-sandbox
     SANDBOX_SKILL_CACHE_VOLUME: ${SANDBOX_SKILL_CACHE_VOLUME:-y-point-skill-cache}
+    SANDBOX_WORKSPACE_VOLUME: ${SANDBOX_WORKSPACE_VOLUME:-y-point-workspaces}
+    SANDBOX_WORKSPACE_DIR: /var/lib/y-point-workspaces
   volumes:
     - skill-cache:/var/cache/y-point-sandbox
+    - workspace-volumes:/var/lib/y-point-workspaces
   read_only: true
   tmpfs:
     - /tmp:rw,nosuid,nodev,size=512m,mode=1777
@@ -258,4 +261,6 @@ volumes:
   rustfs-data:
   skill-cache:
     name: ${SANDBOX_SKILL_CACHE_VOLUME:-y-point-skill-cache}
+  workspace-volumes:
+    name: ${SANDBOX_WORKSPACE_VOLUME:-y-point-workspaces}
   phoenix-data:
