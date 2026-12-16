@@ -656,10 +656,13 @@ class MemoryWireRequestEnricher:
         ]
         if overflow > 0:
             rendered_lines.append(f"… 另有 {overflow} 条已召回记忆受预算限制未展开")
+        items_sig = "|".join(f"{m.item_id}:{m.revision}" for m in packed_items)
+        boundary_token = hashlib.sha256(f"{run.id}:{items_sig}".encode("utf-8")).hexdigest()[:32]
         message = build_untrusted_context_message(
             [UntrustedDocument(source_type="memory", content="\n".join(rendered_lines), label="长期记忆参考")],
             header=MEMORY_REFERENCE_HEADER,
             guidance=MEMORY_REFERENCE_GUIDANCE,
+            token=boundary_token,
             metadata={"memory_reference": True, "memory_item_ids": [m.item_id for m in packed_items]},
         )
         if message is None:

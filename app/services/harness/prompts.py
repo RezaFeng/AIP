@@ -240,6 +240,7 @@ def build_system_prompt(
     model_id: int | None = None,
     model_name: str | None = None,
     model_external_id: str | None = None,
+    current_date: str | None = None,
 ) -> str:
     resolved_groups = tuple(tool_prompt_groups) if tool_prompt_groups else prompt_groups_for_tool_names(tool_names)
     sections: list[str] = [
@@ -251,6 +252,11 @@ def build_system_prompt(
         build_tool_usage_section(resolved_groups),
         COMMUNICATING_AND_REPORTING_SECTION,
     ]
+    if current_date and current_date.strip():
+        sections.append(
+            f"# 当前日期\n当前日期：{current_date.strip()}（Asia/Shanghai）。"
+            "涉及日期推算（如今日、昨日、次日、天气或时间窗口）请直接以此日期为准，无需额外调用命令查日期。"
+        )
     if model_section := format_runtime_model_section(model_id, model_name, model_external_id):
         sections.append(model_section)
     for fragment in tool_prompt_fragments:

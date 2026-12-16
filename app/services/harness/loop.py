@@ -70,6 +70,7 @@ from app.core.enums.run import InterruptKind, RunExecutionPhase
 from app.core.enums.tool import ToolApprovalMode, ToolKind
 from app.core.settings import AppSettings
 from app.core.telemetry import run_trace_context
+from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.services.harness.context import (
     HarnessState as HarnessState,
@@ -763,6 +764,7 @@ class HarnessDeps:
             model_id=cfg.model_id,
             model_name=cfg.model_name,
             model_external_id=cfg.model_external_id,
+            current_date=shanghai_now().strftime("%Y-%m-%d"),
         )
         self.control_state_context = ControlStateContext(
             run_id=cfg.run_id,
@@ -797,12 +799,9 @@ class ContextAndSteeringCapability(AbstractCapability[HarnessDeps]):
                         if not await check_available(db, current_run):
                             unavailable.add(name)
         deps.unavailable_tools = unavailable
-        skill_allowed = deps.active_skill_allowed()
-        return [
-            td
-            for td in tool_defs
-            if td.name not in unavailable and (skill_allowed is None or td.name not in deps.managed_tool_names or td.name in skill_allowed)
-        ]
+        # 保持 Tier-0 工具定义集合在运行期内稳定有序且只读不变，避免盘中删工具炸穿全前缀 KV Cache；
+        # 工具不可用与技能白名单限制统一在 ToolGovernanceCapability.wrap_tool_execute 执行期拦截。
+        return sorted(tool_defs, key=lambda td: td.name)
 
     async def before_model_request(self, ctx: AgentRunContext[HarnessDeps], request_context: ModelRequestContext) -> ModelRequestContext:
         deps, cfg = ctx.deps, ctx.deps.run_config
@@ -998,6 +997,8 @@ class ToolGovernanceCapability(AbstractCapability[HarnessDeps]):
         if ctx.tool_call_approved:
             deps.approved_call_ids.add(call.tool_call_id)
         if not is_control:
+            if call.tool_name in deps.unavailable_tools:
+                return ToolDenied("当前工具暂不可用，请改用其他可用工具或直接说明受阻原因。")
             approval_ids, policy_denied = await _evaluate_action_batch_approval(deps, last_resp, action_calls)
             if not ctx.tool_call_approved:
                 if call.tool_call_id in policy_denied:

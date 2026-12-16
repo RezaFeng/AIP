@@ -867,6 +867,7 @@ def finalize_resolved_toolset(
             )
         )
 
+    final_tools.sort(key=lambda item: item.name)
     toolset = FunctionToolset(tools=final_tools, max_retries=DEFAULT_TOOL_MAX_RETRIES)
 
     existing_names = all_names | reserved_tool_names()
