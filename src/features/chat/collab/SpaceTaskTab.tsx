@@ -55,7 +55,6 @@ import { ACCEPT } from '../Composer';
 import { FileChips } from '../FileChip';
 import { failureDisplay } from '../labels';
 import { Markdown } from '../Markdown';
-import { PinnedBlackboard } from '../PinnedBlackboard';
 import { PinnedTaskList } from '../PinnedTaskList';
 import {
   answerOf,
@@ -72,11 +71,10 @@ import {
   subagentStateTone,
   TONE_BADGE_CLASS,
   TONE_DOT_CLASS,
-  type SubagentTone,
 } from '../subagentStatus';
 import { resolveInterrupt, type ApprovalDecision } from '../submit';
 import { ThinkingIndicator } from '../ThinkingIndicator';
-import { useSpaceBlackboard, useSpaceCache } from './queries';
+import { useSpaceCache } from './queries';
 import {
   ensureSpaceRunObserved,
   subscribeSpaceRunCallbacks,
@@ -95,8 +93,6 @@ interface Props {
   replyMessage?: SpaceMessage;
   onBack: () => void;
   onOpenFiles?: () => void;
-  onOpenFile?: (file: FileRef) => void;
-  onOpenTask?: (runId: string, title: string, tone: SubagentTone) => void;
   onLocateMessage?: (seq: number) => void;
 }
 
@@ -122,13 +118,10 @@ export function SpaceTaskTab({
   replyMessage,
   onBack,
   onOpenFiles,
-  onOpenFile,
-  onOpenTask,
   onLocateMessage,
 }: Props) {
   const queryClient = useQueryClient();
   const cache = useSpaceCache();
-  const blackboardQuery = useSpaceBlackboard(spaceId);
   const reduce = useShouldReduceMotion();
   const popTransition = useTempoTransition(spring.pop);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -558,15 +551,6 @@ export function SpaceTaskTab({
                 </span>
               )}
             </div>
-
-            {blackboardQuery.data && (
-              <PinnedBlackboard
-                blackboard={blackboardQuery.data}
-                onOpenTask={onOpenTask}
-                onOpenFile={onOpenFile}
-                className="mx-0 mb-0"
-              />
-            )}
 
             {hasTaskList && effectiveReply.taskList && (
               <PinnedTaskList

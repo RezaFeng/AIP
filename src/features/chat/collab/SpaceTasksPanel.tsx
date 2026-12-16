@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { useMemo, useState, type FormEvent, type UIEvent } from 'react';
 import { toast } from 'sonner';
-import { runApi, terminalStates } from '@/api/chat';
+import { runApi, terminalStates, type BlackboardSnapshot, type FileRef } from '@/api/chat';
 import {
   spaceApi,
   type SpaceAgent,
@@ -38,6 +38,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { cn } from '@/lib/utils';
 import { formatListTime } from '@/utils/format';
 import { failureLabel } from '../labels';
+import { blackboardIndicatorDotClass, SpaceBlackboardView } from '../PinnedBlackboard';
 import {
   isHumanInterrupt,
   subagentStateLabel,
@@ -49,6 +50,7 @@ import {
 import { useSpaceAgentRuns, useSpaceCache } from './queries';
 
 type TaskFilter = 'all' | 'approval' | 'running' | 'failed' | 'completed';
+type TaskPanelTab = TaskFilter | 'blackboard';
 
 const RUNS_BATCH_SIZE = 30;
 
@@ -78,10 +80,12 @@ interface Props {
   agents: SpaceAgent[];
   sessions: SpaceSession[];
   runs: SpaceRunSummary[];
+  blackboard?: BlackboardSnapshot | null;
   messagesBySeq: Map<number, SpaceMessage>;
   expandedKeys: Record<string, boolean>;
   onToggleExpand: (key: string, nextOpen: boolean) => void;
   onOpenTask: (runId: string, title: string, tone: SubagentTone) => void;
+  onOpenFile?: (file: FileRef) => void;
   onContinueSession: (session: SpaceSession) => void;
   onLocateMessage: (seq: number) => void;
 }
@@ -293,14 +297,17 @@ export function SpaceTasksPanel({
   agents,
   sessions,
   runs,
+  blackboard,
   messagesBySeq,
   expandedKeys,
   onToggleExpand,
   onOpenTask,
+  onOpenFile,
   onContinueSession,
   onLocateMessage,
 }: Props) {
   const cache = useSpaceCache();
+  const [activeTab, setActiveTab] = useState<TaskPanelTab>('all');
   const [filter, setFilter] = useState<TaskFilter>('all');
   const [filterCollapsed, setFilterCollapsed] = useState<Record<string, boolean>>({});
   const [editingRun, setEditingRun] = useState<SpaceRunSummary | null>(null);
@@ -329,7 +336,9 @@ export function SpaceTasksPanel({
     return groups.filter((group) => group.runs.some((run) => matchesRunFilter(run, filter)));
   }, [filter, groups]);
 
-  const filterItems: Array<{ key: TaskFilter; label: string; dotClass?: string }> = [
+  const blackboardDotClass = useMemo(() => blackboardIndicatorDotClass(blackboard), [blackboard]);
+
+  const tabItems: Array<{ key: TaskPanelTab; label: string; dotClass?: string }> = [
     { key: 'all', label: `全部 ${counts.all}` },
     {
       key: 'approval',
@@ -338,7 +347,7 @@ export function SpaceTasksPanel({
     },
     { key: 'running', label: `运行中 ${counts.running}` },
     { key: 'completed', label: `已完成 ${counts.completed}` },
-    ...(counts.failed > 0 || filter === 'failed'
+    ...(counts.failed > 0 || activeTab === 'failed'
       ? [
           {
             key: 'failed' as const,
@@ -347,11 +356,19 @@ export function SpaceTasksPanel({
           },
         ]
       : []),
+    {
+      key: 'blackboard',
+      label: '协作黑板',
+      dotClass: blackboardDotClass,
+    },
   ];
 
-  const handleSelectFilter = (next: TaskFilter) => {
-    setFilter(next);
-    setFilterCollapsed({});
+  const handleSelectTab = (next: TaskPanelTab) => {
+    setActiveTab(next);
+    if (next !== 'blackboard') {
+      setFilter(next);
+      setFilterCollapsed({});
+    }
   };
 
   const openEditQueuedDialog = (run: SpaceRunSummary) => {
@@ -389,12 +406,12 @@ export function SpaceTasksPanel({
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-[var(--nw-surface-muted)]">
       <Tabs
-        value={filter}
-        onValueChange={(value) => handleSelectFilter(value as TaskFilter)}
+        value={activeTab}
+        onValueChange={(value) => handleSelectTab(value as TaskPanelTab)}
         className="shrink-0 gap-0 border-b border-border bg-background"
       >
         <TabsList variant="line" className="no-scrollbar h-9 gap-4 overflow-x-auto px-4">
-          {filterItems.map((item) => (
+          {tabItems.map((item) => (
             <TabsTrigger key={item.key} value={item.key} className="text-xs tabular-nums">
               {item.dotClass && (
                 <span
@@ -409,7 +426,17 @@ export function SpaceTasksPanel({
       </Tabs>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
-        {visibleGroups.length === 0 ? (
+        {activeTab === 'blackboard' ? (
+          <SpaceBlackboardView
+            blackboard={blackboard}
+            onOpenTask={onOpenTask}
+            onOpenFile={onOpenFile}
+            onOpenSession={(sid) => {
+              const matched = sessions.find((s) => s.id === sid);
+              if (matched) onContinueSession(matched);
+            }}
+          />
+        ) : visibleGroups.length === 0 ? (
           <EmptyState
             compact
             title="暂无任务"

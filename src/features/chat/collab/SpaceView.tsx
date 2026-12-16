@@ -29,7 +29,7 @@ import {
 import { useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
 import type { Agent, ThinkingMode } from '@/api/agents';
-import { terminalStates, type BlackboardSnapshot, type FileRef } from '@/api/chat';
+import { terminalStates, type FileRef } from '@/api/chat';
 import type { SkillSummary } from '@/api/extensions';
 import {
   spaceApi,
@@ -66,7 +66,6 @@ import {
   type MentionSpaceAssistant,
 } from '../MentionInput';
 import { ModelPicker, type ModelOption } from '../ModelPicker';
-import { PinnedBlackboard } from '../PinnedBlackboard';
 import { useChatSkills, useSessionModels } from '../queries';
 import {
   modelThinkingCapabilities,
@@ -173,9 +172,7 @@ interface SpaceComposerContextValue {
   disabled?: boolean;
   spaceId: string;
   spaceRuns: SpaceRunSummary[];
-  blackboard?: BlackboardSnapshot | null;
   onOpenTask: (runId: string, title: string, tone: SubagentTone) => void;
-  onOpenFile: (file: FileRef) => void;
   spaceTitle: string;
   humanCount: number;
   agentCount: number;
@@ -216,9 +213,7 @@ const SpaceComposerContext = createContext<SpaceComposerContextValue>({
   disabled: false,
   spaceId: '',
   spaceRuns: [],
-  blackboard: null,
   onOpenTask: () => undefined,
-  onOpenFile: () => undefined,
   spaceTitle: '',
   humanCount: 0,
   agentCount: 0,
@@ -326,9 +321,7 @@ function SpaceComposerTop() {
   const {
     spaceId,
     spaceRuns,
-    blackboard,
     onOpenTask,
-    onOpenFile,
     continuedSession,
     onClearContinuedSession,
     referencedFiles,
@@ -343,9 +336,6 @@ function SpaceComposerTop() {
     <>
       {spaceId && (
         <SpacePendingApprovalDock spaceId={spaceId} runs={spaceRuns} onOpenTask={onOpenTask} />
-      )}
-      {blackboard && (
-        <PinnedBlackboard blackboard={blackboard} onOpenTask={onOpenTask} onOpenFile={onOpenFile} />
       )}
       {hasChips && (
         <div className="mb-2 flex flex-wrap items-center gap-1.5">
@@ -1607,9 +1597,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       disabled: Boolean(space?.archived),
       spaceId,
       spaceRuns,
-      blackboard: blackboardQuery.data ?? null,
       onOpenTask: tabs.openTaskTab,
-      onOpenFile: tabs.openFilePreview,
       spaceTitle: space?.title ?? '',
       humanCount: spaceMembers.length,
       agentCount: spaceAgents.length,
@@ -1618,7 +1606,6 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
     }),
     [
       avatarSeeds,
-      blackboardQuery.data,
       continuedSession,
       effectiveThinkingMode,
       handleModelChange,
@@ -1750,10 +1737,13 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       automationTone={automationTone}
       humanCount={spaceMembers.length}
       agentCount={spaceAgents.length}
-      tasksRefreshing={runsQuery.isFetching || sessionsQuery.isFetching}
+      tasksRefreshing={
+        runsQuery.isFetching || sessionsQuery.isFetching || blackboardQuery.isFetching
+      }
       onRefreshTasks={() => {
         void cache.refreshRuns(spaceId);
         void cache.refreshSessions(spaceId);
+        void cache.refreshBlackboard(spaceId);
       }}
       filesUploading={uploadingSpaceFiles}
       onUploadFiles={() => fileUploadInputRef.current?.click()}
@@ -1770,10 +1760,12 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
           agents={spaceAgents}
           sessions={spaceSessions}
           runs={spaceRuns}
+          blackboard={blackboardQuery.data ?? null}
           messagesBySeq={messagesBySeq}
           expandedKeys={expandedAgentKeys}
           onToggleExpand={handleToggleAgentExpand}
           onOpenTask={tabs.openTaskTab}
+          onOpenFile={tabs.openFilePreview}
           onContinueSession={handleContinueSession}
           onLocateMessage={locateMessage}
         />
@@ -1831,8 +1823,6 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
             replyMessage={agentMessagesByRunId.get(runId)}
             onBack={() => tabs.openRoot('tasks')}
             onOpenFiles={() => tabs.openRoot('files')}
-            onOpenFile={tabs.openFilePreview}
-            onOpenTask={tabs.openTaskTab}
             onLocateMessage={locateMessage}
           />
         );
