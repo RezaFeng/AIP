@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import re
 import secrets
@@ -16,37 +16,27 @@ import weakref
 from loguru import logger
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, PromptedOutput
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.context_budget import ProportionalContextBudgeter, pack_items_within_budget
 from app.core.custom_exception import CustomException
-from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelThinkingMode
-from app.core.enums.run import InterruptKind, InterruptState, RunExecutionPhase, RunState
-from app.core.enums.space import SpaceAutoRespondMode, SpaceFileSource, SpaceSenderType
+from app.core.enums.run import RunState
+from app.core.enums.space import SpaceAutoRespondMode, SpaceSenderType
 from app.core.tenant import TenantScopeMode, get_tenant_scope, system_cross_tenant_scope, tenant_scope
 from app.db.session import AsyncSessionLocal
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
-from app.models.space import CollabFile, CollabMessage, CollabSpace
+from app.models.run import AgentRun
+from app.models.space import CollabMessage, CollabSpace
 from app.schemas.blackboard import (
-    BlackboardRelatedTopicOut,
-    BlackboardSharedFileOut,
-    BlackboardSnapshotOut,
-    BlackboardTaskItemOut,
-    blackboard_timestamp_seconds,
-    classify_run_blackboard_status,
-    compute_blackboard_fingerprint,
-    max_blackboard_timestamp,
-    parse_blackboard_topic_digest,
+    HUMAN_WAIT_INTERRUPT_KINDS,
+    format_interrupted_prompt_state as format_interrupted_run_state,
+    is_human_waiting_interrupt,
 )
-from app.schemas.task_list import summarize_task_list_progress
-from app.services.agents.service import format_specialist_roster_line, normalize_delegation_card
-from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
 from app.services.providers.availability import (
     check_model_eligibility,
     effective_capabilities,
@@ -57,17 +47,65 @@ from app.services.runs.lifecycle import TERMINAL_STATES
 from app.services.sessions.service import (
     SpaceTopicSessionSummary,
     get_space_topic_session,
-    get_space_topic_sessions_by_ids,
     list_space_topic_sessions,
 )
-from app.services.skills.bindings import list_authorized_agent_skill_summaries
+from app.services.spaces.blackboard import (
+    SpaceBlackboardSnapshot,
+    build_peer_in_flight_blackboard_lines,
+    build_space_blackboard_out,
+    build_space_blackboard_snapshot,
+    load_visible_space_blackboard_files,
+    resolve_space_session_snippets,
+)
 from app.services.spaces.service import (
     SPACE_ASSISTANT_NAME,
-    get_active_space_and_member,
     get_runnable_space_specialist,
-    load_runnable_space_specialists,
-    load_space_specialist_capability_summaries,
 )
+
+__all__ = [
+    "AMBIENT_DEFAULT_DEBOUNCE_SECONDS",
+    "AMBIENT_DEFAULT_MIN_CONFIDENCE",
+    "AmbientRouteOut",
+    "AmbientRoutingPromptContext",
+    "AmbientTargetDecision",
+    "PlannedTopicRoute",
+    "SPACE_ROUTING_LEASE_SECONDS",
+    "SPACE_ROUTING_MAX_ATTEMPTS",
+    "SPACE_ROUTING_MODE_AMBIENT",
+    "SPACE_ROUTING_MODE_EXPLICIT",
+    "SPACE_ROUTING_RETRY_DELAY_SECONDS",
+    "SPACE_ROUTING_STATE_CLAIMED",
+    "SPACE_ROUTING_STATE_DONE",
+    "SPACE_ROUTING_STATE_NONE",
+    "SPACE_ROUTING_STATE_PENDING",
+    "SPACE_ROUTING_STATE_SKIPPED",
+    "SPACE_ROUTING_WAKEUP_REASON",
+    "SpaceBlackboardSnapshot",
+    "SpaceRoutingClaim",
+    "SpaceRoutingTransientError",
+    "TopicRoutingPromptContext",
+    "TopicSessionRouteOut",
+    "build_peer_in_flight_blackboard_lines",
+    "build_space_blackboard_out",
+    "build_space_blackboard_snapshot",
+    "claim_due_space_routing_job",
+    "decide_space_target_session",
+    "derive_space_topic_title",
+    "evaluate_ambient_space_routing",
+    "flush_pending_space_routing_tasks",
+    "format_interrupted_run_state",
+    "invoke_ambient_routing_model",
+    "invoke_topic_routing_model",
+    "is_human_waiting_interrupt",
+    "prepare_ambient_space_routing_context",
+    "prepare_space_target_session_routing",
+    "register_space_routing_executor",
+    "remember_space_routing_bind",
+    "resolve_ambient_routing_decision",
+    "resolve_space_router_model",
+    "should_skip_ambient_prefilter",
+    "try_plan_deterministic_space_target_session",
+]
 
 AMBIENT_DEFAULT_DEBOUNCE_SECONDS = 1.5
 AMBIENT_DEFAULT_MIN_CONFIDENCE = 0.75
@@ -274,59 +312,6 @@ class AmbientRoutingPromptContext:
 
 _LEADING_MENTION_RE = re.compile(r"^@\S+[\s,:：，]+")
 _HISTORY_FETCH_BATCH_SIZE = 200
-_HUMAN_WAIT_INTERRUPT_KINDS: frozenset[str] = frozenset(
-    {
-        InterruptKind.TOOL_APPROVAL.value,
-        InterruptKind.USER_QUESTION.value,
-        InterruptKind.STAGNATION_ALERT.value,
-    }
-)
-_SLEEP_INTERRUPT_KINDS: frozenset[str] = frozenset(
-    {
-        InterruptKind.TIMER.value,
-        InterruptKind.EXTERNAL_EVENT.value,
-    }
-)
-
-
-def is_human_waiting_interrupt(active_interrupt_kind: str | None) -> bool:
-    """判断中断态运行是否正在等待人工确认（未知旧行 None 保守按人工待确认处理，阻止直接续接）。"""
-    return active_interrupt_kind is None or active_interrupt_kind in _HUMAN_WAIT_INTERRUPT_KINDS
-
-
-def format_interrupted_run_state(
-    active_interrupt_kind: str | None,
-    *,
-    extra_queued: int = 0,
-) -> tuple[str, str]:
-    """按 active_interrupt_kind 精确映射 INTERRUPTED 运行的黑板态势键与语义展示文案。"""
-    queue_suffix = f"，+{extra_queued}排队" if extra_queued > 0 else ""
-    if active_interrupt_kind in _HUMAN_WAIT_INTERRUPT_KINDS:
-        return (
-            RunState.INTERRUPTED.value,
-            f"waiting_human(等待人工确认，不可直接续接{queue_suffix})",
-        )
-    if active_interrupt_kind == InterruptKind.DELEGATION.value:
-        return (
-            "coordinating_subagents",
-            f"coordinating_subagents(正在协同汇总子代理，可排队续接{queue_suffix})",
-        )
-    if active_interrupt_kind in _SLEEP_INTERRUPT_KINDS:
-        return (
-            "sleeping",
-            f"sleeping(休眠等待触发{queue_suffix})",
-        )
-    return (
-        RunState.INTERRUPTED.value,
-        f"waiting_approval(等待人工审批，不可直接续接{queue_suffix})",
-    )
-
-
-def _format_run_state_label(run: AgentRun, *, extra_queued: int = 0) -> tuple[str, str]:
-    if run.state == RunState.INTERRUPTED:
-        return format_interrupted_run_state(run.active_interrupt_kind, extra_queued=extra_queued)
-    state_str = str(run.state)
-    return state_str, (f"{state_str}(+{extra_queued}排队)" if extra_queued > 0 else state_str)
 
 
 def _fence_untrusted(label: str, text: str, *, token: str, max_chars: int) -> str:
@@ -403,455 +388,6 @@ def derive_space_topic_title(content: str, fallback_name: str = SPACE_ASSISTANT_
     if not cleaned:
         return f"{fallback_name} 新话题"[:64]
     return cleaned[:48]
-
-
-@dataclass(frozen=True, slots=True)
-class SpaceBlackboardSnapshot:
-    """单一真相源派生的协作空间实时共享黑板快照（零独立黑板表、零额外工具调用）。"""
-
-    roster_lines: tuple[str, ...]
-    topic_lines: tuple[str, ...]
-    in_flight_lines: tuple[str, ...]
-    deliverable_lines: tuple[str, ...]
-    latest_msg_by_session: dict[str, str]
-    runnable_agent_ids: frozenset[int] = frozenset()
-    busy_session_states: dict[str, str] = field(default_factory=dict)
-    topic_overflow_count: int = 0
-    in_flight_overflow_count: int = 0
-    deliverable_overflow_count: int = 0
-
-
-def _extract_topic_session_snippet(
-    session: SpaceTopicSessionSummary,
-    *,
-    max_chars: int = 160,
-) -> str:
-    """优先 O(1) 读取 SpaceTopicSessionSummary 的反范式 topic_digest_json 与 last_reply_preview。"""
-    digest = getattr(session, "topic_digest_json", None)
-    if isinstance(digest, dict):
-        conclusion = " ".join(str(digest.get("latest_conclusion") or digest.get("conclusion") or "").strip().split())
-        goal = " ".join(str(digest.get("goal") or "").strip().split())
-        raw_artifacts = digest.get("key_artifacts")
-        artifacts = [str(a).strip() for a in raw_artifacts if str(a).strip()][:3] if isinstance(raw_artifacts, list) else []
-        parts: list[str] = []
-        if conclusion:
-            parts.append(conclusion)
-        elif goal:
-            parts.append(f"目标：{goal}")
-        if artifacts:
-            parts.append(f"[产物: {', '.join(artifacts)}]")
-        if parts:
-            return " ".join(parts)[:max_chars]
-    preview = getattr(session, "last_reply_preview", None)
-    if isinstance(preview, str) and preview.strip():
-        return " ".join(preview.strip().split())[:max_chars]
-    return ""
-
-
-async def _resolve_session_snippets(
-    db: AsyncSession,
-    space_id: str,
-    sessions: Sequence[SpaceTopicSessionSummary],
-    *,
-    max_chars: int = 160,
-) -> dict[str, str]:
-    """O(1) 读取会话反范式摘要，仅对历史未回填旧会话按需回退查询（零窗口函数扫描）。"""
-    if not sessions:
-        return {}
-    snippets: dict[str, str] = {}
-    missing_sids: list[str] = []
-    for s in sessions:
-        text = _extract_topic_session_snippet(s, max_chars=max_chars)
-        if text:
-            snippets[s.id] = text
-        else:
-            missing_sids.append(s.id)
-    if not missing_sids:
-        return snippets
-
-    max_seq_rows = (
-        await db.execute(
-            select(CollabMessage.session_id, func.max(CollabMessage.seq))
-            .where(
-                CollabMessage.space_id == space_id,
-                CollabMessage.session_id.in_(missing_sids),
-                CollabMessage.sender_type == SpaceSenderType.AGENT.value,
-                CollabMessage.withdrawn_at.is_(None),
-                CollabMessage.is_deleted == 0,
-            )
-            .group_by(CollabMessage.session_id)
-        )
-    ).all()
-    target_seqs = [int(seq) for _sid, seq in max_seq_rows if seq is not None]
-    if not target_seqs:
-        return snippets
-    rows = (
-        await db.execute(
-            select(CollabMessage.session_id, CollabMessage.content).where(
-                CollabMessage.space_id == space_id,
-                CollabMessage.seq.in_(target_seqs),
-                CollabMessage.is_deleted == 0,
-            )
-        )
-    ).all()
-    for sid, content in rows:
-        if sid:
-            snippet = " ".join((content or "").strip().split())[:max_chars]
-            if snippet:
-                snippets[str(sid)] = snippet
-    return snippets
-
-
-async def _load_ordered_active_space_runs(
-    db: AsyncSession,
-    space_id: str,
-    *,
-    exclude_run_id: str | None = None,
-    limit: int | None = None,
-) -> list[AgentRun]:
-    """按优先级（running > queued > interrupted/其他）与创建时间倒序加载空间内未终结顶层运行。"""
-    conditions = [
-        AgentRun.space_id == space_id,
-        AgentRun.parent_run_id.is_(None),
-        AgentRun.state.not_in(TERMINAL_STATES),
-        AgentRun.is_deleted == 0,
-    ]
-    if exclude_run_id is not None:
-        conditions.append(AgentRun.id != exclude_run_id)
-    state_priority = case(
-        (AgentRun.state == RunState.RUNNING, 0),
-        (AgentRun.state == RunState.QUEUED, 1),
-        else_=2,
-    )
-    stmt = (
-        select(AgentRun)
-        .where(*conditions)
-        .order_by(state_priority, AgentRun.create_time.desc(), AgentRun.id.desc())
-    )
-    if limit is not None:
-        stmt = stmt.limit(max(1, int(limit)))
-    return list((await db.scalars(stmt)).all())
-
-
-async def build_space_blackboard_snapshot(
-    db: AsyncSession,
-    space_id: str,
-    *,
-    caller_actor_id: int | None = None,
-    context_window: int | None = None,
-    budgeter: ProportionalContextBudgeter | None = None,
-) -> SpaceBlackboardSnapshot:
-    """从现有事务表 O(1) 派生空间共享黑板：委派名册 + 开放话题/在途任务动态态势 + 共享成果文件（按动态比例预算装填）。"""
-    active_budgeter = budgeter or ProportionalContextBudgeter()
-    budget = active_budgeter.allocate(context_window=context_window)
-    topic_budget = max(32, int(budget.blackboard_tokens * 0.50))
-    in_flight_budget = max(32, int(budget.blackboard_tokens * 0.30))
-    deliverable_budget = max(32, budget.blackboard_tokens - topic_budget - in_flight_budget)
-
-    specialist_pairs = await load_runnable_space_specialists(db, space_id)
-    runnable_agent_ids = frozenset(int(ag.id) for _sa, ag in specialist_pairs)
-    agent_names: dict[int, str] = {int(ag.id): ag.name for _sa, ag in specialist_pairs}
-
-    space_row = await db.get(CollabSpace, space_id)
-    assistant_ag = await db.scalar(
-        select(AgentConfig)
-        .where(AgentConfig.space_id == space_id, AgentConfig.is_deleted == 0)
-        .order_by(AgentConfig.id.asc())
-        .limit(1)
-    )
-    assistant_desc = (
-        (assistant_ag.description or "").strip()[:140]
-        if assistant_ag is not None and (assistant_ag.description or "").strip()
-        else "通用群聊解答、共享文档分析整理"
-    )
-    assistant_parts: list[str] = [
-        f"简介={assistant_desc}",
-        "内置编排=查询/派发/修改/取消本群在途与排队任务（list_workspace_tasks/dispatch_workspace_task/update_queued_workspace_task/cancel_workspace_task）、"
-        "幕后子代理委派汇总（delegate_to_agent）与群定时任务管理",
-    ]
-    if assistant_ag is not None:
-        summary_actor = (
-            int(space_row.assistant_delegated_by_user_id)
-            if (space_row is not None and space_row.assistant_delegated_by_user_id is not None)
-            else int(assistant_ag.owner_id)
-        )
-        asst_skills = (await list_authorized_agent_skill_summaries(db, [assistant_ag.id], summary_actor, limit_per_agent=8)).get(assistant_ag.id, [])
-        asst_mcps = (
-            await list_authorized_agent_mcp_summaries(
-                db,
-                [assistant_ag.id],
-                summary_actor,
-                caller_actor_id=caller_actor_id,
-                limit_per_agent=8,
-            )
-        ).get(assistant_ag.id, [])
-        if asst_skills:
-            assistant_parts.append(f"已装备技能={'; '.join(asst_skills)[:180]}")
-        if asst_mcps:
-            assistant_parts.append(f"已装备工具={'; '.join(asst_mcps)[:180]}")
-
-    spec_skills, spec_mcps = await load_space_specialist_capability_summaries(
-        db,
-        specialist_pairs,
-        caller_actor_id=caller_actor_id,
-        limit_per_agent=6,
-    )
-
-    roster_lines: list[str] = [
-        f"- target_ref=space_assistant | name={SPACE_ASSISTANT_NAME} | {' | '.join(assistant_parts)}"
-    ]
-    for _sa, ag in specialist_pairs:
-        card = normalize_delegation_card(ag.delegation_card)
-        roster_lines.append(
-            format_specialist_roster_line(
-                ag.name,
-                target_ref=f"target_ref=agent:{ag.id}",
-                description=ag.description,
-                delegation_card=card,
-                skills=spec_skills.get(ag.id, []),
-                mcp_tools=spec_mcps.get(ag.id, []),
-            )
-        )
-
-    open_sessions = await list_space_topic_sessions(
-        db,
-        space_id,
-        include_archived=False,
-        include_automations=False,
-        limit=None,
-    )
-    active_runs = await _load_ordered_active_space_runs(db, space_id)
-
-    missing_agent_ids = sorted(
-        {
-            int(aid)
-            for aid in [*(s.agent_id for s in open_sessions), *(r.agent_id for r in active_runs)]
-            if aid is not None and int(aid) not in agent_names
-        }
-    )
-    if missing_agent_ids:
-        for aid, aname in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(missing_agent_ids)))).all():
-            agent_names[int(aid)] = aname
-
-    input_by_run_id: dict[str, str] = {}
-    if active_runs:
-        msg_rows = (
-            await db.execute(
-                select(AgentRunMessage.run_id, AgentRunMessage.content).where(
-                    AgentRunMessage.run_id.in_([r.id for r in active_runs]),
-                    AgentRunMessage.role == MessageRole.USER,
-                    AgentRunMessage.is_deleted == 0,
-                )
-            )
-        ).all()
-        input_by_run_id = {str(rid): " ".join((content or "").strip().split())[:90] for rid, content in msg_rows}
-
-    latest_msg_by_session = await _resolve_session_snippets(db, space_id, open_sessions)
-    runs_by_session: dict[str, list[AgentRun]] = {}
-    busy_session_states: dict[str, str] = {}
-    for r in active_runs:
-        if r.session_id:
-            runs_by_session.setdefault(r.session_id, []).append(r)
-    for sid, s_runs in runs_by_session.items():
-        head = s_runs[0]
-        busy_key, _ = _format_run_state_label(head)
-        busy_session_states[sid] = busy_key
-
-    session_title_by_id = {s.id: s.title for s in open_sessions}
-    missing_session_ids = sorted({r.session_id for r in active_runs if r.session_id and r.session_id not in session_title_by_id})
-    if missing_session_ids:
-        missing_sessions = await get_space_topic_sessions_by_ids(db, space_id, missing_session_ids)
-        for msid, msess in missing_sessions.items():
-            session_title_by_id[msid] = msess.title
-
-    all_topic_lines: list[str] = []
-    for s in open_sessions:
-        owner_label = (
-            f"{SPACE_ASSISTANT_NAME}(space_assistant)"
-            if s.agent_id is None
-            else f"{agent_names.get(s.agent_id, f'智能体#{s.agent_id}')}(agent:{s.agent_id})"
-        )
-        s_runs = runs_by_session.get(s.id, [])
-        if s_runs:
-            head = s_runs[0]
-            extra_q = len(s_runs) - 1
-            busy_key, state_label = _format_run_state_label(head, extra_queued=extra_q)
-            busy_session_states[s.id] = busy_key
-            prompt_snip = input_by_run_id.get(head.id, "")
-            plan_prog = summarize_task_list_progress(head.task_list, max_in_progress=1)
-            active_detail = f' | 当前任务="{prompt_snip}"' if prompt_snip else ""
-            if plan_prog:
-                active_detail += f" [{plan_prog}]"
-        else:
-            state_label = "idle(空闲)"
-            active_detail = ""
-        latest_snip = latest_msg_by_session.get(s.id, "")
-        latest_detail = f' | 最近进展="{latest_snip}"' if latest_snip else ""
-        all_topic_lines.append(f"- session_id={s.id} | 归属={owner_label} | 状态={state_label} | 话题={s.title}{active_detail}{latest_detail}")
-
-    topic_lines, topic_overflow = pack_items_within_budget(
-        all_topic_lines,
-        topic_budget,
-        render_fn=lambda line: line,
-    )
-    if topic_overflow > 0:
-        topic_lines.append(f"… 另有 {topic_overflow} 个历史开放话题未展开")
-
-    all_in_flight_lines: list[str] = []
-    for r in active_runs:
-        actor_label = SPACE_ASSISTANT_NAME if r.agent_id is None else agent_names.get(r.agent_id, f"智能体#{r.agent_id}")
-        prompt_snip = input_by_run_id.get(r.id, "")
-        plan_prog = summarize_task_list_progress(r.task_list, max_in_progress=1)
-        stitle = session_title_by_id.get(r.session_id or "", "")
-        _, run_state_label = _format_run_state_label(r)
-        line = f"- run_id={r.id} | session_id={r.session_id} | 执行者={actor_label} | 状态={run_state_label}"
-        if stitle:
-            line += f" | 话题={stitle}"
-        if prompt_snip:
-            line += f' | 指令="{prompt_snip}"'
-        if plan_prog:
-            line += f" [{plan_prog}]"
-        all_in_flight_lines.append(line)
-
-    in_flight_lines, in_flight_overflow = pack_items_within_budget(
-        all_in_flight_lines,
-        in_flight_budget,
-        render_fn=lambda line: line,
-    )
-    if in_flight_overflow > 0:
-        in_flight_lines.append(f"… 另有 {in_flight_overflow} 个在途/排队任务未展开")
-
-    latest_files = list(
-        (
-            await db.scalars(
-                select(CollabFile)
-                .where(
-                    CollabFile.space_id == space_id,
-                    CollabFile.is_latest.is_(True),
-                    CollabFile.removed_at.is_(None),
-                    CollabFile.is_deleted == 0,
-                )
-                .order_by(CollabFile.create_time.desc(), CollabFile.id.desc())
-            )
-        ).all()
-    )
-    all_deliverable_lines: list[str] = []
-    if latest_files:
-        f_uids = sorted({int(f.producer_user_id) for f in latest_files if f.producer_user_id is not None})
-        f_aids = sorted({int(f.producer_agent_id) for f in latest_files if f.producer_agent_id is not None and int(f.producer_agent_id) not in agent_names})
-        f_unames = (
-            {
-                int(uid): (nick or uname or f"用户#{uid}").strip()
-                for uid, nick, uname in (await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(f_uids)))).all()
-            }
-            if f_uids
-            else {}
-        )
-        if f_aids:
-            for aid, aname in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(f_aids)))).all():
-                agent_names[int(aid)] = aname
-        for fitem in latest_files:
-            if fitem.producer_agent_id is not None:
-                producer = agent_names.get(int(fitem.producer_agent_id), f"智能体#{fitem.producer_agent_id}")
-            elif fitem.source_type in (SpaceFileSource.AGENT_GENERATED.value, SpaceFileSource.AUTOMATION_GENERATED.value):
-                producer = SPACE_ASSISTANT_NAME
-            elif fitem.producer_user_id is not None:
-                producer = f_unames.get(int(fitem.producer_user_id), f"用户#{fitem.producer_user_id}")
-            else:
-                producer = "系统"
-            summary_part = f" | 摘要={fitem.change_summary}" if fitem.change_summary else ""
-            all_deliverable_lines.append(f"- {fitem.filename} (v{fitem.version_no}, 来源={producer}){summary_part}")
-
-    deliverable_lines, deliverable_overflow = pack_items_within_budget(
-        all_deliverable_lines,
-        deliverable_budget,
-        render_fn=lambda line: line,
-    )
-    if deliverable_overflow > 0:
-        deliverable_lines.append(f"… 另有 {deliverable_overflow} 个共享文件未展开")
-
-    return SpaceBlackboardSnapshot(
-        roster_lines=tuple(roster_lines),
-        topic_lines=tuple(topic_lines),
-        in_flight_lines=tuple(in_flight_lines),
-        deliverable_lines=tuple(deliverable_lines),
-        latest_msg_by_session=latest_msg_by_session,
-        runnable_agent_ids=runnable_agent_ids,
-        busy_session_states=busy_session_states,
-        topic_overflow_count=topic_overflow,
-        in_flight_overflow_count=in_flight_overflow,
-        deliverable_overflow_count=deliverable_overflow,
-    )
-
-
-async def build_peer_in_flight_blackboard_lines(
-    db: AsyncSession,
-    space_id: str,
-    *,
-    exclude_run_id: str,
-    context_window: int | None = None,
-    budgeter: ProportionalContextBudgeter | None = None,
-) -> list[str]:
-    """供空间运行上下文注入：按动态比例预算返回同空间内除当前 run 外正在执行/排队/中断的任务实时状态。"""
-    active_runs = await _load_ordered_active_space_runs(db, space_id, exclude_run_id=exclude_run_id)
-    if not active_runs:
-        return []
-    agent_ids = sorted({int(r.agent_id) for r in active_runs if r.agent_id is not None})
-    agent_names = (
-        {int(aid): aname for aid, aname in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(agent_ids)))).all()}
-        if agent_ids
-        else {}
-    )
-    open_sessions = await list_space_topic_sessions(
-        db,
-        space_id,
-        include_archived=False,
-        include_automations=False,
-        limit=None,
-    )
-    session_titles = {s.id: s.title for s in open_sessions}
-    missing_sids = sorted({r.session_id for r in active_runs if r.session_id and r.session_id not in session_titles})
-    if missing_sids:
-        missing_sessions = await get_space_topic_sessions_by_ids(db, space_id, missing_sids)
-        for msid, msess in missing_sessions.items():
-            session_titles[msid] = msess.title
-
-    msg_rows = (
-        await db.execute(
-            select(AgentRunMessage.run_id, AgentRunMessage.content).where(
-                AgentRunMessage.run_id.in_([r.id for r in active_runs]),
-                AgentRunMessage.role == MessageRole.USER,
-                AgentRunMessage.is_deleted == 0,
-            )
-        )
-    ).all()
-    input_by_run_id = {str(rid): " ".join((content or "").strip().split())[:90] for rid, content in msg_rows}
-
-    all_lines: list[str] = []
-    for r in active_runs:
-        actor_label = SPACE_ASSISTANT_NAME if r.agent_id is None else agent_names.get(int(r.agent_id), f"智能体#{r.agent_id}")
-        prompt_snip = input_by_run_id.get(r.id, "")
-        plan_prog = summarize_task_list_progress(r.task_list, max_in_progress=1)
-        stitle = session_titles.get(r.session_id or "", "")
-        _, run_state_label = _format_run_state_label(r)
-        line = f"- run_id={r.id} | 执行者={actor_label} | 状态={run_state_label}"
-        if stitle:
-            line += f" | 话题={stitle}"
-        if prompt_snip:
-            line += f' | 指令="{prompt_snip}"'
-        if plan_prog:
-            line += f" [{plan_prog}]"
-        all_lines.append(line)
-
-    budget = (budgeter or ProportionalContextBudgeter()).allocate(context_window=context_window)
-    selected, overflow = pack_items_within_budget(
-        all_lines,
-        budget.blackboard_tokens,
-        render_fn=lambda line: line,
-    )
-    if overflow > 0:
-        selected.append(f"… 另有 {overflow} 个在途/排队任务未展开")
-    return selected
 
 
 def should_skip_ambient_prefilter(
@@ -1056,7 +592,7 @@ async def prepare_space_target_session_routing(
         thinking_mode_raw=space.router_thinking_mode,
         redis_enabled=redis_enabled,
     )
-    latest_by_sid = await _resolve_session_snippets(db, space.id, idle_sessions)
+    latest_by_sid = await resolve_space_session_snippets(db, space.id, idle_sessions)
     ctx_conds = [
         CollabMessage.space_id == space.id,
         CollabMessage.withdrawn_at.is_(None),
@@ -1102,19 +638,10 @@ async def prepare_space_target_session_routing(
         recent_ctx_lines.insert(0, f"… 另有 {ctx_overflow} 条早期讨论未展开")
     recent_ctx_text = "\n".join(recent_ctx_lines)
 
-    latest_file_rows = list(
-        (
-            await db.scalars(
-                select(CollabFile)
-                .where(
-                    CollabFile.space_id == space.id,
-                    CollabFile.is_latest.is_(True),
-                    CollabFile.removed_at.is_(None),
-                    CollabFile.is_deleted == 0,
-                )
-                .order_by(CollabFile.create_time.desc(), CollabFile.id.desc())
-            )
-        ).all()
+    latest_file_rows = await load_visible_space_blackboard_files(
+        db,
+        space.id,
+        space_owner_id=int(space.owner_id),
     )
     file_entries = [
         f"{f.filename}（{f.change_summary}）" if f.change_summary else f.filename
@@ -1645,7 +1172,7 @@ async def resolve_ambient_routing_decision(
                     AgentRun.state == RunState.INTERRUPTED,
                     or_(
                         AgentRun.active_interrupt_kind.is_(None),
-                        AgentRun.active_interrupt_kind.in_(tuple(_HUMAN_WAIT_INTERRUPT_KINDS)),
+                        AgentRun.active_interrupt_kind.in_(tuple(HUMAN_WAIT_INTERRUPT_KINDS)),
                     ),
                     AgentRun.is_deleted == 0,
                 )
@@ -1917,280 +1444,3 @@ async def flush_pending_space_routing_tasks(
         )
         processed += 1
     return processed
-
-
-_SPACE_BLACKBOARD_MAX_TOPICS = 20
-_SPACE_BLACKBOARD_MAX_FILES = 20
-
-
-def _safe_space_interrupt_kind(raw: str | None) -> InterruptKind | None:
-    if not raw:
-        return None
-    try:
-        return InterruptKind(raw)
-    except ValueError:
-        return None
-
-
-async def build_space_blackboard_out(
-    db: AsyncSession,
-    space_id: str,
-    actor_id: int,
-) -> BlackboardSnapshotOut:
-    """校验空间成员身份后，复用 O(1) 开放话题摘要、在途任务与成员可见最新共享文件构造结构化黑板快照。"""
-    space, _member = await get_active_space_and_member(db, space_id, actor_id)
-    now = shanghai_now(naive=True)
-
-    open_sessions = await list_space_topic_sessions(
-        db,
-        space.id,
-        include_archived=False,
-        include_automations=False,
-        limit=None,
-    )
-    active_main_runs = await _load_ordered_active_space_runs(db, space.id)
-    active_subagent_runs = list(
-        (
-            await db.scalars(
-                select(AgentRun)
-                .where(
-                    AgentRun.space_id == space.id,
-                    AgentRun.parent_run_id.is_not(None),
-                    AgentRun.state.not_in(TERMINAL_STATES),
-                    AgentRun.is_deleted == 0,
-                )
-                .order_by(AgentRun.update_time.desc(), AgentRun.create_time.desc(), AgentRun.id.desc())
-            )
-        ).all()
-    )
-    all_active_runs = [*active_main_runs, *active_subagent_runs]
-
-    latest_files = list(
-        (
-            await db.scalars(
-                select(CollabFile)
-                .where(
-                    CollabFile.space_id == space.id,
-                    CollabFile.is_latest.is_(True),
-                    CollabFile.removed_at.is_(None),
-                    CollabFile.is_deleted == 0,
-                )
-                .order_by(CollabFile.create_time.desc(), CollabFile.id.desc())
-            )
-        ).all()
-    )
-
-    needed_agent_ids = sorted(
-        {
-            int(aid)
-            for aid in (
-                *(s.agent_id for s in open_sessions),
-                *(r.agent_id for r in all_active_runs),
-                *(f.producer_agent_id for f in latest_files),
-            )
-            if aid is not None
-        }
-    )
-    agent_names: dict[int, str] = {}
-    if needed_agent_ids:
-        for aid, aname in (
-            await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(needed_agent_ids)))
-        ).all():
-            agent_names[int(aid)] = str(aname)
-
-    file_user_ids = sorted({int(f.producer_user_id) for f in latest_files if f.producer_user_id is not None})
-    user_names: dict[int, str] = {}
-    if file_user_ids:
-        for uid, nick, uname in (
-            await db.execute(select(Admin.id, Admin.nickname, Admin.username).where(Admin.id.in_(file_user_ids)))
-        ).all():
-            user_names[int(uid)] = (nick or uname or f"用户#{uid}").strip()
-
-    interrupted_ids = [r.id for r in all_active_runs if r.state == RunState.INTERRUPTED]
-    pending_interrupts: dict[str, str] = {}
-    if interrupted_ids:
-        for rid, kind in (
-            await db.execute(
-                select(RunInterrupt.run_id, RunInterrupt.kind)
-                .where(RunInterrupt.run_id.in_(interrupted_ids), RunInterrupt.state == InterruptState.PENDING)
-                .order_by(RunInterrupt.create_time.desc(), RunInterrupt.id.desc())
-            )
-        ).all():
-            pending_interrupts.setdefault(str(rid), str(kind))
-
-    session_title_by_id: dict[str, str] = {s.id: s.title for s in open_sessions}
-    missing_session_ids = sorted({r.session_id for r in all_active_runs if r.session_id and r.session_id not in session_title_by_id})
-    if missing_session_ids:
-        missing_sessions = await get_space_topic_sessions_by_ids(db, space.id, missing_session_ids)
-        for msid, msess in missing_sessions.items():
-            session_title_by_id[msid] = msess.title
-
-    input_by_run_id: dict[str, str] = {}
-    if all_active_runs:
-        for rid, content in (
-            await db.execute(
-                select(AgentRunMessage.run_id, AgentRunMessage.content).where(
-                    AgentRunMessage.run_id.in_([r.id for r in all_active_runs]),
-                    AgentRunMessage.role == MessageRole.USER,
-                    AgentRunMessage.is_deleted == 0,
-                )
-            )
-        ).all():
-            input_by_run_id[str(rid)] = " ".join((content or "").strip().split())[:90]
-
-    latest_msg_by_session = await _resolve_session_snippets(db, space.id, open_sessions)
-
-    runs_by_session: dict[str, list[AgentRun]] = {}
-    for r in active_main_runs:
-        if r.session_id:
-            runs_by_session.setdefault(r.session_id, []).append(r)
-
-    active_tasks: list[BlackboardTaskItemOut] = []
-    for run in all_active_runs:
-        is_sub = run.parent_run_id is not None
-        if run.agent_id is not None:
-            actor_name = agent_names.get(int(run.agent_id), f"智能体#{run.agent_id}")
-        else:
-            actor_name = (run.display_name or "临时子代理") if is_sub else SPACE_ASSISTANT_NAME
-        intr_kind = _safe_space_interrupt_kind(pending_interrupts.get(run.id) or run.active_interrupt_kind)
-        status_kind, status_label = classify_run_blackboard_status(run.state, run.execution_phase, intr_kind)
-        title = (
-            run.display_name
-            or session_title_by_id.get(run.session_id or "", "")
-            or input_by_run_id.get(run.id, "")
-            or actor_name
-        )[:128]
-        active_tasks.append(
-            BlackboardTaskItemOut(
-                run_id=run.id,
-                session_id=run.session_id,
-                thread_id=run.thread_id,
-                relation="subagent" if is_sub else "space_task",
-                agent_id=run.agent_id,
-                actor_name=actor_name,
-                title=title,
-                state=RunState(run.state),
-                execution_phase=run.execution_phase or RunExecutionPhase.QUEUED.value,
-                interrupt_kind=intr_kind,
-                status_kind=status_kind,
-                status_label=status_label,
-                progress_summary=summarize_task_list_progress(run.task_list, max_in_progress=1),
-                pending_sync=False,
-                updated_at=run.update_time or run.create_time or now,
-            )
-        )
-    active_tasks.sort(
-        key=lambda item: (
-            0 if item.relation == "space_task" else 1,
-            -blackboard_timestamp_seconds(item.updated_at),
-            item.run_id,
-        )
-    )
-
-    topic_digest = None
-    for s in open_sessions:
-        candidate = parse_blackboard_topic_digest(
-            s.topic_digest_json,
-            fallback_preview=s.last_reply_preview,
-            fallback_updated_at=s.updated_at,
-        )
-        if candidate is not None:
-            topic_digest = candidate
-            break
-
-    topics_overflow_count = max(0, len(open_sessions) - _SPACE_BLACKBOARD_MAX_TOPICS)
-    related_topics: list[BlackboardRelatedTopicOut] = []
-    for s in open_sessions[:_SPACE_BLACKBOARD_MAX_TOPICS]:
-        actor_name = (
-            SPACE_ASSISTANT_NAME
-            if s.agent_id is None
-            else agent_names.get(int(s.agent_id), f"智能体#{s.agent_id}")
-        )
-        s_runs = runs_by_session.get(s.id, [])
-        if s_runs:
-            head = s_runs[0]
-            intr_kind = _safe_space_interrupt_kind(pending_interrupts.get(head.id) or head.active_interrupt_kind)
-            busy_state, status_label = classify_run_blackboard_status(head.state, head.execution_phase, intr_kind)
-            if len(s_runs) > 1:
-                status_label = f"{status_label}（+{len(s_runs) - 1}排队）"
-            progress_summary = summarize_task_list_progress(head.task_list, max_in_progress=1)
-        else:
-            busy_state, status_label, progress_summary = "idle", "空闲", ""
-        s_digest = parse_blackboard_topic_digest(
-            s.topic_digest_json,
-            fallback_preview=s.last_reply_preview or latest_msg_by_session.get(s.id),
-            fallback_updated_at=s.updated_at,
-        )
-        conclusion = s_digest.latest_conclusion if s_digest is not None else latest_msg_by_session.get(s.id, "")
-        if not conclusion and s_digest is not None:
-            conclusion = s_digest.goal
-        related_topics.append(
-            BlackboardRelatedTopicOut(
-                session_id=s.id,
-                title=s.title,
-                agent_id=s.agent_id,
-                actor_name=actor_name,
-                busy_state=busy_state,
-                status_label=status_label,
-                latest_conclusion=conclusion,
-                progress_summary=progress_summary,
-                updated_at=s.updated_at,
-            )
-        )
-
-    files_overflow_count = max(0, len(latest_files) - _SPACE_BLACKBOARD_MAX_FILES)
-    shared_files: list[BlackboardSharedFileOut] = []
-    for fitem in latest_files[:_SPACE_BLACKBOARD_MAX_FILES]:
-        if fitem.producer_agent_id is not None:
-            producer = agent_names.get(int(fitem.producer_agent_id), f"智能体#{fitem.producer_agent_id}")
-        elif fitem.source_type in (SpaceFileSource.AGENT_GENERATED.value, SpaceFileSource.AUTOMATION_GENERATED.value):
-            producer = SPACE_ASSISTANT_NAME
-        elif fitem.producer_user_id is not None:
-            producer = user_names.get(int(fitem.producer_user_id), f"用户#{fitem.producer_user_id}")
-        else:
-            producer = "系统"
-        shared_files.append(
-            BlackboardSharedFileOut(
-                artifact_id=fitem.artifact_id,
-                filename=fitem.filename,
-                version_no=max(1, int(fitem.version_no or 1)),
-                producer_name=producer,
-                producer_thread_id=None,
-                media_type=fitem.media_type,
-                byte_size=max(0, int(fitem.byte_size or 0)),
-                change_summary=fitem.change_summary,
-                updated_at=fitem.update_time or fitem.create_time or now,
-            )
-        )
-
-    snapshot_updated_at = max_blackboard_timestamp(
-        [
-            space.last_message_at,
-            space.update_time or space.create_time,
-            topic_digest.updated_at if topic_digest is not None else None,
-            *(t.updated_at for t in active_tasks),
-            *(rt.updated_at for rt in related_topics),
-            *(sf.updated_at for sf in shared_files),
-        ],
-        fallback=space.create_time or now,
-    )
-
-    draft = BlackboardSnapshotOut(
-        scope_kind="space",
-        session_id=None,
-        project_id=None,
-        project_name=None,
-        space_id=space.id,
-        space_title=space.title,
-        fingerprint="",
-        updated_at=snapshot_updated_at,
-        topic_digest=topic_digest,
-        active_tasks=active_tasks,
-        pending_inbox_count=0,
-        pending_signals=[],
-        related_topics=related_topics,
-        topics_overflow_count=topics_overflow_count,
-        shared_files=shared_files,
-        files_overflow_count=files_overflow_count,
-    )
-    return draft.model_copy(update={"fingerprint": compute_blackboard_fingerprint(draft)})

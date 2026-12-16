@@ -36,12 +36,12 @@ from app.services.providers.catalog import register_provider_governance_plugins
 from app.services.providers.gateway import RequestContext, register_provider_lifecycle
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.sandbox.sessions import register_sandbox_plugins
+from app.services.sessions.blackboard import register_session_blackboard_plugin
 from app.services.sessions.delegation import (
     register_delegation_plugins,
     set_delegation_artifact_settings,
     set_max_parallel_subagents,
 )
-from app.services.sessions.protocol import register_session_blackboard_plugin
 from app.services.sessions.service import register_session_plugins, update_session_reply_digest
 from app.services.sessions.workspace_tasks import register_workspace_task_plugins
 from app.services.skills.package import MAX_PACKAGE_BYTES
@@ -75,6 +75,7 @@ register_agent_governance_plugins()
 register_provider_governance_plugins()
 register_provider_lifecycle()
 _memory_settings = project_config.to_memory_settings()
+_memory_runtime_defaults = MemoryRuntimeSettings()
 _memory_deps = build_memory_deps(
     AsyncSessionLocal,
     dialect_name=engine.dialect.name,
@@ -89,6 +90,8 @@ _memory_deps = build_memory_deps(
         automation_recall_enabled=_memory_settings.automation_recall_enabled,
         job_lease_seconds=_memory_settings.job_lease_seconds,
         job_max_attempts=_memory_settings.job_max_attempts,
+        job_retry_base_seconds=float(getattr(_memory_settings, "job_retry_base_seconds", _memory_runtime_defaults.job_retry_base_seconds)),
+        extraction_existing_limit=int(getattr(_memory_settings, "extraction_existing_limit", _memory_runtime_defaults.extraction_existing_limit)),
         redis_enabled=project_config.REDIS_ENABLED,
     ),
     model_resolver=build_default_memory_model_resolver(

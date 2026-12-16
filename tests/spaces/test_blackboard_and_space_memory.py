@@ -59,7 +59,7 @@ from app.services.runs.hooks import (
     iter_wire_request_enrichers,
 )
 from app.services.sessions.service import create_space_topic_session
-from app.services.spaces import router as space_router
+from app.services.spaces import blackboard as space_blackboard
 from app.services.spaces.files import archive_artifact_to_space
 from app.services.spaces.hooks import (
     register_session_digest_updater,
@@ -93,6 +93,15 @@ def test_blackboard_no_window_function_no_hardcoded_caps_and_zero_reverse_memory
     assert ".over(" not in router_src
     assert "open_sessions[:10]" not in router_src
     assert "idle_sessions[:8]" not in router_src
+    assert "select(CollabFile)" not in router_src
+
+    bb_src = (REPO_ROOT / "app" / "services" / "spaces" / "blackboard.py").read_text(encoding="utf-8")
+    assert "row_number" not in bb_src.lower()
+    assert ".over(" not in bb_src
+    assert "select(CollabFile)" not in bb_src
+
+    exec_src = (REPO_ROOT / "app" / "services" / "spaces" / "routing_executor.py").read_text(encoding="utf-8")
+    assert "create_run" not in exec_src
 
     hooks_src = (REPO_ROOT / "app" / "services" / "spaces" / "hooks.py").read_text(encoding="utf-8")
     assert "_CONTEXT_HISTORY_LIMIT" not in hooks_src
@@ -295,7 +304,7 @@ async def test_space_blackboard_o1_digest_zero_window_scan_and_interrupt_kind_se
             del args, kwargs
             return rich_summaries
 
-        monkeypatch.setattr(space_router, "list_space_topic_sessions", _fake_list_sessions)
+        monkeypatch.setattr(space_blackboard, "list_space_topic_sessions", _fake_list_sessions)
 
         executed_sql: list[str] = []
 

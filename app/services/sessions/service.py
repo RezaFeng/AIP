@@ -27,6 +27,7 @@ from app.schemas.agent_session import (
     SessionPageOut,
     SessionUpdateIn,
 )
+from app.schemas.blackboard import build_topic_digest_payload
 from app.services.agents.service import (
     agent_requires_tools,
     can_invoke_agent,
@@ -48,6 +49,7 @@ from app.services.projects.service import (
 from app.services.providers.availability import check_model_eligibility, list_eligible_text_models
 from app.services.runs.hooks import register_checkpoint_pointer_store, register_run_completion_hook
 from app.services.runs.lifecycle import TERMINAL_STATES, list_child_runs
+from app.services.runs.streaming.sse import bump_blackboard_revision
 from app.services.sandbox.sessions import destroy_scope_sandbox
 from app.services.tools.approval import (
     build_revoked_policy,
@@ -210,6 +212,7 @@ async def update_session_reply_digest(
                 .values(topic_digest_json=normalized_digest)
                 .execution_options(synchronize_session="fetch")
             )
+        await bump_blackboard_revision(session_id=cleaned_sid)
         return
 
     values: dict[str, Any] = {}
@@ -225,6 +228,7 @@ async def update_session_reply_digest(
         .values(**values)
         .execution_options(synchronize_session="fetch")
     )
+    await bump_blackboard_revision(session_id=cleaned_sid)
 
 
 async def load_project_sibling_session_digests(
@@ -652,15 +656,13 @@ async def _personal_session_run_completion_hook(
     session_title = await db.scalar(
         select(AgentSession.title).where(AgentSession.id == run.session_id, AgentSession.is_deleted == 0)
     )
-    goal_text = " ".join((user_goal or run.display_name or str(session_title or "")).strip().split())[:160]
-    conclusion_text = " ".join(assistant_answer.strip().split())[:200]
-    topic_digest = {
-        "goal": goal_text,
-        "latest_conclusion": conclusion_text,
-        "key_artifacts": key_artifacts[:10],
-        "updated_at": completed_at.isoformat(),
-    }
-    reply_preview = conclusion_text or None
+    topic_digest = build_topic_digest_payload(
+        goal=user_goal or run.display_name or str(session_title or ""),
+        latest_conclusion=assistant_answer,
+        key_artifacts=key_artifacts,
+        updated_at=completed_at,
+    )
+    reply_preview = str(topic_digest["latest_conclusion"]) or None
     await update_session_reply_digest(
         db,
         run.session_id,

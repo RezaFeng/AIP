@@ -43,7 +43,7 @@ from app.services.spaces.service import (
     remove_space_member,
     update_space_member_role,
 )
-from app.services.spaces.timeline import execute_space_routing_job
+from app.services.spaces.routing_executor import execute_space_routing_job
 from app.services.worker.runtime import BackgroundJobPool, JobSpec
 from tests.support.v2 import TestUserSpec, v2_test_env
 

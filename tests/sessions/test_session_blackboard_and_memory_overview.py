@@ -34,10 +34,18 @@ from app.models.memory import MemoryItem
 from app.models.project import ProjectFile
 from app.models.run import AgentRun, RunInterrupt
 from app.models.space import CollabFile
+from app.schemas.blackboard import (
+    build_topic_digest_payload,
+    classify_blackboard_task_status,
+    normalize_topic_digest,
+    render_blackboard_prompt_markdown,
+    safe_interrupt_kind,
+)
 from app.schemas.run import RunOut
 from app.schemas.task_list import TaskListSnapshotOut, prepare_inherited_task_list
 from app.services.memory.service import EvidenceRef, MemoryWriteCommand, ScopeKey, get_or_create_scope, write_memory
 from app.services.runs.events import append_ag_ui_events
+from app.services.runs.hooks import iter_run_blackboard_providers, register_run_blackboard_provider, unregister_run_blackboard_provider
 from app.services.runs.lifecycle import (
     claim_run,
     complete_run,
@@ -46,6 +54,13 @@ from app.services.runs.lifecycle import (
     transition_run_state,
 )
 from app.services.runs.streaming.bus import notify_run_event
+from app.services.runs.streaming.sse import (
+    bump_blackboard_revision,
+    get_blackboard_revision,
+    register_blackboard_revision_hooks,
+    unregister_blackboard_revision_hooks,
+)
+from app.services.sessions.blackboard import register_session_blackboard_plugin
 from app.services.sessions.delegation import (
     make_delegation_tool,
     on_delegation_run_state_changed,
@@ -56,9 +71,9 @@ from app.services.sessions.inbox import (
     INBOX_STATE_CONSUMED,
     enqueue_session_inbox_event,
 )
-from app.services.sessions.protocol import register_session_blackboard_plugin
 from app.services.sessions.service import create_space_topic_session, register_session_plugins, update_session_reply_digest
-from app.services.spaces.hooks import register_space_plugins
+from app.services.sessions.subagent_tools import extract_json_value, render_map_item_instruction, validate_against_schema
+from app.services.spaces.hooks import SPACE_PLUGIN_NAME, register_space_plugins
 from app.services.tools.registry import ToolContext
 from tests.support.v2 import TestUserSpec, v2_test_env
 
@@ -616,25 +631,121 @@ async def test_space_blackboard_endpoint_and_membership_boundary(tmp_path: Path)
                     .values(execution_phase=RunExecutionPhase.COMPACTING.value)
                 )
                 cf_art = str(uuid4())
-                db.add(
-                    CollabFile(
-                        id=str(uuid4()),
-                        tenant_id=1,
-                        space_id=space_id,
-                        artifact_id=cf_art,
-                        filename="blackboard-rfc.md",
-                        media_type="text/markdown",
-                        byte_size=4096,
-                        version_no=1,
-                        is_latest=True,
-                        source_type=SpaceFileSource.AGENT_GENERATED.value,
-                        producer_user_id=1,
-                        producer_agent_id=None,
-                        run_id=sp_run.id,
-                        change_summary="汇总三类作用域黑板字段与 SSE 事件契约",
-                        status=1,
-                        is_deleted=0,
-                    )
+                pending_art = str(uuid4())
+                internal_art = str(uuid4())
+                db.add_all(
+                    [
+                        Artifact(
+                            id=cf_art,
+                            tenant_id=1,
+                            owner_id=1,
+                            run_id=sp_run.id,
+                            publication_key="pub-space-ready-1",
+                            filename="blackboard-rfc.md",
+                            media_type="text/markdown",
+                            byte_size=4096,
+                            sha256="e" * 64,
+                            storage_key=f"space/{cf_art}",
+                            source=ArtifactOrigin.GENERATED.value,
+                            visibility=ArtifactVisibility.DELIVERABLE.value,
+                            state=ArtifactState.READY.value,
+                            status=1,
+                            is_deleted=0,
+                        ),
+                        Artifact(
+                            id=pending_art,
+                            tenant_id=1,
+                            owner_id=1,
+                            run_id=sp_run.id,
+                            publication_key="pub-space-pending-1",
+                            filename="draft-not-ready.md",
+                            media_type="text/markdown",
+                            byte_size=128,
+                            sha256="f" * 64,
+                            storage_key=f"space/{pending_art}",
+                            source=ArtifactOrigin.GENERATED.value,
+                            visibility=ArtifactVisibility.DELIVERABLE.value,
+                            state=ArtifactState.PENDING.value,
+                            status=1,
+                            is_deleted=0,
+                        ),
+                        Artifact(
+                            id=internal_art,
+                            tenant_id=1,
+                            owner_id=1,
+                            run_id=sp_run.id,
+                            publication_key="pub-space-internal-1",
+                            filename="secret-internal-notes.md",
+                            media_type="text/markdown",
+                            byte_size=256,
+                            sha256="1" * 64,
+                            storage_key=f"space/{internal_art}",
+                            source=ArtifactOrigin.GENERATED.value,
+                            visibility=ArtifactVisibility.INTERNAL.value,
+                            state=ArtifactState.READY.value,
+                            status=1,
+                            is_deleted=0,
+                        ),
+                    ]
+                )
+                await db.flush()
+                db.add_all(
+                    [
+                        CollabFile(
+                            id=str(uuid4()),
+                            tenant_id=1,
+                            space_id=space_id,
+                            artifact_id=cf_art,
+                            filename="blackboard-rfc.md",
+                            media_type="text/markdown",
+                            byte_size=4096,
+                            version_no=1,
+                            is_latest=True,
+                            source_type=SpaceFileSource.AGENT_GENERATED.value,
+                            producer_user_id=1,
+                            producer_agent_id=None,
+                            run_id=sp_run.id,
+                            change_summary="汇总三类作用域黑板字段与 SSE 事件契约",
+                            status=1,
+                            is_deleted=0,
+                        ),
+                        CollabFile(
+                            id=str(uuid4()),
+                            tenant_id=1,
+                            space_id=space_id,
+                            artifact_id=pending_art,
+                            filename="draft-not-ready.md",
+                            media_type="text/markdown",
+                            byte_size=128,
+                            version_no=1,
+                            is_latest=True,
+                            source_type=SpaceFileSource.AGENT_GENERATED.value,
+                            producer_user_id=1,
+                            producer_agent_id=None,
+                            run_id=sp_run.id,
+                            change_summary="未就绪草稿不应泄露",
+                            status=1,
+                            is_deleted=0,
+                        ),
+                        CollabFile(
+                            id=str(uuid4()),
+                            tenant_id=1,
+                            space_id=space_id,
+                            artifact_id=internal_art,
+                            filename="secret-internal-notes.md",
+                            media_type="text/markdown",
+                            byte_size=256,
+                            version_no=1,
+                            is_latest=True,
+                            source_type=SpaceFileSource.AGENT_GENERATED.value,
+                            producer_user_id=1,
+                            producer_agent_id=None,
+                            run_id=sp_run.id,
+                            change_summary="受限内部文件不应泄露",
+                            status=1,
+                            is_deleted=0,
+                        ),
+                    ]
                 )
 
         # 非成员不可访问
@@ -658,6 +769,10 @@ async def test_space_blackboard_endpoint_and_membership_boundary(tmp_path: Path)
         assert len(data["shared_files"]) == 1
         assert data["shared_files"][0]["filename"] == "blackboard-rfc.md"
         assert data["shared_files"][0]["change_summary"] == "汇总三类作用域黑板字段与 SSE 事件契约"
+        # 验证未就绪（PENDING）与内部受限（INTERNAL）文件绝不泄露至空间黑板
+        leaked_names = {item["filename"] for item in data["shared_files"]}
+        assert "draft-not-ready.md" not in leaked_names
+        assert "secret-internal-notes.md" not in leaked_names
 
 
 @pytest.mark.anyio
@@ -946,3 +1061,163 @@ async def test_task_list_dag_fields_inheritance_and_delegation_binding(tmp_path:
             stub_out.reported_output_tokens,
             stub_out.reported_reasoning_tokens,
         ) == (0, 0, 0, 0)
+
+
+@pytest.mark.anyio
+async def test_sse_blackboard_idle_revision_short_circuit_and_space_provider_unregistered(tmp_path: Path) -> None:
+    """验证空间黑板 SSE 提供者已彻底注销，且个人/项目 SSE 在空闲 tick 下通过修订号短路零查库。"""
+    register_space_plugins()
+    register_session_plugins()
+    register_session_blackboard_plugin()
+
+    # 1. 确认 _space_run_blackboard_provider 不再注册（群空间由 space_events 驱动）
+    provider_names = [getattr(fn, "__name__", "") for fn in iter_run_blackboard_providers()]
+    assert "_space_run_blackboard_provider" not in provider_names
+    assert SPACE_PLUGIN_NAME not in provider_names
+
+    # 2. 确认外部修订号钩子可热插拔注册与回退
+    remote_rev: dict[str, int] = {"val": 10}
+
+    async def _get_rev(session_id: str, project_id: str | None) -> int:
+        del session_id, project_id
+        return remote_rev["val"]
+
+    async def _bump_rev(session_id: str, project_id: str | None) -> int:
+        del session_id, project_id
+        remote_rev["val"] += 1
+        return remote_rev["val"]
+
+    register_blackboard_revision_hooks(getter=_get_rev, bumper=_bump_rev)
+    try:
+        r0 = await get_blackboard_revision(session_id="s-hook-test")
+        assert r0 >= 10
+        await bump_blackboard_revision(session_id="s-hook-test")
+        r1 = await get_blackboard_revision(session_id="s-hook-test")
+        assert r1 > r0
+    finally:
+        unregister_blackboard_revision_hooks()
+
+    # 3. 验证 SSE 在无活动/无修订变化时跳过 bb_provider，修订号变更后立即触发刷新
+    async with v2_test_env(tmp_path, db_name="sse_bb_short_circuit.db", seed_default_model=True, seed_default_agent=True) as env:
+        sess = (await env.client.post("/api/v2/sessions", json={"title": "SSE 修订短路测试"}, headers=env.auth("admin"))).json()
+        sid = sess["id"]
+        tid = sess["thread_id"]
+
+        async with env.sessions.begin() as db:
+            with tenant_scope(1):
+                run = await create_run(
+                    db,
+                    1,
+                    session_id=sid,
+                    thread_id=tid,
+                    agent_id=1,
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=0.3,
+                    agent_max_output_tokens=2048,
+                    model_id=1,
+                    input_text="测试空闲短路",
+                    request_key="sse-short-circuit-1",
+                )
+                claimed = await claim_run(db, run.id)
+                run_id = claimed.id
+                lease = claimed.lease_token or ""
+
+        call_counter = {"count": 0}
+        orig_providers = list(iter_run_blackboard_providers())
+        unregister_run_blackboard_provider("sessions")
+
+        async def _counting_provider(db, run_obj, actor_id: int) -> dict[str, object] | None:
+            del db, actor_id
+            if run_obj.id != run_id:
+                return None
+            call_counter["count"] += 1
+            return {
+                "scope_kind": "session",
+                "session_id": sid,
+                "fingerprint": f"fp-{call_counter['count']}",
+                "updated_at": shanghai_now(naive=True).isoformat(),
+            }
+
+        register_run_blackboard_provider("sessions", _counting_provider)
+        try:
+            async def _drive() -> None:
+                await asyncio.sleep(0.15)
+                # 连续触发两次无实际变化的运行通知：不应重复触发 _counting_provider
+                await notify_run_event(run_id, 0, redis_enabled=False)
+                await asyncio.sleep(0.1)
+                await notify_run_event(run_id, 0, redis_enabled=False)
+                await asyncio.sleep(0.1)
+                assert call_counter["count"] == 1
+                # 递增修订号 + 通知：触发第 2 次查询并推送新指纹
+                await bump_blackboard_revision(session_id=sid)
+                await notify_run_event(run_id, 0, redis_enabled=False)
+                await asyncio.sleep(0.15)
+                assert call_counter["count"] == 2
+                async with env.sessions.begin() as db:
+                    with tenant_scope(1):
+                        await complete_run(db, run_id, lease, final_text="完成")
+                await notify_run_event(run_id, 1, redis_enabled=False, terminal=True)
+
+            driver = asyncio.create_task(_drive())
+            try:
+                resp = await env.client.get(f"/api/v2/runs/{run_id}/stream", headers=env.auth("admin"))
+            finally:
+                await driver
+            assert resp.status_code == 200
+            blocks = _parse_sse_blocks(resp.text)
+            bb_events = [b for b in blocks if b["event"] == "y-point.blackboard"]
+            assert len(bb_events) >= 2
+        finally:
+            unregister_run_blackboard_provider("sessions")
+            for idx, prov in enumerate(orig_providers):
+                register_run_blackboard_provider("sessions" if idx == 0 else f"restored_{idx}", prov)
+
+
+def test_blackboard_schema_ssot_helpers_and_subagent_tools_split() -> None:
+    """验证 app/schemas/blackboard.py 纯函数 SSOT 与 subagent_tools.py 拆分后批处理校验无回归。"""
+    assert safe_interrupt_kind("tool_approval") == InterruptKind.TOOL_APPROVAL
+    assert safe_interrupt_kind("unknown_kind") is None
+    assert classify_blackboard_task_status(RunState.INTERRUPTED, None, InterruptKind.DELEGATION) == (
+        "coordinating_subagents",
+        "协同子任务中",
+    )
+    assert classify_blackboard_task_status(RunState.INTERRUPTED, None, InterruptKind.TIMER) == (
+        "sleeping",
+        "休眠等待唤醒",
+    )
+    now = shanghai_now(naive=True)
+    digest_payload = build_topic_digest_payload(
+        goal="  统一黑板  SSOT  ",
+        latest_conclusion="已完成 5 套组装收敛",
+        key_artifacts=["report.md", "report.md"],
+        updated_at=now,
+    )
+    assert digest_payload["goal"] == "统一黑板 SSOT"
+    assert digest_payload["key_artifacts"] == ["report.md"]
+    digest = normalize_topic_digest(digest_payload)
+    assert digest is not None and digest.latest_conclusion == "已完成 5 套组装收敛"
+
+    from app.schemas.blackboard import BlackboardSnapshotOut
+
+    snap = BlackboardSnapshotOut(
+        scope_kind="project",
+        session_id="s-1",
+        project_id="p-1",
+        project_name="核心研发",
+        fingerprint="abc123",
+        updated_at=now,
+        topic_digest=digest,
+    )
+    md = render_blackboard_prompt_markdown(snap)
+    assert "项目工作区协作黑板（核心研发）" in md
+    assert "已完成 5 套组装收敛" in md
+
+    val, err = extract_json_value('```json\n{"score": 95}\n```')
+    assert err is None and val == {"score": 95}
+    ok, v_err = validate_against_schema(val, {"type": "object", "required": ["score"], "properties": {"score": {"type": "integer"}}})
+    assert ok is True and v_err is None
+    bad_ok, bad_err = validate_against_schema({"score": "oops"}, {"type": "object", "properties": {"score": {"type": "integer"}}})
+    assert bad_ok is False and bad_err is not None
+    rendered = render_map_item_instruction("审查 {title}", {"title": "合同A"}, 0)
+    assert "审查 合同A" in rendered
