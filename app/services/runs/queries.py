@@ -46,7 +46,10 @@ async def load_run_presentation(db: AsyncSession, actor_id: int, run_ids: list[s
     if not runs:
         return {}
     parts = {run.id: [] for run in runs}
-    text_parts = {run.id: [] for run in runs if run.state in {RunState.FAILED, RunState.TIMED_OUT, RunState.CANCELLED}}
+    current_text: dict[str, list[str]] = {
+        run.id: [] for run in runs if run.state in {RunState.FAILED, RunState.TIMED_OUT, RunState.CANCELLED}
+    }
+    last_nonempty_text: dict[str, str] = {}
     events = (
         await db.execute(
             select(AgentRunEvent.run_id, AgentRunEvent.event_type, AgentRunEvent.content)
@@ -55,7 +58,7 @@ async def load_run_presentation(db: AsyncSession, actor_id: int, run_ids: list[s
                 or_(
                     AgentRunEvent.event_type == EventType.REASONING_MESSAGE_CONTENT.value,
                     and_(
-                        AgentRunEvent.run_id.in_(text_parts),
+                        AgentRunEvent.run_id.in_(current_text),
                         AgentRunEvent.event_type.in_((EventType.TEXT_MESSAGE_START.value, EventType.TEXT_MESSAGE_CONTENT.value)),
                     ),
                 ),
@@ -67,20 +70,24 @@ async def load_run_presentation(db: AsyncSession, actor_id: int, run_ids: list[s
         if event.event_type == EventType.REASONING_MESSAGE_CONTENT.value:
             parts[event.run_id].append(event.content or "")
         elif event.event_type == EventType.TEXT_MESSAGE_START.value:
-            if event.run_id in text_parts:
-                text_parts[event.run_id].clear()
+            if event.run_id in current_text:
+                previous = "".join(current_text[event.run_id])
+                if previous.strip():
+                    last_nonempty_text[event.run_id] = previous
+                current_text[event.run_id].clear()
         elif event.event_type == EventType.TEXT_MESSAGE_CONTENT.value:
-            if event.run_id in text_parts:
-                text_parts[event.run_id].append(event.content or "")
-    return {
-        run.id: {
+            if event.run_id in current_text:
+                current_text[event.run_id].append(event.content or "")
+    result: dict[str, dict] = {}
+    for run in runs:
+        current = "".join(current_text.get(run.id, []))
+        result[run.id] = {
             "reasoning_content": "".join(parts[run.id]) if run.agent_thinking_mode != ModelThinkingMode.DISABLED else "",
-            "partial_content": "".join(text_parts.get(run.id, [])),
+            "partial_content": current if current.strip() else last_nonempty_text.get(run.id, ""),
             "run_state": run.state,
             "failure_code": run.failure_code,
         }
-        for run in runs
-    }
+    return result
 
 
 async def list_user_runs(

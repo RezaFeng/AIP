@@ -437,3 +437,50 @@ async def test_cross_user_space_child_runs_and_presentation_access(tmp_path: Pat
 
         r_u3 = await env.client.get(f"/api/v2/runs/{parent.id}/children", headers=env.auth("user3"))
         assert r_u3.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_load_run_presentation_preserves_partial_content_across_empty_text_starts(tmp_path: Path):
+    """AG-UI 工具调用前的空 TEXT_MESSAGE_START 不得清空取消/失败运行此前已输出的非空正文。"""
+    async with v2_test_env(tmp_path, db_name="partial-content.db", users=_USERS) as env:
+        async with env.sessions.begin() as db:
+            cancelled_multi = await create_run(db, owner_id=1, input_text="多步后取消")
+            cancelled_multi.state = RunState.CANCELLED
+            failed_mid = await create_run(db, owner_id=1, input_text="流式中断")
+            failed_mid.state = RunState.FAILED
+            cancelled_empty = await create_run(db, owner_id=1, input_text="无正文取消")
+            cancelled_empty.state = RunState.CANCELLED
+
+            def _ev(run_id: str, seq: int, ev_type: EventType, content: str | None = None) -> AgentRunEvent:
+                return AgentRunEvent(
+                    run_id=run_id,
+                    sequence=seq,
+                    protocol_version=1,
+                    event_type=ev_type.value,
+                    state=RunState.RUNNING,
+                    content=content,
+                )
+
+            db.add_all(
+                [
+                    # 多步工具调用：两段非空正文，尾部紧跟空 TEXT_MESSAGE_START（工具调用包裹帧）
+                    _ev(cancelled_multi.id, 2, EventType.TEXT_MESSAGE_START),
+                    _ev(cancelled_multi.id, 3, EventType.TEXT_MESSAGE_CONTENT, "第一段说明"),
+                    _ev(cancelled_multi.id, 4, EventType.TEXT_MESSAGE_START),
+                    _ev(cancelled_multi.id, 5, EventType.TEXT_MESSAGE_START),
+                    _ev(cancelled_multi.id, 6, EventType.TEXT_MESSAGE_CONTENT, "第二段A"),
+                    _ev(cancelled_multi.id, 7, EventType.TEXT_MESSAGE_CONTENT, "第二段B"),
+                    _ev(cancelled_multi.id, 8, EventType.TEXT_MESSAGE_START),
+                    # 流式半段失败：新消息已有非空正文，应取当前流式正文
+                    _ev(failed_mid.id, 2, EventType.TEXT_MESSAGE_START),
+                    _ev(failed_mid.id, 3, EventType.TEXT_MESSAGE_CONTENT, "半段输出"),
+                    # 全程仅有空 TEXT_MESSAGE_START：应返回空串
+                    _ev(cancelled_empty.id, 2, EventType.TEXT_MESSAGE_START),
+                ]
+            )
+
+        async with env.sessions() as db:
+            pres = await load_run_presentation(db, 1, [cancelled_multi.id, failed_mid.id, cancelled_empty.id])
+            assert pres[cancelled_multi.id]["partial_content"] == "第二段A第二段B"
+            assert pres[failed_mid.id]["partial_content"] == "半段输出"
+            assert pres[cancelled_empty.id]["partial_content"] == ""
