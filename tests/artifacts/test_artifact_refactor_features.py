@@ -633,7 +633,7 @@ def test_scanned_pdf_passthrough_ocr_cache_isolation_encrypted_and_manifest(tmp_
         locked_pdf = _build_encrypted_pdf(user_pw="open-secret", owner_pw="owner-secret")
         locked_art = await save_test_upload(locked_pdf, 1, filename="locked.pdf", settings=settings)
         with pytest.raises(ArtifactValidationError) as locked_exc:
-            await check_context_files([locked_art], {locked_art.id}, supports_vision=False, settings=settings)
+            await build_attachment_context([locked_art], settings=settings)
         assert "打开密码" in str(locked_exc.value)
         assert "20 MiB" not in str(locked_exc.value)
 
@@ -641,13 +641,13 @@ def test_scanned_pdf_passthrough_ocr_cache_isolation_encrypted_and_manifest(tmp_
         corrupt_pdf = b"%PDF-1.4\nnot-a-valid-xref-stream\n%%EOF"
         corrupt_art = await save_test_upload(corrupt_pdf, 1, filename="broken.pdf", settings=settings)
         with pytest.raises(ArtifactValidationError) as corrupt_exc:
-            await check_context_files([corrupt_art], {corrupt_art.id}, supports_vision=False, settings=settings)
+            await build_attachment_context([corrupt_art], settings=settings)
         assert "损坏" in str(corrupt_exc.value) or "无法解析" in str(corrupt_exc.value)
         assert "20 MiB" not in str(corrupt_exc.value)
 
         empty_docx_art = await save_test_upload(build_docx_bytes(""), 1, filename="empty.docx", settings=settings)
         with pytest.raises(ArtifactValidationError) as empty_docx_exc:
-            await check_context_files([empty_docx_art], {empty_docx_art.id}, supports_vision=False, settings=settings)
+            await build_attachment_context([empty_docx_art], settings=settings)
         assert "文档没有可提取的文本" in str(empty_docx_exc.value)
 
         # 5. 混合型 PDF（第 1 页文字 + 第 2 页扫描图）提取正文并附带扫描页提示

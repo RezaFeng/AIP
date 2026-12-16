@@ -71,8 +71,11 @@ MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_UPLOAD_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_VISION_IMAGE_DIMENSION = 2048
 MAX_UPLOAD_IMAGE_DIMENSION = 8192
-MAX_OFFICE_EXPANDED_BYTES = 50 * 1024 * 1024
-MAX_OFFICE_ENTRIES = 1000
+
+# ── 宿主机降级解析安全边界（仅用于宿主机进程内文档抽取，不用于上传存储门禁） ──
+
+_HOST_XML_PART_MAX_BYTES = 16 * 1024 * 1024
+_HOST_DOM_XML_MAX_BYTES = 64 * 1024 * 1024
 
 DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -259,22 +262,20 @@ class ExtractedDocument:
         )
 
 
-# ── 统一 Office ZIP 安全检查与格式校验 ──
+# ── 统一 Office ZIP 零解压结构校验（存储面）与宿主机解析单条目保护（消费面） ──
 
 
-def _validate_office_zip_stream(source: Path | bytes, *, required_entry: str | None = None) -> None:
+def _validate_office_zip_structure(source: Path | bytes, *, required_entry: str | None = None) -> None:
+    """仅读取 ZIP 中央目录（零解压）：校验合法 ZIP、无重复路径、必需 OOXML 入口及安全卫生（无穿越/软链/宏/加密）。"""
     try:
         zip_input: Any = io.BytesIO(source) if isinstance(source, bytes) else source
         with zipfile.ZipFile(zip_input) as archive:
             infos = archive.infolist()
             names = {info.filename for info in infos}
-            if len(infos) > MAX_OFFICE_ENTRIES or sum(info.file_size for info in infos) > MAX_OFFICE_EXPANDED_BYTES:
-                raise ArtifactValidationError("Office 文件解压后超过限制")
             if len(names) != len(infos):
                 raise ArtifactValidationError("Office 文件结构无效")
             if required_entry is not None and ("[Content_Types].xml" not in names or required_entry not in names):
                 raise ArtifactValidationError("Office 文件结构无效")
-            expanded = 0
             for info in infos:
                 parts = Path(info.filename).parts
                 if (
@@ -286,15 +287,26 @@ def _validate_office_zip_stream(source: Path | bytes, *, required_entry: str | N
                     or info.flag_bits & 1
                 ):
                     raise ArtifactValidationError("Office 文件包含不允许的内容")
-                with archive.open(info) as stream:
-                    while chunk := stream.read(1024 * 1024):
-                        expanded += len(chunk)
-                        if expanded > MAX_OFFICE_EXPANDED_BYTES:
-                            raise ArtifactValidationError("Office 文件解压后超过限制")
     except ArtifactValidationError:
         raise
     except (zipfile.BadZipFile, RuntimeError, OSError, EOFError, zlib.error, NotImplementedError) as exc:
         raise ArtifactValidationError("Office 文件损坏或不可读取") from exc
+
+
+def _guard_host_xml_entry(archive: zipfile.ZipFile, entry_name: str, *, max_bytes: int, label: str) -> None:
+    """仅保护宿主机进程内即将整体加载为 DOM 的单个 XML 条目，不触碰无关媒体文件。"""
+    try:
+        info = archive.getinfo(entry_name)
+    except KeyError:
+        return
+    if info.file_size > max_bytes:
+        raise ArtifactValidationError(f"{label}体积超过宿主机解析安全限制，请通过代码沙箱按需读取")
+    read_total = 0
+    with archive.open(info) as stream:
+        while chunk := stream.read(1024 * 1024):
+            read_total += len(chunk)
+            if read_total > max_bytes:
+                raise ArtifactValidationError(f"{label}体积超过宿主机解析安全限制，请通过代码沙箱按需读取")
 
 
 def _verify_png_chunks(path: Path) -> None:
@@ -376,7 +388,7 @@ def validate_file(path: Path, filename: str, *, generated: bool = False, allow_c
         except (UnidentifiedImageError, OSError, ValueError) as exc:
             raise ArtifactValidationError("图片损坏或不可读取") from exc
     elif spec.validator_kind == "office_zip":
-        _validate_office_zip_stream(path, required_entry=spec.office_required_entry)
+        _validate_office_zip_structure(path, required_entry=spec.office_required_entry)
     else:
         raise ArtifactValidationError("不支持的文件格式")
     return spec.media_type
@@ -445,7 +457,11 @@ def _table_row_text(table: int, row: int, values: list[str], headers: list[str] 
 
 def _read_pptx_xml(archive: zipfile.ZipFile, name: str):
     try:
-        text = archive.read(name).decode("utf-8-sig")
+        with archive.open(name) as stream:
+            raw = stream.read(_HOST_XML_PART_MAX_BYTES + 1)
+        if len(raw) > _HOST_XML_PART_MAX_BYTES:
+            raise ArtifactValidationError("PPTX XML 超过安全读取限制")
+        text = raw.decode("utf-8-sig")
         if "<!DOCTYPE" in text.upper() or "<!ENTITY" in text.upper():
             raise ArtifactValidationError("PPTX XML 结构无效")
         root = ET.fromstring(text)
@@ -578,22 +594,10 @@ def _collect_slide_units(root, builder: _SlideBuilder, page: int, title: str, *,
 def parse_pptx_slides(content: bytes) -> ParsedPptx:
     builder = _SlideBuilder()
     hidden = notes_count = unsupported = 0
+    _validate_office_zip_structure(content, required_entry="ppt/presentation.xml")
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            infos = archive.infolist()
-            names = [item.filename for item in infos]
-            namelist_set = set(names)
-            if len(infos) > MAX_OFFICE_ENTRIES or len(namelist_set) != len(names) or sum(item.file_size for item in infos) > 32 * 1024 * 1024:
-                raise ArtifactTooLargeError("PPTX 文件大小超过限制")
-            if any(
-                "vbaproject.bin" in name.casefold()
-                or ".." in name.split("/")
-                or "\\" in name
-                or name.startswith("/")
-                or (info.flag_bits & 1)
-                for info, name in zip(infos, names, strict=True)
-            ):
-                raise ArtifactValidationError("PPTX 文件结构无效")
+            namelist_set = set(archive.namelist())
             presentation = "ppt/presentation.xml"
             slides = _read_pptx_xml(archive, presentation).findall("./p:sldIdLst/p:sldId", PPTX_NS)
             if not slides:
@@ -671,7 +675,9 @@ class _HTMLText(HTMLParser):
 
 
 def _iter_docx_blocks(content: bytes) -> Iterator[Paragraph | Table]:
-    _validate_office_zip_stream(content, required_entry="word/document.xml")
+    _validate_office_zip_structure(content, required_entry="word/document.xml")
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        _guard_host_xml_entry(archive, "word/document.xml", max_bytes=_HOST_DOM_XML_MAX_BYTES, label="DOCX 正文 XML")
     document = Document(io.BytesIO(content))
     yield from document.iter_inner_content()
 
@@ -953,7 +959,9 @@ def extract_document(
         )
 
     if media_type == XLSX_MEDIA_TYPE:
-        _validate_office_zip_stream(content, required_entry="xl/workbook.xml")
+        _validate_office_zip_structure(content, required_entry="xl/workbook.xml")
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            _guard_host_xml_entry(archive, "xl/sharedStrings.xml", max_bytes=_HOST_DOM_XML_MAX_BYTES, label="XLSX 共享字符串表")
         workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True, keep_links=False)
         try:
             total_sheets = len(workbook.worksheets)

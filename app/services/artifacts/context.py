@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Sequence, Set as AbstractSet
 import json
 from typing import Any
@@ -27,6 +26,7 @@ from app.services.artifacts.blob import BlobError
 from app.services.artifacts.codecs import (
     CONTEXT_MEDIA_TYPES,
     IMAGE_CONTEXT_MEDIA_TYPES,
+    MAX_FILES,
     MAX_IMAGE_BYTES,
     UTF8_TEXT_MEDIA_TYPES,
     ArtifactConflictError,
@@ -111,30 +111,22 @@ async def check_context_files(
     supports_vision: bool,
     settings: ArtifactStorageSettings | None = None,
 ) -> int:
-    """在写事务外完成附件格式、视觉能力与正文提取校验，同时预热跨进程 L1/L2 派生缓存。"""
+    """控制面轻校验：仅校验附件格式白名单、视觉能力、图片/文档数量与纯文本元数据大小，零对象存储 I/O 与零同步文档提取。"""
     context = [item for item in artifacts if item.id in context_ids]
     images = [item for item in context if item.media_type in IMAGE_CONTEXT_MEDIA_TYPES]
+    text_docs = [item for item in context if item.media_type in CONTEXT_MEDIA_TYPES]
     if any(item.media_type not in CONTEXT_MEDIA_TYPES | IMAGE_CONTEXT_MEDIA_TYPES for item in context):
         raise ArtifactValidationError("附件格式不能进入模型上下文")
     if images and not supports_vision:
         raise ArtifactConflictError("当前模型未验证视觉能力，请切换模型或取消图片上下文")
     if len(images) > 2:
         raise ArtifactValidationError("单轮最多读取两张图片")
+    if len(text_docs) > MAX_FILES:
+        raise ArtifactValidationError("模型上下文附件超出限制")
     limit_bytes = context_max_bytes(settings)
     if sum(item.byte_size for item in context if item.media_type in {"text/plain", "text/markdown"}) > limit_bytes:
         raise ArtifactTooLargeError(f"文本上下文附件超过 {limit_bytes / (1024 * 1024):g} MiB 限制")
-    try:
-        text = await asyncio.wait_for(
-            build_attachment_context([item for item in context if item.media_type in CONTEXT_MEDIA_TYPES], settings=settings),
-            timeout=10,
-        )
-    except ArtifactValidationError:
-        raise
-    except TimeoutError as exc:
-        raise ArtifactValidationError(
-            "附件正文提取超时，文档可能过大或结构复杂，请拆分或取消勾选「供模型读取」后重试",
-        ) from exc
-    return len((text or "").encode("utf-8"))
+    return sum(item.byte_size for item in context)
 
 
 def _truncate_text_to_token_budget(text: str, max_tokens: int) -> tuple[str, bool]:
