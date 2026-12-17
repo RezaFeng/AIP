@@ -26,7 +26,7 @@ from opensandbox.models.execd import (
     _format_output_messages,
 )
 from opensandbox.models.filesystem import DirectoryListEntry, SearchEntry, WriteEntry
-from opensandbox.models.sandboxes import PVC, NetworkPolicy, NetworkRule, Volume
+from opensandbox.models.sandboxes import PVC, NetworkPolicy, Volume
 from opensandbox.pool_async import SandboxPoolAsync
 from opensandbox.pool_types import AcquirePolicy, PoolCreationSpec
 
@@ -606,17 +606,15 @@ class OpenSandboxBackend:
             request_timeout=timedelta(seconds=60),
         )
         # 仅对主代码沙箱镜像启用常驻预热池
-        primary = settings.image.strip()
-        self._primary_pool_images = frozenset((primary,)) if primary else frozenset()
+        self._primary_pool_image = settings.image.strip()
         self._pools: dict[tuple[str, str, str], SandboxPoolAsync] = {}
         self._pool_is_in_memory: dict[tuple[str, str, str], bool] = {}
         self._pool_init_lock = asyncio.Lock()
 
-    def _network_policy(self, allowed_egress_hosts: tuple[str, ...] = ()) -> NetworkPolicy | None:
-        if not self._settings.enable_network_deny_policy and not allowed_egress_hosts:
+    def _network_policy(self) -> NetworkPolicy | None:
+        if not self._settings.enable_network_deny_policy:
             return None
-        rules = [NetworkRule(action="allow", target=host) for host in allowed_egress_hosts]
-        return NetworkPolicy(default_action="deny", egress=rules)
+        return NetworkPolicy(default_action="deny", egress=[])
 
     def _creation_spec(
         self,
@@ -624,8 +622,6 @@ class OpenSandboxBackend:
         image: str,
         cpus: float,
         memory_mib: int,
-        allowed_egress_hosts: tuple[str, ...] = (),
-        env: dict[str, str] | None = None,
     ) -> PoolCreationSpec:
         return PoolCreationSpec(
             image=image,
@@ -637,9 +633,8 @@ class OpenSandboxBackend:
             env={
                 "TMPDIR": "/tmp",
                 "MPLCONFIGDIR": "/tmp/matplotlib",
-                **(env or {}),
             },
-            network_policy=self._network_policy(allowed_egress_hosts),
+            network_policy=self._network_policy(),
         )
 
     async def _build_pool_state_store(self) -> tuple[Any, bool]:
@@ -652,7 +647,7 @@ class OpenSandboxBackend:
         return InMemoryAsyncPoolStateStore(), True
 
     async def _ensure_pool(self, *, image: str, cpus: float, memory_mib: int) -> SandboxPoolAsync | None:
-        if self._settings.warm_pool_max_idle <= 0 or image not in self._primary_pool_images:
+        if self._settings.warm_pool_max_idle <= 0 or not self._primary_pool_image or image != self._primary_pool_image:
             return None
         key = (image, str(cpus), f"{memory_mib}Mi")
         pool = self._pools.get(key)

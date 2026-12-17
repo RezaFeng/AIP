@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
 from app.core.enums.run import RunState
@@ -18,18 +18,24 @@ from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxS
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.auth import Admin
-from app.models.base import CustomBaseModel, shanghai_now
+from app.models.base import shanghai_now
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.services.runs.lifecycle import claim_run, create_run
-from app.services.sandbox.contract import SandboxResourceSpec, resolve_sandbox_resource_spec
+from app.services.sandbox.contract import SandboxResourceSpec, SandboxSkillMount, resolve_sandbox_resource_spec
 from app.services.sandbox.opensandbox import OpenSandboxBackend
-from app.services.sandbox.sessions import SandboxSessionManager, resolve_sandbox_scope
+from app.services.sandbox.sessions import (
+    SandboxSessionManager,
+    _backend_cache_key,
+    register_sandbox_skill_mount_loader,
+    resolve_sandbox_scope,
+)
+from tests.support.v2 import create_test_sqlite_engine
 
 
 def test_resolve_sandbox_resource_spec_profiles_and_thresholds() -> None:
-    """按 5 MiB 阈值与显式档位选择 standard(2C/2GiB) 与 heavy(4C/4GiB)。"""
+    """按 5 MiB 阈值选择 standard(2C/2GiB) 与 heavy(4C/4GiB)，且缓存键包含工作区卷配置。"""
     settings = CodeSandboxSettings()
     assert settings.cpus == 2.0
     assert settings.memory_mib == 2048
@@ -44,14 +50,25 @@ def test_resolve_sandbox_resource_spec_profiles_and_thresholds() -> None:
     large = resolve_sandbox_resource_spec(settings, input_bytes=5 * 1024 * 1024)
     assert large == SandboxResourceSpec(profile="heavy", cpus=4.0, memory_mib=4096)
 
-    explicit_heavy = resolve_sandbox_resource_spec(settings, input_bytes=0, profile="heavy")
-    assert explicit_heavy == SandboxResourceSpec(profile="heavy", cpus=4.0, memory_mib=4096)
-
     disabled = CodeSandboxSettings(heavy_input_threshold_bytes=0)
     assert resolve_sandbox_resource_spec(disabled, input_bytes=50 * 1024 * 1024) == SandboxResourceSpec(
         profile="standard",
         cpus=2.0,
         memory_mib=2048,
+    )
+
+    base_app = AppSettings()
+    assert _backend_cache_key(base_app) != _backend_cache_key(
+        AppSettings(code_sandbox=CodeSandboxSettings(workspace_volume="pvc-a"))
+    )
+    assert _backend_cache_key(base_app) != _backend_cache_key(
+        AppSettings(code_sandbox=CodeSandboxSettings(workspace_dir="/tmp/ws-a"))
+    )
+    assert _backend_cache_key(base_app) != _backend_cache_key(
+        AppSettings(code_sandbox=CodeSandboxSettings(workspace_max_bytes=1234))
+    )
+    assert _backend_cache_key(base_app) != _backend_cache_key(
+        AppSettings(code_sandbox=CodeSandboxSettings(workspace_max_files=42))
     )
 
 
@@ -168,10 +185,8 @@ class _RecordingSandboxBackend:
 
 
 async def _make_session_db(tmp_path: Path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'sandbox_profiles.db'}")
+    engine = create_test_sqlite_engine(tmp_path / "sandbox_profiles.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(CustomBaseModel.metadata.create_all)
     async with sessions.begin() as db:
         db.add(Admin(id=1, username="tester", password="x", role="admin"))
         db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
@@ -340,5 +355,75 @@ async def test_session_manager_evicts_oldest_idle_lease_on_max_active_containers
             assert leases[incoming_scope].state == SandboxLeaseState.ACTIVE
             assert run_busy.id is not None
     finally:
+        await manager.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_acquire_resolves_inputs_once_and_rebuild_does_not_over_evict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """acquire_for_run 仅查询一次输入附件，且原生 Skill 挂载重建排除自身 scope 避免误驱逐空闲容器。"""
+    from app.services.sandbox import sessions as sessions_mod
+
+    engine, sessions = await _make_session_db(tmp_path)
+    backend = _RecordingSandboxBackend()
+    backend.supports_native_skill_mounts = True
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(),
+        code_sandbox=CodeSandboxSettings(max_active_containers=2),
+    )
+    manager = SandboxSessionManager(backend=backend, settings=settings)
+
+    resolve_calls = 0
+    orig_resolve = sessions_mod.resolve_sandbox_input_artifacts
+
+    async def _counting_resolve(*args, **kwargs):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return await orig_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(sessions_mod, "resolve_sandbox_input_artifacts", _counting_resolve)
+
+    current_mounts: list[SandboxSkillMount] = [
+        SandboxSkillMount("demo-skill", "1" * 64, tmp_path / "s1", f"packages/{'1' * 64}")
+    ]
+
+    async def _loader(_sessions, _run_id: str, _owner_id: int, _settings: AppSettings) -> list[SandboxSkillMount]:
+        return list(current_mounts)
+
+    prev_loader = sessions_mod._SANDBOX_SKILL_MOUNT_LOADER
+    register_sandbox_skill_mount_loader(_loader)
+    try:
+        run_a = await _create_claimed_run(sessions, session_id="s-rebuild-a")
+        run_idle = await _create_claimed_run(sessions, session_id="s-idle-b")
+
+        # 1) acquire_for_run(hydrate=True) 仅触发 1 次 resolve_sandbox_input_artifacts
+        await manager.acquire_for_run(sessions, run_a, settings, hydrate=True)
+        assert resolve_calls == 1
+
+        # 2) 创建第二个空闲租约（共 2 个 ACTIVE，等于 max_active_containers=2）
+        await manager.acquire_for_run(sessions, run_idle, settings, hydrate=False)
+        await manager.close_run(run_idle.id)
+        async with sessions.begin() as db:
+            idle_row = await db.get(AgentRun, run_idle.id)
+            assert idle_row is not None
+            idle_row.state = RunState.COMPLETED
+        idle_sid = next(sid for sid, inst in backend.instances.items() if "s-idle-b" in inst.scope_key)
+
+        # 3) run_a 变更 Skill 触发重建：排除自身 scope 后剩余 1 < max_active(2)，不得误驱逐 s-idle-b
+        current_mounts[:] = [
+            SandboxSkillMount("demo-skill", "2" * 64, tmp_path / "s2", f"packages/{'2' * 64}")
+        ]
+        resolve_calls = 0
+        await manager.acquire_for_run(sessions, run_a, settings, hydrate=True)
+        assert resolve_calls == 1
+        assert backend.instances[idle_sid].destroyed is False
+        async with sessions() as db:
+            idle_lease = await db.scalar(select(SandboxLease).where(SandboxLease.session_id == "s-idle-b"))
+            assert idle_lease is not None and idle_lease.state == SandboxLeaseState.ACTIVE
+    finally:
+        sessions_mod._SANDBOX_SKILL_MOUNT_LOADER = prev_loader
         await manager.aclose()
         await engine.dispose()

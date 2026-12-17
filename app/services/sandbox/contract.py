@@ -13,7 +13,6 @@ from app.core.settings import CodeSandboxSettings
 
 MAX_CODE_BYTES = 64 * 1024
 MAX_COMMAND_BYTES = 16 * 1024
-MAX_OUTPUT_BYTES = 64 * 1024
 MAX_STDOUT_BYTES = 4 * 1024 * 1024
 MAX_STDERR_BYTES = 512 * 1024
 MAX_WORKSPACE_FILES = 2000
@@ -271,14 +270,9 @@ def resolve_sandbox_resource_spec(
     settings: CodeSandboxSettings,
     *,
     input_bytes: int = 0,
-    profile: str | None = None,
 ) -> SandboxResourceSpec:
-    """按声明档位或 /input 体量选择标准/高配沙箱资源规格。"""
-    use_heavy = profile == "heavy" or (
-        profile is None
-        and settings.heavy_input_threshold_bytes > 0
-        and input_bytes >= settings.heavy_input_threshold_bytes
-    )
+    """按 /input 体量选择标准/高配沙箱资源规格。"""
+    use_heavy = settings.heavy_input_threshold_bytes > 0 and input_bytes >= settings.heavy_input_threshold_bytes
     if use_heavy:
         return SandboxResourceSpec(
             profile="heavy",

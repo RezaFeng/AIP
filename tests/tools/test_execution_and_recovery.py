@@ -715,9 +715,6 @@ async def test_tool_output_limits_spill_and_truncate(tmp_path: Path) -> None:
             from app.services.tools.assembly import finalize_resolved_toolset
 
             fin = finalize_resolved_toolset(
-                sessions=env.sessions,
-                run=_run,
-                lease_token=_run.lease_token or "",
                 tools=[big_tool],
                 interrupt_on={},
                 settings=AppSettings(),
@@ -735,3 +732,97 @@ async def test_tool_output_limits_spill_and_truncate(tmp_path: Path) -> None:
         assert len(seen_contents) == 1
         assert len(seen_contents[0]) < len(huge_text)
         assert len(seen_contents[0]) <= TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS + 512
+
+
+@pytest.mark.anyio
+async def test_read_file_exempt_while_cjk_tool_output_spills_or_truncates(tmp_path: Path) -> None:
+    """验证 read_file 走 per_tool=() 免被二次截断，而普通工具中文超限输出按 over_tokens 触发截断。"""
+    from app.services.tools.assembly import TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS, finalize_resolved_toolset
+
+    async with v2_test_env(
+        tmp_path,
+        db_name="read-file-exempt.db",
+        users=(TestUserSpec(id=1, username="u", role=UserRole.USER),),
+        login_users=False,
+    ) as env:
+        async with env.sessions.begin() as db:
+            run = await create_run(db, 1, input_text="验证免截断与中文截断")
+
+        read_payload = "施工方案正文行\n" * 3500
+        other_payload = "核查日志明细行\n" * 5000
+
+        async def fake_read_file() -> str:
+            return read_payload
+
+        async def fake_dump() -> str:
+            return other_payload
+
+        tools = [make_test_tool("read_file", fake_read_file), make_test_tool("dump_cjk", fake_dump)]
+        seen: dict[str, str] = {}
+
+        def on_model(messages, _settings, _params):
+            returns = extract_tool_returns(messages)
+            if not returns:
+                return ai_tool_calls(
+                    [
+                        {"id": "c-1", "name": "read_file", "args": {}},
+                        {"id": "c-2", "name": "dump_cjk", "args": {}},
+                    ]
+                )
+            for part in returns:
+                seen[part.tool_name] = str(part.content)
+            return ai_text("完成")
+
+        async def resolve_tools(_db, _run):
+            fin = finalize_resolved_toolset(
+                tools=tools,
+                interrupt_on={},
+                settings=AppSettings(),
+            )
+            assert not isinstance(fin, str)
+            return fin
+
+        done = await execute_text_run(
+            env.sessions,
+            run.id,
+            ScriptedChatModel(handler=on_model),
+            resolve_tools=resolve_tools,
+        )
+        assert done.state == RunState.COMPLETED
+        assert seen["read_file"] == read_payload
+        assert len(seen["dump_cjk"]) < len(other_payload)
+        assert len(seen["dump_cjk"]) <= TOOL_OUTPUT_FALLBACK_TRUNCATE_CHARS + 512
+
+
+def test_load_capability_unknown_id_classifies_as_invalid_arguments() -> None:
+    """load_capability ID 不存在等参数纠偏类 ModelRetry 应归类为 invalid_arguments 而非 execution_error。"""
+    from pydantic_ai.exceptions import ModelRetry
+
+    from app.services.tools.execution import tool_exception_failure
+
+    exc = ModelRetry("No capability found with id 'equipment-supervision'. Available capability ids: 'equipment-fault-work-supervision'.")
+    assert tool_exception_failure(exc) == RunCallFailure.INVALID_ARGUMENTS
+    assert tool_exception_failure(ModelRetry("Load the skill 'foo' with `load_capability` before reading its files.")) == RunCallFailure.INVALID_ARGUMENTS
+    assert tool_exception_failure(ModelRetry("some generic execution error")) == RunCallFailure.EXECUTION_ERROR
+
+
+@pytest.mark.anyio
+async def test_builtin_capabilities_catalog(tmp_path: Path) -> None:
+    """平台内置能力目录查询与已下线用户脚本工具路由确认。"""
+    async with v2_test_env(
+        tmp_path,
+        db_name="tools-v2.db",
+        users=(TestUserSpec(id=1, username="tl-owner", role=UserRole.USER),),
+    ) as env:
+        client = env.client
+        h1 = env.auth("tl-owner")
+
+        caps = await client.get("/api/v2/builtin-capabilities", headers=h1)
+        assert caps.status_code == 200
+        items = caps.json()
+        names = {item["model_name"] for item in items}
+        assert {"search_tools", "write_plan", "ask_user_question", "execute_python", "read_file", "run_command"} <= names
+        assert all(isinstance(item["description"], str) and item["description"] for item in items)
+
+        removed = await client.get("/api/v2/script-tools", headers=h1)
+        assert removed.status_code == 404

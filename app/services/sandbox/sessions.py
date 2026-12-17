@@ -4,7 +4,6 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import hashlib
-import inspect
 import os
 from pathlib import Path
 import re
@@ -173,6 +172,10 @@ def _backend_cache_key(settings: AppSettings) -> tuple[object, ...]:
         cs.image,
         cs.storage_dir,
         cs.skill_cache_volume.strip(),
+        cs.workspace_volume.strip(),
+        cs.workspace_dir.strip(),
+        cs.workspace_max_bytes,
+        cs.workspace_max_files,
         cs.idle_ttl_seconds,
         cs.warm_pool_max_idle,
         cs.cpus,
@@ -406,6 +409,14 @@ class SandboxSessionManager:
             else []
         )
         desired_mount_hashes = {f"skill_mount:{m.name}": m.content_hash for m in desired_skill_mounts}
+        preloaded_inputs: Sequence[tuple[str, Any]] | None = None
+        if hydrate or active_settings.code_sandbox.heavy_input_threshold_bytes > 0:
+            preloaded_inputs = await resolve_sandbox_input_artifacts(
+                sessions,
+                run,
+                max_input_bytes=active_settings.code_sandbox.max_input_bytes,
+                extra_input_ids=extra_input_ids,
+            )
         rebuilt_workspace_archive: bytes | None = None
 
         async with self._acquire_scope_lock(scope.scope_key, redis_enabled=active_settings.run.redis_enabled):
@@ -445,6 +456,7 @@ class SandboxSessionManager:
                             active_settings,
                             extra_input_ids=extra_input_ids,
                             skill_mounts=desired_skill_mounts,
+                            preloaded_inputs=preloaded_inputs,
                         )
                     return cached_handle
 
@@ -491,11 +503,10 @@ class SandboxSessionManager:
 
             if instance is None:
                 synced_inputs = _skill_mount_entries(desired_skill_mounts) if native_skill_mounts else {}
-                run_input_bytes = await self._estimate_run_input_bytes(
-                    sessions,
-                    run,
-                    active_settings,
-                    extra_input_ids=extra_input_ids,
+                run_input_bytes = (
+                    sum(int(art.byte_size or 0) for _, art in preloaded_inputs)
+                    if preloaded_inputs is not None
+                    else 0
                 )
                 resource_spec: SandboxResourceSpec = resolve_sandbox_resource_spec(
                     active_settings.code_sandbox,
@@ -506,13 +517,6 @@ class SandboxSessionManager:
                     active_settings,
                     exclude_scope_key=scope.scope_key,
                 )
-                create_kwargs: dict[str, Any] = {
-                    "scope_key": scope.scope_key,
-                    "ttl_seconds": ttl_seconds,
-                    "skill_mounts": desired_skill_mounts,
-                }
-                if "resource_spec" in inspect.signature(self._backend.create_session_sandbox).parameters:
-                    create_kwargs["resource_spec"] = resource_spec
                 logger.info(
                     "创建会话沙箱 scope={} profile={} cpus={} memory_mib={} input_bytes={}",
                     scope.scope_key,
@@ -521,7 +525,12 @@ class SandboxSessionManager:
                     resource_spec.memory_mib,
                     run_input_bytes,
                 )
-                instance = await self._backend.create_session_sandbox(**create_kwargs)
+                instance = await self._backend.create_session_sandbox(
+                    scope_key=scope.scope_key,
+                    ttl_seconds=ttl_seconds,
+                    skill_mounts=desired_skill_mounts,
+                    resource_spec=resource_spec,
+                )
                 created_new = True
                 migrated_legacy_snapshot = False
                 try:
@@ -608,24 +617,9 @@ class SandboxSessionManager:
                     active_settings,
                     extra_input_ids=extra_input_ids,
                     skill_mounts=desired_skill_mounts,
+                    preloaded_inputs=preloaded_inputs,
                 )
             return handle
-
-    async def _estimate_run_input_bytes(
-        self,
-        sessions: async_sessionmaker[AsyncSession],
-        run: AgentRun,
-        active_settings: AppSettings,
-        *,
-        extra_input_ids: Sequence[str] = (),
-    ) -> int:
-        desired_inputs = await resolve_sandbox_input_artifacts(
-            sessions,
-            run,
-            max_input_bytes=active_settings.code_sandbox.max_input_bytes,
-            extra_input_ids=extra_input_ids,
-        )
-        return sum(int(art.byte_size or 0) for _, art in desired_inputs)
 
     async def _enforce_active_container_admission(
         self,
@@ -641,9 +635,12 @@ class SandboxSessionManager:
             async with sessions() as db:
                 active_rows = list(
                     (
-                        await db.scalars(
-                            select(SandboxLease)
-                            .where(SandboxLease.state == SandboxLeaseState.ACTIVE)
+                        await db.execute(
+                            select(SandboxLease.id, SandboxLease.scope_key)
+                            .where(
+                                SandboxLease.state == SandboxLeaseState.ACTIVE,
+                                SandboxLease.scope_key != exclude_scope_key,
+                            )
                             .order_by(SandboxLease.last_active_at.asc(), SandboxLease.id.asc())
                         )
                     ).all()
@@ -651,16 +648,16 @@ class SandboxSessionManager:
             excess = len(active_rows) - max_active + 1
             if excess <= 0:
                 return
-            local_busy_scopes = {h.scope.scope_key for h in self._run_handles.values()} | {exclude_scope_key}
+            local_busy_scopes = {h.scope.scope_key for h in self._run_handles.values()}
             evicted = 0
-            for row in active_rows:
+            for lease_id, row_scope_key in active_rows:
                 if evicted >= excess:
                     break
-                if row.scope_key in local_busy_scopes:
+                if row_scope_key in local_busy_scopes:
                     continue
                 outcome = await _hibernate_single_lease(
                     sessions,
-                    lease_id=int(row.id),
+                    lease_id=int(lease_id),
                     backend=self._backend,
                     settings=active_settings,
                     require_expired_before=None,
@@ -669,7 +666,7 @@ class SandboxSessionManager:
                     evicted += 1
                     logger.info(
                         "活跃沙箱达上限，LRU 回收空闲实例 scope={} outcome={} max_active={}",
-                        row.scope_key,
+                        row_scope_key,
                         outcome,
                         max_active,
                     )
@@ -689,13 +686,18 @@ class SandboxSessionManager:
         *,
         extra_input_ids: Sequence[str] = (),
         skill_mounts: Sequence[SandboxSkillMount] = (),
+        preloaded_inputs: Sequence[tuple[str, Any]] | None = None,
     ) -> None:
         max_input_bytes = settings.code_sandbox.max_input_bytes
-        desired_inputs = await resolve_sandbox_input_artifacts(
-            sessions,
-            run,
-            max_input_bytes=max_input_bytes,
-            extra_input_ids=extra_input_ids,
+        desired_inputs = (
+            list(preloaded_inputs)
+            if preloaded_inputs is not None
+            else await resolve_sandbox_input_artifacts(
+                sessions,
+                run,
+                max_input_bytes=max_input_bytes,
+                extra_input_ids=extra_input_ids,
+            )
         )
         native_skill_mounts = bool(getattr(self._backend, "supports_native_skill_mounts", False))
         current_skill_rev = self._run_skill_revision.get(run.id, 0)

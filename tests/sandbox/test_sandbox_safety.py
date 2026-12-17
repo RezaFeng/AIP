@@ -11,16 +11,27 @@ from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import UserRole
 from app.core.enums.run import RunState
 from app.core.enums.tool import BuiltinCapability
-from app.core.settings import AppSettings, CodeSandboxSettings
+from app.core.settings import AppSettings, CodeSandboxSettings, RunRuntimeSettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
-from app.services.sandbox.contract import SandboxExecResult
+from app.services.runs.lifecycle import create_run
+from app.services.sandbox.contract import (
+    MAX_STDERR_BYTES,
+    MAX_STDOUT_BYTES,
+    SandboxExecResult,
+    SandboxFileEntry,
+    normalize_input_relpath,
+    normalize_skill_relpath,
+    normalize_workspace_relpath,
+)
+from app.services.sandbox.sessions import ManagedSandboxHandle, SandboxSessionManager, resolve_sandbox_scope
 from app.services.sandbox.workspace import (
     SandboxWorkspaceBackend,
     SandboxWorkspaceCapability,
     parse_sandbox_virtual_path,
     wrap_run_workspace,
 )
+from app.services.tools.assembly import TOOL_OUTPUT_SPILL_OVER_TOKENS, _build_tool_output_limits
 from app.services.tools.builtin.code_execution import CodeExecutionToolSource
 from app.services.tools.builtin.workspace import WorkspaceToolSource
 from app.services.tools.registry import ToolSourceContext
@@ -195,7 +206,169 @@ async def test_readonly_workspace_mode_strips_writes_and_shell_but_keeps_execute
 
                 rw_code_caps = await code_source.capabilities(db, loaded_rw, context=src_ctx)
                 assert len(rw_code_caps) == 1 and isinstance(rw_code_caps[0], Shell)
+                assert tuple(rw_code_caps[0].tools) == ("run_command", "start_command", "check_command", "stop_command")
                 rw_code_specs = {s.name for s in await code_source.specs(db, loaded_rw, context=src_ctx)}
                 assert rw_code_specs == {"execute_python", "run_command", "start_command", "check_command", "stop_command"}
         finally:
             await manager.aclose()
+
+
+def test_normalize_workspace_input_and_skill_relpaths() -> None:
+    """/workspace、/input、/skills 相对路径规范化与越界/元数据拦截。"""
+    assert normalize_workspace_relpath("drafts/a.md") == "drafts/a.md"
+    assert normalize_workspace_relpath("/workspace/drafts/a.md") == "drafts/a.md"
+    assert normalize_workspace_relpath("/workspace", allow_root=True) == ""
+
+    assert normalize_input_relpath("/input/brief.pdf") == "brief.pdf"
+    assert normalize_input_relpath("/input", allow_root=True) == ""
+
+    assert normalize_skill_relpath("/skills/demo/SKILL.md") == "demo/SKILL.md"
+    assert normalize_skill_relpath("/skills", allow_root=True) == ""
+
+    for bad in ("", ".", "/workspace", "../escape", "a/../b", "/etc/passwd", ".yp-meta", "sub/.yp-hidden", "a\\b", "a\x00b"):
+        with pytest.raises(ValueError):
+            normalize_workspace_relpath(bad)
+    for bad_in in ("", "/input", "../x", "sub/a.txt", ".hidden"):
+        with pytest.raises(ValueError):
+            normalize_input_relpath(bad_in)
+    for bad_sk in ("", "/skills", "../escape", "/skills/../a", "/skills/.hidden"):
+        with pytest.raises(ValueError):
+            normalize_skill_relpath(bad_sk)
+
+
+def test_sandbox_transport_limits_and_default_request_limit() -> None:
+    assert MAX_STDOUT_BYTES == 4 * 1024 * 1024
+    assert MAX_STDERR_BYTES == 512 * 1024
+    assert RunRuntimeSettings().request_limit is None
+
+
+@pytest.mark.anyio
+async def test_workspace_and_shell_alignment_and_read_file_passthrough(tmp_path: Path) -> None:
+    settings = AppSettings(
+        code_sandbox=CodeSandboxSettings(enabled=True, backend="bwrap", storage_dir=str(tmp_path / "sbx")),
+    )
+    async with v2_test_env(
+        tmp_path,
+        db_name="ws-align.db",
+        users=(TestUserSpec(id=1, username="u", role=UserRole.USER),),
+        login_users=False,
+    ) as env:
+        async with env.sessions.begin() as db:
+            seed_model(db, model_id=1, provider_id=1, verified_capabilities=("text", "tools"))
+            run = await create_run(
+                db,
+                1,
+                model_id=1,
+                input_text="验证工具对齐",
+                agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
+            )
+            run_id = run.id
+
+        manager = SandboxSessionManager(settings=settings)
+        try:
+            async with env.sessions() as db:
+                loaded_run = await db.get(AgentRun, run_id)
+                loaded_model = await db.get(ModelCatalog, 1)
+                assert loaded_run is not None and loaded_model is not None
+                ctx = ToolSourceContext(sessions=env.sessions, model=loaded_model, sandbox_manager=manager, settings=settings)
+
+                ws_caps = await WorkspaceToolSource().capabilities(db, loaded_run, context=ctx)
+                assert len(ws_caps) == 2
+                assert isinstance(ws_caps[0], SandboxWorkspaceCapability)
+                fs = ws_caps[1]
+                assert isinstance(fs, FileSystem)
+                assert fs.content_hashes is False
+                assert fs.max_read_lines == 2000
+                assert fs.max_read_chars == 32_000
+                assert fs.max_line_chars == 2000
+                assert "**/.pydantic-ai-harness/**" in fs.read_only_patterns
+
+                ws_specs = {spec.name for spec in await WorkspaceToolSource().specs(db, loaded_run, context=ctx)}
+                assert {"read_file", "grep", "list_files", "list_directory", "file_info"} <= ws_specs
+                assert "search_files" not in ws_specs
+                assert "find_files" not in ws_specs
+
+                code_caps = await CodeExecutionToolSource().capabilities(db, loaded_run, context=ctx)
+                assert len(code_caps) == 1 and isinstance(code_caps[0], Shell)
+                assert code_caps[0].max_output_chars == 256_000
+
+                limits = _build_tool_output_limits(ws_caps)
+                assert limits.over_tokens is True
+                assert limits.per_tool.get("read_file") == ()
+                assert limits.bands[0].over == TOOL_OUTPUT_SPILL_OVER_TOKENS
+        finally:
+            await manager.aclose()
+
+
+@pytest.mark.anyio
+async def test_workspace_backend_caches_handle_and_uses_o1_stat(tmp_path: Path) -> None:
+    """验证 SandboxWorkspaceBackend 短 TTL 缓存避免重复 acquire_for_run，且 exists/stat 走 stat_entry 不触发全量 list_files。"""
+    settings = AppSettings()
+    async with v2_test_env(
+        tmp_path,
+        db_name="ws-cache.db",
+        users=(TestUserSpec(id=1, username="u", role=UserRole.USER),),
+        login_users=False,
+    ) as env:
+        async with env.sessions.begin() as db:
+            run = await create_run(db, 1, input_text="验证缓存")
+
+        class _FakeInstance:
+            def __init__(self) -> None:
+                self.stat_calls = 0
+                self.list_calls = 0
+
+            async def stat_entry(self, root: str, rel: str) -> tuple[bool, int | None] | None:
+                self.stat_calls += 1
+                if root == "workspace" and rel == "plan.json":
+                    return (False, 42)
+                return None
+
+            async def list_files(self) -> list[SandboxFileEntry]:
+                self.list_calls += 1
+                return [SandboxFileEntry(path="plan.json", byte_size=42)]
+
+        fake_instance = _FakeInstance()
+        handle = ManagedSandboxHandle(
+            lease_id=1,
+            scope=resolve_sandbox_scope(run),
+            instance=fake_instance,  # type: ignore[arg-type]
+            synced_inputs={},
+        )
+
+        class _FakeManager:
+            def __init__(self) -> None:
+                self.backend = type("B", (), {"backend_name": "fake"})()
+                self.acquire_calls = 0
+                self._skill_rev = 0
+                self._active = True
+
+            def has_active_run(self, _run_id: str) -> bool:
+                return self._active
+
+            def run_skill_revision(self, _run_id: str) -> int:
+                return self._skill_rev
+
+            async def acquire_for_run(self, *_args, **_kwargs) -> ManagedSandboxHandle:
+                self.acquire_calls += 1
+                return handle
+
+        mgr = _FakeManager()
+        backend = SandboxWorkspaceBackend(
+            manager=mgr,  # type: ignore[arg-type]
+            sessions=env.sessions,
+            run=run,
+            settings=settings,
+        )
+
+        assert await backend.exists("/workspace/plan.json") is True
+        st = await backend.stat("/workspace/plan.json")
+        assert st.is_dir is False and st.size == 42
+        assert await backend.exists("/workspace/missing.json") is False
+        assert mgr.acquire_calls == 1
+        assert fake_instance.stat_calls == 3
+        assert fake_instance.list_calls == 0
+
+        mgr._skill_rev += 1
+        assert await backend.exists("/workspace/plan.json") is True
+        assert mgr.acquire_calls == 2

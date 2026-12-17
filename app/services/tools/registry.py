@@ -325,7 +325,6 @@ class ToolSpec:
     extract_control_state: ControlStateExtractor | None = None
     search_metadata: ToolSearchMetadata | None = None
     alias_names: tuple[str, ...] = ()
-    catalog_entry_line: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,21 +438,16 @@ async def snapshot_run_tools(
     public_shared_only: bool = False,
 ) -> None:
     for snapshotter in tuple(_RUN_TOOL_SNAPSHOTTERS.values()):
-        if graceful_degrade or public_shared_only:
-            await snapshotter(
-                db,
-                run_id,
-                agent_id,
-                actor_id,
-                settings,
-                access_tier=access_tier,
-                graceful_degrade=graceful_degrade,
-                public_shared_only=public_shared_only,
-            )
-        elif access_tier is not None:
-            await snapshotter(db, run_id, agent_id, actor_id, settings, access_tier=access_tier)
-        else:
-            await snapshotter(db, run_id, agent_id, actor_id, settings)
+        await snapshotter(
+            db,
+            run_id,
+            agent_id,
+            actor_id,
+            settings,
+            access_tier=access_tier,
+            graceful_degrade=graceful_degrade,
+            public_shared_only=public_shared_only,
+        )
 
 
 def register_deferred_resume_formatter(kind: InterruptKind, formatter: DeferredResumeFormatter) -> None:
@@ -639,26 +633,11 @@ class ToolRegistry:
                         timeout=tool_obj.timeout,
                         metadata={
                             **(tool_obj.metadata or {}),
-                            "control_plane": spec.control_plane,
-                            "exclusive_scope": spec.exclusive_scope,
-                            "requires_approval": False,
                             "write_blocked": True,
                         },
                         base_context=context,
                     )
                 )
             else:
-                tools.append(
-                    replace(
-                        tool_obj,
-                        sequential=spec.control_plane or tool_obj.sequential,
-                        requires_approval=False,
-                        metadata={
-                            **(tool_obj.metadata or {}),
-                            "control_plane": spec.control_plane,
-                            "exclusive_scope": spec.exclusive_scope,
-                            "requires_approval": spec.requires_approval,
-                        },
-                    )
-                )
+                tools.append(tool_obj)
         return tools, {spec.name: True for spec in selected if spec.requires_approval and not spec.write_blocked}

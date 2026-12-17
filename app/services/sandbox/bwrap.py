@@ -47,6 +47,20 @@ _FULL_BWRAP_FLAGS = (*_BASE_BWRAP_FLAGS, "--unshare-net")
 
 def _bwrap_flags(network_deny: bool) -> tuple[str, ...]:
     return _FULL_BWRAP_FLAGS if network_deny else _BASE_BWRAP_FLAGS
+
+
+def _build_host_ro_bind_args() -> tuple[str, ...]:
+    args: list[str] = []
+    for sysdir in ("/usr", "/bin", "/lib", "/lib64", "/etc", "/opt"):
+        if Path(sysdir).exists():
+            args.extend(["--ro-bind", sysdir, sysdir])
+    venv_prefix = Path(sys.prefix).resolve()
+    if venv_prefix.exists() and not any(str(venv_prefix).startswith(p) for p in ("/usr", "/opt")):
+        args.extend(["--ro-bind", str(venv_prefix), str(venv_prefix)])
+    return tuple(args)
+
+
+_HOST_RO_BIND_ARGS: tuple[str, ...] = _build_host_ro_bind_args()
 _CHILD_MAX_NOFILE = 512
 _BWRAP_ID_RE = re.compile(r"^bwrap-[0-9a-f]{32}$")
 
@@ -128,13 +142,7 @@ class LocalBwrapInstance:
         }
         if self._bwrap_mode != "full" or not self._bwrap_bin:
             return inner, env
-        cmd = [self._bwrap_bin, *_bwrap_flags(self._network_deny)]
-        for sysdir in ("/usr", "/bin", "/lib", "/lib64", "/etc", "/opt"):
-            if Path(sysdir).exists():
-                cmd.extend(["--ro-bind", sysdir, sysdir])
-        venv_prefix = Path(sys.prefix).resolve()
-        if venv_prefix.exists() and not any(str(venv_prefix).startswith(p) for p in ("/usr", "/opt")):
-            cmd.extend(["--ro-bind", str(venv_prefix), str(venv_prefix)])
+        cmd = [self._bwrap_bin, *_bwrap_flags(self._network_deny), *_HOST_RO_BIND_ARGS]
         cmd.extend(
             [
                 "--tmpfs",
@@ -204,7 +212,7 @@ class LocalBwrapInstance:
                 raise
         finally:
             with suppress(OSError):
-                cell_file.unlink(missing_ok=True)
+                await asyncio.to_thread(cell_file.unlink, missing_ok=True)
 
         duration_ms = max(1, int((time.perf_counter() - started) * 1000))
         exit_code = proc.returncode if proc.returncode is not None else 1
@@ -663,13 +671,13 @@ class LocalBwrapInstance:
         await asyncio.to_thread(_do)
 
     async def renew(self, ttl_seconds: int) -> None:
-        if not self.root_dir.is_dir():
+        if not await asyncio.to_thread(self.root_dir.is_dir):
             raise FileNotFoundError(f"本地 bwrap 沙箱目录已不存在：{self.sandbox_id}")
         return None
 
     async def destroy(self) -> None:
         self._registry.pop(self.sandbox_id, None)
-        if self.root_dir.exists():
+        if await asyncio.to_thread(self.root_dir.exists):
             with suppress(OSError):
                 await asyncio.to_thread(remove_tree, self.root_dir)
 
@@ -713,16 +721,20 @@ class LocalBwrapBackend:
         del resource_spec
         mode = await self._ensure_isolation_available()
         sid = f"bwrap-{uuid4().hex}"
-        root_dir = self._base_root() / sid
-        inst = LocalBwrapInstance(
-            sid,
-            root_dir,
-            bwrap_bin=self._bwrap_bin,
-            bwrap_mode=mode,
-            registry=self._instances,
-            network_deny=self._settings.enable_network_deny_policy,
-            skill_mounts=skill_mounts,
-        )
+
+        def _create_sync() -> LocalBwrapInstance:
+            root_dir = self._base_root() / sid
+            return LocalBwrapInstance(
+                sid,
+                root_dir,
+                bwrap_bin=self._bwrap_bin,
+                bwrap_mode=mode,
+                registry=self._instances,
+                network_deny=self._settings.enable_network_deny_policy,
+                skill_mounts=skill_mounts,
+            )
+
+        inst = await asyncio.to_thread(_create_sync)
         self._instances[sid] = inst
         return inst
 
@@ -731,22 +743,27 @@ class LocalBwrapBackend:
         if not isinstance(sandbox_id, str) or not _BWRAP_ID_RE.fullmatch(sandbox_id):
             return None
         inst = self._instances.get(sandbox_id)
-        if inst is not None and inst.root_dir.is_dir():
+        if inst is not None and await asyncio.to_thread(inst.root_dir.is_dir):
             return inst
-        base = self._base_root().resolve()
-        candidate = base / sandbox_id
-        if candidate.is_dir() and not candidate.is_symlink() and candidate.resolve().is_relative_to(base):
-            inst = LocalBwrapInstance(
-                sandbox_id,
-                candidate,
-                bwrap_bin=self._bwrap_bin,
-                bwrap_mode=mode,
-                registry=self._instances,
-                network_deny=self._settings.enable_network_deny_policy,
-            )
+
+        def _connect_sync() -> LocalBwrapInstance | None:
+            base = self._base_root().resolve()
+            candidate = base / sandbox_id
+            if candidate.is_dir() and not candidate.is_symlink() and candidate.resolve().is_relative_to(base):
+                return LocalBwrapInstance(
+                    sandbox_id,
+                    candidate,
+                    bwrap_bin=self._bwrap_bin,
+                    bwrap_mode=mode,
+                    registry=self._instances,
+                    network_deny=self._settings.enable_network_deny_policy,
+                )
+            return None
+
+        inst = await asyncio.to_thread(_connect_sync)
+        if inst is not None:
             self._instances[sandbox_id] = inst
-            return inst
-        return None
+        return inst
 
     async def aclose(self) -> None:
         # 保留持久化会话目录（由休眠/销毁租约流程按 DB 状态回收）

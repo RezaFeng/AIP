@@ -1,31 +1,46 @@
 # -*- coding: utf-8 -*-
-"""验证持久化 /workspace 卷、流式大交付物发布、超时契约、原生 Shell 后台原语及 load_capability 错误分类。"""
+"""验证持久化 /workspace 卷、流式大交付物发布、超时契约、输入水合与工作区文件原语。"""
 
 from collections.abc import Sequence
+from dataclasses import replace
 from decimal import Decimal
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import time
 
+from PIL import Image
 import pytest
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai import ModelRetry
 from pydantic_ai.workspaces import WorkspaceTimeoutError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.enums.run import RunCallFailure
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState, ArtifactVisibility
+from app.core.enums.common import UserRole
+from app.core.enums.run import RunCallFailure, RunState
 from app.core.enums.tool import BuiltinCapability
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.models.agent import AgentConfig
+from app.models.artifact import Artifact
 from app.models.auth import Admin
-from app.models.base import CustomBaseModel
+from app.models.run import AgentMessageAttachment, AgentRunMessage
 from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
+from app.services.artifacts.blob import write_bytes_blob
 from app.services.artifacts.codecs import generated_max_bytes
+from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import claim_run, create_run
+from app.services.sandbox.bwrap import LocalBwrapBackend
 from app.services.sandbox.contract import (
+    SandboxBackend,
     SandboxCommandTimeoutError,
     SandboxExecResult,
+    SandboxInstance,
+    SandboxResourceSpec,
     SandboxSkillMount,
     scope_workspace_subpath,
 )
@@ -36,12 +51,19 @@ from app.services.sandbox.sessions import (
     prune_local_tool_directories,
 )
 from app.services.sandbox.workspace import SandboxWorkspaceBackend, SandboxWorkspaceCapability, wrap_run_workspace
-from app.services.tools.builtin.code_execution import CodeExecutionToolSource
-from app.services.tools.builtin.workspace import publish_workspace_output_deliverables
+from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.builtin.code_execution import code_execution_tool
+from app.services.tools.builtin.workspace import (
+    delete_workspace_file_tool,
+    move_workspace_file_tool,
+    publish_workspace_output_deliverables,
+)
 from app.services.tools.call_runner import tool_error_content
-from app.services.tools.execution import tool_exception_failure
-from app.services.tools.registry import ToolSourceContext
+from app.services.tools.registry import ToolContext
+from tests.support.artifacts import StaticCodeSandbox
+from tests.support.models import ScriptedChatModel, ai_text, ai_tool_calls, extract_tool_returns, invoke_tool
 from tests.support.sandbox import InMemorySandboxFiles
+from tests.support.v2 import TestUserSpec, create_test_sqlite_engine, seed_model, v2_test_env
 
 
 @pytest.mark.anyio
@@ -140,8 +162,9 @@ class _PersistentVolumeFakeBackend:
         scope_key: str,
         ttl_seconds: int,
         skill_mounts: Sequence[SandboxSkillMount] = (),
+        resource_spec: SandboxResourceSpec | None = None,
     ) -> _PersistentVolumeFakeInstance:
-        del ttl_seconds, skill_mounts
+        del ttl_seconds, skill_mounts, resource_spec
         ws_dir = self.resolve_workspace_host_dir(scope_key)
         (ws_dir / "output").mkdir(parents=True, exist_ok=True)
         sid = f"sbx-pvol-{len(self.created) + 1}"
@@ -162,11 +185,8 @@ class _PersistentVolumeFakeBackend:
 @pytest.mark.anyio
 async def test_persistent_workspace_hibernate_zero_tar_and_orphan_gc(tmp_path: Path) -> None:
     """持久化工作区卷模式下休眠零 tar 导出；GC 保护 ACTIVE/HIBERNATED 会话目录，清理孤儿 ws-* 目录。"""
-    db_path = tmp_path / "pws_gc.db"
-    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    engine = create_test_sqlite_engine(tmp_path / "pws_gc.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(CustomBaseModel.metadata.create_all)
     async with sessions.begin() as db:
         db.add(Admin(id=1, username="tester", password="x", role="admin"))
         db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
@@ -245,11 +265,8 @@ async def test_streaming_deliverable_over_10mib_and_skipped_out_reporting(
         uploaded_paths.append((key, path))
 
     monkeypatch.setattr("app.services.artifacts.store.store_blob", _fake_store_blob)
-    db_path = tmp_path / "deliver.db"
-    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    engine = create_test_sqlite_engine(tmp_path / "deliver.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(CustomBaseModel.metadata.create_all)
     async with sessions.begin() as db:
         db.add(Admin(id=1, username="tester", password="x", role="admin"))
         db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
@@ -383,43 +400,361 @@ async def test_workspace_run_command_clamps_timeout_and_preserves_partial_output
 
 
 @pytest.mark.anyio
-async def test_code_execution_source_exposes_native_shell_background_tools() -> None:
-    """CodeExecutionToolSource 应暴露 run_command / start_command / check_command / stop_command 四件套。"""
-    source = CodeExecutionToolSource()
-    catalog_names = {entry.model_name for entry in source.catalog_entries}
-    assert {"execute_python", "run_command", "start_command", "check_command", "stop_command"} <= catalog_names
-
-    run = type(
-        "R",
-        (),
-        {
-            "id": "r-shell",
-            "model_id": 1,
-            "tool_timeout_seconds": 180,
-            "agent_builtin_capabilities": [BuiltinCapability.CODE_EXECUTION.value],
-            "workspace_mode": "shared",
-        },
-    )()
-    from app.models.provider import ModelCatalog
-
-    ctx = ToolSourceContext(
-        sessions=None,  # type: ignore[arg-type]
-        settings=AppSettings(code_sandbox=CodeSandboxSettings(enabled=True, timeout_seconds=300)),
-        model=ModelCatalog(provider_id=1, external_id="m", display_name="M", verified_capabilities=["tools"]),
-        sandbox_manager=None,
+async def test_code_execution_workspace_changed_files_and_input_hydration(tmp_path: Path) -> None:
+    """验证 execute_python 挂载只读 /input 附件、上报 workspace_changed_files，并在附件删除后清理 /input。"""
+    sandbox_dir = tmp_path / "sandbox"
+    sandbox_dir.mkdir(parents=True, exist_ok=True)
+    engine = create_test_sqlite_engine(tmp_path / "workspace_hydration.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with sessions.begin() as db:
+        db.add(Admin(id=1, username="tester", password="x", role="admin"))
+        db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
+        db.add(AgentSession(id="ws-s-1", owner_id=1, agent_id=1, thread_id="ws-t-1", title="workspace demo"))
+        run = await create_run(
+            db,
+            1,
+            input_text="build docx",
+            agent_id=1,
+            session_id="ws-s-1",
+            thread_id="ws-t-1",
+            agent_config_version=1,
+            agent_system_prompt="",
+            agent_temperature=Decimal("1"),
+            agent_max_output_tokens=None,
+            agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
+        )
+        claimed = await claim_run(db, run.id)
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(),
+        code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sandbox_dir)),
     )
-    caps = await source.capabilities(None, run, context=ctx)  # type: ignore[arg-type]
-    assert len(caps) == 1
-    assert tuple(caps[0].tools) == ("run_command", "start_command", "check_command", "stop_command")
+    try:
+        buf = io.BytesIO()
+        Image.new("RGB", (4, 4), color=(30, 80, 140)).save(buf, format="PNG")
+        chart_png = buf.getvalue()
 
-    specs = await source.specs(None, run, context=ctx)  # type: ignore[arg-type]
-    spec_names = {s.name for s in specs}
-    assert spec_names == {"execute_python", "run_command", "start_command", "check_command", "stop_command"}
+        upload_key = "a" * 32
+        upload_bytes = b"col1,col2\n1,2\n"
+        await write_bytes_blob(upload_key, upload_bytes, settings=settings.artifact)
+
+        async with sessions.begin() as db:
+            upload_art = Artifact(
+                id="u-upload-1",
+                owner_id=1,
+                run_id=None,
+                source=ArtifactOrigin.UPLOAD,
+                state="ready",
+                filename="source.csv",
+                media_type="text/csv",
+                byte_size=len(upload_bytes),
+                sha256=hashlib.sha256(upload_bytes).hexdigest(),
+                storage_key=upload_key,
+                status=1,
+                is_deleted=0,
+            )
+            db.add(upload_art)
+            msg_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == claimed.id))
+            db.add(
+                AgentMessageAttachment(
+                    message_id=msg_id,
+                    artifact_id=upload_art.id,
+                    position=0,
+                    filename=upload_art.filename,
+                    media_type=upload_art.media_type,
+                    byte_size=upload_art.byte_size,
+                    included_in_context=True,
+                )
+            )
+
+        class FakeProvider(StaticCodeSandbox):
+            async def create_session_sandbox(
+                self,
+                *,
+                scope_key: str,
+                ttl_seconds: int,
+                skill_mounts=(),
+                resource_spec: SandboxResourceSpec | None = None,
+            ):
+                inst = await super().create_session_sandbox(
+                    scope_key=scope_key,
+                    ttl_seconds=ttl_seconds,
+                    skill_mounts=skill_mounts,
+                    resource_spec=resource_spec,
+                )
+                orig_exec = inst.exec_python
+
+                async def _exec(code: str, *, timeout_seconds: int):
+                    if "make_chart" in code:
+                        await inst.write_file("output/chart.png", chart_png)
+                    return await orig_exec(code, timeout_seconds=timeout_seconds)
+
+                inst.exec_python = _exec  # type: ignore[method-assign]
+                return inst
+
+        provider = FakeProvider([SandboxExecResult(0, "generated chart", "", False, False, 25)])
+        manager = provider.manager(settings=settings)
+        ctx = ToolContext(
+            sessions=sessions,
+            run_id=claimed.id,
+            owner_id=1,
+            lease_token=claimed.lease_token or "",
+            settings=settings,
+            sandbox_manager=manager,
+        )
+        provider_ctx = replace(ctx, sandbox_manager=manager)
+        tool_fn = code_execution_tool(provider_ctx)
+
+        res = json.loads(await invoke_tool(tool_fn, provider_ctx, {"code": "make_chart()"}))
+        assert res["exit_code"] == 0
+        assert "output/chart.png" in res["workspace_changed_files"]
+        assert [m["filename"] for m in res["mounted_inputs"]] == ["source.csv"]
+
+        inst = next(iter(provider._instances.values()))
+        assert [e.path for e in await inst.list_input_files()] == ["source.csv"]
+
+        async with sessions.begin() as db:
+            art = await db.get(Artifact, "u-upload-1")
+            assert art is not None
+            art.state = "deleted"
+        res2 = json.loads(await invoke_tool(tool_fn, provider_ctx, {"code": "pass"}))
+        assert res2["exit_code"] == 0
+        assert res2["mounted_inputs"] == []
+        assert await inst.list_input_files() == []
+        await manager.aclose()
+    finally:
+        await engine.dispose()
 
 
-def test_load_capability_unknown_id_classifies_as_invalid_arguments() -> None:
-    """load_capability ID 不存在等参数纠偏类 ModelRetry 应归类为 invalid_arguments 而非 execution_error。"""
-    exc = ModelRetry("No capability found with id 'equipment-supervision'. Available capability ids: 'equipment-fault-work-supervision'.")
-    assert tool_exception_failure(exc) == RunCallFailure.INVALID_ARGUMENTS
-    assert tool_exception_failure(ModelRetry("Load the skill 'foo' with `load_capability` before reading its files.")) == RunCallFailure.INVALID_ARGUMENTS
-    assert tool_exception_failure(ModelRetry("some generic execution error")) == RunCallFailure.EXECUTION_ERROR
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_bwrap_sandbox_primitives_input_read_delete_move(tmp_path: Path) -> None:
+    if shutil.which("bwrap") is None:
+        pytest.skip("bwrap 未安装")
+
+    backend = LocalBwrapBackend(CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "bwrap-prim")))
+    assert isinstance(backend, SandboxBackend)
+    inst = await backend.create_session_sandbox(scope_key="u1:session:prim", ttl_seconds=120)
+    assert isinstance(inst, SandboxInstance)
+    try:
+        await inst.write_input_file("brief.txt", "第一行\n关键指标: 42\n".encode("utf-8"))
+        assert await inst.read_input_file("brief.txt") == "第一行\n关键指标: 42\n".encode("utf-8")
+
+        with pytest.raises(FileNotFoundError):
+            await inst.read_input_file("missing.txt")
+        for bad_input in ("../secret", "sub/a.txt", ".hidden", ""):
+            with pytest.raises(ValueError):
+                await inst.read_input_file(bad_input)
+
+        await inst.write_file("drafts/a.txt", b"hello-world")
+        await inst.write_file("drafts/sub/keep.txt", b"stay")
+        with pytest.raises(ValueError):
+            await inst.delete_file("drafts/sub")
+        with pytest.raises(FileNotFoundError):
+            await inst.delete_file("drafts/missing.txt")
+        with pytest.raises(ValueError):
+            await inst.delete_file("../escape.txt")
+
+        await inst.delete_file("drafts/a.txt")
+        with pytest.raises(FileNotFoundError):
+            await inst.read_file("drafts/a.txt")
+
+        await inst.write_file("src/report.md", b"report-body")
+        moved_size = await inst.move_file("src/report.md", "archive/2026/final.md")
+        assert moved_size == len(b"report-body")
+        assert await inst.read_file("archive/2026/final.md") == b"report-body"
+
+        await inst.write_file("src/v2.md", b"new-version-body")
+        with pytest.raises(ValueError):
+            await inst.move_file("src/v2.md", "archive/2026/final.md", overwrite=False)
+        overwritten_size = await inst.move_file("src/v2.md", "archive/2026/final.md", overwrite=True)
+        assert overwritten_size == len(b"new-version-body")
+        assert await inst.read_file("archive/2026/final.md") == b"new-version-body"
+    finally:
+        await inst.destroy()
+        await backend.aclose()
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_delete_and_move_workspace_file_tools(tmp_path: Path) -> None:
+    if shutil.which("bwrap") is None:
+        pytest.skip("bwrap 未安装")
+
+    sbx_dir = tmp_path / "sandbox"
+    sbx_dir.mkdir(parents=True, exist_ok=True)
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(),
+        code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sbx_dir)),
+    )
+    async with v2_test_env(
+        tmp_path,
+        db_name="ws-del-move.db",
+        users=(TestUserSpec(id=1, username="u", role=UserRole.ADMIN),),
+        login_users=False,
+    ) as env:
+        async with env.sessions.begin() as db:
+            seed_model(db, model_id=1, provider_id=1, verified_capabilities=("text", "tools"))
+            db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
+            db.add(AgentSession(id="s-ws", owner_id=1, agent_id=1, thread_id="t-ws", title="ws"))
+            run = await create_run(
+                db,
+                1,
+                input_text="workspace tools",
+                agent_id=1,
+                session_id="s-ws",
+                thread_id="t-ws",
+                model_id=1,
+                agent_config_version=1,
+                agent_system_prompt="",
+                agent_temperature=Decimal("1"),
+                agent_max_output_tokens=1024,
+                agent_builtin_capabilities=(BuiltinCapability.CODE_EXECUTION.value,),
+            )
+            claimed = await claim_run(db, run.id)
+
+        backend = LocalBwrapBackend(settings.code_sandbox)
+        manager = SandboxSessionManager(backend=backend, settings=settings)
+        ctx = ToolContext(env.sessions, claimed.id, 1, claimed.lease_token or "", settings=settings, sandbox_manager=manager)
+        try:
+            handle = await manager.acquire_for_run(env.sessions, claimed, settings)
+            await handle.instance.write_file("drafts/temp.md", b"temp content\n")
+            await handle.instance.write_file("drafts/keep.md", b"keep content\n")
+
+            deleter = delete_workspace_file_tool(ctx)
+            mover = move_workspace_file_tool(ctx)
+
+            with pytest.raises(ModelRetry, match="/input"):
+                await invoke_tool(deleter, ctx, {"path": "/input/a.txt"})
+            with pytest.raises(ModelRetry, match="/skills"):
+                await invoke_tool(deleter, ctx, {"path": "/skills/demo/SKILL.md"})
+
+            del_res = json.loads(await invoke_tool(deleter, ctx, {"path": "drafts/temp.md"}))
+            assert del_res == {"deleted": True, "path": "drafts/temp.md", "workspace_path": "/workspace/drafts/temp.md"}
+            with pytest.raises(ModelRetry):
+                await invoke_tool(deleter, ctx, {"path": "drafts/temp.md"})
+
+            with pytest.raises(ModelRetry, match="/input"):
+                await invoke_tool(mover, ctx, {"source_path": "/input/a.txt", "destination_path": "out/a.txt"})
+
+            move_res = json.loads(
+                await invoke_tool(mover, ctx, {"source_path": "drafts/keep.md", "destination_path": "final/nested/doc.md"})
+            )
+            assert move_res["moved"] is True and move_res["destination_workspace_path"] == "/workspace/final/nested/doc.md"
+
+            await handle.instance.write_file("drafts/v2.md", b"v2 content\n")
+            with pytest.raises(ModelRetry):
+                await invoke_tool(
+                    mover,
+                    ctx,
+                    {"source_path": "drafts/v2.md", "destination_path": "final/nested/doc.md", "overwrite": False},
+                )
+            overwrite_res = json.loads(
+                await invoke_tool(
+                    mover,
+                    ctx,
+                    {"source_path": "drafts/v2.md", "destination_path": "final/nested/doc.md", "overwrite": True},
+                )
+            )
+            assert overwrite_res["moved"] is True and overwrite_res["byte_size"] == len(b"v2 content\n")
+        finally:
+            await manager.aclose()
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_native_filesystem_shell_and_output_auto_publish_end_to_end(tmp_path: Path) -> None:
+    """真实 Harness 运行：原生 FileSystem + Shell(run_command) + /workspace/output 自动发布 READY 交付物。"""
+    if shutil.which("bwrap") is None:
+        pytest.skip("bwrap 未安装")
+
+    sbx_dir = tmp_path / "sandbox"
+    sbx_dir.mkdir(parents=True, exist_ok=True)
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(),
+        code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sbx_dir)),
+    )
+    backend = LocalBwrapBackend(settings.code_sandbox)
+    manager = SandboxSessionManager(backend=backend, settings=settings)
+
+    async with v2_test_env(
+        tmp_path,
+        db_name="native-fs-e2e.db",
+        users=(TestUserSpec(id=1, username="u", role=UserRole.ADMIN),),
+        login_users=False,
+    ) as env:
+        try:
+            async with env.sessions.begin() as db:
+                seed_model(db, model_id=1, provider_id=1, verified_capabilities=("text", "tools"))
+                db.add(AgentConfig(id=1, owner_id=1, name="writer", default_model_id=1, enabled=True))
+                db.add(AgentSession(id="s-native", owner_id=1, agent_id=1, thread_id="t-native", title="native"))
+                run = await create_run(
+                    db,
+                    1,
+                    input_text="生成报告并写入 /workspace/output/sla_summary.md",
+                    agent_id=1,
+                    session_id="s-native",
+                    thread_id="t-native",
+                    model_id=1,
+                    agent_config_version=1,
+                    agent_system_prompt="输出简洁结论。",
+                    agent_temperature=Decimal("0.1"),
+                    agent_max_output_tokens=1024,
+                    agent_builtin_capabilities=(BuiltinCapability.CODE_EXECUTION.value,),
+                )
+                run_id = run.id
+
+            scripted = ScriptedChatModel(
+                responses=[
+                    ai_tool_calls(
+                        [{"id": "tc-1", "name": "write_file", "args": {"path": "/workspace/output/sla_summary.md", "content": "# 摘要\n目标：TBD\n"}}]
+                    ),
+                    ai_tool_calls(
+                        [
+                            {
+                                "id": "tc-2",
+                                "name": "edit_file",
+                                "args": {"path": "/workspace/output/sla_summary.md", "old_text": "目标：TBD", "new_text": "目标：SLA=99.95%"},
+                            }
+                        ]
+                    ),
+                    ai_tool_calls([{"id": "tc-3", "name": "read_file", "args": {"path": "/workspace/output/sla_summary.md"}}]),
+                    ai_tool_calls([{"id": "tc-4", "name": "grep", "args": {"pattern": "SLA=", "path": "/workspace/output"}}]),
+                    ai_tool_calls([{"id": "tc-5", "name": "run_command", "args": {"command": "cat /workspace/output/sla_summary.md"}}]),
+                    ai_text("已写入并核验 /workspace/output/sla_summary.md。"),
+                ]
+            )
+
+            resolver = make_worker_tool_resolver(env.sessions, settings=settings, sandbox_manager=manager)
+            finished = await execute_text_run(
+                env.sessions,
+                run_id,
+                scripted,
+                resolve_tools=resolver,
+                settings=settings,
+            )
+            assert finished.state == RunState.COMPLETED, finished.failure_code
+
+            all_returns = extract_tool_returns(scripted.seen_messages[-1])
+            by_name = {part.tool_name: str(part.content) for part in all_returns}
+            assert "SLA=99.95%" in by_name["read_file"]
+            assert "SLA=99.95%" in by_name["grep"]
+            assert "SLA=99.95%" in by_name["run_command"]
+
+            async with env.sessions() as db:
+                published = list(
+                    (
+                        await db.scalars(
+                            select(Artifact).where(
+                                Artifact.run_id == run_id,
+                                Artifact.source == ArtifactOrigin.GENERATED,
+                                Artifact.state == ArtifactState.READY,
+                                Artifact.visibility == ArtifactVisibility.DELIVERABLE,
+                            )
+                        )
+                    ).all()
+                )
+                assert len(published) == 1
+                assert published[0].filename == "sla_summary.md"
+                assert published[0].source_path == "output/sla_summary.md"
+        finally:
+            await manager.aclose()

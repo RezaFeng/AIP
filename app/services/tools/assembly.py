@@ -825,9 +825,6 @@ def _should_use_dynamic_loading(tool_specs: Mapping[str, ToolSpec], settings: Ap
 
 def finalize_resolved_toolset(
     *,
-    sessions: async_sessionmaker[AsyncSession],
-    run: AgentRun,
-    lease_token: str,
     tools: list[Tool[Any]],
     interrupt_on: dict[str, bool],
     settings: AppSettings,
@@ -835,7 +832,6 @@ def finalize_resolved_toolset(
     extra_toolsets: Sequence[AbstractToolset[Any]] = (),
     capabilities: Sequence[AbstractCapability[Any]] = (),
 ) -> ResolvedToolset | str:
-    del sessions, run, lease_token
     tool_names = [item.name for item in tools]
     resolved_specs = collect_tool_specs(tools, existing_specs=tool_specs, interrupt_on=interrupt_on)
     all_names = set(tool_names) | set(resolved_specs)
@@ -862,7 +858,7 @@ def finalize_resolved_toolset(
                     **(item.metadata or {}),
                     "control_plane": spec.control_plane,
                     "exclusive_scope": spec.exclusive_scope,
-                    "requires_approval": spec.requires_approval,
+                    "requires_approval": spec.requires_approval and not spec.write_blocked,
                 },
             )
         )
@@ -911,19 +907,11 @@ async def resolve_run_toolset(
         if resume and not (resolved.tools or resolved.extra_toolsets or resolved.capabilities):
             return "runtime_error"
         return resolved
-    finalized = finalize_resolved_toolset(
-        sessions=sessions,
-        run=run,
-        lease_token=lease_token,
+    return finalize_resolved_toolset(
         tools=[],
         interrupt_on={},
         settings=settings,
     )
-    if isinstance(finalized, str):
-        return finalized
-    if resume and not (finalized.tools or finalized.extra_toolsets or finalized.capabilities):
-        return "runtime_error"
-    return finalized
 
 
 class WorkerToolResolver:
@@ -981,9 +969,6 @@ class WorkerToolResolver:
                     await source.extra_toolsets(db, run, context=source_context, defer_loading=use_dynamic)
                 )
         finalized = finalize_resolved_toolset(
-            sessions=self._sessions,
-            run=run,
-            lease_token=run.lease_token or "",
             tools=tools,
             interrupt_on=interrupt_on,
             settings=self._settings,

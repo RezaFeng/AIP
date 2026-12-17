@@ -12,18 +12,17 @@ import time
 import zipfile
 
 import pytest
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.tool import SandboxLeaseState
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
-from app.models.base import CustomBaseModel
 from app.models.sandbox import SandboxLease
 from app.models.session import AgentSession
 from app.models.skill import Skill, SkillVersion
 from app.services.runs.lifecycle import claim_run, create_run
-from app.services.sandbox.contract import SandboxSkillMount, build_safe_tar_gz, extract_safe_tar_gz
+from app.services.sandbox.contract import SandboxResourceSpec, SandboxSkillMount, build_safe_tar_gz, extract_safe_tar_gz
 from app.services.sandbox.opensandbox import OpenSandboxBackend, _sanitize_metadata_label
 from app.services.sandbox.sessions import (
     SandboxSessionManager,
@@ -34,6 +33,7 @@ from app.services.sandbox.sessions import (
 from app.services.skills.bindings import load_referenced_skill_package_hashes
 from app.services.skills.package import materialize_package_cache
 from tests.support.sandbox import InMemorySandboxFiles
+from tests.support.v2 import create_test_sqlite_engine
 
 
 def _make_zip_bytes() -> bytes:
@@ -133,8 +133,9 @@ class _NativeMountFakeBackend:
         scope_key: str,
         ttl_seconds: int,
         skill_mounts: Sequence[SandboxSkillMount] = (),
+        resource_spec: SandboxResourceSpec | None = None,
     ) -> _NativeMountFakeInstance:
-        del scope_key, ttl_seconds
+        del scope_key, ttl_seconds, resource_spec
         sid = f"sbx-native-{len(self.created) + 1}"
         inst = _NativeMountFakeInstance(sid, self.instances, skill_mounts)
         self.instances[sid] = inst
@@ -153,10 +154,8 @@ class _NativeMountFakeBackend:
 @pytest.mark.anyio
 async def test_session_manager_native_skill_mounts_zero_copy_and_rebuild_on_change(tmp_path: Path) -> None:
     """原生只读卷挂载零 write_skill_file 拷贝；同会话 Skill 版本变更时重建沙箱并无损恢复 /workspace。"""
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'native-mounts.db'}")
+    engine = create_test_sqlite_engine(tmp_path / "native-mounts.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(CustomBaseModel.metadata.create_all)
     async with sessions.begin() as db:
         db.add(Admin(id=1, username="tester", password="x", role="admin"))
         db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
@@ -295,11 +294,8 @@ async def test_prune_local_tool_directories_uses_mark_and_sweep_for_cas_skills(
     """CAS Skill 目录应按可达性保护：保留活跃 Skill/在用沙箱挂载，仅清理无引用废弃包与 .tmp-* 残留。"""
     import app.services.sandbox.sessions as sessions_mod
 
-    db_path = tmp_path / "cas_gc.db"
-    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    engine = create_test_sqlite_engine(tmp_path / "cas_gc.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(CustomBaseModel.metadata.create_all)
 
     storage_dir = tmp_path / "sandbox-cache"
     packages_dir = storage_dir / "packages"

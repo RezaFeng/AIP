@@ -198,8 +198,9 @@ class StaticCodeSandbox:
         scope_key: str,
         ttl_seconds: int,
         skill_mounts: Sequence[Any] = (),
+        resource_spec: Any = None,
     ) -> _StaticSandboxInstance:
-        del scope_key, ttl_seconds, skill_mounts
+        del scope_key, ttl_seconds, skill_mounts, resource_spec
         self._counter += 1
         inst = _StaticSandboxInstance(self, f"static-{self._counter}")
         self._instances[inst.sandbox_id] = inst

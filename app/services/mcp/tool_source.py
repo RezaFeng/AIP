@@ -455,7 +455,6 @@ class McpToolSource:
                         remote_name=row.remote_name,
                     ),
                     alias_names=(row.remote_name, row.display_name),
-                    catalog_entry_line=f"- {row.display_name} -> `{tool_name}`",
                 )
             )
         return result
