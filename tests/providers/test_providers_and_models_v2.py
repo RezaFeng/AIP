@@ -8,8 +8,11 @@ import pytest
 from pydantic_ai.exceptions import ModelContextWindowExceededError
 
 from app.core.enums.common import UserRole
+from app.core.enums.governance import GrantAccessLevel, GranteeType, ResourceType
 from app.models.agent import AgentConfig
 from app.schemas.provider import ModelTestOut
+from app.services.auth.grants import upsert_resource_grant
+from app.services.auth.hooks import get_asset_publication_adapter
 from app.services.providers.dialects import (
     ProviderContextOverflowError,
     get_standard_model,
@@ -74,7 +77,7 @@ async def test_provider_model_crud_direct_capabilities_defaults_and_connectivity
         assert p_upd2.status_code == 200
         assert p_upd2.json()["has_api_key"] is False
 
-        # 创建逻辑模型：默认附带 text/streaming/tools 能力，不再排队后台探活
+        # 创建逻辑模型：默认从 Pydantic AI 原生 ModelProfile 派生能力（Qwen3 原生含 reasoning/vision/structured_output），不再排队后台探活
         m_resp = await client.post(
             "/api/v2/models",
             headers=admin_h,
@@ -90,9 +93,13 @@ async def test_provider_model_crud_direct_capabilities_defaults_and_connectivity
         assert model["provider_id"] == provider["id"]
         assert model["external_id"] == "Qwen3-32B"
         assert model["probe_status"] == "idle"
-        assert set(model["effective_capabilities"]) == {"text", "streaming", "tools"}
+        assert model["owner_scope"] == "tenant"
+        assert model["publish_status"] == "draft"
+        assert model["published_version"] is None
+        assert {"text", "streaming", "tools", "vision", "structured_output", "reasoning"} <= set(model["native_capabilities"])
+        assert set(model["effective_capabilities"]) == set(model["native_capabilities"])
 
-        # 批量导入支持直接声明 capabilities（重复项自动跳过）
+        # 批量导入支持能力差量覆写（重复项自动跳过）
         imp = await client.post(
             "/api/v2/models/batch-import",
             headers=admin_h,
@@ -103,7 +110,7 @@ async def test_provider_model_crud_direct_capabilities_defaults_and_connectivity
                     {
                         "external_id": "Qwen3-8B",
                         "display_name": "Qwen3 8B",
-                        "capabilities": ["text", "streaming", "tools", "reasoning"],
+                        "capability_overrides": {"vision": False, "reasoning": True},
                     },
                 ],
             },
@@ -112,7 +119,8 @@ async def test_provider_model_crud_direct_capabilities_defaults_and_connectivity
         assert len(imp.json()["created"]) == 1
         assert imp.json()["skipped_existing"] == ["Qwen3-32B"]
         imported_id = imp.json()["created"][0]["id"]
-        assert set(imp.json()["created"][0]["effective_capabilities"]) == {"text", "streaming", "tools", "reasoning"}
+        assert "reasoning" in imp.json()["created"][0]["effective_capabilities"]
+        assert "vision" not in imp.json()["created"][0]["effective_capabilities"]
 
         # POST /models/{id}/probes 执行轻量连通性 Ping 并返回 ModelTestOut
         async def _fake_probe_model(*, target):
@@ -135,16 +143,40 @@ async def test_provider_model_crud_direct_capabilities_defaults_and_connectivity
         assert m_latest.status_code == 200
         assert m_latest.json()["probe_status"] == "verified"
 
-        # 直接更新能力清单与覆写项
+        # 差量更新能力覆写项（关闭 tools/vision/reasoning）
         m_upd = await client.post(
             f"/api/v2/models/{model['id']}/update",
             headers={**admin_h, "If-Match": m_latest.headers["etag"]},
-            json={"capabilities": ["text", "tools"], "capability_overrides": {"vision": True, "tools": False}},
+            json={"capability_overrides": {"vision": True, "tools": False, "reasoning": False}},
         )
         assert m_upd.status_code == 200, m_upd.text
-        assert set(m_upd.json()["effective_capabilities"]) == {"text", "vision"}
+        assert "vision" in m_upd.json()["effective_capabilities"]
+        assert "tools" not in m_upd.json()["effective_capabilities"]
+        assert "reasoning" not in m_upd.json()["effective_capabilities"]
 
-        # 普通用户仅可见具备 text 生效能力的模型
+        # 未发布模型普通用户在消费态不可见；发布并授权给本租户后可见
+        avail_before = await client.get("/api/v2/models?available_only=true", headers=user_h)
+        assert avail_before.status_code == 200
+        assert avail_before.json()["items"] == []
+
+        adapter = get_asset_publication_adapter(ResourceType.MODEL.value)
+        assert adapter is not None
+        async with env.sessions.begin() as db:
+            for mid in (model["id"], imported_id):
+                ver, snap, digest = await adapter.capture_publish_snapshot(db, mid)
+                await adapter.commit_publication(db, mid, target_version=ver, snapshot=snap, snapshot_sha256=digest)
+                await upsert_resource_grant(
+                    db,
+                    tenant_id=1,
+                    resource_type=ResourceType.MODEL,
+                    resource_id=mid,
+                    grantee_type=GranteeType.TENANT,
+                    grantee_id="1",
+                    access_level=GrantAccessLevel.USE,
+                    granted_by_user_id=1,
+                    skip_validators=True,
+                )
+
         avail_for_user = await client.get("/api/v2/models?available_only=true", headers=user_h)
         assert avail_for_user.status_code == 200
         assert {m["id"] for m in avail_for_user.json()["items"]} == {model["id"], imported_id}
@@ -163,7 +195,7 @@ async def test_provider_model_crud_direct_capabilities_defaults_and_connectivity
             "rerank_default": None,
         }
 
-        # 引用保护：被 Agent 引用的模型禁止删除
+        # 引用保护：被 Agent 引用且未传迁移策略的模型禁止删除，并返回结构化引用摘要
         async with env.sessions.begin() as db:
             db.add(
                 AgentConfig(
@@ -184,6 +216,8 @@ async def test_provider_model_crud_direct_capabilities_defaults_and_connectivity
         )
         assert del_blocked.status_code == 409
         assert del_blocked.json()["code"] == "MODEL_IN_USE"
+        assert del_blocked.json()["data"]["total_agents"] == 1
+        assert del_blocked.json()["data"]["agents"][0]["usage_fields"] == ["summary", "fallback"]
 
 
 @pytest.mark.anyio
@@ -200,7 +234,7 @@ async def test_capability_overrides_respected_across_all_six_sites(
     from pydantic_ai import Tool
 
     from app.core.enums.artifact import ArtifactOrigin, ArtifactState
-    from app.core.enums.model import ModelCapability, ModelKind, ProviderKind
+    from app.core.enums.model import ModelKind, ProviderKind
     from app.core.enums.tool import RecoveryPolicy, ToolEffect
     from app.core.http import CustomException
     from app.core.settings import AppSettings, ArtifactStorageSettings
@@ -247,52 +281,56 @@ async def test_capability_overrides_respected_across_all_six_sites(
             db.add(provider)
             await db.flush()
 
-            # 模型 A：未在 verified_capabilities 声明 vision/tools，但通过 capability_overrides 开启
+            # 模型 A：通过 capability_overrides 显式开启 vision/tools
             model_on = ModelCatalog(
                 provider_id=provider.id,
                 external_id="override-on",
                 display_name="Override ON",
                 model_kind=ModelKind.CHAT,
-                verified_capabilities=[ModelCapability.TEXT.value],
                 capability_overrides={"vision": True, "tools": True},
+                published_version=1,
                 creator_id=1,
                 status=1,
                 is_deleted=0,
             )
-            # 模型 B：在 verified_capabilities 声明 vision/tools，通过 capability_overrides 同时关闭 tools 与 vision
+            # 模型 B：通过 capability_overrides 同时关闭 tools 与 vision
             model_off = ModelCatalog(
                 provider_id=provider.id,
                 external_id="override-off",
                 display_name="Override OFF",
                 model_kind=ModelKind.CHAT,
-                verified_capabilities=[
-                    ModelCapability.TEXT.value,
-                    ModelCapability.VISION.value,
-                    ModelCapability.TOOLS.value,
-                ],
                 capability_overrides={"vision": False, "tools": False},
+                published_version=1,
                 creator_id=1,
                 status=1,
                 is_deleted=0,
             )
-            # 模型 C：保留 tools，仅通过 capability_overrides 关闭 vision（验证 workspace FileSystem.max_media_bytes）
+            # 模型 C：保留原生 tools，仅通过 capability_overrides 关闭 vision（验证 workspace FileSystem.max_media_bytes）
             model_vision_off = ModelCatalog(
                 provider_id=provider.id,
                 external_id="override-vision-off",
                 display_name="Override Vision OFF",
                 model_kind=ModelKind.CHAT,
-                verified_capabilities=[
-                    ModelCapability.TEXT.value,
-                    ModelCapability.VISION.value,
-                    ModelCapability.TOOLS.value,
-                ],
                 capability_overrides={"vision": False},
+                published_version=1,
                 creator_id=1,
                 status=1,
                 is_deleted=0,
             )
             db.add_all([model_on, model_off, model_vision_off])
             await db.flush()
+            for seeded in (model_on, model_off, model_vision_off):
+                await upsert_resource_grant(
+                    db,
+                    tenant_id=1,
+                    resource_type=ResourceType.MODEL,
+                    resource_id=seeded.id,
+                    grantee_type=GranteeType.TENANT,
+                    grantee_id="1",
+                    access_level=GrantAccessLevel.USE,
+                    granted_by_user_id=1,
+                    skip_validators=True,
+                )
 
             conn = McpConnection(
                 owner_id=1,
@@ -556,8 +594,8 @@ async def test_capability_overrides_respected_across_all_six_sites(
 
 
 @pytest.mark.anyio
-async def test_model_probe_confirms_overrides_and_auto_detects_reasoning(tmp_path: Path):
-    """方案 A 回归：连通探测成功时将生效能力确认至 verified_capabilities 并支持自动识别 reasoning。"""
+async def test_model_probe_preserves_capability_overrides_without_clearing(tmp_path: Path):
+    """模块 1 回归：连通探测仅更新 probe_status 与可用性，严禁清空或改写手工 capability_overrides。"""
     async with v2_test_env(tmp_path, db_name="probe-caps.db") as env:
         client = env.client
         admin_h = env.auth("admin")
@@ -569,21 +607,22 @@ async def test_model_probe_confirms_overrides_and_auto_detects_reasoning(tmp_pat
         assert prov.status_code == 201
         pid = prov.json()["id"]
 
-        # 1. 手动覆写 reasoning=True -> 探测成功后写入 verified_capabilities 且清空多余 overrides
+        # 1. 手动覆写 reasoning=True, vision=False -> 探测成功后严禁清空 capability_overrides
         m1 = (
             await client.post(
                 "/api/v2/models",
                 headers=admin_h,
                 json={
                     "provider_id": pid,
-                    "external_id": "deepseek-flash",
-                    "display_name": "DeepSeek Flash",
-                    "capability_overrides": {"reasoning": True},
+                    "external_id": "deepseek-chat",
+                    "display_name": "DeepSeek Chat",
+                    "capability_overrides": {"reasoning": True, "vision": False},
                 },
             )
         ).json()
-        assert "reasoning" not in m1["verified_capabilities"]
+        assert "reasoning" not in m1["native_capabilities"]
         assert "reasoning" in m1["effective_capabilities"]
+        assert "vision" not in m1["effective_capabilities"]
 
         async def _ok_plain(*, target):
             return ModelTestOut(model_id=target.model_id, external_id=target.external_id, available=True, latency_ms=25, upstream_status_code=200)
@@ -592,18 +631,25 @@ async def test_model_probe_confirms_overrides_and_auto_detects_reasoning(tmp_pat
             assert (await client.post(f"/api/v2/models/{m1['id']}/probes", headers=admin_h)).status_code == 200
         m1_after = (await client.get(f"/api/v2/models/{m1['id']}", headers=admin_h)).json()
         assert m1_after["probe_status"] == "verified"
-        assert "reasoning" in m1_after["verified_capabilities"]
+        assert m1_after["capability_overrides"] == {"reasoning": True, "vision": False}
         assert "reasoning" in m1_after["effective_capabilities"]
-        assert m1_after["capability_overrides"] == {}
+        assert "vision" not in m1_after["effective_capabilities"]
 
-        # 2. 未勾选 reasoning 但探测响应检测到思考内容 -> 自动补充 reasoning
+        # 2. 原生 deepseek-reasoner 自动派生 reasoning；手工关闭 reasoning=False 探测后依然保留关闭
         m2 = (
             await client.post(
                 "/api/v2/models",
                 headers=admin_h,
-                json={"provider_id": pid, "external_id": "deepseek-reasoner", "display_name": "DeepSeek Reasoner"},
+                json={
+                    "provider_id": pid,
+                    "external_id": "deepseek-reasoner",
+                    "display_name": "DeepSeek Reasoner",
+                    "capability_overrides": {"reasoning": False},
+                },
             )
         ).json()
+        assert "reasoning" in m2["native_capabilities"]
+        assert "reasoning" not in m2["effective_capabilities"]
 
         async def _ok_reasoning(*, target):
             return ModelTestOut(
@@ -618,30 +664,23 @@ async def test_model_probe_confirms_overrides_and_auto_detects_reasoning(tmp_pat
 
         with patch("app.services.providers.catalog.probe_model", new=_ok_reasoning):
             assert (await client.post(f"/api/v2/models/{m2['id']}/probes", headers=admin_h)).status_code == 200
-        m2_after = (await client.get(f"/api/v2/models/{m2['id']}", headers=admin_h)).json()
-        assert "reasoning" in m2_after["verified_capabilities"]
-        assert m2_after["capability_overrides"] == {}
+        m2_resp = await client.get(f"/api/v2/models/{m2['id']}", headers=admin_h)
+        m2_after = m2_resp.json()
+        assert m2_after["probe_status"] == "verified"
+        assert m2_after["capability_overrides"] == {"reasoning": False}
+        assert "reasoning" not in m2_after["effective_capabilities"]
 
-        # 3. 人工显式关闭 reasoning=False -> 即使探测观测到思考也不强行开启
-        m3 = (
-            await client.post(
-                "/api/v2/models",
-                headers=admin_h,
-                json={
-                    "provider_id": pid,
-                    "external_id": "deepseek-no-think",
-                    "display_name": "DeepSeek NoThink",
-                    "capability_overrides": {"reasoning": False},
-                },
-            )
-        ).json()
-        with patch("app.services.providers.catalog.probe_model", new=_ok_reasoning):
-            assert (await client.post(f"/api/v2/models/{m3['id']}/probes", headers=admin_h)).status_code == 200
-        m3_after = (await client.get(f"/api/v2/models/{m3['id']}", headers=admin_h)).json()
-        assert "reasoning" not in m3_after["verified_capabilities"]
-        assert "reasoning" not in m3_after["effective_capabilities"]
+        # 3. 传 capability_overrides={"reasoning": None} 删除该覆写恢复原生 reasoning=True
+        m2_restored = await client.post(
+            f"/api/v2/models/{m2['id']}/update",
+            headers={**admin_h, "If-Match": m2_resp.headers["etag"]},
+            json={"capability_overrides": {"reasoning": None}},
+        )
+        assert m2_restored.status_code == 200, m2_restored.text
+        assert m2_restored.json()["capability_overrides"] == {}
+        assert "reasoning" in m2_restored.json()["effective_capabilities"]
 
-        # 4. 探测失败时不改写 verified_capabilities 与 capability_overrides
+        # 4. 探测失败时不改写 capability_overrides
         m4 = (
             await client.post(
                 "/api/v2/models",
@@ -669,7 +708,6 @@ async def test_model_probe_confirms_overrides_and_auto_detects_reasoning(tmp_pat
             assert (await client.post(f"/api/v2/models/{m4['id']}/probes", headers=admin_h)).status_code == 200
         m4_after = (await client.get(f"/api/v2/models/{m4['id']}", headers=admin_h)).json()
         assert m4_after["probe_status"] == "failed"
-        assert "reasoning" not in m4_after["verified_capabilities"]
         assert m4_after["capability_overrides"] == {"reasoning": True}
 
 

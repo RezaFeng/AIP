@@ -27,6 +27,7 @@ from pydantic_ai.models.openai import (
     OpenAIResponsesModelSettings,
     OpenAIStreamedResponse,
 )
+from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings, merge_model_settings
@@ -37,7 +38,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.concurrency import QoSLane as QoSLane
 from app.core.custom_exception import CustomException
-from app.core.enums.governance import ResourceType
 from app.core.enums.model import ModelCapability, ModelKind, ModelThinkingMode, ProviderKind
 from app.core.lifespan import register_shutdown_hook
 from app.core.security import RequestActorContext
@@ -45,18 +45,18 @@ from app.core.tenant import TenantScopeMode, get_tenant_scope
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.services.auth.grants import (
     GrantPrincipalContext,
-    load_effective_grants,
     principal_context_from_actor,
     resolve_principal_context,
 )
 from app.services.auth.tenants import get_tenant_max_model_concurrency
 from app.services.providers.auth import ProviderHttpxAuth, RequestContext as RequestContext
-from app.services.providers.availability import effective_capabilities
+from app.services.providers.availability import effective_capabilities, filter_authorized_model_ids
 from app.services.providers.client_pool import TransportProfile, close_all_provider_clients, get_provider_client_pool
 from app.services.providers.dialects import (
     DialectProfile, ModelCircuitOpenError, ProviderConnectionError, ProviderContextOverflowError,
     ProviderStatusError, ProviderTimeoutError, allows_sampling_params, build_thinking_payload, is_model_context_overflow,
-    resolve_dialect, resolve_effective_context_window, strip_thinking_for_policy, supports_max_completion_tokens,
+    resolve_dialect, resolve_effective_context_window, resolve_native_model_profile, strip_thinking_for_policy,
+    supports_max_completion_tokens,
 )
 from app.services.providers.resilience import (
     FAILOVER_EXCEPTIONS, MODEL_RETRY_WINDOW_SECONDS as MODEL_RETRY_WINDOW_SECONDS, TargetSlotGuard,
@@ -134,11 +134,12 @@ class RerankResult:
 
 def build_model_target(model: ModelCatalog, provider: ProviderConnection) -> ModelTarget:
     """将 ModelCatalog 与 ProviderConnection 组装为不可变执行目标。"""
-    caps = frozenset(effective_capabilities(model))
+    provider_kind = provider.kind or ProviderKind.OPENAI_CHAT
+    caps = frozenset(effective_capabilities(model, provider_kind=provider_kind))
     return ModelTarget(
         model_id=int(model.id or 0),
         provider_id=int(provider.id or 0),
-        provider_kind=provider.kind or ProviderKind.OPENAI_CHAT,
+        provider_kind=provider_kind,
         base_url=provider.base_url,
         external_id=model.external_id,
         auth_type=getattr(provider, "auth_type", "bearer"),
@@ -172,7 +173,7 @@ async def resolve_model_targets(
     actor: RequestActorContext | None = None,
     principal_ctx: GrantPrincipalContext | None = None,
 ) -> list[ModelTarget]:
-    """按 [primary, *fallback_model_ids] 顺序批量加载可用且已授权的模型与通道目标（含平台共享模型 ResourceGrant 校验与租户并发配额）。"""
+    """按 [primary, *fallback_model_ids] 顺序批量加载已发布且具备有效两层 ResourceGrant 授权的模型与通道目标（含租户并发配额）。"""
     ordered_ids = list(dict.fromkeys(mid for mid in (primary_model_id, *(fallback_model_ids or ())) if isinstance(mid, int) and mid > 0))
     if not ordered_ids:
         return []
@@ -184,6 +185,7 @@ async def resolve_model_targets(
                 ModelCatalog.id.in_(ordered_ids),
                 ModelCatalog.is_deleted == 0,
                 ModelCatalog.status == 1,
+                ModelCatalog.published_version.is_not(None),
                 ModelCatalog.model_kind == ModelKind.CHAT,
                 ProviderConnection.is_deleted == 0,
                 ProviderConnection.status == 1,
@@ -200,26 +202,25 @@ async def resolve_model_targets(
         if actor is not None
         else (scope.tenant_id if scope.mode == TenantScopeMode.TENANT else None)
     )
-    platform_shared_ids = [int(model.id) for model, _prov in rows if model.tenant_id is None]
-    authorized_shared_ids: set[int] | None = None
-    if platform_shared_ids and resolved_tid is not None:
-        if principal_ctx is not None:
-            ctx = principal_ctx
-        elif actor is not None:
-            ctx = principal_context_from_actor(actor)
-        elif actor_id is not None:
-            ctx = await resolve_principal_context(db, tenant_id=resolved_tid, user_id=actor_id)
-        else:
-            ctx = GrantPrincipalContext(tenant_id=resolved_tid, user_id=0)
-        if not ctx.is_platform_admin:
-            grants = await load_effective_grants(db, ctx, ResourceType.MODEL, platform_shared_ids)
-            authorized_shared_ids = {int(g.resource_id) for g in grants}
+    authorized_ids: set[int] | None = None
+    if principal_ctx is not None:
+        ctx: GrantPrincipalContext | None = principal_ctx
+    elif actor is not None:
+        ctx = principal_context_from_actor(actor)
+    elif resolved_tid is not None and actor_id is not None:
+        ctx = await resolve_principal_context(db, tenant_id=resolved_tid, user_id=actor_id)
+    elif resolved_tid is not None:
+        ctx = GrantPrincipalContext(tenant_id=resolved_tid, user_id=0)
+    else:
+        ctx = None
+    if ctx is not None:
+        authorized_ids = await filter_authorized_model_ids(db, ctx, [model for model, _prov in rows])
     tenant_max_conc: int | None = None
     if resolved_tid is not None:
         tenant_max_conc = await get_tenant_max_model_concurrency(db, resolved_tid)
     by_id: dict[int, ModelTarget] = {}
     for model, provider in rows:
-        if model.tenant_id is None and authorized_shared_ids is not None and int(model.id) not in authorized_shared_ids:
+        if authorized_ids is not None and int(model.id) not in authorized_ids:
             continue
         target = build_model_target(model, provider)
         if tenant_max_conc is not None:
@@ -355,29 +356,63 @@ def _safe_header_text(value: str | None) -> str | None:
 
 def _build_target_profile(target: ModelTarget) -> OpenAIModelProfile:
     d = target.dialect
-    has_structured = target.capabilities is None or ModelCapability.STRUCTURED_OUTPUT.value in target.capabilities
-    has_tools = target.capabilities is None or ModelCapability.TOOLS.value in target.capabilities
+    native = resolve_native_model_profile(
+        target.external_id,
+        standard_model=target.standard_model,
+        provider_kind=target.provider_kind,
+        model_kind=target.model_kind,
+    )
+    if target.capabilities is not None:
+        has_tools = ModelCapability.TOOLS.value in target.capabilities
+        has_vision = ModelCapability.VISION.value in target.capabilities
+        has_structured = ModelCapability.STRUCTURED_OUTPUT.value in target.capabilities
+        has_reasoning = ModelCapability.REASONING.value in target.capabilities
+    else:
+        has_tools = bool(native.get("supports_tools", True))
+        has_vision = bool(native.get("supports_image_input", True))
+        has_structured = bool(native.get("supports_json_schema_output", True))
+        if target.has_reasoning is not None:
+            has_reasoning = bool(target.has_reasoning)
+        else:
+            has_reasoning = bool(native.get("supports_thinking", False) or native.get("openai_supports_reasoning", False))
+
     if d.structured_output_mode == "prompted":
-        structured_mode = "prompted"
+        structured_mode: Literal["native", "tool", "prompted"] = "prompted"
+        supports_json_schema = False
     elif d.structured_output_mode in {"json_schema", "native"}:
         structured_mode = "native" if has_structured else ("tool" if has_tools else "prompted")
+        supports_json_schema = bool(has_structured)
     else:
         structured_mode = "tool" if has_tools else "prompted"
-    return {
-        **_DEFAULT_PROFILE,
+        supports_json_schema = False
+
+    if not d.parse_inline_think_tags:
+        thinking_tags = _NO_THINK_TAGS
+    elif (d.think_open_tag, d.think_close_tag) != ("<think>", "</think>") or "thinking_tags" not in native:
+        thinking_tags = (d.think_open_tag, d.think_close_tag)
+    else:
+        thinking_tags = native["thinking_tags"]
+
+    overlay: OpenAIModelProfile = {
         "supports_tools": has_tools,
-        "supports_json_schema_output": bool(has_structured and d.structured_output_mode in {"json_schema", "native"}),
+        "supports_image_input": has_vision,
+        "supports_json_schema_output": supports_json_schema,
         "default_structured_output_mode": structured_mode,
-        "thinking_tags": (d.think_open_tag, d.think_close_tag) if d.parse_inline_think_tags else _NO_THINK_TAGS,
-        "context_window": target.context_window,
-        "openai_supports_reasoning": bool(target.has_reasoning),
-        "openai_chat_thinking_field": "reasoning_content",
+        "supports_thinking": has_reasoning,
+        "openai_supports_reasoning": has_reasoning,
+        "thinking_tags": thinking_tags,
+        "context_window": target.context_window if target.context_window is not None else native.get("context_window"),
+        "openai_chat_thinking_field": native.get("openai_chat_thinking_field") or "reasoning_content",
         "openai_chat_send_back_thinking_parts": "field" if d.reasoning_history_policy == "keep_in_turn_strip_cross_turn" else False,
         "openai_supports_strict_tool_definition": False,
         "openai_chat_supports_max_completion_tokens": supports_max_completion_tokens(target.external_id),
         "openai_chat_function_tools_require_reasoning_off": False,
         "openai_chat_supports_allowed_tools": False,
     }
+    if not has_reasoning:
+        overlay["thinking_always_enabled"] = False
+        overlay["thinking_enabled_by_default"] = False
+    return cast(OpenAIModelProfile, merge_profile(native, overlay))
 
 
 def _stamp_details(

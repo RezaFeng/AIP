@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import ipaddress
-from typing import Any
+from typing import Any, cast
 
 from genai_prices.data import providers as _GENAI_PROVIDERS
 import httpx
@@ -21,9 +21,13 @@ from pydantic_ai.messages import (
     ThinkingPartDelta,
     UserPromptPart,
 )
+from pydantic_ai.profiles import ModelProfile, merge_profile
+from pydantic_ai.profiles._family import vendor_family_model_profile
+from pydantic_ai.profiles.openai import OpenAIModelProfile, openai_model_profile
+from pydantic_ai.providers.vllm import VLLMProvider
 
 from app.core.custom_exception import CustomException
-from app.core.enums.model import ModelKind, ModelThinkingMode, ProviderKind
+from app.core.enums.model import ModelCapability, ModelKind, ModelThinkingMode, ProviderKind
 from app.core.enums.run import RunModelFailureReason
 
 _FORBIDDEN_HEADER_NAMES = frozenset({"host", "content-length", "transfer-encoding"})
@@ -591,6 +595,107 @@ def validate_headers(headers: Mapping[str, str]) -> None:
             raise CustomException(status_code=400, custom_code=10006, detail="自定义请求头无效") from None
         if name.lower() in _FORBIDDEN_HEADER_NAMES:
             raise CustomException(status_code=400, custom_code=10006, detail="自定义请求头包含传输保留字段")
+
+
+_DEFAULT_CHAT_MODEL_PROFILE: OpenAIModelProfile = OpenAIModelProfile(
+    supports_tools=True,
+    supports_text_output=True,
+    supports_image_input=True,
+    supports_json_schema_output=True,
+    supports_json_object_output=True,
+    default_structured_output_mode="native",
+)
+_VLLM_FAMILY_PREFIXES: tuple[str, ...] = (
+    "llama",
+    "gemma",
+    "qwen",
+    "qwq",
+    "deepseek",
+    "mistral",
+    "command",
+    "c4ai-command",
+    "gpt-oss",
+    "glm",
+)
+
+
+def _matches_vllm_family(model_name: str) -> bool:
+    lowered = model_name.strip().lower()
+    bare = lowered.rpartition("/")[2]
+    return any(lowered.startswith(prefix) or bare.startswith(prefix) for prefix in _VLLM_FAMILY_PREFIXES)
+
+
+def resolve_native_model_profile(
+    external_id: str,
+    *,
+    standard_model: str | None = None,
+    provider_kind: str = ProviderKind.OPENAI_CHAT,
+    model_kind: str = ModelKind.CHAT,
+) -> OpenAIModelProfile:
+    """基于 Pydantic AI 原生 ModelProfile 体系解析逻辑模型的权威原生能力画像（纯函数）。"""
+    del provider_kind
+    kind = ModelKind(model_kind) if isinstance(model_kind, str) else model_kind
+    if kind != ModelKind.CHAT:
+        return OpenAIModelProfile(
+            supports_tools=False,
+            supports_text_output=False,
+            supports_image_input=False,
+            supports_json_schema_output=False,
+            supports_json_object_output=False,
+            supports_thinking=False,
+            openai_supports_reasoning=False,
+        )
+
+    resolved: ModelProfile | None = None
+    cleaned_std = standard_model.strip() if isinstance(standard_model, str) and standard_model.strip() else None
+    if cleaned_std:
+        if ":" in cleaned_std:
+            vendor, model_id = cleaned_std.split(":", 1)
+            vendor = vendor.strip()
+            model_id = model_id.strip()
+            resolved = vendor_family_model_profile(f"{vendor}/{model_id}")
+            if resolved is None and model_id:
+                resolved = openai_model_profile(model_id)
+        else:
+            resolved = vendor_family_model_profile(cleaned_std)
+            if resolved is None:
+                resolved = openai_model_profile(cleaned_std)
+    else:
+        cleaned_ext = (external_id or "").strip()
+        if cleaned_ext:
+            resolved = vendor_family_model_profile(cleaned_ext)
+            if resolved is None and _matches_vllm_family(cleaned_ext):
+                resolved = VLLMProvider.model_profile(cleaned_ext)
+            if resolved is None:
+                bare_ext = cleaned_ext.rpartition("/")[2] if "/" in cleaned_ext else cleaned_ext
+                resolved = openai_model_profile(bare_ext)
+
+    return cast(OpenAIModelProfile, merge_profile(_DEFAULT_CHAT_MODEL_PROFILE, resolved))
+
+
+def native_capabilities_from_profile(
+    profile: Mapping[str, Any],
+    *,
+    model_kind: ModelKind | str = ModelKind.CHAT,
+) -> list[str]:
+    """从 Pydantic AI ModelProfile 纯派生原生模型能力标签列表。"""
+    kind = ModelKind(model_kind) if isinstance(model_kind, str) else model_kind
+    if kind == ModelKind.EMBEDDING:
+        return [ModelCapability.EMBEDDING.value]
+    if kind == ModelKind.RERANK:
+        return [ModelCapability.RERANK.value]
+    caps: set[str] = {ModelCapability.STREAMING.value}
+    if profile.get("supports_text_output", True) is not False:
+        caps.add(ModelCapability.TEXT.value)
+    if bool(profile.get("supports_tools", False)):
+        caps.add(ModelCapability.TOOLS.value)
+    if bool(profile.get("supports_image_input", False)):
+        caps.add(ModelCapability.VISION.value)
+    if bool(profile.get("supports_json_schema_output", False)):
+        caps.add(ModelCapability.STRUCTURED_OUTPUT.value)
+    if bool(profile.get("supports_thinking", False)) or bool(profile.get("openai_supports_reasoning", False)):
+        caps.add(ModelCapability.REASONING.value)
+    return [cap.value for cap in ModelCapability if cap.value in caps]
 
 
 def infer_model_kind(external_id: str) -> ModelKind:

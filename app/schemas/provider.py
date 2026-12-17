@@ -5,6 +5,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 
+from app.core.enums.governance import AssetOwnerScope, AssetPublishStatus
 from app.core.enums.model import (
     ModelCapability,
     ModelDefaultSlot,
@@ -56,6 +57,11 @@ class ProviderCreateIn(BaseModel):
     max_concurrency: int | None = Field(default=None, ge=1, le=4096, description="单通道最大在途请求并发数", examples=[32])
     remark: str | None = Field(default=None, max_length=512, description="备注", examples=["内网推理通道"])
     status: Literal[0, 1] = Field(default=1, description="状态：1 启用，0 停用", examples=[1])
+    scope: AssetOwnerScope = Field(
+        default=AssetOwnerScope.TENANT,
+        description="推理通道归属作用域（tenant 租户级，platform 平台级统发）",
+        examples=["tenant"],
+    )
 
 
 class ProviderUpdateIn(BaseModel):
@@ -102,6 +108,8 @@ class ProviderOut(BaseModel):
     remark: str | None = Field(default=None, description="备注", examples=["内网推理通道"])
     status: int | None = Field(description="状态：1 启用，0 停用", examples=[1])
     creator_id: int = Field(description="创建人 ID", examples=[1])
+    owner_scope: AssetOwnerScope = Field(default=AssetOwnerScope.TENANT, description="推理通道归属作用域", examples=["tenant"])
+    can_edit: bool = Field(default=False, description="当前主体是否具有编辑与管理该推理通道的权限", examples=[True])
     version: int = Field(default=1, description="并发乐观锁版本号", examples=[1])
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-12-10T10:00:00Z"])
     updated_at: UtcDatetime = Field(validation_alias="update_time", description="更新时间（UTC）", examples=["2026-12-10T10:00:00Z"])
@@ -137,11 +145,6 @@ class ModelCreateIn(BaseModel):
     external_id: ExternalModelId = Field(description="上游模型 ID", examples=["Qwen3-32B"])
     display_name: DisplayName = Field(description="逻辑模型显示名称", examples=["Qwen3 32B"])
     model_kind: ModelKind = Field(default=ModelKind.CHAT, description="模型模态类别", examples=["chat"])
-    capabilities: list[Capability] | None = Field(
-        default=None,
-        description="模型声明能力列表；省略时按模型模态填充默认能力",
-        examples=[["text", "streaming", "tools"]],
-    )
     capability_overrides: dict[Capability, bool] = Field(
         default_factory=dict,
         description="人工能力覆写（true 强制开启，false 强制关闭）",
@@ -158,6 +161,11 @@ class ModelCreateIn(BaseModel):
     embedding_dimensions: int | None = Field(default=None, gt=0, description="向量模型输出维度", examples=[1024])
     dialect_config: dict[str, Any] = Field(default_factory=dict, description="协议参数与方言覆盖配置", examples=[{}])
     status: Literal[0, 1] = Field(default=1, description="状态：1 启用，0 停用", examples=[1])
+    scope: AssetOwnerScope = Field(
+        default=AssetOwnerScope.TENANT,
+        description="逻辑模型归属作用域（tenant 租户级，platform 平台级统发）",
+        examples=["tenant"],
+    )
 
 
 class ModelUpdateIn(BaseModel):
@@ -167,15 +175,10 @@ class ModelUpdateIn(BaseModel):
     external_id: ExternalModelId | None = Field(default=None, description="上游模型 ID", examples=["Qwen3-32B"])
     display_name: DisplayName | None = Field(default=None, description="模型显示名称", examples=["Qwen3 32B"])
     model_kind: ModelKind | None = Field(default=None, description="模型模态类别", examples=["chat"])
-    capabilities: list[Capability] | None = Field(
+    capability_overrides: dict[Capability, bool | None] | None = Field(
         default=None,
-        description="模型声明能力列表（全量替换）",
-        examples=[["text", "streaming", "tools", "vision"]],
-    )
-    capability_overrides: dict[Capability, bool] | None = Field(
-        default=None,
-        description="人工能力覆写（true 强制开启，false 强制关闭）",
-        examples=[{"vision": False}],
+        description="人工能力覆写（true 强制开启，false 强制关闭，null 清除该项恢复原生；传空对象清空全部覆写）",
+        examples=[{"vision": False, "tools": None}],
     )
     context_window: int | None = Field(default=None, gt=0, description="上下文窗口大小（Token 数）", examples=[131072])
     standard_model: str | None = Field(
@@ -215,7 +218,11 @@ class ModelOut(BaseModel):
     external_id: str = Field(description="上游模型 ID", examples=["Qwen3-32B"])
     display_name: str = Field(description="模型显示名称", examples=["Qwen3 32B"])
     model_kind: ModelKind = Field(description="模型模态类别", examples=["chat"])
-    verified_capabilities: list[Capability] = Field(description="模型声明能力列表", examples=[["text", "streaming", "tools"]])
+    native_capabilities: list[Capability] = Field(
+        default_factory=list,
+        description="基于 Pydantic AI 原生 ModelProfile 派生的默认能力列表",
+        examples=[["text", "streaming", "tools", "vision", "structured_output"]],
+    )
     capability_overrides: dict[Capability, bool] = Field(
         default_factory=dict,
         description="人工覆写能力开关（true 强制开启，false 强制关闭）",
@@ -223,7 +230,7 @@ class ModelOut(BaseModel):
     )
     effective_capabilities: list[Capability] = Field(
         default_factory=list,
-        description="结合声明能力与人工覆写后的当前生效能力",
+        description="结合原生能力与人工覆写后的当前生效能力",
         examples=[["text", "streaming", "tools"]],
     )
     capabilities_verified: bool = Field(default=False, description="是否已通过连通性探测核验", examples=[True])
@@ -255,6 +262,19 @@ class ModelOut(BaseModel):
     notice: str | None = Field(default=None, description="不可选或故障原因说明", examples=[None])
     status: int | None = Field(description="状态：1 启用，0 停用", examples=[1])
     creator_id: int = Field(description="创建人 ID", examples=[1])
+    owner_scope: AssetOwnerScope = Field(default=AssetOwnerScope.TENANT, description="逻辑模型归属作用域", examples=["tenant"])
+    publish_status: AssetPublishStatus = Field(
+        default=AssetPublishStatus.DRAFT,
+        description="模型发布治理状态",
+        examples=["published"],
+    )
+    published_version: int | None = Field(default=None, description="当前已发布对外生效的配置版本号", examples=[1, None])
+    has_unpublished_changes: bool = Field(default=False, description="是否存在未发布的草稿配置变更", examples=[False])
+    pending_ticket_id: str | None = Field(default=None, description="当前待审批的发布工单 ID", examples=[None])
+    share_scope: str = Field(default="private", description="当前最宽有效共享范围", examples=["tenant"])
+    can_edit: bool = Field(default=False, description="当前主体是否可编辑该模型配置", examples=[True])
+    can_publish: bool = Field(default=False, description="当前主体是否可发起发布或下架", examples=[True])
+    can_grant: bool = Field(default=False, description="当前主体是否可管理该模型的授权分发", examples=[True])
     version: int = Field(default=1, description="并发乐观锁版本号", examples=[1])
     created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-12-10T10:00:00Z"])
     updated_at: UtcDatetime = Field(validation_alias="update_time", description="更新时间（UTC）", examples=["2026-12-10T10:00:00Z"])
@@ -273,11 +293,6 @@ class ModelImportItem(BaseModel):
     external_id: ExternalModelId = Field(description="从供应商列表选中的模型 ID", examples=["Qwen3-32B"])
     display_name: DisplayName | None = Field(default=None, description="模型显示名称；省略时使用模型 ID", examples=["Qwen3 32B"])
     model_kind: ModelKind = Field(default=ModelKind.CHAT, description="模型模态类别", examples=["chat"])
-    capabilities: list[Capability] | None = Field(
-        default=None,
-        description="模型声明能力列表；省略时按模型模态填充默认能力",
-        examples=[["text", "streaming", "tools"]],
-    )
     capability_overrides: dict[Capability, bool] = Field(
         default_factory=dict,
         description="人工覆写能力开关（true 强制开启，false 强制关闭）",
@@ -360,3 +375,92 @@ class ModelTestOut(BaseModel):
     reasoning_detected: bool = Field(default=False, description="本次探测响应是否观测到推理思考输出", examples=[False])
     embedding_dimensions: int | None = Field(default=None, description="Embedding 实测维度", examples=[1024])
     failure: ModelProbeFailure | None = Field(default=None, description="探测失败原因", examples=["rate_limit"])
+
+
+class ModelAgentReferenceOut(BaseModel):
+    agent_id: int = Field(description="引用该模型的智能体 ID", examples=[10])
+    name: str = Field(description="智能体名称", examples=["财务分析助手"])
+    owner_id: int = Field(description="智能体所属用户 ID", examples=[2])
+    tenant_id: int | None = Field(default=None, description="智能体所属租户 ID；空值表示平台级智能体", examples=[1, None])
+    tenant_name: str | None = Field(default=None, description="智能体所属租户名称", examples=["默认租户", None])
+    usage_fields: list[Literal["default", "summary", "fallback"]] = Field(
+        description="智能体引用该模型的字段位置集合",
+        examples=[["default", "fallback"]],
+    )
+
+
+class ModelReferencesOut(BaseModel):
+    model_id: int = Field(description="被盘点的逻辑模型 ID", examples=[1])
+    total_agents: int = Field(ge=0, description="引用该模型的未删除智能体总数", examples=[2])
+    agents: list[ModelAgentReferenceOut] = Field(default_factory=list, description="引用该模型的智能体清单", examples=[[]])
+    default_slots: list[ModelDefaultSlot] = Field(default_factory=list, description="绑定该模型的默认槽位列表", examples=[["chat_default"]])
+    project_count: int = Field(ge=0, description="绑定该模型作为默认模型的项目工作区数量", examples=[1])
+    space_count: int = Field(ge=0, description="绑定该模型作为默认或路由模型的协作空间数量", examples=[1])
+    automation_count: int = Field(ge=0, description="绑定该模型作为覆写模型的自动化规则数量", examples=[0])
+
+
+class ProviderReferencesOut(BaseModel):
+    provider_id: int = Field(description="被盘点的推理通道连接 ID", examples=[1])
+    model_ids: list[int] = Field(default_factory=list, description="该通道下未删除的模型 ID 列表", examples=[[1, 2]])
+    total_agents: int = Field(ge=0, description="引用该通道下任意模型的去重智能体总数", examples=[3])
+    models: list[ModelReferencesOut] = Field(default_factory=list, description="该通道下各模型的引用盘点明细", examples=[[]])
+
+
+class ModelMigrationIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["replace", "follow_conversation"] = Field(
+        description="引用迁移策略：replace 批量替换为目标模型，follow_conversation 切回跟随对话模型（置空）",
+        examples=["replace"],
+    )
+    target_model_id: int | None = Field(
+        default=None,
+        gt=0,
+        description="replace 模式下的全局替换目标模型 ID",
+        examples=[2, None],
+    )
+    agent_overrides: dict[int, int | None] = Field(
+        default_factory=dict,
+        description="按智能体 ID 细粒度指定替换目标模型 ID（null 表示该智能体切回跟随对话模型）",
+        examples=[{10: 3, 11: None}],
+    )
+    inherit_tenant_grants: bool = Field(
+        default=False,
+        description="平台模型替换为另一平台模型时，是否自动为受影响租户补发目标模型的平台层租户授权（仅平台管理员可用）",
+        examples=[False],
+    )
+
+
+class ProviderDeactivateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    migration: ModelMigrationIn | None = Field(
+        default=None,
+        description="通道下所有受影响模型的默认迁移策略",
+        examples=[{"mode": "follow_conversation"}],
+    )
+    per_model: dict[int, ModelMigrationIn] = Field(
+        default_factory=dict,
+        description="按模型 ID 单独指定的迁移策略覆写",
+        examples=[{1: {"mode": "replace", "target_model_id": 2}}],
+    )
+
+
+class ModelDeactivateOut(BaseModel):
+    model_id: int = Field(description="已停用或删除的逻辑模型 ID", examples=[1])
+    status: int = Field(description="操作后的模型状态（0 表示已停用）", examples=[0])
+    migrated_agents: int = Field(ge=0, description="本次事务原子迁移的智能体数量", examples=[2])
+    cleared_slots: int = Field(ge=0, description="本次事务清理的默认模型槽位绑定数量", examples=[1])
+    updated_projects: int = Field(ge=0, description="本次事务迁移或清空默认模型的项目工作区数量", examples=[1])
+    updated_spaces: int = Field(ge=0, description="本次事务迁移或清空模型的协作空间数量", examples=[1])
+    updated_automations: int = Field(ge=0, description="本次事务迁移或清空覆写模型的自动化规则数量", examples=[0])
+
+
+class ProviderDeactivateOut(BaseModel):
+    provider_id: int = Field(description="已停用的推理通道连接 ID", examples=[1])
+    status: int = Field(description="操作后的通道状态（0 表示已停用）", examples=[0])
+    migrated_agents: int = Field(ge=0, description="本次事务原子迁移的智能体数量", examples=[3])
+    cleared_slots: int = Field(ge=0, description="本次事务清理的默认模型槽位绑定数量", examples=[1])
+    updated_projects: int = Field(ge=0, description="本次事务迁移或清空默认模型的项目工作区数量", examples=[1])
+    updated_spaces: int = Field(ge=0, description="本次事务迁移或清空模型的协作空间数量", examples=[1])
+    updated_automations: int = Field(ge=0, description="本次事务迁移或清空覆写模型的自动化规则数量", examples=[0])

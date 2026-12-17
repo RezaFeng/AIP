@@ -3,23 +3,24 @@
 
 from collections.abc import Mapping, Sequence
 
-from sqlalchemy import select, update
+from sqlalchemy import Select, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.governance import ResourceType
-from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelKind, ModelThinkingMode
+from app.core.enums.governance import GranteeType, ResourceType
+from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelKind, ModelThinkingMode, ProviderKind
 from app.core.enums.run import RunModelFailureReason, SessionModelReason
 from app.core.security import RequestActorContext
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.core.tenant import TenantScopeMode, get_tenant_scope
-from app.models.base import shanghai_now
+from app.models.base import Base, shanghai_now
 from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ProviderConnection
 from app.services.auth.grants import (
     GrantPrincipalContext,
-    has_resource_grant,
+    build_principal_tuples,
     principal_context_from_actor,
     resolve_principal_context,
 )
+from app.services.providers.dialects import native_capabilities_from_profile, resolve_native_model_profile
 
 MODEL_AVAILABILITY_MESSAGES: dict[str, str] = {
     RunModelFailureReason.NOT_FOUND: (
@@ -37,11 +38,33 @@ MODEL_AVAILABILITY_MESSAGES: dict[str, str] = {
 }
 
 
-def effective_capabilities(model: ModelCatalog | None) -> list[str]:
-    """单一真相源：基于自动探测 verified_capabilities 与人工 capability_overrides 计算当前生效能力。"""
+def native_capabilities(
+    model: ModelCatalog | None,
+    *,
+    provider_kind: str = ProviderKind.OPENAI_CHAT,
+) -> list[str]:
+    """纯派生：基于 Pydantic AI 原生 ModelProfile 计算模型默认能力列表。"""
     if model is None:
         return []
-    caps: set[str] = {str(cap) for cap in (getattr(model, "verified_capabilities", None) or ()) if cap}
+    model_kind = getattr(model, "model_kind", None) or ModelKind.CHAT
+    profile = resolve_native_model_profile(
+        getattr(model, "external_id", "") or "",
+        standard_model=getattr(model, "standard_model", None),
+        provider_kind=provider_kind,
+        model_kind=model_kind,
+    )
+    return native_capabilities_from_profile(profile, model_kind=model_kind)
+
+
+def effective_capabilities(
+    model: ModelCatalog | None,
+    *,
+    provider_kind: str = ProviderKind.OPENAI_CHAT,
+) -> list[str]:
+    """单一真相源：基于 Pydantic AI 原生 ModelProfile 派生能力叠加人工 capability_overrides 计算当前生效能力。"""
+    if model is None:
+        return []
+    caps: set[str] = set(native_capabilities(model, provider_kind=provider_kind))
     overrides = getattr(model, "capability_overrides", None)
     if isinstance(overrides, Mapping):
         for cap, enabled in overrides.items():
@@ -188,7 +211,7 @@ def check_model_eligibility(
     notice = model_availability_notice(model)
     if notice:
         return SessionModelReason.UNAVAILABLE, notice
-    capabilities = effective_capabilities(model)
+    capabilities = effective_capabilities(model, provider_kind=provider.kind or ProviderKind.OPENAI_CHAT)
     if ModelCapability.TEXT not in capabilities or (requires_tools and ModelCapability.TOOLS not in capabilities):
         return SessionModelReason.CAPABILITY, "模型未通过当前 Agent 所需的文本或工具调用能力验证"
     minimum_window = (max_output_tokens or 0) + CONTEXT_OVERHEAD_TOKENS + MIN_CONTEXT_INPUT_TOKENS
@@ -228,10 +251,143 @@ async def list_eligible_text_models(
     eligible = [
         (model, provider)
         for model, provider in rows
-        if ModelCapability.TEXT in effective_capabilities(model)
+        if ModelCapability.TEXT in effective_capabilities(model, provider_kind=provider.kind or ProviderKind.OPENAI_CHAT)
     ]
     eligible.sort(key=lambda pair: (0 if pair[0].id == chat_default_id else 1, pair[0].id))
     return eligible
+
+
+def platform_granted_model_ids_subquery(tenant_id: int) -> Select[tuple[int]]:
+    """构造返回指定租户在平台层（tenant_id IS NULL）已获授权的平台模型 ID 子查询。"""
+    grant_table = Base.metadata.tables["yp_resource_grant"]
+    now = shanghai_now(naive=True)
+    return (
+        select(grant_table.c.resource_id)
+        .distinct()
+        .where(
+            grant_table.c.tenant_id.is_(None),
+            grant_table.c.resource_type == ResourceType.MODEL.value,
+            grant_table.c.is_deleted == 0,
+            or_(grant_table.c.expires_at.is_(None), grant_table.c.expires_at > now),
+            tuple_(grant_table.c.grantee_type, grant_table.c.grantee_id).in_(
+                [
+                    (GranteeType.PLATFORM_ALL.value, "*"),
+                    (GranteeType.TENANT.value, str(int(tenant_id))),
+                ]
+            ),
+        )
+    )
+
+
+async def load_platform_granted_model_ids(
+    db: AsyncSession,
+    tenant_id: int,
+    model_ids: Sequence[int],
+) -> set[int]:
+    """批量查询指定租户在平台层（tenant_id IS NULL）已获授权的模型 ID 集合。"""
+    unique_ids = [int(mid) for mid in dict.fromkeys(model_ids) if mid]
+    if not unique_ids:
+        return set()
+    grant_table = Base.metadata.tables.get("yp_resource_grant")
+    if grant_table is None:
+        return set()
+    now = shanghai_now(naive=True)
+    rows = (
+        await db.scalars(
+            select(grant_table.c.resource_id)
+            .distinct()
+            .where(
+                grant_table.c.tenant_id.is_(None),
+                grant_table.c.resource_type == ResourceType.MODEL.value,
+                grant_table.c.resource_id.in_(unique_ids),
+                grant_table.c.is_deleted == 0,
+                or_(grant_table.c.expires_at.is_(None), grant_table.c.expires_at > now),
+                tuple_(grant_table.c.grantee_type, grant_table.c.grantee_id).in_(
+                    [
+                        (GranteeType.PLATFORM_ALL.value, "*"),
+                        (GranteeType.TENANT.value, str(int(tenant_id))),
+                    ]
+                ),
+            )
+        )
+    ).all()
+    return {int(rid) for rid in rows}
+
+
+async def filter_authorized_model_ids(
+    db: AsyncSession,
+    ctx: GrantPrincipalContext,
+    models: Sequence[ModelCatalog],
+) -> set[int]:
+    """按两层 ResourceGrant 契约批量判定当前主体可消费的模型 ID 集合。
+
+    - 平台统发模型（tenant_id IS NULL）：
+      1) 租户须具备平台层授权（platform_all 或 tenant=<tid>）；
+      2) 若本租户为该模型配置了租户层授权（tenant_id == ctx.tenant_id），主体须命中其中至少一条；
+         若未配置任何租户层授权，则全租户可用。
+    - 租户自建模型（tenant_id IS NOT NULL）：
+      须命中本租户内至少一条有效 ResourceGrant。
+    """
+    model_list = list(models)
+    if not model_list:
+        return set()
+    grant_table = Base.metadata.tables.get("yp_resource_grant")
+    if grant_table is None:
+        return set()
+
+    now = shanghai_now(naive=True)
+    principals = build_principal_tuples(ctx)
+    principal_set = set(principals)
+    platform_ids = [int(m.id) for m in model_list if m.tenant_id is None]
+    tenant_ids = [int(m.id) for m in model_list if m.tenant_id is not None and int(m.tenant_id) == int(ctx.tenant_id)]
+    authorized: set[int] = set()
+
+    if tenant_ids:
+        matched_tenant = (
+            await db.scalars(
+                select(grant_table.c.resource_id)
+                .distinct()
+                .where(
+                    grant_table.c.tenant_id == int(ctx.tenant_id),
+                    grant_table.c.resource_type == ResourceType.MODEL.value,
+                    grant_table.c.resource_id.in_(tenant_ids),
+                    grant_table.c.is_deleted == 0,
+                    or_(grant_table.c.expires_at.is_(None), grant_table.c.expires_at > now),
+                    tuple_(grant_table.c.grantee_type, grant_table.c.grantee_id).in_(principals),
+                )
+            )
+        ).all()
+        authorized.update(int(rid) for rid in matched_tenant)
+
+    if platform_ids:
+        layer1_granted = await load_platform_granted_model_ids(db, int(ctx.tenant_id), platform_ids)
+        if layer1_granted:
+            layer2_rows = (
+                await db.execute(
+                    select(
+                        grant_table.c.resource_id,
+                        grant_table.c.grantee_type,
+                        grant_table.c.grantee_id,
+                    ).where(
+                        grant_table.c.tenant_id == int(ctx.tenant_id),
+                        grant_table.c.resource_type == ResourceType.MODEL.value,
+                        grant_table.c.resource_id.in_(sorted(layer1_granted)),
+                        grant_table.c.is_deleted == 0,
+                        or_(grant_table.c.expires_at.is_(None), grant_table.c.expires_at > now),
+                    )
+                )
+            ).all()
+            narrowed_by_model: dict[int, list[tuple[str, str]]] = {}
+            for rid, gtype, gid in layer2_rows:
+                narrowed_by_model.setdefault(int(rid), []).append((str(gtype), str(gid)))
+            for rid in layer1_granted:
+                tenant_layer_grants = narrowed_by_model.get(rid)
+                if not tenant_layer_grants:
+                    authorized.add(rid)
+                elif any(pair in principal_set for pair in tenant_layer_grants):
+                    authorized.add(rid)
+
+    return authorized
 
 
 async def resolve_default_model(
@@ -243,7 +399,7 @@ async def resolve_default_model(
     actor: RequestActorContext | None = None,
     principal_ctx: GrantPrincipalContext | None = None,
 ) -> tuple[ModelCatalog, ProviderConnection] | None:
-    """按租户优先、平台兜底（tenant_id IN (current_tid, 0)）解析可用的默认模型与推理通道；平台共享模型需校验 ResourceGrant。"""
+    """按租户优先、平台兜底（tenant_id IN (current_tid, 0)）解析已发布且当前主体具备有效两层 ResourceGrant 的默认模型与通道。"""
     model_id = await resolve_default_slot_model_id(db, slot, tenant_id=tenant_id)
     if model_id is None:
         return None
@@ -255,6 +411,7 @@ async def resolve_default_model(
                 ModelCatalog.id == model_id,
                 ModelCatalog.is_deleted == 0,
                 ModelCatalog.status == 1,
+                ModelCatalog.published_version.is_not(None),
                 ModelCatalog.availability_failure.is_(None),
                 ProviderConnection.is_deleted == 0,
                 ProviderConnection.status == 1,
@@ -265,20 +422,20 @@ async def resolve_default_model(
     if row is None:
         return None
     model, provider = row[0], row[1]
-    if model.tenant_id is None:
-        scope = get_tenant_scope()
-        resolved_tid = tenant_id if tenant_id is not None else (scope.tenant_id if scope.mode == TenantScopeMode.TENANT else None)
-        if principal_ctx is not None:
-            ctx = principal_ctx
-        elif actor is not None:
-            ctx = principal_context_from_actor(actor)
-        elif resolved_tid is not None and actor_id is not None:
-            ctx = await resolve_principal_context(db, tenant_id=resolved_tid, user_id=actor_id)
-        elif resolved_tid is not None:
-            ctx = GrantPrincipalContext(tenant_id=resolved_tid, user_id=0)
-        else:
-            ctx = None
-        if ctx is not None and not ctx.is_platform_admin:
-            if not await has_resource_grant(db, ctx, ResourceType.MODEL, model.id):
-                return None
+    scope = get_tenant_scope()
+    resolved_tid = tenant_id if tenant_id is not None else (scope.tenant_id if scope.mode == TenantScopeMode.TENANT else None)
+    if principal_ctx is not None:
+        ctx = principal_ctx
+    elif actor is not None:
+        ctx = principal_context_from_actor(actor)
+    elif resolved_tid is not None and actor_id is not None:
+        ctx = await resolve_principal_context(db, tenant_id=resolved_tid, user_id=actor_id)
+    elif resolved_tid is not None:
+        ctx = GrantPrincipalContext(tenant_id=resolved_tid, user_id=0)
+    else:
+        ctx = None
+    if ctx is not None:
+        authorized = await filter_authorized_model_ids(db, ctx, [model])
+        if int(model.id) not in authorized:
+            return None
     return model, provider
