@@ -55,6 +55,7 @@ import { FileChips } from '../FileChip';
 import { failureDisplay } from '../labels';
 import { Markdown } from '../Markdown';
 import { PinnedTaskList } from '../PinnedTaskList';
+import { filterUploadFiles, useUploadLimits } from '../uploadLimits';
 import {
   answerOf,
   applyRunState,
@@ -269,6 +270,8 @@ export function SpaceTaskTab({
     [artifactsQuery.data],
   );
 
+  const { uploadMaxBytes, maxFiles } = useUploadLimits();
+
   if (runQuery.isPending && !run && !runSummary) {
     return (
       <div className="flex flex-col gap-3 p-4">
@@ -428,18 +431,20 @@ export function SpaceTaskTab({
     const selected = Array.from(event.target.files ?? []);
     event.target.value = '';
     if (selected.length === 0 || uploading) return;
+    const batch = filterUploadFiles(selected, { maxBytes: uploadMaxBytes, maxFiles });
+    if (batch.length === 0) return;
     setUploading(true);
     try {
-      await spaceApi.uploadFiles(spaceId, selected);
+      await spaceApi.uploadFiles(spaceId, batch);
       await cache.refreshFiles(spaceId);
-      const names = selected.map((f) => `「${f.name}」`).join('、');
+      const names = batch.map((f) => `「${f.name}」`).join('、');
       if (isRunning) {
         setInput((prev) => `${prev ? `${prev} ` : ''}请参考刚上传的群文件${names}`);
       }
       toast.success(
-        selected.length === 1
-          ? `已上传「${selected[0].name}」到群共享文件`
-          : `已上传 ${selected.length} 个文件到群共享文件`,
+        batch.length === 1
+          ? `已上传「${batch[0].name}」到群共享文件`
+          : `已上传 ${batch.length} 个文件到群共享文件`,
       );
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '上传群文件失败');

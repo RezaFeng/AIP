@@ -17,11 +17,17 @@ import {
   type RunState,
   type ThinkingMode,
 } from '@/api/chat';
+import { formatBytes } from '@/utils/format';
 import { randomUuid } from '@/utils/id';
-import { MAX_FILES } from './Composer';
 import { useLiveRuns } from './liveRuns';
 import { answerOf, processSteps, type Reply, type Turn } from './reply';
 import type { ChatInput } from './submit';
+import {
+  DEFAULT_MAX_FILES,
+  DEFAULT_UPLOAD_MAX_BYTES,
+  useUploadLimits,
+  type UploadLimits,
+} from './uploadLimits';
 
 export type ChatEntry =
   | { kind: 'user'; turn: Turn }
@@ -49,6 +55,7 @@ export interface QueuedPartData {
 
 interface YPointAttachmentAdapter extends AttachmentAdapter {
   reset: () => void;
+  setLimits: (limits: UploadLimits) => void;
 }
 
 function attachmentTypeOf(file: File): PendingAttachment['type'] {
@@ -58,9 +65,13 @@ function attachmentTypeOf(file: File): PendingAttachment['type'] {
   return 'file';
 }
 
-export function createYPointAttachmentAdapter(maxFiles = MAX_FILES): YPointAttachmentAdapter {
+export function createYPointAttachmentAdapter(): YPointAttachmentAdapter {
   const uploaded = new Map<string, Artifact>();
   const activeIds = new Set<string>();
+  let limits: UploadLimits = {
+    uploadMaxBytes: DEFAULT_UPLOAD_MAX_BYTES,
+    maxFiles: DEFAULT_MAX_FILES,
+  };
 
   return {
     accept: '*',
@@ -68,7 +79,15 @@ export function createYPointAttachmentAdapter(maxFiles = MAX_FILES): YPointAttac
       activeIds.clear();
       uploaded.clear();
     },
+    setLimits(next) {
+      limits = next;
+    },
     async *add({ file }) {
+      const { uploadMaxBytes, maxFiles } = limits;
+      if (file.size > uploadMaxBytes) {
+        toast.warning(`「${file.name}」超过单文件大小上限（${formatBytes(uploadMaxBytes)}）`);
+        return;
+      }
       if (activeIds.size >= maxFiles) {
         toast.warning(`最多添加 ${maxFiles} 个附件`);
         return;
@@ -354,8 +373,12 @@ export function useYPointRuntime({
   onReload,
   onCancel,
 }: Options) {
+  const uploadLimits = useUploadLimits();
   const [entryCache] = useState(() => new WeakMap<Turn, readonly [ChatEntry, ChatEntry]>());
   const [attachments] = useState(() => createYPointAttachmentAdapter());
+  useEffect(() => {
+    attachments.setLimits(uploadLimits);
+  }, [attachments, uploadLimits]);
   const liveReply = useLiveRuns((s) => (sessionId ? s.runs[sessionId] : undefined));
 
   const modelIdRef = useRef(modelId);

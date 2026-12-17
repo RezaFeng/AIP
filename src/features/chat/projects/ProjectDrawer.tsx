@@ -51,7 +51,7 @@ import { useProject, useProjectCache, useProjectFiles, useProjectFileVersions } 
 
 const FORM_ID = 'project-workspace-form';
 const DEFAULT_OPTION = '__default__';
-const MAX_UPLOAD_BATCH = 5;
+import { filterUploadFiles, useUploadLimits } from '../uploadLimits';
 
 const projectFormSchema = z.object({
   name: z.string().trim().min(1, '请输入项目名称').max(128, '最多 128 个字'),
@@ -633,6 +633,7 @@ function ProjectFilesPane({
   loading: boolean;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const { uploadMaxBytes, maxFiles } = useUploadLimits();
   const [uploading, setUploading] = useState(false);
   const [expandedFileIds, setExpandedFileIds] = useState<ReadonlySet<string>>(() => new Set());
   const cache = useProjectCache();
@@ -651,10 +652,8 @@ function ProjectFilesPane({
     const selected = Array.from(event.target.files ?? []);
     event.target.value = '';
     if (!selected.length) return;
-    const batch = selected.slice(0, MAX_UPLOAD_BATCH);
-    if (selected.length > batch.length) {
-      toast.warning(`单次最多上传 ${MAX_UPLOAD_BATCH} 个文件，已截取前 ${batch.length} 个`);
-    }
+    const batch = filterUploadFiles(selected, { maxBytes: uploadMaxBytes, maxFiles });
+    if (!batch.length) return;
     setUploading(true);
     try {
       await projectApi.uploadFiles(project.id, batch);

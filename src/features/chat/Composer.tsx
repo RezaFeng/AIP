@@ -43,8 +43,8 @@ import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { cn } from '@/lib/utils';
 import { toggleInlineToken, type MentionSpaceAssistant } from './MentionInput';
+import { filterUploadFiles, useUploadLimits } from './uploadLimits';
 
-export const MAX_FILES = 5;
 const COMPACT_WORKSPACE_WIDTH = 480;
 
 function useCompactContainer(
@@ -104,6 +104,7 @@ export function ComposerStartControls({
 }) {
   const aui = useAui();
   const attachmentCount = useAuiState((s) => s.composer.attachments.length);
+  const { uploadMaxBytes, maxFiles } = useUploadLimits();
   const pickerRef = useRef<HTMLInputElement>(null);
   const controlsRef = useRef<HTMLDivElement>(null);
   const isTabletUp = useMinWidth(breakpoints.tablet);
@@ -150,9 +151,11 @@ export function ComposerStartControls({
     const list = Array.from(event.target.files ?? []);
     event.target.value = '';
     if (!list.length) return;
-    const room = MAX_FILES - attachmentCount;
-    if (list.length > room) toast.warning(`最多添加 ${MAX_FILES} 个附件`);
-    const accepted = list.slice(0, Math.max(room, 0));
+    const accepted = filterUploadFiles(list, {
+      maxBytes: uploadMaxBytes,
+      maxFiles,
+      existingCount: attachmentCount,
+    });
     accepted.forEach((file) => {
       void aui.composer().addAttachment(file);
     });

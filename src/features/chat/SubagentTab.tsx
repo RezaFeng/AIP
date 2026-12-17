@@ -38,7 +38,7 @@ import { useUiStore } from '@/layouts/uiStore';
 import { cn } from '@/lib/utils';
 import { ApprovalCard } from './ApprovalCard';
 import { ChatActionsContext, useChatActions, type ChatActions } from './chatContext';
-import { MAX_FILES } from './Composer';
+import { filterUploadFiles, useUploadLimits } from './uploadLimits';
 import { YPointAssistantMessage, YPointUserMessage } from './MessageList';
 import { useChatCache, useSubagentDetail } from './queries';
 import {
@@ -219,6 +219,7 @@ function SubagentComposerTop() {
 function SubagentComposerStart() {
   const aui = useAui();
   const attachmentCount = useAuiState((s) => s.composer.attachments.length);
+  const { uploadMaxBytes, maxFiles } = useUploadLimits();
   const { canSteer, disabled } = useContext(SubagentSlotContext);
   const pickerRef = useRef<HTMLInputElement>(null);
 
@@ -226,9 +227,12 @@ function SubagentComposerStart() {
     const list = Array.from(event.target.files ?? []);
     event.target.value = '';
     if (!list.length) return;
-    const room = MAX_FILES - attachmentCount;
-    if (list.length > room) toast.warning(`最多添加 ${MAX_FILES} 个附件`);
-    list.slice(0, Math.max(room, 0)).forEach((file) => {
+    const accepted = filterUploadFiles(list, {
+      maxBytes: uploadMaxBytes,
+      maxFiles,
+      existingCount: attachmentCount,
+    });
+    accepted.forEach((file) => {
       void aui.composer().addAttachment(file);
     });
   };
@@ -281,8 +285,12 @@ export function SubagentTab({
   const [submitting, setSubmitting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [queued, setQueued] = useState<QueuedMessage | null>(null);
+  const uploadLimits = useUploadLimits();
   const [entryCache] = useState(() => new WeakMap<Turn, readonly [ChatEntry, ChatEntry]>());
   const [attachmentAdapter] = useState(() => createYPointAttachmentAdapter());
+  useEffect(() => {
+    attachmentAdapter.setLimits(uploadLimits);
+  }, [attachmentAdapter, uploadLimits]);
 
   const liveEntry = useSubagentLiveRuns((s) => s.entries[threadId]);
   const directReply =

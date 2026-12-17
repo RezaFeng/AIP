@@ -76,6 +76,7 @@ import {
 import { ScrollToBottom } from '../ScrollToBottom';
 import { subagentStateTone, type SubagentTone } from '../subagentStatus';
 import { resolveInterrupt } from '../submit';
+import { filterUploadFiles, useUploadLimits } from '../uploadLimits';
 import { createYPointAttachmentAdapter, extractAppendPayload } from '../yPointRuntime';
 import { CreateSpaceDialog } from './CreateSpaceDialog';
 import {
@@ -668,7 +669,11 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
   const [thinkingMode, setThinkingMode] = useState<ThinkingMode>('auto');
   const [createOpen, setCreateOpen] = useState(false);
   const [expandedAgentKeys, setExpandedAgentKeys] = useState<Record<string, boolean>>({});
+  const uploadLimits = useUploadLimits();
   const [attachmentAdapter] = useState(() => createYPointAttachmentAdapter());
+  useEffect(() => {
+    attachmentAdapter.setLimits(uploadLimits);
+  }, [attachmentAdapter, uploadLimits]);
   const mountedRef = useRef(true);
   const optimisticMessagesRef = useRef(optimisticMessages);
 
@@ -1456,14 +1461,17 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
       const selected = Array.from(event.target.files ?? []);
       event.target.value = '';
       if (selected.length === 0) return;
+      const batch = filterUploadFiles(selected, {
+        maxBytes: uploadLimits.uploadMaxBytes,
+        maxFiles: uploadLimits.maxFiles,
+      });
+      if (batch.length === 0) return;
       setUploadingSpaceFiles(true);
       try {
-        await spaceApi.uploadFiles(spaceId, selected);
+        await spaceApi.uploadFiles(spaceId, batch);
         await cache.refreshFiles(spaceId);
         toast.success(
-          selected.length === 1
-            ? `已上传「${selected[0].name}」`
-            : `已上传 ${selected.length} 个文件`,
+          batch.length === 1 ? `已上传「${batch[0].name}」` : `已上传 ${batch.length} 个文件`,
         );
       } catch (error) {
         toast.error(error instanceof Error ? error.message : '上传群文件失败');
@@ -1471,7 +1479,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         setUploadingSpaceFiles(false);
       }
     },
-    [cache, spaceId],
+    [cache, spaceId, uploadLimits.maxFiles, uploadLimits.uploadMaxBytes],
   );
 
   const handleToggleAgentExpand = useCallback((key: string, nextOpen: boolean) => {

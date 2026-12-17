@@ -33,6 +33,7 @@ export type BlackboardTaskItem = components['schemas']['BlackboardTaskItemOut'];
 export type BlackboardSignalItem = components['schemas']['BlackboardSignalItemOut'];
 export type BlackboardRelatedTopic = components['schemas']['BlackboardRelatedTopicOut'];
 export type BlackboardSharedFile = components['schemas']['BlackboardSharedFileOut'];
+export type RuntimeLimits = components['schemas']['RuntimeLimitsOut'];
 export type WorkspaceMode = components['schemas']['AgentWorkspaceMode'];
 export type TriggerSource = components['schemas']['RunTriggerSource'];
 export type ExecutionMode = components['schemas']['RunExecutionMode'];
@@ -330,6 +331,10 @@ export const runApi = {
     }
     yield* readRunStream(response.body, runId);
   },
+};
+
+export const platformApi = {
+  runtimeLimits: () => request<RuntimeLimits>('/platform/runtime-limits'),
 };
 
 export const artifactApi = {

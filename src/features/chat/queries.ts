@@ -14,6 +14,7 @@ import { buildTurnsFromMessages } from './reply';
 
 export const chatKeys = {
   defaultAgent: ['default-agent'],
+  runtimeLimits: ['platform-runtime-limits'] as const,
   agents: ['chat-agents'],
   /** 全部对话列表（含已归档），刷新时使用。 */
   allConversations: ['conversations'],
