@@ -159,11 +159,20 @@ export function SpaceTaskTab({
   });
 
   const initialStartedAt = useMemo(() => {
-    const raw = runSummary?.created_at ?? runQuery.data?.created_at;
+    const raw =
+      runSummary?.started_at ??
+      runQuery.data?.started_at ??
+      runSummary?.created_at ??
+      runQuery.data?.created_at;
     if (!raw) return undefined;
     const ms = Date.parse(raw);
     return Number.isFinite(ms) ? ms : undefined;
-  }, [runQuery.data?.created_at, runSummary?.created_at]);
+  }, [
+    runQuery.data?.created_at,
+    runQuery.data?.started_at,
+    runSummary?.created_at,
+    runSummary?.started_at,
+  ]);
 
   useEffect(() => {
     const unsub = subscribeSpaceRunCallbacks(runId, {
@@ -203,6 +212,7 @@ export function SpaceTaskTab({
     const base = liveEntry?.reply ?? emptyReply(runId);
     const liveHasProgress =
       Boolean(liveEntry) && (base.cursor > 0 || base.state !== 'queued' || liveEntry!.settled);
+    const summaryElapsedMs = runSummary?.elapsed_ms ?? undefined;
     if (!run) {
       return {
         ...base,
@@ -211,6 +221,7 @@ export function SpaceTaskTab({
         interruptKind: base.interruptKind ?? runSummary?.interrupt_kind ?? null,
         taskList: mergeTaskList(base.taskList, runSummary?.task_list),
         startedAt: base.startedAt ?? initialStartedAt,
+        elapsedMs: base.elapsedMs ?? summaryElapsedMs,
       };
     }
     if (liveHasProgress && !terminalStates.has(run.state)) {
@@ -219,6 +230,7 @@ export function SpaceTaskTab({
         failureCode: base.failureCode ?? run.failure_code ?? null,
         taskList: mergeTaskList(base.taskList, run.task_list, runSummary?.task_list),
         startedAt: base.startedAt ?? initialStartedAt,
+        elapsedMs: base.elapsedMs ?? summaryElapsedMs,
       };
     }
     const merged = applyRunState(base, run);
@@ -226,12 +238,14 @@ export function SpaceTaskTab({
       ...merged,
       taskList: mergeTaskList(run.task_list, base.taskList, runSummary?.task_list),
       startedAt: merged.startedAt ?? initialStartedAt,
+      elapsedMs: merged.elapsedMs ?? summaryElapsedMs,
     };
   }, [
     initialStartedAt,
     liveEntry,
     run,
     runId,
+    runSummary?.elapsed_ms,
     runSummary?.failure_code,
     runSummary?.interrupt_kind,
     runSummary?.state,

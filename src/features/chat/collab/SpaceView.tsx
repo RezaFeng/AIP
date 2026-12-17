@@ -812,7 +812,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
         },
       });
       ensureSpaceRunObserved(spaceId, run.run_id, {
-        initialStartedAt: Date.parse(run.created_at) || undefined,
+        initialStartedAt: Date.parse(run.started_at ?? run.created_at) || undefined,
       });
       return unsub;
     });
@@ -1061,7 +1061,7 @@ function SpaceConversation({ spaceId }: { spaceId: string }) {
           cache.upsertRuns(spaceId, created.runs);
           for (const spawned of created.runs) {
             ensureSpaceRunObserved(spaceId, spawned.run_id, {
-              initialStartedAt: Date.parse(spawned.created_at) || undefined,
+              initialStartedAt: Date.parse(spawned.started_at ?? spawned.created_at) || undefined,
             });
           }
         }

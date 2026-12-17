@@ -36,7 +36,7 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
-import { formatListTime } from '@/utils/format';
+import { formatDuration, formatListTime } from '@/utils/format';
 import { failureLabel } from '../labels';
 import { blackboardIndicatorDotClass, BlackboardPanelView } from '../BlackboardPanel';
 import {
@@ -1115,6 +1115,7 @@ function SpaceRunRow({
               ))}
           </div>
           <span className="shrink-0 text-[10px] text-[var(--nw-text-tertiary)] tabular-nums">
+            {run.elapsed_ms != null ? `用时 ${formatDuration(run.elapsed_ms)} · ` : ''}
             {formatListTime(run.updated_at)}
           </span>
         </div>

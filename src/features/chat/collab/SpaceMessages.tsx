@@ -43,7 +43,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { copyText } from '@/utils/clipboard';
-import { formatTime } from '@/utils/format';
+import { formatDuration, formatTime } from '@/utils/format';
 import { FileChips } from '../FileChip';
 import { failureDisplay } from '../labels';
 import { ChatMarkdownText, Markdown } from '../Markdown';
@@ -672,8 +672,9 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
   const liveEntry = useSpaceLiveRuns((s) => s.entries[run.run_id]);
 
   const effectiveReply = useMemo<ChatReply>(() => {
-    const fallbackStart = Date.parse(run.created_at);
+    const fallbackStart = Date.parse(run.started_at ?? run.created_at);
     const initialStartedAt = Number.isFinite(fallbackStart) ? fallbackStart : undefined;
+    const summaryElapsedMs = run.elapsed_ms ?? undefined;
     if (
       liveEntry &&
       (liveEntry.reply.cursor > 0 || liveEntry.reply.state !== 'queued' || liveEntry.settled)
@@ -690,6 +691,9 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
         interruptKind: base.interruptKind ?? run.interrupt_kind ?? null,
         taskList: mergeTaskList(base.taskList, run.task_list),
         startedAt: base.startedAt ?? initialStartedAt,
+        elapsedMs: syncTerminalFromSummary
+          ? (summaryElapsedMs ?? base.elapsedMs)
+          : (base.elapsedMs ?? summaryElapsedMs),
       };
     }
     return {
@@ -699,13 +703,16 @@ const SpaceLiveRunItem = memo(function SpaceLiveRunItem({
       interruptKind: run.interrupt_kind ?? null,
       taskList: mergeTaskList(run.task_list),
       startedAt: initialStartedAt,
+      elapsedMs: summaryElapsedMs,
     };
   }, [
     liveEntry,
     run.created_at,
+    run.elapsed_ms,
     run.failure_code,
     run.interrupt_kind,
     run.run_id,
+    run.started_at,
     run.state,
     run.task_list,
   ]);
@@ -944,8 +951,9 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({
       state: run?.state ?? (terminalStates.has(base.state) ? base.state : 'completed'),
       failureCode: run?.failure_code ?? base.failureCode,
       interruptKind: run?.interrupt_kind ?? base.interruptKind ?? null,
+      elapsedMs: run?.elapsed_ms ?? base.elapsedMs,
     };
-  }, [cachedLive, run?.failure_code, run?.interrupt_kind, run?.state]);
+  }, [cachedLive, run?.elapsed_ms, run?.failure_code, run?.interrupt_kind, run?.state]);
 
   return (
     <MessagePrimitive.Root
@@ -1023,6 +1031,7 @@ const SpaceAgentMessage = memo(function SpaceAgentMessage({
                 <span className="truncate">
                   {run ? subagentStateLabel(run.state, run.interrupt_kind) : '已完成'}
                   {run?.execution_identity ? ` · ${run.execution_identity}` : ''}
+                  {run?.elapsed_ms != null ? ` · 用时 ${formatDuration(run.elapsed_ms)}` : ''}
                 </span>
               </span>
               <span className="inline-flex shrink-0 items-center gap-0.5 text-[var(--nw-text-tertiary)]">

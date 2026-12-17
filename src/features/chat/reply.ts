@@ -182,6 +182,12 @@ export const answerOf = (reply: Reply) => {
 export const processSteps = (reply: Reply) =>
   reply.steps.filter((s) => s.id !== reply.answerId && !(s.kind === 'text' && !s.text));
 
+function parseIsoMs(iso?: string | null): number | undefined {
+  if (!iso) return undefined;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
 function elapsedBetween(createdAt?: string | null, finishedAt?: string | null) {
   if (!createdAt || !finishedAt) return undefined;
   const start = Date.parse(createdAt);
@@ -206,7 +212,8 @@ function subagentFromHistory(item: SubagentRunSummary): SubagentReply {
     reasoning: item.reasoning_content || '',
     calls: [],
     artifacts: (item.artifacts ?? []).map(fileRefOf),
-    elapsedMs: elapsedBetween(item.created_at, item.finished_at),
+    elapsedMs:
+      item.elapsed_ms ?? elapsedBetween(item.started_at ?? item.created_at, item.finished_at),
   };
 }
 
@@ -268,7 +275,12 @@ function populateReplyFromMessage(
         ? msg.subagents.map(subagentFromHistory)
         : reply.subagents,
     taskList: msg.task_list ?? reply.taskList,
-    finishedAt: isAssistantMsg ? (msg.created_at ?? reply.finishedAt) : reply.finishedAt,
+    startedAt: parseIsoMs(msg.run_started_at) ?? reply.startedAt,
+    finishedAt:
+      msg.run_finished_at ??
+      (isAssistantMsg ? (msg.created_at ?? reply.finishedAt) : reply.finishedAt),
+    elapsedMs:
+      msg.elapsed_ms ?? elapsedBetween(msg.run_started_at, msg.run_finished_at) ?? reply.elapsedMs,
     agentId: msg.agent_id ?? reply.agentId,
     agentName: msg.agent_name ?? reply.agentName,
     handoffFromRunId: msg.handoff_from_run_id ?? reply.handoffFromRunId,
@@ -677,6 +689,12 @@ export function applyRunState(reply: Reply, run: RunSummary): Reply {
     failureCode: run.failure_code ?? reply.failureCode,
     taskList: run.task_list ?? reply.taskList,
     approval: keepApproval ? reply.approval : undefined,
+    startedAt: parseIsoMs(run.started_at) ?? reply.startedAt,
+    finishedAt: run.finished_at ?? reply.finishedAt,
+    elapsedMs:
+      run.elapsed_ms ??
+      elapsedBetween(run.started_at ?? run.created_at, run.finished_at) ??
+      reply.elapsedMs,
   };
 }
 
@@ -684,6 +702,10 @@ export function applyRunState(reply: Reply, run: RunSummary): Reply {
 export function applySubagentState(reply: Reply, run: RunSummary): Reply {
   const existing = reply.subagents.find((s) => s.id === run.id);
   const nextInterruptKind = resolveRunInterruptKind(run);
+  const resolvedElapsedMs =
+    run.elapsed_ms ??
+    elapsedBetween(run.started_at ?? run.created_at, run.finished_at) ??
+    existing?.elapsedMs;
   const nextItem: SubagentReply = existing
     ? {
         ...existing,
@@ -694,6 +716,7 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
         failureCode: run.failure_code ?? existing.failureCode,
         interruptKind: nextInterruptKind,
         name: run.display_name || existing.name,
+        elapsedMs: resolvedElapsedMs,
       }
     : {
         id: run.id,
@@ -710,6 +733,7 @@ export function applySubagentState(reply: Reply, run: RunSummary): Reply {
         reasoning: '',
         calls: [],
         artifacts: [],
+        elapsedMs: resolvedElapsedMs,
       };
   return {
     ...reply,
@@ -774,7 +798,9 @@ export function replyFromTurnFrames(turn: SubagentThreadTurn): Reply {
     interruptKind: turn.interrupt_kind ?? null,
     taskList: turn.task_list ?? undefined,
     artifacts: (turn.artifacts ?? []).map(fileRefOf),
-    elapsedMs: elapsedBetween(turn.created_at, turn.finished_at),
+    startedAt: parseIsoMs(turn.started_at) ?? parseIsoMs(turn.created_at),
+    elapsedMs:
+      turn.elapsed_ms ?? elapsedBetween(turn.started_at ?? turn.created_at, turn.finished_at),
   };
 
   for (const raw of turn.frames ?? []) {
@@ -809,7 +835,10 @@ export function replyFromTurnFrames(turn: SubagentThreadTurn): Reply {
     interruptKind: turn.interrupt_kind ?? reply.interruptKind,
     taskList: turn.task_list ?? reply.taskList,
     artifacts: (turn.artifacts ?? []).map(fileRefOf),
-    elapsedMs: elapsedBetween(turn.created_at, turn.finished_at) ?? reply.elapsedMs,
+    elapsedMs:
+      turn.elapsed_ms ??
+      elapsedBetween(turn.started_at ?? turn.created_at, turn.finished_at) ??
+      reply.elapsedMs,
   };
 }
 
@@ -939,6 +968,7 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
         };
       }
       const cancelled = outcome?.type === 'cancelled';
+      const endTs = event.timestamp ?? Date.now();
       return {
         ...next,
         steps: settleRunningCalls(
@@ -949,9 +979,13 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
         state: cancelled ? 'cancelled' : 'completed',
         interruptKind: null,
         approval: undefined,
+        elapsedMs:
+          next.elapsedMs ??
+          (next.startedAt !== undefined ? Math.max(0, endTs - next.startedAt) : undefined),
       };
     }
-    case EventType.RUN_ERROR:
+    case EventType.RUN_ERROR: {
+      const endTs = event.timestamp ?? Date.now();
       return {
         ...next,
         steps: settleRunningCalls(next.steps, 'failed', event.timestamp),
@@ -961,7 +995,11 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
           typeof event.message === 'string' && event.message.trim() ? event.message.trim() : null,
         interruptKind: null,
         approval: undefined,
+        elapsedMs:
+          next.elapsedMs ??
+          (next.startedAt !== undefined ? Math.max(0, endTs - next.startedAt) : undefined),
       };
+    }
     default:
       return next;
   }

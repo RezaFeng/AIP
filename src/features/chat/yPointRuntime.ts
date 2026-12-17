@@ -152,6 +152,8 @@ export function buildChatEntries(
         handoffFromAgentName: liveReply.handoffFromAgentName ?? turn.reply.handoffFromAgentName,
         handoffReason: liveReply.handoffReason ?? turn.reply.handoffReason,
         artifacts: turn.reply.artifacts,
+        startedAt: liveReply.startedAt ?? turn.reply.startedAt,
+        elapsedMs: liveReply.elapsedMs ?? turn.reply.elapsedMs,
       };
       entries.push(
         { kind: 'user', turn },

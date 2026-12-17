@@ -100,11 +100,11 @@ export function SpacePendingApprovalDock({ spaceId, runs, onOpenTask }: Props) {
   const handleDecide = async (decision: ApprovalDecision) => {
     if (!activeRun || !approval || !canApprove) return;
     await resolveInterrupt(activeRun.run_id, approval.id, decision);
-    const createdMs = Date.parse(activeRun.created_at);
+    const startedMs = Date.parse(activeRun.started_at ?? activeRun.created_at);
     ensureSpaceRunObserved(spaceId, activeRun.run_id, {
       allowTerminalReplay: true,
       priority: true,
-      initialStartedAt: Number.isFinite(createdMs) ? createdMs : undefined,
+      initialStartedAt: Number.isFinite(startedMs) ? startedMs : undefined,
     });
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['space-run-v2', activeRun.run_id] }),

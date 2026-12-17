@@ -11339,6 +11339,27 @@ export interface components {
              * @example 2026-10-22T14:00:00Z
              */
             updated_at: string;
+            /**
+             * Started At
+             * @description 运行首次进入执行态的时间（UTC）；尚未开始执行或历史数据为空
+             * @example 2026-12-16T12:00:01Z
+             * @example null
+             */
+            started_at?: string | null;
+            /**
+             * Finished At
+             * @description 运行进入终态的时间（UTC）；运行中为空
+             * @example 2026-12-16T12:01:25Z
+             * @example null
+             */
+            finished_at?: string | null;
+            /**
+             * Elapsed Ms
+             * @description 运行进入终态后的总耗时（毫秒）；进行中为空
+             * @example 84000
+             * @example null
+             */
+            elapsed_ms?: number | null;
         };
         /** RunPageOut */
         RunPageOut: {
@@ -11919,6 +11940,27 @@ export interface components {
              * @example 2026-10-26T14:00:00Z
              */
             created_at?: string | null;
+            /**
+             * Run Started At
+             * @description 消息所属运行首次进入执行态的时间（UTC）
+             * @example 2026-12-16T12:00:01Z
+             * @example null
+             */
+            run_started_at?: string | null;
+            /**
+             * Run Finished At
+             * @description 消息所属运行进入终态的时间（UTC）
+             * @example 2026-12-16T12:01:25Z
+             * @example null
+             */
+            run_finished_at?: string | null;
+            /**
+             * Elapsed Ms
+             * @description 消息所属运行进入终态后的总耗时（毫秒）
+             * @example 84000
+             * @example null
+             */
+            elapsed_ms?: number | null;
             /**
              * Attachments
              * @description 用户消息引用的上传文件
@@ -14032,6 +14074,27 @@ export interface components {
              * @example 2026-12-13T00:00:00Z
              */
             updated_at: string;
+            /**
+             * Started At
+             * @description 运行首次进入执行态的时间（UTC）；尚未开始执行或历史数据为空
+             * @example 2026-12-16T12:00:01Z
+             * @example null
+             */
+            started_at?: string | null;
+            /**
+             * Finished At
+             * @description 运行进入终态的时间（UTC）；运行中为空
+             * @example 2026-12-16T12:01:25Z
+             * @example null
+             */
+            finished_at?: string | null;
+            /**
+             * Elapsed Ms
+             * @description 运行进入终态后的总耗时（毫秒）；进行中为空
+             * @example 84000
+             * @example null
+             */
+            elapsed_ms?: number | null;
         };
         /**
          * SpaceSenderType
@@ -14764,11 +14827,25 @@ export interface components {
              */
             created_at: string;
             /**
+             * Started At
+             * @description 最近一轮首次进入执行态的时间（UTC）；尚未开始执行或历史数据为空
+             * @example 2026-10-26T14:00:01Z
+             * @example null
+             */
+            started_at?: string | null;
+            /**
              * Finished At
              * @description 终态时间（UTC）
              * @example 2026-10-26T14:00:12Z
              */
             finished_at?: string | null;
+            /**
+             * Elapsed Ms
+             * @description 最近一轮进入终态后的总耗时（毫秒）；进行中为空
+             * @example 11000
+             * @example null
+             */
+            elapsed_ms?: number | null;
         };
         /** SubagentThreadDetailOut */
         SubagentThreadDetailOut: {
@@ -15113,11 +15190,25 @@ export interface components {
              */
             created_at: string;
             /**
+             * Started At
+             * @description 本轮首次进入执行态的时间（UTC）；尚未开始执行或历史数据为空
+             * @example 2026-10-26T14:00:01Z
+             * @example null
+             */
+            started_at?: string | null;
+            /**
              * Finished At
              * @description 本轮终态时间（UTC）
              * @example 2026-10-26T14:00:12Z
              */
             finished_at?: string | null;
+            /**
+             * Elapsed Ms
+             * @description 本轮进入终态后的总耗时（毫秒）；进行中为空
+             * @example 11000
+             * @example null
+             */
+            elapsed_ms?: number | null;
         };
         /** SwitchTenantIn */
         SwitchTenantIn: {

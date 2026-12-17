@@ -149,12 +149,16 @@ function parseIsoMs(iso?: string | null): number | undefined {
 function mergeRunMeta(reply: Reply, run: RunSummary, fallbackStartedAt?: number): Reply {
   const next = applyRunState(reply, run);
   const createdMs = parseIsoMs(run.created_at);
-  const finishedMs = terminalStates.has(run.state) ? parseIsoMs(run.updated_at) : undefined;
-  const startedAt = next.startedAt ?? createdMs ?? fallbackStartedAt;
+  const startedAt = next.startedAt ?? parseIsoMs(run.started_at) ?? createdMs ?? fallbackStartedAt;
+  const finishedMs = terminalStates.has(run.state)
+    ? (parseIsoMs(run.finished_at) ?? parseIsoMs(run.updated_at))
+    : undefined;
+  const originMs = startedAt ?? createdMs;
   const elapsedMs =
     next.elapsedMs ??
-    (createdMs !== undefined && finishedMs !== undefined && finishedMs >= createdMs
-      ? finishedMs - createdMs
+    run.elapsed_ms ??
+    (originMs !== undefined && finishedMs !== undefined && finishedMs >= originMs
+      ? finishedMs - originMs
       : undefined);
   return {
     ...next,
