@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""数据库迁移与模型结构一致性测试：验证单一 001_initial.py 全量升级、降级往返与零漂移。"""
+"""数据库迁移与模型结构一致性测试：验证全量迁移链（001..009）升级、降级往返与零漂移。"""
 
 import os
 from pathlib import Path
@@ -33,7 +33,7 @@ def _run_alembic(db_path: Path, *args: str) -> None:
 
 
 def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> None:
-    """验证单一 001_initial.py 在隔离 SQLite 上满足 upgrade head -> check -> downgrade base -> upgrade head -> check 零漂移。"""
+    """验证完整迁移链在隔离 SQLite 上满足 upgrade head -> check -> downgrade base -> upgrade head -> check 零漂移。"""
     version_files = sorted(p.name for p in (REPO_ROOT / "migrations" / "versions").glob("*.py"))
     assert version_files == [
         "001_initial.py",
@@ -41,6 +41,10 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
         "003_unify_mcp_and_space_access_tiers.py",
         "004_space_agent_approval_policy_inherit.py",
         "005_multi_tenant_org_rbac_and_governance.py",
+        "006_wave1_routing_stream_and_memory.py",
+        "007_wave2_chunks_inbox_and_blackboard.py",
+        "008_backfill_space_inherit_defaults.py",
+        "009_memory_pgvector_hnsw.py",
     ], f"迁移文件列表不匹配: {version_files}"
 
     db_path = tmp_path / "schema-001-roundtrip.db"
@@ -81,6 +85,11 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_mcp_connection_tool",
             "yp_mcp_user_credential",
             "yp_member_org_affiliation",
+            "yp_memory_evidence",
+            "yp_memory_item",
+            "yp_memory_job",
+            "yp_memory_projection",
+            "yp_memory_scope",
             "yp_model_catalog",
             "yp_model_default_slot",
             "yp_org_unit",
@@ -96,13 +105,15 @@ def test_single_initial_migration_roundtrip_and_zero_drift(tmp_path: Path) -> No
             "yp_run_step_snapshot",
             "yp_run_worker_heartbeat",
             "yp_sandbox_lease",
+            "yp_session_inbox_event",
             "yp_skill",
             "yp_skill_version",
             "yp_tenant",
             "yp_tenant_member",
+            "yp_thread_message_chunk",
         }
         business_tables = tables - {"alembic_version"}
-        assert len(business_tables) == 47, f"业务表应精确收口为 47 张，实际 {len(business_tables)}: {sorted(business_tables)}"
+        assert len(business_tables) == 54, f"业务表应精确收口为 54 张，实际 {len(business_tables)}: {sorted(business_tables)}"
         assert business_tables == expected_business_tables, f"业务表集合漂移: {business_tables ^ expected_business_tables}"
 
         # 已彻底删除的过渡/过度设计表不得存在

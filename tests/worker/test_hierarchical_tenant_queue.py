@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.concurrency import QoSLane
 from app.core.enums.common import UserRole
@@ -16,7 +16,7 @@ from app.core.enums.model import ProviderKind
 from app.core.enums.run import RunExecutionMode, RunState, RunTriggerSource
 from app.core.tenant import tenant_scope
 from app.models.auth import Admin
-from app.models.base import CustomBaseModel, shanghai_now
+from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
@@ -24,15 +24,14 @@ from app.services.providers.gateway import GatewayModel
 from app.services.runs.lifecycle import claim_run, create_run
 from app.services.worker.executor import resolve_stored_model
 from app.services.worker.queue import DatabaseRunQueue
+from tests.support.v2 import create_test_sqlite_engine
 
 
 @pytest.mark.anyio
 async def test_priority_layers_handoff_gt_p0_gt_p1_gt_p2(tmp_path: Path) -> None:
     """验证调度优先级严格遵循 handoff > P0 > P1 > P2，即使低优先级任务排队时间更早。"""
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'prio-layers.db'}")
+    engine = create_test_sqlite_engine(tmp_path / "prio-layers.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(CustomBaseModel.metadata.create_all)
     try:
         base = shanghai_now(naive=True)
         async with sessions.begin() as db:
@@ -92,10 +91,8 @@ async def test_priority_layers_handoff_gt_p0_gt_p1_gt_p2(tmp_path: Path) -> None
 @pytest.mark.anyio
 async def test_hierarchical_round_robin_tenant_owner_parent_and_cap(tmp_path: Path) -> None:
     """验证同层内 tenant_id -> owner_id -> parent_run_id 层次公平轮转及 cap_per_parent 约束。"""
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'hierarchy-rr.db'}")
+    engine = create_test_sqlite_engine(tmp_path / "hierarchy-rr.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(CustomBaseModel.metadata.create_all)
     try:
         base = shanghai_now(naive=True)
         # 租户 1 有 4 个不同用户各 1 条较早 P0；租户 2 仅有 1 个用户 2 条较晚 P0
@@ -167,6 +164,9 @@ async def test_hierarchical_round_robin_tenant_owner_parent_and_cap(tmp_path: Pa
             pa_children[1].id,
             pb_children[1].id,
         ]
+        all_claimed = [*batch, *sub_batch]
+        assert all(item.run.state == RunState.RUNNING and item.run.lease_token for item in all_claimed)
+        assert len({item.run.lease_token for item in all_claimed}) == len(all_claimed)
     finally:
         await engine.dispose()
 
@@ -174,10 +174,8 @@ async def test_hierarchical_round_robin_tenant_owner_parent_and_cap(tmp_path: Pa
 @pytest.mark.anyio
 async def test_running_inflight_load_prevents_cross_batch_starvation(tmp_path: Path) -> None:
     """验证结合当前 RUNNING 在途负载防跨批饥饿：单次认领 1 条时优先给在途负载更低的租户与用户。"""
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'inflight-fair.db'}")
+    engine = create_test_sqlite_engine(tmp_path / "inflight-fair.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(CustomBaseModel.metadata.create_all)
     try:
         base = shanghai_now(naive=True)
         # 租户 1 已有 2 条 RUNNING 在途运行，租户 2 有 0 条 RUNNING
@@ -217,10 +215,8 @@ async def test_running_inflight_load_prevents_cross_batch_starvation(tmp_path: P
 @pytest.mark.anyio
 async def test_backlog_flood_surfaces_other_tenant_and_p0_without_index_regression(tmp_path: Path) -> None:
     """验证单租户后台洪峰超过 scan_limit 时仍能公平调度其他租户/P0 交互任务，且每条 SQL 走 state_created_id 索引。"""
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'flood-index.db'}")
+    engine = create_test_sqlite_engine(tmp_path / "flood-index.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(CustomBaseModel.metadata.create_all)
     try:
         base = shanghai_now(naive=True)
         # 租户 1 灌入 25 条 P2 自动化洪峰（超过 limit=2 对应的 scan_limit=10）
@@ -292,10 +288,8 @@ def test_pg_state_query_compiles_with_skip_locked_and_required_columns() -> None
 @pytest.mark.anyio
 async def test_executor_resolve_stored_model_injects_qos_lane_and_tenant_id(tmp_path: Path) -> None:
     """验证 worker/executor.py 构造 RequestContext 时准确注入 qos_lane=qos_lane_for_run(run) 与 tenant_id。"""
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'exec-qos.db'}")
+    engine = create_test_sqlite_engine(tmp_path / "exec-qos.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(CustomBaseModel.metadata.create_all)
     try:
         async with sessions.begin() as db:
             tenant, root_org = await ensure_default_tenant(db)

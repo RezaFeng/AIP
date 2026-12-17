@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tests.support.v2 import create_test_sqlite_engine
+
 
 # ── test_worker_logging ──
 
@@ -166,62 +168,55 @@ finally:
     assert not log_path.exists()
 
 
-def test_worker_wakeup_subscription_wakes_without_idle_sleep() -> None:
+@pytest.mark.anyio
+async def test_worker_wakeup_subscription_wakes_without_idle_sleep() -> None:
     """验证 WorkerWakeupSubscription 在收到 notify_worker_wakeup 后立即唤醒，无需等待完整 idle_seconds。"""
     import asyncio
     import time
     from app.services.runs.streaming.bus import WorkerWakeupSubscription, notify_worker_wakeup
 
-    async def scenario() -> None:
-        async with WorkerWakeupSubscription(redis_enabled=False) as sub:
-            async def pulse() -> None:
-                await asyncio.sleep(0.02)
-                await notify_worker_wakeup(redis_enabled=False)
+    async with WorkerWakeupSubscription(redis_enabled=False) as sub:
+        async def pulse() -> None:
+            await asyncio.sleep(0.02)
+            await notify_worker_wakeup(redis_enabled=False)
 
-            sender = asyncio.create_task(pulse())
-            started = time.monotonic()
-            await sub.wait(timeout=5.0)
-            elapsed = time.monotonic() - started
-            await sender
-            assert elapsed < 0.5
-
-    asyncio.run(scenario())
+        sender = asyncio.create_task(pulse())
+        started = time.monotonic()
+        await sub.wait(timeout=5.0)
+        elapsed = time.monotonic() - started
+        await sender
+        assert elapsed < 0.5
 
 
-def test_drain_run_notifications_only_wakes_worker_on_claimable_events(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_drain_run_notifications_only_wakes_worker_on_claimable_events(tmp_path: Path) -> None:
     """验证普通流事件通知不会触发唤醒风暴，仅新排队/中断可恢复等信号按需唤醒 Worker。"""
-    import asyncio
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-    from app.models.base import CustomBaseModel
+    from sqlalchemy.ext.asyncio import async_sessionmaker
     from app.services.runs.lifecycle import drain_run_notifications, queue_run_notification, queue_worker_wakeup
     from app.services.runs.streaming.bus import WorkerWakeupSubscription
 
-    async def scenario() -> None:
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'wakeup-filter.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        async with engine.begin() as conn:
-            await conn.run_sync(CustomBaseModel.metadata.create_all)
-        try:
-            async with WorkerWakeupSubscription(redis_enabled=False) as sub:
-                # 1. 仅有普通 run 通知（如流事件/取消/状态变更）-> 不得发出 Worker 唤醒信号
-                async with sessions() as db:
-                    queue_run_notification(db, "run-stream-only")
-                    await drain_run_notifications(db, redis_enabled=False)
-                assert await sub.wait(timeout=0.05) is False
+    engine = create_test_sqlite_engine(tmp_path / "wakeup-filter.db")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with WorkerWakeupSubscription(redis_enabled=False) as sub:
+            # 1. 仅有普通 run 通知（如流事件/取消/状态变更）-> 不得发出 Worker 唤醒信号
+            async with sessions() as db:
+                queue_run_notification(db, "run-stream-only")
+                await drain_run_notifications(db, redis_enabled=False)
+            assert await sub.wait(timeout=0.05) is False
 
-                # 2. 显式标记中断可恢复 / 新排队 -> 立即唤醒一次
-                async with sessions() as db:
-                    queue_run_notification(db, "run-resumable")
-                    queue_worker_wakeup(db, "delegation_resolved")
-                    await drain_run_notifications(db, redis_enabled=False)
-                assert await sub.wait(timeout=0.5) is True
-        finally:
-            await engine.dispose()
-
-    asyncio.run(scenario())
+            # 2. 显式标记中断可恢复 / 新排队 -> 立即唤醒一次
+            async with sessions() as db:
+                queue_run_notification(db, "run-resumable")
+                queue_worker_wakeup(db, "delegation_resolved")
+                await drain_run_notifications(db, redis_enabled=False)
+            assert await sub.wait(timeout=0.5) is True
+    finally:
+        await engine.dispose()
 
 
-def test_worker_wakeup_subscription_single_redis_reader_loop(monkeypatch) -> None:
+@pytest.mark.anyio
+async def test_worker_wakeup_subscription_single_redis_reader_loop(monkeypatch) -> None:
     """验证 Redis 模式下仅启动一条长驻后台 XREAD 协程，每次 wait 不反复新建/取消 XREAD 任务。"""
     import asyncio
     from app.services.runs.streaming import bus
@@ -254,72 +249,23 @@ def test_worker_wakeup_subscription_single_redis_reader_loop(monkeypatch) -> Non
 
     monkeypatch.setattr(bus, "get_redis_pool", fake_pool)
 
-    async def scenario() -> None:
-        async with bus.WorkerWakeupSubscription(redis_enabled=True) as sub:
-            await asyncio.sleep(0.02)
-            assert sub._reader_task is not None
-            initial_task = sub._reader_task
-            # 连续空等 3 次都不触发新的 xread 或新建 reader task
-            for _ in range(3):
-                assert await sub.wait(timeout=0.01) is False
-            assert sub._reader_task is initial_task
-            assert fake_redis.xread_calls == 1
+    async with bus.WorkerWakeupSubscription(redis_enabled=True) as sub:
+        await asyncio.sleep(0.02)
+        assert sub._reader_task is not None
+        initial_task = sub._reader_task
+        # 连续空等 3 次都不触发新的 xread 或新建 reader task
+        for _ in range(3):
+            assert await sub.wait(timeout=0.01) is False
+        assert sub._reader_task is initial_task
+        assert fake_redis.xread_calls == 1
 
-            # 远端 Redis 流收到唤醒条目后，wait 立即返回 True
-            fake_redis.trigger.set()
-            assert await sub.wait(timeout=1.0) is True
-        assert sub._reader_task is None
-
-    asyncio.run(scenario())
+        # 远端 Redis 流收到唤醒条目后，wait 立即返回 True
+        fake_redis.trigger.set()
+        assert await sub.wait(timeout=1.0) is True
+    assert sub._reader_task is None
 
 
-# ── Worker 运行时内核单测（公平队列、批量续租/实时取消、分布式选主、补偿钩子、优雅排空） ──
-
-
-@pytest.mark.anyio
-async def test_database_run_queue_fair_scheduling_and_atomic_claim(tmp_path: Path) -> None:
-    """验证主运行优先于子代理、同层按租户/父运行轮转公平选槽，且原子认领零重复。"""
-    from datetime import timedelta
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-    from app.core.enums.run import RunState
-    from app.models.base import CustomBaseModel, shanghai_now
-    from app.services.runs.lifecycle import create_run
-    from app.services.worker.queue import DatabaseRunQueue
-
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'fair-queue.db'}")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(CustomBaseModel.metadata.create_all)
-    try:
-        base = shanghai_now(naive=True)
-        async with sessions.begin() as db:
-            # 先排 3 个同父子代理，再排 2 个不同用户的主运行
-            p_run = await create_run(db, 1, input_text="parent")
-            p_run.state = RunState.INTERRUPTED
-            s1 = await create_run(db, 1, parent_run_id=p_run.id, input_text="s1")
-            s2 = await create_run(db, 1, parent_run_id=p_run.id, input_text="s2")
-            s3 = await create_run(db, 1, parent_run_id=p_run.id, input_text="s3")
-            u1_a = await create_run(db, 1, input_text="u1-a")
-            u1_b = await create_run(db, 1, input_text="u1-b")
-            u2_a = await create_run(db, 2, input_text="u2-a")
-            s1.create_time = base + timedelta(seconds=1)
-            s2.create_time = base + timedelta(seconds=2)
-            s3.create_time = base + timedelta(seconds=3)
-            u1_a.create_time = base + timedelta(seconds=4)
-            u1_b.create_time = base + timedelta(seconds=5)
-            u2_a.create_time = base + timedelta(seconds=6)
-
-        queue = DatabaseRunQueue(sessions, max_parallel_subagents=2)
-        # 主运行优先，且按 owner 轮转：u1_a, u2_a -> u1_b, s1，互不重复且分配独立租约令牌
-        b1 = await queue.claim_batch(2, include_approved=False)
-        b2 = await queue.claim_batch(2, include_approved=False)
-        assert [item.run.id for item in b1] == [u1_a.id, u2_a.id]
-        assert [item.run.id for item in b2] == [u1_b.id, s1.id]
-        all_claimed = [*b1, *b2]
-        assert all(item.run.state == RunState.RUNNING and item.run.lease_token for item in all_claimed)
-        assert len({item.run.lease_token for item in all_claimed}) == 4
-    finally:
-        await engine.dispose()
+# ── Worker 运行时内核单测（批量续租/实时取消、分布式选主、补偿钩子、优雅排空） ──
 
 
 @pytest.mark.anyio
@@ -327,20 +273,17 @@ async def test_batch_lease_manager_renews_without_version_bump_and_cancels_realt
     """验证 BatchLeaseManager 单 SQL 批量续租不推进 version，且控制流取消信号亚秒级中断任务。"""
     import asyncio
     import time
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.ext.asyncio import async_sessionmaker
     from app.core.enums.common import UserRole
     from app.models.auth import Admin
-    from app.models.base import CustomBaseModel
     from app.models.run import AgentRun
     from app.services.runs.lifecycle import claim_run, create_run, drain_run_notifications, request_cancel
     from app.services.runs.streaming.bus import WorkerWakeupSubscription
     from app.services.auth.tenants import enroll_tenant_member, ensure_default_tenant
     from app.services.worker.lease import BatchLeaseManager
 
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'batch-lease.db'}")
+    engine = create_test_sqlite_engine(tmp_path / "batch-lease.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(CustomBaseModel.metadata.create_all)
     try:
         async with sessions.begin() as db:
             tenant, root_org = await ensure_default_tenant(db)
@@ -398,8 +341,7 @@ async def test_batch_lease_manager_renews_without_version_bump_and_cancels_realt
 async def test_distributed_lease_and_maintenance_singleton(tmp_path: Path) -> None:
     """验证 DistributedLease 互斥抢占、停机主动交棒，以及 MaintenanceScheduler 集群 Leader 单例与故障接管。"""
     import asyncio
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-    from app.models.base import CustomBaseModel
+    from sqlalchemy.ext.asyncio import async_sessionmaker
     from app.services.worker.maintenance import (
         MaintenanceScheduler,
         MaintenanceTask,
@@ -407,10 +349,8 @@ async def test_distributed_lease_and_maintenance_singleton(tmp_path: Path) -> No
         try_acquire_or_renew_lease,
     )
 
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'dist-lease.db'}")
+    engine = create_test_sqlite_engine(tmp_path / "dist-lease.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(CustomBaseModel.metadata.create_all)
     try:
         assert await try_acquire_or_renew_lease(sessions, "maint:leader", "w1", ttl_seconds=30) is True
         assert await try_acquire_or_renew_lease(sessions, "maint:leader", "w2", ttl_seconds=30) is False
@@ -480,23 +420,21 @@ async def test_reconcile_expired_tool_bound_run_and_promote_artifacts(tmp_path: 
     from datetime import timedelta
     from uuid import uuid4
     from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelResponse, TextPart
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.ext.asyncio import async_sessionmaker
     from app.core.enums.artifact import ArtifactOrigin, ArtifactState
     from app.core.enums.common import UserRole
     from app.core.enums.run import RunState
     from app.models.artifact import Artifact
     from app.models.auth import Admin
-    from app.models.base import CustomBaseModel, shanghai_now
+    from app.models.base import shanghai_now
     from app.models.run import AgentRun, RunStepSnapshot
     from app.services.artifacts.store import register_artifact_plugins
     from app.services.runs.lifecycle import claim_run, create_run
     from app.services.worker.maintenance import reconcile_and_recover_expired_runs
 
     register_artifact_plugins()
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'reconcile.db'}")
+    engine = create_test_sqlite_engine(tmp_path / "reconcile.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(CustomBaseModel.metadata.create_all)
     try:
         async with sessions.begin() as db:
             db.add(Admin(id=1, username="u1", password="x", role=UserRole.USER, status=1, is_deleted=0))
@@ -552,16 +490,13 @@ async def test_reconcile_expired_tool_bound_run_and_promote_artifacts(tmp_path: 
 async def test_worker_runtime_two_phase_graceful_drain(tmp_path: Path) -> None:
     """验证 WorkerRuntime 收到排空信号后标记 draining=True、停止接新并等待存量异步作业自然完成。"""
     import asyncio
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.ext.asyncio import async_sessionmaker
     from app.core.settings import AppSettings, WorkerSettings
-    from app.models.base import CustomBaseModel
     from app.models.run import RunWorkerHeartbeat
     from app.services.worker.runtime import JobSpec, WorkerRuntime
 
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'drain.db'}")
+    engine = create_test_sqlite_engine(tmp_path / "drain.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(CustomBaseModel.metadata.create_all)
     try:
         started = asyncio.Event()
         release = asyncio.Event()

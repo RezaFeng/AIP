@@ -56,7 +56,7 @@ from app.services.providers.client_pool import TransportProfile, close_all_provi
 from app.services.providers.dialects import (
     DialectProfile, ModelCircuitOpenError, ProviderConnectionError, ProviderContextOverflowError,
     ProviderStatusError, ProviderTimeoutError, allows_sampling_params, build_thinking_payload, is_model_context_overflow,
-    resolve_dialect, resolve_effective_context_window, strip_thinking_for_policy,
+    resolve_dialect, resolve_effective_context_window, strip_thinking_for_policy, supports_max_completion_tokens,
 )
 from app.services.providers.resilience import (
     FAILOVER_EXCEPTIONS, MODEL_RETRY_WINDOW_SECONDS as MODEL_RETRY_WINDOW_SECONDS, TargetSlotGuard,
@@ -374,7 +374,7 @@ def _build_target_profile(target: ModelTarget) -> OpenAIModelProfile:
         "openai_chat_thinking_field": "reasoning_content",
         "openai_chat_send_back_thinking_parts": "field" if d.reasoning_history_policy == "keep_in_turn_strip_cross_turn" else False,
         "openai_supports_strict_tool_definition": False,
-        "openai_chat_supports_max_completion_tokens": target.external_id.rsplit("/", 1)[-1].lower().startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")),
+        "openai_chat_supports_max_completion_tokens": supports_max_completion_tokens(target.external_id),
         "openai_chat_function_tools_require_reasoning_off": False,
         "openai_chat_supports_allowed_tools": False,
     }
@@ -586,6 +586,23 @@ def _parse_error_response(response: httpx.Response) -> ProviderStatusError:
     if is_model_context_overflow(err):
         raise ProviderContextOverflowError("模型上下文窗口已满") from err
     return err
+
+
+def _resolve_qos_context(
+    qos_lane: QoSLane | None,
+    request_context: RequestContext | None,
+) -> tuple[QoSLane, RequestContext | None]:
+    resolved_lane = (
+        qos_lane
+        if qos_lane is not None
+        else (request_context.qos_lane if request_context is not None else QoSLane.P0_INTERACTIVE)
+    )
+    effective_context = (
+        replace(request_context, qos_lane=resolved_lane)
+        if request_context is not None and request_context.qos_lane != resolved_lane
+        else request_context
+    )
+    return resolved_lane, effective_context
 
 
 def _target_slot(
@@ -839,16 +856,7 @@ class GatewayModel(Model):
         self._model_name, self.targets = model_name, tuple(targets)
         self._temperature, self._max_tokens = temperature, max_tokens
         self._thinking_mode = thinking_mode or ModelThinkingMode.AUTO
-        self.qos_lane: QoSLane = (
-            qos_lane
-            if qos_lane is not None
-            else (request_context.qos_lane if request_context is not None else QoSLane.P0_INTERACTIVE)
-        )
-        effective_context = (
-            replace(request_context, qos_lane=self.qos_lane)
-            if request_context is not None and request_context.qos_lane != self.qos_lane
-            else request_context
-        )
+        self.qos_lane, effective_context = _resolve_qos_context(qos_lane, request_context)
         self._session_id, self._request_context = session_id, effective_context
         self.redis_enabled, self._extra_body = redis_enabled, dict(extra_body or {})
         self.tenant_id: int | None = effective_context.tenant_id if effective_context is not None else None
@@ -1123,16 +1131,7 @@ async def embed_texts(
     """基于 Pydantic AI 原生 OpenAIEmbeddingModel 调用 /embeddings，自动分批并接入供应商三车道并发排队与模型熔断。"""
     if not texts:
         return EmbeddingResult([], dimensions, 0, target.model_id, target.provider_id, 0)
-    resolved_lane = (
-        qos_lane
-        if qos_lane is not None
-        else (request_context.qos_lane if request_context is not None else QoSLane.P0_INTERACTIVE)
-    )
-    effective_context = (
-        replace(request_context, qos_lane=resolved_lane)
-        if request_context is not None and request_context.qos_lane != resolved_lane
-        else request_context
-    )
+    resolved_lane, effective_context = _resolve_qos_context(qos_lane, request_context)
     registry, started, resolved_dim = get_resilience_registry(), time.perf_counter(), dimensions or target.embedding_dimensions
     batches = [list(texts[i : i + batch_size]) for i in range(0, len(texts), max(1, batch_size))]
     embed_settings: OpenAIEmbeddingSettings | None = (
@@ -1197,16 +1196,7 @@ async def rerank_documents(
     """通过共享长连接池与 ProviderHttpxAuth 调用 /rerank 接口（兼容 vLLM / SGLang / TEI / Cohere）。"""
     if not documents:
         return RerankResult([], 0, target.model_id, target.provider_id, 0)
-    resolved_lane = (
-        qos_lane
-        if qos_lane is not None
-        else (request_context.qos_lane if request_context is not None else QoSLane.P0_INTERACTIVE)
-    )
-    effective_context = (
-        replace(request_context, qos_lane=resolved_lane)
-        if request_context is not None and request_context.qos_lane != resolved_lane
-        else request_context
-    )
+    resolved_lane, effective_context = _resolve_qos_context(qos_lane, request_context)
     registry, started = get_resilience_registry(), time.perf_counter()
     async with _target_slot(
         target,

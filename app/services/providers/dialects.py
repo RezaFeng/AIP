@@ -297,6 +297,13 @@ def resolve_dialect(overrides: Mapping[str, Any] | None = None) -> DialectProfil
 
 _CHAT_TEMPLATE_KWARGS_FAMILIES = ("qwen", "qwq", "glm", "internlm", "minimax", "yi", "baichuan", "hunyuan")
 _OPENAI_O_SERIES_PREFIXES = ("o1", "o3", "o4")
+_OPENAI_GPT5_PLUS_PREFIXES = ("gpt-5", "gpt-6")
+
+
+def supports_max_completion_tokens(external_id: str) -> bool:
+    """判断 OpenAI 兼容模型是否需使用 max_completion_tokens（而非 max_tokens）。"""
+    leaf = (external_id or "").strip().rsplit("/", 1)[-1].lower()
+    return leaf.startswith((*_OPENAI_O_SERIES_PREFIXES, *_OPENAI_GPT5_PLUS_PREFIXES))
 
 
 def infer_thinking_param_style(
@@ -315,7 +322,7 @@ def infer_thinking_param_style(
     leaf = ext.rsplit("/", 1)[-1]
     if leaf.startswith(_OPENAI_O_SERIES_PREFIXES):
         return "openai_o_series"
-    if provider_kind == ProviderKind.OPENAI_RESPONSES or leaf.startswith(("gpt-5", "gpt-6")):
+    if provider_kind == ProviderKind.OPENAI_RESPONSES or leaf.startswith(_OPENAI_GPT5_PLUS_PREFIXES):
         return "reasoning_effort"
     if "deepseek" in ext:
         return "deepseek"
@@ -358,14 +365,12 @@ def allows_sampling_params(
         return True
     mode = ModelThinkingMode(thinking_mode or ModelThinkingMode.AUTO)
     if mode == ModelThinkingMode.DISABLED:
-        style = dialect.thinking_param_style
-        if style in {"auto", ""}:
-            style = infer_thinking_param_style(
-                dialect,
-                provider_kind=provider_kind or ProviderKind.OPENAI_CHAT,
-                external_id=external_id or "",
-                has_reasoning=True,
-            )
+        style = infer_thinking_param_style(
+            dialect,
+            provider_kind=provider_kind or ProviderKind.OPENAI_CHAT,
+            external_id=external_id or "",
+            has_reasoning=True,
+        )
         return style != "openai_o_series"
     return False
 
@@ -499,9 +504,6 @@ def is_model_context_overflow(error: BaseException) -> bool:
         seen.add(id(current))
         if isinstance(current, (ProviderContextOverflowError, ModelContextWindowExceededError)):
             return True
-        if isinstance(current, ProviderStatusError) and current.status_code in {400, 413, 422}:
-            if _body_indicates_context_overflow(current.body):
-                return True
         status_code = getattr(current, "status_code", None)
         body = getattr(current, "body", None)
         if status_code in {400, 413, 422} and body is not None and _body_indicates_context_overflow(body):
